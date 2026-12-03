@@ -58,6 +58,8 @@ mod hardware;
 mod pci_layout;
 #[path = "../../nanami/servers/uapi/src/pci.rs"]
 pub mod pci_uapi;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/profile.rs"]
+mod profile;
 use gen9::{Rect, Registers};
 
 fn call_port(
@@ -85,6 +87,8 @@ const LIVE: Word = 0x701ac;
 const FRAME: Word = 0x70040;
 
 struct Model {
+    clock_ns: Word,
+    clock_reads: Word,
     mmio: Vec<u32>,
     table: Vec<u64>,
     original: Vec<u8>,
@@ -110,6 +114,8 @@ impl Default for Model {
         let mut table = vec![0; 2 * 1024 * 1024 / 8];
         table[0] = 0x100001; // Firmware scanout; must never be overwritten.
         Self {
+            clock_ns: 0,
+            clock_reads: 0,
             mmio,
             table,
             original: vec![0x35; FRAME_BYTES],
@@ -219,12 +225,34 @@ pub mod pci {
     }
 }
 pub mod timer {
+    #[derive(Default)]
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn sample(&mut self, _: usize) -> Result<(usize, usize), crate::RequestError> {
+            super::MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                model.clock_reads += 1;
+                if model.timer_error {
+                    return Err(crate::RequestError::Transport);
+                }
+                model.clock_ns += 1000;
+                Ok((model.clock_ns, 1_000_000_000))
+            })
+        }
+        pub fn uses_local_counter(&self) -> bool {
+            true
+        }
+    }
     pub fn timer_service_sleep_milliseconds(
         _: usize,
         milliseconds: usize,
     ) -> Result<(), crate::RequestError> {
         super::MODEL.with(|model| {
             let mut model = model.borrow_mut();
+            model.clock_ns += milliseconds * 1_000_000;
             model.sleeps.push(milliseconds);
             if model.timer_error {
                 return Err(crate::RequestError::Transport);
@@ -285,6 +313,8 @@ fn generation_dispatch_does_not_guess_from_the_vendor_alone() {
     assert_eq!(generation(0x8086, 0x1912, 0x030000), Some(Skylake));
     assert_eq!(generation(0x8086, 0x5912, 0x030000), Some(KabyLake));
     assert_eq!(generation(0x8086, 0x3e92, 0x030000), Some(CoffeeLake));
+    assert_eq!(generation(0x8086, 0x3e98, 0x030000), Some(CoffeeLake));
+    assert!(handoff::known_inventory(0x3e98));
     assert_eq!(generation(0x8086, 0x1234, 0x030000), None);
     assert_eq!(generation(0x1234, 0x3e92, 0x030000), None);
     assert_eq!(generation(0x8086, 0x3e92, 0x020000), None);
@@ -337,6 +367,205 @@ fn alternating_partial_presents_repair_stale_back_buffers_and_preserve_padding()
             assert_eq!(model.table[0], 0x100001);
         });
     }
+}
+
+fn cpu_surface(shared: &mut [u8]) -> Buffer {
+    Buffer {
+        owner: 42,
+        id: 1,
+        layout: nanami_uapi::gpu::Layout::new(WIDTH, HEIGHT, STRIDE).unwrap(),
+        allocation: Allocation {
+            local: shared.as_mut_ptr() as Word,
+            peer: shared.as_mut_ptr() as Word,
+            gpu: 0,
+        },
+    }
+}
+
+#[test]
+fn sparse_batches_flip_once_and_repair_only_changed_back_buffer_pixels() {
+    reset();
+    let mut display = scanout();
+    assert_ne!(display.capabilities() & DISPLAY_CAP_GPU_PRESENT_BATCH, 0);
+    let mut shared = vec![0x35; display.mode.bytes];
+    for (frame, points) in [
+        vec![(1, 1), (22, 14), (11, 7)],
+        vec![(3, 9), (20, 2)],
+        vec![(9, 5)],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rects: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| {
+                let offset = y * STRIDE + x * 4;
+                shared[offset..offset + 4].fill(frame as u8);
+                nanami_uapi::gpu::Rect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                }
+            })
+            .collect();
+        let previous = MODEL.with(|model| {
+            let mut model = model.borrow_mut();
+            model.flushed.clear();
+            model.sleeps.len()
+        });
+        display
+            .present_surface(cpu_surface(&mut shared), &rects)
+            .unwrap();
+        MODEL.with(|model| {
+            let model = model.borrow();
+            let back = model.mmio[LIVE / 4] as Word / FRAME_BYTES - 1;
+            assert_eq!(
+                &model.dma[back * FRAME_BYTES..back * FRAME_BYTES + shared.len()],
+                shared
+            );
+            assert_eq!(model.sleeps.len(), previous + 1);
+            assert!(model.flushed.len() <= 2 * nanami_uapi::gpu::MAX_PRESENT_BATCH);
+            assert!(model.flushed.iter().all(|&(_, bytes)| bytes == 4));
+        });
+    }
+}
+
+#[test]
+fn repeated_damage_copies_once_and_keeps_scanout_out_of_command_submission() {
+    reset();
+    let mut display = scanout();
+    let mut shared = vec![0x35; display.mode.bytes];
+    let full = nanami_uapi::gpu::Rect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    for value in 1..=4 {
+        for row in 0..HEIGHT {
+            shared[row * STRIDE..row * STRIDE + WIDTH * 4].fill(value);
+        }
+        MODEL.with(|model| model.borrow_mut().flushed.clear());
+        let mut buffer = cpu_surface(&mut shared);
+        buffer.allocation.gpu = 0x02000000; // A GPU-backed source still uses the CPU presentation policy.
+        display.present_surface(buffer, &[full, full]).unwrap();
+        MODEL.with(|model| {
+            let model = model.borrow();
+            assert_eq!(model.flushed.len(), HEIGHT);
+            assert!(model.flushed.iter().all(|&(_, bytes)| bytes == WIDTH * 4));
+            assert_eq!(model.mmio[0x22230 / 4], 0);
+            let back = model.mmio[LIVE / 4] as Word / FRAME_BYTES - 1;
+            assert_eq!(
+                &model.dma[back * FRAME_BYTES..back * FRAME_BYTES + shared.len()],
+                shared
+            );
+            assert_eq!(model.clock_reads, 0);
+        });
+    }
+}
+
+#[test]
+fn driver_profile_separates_transfer_latch_and_actual_sleep_then_freezes() {
+    reset();
+    let mut display = scanout();
+    let shared = vec![0x22; display.mode.bytes];
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_START).unwrap(),
+        (1, 0)
+    );
+    display
+        .present(shared.as_ptr() as Word, rect(1, 1))
+        .unwrap();
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_STOP).unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_TRANSFER).unwrap(),
+        (1000, 1000)
+    );
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_SLEEP).unwrap(),
+        (1_001_000, 1_001_000)
+    );
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_LATCH).unwrap(),
+        (1_003_000, 1_003_000)
+    );
+    let reads = MODEL.with(|model| model.borrow().clock_reads);
+    display
+        .present(shared.as_ptr() as Word, rect(2, 2))
+        .unwrap();
+    MODEL.with(|model| assert_eq!(model.borrow().clock_reads, reads));
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_STOP).unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        display.profile_request(Word::MAX),
+        Err(RequestError::InvalidArgument)
+    );
+}
+
+#[test]
+fn driver_profile_clock_failure_does_not_report_a_valid_average() {
+    reset();
+    let mut display = scanout();
+    MODEL.with(|model| model.borrow_mut().timer_error = true);
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_START),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_STOP),
+        Err(RequestError::Protocol)
+    );
+    MODEL.with(|model| model.borrow_mut().timer_error = false);
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_START).unwrap(),
+        (1, 0)
+    );
+    assert_eq!(
+        display.profile_request(DISPLAY_PROFILE_STOP).unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn invalid_batch_damage_cannot_write_dma_or_arm_a_flip() {
+    reset();
+    let mut display = scanout();
+    let mut shared = vec![0x77; display.mode.bytes];
+    let valid = nanami_uapi::gpu::Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let invalid = nanami_uapi::gpu::Rect { x: WIDTH, ..valid };
+    let dma = MODEL.with(|model| model.borrow().dma.clone());
+    let operations =
+        MODEL.with(|model| (model.borrow().flushed.len(), model.borrow().sleeps.len()));
+    for rects in [
+        vec![],
+        vec![valid; nanami_uapi::gpu::MAX_PRESENT_BATCH + 1],
+        vec![valid, invalid],
+    ] {
+        assert_eq!(
+            display.present_surface(cpu_surface(&mut shared), &rects),
+            Err(RequestError::InvalidArgument)
+        );
+        MODEL.with(|model| {
+            let model = model.borrow();
+            assert_eq!(model.dma, dma);
+            assert_eq!(model.mmio[SURFACE / 4], 0);
+            assert_eq!((model.flushed.len(), model.sleeps.len()), operations);
+        });
+    }
+    display
+        .present_surface(cpu_surface(&mut shared), &[valid])
+        .unwrap();
 }
 
 #[test]
@@ -457,7 +686,7 @@ fn vacant_ggtt_also_acquires_gt_ownership_before_initializing_default_all_wb_pat
         let model = model.borrow();
         assert_eq!(model.resets, [32, 32, 1, 1, 8, 8]);
         assert_eq!(model.mmio[0x40e0 / 4], 0x03030303);
-        assert_eq!(model.mmio[0x40e4 / 4], 0x00030303);
+        assert_eq!(model.mmio[0x40e4 / 4], 0x07030303);
         assert_eq!(model.table, table); // no filled-table arena reclamation
         assert_eq!(model.mmio[SURFACE / 4], 0);
         assert_eq!(model.mmio[0x22230 / 4], 0); // no context submitted on DMA failure
@@ -717,7 +946,7 @@ fn takeover_arena_skips_aperture_active_cursors_and_top_firmware_reservation() {
 }
 
 #[test]
-fn damage_rectangles_validate_clip_and_union_without_overflow() {
+fn damage_rectangles_validate_and_clip_without_overflow() {
     let mode = gen9::discover(&registers(), 16 * 1024 * 1024).unwrap();
     assert_eq!(
         Rect::checked(mode, WIDTH, 1 | (1 << 32)),
@@ -729,13 +958,4 @@ fn damage_rectangles_validate_clip_and_union_without_overflow() {
     );
     let damage = Rect::checked(mode, 2 | (3 << 32), Word::MAX).unwrap();
     assert_eq!((damage.width, damage.height), (WIDTH - 2, HEIGHT - 3));
-    assert_eq!(
-        rect(1, 2).union(rect(3, 4)),
-        Rect {
-            x: 1,
-            y: 2,
-            width: 3,
-            height: 3
-        }
-    );
 }

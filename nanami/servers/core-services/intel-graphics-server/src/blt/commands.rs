@@ -9,6 +9,7 @@ const MI_FLUSH_DW: u32 = (0x26 << 23) | 2;
 const POST_SYNC_DWORD: u32 = 1 << 14;
 const INVALIDATE_TLB: u32 = 1 << 18;
 const USE_GGTT: u32 = 1 << 2;
+pub const COPY_DWORDS: usize = 10;
 
 fn address(address: Word, layout: Layout) -> Result<u32, RequestError> {
     if address & 4095 != 0
@@ -44,7 +45,7 @@ pub fn copy(
     rect: Rect,
     x: Word,
     y: Word,
-) -> Result<[u32; 10], RequestError> {
+) -> Result<[u32; COPY_DWORDS], RequestError> {
     let to = Rect {
         x,
         y,

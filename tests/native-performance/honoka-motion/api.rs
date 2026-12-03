@@ -72,6 +72,12 @@ pub mod exec {
 }
 pub mod ipc {
     use super::*;
+    thread_local! {
+        pub static PENDING_HINT: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
+    }
+    pub fn preserve_interrupted_notification(identifier: Word) {
+        PENDING_HINT.with(|pending| pending.set(pending.get() | identifier));
+    }
     pub fn notification_notify(_: Word) -> Result<(), RequestError> {
         Ok(())
     }

@@ -1,8 +1,14 @@
 //! Exercise the real opt-in compositor profiler, not an alternate implementation.
-extern crate self as nanami_runtime;
 extern crate self as nanami_client;
+extern crate self as nanami_runtime;
 use std::cell::RefCell;
 type Word = usize;
+pub use nanami_uapi::RequestError;
+pub mod gfx {
+    pub mod honoka {
+        pub use nanami_uapi::gfx::honoka::*;
+    }
+}
 
 #[derive(Default)]
 struct Fake {
@@ -16,11 +22,21 @@ macro_rules! println {
     ($($arg:tt)*) => { $crate::FAKE.with(|fake| fake.borrow_mut().logs.push(format!($($arg)*))) };
 }
 pub mod timer {
-    pub fn timer_service_monotonic_ticks(_: usize) -> Result<(usize, usize), ()> {
+    #[derive(Default)]
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn sample(&mut self, port: usize) -> Result<(usize, usize), super::RequestError> {
+            timer_service_monotonic_ticks(port)
+        }
+        pub fn uses_local_counter(&self) -> bool {
+            false
+        }
+    }
+    pub fn timer_service_monotonic_ticks(_: usize) -> Result<(usize, usize), super::RequestError> {
         super::FAKE.with(|fake| {
             let mut fake = fake.borrow_mut();
             fake.reads += 1;
-            fake.clock.ok_or(())
+            fake.clock.ok_or(super::RequestError::Transport)
         })
     }
 }
@@ -100,4 +116,66 @@ fn failed_or_zero_frequency_samples_do_not_produce_measurements() {
         assert_eq!(fake.logs.len(), 1);
         assert!(fake.logs[0].contains("renders=1 rects=1 compose-us=1 "));
     });
+}
+
+#[test]
+#[cfg(not(feature = "honoka-frame-events"))]
+fn runtime_profile_separates_frame_stages_capture_and_input_without_logging() {
+    use gfx::honoka::*;
+    let mut profile = profile::Profile::new(42);
+    clock(1_000_000, 1_000_000_000);
+    assert_eq!(profile.request(HONOKA_PROFILE_START).unwrap(), (0, 0));
+    clock(1_015_000, 1_000_000_000);
+    profile.record(Some(1_000_000), Some(1_005_000), 2);
+    clock(1_042_000, 1_000_000_000);
+    profile.record(Some(1_020_000), Some(1_027_000), 3);
+    clock(1_050_000, 1_000_000_000);
+    profile.record_capture(Some(1_045_000));
+    profile.input_batch(64, true);
+    profile.input_batch(12, false);
+    assert_eq!(profile.request(HONOKA_PROFILE_STOP).unwrap(), (2, 1));
+    let reads = FAKE.with(|fake| fake.borrow().reads);
+    profile.record(Some(1_060_000), Some(1_061_000), 1);
+    profile.record_capture(Some(1_060_000));
+    FAKE.with(|fake| assert_eq!(fake.borrow().reads, reads));
+    assert_eq!(profile.request(HONOKA_PROFILE_STOP).unwrap(), (2, 1));
+    assert_eq!(
+        profile.request(HONOKA_PROFILE_COMPOSE).unwrap(),
+        (12_000, 7_000)
+    );
+    assert_eq!(
+        profile.request(HONOKA_PROFILE_PRESENT).unwrap(),
+        (25_000, 15_000)
+    );
+    assert_eq!(
+        profile.request(HONOKA_PROFILE_CAPTURE).unwrap(),
+        (5_000, 5_000)
+    );
+    profile.input_batch(9, true);
+    assert_eq!(profile.request(HONOKA_PROFILE_INPUT).unwrap(), (76, 1));
+    FAKE.with(|fake| assert!(fake.borrow().logs.is_empty()));
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    assert_eq!(profile.request(HONOKA_PROFILE_STOP).unwrap(), (0, 0));
+}
+
+#[test]
+#[cfg(not(feature = "honoka-frame-events"))]
+fn runtime_profile_rejects_failed_or_backwards_clocks_and_still_stops() {
+    use gfx::honoka::*;
+    let mut profile = profile::Profile::new(42);
+    assert!(profile.request(HONOKA_PROFILE_START).is_err());
+    clock(1_000_000, 1_000_000_000);
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    profile.record(Some(1_000_002), Some(1_000_003), 1);
+    assert_eq!(
+        profile.request(HONOKA_PROFILE_STOP),
+        Err(RequestError::Protocol)
+    );
+    // Restart discards the incomplete session and permits another measurement.
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    assert_eq!(profile.request(HONOKA_PROFILE_STOP).unwrap(), (0, 0));
+    assert_eq!(
+        profile.request(Word::MAX),
+        Err(RequestError::InvalidArgument)
+    );
 }

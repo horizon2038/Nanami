@@ -311,6 +311,8 @@ fn pump_input(
         processed += 1;
     }
     flush_mouse_move(compositor, &mut pending_dx, &mut pending_dy);
+    let backlogged = crate::input::retain_queued_input_wake(input_queue, processed);
+    compositor.note_input_batch(processed, backlogged);
     nanami_runtime::diagnostics::keys(
         nanami_runtime::diagnostics::InputStage::Honoka,
         trace_keys,

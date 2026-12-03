@@ -4,9 +4,14 @@
 use core::fmt::{self, Write};
 use nanami_runtime::Word;
 
+mod display_bench;
+
 const SLOT_TERMINAL_SERVICE: Word = 22;
+const SLOT_DISPLAY_SERVICE: Word = 23;
+const SLOT_TIMER_SERVICE: Word = 24;
+const SLOT_HONOKA_SERVICE: Word = 25;
 const OUTPUT_SHM_BYTES: Word = 0x1000;
-const OUTPUT_BYTES: usize = 512;
+const OUTPUT_BYTES: usize = 1024;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -24,8 +29,11 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         Some(b"process") => write_process_info(&mut text),
         Some(b"smp") => write_smp_info(&mut text),
         Some(b"platform") => write_platform_info(&mut text),
+        Some(b"display") => write_display_info(&mut text),
         _ => {
-            let _ = text.write_str("usage: nanami-info memory|process|smp|platform\n");
+            let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display\n");
+            let _ = text.write_str("       nanami-info display --bench\n");
+            let _ = text.write_str("       nanami-info display --profile start|stop\n");
         }
     }
     write_output(text.as_bytes());
@@ -94,6 +102,158 @@ fn write_platform_info(text: &mut FixedText) {
     }
 }
 
+fn write_display_info(text: &mut FixedText) {
+    use nanami_client::{gfx, gpu, registry};
+    let result = (|| -> Result<(), nanami_runtime::RequestError> {
+        registry::connect_display_service(SLOT_DISPLAY_SERVICE)?;
+        let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY_SERVICE);
+        let (geometry, format) = gfx::display_service_get_screen_info(port)?;
+        let capabilities = gfx::display_service_get_capabilities(port)?;
+        let _ = writeln!(text, "Display");
+        let _ = writeln!(
+            text,
+            "  size: {}x{} bpp={} stride={}",
+            geometry >> 32 & 0xffff,
+            geometry >> 48 & 0xffff,
+            geometry >> 16 & 0xffff,
+            format & 0xffff_ffff
+        );
+        let _ = writeln!(
+            text,
+            "  native scanout: {}",
+            capabilities & gfx::DISPLAY_CAP_NATIVE_SCANOUT != 0
+        );
+        let _ = writeln!(
+            text,
+            "  vblank flip: {}",
+            capabilities & gfx::DISPLAY_CAP_VBLANK_FLIP != 0
+        );
+        let _ = writeln!(
+            text,
+            "  sparse present: {}",
+            capabilities & gfx::DISPLAY_CAP_GPU_PRESENT_BATCH != 0
+        );
+        if capabilities & gfx::DISPLAY_CAP_GPU_INTERFACE != 0 {
+            let info = gpu::info(port)?;
+            let _ = writeln!(
+                text,
+                "  GPU acceleration: fill={} copy={} present={}",
+                info.accelerated & gpu::CAP_FILL != 0,
+                info.accelerated & gpu::CAP_COPY != 0,
+                info.accelerated & gpu::CAP_PRESENT != 0
+            );
+            if nanami_runtime::process_arg(2) == Some(b"--bench") {
+                registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
+                let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
+                display_bench::run(port, timer, text)?;
+            }
+        } else {
+            let _ = writeln!(text, "  GPU interface: unavailable");
+        }
+        if nanami_runtime::process_arg(2) == Some(b"--profile") {
+            write_frame_profile(text)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = writeln!(text, "nanami-info: display request failed: {}", error);
+    }
+}
+
+fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::RequestError> {
+    use nanami_client::{gfx::honoka::*, registry};
+    use nanami_runtime::RequestError;
+    registry::connect_honoka_service_with_pid(SLOT_HONOKA_SERVICE)?;
+    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_HONOKA_SERVICE);
+    match nanami_runtime::process_arg(3) {
+        Some(b"start") => {
+            let (local, _) = honoka_profile(port, HONOKA_PROFILE_START)?;
+            write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_START);
+            let _ = writeln!(
+                text,
+                "Frame profiling started (wall time, not CPU utilization)."
+            );
+            let _ = writeln!(
+                text,
+                "  clock: {}",
+                if local != 0 {
+                    "local counter"
+                } else {
+                    "timer RPC"
+                }
+            );
+            let _ = writeln!(
+                text,
+                "Move the pointer/windows, then run: nanami-info display --profile stop"
+            );
+        }
+        Some(b"stop") => {
+            let (frames, scans) = honoka_profile(port, HONOKA_PROFILE_STOP)?;
+            let _ = writeln!(
+                text,
+                "Frame profiling stopped: {} frames, {} fbdev scans",
+                frames, scans
+            );
+            for (name, operation, samples) in [
+                ("composition", HONOKA_PROFILE_COMPOSE, frames),
+                ("transfer + vblank", HONOKA_PROFILE_PRESENT, frames),
+                ("fbdev capture", HONOKA_PROFILE_CAPTURE, scans),
+            ] {
+                let (total, max) = honoka_profile(port, operation)?;
+                if samples != 0 {
+                    let _ = writeln!(
+                        text,
+                        "  {}: avg={} us max={} us",
+                        name,
+                        total / samples / 1000,
+                        max / 1000
+                    );
+                } else {
+                    let _ = writeln!(text, "  {}: no samples", name);
+                }
+            }
+            let (events, backlogs) = honoka_profile(port, HONOKA_PROFILE_INPUT)?;
+            let _ = writeln!(
+                text,
+                "  input: {} events, {} backlogged batches",
+                events, backlogs
+            );
+            write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_STOP);
+        }
+        _ => return Err(RequestError::InvalidArgument),
+    }
+    Ok(())
+}
+
+fn write_driver_profile(text: &mut FixedText, operation: Word) {
+    use nanami_client::gfx::*;
+    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY_SERVICE);
+    let result = (|| -> Result<(), nanami_runtime::RequestError> {
+        let (copies, flips) = display_service_profile(port, operation)?;
+        if operation == DISPLAY_PROFILE_STOP {
+            let _ = writeln!(text, "Driver: {} transfers, {} flip waits", copies, flips);
+            for (name, stage) in [
+                ("copy + cache flush", DISPLAY_PROFILE_TRANSFER),
+                ("flip latch wait", DISPLAY_PROFILE_LATCH),
+                ("1ms timer wait", DISPLAY_PROFILE_SLEEP),
+            ] {
+                let (mean, max) = display_service_profile(port, stage)?;
+                let _ = writeln!(
+                    text,
+                    "  {}: avg={} us max={} us",
+                    name,
+                    mean / 1000,
+                    max / 1000
+                );
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = writeln!(text, "  driver timing counters unavailable: {}", error);
+    }
+}
+
 fn write_output(bytes: &[u8]) {
     let Some(terminal_id) = parse_terminal_id() else {
         write_debug(bytes);
@@ -121,8 +281,7 @@ fn write_output(bytes: &[u8]) {
         unsafe {
             core::ptr::copy_nonoverlapping(bytes[offset..].as_ptr(), shm as *mut u8, count);
         }
-        match nanami_client::terminal::terminal_write_output(port, terminal_id, 0, count as Word)
-        {
+        match nanami_client::terminal::terminal_write_output(port, terminal_id, 0, count as Word) {
             Ok(written) if written != 0 => offset += written as usize,
             _ => {
                 write_debug(&bytes[offset..]);

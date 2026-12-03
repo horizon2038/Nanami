@@ -170,6 +170,7 @@ impl Compositor {
         theme_data: &[u8],
         desktop_info: [alloc::string::String; 4],
     ) -> Option<Self> {
+        let framebuffer = framebuffer.compose_on_cpu();
         let screen = framebuffer.screen();
         let theme = parse_theme(&framebuffer, theme_data)?;
         let info_panel = InfoPanel::new(screen, &text, desktop_info);
@@ -249,14 +250,11 @@ impl Compositor {
 
         let composited = self.profile.now();
         let mut present_count = count;
-        if self.framebuffer.merged_present() {
-            // Compose sparse rectangles independently, then present once. The
-            // untouched gaps are already current in our persistent RAM image.
-            // Avoid N vblank waits (Gen9) or transfer/flush round trips (virtio).
-            for index in 1..count {
-                self.dirty_rects[0] = union_rect(self.dirty_rects[0], self.dirty_rects[index]);
-            }
-            present_count = 1;
+        if self.framebuffer.merged_present() && count > self.framebuffer.present_batch_size() {
+            present_count = compact_present_damage(
+                &mut self.dirty_rects[..count],
+                self.framebuffer.present_batch_size(),
+            );
         }
         for rects in self.dirty_rects[..present_count].chunks(self.framebuffer.present_batch_size()) {
             if let Err(error) = self.framebuffer.present(rects) {
@@ -285,6 +283,17 @@ impl Compositor {
 
     pub fn has_pending_render(&self) -> bool {
         self.dirty_count != 0 || self.cursor_damage.is_pending()
+    }
+
+    pub fn profile_request(
+        &mut self,
+        operation: Word,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        self.profile.request(operation)
+    }
+
+    pub fn note_input_batch(&mut self, events: usize, backlogged: bool) {
+        self.profile.input_batch(events, backlogged);
     }
 
     #[cfg(feature = "honoka-frame-events")]
@@ -1522,6 +1531,7 @@ impl Compositor {
             // capture during rendering also closes the compare/draw race.
             #[cfg(feature = "honoka-frame-events")]
             self.profile.fbdev_scan();
+            let before = self.profile.now();
             unsafe {
                 fbdev_damage::capture(
                     window.local_fb,
@@ -1541,6 +1551,7 @@ impl Compositor {
                     },
                 );
             }
+            self.profile.record_capture(before);
             return;
         }
         let mut merged = Rect::EMPTY;
@@ -2500,6 +2511,70 @@ fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
         None
     } else {
         Some(r)
+    }
+}
+
+/// Fit one native presentation without collapsing distant damage into a
+/// screen-sized box. At most four candidates are considered at each step.
+fn compact_present_damage(rects: &mut [Rect], limit: usize) -> usize {
+    let area = |rect: Rect| i64::from(rect.width) * i64::from(rect.height);
+    for next in limit..rects.len() {
+        rects[limit] = rects[next];
+        let mut best = (0, 1);
+        let mut least_extra = i64::MAX;
+        for left in 0..limit {
+            for right in left + 1..=limit {
+                let a = rects[left];
+                let b = rects[right];
+                let overlap = intersect_rect(a, b).map_or(0, area);
+                let extra = area(union_rect(a, b)) - area(a) - area(b) + overlap;
+                if extra < least_extra {
+                    best = (left, right);
+                    least_extra = extra;
+                }
+            }
+        }
+        rects[best.0] = union_rect(rects[best.0], rects[best.1]);
+        rects[best.1] = rects[limit];
+    }
+    rects.len().min(limit)
+}
+
+#[cfg(test)]
+mod present_damage_tests {
+    use super::*;
+
+    #[test]
+    fn four_distant_regions_keep_three_small_present_rectangles() {
+        let mut rects = [
+            Rect::new(0, 0, 10, 10), Rect::new(11, 0, 10, 10),
+            Rect::new(100, 0, 10, 10), Rect::new(100, 90, 10, 10),
+        ];
+        let count = compact_present_damage(&mut rects, 3);
+        assert_eq!(count, 3);
+        assert_eq!(rects[..count].iter().map(|r| r.width * r.height).sum::<i32>(), 410);
+    }
+
+    #[test]
+    fn compaction_covers_every_source_pixel_for_sparse_and_legacy_present() {
+        for count in 1..=64 {
+            let original: alloc::vec::Vec<_> = (0..count).map(|i| {
+                Rect::new((i * 37) % 110, (i * 19) % 80, 9, 7)
+            }).collect();
+            for limit in [1, 3] {
+                let mut rects = original.clone();
+                let count = compact_present_damage(&mut rects, limit);
+                assert_eq!(count, rects.len().min(limit));
+                for y in 0..90 {
+                    for x in 0..120 {
+                        let contains = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+                        if original.iter().any(contains) {
+                            assert!(rects[..count].iter().any(contains));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

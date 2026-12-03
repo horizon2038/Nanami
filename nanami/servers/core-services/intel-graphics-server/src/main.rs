@@ -14,6 +14,7 @@ mod gpu;
 mod handoff;
 mod hardware;
 mod pci_layout;
+mod profile;
 mod vbt;
 use hardware::Scanout;
 use nanami_client::{device, gfx, pci};
@@ -84,6 +85,7 @@ fn request(
 ) -> Result<(Word, Word), RequestError> {
     let mode = display.mode;
     match request.code {
+        gfx::DISPLAY_SERVICE_REQUEST_PROFILE => display.profile_request(request.arg0),
         gfx::DISPLAY_SERVICE_REQUEST_GET_SCREEN_INFO => {
             let geometry = (32 << 16) | (mode.width << 32) | (mode.height << 48);
             let format = mode.stride | (16 << 32) | (8 << 37) | (8 << 42) | (8 << 47) | (8 << 57);

@@ -44,6 +44,7 @@ struct Model {
     elsp: Vec<u32>,
     ids: Vec<u32>,
     delay: usize,
+    poll_delay: usize,
     pending: Option<u64>,
     wake: bool,
     stuck: bool,
@@ -55,6 +56,9 @@ struct Model {
     expected_pat_bits: u64,
     pat_writable: bool,
     invalid_idle_event: bool,
+    flushes: Vec<(Word, Word)>,
+    local_clock: bool,
+    clock_ns: Word,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -66,7 +70,7 @@ impl Default for Model {
             regs: [
                 (0x2209c, 0),
                 (0x223a0, 5),
-                (0x40e0, 0x03080303),
+                (0x40e0, 0x03080703),
                 (0x40e4, 0x03030303),
             ]
             .into_iter()
@@ -76,6 +80,7 @@ impl Default for Model {
             elsp: Vec::new(),
             ids: Vec::new(),
             delay: 0,
+            poll_delay: 0,
             pending: None,
             wake: true,
             stuck: false,
@@ -84,9 +89,12 @@ impl Default for Model {
             sleeps: 0,
             reset_ready: true,
             reset_ack: true,
-            expected_pat_bits: 0x10,
+            expected_pat_bits: 8,
             pat_writable: true,
             invalid_idle_event: false,
+            flushes: Vec::new(),
+            local_clock: false,
+            clock_ns: 0,
         }
     }
 }
@@ -114,7 +122,7 @@ impl Model {
                 assert_eq!(
                     pte & 0x98,
                     self.expected_pat_bits,
-                    "PPGTT must select the validated UC private-PAT entry"
+                    "PPGTT must select the validated WB/LLC private-PAT entry"
                 );
             }
             table = pte as Word & !4095;
@@ -264,7 +272,14 @@ fn reset() -> Hardware {
 }
 impl Registers for Hardware {
     fn read(&self, offset: Word) -> u32 {
-        let model = self.0.borrow();
+        let mut model = self.0.borrow_mut();
+        if offset == 0x223a0 && model.poll_delay != 0 && !model.stuck && model.pending.is_some() {
+            model.poll_delay -= 1;
+            if model.poll_delay == 0 {
+                let descriptor = model.pending.take().unwrap();
+                model.execute(descriptor);
+            }
+        }
         if matches!(offset, 0x40e0 | 0x40e4)
             && model.regs.get(&0xd84).copied().unwrap_or(0) & 2 == 0
         {
@@ -312,7 +327,7 @@ impl Registers for Hardware {
                 assert_eq!(&model.elsp[..2], &[0, 0]);
                 model.elsp.clear();
                 model.regs.insert(0x2209c, 0);
-                if model.stuck || model.delay != 0 {
+                if model.stuck || model.delay != 0 || model.poll_delay != 0 {
                     model.pending = Some(descriptor);
                 } else {
                     model.execute(descriptor);
@@ -345,10 +360,28 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     })
 }
 pub mod cache {
-    pub fn flush(_: usize, _: usize) {}
+    pub fn flush(address: usize, bytes: usize) {
+        crate::MODEL.with(|model| model.borrow_mut().flushes.push((address, bytes)));
+    }
     pub fn flush_rect(_: usize, _: usize, _: nanami_uapi::gpu::Rect) {}
 }
 pub mod timer {
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn sample(&mut self, _: usize) -> Result<(usize, usize), crate::RequestError> {
+            crate::MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                model.clock_ns += 1000;
+                Ok((model.clock_ns, 1_000_000_000))
+            })
+        }
+        pub fn uses_local_counter(&self) -> bool {
+            crate::MODEL.with(|model| model.borrow().local_clock)
+        }
+    }
     pub fn timer_service_sleep_milliseconds(
         _: usize,
         milliseconds: usize,
@@ -472,6 +505,73 @@ fn completed_contexts_allow_repeated_submission_and_csb_wrap() {
     }
     assert_eq!(hardware.0.borrow().ids.len(), 20);
     assert!(!engine.failed);
+}
+
+#[test]
+fn short_jobs_retire_without_sleep_and_publish_only_changed_command_storage() {
+    let mut hardware = reset();
+    let mut engine = blt::Engine::new(&mut hardware, 8192, 24).unwrap();
+    let layout = Layout::new(16, 16, 64).unwrap();
+    let (gpu, local) = surface(&mut hardware, &mut engine, layout);
+    let sleeps = {
+        let mut model = hardware.0.borrow_mut();
+        model.poll_delay = 4;
+        model.flushes.clear();
+        model.sleeps
+    };
+    engine
+        .fill(
+            &mut hardware,
+            gpu,
+            layout,
+            local,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            0x12345678,
+        )
+        .unwrap();
+    let model = hardware.0.borrow();
+    assert_eq!(model.sleeps, sleeps);
+    assert_eq!(unsafe { (local as *const u32).read() }, 0x12345678);
+    assert!(model.flushes.iter().all(|(_, bytes)| *bytes <= PAGE));
+    assert_eq!(
+        model.flushes.iter().map(|(_, bytes)| bytes).sum::<usize>(),
+        PAGE + 64 + 64 + 64
+    );
+}
+
+#[test]
+fn local_clock_bounds_the_fast_poll_window_before_falling_back_to_sleep() {
+    for (polls, sleeps) in [(64, 0), (200, 1)] {
+        let mut hardware = reset();
+        hardware.0.borrow_mut().local_clock = true;
+        let mut engine = blt::Engine::new(&mut hardware, 8192, 24).unwrap();
+        let layout = Layout::new(16, 16, 64).unwrap();
+        let (gpu, local) = surface(&mut hardware, &mut engine, layout);
+        let previous = hardware.0.borrow().sleeps;
+        hardware.0.borrow_mut().poll_delay = polls;
+        engine
+            .fill(
+                &mut hardware,
+                gpu,
+                layout,
+                local,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                0x12345678,
+            )
+            .unwrap();
+        assert_eq!(hardware.0.borrow().sleeps - previous, sleeps);
+        assert!(!engine.failed);
+    }
 }
 
 #[test]
@@ -636,7 +736,7 @@ fn reset_failures_do_not_allocate_dma_and_release_only_our_forcewake_bits() {
 }
 
 #[test]
-fn missing_wake_or_uc_pat_never_submits_a_context() {
+fn missing_wake_or_llc_policy_never_submits_a_context() {
     for missing_wake in [false, true] {
         let mut hardware = reset();
         {
@@ -687,7 +787,7 @@ fn all_wb_pat_is_initialized_only_with_exclusive_retired_gt_ownership() {
         let model = hardware.0.borrow();
         assert_eq!(model.regs[&0x40e0], 0x03030303);
         if retired {
-            assert_eq!(model.regs[&0x40e4], 0x00030303);
+            assert_eq!(model.regs[&0x40e4], 0x07030303);
             assert_eq!(model.ids, [1, 2]); // actual fill/copy canaries passed
         } else {
             assert_eq!(model.regs[&0x40e4], 0x03030303);
@@ -704,9 +804,9 @@ fn all_wb_pat_is_initialized_only_with_exclusive_retired_gt_ownership() {
 fn each_private_pat_index_uses_the_prm_pat_pcd_pwt_leaf_bits() {
     for (index, bits) in [0, 8, 16, 24, 128, 136, 144, 152].into_iter().enumerate() {
         let mut hardware = reset();
-        // Only this byte is UC, with nonzero target-cache bits. Those bits
-        // must not be confused with the low two memory-type bits.
-        let pat = (0x0303030303030303u64 & !(255 << (index * 8))) | (12 << (index * 8));
+        // Memory type and target cache are independent. Require WB + LLC,
+        // preserve age bits, and do not accept WB with no cache target.
+        let pat = (0x0303030303030303u64 & !(255 << (index * 8))) | (0x37 << (index * 8));
         {
             let mut model = hardware.0.borrow_mut();
             model.regs.insert(0x40e0, pat as u32);
@@ -738,6 +838,27 @@ fn failed_private_pat_readback_aborts_before_any_dma_or_submission() {
     assert_eq!(model.regs[&0x40e4], 0x03030303);
     assert_eq!(model.regs[&0xa188] & 2, 0);
     assert_eq!(model.regs[&0xa278] & 2, 0);
+}
+
+#[test]
+fn memory_type_without_the_llc_target_is_not_a_cached_surface_policy() {
+    for entry in [0u64, 1, 2, 3, 4, 5, 6, 11, 15] {
+        let mut hardware = reset();
+        let entries = entry * 0x0101010101010101;
+        hardware
+            .0
+            .borrow_mut()
+            .regs
+            .extend([(0x40e0, entries as u32), (0x40e4, (entries >> 32) as u32)]);
+        assert!(blt::Engine::new(&mut hardware, 8192, 24).is_err());
+        let model = hardware.0.borrow();
+        assert!(model.memory.is_empty());
+        assert!(model.ids.is_empty());
+        assert!(!model
+            .writes
+            .iter()
+            .any(|(reg, _)| matches!(*reg, 0x40e0 | 0x40e4)));
+    }
 }
 
 #[test]

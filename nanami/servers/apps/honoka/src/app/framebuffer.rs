@@ -171,10 +171,26 @@ impl Framebuffer {
 
     pub fn new_gpu_canvas(&self) -> Option<Self> {
         let parent = self.gpu.as_ref()?;
-        if parent.accelerated & gpu::CAP_COPY == 0 || self.gpu_failed.get() {
+        if self.gpu_failed.get() {
             return None;
         }
-        Self::try_gpu(self.display_port, self.screen).ok().flatten()
+        let mut canvas = Self::try_gpu(self.display_port, self.screen).ok().flatten()?;
+        // Allocate backing outside the small compositor heap, but inherit
+        // the parent's CPU-composition policy rather than re-enabling BLTs.
+        if let Some(surface) = &mut canvas.gpu {
+            surface.accelerated &= parent.accelerated;
+        }
+        Some(canvas)
+    }
+
+    /// Keep composition in WB RAM. Mixing synchronous GPU primitives with
+    /// CPU text/blending adds ownership transfers and waits within each frame.
+    /// The provider still accelerates the final PRESENT/PRESENT_BATCH.
+    pub fn compose_on_cpu(mut self) -> Self {
+        if let Some(surface) = &mut self.gpu {
+            surface.accelerated &= !(gpu::CAP_FILL | gpu::CAP_COPY);
+        }
+        self
     }
 
     pub fn healthy(&self) -> bool {

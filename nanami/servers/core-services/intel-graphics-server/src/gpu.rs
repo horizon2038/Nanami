@@ -32,12 +32,15 @@ impl Backend for Adapter<'_> {
         self.display.copy_surface(source, destination, from, x, y)
     }
     fn present(&mut self, source: Buffer, rect: Rect) -> Result<(), RequestError> {
+        self.present_batch(source, core::slice::from_ref(&rect))
+    }
+    fn present_batch(&mut self, source: Buffer, rects: &[Rect]) -> Result<(), RequestError> {
         if self.shared.owner != 0 && self.shared.owner != source.owner {
             return Err(RequestError::Status(
                 nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
             ));
         }
         self.shared.owner = source.owner;
-        self.display.present_surface(source, rect)
+        self.display.present_surface(source, rects)
     }
 }

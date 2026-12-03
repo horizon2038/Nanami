@@ -51,6 +51,16 @@ mod motion_damage;
 #[path = "../../../nanami/servers/apps/honoka/src/app/profile.rs"]
 mod profile;
 pub mod timer {
+    #[derive(Default)]
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn sample(&mut self, port: usize) -> Result<(usize, usize), super::RequestError> {
+            timer_service_monotonic_ticks(port)
+        }
+        pub fn uses_local_counter(&self) -> bool {
+            false
+        }
+    }
     pub fn timer_service_monotonic_ticks(_: usize) -> Result<(usize, usize), super::RequestError> {
         panic!("compositor pixel tests must not query a clock");
     }

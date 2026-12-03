@@ -1,9 +1,20 @@
+use core::cell::{Cell, RefCell};
+use nanami_client::timer::MonotonicReader;
 use nanami_runtime::Word;
 
 /// Opt-in wall times, including preemption and timer IPC, not GPU/CPU timings.
 #[derive(Default)]
 pub struct Profile {
     port: Word,
+    enabled: bool,
+    runtime_controlled: bool,
+    failed: Cell<bool>,
+    clock: RefCell<MonotonicReader>,
+    scans: Word,
+    capture: u64,
+    max_capture: u64,
+    input_events: Word,
+    input_backlogs: Word,
     start: Option<u64>,
     renders: u64,
     rects: usize,
@@ -61,7 +72,11 @@ impl Profile {
 
     #[cfg(feature = "honoka-frame-events")]
     pub fn damage_rectangle(&mut self) {
-        FrameEvents::add(&mut self.events.damage_rects, 1, &mut self.events.overflowed);
+        FrameEvents::add(
+            &mut self.events.damage_rects,
+            1,
+            &mut self.events.overflowed,
+        );
     }
 
     #[cfg(feature = "honoka-frame-events")]
@@ -86,21 +101,100 @@ impl Profile {
         }
     }
 
+    pub fn request(
+        &mut self,
+        operation: Word,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        use nanami_client::gfx::honoka::*;
+        use nanami_runtime::RequestError;
+        match operation {
+            HONOKA_PROFILE_START => {
+                *self = Self::new(self.port);
+                self.enabled = true;
+                self.runtime_controlled = true;
+                if self.now().is_none() {
+                    self.enabled = false;
+                    return Err(RequestError::Unsupported);
+                }
+                return Ok((self.clock.borrow().uses_local_counter() as Word, 0));
+            }
+            HONOKA_PROFILE_STOP => {
+                self.enabled = false;
+                self.runtime_controlled = true;
+            }
+            HONOKA_PROFILE_COMPOSE
+            | HONOKA_PROFILE_PRESENT
+            | HONOKA_PROFILE_CAPTURE
+            | HONOKA_PROFILE_INPUT => {}
+            _ => return Err(RequestError::InvalidArgument),
+        }
+        if self.failed.get() {
+            return Err(RequestError::Protocol);
+        }
+        match operation {
+            HONOKA_PROFILE_STOP => Ok((self.renders as Word, self.scans)),
+            HONOKA_PROFILE_COMPOSE => Ok((self.compose as Word, self.max_compose as Word)),
+            HONOKA_PROFILE_PRESENT => Ok((self.present as Word, self.max_present as Word)),
+            HONOKA_PROFILE_CAPTURE => Ok((self.capture as Word, self.max_capture as Word)),
+            HONOKA_PROFILE_INPUT => Ok((self.input_events, self.input_backlogs)),
+            _ => Err(RequestError::InvalidArgument),
+        }
+    }
+
+    pub fn input_batch(&mut self, events: usize, backlogged: bool) {
+        if self.enabled {
+            self.input_events = self.input_events.saturating_add(events);
+            self.input_backlogs = self.input_backlogs.saturating_add(backlogged as Word);
+        }
+    }
+
+    pub fn record_capture(&mut self, before: Option<u64>) {
+        let Some(before) = before else {
+            return;
+        };
+        let Some(after) = self.now() else {
+            return;
+        };
+        if after < before {
+            self.failed.set(true);
+            return;
+        }
+        self.scans = self.scans.saturating_add(1);
+        let duration = after.saturating_sub(before);
+        self.capture = self.capture.saturating_add(duration);
+        self.max_capture = self.max_capture.max(duration);
+    }
+
     pub fn now(&self) -> Option<u64> {
-        if cfg!(feature = "honoka-frame-events")
-            || option_env!("NANAMI_FB_PROFILE") != Some("1") || self.port == 0
-        {
+        let enabled = self.enabled
+            || (!self.runtime_controlled && option_env!("NANAMI_FB_PROFILE") == Some("1"));
+        if cfg!(feature = "honoka-frame-events") || !enabled || self.port == 0 {
             return None;
         }
-        let (ticks, hz) = nanami_client::timer::timer_service_monotonic_ticks(self.port).ok()?;
-        (hz != 0).then(|| (ticks as u128 * 1_000_000_000 / hz as u128) as u64)
+        let sample = if self.enabled {
+            self.clock.borrow_mut().sample(self.port)
+        } else {
+            nanami_client::timer::timer_service_monotonic_ticks(self.port)
+        };
+        let (ticks, hz) = match sample {
+            Ok((ticks, hz)) if hz != 0 => (ticks, hz),
+            _ => {
+                self.failed.set(true);
+                return None;
+            }
+        };
+        Some((ticks as u128 * 1_000_000_000 / hz as u128) as u64)
     }
 
     pub fn record(&mut self, before: Option<u64>, composited: Option<u64>, rects: usize) {
         #[cfg(feature = "honoka-frame-events")]
         {
             FrameEvents::add(&mut self.events.renders, 1, &mut self.events.overflowed);
-            FrameEvents::add(&mut self.events.composed_rects, rects as u64, &mut self.events.overflowed);
+            FrameEvents::add(
+                &mut self.events.composed_rects,
+                rects as u64,
+                &mut self.events.overflowed,
+            );
         }
         let Some((before, composited)) = before.zip(composited) else {
             return;
@@ -111,13 +205,17 @@ impl Profile {
         let compose = composited.saturating_sub(before);
         let present = after.saturating_sub(composited);
         let interval = after.saturating_sub(*self.start.get_or_insert(before));
-        self.renders += 1;
-        self.rects += rects;
-        self.compose += compose;
-        self.present += present;
+        if before > composited || composited > after {
+            self.failed.set(true);
+            return;
+        }
+        self.renders = self.renders.saturating_add(1);
+        self.rects = self.rects.saturating_add(rects);
+        self.compose = self.compose.saturating_add(compose);
+        self.present = self.present.saturating_add(present);
         self.max_compose = self.max_compose.max(compose);
         self.max_present = self.max_present.max(present);
-        if interval >= 2_000_000_000 {
+        if !self.enabled && interval >= 2_000_000_000 {
             nanami_runtime::println!(
                 "[honoka.perf] interval-ms={} renders={} rects={} compose-us={} present-us={} max-compose-us={} max-present-us={}",
                 interval / 1_000_000, self.renders, self.rects,
@@ -147,8 +245,19 @@ mod tests {
         p.damage_rectangle();
         p.damage_rectangle();
         p.record(None, None, 3);
-        assert_eq!(p.events, FrameEvents { notifications: 2, presents: 2, timers: 1,
-            scans: 1, damage_rects: 2, renders: 1, composed_rects: 3, overflowed: false });
+        assert_eq!(
+            p.events,
+            FrameEvents {
+                notifications: 2,
+                presents: 2,
+                timers: 1,
+                scans: 1,
+                damage_rects: 2,
+                renders: 1,
+                composed_rects: 3,
+                overflowed: false
+            }
+        );
         p.report_frame_events();
         assert_eq!(p.events, FrameEvents::default());
         assert_eq!(p.report_sequence, 1);

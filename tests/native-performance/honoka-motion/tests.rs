@@ -522,8 +522,9 @@ fn gpu_protocol_compositor_matches_cpu_pixels_through_motion_and_drag() {
     }
     gpu_mock::FAKE.with(|fake| {
         let fake = fake.borrow();
-        assert!(fake.fills > 0);
-        assert!(fake.copies > 0);
+        // Composition remains in CPU-owned RAM even with hardware capability
+        // flags: no per-primitive GPU ownership/IPC round trips within a frame.
+        assert_eq!((fake.fills, fake.copies), (0, 0));
         assert!(fake.presents > 1);
         // Drawing a desktop must not turn each text/cursor pixel into IPC.
         assert!(fake.calls.len() < 1000);
@@ -578,6 +579,29 @@ fn gpu_timeout_prevents_cpu_reuse_of_both_copy_surfaces() {
     });
 }
 
+#[test]
+fn bounded_input_drain_retains_one_wake_until_the_queue_is_empty() {
+    let mut memory = vec![0usize; input::INPUT_EVENT_QUEUE_BYTES / core::mem::size_of::<usize>()];
+    let mut queue = input::InputEventQueue::new(memory.as_mut_ptr() as usize);
+    queue.init();
+    let budget = constants::MAX_INPUT_EVENTS_PER_FRAME;
+    for _ in 0..budget * 3 {
+        queue.push_with_event_kind(input::INPUT_EVENT_KIND_MOUSE_MOVE, 1);
+    }
+    for batch in 0..3 {
+        for _ in 0..budget {
+            assert_eq!(queue.pop(), Some(1));
+        }
+        assert_eq!(input_events::retain_queued_input_wake(&queue, budget), batch < 2);
+        ipc::PENDING_HINT.with(|pending| {
+            let expected = if batch < 2 { honoka_api::HONOKA_NOTIFICATION_INPUT } else { 0 };
+            assert_eq!(pending.replace(0), expected);
+        });
+    }
+    assert!(queue.is_empty());
+    assert!(!input_events::retain_queued_input_wake(&queue, 0));
+}
+
 fn move_by(dx: i32, dy: i32) -> InputEvent {
     InputEvent::MouseMove { dx, dy }
 }
@@ -611,7 +635,7 @@ fn native_scanout_presents_once_per_composited_frame_without_repainting_sparse_g
 }
 
 #[test]
-fn software_scanout_batches_disjoint_motion_damage_into_one_request() {
+fn sparse_motion_uses_one_batch_for_software_and_vblank_scanout() {
     let event = || move_by(-550, 180);
     let (mut fallback, fallback_pixels) = setup();
     fallback.process_input(event());
@@ -619,30 +643,32 @@ fn software_scanout_batches_disjoint_motion_damage_into_one_request() {
     let sparse = PRESENTED.with(|rects| std::mem::take(&mut *rects.borrow_mut()));
     assert_eq!(sparse.len(), 2);
 
-    gpu_mock::reset();
-    gpu_mock::FAKE.with(|fake| fake.borrow_mut().batch_supported = true);
-    let fb = framebuffer::Framebuffer::try_gpu(1, gpu_screen())
-        .unwrap()
-        .unwrap()
-        .with_present_modes(false, true);
-    let mut software = setup_framebuffer(fb);
-    gpu_mock::FAKE.with(|fake| fake.borrow_mut().calls.clear());
-    software.process_input(event());
-    software.render_if_needed();
-    gpu_mock::FAKE.with(|fake| {
-        let fake = fake.borrow();
-        assert_eq!(fake.calls.len(), 1);
-        assert_eq!(fake.calls[0].0, gpu::PRESENT_BATCH);
-        let expected: Vec<_> = sparse.iter().map(|rect| gpu::Rect {
-            x: rect.x as Word,
-            y: rect.y as Word,
-            width: rect.width as Word,
-            height: rect.height as Word,
-        }).collect();
-        assert_eq!(fake.batches, [expected]);
-        assert!(fake.presented.chunks_exact(4).zip(fallback_pixels)
-            .all(|(bytes, pixel)| bytes == pixel.to_ne_bytes()));
-    });
+    for vblank in [false, true] {
+        gpu_mock::reset();
+        gpu_mock::FAKE.with(|fake| fake.borrow_mut().batch_supported = true);
+        let fb = framebuffer::Framebuffer::try_gpu(1, gpu_screen())
+            .unwrap()
+            .unwrap()
+            .with_present_modes(vblank, true);
+        let mut software = setup_framebuffer(fb);
+        gpu_mock::FAKE.with(|fake| fake.borrow_mut().calls.clear());
+        software.process_input(event());
+        software.render_if_needed();
+        gpu_mock::FAKE.with(|fake| {
+            let fake = fake.borrow();
+            assert_eq!(fake.calls.len(), 1);
+            assert_eq!(fake.calls[0].0, gpu::PRESENT_BATCH);
+            let expected: Vec<_> = sparse.iter().map(|rect| gpu::Rect {
+                x: rect.x as Word,
+                y: rect.y as Word,
+                width: rect.width as Word,
+                height: rect.height as Word,
+            }).collect();
+            assert_eq!(fake.batches, [expected]);
+            assert!(fake.presented.chunks_exact(4).zip(fallback_pixels.iter())
+                .all(|(bytes, pixel)| bytes == pixel.to_ne_bytes()));
+        });
+    }
 }
 
 #[test]

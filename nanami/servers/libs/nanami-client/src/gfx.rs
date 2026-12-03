@@ -7,6 +7,16 @@ use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 pub mod display;
 pub mod honoka;
 
+pub fn display_service_profile(port: Word, operation: Word) -> Result<(Word, Word), RequestError> {
+    let (status, first, second) = call_port(
+        port, DISPLAY_SERVICE_REQUEST_PROFILE, operation, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok((first, second))
+}
+
 pub fn display_service_get_capabilities(
     display_service_port: CapabilityDescriptor,
 ) -> Result<Word, RequestError> {

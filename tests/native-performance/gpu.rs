@@ -1,4 +1,5 @@
 #![allow(dead_code, unused_attributes)]
+extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub type Word = usize;
 pub use nanami_uapi::RequestError;
@@ -6,8 +7,45 @@ pub const OS_RESPONSE_OK: Word = 0;
 pub const OS_RESPONSE_PERMISSION_DENIED: Word = 2;
 #[path = "../../nanami/servers/libs/nanami-client/src/gpu.rs"]
 mod client;
+#[path = "../../nanami/servers/apps/nanami-info/src/display_bench.rs"]
+mod display_bench;
 #[path = "gpu/mock.rs"]
 mod mock;
+pub mod gpu {
+    pub use super::client::*;
+}
+pub mod timer {
+    use crate::{RequestError, Word};
+
+    pub fn timer_service_sleep_milliseconds(
+        _: Word,
+        milliseconds: Word,
+    ) -> Result<(), RequestError> {
+        assert_eq!(milliseconds, 1);
+        Ok(())
+    }
+
+    // A deterministic clock for checking measurement arithmetic and request
+    // ordering, not for estimating native CPU or GPU performance.
+    pub struct MonotonicReader {
+        ticks: Word,
+    }
+    impl MonotonicReader {
+        pub fn new() -> Self {
+            Self { ticks: 0 }
+        }
+        pub fn sample(&mut self, provider: Word) -> Result<(Word, Word), RequestError> {
+            if provider == 0 {
+                return Err(RequestError::InvalidArgument);
+            }
+            self.ticks += 1_000_000;
+            Ok((self.ticks, 1_000_000_000))
+        }
+        pub fn uses_local_counter(&self) -> bool {
+            false
+        }
+    }
+}
 pub fn request_shared_memory(peer: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     mock::shared(peer, bytes)
 }
@@ -100,13 +138,21 @@ fn sparse_present_validates_all_rectangles_and_owner_before_dispatch() {
     mock::reset();
     let surface = surface();
     let rects = [rect(0, 0, 1, 1), rect(79, 39, 1, 1), rect(3, 7, 5, 8)];
-    assert_eq!(present_batch(&surface, &rects), Err(RequestError::Status(4)));
+    assert_eq!(
+        present_batch(&surface, &rects),
+        Err(RequestError::Status(4))
+    );
     mock::FAKE.with(|fake| fake.borrow_mut().batch_supported = true);
     mock::caller(43);
-    assert_eq!(present_batch(&surface, &rects), Err(RequestError::Status(2)));
+    assert_eq!(
+        present_batch(&surface, &rects),
+        Err(RequestError::Status(2))
+    );
     mock::caller(42);
     let packed = rects[0].packed(surface.layout).unwrap();
-    let invalid = rect(80, 0, 1, 1).packed(Layout::new(96, 40, 384).unwrap()).unwrap();
+    let invalid = rect(80, 0, 1, 1)
+        .packed(Layout::new(96, 40, 384).unwrap())
+        .unwrap();
     for args in [
         [surface.id, 0, 0, 0],
         [surface.id, packed, 0, packed],
@@ -199,4 +245,62 @@ fn layout_and_capability_decoders_reject_overflow_reserved_bits_and_false_accele
     assert!(Info::decode(1 | (1 << 16), 2 | (1 << 16)).is_none());
     assert!(Info::decode(2 | (7 << 16), 1 << 16).is_none());
     assert!(Info::decode(1 | (0xff << 16), 1 << 16).is_none());
+}
+
+#[test]
+fn offscreen_measurement_never_presents_and_releases_completed_work() {
+    mock::reset();
+    let mut output = String::new();
+    display_bench::run(20, 24, &mut output).unwrap();
+    assert!(output.contains("timer RPC (overhead included)"));
+    assert!(output.contains("GET_INFO API: 62 us/op"));
+    assert!(output.contains("1ms timer sleep: 62 us/op"));
+    assert!(output.contains("CPU fill 256 KiB: 62 us/op"));
+    assert!(output.contains("CPU copy 128 KiB: 62 us/op"));
+    assert!(output.contains("FILL API 1x1: 62 us/op"));
+    assert!(output.contains("FILL API 256x256: 62 us/op"));
+    assert!(output.contains("COPY API 1x1: 62 us/op"));
+    assert!(output.contains("COPY API 256x128: 62 us/op"));
+    mock::FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.fills, 34);
+        assert_eq!(fake.copies, 34);
+        assert_eq!(fake.presents, 0);
+        assert_eq!(fake.calls.iter().filter(|call| call.0 == CREATE).count(), 1);
+        assert_eq!(
+            fake.calls.iter().filter(|call| call.0 == DESTROY).count(),
+            1
+        );
+        assert!(fake
+            .calls
+            .iter()
+            .all(|call| call.0 != PRESENT && call.0 != PRESENT_BATCH));
+    });
+}
+
+#[test]
+fn offscreen_measurement_retains_uncertain_work_instead_of_freeing_backing() {
+    mock::reset();
+    mock::FAKE.with(|fake| fake.borrow_mut().fail_work = true);
+    let mut output = String::new();
+    assert!(display_bench::run(20, 24, &mut output).is_err());
+    assert!(output.contains("measurement failed; buffer retained"));
+    mock::FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.fills, 1);
+        assert_eq!(fake.presents, 0);
+        assert!(fake.calls.iter().all(|call| call.0 != DESTROY));
+    });
+}
+
+#[test]
+fn offscreen_measurement_requires_a_clock_before_allocating() {
+    mock::reset();
+    assert_eq!(
+        display_bench::run(20, 0, &mut String::new()),
+        Err(RequestError::InvalidArgument)
+    );
+    mock::FAKE.with(|fake| {
+        assert!(fake.borrow().calls.iter().all(|call| call.0 == GET_INFO));
+    });
 }

@@ -461,7 +461,7 @@ checksum = "c3c8dda44ff03a2f238717214da50f65d5a53b45cd213a7370424ffdb6fae815"
 
 [[package]]
 name = "nanami"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "a9n_abi",
  "crabtime",

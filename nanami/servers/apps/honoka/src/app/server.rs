@@ -5,6 +5,12 @@ use crate::compositor::Compositor;
 
 pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (Word, Word, Word) {
     match request.code {
+        nanami_client::gfx::honoka::HONOKA_REQUEST_PROFILE => {
+            match compositor.profile_request(request.arg0) {
+                Ok((first, second)) => (nanami_runtime::OS_RESPONSE_OK, first, second),
+                Err(error) => (map_request_error_to_status(error), 0, 0),
+            }
+        }
         nanami_client::gfx::honoka::HONOKA_REQUEST_RESIZE_LOGICAL_FRAMEBUFFER => match compositor
             .resize_surface(request.identifier, request.arg0, request.arg1, request.arg2)
         {

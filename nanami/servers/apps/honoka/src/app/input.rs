@@ -1,5 +1,20 @@
 use nanami_runtime::Word;
 
+pub fn retain_queued_input_wake(
+    queue: &nanami_client::input::InputEventQueue,
+    processed: usize,
+) -> bool {
+    let backlogged = processed == crate::constants::MAX_INPUT_EVENTS_PER_FRAME && !queue.is_empty();
+    if backlogged {
+        // Badges coalesce. Preserve the consumed hint until all queued work
+        // has been drained, rather than waiting for another producer event.
+        nanami_runtime::ipc::preserve_interrupted_notification(
+            nanami_client::gfx::honoka::HONOKA_NOTIFICATION_INPUT,
+        );
+    }
+    backlogged
+}
+
 #[derive(Clone, Copy)]
 pub enum InputEvent {
     Key { code: Word, pressed: bool },

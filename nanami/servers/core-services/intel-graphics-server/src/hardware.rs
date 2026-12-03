@@ -7,6 +7,7 @@ use core::{
 };
 use nanami_client::pci::{self, Device};
 use nanami_runtime::{RequestError, Word};
+use nanami_uapi::gpu::{Layout, Rect as DamageRect, MAX_PRESENT_BATCH};
 
 const MMIO_BYTES: Word = 2 * 1024 * 1024;
 const GGTT_OFFSET: Word = 8 * 1024 * 1024;
@@ -66,15 +67,15 @@ pub struct Scanout {
     pub output: Option<crate::connector::Connector>,
     hardware: Hardware,
     memory: Word,
-    physical: Word,
     frame_bytes: Word,
     ggtt_start: Word,
     bound_pages: Word,
     front: usize,
-    dirty: [Option<Rect>; 2],
+    dirty: [[Option<DamageRect>; MAX_PRESENT_BATCH]; 2],
     started: bool,
     failed: bool,
     timer: Word,
+    profile: crate::profile::Profile,
     blitter: Option<crate::blt::Engine>,
     // GT ownership and GGTT allocation are different facts. Vacant PTEs do
     // not grant permission to modify the GT-wide private PAT.
@@ -246,15 +247,15 @@ impl Scanout {
             output: None,
             hardware,
             memory,
-            physical,
             frame_bytes,
             ggtt_start: start,
             bound_pages: pages,
             front: 0,
-            dirty: [None; 2],
+            dirty: [[None; MAX_PRESENT_BATCH]; 2],
             started: false,
             failed: false,
             timer,
+            profile: crate::profile::Profile::default(),
             blitter: None,
             gt_retired,
             firmware_arena,
@@ -272,8 +273,10 @@ impl Scanout {
 
     pub fn capabilities(&self) -> Word {
         use nanami_client::gfx::*;
-        let mut flags =
-            DISPLAY_CAP_NATIVE_SCANOUT | DISPLAY_CAP_VBLANK_FLIP | DISPLAY_CAP_GPU_INTERFACE;
+        let mut flags = DISPLAY_CAP_NATIVE_SCANOUT
+            | DISPLAY_CAP_VBLANK_FLIP
+            | DISPLAY_CAP_GPU_INTERFACE
+            | DISPLAY_CAP_GPU_PRESENT_BATCH;
         if let Some(output) = &self.output {
             flags |= DISPLAY_CAP_CONNECTOR_INFO;
             if output.edid.len != 0 {
@@ -298,6 +301,10 @@ impl Scanout {
         Ok(())
     }
 
+    pub fn profile_request(&mut self, operation: Word) -> Result<(Word, Word), RequestError> {
+        self.profile.request(self.timer, operation)
+    }
+
     pub fn copy_current(&self, destination: Word) -> Result<(), RequestError> {
         self.ensure_healthy()?;
         unsafe {
@@ -311,30 +318,95 @@ impl Scanout {
     }
 
     pub fn present(&mut self, source: Word, rect: Rect) -> Result<Word, RequestError> {
-        self.ensure_healthy()?;
-        let back = if self.started { 1 - self.front } else { 0 };
-        let damage = self.dirty[back].map_or(rect, |old| old.union(rect));
-        let destination = self.memory + back * self.frame_bytes;
-        fence(Ordering::Acquire);
-        for row in damage.y..damage.y + damage.height {
-            let offset = row * self.mode.stride + damage.x * 4;
-            let bytes = damage.width * 4;
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    (source + offset) as *const u8,
-                    (destination + offset) as *mut u8,
-                    bytes,
-                );
-            }
-        }
-        let first = damage.y * self.mode.stride + damage.x * 4;
-        let span = (damage.height - 1) * self.mode.stride + damage.width * 4;
-        crate::cache::flush(destination + first, span);
-        let surface = self.ggtt_start * PAGE_BYTES + back * self.frame_bytes;
-        self.flip(back, surface, rect)
+        self.present_rects(
+            source,
+            &[DamageRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            }],
+        )
     }
 
-    fn flip(&mut self, back: Word, surface: Word, rect: Rect) -> Result<Word, RequestError> {
+    fn present_rects(&mut self, source: Word, rects: &[DamageRect]) -> Result<Word, RequestError> {
+        self.ensure_healthy()?;
+        let layout = Layout::new(self.mode.width, self.mode.height, self.mode.stride)
+            .ok_or(RequestError::Protocol)?;
+        if rects.is_empty()
+            || rects.len() > MAX_PRESENT_BATCH
+            || rects.iter().any(|rect| !rect.inside(layout))
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        let back = if self.started { 1 - self.front } else { 0 };
+        let destination = self.memory + back * self.frame_bytes;
+        let surface = self.ggtt_start * PAGE_BYTES + back * self.frame_bytes;
+        // The back buffer lacks only the preceding frame's changes. Keep
+        // those rectangles separate from this frame instead of copying gaps.
+        let mut damage = [DamageRect::default(); 2 * MAX_PRESENT_BATCH];
+        let mut count = 0;
+        let covers = |outer: DamageRect, inner: DamageRect| {
+            outer.x <= inner.x
+                && outer.y <= inner.y
+                && outer.x + outer.width >= inner.x + inner.width
+                && outer.y + outer.height >= inner.y + inner.height
+        };
+        for rect in self.dirty[back].iter().flatten().chain(rects.iter()) {
+            if damage[..count].iter().any(|old| covers(*old, *rect)) {
+                continue;
+            }
+            let mut index = 0;
+            while index < count {
+                if covers(*rect, damage[index]) {
+                    count -= 1;
+                    damage[index] = damage[count];
+                } else {
+                    index += 1;
+                }
+            }
+            damage[count] = *rect;
+            count += 1;
+        }
+        let damage = &damage[..count];
+        let before = self.profile.now(self.timer);
+        // Native WB RAM copies avoid an engine/context round trip on every
+        // frame. Display backing never enters the GPU's cached PPGTT domain.
+        fence(Ordering::Acquire);
+        for rect in damage {
+            for row in rect.y..rect.y + rect.height {
+                let offset = row * self.mode.stride + rect.x * 4;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (source + offset) as *const u8,
+                        (destination + offset) as *mut u8,
+                        rect.width * 4,
+                    );
+                }
+            }
+            crate::cache::flush_rect(destination, self.mode.stride, *rect);
+        }
+        self.profile.record(
+            self.timer,
+            nanami_client::gfx::DISPLAY_PROFILE_TRANSFER,
+            before,
+        );
+        let before = self.profile.now(self.timer);
+        let result = self.flip(back, surface, rects);
+        self.profile.record(
+            self.timer,
+            nanami_client::gfx::DISPLAY_PROFILE_LATCH,
+            before,
+        );
+        result
+    }
+
+    fn flip(
+        &mut self,
+        back: Word,
+        surface: Word,
+        rects: &[DamageRect],
+    ) -> Result<Word, RequestError> {
         gen9::flip(&mut self.hardware, self.mode, surface)?;
         self.started = true;
         // Waiting on the timer yields the CPU; no unbounded MMIO spin loop.
@@ -342,13 +414,19 @@ impl Scanout {
         for _ in 0..200 {
             if gen9::latched(&self.hardware, self.mode, surface) {
                 self.front = back;
-                self.dirty[back] = None;
-                self.dirty[1 - back] =
-                    Some(self.dirty[1 - back].map_or(rect, |old| old.union(rect)));
+                self.dirty[back] = [None; MAX_PRESENT_BATCH];
+                self.dirty[1 - back] = core::array::from_fn(|index| rects.get(index).copied());
                 fence(Ordering::Release);
                 return Ok(gen9::frame(&self.hardware, self.mode) as Word);
             }
-            if nanami_client::timer::timer_service_sleep_milliseconds(self.timer, 1).is_err() {
+            let before = self.profile.now(self.timer);
+            let slept = nanami_client::timer::timer_service_sleep_milliseconds(self.timer, 1);
+            self.profile.record(
+                self.timer,
+                nanami_client::gfx::DISPLAY_PROFILE_SLEEP,
+                before,
+            );
+            if slept.is_err() {
                 break;
             }
         }
@@ -394,18 +472,13 @@ impl Scanout {
                 );
             }
             let entries = self.hardware.entries;
-            let mut engine = if self.gt_retired {
+            let engine = if self.gt_retired {
                 // The complete GT handshake, not allocation strategy, permits
-                // initializing a UC slot in the reset/default all-WB PAT.
+                // initializing an LLC slot in the reset/default private PAT.
                 crate::blt::Engine::after_gt_retirement(&mut self.hardware, entries, self.timer)?
             } else {
                 crate::blt::Engine::new(&mut self.hardware, entries, self.timer)?
             };
-            engine.map(
-                self.ggtt_start * PAGE_BYTES,
-                self.physical,
-                self.frame_bytes * 2,
-            )?;
             Ok(engine)
         })();
         match result {
@@ -418,7 +491,7 @@ impl Scanout {
     }
     pub fn accelerated(&self) -> Word {
         if self.blitter.as_ref().is_some_and(|engine| !engine.failed) {
-            nanami_uapi::gpu::CAP_ALL
+            nanami_uapi::gpu::CAP_FILL | nanami_uapi::gpu::CAP_COPY
         } else {
             0
         }
@@ -545,7 +618,7 @@ impl Scanout {
     pub fn present_surface(
         &mut self,
         buffer: nanami_gpu::Buffer,
-        rect: nanami_uapi::gpu::Rect,
+        rects: &[DamageRect],
     ) -> Result<(), RequestError> {
         if buffer.layout.width != self.mode.width
             || buffer.layout.height != self.mode.height
@@ -553,48 +626,7 @@ impl Scanout {
         {
             return Err(RequestError::InvalidArgument);
         }
-        let damage = Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        };
-        if self.blitter.is_none() {
-            return self.present(buffer.allocation.local, damage).map(|_| ());
-        }
-        if self.failed {
-            return Err(RequestError::Transport);
-        }
-        let back = if self.started { 1 - self.front } else { 0 };
-        let damage = self.dirty[back].map_or(damage, |old| old.union(damage));
-        let gpu_rect = nanami_uapi::gpu::Rect {
-            x: damage.x,
-            y: damage.y,
-            width: damage.width,
-            height: damage.height,
-        };
-        let layout =
-            nanami_uapi::gpu::Layout::new(self.mode.width, self.mode.height, self.mode.stride)
-                .ok_or(RequestError::Protocol)?;
-        let surface = self.ggtt_start * PAGE_BYTES + back * self.frame_bytes;
-        self.blitter.as_mut().unwrap().copy(
-            &mut self.hardware,
-            buffer.allocation.gpu,
-            buffer.layout,
-            buffer.allocation.local,
-            surface,
-            layout,
-            self.memory + back * self.frame_bytes,
-            gpu_rect,
-            damage.x,
-            damage.y,
-        )?;
-        let changed = Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        };
-        self.flip(back, surface, changed).map(|_| ())
+        self.present_rects(buffer.allocation.local, rects)
+            .map(|_| ())
     }
 }

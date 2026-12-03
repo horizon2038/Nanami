@@ -32,6 +32,18 @@ pub const HONOKA_REQUEST_SET_WINDOW_OPACITY: Word = 0x700a;
 
 pub const HONOKA_REQUEST_INVALIDATE_LOGICAL_FRAMEBUFFER: Word = 0x7010;
 
+/// Opt-in wall-time profiling. START returns whether a local clock is used;
+/// STOP returns (render count, fbdev scan count). The three stage queries
+/// return (total nanoseconds, maximum nanoseconds) and do not reset results.
+pub const HONOKA_REQUEST_PROFILE: Word = 0x7011;
+pub const HONOKA_PROFILE_START: Word = 0;
+pub const HONOKA_PROFILE_STOP: Word = 1;
+pub const HONOKA_PROFILE_COMPOSE: Word = 2;
+pub const HONOKA_PROFILE_PRESENT: Word = 3;
+pub const HONOKA_PROFILE_CAPTURE: Word = 4;
+/// (processed input events, batches with input left after reaching the budget).
+pub const HONOKA_PROFILE_INPUT: Word = 5;
+
 pub const HONOKA_NOTIFICATION_PRESENT: Word = 1 << 48;
 
 pub const HONOKA_NOTIFICATION_INPUT: Word = 1 << 49;

@@ -76,19 +76,66 @@ A9N kernel ABI.
 
 ## Honoka
 
-Honoka's composition canvas is a GPU-service buffer with an ordinary CPU
-mapping. When advertised as hardware-backed, opaque fills and static-background
-copies of at least 4096 pixels use FILL/COPY. The background cache uses a second
-GPU buffer. Small primitives, font rasterization, alpha blending, cursor pixels
-and client-window composition remain on the CPU. No per-pixel IPC is introduced.
+Honoka's composition canvas is a GPU-service buffer with an ordinary WB CPU
+mapping. Composition, including opaque fills and static-background restoration,
+stays on the CPU. The background cache inherits this policy and uses separate
+service-allocated RAM, avoiding the small compositor heap. The provider's FILL
+and COPY interfaces remain available to other clients, but Honoka does not
+alternate synchronous BLTs with CPU text/blending inside each frame.
 
-On Gen9, PRESENT copies damaged pixels into a native back buffer with BCS, then
-flips at vblank. Alternating-buffer damage history repairs stale regions. The
-existing once-per-frame merged presentation remains in use. On the framebuffer
+On Gen9, PRESENT copies damaged pixels into a native back buffer with the CPU, then
+flips at vblank. PRESENT_BATCH keeps up to three damage rectangles separate;
+the previous frame's sparse damage repairs the alternating back buffer. All
+contained/repeated repair regions are skipped. All copies precede one confirmed
+vblank flip, without a command-engine submission. Honoka preserves
+sparse native batches within that limit. Larger sets are compacted by merging
+the pair with the least extra area among at most four candidates, retaining up
+to three separated regions rather than a single screen-spanning box.
+CPU scanout flushes cache lines covering only the copied row spans. On the framebuffer
 provider, the same PRESENT message uses the existing CPU shadow/damage copy;
 Honoka performs fills and copies locally because accelerated flags are zero.
 Unsupported protocol/format or unavailable acceleration at initialization keeps
 the corresponding software path.
+
+`nanami-info display` reports the active provider's screen geometry, native
+scanout/vblank/sparse-present capabilities, and accelerated fill/copy/present
+flags in the terminal. Native scanout does not imply BCS acceleration; all
+accelerated flags are false when that provider uses its CPU fallback. Intel's
+PRESENT acceleration flag is false because native scanout now uses CPU copies;
+hardware FILL/COPY can still be enabled independently. This
+query does not change GPU state and requires no serial console.
+
+`nanami-info display --bench` additionally allocates one private 256-KiB
+offscreen surface and reports CPU fill/copy and small/large FILL/COPY API wall times.
+GET_INFO RPC and 1-ms timer-sleep averages expose non-drawing overhead separately.
+Each result averages 16 completed operations after a warmup. It never presents
+or changes Honoka's scanout. The output identifies local-counter versus timer
+RPC measurement; API time includes IPC, scheduling, coherency and GPU/CPU work.
+The surface is released on success and retained on uncertain failure. Compare
+idle and Tiny Core sessions instead of inferring utilization from assigned CPUs.
+
+For a real interactive session, run `nanami-info display --profile start`, move
+the pointer/windows or operate Tiny Core, then run
+`nanami-info display --profile stop`. The terminal reports average/maximum
+composition, transfer-plus-vblank and fbdev capture wall times, with frame/scan
+counts and input backlog batches. These are global, opt-in counters: START
+resets them, STOP freezes them, and a new START permits another session without
+rebooting. A validated local timer counter avoids clock RPC per frame where
+available; the output identifies the RPC fallback. Invalid clock samples fail
+the session explicitly. Profiling adds no clock reads while disabled.
+The Intel driver additionally separates copy-plus-cache-flush time, flip-latch
+wait time, and actual elapsed time per requested 1-ms sleep. Other display
+providers can decline these optional counters without disabling Honoka profiling.
+
+On the measured UHD 630, CPU copy of 128 KiB took 4 us but COPY API took
+17,427 us; composition averaged 81 us while transfer-plus-vblank averaged
+57,293 us. These are wall-time observations, not proof that all delay was GPU
+execution. They motivated removing BCS from presentation, selecting WB/LLC
+instead of UC for private drawing surfaces, and splitting the remaining waits.
+
+Honoka retains a consumed input wake hint if its bounded drain leaves events
+queued. Coalesced notifications therefore cannot leave a nonempty input queue
+waiting for another producer event or the periodic clock notification.
 
 ## Virtio GPU 2D backend
 
@@ -182,20 +229,28 @@ display-mode checks still apply. The backend:
   non-render image leaves RCS-only indirect-context fields zero.
 - Installs only owned DMA pages in a private four-level PPGTT, and only uses
   driver-owned GGTT entries for context/ring/status/surface storage. GPU page-table
-  attributes select an existing UC private-PAT memory type independently of
-  that entry's target-cache policy bits. Without full GT ownership the private
+  attributes select WB **and** an LLC target in the private PAT. WB memory type
+  alone is not an explicit LLC policy. Without full GT ownership the private
   PAT is never changed. After complete firmware GT retirement (including the
   vacant-GGTT allocation path), an all-WB reset/default PAT is initialized with
-  one UC slot (index 7), preserving
+  one WB/LLC slot (index 7, byte 0x07), preserving
   all other entries and checking readback before allocating engine DMA. This
   GPU-private table is distinct from CPU PAT; CPU device-map policy is unchanged.
 - Explicitly flushes CPU cache lines at CPU/GPU ownership boundaries. A matching
   post-sync memory breadcrumb, context-complete CSB event and idle engine are
   all required before reusing the context/ring. Polling has a bounded timeout
-  and yields through the existing timer service; no GPU IRQ path is added.
+  and yields through the existing timer service after a bounded fast path;
+  no GPU IRQ path is added. A validated local clock permits up to 100 us
+  of fast polling (also bounded by 512 reads); without one the 32-poll budget
+  is retained. Loss of the local source disables clock polling, rather than
+  issuing a timer RPC on every iteration. CSB read pointers are acknowledged only after
+  consuming entries. Command publication flushes the rewritten context, used
+  ring extent and breadcrumb, not unchanged DMA pages. Breadcrumb reads wait
+  until a matching context-complete event has been observed.
   IDLE-to-ACTIVE CSB entries cannot prove completion: their other fields,
   including context ID and completion flags, are undefined.
-- Fills and copies private scratch surfaces and verifies their pixels before
+- Fills and copies private scratch surfaces, including a CPU overwrite between
+  the GPU fill and copy, and verifies their pixels before
   exposing hardware capability flags. Failure leaves native CPU scanout
   available; uncertain engine DMA stays pinned. A subsequent device hang fails
   closed instead of racing CPU rendering against unfinished DMA.
@@ -215,7 +270,7 @@ omits the complete non-render context image or contains ambiguous field labels.
 | Area | Specification and implementation check |
 | --- | --- |
 | GT inventory | CFL configurations distinguish GT2 from GT3's extra media engines. Filled-GGTT takeover remains limited to known GT1/GT2 IDs. |
-| GPU private PAT | KBL Vol 2c part 2, PAT_INDEX / PAT_INDEX_L/H (pp. 503–505): low/high at 0x40e0/0x40e4 default to 0x03030303; low two bits of each byte select UC/WC/WT/WB. All-WB is a valid reset default, not evidence of broken firmware. UC slot 7 is initialized only after full GT ownership, independently of whether scanout used vacant GGTT entries or reclaimed an arena. |
+| GPU private PAT | KBL Vol 2c part 2, PAT_INDEX / PAT_INDEX_L/H (pp. 503–505): low/high at 0x40e0/0x40e4 default to 0x03030303; memory type and target cache are separate fields. Normal private surfaces select WB plus LLC (0x07), matching Intel's `bdw_setup_private_ppat` normal-object policy. Missing policy is initialized in slot 7 only after full GT ownership; all other slots are preserved. Display backing is not mapped in this cached PPGTT. |
 | Address translation | Vol 5, standard 48-bit legacy PPGTT: four levels, Present/RW, physical address below 39 bits, PAT/PCD/PWT index in leaf bits 7/4/3. Context descriptor selects legacy 48-bit PPGTT; LRCA/ring remain GGTT addresses. |
 | Logical context | Vol 6, Logical Ring Context; Vol 2d, Context Descriptor Format; Intel `gen9_xcs_offsets`: PPHWSP then full Gen9 register image, 14/9/1/44 LRI groups, STOP_RING clear at 0x54. Vol 2c part 1 INDIRECT_CTX_OFFSET (p. 1069) forbids the RCS indirect-context facility on BCS; its slots remain zero. |
 | BLT packets | Vol 2a, XY_COLOR_BLT (pp. 1270–1271), XY_SRC_COPY_BLT (pp. 1325–1327): 7/10 DWORD packets, zero high address, RGBA mask, F0/CC ROP, signed coordinates/pitch, exclusive x2/y2, aligned linear surfaces. Literal packet-vector tests use distinct padded source/destination strides. |
@@ -227,7 +282,7 @@ The physical boot with free GGTT entries at `0x02000000` exposed a missing
 ownership transition: scanout succeeded, but acceleration still saw the all-WB
 PAT and refused it. GT retirement is now tracked separately from arena
 allocation. The production scanout regression checks vacant-GGTT retirement,
-UC setup, unchanged scanout PTEs, and refusal without PAT mutation when the
+WB/LLC setup, unchanged scanout PTEs, and refusal without PAT mutation when the
 ownership handshake fails. GPU execution/self-test behavior is also covered
 by the separate BCS command model; neither model substitutes for UHD 630 silicon.
 

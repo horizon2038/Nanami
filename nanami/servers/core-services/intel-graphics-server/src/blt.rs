@@ -8,6 +8,14 @@ use crate::gen9::{self, Registers};
 use nanami_runtime::{RequestError, Word};
 use nanami_uapi::gpu::{Layout, Rect};
 const PAGE: Word = 4096;
+const MAX_COMMAND_DWORDS: usize = 64;
+const PAT_WB_LLC: u64 = 3 | (1 << 2);
+// A bounded MMIO-read budget, not a hardware-time assumption. Short jobs can
+// retire without paying for a 1ms timer round trip. Slow jobs still yield.
+const COMPLETION_SPIN_POLLS: usize = 32;
+const COMPLETION_CLOCK_POLLS: usize = 512;
+const COMPLETION_SPIN_NS: Word = 100_000;
+const COMPLETION_SLEEP_POLLS: usize = 200;
 const BLOCK_BYTES: Word = 6 * PAGE; // HWSP, context, ring, status, two scratch pages.
 const BASE: Word = 0x22000;
 const FORCEWAKE: Word = 0xa188;
@@ -37,6 +45,7 @@ pub struct Engine {
     context_id: u32,
     csb_head: u32,
     timer: Word,
+    completion_clock: Option<nanami_client::timer::MonotonicReader>,
 }
 fn sleep(timer: Word) -> Result<(), RequestError> {
     nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
@@ -75,7 +84,7 @@ fn pat(regs: &mut impl Registers, retired_gt: bool) -> Result<u64, RequestError>
     }
     let entries = low as u64 | ((high as u64) << 32);
     for index in 0..8 {
-        if (entries >> (index * 8)) & 3 == 0 {
+        if (entries >> (index * 8)) & 15 == PAT_WB_LLC {
             // PPGTT PAT index: PAT bit 7, PCD bit 4, PWT bit 3.
             return Ok(((index & 4) << 5) | ((index & 2) << 3) | ((index & 1) << 3));
         }
@@ -83,20 +92,22 @@ fn pat(regs: &mut impl Registers, retired_gt: bool) -> Result<u64, RequestError>
     if retired_gt {
         // A full acknowledged firmware-GT retirement gives us ownership of
         // every command context. Its reset/default PAT may be all WB (0x03).
-        // Reserve entry 7 for our UC PPGTT leaves BEFORE submitting anything.
+        // Reserve entry 7 for WB/LLC PPGTT leaves BEFORE submitting anything.
         // This is not allowed on the path that merely borrows vacant GGTT
         // entries: other inherited contexts could still use the same index.
-        let next = high & 0x00ff_ffff;
+        let next = (high & 0x00ff_ffff) | ((PAT_WB_LLC as u32) << 24);
         regs.write(0x40e4, next);
         if regs.read(0x40e4) != next {
             regs.write(0x40e4, high);
             return Err(RequestError::Protocol);
         }
-        nanami_runtime::println!("[intel-graphics] owned GT private PAT entry 7 initialized UC");
+        nanami_runtime::println!(
+            "[intel-graphics] owned GT private PAT entry 7 initialized WB/LLC"
+        );
         return Ok(0x98); // PAT=1, PCD=1, PWT=1: index 7
     }
     nanami_runtime::println!(
-        "[intel-graphics] BCS no UC memory type in private PAT={:#x}",
+        "[intel-graphics] BCS no WB/LLC policy in private PAT={:#x}",
         entries
     );
     Err(RequestError::Unsupported)
@@ -217,6 +228,12 @@ impl Engine {
         crate::cache::flush(memory, BLOCK_BYTES);
         gen9::bind(regs, start, physical, BLOCK_BYTES / PAGE)?;
         let gpu = start * PAGE;
+        let mut clock = nanami_client::timer::MonotonicReader::new();
+        let completion_clock = if clock.sample(timer).is_ok() && clock.uses_local_counter() {
+            Some(clock)
+        } else {
+            None
+        };
         let mut engine = Self {
             failed: false,
             memory,
@@ -225,6 +242,7 @@ impl Engine {
             context_id: 0,
             csb_head: 5,
             timer,
+            completion_clock,
         };
         if let Err(error) = engine.tables.map(gpu, physical, BLOCK_BYTES) {
             gen9::unbind(regs, start, BLOCK_BYTES / PAGE);
@@ -301,7 +319,7 @@ impl Engine {
         if self.failed {
             return Err(RequestError::Transport);
         }
-        if command.len() > 64 {
+        if command.len() > MAX_COMMAND_DWORDS {
             return Err(RequestError::InvalidArgument);
         }
         // The prior context is fully retired and its CSB entries consumed.
@@ -318,7 +336,6 @@ impl Engine {
         let count = (end + 4 + 1) & !1;
         // The previous full context-complete event, not merely the breadcrumb,
         // permits rebuilding this private context and ring for the next job.
-        crate::cache::flush(self.memory, 3 * PAGE);
         unsafe {
             core::ptr::copy_nonoverlapping(
                 words.as_ptr(),
@@ -327,16 +344,28 @@ impl Engine {
             );
             core::ptr::write_volatile((self.memory + 3 * PAGE + 0x200) as *mut u32, 0);
         }
-        crate::cache::flush(self.memory + 2 * PAGE, PAGE * 2);
+        // context() rewrites and flushes the full context image. Publish only
+        // the new ring extent and breadcrumb here, not unchanged DMA pages.
+        crate::cache::flush(self.memory + 2 * PAGE, count * 4);
+        crate::cache::flush(self.memory + 3 * PAGE + 0x200, 64);
         self.context((count * 4) as u32);
         let descriptor =
             self.gpu as u64 | 1 | (3 << 3) | (1 << 8) | ((self.context_id as u64) << 32);
+        let deadline = self
+            .completion_time()
+            .map(|now| now.saturating_add(COMPLETION_SPIN_NS));
+        let mut spins = if deadline.is_some() {
+            COMPLETION_CLOCK_POLLS
+        } else {
+            COMPLETION_SPIN_POLLS
+        };
+        let mut sleeps = 0;
         // ELSP consumes descriptor 1 first, then descriptor 0, high DWORD first.
         for value in [0, 0, (descriptor >> 32) as u32, descriptor as u32] {
             regs.write(ELSP, value);
         }
         let mut completed = false;
-        for _ in 0..200 {
+        loop {
             let tail = regs.read(CSB_PTR) & 7;
             if tail >= 6 {
                 break;
@@ -354,22 +383,50 @@ impl Engine {
                     && status & (IDLE_TO_ACTIVE | CONTEXT_COMPLETE) == CONTEXT_COMPLETE;
                 steps += 1;
             }
-            regs.write(CSB_PTR, (7 << 24) | (self.csb_head << 8));
-            crate::cache::flush(self.memory + 3 * PAGE + 0x200, 64);
-            let value =
-                unsafe { core::ptr::read_volatile((self.memory + 3 * PAGE + 0x200) as *const u32) };
-            if completed && value == self.context_id && regs.read(MI_MODE) & IDLE != 0 {
-                return Ok(());
+            if steps != 0 {
+                regs.write(CSB_PTR, (7 << 24) | (self.csb_head << 8));
             }
-            if sleep(self.timer).is_err() {
+            if completed {
+                crate::cache::flush(self.memory + 3 * PAGE + 0x200, 64);
+                let value = unsafe {
+                    core::ptr::read_volatile((self.memory + 3 * PAGE + 0x200) as *const u32)
+                };
+                if value == self.context_id && regs.read(MI_MODE) & IDLE != 0 {
+                    return Ok(());
+                }
+            }
+            if spins != 0
+                && deadline
+                    .is_none_or(|deadline| self.completion_time().is_some_and(|now| now < deadline))
+            {
+                spins -= 1;
+                core::hint::spin_loop();
+                continue;
+            }
+            spins = 0;
+            if sleeps == COMPLETION_SLEEP_POLLS || sleep(self.timer).is_err() {
                 break;
             }
+            sleeps += 1;
         }
         self.failed = true;
         nanami_runtime::println!(
             "[intel-graphics] BCS timeout; keeping DMA, mappings and context pinned"
         );
         Err(RequestError::Transport)
+    }
+
+    fn completion_time(&mut self) -> Option<Word> {
+        let clock = self.completion_clock.as_mut()?;
+        let sample = clock
+            .sample(self.timer)
+            .ok()
+            .filter(|(_, hz)| *hz == 1_000_000_000 && clock.uses_local_counter());
+        if sample.is_none() {
+            // A lost local source must not turn each poll into a timer RPC.
+            self.completion_clock = None;
+        }
+        sample.map(|(now, _)| now)
     }
     fn self_test(&mut self, regs: &mut impl Registers) -> Result<(), RequestError> {
         // Nonzero origins and padded rows expose pitch/coordinate mistakes;
@@ -389,6 +446,16 @@ impl Engine {
             rect,
             0x12345678,
         )?;
+        // Exercise a CPU write after the GPU has cached this source, then a
+        // second GPU read. The normal COPY ownership flush must expose it.
+        let first = (self.memory + 4 * PAGE + rect.y * layout.stride + rect.x * 4) as *mut u32;
+        if unsafe { core::ptr::read_volatile(first) } != 0x12345678 {
+            self.failed = true;
+            return Err(RequestError::Protocol);
+        }
+        unsafe {
+            core::ptr::write_volatile(first, 0x89abcdef);
+        }
         self.copy(
             regs,
             self.gpu + 4 * PAGE,
@@ -412,7 +479,11 @@ impl Engine {
                 let expected = if (x..x + rect.width).contains(&column)
                     && (y..y + rect.height).contains(&row)
                 {
-                    0x12345678
+                    if column == x && row == y {
+                        0x89abcdef
+                    } else {
+                        0x12345678
+                    }
                 } else {
                     0
                 };

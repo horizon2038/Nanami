@@ -64,6 +64,31 @@ use memory::MemoryManager;
 use production::memory;
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn unsupported_large_frames_preserve_owned_ram_and_allocate_no_capabilities() {
+    let (mut memory, _) = boot(30, true);
+    let page_bytes = 4096;
+    let address = 0x200400000;
+    let bytes = 1 << 21;
+    let before = memory.physical_memory_info().unwrap().free_pages;
+    memory.allocate_physical_at(address, bytes, false).unwrap();
+    let reserved = memory.physical_memory_info().unwrap().free_pages;
+    let capabilities = FAKE.with_borrow(|fake| fake.caps.len());
+    let mappings = FAKE.with_borrow(|fake| fake.frame_maps.len());
+
+    assert!(memory.allocate_private_large_frame().unwrap().is_none());
+    assert!(memory.prepare_reserved_large_frame(address / page_bytes).unwrap().is_none());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, reserved);
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.caps.len(), capabilities);
+        assert_eq!(fake.frame_maps.len(), mappings);
+    });
+    memory.free_physical(address, bytes).unwrap();
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, before);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn reserved_large_initialization_keeps_one_reservation_and_exports_only_small_frames_after_demotion() {
     let (mut memory, _) = boot(30, true);
     let address = 0x200400000;
@@ -97,6 +122,7 @@ fn reserved_large_initialization_keeps_one_reservation_and_exports_only_small_fr
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn reserved_large_initialization_preserves_warm_frames_and_handles_unsupported_huge_conversion() {
     let (mut memory, _) = boot(30, true);
     let address = 0x200400000;
@@ -128,6 +154,7 @@ fn reserved_large_initialization_preserves_warm_frames_and_handles_unsupported_h
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn interior_large_preparation_failure_prevents_releasing_the_containing_owner() {
     for kind in [CapabilityType::Node, CapabilityType::Generic] {
         let (mut memory, _) = boot(30, true);
@@ -143,6 +170,7 @@ fn interior_large_preparation_failure_prevents_releasing_the_containing_owner() 
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn failed_temporary_huge_unmap_retains_the_entire_owned_reservation_until_ack() {
     let (mut memory, _) = boot(30, true);
     let address = 0x200400000;
@@ -184,6 +212,7 @@ fn namespace_checks_use_prefix_and_depth_not_rights_or_numeric_nearness() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_frame_words_match_every_scalar_key_with_one_range_probe_per_word() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -216,6 +245,7 @@ fn private_large_frame_words_match_every_scalar_key_with_one_range_probe_per_wor
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_slices_cannot_be_kernel_capabilities_and_alias_exact_subpages() {
     let (mut memory, _) = boot(30, true);
     let before = memory.physical_memory_info().unwrap().free_pages;
@@ -244,6 +274,7 @@ fn private_large_slices_cannot_be_kernel_capabilities_and_alias_exact_subpages()
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_demotes_same_ram_only_after_guest_and_alias_unmap_ack() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -270,6 +301,7 @@ fn private_large_demotes_same_ram_only_after_guest_and_alias_unmap_ack() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn whole_large_protection_keeps_the_capability_ram_and_only_maps_large_leaves() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -293,6 +325,7 @@ fn whole_large_protection_keeps_the_capability_ram_and_only_maps_large_leaves() 
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn inaccessible_large_backing_defers_all_guest_tables_until_first_visible_protection() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -314,6 +347,7 @@ fn inaccessible_large_backing_defers_all_guest_tables_until_first_visible_protec
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn large_protection_map_failures_restore_prior_rights_or_absence_and_quarantine_failed_repairs() {
     for old in [0, 3] {
         let (mut memory, _) = boot(30, true);
@@ -343,6 +377,7 @@ fn large_protection_map_failures_restore_prior_rights_or_absence_and_quarantine_
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn first_partial_protection_can_split_an_inaccessible_huge_frame_without_upper_tables() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -360,6 +395,7 @@ fn first_partial_protection_can_split_an_inaccessible_huge_frame_without_upper_t
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn restoring_a_zero_rights_large_frame_unlinks_small_table_without_mapping_zero_attributes() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -379,6 +415,7 @@ fn restoring_a_zero_rights_large_frame_unlinks_small_table_without_mapping_zero_
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_unsupported_partial_conversion_reuses_the_reserved_ram_as_small() {
     let (mut memory, _) = boot(30, true);
     let before = memory.physical_memory_info().unwrap().free_pages;
@@ -396,6 +433,7 @@ fn private_large_unsupported_partial_conversion_reuses_the_reserved_ram_as_small
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_virtual_fallback_recognizes_retained_empty_small_leaf_table() {
     let (mut memory, _) = boot(30, true);
     assert!(memory.private_large_virtual_available(500, 0x20000000).unwrap());
@@ -406,6 +444,7 @@ fn private_large_virtual_fallback_recognizes_retained_empty_small_leaf_table() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_failed_revoke_is_not_a_ready_slice_and_can_restore_original_huge_leaf() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -424,6 +463,7 @@ fn private_large_failed_revoke_is_not_a_ready_slice_and_can_restore_original_hug
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_rollback_unlinks_split_table_before_recreating_huge_frame_and_clears_ready_hints() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -448,6 +488,7 @@ fn private_large_rollback_unlinks_split_table_before_recreating_huge_frame_and_c
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_ambiguous_map_and_fatal_rollback_hold_ram_until_address_space_retirement() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
@@ -463,6 +504,7 @@ fn private_large_ambiguous_map_and_fatal_rollback_hold_ram_until_address_space_r
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn only_stable_whole_large_mappings_can_be_omitted_from_a_split() {
     for state in 0..5 {
         let (mut memory, _) = boot(30, true);

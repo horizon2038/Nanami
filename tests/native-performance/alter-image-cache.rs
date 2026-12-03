@@ -1342,7 +1342,7 @@ fn published_backing_is_retired_not_overwritten_by_immutable_eviction() {
 }
 
 #[test]
-fn immutable_file_padding_is_zero_and_cache_capacity_is_page_rounded() {
+fn file_padding_is_zero_and_cache_capacity_is_page_rounded() {
     let mut shm = [0; 4096];
     let mut runtime = fixture(&mut shm);
     let image = load(&mut runtime);
@@ -1353,21 +1353,50 @@ fn immutable_file_padding_is_zero_and_cache_capacity_is_page_rounded() {
         assert_eq!(bytes.len(), image.size.next_multiple_of(4096));
         assert_eq!(bytes.len(), runtime.image_cache.entry(0).unwrap().capacity);
         let padding = &bytes[image.size..];
+        assert!(padding.iter().all(|byte| *byte == 0));
         if image_cache::IMMUTABLE_STORAGE {
-            assert!(padding.iter().all(|byte| *byte == 0));
             assert_eq!(backend.reclaimable_creates, 1);
             assert_eq!(
                 backend.protection_attempts,
                 [(18, image.address, bytes.len(), 1)]
             );
         } else {
-            // Old mmap explicitly supplies its zero suffix to Alpha; it never
-            // exposes this heap-buffer padding as guest file contents.
-            assert!(padding.iter().all(|byte| *byte == 0xa5));
             assert_eq!(backend.reclaimable_creates, 0);
             assert!(backend.protection_attempts.is_empty());
         }
     });
+}
+
+#[test]
+fn shorter_files_clear_their_last_page_when_heap_storage_is_reused() {
+    const PAGE: usize = 4096;
+    let size = PAGE + 907;
+    for cached in [false, true] {
+        let mut window = [0; PAGE];
+        let mut runtime = fixture(&mut window);
+        BACKEND.with_borrow_mut(|backend| {
+            backend.bytes = elf_bytes(4 * PAGE);
+            backend.bytes[size..].fill(0x5a);
+            if !cached {
+                backend.identity = 7;
+            }
+        });
+        let first = if cached { fill_small_cache(&mut runtime) } else { load(&mut runtime).address };
+        let allocations = BACKEND.with_borrow(|backend| backend.allocations.len());
+        let expected = elf_bytes(size);
+        BACKEND.with_borrow_mut(|backend| backend.bytes = expected.clone());
+        let loaded = load(&mut runtime);
+        assert_eq!(unsafe { core::slice::from_raw_parts(loaded.address as *const u8, size) }, expected);
+        let end = size.next_multiple_of(PAGE);
+        let padding = unsafe { core::slice::from_raw_parts((loaded.address + size) as *const u8, end - size) };
+        assert!(padding.iter().all(|byte| *byte == 0));
+        if !cached || !image_cache::IMMUTABLE_STORAGE {
+            assert_eq!(loaded.address, first);
+            BACKEND.with_borrow(|backend| assert_eq!(backend.allocations.len(), allocations));
+            let unused = unsafe { core::slice::from_raw_parts((loaded.address + end) as *const u8, 4 * PAGE - end) };
+            assert!(unused.iter().all(|byte| *byte == 0x5a));
+        }
+    }
 }
 
 #[test]
@@ -1571,6 +1600,7 @@ fn deferred_elf_policy_requires_valid_dynamic_executable_whole_file_and_bounded_
         let source=loader::readonly_file_mapping_source(&mut r,7,identity,size,0,size).ok().unwrap();
         if identity >> 32 == 0 {assert!(source.is_none());continue;}
         let source=source.unwrap();
+        let expected = expected && image_cache::IMMUTABLE_STORAGE;
         assert_eq!(r.image_cache.elf_snapshot_prefix(source,size),expected.then_some(65536));
         assert_eq!(r.image_cache.elf_snapshot_prefix(source+4096,size-4096),None);
         assert_eq!(r.image_cache.elf_snapshot_prefix(source,size-8192),None);
@@ -1584,7 +1614,7 @@ fn deferred_cached_dso_accepts_load_complete_prefix_before_nonloaded_footer() {
     BACKEND.with_borrow_mut(|b| {b.bytes=elf_bytes(size);b.bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
         b.bytes[96..104].copy_from_slice(&(loaded as u64).to_le_bytes());});
     let source=loader::readonly_file_mapping_source(&mut r,7,1<<32|7,size,0,size).ok().unwrap().unwrap();
-    assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded),Some(65536));
+    assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded),image_cache::IMMUTABLE_STORAGE.then_some(65536));
     assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded-4096),None);
     assert_eq!(r.image_cache.elf_snapshot_prefix(source+4096,loaded),None);
 }
@@ -1607,7 +1637,7 @@ fn deferred_dso_maps_the_complete_leading_readonly_load_without_mapping_the_code
         assert!(expected < size);
         let mut cache = image_cache::ImageCache::new();
         cache.insert(0, 1 << 32 | 7, 0x2000000, size, size, Some(metadata));
-        assert_eq!(cache.elf_snapshot_prefix(0x2000000, size), Some(expected));
+        assert_eq!(cache.elf_snapshot_prefix(0x2000000, size), image_cache::IMMUTABLE_STORAGE.then_some(expected));
     }
 }
 

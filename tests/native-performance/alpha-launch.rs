@@ -908,7 +908,11 @@ fn large_image_and_archive_keep_exact_bytes_zero_tails_header_and_ipc_small() {
         let large: Vec<usize> = k.maps.iter().filter_map(|(&(owner, va), &id)| {
             (owner == space && matches!(k.objects[id], Object::Frame(_, 21))).then_some(va)
         }).collect();
-        assert_eq!(large, vec![0x200000, 0x400000, 0x20000000]);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(large, vec![0x200000, 0x400000, 0x20000000]);
+        } else {
+            assert!(large.is_empty());
+        }
         for &va in &large {
             assert!(!k.tables.contains(&(space, va >> 21, 1)));
             let slot_index = if va < 0x20000000 { (va - 0x1000) / 4096 } else { 0x604000 / 4096 };
@@ -937,7 +941,7 @@ fn large_image_and_archive_keep_exact_bytes_zero_tails_header_and_ipc_small() {
         assert!(k.maps.keys().all(|&(owner, _)| owner != 2));
         assert!(!k.tables.contains(&(2, launch::LARGE_TEMP >> 21, 1)));
         assert_final_reservations(&source, &k);
-        assert_eq!(k.large_attempts, 3);
+        assert_eq!(k.large_attempts, if cfg!(target_arch = "x86_64") { 3 } else { 0 });
         assert_eq!(k.revoked, 0);
     });
 }
@@ -961,6 +965,7 @@ fn large_leaf_candidates_covering_header_or_ipc_stay_small() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn unsupported_large_conversion_requires_revoke_ack_before_same_ram_small_fallback() {
     for partial in [false, true] {
         let mut source = source();
@@ -1032,6 +1037,7 @@ fn fragmented_authority_without_a_free_2m_unit_keeps_the_small_page_path() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn failed_large_revoke_map_or_unmap_stops_without_fallback_or_ram_reuse() {
     for stage in 0..5 {
         let mut source = source();

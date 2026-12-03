@@ -5,6 +5,8 @@ use crate::abi::{ALTER_IO_OFFSET, ALTER_PATH_MAX};
 use crate::elf::{parse_elf64_header, parse_elf64_image, ElfError, ElfMetadata};
 use crate::state::Runtime;
 
+const PAGE_BYTES: Word = 4096;
+
 #[derive(Clone, Copy)]
 pub enum LoadError {
     InvalidArgument,
@@ -381,6 +383,14 @@ fn fill_file_snapshot(
     };
     let result = (|| {
         read_image(runtime, fd, image, size, filled)?;
+        if cache_slot.is_none() || !super::image_cache::IMMUTABLE_STORAGE {
+            // Reused heap buffers can retain the previous file's final page.
+            let padding = (PAGE_BYTES - size % PAGE_BYTES) % PAGE_BYTES;
+            let padding = padding.min(allocation_size - size);
+            unsafe {
+                core::ptr::write_bytes((image as *mut u8).add(size), 0, padding);
+            }
+        }
         if identity >> 32 != 0 && !version_verified {
             let current =
                 posix::posix_fstat_flags(runtime.posix_port, fd, posix::POSIX_STAT_INCLUDE_VERSION)

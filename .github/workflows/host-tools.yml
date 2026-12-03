@@ -17,6 +17,8 @@ jobs:
         run: rustup toolchain install nightly-2026-03-25 --profile minimal --component rust-src
       - name: Test filesystem builder, UAPI and xtask
         run: cargo test --locked -p ext2-image -p nanami-uapi -p nanami-xtask
+      - name: Test native service logic
+        run: cargo test --locked --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1
       - name: Test Tiny Core profile and portable cache builders
         env:
           PYTHONDONTWRITEBYTECODE: "1"

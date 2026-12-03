@@ -4,6 +4,10 @@ extern crate self as nun;
 pub use a9n_abi::{CapabilityError, Word, TLS_BASE_OFFSET, BYTE_BITS};
 use core::ptr;
 const PAGE_SIZE: usize = 4096;
+#[cfg(target_arch = "x86_64")]
+const ELF_MACHINE: u16 = 0x3e;
+#[cfg(target_arch = "aarch64")]
+const ELF_MACHINE: u16 = 0xb7;
 #[path = "../../nanami/src/nanami_core/elf_loader.rs"]
 mod elf_loader;
 use elf_loader::{ElfImage, LoadSegment};
@@ -62,7 +66,7 @@ fn parsed_load_flags_preinstall_linux_rights_with_dynamic_bias() {
         let mut bytes = vec![0_u8; 64 + 8 * 56];
         bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
         bytes[16..18].copy_from_slice(&(if dynamic { 3_u16 } else { 2 }).to_le_bytes());
-        bytes[18..20].copy_from_slice(&0x3e_u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&ELF_MACHINE.to_le_bytes());
         bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
         bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
         bytes[56..58].copy_from_slice(&8_u16.to_le_bytes());
@@ -368,7 +372,7 @@ fn sparse_private_payload_matches_ordered_fill_with_poisoned_unloaded_bytes() {
 fn sparse_test_elf() -> Vec<u8> {
     let mut image = vec![0; 10 * PAGE_SIZE + 19];
     image[..6].copy_from_slice(b"\x7fELF\x02\x01");
-    for (offset, value) in [(16,3u16), (18,0x3e), (54,56), (56,1), (58,64), (60,4)] {
+    for (offset, value) in [(16,3u16), (18,ELF_MACHINE), (54,56), (56,1), (58,64), (60,4)] {
         image[offset..offset+2].copy_from_slice(&value.to_le_bytes());
     }
     for (offset, value) in [(24,0u64), (32,4096), (40,8192),

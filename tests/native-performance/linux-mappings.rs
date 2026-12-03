@@ -538,7 +538,7 @@ fn demand_stack_keeps_holes_denied_overlaps_unknown_owners_and_failed_requests_s
     assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4002001, 6));
     assert_eq!(&*r.process.mappings, before.as_slice());
     STACK_PROTECT_FAIL.with(|fail| fail.set(false));
-    assert!(stack_fault::materialize_stack_fault(&r, 1, 0x4002001, 6));
+    assert_eq!(stack_fault::materialize_stack_fault(&r, 1, 0x4002001, 6), cfg!(target_arch = "x86_64"));
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn demand_stack_cannot_publish_or_invalidate_views_when_peer_stop_fails() {
     assert_eq!(r.process.mappings.generation(), generation);
     STACK_PROTECT_CALLS.with(|calls| assert!(calls.borrow().is_empty()));
     STACK_QUIESCE_FAIL.with(|fail| fail.set(false));
-    assert!(stack_fault::materialize_stack_fault(&r, 1, 0x4000000, 6));
+    assert_eq!(stack_fault::materialize_stack_fault(&r, 1, 0x4000000, 6), cfg!(target_arch = "x86_64"));
     assert!(!STACK_QUIESCED.with(Cell::get));
 }
 

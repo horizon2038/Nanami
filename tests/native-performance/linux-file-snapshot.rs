@@ -68,7 +68,36 @@ fn fixture() -> Runtime {
     cache.insert(0,1<<32|7,0x1000000,3514368,3514368,None);
     Runtime { image_cache: cache, shared: false, data: Vec::new(), reads: 0, read_limit: usize::MAX }
 }
+
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn unsupported_snapshot_paths_decline_without_publication_and_keep_streaming() {
+    let mut runtime = fixture();
+    runtime.data = dso(256 * 1024, 256 * 1024);
+    let source = runtime.data.as_ptr() as Word;
+    let bytes = runtime.data.len();
+    assert_eq!(file_snapshot::map_readonly(&mut runtime, 2, 0x2000000,
+        bytes, 0x1000000, bytes, 1, true), Ok(false));
+    assert_eq!(file_snapshot::map_uncached_readonly(&mut runtime, 2, 0x2000000,
+        bytes, source, bytes, 0, Some(1)), Ok(false));
+    assert!(!runtime.shared);
+    assert_eq!(runtime.reads, 0);
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+
+    assert_eq!(file_mapping::initialize(&mut runtime, 2, 0x2000000, bytes,
+        LinuxFile { posix_fd: 7 }, 0, bytes, Some(1)), Ok(false));
+    assert_eq!(runtime.reads, 1);
+    CALLS.with_borrow(|calls| {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], Call {
+            kind: 1, base: 0x2000000, bytes, source, initialized: bytes, prot: 1,
+        });
+    });
+    assert!(!runtime.shared);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn actual_large_mapping_aliases_file_pages_and_initializes_only_four_zero_pages() {
     let mut runtime = fixture();
     assert_eq!(file_snapshot::map_readonly(&mut runtime, 2, 0x2000000, 3530752,
@@ -80,6 +109,7 @@ fn actual_large_mapping_aliases_file_pages_and_initializes_only_four_zero_pages(
     ]));
 }
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn no_zero_suffix_needs_only_the_alias_request() {
     let mut runtime = fixture();
     assert_eq!(file_snapshot::map_readonly(&mut runtime, 2, 0x2000000, 4096, 0x1001000, 4096, 1, true), Ok(true));
@@ -99,12 +129,14 @@ fn unsupported_rights_unaligned_sources_and_outside_ranges_decline_before_public
     }
 }
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn zero_tail_keeps_the_legacy_constructor_and_protect_route_when_requested() {
     let mut runtime = fixture();
     assert_eq!(file_snapshot::map_readonly(&mut runtime, 2, 0x2000000, 8192, 0x1000000, 4096, 1, false), Ok(true));
     CALLS.with(|calls| assert_eq!(calls.borrow().iter().map(|call| call.kind).collect::<Vec<_>>(), [0, 2, 3]));
 }
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn failures_never_retry_or_copy_after_a_possible_alias_prefix() {
     for failure in 0..3 {
         let mut runtime = fixture(); FAIL.with(|fail| fail.set(Some(failure)));
@@ -117,6 +149,7 @@ pub fn request_process_map_private_snapshot_prefix(_: Word, base: Word, bytes: W
     record(Call { kind: 4, base, bytes, source, initialized: prefix, prot: 1 })
 }
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn dynamic_library_prefix_is_used_only_for_initial_readonly_mapping() {
     for prot in [1,5] {
         let mut r=fixture();let data=dso(3514368,3514368);
@@ -148,6 +181,7 @@ fn dso(bytes: usize, loaded: usize) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn cached_and_uncached_dso_publish_metadata_prefix_in_the_existing_single_constructor_call() {
     let size = 2 * 1024 * 1024;
     let metadata_bytes = 1101656usize;
@@ -182,6 +216,7 @@ fn cached_and_uncached_dso_publish_metadata_prefix_in_the_existing_single_constr
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn uncached_complete_dso_read_initializes_private_ram_in_one_request_without_growing_cache() {
     let mut r=fixture();r.data=dso(3514168,3514168);
     r.image_cache=image_cache::ImageCache::new();
@@ -195,6 +230,7 @@ fn uncached_complete_dso_read_initializes_private_ram_in_one_request_without_gro
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn deferred_constructor_failure_never_retries_or_publishes_another_destination() {
     let mut r=fixture();r.data=dso(256*1024,256*1024);FAIL.with(|f|f.set(Some(0)));
     assert_eq!(file_mapping::initialize(&mut r,2,0x20000000,256*1024,LinuxFile{posix_fd:7},0,256*1024,Some(1)),Err(EIO));

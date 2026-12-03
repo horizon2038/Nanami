@@ -257,7 +257,16 @@ fn protection_writes_and_faults_select_their_distinct_detach_contracts() {
             1 => production::with_snapshot_write(&r, 1, 4096, 4096, write),
             2 => production::with_private_write(&r, 1, 4096, 4096, write),
             3 => production::with_checked_private_write(&r, 1, 4096, 4096, write),
-            _ => { assert!(production::materialize_private_write_fault(&r, 1, 4099, 3)); Ok(91) },
+            _ => {
+                let repaired = production::materialize_private_write_fault(&r, 1, 4099, 3);
+                if !cfg!(target_arch = "x86_64") {
+                    assert!(!repaired);
+                    calls(&[]);
+                    continue;
+                }
+                assert!(repaired);
+                Ok(91)
+            }
         };
         assert_eq!(result, Ok(91));
         BACKEND.with_borrow(|b| assert_eq!(b.detach_modes,
@@ -784,10 +793,16 @@ fn cow_fault_rejects_non_write_faults_and_requires_logical_rights_and_alpha_shar
     assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7)); calls(&[]);
     let mut r = setup(); r.managed.truncate(1);
     BACKEND.with(|b| b.borrow_mut().shared = false);
-    assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7)); calls(&[Call::Detach]);
+    assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+    if cfg!(target_arch = "x86_64") {
+        calls(&[Call::Detach]);
+    } else {
+        calls(&[]);
+    }
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn cow_fault_detaches_and_restores_rights_inside_acknowledged_vm_barrier() {
     for failure in 0..3 {
         let mut r = setup();
@@ -808,6 +823,7 @@ fn cow_fault_detaches_and_restores_rights_inside_acknowledged_vm_barrier() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn missing_or_present_write_faults_use_the_sealed_population_mode_under_the_same_barrier() {
     for code in [2,3,6,7] {for shared in [false,true] {
         let mut r=setup();r.managed.truncate(1);
@@ -819,6 +835,7 @@ fn missing_or_present_write_faults_use_the_sealed_population_mode_under_the_same
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn cow_fault_success_is_final_without_an_extra_protection_transport() {
     for rights in [3, 7] {
         let mut r = setup(); r.fault_permissions = Some(rights);
@@ -832,12 +849,28 @@ fn cow_fault_success_is_final_without_an_extra_protection_transport() {
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/snapshot_fault.rs"]
 mod snapshot_fault;
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn x86_fault_codes_do_not_modify_memory_or_issue_requests_on_arm() {
+    for code in [0, 2, 3, 4, 6, 7, 16, 20, usize::MAX] {
+        let runtime = setup();
+        let origin = state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0);
+        runtime.readonly_mapping.set(origin);
+        assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, code));
+        assert!(!snapshot_fault::materialize_snapshot_fault(&runtime, 1, 0x401123, code));
+        assert_eq!(runtime.readonly_mapping.get().generation, origin.generation);
+        calls(&[]);
+    }
+}
+
 thread_local! {static POPULATE: std::cell::Cell<Result<bool,()>> = const {std::cell::Cell::new(Ok(true))};}
 pub fn request_process_populate_snapshot(_: Word, page: Word, required: Word) -> Result<bool,()> {
     assert_eq!(page,0x401000);assert!(matches!(required,1|2|4));
     BACKEND.with_borrow_mut(|b| b.calls.push(Call::Write));POPULATE.with(|p|p.get())
 }
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn snapshot_fault_requires_missing_pte_current_vma_and_alpha_admission_without_stopping_peers() {
     for code in [0,4,2,6,16,20] {
         let mut r=setup();r.fault_permissions=Some(7);

@@ -3,6 +3,7 @@
 extern crate self as nun;
 pub use a9n_abi::capability_call;
 use capability_call::address_space::Attribute;
+use nanami_uapi::alpha::FramebufferInformation;
 use std::cell::RefCell;
 type Word = usize;
 const PAGE_SIZE: usize = 4096;
@@ -110,8 +111,13 @@ impl Memory {
 struct Alpha {
     memory: Memory,
     processes: Processes,
+    initial_framebuffer: FramebufferInformation,
 }
 impl Alpha {
+    fn release_boot_display(&mut self) -> Result<(), CapabilityError> {
+        step("release-boot-display")
+    }
+
     fn ensure_process_frame_chunks(
         &mut self,
         _: Word,
@@ -156,6 +162,7 @@ fn run(
     let mut alpha = Alpha {
         memory: Memory,
         processes: Processes { vm: () },
+        initial_framebuffer: FramebufferInformation::default(),
     };
     alpha.handle_mmio_request(request)
 }
@@ -233,6 +240,27 @@ fn successful_mapping_keeps_response_and_emits_no_error() {
                 "map-frames"
             ]
         );
+    });
+}
+
+#[test]
+fn framebuffer_mapping_releases_boot_display_before_allocating() {
+    let request = request();
+    FAKE.with(|fake| *fake.borrow_mut() = Fake::default());
+    let mut alpha = Alpha {
+        memory: Memory,
+        processes: Processes { vm: () },
+        initial_framebuffer: FramebufferInformation {
+            address: request.arg0,
+            size_bytes: PAGE_SIZE,
+            ..FramebufferInformation::default()
+        },
+    };
+    assert!(alpha.handle_mmio_request(request).is_ok());
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.calls[0], "release-boot-display");
+        assert_eq!(fake.calls[1], "reserve-virtual");
     });
 }
 

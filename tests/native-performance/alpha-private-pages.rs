@@ -1908,16 +1908,25 @@ fn automatic_private_reservation_aligns_large_requests_after_a_small_allocation(
         let mut a = huge_alpha();
         let small = a.map_process_initialized_pages_protected(2, None, 1, None, 3).unwrap();
         let base = a.map_process_initialized_pages_protected(2, None, pages, None, 3).unwrap();
-        assert_eq!(base & ((1 << 21) - 1), 0);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(base & ((1 << 21) - 1), 0);
+        } else {
+            assert_eq!(base, small + PAGE_SIZE);
+        }
         assert!(base >= small + PAGE_SIZE);
         let space = a.processes.memory_context(2).unwrap().address_space;
         KERNEL.with_borrow(|k| {
+            // The mock supports large leaves on either host. Only the
+            // automatic placement policy is architecture-specific.
+            let large_bytes = 1 << 21;
+            let end = base + pages * PAGE_SIZE;
+            let expected_large = end.saturating_sub(base.next_multiple_of(large_bytes)) / large_bytes;
             assert_eq!(k.huge.iter().filter(|&&(s, va)| s == space
-                && va >= base && va < base + pages * PAGE_SIZE).count(), pages / 512);
+                && va >= base && va < base + pages * PAGE_SIZE).count(), expected_large);
             let leaves: Vec<_> = k.ptes.keys().filter(|&&(s, va)| s == space
                 && va >= base && va < base + pages * PAGE_SIZE).collect();
-            assert_eq!(leaves.len(), pages / 512);
-            assert!(leaves.iter().all(|key| k.huge.contains(key)));
+            assert_eq!(leaves.len(), pages - expected_large * (large_bytes / PAGE_SIZE - 1));
+            assert_eq!(leaves.iter().filter(|key| k.huge.contains(key)).count(), expected_large);
         });
         assert_eq!(transfer_bytes(&a, 2, base, pages * PAGE_SIZE), vec![0; pages * PAGE_SIZE]);
         for offset in 0..pages {

@@ -15,12 +15,15 @@ fn large_private_reservations_use_fresh_aligned_intervals_after_small_pages_and_
     for bytes in [LARGE, LARGE + P, 3 * LARGE / 2] {
         let mappings = [(base, P)];
         assert_eq!(first_fit(mappings.into_iter(), base, bytes, base + 8 * LARGE), Some(base + P));
-        assert_eq!(private_first_fit(mappings.into_iter(), base, bytes, base + 8 * LARGE, base + P), Some(base + LARGE));
+        let expected = if cfg!(target_arch = "x86_64") { base + LARGE } else { base + P };
+        assert_eq!(private_first_fit(mappings.into_iter(), base, bytes, base + 8 * LARGE, base + P), Some(expected));
         // No live VMA remains, but an old small leaf table can still block it.
-        assert_eq!(private_first_fit([].into_iter(), base, bytes, base + 8 * LARGE, base + LARGE + P), Some(base + 2 * LARGE));
+        let expected = if cfg!(target_arch = "x86_64") { base + 2 * LARGE } else { base };
+        assert_eq!(private_first_fit([].into_iter(), base, bytes, base + 8 * LARGE, base + LARGE + P), Some(expected));
         // A forged/stale history value is not a proof that a hole is free.
         let occupied = [(base + 2 * LARGE, LARGE)];
-        assert_eq!(private_first_fit(occupied.into_iter(), base, bytes, base + 8 * LARGE, base + 2 * LARGE), Some(base + 3 * LARGE));
+        let expected = if cfg!(target_arch = "x86_64") { base + 3 * LARGE } else { base };
+        assert_eq!(private_first_fit(occupied.into_iter(), base, bytes, base + 8 * LARGE, base + 2 * LARGE), Some(expected));
     }
 }
 
@@ -53,10 +56,15 @@ fn preferred_holes_match_exhaustive_aligned_search_with_unordered_vmas() {
             let cursor = (seed as usize % 8) * LARGE + P;
             let bytes = LARGE + P;
             let limit = 24 * LARGE;
-            let expected = (cursor.div_ceil(LARGE)..24).map(|page| page * LARGE)
-                .find(|base| base + bytes <= limit && mappings.iter().all(|&(start, size)|
-                    *base >= start + size || start >= *base + bytes))
-                .or_else(|| first_fit(mappings.iter().copied(), P, bytes, limit));
+            let fallback = first_fit(mappings.iter().copied(), P, bytes, limit);
+            let expected = if cfg!(target_arch = "x86_64") {
+                (cursor.div_ceil(LARGE)..24).map(|page| page * LARGE)
+                    .find(|base| base + bytes <= limit && mappings.iter().all(|&(start, size)|
+                        *base >= start + size || start >= *base + bytes))
+                    .or(fallback)
+            } else {
+                fallback
+            };
             assert_eq!(private_first_fit(mappings.iter().copied(), P, bytes, limit, cursor), expected);
         }
     }

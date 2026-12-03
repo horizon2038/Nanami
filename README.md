@@ -196,6 +196,22 @@ Building still replaces the boot disk: x86_64 guest writes are in
 Use `--output-image out/test-boot.img --rootfs out/test-rootfs.img` for an
 isolated build.
 
+### Developing ABI changes
+
+Normal builds and CI use the published `a9n-types` and `a9n_abi` crates.
+When developing an unpublished ABI change, opt into local SDK checkouts for
+the relevant Cargo invocation:
+
+```text
+cargo --config 'patch.crates-io.a9n-types.path="/absolute/path/to/a9n-types"' \
+      --config 'patch.crates-io.a9n_abi.path="/absolute/path/to/a9n-abi"' \
+      test --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1
+```
+
+These command-line overrides do not propagate to Cargo subprocesses launched
+by `cargo xtask`. Keep local overrides out of the tracked Cargo configuration,
+and restore registry-resolved lockfiles before committing or running CI.
+
 ## Run with QEMU
 
 Run an existing image without rebuilding:

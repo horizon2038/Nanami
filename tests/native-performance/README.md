@@ -3,6 +3,12 @@
 The ongoing evidence, acceptance rules and rejected experiments are recorded in
 [Nanami / Alter optimization cycles](optimization-cycles.md).
 
+The suite runs natively on x86_64 and AArch64 hosts. ELF fixtures match the
+compilation target. Tests of x86_64-only large-page and fault mechanisms are
+restricted to that architecture; AArch64 tests check refusal without side
+effects and the small-page/streaming fallbacks. Production feature defaults
+are unchanged for testing.
+
 Permission-checked private copyout retains its cached-only fast path. On a cold
 miss, the current fault target may try ordinary write views before private
 preparation only while all VM users are already quiescent. Alpha still requires

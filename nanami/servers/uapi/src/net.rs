@@ -3,11 +3,20 @@ use crate::Word;
 #[path = "net/settings.rs"]
 pub mod settings;
 pub use settings::*;
+#[path = "net/packet_ring.rs"]
+pub mod packet_ring;
+#[path = "net/tcp_channel.rs"]
+pub mod tcp_channel;
 
 pub const NET_DEVICE_REQUEST_SEND: Word = 0x2001;
 pub const NET_DEVICE_REQUEST_RECV: Word = 0x2002;
 pub const NET_DEVICE_REQUEST_CONTROL: Word = 0x2003;
 pub const NET_DEVICE_REQUEST_RECV_BATCH: Word = 0x2004;
+/// SEND_BATCH(offset, count): fixed-stride records, u32 LE length then frame.
+/// Validates ALL lengths/bounds before consuming anything. Returns
+/// (OK, accepted_record_count, stop_status). A full ring returns WOULD_BLOCK
+/// in stop_status, including after a prefix; accepted records must not repeat.
+pub const NET_DEVICE_REQUEST_SEND_BATCH: Word = 0x2005;
 /// TX ring full; no bytes were consumed. Retry after progress/notification.
 pub const NET_DEVICE_RESPONSE_WOULD_BLOCK: Word = 0x2000_0001;
 
@@ -20,6 +29,18 @@ pub const NET_DEVICE_CONTROL_GET_FEATURES: Word = 19;
 pub const NET_DEVICE_FEATURE_RECV_BATCH: Word = 1;
 /// Optional physical-port inventory. Existing single-port providers need not implement it.
 pub const NET_DEVICE_FEATURE_PORTS: Word = 2;
+pub const NET_DEVICE_FEATURE_SEND_BATCH: Word = 4;
+pub const NET_DEVICE_FEATURE_PACKET_RINGS: Word = 8;
+/// Owner-only negotiation, before publication: ENABLE_PACKET_RINGS(version).
+/// Fixed TX/RX locations/layout are defined by packet_ring. Replies version,
+/// capacity; mapping and existing RX notification must be attached first.
+pub const NET_DEVICE_CONTROL_ENABLE_PACKET_RINGS: Word = 24;
+/// Owner has stopped submitting old traffic; discard queued software TX.
+/// RX consumer is discarded by the owner after this synchronous boundary.
+pub const NET_DEVICE_CONTROL_PURGE_PACKET_RINGS: Word = 25;
+pub const NET_NOTIFICATION_TX: Word = 1 << 21;
+pub const NET_DEVICE_TX_BATCH_MAX: usize = 32;
+pub const NET_DEVICE_TX_SLOT_STRIDE: usize = 1540;
 /// PORT_COUNT returns (count, active_index). PORT_INFO(index) returns (PCI BDF,
 /// carrier: bit 0). SELECT_PORT(index) returns the selected MAC, packed like GET_MAC.
 /// Selection requires the SHM owner and does not change the shared-memory attachment.
@@ -54,6 +75,22 @@ pub const NET_SERVICE_REQUEST_SET_SETTINGS: Word = 0x3007;
 pub const NET_SERVICE_CONTROL_GET_SETTINGS: Word = 20;
 pub const NET_SERVICE_CONTROL_RELOAD: Word = 21;
 pub const NET_SERVICE_CONTROL_GET_CONFIG_STATE: Word = 22;
+pub const NET_SERVICE_CONTROL_GET_FEATURES: Word = 23;
+/// Explicit diagnostic snapshot: logs network/profile and backend DMA/MAC
+/// counters. Does not reconfigure/reset the interface; MAC deltas clear on read.
+pub const NET_SERVICE_CONTROL_REPORT_STATUS: Word = 24;
+pub const NET_SERVICE_FEATURE_TCP_EXCHANGE: Word = 1;
+pub const NET_SERVICE_FEATURE_TCP_BATCH: Word = 2;
+pub const NET_SERVICE_FEATURE_TCP_CHANNEL: Word = 4;
+/// ENABLE_TCP_CHANNEL(version, bound_notification_slot). Owner SHM and RX
+/// notification must be attached. Replies (version, capacity); idempotent.
+/// Command header: id,len,flags,opcode,status,result,epoch,zero (u32 LE).
+/// WRITE has <=1460 bytes at +32. READ has filter id (0=any), 1..128 slots;
+/// nonzero filter allows one slot. Result is accepted bytes / DATA records.
+/// READ status WOULD_BLOCK means capacity/budget, not an empty TCP queue.
+/// DATA: id,len,local_fin,epoch followed by bytes. All lengths are bounded.
+/// Legacy TCP data RPCs are forbidden once enabled, to preserve ordering.
+pub const NET_SERVICE_CONTROL_ENABLE_TCP_CHANNEL: Word = 25;
 /// Another writer changed the draft. Fetch a fresh snapshot before retrying.
 pub const NET_SERVICE_RESPONSE_CONFIG_CONFLICT: Word = 0x3000_0002;
 pub const NET_ARP_ENTRY_BYTES: usize = 12;
@@ -73,6 +110,35 @@ pub const NET_SERVICE_REQUEST_TCP_SEND: Word = 0x3020;
 pub const NET_SERVICE_REQUEST_TCP_RECV: Word = 0x3021;
 pub const NET_SERVICE_REQUEST_TCP_ACCEPT: Word = 0x3022;
 pub const NET_SERVICE_REQUEST_TCP_CONNECT: Word = 0x3023;
+/// Optional TCP send followed by one multiplexed receive, in a single IPC.
+/// Args match TCP_SEND; connection ID 0 means no TX. Bit 8 of flags enables RX.
+/// RX uses metadata at SHM[0..12] and payload at SHM[16..1476]. Nonempty TX
+/// must not overlap this reserved prefix. All bounds are checked before I/O.
+/// Response is (OK, status32 | sent32<<32,
+/// received16 | connection_id32<<16 | local_fin1<<48). local_fin annotates EOF
+/// when our write side has already sent FIN; it must not provoke another FIN.
+/// TX failure/backpressure does not prevent RX; callers must consume both
+/// independent outcomes. Existing SEND/RECV APIs and wire metadata stay valid.
+pub const NET_SERVICE_REQUEST_TCP_EXCHANGE: Word = 0x3024;
+pub const NET_TCP_EXCHANGE_RECEIVE: Word = 0x100;
+pub const NET_TCP_EXCHANGE_LOCAL_FIN: Word = 1 << 48;
+pub const NET_TCP_EXCHANGE_RX_OFFSET: usize = 16;
+pub const NET_TCP_EXCHANGE_RX_MAX: usize = 1460;
+pub const NET_TCP_EXCHANGE_RESERVED: usize = NET_TCP_EXCHANGE_RX_OFFSET + NET_TCP_EXCHANGE_RX_MAX;
+/// TCP_BATCH(tx_offset, tx_count, rx_offset, rx_slots), <=32 records each.
+/// Records have 16-byte LE headers then <=1460 payload bytes, stride 1488.
+/// TX input header: [connection_id:u32, length:u32, TCP flags:u32, zero:u32].
+/// TX output: [same id, same length, status:u32, accepted_bytes:u32].
+/// RX output: [id:u32, length:u32, local_fin:0|1:u32, zero:u32]. EOF has length 0.
+/// TX/RX regions must be disjoint; all metadata/ranges are snapshotted and
+/// validated before I/O. Each TX has an independent status/prefix; RX continues
+/// during TX backpressure. Returns (OK, tx_count, rx_count). Accepted TX may
+/// reside in the provider's bounded queue until DMA is available. Never replay
+/// a batch with unknown RPC progress. Old SEND/RECV/EXCHANGE remain available.
+pub const NET_SERVICE_REQUEST_TCP_BATCH: Word = 0x3025;
+pub const NET_TCP_BATCH_MAX: usize = 32;
+pub const NET_TCP_BATCH_HEADER: usize = 16;
+pub const NET_TCP_BATCH_STRIDE: usize = 1488;
 pub const NET_SERVICE_REQUEST_DNS_QUERY: Word = 0x3030;
 pub const NET_SERVICE_REQUEST_ICMP_SEND: Word = 0x3040;
 pub const NET_SERVICE_REQUEST_ICMP_RECV: Word = 0x3041;

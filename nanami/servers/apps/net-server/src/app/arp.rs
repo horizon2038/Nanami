@@ -93,10 +93,11 @@ pub(crate) fn arp_lookup(runtime: &NetRuntime, ip: [u8; 4]) -> Option<[u8; 6]> {
     runtime.arp.lookup(ip)
 }
 
-pub(crate) fn update_arp(runtime: &mut NetRuntime, ip: [u8; 4], mac: [u8; 6]) {
+pub(crate) fn update_arp(runtime: &mut NetRuntime, ip: [u8; 4], mac: [u8; 6]) -> bool {
     if ip[0] != 0 && ip[0] < 224 && mac != [0; 6] && mac[0] & 1 == 0 {
-        runtime.arp.update(ip, mac);
+        return runtime.arp.update(ip, mac);
     }
+    false
 }
 
 pub(crate) fn process_arp(runtime: &mut NetRuntime, frame: &[u8]) {

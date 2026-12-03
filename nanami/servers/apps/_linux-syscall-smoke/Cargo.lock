@@ -5,3 +5,11 @@ version = 4
 [[package]]
 name = "linux-syscall-smoke"
 version = "0.1.0"
+
+[[patch.unused]]
+name = "a9n-types"
+version = "0.5.0"
+
+[[patch.unused]]
+name = "a9n_abi"
+version = "0.9.0"

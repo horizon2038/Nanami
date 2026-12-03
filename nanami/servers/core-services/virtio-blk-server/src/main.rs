@@ -676,7 +676,7 @@ fn prepare_transport() -> Result<PreparedTransport, nanami_runtime::NanamiError>
     let mut irq_registered = false;
     let mut irq_wait_enabled = false;
     if let Ok(Some(irq_number)) = resolve_irq_number(pci_io_desc, found) {
-        if nanami_runtime::request_irq(irq_number, SLOT_NOTIFICATION, SLOT_INTERRUPT).is_ok() {
+        if nanami_runtime::request_irq_route(nanami_client::device::IrqRoute::pci(irq_number), None, SLOT_NOTIFICATION, SLOT_INTERRUPT).is_ok() {
             irq_registered = true;
             nanami_runtime::ipc::bind_current_thread_notification(notification).map_err(
                 |error| {

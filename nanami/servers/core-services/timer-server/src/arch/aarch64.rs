@@ -9,6 +9,7 @@ pub const MODE: &str = "unsupported";
 pub struct PreparedTimer {
     pub resource: Word,
     pub irq_number: Word,
+    pub irq_route: nanami_client::device::IrqRoute,
 }
 
 pub fn prepare(_timer_resource_slot: Word) -> Result<PreparedTimer, RequestError> {

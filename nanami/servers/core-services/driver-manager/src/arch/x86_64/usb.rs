@@ -22,9 +22,9 @@ pub fn prepare(bdf: Word) -> Result<(UsbControllerResource, u8), RequestError> {
     let pin = (interrupt >> 8) as u8;
     let irq = ((1..=4).contains(&pin)
         && line != 0
-        && line < 24
+        && line < 255
         && option_env!("NANAMI_USB_ACPI_IRQ") != Some("1"))
-    .then_some(line);
+    .then_some(nanami_client::device::IrqRoute::pci(line));
     pci::write(port, address, 4, 2, ((command | 6) & !(1 << 10)) as u32)?;
     nanami_runtime::println!(
         "[driver-manager] USB PCI BAR={:#x} bytes={:#x} INTx={}",

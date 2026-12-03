@@ -2,6 +2,7 @@
 
 pub mod debug;
 pub mod diagnostics;
+pub mod net_profile;
 pub mod hal;
 pub mod heap;
 pub mod io;
@@ -19,6 +20,8 @@ pub use version::{request_kernel_version, request_nanami_version};
 pub use a9n_abi::capability_call::address_space::Attribute;
 use a9n_abi::capability_call::ipc_port::MessageInfo;
 pub use a9n_abi::Word;
+pub use nanami_uapi::device::IrqReceiver as InterruptReceiver;
+pub use nanami_uapi::device::IRQ_MESSAGE_REQUEST as IRQ_MESSAGE;
 use a9n_abi::{CapabilityDescriptor, CapabilityError};
 
 pub use nanami_uapi::os::*;
@@ -1475,23 +1478,49 @@ pub fn request_driver_platform_info(kind: Word) -> Result<(Word, Word), RequestE
     Ok((detail0, detail1))
 }
 
+/// Edge/High GSI helper for callers that do not filter IRQ notifications.
+/// Use `request_irq_route` when the allocated badge or explicit routing is needed.
 pub fn request_irq(
     irq_number: Word,
     notification_slot: Word,
     interrupt_slot: Word,
 ) -> Result<(), RequestError> {
-    let (status, _, _) = call_os_port(
+    request_irq_route(nanami_uapi::device::IrqRoute { number: irq_number, level: false, low: false },
+        None, notification_slot, interrupt_slot).map(|_| ())
+}
+
+pub struct IrqGrant {
+    pub badge: Word,
+    pub receiver: InterruptReceiver,
+}
+
+pub fn request_irq_route(route: nanami_uapi::device::IrqRoute, cpu: Option<Word>,
+    notification_slot: Word, interrupt_slot: Word) -> Result<Word, RequestError> {
+    request_irq_receiver(route, cpu, notification_slot, interrupt_slot).map(|grant| grant.badge)
+}
+
+pub fn request_irq_receiver(route: nanami_uapi::device::IrqRoute, cpu: Option<Word>,
+    notification_slot: Word, interrupt_slot: Word) -> Result<IrqGrant, RequestError> {
+    if cpu.is_some_and(|cpu| cpu >= 64) { return Err(RequestError::InvalidArgument); }
+    let flags = cpu.unwrap_or(nanami_uapi::os::IRQ_CPU_AUTO)
+        | if route.level { nanami_uapi::os::IRQ_LEVEL } else { 0 }
+        | if route.low { nanami_uapi::os::IRQ_LOW } else { 0 };
+    let (status, badge, encoded_receiver) = call_os_port(
         OS_REQUEST_IRQ_CONTROL,
-        irq_number,
+        route.number,
         notification_slot,
         interrupt_slot,
-        0,
-        4,
+        flags,
+        5,
     )?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
-    Ok(())
+    if badge == 0 || !badge.is_power_of_two() || badge & nanami_uapi::os::IRQ_NOTIFICATION_MASK != badge {
+        return Err(RequestError::Protocol);
+    }
+    let (receive_id, target_id) = nanami_uapi::os::decode_irq_receiver(encoded_receiver);
+    Ok(IrqGrant { badge, receiver: InterruptReceiver { receive_id, target_id } })
 }
 
 pub fn request_io_port(

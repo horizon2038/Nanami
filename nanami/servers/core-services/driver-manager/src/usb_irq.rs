@@ -20,7 +20,7 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub fn add(&mut self, index: usize, address: Word, pin: u8, irq: Option<Word>) {
+    pub fn add(&mut self, index: usize, address: Word, pin: u8, irq: Option<IrqRoute>) {
         self.devices[index] = Route {
             address,
             pin,
@@ -79,18 +79,16 @@ impl Routes {
                 if route.pending { route.pin as Word } else { 0 },
             );
         }
-        let irq = request.arg1;
-        // Current A9N HAL explicitly configures GSI16..23 as level/active-low.
-        // Do not silently feed an arbitrary AML GSI into its ISA-default path.
-        if !route.pending || (irq != 0 && !(16..=23).contains(&irq)) {
+        let irq = IrqRoute::decode(request.arg1);
+        if !route.pending || (request.arg1 != 0 && irq.is_none()) {
             return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
         }
         let Some(controller) = controllers[request.arg0].as_mut() else {
             return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
         };
-        controller.irq = (irq != 0).then_some(irq);
+        controller.irq = irq;
         route.pending = false;
-        if irq == 0 {
+        if irq.is_none() {
             nanami_runtime::println!(
                 "[driver-manager] USB PCI {:06x} no usable ACPI INTx route; polling fallback",
                 route.address
@@ -99,7 +97,7 @@ impl Routes {
             nanami_runtime::println!(
                 "[driver-manager] USB PCI {:06x} ACPI INTx GSI={}",
                 route.address,
-                irq
+                irq.unwrap().number
             );
         }
         (nanami_runtime::OS_RESPONSE_OK, 0, 0)

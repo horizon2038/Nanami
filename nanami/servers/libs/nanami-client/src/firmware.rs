@@ -261,6 +261,39 @@ pub fn find_hpet_mmio_base(rsdp: Word) -> Result<Option<Word>, RequestError> {
         .transpose()
 }
 
+/// Resolve MADT ISA overrides without evaluating AML or depending on a timer.
+pub fn isa_irq_route(rsdp: Word, irq: Word) -> Result<crate::device::IrqRoute, RequestError> {
+    if irq >= 16 { return Err(RequestError::InvalidArgument); }
+    let mut mapper = AcpiMapper::new();
+    let table = find_table(&mut mapper, rsdp, b"APIC")?.ok_or(RequestError::Unsupported)?;
+    let length = mapper.sdt_length(table, b"APIC")?;
+    if length < 44 { return Err(RequestError::Protocol); }
+    let mut route = crate::device::IrqRoute { number: irq, level: false, low: false };
+    let mut overridden = false;
+    let mut offset = 44;
+    while offset < length {
+        if length - offset < 2 { return Err(RequestError::Protocol); }
+        let typ = mapper.read_u8(table + offset)?;
+        let bytes = mapper.read_u8(table + offset + 1)? as usize;
+        if bytes < 2 || bytes > length - offset { return Err(RequestError::Protocol); }
+        if typ == 2 {
+            if bytes < 10 { return Err(RequestError::Protocol); }
+            if mapper.read_u8(table + offset + 2)? == 0 && mapper.read_u8(table + offset + 3)? as Word == irq {
+                if overridden { return Err(RequestError::Protocol); }
+                overridden = true;
+                route.number = mapper.read_u32(table + offset + 4)? as Word;
+                let flags = mapper.read_u8(table + offset + 8)? as u16
+                    | ((mapper.read_u8(table + offset + 9)? as u16) << 8);
+                if flags & !15 != 0 || flags & 3 == 2 || (flags >> 2) & 3 == 2 { return Err(RequestError::Protocol); }
+                route.low = flags & 3 == 3;
+                route.level = (flags >> 2) & 3 == 3;
+            }
+        }
+        offset += bytes;
+    }
+    Ok(route)
+}
+
 /// ACPI 2+ explicitly describes whether the legacy keyboard controller exists.
 /// Old/absent firmware has no declaration; retain the legacy PC probe there.
 pub fn has_i8042(rsdp: Word) -> Result<bool, RequestError> {

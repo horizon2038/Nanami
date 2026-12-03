@@ -23,7 +23,7 @@ use nun::{CapabilityDescriptor, CapabilityError, Word};
 
 pub const PROCESS_ROOT_SLOT_BASE: usize = 200;
 pub const MAX_IO_RANGES_PER_PROCESS: usize = 16;
-pub const MAX_IRQS_PER_PROCESS: usize = 8;
+pub const MAX_IRQS_PER_PROCESS: usize = nanami_uapi::os::IRQ_NOTIFICATION_COUNT;
 pub const A9N_CPU_COUNT_MAX: Word = 64;
 
 /// Diagnostic A/B switch only: keep Alpha and every spawned process on the BSP
@@ -34,7 +34,6 @@ pub const SAME_CORE_DIAGNOSTIC: bool = match option_env!("NANAMI_SAME_CORE_DIAGN
     None => false,
 };
 
-const INVALID_IRQ: Word = usize::MAX;
 const USER_PAGE_SIZE: usize = 4096;
 
 static mut ALPHA_VM_SPACE: BootstrapVmSpace = BootstrapVmSpace::new();
@@ -72,7 +71,6 @@ pub struct ProcessEntry {
     /// Alpha's private management root and its objects remain alive unchanged.
     pub capabilities_sealed: bool,
     pub irq_count: usize,
-    pub irq_numbers: [Word; MAX_IRQS_PER_PROCESS],
     pub io_range_count: usize,
     pub io_ranges: [IoPortRange; MAX_IO_RANGES_PER_PROCESS],
     pub next_frame_slot: usize,
@@ -100,16 +98,6 @@ impl ProcessEntry {
         self.irq_count > 0
     }
 
-    pub fn has_irq_number(&self, irq_number: Word) -> bool {
-        let mut i = 0usize;
-        while i < self.irq_count {
-            if self.irq_numbers[i] == irq_number {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
 }
 
 const PROCESS_ENTRY_HINTS: usize = 64;
@@ -259,7 +247,6 @@ impl ProcessManager {
             resource_quarantined: false,
             capabilities_sealed: false,
             irq_count: 0,
-            irq_numbers: [INVALID_IRQ; MAX_IRQS_PER_PROCESS],
             io_range_count: 0,
             io_ranges: [IoPortRange::EMPTY; MAX_IO_RANGES_PER_PROCESS],
             next_frame_slot: 0,
@@ -1137,7 +1124,6 @@ impl ProcessManager {
             resource_quarantined: false,
             capabilities_sealed: false,
             irq_count: 0,
-            irq_numbers: [INVALID_IRQ; MAX_IRQS_PER_PROCESS],
             io_range_count: 0,
             io_ranges: [IoPortRange::EMPTY; MAX_IO_RANGES_PER_PROCESS],
             next_frame_slot,
@@ -1449,57 +1435,20 @@ impl ProcessManager {
     pub fn assign_irq_to_pid(
         &mut self,
         pid: usize,
-        irq_number: Word,
-    ) -> Result<(), CapabilityError> {
-        if self.alpha_entry.used
-            && self.alpha_entry.pid != pid
-            && self.alpha_entry.has_irq_number(irq_number)
-        {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        for entry in self.entries.iter() {
-            if entry.used && entry.pid != pid && entry.has_irq_number(irq_number) {
-                return Err(CapabilityError::PermissionDenied);
-            }
-        }
-
+    ) -> Result<usize, CapabilityError> {
+        // Capabilities own the IRQ resources; Alpha only allocates badges.
         if let Some(entry) = self.entry_mut_by_pid(pid) {
-            if entry.has_irq_number(irq_number) {
-                return Ok(());
-            }
             if entry.irq_count >= MAX_IRQS_PER_PROCESS {
                 return Err(CapabilityError::PermissionDenied);
             }
             let slot = entry.irq_count;
-            entry.irq_numbers[slot] = irq_number;
             entry.irq_count += 1;
-            return Ok(());
+            return Ok(slot);
         }
 
         Err(CapabilityError::InvalidArgument)
     }
 
-    pub fn unassign_irq_from_pid(
-        &mut self,
-        pid: usize,
-        irq_number: Word,
-    ) -> Result<(), CapabilityError> {
-        if let Some(entry) = self.entry_mut_by_pid(pid) {
-            let mut j = 0usize;
-            while j < entry.irq_count {
-                if entry.irq_numbers[j] == irq_number {
-                    let last = entry.irq_count - 1;
-                    entry.irq_numbers[j] = entry.irq_numbers[last];
-                    entry.irq_numbers[last] = INVALID_IRQ;
-                    entry.irq_count -= 1;
-                    return Ok(());
-                }
-                j += 1;
-            }
-            return Err(CapabilityError::InvalidArgument);
-        }
-        Err(CapabilityError::InvalidArgument)
-    }
 
     pub fn add_io_range_to_pid(
         &mut self,

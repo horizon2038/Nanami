@@ -4,14 +4,29 @@
 extern crate alloc;
 
 mod alpha_booter;
+mod boot_display;
 #[allow(dead_code)] // Booter links only the shared launch/ELF/capability mechanisms.
 mod nanami_core;
 #[allow(dead_code)]
 mod nanami_utils;
 
-use nun::InitInfo;
+use nun::{AsCapabilityDescriptor, InitInfo, InitSlotOffset};
 
-nun::entry!(main);
+nun::arch_entry!(entry);
+
+fn entry(init_info: *const InitInfo) {
+    let init = unsafe { &*init_info };
+    let ipc = unsafe { init.ipc_buffer.as_mut() }.expect("initial IPC buffer is null");
+    nun::arch::ipc_buffer::early_configure_to_tls(
+        InitSlotOffset::ProcessControlBlock.as_descriptor(),
+        ipc,
+    )
+    .expect("initial IPC configuration failed");
+    boot_display::bootstrap::start(init).expect("boot display mapping failed");
+    crate::force_info!("[boot] Nanami entry; IPC buffer ready");
+    nun::entry_point::nun_logo();
+    main(init);
+}
 
 fn main(init_info: &InitInfo) {
     crate::force_info!(r#" _   _                             _ "#);

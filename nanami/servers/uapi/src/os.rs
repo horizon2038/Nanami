@@ -3,6 +3,33 @@ use crate::Word;
 pub const OS_PORT_SLOT2_DESCRIPTOR: Word = 0x0802_0000_0000_0000;
 
 pub const OS_REQUEST_IRQ_CONTROL: Word = 0x1001;
+/// arg3: CPU (0xff = caller's assigned CPU), Level bit 8, Low bit 9.
+/// Reply details: notification badge and encoded receiver (receive ID / target ID).
+pub const IRQ_CPU_AUTO: Word = 0xff;
+/// Opaque IRQ badges use a dedicated range, not GSI/vector or service work bits.
+pub const IRQ_NOTIFICATION_BASE_BIT: Word = 32;
+pub const IRQ_NOTIFICATION_COUNT: Word = 8;
+pub const IRQ_NOTIFICATION_MASK: Word = ((1 << IRQ_NOTIFICATION_COUNT) - 1) << IRQ_NOTIFICATION_BASE_BIT;
+pub const fn irq_notification_badge(ordinal: Word) -> Option<Word> {
+    if ordinal >= IRQ_NOTIFICATION_COUNT {
+        return None;
+    }
+    Some(1 << (IRQ_NOTIFICATION_BASE_BIT + ordinal))
+}
+pub const IRQ_LEVEL: Word = 1 << 8;
+pub const IRQ_LOW: Word = 1 << 9;
+
+/// User-space wire format; Alpha derives these fields from Platform conventions.
+pub fn encode_irq_receiver(receive_id: Word, target_id: Word) -> Option<Word> {
+    if receive_id > u32::MAX as Word || target_id > u32::MAX as Word {
+        return None;
+    }
+    Some(receive_id | (target_id << 32))
+}
+
+pub fn decode_irq_receiver(encoded: Word) -> (Word, Word) {
+    (encoded & u32::MAX as Word, encoded >> 32)
+}
 
 pub const OS_REQUEST_IO_PORT_CONTROL: Word = 0x1002;
 
@@ -255,3 +282,36 @@ pub const NANAMI_INFO_ARCHITECTURE_NAME: Word = 4;
 pub const NANAMI_INFO_PLATFORM_NAME: Word = 5;
 pub const NANAMI_INFO_KERNEL_VERSION: Word = 6;
 pub const NANAMI_INFO_OS_VERSION: Word = 7;
+
+#[cfg(test)]
+mod irq_tests {
+    use super::*;
+    #[test]
+    fn irq_badges_are_distinct_from_service_timer_and_network_notifications() {
+        let reserved = crate::service::SERVICE_WORK_NOTIFICATION
+            | crate::service::BINDING_NOTIFICATION | crate::service::SERVICE_RESOURCE_NOTIFICATION
+            | crate::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT
+            | crate::net::NET_NOTIFICATION_RX | crate::net::NET_NOTIFICATION_TX
+            | crate::input::INPUT_NOTIFICATION_IDENTIFIER
+            | crate::input::INPUT_DRIVER_NOTIFICATION_IDENTIFIER;
+        let mut combined = 0;
+        for ordinal in 0..IRQ_NOTIFICATION_COUNT {
+            let badge = irq_notification_badge(ordinal).unwrap();
+            assert!(badge.is_power_of_two());
+            assert_eq!(badge & (reserved | combined), 0);
+            combined |= badge;
+        }
+        assert_eq!(combined, IRQ_NOTIFICATION_MASK);
+        assert_eq!(irq_notification_badge(IRQ_NOTIFICATION_COUNT), None);
+        assert_eq!(irq_notification_badge(Word::MAX), None);
+    }
+
+    #[test]
+    fn irq_receiver_wire_format_preserves_both_kernel_results() {
+        for (receive, target) in [(0, 0), (0x71, 6), (255, 128), (u32::MAX as Word, u32::MAX as Word)] {
+            assert_eq!(decode_irq_receiver(encode_irq_receiver(receive, target).unwrap()), (receive, target));
+        }
+        assert_eq!(encode_irq_receiver(Word::MAX, 0), None);
+        assert_eq!(encode_irq_receiver(0, Word::MAX), None);
+    }
+}

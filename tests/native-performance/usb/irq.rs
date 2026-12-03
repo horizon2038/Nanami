@@ -15,12 +15,13 @@ pub enum RequestError {
     Transport,
 }
 pub mod device {
+    pub use nanami_uapi::device::IrqRoute;
     pub const DEVICE_MANAGER_REQUEST_USB_PCI_ROUTE: usize = 0xd006;
     pub const DEVICE_MANAGER_REQUEST_USB_IRQ_REPORT: usize = 0xd007;
     pub const ACPI_ROUTE_NOTIFICATION: usize = 1;
     #[derive(Clone, Copy)]
     pub struct UsbControllerResource {
-        pub irq: Option<usize>,
+        pub irq: Option<IrqRoute>,
     }
 }
 #[derive(Default)]
@@ -84,7 +85,7 @@ fn request(pid: Word, code: Word, index: Word, irq: Word) -> ipc::ServiceRequest
         identifier: pid,
         code,
         arg0: index,
-        arg1: irq,
+        arg1: if irq == 0 { 0 } else { IrqRoute::pci(irq).encode() },
     }
 }
 
@@ -114,7 +115,7 @@ fn routing_starts_asynchronously_once_and_publishes_result() {
         OS_RESPONSE_OK
     );
     assert!(routes.query(0, 8).unwrap());
-    assert_eq!(controllers[0].unwrap().irq, Some(19));
+    assert_eq!(controllers[0].unwrap().irq, Some(IrqRoute::pci(19)));
     assert_eq!(
         routes
             .handle(
@@ -136,7 +137,7 @@ fn routing_starts_asynchronously_once_and_publishes_result() {
             .0,
         OS_RESPONSE_INVALID_ARGUMENT
     );
-    assert_eq!(controllers[0].unwrap().irq, Some(19));
+    assert_eq!(controllers[0].unwrap().irq, Some(IrqRoute::pci(19)));
 }
 
 #[test]
@@ -161,7 +162,7 @@ fn only_selected_acpi_server_can_read_or_report_routes() {
 #[test]
 fn unsupported_irq_and_out_of_range_controller_do_not_change_resources() {
     let (mut routes, mut controllers) = setup();
-    for irq in [1, 15, 24, 255, usize::MAX] {
+    for irq in [usize::MAX] {
         assert_eq!(
             routes
                 .handle(
@@ -210,7 +211,7 @@ fn no_route_result_finishes_resolution_without_enabling_irq() {
 #[test]
 fn valid_firmware_line_or_missing_pin_or_acpi_does_not_wait() {
     let (mut routes, _) = setup();
-    routes.add(1, 0x1500, 1, Some(11));
+    routes.add(1, 0x1500, 1, Some(IrqRoute::pci(11)));
     routes.add(2, 0x1600, 0, None);
     routes.add(3, 0x1700, 5, None);
     for index in 1..4 {

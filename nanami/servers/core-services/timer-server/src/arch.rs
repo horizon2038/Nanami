@@ -10,6 +10,18 @@ mod imp;
 
 pub use imp::*;
 
+pub fn configure_receiver(timer: &mut PreparedTimer, receiver: &nanami_runtime::InterruptReceiver) -> Result<(), nanami_runtime::RequestError> {
+    #[cfg(all(target_arch = "x86_64", feature = "hpet"))]
+    { return timer.configure_receiver(receiver); }
+    #[cfg(not(all(target_arch = "x86_64", feature = "hpet")))]
+    { let _ = (timer, receiver); Ok(()) }
+}
+
+pub fn stop_on_failure() {
+    #[cfg(all(target_arch = "x86_64", feature = "hpet"))]
+    imp::stop_on_failure();
+}
+
 pub fn counter_source(
     timer: &PreparedTimer,
     kind: nanami_runtime::Word,

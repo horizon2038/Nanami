@@ -6,15 +6,17 @@ use core::{
 };
 use nanami_runtime::RequestError;
 
-pub const COUNT: usize = 128;
+pub const COUNT: usize = 1024;
 pub const BUFFER: usize = 2048;
 pub const DESCRIPTOR_BYTES: usize = 16;
 pub const RING_BYTES: usize = COUNT * DESCRIPTOR_BYTES;
-pub const TX_OFFSET: usize = 4096;
-pub const RX_BUFFERS: usize = 8192;
+pub const TX_OFFSET: usize = (RING_BYTES + 4095) & !4095;
+pub const RX_BUFFERS: usize = (TX_OFFSET + RING_BYTES + 4095) & !4095;
 pub const TX_BUFFERS: usize = RX_BUFFERS + COUNT * BUFFER;
 pub const DMA_BYTES: usize = TX_BUFFERS + COUNT * BUFFER;
 pub const MAX_FRAME: usize = 1536;
+const _: () = assert!(COUNT % 8 == 0 && COUNT <= 4096 && RING_BYTES % 128 == 0);
+const _: () = assert!(TX_OFFSET >= RING_BYTES && RX_BUFFERS >= TX_OFFSET + RING_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -102,6 +104,51 @@ impl Rings {
         destination: usize,
         capacity: usize,
     ) -> usize {
+        let (bytes, recycled) = self.receive_inner(destination, capacity);
+        self.publish_rx(regs, recycled);
+        bytes
+    }
+
+    pub unsafe fn receive_batch(
+        &mut self,
+        regs: &mut impl Registers,
+        destination: usize,
+        slots: usize,
+        stride: usize,
+    ) -> usize {
+        let mut count = 0;
+        let mut last = None;
+        while count < slots {
+            let record = destination + count * stride;
+            let (bytes, recycled) = self.receive_inner(record + 4, MAX_FRAME);
+            if recycled.is_some() {
+                last = recycled;
+            }
+            if bytes == 0 {
+                break;
+            }
+            ptr::write_unaligned(record as *mut u32, (bytes as u32).to_le());
+            count += 1;
+        }
+        self.publish_rx(regs, last);
+        count
+    }
+
+    fn publish_rx(&self, regs: &mut impl Registers, recycled: Option<usize>) {
+        if let Some(index) = recycled {
+            // All restored descriptors/copies precede ownership return. Even
+            // an all-malformed batch must publish the recycled descriptors.
+            fence(Ordering::Release);
+            regs.write(RX_BASE + TAIL, index as u32);
+        }
+    }
+
+    unsafe fn receive_inner(
+        &mut self,
+        destination: usize,
+        capacity: usize,
+    ) -> (usize, Option<usize>) {
+        let mut recycled = None;
         // Bound work even when a malformed/oversize burst fills the entire ring.
         for _ in 0..COUNT {
             let index = self.rx_next;
@@ -109,7 +156,7 @@ impl Rings {
             let status_offset = if self.advanced { 8 } else { 12 };
             let status = ptr::read_volatile(descriptor.cast::<u8>().add(status_offset));
             if status & DONE == 0 {
-                return 0;
+                return (0, recycled);
             }
             fence(Ordering::Acquire);
             let (length, errors) = if self.advanced {
@@ -147,14 +194,13 @@ impl Rings {
                     ..Descriptor::default()
                 },
             );
-            fence(Ordering::Release);
-            regs.write(RX_BASE + TAIL, index as u32);
+            recycled = Some(index);
             self.rx_next = (index + 1) % COUNT;
             if copied != 0 {
-                return copied;
+                return (copied, recycled);
             }
         }
-        0
+        (0, recycled)
     }
 
     pub fn reclaim_tx(&mut self) {
@@ -211,6 +257,52 @@ impl Rings {
         source: usize,
         length: usize,
     ) -> Result<usize, RequestError> {
+        let bytes = self.enqueue(physical, source, length)?;
+        self.publish_tx(regs);
+        Ok(bytes)
+    }
+
+    pub unsafe fn send_batch(
+        &mut self,
+        regs: &mut impl Registers,
+        physical: u64,
+        source: usize,
+        lengths: &[usize],
+        stride: usize,
+    ) -> (usize, usize) {
+        let mut accepted = 0;
+        let mut status = nanami_runtime::OS_RESPONSE_OK;
+        for (i, length) in lengths.iter().enumerate() {
+            match self.enqueue(physical, source + i * stride + 4, *length) {
+                Ok(_) => accepted += 1,
+                Err(RequestError::Status(error)) => {
+                    status = error;
+                    break;
+                }
+                Err(_) => {
+                    status = nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION;
+                    break;
+                }
+            }
+        }
+        if accepted != 0 {
+            self.publish_tx(regs);
+        }
+        (accepted, status)
+    }
+
+    fn publish_tx(&self, regs: &mut impl Registers) {
+        // Also publish a partial accepted prefix before returning backpressure.
+        fence(Ordering::Release);
+        regs.write(TX_BASE + TAIL, self.tx_next as u32);
+    }
+
+    unsafe fn enqueue(
+        &mut self,
+        physical: u64,
+        source: usize,
+        length: usize,
+    ) -> Result<usize, RequestError> {
         if !(14..=MAX_FRAME).contains(&length) {
             return Err(RequestError::InvalidArgument);
         }
@@ -256,10 +348,8 @@ impl Rings {
                 },
             );
         }
-        fence(Ordering::Release);
         self.tx_used += 1;
         self.tx_next = (self.tx_next + 1) % COUNT;
-        regs.write(TX_BASE + TAIL, self.tx_next as u32);
         Ok(length)
     }
 }

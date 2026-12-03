@@ -779,8 +779,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         nanami_runtime::print!(", pin=");
         nanami_runtime::print!("{}", found.irq_pin as usize);
         nanami_runtime::print!(")\n");
-        match nanami_runtime::request_irq(irq_number, SLOT_NOTIFICATION, SLOT_INTERRUPT) {
-            Ok(()) => {
+        match nanami_runtime::request_irq_route(nanami_client::device::IrqRoute::pci(irq_number), None, SLOT_NOTIFICATION, SLOT_INTERRUPT) {
+            Ok(_) => {
                 irq_enabled = true;
                 nanami_runtime::print!("[virtio-net] irq granted\n");
                 match nanami_runtime::ipc::bind_current_thread_notification(notif_desc) {

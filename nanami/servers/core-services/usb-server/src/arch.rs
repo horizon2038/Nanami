@@ -4,7 +4,7 @@
 pub struct ControllerResource {
     pub mmio: usize,
     pub bytes: usize,
-    pub irq: Option<usize>,
+    pub irq: Option<nanami_client::device::IrqRoute>,
 }
 
 #[cfg(not(target_arch = "x86_64"))]

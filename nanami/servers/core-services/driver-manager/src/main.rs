@@ -96,7 +96,7 @@ fn handle_request(request: ServiceRequest, state: &mut DriverState) -> (Word, Wo
                     state.usb_controllers[request.arg0]
                         .unwrap()
                         .irq
-                        .unwrap_or(0),
+                        .map_or(0, nanami_client::device::IrqRoute::encode),
                 ),
                 Err(error) => {
                     nanami_runtime::println!(
@@ -120,6 +120,12 @@ fn handle_request(request: ServiceRequest, state: &mut DriverState) -> (Word, Wo
                 Err(()) => (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0),
             }
         }
+        nanami_client::device::DEVICE_MANAGER_REQUEST_ISA_IRQ_ROUTE => {
+            match arch::isa_irq_route(request.arg0) {
+                Ok(route) => (nanami_runtime::OS_RESPONSE_OK, route.number, route.flags()),
+                Err(_) => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+            }
+        }
         nanami_client::device::DEVICE_MANAGER_REQUEST_USB_CONTROLLER => {
             if state.usb_pid == 0 || request.identifier != state.usb_pid {
                 (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0)
@@ -128,7 +134,8 @@ fn handle_request(request: ServiceRequest, state: &mut DriverState) -> (Word, Wo
                 (
                     nanami_runtime::OS_RESPONSE_OK,
                     resource.physical,
-                    resource.bytes | resource.irq.unwrap_or(0),
+                    resource.bytes.trailing_zeros() as Word
+                        | (resource.irq.map_or(0, nanami_client::device::IrqRoute::encode) << 5),
                 )
             } else {
                 (nanami_runtime::OS_RESPONSE_OK, 0, 0)

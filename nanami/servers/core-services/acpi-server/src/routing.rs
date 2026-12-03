@@ -42,14 +42,8 @@ pub struct Route {
     pub low: bool,
 }
 impl Route {
-    pub fn supported_irq(self) -> Result<usize, Error> {
-        // A9N's current IO-APIC API provides these attributes for GSI16..23.
-        // Other routes require an explicit kernel routing API, not MMIO hacks.
-        if self.level && self.low && (16..=23).contains(&self.gsi) {
-            Ok(self.gsi as usize)
-        } else {
-            Err(Error::Unsupported)
-        }
+    pub fn supported_irq(self) -> Result<nanami_client::device::IrqRoute, Error> {
+        Ok(nanami_client::device::IrqRoute { number: self.gsi as usize, level: self.level, low: self.low })
     }
 }
 
@@ -197,6 +191,11 @@ impl<H: Handler> Routing<H> {
             }
             _ => return Err(Error::Malformed),
         };
+        // A disabled link's _CRS is not a live route (it may contain IRQ 0).
+        // Do not program _SRS or turn its placeholder into a GSI assignment.
+        if self.number(&source, "_STA", 0x0f)? & 3 != 3 {
+            return Err(Error::NoRoute);
+        }
         let current = self.value(&source, "_CRS")?.ok_or(Error::NoRoute)?;
         let Object::Buffer(bytes) = &*current else {
             return Err(Error::Malformed);

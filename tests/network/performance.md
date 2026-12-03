@@ -1,5 +1,298 @@
 # HTTP throughput follow-up
 
+## Asynchronous packet queues / ACK piggyback / ingress credit (2026-11-14)
+
+The requested **100,000 HTTP requests/s target remains unmet**. These are
+software-emulated QEMU results, not physical I211 throughput. The change is
+entirely in userspace; Kernel/HAL, memory attributes, NIC PHY initialization
+and interrupt moderation are unchanged. The previous and candidate images
+contain the identical Kernel ELF hash recorded below.
+
+The next profile of the earlier batched implementation recorded 347 network
+service requests but 2,596 NIC send and 2,423 NIC receive RPCs during a
+10,000-request diagnostic. The candidate removes these packet-data RPCs:
+
+- Negotiate two coherent CPU SPSC packet queues with the Intel provider.
+  Each direction has 128 fixed slots; 32-bit wrapping producer/consumer indices
+  live on separate cache lines. Release publication/acquire consumption,
+  checked lengths/spans, exact prefix reclamation and immutable ownership
+  prevent reuse before the other endpoint has finished. The shared mapping
+  grows from 128 KiB to 1 MiB; private pinned DMA sizes remain unchanged.
+- Transfer ownership with notifications, not reply/wait IPCs. A full DMA ring
+  retains software TX and arms a 1-ms retry. A full shared RX queue retains
+  DMA completions. Partial consumers always return credit notifications;
+  outstanding suffixes are re-notified. Up to 128 contiguous packets share
+  one RX/TX tail update. Hardware rearm is gated by the owned-IRQ/maintenance
+  badge mask; combined badges and physical-GSI/software-bit overlap are
+  handled conservatively rather than treating a software bit as exclusive.
+- Keep legacy packet RPCs for unnegotiated providers/virtio. Negotiation is
+  versioned, SHM-owner-only and idempotent, and forbids mixed scalar data I/O
+  afterwards. Software TX purge and RX discard have synchronous reload,
+  port-change and link-down boundaries. Uncertain progress is fail-stop.
+- Piggyback one in-order data ACK on an application response, following
+  [RFC 9293 section 3.8.6.3](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.3).
+  The <=40-ms service timer independently flushes pending ACKs. Every second
+  segment, duplicates/out-of-order data, gap fills, FIN and zero-window events
+  retain immediate ACKs. No timer means immediate ACKs. Failed submissions
+  retain pending state; successful piggyback/reset clears it.
+- Reserve control-response capacity **before dequeuing RX**. Code review found
+  that consuming SYNs with a full retained TX queue could ignore SYN-ACK
+  backpressure and rely on client retransmission. The earlier candidate's
+  100,000-request capture had 22 repeated SYNs and a 5.6-second handshake tail,
+  consistent with that failure path, despite zero failed requests. The final
+  candidate stops at the unconsumed RX prefix until TX credit returns.
+
+### Repeated uninstrumented comparison
+
+Same four-CPU QEMU/igb/disconnected e1000e/delayed-link setup, SLIRP workaround,
+363-byte body, **no Keep-Alive**, and captured packets as in the previous stage.
+Fresh VMs run sequentially; no builds run during the paired timings.
+
+| Sample | Requests | Concurrency | RPS | Failed | Longest request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Earlier final batched image | 100,000 | 100 | 5,867.33 | 0 | 148 ms |
+| Asynchronous + ACK + credit, first long run | 100,000 | 100 | 8,247.10 | 0 | 74 ms |
+| Paired control, earlier batched image | 100,000 | 100 | 6,496.11 | 0 | 43 ms |
+| Paired candidate, asynchronous + ACK + credit | 100,000 | 100 | 9,025.79 | 0 | 48 ms |
+| Candidate, higher concurrency | 10,000 | 1,000 | 6,487.85 | 0 | 1,110 ms |
+
+The new paired sample improves throughput by about 39%; the 8,247/9,026
+variation is retained, not replaced by the best score. The two concurrency-100
+candidate captures have zero repeated SYN/first-GET packets and zero QEMU
+RX-exhaustion trace events. The paired candidate's first handshake maximum
+is 9.9 ms and first-request-to-response maximum 13.9 ms. These are capture
+spans, not full ApacheBench latency. The concurrency-1000 sample used explicit
+pre/post diagnostics (an extra process changes placement) and has zero guest
+SYN/GET repeats/exhaustion events; its longer host-side latency is not erased
+by the concurrency-100 results. No hardware or 100k-RPS acceptance is claimed.
+
+A separate one-CPU topology diagnostic completes 10,000 requests at concurrency
+100, 7,458 RPS and zero failures. It does not outperform the four-CPU candidate
+and does not establish a Kernel/IPI defect. No affinity pinning or scheduler
+policy change follows from this sample (`http-async-credit-one-core.log`).
+
+Validation: 189 selected production-code tests pass in Release and ASan, plus
+four pcap tests. Concurrent host endpoints transfer 100,000 packets with full,
+wraparound, prefix and malformed-metadata cases. A TSan build was attempted,
+but its executable faults before even `--list`; no TSan validation is claimed.
+ARM net-server/http-server compile and link; ARM is compile-only coverage.
+QEMU passes manual settings while DHCP is disconnected, save-only drafts,
+reload/cold-reboot persistence/DHCP restoration, IRQ-shared e1000e timer mode,
+1-CPU virtio, and byte-exact approximately 209-KiB serving on port 8080.
+The first IRQ-shared runner was interrupted after an interleaved serial word
+prevented its readiness match; the retry accepts the explicit IRQ-denied
+timer-fallback diagnostic and completes. Neither the failure nor retry is a
+throughput comparison.
+An earlier async prototype also failed configuration bootstrap because its
+new doorbell occupied the settings VFS slot. The final implementation uses a
+separate slot 25, with an explicit regression assertion and the cold-persistence
+test above; that failed prototype is not included as a throughput sample.
+
+Candidate image: `out/hardware/http-async-credit.img`. The previous
+`http-perf.img` remains untouched for comparison. Logs are
+`out/hardware/http-async-paired-{before,after}.log`,
+`http-async-credit-long-c100.log`, `http-async-credit-c1000.log`,
+`http-async-credit-{management,shared-intx-retry,virtio,file}.log`,
+`http-async-credit-{native,asan,arm,tsan,tsan-startup}.log`.
+
+```sh
+python3 tests/network/qemu-http.py --image out/hardware/http-async-credit.img \
+  --nic igb --spare-nic e1000e --late-link --fix-slirp-backlog \
+  --trace-rx-overrun -n 100000 -c 100
+```
+
+## Batched pipeline / RX capacity / doorbells (2026-11-14)
+
+The current target is **100,000 requests/s on the physical system**, not an
+assumed result. Kernel/HAL changes are not part of this implementation. The
+earlier IPI attribution was not established and was withdrawn. Baseline and
+optimized images contain the same Kernel ELF SHA-256:
+`a55efe9deec45ea4f38d4e2aacbca4e81fcd2efdab059134217539bf9007a9b7`.
+
+### Evidence and implementation
+
+Opt-in profiling observed 32,902 NIC send IPCs at a snapshot with 8,192
+network-service requests. HTTP was mostly inside network exchange IPC;
+parsing/copying alone was not the main cost. Measurements are inclusive local
+counter ticks, including IPC descheduling, never cross-core timestamp differences.
+Instrumented runs are separate from uninstrumented throughput measurements.
+
+After batching, packet timing located long waits in SYN-to-SYN-ACK, not GET
+processing. The 128-entry ring diagnostic recorded **68** QEMU
+`e1000e_rx_not_written_to_guest` events and approximately 5.9-second handshake
+tails despite MPC=0. QEMU's [igb receive code](https://github.com/qemu/qemu/blob/master/hw/net/igb_core.c)
+raises RXO and skips DMA on RX-descriptor exhaustion without updating MPC on
+that path. MPC=0 cannot exclude loss in this emulator. With 1,024 descriptors,
+the corresponding trace count and repeated SYN count were **0**, and maximum
+handshake time was approximately 9 ms in that sample. This identifies an
+emulated RX-capacity problem, not a hardware result.
+
+- Negotiated TCP batches carry at most 32 independent sends/receives per IPC.
+  Each send reports its own status/prefix; reads continue during another peer's
+  backpressure. All bounds, disjoint regions and metadata are checked/snapshotted
+  before I/O. Unknown RPC progress is fail-stop, not replayed. Older providers
+  retain scalar exchange or SEND/RECV paths.
+- HTTP stages response chunks and commits cursors only after confirmed results.
+  Round-robin budgets, fragmented/pipelined GET/HEAD, half-close, full-table
+  filtering and EOF-after-FIN remain supported. A host test serves 100 streams
+  in five batch IPCs versus 101 scalar exchange IPCs; this is not an RPS claim.
+- RX-generated ACKs and batched response segments use a bounded 32-frame SHM
+  queue. Only a confirmed DMA prefix is removed; backpressure retains its tail
+  with one 1-ms retry wakeup. Reload/port change/link-down discard queued frames.
+  Uncertain transport state remains poisoned across reconfiguration. Ordinary
+  scalar SEND retains immediate DMA-acceptance semantics.
+- Intel rings grow from 128 to 1,024 descriptors, with derived, disjoint aligned
+  offsets. Pinned DMA grows from 532,480 to 4,227,072 bytes per physical port,
+  before allocator overhead. [I211 datasheet 333017](https://cdrdv2-public.intel.com/333017/333017%20-%20I211_Datasheet_v_3_4.pdf)
+  sections 8.9.6/8.11.12 permit the chosen 16-KiB, 128-byte-multiple rings; these
+  are also below Intel's [e1000e driver bounds](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/intel/e1000e/e1000.h).
+  Family-specific initialization, coherence and memory attributes are unchanged.
+- TX publishes an accepted batch prefix with one tail write, including partial
+  backpressure. RX returns all recycled descriptors with one tail write, even
+  short/all-malformed batches. Release/acquire ordering and per-descriptor
+  completions remain; isolated DHCP packets never wait to fill a batch.
+
+### Uninstrumented end-to-end measurements
+
+Same host, QEMU x86_64 software emulation, four CPUs, `igb` with an earlier
+disconnected `e1000e`, delayed carrier, 363-byte HTML, **no Keep-Alive**, same
+Darwin `--fix-slirp-backlog`. Fresh VMs ran sequentially. Individual samples
+are not confidence intervals or physical throughput claims.
+
+| Image | Requests | Concurrency | RPS | Failed |
+| --- | ---: | ---: | ---: | ---: |
+| Committed baseline | 10,000 | 100 | 1,418.12 | 0 |
+| Scalar exchange | 10,000 | 100 | 1,473.57 | 0 |
+| Also RX-generated TX batching | 10,000 | 100 | 1,686.89 | 0 |
+| TCP batches, still 128-entry rings (long SYN retry tail) | 10,000 | 100 | 1,273.49 | 0 |
+| Full batching, 1,024-entry rings, batched doorbells | 10,000 | 100 | 5,813.85 | 0 |
+| Same optimized image, longer run | 100,000 | 100 | 5,952.82 | 0 |
+| Same optimized image, high concurrency | 10,000 | 1,000 | 3,385.61 | 0 |
+| Final rebuild, including offline/reload safety checks | 100,000 | 100 | 5,867.33 | 0 |
+
+The ring-size diagnostic runs used `--diagnostics --trace-rx-overrun`; the extra
+diagnostic process changes process placement, so their approximately 1,377/4,588
+RPS are not isolated component speedups versus the table. The concurrency-1000
+row also used post-timing snapshots/overrun tracing and had zero exhaustion
+events. Do not substitute its concurrency-100 score for that workload.
+The original 5,000-RPS threshold is exceeded at concurrency 100, but **100,000
+RPS has not been demonstrated**, nor has the physical I211 50-RPS symptom been
+verified with the new image.
+
+The byte-exact approximately 209-KiB file on port 8080 completed 100/100 at
+concurrency 10 with zero failures (129 RPS). Separate 1-CPU virtio and four-CPU
+e1000e runs each completed 10,000/10,000 at concurrency 100, zero failures.
+These are compatibility checks, not matched igb performance comparisons.
+
+Validation: 171 production-code host tests pass in Release and with
+AddressSanitizer; all four pcap-summary tests pass. The final image also passes
+manual IP configuration with the DHCP LAN disconnected, saved draft/reload,
+cold-reboot persistence, restoration to DHCP, and HTTP on port 8080. The latter
+checks include byte equality, fragmented headers, pipelined GET/HEAD and invalid
+request framing. The x86_64 image builds, and AArch64 net-server/http-server
+builds provide compile-only coverage.
+
+Logs: `out/hardware/http-doorbell-*.log`, `http-fullbatch-ring128-trace.log`,
+`http-ring1024-diagnostic-c100.log`, `http-final-long-c100.log`,
+`http-final-config.log`. Final rebuild: `out/hardware/http-perf.img`.
+The old scalar-exchange image is preserved as `http-exchange-before-batch.img`;
+the committed baseline remains `network-updated.img` in the same directory.
+
+```sh
+python3 tests/network/qemu-http.py --image out/hardware/http-perf.img \
+  --nic igb --spare-nic e1000e --late-link --fix-slirp-backlog -n 100000 -c 100
+# Diagnostic snapshots / emulator trace, separate from ordinary throughput runs.
+python3 tests/network/qemu-http.py --image out/hardware/http-perf.img \
+  --nic igb --spare-nic e1000e --late-link --fix-slirp-backlog \
+  --diagnostics --trace-rx-overrun -n 10000 -c 1000
+python3 tests/network/pcap-summary.py /path/to/net.pcap
+```
+
+On hardware, `net-control report` records software submissions, RX-overrun IRQ
+events, DMA state and MAC deltas without reconfiguration. MAC deltas clear on
+read; coalesced overrun IRQs are not exact dropped-packet counts. Build with
+`NANAMI_NET_PROFILE=1` only for local-counter profiling; normal builds perform
+no profile clock reads/updates. The pcap summary times each flow's first request,
+not all Keep-Alive requests or RPS. Earlier sections below are historical stages.
+
+## Full-duplex IPC follow-up (2026-11-14)
+
+The physical-machine acceptance workload is a 363-byte response with no
+Keep-Alive. Supplied I211 measurements stay near 50--51 RPS at concurrency
+10, 100 and 1000; mean processing latency grows roughly with concurrency.
+That pattern indicates a serialized bottleneck, but does not by itself locate
+it in the HTTP server, network stack, NIC or Kernel.
+
+This follow-up indexes EOF delivery, avoids irrelevant ACK-only application
+notifications, parses complete HTTP headers without retaining a request copy,
+and adds a negotiated TCP send/receive exchange. A production-reactor host test
+delivers 100 independent requests in 101 exchange IPCs (initial receive plus
+one send/receive per response). This is an IPC count, not a throughput claim.
+Partial writes, ownership, bounds, independent RX during TX backpressure,
+half-close, pipelining, full response tables and uncertain RPC progress are
+covered by tests. The Kernel, NIC configuration, response bytes and wire ACK
+policy are unchanged.
+
+Sequential, fresh-VM samples on the same host, QEMU x86_64 software emulation,
+4 CPUs, `igb` with an earlier disconnected `e1000e` and delayed carrier:
+
+| Image | Requests | Concurrency | Keep-Alive | RPS | Failed |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Committed baseline | 10,000 | 16 | No | 1,481.86 | 0 |
+| Exchange | 10,000 | 16 | No | 1,570.08 | 0 |
+| Committed baseline | 10,000 | 100 | No | 1,418.12 | 0 |
+| Exchange | 10,000 | 100 | No | 1,473.57 | 0 |
+| Exchange, high-concurrency stress | 10,000 | 1000 | No | 151.73 | 0 |
+| Committed baseline | 10,000 | 16 | Yes | 2,770.84 | 0 |
+| Exchange | 10,000 | 100 | Yes | 2,869.28 | 0 |
+
+The last two rows have **different concurrency** and are not a paired speedup
+comparison. Keep-Alive numbers are not substitutes for the acceptance workload.
+The small no-Keep-Alive differences are single-sample results and may contain
+host/emulation variance. **5,000 RPS has not been demonstrated.** Neither the
+physical 50-RPS bottleneck nor its resolution has been reproduced/verified by
+these virtual measurements. Logs are `out/hardware/http-perf-baseline-*.log`
+and `out/hardware/http-perf-exchange-*.log`; baseline image
+`out/hardware/network-updated.img` is preserved. The test image is
+`out/hardware/http-perf.img`.
+
+The concurrency-1000 run completed, but its long tail reached 65.9 seconds;
+it must not be represented by the concurrency-100 score. Capture inspection
+while it was running found repeated inbound SYN/data frames. That is evidence
+of retransmission activity, not proof of whether the loss occurred in the
+guest ring, guest protocol processing, SLIRP or host forwarding. This stack
+still lacks outgoing TCP retransmission timers. The stress result is not
+accepted as a performance success.
+The preserved baseline also failed this stress workload: ApacheBench aborted
+with a connection reset after 9,993 of 10,000 requests (74.6-second wall time).
+It produced no completed benchmark RPS report; this is not a zero-failure
+baseline sample. Its log is `out/hardware/http-perf-baseline-long-c1000.log`.
+
+Validation: 127 production-code host tests pass in Release and with
+AddressSanitizer. QEMU also passes byte-exact serving of the approximately
+209-KiB `/bin/shell` file on port 8080 (100 requests, concurrency 10), and
+1-CPU virtio regression coverage (1,000 requests, concurrency 100), both with
+zero ApacheBench failures. These cover compatibility/correctness rather than
+the physical throughput target. x86_64 services/image and AArch64 net-server
+and http-server build; AArch64 is compile-only coverage.
+
+The preliminary IPI attribution was not established and was withdrawn. No APIC
+attributes, MTRRs, PAT settings or Kernel code changed. See the newer
+packet/counter-based investigation above.
+
+Reproduce the no-Keep-Alive comparison with each preserved image:
+
+```sh
+python3 tests/network/qemu-http.py \
+  --image out/hardware/http-perf.img --nic igb --spare-nic e1000e \
+  --late-link --fix-slirp-backlog -n 10000 -c 100
+```
+
+`--fix-slirp-backlog` is the same Darwin-only harness workaround for baseline
+and modified images, not a guest optimization. Tests verify actual DHCP wire
+format and HTTP file bytes, split headers, pipelined GET/HEAD and invalid body
+framing before starting ApacheBench.
+
 ## Static settings / file-backed HTTP follow-up (2026-11-14)
 
 See [IPv4 configuration and HTTP serving](../../nanami/docs/network.md) for

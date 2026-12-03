@@ -134,7 +134,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let net_desc = nanami_runtime::ipc::process_slot_descriptor(NET_SLOT);
     let timer_desc = connect_timer_service();
-    wait_network_service(timer_desc);
+    let network_pid = wait_network_service(timer_desc);
 
     let self_pid = match nanami_runtime::get_self_pid() {
         Ok(pid) => pid,
@@ -199,6 +199,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     run_http_reactor(
         net_desc,
+        network_pid,
         timer_desc,
         rx_notification,
         shm_vaddr,
@@ -207,13 +208,16 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     )
 }
 
-fn wait_network_service(timer_desc: Option<Word>) {
+fn wait_network_service(timer_desc: Option<Word>) -> Word {
     let mut retry = 0usize;
     loop {
-        match nanami_client::registry::connect_network_service(NET_SLOT) {
-            Ok(()) => {
+        match nanami_client::registry::connect_service_with_pid(
+            nanami_client::registry::NETWORK_SERVICE,
+            NET_SLOT,
+        ) {
+            Ok(pid) => {
                 nanami_runtime::print!("[http-server] connected network-service\n");
-                return;
+                return pid;
             }
             Err(e) => {
                 if retry % 1024 == 0 {
@@ -338,13 +342,6 @@ fn request_path<'a>(req: &'a [u8]) -> Option<&'a [u8]> {
         i += 1;
     }
     None
-}
-
-fn should_keep_alive(req: &[u8]) -> bool {
-    framing::request(req)
-        .ok()
-        .flatten()
-        .is_some_and(|request| request.keep_alive)
 }
 
 fn select_response_kind(req: &[u8]) -> ResponseKind {

@@ -274,5 +274,5 @@ fn pci_bridge_swizzling_uses_each_child_slot_and_supports_nonzero_root_buses() {
         Some(17)
     );
     assert_eq!(routing::resolve(leaf, 0, |_| None, |_, _| Some(19)), None);
-    assert_eq!(routing::resolve(leaf, 1, |_| None, |_, _| None), None);
+    assert_eq!(routing::resolve::<usize>(leaf, 1, |_| None, |_, _| None), None);
 }

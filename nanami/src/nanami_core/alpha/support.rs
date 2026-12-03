@@ -112,25 +112,21 @@ pub(super) fn min_usize(a: usize, b: usize) -> usize {
 }
 
 pub(super) fn select_irq_notification_alias_slot(
-    irq_number: usize,
+    ordinal: usize,
     notification_slot: usize,
     interrupt_slot: usize,
 ) -> usize {
     let mut slot =
-        PROCESS_IRQ_NOTIFICATION_ALIAS_MIN + (irq_number % PROCESS_IRQ_NOTIFICATION_ALIAS_COUNT);
+        PROCESS_IRQ_NOTIFICATION_ALIAS_MIN + (ordinal % PROCESS_IRQ_NOTIFICATION_ALIAS_COUNT);
     if slot == notification_slot || slot == interrupt_slot {
         slot = PROCESS_IRQ_NOTIFICATION_ALIAS_MIN
-            + ((irq_number + 1) % PROCESS_IRQ_NOTIFICATION_ALIAS_COUNT);
+            + ((ordinal + 1) % PROCESS_IRQ_NOTIFICATION_ALIAS_COUNT);
     }
     slot
 }
 
-pub(super) fn irq_notification_identifier(irq_number: usize) -> Result<usize, CapabilityError> {
-    let bits = usize::BITS as usize;
-    if irq_number >= bits {
-        return Err(CapabilityError::InvalidArgument);
-    }
-    Ok(1usize << irq_number)
+pub(super) fn irq_notification_identifier(ordinal: usize) -> Result<usize, CapabilityError> {
+    nanami_uapi::os::irq_notification_badge(ordinal).ok_or(CapabilityError::InvalidArgument)
 }
 
 pub(super) fn map_request_result_to_status(result: Result<(), CapabilityError>) -> (usize, usize) {
@@ -143,6 +139,7 @@ pub(super) fn map_request_result_to_status(result: Result<(), CapabilityError>) 
         Err(CapabilityError::InvalidDepth) => (OS_RESPONSE_INVALID_ARGUMENT, 0),
         Err(CapabilityError::Fatal) => (OS_RESPONSE_FATAL, 0),
         Err(CapabilityError::DebugUnimplemented) => (OS_RESPONSE_FATAL, 0),
+        Err(CapabilityError::TryAgain) => (OS_RESPONSE_INVALID_ARGUMENT, 0),
     }
 }
 

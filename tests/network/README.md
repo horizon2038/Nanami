@@ -3,6 +3,36 @@
 The subsequent TX queue, RX batch and TCP lookup changes are documented in
 [HTTP throughput follow-up](performance.md).
 
+The current batch/doorbell optimization and its measured limits are documented
+there. Build `NANAMI_NET_PROFILE=1` only for diagnostic local-counter totals;
+normal builds have no profiling clock reads/updates. `net-control report` logs
+software submissions, DMA/MAC state and RX-overrun events without changing
+configuration. `qemu-http.py --diagnostics --trace-rx-overrun` captures snapshots
+outside benchmark timing and QEMU RX-descriptor-exhaustion events. The diagnostic
+command requires a current image. Use separate uninstrumented performance runs.
+`python3 tests/network/pcap-summary.py /path/to/net.pcap` distinguishes first
+handshake/request timing and repeated SYN/GET packets, not RPS. Its standalone
+tests run with `python3 tests/network/test-pcap-summary.py`.
+
+Successful QEMU HTTP runs now remove their large temporary pcaps, screenshots,
+firmware variable copies and writable disk overlays after checks complete.
+Text logs remain. Add `--keep-artifacts` only when a capture is needed for
+analysis, and remove it after summarizing the evidence. Failed runs retain
+artifacts for debugging. Keep only the baseline and current candidate images;
+do not accumulate one full image/rootfs per tuning experiment.
+
+Negotiated CPU packet queues also have standalone concurrency/ownership tests:
+
+```sh
+cargo test --locked --release --manifest-path tests/native-performance/Cargo.toml \
+  --test packet-ring --test backend-tx --test network --test intel-net
+```
+
+These exercise counter wrap, full queues, exact partial prefixes, malformed
+metadata, consumer credit, purge boundaries, and delayed ACK piggyback/timer
+fallback. The queue test transfers 100,000 packets between concurrent host
+threads; it is a correctness test, not an HTTP throughput result.
+
 ## IPv4 settings and file-backed HTTP (2026-11-14)
 
 Current commands and persistence semantics are described in

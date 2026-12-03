@@ -9,6 +9,11 @@ pub use usb::prepare as prepare_usb_controller;
 const SLOT_PCI_SERVICE: Word = 16;
 const SLOT_PS2_PROBE: Word = 17;
 
+pub fn isa_irq_route(irq: Word) -> Result<nanami_client::device::IrqRoute, RequestError> {
+    let (rsdp, _) = nanami_runtime::request_driver_platform_info(nanami_runtime::DRIVER_PLATFORM_INFO_RSDP_ADDRESS)?;
+    acpi::isa_irq_route(rsdp, irq)
+}
+
 pub fn initialize() -> Result<(), RequestError> {
     let pid = nanami_runtime::request_process_spawn("./bin/pci-server")?;
     nanami_runtime::println!("[driver-manager] spawned ./bin/pci-server pid={}", pid);

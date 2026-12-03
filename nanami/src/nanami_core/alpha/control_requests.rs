@@ -90,111 +90,86 @@ impl Alpha {
     pub(super) fn handle_irq_control_request(
         &mut self,
         request: OsRequestEvent,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<(Word, Word), CapabilityError> {
         let pid = request.identifier;
-        // Zero is the absence marker in AlphaEnvironment, not a usable IRQ
-        // region. Invoking it would dispatch an IRQ opcode against root Node 0.
         if pid == 0 || self.interrupt_region == 0 {
             return Err(CapabilityError::PermissionDenied);
         }
-
-        let irq_number = request.arg0;
+        let irq = request.arg0;
         let notification_slot = request.arg1;
         let interrupt_slot = request.arg2;
-
+        let flags = request.arg3;
+        if flags & !0x3ff != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
         self.validate_legacy_destination(pid, notification_slot)?;
         self.validate_legacy_destination(pid, interrupt_slot)?;
-
-        let process_entry = self
-            .processes
-            .find_entry_by_pid(pid)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        let requested_notification_descriptor = make_child_slot_descriptor(
-            process_entry.root_node,
-            PROCESS_ROOT_RADIX,
-            notification_slot,
-        );
-        let default_notification_descriptor = make_child_slot_descriptor(
-            process_entry.root_node,
-            PROCESS_ROOT_RADIX,
-            PROCESS_SLOT_NOTIFICATION_PORT,
-        );
-
-        self.processes.assign_irq_to_pid(pid, irq_number)?;
-
-        if notification_slot != PROCESS_SLOT_NOTIFICATION_PORT as Word {
-            match arch::node::copy(
-                process_entry.root_node,
-                notification_slot,
-                default_notification_descriptor,
-            ) {
-                Ok(()) => {
-                    self.processes
-                        .root_types_mut(pid)?
-                        .notification(notification_slot);
-                }
-                Err(error) => {
-                    // Reusing the same notification slot for multiple IRQ registrations
-                    // is valid. The user-visible slot must keep a stable notification object;
-                    // IRQ-specific identifiers are assigned only to the per-IRQ alias below.
-                    if !process_entry.root_types.is_notification(notification_slot) {
-                        let _ = self.processes.unassign_irq_from_pid(pid, irq_number);
-                        return Err(error);
+        if notification_slot == interrupt_slot {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let entry = self.processes.find_entry_by_pid(pid).ok_or(CapabilityError::InvalidArgument)?;
+        if entry.irq_count >= crate::nanami_core::process::MAX_IRQS_PER_PROCESS {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let requested_cpu = flags & 0xff;
+        let cpu = if requested_cpu == nanami_uapi::os::IRQ_CPU_AUTO { entry.affinity } else { requested_cpu };
+        let trigger = if flags & nanami_uapi::os::IRQ_LEVEL != 0 { a9n_abi::IrqTrigger::Level } else { a9n_abi::IrqTrigger::Edge };
+        let polarity = if flags & nanami_uapi::os::IRQ_LOW != 0 { a9n_abi::IrqPolarity::Low } else { a9n_abi::IrqPolarity::High };
+        let ordinal = entry.irq_count;
+        let alias_slot = select_irq_notification_alias_slot(ordinal, notification_slot, interrupt_slot);
+        let descriptor = |slot| make_child_slot_descriptor(entry.root_node, PROCESS_ROOT_RADIX, slot);
+        let mut made_port = false;
+        let mut made_alias = false;
+        let mut made_notification = false;
+        let result = (|| -> Result<(Word, Word), CapabilityError> {
+            if notification_slot != PROCESS_SLOT_NOTIFICATION_PORT as Word {
+                match arch::node::copy(entry.root_node, notification_slot, descriptor(PROCESS_SLOT_NOTIFICATION_PORT)) {
+                    Ok(()) => {
+                        made_notification = true;
+                        self.processes.root_types_mut(pid)?.notification(notification_slot);
+                    }
+                    Err(error) => {
+                        if !entry.root_types.is_notification(notification_slot) {
+                            return Err(error);
+                        }
                     }
                 }
             }
-        }
-
-        match arch::interrupt_region::make_port(
-            self.interrupt_region,
-            irq_number,
-            process_entry.root_node,
-            interrupt_slot,
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                let _ = self.processes.unassign_irq_from_pid(pid, irq_number);
-                return Err(e);
+            let logical_irq = irq_receive::allocate(irq, |logical_irq| {
+                arch::interrupt_region::make_port(self.interrupt_region, logical_irq, cpu, trigger, polarity,
+                    entry.root_node, interrupt_slot)
+            })?;
+            made_port = true;
+            self.processes.root_types_mut(pid)?.other(interrupt_slot);
+            let receiver = irq_receive::receiver(logical_irq, cpu, &self.platform_information.irq_cpu_targets)?;
+            let encoded_receiver = nanami_uapi::os::encode_irq_receiver(receiver.receive_id, receiver.target_id)
+                .ok_or(CapabilityError::Fatal)?;
+            let badge = irq_notification_identifier(ordinal)?;
+            if alias_slot == notification_slot || alias_slot == interrupt_slot {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            arch::node::copy(entry.root_node, alias_slot, descriptor(notification_slot))?;
+            made_alias = true;
+            self.processes.root_types_mut(pid)?.notification(alias_slot);
+            arch::notification_port::identify(descriptor(alias_slot), badge)?;
+            arch::interrupt_port::bind(descriptor(interrupt_slot), descriptor(alias_slot))?;
+            self.processes.assign_irq_to_pid(pid)?;
+            crate::force_info!("[irq] granted pid={} irq={} cpu={} receive={} badge={:#x} trigger={:?} polarity={:?}",
+                pid, logical_irq, cpu, receiver.receive_id, badge, trigger, polarity);
+            Ok((badge, encoded_receiver))
+        })();
+        if result.is_err() {
+            // Remove the Port first: it masks/quarantines the receive resource
+            // before the notification alias can be reclaimed.
+            for (made, slot) in [(made_port, interrupt_slot), (made_alias, alias_slot),
+                (made_notification, notification_slot)] {
+                if made {
+                    arch::node::remove(entry.root_node, slot).map_err(|_| CapabilityError::Fatal)?;
+                    self.processes.root_types_mut(pid)?.clear(slot);
+                }
             }
         }
-        self.processes.root_types_mut(pid)?.other(interrupt_slot);
-
-        let interrupt_descriptor =
-            make_child_slot_descriptor(process_entry.root_node, PROCESS_ROOT_RADIX, interrupt_slot);
-
-        let irq_identifier = irq_notification_identifier(irq_number)?;
-        let alias_slot =
-            select_irq_notification_alias_slot(irq_number, notification_slot, interrupt_slot);
-        let alias_descriptor =
-            make_child_slot_descriptor(process_entry.root_node, PROCESS_ROOT_RADIX, alias_slot);
-
-        if alias_slot == notification_slot || alias_slot == interrupt_slot {
-            let _ = self.processes.unassign_irq_from_pid(pid, irq_number);
-            return Err(CapabilityError::InvalidArgument);
-        }
-
-        // Notification identifiers are slot-local. Binding multiple IRQs through the same
-        // process-visible slot would overwrite that slot's identifier on every registration.
-        // Bind each interrupt through an alias slot that points at the same notification object,
-        // while userland continues to wait on `notification_slot`.
-        arch::node::copy(
-            process_entry.root_node,
-            alias_slot,
-            requested_notification_descriptor,
-        )?;
-        self.processes.root_types_mut(pid)?.notification(alias_slot);
-        arch::notification_port::identify(alias_descriptor, irq_identifier)?;
-        if let Err(e) = arch::interrupt_port::bind(interrupt_descriptor, alias_descriptor) {
-            let _ = self.processes.unassign_irq_from_pid(pid, irq_number);
-            return Err(e);
-        }
-
-        info!(
-            "[irq] granted pid={:>3} irq={:>3} notification_slot={:>3} alias_slot={:>3} interrupt_slot={:>3}",
-            pid, irq_number, notification_slot, alias_slot, interrupt_slot
-        );
-
-        Ok(())
+        result
     }
 
     pub(super) fn handle_notification_port_create_request(

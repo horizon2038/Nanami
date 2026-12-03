@@ -355,6 +355,91 @@ pub fn net_service_tcp_accept(
     Ok(connection_id)
 }
 
+pub struct TcpExchange {
+    pub sent: Word,
+    pub send_status: Word,
+    pub received: Word,
+    pub connection_id: Word,
+    pub local_fin: bool,
+}
+
+pub fn net_service_tcp_batch(
+    port: CapabilityDescriptor,
+    tx_offset: Word,
+    tx_count: Word,
+    rx_offset: Word,
+    rx_slots: Word,
+) -> Result<Word, RequestError> {
+    let (status, completed, received) = call_port(
+        port,
+        super::NET_SERVICE_REQUEST_TCP_BATCH,
+        tx_offset,
+        tx_count,
+        rx_offset,
+        rx_slots,
+        5,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if completed != tx_count || received > rx_slots {
+        return Err(RequestError::Protocol);
+    }
+    Ok(received)
+}
+impl TcpExchange {
+    pub fn send_result(&self) -> Result<Word, RequestError> {
+        if self.send_status != OS_RESPONSE_OK {
+            return Err(RequestError::Status(self.send_status));
+        }
+        Ok(self.sent)
+    }
+}
+pub fn net_service_tcp_exchange(
+    port: CapabilityDescriptor,
+    connection_id: Word,
+    offset: Word,
+    len: Word,
+    flags: Word,
+    receive: bool,
+) -> Result<TcpExchange, RequestError> {
+    let flags = flags
+        | if receive {
+            super::NET_TCP_EXCHANGE_RECEIVE
+        } else {
+            0
+        };
+    let (status, tx, rx) = call_port(
+        port,
+        super::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+        offset,
+        len,
+        flags,
+        connection_id,
+        5,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    let result = TcpExchange {
+        sent: tx >> 32,
+        send_status: tx & 0xffff_ffff,
+        received: rx & 0xffff,
+        connection_id: (rx >> 16) & 0xffff_ffff,
+        local_fin: rx & super::NET_TCP_EXCHANGE_LOCAL_FIN != 0,
+    };
+    if result.sent > len
+        || result.received > super::NET_TCP_EXCHANGE_RX_MAX
+        || (!receive && rx != 0)
+        || (result.connection_id == 0 && result.received != 0)
+        || rx >> 49 != 0
+        || (result.local_fin && (result.received != 0 || result.connection_id == 0))
+    {
+        return Err(RequestError::Protocol);
+    }
+    Ok(result)
+}
+
 pub fn net_service_tcp_connect(
     service_port: CapabilityDescriptor,
     local_port: u16,

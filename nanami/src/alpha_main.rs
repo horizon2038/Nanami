@@ -2,6 +2,7 @@
 #![no_main]
 
 extern crate alloc;
+mod boot_display;
 mod nanami_core;
 mod nanami_utils;
 
@@ -32,6 +33,7 @@ extern "C" fn alpha_entry(environment: *const AlphaEnvironment) -> ! {
     if environment.retired_launcher.process != 0 {
         nun::arch::process_control_block::suspend(environment.retired_launcher.process)
             .expect("launcher suspension failed");
+        crate::boot_display::attach(environment.framebuffer);
         crate::force_info!("[boot] launcher suspended; Alpha owns independent address space");
     }
     let platform = &environment.platform;
@@ -52,8 +54,14 @@ extern "C" fn alpha_entry(environment: *const AlphaEnvironment) -> ! {
     );
     unsafe {
         let storage = core::ptr::addr_of_mut!(ALPHA);
-        (*storage).write(Alpha::bootstrap(environment).expect("alpha bootstrap failed"));
+        (*storage).write(
+            Alpha::bootstrap(environment)
+                .unwrap_or_else(|error| crate::boot_display::fail("Alpha bootstrap", error)),
+        );
         let alpha = (&mut *storage).assume_init_mut();
+        alpha
+            .configure_boot_display(environment)
+            .unwrap_or_else(|error| crate::boot_display::fail("boot display handoff", error));
         alpha.start();
         alpha.switch_to_runtime_stack_and_run();
     }

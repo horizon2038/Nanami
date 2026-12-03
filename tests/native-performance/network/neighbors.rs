@@ -27,7 +27,9 @@ const IPV4_HDR_LEN: usize = 20;
 const UDP_HDR_LEN: usize = 8;
 const TCP_PAYLOAD_MAX: usize = 1460;
 const TCP_FLAG_FIN: u8 = 1;
+const TCP_FLAG_ACK: u8 = 16;
 const TCP_STATE_FIN_WAIT1: u8 = 3;
+const TCP_STATE_FIN_WAIT2: u8 = 4;
 const TCP_STATE_CLOSE_WAIT: u8 = 5;
 const TCP_STATE_LAST_ACK: u8 = 6;
 #[derive(Clone, Copy)]
@@ -55,6 +57,7 @@ struct NetRuntime {
     session: Session,
     tcp_connections: [TcpConnection; 1],
     tcp_rx: RxWindow,
+    tcp_ack: Ack,
     timer_port: Option<Word>,
     dns_ip: [u8; 4],
     dns_waiting: bool,
@@ -64,6 +67,10 @@ struct NetRuntime {
     dns_answer_ip: [u8; 4],
 }
 struct RxWindow;
+struct Ack;
+impl Ack {
+    fn clear(&self, _: usize) {}
+}
 impl RxWindow {
     fn window(&self, _: usize) -> u16 {
         TCP_PAYLOAD_MAX as u16
@@ -147,7 +154,8 @@ mod tcp {
         _: usize,
         _: [u8; 4],
         _: usize,
-    ) {
+    ) -> bool {
+        true
     }
 }
 mod udp {
@@ -187,6 +195,7 @@ fn setup() -> (Vec<u8>, NetRuntime) {
             state: 2,
         }],
         tcp_rx: RxWindow,
+        tcp_ack: Ack,
         timer_port: None,
         dns_ip: [192, 168, 1, 1],
         dns_waiting: false,
@@ -205,6 +214,16 @@ fn ipv4(src: [u8; 4], dst: [u8; 4], mac: [u8; 6]) -> [u8; 34] {
     frame[26..30].copy_from_slice(&src);
     frame[30..34].copy_from_slice(&dst);
     frame
+}
+
+#[test]
+fn neighbor_updates_report_real_changes_without_redundant_ack_wakeups() {
+    let (_, mut r) = setup();
+    assert!(arp::update_arp(&mut r, [192, 168, 1, 22], [2; 6]));
+    assert!(!arp::update_arp(&mut r, [192, 168, 1, 22], [2; 6]));
+    assert!(arp::update_arp(&mut r, [192, 168, 1, 22], [4; 6]));
+    assert!(!arp::update_arp(&mut r, [192, 168, 1, 22], [1; 6]));
+    assert_eq!(arp_lookup(&r, [192, 168, 1, 22]), Some([4; 6]));
 }
 
 #[test]
@@ -350,6 +369,22 @@ fn unrelated_multicast_broadcast_and_unicast_do_not_pollute_neighbors() {
 }
 
 #[test]
+fn neighbor_learning_wakes_even_when_the_ip_protocol_has_no_application_data() {
+    let (_, mut runtime) = setup();
+    let dst = runtime.ip;
+    let mut stats = NetStats::default();
+    for proto in [0, 17] {
+        runtime.arp = ArpCache::EMPTY;
+        let mut frame = ipv4([192, 168, 1, 22], dst, [2; 6]);
+        frame[23] = proto;
+        assert!(ip::process_ipv4(&mut runtime, &mut stats, &frame));
+        assert!(!ip::process_ipv4(&mut runtime, &mut stats, &frame));
+        frame[6..12].copy_from_slice(&[4; 6]);
+        assert!(ip::process_ipv4(&mut runtime, &mut stats, &frame));
+    }
+}
+
+#[test]
 fn addressed_packets_learn_local_peers_and_routed_next_hops() {
     let (_, mut runtime) = setup();
     let dst = runtime.ip;
@@ -374,6 +409,7 @@ fn partial_segment_failure_reports_the_consumed_prefix_and_defers_fin() {
     runtime.arp.update([192, 168, 1, 22], [2; 6]);
     FAKE.with(|f| f.borrow_mut().segment_fail_after = Some(1));
     let request = || ipc::ServiceRequest {
+        code: 0,
         identifier: 1,
         arg0: 512,
         arg1: 3000,
@@ -409,6 +445,7 @@ fn arp_miss_does_not_consume_sequence_numbers_or_fin_and_retry_succeeds() {
     let (_buffer, mut runtime) = setup();
     let mut stats = NetStats::default();
     let request = || ipc::ServiceRequest {
+        code: 0,
         identifier: 1,
         arg0: 512,
         arg1: 10,

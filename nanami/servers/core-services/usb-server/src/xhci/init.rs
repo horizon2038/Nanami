@@ -112,17 +112,18 @@ impl Controller {
         controller.wait_register(USBCMD, 2, 0, 1000)?;
         controller.wait_register(USBSTS, 1 << 11, 0, 1000)?;
         if let Some(line) = resource.irq {
-            match nanami_runtime::request_irq(
+            match nanami_runtime::request_irq_route(
                 line,
+                None,
                 nanami_runtime::PROCESS_SLOT_NOTIFICATION,
                 irq_slot,
             ) {
-                Ok(()) => {
+                Ok(_) => {
                     controller.irq = Some(nanami_runtime::ipc::process_slot_descriptor(irq_slot))
                 }
                 Err(error) => nanami_runtime::println!(
                     "[usb-server] IRQ {} unavailable: {}; timer polling fallback",
-                    line,
+                    line.number,
                     error
                 ),
             }

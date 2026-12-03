@@ -8,6 +8,7 @@ name = "hpet_server"
 path = "../timer-server/src/main.rs"
 
 [dependencies]
+a9n_abi = "0.9.0"
 nanami-runtime = { path = "../../libs/nanami-runtime" }
 nanami-client = { path = "../../libs/nanami-client" }
 

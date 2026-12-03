@@ -129,7 +129,7 @@ fn pic_apic_selection_precedes_prt_and_s5_is_not_required() {
             .unwrap()
             .supported_irq()
             .unwrap(),
-        16
+        nanami_uapi::device::IrqRoute { number: 16, level: true, low: true }
     );
     assert_eq!(pic.get(), 1);
 }
@@ -239,7 +239,9 @@ fn relative_and_reference_link_devices_resolve_extended_irq() {
                 low: true
             }
         );
-        assert_eq!(route.supported_irq().unwrap(), 19);
+        assert_eq!(route.supported_irq().unwrap(), nanami_uapi::device::IrqRoute {
+            number: 19, level: true, low: true,
+        });
     }
 }
 
@@ -262,7 +264,7 @@ fn short_irq_flags_and_supported_hal_policy_are_not_conflated() {
             low: true
         }
     );
-    assert!(matches!(route.supported_irq(), Err(Error::Unsupported)));
+    assert_eq!(route.supported_irq().unwrap().number, 11);
     let route = link(vec![0x22, 0, 8, 0x79, 0], 0, false).unwrap();
     assert_eq!(
         route,
@@ -278,15 +280,27 @@ fn short_irq_flags_and_supported_hal_policy_are_not_conflated() {
         (19, false, true),
         (19, true, false),
     ] {
-        assert!(matches!(
+        assert_eq!(
             Route {
                 gsi: irq,
                 level,
                 low
             }
-            .supported_irq(),
-            Err(Error::Unsupported)
-        ));
+            .supported_irq().unwrap(),
+            nanami_uapi::device::IrqRoute { number: irq as usize, level, low }
+        );
+    }
+}
+
+#[test]
+fn disabled_links_do_not_export_placeholder_crs_as_an_active_gsi() {
+    for status in [0, 1, 2, 0x0d] {
+        let interpreter = setup();
+        device(&interpreter, "\\_SB.LNKX");
+        put(&interpreter, "\\_SB.LNKX._STA", Object::Integer(status));
+        put(&interpreter, "\\_SB.LNKX._CRS", Object::Buffer(extended(0, 1)));
+        prt(&interpreter, vec![entry(0x14_ffff, 0, Object::String("LNKX".into()), 0)]);
+        assert!(matches!(Routing::new(interpreter).unwrap().route(BDF, 1), Err(Error::NoRoute)));
     }
 }
 

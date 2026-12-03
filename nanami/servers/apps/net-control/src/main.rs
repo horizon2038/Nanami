@@ -12,7 +12,15 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         core::hint::spin_loop();
     }
 }
-const HELP: &str = "net-control [show]\nnet-control dhcp\nnet-control manual ADDRESS NETMASK GATEWAY [DNS]\nnet-control mode dhcp|manual\nnet-control address|netmask|gateway|dns VALUE\nnet-control reload\nField/mode edits are saved; reload applies them. dhcp/manual save and apply.\nReload terminates existing connections. Use 0.0.0.0 for no gateway/DNS.\n";
+const HELP: &str = concat!(
+    "net-control [show]\nnet-control dhcp\n",
+    "net-control manual ADDRESS NETMASK GATEWAY [DNS]\n",
+    "net-control mode dhcp|manual\nnet-control address|netmask|gateway|dns VALUE\n",
+    "net-control reload\nnet-control report\n",
+    "Field/mode edits are saved; reload applies them. dhcp/manual save and apply.\n",
+    "Reload terminates existing connections. Use 0.0.0.0 for no gateway/DNS.\n",
+    "report writes a diagnostic snapshot to the system log without reconfiguring networking.\n",
+);
 fn main() -> nanami_runtime::NanamiResult {
     nanami_runtime::ipc::init_ipc_tls()?;
     let mut output = Output::new();
@@ -34,6 +42,11 @@ fn run(output: &mut Output) -> Result<(), RequestError> {
     nanami_client::registry::connect_network_service(23)?;
     let port = nanami_runtime::ipc::process_slot_descriptor(23);
     let command = argument(1).unwrap_or("show");
+    if command == "report" && argument(2).is_none() {
+        net_service_control(port, NET_SERVICE_CONTROL_REPORT_STATUS, 0, 0)?;
+        let _ = writeln!(output, "Network/backend diagnostic snapshot written to system log.");
+        return Ok(());
+    }
     if command == "reload" && argument(2).is_none() {
         net_service_reload(port)?;
         let _ = writeln!(

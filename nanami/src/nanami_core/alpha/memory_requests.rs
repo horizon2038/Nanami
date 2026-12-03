@@ -169,6 +169,7 @@ impl Alpha {
             return Err(CapabilityError::PermissionDenied);
         }
 
+        self.release_boot_display()?;
         match request.arg0 {
             FRAMEBUFFER_INFORMATION_REGION => Ok((
                 self.initial_framebuffer.address,

@@ -13,6 +13,9 @@ pub mod net {
     pub use nanami_uapi::net::*;
 }
 use net::*;
+mod tcp_channel {
+    pub fn configuration_changed(_: &mut super::NetRuntime) {}
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestError {
     Unsupported,
@@ -141,6 +144,7 @@ fn map_request_error_to_status(_: RequestError) -> Word {
     5
 }
 struct NetRuntime {
+    backend_tx: Tx,
     configuration: configuration::Configuration,
     timer_port: Option<Word>,
     ip: [u8; 4],
@@ -154,6 +158,15 @@ struct NetRuntime {
     dns_waiting: bool,
     dns_answer_valid: bool,
     dhcp_waiting: bool,
+}
+struct Tx;
+mod backend {
+    pub fn discard(runtime: &super::NetRuntime) {
+        runtime.backend_tx.clear();
+    }
+}
+impl Tx {
+    fn clear(&self) {}
 }
 #[path = "../../nanami/servers/apps/net-server/src/app/configuration.rs"]
 mod configuration;
@@ -169,6 +182,7 @@ fn settings() -> Ipv4Settings {
 fn setup() -> NetRuntime {
     IO.with(|io| *io.borrow_mut() = Io::default());
     NetRuntime {
+        backend_tx: Tx,
         configuration: configuration::Configuration::new(),
         timer_port: Some(1),
         ip: [10, 1, 0, 5],

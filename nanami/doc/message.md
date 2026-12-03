@@ -386,7 +386,7 @@ binding変更はruntimeの保存済みbadge cacheをclearする。複数の通�
 | Honoka present | `1 << 48`。legacy clientはlow 32 bitsにwindow IDもORする |
 | Network RX / readiness | `1 << 20` |
 | Managed work | `1` |
-| IRQ | 対応するIRQ番号の`1 << irq_number`。AlphaはWord幅未満か検査する |
+| IRQ | Alphaが割り当てる専用badge（bit 32〜39）。GSIや受信vectorから生成せず、IRQ要求の戻り値を使う |
 
 Managed SessionIdの最上位bitは通常requestのidentifier用であり、Timer badgeの最上位bitと同じ通信チャネルのbit割当ではない。
 

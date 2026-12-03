@@ -39,7 +39,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 fn nanami_main() -> nanami_runtime::NanamiResult {
-    initialize_ipc_and_hardware()?;
+    let badges = initialize_ipc_and_hardware()?;
 
     let notif_desc = nanami_runtime::ipc::process_slot_descriptor(SLOT_NOTIFICATION);
     let irq1_desc = nanami_runtime::ipc::process_slot_descriptor(SLOT_INTERRUPT_KBD);
@@ -61,25 +61,29 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     arm_irqs(irq1_desc, irq12_desc)?;
 
     nanami_runtime::print!("[ps2-server] online\n");
-    service_loop(&mut server, notif_desc, irq1_desc, irq12_desc)
+    service_loop(&mut server, notif_desc, irq1_desc, irq12_desc, badges)
 }
 
-fn initialize_ipc_and_hardware() -> nanami_runtime::NanamiResult {
+fn initialize_ipc_and_hardware() -> Result<[Word; 2], nanami_runtime::NanamiError> {
     nanami_runtime::ipc::init_ipc_tls()
         .map_err(|e| log_error("[ps2-server] ipc tls init failed: ", e))?;
 
     nanami_runtime::request_io_port(PS2_DATA_PORT, PS2_STATUS_PORT, SLOT_IO_PORT)
         .map_err(|e| log_error("[ps2-server] request io port failed: ", e))?;
 
-    nanami_runtime::request_irq(1, SLOT_NOTIFICATION, SLOT_INTERRUPT_KBD)
+    nanami_runtime::connect_service_by_name(nanami_client::device::DEVICE_MANAGER_SERVICE, 17)?;
+    let manager = nanami_runtime::ipc::process_slot_descriptor(17);
+    let keyboard = nanami_client::device::isa_irq_route(manager, 1)?;
+    let mouse = nanami_client::device::isa_irq_route(manager, 12)?;
+    let keyboard_badge = nanami_runtime::request_irq_route(keyboard, None, SLOT_NOTIFICATION, SLOT_INTERRUPT_KBD)
         .map_err(|e| log_error("[ps2-server] request irq1 failed: ", e))?;
     nanami_runtime::print!("[ps2-server] irq1 granted\n");
 
-    nanami_runtime::request_irq(12, SLOT_NOTIFICATION, SLOT_INTERRUPT_MOUSE)
+    let mouse_badge = nanami_runtime::request_irq_route(mouse, None, SLOT_NOTIFICATION, SLOT_INTERRUPT_MOUSE)
         .map_err(|e| log_error("[ps2-server] request irq12 failed: ", e))?;
     nanami_runtime::print!("[ps2-server] irq12 granted\n");
 
-    Ok(())
+    Ok([keyboard_badge, mouse_badge])
 }
 
 fn bind_notification(notif_desc: Word) -> nanami_runtime::NanamiResult {
@@ -158,6 +162,7 @@ fn service_loop(
     notif_desc: Word,
     irq1_desc: Word,
     irq12_desc: Word,
+    badges: [Word; 2],
 ) -> nanami_runtime::NanamiResult {
     loop {
         let state = drain_and_publish(server);
@@ -166,8 +171,8 @@ fn service_loop(
             let waited = nanami_runtime::ipc::notification_wait(notif_desc)
                 .map_err(|e| log_error("[ps2-server] notification wait failed: ", e))?;
 
-            update_irq_counters(waited, &mut server.irq1_count, &mut server.irq12_count);
-            ack_waited_irqs(waited, irq1_desc, irq12_desc)
+            update_irq_counters(waited, badges, &mut server.irq1_count, &mut server.irq12_count);
+            ack_waited_irqs(waited, irq1_desc, irq12_desc, badges)
                 .map_err(|e| log_error("[ps2-server] irq ack failed: ", e))?;
         }
 

@@ -61,7 +61,11 @@ NVM, flash and firmware images are never programmed. Platforms needing an
 additional ME/ULP exit or PHY-specific firmware workaround need separate
 validation; a missing/invalid MAC or timed-out operation declines that function.
 
-Queue zero has 128 RX and 128 TX descriptors with 2 KiB buffers. e1000e uses
+Queue zero has 1,024 RX and 1,024 TX descriptors with 2 KiB buffers. The RX/TX
+ring offsets and buffer offsets are derived/aligned, not fixed 4/8-KiB offsets.
+Pinned DMA is 4,227,072 bytes per port before allocator overhead. I211 datasheet
+333017 sections 8.9.6/8.11.12 permit the 16-KiB ring lengths; the size is below
+the 4,096-descriptor bound in Intel's e1000e driver as well. e1000e uses
 legacy descriptors; igb uses advanced one-buffer RX and advanced TX. There is
 no TSO, checksum offload, jumbo frame, RSS or multi-queue setup. TX completes
 asynchronously, leaves one ring entry empty and never overwrites an in-flight
@@ -73,14 +77,45 @@ flush its first DHCP reply. Short frames are explicitly zero-padded. RX discards
 oversize, error and multi-descriptor packets, restores advanced descriptors'
 buffer addresses after writeback, then returns ownership with a release fence.
 Each packet is copied directly between DMA and the network server's SHM once;
-there is no per-packet allocation or intermediate software receive queue.
+there is no per-packet allocation or extra receive copy inside the driver.
 
-The provider implements SEND, RECV, RECV_BATCH (up to 32 records), GET_MAC,
+The optional `PACKET_RINGS` feature replaces packet SEND/RECV IPCs with a
+CPU-to-CPU SPSC queue in each direction. The 1-MiB SHM mapping retains the old
+scratch/batch areas; TX starts at 0x20000, RX at 0x60000, each with 128 slots
+of 1,540 bytes and producer/consumer counters on separate cache lines. These
+are ordinary coherent CPU mappings, not exposed DMA descriptors. ENABLE is
+owner-only, versioned and idempotent; it requires the shared mapping and RX
+notification first. Acquire/release counters bound ownership and wrapping
+indices; all received lengths and spans are checked before access. The driver
+copies up to 128 contiguous packets per tail update. Scalar I/O is rejected
+after negotiation to prevent reordering between transports.
+
+Software TX stays queued on a full DMA ring; a 1-ms retry does not depend on
+receiving another frame. Full software RX leaves DMA completions untouched.
+The network consumer always signals returned credit, including after partial
+drains, so coalesced notifications cannot strand the suffix. Software doorbells
+do not trigger unnecessary ICR/IO-APIC work unless their combined badge also
+contains an owned IRQ or maintenance tick. PURGE, port selection and link-down
+discard software TX at its consumer; the network server discards software RX
+after the synchronous boundary. Submitted DMA remains owned by the old port.
+
+The provider implements SEND, RECV, RECV_BATCH and negotiated SEND_BATCH (up to
+32 records), GET_MAC,
 GET_FEATURES, SHM attachment, RX notification attachment and administrative
 LINK_UP/DOWN. Batch ranges are checked before consuming descriptors. A single
 nonzero client owns mutable operations after SHM attachment. Notification slots
 are distinct from PCI/timer/ACPI/service slots. An error after allocating DMA
 parks the driver rather than returning live DMA pages to Alpha's allocator.
+
+SEND_BATCH snapshots/validates every length/range before any submission. It
+returns an exact accepted-record prefix plus an independent stop status; a full
+ring does not discard/repeat the accepted prefix. The network server retains
+unaccepted records separately from RX/scratch SHM and retries after backpressure.
+Both RX and TX publish one tail update per batch after the required ordering
+fence. RX still returns malformed-only/short batches' recycled descriptors and
+TX publishes partial prefixes. Descriptor-level completion/RS policy is unchanged.
+REPORT_STATUS also logs cumulative RX-overrun interrupt events, which can
+coalesce and are not an exact lost-packet count. See the [performance evidence](../../../../tests/network/performance.md).
 
 INTx routing first uses the ACPI service and otherwise a usable firmware PCI
 Interrupt Line. Only GSI routes supported by the current A9N HAL are accepted;

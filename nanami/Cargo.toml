@@ -1,6 +1,6 @@
 [package]
 name = "nanami"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 
 [features]
@@ -12,9 +12,10 @@ path = "src/alpha_main.rs"
 required-features = ["alpha-entry"]
 
 [dependencies]
+embedded-graphics = "0.8.1"
 nanami-uapi = { path = "servers/uapi" }
-nun = { path = "../spencer/Nun" }
-a9n_abi = "=0.8.0"
+nun = { path = "../spencer/Nun", features = ["custom-panic-handler"] }
+a9n_abi = "=0.9.0"
 crabtime = { version = "1.1.4", default-features = false }
 libm = { version = "0.2", default-features = false }
 rlsf = { version = "=0.2.3", default-features = false }

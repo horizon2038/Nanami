@@ -6,6 +6,7 @@ pub(crate) fn tcp_reset(runtime: &mut NetRuntime, connection_index: usize) {
             .tcp_index
             .remove(connection_index, &runtime.tcp_connections[connection_index]);
         runtime.tcp_rx.reset(connection_index);
+        runtime.tcp_ack.reset(connection_index);
         runtime.tcp_connections[connection_index] = TcpConnection::EMPTY;
     }
 }
@@ -38,7 +39,7 @@ pub(super) fn emit_ack(
     dst_mac: [u8; 6],
 ) {
     let conn = runtime.tcp_connections[connection_index];
-    let _ = emit_tcp_segment(
+    let result = emit_tcp_segment(
         runtime,
         dst_mac,
         conn.peer_ip,
@@ -50,6 +51,9 @@ pub(super) fn emit_ack(
         runtime.tcp_rx.window(connection_index),
         &[],
     );
+    if result.is_ok() {
+        runtime.tcp_ack.clear(connection_index);
+    }
     stats.tcp_tx = stats.tcp_tx.wrapping_add(1);
 }
 
@@ -80,10 +84,24 @@ fn receive_segment(
             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
             conn.state = TCP_STATE_CLOSE_WAIT;
             conn.eof_pending = true;
+            runtime.tcp_rx.mark_eof(index);
         }
     }
     if !payload.is_empty() || flags & TCP_FLAG_FIN != 0 || seq != expected_seq {
         // Also answer zero-window probes / duplicate data with the current window.
+        if seq != expected_seq && !payload.is_empty() {
+            runtime.tcp_ack.expect_gap_fill(index);
+        }
+        if !payload.is_empty()
+            && flags & TCP_FLAG_FIN == 0
+            && seq == expected_seq
+            && runtime.tcp_connections[index].rcv_nxt
+                == expected_seq.wrapping_add(payload.len() as u32)
+            && runtime.tcp_rx.window(index) != 0
+            && runtime.tcp_ack.defer(index)
+        {
+            return;
+        }
         emit_ack(runtime, stats, index, src_mac);
     }
 }
@@ -95,10 +113,10 @@ pub(crate) fn process_tcp(
     ip_header_len: usize,
     src_ip: [u8; 4],
     ip_end: usize,
-) {
+) -> bool {
     let tcp_base = ETH_HDR_LEN + ip_header_len;
     if ip_end < tcp_base + TCP_HDR_LEN || frame.len() < ip_end {
-        return;
+        return false;
     }
 
     let src_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
@@ -108,7 +126,7 @@ pub(crate) fn process_tcp(
     let ack_num = read_u32_be(&frame[tcp_base + 8..tcp_base + 12]);
     let data_offset = ((frame[tcp_base + 12] >> 4) as usize) * 4;
     if data_offset < TCP_HDR_LEN || ip_end < tcp_base + data_offset {
-        return;
+        return false;
     }
     let flags = frame[tcp_base + 13];
     let payload = &frame[tcp_base + data_offset..ip_end];
@@ -116,7 +134,7 @@ pub(crate) fn process_tcp(
 
     if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
         let Some(session) = session_for_tcp_port(runtime, dst_port) else {
-            return;
+            return false;
         };
         if let Some(index) = find_tcp_connection(runtime, src_ip, src_port, dst_port) {
             let conn = runtime.tcp_connections[index];
@@ -138,10 +156,10 @@ pub(crate) fn process_tcp(
                 emit_ack(runtime, stats, index, src_mac);
             }
             // A retransmitted SYN must not replace a live application's ID/state.
-            return;
+            return false;
         }
         let Some(connection_index) = allocate_tcp_connection(runtime) else {
-            return;
+            return false;
         };
         tcp_reset(runtime, connection_index);
         let connection_id = runtime
@@ -177,19 +195,21 @@ pub(crate) fn process_tcp(
             &[],
         );
         stats.tcp_tx = stats.tcp_tx.wrapping_add(1);
-        return;
+        return false;
     }
 
     let Some(connection_index) = find_tcp_connection(runtime, src_ip, src_port, dst_port) else {
-        return;
+        return false;
     };
 
     if (flags & TCP_FLAG_RST) != 0 {
         tcp_reset(runtime, connection_index);
-        return;
+        return true;
     }
 
-    match runtime.tcp_connections[connection_index].state {
+    let previous_state = runtime.tcp_connections[connection_index].state;
+    let previous_rcv_nxt = runtime.tcp_connections[connection_index].rcv_nxt;
+    match previous_state {
         TCP_STATE_SYN_SENT => {
             let conn = runtime.tcp_connections[connection_index];
             if (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
@@ -283,4 +303,9 @@ pub(crate) fn process_tcp(
             tcp_reset(runtime, connection_index);
         }
     }
+    let conn = &runtime.tcp_connections[connection_index];
+    // ACK-only progress does not change the public readiness contract: writes
+    // are already ready in ESTABLISHED/CLOSE_WAIT. Wake for data, EOF, connect,
+    // reset and other state changes, not every NIC frame.
+    !conn.active || conn.state != previous_state || conn.rcv_nxt != previous_rcv_nxt
 }

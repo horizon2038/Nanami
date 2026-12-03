@@ -151,6 +151,8 @@ fn reserve(
     index: usize,
 ) -> Result<Word, CapabilityError> {
     let (i, limit) = select_resource(source, radix)?.ok_or(CapabilityError::InvalidArgument)?;
+    crate::info!("[alpha.launch] reserve resource={} paddr={:#x} bits={}",
+        i, limit - (1usize << radix), radix);
     arch::generic::convert(
         source.resources[i].capability,
         CapabilityType::Generic,
@@ -191,6 +193,7 @@ impl Builder<'_> {
         };
         let unit = reserve(self.source, unit_bits, self.backing, self.next_backing)?;
         self.next_backing += 1;
+        crate::info!("[alpha.launch] convert {:?} bits={} slot={}", kind, bits, index);
         arch::generic::convert(unit, kind, bits, 1, node, index)?;
         Ok(child(node, radix, index))
     }
@@ -210,6 +213,7 @@ impl Builder<'_> {
             }
             let index = self.next_table;
             self.next_table += 1;
+            crate::info!("[alpha.launch] page table va={:#x} depth={}", address, depth);
             let table = self.object(
                 CapabilityType::PageTable,
                 KernelObjectKind::PageTable,
@@ -233,12 +237,19 @@ impl Builder<'_> {
         let temporary = if bits == LARGE_BITS { LARGE_TEMP } else { TEMP };
         let bytes = 1 << bits;
         let own_as = self.source.capabilities.address_space;
+        crate::info!("[alpha.launch] prepare temp va={:#x} bits={}", temporary, bits);
         self.ensure_tables(own_as, temporary, bits)?;
+        crate::info!("[alpha.launch] map temp va={:#x} frame={:#x}", temporary, frame);
         arch::address_space::map(own_as, frame, temporary, Attribute::READ | Attribute::WRITE)?;
+        crate::info!("[alpha.launch] zero temp va={:#x} bytes={:#x}", temporary, bytes);
         writer.zero(temporary, bytes);
+        crate::info!("[alpha.launch] copy to temp va={:#x} bytes={:#x}", temporary, bytes);
         fill(temporary, bytes, writer);
+        crate::info!("[alpha.launch] unmap temp va={:#x}", temporary);
         arch::address_space::unmap(own_as, frame, temporary)?;
+        crate::info!("[alpha.launch] prepare target va={:#x} bits={}", address, bits);
         self.ensure_tables(address_space, address, bits)?;
+        crate::info!("[alpha.launch] map target va={:#x} frame={:#x}", address, frame);
         arch::address_space::map(address_space, frame, address, Attribute::ALL)?;
         Ok(())
     }
@@ -255,6 +266,8 @@ impl Builder<'_> {
             && select_resource(self.source, LARGE_BITS)?.is_some();
         let pages = if large { LARGE_PAGE / PAGE } else { 1 };
         let first = self.next_frame;
+        crate::info!("[alpha.launch] allocate leaf va={:#x} bits={} slot={}",
+            address, if large { LARGE_BITS } else { 12 }, first);
         if first.checked_add(pages).is_none_or(|end| end > 1 << FRAME_RADIX) {
             return invalid();
         }
@@ -338,6 +351,7 @@ pub fn prepare(
     input: Inputs<'_>,
     writer: &mut impl PageWriter,
 ) -> Result<PreparedAlpha, CapabilityError> {
+    crate::info!("[alpha.launch] validate inputs");
     source
         .validate()
         .map_err(|_| CapabilityError::InvalidArgument)?;
@@ -358,10 +372,12 @@ pub fn prepare(
     {
         return invalid();
     }
+    crate::info!("[alpha.launch] parse ELF bytes={:#x}", input.image.len());
     let image = elf_loader::parse_elf64(input.image)?;
     let symbol = |name: &[u8]| {
         elf_loader::symbol_value(input.image, name)?.ok_or(CapabilityError::InvalidArgument)
     };
+    crate::info!("[alpha.launch] resolve environment / IPC / stack symbols");
     let environment_va = symbol(b"__alpha_environment")?;
     let environment_end = symbol(b"__alpha_environment_end")?;
     let ipc_va = image
@@ -406,6 +422,7 @@ pub fn prepare(
     }
 
     let own_root = source.capabilities.capability_space;
+    crate::info!("[alpha.launch] create capability root");
     let root_unit = reserve(
         source,
         kernel_object::node_memory_size_bits(ROOT_RADIX),
@@ -422,6 +439,7 @@ pub fn prepare(
     )?;
     let root = slot(ROOT_RADIX, slots.root);
     arch::node::copy(root, 3, root)?;
+    crate::info!("[alpha.launch] create backing capability node");
     let backing_unit = reserve(
         source,
         kernel_object::node_memory_size_bits(BACKING_RADIX),
@@ -504,6 +522,7 @@ pub fn prepare(
     };
     let mut ipc_frame = 0;
     let mut va = begin;
+    crate::info!("[alpha.launch] load ELF range={:#x}..{:#x}", begin, end);
     while va < end {
         let large_end = va.checked_add(LARGE_PAGE).unwrap_or(usize::MAX);
         let large = large_end <= end
@@ -539,8 +558,10 @@ pub fn prepare(
     }
     arch::node::copy(root, 6, ipc_frame)?;
     let image_large = builder.large_frames;
+    crate::info!("[alpha.launch] load archive bytes={:#x}", input.archive.len());
     let archive = builder.input(address_space, ARCHIVE, input.archive, writer)?;
     let archive_large = builder.large_frames - image_large;
+    crate::info!("[alpha.launch] load boot configuration");
     let configuration = builder.input(address_space, CONFIGURATION, input.configuration, writer)?;
     let mut target = *builder.source;
     target.capabilities = SelfCapabilities {
@@ -558,6 +579,7 @@ pub fn prepare(
     target.boot_archive = archive;
     target.boot_configuration = configuration;
     target.retired_launcher = RetiredLauncher::default();
+    crate::info!("[alpha.launch] install launcher / IRQ / IO capabilities");
     if input.retire_launcher {
         let original = builder.source.capabilities;
         for (index, capability) in [
@@ -598,6 +620,7 @@ pub fn prepare(
             target.capabilities.io_ports = slot(ROOT_RADIX, destination);
         }
     }
+    crate::info!("[alpha.launch] transfer resources count={}", target.resource_count);
     for (i, resource) in target.resources[..target.resource_count]
         .iter_mut()
         .enumerate()
@@ -618,6 +641,7 @@ pub fn prepare(
         .map_err(|_| CapabilityError::InvalidArgument)?;
     // Alias only already-owned header frames. No allocation can change the final
     // reservation watermarks after the resources have moved.
+    crate::info!("[alpha.launch] copy environment va={:#x}", environment_va);
     let bytes = unsafe {
         core::slice::from_raw_parts(
             (&target as *const AlphaEnvironment).cast::<u8>(),
@@ -643,6 +667,7 @@ pub fn prepare(
     };
     let config =
         ConfigurationInfo::new(true, true, true, false, false, true, true, true, true, true);
+    crate::info!("[alpha.launch] configure PCB entry={:#x} stack={:#x}", image.entry_point, stack - 32);
     arch::process_control_block::configure(
         pcb,
         config,
@@ -658,6 +683,7 @@ pub fn prepare(
         0,
     )?;
     arch::node::copy(own_root, slots.control, pcb)?;
+    crate::info!("[alpha.launch] construction complete");
     #[cfg(not(test))]
     nun::println!("[alpha.launch] image-2m={} archive-2m={}", image_large, archive_large);
     #[cfg(test)]

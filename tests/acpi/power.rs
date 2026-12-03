@@ -1,6 +1,10 @@
 //! Exercise the production AML/S5 sequence without any host hardware access.
 #![allow(dead_code)]
 extern crate alloc;
+extern crate self as nanami_client;
+pub mod device {
+    pub use nanami_uapi::device::IrqRoute;
+}
 #[path = "../../nanami/servers/core-services/acpi-server/src/power.rs"]
 mod power;
 

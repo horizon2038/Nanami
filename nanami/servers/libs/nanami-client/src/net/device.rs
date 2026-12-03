@@ -46,6 +46,29 @@ pub fn net_device_recv(
     Ok(detail0)
 }
 
+pub fn net_device_send_batch(
+    port: CapabilityDescriptor,
+    offset: Word,
+    count: Word,
+) -> Result<(Word, Word), RequestError> {
+    let (status, sent, stop) = call_port(
+        port,
+        super::NET_DEVICE_REQUEST_SEND_BATCH,
+        offset,
+        count,
+        0,
+        0,
+        3,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if sent > count || (stop == OS_RESPONSE_OK && sent != count) {
+        return Err(RequestError::Protocol);
+    }
+    Ok((sent, stop))
+}
+
 pub fn net_device_recv_batch(
     device_port: CapabilityDescriptor,
     buffer_offset: Word,

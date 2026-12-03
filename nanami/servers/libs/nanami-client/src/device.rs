@@ -4,6 +4,12 @@ use a9n_abi::CapabilityDescriptor;
 
 use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 
+pub fn isa_irq_route(service: CapabilityDescriptor, irq: Word) -> Result<IrqRoute, RequestError> {
+    let (status, number, flags) = call_port(service, DEVICE_MANAGER_REQUEST_ISA_IRQ_ROUTE, irq, 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    IrqRoute::from_parts(number, flags).ok_or(RequestError::Protocol)
+}
+
 pub fn report_display_probe(
     service: CapabilityDescriptor,
     ready: bool,
@@ -27,16 +33,16 @@ pub fn report_display_probe(
 pub fn usb_irq(
     service: CapabilityDescriptor,
     index: Word,
-) -> Result<Option<Option<Word>>, RequestError> {
+) -> Result<Option<Option<IrqRoute>>, RequestError> {
     let (status, ready, irq) =
         call_port(service, DEVICE_MANAGER_REQUEST_USB_IRQ, index, 0, 0, 0, 2)?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
-    if ready > 1 || irq >= 24 {
+    if ready > 1 || (irq != 0 && IrqRoute::decode(irq).is_none()) {
         return Err(RequestError::Protocol);
     }
-    Ok((ready != 0).then_some((irq != 0).then_some(irq)))
+    Ok((ready != 0).then_some(IrqRoute::decode(irq)))
 }
 
 /// Only acpi-server can inspect unresolved boot-selected USB PCI functions.
@@ -68,13 +74,13 @@ pub fn usb_pci_route(
 pub fn report_usb_irq(
     service: CapabilityDescriptor,
     index: Word,
-    irq: Option<Word>,
+    irq: Option<IrqRoute>,
 ) -> Result<(), RequestError> {
     let (status, _, _) = call_port(
         service,
         DEVICE_MANAGER_REQUEST_USB_IRQ_REPORT,
         index,
-        irq.unwrap_or(0),
+        irq.map_or(0, IrqRoute::encode),
         0,
         0,
         3,
@@ -166,7 +172,7 @@ pub fn select_storage_root_on_port(
 pub struct UsbControllerResource {
     pub physical: Word,
     pub bytes: Word,
-    pub irq: Option<Word>,
+    pub irq: Option<IrqRoute>,
 }
 
 /// Controller resources are visible only to the boot-selected USB driver.
@@ -189,15 +195,16 @@ pub fn usb_controller(
     if physical == 0 {
         return Ok(None);
     }
-    let bytes = details & !4095;
-    let irq = details & 4095;
-    if physical & 4095 != 0 || !bytes.is_power_of_two() || bytes > 0x100000 || irq >= 24 {
+    let exponent = details & 31;
+    let irq = details >> 5;
+    if physical & 4095 != 0 || !(12..=20).contains(&exponent) || (irq != 0 && IrqRoute::decode(irq).is_none()) {
         return Err(RequestError::Protocol);
     }
+    let bytes = 1usize << exponent;
     Ok(Some(UsbControllerResource {
         physical,
         bytes,
-        irq: (irq != 0).then_some(irq),
+        irq: IrqRoute::decode(irq),
     }))
 }
 

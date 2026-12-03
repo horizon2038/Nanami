@@ -58,12 +58,14 @@ impl PreparedRoot {
 
         crate::info!("cap-space: copy initial slots into new root");
         copy_initial_slots_into_new_root(new_root_in_old)?;
+        crate::boot_display::bootstrap::copy_slots(new_root_in_old)?;
         crate::info!("cap-space: initial slots copied");
         crate::info!("cap-space: wire recursive self slot");
         wire_recursive_self_slot(new_root_in_old)?;
         crate::info!("cap-space: recursive self slot ready");
         crate::info!("cap-space: reconfigure current process root");
         configure_current_process_root(new_root_in_old)?;
+        crate::boot_display::bootstrap::set_root_radix(NEW_ROOT_RADIX);
         crate::info!("cap-space: process root reconfigured");
 
         let new_root_recursive =
@@ -100,9 +102,13 @@ fn pick_smallest_non_device_generic_index(
         if g.is_device {
             continue;
         }
-        let Some(consumed) =
-            aligned_allocation_consumed(g.address as usize, g.size_radix, unit, unit)
-        else {
+        let Some(consumed) = aligned_allocation_consumed(
+            g.address as usize,
+            g.size_radix,
+            crate::boot_display::bootstrap::consumed(i),
+            unit,
+            unit,
+        ) else {
             continue;
         };
         match best {
@@ -137,9 +143,13 @@ fn pick_kernel_backing_generic_index(
         if g.is_device || i == root_generic_index {
             continue;
         }
-        let Some(consumed) =
-            aligned_allocation_consumed(g.address as usize, g.size_radix, alignment, required)
-        else {
+        let Some(consumed) = aligned_allocation_consumed(
+            g.address as usize,
+            g.size_radix,
+            crate::boot_display::bootstrap::consumed(i),
+            alignment,
+            required,
+        ) else {
             continue;
         };
         match best {
@@ -156,12 +166,16 @@ fn pick_kernel_backing_generic_index(
 fn aligned_allocation_consumed(
     base: usize,
     size_radix: u8,
+    consumed: usize,
     alignment: usize,
     allocation_size: usize,
 ) -> Option<usize> {
     let region_size = 1usize.checked_shl(size_radix as u32)?;
     let region_end = base.checked_add(region_size)?;
-    let allocation_base = base.checked_add(alignment.checked_sub(1)?)? & !(alignment - 1);
+    let allocation_base = base
+        .checked_add(consumed)?
+        .checked_add(alignment.checked_sub(1)?)?
+        & !(alignment - 1);
     let allocation_end = allocation_base.checked_add(allocation_size)?;
     (allocation_end <= region_end).then_some(allocation_end - base)
 }

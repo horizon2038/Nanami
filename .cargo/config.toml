@@ -3,3 +3,8 @@ CARGO_WORKSPACE_DIR = { value = ".", relative = true }
 
 [alias]
 xtask = "run --package nanami-xtask --"
+
+# Develop the matching kernel ABI before publishing its minor release.
+[patch.crates-io]
+a9n_abi = { path = "../a9n-abi" }
+a9n-types = { path = "../a9n-types" }

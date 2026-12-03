@@ -14,18 +14,46 @@ use rx::{TcpRxBuffer, TcpRxQueue};
 #[path = "../../../nanami/servers/apps/net-server/src/app/tcp_wire.rs"]
 mod tcp_wire;
 use tcp_wire::emit_tcp_segment;
-#[path = "../../../nanami/servers/apps/net-server/src/app/tcp.rs"]
-mod tcp;
-#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_index.rs"]
-mod tcp_index;
 #[path = "../../../nanami/servers/apps/net-server/src/app/readiness.rs"]
 mod readiness;
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp.rs"]
+mod tcp;
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_ack.rs"]
+mod tcp_ack;
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_batch.rs"]
+mod tcp_batch;
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_exchange.rs"]
+mod tcp_exchange;
+mod backend_tx {
+    pub struct Device(pub usize, pub Option<()>, pub usize);
+}
+struct NoTx;
+impl NoTx {
+    fn begin(&self) {}
+    fn finish(&self, _: &mut backend_tx::Device) {}
+}
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_index.rs"]
+mod tcp_index;
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_send.rs"]
+mod tcp_send;
+use rx::handle_tcp_recv_request;
 use tcp_index::{active_tcp_connection_index, TcpIndex};
+use tcp_send::handle_tcp_send_request;
 
 const ETH_HDR_LEN: usize = 14;
 const IPV4_HDR_LEN: usize = 20;
 const BACKEND_TX_OFFSET: Word = 0;
 const PEER_IP: [u8; 4] = [10, 0, 2, 2];
+const REQUEST_PUMP_BURST: usize = 128;
+fn pump_backend_with_budget(_: &mut NetRuntime, _: &mut NetStats, _: usize) -> Word {
+    0
+}
+fn map_request_error_to_status(error: RequestError) -> Word {
+    match error {
+        RequestError::Status(s) => s,
+        _ => OS_RESPONSE_FATAL,
+    }
+}
 #[derive(Clone, Copy)]
 struct Session {
     caller_id: Word,
@@ -33,10 +61,15 @@ struct Session {
     shm_size: Word,
 }
 struct NetRuntime {
+    backend_tx: NoTx,
+    net_device_port: Word,
+    backend_async: Option<()>,
+    backend_shm_local: Word,
     mac: [u8; 6],
     ip: [u8; 4],
     tcp_connections: [TcpConnection; TCP_MAX_CONNECTIONS],
     tcp_index: TcpIndex,
+    tcp_ack: tcp_ack::Pending,
     tcp_rx: TcpRxQueue,
     udp_rx: UdpRxQueue,
     icmp_rx: IcmpRxQueue,
@@ -50,15 +83,36 @@ struct NetStats {
     tcp_tx: Word,
 }
 #[derive(Default)]
-struct UdpRxQueue { entries: Vec<UdpRxEntry> }
-struct UdpRxEntry { used: bool, pid: Word, dst_port: u16 }
+struct UdpRxQueue {
+    entries: Vec<UdpRxEntry>,
+}
+struct UdpRxEntry {
+    used: bool,
+    pid: Word,
+    dst_port: u16,
+}
 #[derive(Default)]
-struct IcmpRxQueue { entries: Vec<IcmpRxEntry> }
-struct IcmpRxEntry { used: bool, owner_id: Word, identifier: u16 }
+struct IcmpRxQueue {
+    entries: Vec<IcmpRxEntry>,
+}
+struct IcmpRxEntry {
+    used: bool,
+    owner_id: Word,
+    identifier: u16,
+}
 fn get_backend_shm_ptr(runtime: &NetRuntime, _: Word) -> *mut u8 {
     runtime.tx.get().cast()
 }
 fn emit_frame(runtime: &NetRuntime, len: usize) -> Result<Word, RequestError> {
+    if let Some(error) = FAKE.with(|f| f.borrow().send_error) {
+        return Err(error);
+    }
+    if FAKE
+        .with(|f| f.borrow().segment_fail_after)
+        .is_some_and(|limit| runtime.emitted.borrow().len() >= limit)
+    {
+        return Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK));
+    }
     let frame = unsafe { std::slice::from_raw_parts(runtime.tx.get().cast::<u8>(), len) };
     runtime.emitted.borrow_mut().push(frame.to_vec());
     Ok(len)
@@ -72,6 +126,9 @@ fn session_for_tcp_port(runtime: &NetRuntime, port: u16) -> Option<Session> {
 fn next_hop_ip(_: &NetRuntime, ip: [u8; 4]) -> [u8; 4] {
     ip
 }
+fn emit_arp_request(_: &NetRuntime, _: [u8; 4]) -> Result<(), RequestError> {
+    Ok(())
+}
 fn arp_lookup(_: &NetRuntime, _: [u8; 4]) -> Option<[u8; 6]> {
     Some([2; 6])
 }
@@ -82,54 +139,114 @@ fn readiness_is_owner_scoped_and_does_not_consume_tcp_data_or_accept() {
     connect(&mut runtime, &mut stats, 0, 100);
     let id = runtime.tcp_connections[0].connection_id;
     let query = |runtime: &NetRuntime, kind, id, owner| {
-        readiness::handle_readiness_request(runtime, ipc::ServiceRequest {
-            identifier: owner, arg0: kind, arg1: id, ..ipc::ServiceRequest::default()
-        })
+        readiness::handle_readiness_request(
+            runtime,
+            ipc::ServiceRequest {
+                identifier: owner,
+                arg0: kind,
+                arg1: id,
+                ..ipc::ServiceRequest::default()
+            },
+        )
     };
-    assert_eq!(query(&runtime, net::NET_READINESS_TCP, id, 1), (0, net::NET_READY_WRITE, 0));
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_TCP, id, 1),
+        (0, net::NET_READY_WRITE, 0)
+    );
     assert_ne!(query(&runtime, net::NET_READINESS_TCP, id, 2).0, 0);
     runtime.tcp_rx.push(0, b"data");
     for _ in 0..3 {
-        assert_eq!(query(&runtime, net::NET_READINESS_TCP, id, 1).1, net::NET_READY_READ | net::NET_READY_WRITE);
+        assert_eq!(
+            query(&runtime, net::NET_READINESS_TCP, id, 1).1,
+            net::NET_READY_READ | net::NET_READY_WRITE
+        );
     }
     let mut dst = [0; 4];
-    assert!(runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, id, &mut dst).is_some());
+    assert!(runtime
+        .tcp_rx
+        .read_for(&runtime.tcp_connections, 1, id, &mut dst)
+        .is_some());
     assert_eq!(&dst, b"data");
     runtime.tcp_connections[0].accepted = false;
-    assert_eq!(query(&runtime, net::NET_READINESS_LISTENER, 80, 1).1, net::NET_READY_READ);
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_LISTENER, 80, 1).1,
+        net::NET_READY_READ
+    );
     assert_eq!(query(&runtime, net::NET_READINESS_LISTENER, 81, 1).1, 0);
     assert!(!runtime.tcp_connections[0].accepted);
     runtime.tcp_connections[0].state = TCP_STATE_CLOSE_WAIT;
-    assert_eq!(query(&runtime, net::NET_READINESS_TCP, id, 1).1,
-        net::NET_READY_READ | net::NET_READY_WRITE | net::NET_READY_READ_CLOSED);
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_TCP, id, 1).1,
+        net::NET_READY_READ | net::NET_READY_WRITE | net::NET_READY_READ_CLOSED
+    );
 }
 
 #[test]
 fn readiness_filters_datagram_queues_by_owner_and_port_without_dequeuing() {
     let (_shm, mut runtime, _) = setup();
-    runtime.udp_rx.entries.push(UdpRxEntry { used: true, pid: 2, dst_port: 53 });
-    runtime.udp_rx.entries.push(UdpRxEntry { used: true, pid: 1, dst_port: 54 });
-    runtime.icmp_rx.entries.push(IcmpRxEntry { used: true, owner_id: 1, identifier: 100 });
-    let query = |runtime: &NetRuntime, kind, id| readiness::handle_readiness_request(runtime,
-        ipc::ServiceRequest { identifier: 1, arg0: kind, arg1: id, ..ipc::ServiceRequest::default() }).1;
-    assert_eq!(query(&runtime, net::NET_READINESS_UDP, 53), net::NET_READY_WRITE);
-    assert_eq!(query(&runtime, net::NET_READINESS_UDP, 54), net::NET_READY_READ | net::NET_READY_WRITE);
-    assert_eq!(query(&runtime, net::NET_READINESS_ICMP, 101), net::NET_READY_WRITE);
-    assert_eq!(query(&runtime, net::NET_READINESS_ICMP, 100), net::NET_READY_READ | net::NET_READY_WRITE);
+    runtime.udp_rx.entries.push(UdpRxEntry {
+        used: true,
+        pid: 2,
+        dst_port: 53,
+    });
+    runtime.udp_rx.entries.push(UdpRxEntry {
+        used: true,
+        pid: 1,
+        dst_port: 54,
+    });
+    runtime.icmp_rx.entries.push(IcmpRxEntry {
+        used: true,
+        owner_id: 1,
+        identifier: 100,
+    });
+    let query = |runtime: &NetRuntime, kind, id| {
+        readiness::handle_readiness_request(
+            runtime,
+            ipc::ServiceRequest {
+                identifier: 1,
+                arg0: kind,
+                arg1: id,
+                ..ipc::ServiceRequest::default()
+            },
+        )
+        .1
+    };
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_UDP, 53),
+        net::NET_READY_WRITE
+    );
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_UDP, 54),
+        net::NET_READY_READ | net::NET_READY_WRITE
+    );
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_ICMP, 101),
+        net::NET_READY_WRITE
+    );
+    assert_eq!(
+        query(&runtime, net::NET_READINESS_ICMP, 100),
+        net::NET_READY_READ | net::NET_READY_WRITE
+    );
     assert_eq!(runtime.udp_rx.entries.len(), 2);
     assert_eq!(runtime.icmp_rx.entries.len(), 1);
 }
 
 fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
+    FAKE.with(|f| *f.borrow_mut() = Fake::default());
     let mut shm = vec![0; 4096];
     let buffers: Box<[TcpRxBuffer]> = (0..TCP_MAX_CONNECTIONS)
         .map(|_| TcpRxBuffer::EMPTY)
         .collect();
     let runtime = NetRuntime {
+        backend_tx: NoTx,
+        backend_async: None,
+        backend_shm_local: 0,
+        net_device_port: 0,
         mac: [4; 6],
         ip: [10, 0, 2, 15],
         tcp_connections: [TcpConnection::EMPTY; TCP_MAX_CONNECTIONS],
         tcp_index: TcpIndex::EMPTY,
+        tcp_ack: tcp_ack::Pending::new(false),
         udp_rx: UdpRxQueue::default(),
         icmp_rx: IcmpRxQueue::default(),
         tcp_rx: TcpRxQueue::new(
@@ -207,7 +324,7 @@ fn packet(
     ack: u32,
     flags: u8,
     data: &[u8],
-) {
+) -> bool {
     let mut frame = vec![0; ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN + data.len()];
     frame[6..12].copy_from_slice(&[2; 6]);
     let tcp = &mut frame[ETH_HDR_LEN + IPV4_HDR_LEN..];
@@ -218,7 +335,7 @@ fn packet(
     tcp[12] = 0x50;
     tcp[13] = flags;
     tcp[TCP_HDR_LEN..].copy_from_slice(data);
-    tcp::process_tcp(runtime, stats, &frame, IPV4_HDR_LEN, PEER_IP, frame.len());
+    tcp::process_tcp(runtime, stats, &frame, IPV4_HDR_LEN, PEER_IP, frame.len())
 }
 fn connect(runtime: &mut NetRuntime, stats: &mut NetStats, index: usize, seq: u32) -> u32 {
     let port = 1000 + index as u16;
@@ -245,6 +362,7 @@ fn receive(
     rx::handle_tcp_recv_request(
         runtime,
         ipc::ServiceRequest {
+            code: 0,
             identifier: 1,
             arg0: 0,
             arg1: 128,
@@ -468,6 +586,647 @@ fn duplicate_syn_does_not_replace_connection_id_or_discard_buffered_data() {
 }
 
 #[test]
+fn tcp_batch_receive_survives_tx_backpressure_and_reports_local_fin_eof() {
+    use net::*;
+    let (_old, mut r, mut s) = setup();
+    let mut shm = vec![0u8; 0x20000];
+    r.session.shm_local = shm.as_mut_ptr() as Word;
+    r.session.shm_size = shm.len();
+    connect(&mut r, &mut s, 0, 100);
+    connect(&mut r, &mut s, 1, 200);
+    r.tcp_rx.mark_eof(1);
+    r.tcp_connections[1].state = TCP_STATE_LAST_ACK;
+    shm[0x10000..0x10004].copy_from_slice(&1u32.to_le_bytes());
+    shm[0x10004..0x10008].copy_from_slice(&10u32.to_le_bytes());
+    shm[0x10008..0x1000c].copy_from_slice(&0x19u32.to_le_bytes());
+    FAKE.with(|f| {
+        f.borrow_mut().send_error = Some(RequestError::Status(NET_SERVICE_RESPONSE_WOULD_BLOCK))
+    });
+    let request = || ipc::ServiceRequest {
+        code: NET_SERVICE_REQUEST_TCP_BATCH,
+        identifier: 1,
+        arg0: 0x10000,
+        arg1: 1,
+        arg2: 0,
+        arg3: 1,
+    };
+    let foreign = ipc::ServiceRequest {
+        identifier: 2,
+        ..request()
+    };
+    assert_eq!(
+        tcp_batch::handle(&mut r, foreign, &mut s).0,
+        OS_RESPONSE_PERMISSION_DENIED
+    );
+    assert_eq!(r.tcp_rx.count, 1);
+    assert_eq!(tcp_batch::handle(&mut r, request(), &mut s), (0, 1, 1));
+    assert_eq!(
+        u32::from_le_bytes(shm[0x10008..0x1000c].try_into().unwrap()) as Word,
+        NET_SERVICE_RESPONSE_WOULD_BLOCK
+    );
+    assert_eq!(
+        u32::from_le_bytes(shm[0x1000c..0x10010].try_into().unwrap()),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(shm[..4].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(shm[4..8].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(shm[8..12].try_into().unwrap()), 1);
+    assert_eq!(r.tcp_rx.count, 0);
+}
+
+#[test]
+fn repeated_fin_or_data_after_local_close_consumes_no_more_sequence_space() {
+    let (_shm, mut r, mut s) = setup();
+    connect(&mut r, &mut s, 0, 100);
+    for state in [TCP_STATE_FIN_WAIT1, TCP_STATE_FIN_WAIT2, TCP_STATE_LAST_ACK] {
+        r.tcp_connections[0].state = state;
+        let sequence = r.tcp_connections[0].snd_nxt;
+        let before = r.emitted.borrow().len();
+        for len in [0, 10] {
+            assert_eq!(
+                handle_tcp_send_request(
+                    &mut r,
+                    ipc::ServiceRequest {
+                        identifier: 1,
+                        arg0: 2048,
+                        arg1: len,
+                        arg2: 0x19,
+                        arg3: 1,
+                        ..Default::default()
+                    },
+                    &mut s
+                )
+                .0,
+                OS_RESPONSE_ILLEGAL_OPERATION
+            );
+        }
+        assert_eq!(r.tcp_connections[0].snd_nxt, sequence);
+        assert_eq!(r.emitted.borrow().len(), before);
+    }
+}
+
+#[test]
+fn tcp_batch_validates_every_record_before_any_send_or_receive() {
+    use net::*;
+    let (_old_shm, mut runtime, mut stats) = setup();
+    let mut shm = vec![0u8; 0x20000];
+    runtime.session.shm_local = shm.as_mut_ptr() as Word;
+    runtime.session.shm_size = shm.len();
+    connect(&mut runtime, &mut stats, 0, 100);
+    connect(&mut runtime, &mut stats, 1, 200);
+    runtime.tcp_rx.push(0, b"GET");
+    let before = runtime.emitted.borrow().len();
+    let request = |tx, count, rx, slots| ipc::ServiceRequest {
+        code: NET_SERVICE_REQUEST_TCP_BATCH,
+        identifier: 1,
+        arg0: tx,
+        arg1: count,
+        arg2: rx,
+        arg3: slots,
+    };
+    for n in 0..2 {
+        let o = 0x10000 + n * NET_TCP_BATCH_STRIDE;
+        shm[o..o + 4].copy_from_slice(&((n + 1) as u32).to_le_bytes());
+        shm[o + 4..o + 8].copy_from_slice(&10u32.to_le_bytes());
+        shm[o + 8..o + 12].copy_from_slice(&0x19u32.to_le_bytes());
+    }
+    let bad = 0x10000 + NET_TCP_BATCH_STRIDE + 4;
+    shm[bad..bad + 4].copy_from_slice(&1461u32.to_le_bytes());
+    assert_eq!(
+        tcp_batch::handle(&mut runtime, request(0x10000, 2, 0, 2), &mut stats).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    shm[bad..bad + 4].copy_from_slice(&10u32.to_le_bytes());
+    for args in [
+        (0x10000, 33, 0, 1),
+        (usize::MAX, 1, 0, 1),
+        (0, 2, 0, 2),
+        (0x10000, 2, usize::MAX, 1),
+        (0, 0, 0, 0),
+    ] {
+        assert_eq!(
+            tcp_batch::handle(
+                &mut runtime,
+                request(args.0, args.1, args.2, args.3),
+                &mut stats
+            )
+            .0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(runtime.emitted.borrow().len(), before);
+    assert_eq!(runtime.tcp_rx.count, 1);
+    assert_eq!(
+        tcp_batch::handle(&mut runtime, request(0x10000, 2, 0, 2), &mut stats),
+        (0, 2, 1)
+    );
+    assert_eq!(u32::from_le_bytes(shm[8..12].try_into().unwrap()), 0);
+    assert_eq!(&shm[NET_TCP_BATCH_HEADER..][..3], b"GET");
+}
+
+#[test]
+fn exchange_checks_all_ranges_and_ownership_before_any_io() {
+    let (_shm, mut r, mut s) = setup();
+    connect(&mut r, &mut s, 0, 100);
+    r.tcp_rx.push(0, b"GET");
+    let emitted = r.emitted.borrow().len();
+    let request = || ipc::ServiceRequest {
+        code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+        identifier: 1,
+        arg0: 2048,
+        arg1: 10,
+        arg2: 0x10 | net::NET_TCP_EXCHANGE_RECEIVE,
+        arg3: 1,
+    };
+    let mut foreign = request();
+    foreign.identifier = 2;
+    assert_eq!(
+        tcp_exchange::handle(&mut r, foreign, &mut s).0,
+        OS_RESPONSE_PERMISSION_DENIED
+    );
+    for (offset, len) in [
+        (0, 10),
+        (1475, 1),
+        (4090, 10),
+        (usize::MAX, 10),
+        (2048, usize::MAX),
+    ] {
+        let mut bad = request();
+        bad.arg0 = offset;
+        bad.arg1 = len;
+        assert_eq!(
+            tcp_exchange::handle(&mut r, bad, &mut s).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    let mut bad = request();
+    bad.arg2 |= 0x200;
+    assert_eq!(
+        tcp_exchange::handle(&mut r, bad, &mut s).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    let mut bad = request();
+    bad.arg3 = 0;
+    assert_eq!(
+        tcp_exchange::handle(&mut r, bad, &mut s).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert_eq!(r.tcp_rx.count, 1);
+    assert_eq!(r.emitted.borrow().len(), emitted);
+}
+
+#[test]
+fn exchange_tx_backpressure_does_not_hide_received_data() {
+    let (shm, mut r, mut s) = setup();
+    connect(&mut r, &mut s, 0, 100);
+    r.tcp_rx.push(0, b"GET");
+    FAKE.with(|f| {
+        f.borrow_mut().send_error =
+            Some(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK))
+    });
+    let result = tcp_exchange::handle(
+        &mut r,
+        ipc::ServiceRequest {
+            code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+            identifier: 1,
+            arg0: 2048,
+            arg1: 4,
+            arg2: 0x10 | net::NET_TCP_EXCHANGE_RECEIVE,
+            arg3: 1,
+        },
+        &mut s,
+    );
+    assert_eq!(
+        result,
+        (0, net::NET_SERVICE_RESPONSE_WOULD_BLOCK, (1 << 16) | 3)
+    );
+    assert_eq!(&shm[net::NET_TCP_EXCHANGE_RX_OFFSET..][..3], b"GET");
+    assert_eq!(
+        r.tcp_connections[0].snd_nxt,
+        r.tcp_connections[0].snd_iss + 1
+    );
+}
+
+#[test]
+fn exchange_annotates_only_eof_after_the_local_write_side_closed() {
+    for local_closed in [false, true] {
+        let (_shm, mut runtime, mut stats) = setup();
+        connect(&mut runtime, &mut stats, 0, 100);
+        connect(&mut runtime, &mut stats, 1, 200);
+        // The EOF can belong to a different stream than the outgoing response.
+        let eof_id = runtime.tcp_connections[1].connection_id;
+        runtime.tcp_connections[1].state = if local_closed {
+            TCP_STATE_LAST_ACK
+        } else {
+            TCP_STATE_CLOSE_WAIT
+        };
+        runtime.tcp_rx.mark_eof(1);
+        let result = tcp_exchange::handle(
+            &mut runtime,
+            ipc::ServiceRequest {
+                code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+                identifier: 1,
+                arg0: 2048,
+                arg1: 4,
+                arg2: 0x19 | net::NET_TCP_EXCHANGE_RECEIVE,
+                arg3: 1,
+            },
+            &mut stats,
+        );
+        assert_eq!(result.0, OS_RESPONSE_OK);
+        assert_eq!(result.1, 4 << 32);
+        let expected = if local_closed {
+            (eof_id << 16) | net::NET_TCP_EXCHANGE_LOCAL_FIN
+        } else {
+            eof_id << 16
+        };
+        assert_eq!(result.2, expected);
+        assert_eq!(runtime.tcp_rx.count, 0);
+    }
+}
+
+#[test]
+fn exchange_reports_partial_tx_and_rx_independently_without_repeating_fin() {
+    let (_old_shm, mut r, mut s) = setup();
+    let mut shm = vec![7u8; 8192];
+    r.session.shm_local = shm.as_mut_ptr() as Word;
+    r.session.shm_size = shm.len();
+    connect(&mut r, &mut s, 0, 100);
+    let sequence = r.tcp_connections[0].snd_nxt;
+    r.tcp_rx.push(0, b"GET");
+    r.emitted.borrow_mut().clear();
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = Some(1));
+    let result = tcp_exchange::handle(
+        &mut r,
+        ipc::ServiceRequest {
+            code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+            identifier: 1,
+            arg0: 2048,
+            arg1: 3000,
+            arg2: 0x19 | net::NET_TCP_EXCHANGE_RECEIVE,
+            arg3: 1,
+        },
+        &mut s,
+    );
+    assert_eq!(result, (0, 1460 << 32, (1 << 16) | 3));
+    assert_eq!(r.tcp_connections[0].snd_nxt, sequence + 1460);
+    assert_eq!(r.tcp_connections[0].state, TCP_STATE_ESTABLISHED);
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = None);
+    assert_eq!(
+        tcp_exchange::handle(
+            &mut r,
+            ipc::ServiceRequest {
+                code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
+                identifier: 1,
+                arg0: 2048 + 1460,
+                arg1: 1540,
+                arg2: 0x19,
+                arg3: 1,
+            },
+            &mut s
+        ),
+        (0, 1540 << 32, 0)
+    );
+    assert_eq!(r.tcp_connections[0].snd_nxt, sequence + 3001);
+    let frames = r.emitted.borrow();
+    let payload: Vec<_> = frames
+        .iter()
+        .flat_map(|f| {
+            f[ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN..]
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(payload, vec![7; 3000]);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f[ETH_HDR_LEN + IPV4_HDR_LEN + 13] & TCP_FLAG_FIN != 0)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn notifications_follow_data_and_connection_state_not_ack_traffic() {
+    let (_shm, mut runtime, mut stats) = setup();
+    assert!(!packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        99,
+        0,
+        TCP_FLAG_SYN,
+        b""
+    ));
+    let ack = runtime.tcp_connections[0].snd_nxt;
+    assert!(packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b""
+    ));
+    assert!(!packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b""
+    ));
+    assert!(packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET"
+    ));
+    assert!(!packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET"
+    ));
+    assert!(packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        103,
+        ack,
+        TCP_FLAG_ACK | TCP_FLAG_FIN,
+        b""
+    ));
+    assert!(!packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        104,
+        ack,
+        TCP_FLAG_ACK,
+        b""
+    ));
+    assert!(packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        104,
+        ack,
+        TCP_FLAG_RST,
+        b""
+    ));
+}
+
+#[test]
+fn eof_ready_entries_are_unique_owner_scoped_and_removed_before_slot_reuse() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    let old_id = runtime.tcp_connections[0].connection_id;
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK | TCP_FLAG_FIN,
+        b"",
+    );
+    assert_eq!(runtime.tcp_rx.count, 1);
+    runtime.tcp_rx.mark_eof(0);
+    assert_eq!(runtime.tcp_rx.count, 1);
+    let mut bytes = [0; 8];
+    assert!(runtime
+        .tcp_rx
+        .read_for(&runtime.tcp_connections, 2, 0, &mut bytes)
+        .is_none());
+    assert_eq!(runtime.tcp_rx.count, 1);
+    assert_eq!(
+        receive(&mut runtime, &mut stats, old_id, 10),
+        (0, 0, old_id)
+    );
+    assert_eq!(runtime.tcp_rx.count, 1); // filtered EOF does not consume the multiplexed event
+    tcp::tcp_reset(&mut runtime, 0);
+    assert_eq!(runtime.tcp_rx.count, 0);
+    let ack = connect(&mut runtime, &mut stats, 0, 200);
+    let new_id = runtime.tcp_connections[0].connection_id;
+    assert_ne!(old_id, new_id);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        200,
+        ack,
+        TCP_FLAG_ACK | TCP_FLAG_FIN,
+        b"",
+    );
+    assert_eq!(receive(&mut runtime, &mut stats, old_id, 10), (0, 0, 0));
+    assert_eq!(receive(&mut runtime, &mut stats, 0, 10), (0, 0, new_id));
+    assert_eq!(runtime.tcp_rx.count, 0);
+    for _ in 0..1000 {
+        assert_eq!(receive(&mut runtime, &mut stats, 0, 10), (0, 0, 0));
+    }
+    assert_eq!(
+        receive(&mut runtime, &mut stats, new_id, 10),
+        (0, 0, new_id)
+    );
+}
+
+#[test]
+fn delayed_ack_is_piggybacked_on_a_response_without_an_extra_packet() {
+    let (mut shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_ack = tcp_ack::Pending::new(true);
+    runtime.emitted.borrow_mut().clear();
+    assert!(packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET"
+    ));
+    assert!(runtime.emitted.borrow().is_empty());
+    let id = runtime.tcp_connections[0].connection_id;
+    assert_eq!(receive(&mut runtime, &mut stats, id, 100), (0, 3, id));
+    shm[128..133].copy_from_slice(b"hello");
+    assert_eq!(
+        tcp_send::handle_tcp_send_request(
+            &mut runtime,
+            ipc::ServiceRequest {
+                identifier: 1,
+                arg0: 128,
+                arg1: 5,
+                arg2: TCP_FLAG_ACK as Word | TCP_FLAG_FIN as Word,
+                arg3: id,
+                ..Default::default()
+            },
+            &mut stats
+        )
+        .0,
+        0
+    );
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    let frames = runtime.emitted.borrow();
+    assert_eq!(
+        read_u32_be(&frames[0][ETH_HDR_LEN + IPV4_HDR_LEN + 8..]),
+        103
+    );
+    assert_eq!(
+        &frames[0][ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN..],
+        b"hello"
+    );
+}
+
+#[test]
+fn delayed_ack_flushes_without_an_application_response_and_retries_backpressure() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_ack = tcp_ack::Pending::new(true);
+    runtime.emitted.borrow_mut().clear();
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET",
+    );
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = Some(0));
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert!(runtime.emitted.borrow().is_empty());
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = None);
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        103,
+        ack,
+        TCP_FLAG_ACK,
+        b"more",
+    );
+    tcp::tcp_reset(&mut runtime, 0);
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+}
+
+#[test]
+fn a_segment_filling_an_observed_receive_hole_does_not_wait_for_delayed_ack() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_ack = tcp_ack::Pending::new(true);
+    runtime.emitted.borrow_mut().clear();
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        200,
+        ack,
+        TCP_FLAG_ACK,
+        b"hole",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 2);
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 2);
+}
+
+#[test]
+fn every_second_segment_duplicates_holes_fin_and_zero_window_are_acked_immediately() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_ack = tcp_ack::Pending::new(true);
+    runtime.emitted.borrow_mut().clear();
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 0);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        103,
+        ack,
+        TCP_FLAG_ACK,
+        b" / ",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        b"GET",
+    );
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        200,
+        ack,
+        TCP_FLAG_ACK,
+        b"hole",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 3);
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        106,
+        ack,
+        TCP_FLAG_ACK | TCP_FLAG_FIN,
+        b"",
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 4);
+    tcp::tcp_reset(&mut runtime, 0);
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.emitted.borrow_mut().clear();
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        ack,
+        TCP_FLAG_ACK,
+        &vec![1; TCP_PAYLOAD_MAX],
+    );
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+    tcp_ack::flush(&mut runtime, &mut stats);
+    assert_eq!(runtime.emitted.borrow().len(), 1);
+}
+
+#[test]
 fn fin_cannot_skip_a_receive_hole_and_payload_fin_orders_data_before_eof() {
     let (shm, mut runtime, mut stats) = setup();
     let ack = connect(&mut runtime, &mut stats, 0, 100);
@@ -501,10 +1260,22 @@ fn fin_cannot_skip_a_receive_hole_and_payload_fin_orders_data_before_eof() {
         receive(&mut runtime, &mut stats, 1, 1400),
         (OS_RESPONSE_OK, 0, 1)
     );
-    assert_eq!(receive(&mut runtime, &mut stats, 1, 1400), (OS_RESPONSE_OK, 0, 1));
-    assert_eq!(receive(&mut runtime, &mut stats, 0, 1400), (OS_RESPONSE_OK, 0, 1));
-    assert_eq!(receive(&mut runtime, &mut stats, 0, 1400), (OS_RESPONSE_OK, 0, 0));
-    assert_eq!(receive(&mut runtime, &mut stats, 1, 1400), (OS_RESPONSE_OK, 0, 1));
+    assert_eq!(
+        receive(&mut runtime, &mut stats, 1, 1400),
+        (OS_RESPONSE_OK, 0, 1)
+    );
+    assert_eq!(
+        receive(&mut runtime, &mut stats, 0, 1400),
+        (OS_RESPONSE_OK, 0, 1)
+    );
+    assert_eq!(
+        receive(&mut runtime, &mut stats, 0, 1400),
+        (OS_RESPONSE_OK, 0, 0)
+    );
+    assert_eq!(
+        receive(&mut runtime, &mut stats, 1, 1400),
+        (OS_RESPONSE_OK, 0, 1)
+    );
     let sent = runtime.emitted.borrow().len();
     packet(&mut runtime, &mut stats, 1000, 104, ack, TCP_FLAG_ACK, b"");
     assert_eq!(
@@ -529,6 +1300,7 @@ fn rejected_receive_and_zero_length_receive_leave_data_queued() {
     );
     for offset in [4090, usize::MAX] {
         let request = ipc::ServiceRequest {
+            code: 0,
             identifier: 1,
             arg0: offset,
             arg1: 128,

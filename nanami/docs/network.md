@@ -112,6 +112,59 @@ A short RX batch now ends the drain immediately instead of issuing another
 IPC solely to reconfirm that the queue is empty. Full batches still drain up
 to the budget, and later packets use the existing RX notification/timer path.
 
+HTTP now prefers `NET_SERVICE_FEATURE_TCP_BATCH`, logging `transport=tcp-batch`.
+It carries at most 32 independent sends/receives in one IPC, with disjoint SHM
+records, per-stream status and accepted prefixes. Intel providers also batch
+packet submissions and RX/TX tail writes, using 1,024-entry rings. Unaccepted
+packet-batch tails stay in separate SHM with bounded retry wakeups. Reload,
+port changes and administrative link-down discard queued frames; an unknown
+transport failure remains fail-stop rather than replaying uncertain data.
+
+When both endpoints negotiate `NET_DEVICE_FEATURE_PACKET_RINGS`, Intel packet
+traffic uses two CPU-coherent SPSC shared queues instead of SEND/RECV RPCs.
+Startup logs `backend transport=packet-rings`. Each direction has 128 slots;
+release/acquire publication transfers ownership without exposing live DMA
+buffers. Notifications publish work/returned RX credit; a full software queue
+retains its tail, and a full DMA ring has a bounded 1-ms progress retry.
+Receive work is limited by available control-response capacity, so consuming
+a SYN cannot silently lose its SYN-ACK to an already-full TX queue. Reload,
+port selection and link-down synchronously purge queued software TX, then
+discard software RX at its owning consumer. Already submitted DMA is not
+retracted. Older Intel providers and virtio retain the existing RPC paths.
+Acceptance into this bounded software queue is not proof of wire delivery.
+
+Older providers/smaller mappings retain `NET_SERVICE_FEATURE_TCP_EXCHANGE`,
+logging `transport=tcp-exchange`, or `transport=legacy`. The exchange operation
+sends one response chunk and receives the next stream chunk in one synchronous
+IPC. Its send status/accepted prefix and receive result are independent:
+backpressure must not hide a newly received request. A lost RPC has uncertain
+TX progress and is never automatically replayed. Older providers keep the
+separate SEND/RECV path. Complete GET/HEAD headers are parsed directly in RX SHM;
+only incomplete headers and pipeline tails need a retained copy.
+
+TCP EOF delivery uses the existing ready-index queue instead of scanning every
+connection on an empty read. EOF remains ordered after unread data and scoped
+to the stream owner/generation. Exchange EOF also identifies a locally closed
+write side, so draining an old EOF cannot send FIN a second time. ACK-only
+traffic no longer wakes application subscribers when public readiness is
+unchanged; raw capture, data, EOF, state transitions and neighbor changes still
+wake them. One in-order TCP data ACK can now be piggybacked on the application's
+response; a service timer with a period no longer than 40 ms flushes it even
+without a response. Every second segment, duplicates/out-of-order data, gap
+fills, FIN and zero-window events are acknowledged immediately. Without a
+timer, ACKs remain immediate. Failed ACK submission remains pending; connection
+reset clears its generation's pending ACK. See
+[RFC 9293 section 3.8.6.3](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.3).
+Neither Kernel/HAL, memory attributes nor NIC interrupt moderation changed.
+See the [measurements](../../tests/network/performance.md).
+
+`net-control report` explicitly writes software counters, DMA state and MAC
+counter deltas to the system log without changing IP settings or resetting the
+interface. MAC deltas clear on read; RX-overrun IRQ events may coalesce and do
+not count individual lost packets. Optional local-counter profiling requires
+a `NANAMI_NET_PROFILE=1` build and is disabled in ordinary builds. Use separate
+instrumented and uninstrumented runs when measuring throughput.
+
 Host and QEMU regression commands are documented in
 [network tests](../../tests/network/README.md). Virtual throughput is not a
 measurement of the physical I219/I211 system; repeat the same request count,

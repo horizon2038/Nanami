@@ -3,6 +3,8 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub use std::println;
 pub type Word = usize;
+pub use nanami_uapi::device::IrqReceiver as InterruptReceiver;
+pub use nanami_uapi::device::IRQ_MESSAGE_REQUEST as IRQ_MESSAGE;
 #[derive(Debug)]
 pub enum RequestError {
     Protocol,
@@ -22,9 +24,13 @@ pub mod ipc {
     }
 }
 pub mod device {
+    pub use nanami_uapi::device::IrqRoute;
     pub const DEVICE_MANAGER_SERVICE: &str = "device-manager";
     pub fn hpet_mmio_base(_: usize) -> Result<usize, super::RequestError> {
         Ok(0x1000)
+    }
+    pub fn isa_irq_route(_: usize, irq: usize) -> Result<IrqRoute, super::RequestError> {
+        Ok(IrqRoute { number: if irq == 0 { 2 } else { irq }, level: false, low: false })
     }
 }
 #[path = "../../nanami/servers/core-services/timer-server/src/arch/hpet_clock.rs"]
@@ -43,6 +49,26 @@ fn device(wide: bool) -> Box<[u64; 512]> {
 }
 
 #[test]
+fn fsb_receiver_is_programmed_before_message_interrupts_are_enabled() {
+    let mut mmio = device(true);
+    mmio[0x100 / 8] |= 1 << 15;
+    let mut timer = hpet::prepare(16).unwrap();
+    assert_eq!(timer.irq_route.number, nanami_runtime::IRQ_MESSAGE);
+    timer.configure_receiver(&nanami_runtime::InterruptReceiver {
+        receive_id: 0x37, target_id: 4,
+    }).unwrap();
+    assert_eq!(mmio[0x110 / 8], 0xfee04000_00000037);
+    timer.start().unwrap();
+    assert_eq!(mmio[0x10 / 8], 1); // No legacy replacement in FSB mode.
+    assert_ne!(mmio[0x100 / 8] & (1 << 14), 0);
+    timer.arm(Some(1_000_000)).unwrap();
+    assert_ne!(mmio[0x100 / 8] & (1 << 2), 0);
+    drop(timer);
+    assert_eq!(mmio[0x100 / 8] & ((1 << 14) | (1 << 2)), 0);
+    assert_eq!(mmio[0x10 / 8], 1); // Shared completion clock keeps running.
+}
+
+#[test]
 fn optional_counter_source_requires_running_wide_owner() {
     let _memory = device(true);
     let mut timer = hpet::prepare(16).unwrap();
@@ -53,6 +79,22 @@ fn optional_counter_source_requires_running_wide_owner() {
     let mut timer = hpet::prepare(16).unwrap();
     timer.start().unwrap();
     assert_eq!(timer.counter_source(), None);
+}
+
+#[test]
+fn message_format_validation_does_not_depend_on_kernel_vector_reservations() {
+    let mut mmio = device(true);
+    mmio[0x100 / 8] |= 1 << 15;
+    let mut timer = hpet::prepare(16).unwrap();
+    for receive_id in [16, 0x30, 0xf0, 255] {
+        timer.configure_receiver(&nanami_runtime::InterruptReceiver { receive_id, target_id: 6 }).unwrap();
+        assert_eq!(mmio[0x110 / 8], 0xfee06000_00000000 | receive_id as u64);
+    }
+    let programmed = mmio[0x110 / 8];
+    for (receive_id, target_id) in [(15, 6), (256, 6), (0x71, 255)] {
+        assert!(timer.configure_receiver(&nanami_runtime::InterruptReceiver { receive_id, target_id }).is_err());
+        assert_eq!(mmio[0x110 / 8], programmed);
+    }
 }
 
 #[test]

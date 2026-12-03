@@ -14,8 +14,12 @@ mod arp;
 mod arp_cache;
 #[path = "app/backend.rs"]
 mod backend;
+#[path = "app/backend_async.rs"]
+mod backend_async;
 #[path = "app/backend_connect.rs"]
 mod backend_connect;
+#[path = "app/backend_tx.rs"]
+mod backend_tx;
 #[path = "app/configuration.rs"]
 mod configuration;
 #[path = "app/dhcp.rs"]
@@ -40,6 +44,14 @@ mod settings_record;
 mod settings_store;
 #[path = "app/tcp.rs"]
 mod tcp;
+#[path = "app/tcp_ack.rs"]
+mod tcp_ack;
+#[path = "app/tcp_batch.rs"]
+mod tcp_batch;
+#[path = "app/tcp_channel.rs"]
+mod tcp_channel;
+#[path = "app/tcp_exchange.rs"]
+mod tcp_exchange;
 #[path = "app/tcp_index.rs"]
 mod tcp_index;
 #[path = "app/tcp_rx.rs"]
@@ -87,7 +99,7 @@ const BACKEND_CONNECT_TIMEOUT_MS: Word = 5_000;
 const TIMER_CONNECT_RETRIES: usize = 128;
 const RX_MAINTENANCE_INTERVAL_MS: Word = 10;
 
-const BACKEND_SHM_BYTES: Word = 0x20000;
+const BACKEND_SHM_BYTES: Word = nanami_client::net::packet_ring::SHM_BYTES;
 const BACKEND_RX_OFFSET: Word = 0x0000;
 const BACKEND_TX_OFFSET: Word = 0x1000;
 
@@ -445,6 +457,8 @@ struct NetRuntime {
     timer_port: Option<Word>,
     backend_shm_local: Word,
     backend_rx_batch: bool,
+    backend_async: Option<backend_async::Backend>,
+    backend_tx: backend_tx::Queue,
     mac: [u8; 6],
     ip: [u8; 4],
     subnet_mask: [u8; 4],
@@ -453,7 +467,9 @@ struct NetRuntime {
     arp: ArpCache,
     tcp_connections: [TcpConnection; TCP_MAX_CONNECTIONS],
     tcp_index: TcpIndex,
+    tcp_ack: tcp_ack::Pending,
     sessions: [ClientSession; CLIENT_SESSION_MAX],
+    channels: [tcp_channel::State; CLIENT_SESSION_MAX],
     udp_rx: UdpRxQueue,
     icmp_rx: IcmpRxQueue,
     tcp_rx: TcpRxQueue,
@@ -517,6 +533,7 @@ fn cleanup_client_session(runtime: &mut NetRuntime, index: usize) {
         }
     }
     if session.shm_local != 0 && session.shm_size != 0 {
+        runtime.channels[index] = tcp_channel::State::EMPTY;
         let _ = nanami_runtime::request_mapping_release(session.shm_local, session.shm_size);
     }
     runtime.sessions[index] = ClientSession::EMPTY;
@@ -593,6 +610,7 @@ fn refresh_dhcp_port(runtime: &mut NetRuntime, rotate: bool) -> bool {
         rotate,
     );
     if let Some((index, mac)) = selected {
+        backend::discard(runtime);
         runtime.mac = unpack_mac(mac);
         nanami_runtime::println!("[net-server][dhcp] selected physical port={}", index);
         return true;
@@ -618,11 +636,18 @@ fn get_backend_shm_ptr(runtime: &NetRuntime, offset: Word) -> *mut u8 {
 }
 
 fn emit_frame(runtime: &NetRuntime, frame_len: usize) -> Result<Word, RequestError> {
-    match nanami_client::net::net_device_send(
-        runtime.net_device_port,
-        BACKEND_TX_OFFSET,
-        frame_len as Word,
-    ) {
+    match unsafe {
+        runtime.backend_tx.send(
+            runtime.backend_shm_local,
+            BACKEND_TX_OFFSET,
+            frame_len,
+            &mut backend_tx::Device(
+                runtime.net_device_port,
+                runtime.backend_async,
+                runtime.backend_shm_local,
+            ),
+        )
+    } {
         Err(RequestError::Status(nanami_client::net::NET_DEVICE_RESPONSE_WOULD_BLOCK)) => Err(
             RequestError::Status(nanami_client::net::NET_SERVICE_RESPONSE_WOULD_BLOCK),
         ),
@@ -794,6 +819,17 @@ fn handle_network_request(
     {
         return (nanami_client::net::NET_SERVICE_RESPONSE_WOULD_BLOCK, 0, 0);
     }
+    if matches!(
+        request.code,
+        nanami_client::net::NET_SERVICE_REQUEST_TCP_SEND
+            | nanami_client::net::NET_SERVICE_REQUEST_TCP_RECV
+            | nanami_client::net::NET_SERVICE_REQUEST_TCP_EXCHANGE
+            | nanami_client::net::NET_SERVICE_REQUEST_TCP_BATCH
+    ) && session_index(runtime, request.identifier)
+        .is_some_and(|i| runtime.channels[i].installed())
+    {
+        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+    }
     match request.code {
         nanami_client::net::NET_SERVICE_REQUEST_ARP_SNAPSHOT => {
             arp::handle_snapshot_request(runtime, request)
@@ -851,6 +887,38 @@ fn handle_network_request(
             configuration::save(runtime, request)
         }
         nanami_client::net::NET_SERVICE_REQUEST_CONTROL => match request.arg0 {
+            nanami_client::net::NET_SERVICE_CONTROL_REPORT_STATUS => {
+                nanami_runtime::net_profile::report();
+                nanami_runtime::println!(
+                    "[net-server] snapshot rx-frames={} legacy-tx={} tcp-rx-payloads={} tcp-tx-attempts={} pending-tx={}",
+                    stats.rx_packets,
+                    stats.tx_packets,
+                    stats.tcp_rx,
+                    stats.tcp_tx,
+                    runtime.backend_tx.pending()
+                );
+                let result = nanami_client::net::net_device_control_ex(
+                    runtime.net_device_port,
+                    nanami_client::net::NET_DEVICE_CONTROL_REPORT_STATUS,
+                    0,
+                    0,
+                );
+                nanami_runtime::println!("[net-server] snapshot completed");
+                match result {
+                    Ok(values) => values,
+                    Err(error) => (map_request_error_to_status(error), 0, 0),
+                }
+            }
+            nanami_client::net::NET_SERVICE_CONTROL_GET_FEATURES => (
+                nanami_runtime::OS_RESPONSE_OK,
+                nanami_client::net::NET_SERVICE_FEATURE_TCP_EXCHANGE
+                    | nanami_client::net::NET_SERVICE_FEATURE_TCP_BATCH
+                    | nanami_client::net::NET_SERVICE_FEATURE_TCP_CHANNEL,
+                0,
+            ),
+            nanami_client::net::NET_SERVICE_CONTROL_ENABLE_TCP_CHANNEL => {
+                tcp_channel::enable(runtime, request)
+            }
             nanami_client::net::NET_SERVICE_CONTROL_GET_SETTINGS => {
                 let settings = runtime.configuration.draft;
                 let (a, b) = match request.arg1 {
@@ -892,7 +960,10 @@ fn handle_network_request(
                     request.arg1,
                     request.arg2,
                 ) {
-                    Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+                    Ok(()) => {
+                        runtime.backend_tx.set_online(true);
+                        (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+                    }
                     Err(e) => (map_request_error_to_status(e), 0, 0),
                 }
             }
@@ -903,7 +974,11 @@ fn handle_network_request(
                     request.arg1,
                     request.arg2,
                 ) {
-                    Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+                    Ok(()) => {
+                        runtime.backend_tx.set_online(false);
+                        backend::discard(runtime);
+                        (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+                    }
                     Err(e) => (map_request_error_to_status(e), 0, 0),
                 }
             }
@@ -935,6 +1010,11 @@ fn handle_network_request(
             ),
             nanami_client::net::NET_SERVICE_CONTROL_ATTACH_SHARED_MEMORY => {
                 cleanup_stale_client_sessions(runtime);
+                if session_index(runtime, request.identifier)
+                    .is_some_and(|i| runtime.channels[i].installed())
+                {
+                    return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+                }
                 let peer_pid = request.arg1;
                 if peer_pid == 0 {
                     return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
@@ -1127,6 +1207,12 @@ fn handle_network_request(
         nanami_client::net::NET_SERVICE_REQUEST_TCP_SEND => {
             handle_tcp_send_request(runtime, request, stats)
         }
+        nanami_client::net::NET_SERVICE_REQUEST_TCP_EXCHANGE => {
+            tcp_exchange::handle(runtime, request, stats)
+        }
+        nanami_client::net::NET_SERVICE_REQUEST_TCP_BATCH => {
+            tcp_batch::handle(runtime, request, stats)
+        }
         nanami_client::net::NET_SERVICE_REQUEST_TCP_ACCEPT => {
             let _ = pump_backend_with_budget(runtime, stats, REQUEST_PUMP_BURST);
             handle_tcp_accept_request(runtime, request)
@@ -1289,22 +1375,40 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
     }
 
-    let backend_rx_batch = matches!(
-        nanami_client::net::net_device_control_ex(
-            net_device_port,
-            nanami_client::net::NET_DEVICE_CONTROL_GET_FEATURES,
-            0,
-            0,
-        ),
-        Ok((nanami_runtime::OS_RESPONSE_OK, features, _))
-            if features & nanami_client::net::NET_DEVICE_FEATURE_RECV_BATCH != 0
-    );
+    let backend_features = match nanami_client::net::net_device_control_ex(
+        net_device_port,
+        nanami_client::net::NET_DEVICE_CONTROL_GET_FEATURES,
+        0,
+        0,
+    ) {
+        Ok((nanami_runtime::OS_RESPONSE_OK, features, _)) => features,
+        _ => 0,
+    };
+    let backend_rx_batch =
+        backend_features & nanami_client::net::NET_DEVICE_FEATURE_RECV_BATCH != 0;
+    let backend_async = if timer_port.is_some()
+        && backend_features & nanami_client::net::NET_DEVICE_FEATURE_PACKET_RINGS != 0
+    {
+        // A failed negotiation has uncertain provider state: never silently
+        // switch to scalar I/O after an unknown enable result.
+        let backend =
+            backend_async::Backend::connect(net_device_port, backend_pid, backend_local_vaddr)?;
+        nanami_runtime::println!("[net-server] backend transport=packet-rings");
+        Some(backend)
+    } else {
+        None
+    };
     let mut runtime = NetRuntime {
         configuration: configuration::Configuration::new(),
         net_device_port,
         timer_port,
         backend_shm_local: backend_local_vaddr,
         backend_rx_batch,
+        backend_async,
+        backend_tx: backend_tx::Queue::new(
+            timer_port.is_some()
+                && backend_features & nanami_client::net::NET_DEVICE_FEATURE_SEND_BATCH != 0,
+        ),
         mac,
         ip: [0; 4],
         subnet_mask: [0; 4],
@@ -1313,7 +1417,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         arp: ArpCache::EMPTY,
         tcp_connections: [TcpConnection::EMPTY; TCP_MAX_CONNECTIONS],
         tcp_index: TcpIndex::EMPTY,
+        tcp_ack: tcp_ack::Pending::new(timer_port.is_some()),
         sessions: [ClientSession::EMPTY; CLIENT_SESSION_MAX],
+        channels: [const { tcp_channel::State::EMPTY }; CLIENT_SESSION_MAX],
         udp_rx: UdpRxQueue::new(),
         icmp_rx: IcmpRxQueue::new(),
         tcp_rx: TcpRxQueue::new(unsafe { &mut *core::ptr::addr_of_mut!(TCP_RX_BUFFERS) }),
@@ -1351,7 +1457,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         nanami_client::timer::timer_service_interval_on_notification_milliseconds(
             timer_port,
             if irq_driven {
-                100
+                40 // Also bounds delayed ACKs; never add a per-packet clock IPC.
             } else {
                 RX_MAINTENANCE_INTERVAL_MS
             },
@@ -1399,14 +1505,27 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             has_pending_reply = false;
         }
 
+        let mut network_progress = false;
         match event {
             ServiceEvent::Request(req) => {
-                pending_status = handle_network_request(&mut runtime, req, &mut stats);
+                pending_status = nanami_runtime::net_profile::measure(
+                    nanami_runtime::net_profile::Stage::NetRequest,
+                    || handle_network_request(&mut runtime, req, &mut stats),
+                );
                 has_pending_reply = true;
             }
             ServiceEvent::Notification { identifier, .. } => {
-                let _ = pump_backend(&mut runtime, &mut stats);
+                network_progress = identifier
+                    & ((1 << 20) | nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT)
+                    != 0;
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+                    runtime.backend_tx.retry_armed.set(false);
+                }
+                if network_progress {
+                    let _ = pump_backend(&mut runtime, &mut stats);
+                }
+                if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+                    tcp_ack::flush(&mut runtime, &mut stats);
                     configuration::maintenance(&mut runtime);
                 }
             }
@@ -1420,6 +1539,24 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 nanami_runtime::print!("\n");
                 has_pending_reply = false;
             }
+        }
+        runtime.backend_tx.flush(&mut backend_tx::Device(
+            runtime.net_device_port,
+            runtime.backend_async,
+            runtime.backend_shm_local,
+        ));
+        tcp_channel::pump(&mut runtime, &mut stats, network_progress);
+        if let Some(error) = runtime.backend_tx.failure() {
+            // A lost batch reply has unknown DMA progress. Fail-stop, never
+            // replay the unconfirmed batch or reuse it after a reload.
+            return Err(error.into());
+        }
+        if runtime.backend_tx.pending() && !runtime.backend_tx.retry_armed.replace(true) {
+            nanami_client::timer::timer_service_sleep_async_on_notification_milliseconds(
+                runtime.timer_port.ok_or(RequestError::Unsupported)?,
+                1,
+                nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+            )?;
         }
         configuration::tick(&mut runtime);
     }

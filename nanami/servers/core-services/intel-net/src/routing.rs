@@ -7,12 +7,12 @@ pub struct Bridge {
     pub secondary: u8,
     pub subordinate: u8,
 }
-pub fn resolve(
+pub fn resolve<T>(
     mut address: Address,
     mut pin: u8,
     mut bridge_at: impl FnMut(usize) -> Option<Bridge>,
-    mut route: impl FnMut(Address, u8) -> Option<usize>,
-) -> Option<usize> {
+    mut route: impl FnMut(Address, u8) -> Option<T>,
+) -> Option<T> {
     if !(1..=4).contains(&pin) {
         return None;
     }

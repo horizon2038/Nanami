@@ -13,8 +13,8 @@ pub fn shutdown(port: Word) -> Result<(), RequestError> {
     }
 }
 
-pub fn pci_intx_route(port: Word, address: Word, pin: u8) -> Result<Word, RequestError> {
-    let (status, irq, _) = call_port(
+pub fn pci_intx_route(port: Word, address: Word, pin: u8) -> Result<crate::device::IrqRoute, RequestError> {
+    let (status, irq, flags) = call_port(
         port,
         ACPI_REQUEST_PCI_INTX_ROUTE,
         address,
@@ -26,8 +26,5 @@ pub fn pci_intx_route(port: Word, address: Word, pin: u8) -> Result<Word, Reques
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
-    if !(16..=23).contains(&irq) {
-        return Err(RequestError::Protocol);
-    }
-    Ok(irq)
+    crate::device::IrqRoute::from_parts(irq, flags).ok_or(RequestError::Protocol)
 }

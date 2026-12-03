@@ -8,7 +8,7 @@ wait-shape = []
 syscall-scope = []
 
 [dependencies]
-a9n_abi = "0.8.0"
+a9n_abi = "0.9.0"
 nanami-runtime = { path = "../../../libs/nanami-runtime" }
 nanami-client = { path = "../../../libs/nanami-client" }
 

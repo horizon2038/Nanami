@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 acpi = "=6.1.1"
+nanami-uapi = { path = "../../nanami/servers/uapi" }
 
 [patch.crates-io]
 acpi = { path = "../../nanami/servers/vendor/acpi" }

@@ -6,13 +6,14 @@ mod capability_space;
 use crate::nanami_utils::descriptor::{make_child_slot_descriptor, make_root_slot_descriptor};
 use capability_space::PreparedRoot;
 use nanami_uapi::alpha::{
-    AlphaEnvironment, FramebufferInformation, KernelVersion, MemoryResource, PlatformInformation,
-    SelfCapabilities, RESOURCE_DEVICE,
+    AlphaEnvironment, KernelVersion, MemoryResource, PlatformInformation, SelfCapabilities,
+    RESOURCE_DEVICE,
 };
-use nun::{CapabilityError, FramebufferInfo, InitInfo, InitSlotOffset};
+use nun::{CapabilityError, InitInfo, InitSlotOffset};
 
 pub fn boot(init: &InitInfo) -> ! {
-    let mut environment = prepare(init).expect("boot resource conversion failed");
+    let mut environment = prepare(init)
+        .unwrap_or_else(|error| crate::boot_display::fail("boot resource conversion", error));
     let archive = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/servers/initramfs.cpio"
@@ -42,16 +43,40 @@ pub fn boot(init: &InitInfo) -> ! {
         },
         &mut crate::nanami_core::alpha_launch::NativeWriter,
     )
-    .expect("First Alpha construction failed");
+    .unwrap_or_else(|error| crate::boot_display::fail("First Alpha construction", error));
+    let alpha_space = make_child_slot_descriptor(
+        make_root_slot_descriptor(environment.capabilities.root_radix, 1310),
+        prepared.environment.capabilities.root_radix,
+        InitSlotOffset::ProcessAddressSpace as usize,
+    );
+    crate::info!("[boot] map trace into Alpha address space");
+    crate::boot_display::bootstrap::map_alpha(alpha_space)
+        .unwrap_or_else(|error| crate::boot_display::fail("Alpha boot display mapping", error));
     crate::force_info!(
         "[boot] handoff ready resources={} control={:#x}",
         prepared.environment.resource_count,
         prepared.control
     );
+    crate::boot_display::detach();
     nun::arch::process_control_block::resume(prepared.control).expect("First Alpha resume failed");
     nun::arch::process_control_block::suspend(environment.capabilities.process_control_block)
         .expect("Booter suspension failed");
     panic!("retired Booter resumed unexpectedly");
+}
+
+fn irq_cpu_targets(init: &InitInfo) -> [u8; nanami_uapi::device::IRQ_CPU_COUNT_MAX] {
+    let mut targets = [u8::MAX; nanami_uapi::device::IRQ_CPU_COUNT_MAX];
+    #[cfg(target_arch = "x86_64")]
+    {
+        const CPU_TARGET_COUNT: usize = 16;
+        const CPU_TARGET_FIRST: usize = CPU_TARGET_COUNT + 1;
+        if init.arch_info[CPU_TARGET_COUNT] == init.core_count && init.core_count <= targets.len() {
+            for (cpu, target) in targets[..init.core_count].iter_mut().enumerate() {
+                *target = u8::try_from(init.arch_info[CPU_TARGET_FIRST + cpu]).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    targets
 }
 
 pub fn prepare(init: &InitInfo) -> Result<AlphaEnvironment, CapabilityError> {
@@ -82,8 +107,9 @@ pub fn prepare(init: &InitInfo) -> Result<AlphaEnvironment, CapabilityError> {
                 pre_release: init.kernel_pre_release,
                 build_metadata: init.kernel_build_metadata,
             },
+            irq_cpu_targets: irq_cpu_targets(init),
         },
-        framebuffer: framebuffer(init).unwrap_or_default(),
+        framebuffer: crate::boot_display::bootstrap::framebuffer(init).unwrap_or_default(),
         resource_count: init.generic_list_count,
         bootstrap_resource: root.bootstrap_generic_index,
         ..AlphaEnvironment::default()
@@ -101,7 +127,7 @@ pub fn prepare(init: &InitInfo) -> Result<AlphaEnvironment, CapabilityError> {
         let consumed_bytes = if index == root.root_generic_index {
             root.root_generic_consumed_bytes
         } else {
-            0
+            crate::boot_display::bootstrap::consumed(index)
         };
         environment.resources[index] = MemoryResource {
             capability: make_child_slot_descriptor(generics, 7, index),
@@ -115,43 +141,4 @@ pub fn prepare(init: &InitInfo) -> Result<AlphaEnvironment, CapabilityError> {
         .validate()
         .map_err(|_| CapabilityError::InvalidArgument)?;
     Ok(environment)
-}
-
-fn framebuffer(init: &InitInfo) -> Option<FramebufferInformation> {
-    let mut raw = [0usize; 13];
-    raw.copy_from_slice(&init.arch_info[1..14]);
-    let fb = FramebufferInfo::deserialize(&raw);
-    if fb.address == 0 || fb.width == 0 || fb.height == 0 || fb.bits_per_pixel == 0 {
-        return None;
-    }
-    let bytes_per_pixel = (fb.bits_per_pixel as usize).checked_div(8)?;
-    if bytes_per_pixel == 0 {
-        return None;
-    }
-    let row_bytes = (fb.width as usize).checked_mul(bytes_per_pixel)?;
-    let stride = fb.stride as usize;
-    let stride_bytes = if stride >= row_bytes {
-        stride
-    } else {
-        stride.checked_mul(bytes_per_pixel)?
-    };
-    let size_bytes = stride_bytes.checked_mul(fb.height as usize)?;
-    if size_bytes == 0 || fb.address.checked_add(size_bytes).is_none() {
-        return None;
-    }
-    Some(FramebufferInformation {
-        display_id: 0,
-        address: fb.address,
-        size_bytes,
-        width: fb.width as usize,
-        height: fb.height as usize,
-        stride,
-        bits_per_pixel: fb.bits_per_pixel as usize,
-        red_position: fb.red.position as usize,
-        red_size: fb.red.size as usize,
-        green_position: fb.green.position as usize,
-        green_size: fb.green.size as usize,
-        blue_position: fb.blue.position as usize,
-        blue_size: fb.blue.size as usize,
-    })
 }

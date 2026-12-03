@@ -45,16 +45,18 @@ impl ArpCache {
         Some(self.len)
     }
 
-    pub(super) fn update(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+    pub(super) fn update(&mut self, ip: [u8; 4], mac: [u8; 6]) -> bool {
         if let Some(entry) = self.entries[..self.len]
             .iter_mut()
             .find(|entry| entry.ip == ip)
         {
+            let changed = entry.mac != mac;
             entry.mac = mac;
-            return;
+            return changed;
         }
         self.entries[self.next] = Entry { ip, mac };
         self.next = (self.next + 1) % CAPACITY;
         self.len = core::cmp::min(self.len + 1, CAPACITY);
+        true
     }
 }

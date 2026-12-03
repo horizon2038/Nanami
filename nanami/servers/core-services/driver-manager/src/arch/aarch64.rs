@@ -2,6 +2,10 @@ use nanami_runtime::RequestError;
 
 use super::super::TimerSelection;
 
+pub fn isa_irq_route(_: usize) -> Result<nanami_client::device::IrqRoute, RequestError> {
+    Err(RequestError::Unsupported)
+}
+
 pub fn initialize() -> Result<(), RequestError> {
     Ok(())
 }

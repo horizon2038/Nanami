@@ -19,13 +19,16 @@ pub enum RequestError {
     Status(Word),
 }
 pub mod device {
+    pub use crate::device_uapi::IrqRoute;
     #[derive(Debug)]
     pub struct UsbControllerResource {
         pub physical: usize,
         pub bytes: usize,
-        pub irq: Option<usize>,
+        pub irq: Option<IrqRoute>,
     }
 }
+#[path = "../../../nanami/servers/uapi/src/device.rs"]
+mod device_uapi;
 #[macro_export]
 macro_rules! println { ($($arg:tt)*) => { { let _ = format_args!($($arg)*); } }; }
 pub mod ipc {
@@ -208,7 +211,7 @@ fn bar_probe_restores_address_and_disables_message_interrupts() {
     assert_eq!(pin, 1);
     assert_eq!(
         (resource.physical, resource.bytes, resource.irq),
-        (0xc1000000, 0x4000, Some(11))
+        (0xc1000000, 0x4000, Some(device::IrqRoute::pci(11)))
     );
     PCI.with(|pci| {
         let pci = pci.borrow();
@@ -280,20 +283,20 @@ fn cyclic_pci_capability_list_is_rejected() {
 
 #[test]
 fn firmware_ioapic_lines_are_not_limited_to_isa_irqs() {
-    for line in 16..=23 {
+    for line in 16..=254 {
         PCI.with(|pci| {
             *pci.borrow_mut() = FakePci::default();
             pci.borrow_mut().config[0x3c / 4] = 0x100 | line;
         });
         let (resource, pin) = usb::prepare(0x600).unwrap();
         assert_eq!(pin, 1);
-        assert_eq!(resource.irq, Some(line as usize));
+        assert_eq!(resource.irq, Some(device::IrqRoute::pci(line as usize)));
     }
 }
 
 #[test]
 fn missing_line_preserves_pin_for_acpi_routing() {
-    for line in [0, 24, 255] {
+    for line in [0, 255] {
         PCI.with(|pci| {
             *pci.borrow_mut() = FakePci::default();
             pci.borrow_mut().config[0x3c / 4] = 0x100 | line;

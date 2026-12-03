@@ -65,7 +65,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             if request.code == nanami_client::power::ACPI_REQUEST_PCI_INTX_ROUTE {
                 failure::request_active(true);
                 reply = Some(match state.pci_route(rsdp, request.arg0, request.arg1) {
-                    Ok(irq) => (nanami_runtime::OS_RESPONSE_OK, irq, 0),
+                    Ok(irq) => (nanami_runtime::OS_RESPONSE_OK, irq.number, irq.flags()),
                     Err(_) => (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0),
                 });
                 failure::request_active(false);
@@ -97,7 +97,7 @@ struct State {
 }
 
 impl State {
-    fn pci_route(&mut self, rsdp: Word, address: Word, pin: Word) -> Result<Word, RequestError> {
+    fn pci_route(&mut self, rsdp: Word, address: Word, pin: Word) -> Result<nanami_client::device::IrqRoute, RequestError> {
         if address & !0x00ff_1f07 != 0 || !(1..=4).contains(&pin) {
             return Err(RequestError::InvalidArgument);
         }
@@ -147,10 +147,10 @@ impl State {
                 }) {
                     Ok(irq) => {
                         nanami_runtime::println!(
-                            "[acpi-server] USB PCI {:06x} pin={} -> GSI={} level/low",
+                            "[acpi-server] USB PCI {:06x} pin={} -> GSI={} level={} low={}",
                             bdf,
                             pin,
-                            irq
+                            irq.number, irq.level, irq.low
                         );
                         Some(irq)
                     }

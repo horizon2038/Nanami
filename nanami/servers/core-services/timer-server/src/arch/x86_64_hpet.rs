@@ -30,12 +30,16 @@ const TIMER_COUNTER_64: u64 = 1 << 5;
 const TIMER_SET_VALUE: u64 = 1 << 6;
 const TIMER_32BIT: u64 = 1 << 8;
 const TIMER_FSB_ENABLE: u64 = 1 << 14;
+const TIMER_FSB_CAPABLE: u64 = 1 << 15;
+const REG_TIMER0_FSB_ROUTE: usize = 0x110;
+static LIVE_TIMER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const TIMER_ROUTE_SHIFT: u64 = 9;
 const TIMER_ROUTE_MASK: u64 = 0x1f << TIMER_ROUTE_SHIFT;
 
 pub struct PreparedTimer {
     pub resource: Word,
     pub irq_number: Word,
+    pub irq_route: nanami_client::device::IrqRoute,
     physical_base: Word,
     clock: Clock,
     legacy: bool,
@@ -44,6 +48,7 @@ pub struct PreparedTimer {
     armed: bool,
     deadline: Option<u64>,
     comparator: u64,
+    message: bool,
 }
 
 unsafe fn read64(base: Word, offset: usize) -> u64 {
@@ -55,6 +60,9 @@ unsafe fn write64(base: Word, offset: usize, value: u64) {
 }
 
 fn select_interrupt(base: Word) -> Result<(Word, bool), RequestError> {
+    if unsafe { read64(base, REG_TIMER0_CONFIGURATION) } & TIMER_FSB_CAPABLE != 0 {
+        return Ok((nanami_runtime::IRQ_MESSAGE, false));
+    }
     let capabilities = unsafe { read64(base, REG_CAPABILITIES) };
     if (capabilities & CAP_LEGACY_REPLACEMENT) != 0 {
         return Ok((0, true));
@@ -99,6 +107,12 @@ pub fn prepare(_timer_resource_slot: Word) -> Result<PreparedTimer, RequestError
     }
     let timer_capabilities = unsafe { read64(virtual_base, REG_TIMER0_CONFIGURATION) };
     let (irq_number, legacy) = select_interrupt(virtual_base)?;
+    let irq_route = if legacy {
+        nanami_client::device::isa_irq_route(manager, 0)?
+    } else {
+        nanami_client::device::IrqRoute { number: irq_number, level: false, low: false }
+    };
+    LIVE_TIMER.store(virtual_base, core::sync::atomic::Ordering::Release);
     nanami_runtime::println!(
         "[hpet-server] mmio={:#x} period-fs={} irq={} legacy={}",
         physical_base,
@@ -109,6 +123,7 @@ pub fn prepare(_timer_resource_slot: Word) -> Result<PreparedTimer, RequestError
     Ok(PreparedTimer {
         resource: virtual_base,
         irq_number,
+        irq_route,
         physical_base,
         clock: Clock::new(period_fs, capabilities & CAP_COUNTER_64 != 0),
         legacy,
@@ -118,10 +133,24 @@ pub fn prepare(_timer_resource_slot: Word) -> Result<PreparedTimer, RequestError
         armed: false,
         deadline: None,
         comparator: 0,
+        message: irq_number == nanami_runtime::IRQ_MESSAGE,
     })
 }
 
 impl PreparedTimer {
+    pub fn configure_receiver(&mut self, receiver: &nanami_runtime::InterruptReceiver) -> Result<(), RequestError> {
+        if self.message {
+            if receiver.target_id >= 255 || !(16..=255).contains(&receiver.receive_id) {
+                return Err(RequestError::Protocol);
+            }
+            // xAPIC fixed/physical, edge-triggered MSI. Message construction and
+            // HPET's FSB register format belong to this user-level Driver.
+            let address = 0xfee00000u64 | ((receiver.target_id as u64) << 12);
+            let data = receiver.receive_id as u64;
+            unsafe { write64(self.resource, REG_TIMER0_FSB_ROUTE, (address << 32) | data); }
+        }
+        Ok(())
+    }
     pub fn counter_source(&self) -> Option<(Word, Word)> {
         if !self.clock.wide
             || unsafe { read64(self.resource, REG_CONFIGURATION) } & GENERAL_ENABLE == 0
@@ -154,7 +183,9 @@ impl PreparedTimer {
             if !self.comparator_wide {
                 self.configuration |= TIMER_32BIT;
             }
-            if !self.legacy {
+            if self.message {
+                self.configuration |= TIMER_FSB_ENABLE;
+            } else if !self.legacy {
                 self.configuration |= (self.irq_number as u64) << TIMER_ROUTE_SHIFT;
             }
             write64(base, REG_TIMER0_CONFIGURATION, self.configuration);
@@ -258,6 +289,26 @@ impl PreparedTimer {
     }
 }
 
+pub fn stop_on_failure() {
+    let base = LIVE_TIMER.swap(0, core::sync::atomic::Ordering::AcqRel);
+    if base != 0 {
+        unsafe { write64(base, REG_TIMER0_CONFIGURATION,
+            read64(base, REG_TIMER0_CONFIGURATION) & !(TIMER_INTERRUPT_ENABLE | TIMER_FSB_ENABLE)); }
+    }
+}
+impl Drop for PreparedTimer {
+    fn drop(&mut self) {
+        // Stop this owner, not whichever timer a parallel test prepared last.
+        unsafe {
+            write64(self.resource, REG_TIMER0_CONFIGURATION,
+                read64(self.resource, REG_TIMER0_CONFIGURATION)
+                    & !(TIMER_INTERRUPT_ENABLE | TIMER_FSB_ENABLE));
+        }
+        let _ = LIVE_TIMER.compare_exchange(self.resource, 0,
+            core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +322,7 @@ mod tests {
         let mut timer = PreparedTimer {
             resource: registers.as_mut_ptr() as Word,
             irq_number: 0,
+            irq_route: nanami_client::device::IrqRoute { number: 0, level: false, low: false },
             physical_base: 0x1000,
             clock: Clock::new(10_000_000, true),
             legacy: true,
@@ -279,6 +331,7 @@ mod tests {
             armed: true,
             deadline: Some(1_000_000),
             comparator: 100_000,
+            message: false,
         };
         let before = registers;
         // Each event takes a fresh clock sample, including an early/stale IRQ.

@@ -7,7 +7,7 @@
 //! the receiving Alpha; the launcher copies their contents before resume.
 use crate::Word;
 
-pub const ALPHA_ENVIRONMENT_ABI: Word = 2;
+pub const ALPHA_ENVIRONMENT_ABI: Word = 3;
 pub const ALPHA_RESOURCE_CAPACITY: usize = 128;
 pub const ALPHA_IMPORT_CAPACITY: usize = 16;
 pub const RESOURCE_DEVICE: Word = 1;
@@ -176,13 +176,28 @@ pub fn name(bytes: &[u8]) -> &str {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformInformation {
     pub architecture: [u8; 32],
     pub platform: [u8; 32],
     pub core_count: Word,
     pub rsdp_address: Word,
     pub kernel: KernelVersion,
+    /// PC99 runtime APIC IDs from Kernel startup; 255 means unavailable.
+    pub irq_cpu_targets: [u8; crate::device::IRQ_CPU_COUNT_MAX],
+}
+
+impl Default for PlatformInformation {
+    fn default() -> Self {
+        Self {
+            architecture: [0; 32],
+            platform: [0; 32],
+            core_count: 0,
+            rsdp_address: 0,
+            kernel: KernelVersion::default(),
+            irq_cpu_targets: [u8::MAX; crate::device::IRQ_CPU_COUNT_MAX],
+        }
+    }
 }
 
 /// Boot display metadata only, not a framebuffer driver or mapping authority.

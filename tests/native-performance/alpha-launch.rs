@@ -11,6 +11,17 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
 };
+
+thread_local! {
+    static LAUNCH_TRACE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+#[macro_export]
+macro_rules! info {
+    ($($argument:tt)*) => {{
+        $crate::LAUNCH_TRACE.with(|trace| trace.borrow_mut().push(format!($($argument)*)));
+    }};
+}
 #[path = "../../nanami/src/nanami_utils/descriptor.rs"]
 pub mod descriptor;
 pub mod nanami_utils {
@@ -117,6 +128,7 @@ struct Kernel {
     fail_revoke: bool,
     fail_large_map: bool,
     fail_large_target_map: bool,
+    fail_temp_frame_map: bool,
     fail_large_unmap: bool,
     fatal_large_conversion: bool,
     revoked: usize,
@@ -392,6 +404,9 @@ pub mod arch {
                     assert!(k.tables.insert(table_key(space, address, depth)));
                 } else {
                     let Object::Frame(_, bits) = k.objects[object] else { unreachable!() };
+                    if k.fail_temp_frame_map && space == 2 && address == launch::TEMP {
+                        return Err(CapabilityError::Fatal);
+                    }
                     assert_eq!(address & ((1 << bits) - 1), 0);
                     for depth in 1 + (bits - 12) / 9..=3 {
                         assert!(k.tables.contains(&table_key(space, address, depth)), "missing table");
@@ -477,6 +492,7 @@ impl launch::PageWriter for Writer {
 }
 
 fn source() -> AlphaEnvironment {
+    LAUNCH_TRACE.with(|trace| trace.borrow_mut().clear());
     let mut source = AlphaEnvironment::default();
     source.capabilities = SelfCapabilities {
         capability_space: slot(12, 3),
@@ -680,6 +696,43 @@ fn independent_spaces_receive_copied_inputs_and_final_reservations() {
             "temporary mappings retained"
         );
         assert_eq!(k.resolve(prepared.control), k.configured[0].0);
+    });
+}
+
+#[test]
+fn trace_covers_construction_and_reports_the_last_attempted_leaf_operation() {
+    let mut source = source();
+    prepare(&mut source, &elf(), true).unwrap();
+    LAUNCH_TRACE.with(|trace| {
+        let trace = trace.borrow();
+        let stages = [
+            "validate inputs", "parse ELF", "resolve environment", "create capability root",
+            "create backing", "load ELF range", "allocate leaf", "prepare temp", "map temp",
+            "zero temp", "copy to temp", "unmap temp", "prepare target", "map target",
+            "load archive", "load boot configuration", "install launcher", "transfer resources",
+            "copy environment", "configure PCB", "construction complete",
+        ];
+        let mut cursor = 0;
+        for stage in stages {
+            let offset = trace[cursor..].iter().position(|line| line.contains(stage))
+                .unwrap_or_else(|| panic!("missing or out-of-order checkpoint: {stage}"));
+            cursor += offset + 1;
+        }
+        assert!(trace.iter().any(|line| line.contains("map temp va=0x74000000 frame=")));
+        assert!(trace.iter().any(|line| line.contains("reserve resource=") && line.contains("paddr=")));
+    });
+}
+
+#[test]
+fn trace_stops_at_the_failed_mapping_before_zeroing_or_publishing_the_leaf() {
+    let mut source = source();
+    KERNEL.with(|kernel| kernel.borrow_mut().fail_temp_frame_map = true);
+    assert!(matches!(prepare(&mut source, &elf(), true), Err(CapabilityError::Fatal)));
+    LAUNCH_TRACE.with(|trace| {
+        let trace = trace.borrow();
+        assert!(trace.last().unwrap().contains("map temp va=0x74000000 frame="));
+        assert!(!trace.iter().any(|line| line.contains("zero temp") || line.contains("map target")));
+        assert!(!trace.iter().any(|line| line.contains("construction complete")));
     });
 }
 

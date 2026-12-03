@@ -69,6 +69,480 @@ mod reactor {
     }
 
     #[test]
+    fn batches_serve_100_independent_requests_with_five_ipcs() {
+        let (mut shm, mut conns) = setup();
+        shm.resize(0x20000, 0);
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.shm = shm.as_mut_ptr() as usize;
+            for id in 1..=100 {
+                f.incoming
+                    .push_back((id, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            }
+        });
+        let mut cursor = 0;
+        batch_cycle(
+            1,
+            shm.as_mut_ptr() as Word,
+            &ResponseCache,
+            &mut conns,
+            &mut cursor,
+        )
+        .unwrap();
+        batch_cycle(
+            1,
+            shm.as_mut_ptr() as Word,
+            &ResponseCache,
+            &mut conns,
+            &mut cursor,
+        )
+        .unwrap();
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.sent.len(), 100);
+            assert_eq!(f.batches, 5);
+            assert!(f
+                .sent
+                .iter()
+                .all(|(_, bytes, flags)| bytes == b"headerbody" && flags & TCP_FLAG_FIN != 0));
+        });
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn batches_preserve_fragmentation_pipeline_half_close_and_partial_writes() {
+        let (mut shm, mut conns) = setup();
+        shm.resize(0x20000, 0);
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.shm = shm.as_mut_ptr() as usize;
+            f.send_limit = Some(3);
+            f.incoming.push_back((1, b"GET / HTTP/1.1\r\nHo".to_vec()));
+            f.incoming.push_back((
+                1,
+                b"st: t\r\n\r\nHEAD / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            ));
+            f.incoming.push_back((1, Vec::new()));
+        });
+        for _ in 0..10 {
+            batch_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                &ResponseCache,
+                &mut conns,
+                &mut 0,
+            )
+            .unwrap();
+            if conns.iter().all(|c| !c.active) {
+                break;
+            }
+        }
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(
+                f.sent
+                    .iter()
+                    .flat_map(|(_, b, _)| b.iter().copied())
+                    .collect::<Vec<_>>(),
+                b"headerbodyheader"
+            );
+            assert_eq!(
+                f.sent
+                    .iter()
+                    .filter(|(_, _, flags)| flags & TCP_FLAG_FIN != 0)
+                    .count(),
+                1
+            );
+        });
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn batch_backpressure_does_not_block_other_peers_or_consume_unknown_streams() {
+        let (mut shm, mut conns) = setup();
+        shm.resize(0x20000, 0);
+        for (i, c) in conns.iter_mut().enumerate() {
+            prepare_response(c, i + 1, b"GET /", &ResponseCache);
+        }
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.shm = shm.as_mut_ptr() as usize;
+            f.send_error = Some(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK));
+            f.incoming
+                .push_back((1000, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+        });
+        assert_eq!(
+            batch_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                &ResponseCache,
+                &mut conns,
+                &mut 0
+            )
+            .unwrap(),
+            (false, true)
+        );
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.batches, 4);
+            assert_eq!(f.recv_calls, 0);
+            assert_eq!(f.incoming.len(), 1);
+        });
+        FAKE.with(|f| f.borrow_mut().send_error = None);
+        for _ in 0..3 {
+            batch_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                &ResponseCache,
+                &mut conns,
+                &mut 0,
+            )
+            .unwrap();
+        }
+        FAKE.with(|f| assert_eq!(f.borrow().sent.len(), HTTP_CONNECTIONS + 1));
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn batch_old_eof_does_not_duplicate_fin_after_http_slot_reuse() {
+        let (mut shm, mut conns) = setup();
+        shm.resize(0x20000, 0);
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.shm = shm.as_mut_ptr() as usize;
+            for id in 1..=64 {
+                f.incoming
+                    .push_back((id, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            }
+            for id in 1..=64 {
+                f.incoming.push_back((id, Vec::new()));
+            }
+        });
+        for _ in 0..5 {
+            batch_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                &ResponseCache,
+                &mut conns,
+                &mut 0,
+            )
+            .unwrap();
+        }
+        FAKE.with(|f| assert_eq!(f.borrow().sent.len(), 64));
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn exchange_negotiation_preserves_legacy_server_compatibility() {
+        let _ = setup();
+        assert!(!exchange_supported(1));
+        FAKE.with(|f| f.borrow_mut().exchange_feature = true);
+        assert!(exchange_supported(1));
+    }
+
+    #[test]
+    fn exchange_stream_uses_one_ipc_per_response_after_the_first_receive() {
+        let (mut shm, mut conns) = setup();
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            for id in 1..=100 {
+                f.incoming
+                    .push_back((id, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            }
+        });
+        assert_eq!(
+            exchange_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+                &mut 0
+            )
+            .unwrap(),
+            (true, false)
+        );
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.sent.len(), 100);
+            assert_eq!(f.exchanges, 101);
+            assert!(f
+                .sent
+                .iter()
+                .all(|(_, bytes, flags)| bytes == b"headerbody" && flags & TCP_FLAG_FIN != 0));
+        });
+        assert!(conns.iter().all(|c| !c.active && c.request.capacity() == 0));
+    }
+
+    #[test]
+    fn exchange_keeps_reading_when_one_peer_is_blocked() {
+        let (mut shm, mut conns) = setup();
+        prepare_response(&mut conns[0], 1, b"GET /", &ResponseCache);
+        prepare_response(&mut conns[1], 2, b"GET /", &ResponseCache);
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.blocked_ids = vec![1];
+            f.incoming
+                .push_back((3, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+        });
+        let mut cursor = 0;
+        assert_eq!(
+            exchange_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+                &mut cursor
+            )
+            .unwrap(),
+            (true, true)
+        );
+        assert!(conns[0].active);
+        assert_eq!(conns[0].header_sent, 0);
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.sent.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 3]);
+            assert_eq!(f.exchanges, 3);
+        });
+        FAKE.with(|f| f.borrow_mut().blocked_ids.clear());
+        assert_eq!(
+            exchange_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+                &mut cursor
+            )
+            .unwrap(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn exchange_full_table_does_not_consume_a_new_unretainable_stream() {
+        let (mut shm, mut conns) = setup();
+        for (i, conn) in conns.iter_mut().enumerate() {
+            prepare_response(conn, i + 1, b"GET /", &ResponseCache);
+        }
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.send_error = Some(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK));
+            f.incoming
+                .push_back((1000, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+        });
+        assert_eq!(
+            exchange_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+                &mut 0
+            )
+            .unwrap(),
+            (false, true)
+        );
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.incoming.len(), 1);
+            assert_eq!(f.recv_calls, 0);
+            assert_eq!(f.exchanges, HTTP_CONNECTIONS);
+        });
+    }
+
+    #[test]
+    fn exchange_does_not_repeat_fin_for_eof_after_response_completion() {
+        let (mut shm, mut conns) = setup();
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.incoming
+                .push_back((1, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            f.incoming
+                .push_back((2, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            f.incoming.push_back((1, Vec::new()));
+            f.incoming.push_back((2, Vec::new()));
+        });
+        exchange_cycle(
+            1,
+            shm.as_mut_ptr() as Word,
+            4096,
+            &ResponseCache,
+            &mut conns,
+            &mut 0,
+        )
+        .unwrap();
+        FAKE.with(|f| assert_eq!(f.borrow().sent.len(), 2));
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn exchange_preserves_partial_writes_and_pipelined_head_after_half_close() {
+        let (mut shm, mut conns) = setup();
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.send_limit = Some(3);
+            f.incoming.push_back((
+                1,
+                b"GET / HTTP/1.1\r\nHost: t\r\n\r\nHEAD / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            ));
+            f.incoming.push_back((1, Vec::new()));
+        });
+        let result = exchange_cycle(
+            1,
+            shm.as_mut_ptr() as Word,
+            4096,
+            &ResponseCache,
+            &mut conns,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(result, (true, false));
+        FAKE.with(|f| {
+            let f = f.borrow();
+            let bytes: Vec<_> = f
+                .sent
+                .iter()
+                .flat_map(|(_, b, _)| b.iter().copied())
+                .collect();
+            assert_eq!(bytes, b"headerbodyheader");
+            assert_eq!(
+                f.sent
+                    .iter()
+                    .filter(|(_, _, flags)| flags & TCP_FLAG_FIN != 0)
+                    .count(),
+                1
+            );
+        });
+        assert!(conns.iter().all(|c| !c.active));
+    }
+
+    #[test]
+    fn exchange_full_partial_header_table_drains_only_its_owned_streams() {
+        let (mut shm, mut conns) = setup();
+        for (i, conn) in conns.iter_mut().enumerate() {
+            conn.active = true;
+            conn.connection_id = i + 1;
+            conn.request.extend_from_slice(b"GET / HTTP/1.0\r\n");
+        }
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            // This unknown stream cannot be removed while every slot is owned.
+            f.incoming
+                .push_back((1000, b"GET / HTTP/1.0\r\n\r\n".to_vec()));
+            f.incoming.push_back((1, b"\r\n".to_vec()));
+        });
+        let result = exchange_cycle(
+            1,
+            shm.as_mut_ptr() as Word,
+            4096,
+            &ResponseCache,
+            &mut conns,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(result, (true, false));
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert!(f.incoming.is_empty());
+            assert_eq!(f.sent.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 1000]);
+        });
+        assert_eq!(
+            conns.iter().filter(|c| c.active).count(),
+            HTTP_CONNECTIONS - 1
+        );
+    }
+
+    #[test]
+    fn exchange_unknown_rpc_progress_is_not_replayed() {
+        let (mut shm, mut conns) = setup();
+        prepare_response(&mut conns[0], 1, b"GET /", &ResponseCache);
+        FAKE.with(|f| f.borrow_mut().send_error = Some(RequestError::Transport));
+        assert_eq!(
+            exchange_cycle(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+                &mut 0
+            ),
+            Err(RequestError::Transport)
+        );
+        FAKE.with(|f| assert_eq!(f.borrow().exchanges, 1));
+    }
+
+    #[test]
+    fn complete_requests_do_not_allocate_or_retain_a_request_copy() {
+        let (mut shm, mut conns) = setup();
+        for id in 1..=100 {
+            FAKE.with(|f| {
+                f.borrow_mut()
+                    .incoming
+                    .push_back((id, b"GET / HTTP/1.0\r\n\r\n".to_vec()))
+            });
+            assert!(drain_tcp_rx(
+                1,
+                shm.as_mut_ptr() as Word,
+                &ResponseCache,
+                &mut conns
+            ));
+            assert!(conns[0].responding);
+            assert_eq!(conns[0].request.capacity(), 0);
+            FAKE.with(|f| assert_eq!(f.borrow().recv_calls, id * 2));
+            flush_http_tx(
+                1,
+                shm.as_mut_ptr() as Word,
+                4096,
+                &ResponseCache,
+                &mut conns,
+            );
+            assert!(!conns[0].active);
+        }
+        FAKE.with(|f| assert_eq!(f.borrow().sent.len(), 100));
+    }
+
+    #[test]
+    fn complete_request_keeps_only_the_partial_pipeline_tail() {
+        let (mut shm, mut conns) = setup();
+        FAKE.with(|f| {
+            f.borrow_mut()
+                .incoming
+                .push_back((7, b"GET / HTTP/1.1\r\nHost: t\r\n\r\nHE".to_vec()))
+        });
+        drain_tcp_rx(1, shm.as_mut_ptr() as Word, &ResponseCache, &mut conns);
+        assert_eq!(conns[0].request, b"HE");
+        flush_http_tx(
+            1,
+            shm.as_mut_ptr() as Word,
+            4096,
+            &ResponseCache,
+            &mut conns,
+        );
+        assert!(conns[0].active && !conns[0].responding);
+        FAKE.with(|f| {
+            f.borrow_mut().incoming.push_back((
+                7,
+                b"AD / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n".to_vec(),
+            ))
+        });
+        drain_tcp_rx(1, shm.as_mut_ptr() as Word, &ResponseCache, &mut conns);
+        flush_http_tx(
+            1,
+            shm.as_mut_ptr() as Word,
+            4096,
+            &ResponseCache,
+            &mut conns,
+        );
+        FAKE.with(|f| {
+            let f = f.borrow();
+            let bytes: Vec<_> = f.sent.iter().flat_map(|s| s.1.iter().copied()).collect();
+            assert_eq!(bytes, b"headerbodyheader");
+        });
+    }
+
+    #[test]
     fn partial_transport_acceptance_never_repeats_a_prefix_or_fin() {
         let (mut shm, mut conns) = setup();
         prepare_response(&mut conns[0], 7, b"GET /", &ResponseCache);
@@ -122,6 +596,7 @@ mod reactor {
         });
         drain_tcp_rx(1, shm.as_mut_ptr() as Word, &ResponseCache, &mut conns);
         for _ in 0..3 {
+            drain_tcp_rx(1, shm.as_mut_ptr() as Word, &ResponseCache, &mut conns);
             flush_http_tx(
                 1,
                 shm.as_mut_ptr() as Word,

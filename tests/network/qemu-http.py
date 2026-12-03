@@ -22,6 +22,9 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--image', type=pathlib.Path, required=True)
 parser.add_argument('--smp', type=int, default=4)
+parser.add_argument('--machine', choices=('pc', 'q35'), default='pc')
+parser.add_argument('--hpet-msi', action='store_true',
+                    help='enable HPET FSB/MSI to exercise message IRQ allocation and ACK')
 parser.add_argument('--nic', choices=('virtio', 'e1000e', 'igb'), default='virtio')
 parser.add_argument('--spare-nic', choices=('e1000e', 'igb'),
                     help='add an earlier PCI NIC on an isolated, disconnected LAN')
@@ -51,6 +54,12 @@ parser.add_argument('--manual-bootstrap', action='store_true',
 parser.add_argument('--gui-checks', action='store_true',
                     help='launch Network Manager and exercise keyboard save/reload')
 parser.add_argument('--timeout', type=int, default=60)
+parser.add_argument('--diagnostics', action='store_true',
+                    help='request before/after MAC/DMA snapshots with net-control report (new image required)')
+parser.add_argument('--trace-rx-overrun', action='store_true',
+                    help='trace QEMU Intel RX descriptor exhaustion (diagnostic runs only)')
+parser.add_argument('--keep-artifacts', action='store_true',
+                    help='retain successful-run pcaps, screenshots and temporary disks; small logs are always kept')
 parser.add_argument('--fix-slirp-backlog', action='store_true',
                     help='Darwin only: raise the QEMU host-forward listener backlog from 1 to SOMAXCONN')
 args = parser.parse_args()
@@ -104,7 +113,7 @@ if args.management_checks:
                     '-b', str(args.image.resolve()), str(overlay)], check=True)
     disk = f'if=none,id=disk,format=qcow2,file={overlay}'
 command = [
-    'qemu-system-x86_64', '-machine', 'hpet=on', '-cpu', 'max', '-smp', str(args.smp),
+    'qemu-system-x86_64', '-machine', f'{args.machine},hpet=on', '-cpu', 'max', '-smp', str(args.smp),
     '-m', '4G', '-display', 'none',
     '-chardev', f'file,id=serial0,path={serial},append=on', '-serial', 'chardev:serial0', '-monitor', 'stdio',
     '-netdev', f'user,id=user0,restrict=on,net=10.0.2.0/{args.subnet_prefix},dhcpstart=10.0.2.15,hostfwd=tcp:127.0.0.1:{port}-:{args.guest_port}',
@@ -121,6 +130,8 @@ command = [
     '-drive', disk,
     '-device', 'ide-hd,drive=disk,bus=ahci.0,bootindex=1', '--no-reboot', '--no-shutdown',
 ]
+if args.hpet_msi:
+    command += ['-global', 'hpet.msi=on']
 if args.pci_bridge:
     command[1:1] = ['-device', 'pci-bridge,id=lan-bridge,chassis_nr=1,addr=6']
 if args.shared_intx:
@@ -129,7 +140,7 @@ if args.shared_intx:
 if args.gui_checks:
     # Use the same USB input path as the native desktop interaction tests.
     # PS/2 packet delta limits make large HMP cursor warps unsuitable here.
-    command[command.index('-machine') + 1] = 'hpet=on,i8042=off'
+    command[command.index('-machine') + 1] = f'{args.machine},hpet=on,i8042=off'
     command.extend(['-fw_cfg', 'name=opt/ovmf/X-PciMmio64Mb,string=0'])
     if not args.shared_intx:
         usb_slot = 7 if args.pci_bridge else 6
@@ -139,6 +150,8 @@ if args.gui_checks:
 if args.spare_nic:
     command.extend(['-netdev', 'hubport,id=spare-net,hubid=1',
                     '-device', f'{args.spare_nic},id=spare,netdev=spare-net,addr=4,mac=52:54:00:12:34:57'])
+if args.trace_rx_overrun:
+    command.extend(['-trace', f'enable=e1000e_rx_not_written_to_guest,file={logs / "rx-overrun.trace"}'])
 
 def multicast_frame():
     ip = bytearray(struct.pack('!BBHHHBBH4s4s', 0x45, 0, 28, 0, 0, 1, 17, 0,
@@ -318,7 +331,11 @@ with (logs / 'qemu.log').open('w') as diagnostics:
         if not args.manual_bootstrap:
             wait_for(lambda text: re.search(r'\bmask=' + re.escape(expected_mask) + r'\b', text))
         if args.shared_intx:
-            wait_for(lambda text: 'rx=timer' in text)
+            # SMP serial output can interrupt the summary's "rx=timer" word.
+            # The explicit IRQ-denied diagnostic is also evidence of fallback;
+            # never accept an interrupt-driven summary as a timer-mode check.
+            wait_for(lambda text: 'rx=timer' in text or re.search(
+                r'\bINTx [0-9]+ unavailable: [^\r\n]*; timer fallback\b', text))
         if args.manual_bootstrap:
             print('Configuring manual IP with the DHCP LAN disconnected', flush=True)
         else:
@@ -397,6 +414,9 @@ with (logs / 'qemu.log').open('w') as diagnostics:
             type_text('net-control dhcp\n')
             wait_for(lambda text: text.count('ack received ip=10.0.2.15') > acks)
             print('DHCP restoration passed', flush=True)
+        if args.diagnostics:
+            type_text('net-control report\n')
+            wait_for(lambda text: 'snapshot completed' in text)
         type_text(f'http-server --port {args.guest_port} --file {args.http_file}\n')
         send(f'screendump {logs / "screen.ppm"}')
         wait_for(lambda text: f'tcp listen port={args.guest_port}' in text)
@@ -420,6 +440,15 @@ with (logs / 'qemu.log').open('w') as diagnostics:
         print(report, flush=True)
         print(f'Benchmark wall time: {time.monotonic() - started:.3f} seconds', flush=True)
         print(f'Guest ARP requests for HTTP next hop: {arp_requests}', flush=True)
+        if args.diagnostics:
+            snapshots = serial.read_text(errors='replace').count('snapshot completed')
+            # Native shell uses F12 to end a foreground native app; Ctrl+C
+            # only forwards an input byte and HTTP does not read terminal input.
+            send('sendkey f12 50')
+            time.sleep(0.5)
+            type_text('net-control report\n')
+            wait_for(lambda text: text.count('snapshot completed') > snapshots)
+            print('Network/backend snapshots recorded outside timed benchmark', flush=True)
         if status != 0 or not re.search(rf'Complete requests:\s+{args.requests}\b', report) or not re.search(r'Failed requests:\s+0\b', report):
             raise RuntimeError('HTTP requests did not all complete successfully')
     finally:
@@ -438,3 +467,11 @@ with (logs / 'qemu.log').open('w') as diagnostics:
             process.wait(timeout=5)
 
 check_dhcp_wire(logs / 'net.pcap')
+if not args.keep_artifacts:
+    # The VM is stopped and all checks have consumed their evidence. Never
+    # accumulate hundreds of MiB per throughput run in the host temp folder.
+    for artifact in logs.iterdir():
+        if artifact.is_file() and (artifact.suffix in ('.pcap', '.ppm', '.qcow2', '.dylib')
+                                   or artifact.name in ('OVMF_VARS.fd', 'rx-overrun.trace')):
+            artifact.unlink()
+    print('Large temporary artifacts removed; text logs retained', flush=True)

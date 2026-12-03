@@ -4,6 +4,13 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub use nanami_uapi::{RequestError, Word};
 pub use std::println;
+pub mod diagnostics {
+    pub fn local_stamp() -> Option<u64> {
+        Some(0)
+    }
+}
+#[path = "../../nanami/servers/libs/nanami-runtime/src/net_profile.rs"]
+pub mod net_profile;
 pub const OS_RESPONSE_OK: Word = 0;
 pub const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 pub const OS_RESPONSE_PERMISSION_DENIED: Word = 2;
@@ -29,6 +36,7 @@ mod arm {
 }
 use arm::imp as arm_discovery;
 pub mod device {
+    pub use nanami_uapi::device::IrqRoute;
     pub struct UsbControllerResource;
 }
 pub mod uapi {
@@ -201,6 +209,211 @@ impl Drop for Dma {
             std::alloc::dealloc(self.ptr, self.layout);
         }
     }
+}
+
+fn packet_service(shared: &Dma, model: &mut Model, rings: &mut ring::Rings) -> service::Service {
+    use net::*;
+    let mut s = service::Service::new(0x1_2345_0000, [2, 1, 2, 3, 4, 5]);
+    let mut control = |code, a, b| {
+        s.request(
+            ServiceRequest {
+                identifier: 10,
+                code: NET_DEVICE_REQUEST_CONTROL,
+                arg0: code,
+                arg1: a,
+                arg2: b,
+                arg3: 0,
+            },
+            model,
+            rings,
+        )
+    };
+    assert_eq!(
+        control(
+            NET_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
+            shared.ptr as usize,
+            packet_ring::SHM_BYTES
+        )
+        .0,
+        0
+    );
+    assert_ne!(
+        control(
+            NET_DEVICE_CONTROL_ENABLE_PACKET_RINGS,
+            packet_ring::VERSION,
+            0
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        control(NET_DEVICE_CONTROL_ATTACH_RX_NOTIFICATION, 21, 0).0,
+        0
+    );
+    assert_eq!(
+        control(
+            NET_DEVICE_CONTROL_ENABLE_PACKET_RINGS,
+            packet_ring::VERSION,
+            0
+        ),
+        (0, packet_ring::VERSION, packet_ring::CAPACITY)
+    );
+    s
+}
+
+#[test]
+fn packet_rings_preserve_dma_full_tail_and_receive_independently() {
+    use net::*;
+    let dma = Dma::new();
+    let shared = Dma::new();
+    let mut model = Model::default();
+    let mut rings = dma.rings();
+    let s = packet_service(&shared, &mut model, &mut rings);
+    let tx =
+        unsafe { packet_ring::Ring::at(shared.ptr as usize + packet_ring::TX_OFFSET).unwrap() };
+    let rx =
+        unsafe { packet_ring::Ring::at(shared.ptr as usize + packet_ring::RX_OFFSET).unwrap() };
+    let bytes = [1u8; 64];
+    for _ in 0..ring::COUNT - 2 {
+        unsafe {
+            rings
+                .send(&mut model, 0x1_2345_0000, bytes.as_ptr() as usize, 64)
+                .unwrap();
+        }
+    }
+    unsafe {
+        let span = tx.writable().unwrap();
+        for i in 0..3 {
+            let p = (span.address() + i * packet_ring::STRIDE) as *mut u8;
+            std::ptr::write_unaligned(p.cast::<u32>(), 64u32.to_le());
+            std::ptr::write_bytes(p.add(4), 10 + i as u8, 64);
+        }
+        tx.produce(span, 3).unwrap();
+    }
+    dma.rx(0, 80, DONE | 2, 0);
+    assert_eq!(s.pump_packets(&mut model, &mut rings), Ok(true));
+    unsafe {
+        assert_eq!(tx.readable().unwrap().count(), 2);
+        let received = rx.readable().unwrap();
+        assert_eq!(received.count(), 1);
+        assert_eq!(packet_ring::Ring::length(received, 0), Ok(80));
+        rx.consume(received, 1).unwrap();
+        for i in 0..ring::COUNT - 1 {
+            (*dma
+                .ptr
+                .add(ring::TX_OFFSET)
+                .cast::<ring::Descriptor>()
+                .add(i))
+            .status = DONE;
+        }
+    }
+    assert_eq!(s.pump_packets(&mut model, &mut rings), Ok(false));
+    unsafe {
+        assert_eq!(tx.readable().unwrap().count(), 0);
+        for (index, value) in [(ring::COUNT - 2, 10), (ring::COUNT - 1, 11), (0, 12)] {
+            let data = std::slice::from_raw_parts(
+                dma.ptr.add(ring::TX_BUFFERS + index * ring::BUFFER),
+                64,
+            );
+            assert_eq!(data, [value; 64]);
+        }
+    }
+}
+
+#[test]
+fn full_shared_rx_ring_holds_dma_descriptors_until_consumer_returns_credit() {
+    use net::*;
+    let dma = Dma::new();
+    let shared = Dma::new();
+    let mut model = Model::default();
+    let mut rings = dma.rings();
+    let s = packet_service(&shared, &mut model, &mut rings);
+    let rx =
+        unsafe { packet_ring::Ring::at(shared.ptr as usize + packet_ring::RX_OFFSET).unwrap() };
+    for i in 0..150 {
+        dma.rx(i, 80, DONE | 2, 0);
+    }
+    assert_eq!(s.pump_packets(&mut model, &mut rings), Ok(false));
+    assert!(rings.pending());
+    assert_eq!(s.pump_packets(&mut model, &mut rings), Ok(false));
+    unsafe {
+        let read = rx.readable().unwrap();
+        assert_eq!(read.count(), 128);
+        for i in 0..128 {
+            let data = std::slice::from_raw_parts(
+                (read.address() + i * packet_ring::STRIDE + 4) as *const u8,
+                80,
+            );
+            assert_eq!(data, [i as u8; 80]);
+        }
+        rx.consume(read, 17).unwrap();
+    }
+    s.pump_packets(&mut model, &mut rings).unwrap();
+    assert!(rings.pending());
+    unsafe {
+        let read = rx.readable().unwrap();
+        assert_eq!(read.count(), 111);
+        rx.consume(read, 111).unwrap();
+    }
+    s.pump_packets(&mut model, &mut rings).unwrap();
+    assert!(!rings.pending());
+    unsafe {
+        let read = rx.readable().unwrap();
+        assert_eq!(read.count(), 22);
+        for i in 0..22 {
+            let data = std::slice::from_raw_parts(
+                (read.address() + i * packet_ring::STRIDE + 4) as *const u8,
+                80,
+            );
+            assert_eq!(data, [(128 + i) as u8; 80]);
+        }
+    }
+}
+
+#[test]
+fn packet_mode_is_owner_scoped_idempotent_and_purge_cannot_replay_old_tx() {
+    use net::*;
+    let dma = Dma::new();
+    let shared = Dma::new();
+    let mut model = Model::default();
+    let mut rings = dma.rings();
+    let mut s = packet_service(&shared, &mut model, &mut rings);
+    let tx =
+        unsafe { packet_ring::Ring::at(shared.ptr as usize + packet_ring::TX_OFFSET).unwrap() };
+    unsafe {
+        let span = tx.writable().unwrap();
+        std::ptr::write_unaligned(span.address() as *mut u32, 64u32.to_le());
+        tx.produce(span, 1).unwrap();
+    }
+    let mut req = ServiceRequest {
+        identifier: 10,
+        code: NET_DEVICE_REQUEST_CONTROL,
+        arg0: NET_DEVICE_CONTROL_ENABLE_PACKET_RINGS,
+        arg1: packet_ring::VERSION,
+        arg2: 0,
+        arg3: 0,
+    };
+    assert_eq!(s.request(req, &mut model, &mut rings).0, 0);
+    assert_eq!(unsafe { tx.readable().unwrap().count() }, 1); // no reinitialization
+    req.arg0 = NET_DEVICE_CONTROL_PURGE_PACKET_RINGS;
+    req.identifier = 11;
+    assert_eq!(
+        s.request(req, &mut model, &mut rings).0,
+        OS_RESPONSE_PERMISSION_DENIED
+    );
+    req.identifier = 10;
+    assert_eq!(s.request(req, &mut model, &mut rings).0, 0);
+    assert_eq!(unsafe { tx.readable().unwrap().count() }, 0);
+    model.writes.clear();
+    assert_eq!(s.pump_packets(&mut model, &mut rings), Ok(false));
+    assert!(!model
+        .writes
+        .iter()
+        .any(|(offset, _)| *offset == TX_BASE + TAIL));
+    req.code = NET_DEVICE_REQUEST_SEND;
+    req.arg0 = 0;
+    req.arg1 = 64;
+    assert_ne!(s.request(req, &mut model, &mut rings).0, 0); // no mixed ordering
 }
 
 #[test]
@@ -594,6 +807,220 @@ fn tx_backpressure_never_overwrites_owned_dma_and_completion_reclaims_it() {
         )
     }
     .is_ok());
+}
+
+#[test]
+fn send_batch_validates_the_whole_batch_and_reports_an_exact_dma_prefix() {
+    use net::*;
+    for advanced in [false, true] {
+        let dma = Dma::new();
+        let mut rings = unsafe { ring::Rings::new(dma.ptr as usize, 0x1_2345_0000, advanced) };
+        let mut model = Model::default();
+        let mut service = service::Service::new(0x1_2345_0000, [2; 6]);
+        let mut shared = vec![0u8; 3 * NET_DEVICE_TX_SLOT_STRIDE];
+        let request = |code, a, b, c| ServiceRequest {
+            identifier: 10,
+            code,
+            arg0: a,
+            arg1: b,
+            arg2: c,
+            ..Default::default()
+        };
+        assert_eq!(
+            service
+                .request(
+                    request(
+                        NET_DEVICE_REQUEST_CONTROL,
+                        NET_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
+                        shared.as_mut_ptr() as usize,
+                        shared.len()
+                    ),
+                    &mut model,
+                    &mut rings
+                )
+                .0,
+            0
+        );
+        for i in 0..3 {
+            let offset = i * NET_DEVICE_TX_SLOT_STRIDE;
+            shared[offset..offset + 4].copy_from_slice(&64u32.to_le_bytes());
+            shared[offset + 4..offset + 68].fill(10 + i as u8);
+        }
+        shared[NET_DEVICE_TX_SLOT_STRIDE..][..4].copy_from_slice(&1537u32.to_le_bytes());
+        let before = model.writes.clone();
+        assert_eq!(
+            service
+                .request(
+                    request(NET_DEVICE_REQUEST_SEND_BATCH, 0, 3, 0),
+                    &mut model,
+                    &mut rings
+                )
+                .0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+        assert_eq!(model.writes, before);
+        shared[NET_DEVICE_TX_SLOT_STRIDE..][..4].copy_from_slice(&64u32.to_le_bytes());
+        for (offset, count) in [(usize::MAX, 1), (1, 3), (0, 33), (0, 0)] {
+            assert_eq!(
+                service
+                    .request(
+                        request(NET_DEVICE_REQUEST_SEND_BATCH, offset, count, 0),
+                        &mut model,
+                        &mut rings
+                    )
+                    .0,
+                OS_RESPONSE_INVALID_ARGUMENT
+            );
+        }
+        let bytes = [7u8; 64];
+        for _ in 0..ring::COUNT - 3 {
+            unsafe {
+                rings
+                    .send(&mut model, 0x1_2345_0000, bytes.as_ptr() as usize, 64)
+                    .unwrap();
+            }
+        }
+        let stranger = ServiceRequest {
+            identifier: 11,
+            ..request(NET_DEVICE_REQUEST_SEND_BATCH, 0, 3, 0)
+        };
+        assert_eq!(
+            service.request(stranger, &mut model, &mut rings).0,
+            OS_RESPONSE_PERMISSION_DENIED
+        );
+        model.writes.clear();
+        assert_eq!(
+            service.request(
+                request(NET_DEVICE_REQUEST_SEND_BATCH, 0, 3, 0),
+                &mut model,
+                &mut rings
+            ),
+            (0, 2, NET_DEVICE_RESPONSE_WOULD_BLOCK)
+        );
+        assert_eq!(
+            model
+                .writes
+                .iter()
+                .filter(|(r, _)| *r == TX_BASE + TAIL)
+                .count(),
+            1
+        );
+        for i in 0..ring::COUNT - 1 {
+            unsafe {
+                (*dma
+                    .ptr
+                    .add(ring::TX_OFFSET)
+                    .cast::<ring::Descriptor>()
+                    .add(i))
+                .status = DONE;
+            }
+        }
+        assert_eq!(
+            service.request(
+                request(
+                    NET_DEVICE_REQUEST_SEND_BATCH,
+                    2 * NET_DEVICE_TX_SLOT_STRIDE,
+                    1,
+                    0
+                ),
+                &mut model,
+                &mut rings
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            model
+                .writes
+                .iter()
+                .filter(|(r, _)| *r == TX_BASE + TAIL)
+                .count(),
+            2
+        );
+        for i in 0..3 {
+            let index = ring::COUNT - 3 + i;
+            let payload = unsafe {
+                std::slice::from_raw_parts(dma.ptr.add(ring::TX_BUFFERS + index * ring::BUFFER), 64)
+            };
+            assert_eq!(payload, [10 + i as u8; 64]);
+        }
+    }
+}
+
+#[test]
+fn receive_batch_publishes_once_even_when_only_bad_descriptors_were_recycled() {
+    for advanced in [false, true] {
+        let dma = Dma::new();
+        let mut rings = unsafe { ring::Rings::new(dma.ptr as usize, 0x1_2345_0000, advanced) };
+        let mut model = Model::default();
+        let mark = |i: usize, status: u32, len: u16| {
+            if advanced {
+                unsafe {
+                    let p = dma.ptr.cast::<ring::AdvancedRx>().add(i);
+                    (*p).packet_info = 0;
+                    (*p).status_error = status;
+                    (*p).length = len;
+                }
+            } else {
+                dma.rx(i, len, status as u8, 0);
+            }
+        };
+        let mut destination = vec![0xa5u8; 4 * net::NET_DEVICE_RX_SLOT_STRIDE];
+        for i in 0..3 {
+            mark(i, u32::from(DONE | END_PACKET), 64);
+        }
+        assert_eq!(
+            unsafe {
+                rings.receive_batch(
+                    &mut model,
+                    destination.as_mut_ptr() as usize,
+                    4,
+                    net::NET_DEVICE_RX_SLOT_STRIDE,
+                )
+            },
+            3
+        );
+        assert_eq!(model.writes, [(RX_BASE + TAIL, 2)]);
+        for i in 0..3 {
+            let record = i * net::NET_DEVICE_RX_SLOT_STRIDE;
+            assert_eq!(
+                u32::from_le_bytes(destination[record..record + 4].try_into().unwrap()),
+                64
+            );
+            let descriptor = unsafe { &*dma.ptr.cast::<ring::Descriptor>().add(i) };
+            assert_eq!(descriptor.status, 0);
+            assert_eq!(
+                descriptor.address,
+                0x1_2345_0000 + (ring::RX_BUFFERS + i * ring::BUFFER) as u64
+            );
+        }
+        model.writes.clear();
+        destination.fill(0xa5);
+        mark(3, u32::from(DONE | END_PACKET), 2048);
+        assert_eq!(
+            unsafe {
+                rings.receive_batch(
+                    &mut model,
+                    destination.as_mut_ptr() as usize,
+                    4,
+                    net::NET_DEVICE_RX_SLOT_STRIDE,
+                )
+            },
+            0
+        );
+        assert_eq!(model.writes, [(RX_BASE + TAIL, 3)]);
+        assert!(destination.iter().all(|b| *b == 0xa5));
+    }
+}
+
+#[test]
+fn expanded_ring_layout_is_page_aligned_disjoint_and_bounded() {
+    assert_eq!(ring::COUNT, 1024);
+    assert_eq!(ring::RING_BYTES, 16384);
+    assert!(ring::TX_OFFSET >= ring::RING_BYTES);
+    assert!(ring::RX_BUFFERS >= ring::TX_OFFSET + ring::RING_BYTES);
+    assert_eq!(ring::TX_OFFSET % 4096, 0);
+    assert_eq!(ring::RX_BUFFERS % 4096, 0);
+    assert_eq!(ring::DMA_BYTES, 4_227_072);
 }
 
 #[test]

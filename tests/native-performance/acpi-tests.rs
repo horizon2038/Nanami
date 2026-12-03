@@ -4,6 +4,9 @@ extern crate self as nanami_runtime;
 use std::{cell::RefCell, collections::BTreeMap};
 use uefi::boot::MemoryType;
 pub type Word = usize;
+pub mod device {
+    pub use nanami_uapi::device::IrqRoute;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestError {
@@ -149,6 +152,35 @@ fn fadt_i8042_flag_controls_legacy_controller_discovery() {
     checksum(&mut table, 9);
     write(HPET, &table, kind);
     assert_eq!(acpi::has_i8042(RSDP), Err(RequestError::Protocol));
+}
+
+#[test]
+fn isa_overrides_preserve_gsi_and_explicit_trigger_polarity() {
+    let kind = MemoryType::ACPI_RECLAIM;
+    install(kind, HPET);
+    for (flags, level, low) in [(0, false, false), (5, false, false),
+        (7, false, true), (13, true, false), (15, true, true)] {
+        let mut table = sdt(b"APIC", 54);
+        table[44..54].copy_from_slice(&[2, 10, 0, 0, 42, 0, 0, 0, flags, 0]);
+        checksum(&mut table, 9);
+        write(HPET, &table, kind);
+        assert_eq!(acpi::isa_irq_route(RSDP, 0), Ok(device::IrqRoute { number: 42, level, low }));
+        assert_eq!(acpi::isa_irq_route(RSDP, 1), Ok(device::IrqRoute { number: 1, level: false, low: false }));
+    }
+    for flags in [2, 8, 16] {
+        let mut table = sdt(b"APIC", 54);
+        table[44..54].copy_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, flags, 0]);
+        checksum(&mut table, 9);
+        write(HPET, &table, kind);
+        assert_eq!(acpi::isa_irq_route(RSDP, 0), Err(RequestError::Protocol));
+    }
+    let mut table = sdt(b"APIC", 64);
+    table[44..54].copy_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
+    table[54..64].copy_from_slice(&[2, 10, 0, 0, 3, 0, 0, 0, 0, 0]);
+    checksum(&mut table, 9);
+    write(HPET, &table, kind);
+    assert_eq!(acpi::isa_irq_route(RSDP, 0), Err(RequestError::Protocol));
+    assert_eq!(acpi::isa_irq_route(RSDP, 16), Err(RequestError::InvalidArgument));
 }
 
 #[test]

@@ -33,6 +33,12 @@ impl Alpha {
             physical_address
                 .checked_add(mapped_size)
                 .ok_or(CapabilityError::InvalidArgument)?;
+            let framebuffer = self.initial_framebuffer;
+            if physical_address < framebuffer.address.saturating_add(framebuffer.size_bytes)
+                && framebuffer.address < physical_address + mapped_size
+            {
+                self.release_boot_display()?;
+            }
             let page_count = mapped_size / PAGE_SIZE;
             stage = "reserve-virtual";
             let (root_node, address_space, base_va, start_slot) = self

@@ -13,6 +13,9 @@ pub fn info_enabled() -> bool {
 #[macro_export]
 macro_rules! force_info {
     ($($arg:tt)*) => {{
+        if $crate::boot_display::enabled() {
+            $crate::boot_display::write(format_args!($($arg)*));
+        }
         nun::println!(
             "[Nanami][{:>6}] {}",
             "INFO",
@@ -24,6 +27,9 @@ macro_rules! force_info {
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => {{
+        if $crate::boot_display::enabled() {
+            $crate::boot_display::write(format_args!($($arg)*));
+        }
         if $crate::nanami_utils::log::info_enabled() {
             nun::println!(
                 "[Nanami][{:>6}] {}",
@@ -37,6 +43,9 @@ macro_rules! info {
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)*) => {{
+        if $crate::boot_display::enabled() {
+            $crate::boot_display::write(format_args!("ERROR: {}", format_args!($($arg)*)));
+        }
         nun::println!(
             "[Nanami][{}{:>6}\x1b[0m] {}",
             "\x1b[31m",
@@ -49,6 +58,9 @@ macro_rules! error {
 #[macro_export]
 macro_rules! warn {
     ($($arg:tt)*) => {{
+        if $crate::boot_display::enabled() {
+            $crate::boot_display::write(format_args!("WARN: {}", format_args!($($arg)*)));
+        }
         nun::println!(
             "[Nanami][{}{:>6}\x1b[0m] {}",
             "\x1b[38;5;208m",

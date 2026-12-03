@@ -95,11 +95,13 @@ pub fn reload(runtime: &mut NetRuntime) -> Result<(), RequestError> {
     Ok(())
 }
 pub fn apply(runtime: &mut NetRuntime, settings: Ipv4Settings) {
+    backend::discard(runtime);
     // Preserve listening sockets/SHM ownership, but never reuse a flow/ARP
     // entry learned under the old IP or route. IDs retain their generations.
     for index in 0..TCP_MAX_CONNECTIONS {
         tcp::tcp_reset(runtime, index);
     }
+    super::tcp_channel::configuration_changed(runtime);
     runtime.arp = ArpCache::EMPTY;
     runtime.udp_rx = UdpRxQueue::new();
     runtime.icmp_rx = IcmpRxQueue::new();

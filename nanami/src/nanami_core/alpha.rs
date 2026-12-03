@@ -1,4 +1,5 @@
 mod boot;
+mod boot_display;
 #[cfg(target_arch = "x86_64")]
 mod boot_trace;
 mod capability_sealing;
@@ -8,6 +9,7 @@ mod domain_manifest;
 mod domains;
 mod exec_profile;
 mod exec_space;
+mod irq_receive;
 mod mapping_protection;
 mod mapping_release;
 mod memory_clone;
@@ -836,7 +838,7 @@ impl Alpha {
                 response_from_details_result(self.handle_driver_platform_info_request(request))
             }
             OS_REQUEST_IRQ_CONTROL => {
-                response_from_status_result(self.handle_irq_control_request(request))
+                response_from_details_result(self.handle_irq_control_request(request))
             }
             OS_REQUEST_IO_PORT_CONTROL => {
                 response_from_status_result(self.handle_io_port_control_request(request))

@@ -7,6 +7,7 @@ pub(super) struct TcpRxBuffer {
     head: usize,
     len: usize,
     window: u16,
+    eof: bool,
 }
 
 impl TcpRxBuffer {
@@ -15,6 +16,7 @@ impl TcpRxBuffer {
         head: 0,
         len: 0,
         window: 0,
+        eof: false,
     };
 }
 
@@ -48,6 +50,9 @@ impl TcpRxQueue {
 
     pub(super) fn push(&mut self, index: usize, payload: &[u8]) -> usize {
         let buffer = &mut self.buffers[index];
+        if buffer.eof {
+            return 0;
+        }
         let len = min(payload.len(), buffer.window as usize);
         if len == 0 {
             return 0;
@@ -63,6 +68,15 @@ impl TcpRxQueue {
         buffer.len += len;
         buffer.window -= len as u16;
         len
+    }
+
+    pub(super) fn mark_eof(&mut self, index: usize) {
+        let buffer = &mut self.buffers[index];
+        if !buffer.eof && buffer.len == 0 {
+            self.ready[(self.head + self.count) % TCP_MAX_CONNECTIONS] = index;
+            self.count += 1;
+        }
+        buffer.eof = true;
     }
 
     // Rotate indices, not packet-sized entries. Keep unread stream bytes and
@@ -99,8 +113,13 @@ impl TcpRxQueue {
                     buffer.window = free as u16;
                     window_updated = true;
                 }
+                // Multiplexed reads consume EOF once. Explicit connection
+                // reads retain EOF, so another reader can still observe it.
+                if len == 0 && connection_id == 0 {
+                    buffer.eof = false;
+                }
             }
-            if buffer.len != 0 {
+            if buffer.len != 0 || buffer.eof {
                 self.ready[(self.head + self.count) % TCP_MAX_CONNECTIONS] = index;
                 self.count += 1;
             }
@@ -113,7 +132,7 @@ impl TcpRxQueue {
 
     pub(super) fn reset(&mut self, index: usize) {
         let buffer = &mut self.buffers[index];
-        if buffer.len != 0 {
+        if buffer.len != 0 || buffer.eof {
             for _ in 0..self.count {
                 let queued = self.ready[self.head];
                 self.head = (self.head + 1) % TCP_MAX_CONNECTIONS;
@@ -128,6 +147,10 @@ impl TcpRxQueue {
         buffer.head = 0;
         buffer.len = 0;
         buffer.window = TCP_PAYLOAD_MAX as u16;
+        buffer.eof = false;
+    }
+    pub(super) fn consume_channel_eof(&mut self, index: usize) {
+        if self.buffers[index].len == 0 && self.buffers[index].eof { self.reset(index); }
     }
 }
 
@@ -162,6 +185,9 @@ pub(super) fn handle_tcp_recv_request(
         payload,
     ) {
         let conn = runtime.tcp_connections[index];
+        if len == 0 && request.arg3 == 0 {
+            runtime.tcp_connections[index].eof_pending = false;
+        }
         unsafe {
             let meta = core::slice::from_raw_parts_mut(
                 (session.shm_local + meta_offset) as *mut u8,
@@ -181,18 +207,15 @@ pub(super) fn handle_tcp_recv_request(
         }
         return (nanami_runtime::OS_RESPONSE_OK, len, conn.connection_id);
     }
-    for conn in &mut runtime.tcp_connections {
-        if conn.active
-            && conn.owner_id == request.identifier
-            && (conn.eof_pending || (request.arg3 != 0 && conn.state == TCP_STATE_CLOSE_WAIT))
-            && (request.arg3 == 0 || conn.connection_id == request.arg3)
+    // All first-time EOFs are indexed in the ready queue, alongside payload.
+    // Only explicit reads of an already-consumed EOF need the O(1) ID lookup.
+    if request.arg3 != 0 {
+        if let Some(index) = active_tcp_connection_index(runtime, request.identifier, request.arg3)
         {
-            // A per-connection read keeps returning EOF. The multiplexed API
-            // reports it once, so one half-closed peer cannot starve all others.
-            if request.arg3 == 0 {
-                conn.eof_pending = false;
+            let conn = &runtime.tcp_connections[index];
+            if conn.state == TCP_STATE_CLOSE_WAIT {
+                return (nanami_runtime::OS_RESPONSE_OK, 0, conn.connection_id);
             }
-            return (nanami_runtime::OS_RESPONSE_OK, 0, conn.connection_id);
         }
     }
     (nanami_runtime::OS_RESPONSE_OK, 0, 0)

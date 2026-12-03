@@ -13,6 +13,14 @@ pub(super) fn handle_tcp_send_request(
     else {
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     };
+    if matches!(
+        runtime.tcp_connections[connection_index].state,
+        TCP_STATE_FIN_WAIT1 | TCP_STATE_FIN_WAIT2 | TCP_STATE_LAST_ACK
+    ) {
+        // FIN consumed sequence space already. A later SEND must not append
+        // bytes or advance it with another FIN, including duplicate batch IDs.
+        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+    }
 
     let payload_offset = request.arg0;
     let payload_len = request.arg1 as usize;
@@ -50,6 +58,9 @@ pub(super) fn handle_tcp_send_request(
             &[],
         ) {
             Ok(_) => {
+                if flags & TCP_FLAG_ACK != 0 {
+                    runtime.tcp_ack.clear(connection_index);
+                }
                 if (flags & TCP_FLAG_FIN) != 0 {
                     let conn = &mut runtime.tcp_connections[connection_index];
                     conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
@@ -92,6 +103,9 @@ pub(super) fn handle_tcp_send_request(
         };
         match send_result {
             Ok(_) => {
+                if seg_flags & TCP_FLAG_ACK != 0 {
+                    runtime.tcp_ack.clear(connection_index);
+                }
                 let conn = &mut runtime.tcp_connections[connection_index];
                 conn.snd_nxt = conn.snd_nxt.wrapping_add(chunk as u32);
                 if (seg_flags & TCP_FLAG_FIN) != 0 {

@@ -29,6 +29,7 @@ pub fn select<R: Registers>(
     if next == *active {
         return Ok(());
     }
+    service.discard_packets()?;
     let old = &mut ports[*active];
     old.regs.write(RCTL, 0);
     old.regs.write(TCTL, 0);
@@ -54,9 +55,13 @@ pub fn control<R: Registers>(
     index: Word,
 ) -> Result<(Word, Word), RequestError> {
     match code {
-        NET_DEVICE_CONTROL_GET_FEATURES => {
-            Ok((NET_DEVICE_FEATURE_RECV_BATCH | NET_DEVICE_FEATURE_PORTS, 0))
-        }
+        NET_DEVICE_CONTROL_GET_FEATURES => Ok((
+            NET_DEVICE_FEATURE_RECV_BATCH
+                | NET_DEVICE_FEATURE_PORTS
+                | NET_DEVICE_FEATURE_SEND_BATCH
+                | NET_DEVICE_FEATURE_PACKET_RINGS,
+            0,
+        )),
         NET_DEVICE_CONTROL_PORT_COUNT => Ok((ports.len(), *active)),
         NET_DEVICE_CONTROL_PORT_INFO => {
             let port = ports.get(index).ok_or(RequestError::InvalidArgument)?;

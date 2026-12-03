@@ -155,7 +155,7 @@ fn discover(port: Word, timer: Word) -> Result<Vec<Candidate>, RequestError> {
     Ok(candidates)
 }
 
-fn interrupt_route(port: Word, acpi: Option<Word>, address: pci::Address) -> Option<Word> {
+fn interrupt_route(port: Word, acpi: Option<Word>, address: pci::Address) -> Option<nanami_client::device::IrqRoute> {
     let interrupt = pci::read(port, address, 0x3c, 4).ok()?;
     let pin = (interrupt >> 8) as u8;
     if !(1..=4).contains(&pin) {
@@ -187,7 +187,7 @@ fn interrupt_route(port: Word, acpi: Option<Word>, address: pci::Address) -> Opt
     }
     let line = (interrupt & 0xff) as Word;
     // Firmware-programmed line only; no PIIX-specific guessed PIRQ registers.
-    (line != 0 && line < 24).then_some(line)
+    (line != 0 && line < 255).then_some(nanami_client::device::IrqRoute::pci(line))
 }
 
 fn serve(candidates: Vec<Candidate>, port: Word) -> Result<(), RequestError> {
@@ -246,26 +246,26 @@ fn serve(candidates: Vec<Candidate>, port: Word) -> Result<(), RequestError> {
         nanami_runtime::ipc::process_slot_descriptor(notification),
     )?;
     let mut irq_ports = Vec::new();
-    let mut interrupts: Vec<(Word, Word)> = Vec::new();
+    let mut interrupts: Vec<(nanami_client::device::IrqRoute, Word, Word)> = Vec::new();
     let acpi = registry::connect_service(nanami_client::power::ACPI_SERVICE, ACPI_SLOT)
         .ok()
         .map(|_| nanami_runtime::ipc::process_slot_descriptor(ACPI_SLOT));
     for (index, device) in devices.iter().enumerate() {
         let irq = if let Some(number) = interrupt_route(port, acpi, device.address) {
-            if interrupts.iter().any(|(irq, _)| *irq == number) {
+            if interrupts.iter().any(|(irq, _, _)| *irq == number) {
                 true
             } else {
                 let slot = 64 + index;
-                match nanami_runtime::request_irq(number, notification, slot) {
-                    Ok(()) => {
-                        interrupts.push((number, slot));
+                match nanami_runtime::request_irq_route(number, None, notification, slot) {
+                    Ok(badge) => {
+                        interrupts.push((number, slot, badge));
                         true
                     }
                     Err(error) => {
                         nanami_runtime::println!(
                             "[intel-net] PCI {:06x} INTx {} unavailable: {}; timer fallback",
                             device.address.packed(),
-                            number,
+                            number.number,
                             error
                         );
                         false
@@ -294,7 +294,7 @@ fn serve(candidates: Vec<Candidate>, port: Word) -> Result<(), RequestError> {
             );
         }
     }
-    for (_, slot) in &interrupts {
+    for (_, slot, _) in &interrupts {
         nanami_runtime::ipc::interrupt_ack(nanami_runtime::ipc::process_slot_descriptor(*slot))?;
     }
     // No busy polling. Unsupported/shared INTx routes use notification-driven
@@ -323,6 +323,11 @@ fn serve(candidates: Vec<Candidate>, port: Word) -> Result<(), RequestError> {
     );
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SERVICE_SLOT);
     let mut reply = None;
+    let mut rx_overrun_events = [0u64; 8];
+    let mut tx_retry_armed = false;
+    let irq_mask = interrupts
+        .iter()
+        .fold(0usize, |mask, (_, _, badge)| mask | badge);
     loop {
         let event = match reply.take() {
             Some((s, a, b)) => {
@@ -371,25 +376,80 @@ fn serve(candidates: Vec<Candidate>, port: Word) -> Result<(), RequestError> {
                     }
                 } else {
                     let selected = &mut ports[active];
-                    reply = Some(service.request(request, &mut selected.regs, &mut selected.rings));
+                    if request.code == NET_DEVICE_REQUEST_CONTROL
+                        && request.arg0 == NET_DEVICE_CONTROL_REPORT_STATUS
+                        && service.authorized(request.identifier)
+                    {
+                        nanami_runtime::net_profile::report();
+                        nanami_runtime::println!(
+                            "[intel-net] RX overrun interrupt events={}",
+                            rx_overrun_events[active]
+                        );
+                    }
+                    let stage = match request.code {
+                        NET_DEVICE_REQUEST_SEND | NET_DEVICE_REQUEST_SEND_BATCH => {
+                            nanami_runtime::net_profile::Stage::NicTx
+                        }
+                        NET_DEVICE_REQUEST_RECV | NET_DEVICE_REQUEST_RECV_BATCH => {
+                            nanami_runtime::net_profile::Stage::NicRx
+                        }
+                        _ => nanami_runtime::net_profile::Stage::NicControl,
+                    };
+                    reply = Some(nanami_runtime::net_profile::measure(stage, || {
+                        service.request(request, &mut selected.regs, &mut selected.rings)
+                    }));
                 }
             }
-            ServiceEvent::Notification { .. } => {
-                // Deassert all NICs sharing an owned GSI before rearming it.
-                for port in &mut ports {
-                    let _ = port.regs.read(ICR);
+            ServiceEvent::Notification { identifier, .. } => {
+                // Any timer may have provided TX progress; an earlier retry
+                // waking again is harmless, and never delays a queued packet.
+                if identifier & timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+                    tx_retry_armed = false;
                 }
-                let selected = &mut ports[active];
-                selected.rings.reclaim_tx();
-                service.notify_rx(&selected.rings);
-                for (_, slot) in &interrupts {
-                    nanami_runtime::ipc::interrupt_ack(
-                        nanami_runtime::ipc::process_slot_descriptor(*slot),
+                // Packet-credit/TX doorbells do not mean a hardware IRQ was
+                // masked. Check the complete owned-IRQ mask (badges can OR,
+                // and a physical GSI may share the software badge's bit).
+                if identifier & (irq_mask | timer::TIMER_NOTIFICATION_IDENTIFIER_BIT) != 0 {
+                    nanami_runtime::net_profile::measure(
+                        nanami_runtime::net_profile::Stage::NicNotify,
+                        || -> Result<(), RequestError> {
+                            // Deassert all NICs sharing an owned GSI before rearming it.
+                            for (index, port) in ports.iter_mut().enumerate() {
+                                let cause = port.regs.read(ICR);
+                                if cause & (1 << 6) != 0 {
+                                    rx_overrun_events[index] =
+                                        rx_overrun_events[index].saturating_add(1);
+                                }
+                            }
+                            let selected = &mut ports[active];
+                            selected.rings.reclaim_tx();
+                            for (_, slot, _) in &interrupts {
+                                nanami_runtime::ipc::interrupt_ack(
+                                    nanami_runtime::ipc::process_slot_descriptor(*slot),
+                                )?;
+                            }
+                            // One check after every shared GSI is rearmed covers
+                            // the masked window without duplicate notify syscalls.
+                            service.notify_rx(&selected.rings);
+                            Ok(())
+                        },
                     )?;
-                    service.notify_rx(&selected.rings); // cover the masked-interrupt window
                 }
             }
             ServiceEvent::Fault { .. } => {}
+        }
+        let selected = &mut ports[active];
+        let pending = nanami_runtime::net_profile::measure(
+            nanami_runtime::net_profile::Stage::NicPump,
+            || service.pump_packets(&mut selected.regs, &mut selected.rings),
+        )?;
+        if pending && !tx_retry_armed {
+            timer::timer_service_sleep_async_on_notification_milliseconds(
+                timer_port,
+                1,
+                notification,
+            )?;
+            tx_retry_armed = true;
         }
     }
 }

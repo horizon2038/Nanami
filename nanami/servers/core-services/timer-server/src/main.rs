@@ -25,6 +25,7 @@ const MAX_PENDING_ASYNC_TIMERS: usize = 512;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
+    arch::stop_on_failure();
     nanami_runtime::print!("[timer-server] panic\n");
     let _ = nanami_runtime::request_exit();
     loop {}
@@ -38,14 +39,19 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut prepared_timer = arch::prepare(SLOT_TIMER_RESOURCE)
         .map_err(|e| log_error("[timer-server] timer prepare failed: ", e))?;
 
-    if let Err(e) =
-        nanami_runtime::request_irq(prepared_timer.irq_number, SLOT_NOTIFICATION, SLOT_INTERRUPT)
-    {
-        return Err(log_error("[timer-server] request timer irq failed: ", e));
-    }
+    // Optional build-time receive affinity; the Driver's scheduling affinity
+    // remains independent. By default Alpha chooses the Driver's CPU.
+    let irq_cpu = option_env!("NANAMI_TIMER_IRQ_CPU")
+        .map(str::parse::<usize>)
+        .transpose()
+        .map_err(|_| nanami_runtime::RequestError::InvalidArgument)?;
+    let grant = nanami_runtime::request_irq_receiver(
+        prepared_timer.irq_route, irq_cpu, SLOT_NOTIFICATION, SLOT_INTERRUPT)
+        .map_err(|e| log_error("[timer-server] request timer irq failed: ", e))?;
 
     let notif_desc = nanami_runtime::ipc::process_slot_descriptor(SLOT_NOTIFICATION);
     let irq_desc = nanami_runtime::ipc::process_slot_descriptor(SLOT_INTERRUPT);
+    arch::configure_receiver(&mut prepared_timer, &grant.receiver)?;
     if let Err(e) = nanami_runtime::ipc::bind_current_thread_notification(notif_desc) {
         return Err(log_error("[timer-server] bind notification failed: ", e));
     }

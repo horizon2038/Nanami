@@ -20,6 +20,8 @@ struct Client {
 struct Managed {
     container: Container,
     exit_status: Word,
+    root_inode: Word,
+    graphics: bool,
 }
 struct Server {
     clients: Vec<Client>,
@@ -218,8 +220,16 @@ impl Server {
         let config =
             Config::parse(&files.read(&format!("{bundle}/config.json"))?).map_err(|e| e.0)?;
         let root = guest_path(&bundle, &config.root).map_err(|e| e.0)?;
-        if root == "/" || files.stat(&root)?.2 != vfs::VFS_FILE_TYPE_DIRECTORY {
+        let (root_inode, _, kind) = files.stat(&root)?;
+        if root == "/" || kind != vfs::VFS_FILE_TYPE_DIRECTORY {
             return Err("root.path must name a non-native-root directory".into());
+        }
+        // GUI sessions share X lock/socket paths on disk. Keep this reservation
+        // until delete has reaped every descendant, even if the leader exited.
+        if config.graphics() && self.containers.iter().any(|entry| {
+            entry.graphics && entry.root_inode == root_inode
+        }) {
+            return Err("a graphics context already owns this rootfs; delete it before restarting".into());
         }
         let cwd = host_path(&root, &config.cwd).map_err(|e| e.0)?;
         if files.stat(&cwd)?.2 != vfs::VFS_FILE_TYPE_DIRECTORY {
@@ -241,6 +251,8 @@ impl Server {
         self.containers.push(Managed {
             container,
             exit_status: 0,
+            root_inode,
+            graphics: config.graphics(),
         });
         Ok(json!({}))
     }

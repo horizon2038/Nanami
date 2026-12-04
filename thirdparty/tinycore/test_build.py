@@ -507,6 +507,41 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("for entry in", startup)
         self.assertIn("mkdir -p", startup)
 
+    def test_desktop_startup_removes_only_stale_x_locks_and_handles_pid_reuse(self):
+        startup = (build.HERE / "profile/usr/local/bin/nanami-desktop").read_text()
+        prepare = startup[startup.index("mkdir -p "):startup.index("\nxpid=")]
+        for owner in [None, "busybox", "Xfbdev", "invalid-lock"]:
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "tmp/.X11-unix").mkdir(parents=True)
+                lock = root / "tmp/.X0-lock"
+                lock.write_text("        32\n")
+                transient = root / "tmp/.tX0-lock"
+                transient.write_text("old attempt")
+                socket = root / "tmp/.X11-unix/X0"
+                socket.write_text("old socket")
+                if owner == "invalid-lock":
+                    lock.write_text("not a PID\n")
+                elif owner is not None:
+                    process = root / "proc/32"
+                    process.mkdir(parents=True)
+                    (process / "comm").write_text(owner + "\n")
+                script = prepare
+                for name in ["tmp", "root", "proc"]:
+                    script = script.replace("/" + name + "/", str(root / name) + "/")
+                result = subprocess.run(["/bin/sh", "-c", "set -e\n" + script],
+                                        capture_output=True, text=True)
+                if owner in ("Xfbdev", "invalid-lock"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(lock.exists())
+                    self.assertTrue(socket.exists())
+                    self.assertTrue(transient.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(lock.exists())
+                    self.assertFalse(socket.exists())
+                    self.assertFalse(transient.exists())
+
     def test_graphical_defaults_reject_archive_aliases_before_copying_profile_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)

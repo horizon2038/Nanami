@@ -15,6 +15,7 @@ mod frame_capture;
 mod process_perf;
 mod scope_fixture;
 mod scope_packet;
+mod xlock;
 mod framebuffer {
     pub use crate::frame_capture::Rect;
 }
@@ -224,6 +225,10 @@ fn main() -> nanami_runtime::NanamiResult {
     assert_eq!(status, OS_RESPONSE_OK);
     let client = Client { port, shm, bytes };
     let files = files::Files::connect().unwrap();
+    if nanami_runtime::process_arg(1) == Some(b"--xlock") {
+        xlock::run(&client, &files, timer);
+        return Ok(());
+    }
     if nanami_runtime::process_arg(1) == Some(b"--syscall-scope-fixture") {
         scope_fixture::run(&client, &files, timer);
         return Ok(());
@@ -684,6 +689,12 @@ fn tinycore_desktop_session(
         timer::timer_service_sleep_milliseconds(timer, 100).unwrap();
     }
     assert!(ready, "X server did not accept a real X11 client");
+    let duplicate = client.call(json!({
+        "operation": "create", "id": "tc-desktop-duplicate",
+        "bundle": "/alter/linux/tinycore-desktop", "terminal": console.id,
+    }));
+    assert!(duplicate.is_err_and(|error| error.contains("graphics context already owns this rootfs")));
+    assert!(client.command("state", "tc-desktop-duplicate").is_err());
     nanami_runtime::println!("TINYCORE-DESKTOP-READY cycle={}", cycle);
     let mut input = false;
     for _ in 0..1200 {

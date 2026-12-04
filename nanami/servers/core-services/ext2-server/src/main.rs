@@ -38,6 +38,7 @@ mod name_compare;
 use name_compare::bytes_eq;
 use directory_lookup::lookup_in_directory;
 mod directory_parent;
+mod directory_accounting;
 mod canonical_path;
 mod resolved_path;
 mod namespace;
@@ -428,21 +429,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     if request.code == nanami_client::vfs::VFS_REQUEST_FCHMOD {
         return namespace::handle_fchmod(request, runtime);
     }
-    if matches!(
-        request.code,
-        nanami_client::vfs::VFS_REQUEST_OPEN_COMPOUND
-            | nanami_client::vfs::VFS_REQUEST_CREATE
-            | nanami_client::vfs::VFS_REQUEST_MKDIR
-            | nanami_client::vfs::VFS_REQUEST_WRITE
-            | nanami_client::vfs::VFS_REQUEST_WRITE_DELEGATED
-            | nanami_client::vfs::VFS_REQUEST_REMOVE
-            | nanami_client::vfs::VFS_REQUEST_LINK
-            | nanami_client::vfs::VFS_REQUEST_RENAME
-            | nanami_client::vfs::VFS_REQUEST_FTRUNCATE
-    ) {
-        if let Err(error) = writeback::check_writable(runtime) {
-            return (map_request_error_to_status(error), 0, 0);
-        }
+    if let Err(error) = writeback::check_request(runtime, request) {
+        return (map_request_error_to_status(error), 0, 0);
     }
     match request.code {
         nanami_client::vfs::VFS_REQUEST_PATH | nanami_client::vfs::VFS_REQUEST_OPEN_ROOTED_GRANTED
@@ -486,6 +474,7 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
 
 fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     match request.arg0 {
+        nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
         nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY => {
             let size = if request.arg1 == 0 {
                 nanami_client::vfs::VFS_DEFAULT_SHM_BYTES
@@ -1124,6 +1113,12 @@ fn create_node(
         name_len,
         ext2_file_type(inode.mode),
     )?;
+    if is_directory {
+        directory_accounting::adjust_parent_links(runtime, parent_inode, 1)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        directory_accounting::adjust_used_directories(runtime, inode_no, 1)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+    }
     Ok(inode_no)
 }
 
@@ -1152,6 +1147,10 @@ fn remove_node(
         .iter()
         .any(|handle| (handle.active || handle.close_pending) && handle.inode == inode_no);
     let directory = (inode.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    if directory {
+        directory_accounting::adjust_parent_links(runtime, parent_inode, -1)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+    }
     if (!directory && inode.links_count > 1) || pinned {
         if directory {
             inode.links_count = 0;
@@ -1261,6 +1260,8 @@ fn rename_node(
     }
     if file_type == EXT2_FT_DIR && old_parent != new_parent {
         update_parent_directory_entry(runtime, inode_no, new_parent)?;
+        directory_accounting::move_parent(runtime, old_parent, new_parent)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     }
     Ok(())
 }
@@ -1597,6 +1598,16 @@ fn free_inode(runtime: &mut Ext2Runtime, inode: usize) -> Result<(), RequestErro
     if inode == 0 || inode > runtime.superblock.inodes_count as usize {
         return Err(RequestError::InvalidArgument);
     }
+    let directory = read_inode(runtime, inode as u32)?.mode & EXT2_S_IFMT == EXT2_S_IFDIR;
+    // Retire the on-disk inode before releasing its allocation bit. Leaving a
+    // live mode/link count here makes fsck resurrect an already freed inode.
+    write_inode(runtime, inode as u32, Ext2Inode {
+        mode: 0,
+        size: 0,
+        links_count: 0,
+        sectors: 0,
+        block: [0; EXT2_INODE_BLOCK_POINTERS],
+    })?;
     let group = (inode - 1) / runtime.superblock.inodes_per_group as usize;
     let bit = (inode - 1) % runtime.superblock.inodes_per_group as usize;
     clear_bitmap_bit(
@@ -1606,7 +1617,11 @@ fn free_inode(runtime: &mut Ext2Runtime, inode: usize) -> Result<(), RequestErro
     )?;
     invalidate_cached_inode(runtime, inode as u32);
     invalidate_cached_dentries_for_inode(runtime, inode as u32);
-    adjust_free_count(runtime, group, true, 1)
+    adjust_free_count(runtime, group, true, 1)?;
+    if directory {
+        directory_accounting::adjust_used_directories(runtime, inode as u32, -1)?;
+    }
+    Ok(())
 }
 
 fn free_inode_blocks(runtime: &mut Ext2Runtime, inode: Ext2Inode) -> Result<(), RequestError> {

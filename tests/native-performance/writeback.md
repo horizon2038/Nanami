@@ -39,6 +39,19 @@ Durability requires a device that correctly implements its flush command.
   a mount-wide error. They are not replayed. Further modifications and fd-based
   synchronization return errors; the server must be restarted/remounted after
   fixing the device. This is deliberately conservative, not per-inode errseq.
+  Read-only opens (including compound opens used by HTTP and POSIX), reads and
+  metadata queries remain available. Only CREATE/TRUNCATE opens are gated as
+  modifications, including while storage is frozen for shutdown.
+
+`nanami-info storage` reports whether writes are enabled, shutdown freeze state,
+retained dirty blocks, and the first failed data/metadata WRITE or FLUSH. WRITE
+failures include the filesystem block range. This query does not issue disk I/O,
+clear the error or retry uncertain writes. It is usable without a serial port.
+
+Directory creation/removal and cross-parent rename maintain parent link counts
+and the block group's allocated-directory count. Final inode release clears its
+live inode contents before releasing the bitmap bit; otherwise fsck can mistake
+the freed inode for an orphan. These updates do not add crash atomicity.
 
 Block WRITE now means device acceptance, not media persistence. Rebuild the SDK,
 ext2 and drivers together. Explicit FLUSH uses USB SYNCHRONIZE CACHE (IMMED=0),
@@ -84,6 +97,47 @@ Alter's virtual root overlay), and 2-MiB pressure across indirect blocks. Offlin
 
 This does not simulate a physical USB controller's volatile cache or power loss.
 Actual hardware latency and power-loss behavior still require hardware tests.
+
+### Startup after a storage error
+
+`tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same
+target/linker and `build-std` options as the native services, then install it at
+`/bin/storage-startup-probe` in a private test image built with the current ext2
+server, SDK and `nanami-info`. With QEMU, mtools and e2fsprogs available:
+
+```sh
+python3 tests/storage-startup/qemu-smoke.py --image <test-image> \
+  --fault none --logs out/storage-startup-clean
+python3 tests/storage-startup/qemu-smoke.py --image <test-image> \
+  --fault write --logs out/storage-startup-write
+python3 tests/storage-startup/qemu-smoke.py --image <test-image> \
+  --fault flush --logs out/storage-startup-flush
+```
+
+The runner clones the input regular file and boots USB BOT with four CPUs.
+`blkdebug` injects a single device-side WRITE or FLUSH failure. The guest checks
+that compound read-only opens work, mutations stay rejected, and querying the
+first failure does not clear it. The runner captures `nanami-info storage` and
+requires HTTP to load its files and reach TCP listen. The healthy case also
+checks mkdir, cross-parent directory rename, rmdir and final file deletion with
+an offline, read-only `e2fsck -f -n`. Temporary disks, extracted partitions and
+firmware copies are automatically removed; only small logs/screenshots remain.
+
+`--before --fault flush` runs the fixture against the previous ext2 implementation
+to reproduce legacy OPEN succeeding while compound read-only OPEN fails. Use
+`--desktop --fault none` with the Tiny Core desktop profile, updated Negoto and
+`tests/negoto/guest` installed at `/alter/linux/bin/negoto-smoke`. Seed a valid old
+PID in the guest's `.X0-lock` before running it. This additionally checks a real
+X11 client across two forced-stop/restart cycles and rejects a second graphics
+context in created, running and stopped states until the first is deleted.
+
+Validation on 2026-12-04: 268 focused host cases passed in debug, 102 in release,
+and 47 Tiny Core profile cases passed. The previous server reproduced the
+readable-HTML/failed-HTTP symptom after injected USB FLUSH failure. The updated
+server reached HTTP listen after both WRITE and FLUSH failures. Two real Tiny
+Core X11 startup/forced-stop cycles and the graphics-root exclusion checks
+passed; offline e2fsck found no errors after the healthy session. These emulator
+checks do not establish why a particular physical USB device rejected I/O.
 
 Validation on 2026-09-16:
 

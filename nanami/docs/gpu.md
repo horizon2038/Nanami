@@ -107,7 +107,9 @@ query does not change GPU state and requires no serial console.
 
 `nanami-info display --bench` additionally allocates one private 256-KiB
 offscreen surface and reports CPU fill/copy and small/large FILL/COPY API wall times.
-GET_INFO RPC and 1-ms timer-sleep averages expose non-drawing overhead separately.
+GET_INFO RPC and shared/private 1-ms timer-sleep averages expose non-drawing
+overhead separately. The private measurement reserves its own Notification,
+matching the Intel flip wait path rather than the mixed-badge default path.
 Each result averages 16 completed operations after a warmup. It never presents
 or changes Honoka's scanout. The output identifies local-counter versus timer
 RPC measurement; API time includes IPC, scheduling, coherency and GPU/CPU work.
@@ -126,6 +128,13 @@ the session explicitly. Profiling adds no clock reads while disabled.
 The Intel driver additionally separates copy-plus-cache-flush time, flip-latch
 wait time, and actual elapsed time per requested 1-ms sleep. Other display
 providers can decline these optional counters without disabling Honoka profiling.
+Intel flip waits use a Notification reserved exclusively for sequential sleeps.
+Each successful sleep needs one timer reservation RPC and a Notification wait,
+without the two clock RPCs required to distinguish mixed interval/IRQ badges on
+the bound Notification. SURFLIVE still proves flip completion. A failed wait
+closes scanout, retaining DMA and preventing reuse of an uncertain timer request.
+Only flip wait requests target this private Notification; startup/GT/BLT delays
+keep their existing timer path, and intervals and IRQs never use it.
 
 On the measured UHD 630, CPU copy of 128 KiB took 4 us but COPY API took
 17,427 us; composition averaged 81 us while transfer-plus-vblank averaged
@@ -136,6 +145,21 @@ instead of UC for private drawing surfaces, and splitting the remaining waits.
 Honoka retains a consumed input wake hint if its bounded drain leaves events
 queued. Coalesced notifications therefore cannot leave a nonempty input queue
 waiting for another producer event or the periodic clock notification.
+
+Window RPCs commit their state and reply before entering presentation waits.
+A single coalesced, private render badge wakes the existing event loop after
+queued requests have been replied to; read-only requests schedule no frame.
+This needs no additional thread, event queue, periodic render timer or Kernel
+interface. At most 16 requests that observe pending damage are processed before
+Honoka completes the current reply, polls its bound Notification once, drains
+input and renders. Continuous RPC traffic therefore cannot starve painting,
+queued input or fbdev updates. The ordinary Reply-Receive path remains in use
+between requests. Surface resize/detach still completes mapping changes before
+returning, and the GPU provider's synchronous completion contract is unchanged.
+`--profile stop` also reports window RPC counts and the maximum RPC batch before
+a completed repaint, excluding profiler queries. These counters are disabled
+outside a profiling session and require no additional clock reads. STOP freezes
+the current measurements; it is not a flush or presentation-completion barrier.
 
 ## Virtio GPU 2D backend
 
@@ -316,6 +340,7 @@ execution or performance improvement is claimed by the host model or QEMU.
 
 ```sh
 cargo test --manifest-path tests/native-performance/Cargo.toml --test gpu --test gpu-blt --test virtio-gpu --test honoka-motion --test core-process -- --test-threads=1
+cargo test --manifest-path tests/native-performance/Cargo.toml --test honoka-events --test graphics-profile
 cargo xtask servers
 cargo xtask servers --arch aarch64
 ```
@@ -327,6 +352,13 @@ model, including CSB wrap and incomplete-fence failures. `honoka-motion` compare
 GPU-protocol and CPU composition pixel-for-pixel through cursor motion and
 window dragging, and checks fail-closed behavior. `core-process` covers mapping
 sharing, both release orders and rollback failures.
+
+`honoka-events` executes the production event loop with deterministic IPC/display
+effects. It checks reply-before-presentation ordering, coalesced frames, the
+request budget, mixed/deferred wakeups, no-work blocking, unchanged replies and
+error propagation. Its modeled vblank wait is not a throughput measurement.
+`graphics-profile` checks opt-in counters, completed-frame RPC batches, stop/reset
+behavior and clock failures without introducing extra clock reads while disabled.
 
 The BCS model independently checks the Gen9 context register layout (rather
 than accepting the driver's earlier Gen8-shaped image), forcewake-protected

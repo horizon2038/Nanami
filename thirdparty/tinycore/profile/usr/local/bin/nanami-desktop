@@ -20,6 +20,32 @@ mkdir -p /tmp/.X11-unix /root/.wmx /root/Documents /root/Pictures /root/Download
 # The builder installs default FLWM links to the unmodified upstream ELFs.
 # Keep guest menu/picture customizations instead of rebuilding them at startup.
 chmod 1777 /tmp/.X11-unix
+# Negoto reserves this rootfs for one graphics context until all of its tasks
+# are reaped. /tmp is persistent here, so a prior boot can leave an X lock whose
+# PID has since been reused by an unrelated task. Do not use kill(pid, 0) alone.
+if [ -f /tmp/.X0-lock ]; then
+    if ! read -r x_lock_pid < /tmp/.X0-lock; then
+        printf 'Cannot read the existing X display lock\n' >&2
+        exit 1
+    fi
+    case "$x_lock_pid" in
+        ''|*[!0-9]*)
+            printf 'Invalid X display lock; refusing to remove it automatically\n' >&2
+            exit 1
+            ;;
+    esac
+    if [ -r "/proc/$x_lock_pid/comm" ]; then
+        if ! read -r x_lock_name < "/proc/$x_lock_pid/comm"; then
+            printf 'Cannot identify the existing X display owner\n' >&2
+            exit 1
+        fi
+        if [ "$x_lock_name" = Xfbdev ]; then
+            printf 'Xfbdev already owns display 0 in this context\n' >&2
+            exit 1
+        fi
+    fi
+fi
+rm -f /tmp/.X0-lock /tmp/.tX0-lock /tmp/.X11-unix/X0
 rm -f /tmp/desktop-ready /tmp/desktop-input-ok /tmp/desktop-launch-ok /tmp/desktop-info-ok /tmp/desktop-exit
 xpid=
 wmpid=

@@ -12,6 +12,7 @@ use nanami_uapi::gpu::{Layout, Rect as DamageRect, MAX_PRESENT_BATCH};
 const MMIO_BYTES: Word = 2 * 1024 * 1024;
 const GGTT_OFFSET: Word = 8 * 1024 * 1024;
 const ADDRESS_LIMIT: Word = 1usize << 39;
+pub(crate) const SLOT_FLIP_NOTIFICATION: Word = 26;
 
 pub struct Hardware {
     mmio: Word,
@@ -420,7 +421,14 @@ impl Scanout {
                 return Ok(gen9::frame(&self.hardware, self.mode) as Word);
             }
             let before = self.profile.now(self.timer);
-            let slept = nanami_client::timer::timer_service_sleep_milliseconds(self.timer, 1);
+            // Only sequential flip waits use this notification. A successful
+            // wait consumes its expiry, so no clock RPC is needed to identify it.
+            // On failure the scanout is closed below; never reuse an uncertain alarm.
+            let slept = nanami_client::timer::timer_service_sleep_on_notification_milliseconds(
+                self.timer,
+                1,
+                SLOT_FLIP_NOTIFICATION,
+            );
             self.profile.record(
                 self.timer,
                 nanami_client::gfx::DISPLAY_PROFILE_SLEEP,

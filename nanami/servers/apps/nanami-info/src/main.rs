@@ -5,13 +5,14 @@ use core::fmt::{self, Write};
 use nanami_runtime::Word;
 
 mod display_bench;
+mod storage_info;
 
 const SLOT_TERMINAL_SERVICE: Word = 22;
 const SLOT_DISPLAY_SERVICE: Word = 23;
 const SLOT_TIMER_SERVICE: Word = 24;
 const SLOT_HONOKA_SERVICE: Word = 25;
 const OUTPUT_SHM_BYTES: Word = 0x1000;
-const OUTPUT_BYTES: usize = 1024;
+const OUTPUT_BYTES: usize = 2048;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -30,8 +31,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         Some(b"smp") => write_smp_info(&mut text),
         Some(b"platform") => write_platform_info(&mut text),
         Some(b"display") => write_display_info(&mut text),
+        Some(b"storage") => {
+            if let Err(error) = storage_info::write(&mut text) {
+                let _ = writeln!(text, "nanami-info: storage request failed: {}", error);
+            }
+        }
         _ => {
-            let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display\n");
+            let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
             let _ = text.write_str("       nanami-info display --bench\n");
             let _ = text.write_str("       nanami-info display --profile start|stop\n");
         }
@@ -218,6 +224,9 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
                 "  input: {} events, {} backlogged batches",
                 events, backlogs
             );
+            if let Ok((requests, batch)) = honoka_profile(port, HONOKA_PROFILE_RPC) {
+                let _ = writeln!(text, "  window RPCs: {} max repaint batch={}", requests, batch);
+            }
             write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_STOP);
         }
         _ => return Err(RequestError::InvalidArgument),

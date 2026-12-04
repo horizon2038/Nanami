@@ -1,6 +1,122 @@
 use super::*;
 
 #[test]
+fn failed_writeback_keeps_readonly_opens_available_without_allowing_mutations() {
+    let mut r = runtime(vec![]);
+    write_block(&mut r, 100).unwrap();
+    FAKE.with_borrow_mut(|fake| fake.flush_error = Some(RequestError::Transport));
+    assert_eq!(flush_blocks(&mut r), Err(RequestError::Transport));
+    for flags in [0, vfs::VFS_OPEN_DIRECTORY] {
+        let request = ServiceRequest {
+            identifier: 16, code: vfs::VFS_REQUEST_OPEN_COMPOUND, arg0: 0, arg2: flags,
+        };
+        assert_eq!(writeback::check_request(&r, request), Ok(()));
+    }
+    for flags in [vfs::VFS_OPEN_CREATE, vfs::VFS_OPEN_TRUNCATE,
+        vfs::VFS_OPEN_CREATE | vfs::VFS_OPEN_TRUNCATE] {
+        let request = ServiceRequest {
+            identifier: 16, code: vfs::VFS_REQUEST_OPEN_COMPOUND, arg0: 0, arg2: flags,
+        };
+        assert_eq!(writeback::check_request(&r, request), Err(RequestError::Transport));
+    }
+    for code in [vfs::VFS_REQUEST_CREATE, vfs::VFS_REQUEST_MKDIR, vfs::VFS_REQUEST_WRITE,
+        vfs::VFS_REQUEST_WRITE_DELEGATED, vfs::VFS_REQUEST_REMOVE, vfs::VFS_REQUEST_LINK,
+        vfs::VFS_REQUEST_RENAME, vfs::VFS_REQUEST_FTRUNCATE] {
+        let request = ServiceRequest { identifier: 16, code, arg0: 0, arg2: 0 };
+        assert_eq!(writeback::check_request(&r, request), Err(RequestError::Transport));
+    }
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 100, 1), ('F', 0, 0)]));
+}
+
+#[test]
+fn frozen_mount_allows_readonly_compound_opens_but_not_create_or_truncate() {
+    let mut r = runtime(vec![]);
+    r.frozen_by = Some(8);
+    for flags in [0, vfs::VFS_OPEN_DIRECTORY, vfs::VFS_OPEN_CREATE, vfs::VFS_OPEN_TRUNCATE] {
+        let request = ServiceRequest {
+            identifier: 16, code: vfs::VFS_REQUEST_OPEN_COMPOUND, arg0: 0, arg2: flags,
+        };
+        let expected = if flags & (vfs::VFS_OPEN_CREATE | vfs::VFS_OPEN_TRUNCATE) != 0 {
+            Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION))
+        } else {
+            Ok(())
+        };
+        assert_eq!(writeback::check_request(&r, request), expected);
+    }
+    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+}
+
+#[test]
+fn diagnostic_preserves_first_write_or_flush_failure_and_never_retries() {
+    for (metadata, flush, operation) in [
+        (false, false, vfs::VFS_STORAGE_WRITE_DATA),
+        (false, true, vfs::VFS_STORAGE_FLUSH_DATA),
+        (true, false, vfs::VFS_STORAGE_WRITE_METADATA),
+        (true, true, vfs::VFS_STORAGE_FLUSH_METADATA),
+    ] {
+        let mut r = runtime(vec![]);
+        if metadata {
+            write_block(&mut r, 100).unwrap();
+        } else {
+            write_blocks(&mut r, 100, 1).unwrap();
+        }
+        FAKE.with_borrow_mut(|fake| {
+            if flush {
+                fake.flush_error = Some(RequestError::Transport);
+            } else {
+                fake.write_result = Some(Err(RequestError::Transport));
+            }
+        });
+        assert_eq!(flush_blocks(&mut r), Err(RequestError::Transport));
+        let before = FAKE.with_borrow(|fake| fake.events.clone());
+        let request = ServiceRequest {
+            identifier: 16, code: vfs::VFS_REQUEST_CONTROL, arg0: vfs::VFS_CONTROL_STORAGE_STATUS,
+            arg2: 0,
+        };
+        for _ in 0..2 {
+            assert_eq!(writeback::handle_status(request, &r),
+                (OS_RESPONSE_OK, core::mem::size_of::<vfs::StorageStatus>(), 0));
+            let report = unsafe { (r.scratch.as_ptr() as *const vfs::StorageStatus).read_unaligned() };
+            assert_eq!(report.flags, vfs::VFS_STORAGE_WRITEBACK_FAILED);
+            assert_eq!(report.operation, operation);
+            assert_eq!(report.status, OS_RESPONSE_FATAL);
+            assert_eq!(report.dirty_blocks, 1);
+            if flush {
+                assert_eq!((report.block, report.blocks), (0, 0));
+            } else {
+                assert_eq!((report.block, report.blocks), (100, 1));
+            }
+            // Even a recovered device must not replay the uncertain operation.
+            FAKE.with_borrow_mut(|fake| {
+                fake.flush_error = None;
+                fake.write_result = None;
+            });
+            assert_eq!(flush_blocks(&mut r), Err(RequestError::Transport));
+        }
+        FAKE.with_borrow(|fake| assert_eq!(fake.events, before));
+    }
+}
+
+#[test]
+fn diagnostic_checks_client_and_reports_freeze_without_device_io() {
+    let mut r = runtime(vec![]);
+    r.frozen_by = Some(8);
+    let mut request = ServiceRequest {
+        identifier: 17, code: vfs::VFS_REQUEST_CONTROL, arg0: vfs::VFS_CONTROL_STORAGE_STATUS,
+        arg2: 0,
+    };
+    let before = r.scratch.clone();
+    assert_eq!(writeback::handle_status(request, &r).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(r.scratch, before);
+    request.identifier = 16;
+    assert_eq!(writeback::handle_status(request, &r).0, OS_RESPONSE_OK);
+    let report = unsafe { (r.scratch.as_ptr() as *const vfs::StorageStatus).read_unaligned() };
+    assert_eq!(report.flags, vfs::VFS_STORAGE_FROZEN);
+    assert_eq!((report.operation, report.status, report.dirty_blocks), (0, 0, 0));
+    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+}
+
+#[test]
 fn writes_coalesce_until_sync_and_data_barrier_precedes_metadata() {
     let mut runtime = runtime(vec![]);
     runtime.scratch[..BLOCK_SIZE].fill(0x11);
@@ -144,7 +260,8 @@ fn fsync_checks_handle_ownership_and_sync_reports_persistence_errors() {
                 ServiceRequest {
                     identifier: pid,
                     code: vfs::VFS_REQUEST_FSYNC,
-                    arg0: handle
+                    arg0: handle,
+                    arg2: 0,
                 },
                 &mut runtime
             )
@@ -158,7 +275,8 @@ fn fsync_checks_handle_ownership_and_sync_reports_persistence_errors() {
             ServiceRequest {
                 identifier: 16,
                 code: vfs::VFS_REQUEST_FSYNC,
-                arg0: 0
+                arg0: 0,
+                arg2: 0,
             },
             &mut runtime
         )
@@ -172,7 +290,8 @@ fn fsync_checks_handle_ownership_and_sync_reports_persistence_errors() {
             ServiceRequest {
                 identifier: 16,
                 code: vfs::VFS_REQUEST_SYNC,
-                arg0: 0
+                arg0: 0,
+                arg2: 0,
             },
             &mut runtime
         )

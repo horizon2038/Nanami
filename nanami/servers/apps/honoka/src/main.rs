@@ -10,6 +10,8 @@ pub mod background;
 pub mod compositor;
 #[path = "app/constants.rs"]
 pub mod constants;
+#[path = "app/event_loop.rs"]
+mod event_loop;
 #[path = "app/font.rs"]
 pub mod font;
 #[path = "app/framebuffer.rs"]
@@ -29,16 +31,14 @@ pub mod server;
 #[path = "app/services.rs"]
 pub mod services;
 
-use nanami_runtime::ipc::ServiceEvent;
-
 use crate::compositor::Compositor;
 use crate::constants::{
-    MAX_COALESCED_MOUSE_MOVES, MAX_INPUT_EVENTS_PER_FRAME, SLOT_NOTIFICATION, SLOT_SERVICE_PORT,
+    MAX_COALESCED_MOUSE_MOVES, MAX_INPUT_EVENTS_PER_FRAME, RENDER_NOTIFICATION_IDENTIFIER,
+    SLOT_NOTIFICATION, SLOT_RENDER_NOTIFICATION,
 };
 use crate::font::TextRenderer;
 use crate::input::{decode_input_event, InputEvent};
 use crate::logging::log_error;
-use crate::server::handle_request;
 use crate::services::{connect_services, load_honoka_theme, prepare_framebuffer, subscribe_input};
 
 const THEME_DATA_MAX: usize = 0x800;
@@ -81,14 +81,22 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     );
     let text = TextRenderer::new();
 
-    nanami_client::registry::register_honoka_service()
-        .map_err(|e| log_error("[honoka] service register failed: ", e))?;
+    let own_pid =
+        nanami_client::registry::register_service_with_pid(nanami_client::registry::HONOKA_SERVICE)
+            .map_err(|e| log_error("[honoka] service register failed: ", e))?;
     nanami_runtime::print!("[honoka] service registered: honoka-service\n");
 
     let notification = nanami_runtime::ipc::process_slot_descriptor(SLOT_NOTIFICATION);
     nanami_runtime::ipc::bind_current_thread_notification(notification)
         .map_err(|e| log_error("[honoka] bind notification failed: ", e))?;
     nanami_runtime::print!("[honoka] notification bound\n");
+    nanami_runtime::request_notification_port_copy(
+        own_pid,
+        SLOT_NOTIFICATION,
+        SLOT_RENDER_NOTIFICATION,
+        RENDER_NOTIFICATION_IDENTIFIER,
+    )
+    .map_err(|e| log_error("[honoka] render notification copy failed: ", e))?;
 
     nanami_runtime::print!("[honoka] connect services start\n");
     let ports = connect_services()?;
@@ -129,74 +137,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::print!("[honoka] online\n");
     nanami_runtime::diagnostics::clock_info("honoka");
     let mut input_queue = nanami_client::input::InputEventQueue::new(input_queue_vaddr);
-    run_event_loop(ports.rtc, &mut compositor, &mut input_queue)
-}
-
-fn run_event_loop(
-    rtc_port: nanami_runtime::Word,
-    compositor: &mut Compositor,
-    input_queue: &mut nanami_client::input::InputEventQueue,
-) -> nanami_runtime::NanamiResult {
-    let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
-    let mut pending_reply = (nanami_runtime::OS_RESPONSE_OK, 0, 0);
-    let mut has_pending_reply = false;
-
-    loop {
-        if !has_pending_reply {
-            let processed = pump_input(input_queue, compositor);
-            if processed != 0 {
-                render_until_idle(compositor);
-            } else if compositor.has_pending_render() {
-                render_until_idle(compositor);
-            }
-        }
-
-        let used_reply_receive = has_pending_reply;
-        let event = if used_reply_receive {
-            has_pending_reply = false;
-            nanami_runtime::ipc::service_reply_receive_event(
-                service_port,
-                pending_reply.0,
-                pending_reply.1,
-                pending_reply.2,
-            )
-            .map_err(|e| log_error("[honoka] reply_receive failed: ", e))?
-        } else {
-            nanami_runtime::ipc::service_receive_event(service_port)
-                .map_err(|e| log_error("[honoka] receive failed: ", e))?
-        };
-
-        match event {
-            ServiceEvent::Request(request) => {
-                pending_reply = handle_request(request, compositor);
-                has_pending_reply = true;
-                render_until_idle(compositor);
-            }
-            ServiceEvent::Notification { identifier, .. } => {
-                #[cfg(feature = "honoka-frame-events")]
-                compositor.note_graphics_notification(
-                    is_present_notification(identifier), is_timer_notification(identifier),
-                );
-                let received = nanami_runtime::diagnostics::stamp();
-                handle_notification(identifier, rtc_port, input_queue, compositor);
-                render_until_idle(compositor);
-                #[cfg(feature = "honoka-frame-events")]
-                if is_timer_notification(identifier) {
-                    compositor.report_frame_events();
-                }
-                nanami_runtime::diagnostics::wake(
-                    nanami_runtime::diagnostics::InputStage::Honoka,
-                    identifier,
-                    received,
-                );
-            }
-            ServiceEvent::Fault {
-                identifier, reason, ..
-            } => {
-                nanami_runtime::println!("[honoka] fault id={} reason={:#x}", identifier, reason);
-            }
-        }
-    }
+    event_loop::run(ports.rtc, &mut compositor, &mut input_queue)
 }
 
 fn handle_notification(

@@ -5,6 +5,7 @@ fn request(code: Word, pid: Word) -> ServiceRequest {
         identifier: pid,
         code,
         arg0: 0,
+        arg2: 0,
     }
 }
 

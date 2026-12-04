@@ -1,0 +1,110 @@
+use nanami_client::input::InputEventQueue;
+use nanami_runtime::{ipc, ipc::ServiceEvent, Word};
+
+use crate::compositor::Compositor;
+use crate::constants::{
+    MAX_REQUESTS_PER_RENDER, RENDER_NOTIFICATION_IDENTIFIER, SLOT_NOTIFICATION,
+    SLOT_RENDER_NOTIFICATION, SLOT_SERVICE_PORT,
+};
+use crate::{handle_notification, log_error, pump_input, render_until_idle, server::handle_request};
+
+pub fn run(
+    rtc_port: Word,
+    compositor: &mut Compositor,
+    input_queue: &mut InputEventQueue,
+) -> nanami_runtime::NanamiResult {
+    let service = ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
+    let notification = ipc::process_slot_descriptor(SLOT_NOTIFICATION);
+    let render_notification = ipc::process_slot_descriptor(SLOT_RENDER_NOTIFICATION);
+    let mut pending_reply = None;
+    let mut render_queued = false;
+    let mut requests = 0;
+
+    loop {
+        if pending_reply.is_none() {
+            if pump_input(input_queue, compositor) != 0 || compositor.has_pending_render() {
+                render_until_idle(compositor);
+            }
+        }
+
+        let event = if let Some((status, first, second)) = pending_reply.take() {
+            ipc::service_reply_receive_event(service, status, first, second)
+                .map_err(|e| log_error("[honoka] reply_receive failed: ", e))?
+        } else {
+            ipc::service_receive_event(service)
+                .map_err(|e| log_error("[honoka] receive failed: ", e))?
+        };
+
+        match event {
+            ServiceEvent::Request(request) => {
+                let reply = handle_request(request, compositor);
+                if request.code != nanami_client::gfx::honoka::HONOKA_REQUEST_PROFILE {
+                    compositor.note_request();
+                }
+                pending_reply = Some(reply);
+                if compositor.has_pending_render() {
+                    requests += 1;
+                    if requests == MAX_REQUESTS_PER_RENDER {
+                        // A continuous caller stream must not starve input or painting.
+                        // Finish this reply before entering the display's vblank wait.
+                        ipc::service_reply(service, reply.0, reply.1, reply.2)
+                            .map_err(|e| log_error("[honoka] reply failed: ", e))?;
+                        pending_reply = None;
+                        let identifier = ipc::notification_poll(notification)
+                            .map_err(|e| log_error("[honoka] notification poll failed: ", e))?;
+                        if identifier & RENDER_NOTIFICATION_IDENTIFIER != 0 {
+                            render_queued = false;
+                        }
+                        render_notification_event(identifier, rtc_port, input_queue, compositor);
+                        requests = 0;
+                    } else if !render_queued {
+                        // Coalesce dirty RPCs behind their replies. When no sender is
+                        // queued, Reply-Receive consumes this wake without blocking.
+                        ipc::notification_notify(render_notification)
+                            .map_err(|e| log_error("[honoka] render notify failed: ", e))?;
+                        render_queued = true;
+                    }
+                }
+            }
+            ServiceEvent::Notification { identifier, .. } => {
+                if identifier & RENDER_NOTIFICATION_IDENTIFIER != 0 {
+                    render_queued = false;
+                }
+                render_notification_event(identifier, rtc_port, input_queue, compositor);
+                requests = 0;
+            }
+            ServiceEvent::Fault {
+                identifier, reason, ..
+            } => {
+                nanami_runtime::println!("[honoka] fault id={} reason={:#x}", identifier, reason);
+            }
+        }
+    }
+}
+
+fn render_notification_event(
+    identifier: Word,
+    rtc_port: Word,
+    input_queue: &mut InputEventQueue,
+    compositor: &mut Compositor,
+) {
+    #[cfg(feature = "honoka-frame-events")]
+    if identifier != 0 {
+        compositor.note_graphics_notification(
+            crate::is_present_notification(identifier),
+            crate::is_timer_notification(identifier),
+        );
+    }
+    let received = nanami_runtime::diagnostics::stamp();
+    handle_notification(identifier, rtc_port, input_queue, compositor);
+    render_until_idle(compositor);
+    #[cfg(feature = "honoka-frame-events")]
+    if crate::is_timer_notification(identifier) {
+        compositor.report_frame_events();
+    }
+    nanami_runtime::diagnostics::wake(
+        nanami_runtime::diagnostics::InputStage::Honoka,
+        identifier,
+        received,
+    );
+}

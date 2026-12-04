@@ -55,10 +55,38 @@ fn disabled_profile_or_missing_port_never_queries_timer() {
     let mut profile = profile::Profile::new(if enabled() { 0 } else { 42 });
     assert_eq!(profile.now(), None);
     profile.record(None, None, 1);
+    profile.request_handled(true);
+    assert_eq!(profile.request(gfx::honoka::HONOKA_PROFILE_RPC).unwrap(), (0, 0));
     FAKE.with(|fake| {
         assert_eq!(fake.borrow().reads, 0);
         assert!(fake.borrow().logs.is_empty());
     });
+}
+
+#[test]
+#[cfg(not(feature = "honoka-frame-events"))]
+fn rpc_counters_measure_completed_repaint_batches_and_freeze_on_stop() {
+    use gfx::honoka::*;
+    let mut profile = profile::Profile::new(42);
+    clock(1_000, 1_000_000_000);
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    profile.request_handled(false); // Read-only query without pending damage.
+    for _ in 0..8 {
+        profile.request_handled(true);
+    }
+    clock(2_000, 1_000_000_000);
+    profile.record(Some(1_100), Some(1_200), 1);
+    for _ in 0..3 {
+        profile.request_handled(true);
+    }
+    clock(3_000, 1_000_000_000);
+    profile.record(Some(2_100), Some(2_200), 1);
+    assert_eq!(profile.request(HONOKA_PROFILE_RPC).unwrap(), (12, 8));
+    profile.request(HONOKA_PROFILE_STOP).unwrap();
+    profile.request_handled(true);
+    assert_eq!(profile.request(HONOKA_PROFILE_RPC).unwrap(), (12, 8));
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    assert_eq!(profile.request(HONOKA_PROFILE_RPC).unwrap(), (0, 0));
 }
 
 #[test]

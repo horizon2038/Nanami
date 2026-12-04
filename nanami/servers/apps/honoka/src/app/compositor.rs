@@ -296,6 +296,10 @@ impl Compositor {
         self.profile.input_batch(events, backlogged);
     }
 
+    pub fn note_request(&mut self) {
+        self.profile.request_handled(self.has_pending_render());
+    }
+
     #[cfg(feature = "honoka-frame-events")]
     pub fn note_graphics_notification(&mut self, present: bool, timer: bool) {
         self.profile.notification(present, timer);

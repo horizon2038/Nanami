@@ -94,6 +94,7 @@ struct Model {
     original: Vec<u8>,
     dma: Vec<u8>,
     sleeps: Vec<Word>,
+    private_sleeps: Vec<Word>,
     flushed: Vec<(Word, Word)>,
     running: bool,
     latch: bool,
@@ -121,6 +122,7 @@ impl Default for Model {
             original: vec![0x35; FRAME_BYTES],
             dma: Vec::new(),
             sleeps: Vec::new(),
+            private_sleeps: Vec::new(),
             flushed: Vec::new(),
             running: true,
             latch: true,
@@ -285,6 +287,17 @@ pub mod timer {
             Ok(())
         })
     }
+
+    pub fn timer_service_sleep_on_notification_milliseconds(
+        timer: usize,
+        milliseconds: usize,
+        slot: usize,
+    ) -> Result<(), crate::RequestError> {
+        assert_eq!(slot, super::hardware::SLOT_FLIP_NOTIFICATION);
+        assert_eq!(milliseconds, 1);
+        super::MODEL.with_borrow_mut(|model| model.private_sleeps.push(milliseconds));
+        timer_service_sleep_milliseconds(timer, milliseconds)
+    }
 }
 fn device() -> pci::Device {
     pci::Device {
@@ -367,6 +380,7 @@ fn alternating_partial_presents_repair_stale_back_buffers_and_preserve_padding()
             assert_eq!(model.table[0], 0x100001);
         });
     }
+    MODEL.with_borrow(|model| assert_eq!(model.private_sleeps, [1; 4]));
 }
 
 fn cpu_surface(shared: &mut [u8]) -> Buffer {
@@ -603,7 +617,22 @@ fn timer_failure_poisoning_also_retains_dma() {
         display.present(shared.as_ptr() as Word, rect(0, 0)),
         Err(RequestError::Transport)
     );
-    MODEL.with(|model| assert_ne!(model.borrow().table[1], 0));
+    MODEL.with_borrow(|model| {
+        assert_ne!(model.table[1], 0);
+        assert_eq!(model.private_sleeps, [1]);
+    });
+    // An uncertain alarm may still arrive. Closing scanout must prevent a
+    // later request from waiting on or reusing that notification.
+    MODEL.with_borrow_mut(|model| model.timer_error = false);
+    let before = MODEL.with_borrow(|model| model.dma.clone());
+    assert_eq!(
+        display.present(shared.as_ptr() as Word, rect(1, 1)),
+        Err(RequestError::Transport)
+    );
+    MODEL.with_borrow(|model| {
+        assert_eq!(model.private_sleeps, [1]);
+        assert_eq!(model.dma, before);
+    });
 }
 
 #[test]

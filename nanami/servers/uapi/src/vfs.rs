@@ -153,6 +153,29 @@ pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;
+/// Read-only snapshot in the caller's attached shared memory, at offset zero.
+/// Reply detail0 is the StorageStatus size. Does not retry failed writes.
+pub const VFS_CONTROL_STORAGE_STATUS: Word = 3;
+
+pub const VFS_STORAGE_FROZEN: Word = 1 << 0;
+pub const VFS_STORAGE_WRITEBACK_FAILED: Word = 1 << 1;
+pub const VFS_STORAGE_WRITE_DATA: Word = 1;
+pub const VFS_STORAGE_FLUSH_DATA: Word = 2;
+pub const VFS_STORAGE_WRITE_METADATA: Word = 3;
+pub const VFS_STORAGE_FLUSH_METADATA: Word = 4;
+
+/// First failed writeback operation, retained until remount. Status uses
+/// OS_RESPONSE values; block/count are filesystem blocks and zero for FLUSH.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageStatus {
+    pub flags: Word,
+    pub operation: Word,
+    pub block: Word,
+    pub blocks: Word,
+    pub status: Word,
+    pub dirty_blocks: Word,
+}
 
 pub const VFS_DEFAULT_SHM_BYTES: Word = 0x4000;
 pub const VFS_DELEGATE_ID_SHIFT: Word = 32;

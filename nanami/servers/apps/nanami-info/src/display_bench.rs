@@ -6,6 +6,7 @@ use nanami_runtime::{RequestError, Word};
 
 const SAMPLES: Word = 16;
 const SIDE: Word = 256;
+const SLOT_DELAY_NOTIFICATION: Word = 26;
 
 fn measure(
     clock: &mut MonotonicReader,
@@ -53,6 +54,18 @@ pub fn run(port: Word, timer: Word, text: &mut impl Write) -> Result<(), Request
         nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
     })?;
     let _ = writeln!(text, "  1ms timer sleep: {} us/op", sleep);
+    nanami_runtime::request_notification_port_create(
+        SLOT_DELAY_NOTIFICATION,
+        nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT,
+    )?;
+    let sleep = measure(&mut clock, timer, |_| {
+        nanami_client::timer::timer_service_sleep_on_notification_milliseconds(
+            timer,
+            1,
+            SLOT_DELAY_NOTIFICATION,
+        )
+    })?;
+    let _ = writeln!(text, "  1ms private timer sleep: {} us/op", sleep);
     let layout = gpu::Layout::new(SIDE, SIDE, 0).ok_or(RequestError::Protocol)?;
     let surface = gpu::create(port, layout, info.accelerated)?;
     // Only this command owns/writes this private surface. No GPU work is in

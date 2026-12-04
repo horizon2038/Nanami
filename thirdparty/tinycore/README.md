@@ -188,6 +188,13 @@ installs defaults again. Console-only assembly does not install these links.
   and sources Tiny Core's `/opt/bootlocal.sh` administrator hook.
 - `--desktop` invokes the startup script with the official BusyBox shell,
   starts Xfbdev, waits for a real X11 connection, then starts FLWM and aterm.
+  `/tmp` is persistent in this profile. Startup removes stale display-0 lock
+  and socket files, checking `/proc/<pid>/comm` rather than assuming that a
+  reused PID still belongs to Xfbdev. An identifiable live Xfbdev owner or a
+  malformed lock is not removed automatically. Negoto reserves each rootfs
+  inode for one graphics context, including stopped contexts until `delete`
+  reaps their descendants; this prevents another context's X files from being
+  removed. Delete the old graphics context before starting another on that root.
   X clients use `DISPLAY=unix/:0`: the X server is started with `-nolisten tcp`,
   so clients must retry the local socket rather than fall back to a TCP
   connection while Xfbdev is still starting. This also applies with normal

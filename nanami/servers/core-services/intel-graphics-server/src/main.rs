@@ -69,6 +69,10 @@ fn initialize(port: Word) -> Result<(Scanout, pci::Device), RequestError> {
                 device.device_id,
                 generation
             );
+            nanami_runtime::request_notification_port_create(
+                hardware::SLOT_FLIP_NOTIFICATION,
+                nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT,
+            )?;
             let mut scanout = Scanout::new(port, device, timer)?;
             scanout.inspect_output(port, device);
             return Ok((scanout, device));

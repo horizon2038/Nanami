@@ -16,6 +16,7 @@ pub enum RequestError {
 }
 #[derive(Default)]
 struct State {
+    calls: Vec<Word>,
     counter: Option<(Word, Word, Word)>,
     counter_request: Option<(Word, Word, u8)>,
     bound: Word,
@@ -37,6 +38,7 @@ pub fn call_port(
     words: u8,
 ) -> Result<(Word, Word, Word), RequestError> {
     STATE.with_borrow_mut(|s| {
+        s.calls.push(code);
         if code == timer::TIMER_SERVICE_REQUEST_COUNTER_SOURCE {
             assert_eq!((source_slot, arg2, arg3), (0, 0, 0));
             s.counter_request = Some((port, delay, words));
@@ -49,7 +51,11 @@ pub fn call_port(
         s.requested_slot = source_slot;
         if s.fires_during_rpc {
             s.now = delay;
-            s.deferred |= TIMER;
+            if source_slot == s.bound {
+                s.deferred |= TIMER;
+            } else {
+                s.notifications.push_back((s.now, TIMER));
+            }
         }
         Ok((0, 0, 0))
     })
@@ -154,8 +160,32 @@ fn failed_wait_restores_consumed_irq() {
 #[test]
 fn private_delay_does_not_consume_bound_notification() {
     setup(&[(100, TIMER)]);
+    ipc::preserve_interrupted_notification(IRQ | TIMER);
+    timer::timer_service_sleep_on_notification_milliseconds(24, 100, 26).unwrap();
+    STATE.with_borrow(|s| {
+        assert_eq!(s.requested_slot, 26);
+        assert_eq!(
+            s.calls,
+            [timer::TIMER_SERVICE_REQUEST_SLEEP_ASYNC_MILLISECONDS]
+        );
+        assert_eq!(s.now, 100);
+    });
+    assert_eq!(ipc::notification_wait(21), Ok(IRQ | TIMER));
+}
+
+#[test]
+fn private_expiry_before_rpc_reply_is_consumed_without_a_clock_query() {
+    setup(&[]);
+    STATE.with_borrow_mut(|s| s.fires_during_rpc = true);
     ipc::preserve_interrupted_notification(IRQ);
     timer::timer_service_sleep_on_notification_milliseconds(24, 100, 26).unwrap();
+    STATE.with_borrow(|s| {
+        assert_eq!(
+            s.calls,
+            [timer::TIMER_SERVICE_REQUEST_SLEEP_ASYNC_MILLISECONDS]
+        );
+        assert!(s.notifications.is_empty());
+    });
     assert_eq!(ipc::notification_wait(21), Ok(IRQ));
 }
 #[test]

@@ -86,9 +86,12 @@ struct FileHandle {
     active: bool,
     owner_pid: Word,
 }
-fn find_session(_runtime: &Ext2Runtime, pid: Word) -> Option<usize> {
+fn find_session(runtime: &Ext2Runtime, pid: Word) -> Option<ClientSession> {
     if pid == 16 {
-        Some(0)
+        Some(ClientSession {
+            shm_local: runtime.scratch.as_ptr() as Word,
+            shm_size: runtime.scratch.len(),
+        })
     } else {
         None
     }
@@ -101,6 +104,7 @@ pub mod ipc {
         pub identifier: Word,
         pub code: Word,
         pub arg0: Word,
+        pub arg2: Word,
     }
     pub fn process_slot_descriptor(slot: Word) -> Word {
         slot
@@ -111,11 +115,7 @@ pub mod ipc {
 }
 use ipc::ServiceRequest;
 pub mod vfs {
-    pub const VFS_RESPONSE_MAPPING_BUSY: usize = 0x9118_0001;
-    pub const VFS_REQUEST_FSYNC: usize = 0x9111;
-    pub const VFS_REQUEST_SYNC: usize = 0x9112;
-    pub const VFS_REQUEST_FREEZE: usize = 0x9114;
-    pub const VFS_REQUEST_THAW: usize = 0x9115;
+    pub use nanami_uapi::vfs::*;
 }
 pub mod power {
     pub const ACPI_SERVICE: &str = "acpi-service";

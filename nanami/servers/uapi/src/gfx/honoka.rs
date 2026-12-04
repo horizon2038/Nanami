@@ -1,3 +1,6 @@
+//! Window requests commit state before replying. Repainting is coalesced and
+//! does not make each request wait for scanout/vblank. Mapping changes from
+//! surface resize/detach are still complete when those requests return.
 use crate::Word;
 
 pub const HONOKA_REQUEST_CREATE_WINDOW: Word = 0x7001;
@@ -43,6 +46,8 @@ pub const HONOKA_PROFILE_PRESENT: Word = 3;
 pub const HONOKA_PROFILE_CAPTURE: Word = 4;
 /// (processed input events, batches with input left after reaching the budget).
 pub const HONOKA_PROFILE_INPUT: Word = 5;
+/// (window RPCs excluding profiler queries, maximum RPC batch before a completed repaint).
+pub const HONOKA_PROFILE_RPC: Word = 6;
 
 pub const HONOKA_NOTIFICATION_PRESENT: Word = 1 << 48;
 

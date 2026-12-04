@@ -3,10 +3,19 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use nanami_runtime::{RequestError, Word};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BlockKind {
     Data,
     Metadata,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WritebackFailure {
+    pub error: RequestError,
+    pub kind: BlockKind,
+    pub flush: bool,
+    pub block: usize,
+    pub blocks: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +84,7 @@ pub(super) struct BlockCache {
     block_size: usize,
     hand: usize,
     dirty_count: usize,
-    error: Option<RequestError>,
+    error: Option<WritebackFailure>,
 }
 
 const INLINE_READ_BLOCKS: usize = 64;
@@ -306,7 +315,15 @@ impl BlockCache {
     }
 
     pub(super) fn check_writable(&self) -> Result<(), RequestError> {
-        self.error.map_or(Ok(()), Err)
+        self.error.map_or(Ok(()), |failure| Err(failure.error))
+    }
+
+    pub(super) fn failure(&self) -> Option<WritebackFailure> {
+        self.error
+    }
+
+    pub(super) fn dirty_blocks(&self) -> usize {
+        self.dirty_count
     }
 
     pub(super) fn is_dirty(&self) -> bool {
@@ -711,12 +728,12 @@ impl BlockCache {
                 }
                 self.dirty_count = 0;
             }
-            Err(error) => self.error = Some(error),
+            Err(failure) => self.error = Some(failure),
         }
-        result
+        result.map_err(|failure| failure.error)
     }
 
-    fn flush_dirty(&self, port: Word, scratch: &mut [u8]) -> Result<(), RequestError> {
+    fn flush_dirty(&self, port: Word, scratch: &mut [u8]) -> Result<(), WritebackFailure> {
         let max_blocks = scratch.len() / self.block_size;
         // Persist data before publishing metadata. This is ordered writeback,
         // not a journal: interrupted metadata updates can still require fsck.
@@ -729,7 +746,7 @@ impl BlockCache {
                     continue;
                 }
                 if count != 0 && (block != first + count || count == max_blocks) {
-                    self.write_run(port, first, count)?;
+                    self.write_run(port, first, count, kind)?;
                     count = 0;
                 }
                 if count == 0 {
@@ -742,21 +759,38 @@ impl BlockCache {
                 wrote = true;
             }
             if count != 0 {
-                self.write_run(port, first, count)?;
+                self.write_run(port, first, count, kind)?;
             }
             if wrote {
-                nanami_client::block::block_device_flush(port)?;
+                nanami_client::block::block_device_flush(port).map_err(|error| WritebackFailure {
+                    error,
+                    kind,
+                    flush: true,
+                    block: 0,
+                    blocks: 0,
+                })?;
             }
         }
         Ok(())
     }
 
-    fn write_run(&self, port: Word, block: usize, count: usize) -> Result<(), RequestError> {
-        let written = nanami_client::block::block_device_write(port, block, count, 0)?;
-        if written == count * self.block_size {
-            Ok(())
-        } else {
-            Err(RequestError::Protocol)
-        }
+    fn write_run(
+        &self, port: Word, block: usize, count: usize, kind: BlockKind,
+    ) -> Result<(), WritebackFailure> {
+        nanami_client::block::block_device_write(port, block, count, 0)
+            .and_then(|written| {
+                if written == count * self.block_size {
+                    Ok(())
+                } else {
+                    Err(RequestError::Protocol)
+                }
+            })
+            .map_err(|error| WritebackFailure {
+                error,
+                kind,
+                flush: false,
+                block,
+                blocks: count,
+            })
     }
 }

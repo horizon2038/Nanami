@@ -15,6 +15,9 @@ pub struct Profile {
     max_capture: u64,
     input_events: Word,
     input_backlogs: Word,
+    requests: Word,
+    frame_requests: Word,
+    max_request_batch: Word,
     start: Option<u64>,
     renders: u64,
     rects: usize,
@@ -125,7 +128,8 @@ impl Profile {
             HONOKA_PROFILE_COMPOSE
             | HONOKA_PROFILE_PRESENT
             | HONOKA_PROFILE_CAPTURE
-            | HONOKA_PROFILE_INPUT => {}
+            | HONOKA_PROFILE_INPUT
+            | HONOKA_PROFILE_RPC => {}
             _ => return Err(RequestError::InvalidArgument),
         }
         if self.failed.get() {
@@ -137,6 +141,7 @@ impl Profile {
             HONOKA_PROFILE_PRESENT => Ok((self.present as Word, self.max_present as Word)),
             HONOKA_PROFILE_CAPTURE => Ok((self.capture as Word, self.max_capture as Word)),
             HONOKA_PROFILE_INPUT => Ok((self.input_events, self.input_backlogs)),
+            HONOKA_PROFILE_RPC => Ok((self.requests, self.max_request_batch)),
             _ => Err(RequestError::InvalidArgument),
         }
     }
@@ -145,6 +150,15 @@ impl Profile {
         if self.enabled {
             self.input_events = self.input_events.saturating_add(events);
             self.input_backlogs = self.input_backlogs.saturating_add(backlogged as Word);
+        }
+    }
+
+    pub fn request_handled(&mut self, pending_render: bool) {
+        if self.enabled {
+            self.requests = self.requests.saturating_add(1);
+            if pending_render {
+                self.frame_requests = self.frame_requests.saturating_add(1);
+            }
         }
     }
 
@@ -210,6 +224,8 @@ impl Profile {
             return;
         }
         self.renders = self.renders.saturating_add(1);
+        self.max_request_batch = self.max_request_batch.max(self.frame_requests);
+        self.frame_requests = 0;
         self.rects = self.rects.saturating_add(rects);
         self.compose = self.compose.saturating_add(compose);
         self.present = self.present.saturating_add(present);

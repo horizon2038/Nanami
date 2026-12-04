@@ -37,6 +37,10 @@ pub struct Fake {
     pub dead_owners: std::collections::BTreeSet<Word>,
     pub presented: Vec<u8>,
     pub calls: Vec<(Word, [Word; 4], u8)>,
+    pub delay_notification: Option<(Word, Word)>,
+    pub shared_sleeps: usize,
+    pub private_sleeps: usize,
+    pub fail_notification: bool,
 }
 thread_local! {
     static MEMORY: RefCell<BTreeMap<Word, Memory>> = RefCell::new(BTreeMap::new());

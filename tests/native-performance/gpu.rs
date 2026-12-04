@@ -16,12 +16,30 @@ pub mod gpu {
 }
 pub mod timer {
     use crate::{RequestError, Word};
+    pub use nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT;
 
     pub fn timer_service_sleep_milliseconds(
         _: Word,
         milliseconds: Word,
     ) -> Result<(), RequestError> {
         assert_eq!(milliseconds, 1);
+        crate::mock::FAKE.with_borrow_mut(|fake| fake.shared_sleeps += 1);
+        Ok(())
+    }
+
+    pub fn timer_service_sleep_on_notification_milliseconds(
+        _: Word,
+        milliseconds: Word,
+        slot: Word,
+    ) -> Result<(), RequestError> {
+        assert_eq!(milliseconds, 1);
+        crate::mock::FAKE.with_borrow_mut(|fake| {
+            assert_eq!(
+                fake.delay_notification,
+                Some((slot, TIMER_NOTIFICATION_IDENTIFIER_BIT))
+            );
+            fake.private_sleeps += 1;
+        });
         Ok(())
     }
 
@@ -45,6 +63,16 @@ pub mod timer {
             false
         }
     }
+}
+pub fn request_notification_port_create(slot: Word, badge: Word) -> Result<(), RequestError> {
+    mock::FAKE.with_borrow_mut(|fake| {
+        if fake.fail_notification {
+            return Err(RequestError::Transport);
+        }
+        assert_eq!(slot, 26);
+        assert!(fake.delay_notification.replace((slot, badge)).is_none());
+        Ok(())
+    })
 }
 pub fn request_shared_memory(peer: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     mock::shared(peer, bytes)
@@ -255,6 +283,7 @@ fn offscreen_measurement_never_presents_and_releases_completed_work() {
     assert!(output.contains("timer RPC (overhead included)"));
     assert!(output.contains("GET_INFO API: 62 us/op"));
     assert!(output.contains("1ms timer sleep: 62 us/op"));
+    assert!(output.contains("1ms private timer sleep: 62 us/op"));
     assert!(output.contains("CPU fill 256 KiB: 62 us/op"));
     assert!(output.contains("CPU copy 128 KiB: 62 us/op"));
     assert!(output.contains("FILL API 1x1: 62 us/op"));
@@ -263,6 +292,8 @@ fn offscreen_measurement_never_presents_and_releases_completed_work() {
     assert!(output.contains("COPY API 256x128: 62 us/op"));
     mock::FAKE.with(|fake| {
         let fake = fake.borrow();
+        assert_eq!(fake.shared_sleeps, 17);
+        assert_eq!(fake.private_sleeps, 17);
         assert_eq!(fake.fills, 34);
         assert_eq!(fake.copies, 34);
         assert_eq!(fake.presents, 0);
@@ -275,6 +306,20 @@ fn offscreen_measurement_never_presents_and_releases_completed_work() {
             .calls
             .iter()
             .all(|call| call.0 != PRESENT && call.0 != PRESENT_BATCH));
+    });
+}
+
+#[test]
+fn offscreen_measurement_reports_private_notification_failure_before_gpu_allocation() {
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| fake.fail_notification = true);
+    assert_eq!(
+        display_bench::run(20, 24, &mut String::new()),
+        Err(RequestError::Transport)
+    );
+    mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.private_sleeps, 0);
+        assert!(fake.calls.iter().all(|call| call.0 == GET_INFO));
     });
 }
 

@@ -57,6 +57,14 @@ name = "ext2-readonly-open"
 path = "ext2-readonly-open.rs"
 
 [[test]]
+name = "ext2-directory-accounting"
+path = "ext2-directory-accounting.rs"
+
+[[test]]
+name = "storage-status"
+path = "storage-status.rs"
+
+[[test]]
 name = "vfs-namespace-client"
 path = "vfs-namespace-client.rs"
 
@@ -291,6 +299,10 @@ path = "framebuffer-tests.rs"
 [[test]]
 name = "honoka-motion"
 path = "honoka-motion/main.rs"
+
+[[test]]
+name = "honoka-events"
+path = "honoka-events.rs"
 
 [[test]]
 name = "graphics-profile"

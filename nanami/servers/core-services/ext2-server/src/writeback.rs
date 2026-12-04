@@ -2,6 +2,58 @@ use super::*;
 
 const WRITEBACK_DELAY_MS: Word = 1000;
 
+pub(super) fn check_request(
+    runtime: &Ext2Runtime, request: ServiceRequest,
+) -> Result<(), RequestError> {
+    use nanami_client::vfs::*;
+    let mutates = match request.code {
+        VFS_REQUEST_OPEN_COMPOUND => {
+            request.arg2 & (VFS_OPEN_CREATE | VFS_OPEN_TRUNCATE) != 0
+        }
+        VFS_REQUEST_CREATE | VFS_REQUEST_MKDIR | VFS_REQUEST_WRITE
+        | VFS_REQUEST_WRITE_DELEGATED | VFS_REQUEST_REMOVE | VFS_REQUEST_LINK
+        | VFS_REQUEST_RENAME | VFS_REQUEST_FTRUNCATE => true,
+        _ => false,
+    };
+    if mutates {
+        return check_writable(runtime);
+    }
+    Ok(())
+}
+
+pub(super) fn handle_status(request: ServiceRequest, runtime: &Ext2Runtime) -> (Word, Word, Word) {
+    use nanami_client::vfs::*;
+    let bytes = core::mem::size_of::<StorageStatus>();
+    let Some(session) = find_session(runtime, request.identifier)
+        .filter(|session| session.shm_size >= bytes)
+    else {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    };
+    let mut status = StorageStatus {
+        dirty_blocks: runtime.block_cache.dirty_blocks(),
+        ..StorageStatus::default()
+    };
+    if runtime.frozen_by.is_some() {
+        status.flags |= VFS_STORAGE_FROZEN;
+    }
+    if let Some(failure) = runtime.block_cache.failure() {
+        status.flags |= VFS_STORAGE_WRITEBACK_FAILED;
+        status.operation = match (failure.kind, failure.flush) {
+            (block_cache::BlockKind::Data, false) => VFS_STORAGE_WRITE_DATA,
+            (block_cache::BlockKind::Data, true) => VFS_STORAGE_FLUSH_DATA,
+            (block_cache::BlockKind::Metadata, false) => VFS_STORAGE_WRITE_METADATA,
+            (block_cache::BlockKind::Metadata, true) => VFS_STORAGE_FLUSH_METADATA,
+        };
+        status.block = failure.block;
+        status.blocks = failure.blocks;
+        status.status = map_request_error_to_status(failure.error);
+    }
+    unsafe {
+        core::ptr::write_unaligned(session.shm_local as *mut StorageStatus, status);
+    }
+    (nanami_runtime::OS_RESPONSE_OK, bytes, 0)
+}
+
 pub(super) fn check_writable(runtime: &Ext2Runtime) -> Result<(), RequestError> {
     if runtime.frozen_by.is_some() {
         return Err(RequestError::Status(

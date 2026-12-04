@@ -83,12 +83,26 @@ pub struct Common {
     /// Replace an existing rootfs explicitly. Guest data will be lost.
     #[arg(long)]
     pub rebuild_rootfs: bool,
-    /// Recursively collect ALL regular files, including hidden files, by basename.
-    #[arg(long, env = "LINUX_BIN_DIR")]
+    /// Tree for /alter/linux/opt/nanami (default: shared-linux/).
+    #[arg(long, visible_alias = "shared-linux-dir", env = "LINUX_BIN_DIR")]
     pub linux_bin_dir: Option<PathBuf>,
-    /// Do not collect the default bin/ directory.
-    #[arg(long, conflicts_with = "linux_bin_dir")]
+    /// Omit the shared Linux tree.
+    #[arg(
+        long,
+        visible_alias = "no-shared-linux",
+        conflicts_with = "linux_bin_dir"
+    )]
     pub no_linux_bins: bool,
+    /// Tree for /alter/freebsd/opt/nanami (default: shared-freebsd/).
+    #[arg(long, visible_alias = "shared-freebsd-dir", env = "FREEBSD_BIN_DIR")]
+    pub freebsd_bin_dir: Option<PathBuf>,
+    /// Omit the shared FreeBSD tree.
+    #[arg(
+        long,
+        visible_alias = "no-shared-freebsd",
+        conflicts_with = "freebsd_bin_dir"
+    )]
+    pub no_freebsd_bins: bool,
     /// Additional payload file, repeatable; accepts paths containing spaces.
     #[arg(long)]
     pub linux_bin: Vec<PathBuf>,
@@ -246,6 +260,43 @@ mod tests {
         assert_eq!(args.linux_bin.len(), 2);
         assert_eq!(args.linux_bin[0], PathBuf::from("C:\\my files\\doom.elf"));
     }
+    #[test]
+    fn shared_tree_selectors_and_omit_flags_are_independent() {
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "rootfs",
+            "--shared-linux-dir",
+            "/linux tree",
+            "--shared-freebsd-dir",
+            "/freebsd tree",
+        ])
+        .unwrap();
+        let Task::Rootfs(args) = cli.task else {
+            panic!()
+        };
+        assert_eq!(args.linux_bin_dir, Some(PathBuf::from("/linux tree")));
+        assert_eq!(args.freebsd_bin_dir, Some(PathBuf::from("/freebsd tree")));
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "rootfs",
+            "--no-shared-linux",
+            "--no-shared-freebsd",
+        ])
+        .unwrap();
+        let Task::Rootfs(args) = cli.task else {
+            panic!()
+        };
+        assert!(args.no_linux_bins && args.no_freebsd_bins);
+        assert!(Cli::try_parse_from([
+            "xtask",
+            "rootfs",
+            "--freebsd-bin-dir",
+            "/tree",
+            "--no-freebsd-bins",
+        ])
+        .is_err());
+    }
+
     #[test]
     fn run_does_not_build_unless_requested() {
         let cli = Cli::try_parse_from(["xtask", "run"]).unwrap();

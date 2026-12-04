@@ -12,5 +12,7 @@
 *.bin
 *.cpio
 **/bin/*
+/shared-linux/
+/shared-freebsd/
 /untracked-files/
 __pycache__/

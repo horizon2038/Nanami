@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--busybox", type=pathlib.Path, default=pathlib.Path("bin/busybox"))
+parser.add_argument("--busybox", type=pathlib.Path, default=pathlib.Path("shared-linux/busybox"))
 parser.add_argument("--rootfs", type=pathlib.Path, required=True)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 args = parser.parse_args()

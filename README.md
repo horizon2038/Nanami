@@ -163,14 +163,14 @@ the loader and disk assembly. A9N uses CMake + Ninja. The default target is
 x86_64/pc99, release, with SMP enabled.
 
 ```text
-cargo xtask build --arch aarch64 --no-linux-bins
+cargo xtask build --arch aarch64 --no-linux-bins --no-freebsd-bins
 cargo xtask build --profile debug
 cargo xtask servers
 cargo xtask build --help
 ```
 
-For AArch64, omit the default x86_64 `bin/` with `--no-linux-bins`, or
-supply an AArch64 directory with `--linux-bin-dir`. Architecture-specific
+For AArch64, omit local x86_64 payloads with `--no-linux-bins --no-freebsd-bins`,
+or select matching trees with `--shared-linux-dir` / `--shared-freebsd-dir`. Architecture-specific
 startup manifests are selected automatically. Default boot disks:
 
 ```text
@@ -347,24 +347,35 @@ The root filesystem builder can install external binaries for Alter. For
 example:
 
 ```text
-cargo xtask rootfs --rootfs out/custom-ext2.img --linux-bin-dir "path/to/linux binaries"
-cargo xtask rootfs --rootfs out/freebsd-ext2.img --freebsd-bin "path/to/sh"
+cargo xtask rootfs --rootfs out/custom-ext2.img --shared-linux-dir "path/to/linux tree"
+cargo xtask rootfs --rootfs out/freebsd-ext2.img --shared-freebsd-dir "path/to/freebsd tree"
 ```
 
-All regular files in the selected Linux directory are collected recursively,
-including hidden/data files, without a hard-coded executable list. The default
-is `bin/`; `LINUX_BIN_DIR` is also accepted. Basenames are used and a trailing
-`.elf` is removed. Duplicate names, host links and special files are errors.
-Use repeatable `--linux-bin` / `--freebsd-bin` for extra files,
-`--no-linux-bins` to omit the default directory, and `--linux-rootfs-dir`
-for an additional tree under `/alter/linux`. Overlay symlinks are stored as
-guest symlinks without following host targets; special files remain rejected.
+The default local trees are `shared-linux/` and `shared-freebsd/`. Their full
+contents, including subdirectories, empty directories, hidden files, permissions
+and guest symlinks, are installed under `/alter/linux/opt/nanami/` and
+`/alter/freebsd/opt/nanami/`, respectively. Relative names and extensions are
+preserved: `shared-linux/out/lib/crt1.o` becomes
+`/alter/linux/opt/nanami/out/lib/crt1.o`, not a flattened `/bin/crt1.o`.
+Missing default trees are empty; an explicitly selected missing tree is an error.
+
+`--linux-bin-dir` / `--freebsd-bin-dir` and `LINUX_BIN_DIR` / `FREEBSD_BIN_DIR`
+also select these trees. `--no-linux-bins` / `--no-freebsd-bins` omit them
+(`--no-shared-linux` / `--no-shared-freebsd` are aliases). Symlink targets are
+stored verbatim, never followed on the host; special files and collisions fail.
+The local payload trees are ignored by Git, not published in the repository.
+
+Repeatable `--linux-bin` / `--freebsd-bin` retain their explicit single-file
+behavior: install by basename under `/alter/<os>/bin/`, strip a trailing `.elf`,
+and add a `/usr/bin` hard link. `--linux-rootfs-dir` adds another tree directly
+under `/alter/linux`. These options do not flatten the default shared trees.
 See [Tiny Core on Alter/Linux](thirdparty/tinycore/README.md) for a pinned
 distribution rootfs, a console profile and an optional Xfbdev/FLWM/aterm desktop
 running inside Honoka.
 
-Linux binaries are installed under `/alter/linux/bin`; FreeBSD binaries are
-installed under `/alter/freebsd/bin`. Alter/Linux selects x86_64 or AArch64
+Inside either personality, shared commands live under `/opt/nanami/`;
+`/opt/nanami` and `/opt/nanami/bin` are appended to the default Alter PATH.
+Alter/Linux selects x86_64 or AArch64
 syscall numbers, register layouts, ELF machine validation, and Linux structure
 layouts at build time. Its filesystem subset includes `link(2)`/`linkat(2)`, so
 BusyBox applet installation can create hard links. Compatibility still depends

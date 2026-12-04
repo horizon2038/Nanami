@@ -43,7 +43,16 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
     }
     for guest in ["linux", "freebsd"] {
         for dir in [
-            "bin", "etc", "dev", "tmp", "usr", "usr/bin", "sbin", "usr/sbin",
+            "bin",
+            "etc",
+            "dev",
+            "tmp",
+            "usr",
+            "usr/bin",
+            "sbin",
+            "usr/sbin",
+            "opt",
+            "opt/nanami",
         ] {
             builder.add_directory(
                 &format!("/alter/{guest}/{dir}"),
@@ -133,26 +142,37 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
             builder.add_file(&format!("/bin/{}", app.name), 0o755, data)?;
         }
     }
-    let mut linux = args
-        .linux_bin
-        .iter()
-        .map(|p| util::absolute(root, p))
-        .collect::<Vec<_>>();
-    if !args.no_linux_bins {
-        let directory = args
-            .linux_bin_dir
+    for (guest, directory, omit) in [
+        ("linux", &args.linux_bin_dir, args.no_linux_bins),
+        ("freebsd", &args.freebsd_bin_dir, args.no_freebsd_bins),
+    ] {
+        if omit {
+            continue;
+        }
+        let source = directory
             .as_ref()
             .map(|p| util::absolute(root, p))
-            .unwrap_or_else(|| root.join("bin"));
-        linux.extend(util::regular_files(&directory).with_context(|| {
-            format!(
-                "Linux payload directory {}; use --no-linux-bins to omit",
-                directory.display()
-            )
-        })?);
+            .unwrap_or_else(|| root.join(format!("shared-{guest}")));
+        // Local shared trees are optional in a clean checkout. An explicitly
+        // selected missing tree still fails in overlay_tree.
+        if directory.is_none() && !source.exists() {
+            continue;
+        }
+        overlay_tree(
+            &mut builder,
+            &source,
+            &format!("/alter/{guest}/opt/nanami"),
+            args,
+        )?;
     }
     for (guest, files) in [
-        ("linux", linux),
+        (
+            "linux",
+            args.linux_bin
+                .iter()
+                .map(|p| util::absolute(root, p))
+                .collect::<Vec<_>>(),
+        ),
         (
             "freebsd",
             args.freebsd_bin
@@ -213,8 +233,14 @@ fn install_busybox_shell(builder: &mut ImageBuilder) -> Result<()> {
     // :terminal and system() use /bin/sh, even when the command being launched
     // names BusyBox explicitly. Reuse its inode, without replacing a real shell
     // supplied as a payload or in the rootfs overlay.
-    let busybox = "/alter/linux/bin/busybox";
-    if builder.contains(busybox) {
+    let busybox = [
+        "/alter/linux/bin/busybox",
+        "/alter/linux/opt/nanami/busybox",
+        "/alter/linux/opt/nanami/bin/busybox",
+    ]
+    .into_iter()
+    .find(|path| builder.contains(path));
+    if let Some(busybox) = busybox {
         for shell in ["/alter/linux/bin/sh", "/alter/linux/usr/bin/sh"] {
             if !builder.contains(shell) {
                 builder.add_hard_link(shell, busybox)?;
@@ -286,7 +312,7 @@ mod tests {
             "nanami/servers/apps/sample/src",
             "nanami/servers/apps/http-server/src",
             "nanami/servers/apps/honoka/assets/themes",
-            "bin/nested",
+            "shared-linux/nested",
         ] {
             fs::create_dir_all(root.path().join(directory)).unwrap();
         }
@@ -311,9 +337,9 @@ mod tests {
                 "nanami/servers/apps/honoka/assets/themes/dark.theme",
                 "theme-payload",
             ),
-            ("bin/nested/game.elf", "guest-executable"),
-            ("bin/.hidden", "hidden-payload"),
-            ("bin/data.wad", "game-data-payload"),
+            ("shared-linux/nested/game.elf", "guest-executable"),
+            ("shared-linux/.hidden", "hidden-payload"),
+            ("shared-linux/data.wad", "game-data-payload"),
         ] {
             fs::write(root.path().join(file), contents).unwrap();
         }
@@ -325,7 +351,6 @@ mod tests {
             panic!()
         };
         args.rootfs = Some("fixture.img".into());
-        args.linux_bin_dir = Some(root.path().join("bin"));
         args.linux_rootfs_dir = None;
         args.size_mib = 2;
         let artifact =
@@ -368,8 +393,12 @@ mod tests {
         assert!(create(root.path(), &args).is_err());
         assert_eq!(fs::read(&out).unwrap(), b"saved guest data");
         args.rebuild_rootfs = true;
-        // Flattened basenames cannot silently replace a different executable.
-        fs::write(root.path().join("bin/game"), b"duplicate").unwrap();
+        // Explicit single-file payloads still use the legacy /bin location.
+        fs::write(root.path().join("shared-linux/game"), b"duplicate").unwrap();
+        args.linux_bin = vec![
+            root.path().join("shared-linux/game"),
+            root.path().join("shared-linux/nested/game.elf"),
+        ];
         assert!(create(root.path(), &args).is_err());
         assert_eq!(fs::read(&out).unwrap(), b"saved guest data");
     }
@@ -377,8 +406,12 @@ mod tests {
     #[test]
     fn overlay_conflicts_fail_without_creating_an_image() {
         let (root, mut args) = fixture();
-        fs::create_dir_all(root.path().join("overlay/bin")).unwrap();
-        fs::write(root.path().join("overlay/bin/game"), b"collision").unwrap();
+        fs::create_dir_all(root.path().join("overlay/opt/nanami/nested")).unwrap();
+        fs::write(
+            root.path().join("overlay/opt/nanami/nested/game.elf"),
+            b"collision",
+        )
+        .unwrap();
         args.linux_rootfs_dir = Some("overlay".into());
         assert!(create(root.path(), &args).is_err());
         assert!(!root.path().join("fixture.img").exists());
@@ -427,5 +460,107 @@ mod tests {
         assert!(image
             .windows(b"explicit-shell".len())
             .any(|w| w == b"explicit-shell"));
+    }
+
+    #[test]
+    fn shared_freebsd_defaults_to_its_own_tree_and_can_be_disabled() {
+        let (root, mut args) = fixture();
+        fs::create_dir_all(root.path().join("shared-freebsd/lib")).unwrap();
+        fs::write(
+            root.path().join("shared-freebsd/lib/crt1.o"),
+            b"freebsd-crt",
+        )
+        .unwrap();
+        let image = fs::read(create(root.path(), &args).unwrap()).unwrap();
+        assert!(image.windows(11).any(|bytes| bytes == b"freebsd-crt"));
+        args.no_freebsd_bins = true;
+        args.rootfs = Some("without-freebsd.img".into());
+        let image = fs::read(create(root.path(), &args).unwrap()).unwrap();
+        assert!(!image.windows(11).any(|bytes| bytes == b"freebsd-crt"));
+    }
+
+    #[test]
+    fn shared_trees_preserve_names_empty_directories_permissions_and_guest_links() {
+        let (root, args) = fixture();
+        let source = root.path().join("shared-linux");
+        fs::create_dir_all(source.join("out/lib/empty")).unwrap();
+        fs::write(source.join("out/lib/crt1.o"), b"crt").unwrap();
+        fs::write(source.join("out/lib/game.elf"), b"another-game").unwrap();
+        let mut builder = ImageBuilder::new(2 * 1024 * 1024).unwrap();
+        for path in ["/opt", "/opt/nanami"] {
+            builder.add_directory(path, 0o755).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::{fs::symlink, fs::PermissionsExt};
+            fs::set_permissions(
+                source.join("out/lib/crt1.o"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+            symlink("crt1.o", source.join("out/lib/alias.o")).unwrap();
+            symlink("/lib/libc.so.6", source.join("absolute")).unwrap();
+            symlink("../missing", source.join("dangling")).unwrap();
+            symlink(".", source.join("loop")).unwrap();
+            assert_eq!(
+                permissions(&source.join("out/lib/crt1.o"), 0o644).unwrap(),
+                0o640
+            );
+        }
+        overlay_tree(&mut builder, &source, "/opt/nanami", &args).unwrap();
+        for path in [
+            "nested/game.elf",
+            "out/lib/game.elf",
+            "out/lib/crt1.o",
+            "out/lib/empty",
+            ".hidden",
+        ] {
+            assert!(builder.contains(&format!("/opt/nanami/{path}")));
+        }
+        assert!(!builder.contains("/opt/nanami/game"));
+        assert!(builder.is_directory("/opt/nanami/out/lib/empty"));
+        #[cfg(unix)]
+        for path in ["absolute", "dangling", "loop", "out/lib/alias.o"] {
+            assert!(builder.contains(&format!("/opt/nanami/{path}")));
+        }
+    }
+
+    #[test]
+    fn missing_optional_shared_trees_are_empty_but_explicit_missing_paths_fail() {
+        let (root, mut args) = fixture();
+        args.no_linux_bins = true;
+        assert!(create(root.path(), &args).is_ok());
+        args.rootfs = Some("explicit.img".into());
+        args.freebsd_bin_dir = Some(root.path().join("missing"));
+        assert!(create(root.path(), &args).is_err());
+        assert!(!root.path().join("explicit.img").exists());
+    }
+
+    #[test]
+    fn shared_busybox_supplies_the_standard_shell_paths() {
+        for busybox in [
+            "/alter/linux/opt/nanami/busybox",
+            "/alter/linux/opt/nanami/bin/busybox",
+        ] {
+            let mut builder = ImageBuilder::new(2 * 1024 * 1024).unwrap();
+            for path in [
+                "/alter",
+                "/alter/linux",
+                "/alter/linux/bin",
+                "/alter/linux/usr",
+                "/alter/linux/usr/bin",
+                "/alter/linux/opt",
+                "/alter/linux/opt/nanami",
+                "/alter/linux/opt/nanami/bin",
+            ] {
+                builder.add_directory(path, 0o755).unwrap();
+            }
+            builder
+                .add_file(busybox, 0o755, b"shared-busybox".to_vec())
+                .unwrap();
+            install_busybox_shell(&mut builder).unwrap();
+            assert!(builder.contains("/alter/linux/bin/sh"));
+            assert!(builder.contains("/alter/linux/usr/bin/sh"));
+        }
     }
 }

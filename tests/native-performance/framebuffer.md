@@ -51,7 +51,7 @@ and fork/exec regression tests.
 
 `make -C doomgeneric test-fbdev` tests the production rendering helpers;
 `doomgeneric/tests/README.md` documents sanitizer and cross-build commands.
-The installed binary is `bin/doomgeneric-fbdev`; rebuild rootfs after updating
+The installed binary is `shared-linux/doomgeneric-fbdev`; rebuild rootfs after updating
 it. Physical FPS still needs measurement, independently of these pixel and
 machine-code checks.
 

@@ -72,7 +72,7 @@ AArch64 build uses SPENCER's Docker-based U-Boot build (upstream `v2025.10`, sou
 <https://source.denx.de/u-boot/u-boot/>). Dependency licenses remain applicable;
 the included Nanami license does not relicense A9N, the loader, or U-Boot.
 
-Images are built from a fresh rootfs with `--no-linux-bins`. Native services,
+Images are built from a fresh rootfs with `--no-linux-bins --no-freebsd-bins`. Native services,
 applications, Alter, and Negoto are included; locally supplied Linux/FreeBSD
 binaries and downloaded BusyBox bundles are not embedded. To add guest programs,
 build a custom image using `--linux-bin-dir` or `--linux-rootfs-dir`.

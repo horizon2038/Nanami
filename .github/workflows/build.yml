@@ -27,7 +27,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
       - name: Test host tools and protocols
-        run: cargo test --locked -p ext2-image -p negoto-oci -p nanami-uapi -p nanami-xtask
+        run: cargo test --locked -p ext2-image -p negoto-oci -p nanami-uapi -p nanami-xtask -p xtask
       - name: Test native service logic
         run: cargo test --locked --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1
       - name: Test GUI application window selection
@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           cargo xtask build \
             --arch "$TARGET_ARCH" --platform "$TARGET_PLATFORM" --profile release \
-            --no-linux-bins --rootfs out/ci/rootfs.img --output-image out/ci/nanami.img
+            --no-linux-bins --no-freebsd-bins --rootfs out/ci/rootfs.img --output-image out/ci/nanami.img
       - name: Collect release artifacts
         run: |
           set -euo pipefail

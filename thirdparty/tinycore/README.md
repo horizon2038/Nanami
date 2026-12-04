@@ -99,6 +99,57 @@ Desktop disks default to a 256-MiB ext2 rootfs (console disks remain 128 MiB).
 Use `--size-mib 512` for additional writable space. This changes filesystem
 capacity, not guest RAM.
 
+### Local Linux programs
+
+Both profiles include the repository's `shared-linux/` tree by default.
+Executables, libraries, headers, scripts and data are copied unchanged under
+`/opt/nanami/`, preserving directory structure, extensions, empty directories,
+permissions and symlinks. `/opt/nanami` and `/opt/nanami/bin` are appended to the
+console/desktop `PATH`.
+Tiny Core's own `/bin/busybox`, applet links, libc and desktop programs are not
+replaced. For example, `bash`, `sqlite3`, `qjs` and `nvim` can be invoked by name;
+the standalone BusyBox remains available explicitly as `/opt/nanami/busybox`.
+
+```sh
+# From an aterm/console shell inside Tiny Core:
+bash --version
+sqlite3 --version
+cd /opt/nanami
+doomgeneric-fbdev -iwad doom1.wad
+# The complete local TCC SDK at shared-linux/out/ keeps its CRT/headers/libs:
+/opt/nanami/out/bin/tcc -B/opt/nanami/out/lib/tcc hello.c -o hello
+```
+
+Use `--shared-linux-dir /path/to/tree` (also `--linux-bin-dir`, or
+`LINUX_BIN_DIR`) to select another source, or `--no-shared-linux` (also
+`--no-linux-bins`) for a distribution-only rootfs. A missing default tree is
+empty; an explicitly selected missing tree fails. Filenames are not flattened
+or filtered by OSABI: `out/lib/crt1.o` stays `/opt/nanami/out/lib/crt1.o`, and
+macOS metadata is included too. Destination collisions, special files and
+wrong-architecture ELFs are rejected. Guest symlinks are preserved without
+following their host targets. `manifest.json` records paths, SHA-256 hashes and
+symlink targets. None of these local files is downloaded or rebuilt.
+
+The ordinary xtask builder separately imports `shared-freebsd/` into
+`/alter/freebsd/opt/nanami/`; those files do not enter Tiny Core's Linux context.
+
+With the complete SDK present at `shared-linux/out/`, `--image --with-tests`
+also installs a test-only `tinycore-shared-test` bundle. Run
+`tests/negoto/qemu-smoke.py --shared-payloads --smp 4 --image <test-image>` to
+compile a C program against the copied musl CRT/headers/libraries, execute it,
+and read back its output. This check also expects the ordinary xtask shared
+imports (`/alter/linux/opt/nanami` and the local FreeBSD sample) in that test
+image; regenerate its rootfs without `--no-linux-bins` for this combined check.
+
+Copying a binary does not add its dynamic loader, shared libraries or application
+runtime data unless those files are present in the shared tree. In particular,
+the current `shared-linux/lua` requests
+`/lib/ld-musl-x86_64.so.1`, which the glibc-based Tiny Core rootfs does not supply;
+install the matching musl runtime separately to use it. Do not substitute a glibc
+loader symlink. Existing build directories/disks retain their original payloads;
+use a new `--output-dir`, or explicitly discard them with `--rebuild` to apply
+changes.
+
 ## Layout
 
 ```text

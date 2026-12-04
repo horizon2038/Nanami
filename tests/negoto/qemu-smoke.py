@@ -48,6 +48,7 @@ parser.add_argument("--app-launch-timeline", action="store_true",
 parser.add_argument("--app-launch-rtt", action="store_true",
                     help="require post-ping raw/Xlib128 results (image built with --with-launch-rtt)")
 profile = parser.add_mutually_exclusive_group()
+profile.add_argument("--shared-payloads", action="store_true", help="compile and execute C with a preserved shared TCC SDK")
 profile.add_argument("--syscall-scope-fixture", choices=["active", "off"],
                      help="functional native scope/standard-prctl control; requires test bundle")
 profile.add_argument("--tinycore", action="store_true", help="test the Tiny Core Alter boot profile")
@@ -336,6 +337,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             print(f"APP-ACCEL-REQUEST accel={args.accel} cpu={cpu} tcg-threads={args.tcg_threads or 'default'}", flush=True)
         keys = {"/": "slash", "-": "minus", ".": "dot", "\n": "ret"}
         guest = "/alter/linux/bin/negoto-smoke"
+        if args.shared_payloads:
+            guest += " --shared-payloads"
         if args.syscall_scope_fixture:
             guest += f" --syscall-scope-fixture {args.syscall_scope_fixture}"
         if args.ram_sharing_reuse:
@@ -375,6 +378,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
                               raw_packets=scope_disk.extract(overlay, logs, enabled))
             (logs / "scope-fixture-result.json").write_text(json.dumps(result, indent=2) + "\n")
             print(f"PASS scope fixture enabled={int(enabled)} smp={args.smp}; no performance admission", flush=True)
+            raise SystemExit(0)
+        if args.shared_payloads:
+            wait_for(lambda text: "SHARED-PAYLOADS-PASS tcc=true execute=true directories=true freebsd=true" in text)
+            send(f"screendump {logs / 'shared-payloads.png'} -f png")
+            print(f"PASS shared directory imports, Tiny Core TCC compile/execute, FreeBSD import (smp={args.smp})", flush=True)
             raise SystemExit(0)
         if args.tinycore_file_mapping:
             marker = "TINYCORE-FILE-MAPPING-PASS"

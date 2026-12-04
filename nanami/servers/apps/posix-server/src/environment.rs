@@ -6,7 +6,7 @@ use nanami_runtime::Word;
 use crate::state::{EnvironmentVariable, Runtime, Session, ENV_NAME_MAX, ENV_VALUE_MAX};
 
 pub(crate) fn init_default_environment(session: &mut Session) {
-    let _ = set_session_env(session, b"PATH", b"/bin:/usr/bin");
+    let _ = set_session_env(session, b"PATH", b"/bin:/usr/bin:/opt/nanami:/opt/nanami/bin");
     let _ = set_session_env(session, b"HOME", b"/");
     let _ = set_session_env(session, b"USER", b"root");
     let _ = set_session_env(session, b"SHELL", b"/bin/shell");

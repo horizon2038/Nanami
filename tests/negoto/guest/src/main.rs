@@ -225,6 +225,22 @@ fn main() -> nanami_runtime::NanamiResult {
     assert_eq!(status, OS_RESPONSE_OK);
     let client = Client { port, shm, bytes };
     let files = files::Files::connect().unwrap();
+    if nanami_runtime::process_arg(1) == Some(b"--shared-payloads") {
+        let console = Console::connect();
+        client.call(json!({"operation": "create", "id": "shared-test",
+            "bundle": "/alter/linux/tinycore-shared-test", "terminal": console.id})).unwrap();
+        client.command("start", "shared-test").unwrap();
+        let state = client.stopped("shared-test", timer);
+        assert_eq!(state["exitStatus"], 0, "shared toolchain failed: {state}");
+        console.expect(b"TCC-SHARED-OK", timer);
+        assert_eq!(files.read("/alter/linux/tinycore/rootfs/tmp/tcc-shared-result").unwrap(),
+            b"TCC-SHARED-OK\n");
+        assert!(files.stat("/alter/linux/opt/nanami/out/lib/tcc/crti.o").is_ok());
+        assert!(files.stat("/alter/freebsd/opt/nanami/hello-freebsd").is_ok());
+        client.command("delete", "shared-test").unwrap();
+        nanami_runtime::println!("SHARED-PAYLOADS-PASS tcc=true execute=true directories=true freebsd=true");
+        return Ok(());
+    }
     if nanami_runtime::process_arg(1) == Some(b"--xlock") {
         xlock::run(&client, &files, timer);
         return Ok(());

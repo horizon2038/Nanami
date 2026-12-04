@@ -64,6 +64,7 @@ class ArchiveTests(unittest.TestCase):
         # Stop at the helper boundary so this test needs no downloads or VM.
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "image"
+            (output / "overlay/tinycore/rootfs/usr/local/bin").mkdir(parents=True)
             with mock.patch.object(sys, "argv", ["build.py", "--desktop", "--image", "--with-tests"]), \
                     mock.patch.object(build, "acquire", return_value=Path(temporary) / "archive"), \
                     mock.patch.object(build, "assemble", return_value=output), \
@@ -71,6 +72,10 @@ class ArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "observer reached"):
                     build.main()
                 observer.assert_called_once_with(output / "overlay/tinycore/rootfs")
+                shared = json.loads((output / "overlay/tinycore-shared-test/config.json").read_text())
+                self.assertEqual(shared["root"]["path"], "../tinycore/rootfs")
+                self.assertEqual(shared["process"]["args"],
+                                 ["/bin/busybox", "sh", "/usr/local/bin/nanami-shared-toolchain-test"])
 
     def read(self, records):
         return build.archive_entries(io.BytesIO(archive(records)))

@@ -164,7 +164,7 @@ def configuration(smoke=False, graphical=False):
             "terminal": False,
             "user": {"uid": 0, "gid": 0},
             "args": args,
-            "env": ["PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "USER=root",
+            "env": ["PATH=/bin:/sbin:/usr/bin:/usr/sbin:/opt/nanami:/opt/nanami/bin", "HOME=/root", "USER=root",
                     "TERM=nanami-256color", "LANG=C", "LC_ALL=C"],
             "cwd": "/",
         },
@@ -173,7 +173,54 @@ def configuration(smoke=False, graphical=False):
     }
 
 
-def assemble(archive, rebuild=False, graphical=False, offline=False, output=None):
+def install_shared_linux(root, source):
+    """Keep local payloads separate from the distribution's commands and libc."""
+    source = Path(source)
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError(f"Linux payload source must be a real directory: {source}")
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Linux payload root must be a real directory")
+    destination = root
+    for name in ("opt", "nanami"):
+        destination = destination / name
+        if destination.is_symlink():
+            raise ValueError(f"Linux payload destination traverses a symlink: {destination}")
+        destination.mkdir(exist_ok=True)
+    installed, links = {}, {}
+
+    def copy_tree(directory, target_directory):
+        for path in sorted(directory.iterdir()):
+            relative = str(path.relative_to(source))
+            target = target_directory / path.name
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"duplicate shared Linux destination: {relative}")
+            if path.is_symlink():
+                link = path.readlink()
+                target.symlink_to(link)
+                links[relative] = str(link)
+            elif path.is_dir():
+                target.mkdir()
+                copy_tree(path, target)
+                target.chmod(stat.S_IMODE(path.stat().st_mode) & 0o777)
+            elif path.is_file():
+                data = path.read_bytes()
+                if data.startswith(b"\x7fELF"):
+                    if len(data) < 20 or data[:6] != b"\x7fELF\x02\x01":
+                        raise ValueError(f"Linux payload must use little-endian ELF64: {path}")
+                    if int.from_bytes(data[18:20], "little") != 62:
+                        raise ValueError(f"Linux payload must use x86-64: {path}")
+                target.write_bytes(data)
+                target.chmod(stat.S_IMODE(path.stat().st_mode) & 0o777)
+                installed[relative] = {"path": "/" + str(target.relative_to(root)),
+                                       "sha256": hashlib.sha256(data).hexdigest()}
+            else:
+                raise ValueError(f"Linux payload must be a file, directory or symlink: {path}")
+
+    copy_tree(source, destination)
+    return {"files": installed, "symlinks": links}
+
+
+def assemble(archive, rebuild=False, graphical=False, offline=False, output=None, shared_linux_dir=None):
     import io
     entries = archive_entries(io.BytesIO(archive))
     release = entries.get("etc/os-release")
@@ -221,6 +268,9 @@ def assemble(archive, rebuild=False, graphical=False, offline=False, output=None
                     mode = 0o755
                 target.chmod(mode)
                 changes.append(str(relative))
+        shared_linux = None
+        if shared_linux_dir is not None:
+            shared_linux = install_shared_linux(guest, shared_linux_dir)
         for name, smoke in [("tinycore", False), ("tinycore-smoke", True)]:
             directory = overlay / name
             directory.mkdir(exist_ok=True)
@@ -235,6 +285,8 @@ def assemble(archive, rebuild=False, graphical=False, offline=False, output=None
                     "profile": "alter-console-v1", "overlaid_files": changes,
                     "omitted_device_nodes": skipped,
                     "entry": ["/bin/busybox", "sh", "/init"]}
+        if shared_linux is not None:
+            manifest["shared_linux"] = shared_linux
         if desktop_lock is not None:
             manifest["loader_caches"] = loader_caches
             manifest["font_caches"] = font_caches
@@ -264,6 +316,10 @@ def main():
     parser.add_argument("--offline", action="store_true", help="use cached/local archive and Cargo dependencies only")
     parser.add_argument("--output-dir", type=Path, help="assemble a separate build without replacing an existing disk")
     parser.add_argument("--size-mib", type=int, help="rootfs capacity (desktop: 256 MiB; console: 128 MiB)")
+    linux = parser.add_mutually_exclusive_group()
+    linux.add_argument("--shared-linux-dir", "--linux-bin-dir", type=Path,
+                       help="tree for /opt/nanami (default: repository shared-linux/)")
+    linux.add_argument("--no-shared-linux", "--no-linux-bins", action="store_true", help="omit the shared Linux tree")
     args = parser.parse_args()
     if args.with_launch_rtt and not (args.desktop and args.image and args.with_tests):
         parser.error("--with-launch-rtt requires --desktop --image --with-tests")
@@ -278,12 +334,28 @@ def main():
         parser.error("--size-mib must be at least 32")
     if args.offline and args.archive is None and not (HERE / "downloads" / f"rootfs64-{VERSION}.gz").is_file():
         parser.error("--offline requires --archive or a cached download")
-    output = assemble(acquire(args.archive), args.rebuild, args.desktop, args.offline, args.output_dir)
+    shared_linux_dir = None
+    if not args.no_shared_linux:
+        shared_linux_dir = args.shared_linux_dir
+        if shared_linux_dir is None:
+            shared_linux_dir = Path(os.environ.get("LINUX_BIN_DIR", str(REPO / "shared-linux")))
+            if "LINUX_BIN_DIR" not in os.environ and not shared_linux_dir.exists():
+                shared_linux_dir = None
+    output = assemble(acquire(args.archive), args.rebuild, args.desktop, args.offline,
+                      args.output_dir, shared_linux_dir=shared_linux_dir)
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         extra = ["--offline"] if args.offline else []
         payload = []
         if args.with_tests:
+            shared_test = output / "overlay/tinycore/rootfs/usr/local/bin/nanami-shared-toolchain-test"
+            shutil.copyfile(REPO / "tests/alter-linux/shared-toolchain.sh", shared_test)
+            shared_test.chmod(0o755)
+            config = configuration()
+            config["process"]["args"] = ["/bin/busybox", "sh", "/usr/local/bin/nanami-shared-toolchain-test"]
+            bundle = output / "overlay/tinycore-shared-test"
+            bundle.mkdir()
+            (bundle / "config.json").write_text(json.dumps(config, indent=2) + "\n")
             if args.desktop:
                 import desktop
                 if args.with_launch_rtt:

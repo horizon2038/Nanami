@@ -188,21 +188,28 @@ command/status details). The database lives in PCI Server, not in the CLI.
 To package only selected native rootfs applications:
 
 ```text
-cargo xtask rootfs --rootfs out/minimal.img --no-linux-bins --rootfs-app shell --rootfs-app nanami-info
+cargo xtask rootfs --rootfs out/minimal.img --no-linux-bins --no-freebsd-bins --rootfs-app shell --rootfs-app nanami-info
 ```
 
-To collect every file in a foreign-binary directory (recursively, by basename):
+To import complete foreign userspace trees, preserving their directory layout:
 
 ```text
-cargo xtask rootfs --rootfs out/linux.img --linux-bin-dir "path/to/linux binaries"
-cargo xtask rootfs --rootfs out/freebsd.img --freebsd-bin "path/to/sh"
+cargo xtask rootfs --rootfs out/linux.img --shared-linux-dir "path/to/linux tree"
+cargo xtask rootfs --rootfs out/freebsd.img --shared-freebsd-dir "path/to/freebsd tree"
 ```
 
-The default Linux directory is `bin/`; additional files use repeatable
-`--linux-bin`. Duplicate names and host links/special files are rejected.
-A Linux directory tree can be added with `--linux-rootfs-dir`; unlike basename
-payload collection, that overlay preserves guest symlinks without following
-host targets. Special files remain rejected. The
+The defaults are `shared-linux/` and `shared-freebsd/`, installed at
+`/alter/linux/opt/nanami/` and `/alter/freebsd/opt/nanami/`. Files, empty
+directories, names (including extensions), permissions and guest symlinks are
+preserved. Different subdirectories can contain the same basename. Optional
+default trees can be absent; explicitly selected missing trees fail.
+`--linux-bin-dir` / `--freebsd-bin-dir` are equivalent selectors, with
+`LINUX_BIN_DIR` / `FREEBSD_BIN_DIR` environment overrides. Use
+`--no-linux-bins` / `--no-freebsd-bins` to omit the shared imports.
+Explicit `--linux-bin` / `--freebsd-bin` files still use the legacy `/bin`
+location and basename naming. `--linux-rootfs-dir` adds a tree directly under
+`/alter/linux`. Neither tree importer follows host symlink targets; special
+files and conflicting destinations are rejected. The
 [Tiny Core port recipe](../../thirdparty/tinycore/README.md) builds a private
 distribution rootfs and loads its explicit console or Xfbdev/FLWM/wbar desktop init
 profile through Negoto/Alter, without replacing the Nanami session or changing
@@ -495,7 +502,7 @@ fresh checkout:
 
 ```sh
 mkdir -p samples/negoto/bundles/busybox/rootfs/bin
-cp bin/busybox samples/negoto/bundles/busybox/rootfs/bin/busybox
+cp shared-linux/busybox samples/negoto/bundles/busybox/rootfs/bin/busybox
 chmod 755 samples/negoto/bundles/busybox/rootfs/bin/busybox
 ```
 
@@ -577,7 +584,7 @@ for x86_64 and AArch64; the execution regression exercises x86_64 BusyBox.
 Verification on private, disposable images:
 
 ```sh
-python3 tests/negoto/build-fixture.py --busybox bin/busybox \
+python3 tests/negoto/build-fixture.py --busybox shared-linux/busybox \
   --rootfs out/negoto-rootfs.img --image out/negoto.img
 python3 tests/negoto/qemu-smoke.py --image out/negoto.img --smp 1
 python3 tests/negoto/qemu-smoke.py --image out/negoto.img --smp 4

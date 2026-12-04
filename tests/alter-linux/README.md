@@ -132,7 +132,7 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
 # Prepare the matching Neovim runtime overlay as described below, then use
 # new image paths so existing guest data is preserved.
 cargo xtask build --no-linux-bins --linux-bin out/nanami-pty \
-  --linux-bin bin/nvim --linux-bin bin/busybox \
+  --linux-bin shared-linux/nvim --linux-bin shared-linux/busybox \
   --linux-rootfs-dir out/nvim-runtime-overlay --size-mib 128 \
   --rootfs out/pty-rootfs.img --output-image out/pty.img
 python3 tests/alter-linux/qemu-smoke.py --image out/pty.img \
@@ -261,7 +261,7 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
   -fno-stack-protector -fno-builtin -mno-sse -mno-sse2 -O2 -Wall -Wextra -Werror \
   -Wl,--image-base=0x400000,-z,norelro,-z,separate-loadable-segments \
   tests/alter-linux/unix.c tests/alter-linux/signals-x86_64.S -o out/unix-test
-cargo xtask build --no-linux-bins --linux-bin out/unix-test --linux-bin bin/busybox \
+cargo xtask build --no-linux-bins --linux-bin out/unix-test --linux-bin shared-linux/busybox \
   --size-mib 64 --rootfs out/unix-rootfs.img --output-image out/unix.img
 python3 tests/alter-linux/qemu-smoke.py --image out/unix.img \
   --program unix-test --diagnostics --smp 1
@@ -302,7 +302,7 @@ the raw guest fixture is x86_64-only. The prepared combined test image is
 
 ## Static Neovim and libuv regression
 
-The existing, unmodified `bin/nvim` is an x86_64 static musl executable.
+The existing, unmodified `shared-linux/nvim` is an x86_64 static musl executable.
 Its original fault at `0x8883bd` is `hlt` inside musl's `abort`, following
 failed libuv initialization, not an FPU instruction. Libuv requires
 `clock_getres`, epoll, eventfd, nonblocking `pipe2`, `FIONBIO`, and correct
@@ -322,7 +322,7 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
   -fno-stack-protector -fno-builtin -mno-sse -mno-sse2 -O2 -Wall -Wextra -Werror \
   -Wl,--image-base=0x400000,-z,norelro,-z,separate-loadable-segments \
   tests/alter-linux/events.c tests/alter-linux/signals-x86_64.S -o out/events-test
-cargo xtask build --no-linux-bins --linux-bin bin/nvim --linux-bin bin/busybox \
+cargo xtask build --no-linux-bins --linux-bin shared-linux/nvim --linux-bin shared-linux/busybox \
   --linux-bin out/events-test --linux-rootfs-dir out/nvim-runtime-overlay \
   --size-mib 128 --rootfs out/nvim-rootfs.img --output-image out/nvim.img
 python3 tests/alter-linux/qemu-smoke.py --image out/nvim.img \
@@ -422,7 +422,7 @@ same 64-bit value at `tloc`; invalid destinations return `EFAULT`. It shares the
 existing RTC epoch anchor and fresh timer-service samples with `CLOCK_REALTIME`.
 AArch64 has no separate `time` syscall; its libc uses `clock_gettime`.
 
-The real static `bin/sl` reproduced `Error opening terminal: vt100.` because the
+The real static `shared-linux/sl` reproduced `Error opening terminal: vt100.` because the
 launcher selected `TERM=vt100` but the standard filesystem had no terminfo entry.
 The rootfs builder now writes a small, deterministic legacy-format entry to
 `/alter/linux/usr/share/terminfo/v/vt100`, hard-linked under `76/vt100` for ncurses
@@ -460,7 +460,7 @@ cargo test --manifest-path tests/native-performance/Cargo.toml \
   --test linux-clocks -- --test-threads=1
 ```
 
-The build uses `bin/sl` as an existing Linux payload and leaves it unchanged.
+The build uses `shared-linux/sl` as an existing Linux payload and leaves it unchanged.
 Use fresh output filenames or explicitly pass `--rebuild-rootfs` to replace
 only this disposable test rootfs. The existing default rootfs is intentionally
 not overwritten: rebuilding services without rebuilding that rootfs will not
@@ -535,7 +535,7 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
   tests/alter-linux/network.c -o out/alter-glibc-root/bin/network-test
 ```
 
-Include `bin/busybox` through repeatable `--linux-bin` options, seed this fixture through
+Include `shared-linux/busybox` through repeatable `--linux-bin` options, seed this fixture through
 `LINUX_ROOTFS_DIR`, and rebuild the rootfs (`--rebuild-rootfs`). Run:
 
 ```sh
@@ -585,7 +585,7 @@ for fixture in directory sendfile; do
 done
 ```
 
-Seed these through `LINUX_ROOTFS_DIR`, with `bin/bash` and `bin/busybox` in
+Seed these through `LINUX_ROOTFS_DIR`, with `shared-linux/bash` and `shared-linux/busybox` in
 repeatable `--linux-bin` options. Use a disposable rootfs/image: the fixtures create, rename,
 and delete guest files. Run on snapshots without network access:
 

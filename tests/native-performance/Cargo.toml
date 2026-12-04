@@ -17,6 +17,10 @@ path = "tcp-channel.rs"
 path = "heap-tests.rs"
 
 [[test]]
+name = "system-startup"
+path = "system-startup.rs"
+
+[[test]]
 name = "irq-receive"
 path = "irq-receive.rs"
 

@@ -19,12 +19,16 @@ pub const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 pub const OS_RESPONSE_OK: Word = 0;
 thread_local! {
     static CONNECT: std::cell::RefCell<(Word, Word, Word)> = const { std::cell::RefCell::new((0, 0, 0)) };
+    static CONNECT_ERROR: std::cell::Cell<Option<RequestError>> = const { std::cell::Cell::new(None) };
 }
 pub fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
     assert_eq!((name, slot), ("timer-service", 26));
     CONNECT.with(|state| {
         let mut state = state.borrow_mut();
         state.0 += 1;
+        if let Some(error) = CONNECT_ERROR.with(|error| error.get()) {
+            return Err(error);
+        }
         if state.0 <= state.2 {
             return Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT));
         }
@@ -183,16 +187,29 @@ fn published_database_names_fit_the_protocol_buffer() {
 }
 
 #[test]
-fn boot_connection_retries_registration_without_spinning_forever() {
-    CONNECT.with(|state| *state.borrow_mut() = (0, 0, 3));
-    startup::connect_boot_service("timer-service", 26).unwrap();
-    CONNECT.with(|state| assert_eq!(*state.borrow(), (4, 3, 3)));
-    CONNECT.with(|state| *state.borrow_mut() = (0, 0, usize::MAX));
-    assert_eq!(
-        startup::connect_boot_service("timer-service", 26),
-        Err(RequestError::Transport)
-    );
-    CONNECT.with(|state| assert_eq!(*state.borrow(), (4096, 4096, usize::MAX)));
+fn boot_connection_waits_for_registration_past_the_old_retry_limit() {
+    for unavailable in [0, 3, 4096, 16_384] {
+        CONNECT.with(|state| *state.borrow_mut() = (0, 0, unavailable));
+        startup::connect_boot_service("timer-service", 26).unwrap();
+        CONNECT.with(|state| {
+            assert_eq!(*state.borrow(), (unavailable + 1, unavailable, unavailable));
+        });
+    }
+}
+
+#[test]
+fn boot_connection_does_not_retry_stale_capabilities_or_transport_errors() {
+    for error in [
+        RequestError::Transport,
+        RequestError::Protocol,
+        RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR),
+    ] {
+        CONNECT.with(|state| *state.borrow_mut() = (0, 0, 0));
+        CONNECT_ERROR.with(|value| value.set(Some(error)));
+        assert_eq!(startup::connect_boot_service("timer-service", 26), Err(error));
+        CONNECT.with(|state| assert_eq!(*state.borrow(), (1, 0, 0)));
+    }
+    CONNECT_ERROR.with(|value| value.set(None));
 }
 
 #[derive(Default)]

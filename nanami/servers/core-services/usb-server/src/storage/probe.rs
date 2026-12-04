@@ -11,6 +11,12 @@ pub(super) fn probe(
     for (index, controller) in controllers.iter_mut().enumerate() {
         for disk in controller.storage_disks(input)? {
             if let Some(partition) = probe_disk(controller, disk, input, timer)? {
+                let write_cache = scsi::write_cache(controller, disk, input)?;
+                let cache_name = match write_cache {
+                    Some(false) => "disabled (WRITE is durable; FLUSH not needed)",
+                    Some(true) => "enabled (FLUSH required)",
+                    None => "unknown (FLUSH required)",
+                };
                 nanami_runtime::println!(
                     "[usb-server] root controller={} slot={} lun={} LBA={} sectors={}",
                     index,
@@ -19,11 +25,13 @@ pub(super) fn probe(
                     partition.first_lba,
                     partition.sector_count
                 );
+                nanami_runtime::println!("[usb-server] root write-cache={}", cache_name);
                 if root
                     .replace(Root {
                         controller: index,
                         disk,
                         partition,
+                        write_cache,
                     })
                     .is_some()
                 {
@@ -55,18 +63,9 @@ fn probe_disk(
             ready = true;
             break;
         }
-        let mut sense = [0; 18];
-        let (ok, bytes) = controller.scsi(disk, &[3, 0, 0, 0, 18, 0], &mut sense, true, input)?;
-        if !ok || bytes < 14 {
-            return Ok(None);
-        }
-        let (key, asc) = match sense[0] & 0x7f {
-            0x70 | 0x71 => (sense[2] & 15, sense[12]),
-            0x72 | 0x73 => (sense[1] & 15, sense[2]),
-            _ => return Err(RequestError::Protocol),
-        };
+        let sense = scsi::request_sense(controller, disk, input)?;
         // Empty card-reader LUNs and unsupported devices are not root disks.
-        if asc == 0x3a || !matches!(key, 2 | 6) {
+        if sense.deferred || sense.asc == 0x3a || !matches!(sense.key, 2 | 6) {
             return Ok(None);
         }
         crate::delay(timer, 100)?;

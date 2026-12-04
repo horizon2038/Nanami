@@ -1,8 +1,8 @@
 //! Production USB storage discovery/probing with a fake SCSI bus and manager IPC.
 #![allow(dead_code)]
 extern crate alloc;
-extern crate self as nanami_runtime;
 extern crate self as nanami_client;
+extern crate self as nanami_runtime;
 use std::cell::RefCell;
 pub use std::{print, println};
 pub type Word = usize;
@@ -36,8 +36,10 @@ pub mod ipc {
         pub arg2: usize,
     }
 }
-pub fn request_shared_memory(_: Word, _: Word) -> Result<(Word, Word), RequestError> {
-    panic!("discovery must not allocate block-client shared memory")
+pub fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
+    assert_eq!((pid, bytes), (3, block::BLOCK_DEVICE_DEFAULT_SHM_BYTES));
+    // Flush tests need a session, but never dereference shared memory.
+    Ok((0x10000000, 0x20000000))
 }
 fn delay(_: Word, _: Word) -> Result<(), RequestError> {
     Ok(())

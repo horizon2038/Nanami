@@ -8,13 +8,22 @@ pub struct Disk {
 
 #[derive(Default)]
 pub struct Controller {
-    disks: Vec<Disk>,
-    changed: bool,
+    pub(super) disks: Vec<Disk>,
+    pub(super) changed: bool,
     pub failed: bool,
     pub add_during_probe: bool,
     pub remove_during_probe: bool,
     pub scans: usize,
     pub commands: usize,
+    pub opcodes: Vec<u8>,
+    pub write_cache: Option<bool>,
+    pub mode_ten_only: bool,
+    pub malformed_mode: bool,
+    pub mode_error: Option<RequestError>,
+    pub flush_error: Option<RequestError>,
+    pub flush_sense: Option<Vec<u8>>,
+    pub sense_error: bool,
+    pub(super) sense: Vec<u8>,
 }
 impl Controller {
     pub fn attach(&mut self) {
@@ -58,12 +67,59 @@ impl Controller {
         input: bool,
         _: &mut Input,
     ) -> Result<(bool, usize), RequestError> {
-        assert!(input);
+        assert_eq!(input, cdb[0] != super::mass_storage::SYNCHRONIZE_CACHE_10);
         self.commands += 1;
+        self.opcodes.push(cdb[0]);
         if !self.disk_present(disk) {
             return Err(RequestError::Transport);
         }
         match cdb[0] {
+            super::mass_storage::MODE_SENSE_6 | super::mass_storage::MODE_SENSE_10 => {
+                if let Some(error) = self.mode_error {
+                    self.failed = true;
+                    return Err(error);
+                }
+                let ten = cdb[0] == super::mass_storage::MODE_SENSE_10;
+                if self.write_cache.is_none() || (!ten && self.mode_ten_only) {
+                    self.sense = fixed_sense(5, 0x20, 0);
+                    return Ok((false, 0));
+                }
+                data.fill(0);
+                if self.malformed_mode {
+                    return Ok((true, 2));
+                }
+                let header = if ten { 8 } else { 4 };
+                let bytes = header + 20;
+                if ten {
+                    data[..2].copy_from_slice(&((bytes - 2) as u16).to_be_bytes());
+                } else {
+                    data[0] = (bytes - 1) as u8;
+                }
+                data[header] = super::mass_storage::CACHING_PAGE;
+                data[header + 1] = 18;
+                data[header + 2] = u8::from(self.write_cache == Some(true)) << 2;
+                return Ok((true, bytes));
+            }
+            super::mass_storage::REQUEST_SENSE => {
+                if self.sense_error {
+                    return Ok((false, 0));
+                }
+                let bytes = data.len().min(self.sense.len());
+                data[..bytes].copy_from_slice(&self.sense[..bytes]);
+                return Ok((true, bytes));
+            }
+            super::mass_storage::SYNCHRONIZE_CACHE_10 => {
+                assert_eq!(cdb, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                assert!(data.is_empty());
+                if let Some(error) = self.flush_error {
+                    return Err(error);
+                }
+                if let Some(sense) = &self.flush_sense {
+                    self.sense.clone_from(sense);
+                    return Ok((false, 0));
+                }
+                return Ok((true, 0));
+            }
             0x00 | 0x12 => data.fill(0), // Ready, direct-access block device.
             0x25 => {
                 data[..4].copy_from_slice(&4095u32.to_be_bytes());
@@ -82,6 +138,16 @@ impl Controller {
         }
         Ok((true, data.len()))
     }
+}
+
+pub fn fixed_sense(key: u8, asc: u8, ascq: u8) -> Vec<u8> {
+    let mut data = vec![0; 18];
+    data[0] = 0x70;
+    data[2] = key;
+    data[7] = 10;
+    data[12] = asc;
+    data[13] = ascq;
+    data
 }
 
 fn gpt() -> ([u8; 512], [u8; 512]) {

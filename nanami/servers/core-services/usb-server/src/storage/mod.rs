@@ -1,18 +1,20 @@
 mod discovery;
 mod probe;
+mod scsi;
 
 use crate::{
     input::Input,
     usb::mass_storage,
     xhci::{Controller, Disk},
 };
-use nanami_runtime::{ipc::ServiceRequest, RequestError, Word};
 use nanami_client::block::*;
+use nanami_runtime::{ipc::ServiceRequest, RequestError, Word};
 
 struct Root {
     controller: usize,
     disk: Disk,
     partition: nanami_gpt::Partition,
+    write_cache: Option<bool>,
 }
 
 struct Session {
@@ -112,16 +114,16 @@ impl Storage {
             .filter(|s| s.pid == request.identifier)
             .ok_or(RequestError::InvalidArgument)?;
         if request.code == BLOCK_DEVICE_REQUEST_FLUSH {
+            if root.write_cache == Some(false) {
+                // With WCE=0, a successful WRITE is already write-through.
+                return Ok((0, 0));
+            }
             // IMMED=0: the successful CSW is the durability boundary, not just
             // acceptance of the command. Never replay an uncertain write/flush.
-            let (ok, bytes) = controller.scsi(
-                root.disk,
-                &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                &mut [],
-                false,
-                input,
-            )?;
-            return if ok && bytes == 0 {
+            let mut cdb = [0; 10];
+            cdb[0] = mass_storage::SYNCHRONIZE_CACHE_10;
+            let bytes = scsi::execute(controller, root.disk, &cdb, &mut [], false, input)?;
+            return if bytes == 0 {
                 Ok((0, 0))
             } else {
                 Err(RequestError::Protocol)
@@ -151,8 +153,8 @@ impl Storage {
         };
         let (cdb, len) = mass_storage::read_write(lba, (bytes / 512) as u32, write)
             .map_err(|_| RequestError::InvalidArgument)?;
-        let (ok, transferred) = controller.scsi(root.disk, &cdb[..len], data, !write, input)?;
-        if !ok || transferred != bytes {
+        let transferred = scsi::execute(controller, root.disk, &cdb[..len], data, !write, input)?;
+        if transferred != bytes {
             return Err(RequestError::Protocol);
         }
         Ok((bytes, 0))

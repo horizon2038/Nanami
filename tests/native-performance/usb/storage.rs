@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 extern crate self as a9n_abi;
-extern crate self as nanami_runtime;
 extern crate self as nanami_client;
+extern crate self as nanami_runtime;
 use std::{cell::RefCell, collections::VecDeque};
 pub type Word = usize;
 pub type CapabilityDescriptor = usize;
@@ -212,6 +212,95 @@ fn csw_checks_tag_signature_length_residue_and_phase() {
     let mut bad = good;
     bad[0] = 0;
     assert!(wire::csw(&bad, 42, 512, 512).is_err());
+}
+
+#[test]
+fn fixed_descriptor_and_deferred_sense_are_distinguished() {
+    for response in [0x70, 0x71] {
+        let mut fixed = [0; 18];
+        fixed[0] = response | 0x80;
+        fixed[2] = 0xf5;
+        fixed[7] = 10;
+        fixed[12] = 0x20;
+        let sense = wire::sense(&fixed).unwrap();
+        assert_eq!((sense.key, sense.asc, sense.ascq), (5, 0x20, 0));
+        assert_eq!(sense.deferred, response == 0x71);
+        assert_eq!(sense.unsupported(), response == 0x70);
+        for end in 0..14 {
+            assert!(wire::sense(&fixed[..end]).is_err());
+        }
+        fixed[7] = 5;
+        assert!(wire::sense(&fixed).is_err());
+    }
+    for response in [0x72, 0x73] {
+        let data = [response, 5, 0x24, 0, 0, 0, 0, 0];
+        let sense = wire::sense(&data).unwrap();
+        assert_eq!((sense.key, sense.asc, sense.ascq), (5, 0x24, 0));
+        assert_eq!(sense.unsupported(), response == 0x72);
+        for end in 0..8 {
+            assert!(wire::sense(&data[..end]).is_err());
+        }
+    }
+    assert!(wire::sense(&[0; 18]).is_err());
+}
+
+fn cache_mode(ten: bool, descriptors: usize, enabled: bool) -> Vec<u8> {
+    let header = if ten { 8 } else { 4 };
+    let mut data = vec![0; header + descriptors + 20];
+    if ten {
+        let length = (data.len() - 2) as u16;
+        data[..2].copy_from_slice(&length.to_be_bytes());
+        data[6..8].copy_from_slice(&(descriptors as u16).to_be_bytes());
+    } else {
+        data[0] = (data.len() - 1) as u8;
+        data[3] = descriptors as u8;
+    }
+    data[header + descriptors] = 0x88; // PS must not hide page code 8.
+    data[header + descriptors + 1] = 18;
+    data[header + descriptors + 2] = if enabled { 4 } else { 0 };
+    data
+}
+
+#[test]
+fn cache_mode_pages_honor_headers_descriptors_and_current_wce() {
+    for ten in [false, true] {
+        for descriptors in [0, 8, 16] {
+            for enabled in [false, true] {
+                let data = cache_mode(ten, descriptors, enabled);
+                assert_eq!(wire::write_cache_enabled(&data, ten), Ok(Some(enabled)));
+                for end in 0..data.len() {
+                    assert!(!matches!(
+                        wire::write_cache_enabled(&data[..end], ten),
+                        Ok(Some(_))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_or_malformed_cache_pages_never_mean_write_through() {
+    assert_eq!(wire::write_cache_enabled(&[3, 0, 0, 0], false), Ok(None));
+    assert_eq!(
+        wire::write_cache_enabled(&[0, 6, 0, 0, 0, 0, 0, 0], true),
+        Ok(None)
+    );
+    for ten in [false, true] {
+        let mut data = cache_mode(ten, 0, false);
+        let header = if ten { 8 } else { 4 };
+        data[header] = 9; // A different page is not WCE=0.
+        assert_eq!(wire::write_cache_enabled(&data, ten), Ok(None));
+        data[header] = 0x48; // Subpages have a different header, not a WCE byte here.
+        data[header + 1] = 1;
+        data[header + 2..header + 4].copy_from_slice(&16u16.to_be_bytes());
+        assert_eq!(wire::write_cache_enabled(&data, ten), Ok(None));
+        data[0] = 0;
+        if ten {
+            data[1] = 0;
+        }
+        assert!(wire::write_cache_enabled(&data, ten).is_err());
+    }
 }
 
 #[test]

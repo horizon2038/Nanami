@@ -3,6 +3,86 @@
 // A single normal xHCI TRB can cover this when its buffer is 64-KiB aligned.
 pub const DATA_BYTES: usize = 0x10000;
 
+pub const REQUEST_SENSE: u8 = 0x03;
+pub const MODE_SENSE_6: u8 = 0x1a;
+pub const MODE_SENSE_10: u8 = 0x5a;
+pub const SYNCHRONIZE_CACHE_10: u8 = 0x35;
+pub const CACHING_PAGE: u8 = 0x08;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sense {
+    pub key: u8,
+    pub asc: u8,
+    pub ascq: u8,
+    pub deferred: bool,
+}
+
+impl Sense {
+    pub fn unsupported(self) -> bool {
+        // A deferred error may belong to an earlier WRITE, not this query.
+        !self.deferred && self.key == 0x05 && self.ascq == 0 && matches!(self.asc, 0x20 | 0x24)
+    }
+}
+
+pub fn sense(data: &[u8]) -> Result<Sense, ()> {
+    match data.first().ok_or(())? & 0x7f {
+        response @ (0x70 | 0x71) if data.len() >= 14 && data[7] >= 6 => Ok(Sense {
+            key: data[2] & 0x0f,
+            asc: data[12],
+            ascq: data[13],
+            deferred: response == 0x71,
+        }),
+        response @ (0x72 | 0x73) if data.len() >= 8 => Ok(Sense {
+            key: data[1] & 0x0f,
+            asc: data[2],
+            ascq: data[3],
+            deferred: response == 0x73,
+        }),
+        _ => Err(()),
+    }
+}
+
+/// Current WCE from MODE SENSE(6/10). Missing pages are unknown, not write-through.
+pub fn write_cache_enabled(data: &[u8], mode_10: bool) -> Result<Option<bool>, ()> {
+    let (header, length, descriptors) = if mode_10 {
+        let header = data.get(..8).ok_or(())?;
+        (
+            8,
+            u16::from_be_bytes([header[0], header[1]]) as usize + 2,
+            u16::from_be_bytes([header[6], header[7]]) as usize,
+        )
+    } else {
+        let header = data.get(..4).ok_or(())?;
+        (4, header[0] as usize + 1, header[3] as usize)
+    };
+    if length < header {
+        return Err(());
+    }
+    let end = length.min(data.len());
+    let mut offset = header + descriptors;
+    if offset > end {
+        return Err(());
+    }
+    while offset < end {
+        let page = data.get(offset..end).ok_or(())?;
+        let fields = page.get(..2).ok_or(())?;
+        let subpage = fields[0] & 0x40 != 0;
+        let size = if subpage {
+            let fields = page.get(..4).ok_or(())?;
+            4 + u16::from_be_bytes([fields[2], fields[3]]) as usize
+        } else {
+            2 + fields[1] as usize
+        };
+        let page = page.get(..size).ok_or(())?;
+        if fields[0] & 0x3f == CACHING_PAGE && !subpage {
+            let flags = *page.get(2).ok_or(())?;
+            return Ok(Some(flags & 0x04 != 0));
+        }
+        offset += size;
+    }
+    Ok(None)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BulkEndpoint {
     pub address: u8,

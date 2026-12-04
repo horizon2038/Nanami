@@ -35,6 +35,17 @@ fn main() -> nanami_runtime::NanamiResult {
     let moved = b"/storage-probe-b/moved";
     vfs::vfs_mkdir(port, 0, path(shared, first))?;
     if fault {
+        let (file, _, _, _) = vfs::vfs_open_compound(
+            port,
+            0,
+            path(shared, b"/storage-probe-data"),
+            vfs::VFS_OPEN_CREATE,
+        )?;
+        unsafe {
+            core::ptr::write_bytes((shared + 512) as *mut u8, 0x5a, 512);
+        }
+        assert_eq!(vfs::vfs_write(port, file, 0, 512, 512)?, 512);
+        vfs::vfs_close(port, file)?;
         assert!(
             vfs::vfs_sync(port).is_err(),
             "injected I/O failure was not observed"
@@ -82,7 +93,10 @@ fn main() -> nanami_runtime::NanamiResult {
     if fault {
         assert!(matches!(
             report.operation,
-            vfs::VFS_STORAGE_WRITE_METADATA | vfs::VFS_STORAGE_FLUSH_METADATA
+            vfs::VFS_STORAGE_WRITE_DATA
+                | vfs::VFS_STORAGE_FLUSH_DATA
+                | vfs::VFS_STORAGE_WRITE_METADATA
+                | vfs::VFS_STORAGE_FLUSH_METADATA
         ));
         assert_ne!(report.dirty_blocks, 0);
         assert!(vfs::vfs_mkdir(port, 0, path(shared, second)).is_err());

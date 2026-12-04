@@ -16,6 +16,8 @@ parser.add_argument("--fault", choices=("none", "write", "flush"), default="none
 parser.add_argument("--before", action="store_true")
 parser.add_argument("--desktop", action="store_true", help="also exercise Tiny Core stale X lock/restart")
 parser.add_argument("--logs", type=Path, required=True)
+parser.add_argument("--probe", type=Path, help="Install this native probe only into the disposable disk")
+parser.add_argument("--write-cache", choices=("on", "off"), default="on")
 args = parser.parse_args()
 assert args.image.is_file() and not args.image.is_symlink()
 assert not args.before or args.fault != "none"
@@ -32,6 +34,35 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
         subprocess.run(["cp", "-c", str(args.image.resolve()), str(disk)], check=True)
     else:
         shutil.copyfile(args.image, disk)
+    if args.probe:
+        assert args.probe.is_file()
+        sys.path.insert(0, str(repo / "tests/negoto"))
+        from scope_disk import root_partition
+        offset, length = root_partition(disk)
+        root = work / "root.ext2"
+        with disk.open("rb") as source, root.open("xb") as target:
+            source.seek(offset)
+            remaining = length
+            while remaining:
+                data = source.read(min(remaining, 1024 * 1024))
+                assert data
+                target.write(data)
+                remaining -= len(data)
+        probe = work / "probe.elf"
+        shutil.copyfile(args.probe, probe)
+        debugfs = shutil.which("debugfs") or "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
+        # The source disk is untouched. Replace a previous fixture, if present,
+        # only in this disposable partition.
+        subprocess.run([debugfs, "-w", "-R", "rm /bin/storage-startup-probe", str(root)],
+                       check=True, capture_output=True)
+        subprocess.run([debugfs, "-w", "-R", f"write {probe} /bin/storage-startup-probe", str(root)],
+                       check=True, capture_output=True)
+        subprocess.run([debugfs, "-w", "-R", "set_inode_field /bin/storage-startup-probe mode 0100755", str(root)],
+                       check=True, capture_output=True)
+        with disk.open("r+b") as target, root.open("rb") as source:
+            target.seek(offset)
+            shutil.copyfileobj(source, target, 1024 * 1024)
+        root.unlink()
     shutil.copyfile(firmware / "OVMF_VARS.fd", work / "vars.fd")
     backing = str(disk)
     if args.fault != "none":
@@ -52,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
         "-drive", f'if=pflash,format=raw,readonly=on,file={firmware / "OVMF_CODE.fd"}',
         "-drive", f'if=pflash,format=raw,file={work / "vars.fd"}',
         "-drive", f"if=none,id=disk,format=raw,cache=writeback,file={backing}",
-        "-device", "usb-storage,drive=disk,bus=xhci.0,port=3,bootindex=1,werror=report",
+        "-device", f"usb-storage,drive=disk,bus=xhci.0,port=3,bootindex=1,werror=report,write-cache={args.write_cache}",
         "--no-reboot", "--no-shutdown"]
     with (logs / "qemu.log").open("w") as diagnostics:
         process = subprocess.Popen(command, stdout=diagnostics, stderr=diagnostics)
@@ -107,6 +138,9 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
             wait_for(lambda text: "[              honoka] online" in text
                      and "font init end" in text
                      and "usb-server] input attached" in text)
+            if not args.before:
+                cache = "enabled" if args.write_cache == "on" else "disabled"
+                wait_for(lambda text: f"root write-cache={cache}" in text)
             time.sleep(6)
             mode = ""
             if args.before:

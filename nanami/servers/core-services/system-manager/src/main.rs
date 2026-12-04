@@ -6,6 +6,7 @@ use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
 use nanami_runtime::{self, RequestError, Word};
 
 mod image_loader;
+mod startup;
 mod startup_manifest;
 use startup_manifest::{parse_system_list_line, SystemEntry};
 
@@ -35,9 +36,6 @@ const EXEC_LAUNCH_FLAG_DIAGNOSTICS: Word = 1 << (Word::BITS - 1);
 const MAX_ENTRIES: usize = 32;
 const MAX_EXEC_CLIENTS: usize = 16;
 const MAX_EXEC_CHILDREN: usize = 64;
-const CONNECT_RETRIES: usize = 500;
-const CONNECT_RETRY_DELAY_MS: Word = 10;
-const ROOTFS_CONNECT_RETRIES: usize = 60_000 / CONNECT_RETRY_DELAY_MS;
 const SYSTEM_LIST_PATH: &[u8] = b"/nanami/system-list";
 const SESSION_LIST_PATH: &[u8] = b"/nanami/session-list";
 #[cfg(target_arch = "x86_64")]
@@ -190,7 +188,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 }
 
 fn connect_vfs_client() -> Result<VfsClient, RequestError> {
-    connect_vfs_service()?;
+    startup::connect_vfs_service()?;
     let vfs_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_VFS_SERVICE);
     let (shm, shm_size) = nanami_client::vfs::vfs_attach_shared_memory(vfs_port, VFS_SHM_BYTES)?;
     if shm_size < VFS_SHM_BYTES || shm == 0 {
@@ -233,53 +231,6 @@ fn read_manifest_from_vfs(
     }
     buffer.len = count;
     Ok(buffer)
-}
-
-fn connect_vfs_service() -> Result<(), RequestError> {
-    let timer_port = connect_retry_timer();
-    let mut tries = 0usize;
-    loop {
-        match nanami_client::registry::connect_vfs_service(SLOT_VFS_SERVICE) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                tries += 1;
-                // USB root discovery can outlive the ordinary service retry
-                // budget. Match ext2's bounded startup wait for this dependency.
-                if tries >= ROOTFS_CONNECT_RETRIES {
-                    return Err(error);
-                }
-                retry_delay(timer_port);
-            }
-        }
-    }
-}
-
-fn connect_retry_timer() -> Option<Word> {
-    let timer_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
-    let mut tries = 0usize;
-    loop {
-        match nanami_client::registry::connect_timer_service(SLOT_TIMER_SERVICE) {
-            Ok(()) => return Some(timer_port),
-            Err(_) => {
-                tries += 1;
-                if tries >= CONNECT_RETRIES {
-                    return None;
-                }
-                nanami_runtime::yield_now();
-            }
-        }
-    }
-}
-
-fn retry_delay(timer_port: Option<Word>) {
-    if let Some(port) = timer_port {
-        if nanami_client::timer::timer_service_sleep_milliseconds(port, CONNECT_RETRY_DELAY_MS)
-            .is_ok()
-        {
-            return;
-        }
-    }
-    nanami_runtime::yield_now();
 }
 
 fn spawn_system_entries(manifest: &str, vfs_client: &mut Option<VfsClient>) -> SpawnSummary {

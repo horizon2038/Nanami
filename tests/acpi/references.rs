@@ -61,9 +61,13 @@ fn gts_can_stall_for_its_integer_argument_before_s5() {
 
 #[test]
 fn invalid_pts_predicate_still_aborts_without_sleep_enable() {
-    // Store ("bad", Local0); If (Local0) { Sleep (One) }
-    let (power, host) = method(b"_PTS", b"\x70\x0dbad\x00\x60\xa0\x05\x60\x5b\x22\x01");
+    // Store ("", Local0); If (Local0) { Sleep (One) }: empty strings cannot convert.
+    let (power, host) = method(b"_PTS", b"\x70\x0d\x00\x60\xa0\x05\x60\x5b\x22\x01");
     assert!(matches!(power.prepare(), Err(AcpiError::Aml(_))));
+    let location = power.last_error_location().unwrap();
+    assert_eq!(location.scope.to_string(), "\\_PTS");
+    assert_eq!(location.opcode, "If");
+    assert_eq!(location.offset, 4);
     assert_eq!(host.nanos_since_boot(), 0);
     assert_eq!(host.read_io_u16(0x404), 1);
 }
@@ -127,9 +131,10 @@ fn invalid_uninitialized_comparison_reports_location_without_enabling_sleep() {
     // If (LEqual (Local0, Zero)) { Sleep (One) }: Local0 really is undefined.
     let (power, host) = method(b"_PTS", b"\xa0\x07\x93\x60\x00\x5b\x22\x01");
     assert!(matches!(power.prepare(), Err(AcpiError::Aml(_))));
-    let (scope, offset) = power.last_error_location().unwrap();
-    assert_eq!(scope.to_string(), "\\_PTS");
-    assert_eq!(offset, 5);
+    let location = power.last_error_location().unwrap();
+    assert_eq!(location.scope.to_string(), "\\_PTS");
+    assert_eq!(location.opcode, "LEqual");
+    assert_eq!(location.offset, 2);
     assert_eq!(host.nanos_since_boot(), 0);
     assert_eq!(host.read_io_u16(0x404), 1);
 }
@@ -277,4 +282,240 @@ fn buffer_comparison_handles_long_buffers_and_unsigned_lexicographic_order() {
     assert!(compare(b"\x94", buffer(&[0xff, 0]), buffer(&[0x7f, 0xff])));
     assert!(compare(b"\x95", buffer(&[]), buffer(&[0])));
     assert!(!compare(b"\x93", buffer(&[]), buffer(&[0])));
+}
+
+#[test]
+fn comparisons_convert_the_second_operand_to_the_first_operands_type() {
+    assert!(compare(
+        b"\x93",
+        Object::Integer(0x10),
+        Object::String("10".into())
+    ));
+    assert!(compare(
+        b"\x93",
+        Object::Integer(0x1234),
+        Object::Buffer(vec![0x34, 0x12])
+    ));
+    assert!(compare(
+        b"\x93",
+        Object::String("0000000000000010".into()),
+        Object::Integer(0x10)
+    ));
+    assert!(compare(
+        b"\x93",
+        Object::String("0A FF".into()),
+        Object::Buffer(vec![10, 255])
+    ));
+    assert!(compare(
+        b"\x93",
+        Object::Buffer(vec![b'A', 0]),
+        Object::String("A".into())
+    ));
+    assert!(compare(
+        b"\x95",
+        Object::Integer(0xf),
+        Object::String("10".into())
+    ));
+}
+
+#[test]
+fn pts_accepts_string_integer_comparison_then_performs_s5_writes() {
+    // If (LEqual (Arg0, "5")) { Sleep (Arg0) }
+    let (power, host) = method(b"_PTS", b"\xa0\x09\x93\x68\x0d5\x00\x5b\x22\x68");
+    power.prepare().unwrap();
+    assert_eq!(host.nanos_since_boot(), 5_000_000);
+    assert!(matches!(power.enter_s5(), Err(AcpiError::Timeout)));
+    assert_eq!(host.read_io_u16(0x404), 1 | (5 << 10) | (1 << 13));
+}
+
+#[test]
+fn pts_converts_strings_for_arithmetic_predicates_and_sleep() {
+    // Store ("10", Local0); Add (Local0, Arg0, Local1); Sleep (Local1)
+    let (power, host) = method(b"_PTS", b"\x70\x0d10\x00\x60\x72\x60\x68\x61\x5b\x22\x61");
+    power.prepare().unwrap();
+    assert_eq!(host.nanos_since_boot(), 21_000_000);
+
+    // If ("1") { Sleep ("A") }
+    let (power, host) = method(b"_PTS", b"\xa0\x09\x0d1\x00\x5b\x22\x0dA\x00");
+    power.prepare().unwrap();
+    assert_eq!(host.nanos_since_boot(), 10_000_000);
+}
+
+#[test]
+fn implicit_integer_conversion_is_hexadecimal_bounded_and_rejects_invalid_types() {
+    for (text, width, expected) in [
+        ("10", 8, 0x10),
+        ("aB", 8, 0xab),
+        ("12G4", 8, 0x12),
+        ("G123", 8, 0),
+        ("0x10", 8, 0),
+        ("123456789ABCDEF01", 8, 0x123456789abcdef0),
+        ("123456789ABC", 4, 0x12345678),
+    ] {
+        assert_eq!(
+            Object::String(text.into()).to_integer(width).unwrap(),
+            expected
+        );
+    }
+    for object in [
+        Object::String(String::new()),
+        Object::Buffer(vec![]),
+        Object::Uninitialized,
+        Object::Package(vec![]),
+        Object::Debug,
+    ] {
+        assert!(object.to_integer(8).is_err());
+    }
+    assert_eq!(
+        Object::Buffer(vec![1, 2, 3, 4, 5]).to_integer(4).unwrap(),
+        0x04030201
+    );
+    let local = Object::Reference {
+        kind: ReferenceKind::LocalOrArg,
+        inner: Object::String("FF".into()).wrap(),
+    };
+    assert_eq!(local.to_integer(8).unwrap(), 255);
+    assert!(
+        local.as_integer().is_err(),
+        "strict access must not silently coerce objects"
+    );
+}
+
+#[test]
+fn nested_method_failure_records_the_callee_opcode_and_offset() {
+    let mut aml = S5.to_vec();
+    for (name, body) in [
+        (b"_PTS", &b"FAIL\x68"[..]),
+        // Store ("", Local0); Sleep (Local0)
+        (b"FAIL", &b"\x70\x0d\x00\x60\x5b\x22\x60"[..]),
+    ] {
+        aml.extend_from_slice(&[0x14, (7 + body.len()) as u8, b'\\']);
+        aml.extend_from_slice(name);
+        aml.push(1);
+        aml.extend_from_slice(body);
+    }
+    let (power, host) = setup(&aml, false);
+    host.write_io_u16(0x404, 1);
+    assert!(matches!(power.prepare(), Err(AcpiError::Aml(_))));
+    let location = power.last_error_location().unwrap();
+    assert_eq!(location.scope.to_string(), "\\FAIL");
+    assert_eq!(location.opcode, "Sleep");
+    assert_eq!(location.offset, 4);
+    assert_eq!(host.nanos_since_boot(), 0);
+    assert_eq!(host.read_io_u16(0x404), 1);
+}
+
+#[test]
+fn malformed_opcode_records_the_decode_position() {
+    let (power, host) = method(b"_PTS", b"\xa3\xfe");
+    assert!(matches!(power.prepare(), Err(AcpiError::Aml(_))));
+    let location = power.last_error_location().unwrap();
+    assert_eq!(location.scope.to_string(), "\\_PTS");
+    assert_eq!(location.opcode, "Decode");
+    assert_eq!(location.offset, 1);
+    assert_eq!(host.read_io_u16(0x404), 1);
+}
+
+#[test]
+fn pts_writes_string_bytes_to_an_operation_region_field() {
+    // OperationRegion (REG0, SystemIO, 0x450, One)
+    // Field (REG0, ByteAcc, NoLock, Preserve) { FVAL, 8 }
+    // Store ("5", FVAL)
+    let (power, host) = method(
+        b"_PTS",
+        b"\x5b\x80REG0\x01\x0b\x50\x04\x01\x5b\x81\x0bREG0\x01FVAL\x08\x70\x0d5\x00FVAL",
+    );
+    power.prepare().unwrap();
+    assert_eq!(host.read_io_u8(0x450), b'5');
+    assert_eq!(host.read_io_u16(0x404), 1);
+}
+
+#[test]
+fn explicit_to_integer_keeps_decimal_rules_and_truncates_long_buffers() {
+    let mut aml = S5.to_vec();
+    // Method (CVT0, 1) { Return (ToInteger (Arg0, Local0)) }
+    aml.extend_from_slice(b"\x14\x0b\\CVT0\x01\xa4\x99\x68\x60");
+    let (_, _, interpreter) = super::tests::setup_interpreter(&aml, false);
+    for (source, expected) in [
+        (Object::String("10".into()), 10),
+        (Object::String("0x10".into()), 16),
+        (
+            Object::Buffer(vec![1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            0x0807060504030201,
+        ),
+    ] {
+        let result = interpreter
+            .evaluate(
+                acpi::aml::namespace::AmlName::from_str("\\CVT0").unwrap(),
+                vec![source.wrap()],
+            )
+            .unwrap();
+        assert_eq!(result.as_integer().unwrap(), expected);
+        assert!(interpreter.last_error_location().is_none());
+    }
+}
+
+#[test]
+fn converted_zero_divisors_abort_with_a_location_instead_of_panicking() {
+    for (body, opcode) in [
+        (&b"\x78\x01\x0dG\x00\x60\x61"[..], "Divide"),
+        (&b"\x85\x01\x0dG\x00\x60"[..], "Mod"),
+    ] {
+        let (power, host) = method(b"_PTS", body);
+        assert!(matches!(
+            power.prepare(),
+            Err(AcpiError::Aml(acpi::aml::AmlError::DivideByZero))
+        ));
+        let location = power.last_error_location().unwrap();
+        assert_eq!(location.scope.to_string(), "\\_PTS");
+        assert_eq!(location.opcode, opcode);
+        assert_eq!(location.offset, 0);
+        assert_eq!(host.read_io_u16(0x404), 1);
+    }
+}
+
+#[test]
+fn pts_can_store_a_string_into_a_buffer_field() {
+    // Name (BUF0, Buffer (One) { Zero }); CreateByteField (BUF0, Zero, BFLD)
+    // Method (_PTS, 1) { Store ("A", BFLD) }
+    let mut aml = S5.to_vec();
+    aml.extend_from_slice(b"\x08BUF0\x11\x03\x01\x00\x8cBUF0\x00BFLD");
+    aml.extend_from_slice(b"\x14\x0f\\_PTS\x01\x70\x0dA\x00BFLD");
+    let (power, host, interpreter) = super::tests::setup_interpreter(&aml, false);
+    host.write_io_u16(0x404, 1);
+    power.prepare().unwrap();
+    let result = interpreter
+        .evaluate(
+            acpi::aml::namespace::AmlName::from_str("\\BUF0").unwrap(),
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(result.as_buffer().unwrap(), b"A");
+    assert_eq!(host.read_io_u16(0x404), 1);
+}
+
+#[test]
+fn unary_integer_operators_convert_the_source_and_store_the_result() {
+    for (opcode, source, expected) in [
+        (0x80, "F0", !0xf0u64),
+        (0x81, "1", 1),
+        (0x81, "10", 5),
+        (0x81, "8000000000000000", 64),
+        (0x82, "10", 5),
+        (0x81, "0", 0),
+        (0x82, "0", 0),
+    ] {
+        let mut aml = S5.to_vec();
+        // Method (UNR0, 1) { <op> (Arg0, Local0); Return (Local0) }
+        aml.extend_from_slice(b"\x14\x0c\\UNR0\x01");
+        aml.extend_from_slice(&[opcode, 0x68, 0x60, 0xa4, 0x60]);
+        let (_, _, interpreter) = super::tests::setup_interpreter(&aml, false);
+        let result = interpreter
+            .evaluate(
+                acpi::aml::namespace::AmlName::from_str("\\UNR0").unwrap(),
+                vec![Object::String(source.into()).wrap()],
+            )
+            .unwrap();
+        assert_eq!(result.as_integer().unwrap(), expected);
+    }
 }

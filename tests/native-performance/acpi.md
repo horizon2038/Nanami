@@ -42,6 +42,44 @@ range in the kernel's bounded eight-piece split loop.
   PIT remains the fallback; the failure is not ignored or retried with invented
   addresses/capabilities.
 
+### AML shutdown operand handling (2026-12-05)
+
+The physical shutdown reached `_S5`, synchronized storage, then failed before
+`entering S5` with `expected: Integer, got: String`. This places the failure in
+`_PTS(5)` or a method it calls, not in the PM1 sleep-enable writes. The supplied
+trace does not identify that machine's failing AML opcode or operands.
+
+Host fixtures reproduce the same exception with integer/string comparisons and
+string arithmetic inside `_PTS`. Numeric operands now use ACPI implicit
+hexadecimal conversion with the DSDT integer width; comparisons convert their
+second operand to the first operand's type. `as_integer` remains strict, and
+explicit `ToInteger` keeps its separate decimal/`0x` rules. Empty numeric inputs,
+uninitialized/package operands and zero divisors remain errors. Field stores
+accept string bytes without treating them as numeric text.
+
+Errors now retain the innermost scope, decoded opcode and method-body opcode
+offset, including failures outside comparisons. For example, the nested-method
+fixture produces `AML failure scope=\FAIL opcode=Sleep offset=0x4`. Diagnostics
+are formatted on failure, without enabling per-operation trace output. Power
+preparation failures still prevent S5 writes and follow the storage thaw path.
+
+Run `cargo test --manifest-path tests/acpi/Cargo.toml -- --test-threads=1` for
+the production AML, routing and power-path fixtures. Physical shutdown remains
+unverified until the corrected image is run on the affected firmware.
+
+The next physical trace identifies `\_SB_.GINF`, `DerefOf`, offset `0x1d`, with
+`expected: Reference, got: Package`. `Object::typ()` deliberately reports a
+reference's referent type; using it to recognize references made valid indexed
+Packages fail, and indexed Strings could panic in the namestring branch.
+`DerefOf` now inspects the actual reference, removes one explicit reference,
+and reads referenced fields as values. Direct string operands use normal
+namespace search; referenced string contents are not reinterpreted as paths.
+The synthetic GINF fixture reproduces the type error at that offset using
+padding, not a captured copy of the machine's AML. Separate fixtures cover
+Local-held references, nested references, Buffer/String indexing, field reads,
+invalid inputs and `_PTS` continuing to the S5 writes. Plain Packages and
+uninitialized indexed elements are still rejected.
+
 The reported physical-machine failure (`status=0x1`, RSDP `0x8c7c8000`) identifies
 a failed MMIO request but does not identify its page or UEFI type. NVS exclusion
 is fixed and reproduced by the host model; confirmation on that machine requires

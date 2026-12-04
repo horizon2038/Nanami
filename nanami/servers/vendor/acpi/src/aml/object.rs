@@ -1,7 +1,7 @@
 use crate::aml::{AmlError, Handle, Operation, op_region::OpRegion};
 use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use bit_field::BitField;
-use core::{cell::UnsafeCell, fmt, ops, sync::atomic::AtomicU64};
+use core::{cell::UnsafeCell, fmt, fmt::Write, ops, sync::atomic::AtomicU64};
 
 type NativeMethod = dyn Fn(&[WrappedObject]) -> Result<WrappedObject, AmlError>;
 
@@ -210,17 +210,33 @@ impl Object {
     }
 
     pub fn to_integer(&self, allowed_bytes: usize) -> Result<u64, AmlError> {
-        match self {
+        let value = match self {
             Object::Integer(value) => Ok(*value),
-            Object::Buffer(value) => {
-                let length = usize::min(value.len(), allowed_bytes);
+            Object::Buffer(value) if !value.is_empty() => {
+                let length = value.len().min(allowed_bytes).min(8);
                 let mut bytes = [0u8; 8];
                 bytes[0..length].copy_from_slice(&value[0..length]);
                 Ok(u64::from_le_bytes(bytes))
             }
-            // TODO: how should we handle invalid inputs? What does NT do here?
-            Object::String(value) => Ok(value.parse::<u64>().unwrap_or(0)),
-            _ => Ok(0),
+            // Implicit conversion is hexadecimal, unlike the ToInteger opcode.
+            // Stop at the first non-hex character or the AML integer width.
+            Object::String(value) if !value.is_empty() => Ok(value
+                .bytes()
+                .take(allowed_bytes * 2)
+                .map_while(|byte| (byte as char).to_digit(16))
+                .fold(0u64, |value, digit| (value << 4) | u64::from(digit))),
+            Object::Reference { kind: ReferenceKind::LocalOrArg, inner } => {
+                inner.to_integer(allowed_bytes)
+            }
+            _ => Err(AmlError::ObjectNotOfExpectedType {
+                expected: ObjectType::Integer,
+                got: self.typ(),
+            }),
+        }?;
+        if allowed_bytes == 4 {
+            Ok(u64::from(value as u32))
+        } else {
+            Ok(value)
         }
     }
 
@@ -232,8 +248,45 @@ impl Object {
                 8 => Ok(value.to_le_bytes().to_vec()),
                 _ => panic!(),
             },
-            Object::String(value) => Ok(value.as_bytes().to_vec()),
+            Object::String(value) => {
+                let mut bytes = value.as_bytes().to_vec();
+                if !bytes.is_empty() {
+                    bytes.push(0);
+                }
+                Ok(bytes)
+            }
+            Object::Reference { kind: ReferenceKind::LocalOrArg, inner } => {
+                inner.to_buffer(allowed_bytes)
+            }
             _ => Err(AmlError::InvalidOperationOnObject { op: Operation::ConvertToBuffer, typ: self.typ() }),
+        }
+    }
+
+    pub fn to_aml_string(&self, allowed_bytes: usize) -> Result<Cow<'_, str>, AmlError> {
+        match self {
+            Object::String(value) => Ok(Cow::Borrowed(value)),
+            Object::Integer(_) => Ok(Cow::Owned(alloc::format!(
+                "{:0width$X}",
+                self.to_integer(allowed_bytes)?,
+                width = allowed_bytes * 2
+            ))),
+            Object::Buffer(bytes) => {
+                let mut string = String::new();
+                for (index, byte) in bytes.iter().enumerate() {
+                    if index != 0 {
+                        string.push(' ');
+                    }
+                    let _ = write!(string, "{byte:02X}");
+                }
+                Ok(Cow::Owned(string))
+            }
+            Object::Reference { kind: ReferenceKind::LocalOrArg, inner } => {
+                inner.to_aml_string(allowed_bytes)
+            }
+            _ => Err(AmlError::ObjectNotOfExpectedType {
+                expected: ObjectType::String,
+                got: self.typ(),
+            }),
         }
     }
 

@@ -61,7 +61,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             text = serial.read_text(errors="replace") if serial.exists() else ""
-            if "[              honoka] online" in text and re.search(r"\[\s*shell\] font init end", text) and "S5 on demand" in text:
+            # The ACPI readiness line can interleave with another CPU's output.
+            # Check desktop readiness here; the guest SHUTDOWN event below
+            # verifies that the ACPI service actually completed S5.
+            if "[              honoka] online" in text and re.search(r"\[\s*shell\] font init end", text):
                 break
             if process.poll() is not None:
                 raise RuntimeError("Guest exited during boot")

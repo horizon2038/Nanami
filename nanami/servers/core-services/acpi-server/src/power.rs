@@ -88,7 +88,7 @@ impl<H: Handler> Power<H> {
         self.sleep_types
     }
 
-    pub fn last_error_location(&self) -> Option<(AmlName, usize)> {
+    pub fn last_error_location(&self) -> Option<acpi::aml::ErrorLocation> {
         self.interpreter.last_error_location()
     }
 

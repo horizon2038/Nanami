@@ -77,7 +77,7 @@ where
     pub namespace: Spinlock<Namespace>,
     pub object_token: Spinlock<ObjectToken>,
     context_stack: Spinlock<Vec<MethodContext>>,
-    last_error_location: Spinlock<Option<(AmlName, usize)>>,
+    last_error_location: Spinlock<Option<ErrorLocation>>,
     dsdt_revision: u8,
     region_handlers: Spinlock<BTreeMap<RegionSpace, Box<dyn RegionHandler>>>,
 
@@ -91,6 +91,14 @@ unsafe impl<H> Sync for Interpreter<H> where H: Handler + Send {}
 
 /// The value returned by the `Revision` opcode.
 const INTERPRETER_REVISION: u64 = 1;
+
+#[derive(Clone, Debug)]
+pub struct ErrorLocation {
+    pub scope: AmlName,
+    /// Offset of the opcode within its method body (not after its operands).
+    pub offset: usize,
+    pub opcode: String,
+}
 
 impl<H> Interpreter<H>
 where
@@ -191,9 +199,8 @@ where
         }
     }
 
-    /// Method/scope and AML byte offset when a failed comparison recorded its
-    /// location. Successful operations need no tracing or extra allocations.
-    pub fn last_error_location(&self) -> Option<(AmlName, usize)> {
+    /// The innermost failed operation. Diagnostic strings are allocated only on error.
+    pub fn last_error_location(&self) -> Option<ErrorLocation> {
         self.last_error_location.lock().clone()
     }
 
@@ -385,7 +392,34 @@ where
         }
     }
 
+    fn integer_bytes(&self) -> usize {
+        if self.dsdt_revision >= 2 {
+            8
+        } else {
+            4
+        }
+    }
+
     fn do_execute_method(&self, mut context: MethodContext) -> Result<WrappedObject, AmlError> {
+        let result = self.execute_method(&mut context);
+        if result.is_err() {
+            let mut location = self.last_error_location.lock();
+            if location.is_none() {
+                let opcode = match context.instruction {
+                    Some(opcode) => alloc::format!("{opcode:?}"),
+                    None => String::from("Decode"),
+                };
+                *location = Some(ErrorLocation {
+                    scope: context.current_scope.clone(),
+                    offset: context.instruction_offset,
+                    opcode,
+                });
+            }
+        }
+        result
+    }
+
+    fn execute_method(&self, mut context: &mut MethodContext) -> Result<WrappedObject, AmlError> {
         /*
          * This is the main loop that executes operations. Every op is handled at the top-level of
          * the loop to prevent pathological stack growth from nested operations.
@@ -413,6 +447,8 @@ where
              * First, see if we've gathered enough arguments to complete some in-flight operations.
              */
             while let Some(op) = context.in_flight.pop_if(|op| op.arguments.len() == op.expected_arguments) {
+                context.instruction = Some(op.op);
+                context.instruction_offset = op.offset;
                 match op.op {
                     Opcode::Add
                     | Opcode::Subtract
@@ -526,7 +562,7 @@ where
                             panic!();
                         };
                         let sync_object = sync_object.clone().unwrap_reference();
-                        let timeout = u64::min(timeout.as_integer()?, 0xffff);
+                        let timeout = u64::min(timeout.to_integer(self.integer_bytes())?, 0xffff);
 
                         if let Object::Event(ref counter) = *sync_object {
                             /*
@@ -593,7 +629,7 @@ where
                         else {
                             panic!()
                         };
-                        let arg = arg.as_integer()?;
+                        let arg = arg.to_integer(self.integer_bytes())?;
                         self.handler.handle_fatal_error(*typ, *code, arg);
                         context.retire_op(op);
                     }
@@ -613,8 +649,8 @@ where
 
                         let region = Object::OpRegion(OpRegion {
                             space: RegionSpace::from(*region_space),
-                            base: region_offset.as_integer()?,
-                            length: region_length.as_integer()?,
+                            base: region_offset.to_integer(self.integer_bytes())?,
+                            length: region_length.to_integer(self.integer_bytes())?,
                             parent_device_path: context.current_scope.clone(),
                         });
                         self.namespace.lock().insert(name.resolve(&context.current_scope)?, region.wrap())?;
@@ -657,7 +693,7 @@ where
                         else {
                             panic!()
                         };
-                        let buffer_size = buffer_size.clone().unwrap_transparent_reference().as_integer()?;
+                        let buffer_size = buffer_size.to_integer(self.integer_bytes())?;
 
                         let buffer_len = pkg_length - (context.current_block.pc - start_pc);
                         let mut buffer = vec![0; buffer_size as usize];
@@ -697,7 +733,7 @@ where
                     Opcode::VarPackage => {
                         let Argument::Object(total_elements) = &op.arguments[0] else { panic!() };
                         let total_elements =
-                            total_elements.clone().unwrap_transparent_reference().as_integer()? as usize;
+                            total_elements.to_integer(self.integer_bytes())? as usize;
 
                         let mut elements = Vec::with_capacity(total_elements);
                         for arg in &op.arguments[1..] {
@@ -724,7 +760,7 @@ where
                         else {
                             panic!()
                         };
-                        let predicate = predicate.as_integer()?;
+                        let predicate = predicate.to_integer(self.integer_bytes())?;
                         let remaining_then_length = then_length - (context.current_block.pc - start_pc);
 
                         if predicate > 0 {
@@ -759,7 +795,7 @@ where
                             panic!()
                         };
                         let name = context.namestring()?;
-                        let index = index.as_integer()?;
+                        let index = index.to_integer(self.integer_bytes())?;
                         let (offset, length) = match opcode {
                             Opcode::CreateBitField => (index, 1),
                             Opcode::CreateByteField => (index * 8, 8),
@@ -781,8 +817,8 @@ where
                             panic!()
                         };
                         let name = context.namestring()?;
-                        let bit_index = bit_index.as_integer()?;
-                        let num_bits = num_bits.as_integer()?;
+                        let bit_index = bit_index.to_integer(self.integer_bytes())?;
+                        let num_bits = num_bits.to_integer(self.integer_bytes())?;
 
                         self.namespace.lock().insert(
                             name.resolve(&context.current_scope)?,
@@ -821,31 +857,15 @@ where
                         context.contribute_arg(Argument::Object(result.wrap()));
                         context.retire_op(op);
                     }
-                    Opcode::DerefOf => {
-                        let [Argument::Object(object)] = &op.arguments[..] else { panic!() };
-                        let result = if object.typ() == ObjectType::Reference {
-                            object.clone().unwrap_reference()
-                        } else if object.typ() == ObjectType::String {
-                            let path = AmlName::from_str(&object.as_string().unwrap())?
-                                .resolve(&context.current_scope)?;
-                            self.namespace.lock().get(path)?.clone()
-                        } else {
-                            return Err(AmlError::ObjectNotOfExpectedType {
-                                expected: ObjectType::Reference,
-                                got: object.typ(),
-                            });
-                        };
-                        context.contribute_arg(Argument::Object(result));
-                        context.retire_op(op);
-                    }
+                    Opcode::DerefOf => self.do_deref_of(&mut context, op)?,
                     Opcode::Sleep => {
                         let [Argument::Object(msec)] = &op.arguments[..] else { panic!() };
-                        self.handler.sleep(msec.as_integer()?);
+                        self.handler.sleep(msec.to_integer(self.integer_bytes())?);
                         context.retire_op(op);
                     }
                     Opcode::Stall => {
                         let [Argument::Object(usec)] = &op.arguments[..] else { panic!() };
-                        self.handler.stall(usec.as_integer()?);
+                        self.handler.stall(usec.to_integer(self.integer_bytes())?);
                         context.retire_op(op);
                     }
                     Opcode::Acquire => {
@@ -908,7 +928,7 @@ where
 
                             let new_context =
                                 MethodContext::new_from_method(method.clone(), args, method_scope.clone())?;
-                            let old_context = mem::replace(&mut context, new_context);
+                            let old_context = mem::replace(context, new_context);
                             self.context_stack.lock().push(old_context);
                             context.retire_op(op);
                         } else if let Object::NativeMethod { ref f, .. } = **method {
@@ -923,7 +943,7 @@ where
                         let object = object.clone().unwrap_transparent_reference();
 
                         if let Some(last) = self.context_stack.lock().pop() {
-                            context = last;
+                            *context = last;
                             context.contribute_arg(Argument::Object(object.clone()));
                             context.retire_op(op);
                         } else {
@@ -976,7 +996,7 @@ where
                         else {
                             panic!()
                         };
-                        let bank_value = bank_value.as_integer()?;
+                        let bank_value = bank_value.to_integer(self.integer_bytes())?;
                         let field_flags = context.next()?;
 
                         let (region, bank) = {
@@ -996,7 +1016,7 @@ where
                          * false, skip over the rest of the loop, otherwise carry on.
                          */
                         let [Argument::Object(predicate)] = &op.arguments[..] else { panic!() };
-                        let predicate = predicate.as_integer()?;
+                        let predicate = predicate.to_integer(self.integer_bytes())?;
 
                         if predicate == 0 {
                             // Exit from the while loop by skipping out of the current block
@@ -1019,15 +1039,15 @@ where
                      * We've reached the end of the current block. What we should do about this
                      * depends on what type of block it was.
                      */
-                    match context.current_block.kind {
+                    match &context.current_block.kind {
                         BlockKind::Table => {
                             break Ok(Object::Uninitialized.wrap());
                         }
                         BlockKind::Method { method_scope } => {
-                            self.namespace.lock().remove_level(method_scope)?;
+                            self.namespace.lock().remove_level(method_scope.clone())?;
 
                             if let Some(prev_context) = self.context_stack.lock().pop() {
-                                context = prev_context;
+                                *context = prev_context;
                                 continue;
                             } else {
                                 /*
@@ -1038,6 +1058,7 @@ where
                             }
                         }
                         BlockKind::Scope { old_scope } => {
+                            let old_scope = old_scope.clone();
                             assert!(!context.block_stack.is_empty());
                             context.current_block = context.block_stack.pop().unwrap();
                             context.current_scope = old_scope;
@@ -1080,7 +1101,7 @@ where
                                         panic!()
                                     };
                                     let total_elements =
-                                        total_elements.clone().unwrap_transparent_reference().as_integer()?
+                                        total_elements.to_integer(self.integer_bytes())?
                                             as usize;
 
                                     // Update the expected number of arguments to terminate the in-flight op
@@ -1125,7 +1146,10 @@ where
                              * Go round again, and create a new in-flight op to have a look at the
                              * predicate.
                              */
+                            let start_pc = *start_pc;
                             context.current_block.pc = start_pc;
+                            context.instruction = Some(Opcode::While);
+                            context.instruction_offset = start_pc - 1;
                             context.start(OpInFlight::new(Opcode::While, &[ResolveBehaviour::TermArg]));
                             continue;
                         }
@@ -1790,8 +1814,11 @@ where
         let [Argument::Object(left), Argument::Object(right), target] = &op.arguments[0..3] else { panic!() };
         let target2 = if op.op == Opcode::Divide { Some(&op.arguments[3]) } else { None };
 
-        let left = left.clone().unwrap_transparent_reference().as_integer()?;
-        let right = right.clone().unwrap_transparent_reference().as_integer()?;
+        let left = left.to_integer(self.integer_bytes())?;
+        let right = right.to_integer(self.integer_bytes())?;
+        if matches!(op.op, Opcode::Divide | Opcode::Mod) && right == 0 {
+            return Err(AmlError::DivideByZero);
+        }
 
         let result = match op.op {
             Opcode::Add => left.wrapping_add(right),
@@ -1822,8 +1849,8 @@ where
     }
 
     fn do_unary_maths(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
-        let [Argument::Object(operand)] = &op.arguments[..] else { panic!() };
-        let operand = operand.clone().unwrap_transparent_reference().as_integer()?;
+        let [Argument::Object(operand), target] = &op.arguments[..] else { panic!() };
+        let operand = operand.to_integer(self.integer_bytes())?;
 
         let result = match op.op {
             Opcode::FindSetLeftBit => {
@@ -1835,9 +1862,9 @@ where
                      * by the DSDT revision.
                      */
                     if self.dsdt_revision >= 2 {
-                        (operand.leading_zeros() + 1) as u64
+                        (64 - operand.leading_zeros()) as u64
                     } else {
-                        ((operand as u32).leading_zeros() + 1) as u64
+                        (32 - (operand as u32).leading_zeros()) as u64
                     }
                 }
             }
@@ -1848,17 +1875,17 @@ where
                     (operand.trailing_zeros() + 1) as u64
                 }
             }
-            Opcode::Not => {
-                if operand == 0 {
-                    u64::MAX
-                } else {
-                    0
-                }
-            }
+            Opcode::Not => !operand,
             _ => panic!(),
         };
 
-        context.contribute_arg(Argument::Object(Object::Integer(result).wrap()));
+        let result = if self.dsdt_revision < 2 {
+            u64::from(result as u32)
+        } else {
+            result
+        };
+        let result = self.do_store(target, Object::Integer(result).wrap())?;
+        context.contribute_arg(Argument::Object(result));
         context.retire_op(op);
         Ok(())
     }
@@ -1866,7 +1893,7 @@ where
     fn do_logical_op(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
         if op.op == Opcode::LNot {
             let [Argument::Object(operand)] = &op.arguments[..] else { panic!() };
-            let operand = operand.clone().unwrap_transparent_reference().as_integer()?;
+            let operand = operand.to_integer(self.integer_bytes())?;
             let result = if operand == 0 { u64::MAX } else { 0 };
 
             context.contribute_arg(Argument::Object(Object::Integer(result).wrap()));
@@ -1878,33 +1905,39 @@ where
         let left = left.clone().unwrap_transparent_reference();
         let right = right.clone().unwrap_transparent_reference();
 
+        if matches!(op.op, Opcode::LAnd | Opcode::LOr) {
+            let left = left.to_integer(self.integer_bytes())?;
+            let right = right.to_integer(self.integer_bytes())?;
+            let result = if op.op == Opcode::LAnd {
+                left != 0 && right != 0
+            } else {
+                left != 0 || right != 0
+            };
+            context.contribute_arg(Argument::Object(Object::Integer(if result { u64::MAX } else { 0 }).wrap()));
+            context.retire_op(op);
+            return Ok(());
+        }
+
         // ACPI 19.6.70/71: compare the entire string/buffer, including length,
         // lexicographically as unsigned bytes. Truncating to a little-endian
         // integer both loses suffixes and reverses the ordering of prefixes.
-        // Boolean LAnd/LOr, unlike comparison operators, require integers.
+        // Convert Source2 to Source1's type before comparing (ACPI 19.3.5.4).
         let ordering = match *left {
             Object::Integer(left) => {
-                let right = right.as_integer()?;
-                if matches!(op.op, Opcode::LAnd | Opcode::LOr) {
-                    let result = if op.op == Opcode::LAnd {
-                        left != 0 && right != 0
-                    } else {
-                        left != 0 || right != 0
-                    };
-                    context.contribute_arg(Argument::Object(Object::Integer(if result { u64::MAX } else { 0 }).wrap()));
-                    context.retire_op(op);
-                    return Ok(());
-                }
+                let right = right.to_integer(self.integer_bytes())?;
                 left.cmp(&right)
             }
             Object::String(ref left) => {
-                left.as_bytes().cmp(right.as_string()?.as_bytes())
+                left.as_bytes().cmp(right.to_aml_string(self.integer_bytes())?.as_bytes())
             }
             Object::Buffer(ref left) => {
-                left.as_slice().cmp(right.as_buffer()?)
+                if let Object::Buffer(ref right) = *right {
+                    left.as_slice().cmp(right.as_slice())
+                } else {
+                    left.as_slice().cmp(&right.to_buffer(self.integer_bytes())?)
+                }
             }
             _ => {
-                *self.last_error_location.lock() = Some((context.current_scope.clone(), context.current_block.pc));
                 Err(AmlError::InvalidOperationOnObject { op: Operation::LogicalOp, typ: left.typ() })?
             }
         };
@@ -1972,8 +2005,15 @@ where
                  * The spec says this should respect the revision of the current definition block.
                  * Apparently, the NT interpreter always uses the first 8 bytes of the buffer.
                  */
+                if bytes.is_empty() {
+                    return Err(AmlError::InvalidOperationOnObject {
+                        op: Operation::ToInteger,
+                        typ: ObjectType::Buffer,
+                    });
+                }
                 let mut to_interpret = [0u8; 8];
-                (to_interpret[0..usize::min(bytes.len(), 8)]).copy_from_slice(bytes);
+                let length = bytes.len().min(8);
+                to_interpret[..length].copy_from_slice(&bytes[..length]);
                 Object::Integer(u64::from_le_bytes(to_interpret))
             }
             Object::String(ref value) => {
@@ -1996,7 +2036,7 @@ where
                     Object::Integer(parsed)
                 }
             }
-            _ => Err(AmlError::InvalidOperationOnObject { op: Operation::ToBuffer, typ: operand.typ() })?,
+            _ => Err(AmlError::InvalidOperationOnObject { op: Operation::ToInteger, typ: operand.typ() })?,
         }
         .wrap();
 
@@ -2010,7 +2050,7 @@ where
         let [Argument::Object(source), Argument::Object(length), target] = &op.arguments[..] else { panic!() };
         let source = source.clone().unwrap_transparent_reference();
         let source = source.as_buffer()?;
-        let length = length.clone().unwrap_transparent_reference().as_integer()? as usize;
+        let length = length.to_integer(self.integer_bytes())? as usize;
 
         let result = if source.is_empty() {
             Object::String(String::new())
@@ -2082,8 +2122,8 @@ where
             panic!()
         };
         let source = source.clone().unwrap_transparent_reference();
-        let index = index.clone().unwrap_transparent_reference().as_integer()? as usize;
-        let length = length.clone().unwrap_transparent_reference().as_integer()? as usize;
+        let index = index.to_integer(self.integer_bytes())? as usize;
+        let length = length.to_integer(self.integer_bytes())? as usize;
 
         let result = match *source {
             Object::String(ref string) => {
@@ -2182,7 +2222,7 @@ where
 
     fn do_from_bcd(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
         let [Argument::Object(value)] = &op.arguments[..] else { panic!() };
-        let mut value = value.clone().unwrap_transparent_reference().as_integer()?;
+        let mut value = value.to_integer(self.integer_bytes())?;
 
         let mut result = 0;
         let mut i = 1;
@@ -2199,7 +2239,7 @@ where
 
     fn do_to_bcd(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
         let [Argument::Object(value)] = &op.arguments[..] else { panic!() };
-        let mut value = value.clone().unwrap_transparent_reference().as_integer()?;
+        let mut value = value.to_integer(self.integer_bytes())?;
 
         let mut result = 0;
         let mut i = 0;
@@ -2230,12 +2270,62 @@ where
         Ok(())
     }
 
+    fn do_deref_of(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
+        let [Argument::Object(source)] = &op.arguments[..] else { panic!() };
+        let source = source.clone().unwrap_transparent_reference();
+
+        // typ() reports the referent's type; inspect the actual reference instead.
+        // Remove one explicit reference, preserving any further RefOf/Index value.
+        let value = match &*source {
+            Object::Reference { kind: ReferenceKind::RefOf, inner } => {
+                inner.clone().unwrap_transparent_reference()
+            }
+            Object::String(path) => {
+                let path = AmlName::from_str(path)?;
+                let (_, value) = self.namespace.lock().search(&path, &context.current_scope)?;
+                value.unwrap_transparent_reference()
+            }
+            _ => {
+                return Err(AmlError::ObjectNotOfExpectedType {
+                    expected: ObjectType::Reference,
+                    got: source.typ(),
+                });
+            }
+        };
+
+        let result = match &*value {
+            Object::FieldUnit(field) => self.do_field_read(field)?,
+            Object::BufferField { length, .. } => {
+                if *length <= self.integer_bytes() * 8 {
+                    let mut bytes = [0u8; 8];
+                    value.read_buffer_field(&mut bytes)?;
+                    Object::Integer(u64::from_le_bytes(bytes)).wrap()
+                } else {
+                    let mut bytes = vec![0; length.div_ceil(8)];
+                    value.read_buffer_field(&mut bytes)?;
+                    Object::Buffer(bytes).wrap()
+                }
+            }
+            Object::Uninitialized => {
+                return Err(AmlError::InvalidOperationOnObject {
+                    op: Operation::DerefOf,
+                    typ: ObjectType::Uninitialized,
+                });
+            }
+            _ => value,
+        };
+
+        context.contribute_arg(Argument::Object(result));
+        context.retire_op(op);
+        Ok(())
+    }
+
     fn do_index(&self, context: &mut MethodContext, op: OpInFlight) -> Result<(), AmlError> {
         let [Argument::Object(object), Argument::Object(index_value), target] = &op.arguments[..] else {
             panic!()
         };
         let object = object.clone().unwrap_transparent_reference();
-        let index_value = index_value.clone().unwrap_transparent_reference().as_integer()?;
+        let index_value = index_value.to_integer(self.integer_bytes())?;
 
         let result = match *object {
             Object::Buffer(ref buffer) => {
@@ -2313,7 +2403,7 @@ where
                     }
                     Object::FieldUnit(field) => {
                         // TODO: not sure if we should convert buffers to integers if needed here?
-                        *target = self.do_field_read(field)?.as_integer()?;
+                        *target = self.do_field_read(field)?.to_integer(self.integer_bytes())?;
                     }
                     _ => {
                         let as_integer = object.to_integer(if self.dsdt_revision >= 2 { 8 } else { 4 })?;
@@ -2327,7 +2417,15 @@ where
                     Object::Buffer(value) => {
                         unsafe { target.gain_mut(&token) }.write_buffer_field(value.as_slice(), &token)?;
                     }
-                    _ => panic!(),
+                    Object::String(value) => {
+                        unsafe { target.gain_mut(&token) }.write_buffer_field(value.as_bytes(), &token)?;
+                    }
+                    _ => {
+                        return Err(AmlError::InvalidOperationOnObject {
+                            op: Operation::WriteBufferField,
+                            typ: object.typ(),
+                        });
+                    }
                 },
                 Object::FieldUnit(field) => self.do_field_write(field, object)?,
                 Object::Reference { kind, inner } => {
@@ -2447,6 +2545,7 @@ where
         let value_bytes = match &*value {
             Object::Integer(value) => &value.to_le_bytes() as &[u8],
             Object::Buffer(bytes) => bytes,
+            Object::String(string) => string.as_bytes(),
             _ => Err(AmlError::ObjectNotOfExpectedType { expected: ObjectType::Integer, got: value.typ() })?,
         };
         let access_width_bits = field.flags.access_type_bytes()? * 8;
@@ -2679,6 +2778,8 @@ struct MethodContext {
     args: [WrappedObject; 8],
     locals: [WrappedObject; 8],
     current_scope: AmlName,
+    instruction: Option<Opcode>,
+    instruction_offset: usize,
 
     _method: Option<WrappedObject>,
 }
@@ -2744,6 +2845,7 @@ enum ResolveBehaviour {
 #[derive(Debug)]
 struct OpInFlight {
     op: Opcode,
+    offset: usize,
     expected_arguments: usize,
     arguments: Vec<Argument>,
     resolve_behaviour: &'static [ResolveBehaviour],
@@ -2764,7 +2866,7 @@ impl OpInFlight {
     /// Creates a new `OpInFlight`. The number of expected arguments is inferred from the number of
     /// `ResolveBehaviour`s passed.
     pub fn new(op: Opcode, resolve_behaviour: &'static [ResolveBehaviour]) -> OpInFlight {
-        OpInFlight { op, expected_arguments: resolve_behaviour.len(), arguments: Vec::new(), resolve_behaviour }
+        OpInFlight { op, offset: 0, expected_arguments: resolve_behaviour.len(), arguments: Vec::new(), resolve_behaviour }
     }
 
     /// Creates a new `OpInFlight` with the given number of expected arguments. This should be used
@@ -2775,7 +2877,7 @@ impl OpInFlight {
         expected_arguments: usize,
         resolve_behaviour: &'static [ResolveBehaviour],
     ) -> OpInFlight {
-        OpInFlight { op, expected_arguments, arguments: Vec::new(), resolve_behaviour }
+        OpInFlight { op, offset: 0, expected_arguments, arguments: Vec::new(), resolve_behaviour }
     }
 
     /// Creates a new `OpInFlight` with a number of arguments that have already been interpreted,
@@ -2786,7 +2888,7 @@ impl OpInFlight {
         more: usize,
         resolve_behaviour: &'static [ResolveBehaviour],
     ) -> OpInFlight {
-        OpInFlight { op, expected_arguments: arguments.len() + more, arguments, resolve_behaviour }
+        OpInFlight { op, offset: 0, expected_arguments: arguments.len() + more, arguments, resolve_behaviour }
     }
 
     /// Creates a new `OpInFlight` with a number of arguments that have already been interpreted,
@@ -2798,7 +2900,7 @@ impl OpInFlight {
         arguments: Vec<Argument>,
         resolve_behaviour: &'static [ResolveBehaviour],
     ) -> OpInFlight {
-        OpInFlight { op, expected_arguments: resolve_behaviour.len(), arguments, resolve_behaviour }
+        OpInFlight { op, offset: 0, expected_arguments: resolve_behaviour.len(), arguments, resolve_behaviour }
     }
 
     /// Get the desired `ResolveBehaviour` for the argument currently being interpreted
@@ -2823,6 +2925,8 @@ impl MethodContext {
             args: core::array::from_fn(|_| Object::Uninitialized.wrap()),
             locals: core::array::from_fn(|_| Object::Uninitialized.wrap()),
             current_scope: AmlName::root(),
+            instruction: None,
+            instruction_offset: 0,
             _method: None,
         }
     }
@@ -2851,6 +2955,8 @@ impl MethodContext {
                 args,
                 locals: core::array::from_fn(|_| Object::Uninitialized.wrap()),
                 current_scope: scope,
+                instruction: None,
+                instruction_offset: 0,
                 _method: Some(method.clone()),
             };
             Ok(context)
@@ -2875,7 +2981,8 @@ impl MethodContext {
     }
 
     /// Start a new `InFlightOp`.
-    fn start(&mut self, op: OpInFlight) {
+    fn start(&mut self, mut op: OpInFlight) {
+        op.offset = self.instruction_offset;
         trace!(
             "START OP: {:?}, args: {:?}, with {} more needed ({:?})",
             op.op,
@@ -2901,6 +3008,8 @@ impl MethodContext {
     }
 
     fn opcode(&mut self) -> Result<Opcode, AmlError> {
+        self.instruction = None;
+        self.instruction_offset = self.current_block.pc;
         let opcode: u16 = match self.next()? {
             0x5b => {
                 let ext = self.next()?;
@@ -2909,7 +3018,7 @@ impl MethodContext {
             other => other as u16,
         };
 
-        Ok(match opcode {
+        let decoded = match opcode {
             0x00 => Opcode::Zero,
             0x01 => Opcode::One,
             0x06 => Opcode::Alias,
@@ -3037,7 +3146,9 @@ impl MethodContext {
             0xff => Opcode::Ones,
 
             _ => Err(AmlError::IllegalOpcode(opcode))?,
-        })
+        };
+        self.instruction = Some(decoded);
+        Ok(decoded)
     }
 
     fn pkglength(&mut self) -> Result<usize, AmlError> {
@@ -3279,6 +3390,7 @@ enum Opcode {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Operation {
+    DerefOf,
     Mid,
     SizeOf,
     Acquire,
@@ -3307,6 +3419,7 @@ pub enum AmlError {
     RunOutOfStream,
     IllegalOpcode(u16),
     InvalidFieldFlags,
+    DivideByZero,
 
     InvalidName(Option<AmlName>),
 

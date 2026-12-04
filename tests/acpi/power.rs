@@ -20,6 +20,9 @@ mod routing_tests;
 mod references;
 
 #[cfg(test)]
+mod deref;
+
+#[cfg(test)]
 mod host {
     pub use super::tests::Mock as Host;
 }

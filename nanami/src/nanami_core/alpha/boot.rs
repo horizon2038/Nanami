@@ -1,6 +1,30 @@
 use super::*;
 
 impl Alpha {
+    /// Expand between requests, while there are no borrowed VM/ownership
+    /// records. Mapping metadata is allocated from the existing reserve.
+    pub(super) fn grow_heap(&mut self) -> Result<(), CapabilityError> {
+        let allocator = &crate::nanami_utils::heap::GLOBAL_ALLOCATOR;
+        let bytes = allocator.growth_bytes();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = align_up_checked(bytes, PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+        let start = self.heap_next_va;
+        let end = start.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
+        let space = self.processes.alpha_entry().address_space;
+        // Never reuse a range whose failed rollback could retain a leaf.
+        self.heap_next_va = end;
+        self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
+        // The complete range is now initialized, writable, and permanently
+        // owned. Never return its RAM to the process allocator after publishing.
+        if !unsafe { allocator.extend(start, bytes) } {
+            return Err(CapabilityError::Fatal);
+        }
+        crate::force_info!("[alpha.heap] expanded bytes={} va={:#x}", bytes, start);
+        Ok(())
+    }
+
     pub(super) fn prepare_alpha_heap(
         environment: &AlphaEnvironment,
         memory: &mut MemoryManager,

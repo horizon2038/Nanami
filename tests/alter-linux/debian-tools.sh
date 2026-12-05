@@ -8,6 +8,18 @@ if test "${1:-}" = --interactive-install; then
     fi
     exit "$status"
 fi
+if test "${1:-}" = --process-churn; then
+    set -eu
+    printf 'first\nsecond\n' > /tmp/nanami-pipe-input
+    iteration=0
+    while test "$iteration" -lt 600; do
+        test "$(cat /tmp/nanami-pipe-input | wc -l)" -eq 2
+        iteration=$((iteration + 1))
+    done
+    rm /tmp/nanami-pipe-input
+    printf 'DEBIAN-PIPE-CHURN-PASS iterations=%s\n' "$iteration"
+    exit 0
+fi
 exec > /tmp/debian-tools.log 2>&1
 set -eux
 # Exercise the raw Linux dirent64 ABI as well as GNU find's physical/logical

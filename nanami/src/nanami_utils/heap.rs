@@ -1,13 +1,19 @@
-//! Alpha's fixed mapped heap: recycle transient process/VM bookkeeping with TLSF.
+//! Alpha's mapped heap. Growth is supplied by Alpha between requests, never
+//! recursively from GlobalAlloc while its memory manager is being mutated.
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use rlsf::{Tlsf, GRANULARITY};
 
+const SECOND_LEVEL_CLASSES: usize = 32;
+
 struct HeapState {
-    allocator: Tlsf<'static, u32, u32, 32, 32>,
+    allocator: Tlsf<'static, u32, u32, 32, SECOND_LEVEL_CLASSES>,
     initialized: bool,
+    mapped: usize,
+    charged: usize,
+    largest: usize,
 }
 
 pub struct LockedHeapAllocator {
@@ -25,6 +31,9 @@ impl LockedHeapAllocator {
             state: UnsafeCell::new(HeapState {
                 allocator: Tlsf::new(),
                 initialized: false,
+                mapped: 0,
+                charged: 0,
+                largest: 0,
             }),
         }
     }
@@ -67,7 +76,50 @@ impl LockedHeapAllocator {
                 "Alpha heap region rejected"
             );
             state.initialized = true;
+            state.mapped = end - aligned;
         });
+    }
+
+    /// Add disjoint writable backing owned permanently by Alpha. This method
+    /// allocates nothing and never calls the physical memory manager.
+    pub unsafe fn extend(&self, start: usize, size: usize) -> bool {
+        if start == 0 || start % GRANULARITY != 0 || size < GRANULARITY * 2
+            || size % GRANULARITY != 0 || start.checked_add(size).is_none()
+        {
+            return false;
+        }
+        self.with_state(|state| {
+            if !state.initialized || state.mapped.checked_add(size).is_none() {
+                return false;
+            }
+            let region = NonNull::new_unchecked(ptr::slice_from_raw_parts_mut(start as *mut u8, size));
+            if state.allocator.insert_free_block_ptr(region).is_none() {
+                return false;
+            }
+            state.mapped += size;
+            true
+        })
+    }
+
+    /// Keep room for metadata growth and allocator overhead before entering a
+    /// request. This is a growth watermark, not a byte or process-count limit.
+    pub fn growth_bytes(&self) -> usize {
+        self.with_state(|state| {
+            let reserve = state.charged.max(state.largest.saturating_mul(2));
+            if state.mapped.saturating_sub(state.charged) >= reserve {
+                return 0;
+            }
+            let bytes = reserve.max(8 * 1024 * 1024);
+            // TLSF rounds the allocation search up to a size class. A pool
+            // merely a few header bytes larger than the payload can still
+            // occupy the preceding class and be skipped by that search.
+            bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
+                .saturating_add(GRANULARITY * 2)
+        })
+    }
+
+    fn charge(layout: Layout) -> usize {
+        layout.size().saturating_add(layout.align()).saturating_add(GRANULARITY * 2)
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -84,17 +136,25 @@ unsafe impl GlobalAlloc for LockedHeapAllocator {
             if !state.initialized {
                 return ptr::null_mut();
             }
-            state
+            let pointer = state
                 .allocator
                 .allocate(layout)
-                .map_or(ptr::null_mut(), NonNull::as_ptr)
+                .map_or(ptr::null_mut(), NonNull::as_ptr);
+            if !pointer.is_null() {
+                state.charged += Self::charge(layout);
+                state.largest = state.largest.max(Self::charge(layout));
+            }
+            pointer
         })
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         if layout.size() != 0 {
             if let Some(pointer) = NonNull::new(pointer) {
-                self.with_state(|state| state.allocator.deallocate(pointer, layout.align()));
+                self.with_state(|state| {
+                    state.allocator.deallocate(pointer, layout.align());
+                    state.charged -= Self::charge(layout);
+                });
             }
         }
     }
@@ -111,10 +171,15 @@ unsafe impl GlobalAlloc for LockedHeapAllocator {
             return self.alloc(new_layout);
         };
         self.with_state(|state| {
-            state
+            let pointer = state
                 .allocator
                 .reallocate(pointer, new_layout)
-                .map_or(ptr::null_mut(), NonNull::as_ptr)
+                .map_or(ptr::null_mut(), NonNull::as_ptr);
+            if !pointer.is_null() {
+                state.charged = state.charged - Self::charge(layout) + Self::charge(new_layout);
+                state.largest = state.largest.max(Self::charge(new_layout));
+            }
+            pointer
         })
     }
 }

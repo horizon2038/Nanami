@@ -7,7 +7,7 @@ pub(super) struct PhysicalAllocations {
     active: Index<usize>,
     deferred: Index<usize>,
     references: ReferenceCounts,
-    nodes: Vec<Node>,
+    nodes: Nodes,
     free: Option<usize>,
     #[cfg(test)]
     range_visits: core::cell::Cell<usize>,
@@ -47,6 +47,67 @@ struct Node {
     // these bounds conservatively wide; backing replacement preserves VA.
     // Deferred-chain links need not preserve bounds and are never queried.
     pages: PageBounds,
+}
+
+// Indices stay stable without copying every live ownership record on growth.
+// A flat Vec doubled a 40-MiB allocation to 80 MiB while the old buffer was
+// still live. Chunks bound individual metadata allocations, not record count.
+const NODES_PER_CHUNK: usize = 256;
+
+#[derive(Default)]
+struct Nodes {
+    chunks: Vec<Vec<Node>>,
+    len: usize,
+}
+
+impl Nodes {
+    fn len(&self) -> usize { self.len }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize { self.chunks.len() * NODES_PER_CHUNK }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
+        let required = self.len.checked_add(additional).ok_or(())?;
+        let chunks = required.div_ceil(NODES_PER_CHUNK);
+        self.chunks.try_reserve(chunks.saturating_sub(self.chunks.len())).map_err(|_| ())?;
+        while self.chunks.len() < chunks {
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(NODES_PER_CHUNK).map_err(|_| ())?;
+            self.chunks.push(chunk);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, node: Node) {
+        self.try_reserve(1).expect("physical ownership metadata exhausted");
+        self.chunks[self.len / NODES_PER_CHUNK].push(node);
+        self.len += 1;
+    }
+
+    fn get(&self, index: usize) -> Option<&Node> {
+        if index >= self.len {
+            return None;
+        }
+        self.chunks[index / NODES_PER_CHUNK].get(index % NODES_PER_CHUNK)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Node> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+}
+
+impl core::ops::Index<usize> for Nodes {
+    type Output = Node;
+    fn index(&self, index: usize) -> &Node {
+        &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+    }
+}
+
+impl core::ops::IndexMut<usize> for Nodes {
+    fn index_mut(&mut self, index: usize) -> &mut Node {
+        &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+    }
 }
 
 /// Two conservative intervals retain a large gap between an application's
@@ -352,7 +413,7 @@ impl PhysicalAllocations {
     }
 
     fn push_node(
-        nodes: &mut Vec<Node>, free: &mut Option<usize>, state: AllocationState,
+        nodes: &mut Nodes, free: &mut Option<usize>, state: AllocationState,
         allocation: ProcessPhysicalAllocation, previous: Option<usize>,
     ) -> usize {
         let mut node = Node { allocation, next: Link::new(previous), pages: PageBounds::EMPTY };
@@ -861,6 +922,34 @@ impl<K: Key> Index<K> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn repeated_shared_process_retirement_reuses_all_ownership_storage() {
+        use super::*;
+        let mut allocations = PhysicalAllocations::default();
+        let pages = 512;
+        let page = |offset| ProcessPhysicalAllocation {
+            base_va: 0x10000000 + offset * 4096, start_slot: offset,
+            base_page: 0x10000 + offset, page_count: 1, owns_frame_cap: false,
+        };
+        allocations.insert_many(AllocationState::Active, 1, (0..pages).map(page));
+        let mut capacity = 0;
+        for pid in 2..=602 {
+            allocations.insert_many(AllocationState::Active, pid, (0..pages).map(page));
+            assert_eq!(allocations.nodes.len(), pages * 2);
+            if pid == 2 {
+                capacity = allocations.nodes.capacity();
+            }
+            assert_eq!(allocations.nodes.capacity(), capacity);
+            assert_eq!(allocations.count(page(0)), 2);
+            allocations.remove_pid(AllocationState::Active, pid, |_, last| assert!(!last));
+            assert_eq!(allocations.count(page(0)), 1);
+            assert!(allocations.active.get(pid).is_none());
+        }
+        allocations.remove_pid(AllocationState::Active, 1, |_, last| assert!(last));
+        assert_eq!(allocations.references.partitions.iter().map(|index| index.len).sum::<usize>(), 0);
+        assert_eq!(allocations.nodes.len(), pages * 2);
+    }
+
+    #[test]
     fn extent_split_matches_scalar_registration_with_reserved_metadata_and_recycled_nodes() {
         use super::*;
         use core::sync::atomic::Ordering::Relaxed;
@@ -900,7 +989,7 @@ mod tests {
                 assert_eq!(a.active.slots,old.active.slots); assert_eq!(a.deferred.slots,old.deferred.slots);
                 assert_eq!((a.active.len,a.deferred.len,a.free),(old.active.len,old.deferred.len,old.free));
                 assert_eq!(a.nodes.len(),old.nodes.len());
-                for (a,b) in a.nodes.iter().zip(&old.nodes) {
+                for (a,b) in a.nodes.iter().zip(old.nodes.iter()) {
                     assert!(a.allocation==b.allocation); assert_eq!(a.next.get(),b.next.get());
                     assert_eq!([a.pages.low,a.pages.high,a.pages.upper_low,a.pages.upper_high],
                         [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);
@@ -1016,7 +1105,7 @@ mod tests {
             assert_eq!(a.active.slots,b.active.slots); assert_eq!(a.deferred.slots,b.deferred.slots);
             assert_eq!((a.active.len,a.deferred.len,a.free),(b.active.len,b.deferred.len,b.free));
             assert_eq!(a.nodes.len(),b.nodes.len());
-            for (a,b) in a.nodes.iter().zip(&b.nodes) {
+            for (a,b) in a.nodes.iter().zip(b.nodes.iter()) {
                 assert!(a.allocation==b.allocation); assert_eq!(a.next.get(),b.next.get());
                 assert_eq!([a.pages.low,a.pages.high,a.pages.upper_low,a.pages.upper_high],
                     [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);
@@ -1070,7 +1159,7 @@ mod tests {
             assert_eq!(a.active.slots,b.active.slots); assert_eq!(a.deferred.slots,b.deferred.slots);
             assert_eq!((a.active.len,a.deferred.len,a.free),(b.active.len,b.deferred.len,b.free));
             assert_eq!(a.nodes.len(),b.nodes.len());
-            for (a,b) in a.nodes.iter().zip(&b.nodes) {
+            for (a,b) in a.nodes.iter().zip(b.nodes.iter()) {
                 assert!(a.allocation==b.allocation); assert_eq!(a.next.get(),b.next.get());
                 assert_eq!([a.pages.low,a.pages.high,a.pages.upper_low,a.pages.upper_high],
                     [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);

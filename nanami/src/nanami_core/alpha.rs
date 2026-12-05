@@ -140,8 +140,10 @@ const ALPHA_RUNTIME_STACK_NODE_RADIX: usize = 12;
 const ALPHA_RUNTIME_STACK_BASE: usize = 0x5000_0000;
 const ALPHA_RUNTIME_STACK_PAGES: usize = 1024;
 const ALPHA_HEAP_BASE: usize = 0x5800_0000;
-// Desktop processes also retain per-page ownership/reference metadata.
+// Initial backing only. Runtime metadata growth is mapped between requests.
 const ALPHA_HEAP_PAGES: usize = 128 * 1024 * 1024 / PAGE_SIZE;
+// Keep extensions outside the low stack/heap and process-transfer windows.
+const ALPHA_HEAP_EXTENSION_BASE: usize = 0x0000_2000_0000_0000;
 const PROCESS_DEVICE_SLOT_MIN: usize = 8;
 const PROCESS_DEVICE_SLOT_MAX: usize = (1 << PROCESS_ROOT_RADIX) - 1;
 const PROCESS_IRQ_NOTIFICATION_ALIAS_MIN: usize = 224;
@@ -199,6 +201,8 @@ pub struct Alpha {
     kernel_version: alloc::string::String,
     platform_rsdp_address: usize,
     runtime_stack_top: usize,
+    heap_next_va: usize,
+    heap_vm_space: crate::nanami_core::vm_space::VmSpace,
     copy_window: memory_copy::CopyWindow,
     initialization_window: memory_init::InitializationWindow,
     launch_capabilities: nanami_uapi::alpha::SelfCapabilities,
@@ -361,6 +365,8 @@ impl Alpha {
             kernel_version: version_info::kernel_version(&environment.platform.kernel),
             platform_rsdp_address: environment.platform.rsdp_address,
             runtime_stack_top: 0,
+            heap_next_va: ALPHA_HEAP_EXTENSION_BASE,
+            heap_vm_space: crate::nanami_core::vm_space::VmSpace::new(),
             copy_window: memory_copy::CopyWindow::new(),
             initialization_window: memory_init::InitializationWindow::new(),
             launch_capabilities: environment.capabilities,
@@ -515,6 +521,9 @@ impl Alpha {
         };
 
         loop {
+            if let Err(error) = self.grow_heap() {
+                error!("[alpha.heap] expansion failed: {:?}", error);
+            }
             let pending_reply = match event {
                 CommunicationEvent::KernelFault(fault) => {
                     match self.handle_kernel_fault_event(fault) {

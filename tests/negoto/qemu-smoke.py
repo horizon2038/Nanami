@@ -42,6 +42,8 @@ parser.add_argument("--net", choices=["none", "user"],
                     help="override networking when isolating normal-device regressions")
 parser.add_argument("--drop-tls-packet", action="store_true",
                     help="drop one apt HTTPS packet and require real TCP retransmission")
+parser.add_argument("--debian-process-churn", action="store_true",
+                    help="run 600 Debian pipelines before the terminal reinstall check")
 parser.add_argument("--tcg-threads", choices=["single", "multi"],
                     help="explicit TCG threading for emulator-mode comparisons; otherwise use QEMU's default")
 parser.add_argument("--app-launch-ready", choices=["viewable", "ping"], default="viewable",
@@ -71,6 +73,8 @@ profile.add_argument("--ram-sharing-reuse", action="store_true", help="check pri
 profile.add_argument("--ram-alias-retirement", action="store_true", help="check RAM reclamation when its final owner holds two aliases")
 profile.add_argument("--private-readonly-fork", action="store_true", help="verify real RO-fork RAM savings and privileged-write isolation")
 args = parser.parse_args()
+if args.debian_process_churn and not args.debian_desktop:
+    parser.error("--debian-process-churn requires --debian-desktop")
 if args.drop_tls_packet and (args.net != "user" or not args.debian_desktop):
     parser.error("--drop-tls-packet requires --net user --debian-desktop")
 if args.kms_network and args.net != "user" and not args.normal_devices:
@@ -424,6 +428,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             click_at(82 + width // 2, 110 + height // 2)
             keys[">"] = "shift-dot"
             command = "sh /usr/local/bin/nanami-debian-tools --interactive-install && echo terminal-input-ok > /tmp/debian-desktop-terminal-input-ok\n"
+            if args.debian_process_churn:
+                command = "sh /usr/local/bin/nanami-debian-tools --process-churn && " + command
             keys["&"] = "shift-7"
             for character in command:
                 send(f"sendkey {keys.get(character, character)} 40")

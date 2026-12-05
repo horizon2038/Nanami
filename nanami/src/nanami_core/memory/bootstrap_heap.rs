@@ -37,6 +37,48 @@ impl BootstrapHeapFrames {
 }
 
 impl MemoryManager {
+    /// Runtime heap leaves are permanent, unlike process mappings. Track only
+    /// their page tables; no per-page bootstrap AVL entry or fixed frame count
+    /// is required. Publish to TLSF only after every MAP and zeroing succeeds.
+    pub(crate) fn map_permanent_heap(
+        &mut self, space: CapabilityDescriptor, start: usize, bytes: usize,
+        vm: &mut impl VmTracker,
+    ) -> CapabilityResult {
+        if bytes == 0 || start % PAGE_SIZE != 0 || bytes % PAGE_SIZE != 0
+            || start.checked_add(bytes).is_none()
+        {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let base_page = self.allocate_physical_any(bytes)?;
+        let mut mapped = 0;
+        let result = (|| {
+            while mapped < bytes / PAGE_SIZE {
+                let va = start + mapped * PAGE_SIZE;
+                self.ensure_alpha_frame_at_physical_index(base_page + mapped)?;
+                let frame = self.physical_frame_descriptor_from_index(base_page + mapped)
+                    .ok_or(CapabilityError::InvalidArgument)?;
+                self.ensure_page_tables(space, va, vm)?;
+                // A failed MAP can have installed a leaf before reporting its
+                // error. Include the attempted page in acknowledged rollback.
+                mapped += 1;
+                arch::address_space::map(space, frame, va, Attribute::READ | Attribute::WRITE)?;
+                unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE); }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            // If any UNMAP fails, retain the complete backing reservation.
+            // Leaking on a fatal capability failure is safer than RAM reuse.
+            for offset in 0..mapped {
+                let frame = self.physical_frame_descriptor_from_index(base_page + offset)
+                    .ok_or(CapabilityError::Fatal)?;
+                arch::address_space::unmap(space, frame, start + offset * PAGE_SIZE)?;
+            }
+            self.free_physical(base_page * PAGE_SIZE, bytes)?;
+        }
+        result
+    }
+
     pub(crate) fn large_bootstrap_heap_eligible(address: usize, pages: usize) -> bool {
         pages.checked_mul(PAGE_SIZE).is_some_and(|bytes| {
             cfg!(target_arch = "x86_64") && bytes >= 1 << LARGE_BITS

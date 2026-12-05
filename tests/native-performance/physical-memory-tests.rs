@@ -892,6 +892,54 @@ struct HeapVm {
     frames: BTreeMap<usize,(usize,usize)>,
     ready: std::collections::BTreeSet<usize>,
 }
+
+#[test]
+fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_slots() {
+    let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    unsafe { region.write_bytes(0xa5, layout.size()); }
+    let (mut memory, _) = boot(30, true);
+    let before = memory.physical_memory_info().unwrap().free_pages;
+    let mut vm = HeapVm::default();
+    memory.map_permanent_heap(3000, region as usize, layout.size(), &mut vm).unwrap();
+    assert!(unsafe { core::slice::from_raw_parts(region, layout.size()) }.iter().all(|&byte| byte == 0));
+    assert!(vm.frames.is_empty());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - 3);
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.frame_maps.len(), 3);
+        assert!(fake.map_attributes.iter().filter(|&&rights| rights == 3).count() >= 3);
+    });
+    unsafe { std::alloc::dealloc(region, layout); }
+}
+
+#[test]
+fn permanent_heap_failed_map_rolls_back_attempted_leaf_or_retains_all_ram() {
+    let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    for after in [false, true] {
+        for fail_unmap in [false, true] {
+            let (mut memory, _) = boot(30, true);
+            let before = memory.physical_memory_info().unwrap().free_pages;
+            FAKE.with_borrow_mut(|fake| {
+                fake.fail_frame_map_at = Some((2, after));
+                fake.fail_unmap = fail_unmap;
+                fake.heap_events.clear();
+            });
+            assert!(memory.map_permanent_heap(3000, region as usize, layout.size(), &mut HeapVm::default()).is_err());
+            let retained = if fail_unmap { 3 } else { 0 };
+            assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - retained);
+            FAKE.with_borrow(|fake| {
+                // Even a reported pre-install failure must be acknowledged
+                // through UNMAP, not assumed absent by the memory owner.
+                let unmaps = fake.heap_events.iter().filter(|&&event| event == "unmap").count();
+                assert_eq!(unmaps, if fail_unmap { 1 } else { 2 });
+            });
+        }
+    }
+    unsafe { std::alloc::dealloc(region, layout); }
+}
 impl nanami_core::vm_space::VmTracker for HeapVm {
     fn page_tables_ready(&self, address: usize) -> bool { self.ready.contains(&(address>>21)) }
     fn record_frame(&mut self, address: usize, descriptor: usize) -> Result<(),()> {

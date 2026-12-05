@@ -73,6 +73,38 @@ fn alpha_realloc_preserves_data_and_failure_keeps_the_old_allocation_live() {
 }
 
 #[test]
+fn alpha_can_expand_past_bootstrap_heap_without_recursive_allocation() {
+    let bootstrap = Region::new(128 * 1024 * 1024);
+    let allocator = bootstrap.allocator();
+    let old = Layout::from_size_align(40 * 1024 * 1024, 16).unwrap();
+    let other = Layout::from_size_align(24 * 1024 * 1024, 16).unwrap();
+    unsafe {
+        let first = allocator.alloc(old);
+        let live = allocator.alloc(other);
+        assert!(!first.is_null() && !live.is_null());
+        first.write_bytes(0x39, old.size());
+        live.write_bytes(0xa5, other.size());
+        assert!(allocator.growth_bytes() >= 80 * 1024 * 1024);
+        // Use exactly the page-rounded production request, not an oversized
+        // test pool that could hide missing TLSF header/alignment headroom.
+        let extension = Region::new(allocator.growth_bytes().div_ceil(4096) * 4096);
+        assert!(allocator.extend(extension.pointer as usize, extension.layout.size()));
+        // Exactly the 83,886,080-byte growth from the reported panic.
+        let grown = allocator.realloc(first, old, 80 * 1024 * 1024);
+        assert!(!grown.is_null());
+        assert_eq!(*grown, 0x39);
+        assert_eq!(*grown.add(old.size() - 1), 0x39);
+        assert_eq!(*live.add(other.size() - 1), 0xa5);
+        allocator.dealloc(grown, Layout::from_size_align(80 * 1024 * 1024, 16).unwrap());
+        allocator.dealloc(live, other);
+        assert_eq!(allocator.growth_bytes(), 0);
+        assert!(!allocator.extend(0, 4096));
+        assert!(!allocator.extend(extension.pointer as usize + 1, 4096));
+        assert!(!allocator.extend(usize::MAX & !4095, 8192));
+    }
+}
+
+#[test]
 fn alpha_parallel_allocate_free_coalesces_without_overlapping_live_blocks() {
     let region = Region::new(1024 * 1024);
     let allocator = region.allocator();

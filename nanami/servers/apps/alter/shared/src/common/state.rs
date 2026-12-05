@@ -562,7 +562,8 @@ pub struct Runtime {
     pub exec_snapshot_buffer_size: Word,
     pub exec_stack_buffer: Word,
     pub exec_stack_buffer_size: Word,
-    pub image_cache: super::image_cache::ImageCache,
+    // Parsed metadata for all cache slots must not occupy the native stack.
+    pub image_cache: alloc::boxed::Box<super::image_cache::ImageCache>,
     pub readonly_mapping: core::cell::Cell<ReadonlyMapping>,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
@@ -656,7 +657,7 @@ impl Runtime {
             exec_snapshot_buffer_size: 0,
             exec_stack_buffer: 0,
             exec_stack_buffer_size: 0,
-            image_cache: super::image_cache::ImageCache::new(),
+            image_cache: alloc::boxed::Box::new(super::image_cache::ImageCache::new()),
             readonly_mapping: core::cell::Cell::new(ReadonlyMapping::EMPTY),
             trapped_faults: 0,
             trace_ever_enabled: false,

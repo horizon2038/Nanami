@@ -393,6 +393,10 @@ not imply metadata durability, a device FLUSH, or a mount-wide fsync per call.
 RAM files have no device writeback. Alpha, Alter, POSIX and ext2 must be updated
 together for the new user-level service requests; the Kernel ABI is unchanged.
 
+The supervisor's parsed executable cache is heap-owned. Runtime construction
+does not retain the cache's metadata table both in its return value and in its
+caller's bounded native stack frame.
+
 ### Process inspection
 
 The personality-owned `/proc` enumerates numeric thread-group directories from

@@ -5,8 +5,10 @@ pub(crate) const SLOT_SERVICE_PORT: Word = 20;
 pub(crate) const SLOT_VFS_SERVICE: Word = 23;
 pub(crate) const VFS_SHM_BYTES: Word = 0x10000;
 pub(crate) const MAX_SESSIONS: usize = 16;
-pub(crate) const MAX_FDS: usize = 32;
-pub(crate) const MAX_OPEN_FILES: usize = 128;
+// A personality server multiplexes many guest processes over one session.
+// These are provider-wide backing resources, not a guest's RLIMIT_NOFILE.
+pub(crate) const MAX_FDS: usize = 512;
+pub(crate) const MAX_OPEN_FILES: usize = 512;
 pub(crate) const MAX_ENV_VARS: usize = 16;
 pub(crate) const IMAGE_NAME_MAX: usize = 24;
 pub(crate) const PATH_MAX: usize = POSIX_PATH_MAX;
@@ -145,7 +147,8 @@ pub(crate) struct Runtime {
     pub(crate) vfs_provider_pid: Word,
     pub(crate) vfs_shm: Word,
     pub(crate) vfs_shm_size: Word,
-    pub(crate) sessions: [Session; MAX_SESSIONS],
+    // Keep the larger backing FD tables off the native service's stack.
+    pub(crate) sessions: alloc::vec::Vec<Session>,
     pub(crate) open_files: [OpenFile; MAX_OPEN_FILES],
     pub(crate) next_posix_pid: Word,
     pub(crate) cached_owner_pid: Word,

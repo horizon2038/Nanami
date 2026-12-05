@@ -47,6 +47,7 @@ struct Ext2Runtime {
     block_shm: Word,
     block_shm_size: Word,
     block_size: usize,
+    device_blocks_per_block: usize,
     block_count: usize,
     block_cache: block_cache::BlockCache,
     writeback: writeback::Writeback,
@@ -340,7 +341,7 @@ fn write_inode(
     });
     Ok(())
 }
-fn write_inode_existing_blocks(
+fn write_inode_accounted(
     _runtime: &mut Ext2Runtime,
     _inode_no: u32,
     _inode: Ext2Inode,
@@ -375,6 +376,7 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
         block_shm: scratch.as_mut_ptr() as usize,
         block_shm_size: window,
         block_size: BLOCK_SIZE,
+        device_blocks_per_block: 1,
         block_count: 1024,
         block_cache: block_cache::BlockCache::new(BLOCK_SIZE, cache_budget, window),
         writeback: writeback::Writeback::new(Some(SLOT_TIMER_SERVICE)),

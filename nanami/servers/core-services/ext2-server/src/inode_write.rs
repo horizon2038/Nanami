@@ -6,9 +6,9 @@ pub(super) fn write_inode(
     write(runtime, inode_no, inode, true)
 }
 
-/// Only for writes to existing blocks of an inode read from this runtime.
-/// The request must not have allocated, removed or replaced any block pointer.
-pub(super) fn write_inode_existing_blocks(
+/// The caller preserved i_blocks, or updated it as block pointers were added.
+/// Deallocation paths that do not account their changes still use write_inode.
+pub(super) fn write_inode_accounted(
     runtime: &mut Ext2Runtime, inode_no: u32, inode: Ext2Inode,
 ) -> Result<(), RequestError> {
     write(runtime, inode_no, inode, false)
@@ -45,6 +45,10 @@ fn write(
     w32_mem(p + 4, inode.size);
     w32_mem(p + 28, inode.sectors);
     w16_mem(p + 26, inode.links_count);
+    if inode.links_count != 0 {
+        // Reallocated inode records may still contain their former deletion time.
+        w32_mem(p + 20, 0);
+    }
     for i in 0..EXT2_INODE_BLOCK_POINTERS {
         w32_mem(p + 40 + i * 4, inode.block[i]);
     }

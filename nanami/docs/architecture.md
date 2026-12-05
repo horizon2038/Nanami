@@ -907,6 +907,12 @@ The rootfs image builder installs:
 
 The built-in ext2 writer supports multiple block groups and indirect blocks.
 It fails on insufficient capacity rather than silently omitting applications.
+The server charges each new payload or indirect-table block to `i_blocks`
+when its pointer is linked. Streaming writes publish that accounted value
+without walking the entire growing block tree on every append. Operations
+that remove pointers still recount before inode publication. Data-before-
+metadata writeback, inode-cache invalidation and storage error propagation
+apply to both publication paths.
 
 ## Network Stack
 
@@ -988,6 +994,14 @@ notifications.
 file descriptors, open-file descriptions, directories, terminal I/O,
 filesystem operations, memory operations, process launch, waiting, and socket
 plumbing over native services.
+
+Each POSIX session and the server-wide open-description pool allow 512 entries.
+Alter multiplexes its Linux tasks over one such session; the guest's per-task
+FD limit remains 256. Session descriptor tables are heap-backed, not placed on
+the native service stack. Ext2's 512 handles and grant-slot encoding match this
+capacity. Filesystem change watches are maintained by ext2 and delivered through
+a bounded shared queue plus notification, so native and foreign mutations share
+one source of events without periodic filesystem scans.
 
 Alter reuses this facade but owns ABI-specific structures and behavior. Linux
 and FreeBSD support remains partial; a dispatched syscall may intentionally

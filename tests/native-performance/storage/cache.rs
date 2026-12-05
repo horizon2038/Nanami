@@ -416,11 +416,11 @@ fn writeback_preserves_entire_staged_scratch_across_dirty_sizes_kinds_and_errors
                     1 => Err(RequestError::Protocol),
                     _ => Err(RequestError::Transport),
                 };
-                assert_eq!(cache.flush(1, &mut runtime.scratch[..]), expected);
+                assert_eq!(cache.flush(1, &mut runtime.scratch[..], 1), expected);
                 assert_eq!(&runtime.scratch[..], staged);
                 assert_eq!(cache.is_dirty(), failure != 0);
                 let events = FAKE.with(|f| f.borrow().events.clone());
-                assert_eq!(cache.flush(1, &mut runtime.scratch[..]), expected);
+                assert_eq!(cache.flush(1, &mut runtime.scratch[..], 1), expected);
                 assert_eq!(&runtime.scratch[..], staged);
                 FAKE.with(|f| assert_eq!(f.borrow().events, events));
                 for index in 0..count {

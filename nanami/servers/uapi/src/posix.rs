@@ -92,6 +92,8 @@ pub const POSIX_REQUEST_OPEN_ROOTED_GRANTED: Word = 0xa145;
 /// in the low type byte identifies success; old services may reject this entry
 /// before opening anything. Content writes/truncation through this FD fail.
 pub const POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED: Word = 0xa146;
+/// arg0: FD, arg1: offset, arg2: length, arg3: VFS_ALLOCATE_* flags.
+pub const POSIX_REQUEST_FALLOCATE: Word = 0xa147;
 pub const POSIX_FLOCK_SHARED: Word = 1;
 pub const POSIX_FLOCK_EXCLUSIVE: Word = 2;
 pub const POSIX_FLOCK_UNLOCK: Word = 8;
@@ -120,6 +122,8 @@ pub const POSIX_O_DIRECTORY: Word = 1 << 2;
 pub const POSIX_O_APPEND: Word = 1 << 3;
 pub const POSIX_O_NONBLOCK: Word = 1 << 4;
 pub const POSIX_O_SYNC: Word = 1 << 5;
+/// Access intent for VFS close notifications; existing access checks are unchanged.
+pub const POSIX_O_WRITABLE: Word = 1 << 6;
 
 pub const POSIX_SEEK_SET: Word = 0;
 pub const POSIX_SEEK_CUR: Word = 1;

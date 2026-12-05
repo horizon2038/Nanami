@@ -1,8 +1,10 @@
 //! Production block bitmap allocation/freeing for both ext2 group origins.
+extern crate self as nanami_client;
+mod vfs { pub use nanami_uapi::vfs::VFS_RESPONSE_NO_SPACE; }
 #[derive(Debug, PartialEq, Eq)]
 enum RequestError {
     InvalidArgument,
-    Unsupported,
+    Status(usize),
 }
 struct Superblock {
     first_data_block: u32,
@@ -89,7 +91,7 @@ fn allocation_and_free_are_inverses_at_both_group_boundaries() {
         assert_eq!(r.free, [0, 0]);
         assert_eq!(
             production::alloc_block(&mut r),
-            Err(RequestError::Unsupported)
+            Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE))
         );
         for block in allocated {
             production::free_block(&mut r, block).unwrap();

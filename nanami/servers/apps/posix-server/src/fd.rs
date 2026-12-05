@@ -24,7 +24,7 @@ pub(crate) fn alloc_open_file_and_fd(
         return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
     };
     runtime.open_files[open_index].status_flags =
-        status_flags & (POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC);
+        status_flags & (POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC | POSIX_O_WRITABLE);
     match alloc_fd(&mut runtime.sessions[session_index], open_index) {
         (nanami_runtime::OS_RESPONSE_OK, fd, detail) => {
             (nanami_runtime::OS_RESPONSE_OK, fd, detail)
@@ -139,7 +139,7 @@ pub(crate) fn handle_fcntl(runtime: &mut Runtime, request: ServiceRequest) -> (W
             }
             if request.arg1 == POSIX_F_SETFL {
                 runtime.open_files[open_index].status_flags =
-                    (runtime.open_files[open_index].status_flags & POSIX_O_SYNC)
+                    (runtime.open_files[open_index].status_flags & (POSIX_O_SYNC | POSIX_O_WRITABLE))
                         | (request.arg2 & (POSIX_O_APPEND | POSIX_O_NONBLOCK));
                 (nanami_runtime::OS_RESPONSE_OK, 0, 0)
             } else {

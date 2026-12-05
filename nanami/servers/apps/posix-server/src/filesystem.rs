@@ -73,6 +73,9 @@ pub(crate) fn handle_open(runtime: &mut Runtime, request: ServiceRequest) -> (Wo
     }
     write_vfs_path(runtime, VFS_PATH_OFFSET, &path[..len]);
     let mut flags = 0;
+    if request.arg2 & POSIX_O_WRITABLE != 0 {
+        flags |= nanami_client::vfs::VFS_OPEN_WRITABLE;
+    }
     if (request.arg2 & POSIX_O_CREAT) != 0 {
         flags |= nanami_client::vfs::VFS_OPEN_CREATE;
     }
@@ -228,7 +231,7 @@ pub(crate) fn handle_unlink(runtime: &mut Runtime, request: ServiceRequest) -> (
     write_vfs_path(runtime, VFS_PATH_OFFSET, &path[..len]);
     match nanami_client::vfs::vfs_stat(runtime.vfs_port, VFS_PATH_OFFSET as Word, len as Word) {
         Ok((_, _, kind)) if kind == nanami_client::vfs::VFS_FILE_TYPE_DIRECTORY => {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            return (nanami_client::vfs::VFS_RESPONSE_IS_DIRECTORY, 0, 0);
         }
         Ok(_) => {}
         Err(e) => return (map_request_error_to_status(e), 0, 0),
@@ -279,7 +282,7 @@ pub(crate) fn handle_rmdir(runtime: &mut Runtime, request: ServiceRequest) -> (W
     write_vfs_path(runtime, VFS_PATH_OFFSET, &path[..len]);
     match nanami_client::vfs::vfs_stat(runtime.vfs_port, VFS_PATH_OFFSET as Word, len as Word) {
         Ok((_, _, kind)) if kind == nanami_client::vfs::VFS_FILE_TYPE_DIRECTORY => {}
-        Ok(_) => return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0),
+        Ok(_) => return (nanami_client::vfs::VFS_RESPONSE_NOT_DIRECTORY, 0, 0),
         Err(e) => return (map_request_error_to_status(e), 0, 0),
     }
     match nanami_client::vfs::vfs_remove(runtime.vfs_port, VFS_PATH_OFFSET as Word, len as Word) {

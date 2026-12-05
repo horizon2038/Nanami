@@ -126,6 +126,10 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                         let node = resolved.node.ok_or(Error::Missing)?;
                         let inode = load_inode(runtime, node.inode)?;
                         let handle = alloc_handle(runtime, message.identifier, node.inode, inode);
+                        if let Some(handle) = handle {
+                            let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
+                            super::watch::opened(runtime, handle, resolved.parent, name, false);
+                        }
                         if granted {
                             if let Some(handle) = handle {
                                 grant = super::read_grants::issue(runtime, handle, message.identifier, delegate);
@@ -202,6 +206,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     request.target_offset, request.target_bytes)?;
                 let number = resolved.node.ok_or(Error::Missing)?.inode;
                 chmod_inode(runtime, number, mode)?;
+                let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
+                runtime.watches.emit(resolved.parent, nanami_client::vfs::watch::ATTRIB, 0, name);
                 Ok((0, 0))
             }
             VFS_PATH_SYMLINK => {
@@ -277,7 +283,9 @@ fn chmod_inode(runtime: &mut Ext2Runtime, number: u32, mode: Word) -> Result<(),
     inode.mode = (inode.mode & EXT2_S_IFMT) | mode as u16;
     // write_inode updates inode and open-handle caches and dirties the existing
     // writeback cache. Existing fsync/sync/periodic flush persists the metadata.
-    write_inode(runtime, number, inode).map_err(|_| Error::Io)
+    write_inode(runtime, number, inode).map_err(|_| Error::Io)?;
+    runtime.watches.emit(number, nanami_client::vfs::watch::ATTRIB, 0, &[]);
+    Ok(())
 }
 
 pub(super) fn handle_fchmod(
@@ -298,7 +306,7 @@ pub(super) fn handle_fchmod(
     }
 }
 
-fn error_code(error: Error) -> Word {
+pub(super) fn error_code(error: Error) -> Word {
     match error {
         Error::Invalid => VFS_PATH_ERROR_INVALID,
         Error::Missing => VFS_PATH_ERROR_MISSING,

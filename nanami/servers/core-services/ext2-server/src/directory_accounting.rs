@@ -26,7 +26,7 @@ pub(super) fn adjust_parent_links(
     delta: i16,
 ) -> Result<(), RequestError> {
     let inode = adjusted_parent(runtime, parent, delta)?;
-    write_inode_existing_blocks(runtime, parent, inode)
+    write_inode_accounted(runtime, parent, inode)
 }
 
 pub(super) fn move_parent(
@@ -40,8 +40,8 @@ pub(super) fn move_parent(
     // Validate both counters before modifying either parent.
     let old_inode = adjusted_parent(runtime, old, -1)?;
     let new_inode = adjusted_parent(runtime, new, 1)?;
-    write_inode_existing_blocks(runtime, old, old_inode)?;
-    write_inode_existing_blocks(runtime, new, new_inode)
+    write_inode_accounted(runtime, old, old_inode)?;
+    write_inode_accounted(runtime, new, new_inode)
 }
 
 pub(super) fn adjust_used_directories(

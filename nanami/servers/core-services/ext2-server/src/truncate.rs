@@ -1,6 +1,47 @@
 use super::*;
 use alloc::vec::Vec;
 
+pub(super) fn allocate_inode(
+    runtime: &mut Ext2Runtime,
+    inode_no: u32,
+    inode: &mut Ext2Inode,
+    offset: usize,
+    length: usize,
+    flags: Word,
+) -> Result<(), RequestError> {
+    use nanami_client::vfs::*;
+    if length == 0 || flags & !VFS_ALLOCATE_KEEP_SIZE != 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    let end = offset
+        .checked_add(length)
+        .filter(|end| {
+            *end <= u32::MAX as usize && *end <= runtime.block_size * max_file_blocks(runtime)
+        })
+        .ok_or(RequestError::Status(VFS_RESPONSE_FILE_TOO_LARGE))?;
+    let grow = flags & VFS_ALLOCATE_KEEP_SIZE == 0 && end > inode.size as usize;
+    if grow && runtime.mapped_pages.pins(inode_no) {
+        return Err(RequestError::Status(VFS_RESPONSE_MAPPING_BUSY));
+    }
+    if inode.block[EXT2_DOUBLE_INDIRECT_INDEX + 1] != 0 {
+        return Err(RequestError::Unsupported);
+    }
+    runtime.file_versions.invalidate(inode_no);
+    for logical in offset / runtime.block_size..end.div_ceil(runtime.block_size) {
+        if let Err(error) = ensure_data_block(runtime, inode, logical) {
+            // Reservations may be partial on failure. Retain initialized roots
+            // and their sector count on ENOSPC, without extending the file.
+            write_inode(runtime, inode_no, *inode)?;
+            return Err(error);
+        }
+    }
+    write_inode(runtime, inode_no, *inode)?;
+    if grow {
+        resize_inode(runtime, inode_no, inode, end)?;
+    }
+    Ok(())
+}
+
 pub(super) fn resize_inode(
     runtime: &mut Ext2Runtime,
     inode_no: u32,

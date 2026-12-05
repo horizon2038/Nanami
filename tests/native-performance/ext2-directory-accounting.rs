@@ -40,7 +40,7 @@ fn read_inode(r: &mut Ext2Runtime, number: u32) -> Result<Ext2Inode, RequestErro
         .copied()
         .ok_or(RequestError::InvalidArgument)
 }
-fn write_inode_existing_blocks(
+fn write_inode_accounted(
     r: &mut Ext2Runtime,
     number: u32,
     inode: Ext2Inode,

@@ -12,7 +12,7 @@ pub(super) fn check_request(
         }
         VFS_REQUEST_CREATE | VFS_REQUEST_MKDIR | VFS_REQUEST_WRITE
         | VFS_REQUEST_WRITE_DELEGATED | VFS_REQUEST_REMOVE | VFS_REQUEST_LINK
-        | VFS_REQUEST_RENAME | VFS_REQUEST_FTRUNCATE => true,
+        | VFS_REQUEST_RENAME | VFS_REQUEST_FTRUNCATE | VFS_REQUEST_FALLOCATE => true,
         _ => false,
     };
     if mutates {

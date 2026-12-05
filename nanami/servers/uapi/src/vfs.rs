@@ -1,4 +1,6 @@
 use crate::Word;
+#[path = "vfs/watch.rs"]
+pub mod watch;
 
 pub const VFS_REQUEST_CONTROL: Word = 0x9101;
 pub const VFS_REQUEST_OPEN: Word = 0x9102;
@@ -10,6 +12,9 @@ pub const VFS_REQUEST_FSTAT: Word = 0x9107;
 pub const VFS_REQUEST_CREATE: Word = 0x9108;
 pub const VFS_REQUEST_WRITE: Word = 0x9109;
 pub const VFS_REQUEST_REMOVE: Word = 0x910a;
+pub const VFS_RESPONSE_NOT_DIRECTORY: Word = 0x910a_0001;
+pub const VFS_RESPONSE_IS_DIRECTORY: Word = 0x910a_0002;
+pub const VFS_RESPONSE_NOT_EMPTY: Word = 0x910a_0003;
 pub const VFS_REQUEST_MKDIR: Word = 0x910b;
 pub const VFS_REQUEST_RENAME: Word = 0x910c;
 pub const VFS_REQUEST_OPEN_COMPOUND: Word = 0x910d;
@@ -59,6 +64,12 @@ pub const VFS_REQUEST_READ_CURSOR_GRANTED: Word = 0x9122;
 /// Saturating SET/CUR/END semantics match the existing POSIX service.
 pub const VFS_REQUEST_SEEK_CURSOR: Word = 0x9123;
 pub const VFS_REQUEST_SEEK_CURSOR_GRANTED: Word = 0x9124;
+/// arg0: owned writable handle, arg1: offset, arg2: length, arg3: flags.
+/// Reserve initialized storage, preserving existing data and the file cursor.
+pub const VFS_REQUEST_FALLOCATE: Word = 0x9128;
+pub const VFS_ALLOCATE_KEEP_SIZE: Word = 1;
+pub const VFS_RESPONSE_NO_SPACE: Word = 0x9128_0001;
+pub const VFS_RESPONSE_FILE_TOO_LARGE: Word = 0x9128_0002;
 pub const VFS_CURSOR_SEEK_SET: Word = 0;
 pub const VFS_CURSOR_SEEK_CUR: Word = 1;
 pub const VFS_CURSOR_SEEK_END: Word = 2;
@@ -181,6 +192,7 @@ pub const VFS_DEFAULT_SHM_BYTES: Word = 0x4000;
 pub const VFS_DELEGATE_ID_SHIFT: Word = 32;
 pub const VFS_DELEGATE_VALUE_MASK: Word = 0xffff_ffff;
 pub const VFS_OPEN_CREATE: Word = 1 << 0;
+pub const VFS_OPEN_WRITABLE: Word = 1 << 3;
 pub const VFS_OPEN_TRUNCATE: Word = 1 << 1;
 pub const VFS_OPEN_DIRECTORY: Word = 1 << 2;
 /// Creation-mode argument: zero preserves the native client's default mode.

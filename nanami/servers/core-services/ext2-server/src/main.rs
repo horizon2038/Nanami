@@ -14,7 +14,7 @@ use data_run::{get_data_block, get_data_run, get_read_data_run};
 mod sector_count;
 use sector_count::data_sectors;
 mod inode_write;
-use inode_write::{write_inode, write_inode_existing_blocks};
+use inode_write::{write_inode, write_inode_accounted};
 mod inode_read;
 use inode_read::read_inode;
 
@@ -22,6 +22,7 @@ mod block_io;
 use block_io::*;
 
 mod block_allocation;
+mod fallocate;
 use block_allocation::*;
 mod block_bitmap;
 use block_bitmap::{alloc_block, free_block};
@@ -50,6 +51,7 @@ mod truncate;
 mod mapped_pages;
 mod file_versions;
 mod inode_cache;
+mod watch;
 
 use core::cmp::min;
 use core::ptr;
@@ -68,8 +70,9 @@ const BLOCK_SHM_BYTES: Word = 0;
 const BLOCK_READ_RETRY_LIMIT: usize = 4;
 const MAX_SESSIONS: usize = 16;
 const MAX_DELEGATED_SESSIONS: usize = 16;
-const MAX_HANDLES: usize = 64;
+const MAX_HANDLES: usize = 512;
 const EXT2_MAGIC: u16 = 0xef53;
+const EXT2_SUPERBLOCK_OFFSET: usize = 1024;
 const EXT2_ROOT_INODE: u32 = 2;
 const EXT2_GOOD_OLD_FIRST_INO: usize = 11;
 const EXT2_S_IFDIR: u16 = 0x4000;
@@ -231,10 +234,12 @@ impl CachedInode {
 }
 
 struct Ext2Runtime {
+    watches: watch::State,
     block_port: Word,
     block_shm: Word,
     block_shm_size: Word,
     block_size: usize,
+    device_blocks_per_block: usize,
     block_count: usize,
     superblock: Ext2Superblock,
     groups: [Ext2GroupDescriptor; EXT2_MAX_BLOCK_GROUPS],
@@ -270,7 +275,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             .map_err(|e| log_error("[ext2-server] block shm attach failed: ", e))?;
     let (block_size, block_count) = nanami_client::block::block_device_info(block_port)
         .map_err(|e| log_error("[ext2-server] block info failed: ", e))?;
-    if block_size == 0 || block_size > block_shm_size || block_shm_size > EXT2_BLOCK_CACHE_BUDGET {
+    if block_size < 512 || !block_size.is_power_of_two()
+        || block_size > block_shm_size || block_shm_size > EXT2_BLOCK_CACHE_BUDGET
+    {
         return Err(log_error(
             "[ext2-server] invalid block geometry: ",
             RequestError::Protocol,
@@ -282,6 +289,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         block_shm,
         block_shm_size,
         block_size: block_size as usize,
+        device_blocks_per_block: 1,
         block_count: block_count as usize,
         superblock: Ext2Superblock {
             inodes_count: 0,
@@ -310,6 +318,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         resolved_paths: resolved_path::Cache::new(),
         mapped_pages: mapped_pages::Pages::new(),
         file_versions: file_versions::Versions::new(),
+        watches: watch::State::new(),
     };
     mount_ext2(&mut runtime).map_err(|e| log_error("[ext2-server] mount failed: ", e))?;
     writeback::initialize(&mut runtime)
@@ -426,6 +435,11 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 }
 
 fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
+    if matches!(request.code, nanami_client::vfs::watch::ATTACH
+        | nanami_client::vfs::watch::ADD | nanami_client::vfs::watch::REMOVE)
+    {
+        return watch::handle(runtime, request);
+    }
     if request.code == nanami_client::vfs::VFS_REQUEST_FCHMOD {
         return namespace::handle_fchmod(request, runtime);
     }
@@ -468,6 +482,7 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_LINK => handle_link(request, runtime),
         nanami_client::vfs::VFS_REQUEST_RENAME => handle_rename(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FTRUNCATE => handle_ftruncate(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_FALLOCATE => fallocate::handle(request, runtime),
         _ => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     }
 }
@@ -561,7 +576,10 @@ fn handle_open(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Wor
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
     match alloc_handle(runtime, request.identifier, inode_no, inode) {
-        Some(handle) => (nanami_runtime::OS_RESPONSE_OK, handle as Word, 0),
+        Some(handle) => {
+            watch::opened_path(runtime, handle, session, request.arg0, request.arg1, false);
+            (nanami_runtime::OS_RESPONSE_OK, handle as Word, 0)
+        }
         None => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     }
 }
@@ -569,6 +587,7 @@ fn handle_open(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Wor
 fn handle_open_compound(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     let flags = request.arg2;
     let supported_flags = nanami_client::vfs::VFS_OPEN_CREATE
+        | nanami_client::vfs::VFS_OPEN_WRITABLE
         | nanami_client::vfs::VFS_OPEN_TRUNCATE
         | nanami_client::vfs::VFS_OPEN_DIRECTORY;
     if (flags & !supported_flags) != 0 || !has_available_handle(runtime) {
@@ -626,6 +645,11 @@ fn handle_open_compound(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (
     }
     match alloc_handle(runtime, request.identifier, inode_no, inode) {
         Some(handle) => {
+            watch::opened_path(runtime, handle, session, path_offset, path_len,
+                flags & nanami_client::vfs::VFS_OPEN_WRITABLE != 0);
+            if flags & nanami_client::vfs::VFS_OPEN_TRUNCATE != 0 {
+                watch::file_event(runtime, handle, nanami_client::vfs::watch::MODIFY);
+            }
             let opened = ((inode_no as Word) << nanami_client::vfs::VFS_OPEN_INODE_SHIFT)
                 | (handle as Word & nanami_client::vfs::VFS_OPEN_HANDLE_MASK);
             (
@@ -706,12 +730,12 @@ fn handle_fstatfs(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     if runtime.handles.get(request.arg0).is_none_or(|handle| !handle.active || handle.owner_pid != request.identifier) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
-    if let Err(error) = read_block(runtime, 1) {
-        return (map_request_error_to_status(error), 0, 0);
-    }
+    let superblock = match read_superblock(runtime) {
+        Ok(address) => address,
+        Err(error) => return (map_request_error_to_status(error), 0, 0),
+    };
     // read_block consults the writeback cache: include unflushed allocations,
     // rather than returning stale counters from the mount-time superblock.
-    let superblock = runtime.block_shm;
     let stats = FilesystemStats {
         kind: 0xef53,
         block_size: runtime.block_size as u64,
@@ -858,9 +882,6 @@ fn handle_rename(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
     {
         return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
     }
-    if unsafe { lookup_in_directory(runtime, new_parent, new_name, new_name_len).is_some() } {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
-    }
     match rename_node(
         runtime,
         old_parent,
@@ -875,18 +896,29 @@ fn handle_rename(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
     }
 }
 
+fn read_superblock(runtime: &mut Ext2Runtime) -> Result<usize, RequestError> {
+    read_block(runtime, EXT2_SUPERBLOCK_OFFSET / runtime.block_size)?;
+    Ok(runtime.block_shm + EXT2_SUPERBLOCK_OFFSET % runtime.block_size)
+}
+
 fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
-    read_block(runtime, 1)?;
-    let p = runtime.block_shm as usize;
+    let p = read_superblock(runtime)?;
     let magic = r16(p + 56);
     if magic != EXT2_MAGIC {
         return Err(RequestError::Protocol);
     }
     let log_block_size = r32(p + 24) as usize;
-    let block_size = 1024usize << log_block_size;
-    if block_size != runtime.block_size {
+    if log_block_size > 2 {
         return Err(RequestError::Unsupported);
     }
+    let block_size = 1024usize << log_block_size;
+    if block_size < runtime.block_size
+        || block_size % runtime.block_size != 0
+        || block_size > runtime.block_shm_size
+    {
+        return Err(RequestError::Unsupported);
+    }
+    let device_blocks_per_block = block_size / runtime.block_size;
     let inodes_count = r32(p + 0);
     let blocks_count = r32(p + 4);
     let first_data_block = r32(p + 20);
@@ -895,7 +927,7 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     if blocks_per_group == 0
         || inodes_per_group == 0
         || first_data_block >= blocks_count
-        || blocks_count as usize > runtime.block_count
+        || blocks_count as usize > runtime.block_count / device_blocks_per_block
         || first_data_block != u32::from(block_size == 1024)
     {
         return Err(RequestError::Protocol);
@@ -915,6 +947,13 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     if runtime.superblock.inode_size == 0 {
         runtime.superblock.inode_size = 128;
     }
+    if runtime.block_size != block_size {
+        runtime.block_cache = block_cache::BlockCache::new(
+            block_size, EXT2_BLOCK_CACHE_BUDGET, runtime.block_shm_size,
+        );
+    }
+    runtime.block_size = block_size;
+    runtime.device_blocks_per_block = device_blocks_per_block;
     runtime.block_count = blocks_count as usize;
     let gd_block = if block_size == 1024 { 2 } else { 1 };
     read_block(runtime, gd_block)?;
@@ -1119,6 +1158,9 @@ fn create_node(
         directory_accounting::adjust_used_directories(runtime, inode_no, 1)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     }
+    runtime.watches.emit(parent_inode,
+        nanami_client::vfs::watch::CREATE | if is_directory { nanami_client::vfs::watch::ISDIR } else { 0 },
+        0, unsafe { core::slice::from_raw_parts(name, name_len) });
     Ok(inode_no)
 }
 
@@ -1130,10 +1172,10 @@ fn remove_node(
 ) -> Result<(), Word> {
     let (inode_no, block, offset) = find_directory_entry(runtime, parent_inode, name, name_len)
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
-    let mut inode = read_inode(runtime, inode_no)
-        .map_err(|_| nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
+    let inode = read_inode(runtime, inode_no)
+        .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     if (inode.mode & EXT2_S_IFMT) == EXT2_S_IFDIR && !is_directory_empty(runtime, inode)? {
-        return Err(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
+        return Err(nanami_client::vfs::VFS_RESPONSE_NOT_EMPTY);
     }
     read_block(runtime, block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     w32_mem(runtime.block_shm as usize + offset, 0);
@@ -1142,11 +1184,25 @@ fn remove_node(
         invalidate_cached_dentry(runtime, parent_inode, name, name_len);
         store_cached_dentry(runtime, parent_inode, name, name_len, None);
     }
-    let pinned = runtime
+    runtime.watches.emit(parent_inode,
+        nanami_client::vfs::watch::DELETE | if inode.mode & EXT2_S_IFMT == EXT2_S_IFDIR { nanami_client::vfs::watch::ISDIR } else { 0 },
+        0, unsafe { core::slice::from_raw_parts(name, name_len) });
+    runtime.watches.unlink(parent_inode, unsafe { core::slice::from_raw_parts(name, name_len) });
+    release_directory_link(runtime, parent_inode, inode_no, inode)
+}
+
+fn release_directory_link(
+    runtime: &mut Ext2Runtime,
+    parent_inode: u32,
+    inode_no: u32,
+    mut inode: Ext2Inode,
+) -> Result<(), Word> {
+    let pinned = runtime.mapped_pages.pins(inode_no) || runtime
         .handles
         .iter()
         .any(|handle| (handle.active || handle.close_pending) && handle.inode == inode_no);
     let directory = (inode.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    let removed = directory || inode.links_count <= 1;
     if directory {
         directory_accounting::adjust_parent_links(runtime, parent_inode, -1)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
@@ -1164,6 +1220,9 @@ fn remove_node(
         invalidate_cached_inode(runtime, inode_no);
         invalidate_cached_dentries_for_inode(runtime, inode_no);
     }
+    runtime.watches.emit(inode_no,
+        if removed && !pinned { nanami_client::vfs::watch::DELETE_SELF } else { nanami_client::vfs::watch::ATTRIB },
+        0, &[]);
     Ok(())
 }
 
@@ -1185,6 +1244,7 @@ fn release_unlinked_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<()
         free_inode(runtime, inode_no as usize)?;
         invalidate_cached_inode(runtime, inode_no);
         invalidate_cached_dentries_for_inode(runtime, inode_no);
+        runtime.watches.emit(inode_no, nanami_client::vfs::watch::DELETE_SELF, 0, &[]);
     }
     Ok(())
 }
@@ -1222,6 +1282,9 @@ fn link_node(
         let _ = write_inode(runtime, inode_no, inode);
         return Err(status);
     }
+    runtime.watches.emit(inode_no, nanami_client::vfs::watch::ATTRIB, 0, &[]);
+    runtime.watches.emit(new_parent, nanami_client::vfs::watch::CREATE, 0,
+        unsafe { core::slice::from_raw_parts(new_name, new_name_len) });
     Ok(())
 }
 
@@ -1238,19 +1301,44 @@ fn rename_node(
         find_directory_entry(runtime, old_parent, old_name, old_name_len)
             .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
     let inode = read_inode(runtime, inode_no)
-        .map_err(|_| nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
+        .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     let file_type = ext2_file_type(inode.mode);
     if file_type == EXT2_FT_DIR && is_directory_ancestor(runtime, inode_no, new_parent)? {
         return Err(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    insert_directory_entry(
-        runtime,
-        new_parent,
-        inode_no,
-        new_name,
-        new_name_len,
-        file_type,
-    )?;
+    let replaced = if let Some((target, block, offset)) =
+        find_directory_entry(runtime, new_parent, new_name, new_name_len)
+    {
+        if target == inode_no {
+            return Ok(()); // Two hard links to the same inode: no change.
+        }
+        let target_inode = read_inode(runtime, target)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        let target_is_directory = target_inode.mode & EXT2_S_IFMT == EXT2_S_IFDIR;
+        if target_is_directory && file_type != EXT2_FT_DIR {
+            return Err(nanami_client::vfs::VFS_RESPONSE_IS_DIRECTORY);
+        }
+        if !target_is_directory && file_type == EXT2_FT_DIR {
+            return Err(nanami_client::vfs::VFS_RESPONSE_NOT_DIRECTORY);
+        }
+        if target_is_directory && !is_directory_empty(runtime, target_inode)? {
+            return Err(nanami_client::vfs::VFS_RESPONSE_NOT_EMPTY);
+        }
+        // Replace the existing name in place; never unlink it first and then
+        // risk losing it because allocating a new directory entry failed.
+        read_block(runtime, block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        w32_mem(runtime.block_shm + offset, inode_no);
+        unsafe { *((runtime.block_shm + offset + 7) as *mut u8) = file_type; }
+        write_block(runtime, block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        unsafe {
+            invalidate_cached_dentry(runtime, new_parent, new_name, new_name_len);
+            store_cached_dentry(runtime, new_parent, new_name, new_name_len, Some(inode_no));
+        }
+        Some((target, target_inode))
+    } else {
+        insert_directory_entry(runtime, new_parent, inode_no, new_name, new_name_len, file_type)?;
+        None
+    };
     read_block(runtime, old_block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     w32_mem(runtime.block_shm as usize + old_offset, 0);
     write_block(runtime, old_block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
@@ -1263,6 +1351,18 @@ fn rename_node(
         directory_accounting::move_parent(runtime, old_parent, new_parent)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     }
+    if let Some((target, target_inode)) = replaced {
+        release_directory_link(runtime, new_parent, target, target_inode)?;
+    }
+    let cookie = runtime.watches.next_move();
+    runtime.watches.moved(old_parent, unsafe { core::slice::from_raw_parts(old_name, old_name_len) },
+        new_parent, unsafe { core::slice::from_raw_parts(new_name, new_name_len) });
+    let is_dir = if file_type == EXT2_FT_DIR { nanami_client::vfs::watch::ISDIR } else { 0 };
+    runtime.watches.emit(old_parent, nanami_client::vfs::watch::MOVED_FROM | is_dir, cookie,
+        unsafe { core::slice::from_raw_parts(old_name, old_name_len) });
+    runtime.watches.emit(new_parent, nanami_client::vfs::watch::MOVED_TO | is_dir, cookie,
+        unsafe { core::slice::from_raw_parts(new_name, new_name_len) });
+    runtime.watches.emit(inode_no, nanami_client::vfs::watch::MOVE_SELF | is_dir, 0, &[]);
     Ok(())
 }
 
@@ -1700,10 +1800,9 @@ fn adjust_free_count(
     } else {
         (12usize, 12usize)
     };
-    read_block(runtime, 1)?;
-    let super_addr = runtime.block_shm as usize + super_offset;
+    let super_addr = read_superblock(runtime)? + super_offset;
     w32_mem(super_addr, add_signed_u32(r32(super_addr), delta));
-    write_block(runtime, 1)?;
+    write_block(runtime, EXT2_SUPERBLOCK_OFFSET / runtime.block_size)?;
 
     let gd_block = if runtime.block_size == 1024 { 2 } else { 1 };
     read_block(runtime, gd_block)?;

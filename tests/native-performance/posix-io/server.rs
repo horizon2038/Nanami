@@ -174,6 +174,46 @@ fn truncate_rejects_invalid_fds_and_nonfiles_and_reports_backend_error() {
     assert_eq!(runtime.open_files[0].offset, 123);
 }
 
+#[test]
+fn allocation_checks_write_intent_keeps_dup_cursor_and_preserves_storage_errors() {
+    let mut runtime = runtime();
+    let mut request = request(POSIX_REQUEST_FALLOCATE, 4, 8192, 4096);
+    request.arg3 = vfs::VFS_ALLOCATE_KEEP_SIZE;
+    assert_eq!(truncate::handle_fallocate(&mut runtime, request).0, OS_RESPONSE_PERMISSION_DENIED);
+    BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
+    runtime.open_files[0].status_flags = POSIX_O_WRITABLE | POSIX_O_SYNC;
+    assert_eq!(truncate::handle_fallocate(&mut runtime, request).0, OS_RESPONSE_OK);
+    assert_eq!(runtime.open_files[0].offset, 123);
+    BACKEND.with(|backend| {
+        let backend = backend.borrow();
+        assert_eq!(backend.calls[0].code, vfs::VFS_REQUEST_FALLOCATE);
+        assert_eq!(backend.calls[0].handle, 9);
+        assert_eq!(backend.calls.len(), 2);
+        assert_eq!(backend.calls[1].code, vfs::VFS_REQUEST_FSYNC);
+    });
+    BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE))));
+    assert_eq!(truncate::handle_fallocate(&mut runtime, request).0, vfs::VFS_RESPONSE_NO_SPACE);
+    assert_eq!(runtime.open_files[0].offset, 123);
+}
+
+#[test]
+fn open_and_fcntl_keep_write_intent_without_allowing_setfl_to_grant_it() {
+    let mut runtime = runtime();
+    let (status, descriptor, _) = fd::alloc_open_file_and_fd(
+        &mut runtime, 0, FdKind::Regular, 9, POSIX_O_WRITABLE,
+    );
+    assert_eq!(status, OS_RESPONSE_OK);
+    let index = runtime.sessions[0].fds[descriptor].open_file;
+    assert_eq!(runtime.open_files[index].status_flags, POSIX_O_WRITABLE);
+    let mut req = request(POSIX_REQUEST_FCNTL, descriptor, POSIX_F_SETFL, POSIX_O_NONBLOCK);
+    assert_eq!(fd::handle_fcntl(&mut runtime, req).0, OS_RESPONSE_OK);
+    assert_eq!(runtime.open_files[index].status_flags, POSIX_O_WRITABLE | POSIX_O_NONBLOCK);
+    runtime.open_files[index].status_flags = 0;
+    req.arg2 = POSIX_O_WRITABLE | POSIX_O_NONBLOCK;
+    assert_eq!(fd::handle_fcntl(&mut runtime, req).0, OS_RESPONSE_OK);
+    assert_eq!(runtime.open_files[index].status_flags, POSIX_O_NONBLOCK);
+}
+
 // Session lookup is outside the I/O handlers under test.
 mod process {
     use super::*;
@@ -281,7 +321,7 @@ fn runtime() -> Runtime {
         vfs_provider_pid: 42,
         vfs_shm: 0,
         vfs_shm_size: 0,
-        sessions: [Session::EMPTY; MAX_SESSIONS],
+        sessions: vec![Session::EMPTY; MAX_SESSIONS],
         open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
         next_posix_pid: 100,
         cached_owner_pid: 0,

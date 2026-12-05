@@ -16,7 +16,10 @@ pub(crate) fn handle_ftruncate(
         truncate::resize_inode(runtime, file.inode, &mut inode, request.arg1)
     });
     match result {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+        Ok(()) => {
+            super::watch::file_event(runtime, request.arg0, nanami_client::vfs::watch::MODIFY);
+            (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+        }
         Err(error) => (map_request_error_to_status(error), 0, 0),
     }
 }
@@ -190,6 +193,7 @@ pub(crate) fn handle_close(
         && runtime.handles[handle].owner_pid == request.identifier
     {
         let file = runtime.handles[handle];
+        super::watch::closed(runtime, handle);
         if matches!(
             file.mode & EXT2_S_IFMT,
             EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFSOCK
@@ -326,6 +330,9 @@ fn handle_write_from(
     ) {
         Ok(bytes) => {
             runtime.handles[handle].size = inode.size;
+            if bytes != 0 {
+                super::watch::file_event(runtime, handle, nanami_client::vfs::watch::MODIFY);
+            }
             (nanami_runtime::OS_RESPONSE_OK, bytes as Word, 0)
         }
         Err(status) => (status, 0, 0),

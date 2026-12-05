@@ -21,7 +21,7 @@ fn failed_writeback_keeps_readonly_opens_available_without_allowing_mutations() 
     }
     for code in [vfs::VFS_REQUEST_CREATE, vfs::VFS_REQUEST_MKDIR, vfs::VFS_REQUEST_WRITE,
         vfs::VFS_REQUEST_WRITE_DELEGATED, vfs::VFS_REQUEST_REMOVE, vfs::VFS_REQUEST_LINK,
-        vfs::VFS_REQUEST_RENAME, vfs::VFS_REQUEST_FTRUNCATE] {
+        vfs::VFS_REQUEST_RENAME, vfs::VFS_REQUEST_FTRUNCATE, vfs::VFS_REQUEST_FALLOCATE] {
         let request = ServiceRequest { identifier: 16, code, arg0: 0, arg2: 0 };
         assert_eq!(writeback::check_request(&r, request), Err(RequestError::Transport));
     }

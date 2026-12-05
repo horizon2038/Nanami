@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 
 use nanami_client::posix::*;
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
@@ -55,7 +56,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         vfs_provider_pid,
         vfs_shm,
         vfs_shm_size,
-        sessions: [Session::EMPTY; MAX_SESSIONS],
+        sessions: alloc::vec![Session::EMPTY; MAX_SESSIONS],
         open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
         next_posix_pid: 100,
         cached_owner_pid: 0,
@@ -140,6 +141,7 @@ fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction
         POSIX_REQUEST_CLOSE => handle_close(runtime, request),
         POSIX_REQUEST_FSYNC | POSIX_REQUEST_SYNC => sync::handle_sync(runtime, request),
         POSIX_REQUEST_FTRUNCATE => truncate::handle_ftruncate(runtime, request),
+        POSIX_REQUEST_FALLOCATE => truncate::handle_fallocate(runtime, request),
         POSIX_REQUEST_MAP_READ_PAGE | POSIX_REQUEST_UNMAP_READ_PAGE => mapping::handle(runtime, request),
         POSIX_REQUEST_DUP => handle_dup(runtime, request),
         POSIX_REQUEST_DUP2 => handle_dup2(runtime, request),

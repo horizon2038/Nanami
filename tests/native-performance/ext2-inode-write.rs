@@ -63,13 +63,14 @@ fn fixture() -> (Ext2Runtime, Ext2Inode) {
 fn existing_allocation_preserves_sectors_and_publishes_every_inode_field() {
     let (mut r, inode) = fixture();
     r.fail_count = true; // A count would fail; this path must never call it.
-    inode_write::write_inode_existing_blocks(&mut r, 26, inode).unwrap();
+    inode_write::write_inode_accounted(&mut r, 26, inode).unwrap();
     assert_eq!(r.recounts, 0);
     assert_eq!(r.reads, [201]); assert_eq!(r.writes, [201]);
     let start = 128;
     let mut expected = vec![0xaa; 1024];
     expected[start..start+2].copy_from_slice(&inode.mode.to_le_bytes());
     expected[start+4..start+8].copy_from_slice(&inode.size.to_le_bytes());
+    expected[start+20..start+24].fill(0);
     expected[start+26..start+28].copy_from_slice(&inode.links_count.to_le_bytes());
     expected[start+28..start+32].copy_from_slice(&inode.sectors.to_le_bytes());
     for (i, block) in inode.block.iter().enumerate() {
@@ -104,6 +105,16 @@ fn ordinary_inode_updates_still_recount_and_commit_the_normalized_count() {
     assert_eq!(r.cached, [(1, inode)]); assert_eq!(r.handles, r.cached);
     assert_eq!(&r.saved[28..32], &78u32.to_le_bytes());
 }
+
+#[test]
+fn publishing_a_live_inode_clears_a_previous_deletion_time() {
+    for links in [0, 1, 2] {
+        let (mut r, mut inode) = fixture();
+        inode.links_count = links;
+        inode_write::write_inode(&mut r, 1, inode).unwrap();
+        assert_eq!(&r.saved[20..24], if links == 0 { &[0xaa; 4] } else { &[0; 4] });
+    }
+}
 #[test]
 fn count_read_or_write_failure_invalidates_versions_without_committing_caches() {
     for stage in 0..3 {
@@ -116,7 +127,7 @@ fn count_read_or_write_failure_invalidates_versions_without_committing_caches() 
     }
     for fail_write in [false, true] {
         let (mut r, inode) = fixture(); r.fail_read = !fail_write; r.fail_write = fail_write;
-        assert_eq!(inode_write::write_inode_existing_blocks(&mut r, 1, inode), Err(RequestError::Io));
+        assert_eq!(inode_write::write_inode_accounted(&mut r, 1, inode), Err(RequestError::Io));
         assert_eq!(r.recounts, 0); assert_eq!(r.file_versions.invalidations, [1]);
         assert!(r.cached.is_empty() && r.handles.is_empty());
     }
@@ -128,7 +139,7 @@ fn existing_allocation_path_keeps_inode_and_group_bounds_checks() {
         let number = match case { 0 => 0, 1 => 33, _ => 17 };
         if case == 2 { r.superblock.inodes_per_group = 0; }
         if case == 3 { r.group_count = 1; }
-        assert_eq!(inode_write::write_inode_existing_blocks(&mut r, number, inode), Err(RequestError::InvalidArgument));
+        assert_eq!(inode_write::write_inode_accounted(&mut r, number, inode), Err(RequestError::InvalidArgument));
         assert_eq!(r.file_versions.invalidations, [number]);
         assert!(r.reads.is_empty() && r.writes.is_empty() && r.cached.is_empty());
     }

@@ -707,7 +707,7 @@ impl BlockCache {
         Some(slot)
     }
 
-    pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8]) -> Result<(), RequestError> {
+    pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
         self.check_writable()?;
         if !self.is_dirty() {
             return Ok(());
@@ -719,7 +719,7 @@ impl BlockCache {
         // blocks. The unused tail cannot be touched by either writeback pass.
         let bytes = self.dirty_count.min(scratch.len() / self.block_size) * self.block_size;
         self.scratch_backup[..bytes].copy_from_slice(&scratch[..bytes]);
-        let result = self.flush_dirty(port, scratch);
+        let result = self.flush_dirty(port, scratch, device_blocks_per_block);
         scratch[..bytes].copy_from_slice(&self.scratch_backup[..bytes]);
         match result {
             Ok(()) => {
@@ -733,7 +733,7 @@ impl BlockCache {
         result.map_err(|failure| failure.error)
     }
 
-    fn flush_dirty(&self, port: Word, scratch: &mut [u8]) -> Result<(), WritebackFailure> {
+    fn flush_dirty(&self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), WritebackFailure> {
         let max_blocks = scratch.len() / self.block_size;
         // Persist data before publishing metadata. This is ordered writeback,
         // not a journal: interrupted metadata updates can still require fsck.
@@ -746,7 +746,7 @@ impl BlockCache {
                     continue;
                 }
                 if count != 0 && (block != first + count || count == max_blocks) {
-                    self.write_run(port, first, count, kind)?;
+                    self.write_run(port, first, count, kind, device_blocks_per_block)?;
                     count = 0;
                 }
                 if count == 0 {
@@ -759,7 +759,7 @@ impl BlockCache {
                 wrote = true;
             }
             if count != 0 {
-                self.write_run(port, first, count, kind)?;
+                self.write_run(port, first, count, kind, device_blocks_per_block)?;
             }
             if wrote {
                 nanami_client::block::block_device_flush(port).map_err(|error| WritebackFailure {
@@ -775,9 +775,9 @@ impl BlockCache {
     }
 
     fn write_run(
-        &self, port: Word, block: usize, count: usize, kind: BlockKind,
+        &self, port: Word, block: usize, count: usize, kind: BlockKind, device_blocks_per_block: usize,
     ) -> Result<(), WritebackFailure> {
-        nanami_client::block::block_device_write(port, block, count, 0)
+        nanami_client::block::block_device_write(port, block * device_blocks_per_block, count * device_blocks_per_block, 0)
             .and_then(|written| {
                 if written == count * self.block_size {
                     Ok(())

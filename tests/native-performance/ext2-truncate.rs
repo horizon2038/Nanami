@@ -4,8 +4,12 @@ extern crate alloc;
 #[path = "../../nanami/servers/core-services/ext2-server/src/file_versions.rs"]
 mod file_versions;
 extern crate self as nanami_client;
+type Word = usize;
 mod vfs {
     pub const VFS_RESPONSE_MAPPING_BUSY: usize = 0x9118_0001;
+    pub const VFS_ALLOCATE_KEEP_SIZE: usize = 1;
+    pub const VFS_RESPONSE_NO_SPACE: usize = 0x9128_0001;
+    pub const VFS_RESPONSE_FILE_TOO_LARGE: usize = 0x9128_0002;
 }
 use std::{cmp::min, collections::BTreeSet, ptr};
 const EXT2_MAX_DIRECT_BLOCKS: usize = 12;
@@ -15,6 +19,7 @@ const BLOCK_SIZE: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestError {
     InvalidArgument,
+    Protocol,
     Transport,
     Unsupported,
     Status(usize),
@@ -22,6 +27,7 @@ enum RequestError {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Ext2Inode {
     size: u32,
+    sectors: u32,
     block: [u32; 15],
 }
 struct Ext2Runtime {
@@ -36,6 +42,7 @@ struct Ext2Runtime {
     inode_writes: usize,
     fail_inode: bool,
     fail_read: Option<usize>,
+    allocation_limit: usize,
 }
 struct MappedPages(bool);
 impl MappedPages {
@@ -45,6 +52,21 @@ impl MappedPages {
 }
 #[path = "../../nanami/servers/core-services/ext2-server/src/truncate.rs"]
 mod production;
+#[path = "../../nanami/servers/core-services/ext2-server/src/block_allocation.rs"]
+mod block_allocation;
+use block_allocation::ensure_data_block;
+fn alloc_block(r: &mut Ext2Runtime) -> Result<usize, RequestError> {
+    if r.disk.len() >= r.allocation_limit {
+        return Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE));
+    }
+    let block = r.disk.len();
+    r.disk.push([0xcc; BLOCK_SIZE]);
+    Ok(block)
+}
+fn zero_block(r: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {
+    r.scratch.fill(0);
+    write_block(r, block)
+}
 fn indirect_entries_per_block(_: &Ext2Runtime) -> usize {
     BLOCK_SIZE / 4
 }
@@ -161,6 +183,7 @@ fn fixture(blocks: usize) -> (Ext2Runtime, Ext2Inode) {
         inode_writes: 0,
         fail_inode: false,
         fail_read: None,
+        allocation_limit: usize::MAX,
     };
     let mut inode = Ext2Inode {
         size: (blocks * BLOCK_SIZE) as u32,
@@ -249,6 +272,87 @@ fn shrinking_across_every_block_tree_boundary_frees_only_unreachable_blocks() {
             }
         }
     }
+}
+
+#[test]
+fn fallocate_reserves_real_zeroed_blocks_across_all_tree_boundaries_without_erasing_data() {
+    for keep_size in [0, vfs::VFS_ALLOCATE_KEEP_SIZE] {
+        let (mut r, mut inode) = fixture(1);
+        let original = inode.block[0] as usize;
+        // Stop inside a block, leaving a hole before the reserved region.
+        let start = 11 * BLOCK_SIZE + 3;
+        let end = 45 * BLOCK_SIZE - 7;
+        production::allocate_inode(&mut r, 7, &mut inode, start, end - start, keep_size).unwrap();
+        assert_eq!(inode.size as usize, if keep_size == 0 { end } else { BLOCK_SIZE });
+        assert_eq!(r.disk[original], [0x73; BLOCK_SIZE]);
+        for logical in 1..45 {
+            let block = get_data_block(&mut r, &inode, logical).unwrap();
+            if logical < 11 {
+                assert_eq!(block, 0);
+            } else {
+                assert_ne!(block, 0);
+                assert_eq!(r.disk[block as usize], [0; BLOCK_SIZE]);
+            }
+        }
+        assert_eq!(references(&r).len(), r.disk.len() - 1);
+        let count = r.disk.len();
+        production::allocate_inode(&mut r, 7, &mut inode, start, end - start, keep_size).unwrap();
+        assert_eq!(r.disk.len(), count, "already reserved blocks must not allocate again");
+        production::resize_inode(&mut r, 7, &mut inode, 0).unwrap();
+        assert_eq!(r.freed.len(), count - 1, "truncation frees reservations beyond EOF too");
+    }
+}
+
+#[test]
+fn fallocate_enospc_retains_only_reachable_initialized_allocations_and_old_size() {
+    for limit in 2..9 {
+        let (mut r, mut inode) = fixture(0);
+        r.allocation_limit = limit;
+        let result = production::allocate_inode(&mut r, 7, &mut inode, 28 * BLOCK_SIZE, 8 * BLOCK_SIZE, 0);
+        assert_eq!(result, Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE)));
+        assert_eq!(inode.size, 0);
+        assert_eq!(r.committed, inode);
+        assert_eq!(references(&r).len(), r.disk.len() - 1);
+        for logical in 28..36 {
+            let block = get_data_block(&mut r, &inode, logical).unwrap();
+            if block != 0 {
+                assert_eq!(r.disk[block as usize], [0; BLOCK_SIZE]);
+            }
+        }
+    }
+}
+
+#[test]
+fn fallocate_rejects_invalid_ranges_and_pinned_growth_before_allocating() {
+    let (mut r, mut inode) = fixture(1);
+    let before = r.disk.len();
+    for (offset, length, flags, error) in [
+        (0, 0, 0, RequestError::InvalidArgument),
+        (0, 1, 2, RequestError::InvalidArgument),
+        (usize::MAX, 1, 0, RequestError::Status(vfs::VFS_RESPONSE_FILE_TOO_LARGE)),
+        (BLOCK_SIZE * 300, 1, 0, RequestError::Status(vfs::VFS_RESPONSE_FILE_TOO_LARGE)),
+    ] {
+        assert_eq!(production::allocate_inode(&mut r, 7, &mut inode, offset, length, flags), Err(error));
+        assert_eq!(r.disk.len(), before);
+    }
+    r.mapped_pages.0 = true;
+    assert_eq!(production::allocate_inode(&mut r, 7, &mut inode, BLOCK_SIZE, 1, 0),
+        Err(RequestError::Status(vfs::VFS_RESPONSE_MAPPING_BUSY)));
+    assert_eq!(r.disk.len(), before);
+    production::allocate_inode(&mut r, 7, &mut inode, BLOCK_SIZE, 1, vfs::VFS_ALLOCATE_KEEP_SIZE).unwrap();
+    assert_eq!(inode.size as usize, BLOCK_SIZE);
+}
+
+#[test]
+fn fallocate_growing_from_a_partial_block_preserves_prefix_and_zeroes_new_bytes() {
+    let (mut r, mut inode) = fixture(1);
+    inode.size = 5;
+    r.committed = inode;
+    production::allocate_inode(&mut r, 7, &mut inode, 0, 100, 0).unwrap();
+    let block = inode.block[0] as usize;
+    assert_eq!(&r.disk[block][..5], &[0x73; 5]);
+    assert!(r.disk[block][5..].iter().all(|byte| *byte == 0));
+    assert_eq!(inode.size, 100);
 }
 #[test]
 fn shrink_then_grow_preserves_prefix_zeroes_tail_and_keeps_holes_sparse() {

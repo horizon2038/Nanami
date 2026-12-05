@@ -191,8 +191,12 @@ fn read_blocks_uncached(
             );
         }
         let before = nanami_runtime::diagnostics::stamp();
-        let result =
-            nanami_client::block::block_device_read(runtime.block_port, block, count, offset);
+        let result = nanami_client::block::block_device_read(
+            runtime.block_port,
+            block * runtime.device_blocks_per_block,
+            count * runtime.device_blocks_per_block,
+            offset,
+        );
         nanami_runtime::diagnostics::rpc(
             nanami_runtime::diagnostics::RpcStage::VfsUsb,
             before,
@@ -288,5 +292,5 @@ pub(super) fn flush_blocks(runtime: &mut Ext2Runtime) -> Result<(), RequestError
     let scratch = unsafe {
         core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
     };
-    runtime.block_cache.flush(runtime.block_port, scratch)
+    runtime.block_cache.flush(runtime.block_port, scratch, runtime.device_blocks_per_block)
 }

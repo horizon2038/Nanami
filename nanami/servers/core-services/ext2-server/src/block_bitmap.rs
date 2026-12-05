@@ -18,7 +18,7 @@ pub(super) fn alloc_block(runtime: &mut Ext2Runtime) -> Result<usize, RequestErr
         }
         group += 1;
     }
-    Err(RequestError::Unsupported)
+    Err(RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NO_SPACE))
 }
 
 pub(super) fn free_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {

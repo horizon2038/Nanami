@@ -1,5 +1,6 @@
 //! Run the production handlers/client helpers with only IPC and storage mocked.
 #![allow(dead_code)]
+extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
@@ -14,6 +15,7 @@ pub const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 pub const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 pub const OS_RESPONSE_ILLEGAL_OPERATION: Word = 4;
 pub const OS_RESPONSE_FATAL: Word = 5;
+pub const OS_RESPONSE_PERMISSION_DENIED: Word = nanami_uapi::os::OS_RESPONSE_PERMISSION_DENIED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
@@ -178,6 +180,7 @@ pub fn call_port(
         if matches!(
             code,
             vfs::VFS_REQUEST_CREATE | vfs::VFS_REQUEST_OPEN_COMPOUND | vfs::VFS_REQUEST_MKDIR
+            | vfs::VFS_REQUEST_FALLOCATE | posix::POSIX_REQUEST_FALLOCATE
         ) {
             5
         } else if code == vfs::VFS_REQUEST_CLOSE {

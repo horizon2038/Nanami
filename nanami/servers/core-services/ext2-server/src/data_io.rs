@@ -91,7 +91,6 @@ pub(super) fn write_file(
     }
     let mut copied = 0usize;
     let mut inode_dirty = false;
-    let mut allocation_changed = false;
     // Same-size writes need not write the inode. Invalidate before the first
     // possible data mutation, not only after successful metadata writeback.
     runtime.file_versions.invalidate(inode_no);
@@ -130,7 +129,6 @@ pub(super) fn write_file(
             })
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
             inode_dirty = true;
-            allocation_changed = true;
             unsafe {
                 runtime.mapped_pages.update(
                     inode_no,
@@ -176,13 +174,10 @@ pub(super) fn write_file(
         inode_dirty = true;
     }
     if inode_dirty {
-        if allocation_changed {
-            write_inode(runtime, inode_no, *inode)
-        } else {
-            // The inode came from read_inode and all payload blocks already
-            // existed. Its stored sector count remains valid as size grows.
-            write_inode_existing_blocks(runtime, inode_no, *inode)
-        }.map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        // Allocation accounts data and pointer-table blocks as they are linked.
+        // Rewalking the entire growing tree on every append is quadratic.
+        write_inode_accounted(runtime, inode_no, *inode)
+            .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     }
     Ok(copied)
 }

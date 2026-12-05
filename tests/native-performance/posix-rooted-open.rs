@@ -1,5 +1,6 @@
 //! Production POSIX namespace proxy, descriptor allocator and state; IPC mocked.
 #![allow(dead_code)]
+extern crate alloc;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 type Word = usize;
@@ -145,7 +146,7 @@ impl Fixture {
         });
         let mut runtime = Box::new(Runtime {
             vfs_port: 1, vfs_provider_pid: 42, vfs_shm: backend.as_mut_ptr() as Word, vfs_shm_size: backend.len(),
-            sessions: [Session::EMPTY; MAX_SESSIONS], open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
+            sessions: vec![Session::EMPTY; MAX_SESSIONS], open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
             next_posix_pid: 100, cached_owner_pid: 0, cached_session_index: INVALID_SESSION_INDEX,
         });
         runtime.sessions[0].active = true;

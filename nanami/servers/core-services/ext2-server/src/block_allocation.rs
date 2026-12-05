@@ -14,6 +14,7 @@ pub(super) fn ensure_data_block_with(
     logical_block: usize,
     initialize: impl FnOnce(&mut Ext2Runtime, usize) -> Result<(), RequestError>,
 ) -> Result<u32, RequestError> {
+    let sectors = (runtime.block_size / 512) as u32;
     // Initialize the cached block before publishing its pointer. Writeback
     // persists file data before the metadata that references it.
     if logical_block < EXT2_MAX_DIRECT_BLOCKS {
@@ -21,6 +22,7 @@ pub(super) fn ensure_data_block_with(
             let block = alloc_block(runtime)?;
             initialize(runtime, block)?;
             inode.block[logical_block] = block as u32;
+            inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
         }
         return Ok(inode.block[logical_block]);
     }
@@ -31,6 +33,7 @@ pub(super) fn ensure_data_block_with(
             let block = alloc_block(runtime)?;
             zero_block(runtime, block)?;
             inode.block[EXT2_SINGLE_INDIRECT_INDEX] = block as u32;
+            inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
         }
         let indirect_block = inode.block[EXT2_SINGLE_INDIRECT_INDEX] as usize;
         read_block(runtime, indirect_block)?;
@@ -43,6 +46,7 @@ pub(super) fn ensure_data_block_with(
             read_block(runtime, indirect_block)?;
             w32_mem(entry_addr, block);
             write_block(runtime, indirect_block)?;
+            inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
         }
         return Ok(block);
     }
@@ -55,6 +59,7 @@ pub(super) fn ensure_data_block_with(
         let block = alloc_block(runtime)?;
         zero_block(runtime, block)?;
         inode.block[EXT2_DOUBLE_INDIRECT_INDEX] = block as u32;
+        inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
     }
     let double_block = inode.block[EXT2_DOUBLE_INDIRECT_INDEX] as usize;
     let first_index = double_index / entries;
@@ -69,6 +74,7 @@ pub(super) fn ensure_data_block_with(
         read_block(runtime, double_block)?;
         w32_mem(first_entry_addr, indirect_block);
         write_block(runtime, double_block)?;
+        inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
     }
 
     let indirect_block = indirect_block as usize;
@@ -81,6 +87,7 @@ pub(super) fn ensure_data_block_with(
         read_block(runtime, indirect_block)?;
         w32_mem(entry_addr, block);
         write_block(runtime, indirect_block)?;
+        inode.sectors = inode.sectors.checked_add(sectors).ok_or(RequestError::Protocol)?;
     }
     Ok(block)
 }

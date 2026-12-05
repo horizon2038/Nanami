@@ -2,6 +2,11 @@ use super::*;
 use ipc::ServiceRequest;
 
 const EXT2_S_IFREG: u16 = 0x8000;
+const MAX_HANDLES: usize = 512;
+mod watch {
+    pub(super) fn file_event(_: &mut super::Ext2Runtime, _: usize, _: u32) {}
+    pub(super) fn closed(_: &mut super::Ext2Runtime, _: usize) {}
+}
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFSOCK: u16 = 0xc000;
 fn release_unlinked_inode(runtime: &mut Ext2Runtime, _: u32) -> Result<(), RequestError> {
@@ -58,7 +63,7 @@ impl MappedPages {
 }
 struct Ext2Runtime {
     next_read_grant: Word,
-    handles: [FileHandle; 2],
+    handles: [FileHandle; MAX_HANDLES],
     delegated_sessions: [DelegatedSession; 1],
     session: Option<ClientSession>,
     written: Vec<u8>,
@@ -211,18 +216,14 @@ fn read_directory(
 }
 
 fn runtime(input: &[u8]) -> Ext2Runtime {
+    let mut handles = [FileHandle::EMPTY; MAX_HANDLES];
+    handles[0] = FileHandle {
+        active: true, close_pending: false, owner_pid: 10, inode: 7, size: 0,
+        mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None,
+    };
     Ext2Runtime {
         next_read_grant: 1,
-        handles: [FileHandle {
-            active: true,
-            close_pending: false,
-            owner_pid: 10,
-            inode: 7,
-            size: 0,
-            mode: EXT2_S_IFREG,
-            read_grant: read_grants::Grant::EMPTY,
-            cursor: None,
-        }, FileHandle::EMPTY],
+        handles,
         delegated_sessions: [DelegatedSession {
             active: true,
             owner_pid: 10,
@@ -243,6 +244,18 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         snapshot_bytes: None,
         snapshot_reads: 0,
     }
+}
+
+#[test]
+fn grants_cover_high_handle_slots_without_aliasing_the_old_low_six_bits() {
+    let mut runtime = runtime(&[]);
+    runtime.handles[511] = runtime.handles[0];
+    let low = read_grants::issue(&mut runtime, 0, 10, 1);
+    let high = read_grants::issue(&mut runtime, 511, 10, 1);
+    assert_ne!(low, high);
+    assert_eq!(read_grants::resolve(&runtime, 16, low).unwrap().0, 0);
+    assert_eq!(read_grants::resolve(&runtime, 16, high).unwrap().0, 511);
+    assert!(read_grants::resolve(&runtime, 17, high).is_none());
 }
 
 #[test]

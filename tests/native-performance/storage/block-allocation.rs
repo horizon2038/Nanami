@@ -11,6 +11,7 @@ const EXT2_DOUBLE_INDIRECT_INDEX: usize = 13;
 #[derive(Default)]
 struct Ext2Inode {
     block: [u32; 15],
+    sectors: u32,
 }
 fn indirect_entries_per_block(runtime: &Ext2Runtime) -> usize {
     runtime.block_size / 4
@@ -69,12 +70,16 @@ fn initializes_once_before_mapping_and_does_not_touch_existing_data() {
         .unwrap();
         flush_blocks(&mut runtime).unwrap();
         assert_eq!(mapped(&inode, logical), block);
+        let allocated = if logical < 12 { 1 } else if logical < 268 { 2 } else { 3 };
+        let sectors = allocated * (BLOCK_SIZE / 512) as u32;
+        assert_eq!(inode.sectors, sectors);
         assert_eq!(
             ensure_data_block_with(&mut runtime, &mut inode, logical, |_, _| {
                 panic!("existing blocks must not be initialized again")
             }),
             Ok(block)
         );
+        assert_eq!(inode.sectors, sectors, "existing allocation must not be charged twice");
         FAKE.with(|fake| {
             let fake = fake.borrow();
             let data_write = fake
@@ -98,6 +103,21 @@ fn initializes_once_before_mapping_and_does_not_touch_existing_data() {
                 assert_eq!(data_write, 0, "file data must precede metadata");
             }
         });
+    }
+}
+
+#[test]
+fn sector_count_includes_only_new_data_and_pointer_tables_across_boundaries() {
+    let mut runtime = runtime(vec![]);
+    let mut inode = Ext2Inode::default();
+    for (logical, blocks) in [(0, 1), (11, 2), (12, 4), (267, 5), (268, 8),
+        (523, 9), (524, 11), (65803, 13)]
+    {
+        ensure_data_block(&mut runtime, &mut inode, logical).unwrap();
+        flush_blocks(&mut runtime).unwrap();
+        assert_eq!(inode.sectors, blocks * (BLOCK_SIZE / 512) as u32);
+        ensure_data_block(&mut runtime, &mut inode, logical).unwrap();
+        assert_eq!(inode.sectors, blocks * (BLOCK_SIZE / 512) as u32);
     }
 }
 

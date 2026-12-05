@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn filesystem_blocks_are_translated_for_both_device_reads_and_ordered_writeback() {
+    let mut runtime = runtime(Vec::new());
+    runtime.block_size = 4096;
+    runtime.block_count /= 4;
+    runtime.device_blocks_per_block = 4;
+    runtime.block_cache = block_cache::BlockCache::new(4096, 128 * BLOCK_SIZE, BUFFER_SIZE);
+    FAKE.with(|fake| fake.borrow_mut().disk[8 * BLOCK_SIZE..16 * BLOCK_SIZE].fill(0x5a));
+    read_blocks(&mut runtime, 2, 2).unwrap();
+    assert!(runtime.scratch[..8192].iter().all(|&byte| byte == 0x5a));
+    runtime.scratch[..8192].fill(0xa5);
+    write_blocks(&mut runtime, 2, 2).unwrap();
+    flush_blocks(&mut runtime).unwrap();
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.reads, [(8, 8)]);
+        assert_eq!(fake.writes, [(8, 8)]);
+        assert!(fake.durable[8 * BLOCK_SIZE..16 * BLOCK_SIZE].iter().all(|&byte| byte == 0xa5));
+        assert!(fake.disk[7 * BLOCK_SIZE..8 * BLOCK_SIZE].iter().all(|&byte| byte == 0x77));
+        assert!(fake.disk[16 * BLOCK_SIZE..17 * BLOCK_SIZE].iter().all(|&byte| byte == 0x77));
+    });
+}
+
 fn megabyte_runtime(mapping: Vec<u32>, window: usize) -> Ext2Runtime {
     let mut runtime = runtime_with_window(mapping, window, 1024 * 1024);
     runtime.block_count = 4096;
@@ -742,7 +765,7 @@ fn unchanged_existing_allocation_still_updates_inode_when_size_grows() {
 }
 
 #[test]
-fn tiny_growth_recounts_only_when_a_new_payload_block_is_allocated() {
+fn tiny_growth_updates_inode_without_recounting_the_growing_block_tree() {
     let mut runtime = runtime(vec![0; 3]);
     let mut inode = Ext2Inode { size: 0 };
     for offset in 0..2 * BLOCK_SIZE + 17 {
@@ -752,7 +775,7 @@ fn tiny_growth_recounts_only_when_a_new_payload_block_is_allocated() {
     FAKE.with(|fake| {
         let fake = fake.borrow();
         assert_eq!(fake.inode_writes, 2 * BLOCK_SIZE + 17);
-        assert_eq!(fake.inode_recounts, 3);
+        assert_eq!(fake.inode_recounts, 0);
     });
     let mut output = vec![0u8; 3 * BLOCK_SIZE];
     let session = ClientSession { shm_local: output.as_mut_ptr() as Word, shm_size: output.len() };

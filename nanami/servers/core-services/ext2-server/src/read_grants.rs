@@ -11,8 +11,9 @@ pub(super) struct Grant {
 impl Grant {
     pub(super) const EMPTY: Self = Self { token: 0, peer: 0, delegate: 0 };
 }
-const SLOT_BITS: u32 = 6;
-const SLOT_MASK: Word = (1 << SLOT_BITS) - 1;
+const _: () = assert!(MAX_HANDLES.is_power_of_two());
+const SLOT_BITS: u32 = MAX_HANDLES.ilog2();
+const SLOT_MASK: Word = MAX_HANDLES - 1;
 
 pub(super) fn issue(runtime: &mut Ext2Runtime, handle: usize, owner: Word, delegate: Word) -> Word {
     let Some(buffer) = delegate.checked_sub(1).and_then(|index| runtime.delegated_sessions.get(index))

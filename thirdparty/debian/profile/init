@@ -1,0 +1,26 @@
+#!/bin/sh
+# A userspace session, not Linux PID 1: systemd/udev do not own Nanami's devices.
+set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin
+export HOME=/root USER=root LOGNAME=root LANG=C.UTF-8
+export TERM="${TERM:-nanami-256color}"
+umask 022
+cd /
+mkdir -p /tmp /run /root /run/user/0
+chmod 1777 /tmp
+chmod 700 /run/user/0
+export XDG_RUNTIME_DIR=/run/user/0
+if [ "${1:-}" = "--desktop" ]; then
+    if [ ! -s /etc/machine-id ]; then
+        /usr/bin/dbus-uuidgen > /etc/machine-id
+    fi
+    export DESKTOP_SESSION=xfce XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- XDG_SESSION_TYPE=x11
+    # Ordinary file MAP_SHARED writes are not provided by Alter. Keep GSettings
+    # persistent without starting a dconf writer that requires that contract.
+    export GSETTINGS_BACKEND=keyfile
+    exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
+        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty \
+        -config /etc/X11/xorg-nanami.conf -logfile /tmp/Xorg.0.log
+fi
+printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'
+exec /bin/bash --noprofile --norc -i

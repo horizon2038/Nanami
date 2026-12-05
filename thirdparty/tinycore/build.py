@@ -245,6 +245,11 @@ def assemble(archive, rebuild=False, graphical=False, offline=False, output=None
         bundle.mkdir(parents=True)
         guest = bundle / "rootfs"
         shutil.copytree(upstream, guest, symlinks=True)
+        # The upstream init normally populates this empty file using DHCP.
+        # Alter supplies DNS through its resolver fallback instead.
+        resolver = guest / "etc/resolv.conf"
+        if resolver.is_file() and not resolver.is_symlink() and resolver.stat().st_size == 0:
+            resolver.unlink()
         desktop_lock = None
         profile_links = {}
         profile_helpers = {}
@@ -380,6 +385,7 @@ def main():
                     shutil.copyfile(REPO / "tests/alter-linux" / source, script)
                     script.chmod(0o755)
             for name, define, source in [("nanami-chmod", [], "chmod.c"),
+                                         ("nanami-drm", [], "drm.c"),
                                          ("nanami-chmod-readonly", ["-DCHMOD_READONLY"], "chmod.c"),
                                          ("nanami-procfs", [], "procfs.c"),
                                          ("nanami-desktop-syscalls", [], "desktop-syscalls.c"),
@@ -407,12 +413,20 @@ def main():
                                 str(REPO / "tests/alter-linux/signals-x86_64.S"),
                                 *extra_sources,
                                 "-o", str(binary)], check=True)
-                config = configuration()
+                config = configuration(graphical=source == "drm.c")
                 config["process"]["args"] = [f"/bin/{name}"]
                 config["root"]["readonly"] = bool(define)
                 bundle = output / "overlay" / name
                 bundle.mkdir()
                 (bundle / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+            network = configuration()
+            network["process"]["args"] = ["/bin/busybox", "sh", "-ec",
+                "cat /etc/resolv.conf > /tmp/network-resolver; "
+                "/bin/ping -c 1 -W 5 10.0.2.2 > /tmp/network-ping; "
+                "/usr/bin/nslookup example.com > /tmp/network-dns"]
+            bundle = output / "overlay/nanami-network"
+            bundle.mkdir()
+            (bundle / "config.json").write_text(json.dumps(network, indent=2) + "\n")
             target = REPO / "nanami/servers/targets/x86_64/x86_64-unknown-a9n.json"
             environment = os.environ.copy()
             environment["CARGO_TARGET_DIR"] = str(output / "probe-target")

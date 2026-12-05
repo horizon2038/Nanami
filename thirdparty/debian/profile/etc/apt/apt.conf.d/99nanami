@@ -1,0 +1,3 @@
+// This profile currently has a single UID/GID, not Linux multi-user DAC.
+// Do not request a privilege drop that Alter cannot enforce.
+APT::Sandbox::User "root";

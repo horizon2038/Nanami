@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Nanami desktop input check
+Exec=/usr/local/bin/nanami-desktop-probe
+OnlyShowIn=XFCE;
+Terminal=false

@@ -643,6 +643,17 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual((root / "root/Documents/Welcome.txt").stat().st_mode & 0o777, 0o644)
             self.assertEqual((root / "root/.config/xfe/xferc").stat().st_mode & 0o777, 0o644)
 
+    def test_empty_upstream_resolver_does_not_shadow_native_dhcp_dns(self):
+        for contents in [b"", b"nameserver 192.0.2.53\n"]:
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as temporary:
+                data = archive([("etc/os-release", stat.S_IFREG | 0o644, b"VERSION_ID=17.1\n"),
+                                ("etc/resolv.conf", stat.S_IFREG | 0o644, contents)])
+                output = build.assemble(data, output=Path(temporary) / "image")
+                resolver = output / "overlay/tinycore/rootfs/etc/resolv.conf"
+                self.assertEqual(resolver.exists(), bool(contents))
+                if contents:
+                    self.assertEqual(resolver.read_bytes(), contents)
+
     def test_versioned_fltk_runtime_libraries_coexist_without_replacing_default_aliases(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)

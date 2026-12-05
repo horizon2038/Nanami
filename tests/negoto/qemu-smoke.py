@@ -16,6 +16,7 @@ import scope_report
 import scope_disk
 import host_affinity
 import files_paint
+import net_loss
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
@@ -39,6 +40,8 @@ parser.add_argument("--normal-devices", action="store_true",
                     help="match xtask's default PS/2 and virtio-net user network")
 parser.add_argument("--net", choices=["none", "user"],
                     help="override networking when isolating normal-device regressions")
+parser.add_argument("--drop-tls-packet", action="store_true",
+                    help="drop one apt HTTPS packet and require real TCP retransmission")
 parser.add_argument("--tcg-threads", choices=["single", "multi"],
                     help="explicit TCG threading for emulator-mode comparisons; otherwise use QEMU's default")
 parser.add_argument("--app-launch-ready", choices=["viewable", "ping"], default="viewable",
@@ -52,6 +55,9 @@ profile.add_argument("--shared-payloads", action="store_true", help="compile and
 profile.add_argument("--syscall-scope-fixture", choices=["active", "off"],
                      help="functional native scope/standard-prctl control; requires test bundle")
 profile.add_argument("--tinycore", action="store_true", help="test the Tiny Core Alter boot profile")
+profile.add_argument("--debian", action="store_true", help="run the Debian bundle through negoto and interact with its shell")
+profile.add_argument("--debian-desktop", action="store_true", help="check Debian Xorg/Xfwm, real X11 input and cleanup")
+profile.add_argument("--kms-network", action="store_true", help="check negoto DRM/KMS, ICMP echo and DNS using the user-mode NIC")
 profile.add_argument("--tinycore-desktop", action="store_true", help="test the real Xfbdev/FLWM desktop")
 profile.add_argument("--tinycore-file-mapping", action="store_true",
                      help="run the desktop prelude through the real file/copyin mapping regression, without GUI assertions")
@@ -65,6 +71,12 @@ profile.add_argument("--ram-sharing-reuse", action="store_true", help="check pri
 profile.add_argument("--ram-alias-retirement", action="store_true", help="check RAM reclamation when its final owner holds two aliases")
 profile.add_argument("--private-readonly-fork", action="store_true", help="verify real RO-fork RAM savings and privileged-write isolation")
 args = parser.parse_args()
+if args.drop_tls_packet and (args.net != "user" or not args.debian_desktop):
+    parser.error("--drop-tls-packet requires --net user --debian-desktop")
+if args.kms_network and args.net != "user" and not args.normal_devices:
+    parser.error("--kms-network requires --net user (or --normal-devices)")
+if args.debian_desktop and args.net != "user" and not args.normal_devices:
+    parser.error("--debian-desktop requires --net user (or --normal-devices) for Debian tool checks")
 if args.host_vcpu_cpus is not None or args.host_io_cpu is not None:
     if (args.accel != "kvm" or not hasattr(os, "sched_setaffinity") or not args.tinycore_app_launch_perf
             or args.host_cpus is not None or args.host_vcpu_cpus is None or args.host_io_cpu is None):
@@ -142,6 +154,9 @@ if args.tcg_threads is not None:
     command += ["-accel", f"tcg,thread={args.tcg_threads}"]
 else:
     command += ["-accel", args.accel]
+loss_relay = net_loss.Relay() if args.drop_tls_packet else None
+if loss_relay is not None:
+    command += loss_relay.arguments()
 if args.host_cpus is not None:
     command = ["taskset", "--cpu-list", args.host_cpus, *command]
 if args.host_vcpu_cpus is not None:
@@ -166,6 +181,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 raise RuntimeError("QEMU exited; see qemu.log")
             text = serial.read_text(errors="replace") if serial.exists() else ""
             plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+            if args.debian_desktop and any(marker in plain for marker in (
+                    "[proc.fork.failed]", "fork failed stage=", "FATAL -> Failed to fork")):
+                raise RuntimeError("Debian fork failed; see serial.log")
             if ("NEGOTO-SMOKE-FAIL" in plain or "FATAL FAULT" in plain or "[view.err]" in plain
                     or (args.app_launch_rtt and "APP-X11-RTT-FAIL" in plain)
                     or (args.app_syscall_scope and "APP-SCOPE-FAIL" in plain)
@@ -177,10 +195,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
 
         def wait_for(predicate):
             deadline = time.monotonic() + args.timeout
+            next_snapshot = time.monotonic() + 15
             while time.monotonic() < deadline:
                 text = checked_serial()
                 if predicate(text):
                     return
+                if args.debian_desktop and "debian.desktop]" in text and time.monotonic() >= next_snapshot:
+                    screenshot_at(logs / "debian-desktop-progress.png")
+                    next_snapshot = time.monotonic() + 15
                 time.sleep(args.host_poll_ms / 1000)
             raise RuntimeError("QEMU timed out; see serial.log and timeout.png")
 
@@ -320,6 +342,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # assertions and cleanup remain mandatory below.
             wait_for(lambda text: "[              honoka] initial render done" in text)
             time.sleep(10)
+        elif args.debian or args.debian_desktop:
+            # SMP can interleave the one-off font log. This is only the input
+            # delivery gate; the native probe must still execute the bundle.
+            wait_for(lambda text: "[              honoka] initial render done" in text
+                     or "[              honoka] online" in text)
         else:
             wait_for(lambda text: re.search(r"\[\s*shell\] font init end", text)
                      and ("[              honoka] online" in text
@@ -337,6 +364,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
             print(f"APP-ACCEL-REQUEST accel={args.accel} cpu={cpu} tcg-threads={args.tcg_threads or 'default'}", flush=True)
         keys = {"/": "slash", "-": "minus", ".": "dot", "\n": "ret"}
         guest = "/alter/linux/bin/negoto-smoke"
+        if args.debian:
+            guest += " --debian"
+        if args.debian_desktop:
+            guest += " --debian-desktop"
+        if args.kms_network:
+            guest += " --kms-network"
         if args.shared_payloads:
             guest += " --shared-payloads"
         if args.syscall_scope_fixture:
@@ -363,6 +396,53 @@ with (logs / "qemu.log").open("w") as diagnostics:
         for character in guest + "\n":
             send(f"sendkey {keys.get(character, character)} 40")
             time.sleep(0.25)
+        if args.debian_desktop:
+            wait_for(lambda text: re.search(r"DEBIAN-DESKTOP-READY x=\d+ y=\d+", text))
+            ready = re.search(r"DEBIAN-DESKTOP-READY x=(\d+) y=(\d+) width=(\d+) height=(\d+)", checked_serial())
+            x, y, width, height = map(int, ready.groups())
+            assert (width, height) == (1280, 720)
+            assert 0 <= x < width and 0 <= y < height
+            screenshot_at(logs / "debian-desktop-ready.png")
+            # Session startup can change focus or the keyboard map. Retry
+            # the real USB challenge until the client acknowledges it; never
+            # inject another challenge after application launch has started.
+            for attempt in range(5):
+                if "DEBIAN-X11-INPUT-PASS" in checked_serial():
+                    break
+                click_at(82 + x, 110 + y)
+                send("mouse_button 1")
+                time.sleep(0.1)
+                send("mouse_button 0")
+                for character in "nanami-xfce":
+                    send(f"sendkey {keys.get(character, character)} 40")
+                    time.sleep(0.25)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and "DEBIAN-X11-INPUT-PASS" not in checked_serial():
+                    time.sleep(0.1)
+            assert "DEBIAN-X11-INPUT-PASS" in checked_serial(), "X11 keyboard/pointer challenge failed"
+            wait_for(lambda text: "DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true" in text)
+            click_at(82 + width // 2, 110 + height // 2)
+            keys[">"] = "shift-dot"
+            command = "sh /usr/local/bin/nanami-debian-tools --interactive-install && echo terminal-input-ok > /tmp/debian-desktop-terminal-input-ok\n"
+            keys["&"] = "shift-7"
+            for character in command:
+                send(f"sendkey {keys.get(character, character)} 40")
+                time.sleep(0.15)
+            wait_for(lambda text: "DEBIAN-TERMINAL-INPUT-PASS" in text)
+            screenshot_at(logs / "debian-desktop-apps.png")
+            wait_for(lambda text: "DEBIAN-DESKTOP-PASS xorg=true xfwm=true keyboard=true pointer=true cleanup=true" in text)
+            if loss_relay is not None:
+                loss_relay.assert_recovered()
+            print(f"PASS Debian Xorg/Xfwm, worker spawn, inotify/pidfd, apt, Thunar/settings/About/terminal, keyboard/pointer and cleanup (smp={args.smp})", flush=True)
+            raise SystemExit(0)
+        if args.debian:
+            wait_for(lambda text: "DEBIAN-PASS negoto=true alter-linux=true console=true" in text)
+            print(f"PASS Debian console through negoto + Alter/Linux (smp={args.smp})", flush=True)
+            raise SystemExit(0)
+        if args.kms_network:
+            wait_for(lambda text: "KMS-NETWORK-PASS modeset=true flip=true icmp=true dns=true" in text)
+            print(f"PASS negoto KMS modeset/flip, ICMP and DNS (smp={args.smp})", flush=True)
+            raise SystemExit(0)
         if args.syscall_scope_fixture:
             enabled = args.syscall_scope_fixture == "active"
             marker = f"SYSCALL-SCOPE-FIXTURE-PASS cleanup=true enabled={int(enabled)} readout={2 if enabled else 0}"
@@ -718,6 +798,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        if loss_relay is not None:
+            loss_relay.close(logs / "network-loss.json")
         if args.app_launch_timeline:
             # Decode only after wait(): pixel comparison must not compete with
             # the VM. Captured-state matches are not a readiness/latency PASS.

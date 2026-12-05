@@ -1,0 +1,281 @@
+# Debian trixie on Alter/Linux
+
+This recipe adds a separate Debian 13 (`trixie`), amd64 userspace. It does not
+replace Tiny Core or boot a Linux kernel. The default mmdebstrap include list is:
+
+```text
+systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl
+```
+
+`systemd-sysv` is installed, but the supplied `/init` starts an ordinary session,
+not systemd as PID 1. Alter owns the virtual devices, process lifecycle, network
+and mounts. Installing these packages does not imply that all their Linux
+syscalls or system services are supported by Alter.
+
+## Build on macOS
+
+Start Docker Desktop, then run from the Nanami repository:
+
+```sh
+python3 thirdparty/debian/build.py --bootstrap --image
+```
+
+On macOS, `--bootstrap` automatically uses a disposable
+`debian:trixie-slim` container with `--platform linux/amd64`, including on Apple
+Silicon. Only mmdebstrap runs in Docker. Its tar output is streamed to
+`thirdparty/debian/downloads/trixie-amd64.tar`; profiles,
+`shared-linux/` import and `cargo xtask build` run on macOS. No manual
+archive transfer, Linux VM setup or Linux Rust toolchain is required. Nanami's
+normal macOS build tools must still be installed.
+
+The container receives `SYS_ADMIN` for mmdebstrap's temporary `/proc`, `/sys`
+and device mounts inside the Linux VM. It does not use `--privileged`, bind any
+host directories, expose the Docker socket or modify macOS packages. Apt and
+mmdebstrap diagnostics go to stderr, separately from the binary tar stream.
+`--rm` and cleanup of the uniquely named container cover completion, failures
+and interruption; temporary and partial host archives are removed. Existing
+archives and guest data are never replaced. Docker's base-image cache is kept;
+the script does not prune unrelated Docker data.
+
+The disposable container uses Bash for `/bin/sh` during bootstrap to handle
+mmdebstrap's multi-digit apt-hook descriptors under Rosetta. This does not
+change the target Debian rootfs's shell or package configuration.
+
+Use `--bootstrap-backend docker` to select the same route explicitly, including
+on Linux. `--docker-image IMAGE` can select a trusted Debian image or digest.
+Docker bootstrap uses mmdebstrap's root mode; `--mode unshare` is native-only.
+`--print-bootstrap-command` prints the selected backend's command without
+starting it. A previously generated archive can be reused without `--bootstrap`;
+choose a fresh `--output` if a prior output directory already exists.
+
+## Bootstrap on Linux
+
+Install `mmdebstrap` and `debian-archive-keyring` using the Linux host's package
+manager. On an amd64 Debian host, run from the Nanami repository:
+
+```sh
+python3 thirdparty/debian/build.py --bootstrap --mode unshare
+```
+
+Unprivileged user namespaces must be enabled for `unshare` mode. Alternatively,
+generate the archive using mmdebstrap with suitable privileges, then import it:
+
+```sh
+python3 thirdparty/debian/build.py --print-bootstrap-command
+sudo mmdebstrap --architectures=amd64 --variant=minbase \
+  --aptopt=Apt::Install-Recommends=false \
+  --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl \
+  trixie /tmp/trixie-amd64.tar https://deb.debian.org/debian
+```
+
+An arm64 Linux build host needs amd64 binfmt/QEMU user emulation for package
+configuration, or can use `--bootstrap-backend docker` with an engine providing
+amd64 emulation. Alternatively, an archive generated elsewhere can still be
+copied to the Mac and imported. The archive retains dpkg's package
+database, and the import manifest records its SHA-256. A live trixie mirror is
+not a fixed package snapshot; use `--mirror` with a Debian snapshot mirror when
+exact package versions must be reproducible.
+
+## Assemble and build the disk
+
+On either Linux or macOS with the usual Nanami build tools:
+
+```sh
+python3 thirdparty/debian/build.py --rootfs-tar /path/to/trixie-amd64.tar --image
+```
+
+The output is `thirdparty/debian/build/nanami-debian.img`. The default rootfs
+capacity is 2048 MiB, configurable with `--size-mib`. The Debian tree is imported
+directly from `overlay.tar` into ext2, without extracting it onto the host.
+Case-distinct names such as `Thunar` and `thunar` are preserved on ordinary
+case-insensitive macOS volumes. Debian images use 4 KiB ext2 blocks so large
+libraries such as LLVM fit the existing double-indirect file mapping. The usual
+Nanami and Tiny Core builds retain their 1 KiB default.
+
+Keep enough free space for the downloaded archive, overlay tar, rootfs and boot
+disk. Existing output or archive files are never overwritten; use `--output`
+for a new build directory.
+`--offline` prevents bootstrap and Cargo downloads. Without `--image`, only the
+overlay tar and manifest are assembled. No downloaded archives or rootfs trees
+are tracked in Git, and temporary build directories are cleaned on failure.
+
+`shared-linux/` is imported recursively under `/opt/nanami`, as with Tiny Core.
+Use `--no-shared-linux` or `--shared-linux-dir PATH` to change that selection.
+The build-host resolver is removed from the imported rootfs, allowing Alter to
+supply the native DHCP DNS configuration; a guest-created resolver takes
+precedence thereafter.
+
+Boot the image with `cargo xtask run --image thirdparty/debian/build/nanami-debian.img`,
+then use Nanami Shell:
+
+```text
+negoto run --bundle /alter/linux/debian debian
+negoto delete debian
+negoto run --bundle /alter/linux/debian-desktop debian-desktop
+```
+
+Choose the desktop resolution when creating/running the context:
+
+```text
+negoto run --bundle /alter/linux/debian-desktop --resolution 1280x720 debian-desktop
+```
+
+Alternatively set `"io.nanami.graphics.resolution": "1280x720"` in the bundle's
+`annotations`. The CLI overrides that default; without either the size remains
+800x600. Honoka may clamp it to fit the native desktop. Changes take effect on
+recreation of the context, not by resizing an already running Xorg server.
+
+For the automated console check, build with `--image --with-tests` in a fresh
+output directory, then run:
+
+```sh
+python3 tests/negoto/qemu-smoke.py \
+  --image thirdparty/debian/build/nanami-debian.img --debian
+```
+
+This starts the Debian bundle through the real negoto CLI, runs `/init` using
+Alter/Linux, sends a command to its interactive Bash and checks clean exit.
+It does not boot a Linux kernel or assert that the Xfce desktop works.
+This console path was checked in 4-vCPU QEMU using an image bootstrapped and
+packaged on Apple Silicon macOS. The generated 4 KiB ext2 filesystem also passes
+read-only `e2fsck -fn` validation.
+
+The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
+driver with software rendering/cursor, and the private evdev devices. It does
+not depend on PCI discovery, logind, udev, glamor or GPU render nodes. GLX and
+Xfwm compositing are disabled for this software-only KMS device. Pointer
+acceleration is left to Nanami rather than applied twice. `/init` creates a
+missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
+It does not start systemd or a system bus, or invoke the optional
+`startxfce4`/GCC preprocessing wrapper.
+
+The test image also supports a desktop check:
+
+```sh
+python3 tests/negoto/qemu-smoke.py \
+  --image thirdparty/debian/build/nanami-debian.img --debian-desktop --net user --timeout 420
+```
+
+This uses the real Debian Xorg, Xfwm and Xlib, not an emulated X11 protocol.
+The native observer uses `negoto create --resolution 1280x720`, and the Xlib
+client checks the Xorg root window's actual geometry. A test-only autostart
+client checks `posix_spawn` both with a live sibling pthread and from a worker,
+real file/memfd reservations, persistent GSettings, Debian ping, DNS, HTTPS and
+APT repository updates (requiring Internet access),
+installation of fastfetch through the real apt/dpkg tools and its version command,
+an uncached `ldconfig -i` scan followed by repeated shell forks (mmap/allocation
+warnings and fork failures fail the check even if apt exits successfully),
+filesystem notifications, replacement rename with an open old file, and pidfd
+poll/waitid/reaping semantics. It
+waits for the window manager, and receives a keyboard/pointer challenge from
+QEMU's USB devices through Nanami. It then requires Xfce panel/desktop/terminal,
+Thunar, settings-manager and About Xfce
+windows and a shell command executed inside the default terminal launched via
+`exo-open --launch TerminalEmulator`, including its Perl wrapper. The native
+observer also requires a command typed into that terminal through the USB
+keyboard. That command reinstalls fastfetch/libyyjson0 through a PTY, so APT's
+interactive progress and debconf fork paths are checked as well as redirected
+output. A separate fork/read/fork check covers a syscall-written private page
+whose native PTE is still absent, including child-write isolation.
+The observer then stops/deletes the bundle and checks cleanup. Screenshots and logs are
+saved in the reported test directory. The autostart client is included only
+with `--with-tests`, never in normal desktop images.
+This desktop path, including terminal command input and bundle cleanup, was
+checked with Debian trixie's Xorg 21.1.16 and Xfce in 4-vCPU QEMU on Apple
+Silicon macOS. This does not constitute physical-hardware validation.
+
+To exercise TCP recovery rather than only a loss-free HTTPS connection, add
+`--drop-tls-packet` to the desktop check above. A test-only Ethernet relay
+drops the first data packet on the second HTTPS flow (APT, after curl).
+Success requires observing its retransmission and completing `apt update`
+without partial-download warnings. `network-loss.json` records whether both
+events occurred. This mode requires QEMU user networking; it does not validate
+macOS bridging or a physical NIC.
+
+VTE passes the slave FD as `TIOCSCTTY`'s third argument. Alter follows Linux's
+argument handling here rather than rejecting values above 1; controlling-TTY
+ownership checks still apply, and stealing another session's terminal remains
+unsupported. See [VTE's spawn path](https://github.com/GNOME/vte/blob/0.80.1/src/spawn.cc)
+and [Linux's TTY job control](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/tty_jobctrl.c).
+
+The desktop profile uses GLib's persistent `keyfile` GSettings backend. Ordinary
+file-backed writable `MAP_SHARED` is not implemented by Alter; dconf's writer
+requires it and must not be run as if private snapshots provided shared writes.
+Settings are saved under `$HOME/.config/glib-2.0/settings/keyfile`.
+
+The current profile has only UID/GID 0, not Linux multi-user access control.
+`etc/apt/apt.conf.d/99nanami` therefore sets `APT::Sandbox::User "root"` rather
+than pretending a drop to `_apt` succeeded. Package downloads run with the
+container's existing authority; there is no `_apt` privilege separation.
+
+Alter follows `#!` interpreters during `execve`, including one optional argument,
+so Debian's Perl `x-terminal-emulator` wrapper works through the default launcher.
+Interpreter headers are limited to 256 bytes and interpreter chains to five.
+Linux `fallocate` supports ordinary reservation and `FALLOC_FL_KEEP_SIZE`, using
+real zero-initialized ext2 blocks or memfd pages. It preserves existing data and
+the open-file cursor, reports storage exhaustion, and does not allocate twice
+for an already reserved range. Other range operations return `EOPNOTSUPP`.
+`O_TMPFILE` is explicitly unsupported, rather than returning a directory FD;
+APT uses its normal create/unlink temporary-file fallback. Signature checking
+remains enabled.
+
+TCP connect/readiness keeps temporary transmit backpressure pending instead of
+returning `EAGAIN` from `select`. Device TX-credit notifications wake rejected
+connection attempts even when no packet arrives. The native TCP stack also
+retains unacknowledged bytes for bounded, deadline-based retransmission and
+honors the peer's MSS. A dropped TLS packet must not leave the connection
+waiting forever for bytes that will never be resent. The desktop check uses the
+actual `apt update` frontend and rejects partial-download warnings as well as
+nonzero exit status.
+
+The check also verifies missing-source rename (`ENOENT`), rmdir on a regular
+file (`ENOTDIR`), unlink on a directory (`EISDIR`) and nonempty-directory removal
+(`ENOTEMPTY`). Dpkg needs these distinctions for interrupted-install recovery
+and secure cleanup; transport/storage failures must remain errors, not missing
+files. Installation includes normal package configuration and triggers, not
+only archive extraction. These changes affect Alter, POSIX and ext2 userspace
+services, not Kernel/HAL.
+
+`DEBIAN-APT-UPDATE` and `DEBIAN-APT-INSTALL` log wall-clock seconds separately.
+`DEBIAN-TCP-DOWNLOAD` times an HTTPS download of the same compressed Packages
+index into `/dev/null`, excluding filesystem writes. These measurements help
+separate TCP/TLS transfer limits from APT verification, index processing and
+package installation. QEMU throughput is not physical/bridged-NIC throughput.
+The ext2 streaming-write path also accounts newly linked data and pointer-table
+blocks incrementally, avoiding a whole-file sector recount after each append.
+Truncation/deallocation retains full recounting; this does not weaken fsync or
+writeback ordering.
+
+`/proc/stat` provides the native online CPU count and the context's runnable
+task count. CPU-time counters are currently unmeasured and zero, not elapsed
+wall time or a CPU-utilization estimate. This lets libgtop-based About Xfce
+read the expected file without fabricating native accounting.
+
+The immutable file/ELF snapshot cache retains up to 128 identities under a
+64 MiB byte budget. Xfce's dependencies outgrew both the old 64-entry table and
+24 MiB budget, repeatedly refilling the same large shared library. The desktop
+probe logs `posix_spawn` call time separately from child execution/reaping and
+GIO launcher time. These are guest monotonic wall times, include scheduling,
+and are not equivalent to time until an application window is ready.
+It also measures `fork`, `vfork` and `posix_spawn` from a worker with a live
+sibling and 8 MiB of touched private memory. Multithreaded `vfork` shares the
+VM until exec/exit instead of falling back to a private fork; only its caller
+waits. Timings describe this specific workload, not overall desktop speed.
+
+Some optional Xfce services are not installed or started by this profile:
+`org.a11y.Bus` warnings mean the accessibility bus is unavailable;
+Thumbnailer warnings mean thumbnail discovery failed; system-bus and
+`pm-is-supported` warnings refer to unavailable system/power-management
+integration. These do not indicate filesystem corruption or prevent ordinary
+X11 keyboard input, but the named features are not provided. The profile does
+not suppress those errors or claim that their services succeeded.
+
+See [Alter DRM/KMS](../../tests/alter-linux/drm.md) for the implemented ABI and
+its limits. This is a userspace desktop, not full Debian/systemd compatibility;
+3D acceleration, logind and system services are not provided.
+Filesystem change monitoring and replacement rename are provided by the native
+VFS. Inotify ACCESS remains unsupported because cached reads bypass the provider;
+unsupported flags and services still return explicit errors. This does not
+claim compatibility with every Debian application or a complete Linux kernel ABI.
+
+Reference: [mmdebstrap's trixie manual](https://manpages.debian.org/trixie/mmdebstrap/mmdebstrap.1.en.html).

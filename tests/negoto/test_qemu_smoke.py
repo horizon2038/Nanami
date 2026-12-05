@@ -26,6 +26,21 @@ class FakeClock:
 
 
 class LaunchObservationTests(unittest.TestCase):
+    def test_debian_fork_errors_fail_immediately_but_grep_patterns_do_not(self):
+        source = ast.parse(Path(__file__).with_name("qemu-smoke.py").read_text())
+        gate = next(node for node in ast.walk(source) if isinstance(node, ast.If)
+                    and any(isinstance(child, ast.Raise) and isinstance(child.exc, ast.Call)
+                            and any(isinstance(arg, ast.Constant) and arg.value == "Debian fork failed; see serial.log"
+                                    for arg in child.exc.args) for child in node.body))
+        code = compile(ast.Module(body=[gate], type_ignores=[]), "debian-fork-failure", "exec")
+        for marker in ["[proc.fork.failed] source=1 error=Fatal",
+                       "fork failed stage=spawn", "FATAL -> Failed to fork"]:
+            with self.assertRaises(RuntimeError):
+                exec(code, dict(args=SimpleNamespace(debian_desktop=True), plain=marker))
+            exec(code, dict(args=SimpleNamespace(debian_desktop=False), plain=marker))
+        exec(code, dict(args=SimpleNamespace(debian_desktop=True),
+                        plain="+ grep -Eq Cannot mmap|Failed to fork|FATAL /tmp/debian-install.log"))
+
     def test_paint_decoding_waits_for_vm_reap_even_after_forced_kill(self):
         source = ast.parse(Path(__file__).with_name("qemu-smoke.py").read_text())
         finalizers = [node.finalbody for node in ast.walk(source) if isinstance(node, ast.Try)
@@ -50,7 +65,7 @@ class LaunchObservationTests(unittest.TestCase):
                 logs = Path(temporary)
                 process = SimpleNamespace(terminate=lambda: events.append("terminate"),
                                           kill=lambda: events.append("kill"), wait=wait)
-                exec(code, dict(process=process, subprocess=subprocess,
+                exec(code, dict(process=process, subprocess=subprocess, loss_relay=None,
                                 args=SimpleNamespace(app_launch_timeline=True), logs=logs,
                                 files_paint=SimpleNamespace(audit_timeline=audit), json=json))
                 self.assertFalse(json.loads((logs / "app-launch-paint-reference.json").read_text())
@@ -71,7 +86,7 @@ class LaunchObservationTests(unittest.TestCase):
             clock, observations = FakeClock(), []
             args = SimpleNamespace(scope_disk_readout=False, app_syscall_scope=None,
                                    tinycore_file_mapping=file_mapping, app_launch_timeline=timeline,
-                                   tinycore_apps=apps)
+                                   tinycore_apps=apps, debian=False, debian_desktop=False)
             exec(code, dict(args=args, time=clock, re=re,
                             wait_for=lambda predicate: observations.append(bool(predicate(serial)))))
             diagnostic = file_mapping or timeline or apps
@@ -136,7 +151,7 @@ class LaunchObservationTests(unittest.TestCase):
     def test_host_wait_uses_declared_poll_interval(self):
         clock = FakeClock()
         replies = iter(["waiting", "waiting", "ready"])
-        args = type("Arguments", (), dict(timeout=1, host_poll_ms=10))()
+        args = type("Arguments", (), dict(timeout=1, host_poll_ms=10, debian_desktop=False))()
         wait = self.runner_function("wait_for", time=clock, args=args,
                                     checked_serial=lambda: next(replies))
         wait(lambda text: text == "ready")

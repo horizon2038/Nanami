@@ -16,6 +16,7 @@ mod process_perf;
 mod scope_fixture;
 mod scope_packet;
 mod xlock;
+mod debian;
 mod framebuffer {
     pub use crate::frame_capture::Rect;
 }
@@ -225,6 +226,50 @@ fn main() -> nanami_runtime::NanamiResult {
     assert_eq!(status, OS_RESPONSE_OK);
     let client = Client { port, shm, bytes };
     let files = files::Files::connect().unwrap();
+    if nanami_runtime::process_arg(1) == Some(b"--debian-desktop") {
+        debian::desktop(&client, &files, timer);
+        return Ok(());
+    }
+    if nanami_runtime::process_arg(1) == Some(b"--debian") {
+        let console = Console::connect();
+        let native = NativeExec::connect();
+        let pid = native.spawn_cli(
+            &["run", "--bundle", "/alter/linux/debian", "debian-smoke"],
+            Some(console.id),
+        );
+        console.expect(b"Debian trixie on Alter/Linux", timer);
+        console.send(b"test -f /etc/debian_version && printf 'DEBIAN-CONSOLE-OK\\n'\n");
+        console.expect(b"DEBIAN-CONSOLE-OK\r\n", timer);
+        console.send(b"exit\n");
+        native.wait(pid, timer);
+        assert!(client.command("state", "debian-smoke").is_err(), "negoto run must delete its stopped container");
+        nanami_runtime::println!("DEBIAN-PASS negoto=true alter-linux=true console=true");
+        return Ok(());
+    }
+    if nanami_runtime::process_arg(1) == Some(b"--kms-network") {
+        let console = Console::connect();
+        for (id, bundle) in [("kms-test", "/alter/linux/nanami-drm"),
+                             ("network-test", "/alter/linux/nanami-network")] {
+            client.call(json!({"operation": "create", "id": id, "bundle": bundle, "terminal": console.id})).unwrap();
+            client.command("start", id).unwrap();
+            let state = client.stopped(id, timer);
+            nanami_runtime::println!("KMS-NETWORK-RESULT {} {}", id, state);
+            if state["exitStatus"] != 0 {
+                let count = terminal::terminal_read_output(console.port, console.id, 0, console.bytes).unwrap();
+                let output = unsafe { core::slice::from_raw_parts(console.shm as *const u8, count) };
+                nanami_runtime::println!("KMS-NETWORK-OUTPUT {}", String::from_utf8_lossy(output));
+            }
+            assert_eq!(state["exitStatus"], 0, "{id} failed: {state}");
+            client.command("delete", id).unwrap();
+        }
+        let resolver = files.read("/alter/linux/tinycore/rootfs/tmp/network-resolver").unwrap();
+        assert!(resolver.windows(b"nameserver 10.0.2.3".len()).any(|part| part == b"nameserver 10.0.2.3"));
+        nanami_runtime::println!("KMS-NETWORK-PASS modeset=true flip=true icmp=true dns=true");
+        let (status, _, _) = nanami_runtime::call_service_port(port, NEGOTO_REQUEST_DETACH, 0, 0, 0, 0, 1)?;
+        assert_eq!(status, OS_RESPONSE_OK);
+        nanami_runtime::request_mapping_release(shm, bytes)?;
+        return Ok(());
+    }
     if nanami_runtime::process_arg(1) == Some(b"--shared-payloads") {
         let console = Console::connect();
         client.call(json!({"operation": "create", "id": "shared-test",

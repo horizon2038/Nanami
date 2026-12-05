@@ -1,5 +1,7 @@
 //! Additive Alter/Linux execution-context API; existing launch requests remain unchanged.
 use crate::Word;
+mod framebuffer_size;
+pub use framebuffer_size::FramebufferSize;
 pub const ALTER_REQUEST_CONTROL: Word = 0xb101;
 pub const ALTER_REQUEST_STATUS: Word = 0xb103;
 pub const ALTER_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
@@ -11,7 +13,10 @@ pub const ALTER_REQUEST_SIGNAL_CONTEXT: Word = 0xb10b;
 pub const ALTER_CONTEXT_READONLY: Word = 1;
 /// Explicit opt-in to a window-local framebuffer and input session.
 pub const ALTER_CONTEXT_GRAPHICS: Word = 1 << 1;
-const ALTER_CONTEXT_FLAGS: Word = ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS;
+/// An additional packed FramebufferSize follows argc/envc in the launch block.
+pub const ALTER_CONTEXT_FB_SIZE: Word = 1 << 2;
+const ALTER_CONTEXT_FLAGS: Word =
+    ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE;
 pub const ALTER_CONTEXT_ABI: Word = 1;
 pub const ALTER_CONTEXT_HEADER_BYTES: usize = 48;
 
@@ -19,7 +24,8 @@ pub struct ExecutionRequest<'a> {
     pub root: &'a [u8],
     pub cwd: &'a [u8],
     pub executable: &'a [u8],
-    /// Existing Alter argc/envc + NUL-terminated argv/envp wire payload.
+    /// Alter argc/envc, optional packed size with ALTER_CONTEXT_FB_SIZE, then
+    /// NUL-terminated argv/envp. Without the flag the legacy layout is unchanged.
     pub launch: &'a [u8],
     pub flags: Word,
 }
@@ -32,7 +38,7 @@ impl<'a> ExecutionRequest<'a> {
         let word = |index: usize| -> Option<usize> {
             Some(u64::from_le_bytes(bytes.get(index * 8..index * 8 + 8)?.try_into().ok()?) as usize)
         };
-        if word(0)? != ALTER_CONTEXT_ABI || word(1)? & !ALTER_CONTEXT_FLAGS != 0 {
+        if word(0)? != ALTER_CONTEXT_ABI || !valid_flags(word(1)?) {
             return None;
         }
         let mut cursor = ALTER_CONTEXT_HEADER_BYTES;
@@ -65,7 +71,7 @@ impl<'a> ExecutionRequest<'a> {
             .try_fold(ALTER_CONTEXT_HEADER_BYTES, |total, part| {
                 total.checked_add(part.len())
             })?;
-        if size > out.len() || self.flags & !ALTER_CONTEXT_FLAGS != 0 {
+        if size > out.len() || !valid_flags(self.flags) {
             return None;
         }
         for (index, value) in [
@@ -88,6 +94,11 @@ impl<'a> ExecutionRequest<'a> {
         }
         Some(size)
     }
+}
+
+fn valid_flags(flags: Word) -> bool {
+    flags & !ALTER_CONTEXT_FLAGS == 0
+        && (flags & ALTER_CONTEXT_FB_SIZE == 0 || flags & ALTER_CONTEXT_GRAPHICS != 0)
 }
 
 #[cfg(test)]
@@ -115,5 +126,35 @@ mod tests {
         assert!(ExecutionRequest::decode(&bytes[..size]).is_some());
         bytes[8] = 4;
         assert!(ExecutionRequest::decode(&bytes[..size]).is_none());
+    }
+
+    #[test]
+    fn optional_context_size_preserves_arguments_and_requires_graphics() {
+        let size = FramebufferSize::new(1280, 720).unwrap();
+        let mut launch = [0; 32];
+        launch[..8].copy_from_slice(&1u64.to_le_bytes());
+        launch[16..24].copy_from_slice(&(size.packed() as u64).to_le_bytes());
+        launch[24..].copy_from_slice(b"/init\0\0\0");
+        let mut request = ExecutionRequest {
+            root: b"/bundle/rootfs",
+            cwd: b"/",
+            executable: b"/init",
+            launch: &launch[..30],
+            flags: ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE,
+        };
+        let mut bytes = [0; 128];
+        let len = request.encode(&mut bytes).unwrap();
+        let decoded = ExecutionRequest::decode(&bytes[..len]).unwrap();
+        assert_eq!(decoded.flags, request.flags);
+        assert_eq!(decoded.launch, request.launch);
+        let packed = u64::from_le_bytes(decoded.launch[16..24].try_into().unwrap()) as usize;
+        assert_eq!(FramebufferSize::from_packed(packed), Some(size));
+        assert_eq!(&decoded.launch[24..], b"/init\0");
+        request.flags = ALTER_CONTEXT_FB_SIZE;
+        assert!(request.encode(&mut bytes).is_none());
+        bytes[8] = ALTER_CONTEXT_FB_SIZE as u8;
+        assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+        bytes[8] = (ALTER_CONTEXT_GRAPHICS | (1 << 3)) as u8;
+        assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
     }
 }

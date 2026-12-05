@@ -6,6 +6,7 @@ extern crate alloc;
 mod backend;
 mod cli;
 mod files;
+mod graphics;
 mod output;
 mod server;
 

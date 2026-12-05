@@ -219,6 +219,18 @@ impl Server {
         let files = self.files.as_ref().unwrap();
         let config =
             Config::parse(&files.read(&format!("{bundle}/config.json"))?).map_err(|e| e.0)?;
+        let override_resolution = command
+            .get("resolution")
+            .map(|value| value.as_str().ok_or("resolution must be a string"))
+            .transpose()?;
+        let resolution = crate::graphics::resolution(
+            config.graphics(),
+            override_resolution,
+            config
+                .annotations
+                .get(crate::graphics::RESOLUTION_ANNOTATION)
+                .map(String::as_str),
+        )?;
         let root = guest_path(&bundle, &config.root).map_err(|e| e.0)?;
         let (root_inode, _, kind) = files.stat(&root)?;
         if root == "/" || kind != vfs::VFS_FILE_TYPE_DIRECTORY {
@@ -246,7 +258,7 @@ impl Server {
             .backend
             .as_ref()
             .unwrap()
-            .prepare(&config, &root, &executable, terminal)?;
+            .prepare(&config, &root, &executable, terminal, resolution)?;
         container.created(pid).map_err(|e| e.0)?;
         self.containers.push(Managed {
             container,
@@ -287,12 +299,8 @@ fn executable(files: &Files, root: &str, config: &Config) -> Result<String, Stri
             .collect::<Result<Vec<_>, _>>()?
     };
     for guest in paths {
-        let host = host_path(root, &guest).map_err(|e| e.0)?;
-        if files
-            .stat(&host)
-            .is_ok_and(|stat| stat.2 == vfs::VFS_FILE_TYPE_REGULAR)
-        {
-            return Ok(guest);
+        if let Ok((resolved, vfs::VFS_FILE_TYPE_REGULAR)) = files.resolve(root, &guest) {
+            return Ok(resolved);
         }
     }
     Err("process.args[0] was not found inside rootfs".into())

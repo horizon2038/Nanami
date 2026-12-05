@@ -81,7 +81,13 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
             + input.root.len()
             + input.cwd.len()
             + input.executable.len();
-        let mut info = parse_launch_arguments(runtime, launch_offset, input.launch.len(), 0)?;
+        let launch_flags = if input.flags & ALTER_CONTEXT_FB_SIZE != 0 {
+            ALTER_LAUNCH_FLAG_GRAPHICS | ALTER_LAUNCH_FLAG_FB_SIZE
+        } else {
+            0
+        };
+        let mut info =
+            parse_launch_arguments(runtime, launch_offset, input.launch.len(), launch_flags)?;
         // Process labels are bounded metadata, not the guest's argv[0].
         let name = core::str::from_utf8(input.executable)
             .ok()?

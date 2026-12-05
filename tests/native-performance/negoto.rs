@@ -1,4 +1,9 @@
 #![allow(dead_code)]
+extern crate alloc;
+extern crate self as nanami_client;
+pub use nanami_uapi as uapi;
+#[path = "../../nanami/servers/apps/negoto/src/graphics.rs"]
+mod graphics;
 mod abi {
     pub const ALTER_PATH_MAX: usize = 256;
 }
@@ -7,6 +12,49 @@ mod context;
 use context::RootfsContext;
 #[path = "../../nanami/servers/core-services/system-manager/src/startup_manifest.rs"]
 mod startup_manifest;
+
+#[test]
+fn graphics_resolution_defaults_and_creation_override() {
+    use uapi::alter::FramebufferSize;
+    assert_eq!(graphics::resolution(false, None, None).unwrap(), None);
+    assert_eq!(graphics::resolution(true, None, None).unwrap(), None);
+    assert_eq!(
+        graphics::resolution(true, None, Some("1024x768")).unwrap(),
+        FramebufferSize::new(1024, 768)
+    );
+    assert_eq!(
+        graphics::resolution(true, Some("1280x720"), Some("1024x768")).unwrap(),
+        FramebufferSize::new(1280, 720)
+    );
+    assert_eq!(
+        graphics::resolution(true, Some("1280x720"), Some("invalid")).unwrap(),
+        FramebufferSize::new(1280, 720)
+    );
+}
+
+#[test]
+fn resolution_rejects_invalid_and_non_graphical_requests() {
+    for value in [
+        "",
+        "1280",
+        "0x720",
+        "1280x0",
+        "-1x720",
+        "1280x720x2",
+        "65536x65536",
+    ] {
+        assert!(
+            graphics::resolution(true, Some(value), None).is_err(),
+            "{value}"
+        );
+        assert!(
+            graphics::resolution(true, None, Some(value)).is_err(),
+            "{value}"
+        );
+    }
+    assert!(graphics::resolution(false, Some("1280x720"), None).is_err());
+    assert!(graphics::resolution(false, None, Some("1280x720")).is_err());
+}
 
 #[test]
 fn rootfs_startup_preserves_arguments_instead_of_silently_ignoring_them() {

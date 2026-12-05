@@ -24,12 +24,23 @@ pub fn run(out: &mut Output) -> Result<(), String> {
         return Ok(());
     }
     let mut bundle = None;
+    let mut resolution = None;
     let mut positional = Vec::new();
     let mut index = 1;
     while index < args.len() {
         if matches!(args[index].as_str(), "--bundle" | "-b") {
             index += 1;
             bundle = Some(args.get(index).ok_or("--bundle needs a pathname")?.clone());
+        } else if args[index] == "--resolution" {
+            if resolution.is_some() {
+                return Err("--resolution may only be specified once".into());
+            }
+            index += 1;
+            let value = args.get(index).ok_or("--resolution needs WIDTHxHEIGHT")?;
+            if nanami_client::uapi::alter::FramebufferSize::parse(value.as_bytes()).is_none() {
+                return Err("--resolution must be a valid WIDTHxHEIGHT".into());
+            }
+            resolution = Some(value.clone());
         } else if args[index].starts_with('-') {
             return Err(format!("unknown option: {}", args[index]));
         } else {
@@ -45,6 +56,9 @@ pub fn run(out: &mut Output) -> Result<(), String> {
     if positional.len() > positional_max {
         return Err(usage().into());
     }
+    if resolution.is_some() && !matches!(operation, "create" | "run") {
+        return Err("--resolution is only available for create/run".into());
+    }
     let mut client = Client::connect()?;
     let result = (|| {
         let command = |operation: &str| json!({"operation":operation,"id":id});
@@ -58,7 +72,11 @@ pub fn run(out: &mut Output) -> Result<(), String> {
         match operation {
             "create" | "run" => {
                 let bundle = bundle.as_ref().ok_or("create/run requires --bundle")?;
-                client.call(&json!({"operation":"create","id":id,"bundle":bundle,"terminal":out.terminal_id()}))?;
+                let mut create = json!({"operation":"create","id":id,"bundle":bundle,"terminal":out.terminal_id()});
+                if let Some(resolution) = &resolution {
+                    create["resolution"] = json!(resolution);
+                }
+                client.call(&create)?;
                 if operation == "create" {
                     return Ok(());
                 }
@@ -170,5 +188,5 @@ impl Client {
 }
 
 fn usage() -> &'static str {
-    "usage: negoto create|run --bundle /path/to/bundle ID\n       negoto start|state|delete ID\n       negoto kill ID [TERM|KILL|0]\n       negoto features\n"
+    "usage: negoto create|run --bundle /path/to/bundle [--resolution WIDTHxHEIGHT] ID\n       negoto start|state|delete ID\n       negoto kill ID [TERM|KILL|0]\n       negoto features\n"
 }

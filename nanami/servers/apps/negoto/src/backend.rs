@@ -42,10 +42,14 @@ impl Backend {
         root: &str,
         executable: &str,
         terminal: Word,
+        resolution: Option<FramebufferSize>,
     ) -> Result<Word, String> {
         let mut launch = Vec::new();
         launch.extend_from_slice(&(config.args.len() as u64).to_le_bytes());
         launch.extend_from_slice(&(config.env.len() as u64).to_le_bytes());
+        if let Some(size) = resolution {
+            launch.extend_from_slice(&(size.packed() as u64).to_le_bytes());
+        }
         for string in config.args.iter().chain(&config.env) {
             launch.extend_from_slice(string.as_bytes());
             launch.push(0);
@@ -56,6 +60,9 @@ impl Backend {
         }
         if config.graphics() {
             flags |= ALTER_CONTEXT_GRAPHICS;
+        }
+        if resolution.is_some() {
+            flags |= ALTER_CONTEXT_FB_SIZE;
         }
         let wire = ExecutionRequest {
             root: root.as_bytes(),

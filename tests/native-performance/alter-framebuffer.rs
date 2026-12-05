@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-#[path = "../../nanami/servers/apps/alter/shared/src/common/framebuffer_size.rs"]
+#[path = "../../nanami/servers/uapi/src/alter/framebuffer_size.rs"]
 pub mod framebuffer_size;
 pub mod common {
     pub use crate::framebuffer_size;

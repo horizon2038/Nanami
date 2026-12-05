@@ -1,4 +1,6 @@
 use crate::{cli::Common, payload, util};
+#[path = "rootfs_archive.rs"]
+mod archive;
 use anyhow::{ensure, Context, Result};
 use ext2_image::ImageBuilder;
 use std::{
@@ -28,7 +30,8 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
         "rootfs exists: {}. Reuse it, or pass --rebuild-rootfs to discard its guest data",
         out.display()
     );
-    let mut builder = ImageBuilder::new(args.size_mib as u64 * 1024 * 1024)?;
+    let mut builder =
+        ImageBuilder::with_block_size(args.size_mib as u64 * 1024 * 1024, args.rootfs_block_size)?;
     builder.set_label("Nanami ext2")?;
     for dir in [
         "/nanami",
@@ -197,6 +200,14 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
                 data,
             )?;
         }
+    }
+    if let Some(overlay) = &args.linux_rootfs_tar {
+        archive::overlay(
+            &mut builder,
+            &util::absolute(root, overlay),
+            "/alter/linux",
+            args,
+        )?;
     }
     if let Some(overlay) = &args.linux_rootfs_dir {
         overlay_tree(

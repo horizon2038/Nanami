@@ -80,6 +80,9 @@ pub struct Common {
     pub output_image: Option<PathBuf>,
     #[arg(long, default_value = "64", value_parser = clap::value_parser!(u32).range(1..))]
     pub size_mib: u32,
+    /// ext2 block size; 4096 permits larger Linux userspace libraries.
+    #[arg(long, default_value_t = 1024)]
+    pub rootfs_block_size: usize,
     /// Replace an existing rootfs explicitly. Guest data will be lost.
     #[arg(long)]
     pub rebuild_rootfs: bool,
@@ -111,6 +114,9 @@ pub struct Common {
     /// Additional directory tree for /alter/linux; guest symlinks are preserved.
     #[arg(long, env = "LINUX_ROOTFS_DIR")]
     pub linux_rootfs_dir: Option<PathBuf>,
+    /// Tar tree for /alter/linux; imported directly, preserving case-sensitive names.
+    #[arg(long)]
+    pub linux_rootfs_tar: Option<PathBuf>,
     /// Select rootfs apps by their installed name; repeatable.
     #[arg(long)]
     pub rootfs_app: Vec<String>,

@@ -12,5 +12,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 tempfile = "3"
+tar = { version = "0.4", default-features = false }
 ext2-image = { path = "../crates/ext2-image" }
 spencer-build = { package = "xtask", path = "../spencer/xtask" }

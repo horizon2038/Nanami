@@ -1,5 +1,5 @@
 //! A deterministic ext2 revision-1 image builder. No host filesystem tools are
-//! invoked. The image uses 1 KiB blocks, 128-byte inodes and classic block maps
+//! invoked. The image uses 1/2/4 KiB blocks, 128-byte inodes and classic block maps
 //! (direct, single and double indirect), as supported by Nanami's ext2 server.
 //! See <https://www.kernel.org/doc/html/latest/filesystems/ext4/overview.html>.
 
@@ -8,7 +8,6 @@ use std::io::{self, Write};
 
 pub const BLOCK_SIZE: usize = 1024;
 pub const MAX_FILE_BYTES: usize = (12 + 256 + 256 * 256) * BLOCK_SIZE;
-const BLOCKS_PER_GROUP: usize = 8192;
 const INODES_PER_GROUP: usize = 1024;
 const INODE_SIZE: usize = 128;
 const DIR: u16 = 0x4000;
@@ -47,6 +46,7 @@ struct Node {
 /// ```
 pub struct ImageBuilder {
     size: usize,
+    block_size: usize,
     nodes: Vec<Node>,
     paths: BTreeMap<String, usize>,
     label: [u8; 16],
@@ -58,14 +58,22 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 impl ImageBuilder {
     pub fn new(size_bytes: u64) -> io::Result<Self> {
+        Self::with_block_size(size_bytes, BLOCK_SIZE)
+    }
+
+    pub fn with_block_size(size_bytes: u64, block_size: usize) -> io::Result<Self> {
         let size = usize::try_from(size_bytes).map_err(|_| invalid("image is too large"))?;
-        if size < 1024 * 1024 || size % BLOCK_SIZE != 0 || size / BLOCK_SIZE > u32::MAX as usize {
+        if !matches!(block_size, 1024 | 2048 | 4096) {
+            return Err(invalid("block size must be 1024, 2048 or 4096"));
+        }
+        if size < 1024 * 1024 || size % block_size != 0 || size / block_size > u32::MAX as usize {
             return Err(invalid(
-                "size must be at least 1 MiB and a multiple of 1024 bytes",
+                "size must be at least 1 MiB and a multiple of the block size",
             ));
         }
         Ok(Self {
             size,
+            block_size,
             nodes: vec![Node {
                 inode: 2,
                 parent: 0,
@@ -116,7 +124,7 @@ impl ImageBuilder {
     }
 
     pub fn add_file(&mut self, path: &str, permissions: u16, data: Vec<u8>) -> io::Result<()> {
-        if data.len() > MAX_FILE_BYTES {
+        if data.len() > self.max_file_bytes() {
             return Err(invalid(format!(
                 "file exceeds double-indirect limit: {path}"
             )));
@@ -130,6 +138,10 @@ impl ImageBuilder {
             Contents::File(data),
             1,
         )
+    }
+
+    pub fn max_file_bytes(&self) -> usize {
+        file_limit(self.block_size)
     }
 
     pub fn add_hard_link(&mut self, path: &str, target: &str) -> io::Result<()> {
@@ -217,12 +229,12 @@ impl ImageBuilder {
     }
 
     pub fn build(self) -> io::Result<Vec<u8>> {
-        let mut disk = Disk::new(self.size)?;
+        let mut disk = Disk::new(self.size, self.block_size)?;
         for node in &self.nodes {
             disk.use_inode(node.inode, matches!(node.contents, Contents::Directory))?;
             let data = match &node.contents {
                 Contents::File(data) | Contents::Symlink(data) => data.clone(),
-                Contents::Directory => directory_data(node, &self.nodes),
+                Contents::Directory => directory_data(node, &self.nodes, self.block_size),
             };
             disk.write_node(node, &data)?;
         }
@@ -235,7 +247,12 @@ impl ImageBuilder {
     }
 }
 
-fn directory_data(node: &Node, nodes: &[Node]) -> Vec<u8> {
+fn file_limit(block_size: usize) -> usize {
+    let entries = block_size as u64 / 4;
+    ((12 + entries + entries * entries) * block_size as u64).min(u32::MAX as u64) as usize
+}
+
+fn directory_data(node: &Node, nodes: &[Node], block_size: usize) -> Vec<u8> {
     let mut records = vec![(".", node.inode, 2u8), ("..", nodes[node.parent].inode, 2)];
     records.extend(node.entries.iter().map(|(name, i)| {
         (
@@ -248,20 +265,20 @@ fn directory_data(node: &Node, nodes: &[Node]) -> Vec<u8> {
             },
         )
     }));
-    let mut result = vec![0; BLOCK_SIZE];
+    let mut result = vec![0; block_size];
     let mut cursor = 0;
     let mut last = 0;
     for (name, inode, kind) in records {
         let len = (8 + name.len() + 3) & !3;
-        let in_block = cursor % BLOCK_SIZE;
-        if in_block + len > BLOCK_SIZE {
+        let in_block = cursor % block_size;
+        if in_block + len > block_size {
             put16(
                 &mut result,
                 last + 4,
-                (BLOCK_SIZE - last % BLOCK_SIZE) as u16,
+                (block_size - last % block_size) as u16,
             );
             cursor = result.len();
-            result.resize(result.len() + BLOCK_SIZE, 0);
+            result.resize(result.len() + block_size, 0);
         }
         put32(&mut result, cursor, inode);
         put16(&mut result, cursor + 4, len as u16);
@@ -272,16 +289,16 @@ fn directory_data(node: &Node, nodes: &[Node]) -> Vec<u8> {
         cursor += len;
         // A full block requires a fresh block for the next entry.
         if cursor == result.len() {
-            result.resize(result.len() + BLOCK_SIZE, 0);
+            result.resize(result.len() + block_size, 0);
         }
     }
-    if cursor % BLOCK_SIZE == 0 {
+    if cursor % block_size == 0 {
         result.truncate(cursor);
     } else {
         put16(
             &mut result,
             last + 4,
-            (BLOCK_SIZE - last % BLOCK_SIZE) as u16,
+            (block_size - last % block_size) as u16,
         );
     }
     result
@@ -302,19 +319,23 @@ struct Group {
 
 struct Disk {
     bytes: Vec<u8>,
+    block_size: usize,
     groups: Vec<Group>,
     gdt_blocks: usize,
     alloc_group: usize,
 }
 
 impl Disk {
-    fn new(size: usize) -> io::Result<Self> {
-        let blocks = size / BLOCK_SIZE;
-        let group_count = (blocks - 1).div_ceil(BLOCKS_PER_GROUP);
+    fn new(size: usize, block_size: usize) -> io::Result<Self> {
+        let blocks = size / block_size;
+        let first = usize::from(block_size == 1024);
+        let blocks_per_group = block_size * 8;
+        let inodes_per_group = INODES_PER_GROUP * block_size / BLOCK_SIZE;
+        let group_count = (blocks - first).div_ceil(blocks_per_group);
         if group_count > u16::MAX as usize {
             return Err(invalid("too many block groups"));
         }
-        let gdt_blocks = (group_count * 32).div_ceil(BLOCK_SIZE);
+        let gdt_blocks = (group_count * 32).div_ceil(block_size);
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(size)
@@ -322,34 +343,34 @@ impl Disk {
         bytes.resize(size, 0);
         let mut disk = Self {
             bytes,
+            block_size,
             groups: Vec::new(),
             gdt_blocks,
             alloc_group: 0,
         };
         for group in 0..group_count {
-            // s_first_data_block = 1 is part of the bitmap addressing contract.
-            let start = 1 + group * BLOCKS_PER_GROUP;
-            let count = (blocks - start).min(BLOCKS_PER_GROUP);
+            let start = first + group * blocks_per_group;
+            let count = (blocks - start).min(blocks_per_group);
             let block_bitmap = start + 1 + gdt_blocks;
             let inode_bitmap = block_bitmap + 1;
             let inode_table = inode_bitmap + 1;
-            let next = inode_table + INODES_PER_GROUP * INODE_SIZE / BLOCK_SIZE;
+            let next = inode_table + inodes_per_group * INODE_SIZE / block_size;
             if next > start + count {
                 return Err(invalid("last block group is too small for metadata"));
             }
             let used_blocks = next - start;
-            for bit in 0..BLOCKS_PER_GROUP {
+            for bit in 0..block_size * 8 {
                 if bit < used_blocks || bit >= count {
-                    set_bit(&mut disk.bytes, block_bitmap * BLOCK_SIZE, bit);
+                    set_bit(&mut disk.bytes, block_bitmap * block_size, bit);
                 }
             }
             // Inode bitmap padding is allocated too; otherwise fsck reports it.
-            for bit in INODES_PER_GROUP..BLOCKS_PER_GROUP {
-                set_bit(&mut disk.bytes, inode_bitmap * BLOCK_SIZE, bit);
+            for bit in inodes_per_group..block_size * 8 {
+                set_bit(&mut disk.bytes, inode_bitmap * block_size, bit);
             }
             let used_inodes = if group == 0 { 10 } else { 0 };
             for bit in 0..used_inodes {
-                set_bit(&mut disk.bytes, inode_bitmap * BLOCK_SIZE, bit);
+                set_bit(&mut disk.bytes, inode_bitmap * block_size, bit);
             }
             disk.groups.push(Group {
                 start,
@@ -368,15 +389,16 @@ impl Disk {
 
     fn use_inode(&mut self, inode: u32, directory: bool) -> io::Result<()> {
         let index = inode as usize - 1;
+        let inodes_per_group = INODES_PER_GROUP * self.block_size / BLOCK_SIZE;
         let group = self
             .groups
-            .get_mut(index / INODES_PER_GROUP)
+            .get_mut(index / inodes_per_group)
             .ok_or_else(|| invalid("not enough inodes in image"))?;
         if inode != 2 {
             set_bit(
                 &mut self.bytes,
-                group.inode_bitmap * BLOCK_SIZE,
-                index % INODES_PER_GROUP,
+                group.inode_bitmap * self.block_size,
+                index % inodes_per_group,
             );
             group.used_inodes += 1;
         }
@@ -394,7 +416,7 @@ impl Disk {
                 group.used_blocks += 1;
                 set_bit(
                     &mut self.bytes,
-                    group.block_bitmap * BLOCK_SIZE,
+                    group.block_bitmap * self.block_size,
                     block - group.start,
                 );
                 return Ok(block as u32);
@@ -408,16 +430,16 @@ impl Disk {
     }
 
     fn write_node(&mut self, node: &Node, data: &[u8]) -> io::Result<()> {
-        if data.len() > MAX_FILE_BYTES {
+        if data.len() > file_limit(self.block_size) {
             return Err(invalid("inode exceeds double-indirect block mapping"));
         }
         // ext2 fast symlinks occupy i_block directly, without allocated blocks.
         let inline_link = matches!(node.contents, Contents::Symlink(_)) && data.len() < 60;
         let block_data = if inline_link { &[][..] } else { data };
         let mut blocks = Vec::new();
-        for chunk in block_data.chunks(BLOCK_SIZE) {
+        for chunk in block_data.chunks(self.block_size) {
             let block = self.alloc()?;
-            let offset = block as usize * BLOCK_SIZE;
+            let offset = block as usize * self.block_size;
             self.bytes[offset..offset + chunk.len()].copy_from_slice(chunk);
             blocks.push(block);
         }
@@ -425,13 +447,15 @@ impl Disk {
         let direct = blocks.len().min(12);
         pointers[..direct].copy_from_slice(&blocks[..direct]);
         let mut metadata = 0;
+        let entries = self.block_size / 4;
+        let single_end = 12 + entries;
         if blocks.len() > 12 {
-            pointers[12] = self.pointer_block(&blocks[12..blocks.len().min(268)])?;
+            pointers[12] = self.pointer_block(&blocks[12..blocks.len().min(single_end)])?;
             metadata += 1;
         }
-        if blocks.len() > 268 {
+        if blocks.len() > single_end {
             let mut second = Vec::new();
-            for chunk in blocks[268..].chunks(256) {
+            for chunk in blocks[single_end..].chunks(entries) {
                 second.push(self.pointer_block(chunk)?);
                 metadata += 1;
             }
@@ -439,15 +463,16 @@ impl Disk {
             metadata += 1;
         }
         let index = node.inode as usize - 1;
-        let group = &self.groups[index / INODES_PER_GROUP];
-        let offset = group.inode_table * BLOCK_SIZE + index % INODES_PER_GROUP * INODE_SIZE;
+        let inodes_per_group = INODES_PER_GROUP * self.block_size / BLOCK_SIZE;
+        let group = &self.groups[index / inodes_per_group];
+        let offset = group.inode_table * self.block_size + index % inodes_per_group * INODE_SIZE;
         put16(&mut self.bytes, offset, node.mode);
         put32(&mut self.bytes, offset + 4, data.len() as u32);
         put16(&mut self.bytes, offset + 26, node.links);
         put32(
             &mut self.bytes,
             offset + 28,
-            ((blocks.len() + metadata) * 2) as u32,
+            ((blocks.len() + metadata) * (self.block_size / 512)) as u32,
         );
         if inline_link {
             self.bytes[offset + 40..offset + 40 + data.len()].copy_from_slice(data);
@@ -464,7 +489,7 @@ impl Disk {
         for (i, pointer) in blocks.iter().enumerate() {
             put32(
                 &mut self.bytes,
-                block as usize * BLOCK_SIZE + i * 4,
+                block as usize * self.block_size + i * 4,
                 *pointer,
             );
         }
@@ -472,8 +497,9 @@ impl Disk {
     }
 
     fn finish(&mut self, label: [u8; 16]) {
-        let blocks = self.bytes.len() / BLOCK_SIZE;
-        let inodes = self.groups.len() * INODES_PER_GROUP;
+        let blocks = self.bytes.len() / self.block_size;
+        let inodes_per_group = INODES_PER_GROUP * self.block_size / BLOCK_SIZE;
+        let inodes = self.groups.len() * inodes_per_group;
         let free_blocks = self
             .groups
             .iter()
@@ -482,18 +508,20 @@ impl Disk {
         let free_inodes = self
             .groups
             .iter()
-            .map(|g| INODES_PER_GROUP - g.used_inodes)
+            .map(|g| inodes_per_group - g.used_inodes)
             .sum::<usize>();
-        let mut superblock = vec![0; BLOCK_SIZE];
+        let mut superblock = vec![0; 1024];
         for (offset, value) in [
             (0, inodes),
             (4, blocks),
             (12, free_blocks),
             (16, free_inodes),
-            (20, 1),
-            (32, BLOCKS_PER_GROUP),
-            (36, BLOCKS_PER_GROUP),
-            (40, INODES_PER_GROUP),
+            (20, usize::from(self.block_size == 1024)),
+            (24, (self.block_size / 1024).trailing_zeros() as usize),
+            (28, (self.block_size / 1024).trailing_zeros() as usize),
+            (32, self.block_size * 8),
+            (36, self.block_size * 8),
+            (40, inodes_per_group),
             (76, 1),
             (84, 11),
             (96, 2),
@@ -511,7 +539,7 @@ impl Disk {
         }
         superblock[104..120].copy_from_slice(b"RustExt2Image001");
         superblock[120..136].copy_from_slice(&label);
-        let mut descriptors = vec![0; self.gdt_blocks * BLOCK_SIZE];
+        let mut descriptors = vec![0; self.gdt_blocks * self.block_size];
         for (i, g) in self.groups.iter().enumerate() {
             let offset = i * 32;
             put32(&mut descriptors, offset, g.block_bitmap as u32);
@@ -525,16 +553,17 @@ impl Disk {
             put16(
                 &mut descriptors,
                 offset + 14,
-                (INODES_PER_GROUP - g.used_inodes) as u16,
+                (inodes_per_group - g.used_inodes) as u16,
             );
             put16(&mut descriptors, offset + 16, g.directories);
         }
         // No sparse_super feature: every group contains both backup structures.
         for (i, g) in self.groups.iter().enumerate() {
             put16(&mut superblock, 90, i as u16);
-            let offset = g.start * BLOCK_SIZE;
-            self.bytes[offset..offset + BLOCK_SIZE].copy_from_slice(&superblock);
-            self.bytes[offset + BLOCK_SIZE..offset + BLOCK_SIZE + descriptors.len()]
+            let offset = g.start * self.block_size;
+            let super_offset = if i == 0 { 1024 } else { offset };
+            self.bytes[super_offset..super_offset + superblock.len()].copy_from_slice(&superblock);
+            self.bytes[offset + self.block_size..offset + self.block_size + descriptors.len()]
                 .copy_from_slice(&descriptors);
         }
     }
@@ -557,26 +586,31 @@ mod tests {
         u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize
     }
     fn inode(bytes: &[u8], number: usize) -> &[u8] {
-        let group = (number - 1) / INODES_PER_GROUP;
-        let table = u32_at(bytes, 2 * BLOCK_SIZE + group * 32 + 8);
-        let off = table * BLOCK_SIZE + (number - 1) % INODES_PER_GROUP * INODE_SIZE;
+        let block_size = BLOCK_SIZE << u32_at(bytes, 1024 + 24);
+        let first = usize::from(block_size == BLOCK_SIZE);
+        let inodes_per_group = u32_at(bytes, 1024 + 40);
+        let group = (number - 1) / inodes_per_group;
+        let table = u32_at(bytes, (first + 1) * block_size + group * 32 + 8);
+        let off = table * block_size + (number - 1) % inodes_per_group * INODE_SIZE;
         &bytes[off..off + INODE_SIZE]
     }
     fn read_file(bytes: &[u8], number: usize) -> Vec<u8> {
+        let block_size = BLOCK_SIZE << u32_at(bytes, 1024 + 24);
+        let entries = block_size / 4;
         let node = inode(bytes, number);
         let size = u32_at(node, 4);
         let mut result = Vec::new();
-        for index in 0..size.div_ceil(BLOCK_SIZE) {
+        for index in 0..size.div_ceil(block_size) {
             let block = if index < 12 {
                 u32_at(node, 40 + index * 4)
-            } else if index < 268 {
-                u32_at(bytes, u32_at(node, 88) * BLOCK_SIZE + (index - 12) * 4)
+            } else if index < 12 + entries {
+                u32_at(bytes, u32_at(node, 88) * block_size + (index - 12) * 4)
             } else {
-                let offset = index - 268;
-                let second = u32_at(bytes, u32_at(node, 92) * BLOCK_SIZE + offset / 256 * 4);
-                u32_at(bytes, second * BLOCK_SIZE + offset % 256 * 4)
+                let offset = index - 12 - entries;
+                let second = u32_at(bytes, u32_at(node, 92) * block_size + offset / entries * 4);
+                u32_at(bytes, second * block_size + offset % entries * 4)
             };
-            result.extend_from_slice(&bytes[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE]);
+            result.extend_from_slice(&bytes[block * block_size..(block + 1) * block_size]);
         }
         result.truncate(size);
         result
@@ -590,6 +624,46 @@ mod tests {
         assert_eq!(read_file(&bytes, 11), data);
         assert_eq!(u32_at(&bytes, 1024 + 20), 1);
         assert_eq!(u32_at(&bytes, 8193 * 1024 + 4), 16384);
+    }
+    #[test]
+    fn larger_blocks_keep_maps_sector_counts_and_backup_superblocks_consistent() {
+        for block_size in [2048, 4096] {
+            let mut builder = ImageBuilder::with_block_size(144 * 1024 * 1024, block_size).unwrap();
+            let blocks = 12 + block_size / 4 + 1;
+            let data = vec![0x5a; blocks * block_size - 17];
+            builder.add_file("/data", 0o644, data.clone()).unwrap();
+            let image = builder.build().unwrap();
+            assert_eq!(read_file(&image, 11), data);
+            assert_eq!(u32_at(&image, 1024 + 20), 0);
+            assert_eq!(
+                u32_at(&image, 1024 + 24),
+                (block_size / 1024).trailing_zeros() as usize
+            );
+            // Single-indirect block, double-indirect root and one leaf.
+            assert_eq!(
+                u32_at(inode(&image, 11), 28),
+                (blocks + 3) * (block_size / 512)
+            );
+            let backup = u32_at(&image, 1024 + 32) * block_size;
+            assert_eq!(&image[backup..backup + 90], &image[1024..1024 + 90]);
+            assert_eq!(
+                &image[backup + block_size..backup + block_size + 64],
+                &image[block_size..block_size + 64]
+            );
+            let directory = read_file(&image, 2);
+            assert_eq!(directory.len(), block_size);
+            assert!(directory.windows(4).any(|name| name == b"data"));
+        }
+    }
+    #[test]
+    fn four_kib_blocks_accept_libraries_beyond_the_old_file_limit() {
+        let mut builder = ImageBuilder::with_block_size(72 * 1024 * 1024, 4096).unwrap();
+        let data = vec![0xa5; MAX_FILE_BYTES + 1];
+        assert!(builder.max_file_bytes() > data.len());
+        builder.add_file("/library", 0o644, data.clone()).unwrap();
+        assert_eq!(read_file(&builder.build().unwrap(), 11), data);
+        assert!(ImageBuilder::with_block_size(1024 * 1024, 512).is_err());
+        assert!(ImageBuilder::with_block_size(1024 * 1024 + 1024, 4096).is_err());
     }
     #[test]
     fn hard_links_share_inodes_and_empty_files_have_no_blocks() {

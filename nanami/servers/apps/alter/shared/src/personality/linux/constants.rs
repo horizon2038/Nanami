@@ -553,4 +553,5 @@ pub(super) const LINUX_DT_DIR: Word = 4;
 pub(super) const LINUX_DT_BLK: Word = 6;
 
 pub(super) const LINUX_DT_REG: Word = 8;
+pub(super) const LINUX_DT_LNK: Word = 10;
 pub(super) const LINUX_DT_SOCK: Word = 12;

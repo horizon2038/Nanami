@@ -33,6 +33,7 @@ const LINUX_DT_REG: usize = 8;
 const LINUX_DT_BLK: usize = 6;
 const LINUX_DT_CHR: usize = 2;
 const LINUX_DT_SOCK: usize = 12;
+const LINUX_DT_LNK: usize = 10;
 
 #[test]
 fn dirent_serializer_initializes_every_record_byte_and_preserves_unaligned_guards() {
@@ -127,6 +128,7 @@ impl Runtime {
 #[derive(Default)]
 struct Backend {
     names: Vec<String>,
+    types: Vec<Word>,
     cursor: usize,
     shm: usize,
     reads: usize,
@@ -170,7 +172,7 @@ mod posix {
                 unsafe {
                     (entry as *mut Word).write_unaligned(100 + index);
                     ((entry + vfs::VFS_DIRECTORY_ENTRY_TYPE_OFFSET) as *mut Word)
-                        .write_unaligned(POSIX_FILE_TYPE_DIRECTORY);
+                        .write_unaligned(backend.types.get(index).copied().unwrap_or(vfs::VFS_FILE_TYPE_DIRECTORY));
                     ((entry + vfs::VFS_DIRECTORY_ENTRY_NAME_LEN_OFFSET) as *mut Word)
                         .write_unaligned(name.len());
                     std::ptr::copy_nonoverlapping(
@@ -293,6 +295,62 @@ fn read(runtime: &mut Runtime, fd: Word, capacity: usize) -> Vec<(String, Word, 
         offset += bytes;
     }
     result
+}
+
+#[test]
+fn directory_records_use_vfs_types_not_the_distinct_posix_stat_namespace() {
+    // The POSIX service copies VFS records unchanged. In particular 3 is a
+    // VFS socket, not a POSIX character device; 4 is a link, not a block device.
+    let cases = [
+        (vfs::VFS_FILE_TYPE_UNKNOWN, 0, 0),
+        (vfs::VFS_FILE_TYPE_REGULAR, 8, 0o100000),
+        (vfs::VFS_FILE_TYPE_DIRECTORY, 4, 0o040000),
+        (vfs::VFS_FILE_TYPE_SOCKET, 12, 0o140000),
+        (vfs::VFS_FILE_TYPE_SYMLINK, 10, 0o120000),
+        (5, 0, 0), (6, 0, 0), (14, 0, 0), (Word::MAX, 0, 0),
+    ];
+    for overlay in [false, true] {
+        for biased in [false, true] {
+            for capacity in [32, 72, 4096] {
+                let names: Vec<String> = (0..cases.len()).map(|index| format!("entry{index}")).collect();
+                let mut runtime = fixture(true, names.iter().map(String::as_str).collect());
+                let bias = if overlay { virtual_fs::root_mounts(true).len() } else { 0 };
+                if !overlay {
+                    runtime.file.kind = LinuxFileKind::Posix;
+                }
+                BACKEND.with_borrow_mut(|backend| {
+                    backend.types = cases.iter().map(|&(kind, _, _)| kind).collect();
+                    backend.biased_unsupported = !biased;
+                    backend.cursor = bias;
+                });
+                let mut seen = 0;
+                loop {
+                    let mut output = vec![0xa5; capacity + 16];
+                    let bytes = directory::sys_getdents64(&mut runtime, 1, 1,
+                        output.as_mut_ptr() as Word, capacity).unwrap();
+                    assert!(output[bytes..].iter().all(|&byte| byte == 0xa5));
+                    if bytes == 0 {
+                        break;
+                    }
+                    let mut offset = 0;
+                    while offset < bytes {
+                        let record = &output[offset..bytes];
+                        let length = u16::from_ne_bytes(record[16..18].try_into().unwrap()) as usize;
+                        let (_, expected, mode) = cases[seen];
+                        assert_eq!(record[18], expected, "wire-type={} overlay={overlay} biased={biased}", cases[seen].0);
+                        assert_eq!(record[18] as usize, mode >> 12);
+                        assert_eq!(u64::from_ne_bytes(record[..8].try_into().unwrap()), (100 + seen) as u64);
+                        assert_eq!(u64::from_ne_bytes(record[8..16].try_into().unwrap()), (bias + seen + 1) as u64);
+                        assert_eq!(&record[19..19 + names[seen].len()], names[seen].as_bytes());
+                        seen += 1;
+                        offset += length;
+                    }
+                    assert_eq!(offset, bytes);
+                }
+                assert_eq!(seen, cases.len());
+            }
+        }
+    }
 }
 fn all(runtime: &mut Runtime) -> Vec<(String, Word, Word)> {
     let mut result = Vec::new();

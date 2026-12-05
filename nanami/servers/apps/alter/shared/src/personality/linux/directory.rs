@@ -2,8 +2,8 @@
 use super::{
     align_up_word, map_request_error, posix, sys_virtual_getdents, vfs, virtual_fs,
     write_target_memory, write_u16, write_u64, LinuxFile, LinuxFileKind, Runtime, Word,
-    ALTER_IO_OFFSET, EBADF, EFAULT, EINVAL, EIO, ENOTDIR, LINUX_DIRENT64_NAME_OFFSET, LINUX_DT_BLK,
-    LINUX_DT_CHR, LINUX_DT_DIR, LINUX_DT_REG, LINUX_DT_SOCK, LINUX_DT_UNKNOWN,
+    ALTER_IO_OFFSET, EBADF, EFAULT, EINVAL, EIO, ENOTDIR, LINUX_DIRENT64_NAME_OFFSET,
+    LINUX_DT_DIR, LINUX_DT_LNK, LINUX_DT_REG, LINUX_DT_SOCK, LINUX_DT_UNKNOWN,
 };
 use nanami_runtime::RequestError;
 
@@ -194,13 +194,14 @@ fn read_backing_inner(
                 if out + len > capacity {
                     break;
                 }
+                // READ_DIR forwards VFS records, unlike POSIX stat replies.
+                // Never interpret their type word in the POSIX namespace:
+                // VFS symlink=4 collides with POSIX block device=4.
                 let dtype = match kind {
-                    posix::POSIX_FILE_TYPE_DIRECTORY => LINUX_DT_DIR,
-                    posix::POSIX_FILE_TYPE_CHAR_DEVICE => LINUX_DT_CHR,
-                    posix::POSIX_FILE_TYPE_BLOCK_DEVICE => LINUX_DT_BLK,
-                    posix::POSIX_FILE_TYPE_REGULAR => LINUX_DT_REG,
-                    posix::POSIX_FILE_TYPE_SOCKET => LINUX_DT_SOCK,
-                    posix::POSIX_FILE_TYPE_SYMLINK => 10, // DT_LNK
+                    vfs::VFS_FILE_TYPE_DIRECTORY => LINUX_DT_DIR,
+                    vfs::VFS_FILE_TYPE_REGULAR => LINUX_DT_REG,
+                    vfs::VFS_FILE_TYPE_SOCKET => LINUX_DT_SOCK,
+                    vfs::VFS_FILE_TYPE_SYMLINK => LINUX_DT_LNK,
                     _ => LINUX_DT_UNKNOWN,
                 };
                 write_entry(

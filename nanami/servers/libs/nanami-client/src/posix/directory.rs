@@ -2,6 +2,7 @@ use a9n_abi::CapabilityDescriptor;
 use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 use super::constants::*;
 
+/// Like posix_read_dir, the output records carry VFS_FILE_TYPE_*, not stat types.
 pub fn posix_read_dir_biased(
     service_port: CapabilityDescriptor, fd: Word, max_entries: Word,
     out_offset: Word, bias: Word,

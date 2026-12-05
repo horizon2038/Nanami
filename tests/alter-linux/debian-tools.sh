@@ -10,6 +10,51 @@ if test "${1:-}" = --interactive-install; then
 fi
 exec > /tmp/debian-tools.log 2>&1
 set -eux
+# Exercise the raw Linux dirent64 ABI as well as GNU find's physical/logical
+# walks. APT passes symlinked .deb archives to dpkg's recursive unpack path.
+dirents=$(mktemp -d /tmp/nanami-dirents-XXXXXX)
+mkdir "$dirents/source" "$dirents/links"
+printf test > "$dirents/source/test.deb"
+ln -s "$dirents/source/test.deb" "$dirents/links/test.deb"
+test "$(stat -c %F "$dirents/links/test.deb")" = 'symbolic link'
+test "$(stat -Lc %F "$dirents/links/test.deb")" = 'regular file'
+test "$(find -P "$dirents/links" -mindepth 1 -printf '%y')" = l
+test "$(find -L "$dirents/links" -mindepth 1 -printf '%y')" = f
+test "$(find -L "$dirents" -type f -name '*.deb' -printf x)" = xx
+perl -e '
+    use strict;
+    use warnings;
+    use Socket qw(AF_UNIX SOCK_STREAM sockaddr_un);
+    my $root = shift;
+    socket(my $socket, AF_UNIX, SOCK_STREAM, 0) or die "socket: $!";
+    bind($socket, sockaddr_un("$root/socket")) or die "bind: $!";
+    for my $directory ($root, "$root/source", "$root/links") {
+        sysopen(my $fd, $directory, 0) or die "open directory: $!";
+        while (1) {
+            my $buffer = "\0" x 4096;
+            my $bytes = syscall(217, fileno($fd), $buffer, length($buffer)); # amd64 getdents64
+            if ($bytes < 0) { die "getdents64: $!"; }
+            if ($bytes == 0) { last; }
+            for (my $offset = 0; $offset < $bytes;) {
+                my ($inode, $next, $length, $type) = unpack("Q Q S C", substr($buffer, $offset, 19));
+                if ($length < 24 || $offset + $length > $bytes) { die "invalid dirent length"; }
+                my ($name) = split(/\0/, substr($buffer, $offset + 19, $length - 19));
+                my @stat = lstat("$directory/$name");
+                if (!@stat) { die "lstat: $!"; }
+                if ($inode != $stat[1] || $type != (($stat[2] & 0170000) >> 12)) {
+                    die "dirent/stat mismatch: $directory/$name inode=$inode type=$type mode=$stat[2]";
+                }
+                $offset += $length;
+            }
+        }
+        close($fd) or die "close: $!";
+    }
+    close($socket) or die "close socket: $!";
+    unlink("$root/socket") or die "unlink socket: $!";
+' "$dirents"
+rm "$dirents/links/test.deb" "$dirents/source/test.deb"
+rmdir "$dirents/links" "$dirents/source" "$dirents"
+printf 'DEBIAN-DIRENT-TYPES-PASS\n'
 ping -n -c 1 -W 5 10.0.2.2
 getent ahostsv4 google.com
 curl -4 --fail --max-time 30 --head https://deb.debian.org/debian/

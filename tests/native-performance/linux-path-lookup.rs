@@ -1278,6 +1278,27 @@ fn dirfds_symlink_policy_and_kind_translation_are_preserved() {
         posix::POSIX_FILE_TYPE_SOCKET
     );
 }
+
+#[test]
+fn stat_metadata_keeps_every_defined_vfs_kind_and_its_linux_mode() {
+    for (vfs_kind, posix_kind, mode, dtype) in [
+        (VFS_FILE_TYPE_REGULAR, posix::POSIX_FILE_TYPE_REGULAR, 0o100644, 8),
+        (VFS_FILE_TYPE_DIRECTORY, posix::POSIX_FILE_TYPE_DIRECTORY, 0o040755, 4),
+        (VFS_FILE_TYPE_SOCKET, posix::POSIX_FILE_TYPE_SOCKET, 0o140600, 12),
+        (VFS_FILE_TYPE_SYMLINK, posix::POSIX_FILE_TYPE_SYMLINK, 0o120777, 10),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with_borrow_mut(|provider| provider.metadata = PathMetadata {
+            inode: 26185, size: 9, mode, file_type: vfs_kind,
+        });
+        let bytes = runtime.path(b"entry");
+        let stat = namespace::stat_at(&mut runtime, 1, 3, bytes, false).unwrap();
+        assert_eq!(stat.0 & 0xffff_ffff, 26185);
+        assert_eq!(stat.2, posix_kind);
+        assert_eq!(stat.0 >> 32, mode);
+        assert_eq!(((stat.0 >> 32) & 0o170000) >> 12, dtype);
+    }
+}
 #[test]
 fn virtual_mounts_never_issue_a_disk_lookup() {
     let mut runtime = Runtime::new();

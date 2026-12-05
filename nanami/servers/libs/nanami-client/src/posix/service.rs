@@ -611,6 +611,7 @@ pub fn posix_fstat_flags(
     Ok((inode, size, kind, major, minor))
 }
 
+/// Write VFS directory records to SHM without translating VFS_FILE_TYPE_*.
 pub fn posix_read_dir(
     service_port: CapabilityDescriptor,
     fd: Word,

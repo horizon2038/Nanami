@@ -13,6 +13,8 @@ pub const POSIX_REQUEST_MKDIR: Word = 0xa10a;
 pub const POSIX_REQUEST_UNLINK: Word = 0xa10b;
 pub const POSIX_REQUEST_RENAME: Word = 0xa10c;
 pub const POSIX_REQUEST_FSTAT: Word = 0xa10d;
+/// Returns unchanged VFS directory records, including VFS_FILE_TYPE_* values.
+/// POSIX_FILE_TYPE_* applies to stat replies, not to these records.
 pub const POSIX_REQUEST_READ_DIR: Word = 0xa10e;
 pub const POSIX_REQUEST_SEEK: Word = 0xa10f;
 pub const POSIX_REQUEST_RMDIR: Word = 0xa110;

@@ -54,6 +54,7 @@ pub const SYS_WRITEV: Word = 20;
 pub const SYS_ACCESS: Word = 21;
 pub const SYS_PIPE: Word = 22;
 pub const SYS_SELECT: Word = 23;
+pub const SYS_SCHED_YIELD: Word = 24;
 pub const SYS_MREMAP: Word = 25;
 pub const SYS_MSYNC: Word = 26;
 pub const SYS_FSYNC: Word = 74;

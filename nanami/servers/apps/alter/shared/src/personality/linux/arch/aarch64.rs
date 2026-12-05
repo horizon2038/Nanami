@@ -82,6 +82,7 @@ pub const SYS_EPOLL_CREATE: Word = 0x1_001c;
 pub const SYS_EPOLL_WAIT: Word = 0x1_001d;
 pub const SYS_CLOCK_NANOSLEEP: Word = 115;
 pub const SYS_SCHED_GETAFFINITY: Word = 123;
+pub const SYS_SCHED_YIELD: Word = 124;
 pub const SYS_KILL: Word = 129;
 pub const SYS_RT_SIGSUSPEND: Word = 133;
 pub const SYS_RT_SIGACTION: Word = 134;

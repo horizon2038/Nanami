@@ -504,6 +504,54 @@ static void ipc_tests() {
     c.check_replied();
     CHECK(c.client.fault_reason == fault_type::NONE);
   }
+  // sched_yield uses this fault-reply path, never the normal direct-reply path.
+  for (unsigned operation = 4; operation <= 5; ++operation) {
+    for (unsigned with_peer = 0; with_peer < 2; ++with_peer) {
+      conversation c;
+      auto peer = ready(c.client.priority);
+      if (with_peer) {
+        CHECK(mark_scheduled(c.server, peer));
+      }
+      c.client.fault_reason = fault_type::INVALID_KERNEL_CALL;
+      c.client.status = process_status::BLOCKED_FAULT;
+      c.client.quantum = 2;
+      c.client.registers[0] = 24;
+      c.server.registers[4] = 0;
+      CHECK(c.invoke(c.server, operation, 1 | (1 << 1)));
+      c.check_replied();
+      CHECK(c.client.registers[0] == 0);
+      CHECK(c.client.fault_reason == fault_type::NONE);
+      if (operation == 4) {
+        CHECK(cpu_local_variables[0].current_process == &c.server);
+        CHECK(c.invoke(c.server, 2));
+      }
+      CHECK(cpu_local_variables[0].current_process ==
+            (with_peer ? &peer : &c.client));
+      if (with_peer) {
+        CHECK(c.client.is_in_ready_queue);
+        CHECK(cpu_local_variables[0].process_manager_core.yield());
+        CHECK(cpu_local_variables[0].current_process == &c.client);
+      }
+    }
+    if constexpr (SMP_ENABLED) {
+      conversation c;
+      auto peer = ready(c.client.priority), local = ready(1);
+      c.client.core_affinity = peer.core_affinity = 1;
+      CHECK(mark_scheduled(c.server, local));
+      CHECK(mark_scheduled(c.client, peer));
+      c.client.fault_reason = fault_type::INVALID_KERNEL_CALL;
+      c.client.status = process_status::BLOCKED_FAULT;
+      c.server.registers[4] = 0;
+      CHECK(c.invoke(c.server, operation, 1 | (1 << 1)));
+      c.check_replied();
+      CHECK(c.client.registers[0] == 0);
+      CHECK(peer.next == &c.client);
+      CHECK(c.client.preview == &peer);
+      CHECK(c.client.next == nullptr);
+      CHECK(cpu_local_variables[1].pending_reschedule_target == &c.client);
+      CHECK(ipis == 1);
+    }
+  }
   { // Transfer failure must not commit/block either participant.
     conversation c;
     const auto before = switches;

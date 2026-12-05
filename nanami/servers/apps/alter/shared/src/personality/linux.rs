@@ -1126,6 +1126,11 @@ pub fn dispatch_syscall(
         }
         SYS_ARCH_PRCTL => sys_arch_prctl(runtime, native_pid, context.args[0], context.args[1]),
         SYS_GETTID => Ok(native_pid),
+        SYS_SCHED_YIELD => {
+            // The fault reply requeues the caller at its CPU's ready-queue tail.
+            // An explicit yield here would yield Alter, not the trapped thread.
+            Ok(0)
+        }
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(
             runtime,
             native_pid,

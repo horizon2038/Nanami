@@ -502,8 +502,15 @@ See `tests/alter-linux/README.md` at the repository root for reproducible tests.
 
 `time` (x86_64), `gettimeofday`, `clock_gettime`, `clock_getres`, `nanosleep`, `clock_nanosleep`,
 `setitimer`, `rt_sigaction`,
-`rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_getaffinity`, and
+`rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_yield`, `sched_getaffinity`, and
 `futex`.
+
+`sched_yield` (x86_64 24 / AArch64 124) returns zero through the existing fault
+reply, which resets the caller's quantum and enqueues it at the tail of its
+CPU's priority queue. Same-CPU scheduling selects queued peers before the
+caller; cross-CPU replies retain the existing reschedule-IPI behavior. Without
+a peer it may run again immediately. This needs no timer, sleep, extra yield
+by the Alter server, or new Kernel operation.
 
 `time` returns 64-bit Unix seconds and optionally stores the same value through
 `tloc`, using the same RTC epoch anchor and fresh monotonic sample as

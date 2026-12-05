@@ -13,6 +13,7 @@ static long signal_fd;
 static _Atomic unsigned int *report;
 static word tls[2] = { 0x12345678, 0 };
 static int worker(void) {
+    if (call(24, 0, 0, 0, 0) != 0) { done = 18; return 18; }
     if (call(39, 0, 0, 0, 0) != tgid || call(186, 0, 0, 0, 0) != tid || read_tls_word() != tls[0]) { done = 11; return 11; }
     long memory = linux_call(9, 0, 4096, 3, 0x22, (word)-1, 0);
     if (memory < 0) { done = 12; return 12; }
@@ -59,6 +60,9 @@ static int group_exit_worker(void) {
     return 99;
 }
 int test_main(void) {
+    for (unsigned int i = 0; i < 64; ++i) {
+        if (linux_call(24, (word)-1, (word)-1, (word)-1, (word)-1, (word)-1, (word)-1) != 0) { return 19; }
+    }
     tgid = call(39, 0, 0, 0, 0);
     event = call(290, 0, 0x800, 0, 0);
     long stack = linux_call(9, 0, 65536, 3, 0x22, (word)-1, 0);

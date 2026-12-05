@@ -26,6 +26,7 @@ for mode in up smp; do
         spencer/A9N/src/kernel/process/process_manager.cpp \
         spencer/A9N/src/kernel/capability/ipc_port.cpp \
         spencer/A9N/src/kernel/capability/notification_port.cpp \
+        spencer/A9N/src/kernel/capability/capability_node_reclamation.cpp \
         "$strip_flag" -o "$test_dir/ipc-$mode"
     "$test_dir/ipc-$mode"
 done

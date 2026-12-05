@@ -1,5 +1,16 @@
 # Nanami Releases
 
+## v0.9.0
+
+- Add Debian trixie console and Xfce guests, including a Docker-based bootstrap on macOS.
+- Support virtual DRM/KMS and configurable guest display resolutions through Alter/Linux and Negoto.
+- Expand Linux syscall and filesystem compatibility, including memory advice, residency queries, range writeback, file allocation, and change notifications.
+- Improve process creation and executable loading, and fix private-page inheritance, page-table growth, and supervisor stack usage.
+- Improve TCP receive capacity and recovery from lost segments.
+- Correct USB storage cache flushing and ACPI shutdown on hardware.
+- Replace fixed random data with hardware-seeded ChaCha20 for getrandom and process startup.
+- Import shared Linux and FreeBSD payload directories recursively and support tar-based rootfs assembly.
+
 ## v0.7.2
 
 - Optimize process creation and executable loading with bounded ELF caching, batched page cloning, and reusable supervisor mappings.

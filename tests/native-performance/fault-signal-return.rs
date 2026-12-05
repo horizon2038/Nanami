@@ -1,9 +1,44 @@
 //! Actual signal-return dispatcher and x86 encoder; delivery/task I/O modeled.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate self as a9n_abi;
 use std::cell::{Cell, RefCell};
 pub type Word = usize;
+#[derive(Debug)]
+pub struct CapabilityError;
 type HardwareContext = [Word; 23];
+thread_local! {
+    static REGISTER_IPC: RefCell<[Word; 64]> = const { RefCell::new([0; 64]) };
+    static TARGET: RefCell<HardwareContext> = const { RefCell::new([0; 23]) };
+}
+pub mod arch {
+    pub mod ipc_buffer {
+        pub struct Buffer;
+        pub fn get_ipc_buffer() -> Buffer { Buffer }
+        impl Buffer {
+            pub fn get_message(&self, index: usize) -> usize {
+                crate::REGISTER_IPC.with_borrow(|words| words[index])
+            }
+            pub fn configure_message(&self, index: usize, value: usize) {
+                crate::REGISTER_IPC.with_borrow_mut(|words| words[index] = value);
+            }
+        }
+    }
+    pub mod process_control_block {
+        pub fn read_register(_: usize, count: usize) -> Result<(), crate::CapabilityError> {
+            crate::TARGET.with_borrow(|registers| {
+                crate::REGISTER_IPC.with_borrow_mut(|words| words[3..3 + count].copy_from_slice(&registers[..count]));
+            });
+            Ok(())
+        }
+        pub fn write_register(_: usize, count: usize) -> Result<(), crate::CapabilityError> {
+            crate::REGISTER_IPC.with_borrow(|words| {
+                crate::TARGET.with_borrow_mut(|registers| registers[..count].copy_from_slice(&words[3..3 + count]));
+            });
+            Ok(())
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LinuxSyscallContext {
     number: Word,
@@ -78,6 +113,20 @@ fn apply(original: HardwareContext, action: FaultAction) -> (HardwareContext, us
     let mut result = original;
     result[..hardware_context_count].copy_from_slice(&hardware_context[..hardware_context_count]);
     (result, hardware_context_count)
+}
+
+#[test]
+fn deferred_linux_return_restores_vfork_return_address_and_all_argument_registers() {
+    let before = original();
+    let ctx = encoder::syscall_context_from_hardware_context(&before, 58, before[15]);
+    let mut parked = before;
+    parked[4] = 0; // Fault/call status must not replace vfork's saved RDI.
+    parked[5] = 0;
+    TARGET.with_borrow_mut(|registers| *registers = parked);
+    encoder::write_syscall_return(107, ctx, 23).unwrap();
+    let mut expected = before;
+    expected[0] = 23;
+    TARGET.with_borrow(|registers| assert_eq!(*registers, expected));
 }
 
 #[test]

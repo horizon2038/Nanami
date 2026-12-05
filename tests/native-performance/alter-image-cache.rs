@@ -617,8 +617,8 @@ fn mapping_plan_uses_empty_room_then_lru_and_prioritizes_superseded_generations(
     let plan = cache.mapping_replacement(image_cache::MAX_RETAINED_BYTES - 4096, true, 2 << 32 | 7).unwrap();
     assert_eq!(plan.slot, last - 1);
     assert_eq!(plan.victims.count_ones(), last as u32);
-    assert_eq!(plan.victims & (3u64 << (last - 1)), 3u64 << (last - 1));
-    assert_eq!(plan.victims & (1u64 << (last - 2)), 0); // Newest unrelated owner survives.
+    assert_eq!(plan.victims & (3u128 << (last - 1)), 3u128 << (last - 1));
+    assert_eq!(plan.victims & (1u128 << (last - 2)), 0); // Newest unrelated owner survives.
     let rounded = cache.mapping_replacement(image_cache::MAX_RETAINED_BYTES - 1, true, 2 << 32 | 7).unwrap();
     assert_eq!(rounded.victims.count_ones(), image_cache::ENTRIES as u32);
     cache.insert(0, 1 << 32 | 100, 0x100000, 4096, image_cache::MAX_RETAINED_BYTES, None);
@@ -729,11 +729,11 @@ fn lru_eviction_keeps_the_current_main_image_alive() {
 }
 
 #[test]
-fn small_library_working_set_above_eight_entries_remains_resident() {
+fn library_working_set_above_sixty_four_entries_remains_resident() {
     let mut shm = [0; 4096];
     let mut r = fixture(&mut shm);
     let mut addresses = Vec::new();
-    for version in 1..=32 {
+    for version in 1..=96 {
         BACKEND.with(|b| {
             let mut b = b.borrow_mut();
             b.identity = version << 32 | 7;
@@ -752,7 +752,7 @@ fn small_library_working_set_above_eight_entries_remains_resident() {
     }
     assert_eq!(BACKEND.with(|b| b.borrow().reads), reads);
     assert!(r.image_cache.retained_bytes() <= image_cache::MAX_RETAINED_BYTES);
-    assert!(std::mem::size_of::<image_cache::ImageCache>() <= 64 * 1024);
+    assert!(std::mem::size_of::<image_cache::ImageCache>() <= 128 * 1024);
 }
 
 #[test]
@@ -881,14 +881,15 @@ fn changing_file_or_read_error_never_enters_cache_and_always_closes() {
 fn repeated_cache_eviction_does_not_accumulate_released_alpha_allocations() {
     let mut shm = [0; 4096];
     let mut r = fixture(&mut shm);
-    for version in 1..=100 {
+    let rounds = image_cache::ENTRIES + 36;
+    for version in 1..=rounds {
         BACKEND.with(|b| b.borrow_mut().identity = version << 32 | 7);
         load(&mut r);
     }
     BACKEND.with(|b| {
         let b = b.borrow();
         let expected_allocations = if image_cache::IMMUTABLE_STORAGE {
-            100
+            rounds
         } else {
             image_cache::ENTRIES
         };

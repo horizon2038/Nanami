@@ -1,6 +1,7 @@
 //! Real PT_INTERP installation, with synchronous Alpha operations modeled.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate self as nanami_client;
 use std::{cell::RefCell, collections::BTreeMap};
 pub type Word = usize;
 const PAGE: usize = 4096;
@@ -26,16 +27,27 @@ mod loader {
     }
     pub fn load_interpreter_elf_image(
         _: &mut state::Runtime,
-        _: &[u8],
+        path: &[u8],
         _: Word,
     ) -> Result<LoadedElfImage, LoadError> {
+        BACKEND.with_borrow_mut(|backend| backend.opened.push(path.to_vec()));
         LOADED.with(|image| image.borrow_mut().take().ok_or(LoadError::Io))
     }
 }
 mod state {
     use super::*;
-    pub struct Runtime;
+    pub struct Runtime {
+        pub posix_shm: Word,
+        pub posix_shm_size: Word,
+        pub posix_port: Word,
+        _scratch: Box<[u8]>,
+    }
     impl Runtime {
+        pub fn new() -> Self {
+            let mut scratch = vec![0; PAGE].into_boxed_slice();
+            let address = scratch.as_mut_ptr() as Word;
+            Self { posix_shm: address, posix_shm_size: scratch.len(), posix_port: address, _scratch: scratch }
+        }
         pub fn add_mapping(&mut self, _: Word, base: Word, bytes: Word, rights: Word) -> bool {
             BACKEND.with_borrow_mut(|b| {
                 if b.fail_track { return false; }
@@ -46,8 +58,28 @@ mod state {
     }
 }
 
+pub mod vfs {
+    pub use nanami_uapi::vfs::*;
+    pub fn posix_path_request(port: usize, offset: usize) -> Result<(usize, usize), ()> {
+        assert_eq!(offset, 0);
+        let request = unsafe { (port as *const PathRequest).read_unaligned() };
+        assert_eq!(request.operation, VFS_PATH_RESOLVE);
+        assert_eq!(request.flags, VFS_PATH_FOLLOW_FINAL);
+        let path = unsafe { std::slice::from_raw_parts((port + request.path_offset) as *const u8, request.path_bytes) };
+        let canonical = if path == b"/lib64/ld-linux-x86-64.so.2" {
+            b"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2".as_slice()
+        } else {
+            path
+        };
+        assert!(canonical.len() <= request.output_bytes);
+        unsafe { std::ptr::copy_nonoverlapping(canonical.as_ptr(), (port + request.output_offset) as *mut u8, canonical.len()); }
+        Ok((canonical.len(), VFS_FILE_TYPE_REGULAR))
+    }
+}
+
 #[derive(Default)]
 struct Backend {
+    opened: Vec<Vec<u8>>,
     pages: BTreeMap<Word, Box<[u8; PAGE]>>,
     calls: usize,
     initialized: usize,
@@ -160,7 +192,7 @@ mod tests {
         let mut snapshots = Vec::new();
         for installed in [false, true] {
             BACKEND.with_borrow_mut(|b| *b = Backend::default());
-            assert!(track(&mut state::Runtime, 1, &main, Some(&interpreter), installed));
+            assert!(track(&mut state::Runtime::new(), 1, &main, Some(&interpreter), installed));
             snapshots.push(BACKEND.with_borrow(|b| (b.tracked.clone(), b.protections.clone())));
         }
         assert_eq!(snapshots[0].0, snapshots[1].0);
@@ -175,11 +207,11 @@ mod tests {
         let (_storage, _interpreter, main) = fixture_with_metadata(&[segment(0, PAGE, PAGE)]);
         for installed in [false, true] {
             BACKEND.with_borrow_mut(|b| { *b = Backend::default(); b.fail_track = true; });
-            assert!(!track(&mut state::Runtime, 1, &main, None, installed));
+            assert!(!track(&mut state::Runtime::new(), 1, &main, None, installed));
             BACKEND.with_borrow(|b| assert!(b.protections.is_empty()));
         }
         BACKEND.with_borrow_mut(|b| { *b = Backend::default(); b.fail_protect = true; });
-        assert!(!track(&mut state::Runtime, 1, &main, None, false));
+        assert!(!track(&mut state::Runtime::new(), 1, &main, None, false));
         BACKEND.with_borrow(|b| assert_eq!(b.protections.len(), 1));
     }
 
@@ -243,7 +275,7 @@ mod tests {
                 metadata,
             });
         });
-        let path = b"/ld.so\0";
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
         let mut main = metadata;
         main.has_interpreter = true;
         main.interpreter_offset = 0;
@@ -254,9 +286,12 @@ mod tests {
             size: path.len(),
             metadata: main,
         };
-        let interpreter = prepare_in_root(&mut state::Runtime, &executable, b"")
+        let interpreter = prepare_in_root(&mut state::Runtime::new(), &executable, b"")
             .unwrap()
             .unwrap();
+        BACKEND.with_borrow(|backend| {
+            assert_eq!(backend.opened.last().unwrap(), b"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2");
+        });
         (data, interpreter, metadata)
     }
 
@@ -492,7 +527,7 @@ mod tests {
         let path=b"/ld.so\0";let mut main=metadata;
         main.has_interpreter=true;main.interpreter_offset=0;main.interpreter_size=path.len();main.load_segment_count=0;
         let executable=LoadedElfImage {address:path.as_ptr() as Word,size:path.len(),metadata:main};
-        let image=prepare_in_root(&mut state::Runtime,&executable,b"").unwrap().unwrap();
+        let image=prepare_in_root(&mut state::Runtime::new(),&executable,b"").unwrap().unwrap();
         check_source(&source,&image,&metadata.segments[..metadata.load_segment_count]);
         let low=metadata.segments[..metadata.load_segment_count].iter().filter(|s|s.memory_size!=0)
             .map(|s|s.virtual_address & !(PAGE-1)).min().unwrap();

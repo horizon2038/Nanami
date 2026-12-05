@@ -341,11 +341,14 @@ fn vfork_ignores_all_argument_registers_and_shares_the_inherited_stack() {
 }
 
 #[test]
-fn multithreaded_vfork_preserves_the_existing_private_snapshot_fallback() {
+fn multithreaded_vfork_shares_the_vm_and_parks_only_the_original_caller() {
     let mut runtime = Runtime::new(); runtime.threads = true;
     let original = LinuxSyscallContext { number: 58, args: [usize::MAX; 6], program_counter: 0x123456 };
     assert!(matches!(vfork::sys_vfork(&mut runtime, 1, original), EmulationAction::Park));
-    assert!(!runtime.used_shared);
-    assert_eq!(runtime.captured.unwrap().args, original.args);
-    assert_eq!(runtime.parked.unwrap().1, 77);
+    assert!(runtime.used_shared);
+    assert_eq!(runtime.captured.unwrap().args, [0x4111, 0, 0, 0, 0, 0]);
+    let (caller, child, resumed) = runtime.parked.unwrap();
+    assert_eq!((caller, child), (1, 77));
+    assert_eq!(resumed.args, original.args);
+    assert_eq!(resumed.program_counter, original.program_counter);
 }

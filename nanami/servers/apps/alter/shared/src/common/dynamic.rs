@@ -57,6 +57,11 @@ pub fn prepare_in_root(
     {
         return Err(LoadError::UnsupportedElf);
     }
+    // PT_INTERP is a guest pathname too. Resolve merged-/usr and absolute
+    // symlinks under this container root before using the canonical file API.
+    let mut canonical = [0u8; 256];
+    let canonical_len = resolve_interpreter(runtime, root, path, &mut canonical)?;
+    let path = &canonical[..canonical_len];
     let prefix = root;
     let mut host_path = [0u8; 256];
     let len = prefix
@@ -134,6 +139,37 @@ pub fn prepare_in_root(
         base: INTERPRETER_BASE,
         size,
     }))
+}
+
+fn resolve_interpreter(
+    runtime: &Runtime, root: &[u8], path: &[u8], output: &mut [u8],
+) -> Result<usize, LoadError> {
+    use nanami_client::vfs::*;
+    let root_offset = core::mem::size_of::<PathRequest>();
+    let path_offset = root_offset + root.len();
+    let output_offset = path_offset.checked_add(path.len()).ok_or(LoadError::InvalidArgument)?;
+    if output_offset.checked_add(output.len()).is_none_or(|end| end > runtime.posix_shm_size) {
+        return Err(LoadError::InvalidArgument);
+    }
+    let request = PathRequest {
+        operation: VFS_PATH_RESOLVE, directory: VFS_PATH_DIRECTORY_ROOT,
+        root_offset, root_bytes: root.len(), path_offset, path_bytes: path.len(),
+        output_offset, output_bytes: output.len(), flags: VFS_PATH_FOLLOW_FINAL,
+        ..PathRequest::default()
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(root.as_ptr(), (runtime.posix_shm + root_offset) as *mut u8, root.len());
+        core::ptr::copy_nonoverlapping(path.as_ptr(), (runtime.posix_shm + path_offset) as *mut u8, path.len());
+        core::ptr::write_unaligned(runtime.posix_shm as *mut PathRequest, request);
+    }
+    let (bytes, kind) = posix_path_request(runtime.posix_port, 0).map_err(|_| LoadError::Io)?;
+    if bytes == 0 || bytes > output.len() || kind != VFS_FILE_TYPE_REGULAR {
+        return Err(LoadError::InvalidElf);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping((runtime.posix_shm + output_offset) as *const u8, output.as_mut_ptr(), bytes);
+    }
+    Ok(bytes)
 }
 
 pub fn install(pid: Word, interpreter: &Interpreter) -> Result<(), LoadError> {

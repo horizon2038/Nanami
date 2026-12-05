@@ -139,7 +139,8 @@ const ALPHA_RUNTIME_STACK_NODE_RADIX: usize = 12;
 const ALPHA_RUNTIME_STACK_BASE: usize = 0x5000_0000;
 const ALPHA_RUNTIME_STACK_PAGES: usize = 1024;
 const ALPHA_HEAP_BASE: usize = 0x5800_0000;
-const ALPHA_HEAP_PAGES: usize = 8192;
+// Desktop processes also retain per-page ownership/reference metadata.
+const ALPHA_HEAP_PAGES: usize = 128 * 1024 * 1024 / PAGE_SIZE;
 const PROCESS_DEVICE_SLOT_MIN: usize = 8;
 const PROCESS_DEVICE_SLOT_MAX: usize = (1 << PROCESS_ROOT_RADIX) - 1;
 const PROCESS_IRQ_NOTIFICATION_ALIAS_MIN: usize = 224;

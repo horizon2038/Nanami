@@ -117,6 +117,13 @@ pub fn write_syscall_return(
     a9n_abi::arch::process_control_block::read_register(pcb, REGISTER_COUNT_FOR_SYSCALL)
         .map_err(|_| ())?;
     let ipc = a9n_abi::arch::ipc_buffer::get_ipc_buffer();
+    // Deferred replies must retain Linux's syscall argument registers. In
+    // particular, glibc vfork keeps its return address in RDI while parked.
+    for (register, value) in [REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9]
+        .into_iter().zip(context.args)
+    {
+        ipc.configure_message((REGISTER_MESSAGE_BASE + register) as usize, value);
+    }
     ipc.configure_message((REGISTER_MESSAGE_BASE + REG_RAX) as usize, value as Word);
     ipc.configure_message(
         (REGISTER_MESSAGE_BASE + REG_RIP) as usize,

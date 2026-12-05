@@ -158,6 +158,7 @@ pub const SYS_FTRUNCATE: Word = 46;
 pub const SYS_FALLOCATE: Word = 47;
 pub const SYS_SYNC: Word = 162;
 pub const SYS_SYNCFS: Word = 267;
+pub const SYS_SYNC_FILE_RANGE: Word = 84;
 pub const SYS_MADVISE: Word = 233;
 pub const SYS_ACCEPT4: Word = 242;
 pub const SYS_WAIT4: Word = 260;

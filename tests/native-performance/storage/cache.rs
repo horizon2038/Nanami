@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn range_writeback_skips_metadata_duplicate_data_and_preserves_ordered_fsync() {
+    use block_cache::BlockKind;
+    let mut runtime = runtime(vec![]);
+    for (block, kind) in [(1,BlockKind::Data),(2,BlockKind::Metadata),(3,BlockKind::Data),(4,BlockKind::Data)] {
+        runtime.block_cache.store(block, &vec![block as u8; BLOCK_SIZE], Some(kind));
+    }
+    let before = runtime.scratch.to_vec();
+    runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1).unwrap();
+    assert_eq!(&*runtime.scratch, before);
+    assert_eq!(runtime.block_cache.dirty_blocks(), 4);
+    runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W',3,1)]));
+    runtime.block_cache.flush(1, &mut runtime.scratch, 1).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.events, [('W',3,1),('W',1,1),('W',4,1),('F',0,0),('W',2,1),('F',0,0)]);
+        assert_eq!(&fake.durable[3*BLOCK_SIZE..4*BLOCK_SIZE], &vec![3;BLOCK_SIZE]);
+    });
+    assert_eq!(runtime.block_cache.dirty_blocks(), 0);
+}
+
+#[test]
+fn submitted_range_is_rewritten_after_mutation_and_errors_remain_latched() {
+    use block_cache::BlockKind;
+    let mut runtime = runtime(vec![]);
+    runtime.block_cache.store(3, &vec![1;BLOCK_SIZE], Some(BlockKind::Data));
+    runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1).unwrap();
+    runtime.block_cache.store(3, &vec![2;BLOCK_SIZE], Some(BlockKind::Data));
+    runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.writes, [(3,1),(3,1)]));
+    runtime.block_cache.store(3, &vec![3;BLOCK_SIZE], Some(BlockKind::Data));
+    FAKE.with_borrow_mut(|fake| fake.write_result = Some(Err(RequestError::Transport)));
+    let before = runtime.scratch.to_vec();
+    assert_eq!(runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1), Err(RequestError::Transport));
+    assert_eq!(&*runtime.scratch, before);
+    assert_eq!(runtime.block_cache.dirty_blocks(), 1);
+    FAKE.with_borrow_mut(|fake| fake.write_result = None);
+    assert_eq!(runtime.block_cache.write_range(1, &mut runtime.scratch, 1, 3, 1), Err(RequestError::Transport));
+    assert_eq!(runtime.block_cache.flush(1, &mut runtime.scratch, 1), Err(RequestError::Transport));
+    FAKE.with_borrow(|fake| assert_eq!(fake.writes.len(), 3));
+}
+
+#[test]
+fn file_range_writeback_rounds_pages_skips_holes_and_keeps_other_files_dirty() {
+    use block_cache::BlockKind;
+    use vfs::*;
+    let mut runtime = runtime(vec![10,11,12,13,20,0,22,23,30]);
+    for block in [10,20,22,23,30,99] {
+        runtime.block_cache.store(block, &vec![block as u8;BLOCK_SIZE], Some(BlockKind::Data));
+    }
+    let inode = Ext2Inode { size: 9 * BLOCK_SIZE as u32 };
+    data_io::sync_range(&mut runtime, &inode, 5*BLOCK_SIZE+1, 1, SYNC_RANGE_WAIT_AFTER).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.writes.is_empty()));
+    data_io::sync_range(&mut runtime, &inode, 5*BLOCK_SIZE+1, 1, SYNC_RANGE_WRITE).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.writes, [(20,1),(22,2)]));
+    assert_eq!(runtime.block_cache.dirty_blocks(), 6);
+    assert_eq!(data_io::sync_range(&mut runtime, &inode, 0, 0, SYNC_RANGE_FLAGS + 1), Err(RequestError::InvalidArgument));
+}
+
+#[test]
 fn streamed_megabyte_read_copies_four_extents_instead_of_514_fragments() {
     use block_cache::{BlockCache, BlockKind};
     let mut bulk = BlockCache::new(BLOCK_SIZE, 1024 * BLOCK_SIZE, 1024 * BLOCK_SIZE);

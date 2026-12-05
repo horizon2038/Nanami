@@ -140,6 +140,7 @@ fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction
         POSIX_REQUEST_OPEN => handle_open(runtime, request),
         POSIX_REQUEST_CLOSE => handle_close(runtime, request),
         POSIX_REQUEST_FSYNC | POSIX_REQUEST_SYNC => sync::handle_sync(runtime, request),
+        POSIX_REQUEST_SYNC_RANGE => sync::handle_sync_range(runtime, request),
         POSIX_REQUEST_FTRUNCATE => truncate::handle_ftruncate(runtime, request),
         POSIX_REQUEST_FALLOCATE => truncate::handle_fallocate(runtime, request),
         POSIX_REQUEST_MAP_READ_PAGE | POSIX_REQUEST_UNMAP_READ_PAGE => mapping::handle(runtime, request),

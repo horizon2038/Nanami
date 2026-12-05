@@ -67,6 +67,13 @@ pub const VFS_REQUEST_SEEK_CURSOR_GRANTED: Word = 0x9124;
 /// arg0: owned writable handle, arg1: offset, arg2: length, arg3: flags.
 /// Reserve initialized storage, preserving existing data and the file cursor.
 pub const VFS_REQUEST_FALLOCATE: Word = 0x9128;
+/// Owned handle, byte offset, byte length (zero = EOF), SYNC_RANGE_* flags.
+/// Data writeback only; does not promise metadata persistence or a disk barrier.
+pub const VFS_REQUEST_SYNC_RANGE: Word = 0x9129;
+pub const SYNC_RANGE_WAIT_BEFORE: Word = 1;
+pub const SYNC_RANGE_WRITE: Word = 2;
+pub const SYNC_RANGE_WAIT_AFTER: Word = 4;
+pub const SYNC_RANGE_FLAGS: Word = SYNC_RANGE_WAIT_BEFORE | SYNC_RANGE_WRITE | SYNC_RANGE_WAIT_AFTER;
 pub const VFS_ALLOCATE_KEEP_SIZE: Word = 1;
 pub const VFS_RESPONSE_NO_SPACE: Word = 0x9128_0001;
 pub const VFS_RESPONSE_FILE_TOO_LARGE: Word = 0x9128_0002;

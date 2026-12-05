@@ -767,6 +767,7 @@ pub fn dispatch_syscall(
         SYS_MUNMAP => sys_munmap(runtime, native_pid, context.args[0], context.args[1]),
         SYS_MSYNC => sys_msync(runtime, native_pid, context.args[0], context.args[1]),
         SYS_MINCORE => memory_advice::mincore(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
+        SYS_SYNC_FILE_RANGE => sync::sync_file_range(runtime, native_pid, context.args),
         SYS_MADVISE => sys_madvise(
             runtime,
             native_pid,

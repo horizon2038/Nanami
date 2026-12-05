@@ -94,6 +94,7 @@ pub const POSIX_REQUEST_OPEN_ROOTED_GRANTED: Word = 0xa145;
 pub const POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED: Word = 0xa146;
 /// arg0: FD, arg1: offset, arg2: length, arg3: VFS_ALLOCATE_* flags.
 pub const POSIX_REQUEST_FALLOCATE: Word = 0xa147;
+pub const POSIX_REQUEST_SYNC_RANGE: Word = 0xa148;
 pub const POSIX_FLOCK_SHARED: Word = 1;
 pub const POSIX_FLOCK_EXCLUSIVE: Word = 2;
 pub const POSIX_FLOCK_UNLOCK: Word = 8;

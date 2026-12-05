@@ -24,6 +24,16 @@ pub fn vfs_sync(port: Word) -> Result<(), RequestError> {
     synchronize(port, VFS_REQUEST_SYNC, 0)
 }
 
+pub fn vfs_sync_range(port: Word, handle: Word, offset: Word, bytes: Word, flags: Word)
+    -> Result<(), RequestError>
+{
+    let (status, _, _) = call_port(port, super::VFS_REQUEST_SYNC_RANGE, handle, offset, bytes, flags, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(())
+}
+
 /// Power-manager only: synchronize the device and reject further mutations.
 pub fn vfs_freeze(port: Word) -> Result<(), RequestError> {
     synchronize(port, super::VFS_REQUEST_FREEZE, 0)

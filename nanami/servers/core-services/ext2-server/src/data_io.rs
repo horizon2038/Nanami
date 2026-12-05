@@ -1,5 +1,42 @@
 use super::*;
 
+pub(super) fn sync_range(runtime: &mut Ext2Runtime, inode: &Ext2Inode,
+    offset: usize, bytes: usize, flags: Word) -> Result<(), RequestError>
+{
+    use nanami_client::vfs::{SYNC_RANGE_FLAGS, SYNC_RANGE_WRITE};
+    if flags & !SYNC_RANGE_FLAGS != 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    let end = if bytes == 0 { inode.size as usize }
+        else { offset.checked_add(bytes).ok_or(RequestError::InvalidArgument)?.min(inode.size as usize) };
+    // Device requests complete synchronously, so waits have no pending work.
+    // Retained I/O failures must still reach callers requesting completion.
+    if flags != 0 {
+        runtime.block_cache.check_writable()?;
+    }
+    if flags & SYNC_RANGE_WRITE == 0 || offset >= end {
+        return Ok(());
+    }
+    const LINUX_PAGE_BYTES: usize = 4096;
+    let mut logical = (offset & !(LINUX_PAGE_BYTES - 1)) / runtime.block_size;
+    let end = end.div_ceil(LINUX_PAGE_BYTES) * LINUX_PAGE_BYTES;
+    let limit = end.div_ceil(runtime.block_size);
+    while logical < limit {
+        let (physical, count) = get_read_data_run(runtime, inode, logical, limit - logical)?;
+        if count == 0 {
+            return Err(RequestError::Protocol);
+        }
+        if physical != 0 {
+            let scratch = unsafe { core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8,
+                runtime.block_shm_size) };
+            runtime.block_cache.write_range(runtime.block_port, scratch, runtime.device_blocks_per_block,
+                physical as usize, count)?;
+        }
+        logical += count;
+    }
+    Ok(())
+}
+
 pub(super) fn read_file(
     runtime: &mut Ext2Runtime,
     session: ClientSession,

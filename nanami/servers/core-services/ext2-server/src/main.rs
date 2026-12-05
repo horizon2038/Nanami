@@ -434,6 +434,28 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     }
 }
 
+fn handle_sync_range(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
+    if find_session(runtime, request.identifier).is_none() {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    }
+    let Some(handle) = runtime.handles.get(request.arg0)
+        .filter(|handle| handle.active && handle.owner_pid == request.identifier)
+    else {
+        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
+    };
+    let inode_no = handle.inode;
+    let result = read_inode(runtime, inode_no).and_then(|inode| {
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+            return Err(RequestError::InvalidArgument);
+        }
+        data_io::sync_range(runtime, &inode, request.arg1, request.arg2, request.arg3)
+    });
+    match result {
+        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+        Err(error) => (map_request_error_to_status(error), 0, 0),
+    }
+}
+
 fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     if matches!(request.code, nanami_client::vfs::watch::ATTACH
         | nanami_client::vfs::watch::ADD | nanami_client::vfs::watch::REMOVE)
@@ -463,6 +485,7 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_FSYNC | nanami_client::vfs::VFS_REQUEST_SYNC => {
             writeback::handle_sync(request, runtime)
         }
+        nanami_client::vfs::VFS_REQUEST_SYNC_RANGE => handle_sync_range(request, runtime),
         nanami_client::vfs::VFS_REQUEST_CONTROL => handle_control(request, runtime),
         nanami_client::vfs::VFS_REQUEST_OPEN => handle_open(request, runtime),
         nanami_client::vfs::VFS_REQUEST_OPEN_COMPOUND => handle_open_compound(request, runtime),

@@ -383,6 +383,16 @@ reservation alone does not. Inspection does not allocate or populate target
 pages. The bitmap describes backing held by Alpha, not unrelated VFS cache
 pages which have not been attached to the process.
 
+`sync_file_range` validates Linux ranges/flags and forwards regular-file data
+writeback through POSIX/VFS to ext2. Only dirty data blocks in the page-rounded
+range are submitted; holes, metadata and unchanged already-submitted blocks
+are skipped. Device requests complete synchronously, so WRITE can block and
+WAIT flags observe completed requests/errors. Dirty ownership is retained
+until ordinary fsync/sync commits its data-before-metadata barriers. This does
+not imply metadata durability, a device FLUSH, or a mount-wide fsync per call.
+RAM files have no device writeback. Alpha, Alter, POSIX and ext2 must be updated
+together for the new user-level service requests; the Kernel ABI is unchanged.
+
 ### Process inspection
 
 The personality-owned `/proc` enumerates numeric thread-group directories from

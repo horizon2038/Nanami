@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) fn sync_file_range(runtime: &Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> {
+    let [fd, offset, bytes, flags, _, _] = args;
+    if flags & !nanami_client::vfs::SYNC_RANGE_FLAGS != 0 || (offset as isize) < 0
+        || (bytes as isize) < 0 || offset.checked_add(bytes).is_none_or(|end| end > isize::MAX as Word)
+    {
+        return Err(EINVAL);
+    }
+    let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    match file.kind {
+        LinuxFileKind::MemoryFile => Ok(0), // RAM files have no disk writeback.
+        LinuxFileKind::Posix => {
+            posix::posix_sync_range(runtime.posix_port, file.posix_fd, offset, bytes, flags)
+                .map_err(map_request_error)?;
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 pub(super) fn sys_fsync(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if file.kind == LinuxFileKind::VirtualDirectory && file.resource == VirtualNode::Root.id() {

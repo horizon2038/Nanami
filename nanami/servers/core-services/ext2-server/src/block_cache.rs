@@ -22,6 +22,7 @@ pub(super) struct WritebackFailure {
 struct Entry {
     block: Option<usize>,
     dirty: Option<BlockKind>,
+    submitted: bool,
     referenced: bool,
     directory: Option<DirectorySummary>,
 }
@@ -300,6 +301,7 @@ impl BlockCache {
                 Entry {
                     block: None,
                     dirty: None,
+                    submitted: false,
                     referenced: false,
                     directory: None,
                 };
@@ -379,8 +381,8 @@ impl BlockCache {
         assert_eq!((self.hand, self.dirty_count), (other.hand, other.dirty_count));
         assert_eq!(self.error, other.error);
         for (a, b) in self.entries.iter().zip(&other.entries) {
-            assert_eq!((a.block, a.dirty.map(|k| k as u8), a.referenced),
-                (b.block, b.dirty.map(|k| k as u8), b.referenced));
+            assert_eq!((a.block, a.dirty.map(|k| k as u8), a.submitted, a.referenced),
+                (b.block, b.dirty.map(|k| k as u8), b.submitted, b.referenced));
         }
     }
 
@@ -701,10 +703,61 @@ impl BlockCache {
         self.entries[slot] = Entry {
             block: Some(block),
             dirty,
+            submitted: false,
             referenced: true,
             directory: None,
         };
         Some(slot)
+    }
+
+    /// Submit only dirty data in this extent. Keep it dirty until ordered
+    /// fsync barriers; unchanged submitted data does not need another write.
+    pub(super) fn write_range(&mut self, port: Word, scratch: &mut [u8],
+        device_blocks_per_block: usize, first: usize, blocks: usize) -> Result<(), RequestError>
+    {
+        self.check_writable()?;
+        let end = first.checked_add(blocks).ok_or(RequestError::InvalidArgument)?;
+        let capacity = scratch.len() / self.block_size;
+        if capacity == 0 {
+            return Err(RequestError::InvalidArgument);
+        }
+        let saved = self.dirty_count.min(capacity) * self.block_size;
+        self.scratch_backup[..saved].copy_from_slice(&scratch[..saved]);
+        let result = (|| {
+            let mut start = 0;
+            let mut count = 0;
+            for (&block, &slot) in self.index.range(first..end) {
+                let entry = &self.entries[slot];
+                if entry.dirty != Some(BlockKind::Data) || entry.submitted {
+                    continue;
+                }
+                if count != 0 && (block != start + count || count == capacity) {
+                    self.write_run(port, start, count, BlockKind::Data, device_blocks_per_block)?;
+                    count = 0;
+                }
+                if count == 0 {
+                    start = block;
+                }
+                scratch[count * self.block_size..(count + 1) * self.block_size]
+                    .copy_from_slice(&self.data[slot * self.block_size..(slot + 1) * self.block_size]);
+                count += 1;
+            }
+            if count != 0 {
+                self.write_run(port, start, count, BlockKind::Data, device_blocks_per_block)?;
+            }
+            Ok(())
+        })();
+        scratch[..saved].copy_from_slice(&self.scratch_backup[..saved]);
+        if let Err(failure) = result {
+            self.error = Some(failure);
+            return Err(failure.error);
+        }
+        for (_, &slot) in self.index.range(first..end) {
+            if self.entries[slot].dirty == Some(BlockKind::Data) {
+                self.entries[slot].submitted = true;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
@@ -725,6 +778,7 @@ impl BlockCache {
             Ok(()) => {
                 for entry in &mut self.entries {
                     entry.dirty = None;
+                    entry.submitted = false;
                 }
                 self.dirty_count = 0;
             }
@@ -743,6 +797,10 @@ impl BlockCache {
             let mut wrote = false;
             for (&block, &slot) in &self.index {
                 if self.entries[slot].dirty != Some(kind) {
+                    continue;
+                }
+                wrote = true;
+                if kind == BlockKind::Data && self.entries[slot].submitted {
                     continue;
                 }
                 if count != 0 && (block != first + count || count == max_blocks) {

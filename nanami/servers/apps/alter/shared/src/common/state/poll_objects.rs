@@ -1,10 +1,17 @@
 //! Open-file-description state shared by dup and fork, allocated only on use.
 use super::{LinuxFile, Word};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cell::RefCell;
+
+#[path = "drm.rs"]
+pub mod drm;
 
 pub const OBJECT_LIMIT: usize = 256;
 pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
+pub const EPOLL_EDGE: u32 = 1 << 31;
+const EPOLL_ERROR: u32 = 8;
+const EPOLL_HANGUP: u32 = 16;
 const TIMER_WORDS: usize = OBJECT_LIMIT.div_ceil(64);
 
 #[cfg(test)]
@@ -100,7 +107,9 @@ pub struct MemoryFile {
     /// outlives every guest alias; normal memfd/anonymous RAM has no backing.
     pub backing: Option<Word>,
     /// Page index -> owned server mapping. Aliases reference the same RAM.
-    pub pages: BTreeMap<Word, Word>,
+    pub pages: RefCell<BTreeMap<Word, Word>>,
+    /// File-backed resident aliases, keyed by VM group and guest page address.
+    pub resident: RefCell<BTreeSet<(Word, Word)>>,
     pub size: Word,
     pub offset: Word,
     pub status_flags: Word,
@@ -116,6 +125,7 @@ pub struct Watch {
     pub events: u32,
     pub data: u64,
     pub armed: bool,
+    pub pending: u32,
 }
 
 pub struct Epoll {
@@ -140,13 +150,30 @@ pub struct IoUring {
     pub overflow: alloc::collections::VecDeque<(u64, i32)>,
 }
 
+pub struct Inotify {
+    pub nonblocking: bool,
+    pub next_watch: u32,
+    pub watches: alloc::collections::BTreeSet<u32>,
+    pub events: alloc::collections::VecDeque<Vec<u8>>,
+}
+#[derive(Clone, Copy)]
+pub struct PidFd {
+    pub pid: Word,
+    pub exited: bool,
+    pub reaped: bool,
+    pub nonblocking: bool,
+}
+
 pub enum Object {
     Counter(EventCounter),
     Timer(Timer),
     Signals(SignalFd),
+    Inotify(Inotify),
+    PidFd(PidFd),
     Memory(MemoryFile),
     Epoll(Epoll),
     Ring(IoUring),
+    Drm(drm::Device),
 }
 
 pub struct Objects {
@@ -338,6 +365,18 @@ impl Objects {
     pub fn iter(&self) -> impl Iterator<Item = (Word, &Object)> {
         self.entries.iter().map(|(id, object)| (*id, object))
     }
+    pub fn inotify_mut(&mut self) -> impl Iterator<Item = (Word, &mut Inotify)> {
+        self.entries.iter_mut().filter_map(|(id, object)| match object {
+            Object::Inotify(inotify) => Some((*id, inotify)),
+            _ => None,
+        })
+    }
+    pub fn pidfds_mut(&mut self) -> impl Iterator<Item = &mut PidFd> {
+        self.entries.iter_mut().filter_map(|(_, object)| match object {
+            Object::PidFd(value) => Some(value),
+            _ => None,
+        })
+    }
 
     pub fn get_mut(&mut self, id: Word) -> Option<&mut Object> {
         let slot = self.index(id)?;
@@ -429,6 +468,8 @@ impl Objects {
             Object::Counter(counter) => counter.nonblocking = value,
             Object::Timer(timer) => timer.nonblocking = value,
             Object::Signals(signals) => signals.nonblocking = value,
+            Object::Inotify(inotify) => inotify.nonblocking = value,
+            Object::PidFd(pidfd) => pidfd.nonblocking = value,
             _ => return false,
         }
         true
@@ -439,6 +480,28 @@ impl Objects {
             matches!(self.entries.get(index), Some((_, Object::Epoll(epoll)))
                 if epoll.watches.iter().any(|watch| watch_matches_file(watch, file, terminal)))
         })
+    }
+
+    /// Coalesce provider events without consuming level readiness or allocating.
+    pub fn notify_file(&mut self, file: LinuxFile, events: u32) -> bool {
+        let mut notified = false;
+        let slots = self.epoll_slots();
+        for index in Self::slot_indices(slots) {
+            let Some((_, Object::Epoll(epoll))) = self.entries.get_mut(index) else {
+                continue;
+            };
+            for watch in &mut epoll.watches {
+                if watch.armed
+                    && watch.events & EPOLL_EDGE != 0
+                    && watch_matches_file(watch, file, 0)
+                {
+                    let events = events & (watch.events | EPOLL_ERROR | EPOLL_HANGUP);
+                    watch.pending |= events;
+                    notified |= events != 0;
+                }
+            }
+        }
+        notified
     }
 
     pub fn forget_file(&mut self, file: LinuxFile, terminal: Word) {

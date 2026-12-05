@@ -130,6 +130,7 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         framebuffer: 0,
         framebuffer_bytes: size.bytes(),
         input_queue,
+        input_keys: [0; crate::state::ALTER_EVDEV_KEY_BYTES],
         keyboard_events: [0; crate::state::ALTER_EVDEV_QUEUE_CAPACITY],
         keyboard_head: 0,
         keyboard_tail: 0,
@@ -198,6 +199,12 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     }
     let session = runtime.graphics[index];
     let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
+    if session.damage_queue != 0 {
+        let _ = nanami_runtime::request_mapping_release(
+            session.damage_queue,
+            honoka::HONOKA_DAMAGE_QUEUE_BYTES + session.framebuffer_bytes,
+        );
+    }
     if session.input_queue != 0 {
         let _ = nanami_runtime::request_mapping_release(
             session.input_queue,

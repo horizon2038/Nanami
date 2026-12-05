@@ -4,6 +4,27 @@ Nanami has one active IPv4 interface. Intel providers can expose several
 physical ports; the network service selects a port with carrier. This is not
 simultaneous multi-interface routing.
 
+## Alter/Linux and negoto guests
+
+Execution contexts use the same native IPv4 service by default: UDP/DNS, TCP
+and supported raw ICMP echo sockets do not require an opt-in annotation.
+Other raw IP protocols are not implemented. This is shared host networking,
+not a private Linux network namespace or an unrestricted raw packet interface.
+IPv4 `sendmsg`/`recvmsg` use the ordinary socket transport with scatter/gather;
+`sendmmsg` supports libc's paired DNS requests and returns partial batch counts.
+`MSG_DONTWAIT` is respected by receive waits. Unsupported ancillary transmit
+messages and message flags fail explicitly.
+
+When `/etc/resolv.conf` is absent, Alter supplies the native DNS configuration
+to guest libc. A real guest resolver file takes precedence. Tiny Core's recipe
+removes its upstream empty placeholder so it cannot shadow DHCP DNS; nonempty
+custom files are retained. The Debian import removes the build-host resolver
+before packaging. Guests can subsequently write their own configuration.
+
+For QEMU, select an actual network backend (`--net user` or bridged networking).
+QEMU's user-mode ICMP limitations are separate from Alter's socket support;
+use a gateway ping plus DNS/TCP checks to distinguish them.
+
 ## Configuration
 
 `network-service` becomes available after the NIC backend is connected, without

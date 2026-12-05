@@ -122,6 +122,7 @@ pub struct ManagedProcess {
     /// Linux task name, independent of the executable used by fork/exec.
     pub comm: [u8; 16],
     pub no_new_privs: bool,
+    pub keep_capabilities: bool,
     pub cwd: [u8; LINUX_CWD_MAX],
     pub cwd_len: usize,
     pub files: FileTable,
@@ -189,6 +190,7 @@ impl ManagedProcess {
         image_name_len: 0,
         comm: [0; 16],
         no_new_privs: false,
+        keep_capabilities: false,
         cwd: [0; LINUX_CWD_MAX],
         cwd_len: 0,
         files: FileTable::EMPTY,
@@ -259,7 +261,7 @@ fn parent(r: &mut Runtime) {
     assert!(r.install_managed_process(1,9,11,7,b"parent"));
     let p = r.managed_process_mut(1).unwrap();
     p.files[9] = LinuxFile { kind:LinuxFileKind::Posix,posix_fd:123,..LinuxFile::EMPTY };
-    p.umask=0o077; p.comm=*b"parent-name\0\0\0\0\0"; p.no_new_privs=true;
+    p.umask=0o077; p.comm=*b"parent-name\0\0\0\0\0"; p.no_new_privs=true; p.keep_capabilities=true;
     p.argument_vector=0x7710; p.argument_count=3;
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
@@ -345,7 +347,7 @@ fn private_child_retains_default_stdio_and_installer_metadata() {
     assert!(!p.files.same_storage(r.managed_process(1).unwrap().files));
     assert!(p.files[..3].iter().all(|f|f.kind==LinuxFileKind::Terminal));
     assert!(p.files[3..].iter().all(|f|f.kind==LinuxFileKind::Empty));
-    assert_eq!(p.umask,0o077); assert_eq!(p.comm,*b"parent-name\0\0\0\0\0"); assert!(p.no_new_privs);
+    assert_eq!(p.umask,0o077); assert_eq!(p.comm,*b"parent-name\0\0\0\0\0"); assert!(p.no_new_privs); assert!(p.keep_capabilities);
     assert_eq!((p.argument_vector,p.argument_count,p.started_at),(0x7710,3,123));
     assert!(!p.terminal_canonical && !p.terminal_echo); assert_eq!(p.terminal_termios,Some([0x72;36]));
     assert!(r.share_task_resources(1,2,false,false,false));

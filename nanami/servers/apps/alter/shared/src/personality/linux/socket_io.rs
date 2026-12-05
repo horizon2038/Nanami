@@ -34,6 +34,28 @@ pub(super) fn sys_socket_send(
     if buffer == 0 && len != 0 {
         return Err(EFAULT);
     }
+    if runtime
+        .linux_file(pid, fd)
+        .is_some_and(|file| file.kind == LinuxFileKind::SocketNetlink)
+    {
+        return sys_netlink_send(runtime, pid, fd, buffer, len);
+    }
+    let load = |runtime: &Runtime, offset, bytes| {
+        let source = buffer.checked_add(offset).ok_or(EFAULT)?;
+        read_target_memory_to_network(runtime, pid, source, bytes)
+    };
+    socket_send_payload(runtime, pid, fd, len, address, address_len, load)
+}
+
+pub(super) fn socket_send_payload(
+    runtime: &mut Runtime,
+    pid: Word,
+    fd: Word,
+    len: Word,
+    address: Word,
+    address_len: Word,
+    load: impl Fn(&Runtime, Word, Word) -> Result<(), i32>,
+) -> Result<Word, i32> {
     let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     match file.kind {
         LinuxFileKind::SocketUdp => {
@@ -48,7 +70,7 @@ pub(super) fn sys_socket_send(
                 return Err(EDESTADDRREQ);
             };
             file = ensure_udp_bound(runtime, pid, fd, file)?;
-            read_target_memory_to_network(runtime, pid, buffer, len)?;
+            load(runtime, 0, len)?;
             let mut attempts = 0usize;
             loop {
                 match net::net_service_udp_send(
@@ -89,7 +111,7 @@ pub(super) fn sys_socket_send(
                     len - done,
                     runtime.network_shm_size.min(TCP_SOCKET_PAYLOAD_MAX),
                 );
-                read_target_memory_to_network(runtime, pid, buffer + done, chunk)?;
+                load(runtime, done, chunk)?;
                 let sent = net::net_service_tcp_send_on_connection(
                     runtime.network_port,
                     file.posix_fd,
@@ -116,7 +138,7 @@ pub(super) fn sys_socket_send(
             } else {
                 return Err(EDESTADDRREQ);
             };
-            read_target_memory_to_network(runtime, pid, buffer, len)?;
+            load(runtime, 0, len)?;
             let identifier = read_network_u16_be(runtime, 4);
             file.local_port = identifier;
             file.peer_ip = peer_ip;
@@ -147,7 +169,6 @@ pub(super) fn sys_socket_send(
                 }
             }
         }
-        LinuxFileKind::SocketNetlink => sys_netlink_send(runtime, pid, fd, buffer, len),
         LinuxFileKind::SocketTcpListener => Err(ENOTCONN),
         _ => Err(ENOTSOCK),
     }
@@ -177,6 +198,21 @@ pub(super) fn sys_socket_recv(
     if buffer == 0 && len != 0 {
         return Err(EFAULT);
     }
+    let store = |runtime: &Runtime, source, bytes| {
+        super::copyout_from(runtime, pid, buffer, source, bytes)
+    };
+    socket_recv_payload(runtime, pid, fd, len, address, address_len, store)
+}
+
+pub(super) fn socket_recv_payload(
+    runtime: &mut Runtime,
+    pid: Word,
+    fd: Word,
+    len: Word,
+    address: Word,
+    address_len: Word,
+    store: impl Fn(&Runtime, Word, Word) -> Result<(), i32>,
+) -> Result<Word, i32> {
     if len == 0 {
         return Ok(0);
     }
@@ -285,7 +321,7 @@ pub(super) fn sys_socket_recv(
         _ => return Err(ENOTSOCK),
     };
     if received != 0 {
-        super::copyout_from(runtime, pid, buffer, runtime.network_shm + source_offset, received)?;
+        store(runtime, runtime.network_shm + source_offset, received)?;
     }
     write_sockaddr_result(runtime, pid, address, address_len, peer_ip, peer_port)?;
     Ok(received)
@@ -296,11 +332,11 @@ pub(super) fn sys_sendmsg(
     pid: Word,
     fd: Word,
     message: Word,
-    _flags: Word,
+    flags: Word,
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if file.kind != LinuxFileKind::SocketNetlink {
-        return Err(EOPNOTSUPP);
+        return super::message_io::send(runtime, pid, fd, message, flags);
     }
     let (_, _, iov, iov_count) = read_linux_msghdr(runtime, pid, message)?;
     let mut bases = [0 as Word; LINUX_IOV_MAX as usize];
@@ -338,11 +374,11 @@ pub(super) fn sys_recvmsg(
     pid: Word,
     fd: Word,
     message: Word,
-    _flags: Word,
+    flags: Word,
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if file.kind != LinuxFileKind::SocketNetlink {
-        return Err(EOPNOTSUPP);
+        return super::message_io::recv(runtime, pid, fd, message, flags);
     }
     if file.peer_port == 0 {
         return Err(EAGAIN);

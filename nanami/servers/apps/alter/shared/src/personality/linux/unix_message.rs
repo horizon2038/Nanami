@@ -319,38 +319,58 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
         if len < 16 || len > message.control_len - offset {
             return Err(EINVAL);
         }
-        if level != LINUX_SOL_SOCKET as u32 || kind != 1 {
+        if level != LINUX_SOL_SOCKET as u32 {
             return Err(EOPNOTSUPP);
         }
-        if (len - 16) % 4 != 0 || (len - 16) / 4 + files.len() > RIGHTS_LIMIT {
-            return Err(EINVAL);
-        }
-        files.try_reserve((len - 16) / 4).map_err(|_| ENOMEM)?;
-        for index in 0..(len - 16) / 4 {
-            let fd = read_shm_u32(runtime, offset + 16 + index * 4) as Word;
-            let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
-            // Transfer only stable open descriptions. Other devices derive
-            // identity from the calling process; legacy Internet sockets keep
-            // mutable bind/status metadata in the descriptor itself.
-            if !file.has_posix_backend()
-                && !matches!(
-                    file.kind,
-                    LinuxFileKind::PipeRead
-                        | LinuxFileKind::PtyMaster
-                        | LinuxFileKind::PtySlave
-                        | LinuxFileKind::PipeWrite
-                        | LinuxFileKind::SocketUnix
-                        | LinuxFileKind::EventFd
-                        | LinuxFileKind::TimerFd
-                        | LinuxFileKind::SignalFd
-                        | LinuxFileKind::MemoryFile
-                        | LinuxFileKind::Epoll
-                        | LinuxFileKind::IoUring
-                )
-            {
-                return Err(EOPNOTSUPP);
+        if kind == 2 {
+            // SCM_CREDENTIALS; no receiver has SO_PASSCRED enabled.
+            if len != 28 {
+                return Err(EINVAL);
             }
-            files.push(file);
+            let identity = credentials(runtime.thread_group(pid));
+            if read_shm_u32(runtime, offset + 16) != identity.pid
+                || read_shm_u32(runtime, offset + 20) != identity.uid
+                || read_shm_u32(runtime, offset + 24) != identity.gid
+            {
+                return Err(EPERM);
+            }
+        } else if kind == 1 {
+            if (len - 16) % 4 != 0 || (len - 16) / 4 + files.len() > RIGHTS_LIMIT {
+                return Err(EINVAL);
+            }
+            files.try_reserve((len - 16) / 4).map_err(|_| ENOMEM)?;
+            for index in 0..(len - 16) / 4 {
+                let fd = read_shm_u32(runtime, offset + 16 + index * 4) as Word;
+                let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+                // Transfer only stable open descriptions. Other devices derive
+                // identity from the calling process; legacy Internet sockets keep
+                // mutable bind/status metadata in the descriptor itself.
+                if !file.has_posix_backend()
+                    && !(file.kind == LinuxFileKind::VirtualFile
+                        && matches!(VirtualNode::from_id(file.resource), Some(VirtualNode::DevNull | VirtualNode::DevZero)))
+                    && !matches!(
+                        file.kind,
+                        LinuxFileKind::PipeRead
+                            | LinuxFileKind::PtyMaster
+                            | LinuxFileKind::PtySlave
+                            | LinuxFileKind::PipeWrite
+                            | LinuxFileKind::SocketUnix
+                            | LinuxFileKind::EventFd
+                            | LinuxFileKind::Inotify
+                            | LinuxFileKind::PidFd
+                            | LinuxFileKind::TimerFd
+                            | LinuxFileKind::SignalFd
+                            | LinuxFileKind::MemoryFile
+                            | LinuxFileKind::Epoll
+                            | LinuxFileKind::IoUring
+                    )
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                files.push(file);
+            }
+        } else {
+            return Err(EOPNOTSUPP);
         }
         let aligned = len.checked_add(7).ok_or(EINVAL)? & !7;
         if aligned > message.control_len - offset {
@@ -431,6 +451,10 @@ fn send(
         && kind == Kind::Stream && files.is_empty()
     {
         if let Some(result) = append_stream(runtime, pid, destination, source, message, count) {
+            if result.is_ok() && notify_edge(runtime, destination, LINUX_POLLIN) {
+                runtime.unix_wake_targets.note_read(destination);
+                runtime.readiness_changes |= READY_UNIX_READ;
+            }
             #[cfg(target_os = "none")]
             if result.is_ok() && option_env!("NANAMI_UNIX_STREAM_APPEND_DIAG") == Some("1")
                 && diagnostic_files_receiver(runtime, pid)
@@ -501,7 +525,8 @@ fn send(
     });
     // More data in an already-readable queue cannot wake another reader.
     // Receive still notifies writers when constrained capacity frees.
-    if became_readable {
+    let edge = notify_edge(runtime, destination, LINUX_POLLIN);
+    if became_readable || edge {
         runtime.unix_wake_targets.note_read(destination);
         runtime.readiness_changes |= READY_UNIX_READ;
     }
@@ -813,7 +838,9 @@ fn receive(
         if collect_sockets {
             super::unix::collect(runtime);
         }
-        if notify_writers {
+        let peer = socket(runtime, file.resource)?.peer;
+        let edge = peer.is_some_and(|peer| notify_edge(runtime, peer, LINUX_POLLOUT));
+        if notify_writers || edge {
             // A connected stream has exactly one possible sender. Datagram
             // and record capacity changes retain the broadcast fallback.
             let target = runtime.unix_sockets.get(file.resource).and_then(|this| {

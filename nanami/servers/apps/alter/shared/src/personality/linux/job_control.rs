@@ -42,11 +42,9 @@ pub(super) fn terminal_ioctl_for_id(
     Some((|| {
         match request {
             LINUX_TIOCSCTTY => {
-                if argument > 1 {
-                    return Err(EINVAL);
-                }
                 // No CAP_SYS_ADMIN is granted by Alter; do not steal another
                 // session's terminal even when the caller passes argument 1.
+                // Linux otherwise ignores this argument (VTE passes its FD).
                 runtime.claim_controlling_terminal(pid, id).map_err(errno)?;
             }
             LINUX_TIOCNOTTY => runtime

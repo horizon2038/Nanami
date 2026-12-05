@@ -248,9 +248,11 @@ fn setsid_detaches_and_controlling_terminals_cannot_be_stolen() {
         Err(ENOTTY)
     );
     assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, 1), Err(EPERM));
+    assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, 7), Err(EPERM));
     assert_eq!(ioctl(&mut runtime, 10, LINUX_TIOCNOTTY, 0), Ok(0));
+    assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, 7), Ok(0));
     assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, 0), Ok(0));
-    assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, 0), Ok(0));
+    assert_eq!(ioctl(&mut runtime, 11, LINUX_TIOCSCTTY, Word::MAX), Ok(0));
     assert_eq!(runtime.controlling_terminal(11, 1).unwrap().session, 11);
     assert_eq!(
         ioctl(

@@ -44,15 +44,6 @@ pub(super) fn sys_socket(
     protocol: Word,
 ) -> Result<Word, i32> {
     let base_type = socket_type & LINUX_SOCK_TYPE_MASK;
-    if domain == LINUX_AF_INET
-        && base_type == LINUX_SOCK_RAW
-        && runtime
-            .managed_process(pid)
-            .is_some_and(|process| process.rootfs.leader != 0)
-    {
-        // Execution contexts do not receive Linux CAP_NET_RAW authority.
-        return Err(super::EPERM);
-    }
     let flags = (if (socket_type & LINUX_SOCK_CLOEXEC) != 0 {
         LINUX_FD_CLOEXEC
     } else {
@@ -132,7 +123,8 @@ pub(super) fn sys_connect(
                 }
                 return Ok(0);
             }
-            Ok(_) | Err(RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION)) => {
+            Ok(_) | Err(RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION
+                | net::NET_SERVICE_RESPONSE_WOULD_BLOCK)) => {
                 return Err(EINPROGRESS);
             }
             Err(error) => return Err(map_network_error(error)),

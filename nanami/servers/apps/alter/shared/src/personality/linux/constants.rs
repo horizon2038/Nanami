@@ -9,6 +9,7 @@ pub(super) const EAGAIN: i32 = 11;
 pub(super) const EINTR: i32 = 4;
 
 pub(super) const EIO: i32 = 5;
+pub(super) const E2BIG: i32 = 7;
 
 pub(super) const EBADF: i32 = 9;
 
@@ -34,6 +35,7 @@ pub(super) const EINVAL: i32 = 22;
 
 pub(super) const EMFILE: i32 = 24;
 pub(super) const ENOSPC: i32 = 28;
+pub(super) const EFBIG: i32 = 27;
 
 pub(super) const ENOTTY: i32 = 25;
 pub(super) const ENXIO: i32 = 6;
@@ -47,6 +49,7 @@ pub(super) const ENOSYS: i32 = 38;
 pub(super) const ENAMETOOLONG: i32 = 36;
 
 pub(super) const ENOTDIR: i32 = 20;
+pub(super) const ENOTEMPTY: i32 = 39;
 
 pub(super) const ENOMEM: i32 = 12;
 
@@ -287,6 +290,8 @@ pub(super) const LINUX_O_SYNC: Word = 0o4010000;
 pub(super) const LINUX_O_LARGEFILE: Word = 0o100000;
 
 pub(super) const LINUX_O_DIRECTORY: Word = 0o200000;
+/// Linux's internal O_TMPFILE bit; the public flag also contains O_DIRECTORY.
+pub(super) const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 
 pub(super) const LINUX_O_CLOEXEC: Word = 0o2000000;
 

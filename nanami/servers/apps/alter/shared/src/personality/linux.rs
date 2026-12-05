@@ -46,6 +46,9 @@ use input_device::*;
 mod framebuffer;
 use framebuffer::*;
 
+#[path = "linux/drm.rs"]
+mod drm;
+
 #[path = "linux/network_wait.rs"]
 mod network_wait;
 use network_wait::*;
@@ -60,6 +63,9 @@ mod socket_ioctl;
 #[path = "linux/socket_io.rs"]
 mod socket_io;
 use socket_io::*;
+
+#[path = "linux/message_io.rs"]
+mod message_io;
 
 #[path = "linux/netlink.rs"]
 mod netlink;
@@ -105,7 +111,7 @@ use namespace::*;
 mod pipe_wait;
 #[path = "linux/pty.rs"]
 mod pty;
-pub(crate) use memfd::bus_fault;
+pub(crate) use memfd::{bus_fault, materialize_file_fault};
 #[path = "linux/epoll.rs"]
 mod epoll;
 #[path = "linux/unix.rs"]
@@ -141,6 +147,8 @@ mod resolver;
 
 #[path = "linux/descriptors.rs"]
 mod descriptors;
+#[path = "linux/fd_range.rs"]
+mod fd_range;
 use descriptors::*;
 #[path = "linux/opening.rs"]
 mod opening;
@@ -173,6 +181,8 @@ use exec_image::*;
 
 #[path = "linux/exec.rs"]
 mod exec;
+#[path = "linux/exec_script.rs"]
+mod exec_script;
 use exec::*;
 #[path = "linux/exec_error.rs"]
 mod exec_error;
@@ -312,6 +322,16 @@ pub use arch_syscalls::*;
 
 #[path = "linux/identity.rs"]
 mod identity;
+#[path = "linux/credentials.rs"]
+mod credentials;
+#[path = "linux/inotify.rs"]
+mod inotify;
+#[path = "linux/pidfd.rs"]
+mod pidfd;
+#[path = "linux/priority.rs"]
+mod priority;
+#[path = "linux/drm_surface.rs"]
+mod drm_surface;
 
 #[derive(Clone, Copy)]
 pub enum EmulationAction {
@@ -453,6 +473,9 @@ pub fn dispatch_syscall(
         SYS_FTRUNCATE => {
             truncate::sys_ftruncate(runtime, native_pid, context.args[0], context.args[1])
         }
+        SYS_FALLOCATE => truncate::sys_fallocate(
+            runtime, native_pid, context.args[0], context.args[1], context.args[2], context.args[3],
+        ),
         SYS_MEMFD_CREATE => memfd::create(runtime, native_pid, context.args[0], context.args[1]),
         SYS_IO_URING_SETUP => {
             io_uring::setup(runtime, native_pid, context.args[0], context.args[1])
@@ -578,6 +601,14 @@ pub fn dispatch_syscall(
             context.args[2],
             context.args[4],
             context.args[5],
+        ),
+        SYS_SENDMMSG => message_io::send_many(
+            runtime,
+            native_pid,
+            context.args[0],
+            context.args[1],
+            context.args[2],
+            context.args[3],
         ),
         SYS_SENDMSG => sys_sendmsg(
             runtime,
@@ -1015,10 +1046,43 @@ pub fn dispatch_syscall(
             context.args[2],
             0,
         ),
+        SYS_CLOSE_RANGE => descriptors::close_range(
+            runtime, native_pid, context.args[0], context.args[1], context.args[2],
+        ),
+        SYS_INOTIFY_INIT | SYS_INOTIFY_INIT1 => inotify::create(runtime, native_pid,
+            if context.number == SYS_INOTIFY_INIT1 { context.args[0] } else { 0 }),
+        SYS_INOTIFY_ADD_WATCH => inotify::add(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
+        SYS_INOTIFY_RM_WATCH => inotify::remove(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_PIDFD_OPEN => pidfd::open(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_PIDFD_SEND_SIGNAL => pidfd::send_signal(runtime, native_pid, context.args),
+        SYS_GETPRIORITY | SYS_SETPRIORITY => priority::dispatch(runtime, native_pid, context),
+        SYS_NAME_TO_HANDLE_AT => {
+            let flags = context.args[4];
+            if flags & !(LINUX_AT_EMPTY_PATH | 0x400) != 0 { Err(EINVAL) }
+            else {
+                let bytes = read_c_string(runtime, native_pid, context.args[1]);
+                bytes.and_then(|bytes| {
+                    if bytes == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
+                        runtime.linux_file(native_pid, context.args[0]).ok_or(EBADF)?;
+                    } else {
+                        namespace::stat_at(runtime, native_pid, context.args[0], bytes, flags & 0x400 != 0)?;
+                    }
+                    Err(EOPNOTSUPP) // This VFS has no exportable file-handle authority.
+                })
+            }
+        }
+        SYS_OPEN_BY_HANDLE_AT => Err(EPERM), // No CAP_DAC_READ_SEARCH is granted.
+        SYS_WAITID => return wait_signals::sys_waitid(runtime, native_pid, context),
+        SYS_GETGROUPS => credentials::getgroups(context.args[0]),
+        SYS_SETGROUPS => credentials::setgroups(context.args[0]),
+        SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),
+        SYS_SETFSUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
+        SYS_SETFSGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
         SYS_GETUID => map_word(identity::read(runtime, IdentityField::RealUser)),
         SYS_GETEUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
         SYS_GETGID => map_word(identity::read(runtime, IdentityField::RealGroup)),
         SYS_GETEGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
+        SYS_SETUID | SYS_SETGID => prctl::setid(context.args[0]),
         SYS_GETRESUID => sys_getresid(
             runtime,
             native_pid,

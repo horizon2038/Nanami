@@ -91,6 +91,7 @@ pub(super) fn sys_virtual_read(
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
     if file.resource >> 32 != 0 && node != VirtualNode::ProcSelfExe
         || node == VirtualNode::ProcUptime
+        || node == VirtualNode::ProcSystemStat
     {
         let amount = if let Some(result) = super::procfs::try_read_current_shm(
             runtime, pid, file.resource, file.offset, len,
@@ -166,6 +167,11 @@ pub(super) fn sys_virtual_read(
             runtime.posix_shm as *mut u8,
             amount,
         );
+    }
+    if node == VirtualNode::ProcMounts && offset <= 15 && offset + amount > 15
+        && runtime.managed_process(pid).is_some_and(|process| process.rootfs.readonly)
+    {
+        unsafe { *((runtime.posix_shm + 15 - offset) as *mut u8) = b'o'; }
     }
     write_target_memory(runtime, pid, user_buffer, amount as Word)?;
     file.offset += amount as Word;
@@ -366,6 +372,7 @@ fn open_virtual_resource(
                 fd_flags,
             )
         }
+        VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
             let mut file = LinuxFile::virtual_node(LinuxFileKind::Framebuffer, node.id(), fd_flags);

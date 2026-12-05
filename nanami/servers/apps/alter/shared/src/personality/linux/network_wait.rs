@@ -32,7 +32,10 @@ pub(super) fn is_network_pending_errno(errno: i32) -> bool {
 pub(super) fn socket_nonblocking(runtime: &Runtime, pid: Word, fd: Word, flags: Word) -> bool {
     runtime
         .linux_file(pid, fd)
-        .map(|file| (file.flags | flags) & LINUX_SOCK_NONBLOCK != 0)
+        .map(|file| {
+            (file.flags | flags) & LINUX_SOCK_NONBLOCK != 0
+                || flags & super::unix::MSG_DONTWAIT != 0
+        })
         .unwrap_or(false)
 }
 

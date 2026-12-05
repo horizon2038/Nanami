@@ -77,6 +77,7 @@ mod threads {
     pub(super) fn exit_peers(_: &mut super::Runtime, _: usize, _: usize) {}
 }
 use process::{HardwareContext, LinuxSyscallContext};
+enum EmulationAction { Return(isize), Park }
 use signals::{Action, Info, Signals};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,6 +443,16 @@ unsafe fn write_u64(address: Word, value: Word) {
 fn close_process_files(_: &mut Runtime, _: Word) {}
 fn notify_terminal_process_exit(_: &mut Runtime, _: Word, _: Word) {}
 fn wake_waiter_for_child(_: &mut Runtime, _: Word) {}
+mod pidfd { pub(super) fn notify_exit(_: &mut super::Runtime, _: super::Word) {} }
+mod wait_signals {
+    pub(super) fn wake_vfork_waiter(_: &mut super::Runtime, _: super::Word) {}
+    pub(super) fn sys_waitid(_: &mut super::Runtime, _: super::Word, _: super::LinuxSyscallContext) -> super::EmulationAction {
+        super::EmulationAction::Return(-(super::ECHILD as isize))
+    }
+}
+fn sys_wait4(_: &mut Runtime, _: Word, _: LinuxSyscallContext) -> EmulationAction {
+    EmulationAction::Return(-(ECHILD as isize))
+}
 fn wake_terminal_readers(_: &mut Runtime) {}
 fn wake_network_waiters(_: &mut Runtime) {}
 fn wake_device_readers(_: &mut Runtime) {}

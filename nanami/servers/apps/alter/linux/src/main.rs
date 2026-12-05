@@ -21,7 +21,7 @@ use fault::*;
 use loader::*;
 use state::*;
 
-const ALTER_LINUX_HEAP_BYTES: Word = 1024 * 1024;
+const ALTER_LINUX_HEAP_BYTES: Word = 4 * 1024 * 1024;
 const SERVICE_NAME: &str = "alter-linux";
 
 fn launch_personality_from_flags(_flags: Word) -> state::OsPersonality {

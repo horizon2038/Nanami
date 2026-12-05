@@ -264,6 +264,7 @@ pub(super) fn sys_ioctl(
         return super::sys_fcntl(runtime, pid, fd, super::LINUX_F_SETFL, flags);
     }
     match file.kind {
+        LinuxFileKind::Inotify => return super::inotify::ioctl(runtime, pid, file, request, argument),
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => {
             return super::pty::ioctl(runtime, pid, file, request, argument)
         }
@@ -273,6 +274,7 @@ pub(super) fn sys_ioctl(
             }
             return sys_evdev_ioctl(runtime, pid, file, request, argument);
         }
+        LinuxFileKind::Drm => return super::drm::ioctl(runtime, pid, file, request, argument),
         LinuxFileKind::Framebuffer => {
             return sys_framebuffer_ioctl(runtime, pid, file, request, argument);
         }

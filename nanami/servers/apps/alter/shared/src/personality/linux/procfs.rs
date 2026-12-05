@@ -4,7 +4,7 @@ use crate::state::ManagedProcess;
 use core::fmt::{self, Write};
 
 const NODE_MASK: Word = 0xffff_ffff;
-const ROOT_ENTRIES: Word = 6;
+const ROOT_ENTRIES: Word = virtual_fs::PROC_ROOT_ENTRIES;
 
 #[cfg(test)]
 static STAT_NUMERIC_FORMATS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -305,7 +305,25 @@ pub(super) fn read(
     }
     let mut buffer = [0u8; 2048];
     let mut text = Text::new(&mut buffer);
-    if node == VirtualNode::ProcUptime {
+    if node == VirtualNode::ProcSystemStat {
+        let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
+        // Native CPU-time counters are unavailable. Keep them zero, as for
+        // per-process stat; elapsed wall time must not become CPU/idle time.
+        writeln!(text, "cpu  0 0 0 0 0 0 0 0 0 0").map_err(|_| EIO)?;
+        for cpu in 0..cores {
+            writeln!(text, "cpu{cpu} 0 0 0 0 0 0 0 0 0 0").map_err(|_| EIO)?;
+        }
+        let leader = runtime.managed_process(caller).ok_or(ESRCH)?.rootfs.leader;
+        let mut running = 0;
+        for process in runtime.managed.iter().filter(|process| {
+            process.pid != 0 && !process.exited && process.rootfs.leader == leader
+        }) {
+            if state(runtime, process).starts_with('R') {
+                running += 1;
+            }
+        }
+        writeln!(text, "procs_running {running}").map_err(|_| EIO)?;
+    } else if node == VirtualNode::ProcUptime {
         super::clocks::refresh_clock(runtime)?;
         let hz = runtime.monotonic_tick_hz.max(1);
         write!(
@@ -361,7 +379,8 @@ pub(super) fn read(
                 fields[2] = process.job.session as isize;
                 fields[3] = tty as isize;
                 fields[4] = foreground;
-                fields[18 - 4] = 20; // priority: ordinary nice-0 Linux task.
+                fields[18 - 4] = 20 + process.job.nice as isize;
+                fields[19 - 4] = process.job.nice as isize;
                 fields[20 - 4] = threads as isize;
                 fields[22 - 4] = process.started_at as isize;
                 fields[23 - 4] = virtual_bytes as isize;

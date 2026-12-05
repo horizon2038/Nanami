@@ -1,6 +1,6 @@
 use super::{
     bounded_len, current_virtual_node, is_linux_virtual_path, map_create_request_error,
-    map_link_request_error, map_request_error, map_unit, move_shm_bytes,
+    map_link_request_error, map_request_error, map_remove_request_error, move_shm_bytes,
     posix, read_c_string, reject_virtual_fs_mutation, translate_guest_path_at,
     translate_guest_path_for_vfs, write_target_memory, Runtime, Word, EFAULT, EINVAL,
     ENOSYS, ERANGE, ESRCH, LINUX_AT_REMOVEDIR, LINUX_AT_SYMLINK_FOLLOW,
@@ -127,7 +127,7 @@ pub(super) fn sys_unlink(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Re
     let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    map_unit(posix::posix_unlink(runtime.posix_port, 0, vfs_len), 0)
+    posix::posix_unlink(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
 }
 
 pub(super) fn sys_link(
@@ -169,9 +169,9 @@ pub(super) fn sys_unlinkat(
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     if (flags & LINUX_AT_REMOVEDIR) != 0 {
-        return map_unit(posix::posix_rmdir(runtime.posix_port, 0, vfs_len), 0);
+        return posix::posix_rmdir(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error);
     }
-    map_unit(posix::posix_unlink(runtime.posix_port, 0, vfs_len), 0)
+    posix::posix_unlink(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
 }
 
 pub(super) fn sys_linkat(
@@ -217,7 +217,7 @@ pub(super) fn sys_rmdir(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Res
     let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    map_unit(posix::posix_rmdir(runtime.posix_port, 0, vfs_len), 0)
+    posix::posix_rmdir(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
 }
 
 pub(super) fn sys_rename(
@@ -241,7 +241,7 @@ pub(super) fn sys_rename(
         new_vfs_len,
     )
     .map(|_| 0)
-    .map_err(map_request_error)
+    .map_err(map_remove_request_error)
 }
 
 pub(super) fn sys_renameat(
@@ -269,7 +269,7 @@ pub(super) fn sys_renameat(
         new_vfs_len,
     )
     .map(|_| 0)
-    .map_err(map_request_error)
+    .map_err(map_remove_request_error)
 }
 
 pub(super) fn readlink_from_current_path(

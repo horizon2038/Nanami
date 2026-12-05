@@ -76,6 +76,11 @@ pub(super) fn sys_openat(
     mode: Word,
 ) -> Result<Word, i32> {
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
+    // O_TMPFILE is not an ordinary directory open. Reject it so callers can
+    // use their create/unlink fallback instead of receiving a directory FD.
+    if linux_flags & super::LINUX_O_TMPFILE_BIT != 0 {
+        return Err(super::EOPNOTSUPP);
+    }
     // Fusion preserves the Linux flags on the local descriptor. It may omit
     // only flags that the legacy backend translation already omits. Status or
     // mutating backend flags still require the ordinary open request.
@@ -132,6 +137,9 @@ pub(super) fn sys_openat(
 
 pub(super) fn translate_open_flags(flags: Word) -> Word {
     let mut out = 0;
+    if flags & super::LINUX_O_ACCMODE != super::LINUX_O_RDONLY {
+        out |= posix::POSIX_O_WRITABLE;
+    }
     let _ignored = flags & LINUX_O_LARGEFILE;
     if (flags & LINUX_O_CREAT) != 0 {
         out |= posix::POSIX_O_CREAT;

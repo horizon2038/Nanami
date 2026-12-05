@@ -1,0 +1,83 @@
+# Alter/Linux software DRM/KMS
+
+Graphics-enabled processes now see `/dev/dri/card0` (226:0) and a minimal
+`/sys/class/drm/card0/{dev,uevent}`. Non-graphics contexts do not see this
+device. The card belongs to the context's existing Honoka graphics session;
+it does not expose the physical GPU or take scanout ownership from Nanami.
+`/dev/fb0` remains available for existing Xfbdev applications.
+
+The implementation uses the Linux LP64
+[DRM UAPI](https://www.kernel.org/doc/html/latest/gpu/drm-uapi.html) and
+[mode structure layouts](https://github.com/torvalds/linux/blob/v6.12/include/uapi/drm/drm_mode.h).
+It provides one virtual connector, encoder and CRTC at the session's current
+dimensions, plus:
+
+- Version, capability, resource, connector, encoder and CRTC queries, including
+  empty optional-property lists for the virtual KMS objects.
+- Exclusive DRM master per session; descriptions shared across dup/fork.
+- XRGB8888 dumb-buffer creation, GEM handle close, mmap and destruction.
+- Legacy ADDFB and linear, single-plane ADDFB2; framebuffer removal.
+- Legacy SETCRTC, DIRTYFB and PAGE_FLIP, including event read/poll/epoll.
+
+Buffers use the existing sparse RAM-file machinery, including shared mapping,
+fork, protection and unmap accounting. A framebuffer retains its backing after
+GEM handle close; mappings retain RAM after the last DRM description closes.
+Handles and mmap tokens are not reused within a description. Create failures
+do not publish an unowned buffer. Limits per description are 64 buffers, 64
+framebuffers and 64 unread flip events; each dumb buffer is at most 64 MiB.
+
+Presentation copies the selected buffer into the private Honoka canvas and
+notifies the compositor. A flip event acknowledges that software transfer,
+not a physical display vblank. Its timestamp is monotonic. There is no new
+sleep, busy wait or Kernel/HAL change. DIRTYFB validates its clip list and
+copies the individual damaged rectangles; an empty list means the full screen.
+Distant clips do not copy unchanged pixels between them, and consecutive
+scanlines reuse a source-page lookup while they stay on the same page.
+The source pages are already shared with Alter, so presentation uses local
+copies rather than Alpha process-memory-copy RPCs. Damage is published through
+Honoka's shared queue; this path does not enable periodic fbdev capture.
+Sparse pages are materialized only as needed.
+
+This is a software legacy-KMS backend, not full GPU/DRI compatibility. Atomic
+KMS, universal planes, hardware cursors, PRIME/dma-buf, render nodes, GEM global
+names, GPU command submission and dynamic mode changes are not advertised.
+Framebuffer IDs/handles are local to a DRM description; cross-description
+framebuffer sharing is not implemented. Unsupported capabilities and ioctls
+fail explicitly. Use software rendering/cursors and a configured `kmsdev`,
+as in the [Debian profile](../../thirdparty/debian/profile/etc/X11/xorg-nanami.conf).
+That profile disables GLX/Mesa initialization: a software KMS device does not
+provide a 3D rendering driver. The X server uses its fb/shadow and Render paths.
+Xorg/Wayland and Mesa support beyond these operations is not implied.
+
+## Checks
+
+```sh
+cargo test --manifest-path tests/native-performance/Cargo.toml \
+  --target-dir target --target aarch64-apple-darwin \
+  --test linux-drm --test linux-readiness -- --test-threads=1
+```
+
+The host tests exercise production ioctl encodings and handlers, ownership,
+master exclusion, events, copy failures and exact dirty-rectangle copying with
+zero Alpha copy RPCs. The readiness suite also checks
+retention through the real memfd collector and the existing blocking-read
+wait. Native graphics and memory IPC are mocked.
+
+The freestanding `drm.c` fixture exercises guest ioctls, shared mmap, software
+modeset, flip, poll/event read and teardown inside a negoto context:
+
+```sh
+python3 thirdparty/tinycore/build.py --offline --no-shared-linux \
+  --with-tests --image --output-dir out/linux-kms-network/tinycore
+python3 tests/negoto/qemu-smoke.py \
+  --image out/linux-kms-network/tinycore/nanami-tinycore.img \
+  --kms-network --net user --smp 4
+```
+
+The same probe runs Tiny Core's unmodified `/bin/ping` against QEMU's
+gateway and a DNS lookup of `example.com`, checks zero exit status through
+negoto, and checks the DHCP resolver (10.0.2.3). DNS requires a working host
+resolver/network; external ICMP is not a pass condition because QEMU user
+networking can restrict it independently of the guest API. Snapshot mode
+preserves the source image. Set both `TMPDIR` and `QEMU_TMPDIR` to a private temporary directory and
+remove it after copying desired logs.

@@ -3,7 +3,7 @@
 extern crate self as nanami_runtime;
 extern crate self as nanami_client;
 type Word = usize;
-mod vfs { pub use nanami_uapi::vfs::VFS_RESPONSE_MAPPING_BUSY; }
+mod vfs { pub use nanami_uapi::vfs::*; }
 mod state {
     pub const LINUX_FD_MAX: usize = 64;
 }
@@ -25,6 +25,78 @@ enum RequestError {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/errors.rs"]
 mod errors;
 use errors::*;
+
+mod readiness_tests {
+    use super::*;
+    use std::cell::RefCell;
+    #[derive(Clone, Copy, PartialEq)]
+    enum LinuxFileKind { SocketTcp, SocketUdp, SocketTcpListener, SocketIcmp }
+    #[derive(Clone, Copy)]
+    struct LinuxFile { kind: LinuxFileKind, posix_fd: Word, peer_ip: u32, peer_port: u16, local_port: u16 }
+    struct Runtime { network_port: Word, saved: Option<LinuxFile> }
+    impl Runtime {
+        fn set_linux_file(&mut self, _: Word, _: Word, file: LinuxFile) -> bool {
+            self.saved = Some(file);
+            true
+        }
+    }
+    mod net {
+        use super::*;
+        pub use nanami_uapi::net::*;
+        thread_local! {
+            pub static CONNECT: RefCell<Result<Word, RequestError>> = const { RefCell::new(Ok(0)) };
+            pub static READY: RefCell<Result<Word, RequestError>> = const { RefCell::new(Ok(0)) };
+        }
+        pub fn net_service_tcp_connect(_: Word, _: u16, _: u32, _: u16) -> Result<Word, RequestError> {
+            CONNECT.with(|value| *value.borrow())
+        }
+        pub fn net_service_readiness(_: Word, _: Word, _: Word) -> Result<Word, RequestError> {
+            READY.with(|value| *value.borrow())
+        }
+    }
+    mod production {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nanami/servers/apps/alter/shared/src/personality/linux/socket_readiness.rs"));
+    }
+    #[test]
+    fn pending_connect_backpressure_stays_pending_then_becomes_ready() {
+        let mut runtime = Runtime { network_port: 1, saved: None };
+        let file = LinuxFile { kind: LinuxFileKind::SocketTcp, posix_fd: 0,
+            local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
+        for response in [Ok(0), Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)),
+            Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK))]
+        {
+            net::CONNECT.with(|value| *value.borrow_mut() = response);
+            assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Ok(0));
+            assert!(runtime.saved.is_none());
+        }
+        net::CONNECT.with(|value| *value.borrow_mut() = Ok(77));
+        net::READY.with(|value| *value.borrow_mut() = Ok(net::NET_READY_WRITE));
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Ok(LINUX_POLLOUT | LINUX_POLLWRNORM));
+        assert_eq!(runtime.saved.unwrap().posix_fd, 77);
+    }
+    #[test]
+    fn transient_readiness_is_not_a_select_error_but_real_errors_are_preserved() {
+        let mut runtime = Runtime { network_port: 1, saved: None };
+        let file = LinuxFile { kind: LinuxFileKind::SocketTcp, posix_fd: 77,
+            local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
+        net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK)));
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Ok(0));
+        net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Transport));
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(ENETDOWN));
+        net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED)));
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(EACCES));
+    }
+}
+
+#[test]
+fn missing_remove_is_enoent_but_real_storage_failures_remain_errors() {
+    assert_eq!(map_remove_request_error(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)), ENOENT);
+    assert_eq!(map_remove_request_error(RequestError::Transport), EIO);
+    assert_eq!(map_remove_request_error(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)), EIO);
+    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_DIRECTORY)), ENOTDIR);
+    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_IS_DIRECTORY)), EISDIR);
+    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_EMPTY)), ENOTEMPTY);
+}
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/proc_net.rs"]
 mod proc_net;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/socket_ioctl.rs"]
@@ -34,12 +106,74 @@ struct Runtime {
     network_shm: Word,
     network_shm_size: Word,
     posix_shm: Word,
+    sent: Vec<Vec<u8>>,
+    received: Vec<u8>,
+    fail_send: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum LinuxFileKind { SocketUdp, SocketTcp, SocketIcmp }
+struct LinuxFile { kind: LinuxFileKind }
+impl Runtime {
+    fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
+        (fd == 3).then_some(LinuxFile { kind: LinuxFileKind::SocketUdp })
+    }
+}
+mod unix { pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000; }
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/message_io.rs"]
+mod message_io;
+fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
+    unsafe { ((runtime.posix_shm + offset) as *const u32).read_unaligned() }
+}
+fn read_shm_u64(runtime: &Runtime, offset: Word) -> Word {
+    unsafe { ((runtime.posix_shm + offset) as *const u64).read_unaligned() as Word }
+}
+fn copyin_into(_: &Runtime, _: Word, source: Word, destination: Word, bytes: Word) -> Result<(), i32> {
+    if bytes != 0 && (source == 0 || destination == 0) { return Err(EFAULT); }
+    if bytes != 0 { unsafe { std::ptr::copy(source as *const u8, destination as *mut u8, bytes); } }
+    Ok(())
+}
+fn copyout_from(runtime: &Runtime, pid: Word, destination: Word, source: Word, bytes: Word) -> Result<(), i32> {
+    copyin_into(runtime, pid, source, destination, bytes)
+}
+fn write_u32_to_target(runtime: &Runtime, pid: Word, address: Word, value: u32) -> Result<(), i32> {
+    copyout_from(runtime, pid, address, value.to_le_bytes().as_ptr() as Word, 4)
+}
+fn read_linux_iovecs<const N: usize>(_: &mut Runtime, _: Word, iov: Word, count: Word, bases: &mut [Word; N], lengths: &mut [Word; N]) -> Result<(), i32> {
+    if count > N || (iov == 0 && count != 0) { return Err(EFAULT); }
+    for index in 0..count {
+        unsafe {
+            bases[index] = ((iov + index * 16) as *const Word).read_unaligned();
+            lengths[index] = ((iov + index * 16 + 8) as *const Word).read_unaligned();
+        }
+    }
+    Ok(())
+}
+fn sys_sendmsg(runtime: &mut Runtime, pid: Word, fd: Word, address: Word, flags: Word) -> Result<Word, i32> {
+    message_io::send(runtime, pid, fd, address, flags)
+}
+mod socket_io {
+    use super::*;
+    pub fn socket_send_payload(runtime: &mut Runtime, _: Word, _: Word, bytes: Word, _: Word, _: Word,
+        load: impl Fn(&Runtime, Word, Word) -> Result<(), i32>) -> Result<Word, i32> {
+        if runtime.fail_send == Some(runtime.sent.len()) { return Err(EAGAIN); }
+        load(runtime, 0, bytes)?;
+        let packet = unsafe { std::slice::from_raw_parts(runtime.network_shm as *const u8, bytes) }.to_vec();
+        runtime.sent.push(packet);
+        Ok(bytes)
+    }
+    pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, bytes: Word, _: Word, _: Word,
+        store: impl Fn(&Runtime, Word, Word) -> Result<(), i32>) -> Result<Word, i32> {
+        let bytes = bytes.min(runtime.received.len());
+        store(runtime, runtime.received.as_ptr() as Word, bytes)?;
+        Ok(bytes)
+    }
 }
 fn ensure_network(_: &mut Runtime) -> Result<(), i32> {
     Ok(())
 }
 fn read_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> Result<(), i32> {
-    if address == 0 {
+    if address == 0 || address.checked_add(len).is_none() {
         return Err(EFAULT);
     }
     unsafe {
@@ -83,8 +217,60 @@ fn setup() -> (Box<[u8; 4096]>, Runtime) {
         network_shm: 0,
         network_shm_size: 0,
         posix_shm: memory.as_mut_ptr() as Word,
+        sent: Vec::new(), received: Vec::new(), fail_send: None,
     };
     (memory, runtime)
+}
+
+#[test]
+fn sendmmsg_writes_each_length_and_preserves_partial_success() {
+    let (_memory, mut runtime) = setup();
+    let mut network = [0; 64];
+    runtime.network_shm = network.as_mut_ptr() as Word;
+    runtime.network_shm_size = network.len();
+    let first = b"dns-A";
+    let second = b"dns-AAAA";
+    let iov = [[first.as_ptr() as Word, first.len()], [second.as_ptr() as Word, second.len()]];
+    let mut messages = [[0usize; 8]; 2];
+    for index in 0..2 { messages[index][2] = iov[index].as_ptr() as Word; messages[index][3] = 1; }
+    assert_eq!(message_io::send_many(&mut runtime, 1, 3, messages.as_ptr() as Word, 2, 0), Ok(2));
+    assert_eq!(runtime.sent, [first.to_vec(), second.to_vec()]);
+    assert_eq!([messages[0][7], messages[1][7]], [first.len(), second.len()]);
+    runtime.sent.clear(); runtime.fail_send = Some(1); messages[1][7] = 0;
+    assert_eq!(message_io::send_many(&mut runtime, 1, 3, messages.as_ptr() as Word, 2, 0), Ok(1));
+    assert_eq!(messages[1][7], 0);
+    runtime.sent.clear(); runtime.fail_send = Some(0);
+    assert_eq!(message_io::send_many(&mut runtime, 1, 3, messages.as_ptr() as Word, 2, 0), Err(EAGAIN));
+}
+
+#[test]
+fn ipv4_message_io_gathers_and_scatters_without_retaining_guest_headers() {
+    let (_memory, mut runtime) = setup();
+    let mut network = [0; 64];
+    runtime.network_shm = network.as_mut_ptr() as Word; runtime.network_shm_size = network.len();
+    let first = b"one"; let second = b"two";
+    let iov = [[first.as_ptr() as Word, first.len()], [second.as_ptr() as Word, second.len()]];
+    let mut message = [0usize; 7]; message[2] = iov.as_ptr() as Word; message[3] = 2;
+    assert_eq!(message_io::send(&mut runtime, 1, 3, message.as_ptr() as Word, 0), Ok(6));
+    assert_eq!(runtime.sent, [b"onetwo".to_vec()]);
+    let mut left = [0; 2]; let mut right = [0; 4];
+    let iov = [[left.as_mut_ptr() as Word, left.len()], [right.as_mut_ptr() as Word, right.len()]];
+    message[2] = iov.as_ptr() as Word;
+    message[5] = 128; // receive ancillary capacity, not transmit ancillary data
+    runtime.received = b"answer".to_vec();
+    assert_eq!(message_io::recv(&mut runtime, 1, 3, message.as_mut_ptr() as Word, 0x40), Ok(6));
+    assert_eq!(&left, b"an"); assert_eq!(&right, b"swer"); assert_eq!(message[5], 0);
+}
+
+#[test]
+fn message_io_rejects_bad_vectors_and_unsupported_flags_before_sending() {
+    let (_memory, mut runtime) = setup();
+    assert_eq!(message_io::send(&mut runtime, 1, 3, 0, 0), Err(EFAULT));
+    let mut message = [0usize; 7]; message[3] = LINUX_IOV_MAX + 1;
+    assert_eq!(message_io::send(&mut runtime, 1, 3, message.as_ptr() as Word, 0), Err(EMSGSIZE));
+    assert_eq!(message_io::send(&mut runtime, 1, 3, message.as_ptr() as Word, 2), Err(EOPNOTSUPP));
+    assert_eq!(message_io::send_many(&mut runtime, 1, 3, usize::MAX, 1, 0), Err(EFAULT));
+    assert!(runtime.sent.is_empty());
 }
 #[test]
 fn interface_queries_follow_linux_ifreq_layout() {

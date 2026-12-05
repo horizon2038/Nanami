@@ -10,7 +10,7 @@ pub fn take_thread_checks() -> usize {
 
 impl Runtime {
     pub fn child_wait_event(
-        &self, parent: Word, target: Word, report_stops: bool, report_continues: bool,
+        &self, parent: Word, target: Word, report_exits: bool, report_stops: bool, report_continues: bool,
     ) -> Option<(Word, u32, bool)> {
         let parent = self.thread_group(parent);
         let group = self.managed_process(parent)?.job.group;
@@ -23,6 +23,7 @@ impl Runtime {
                 continue;
             }
             let event = if child.exited {
+                if !report_exits { continue; }
                 let signal = child.signals().map_or(0, |state| state.exit_signal);
                 let status = if signal == 0 {
                     ((child.exit_status & 0xff) << 8) as u32
@@ -41,7 +42,7 @@ impl Runtime {
             };
             // Only a reportable event for the requested child can be blocked
             // by live threads. All checks are read-only; keep table order.
-            if self.managed.iter().any(|other| {
+            if event.2 && self.managed.iter().any(|other| {
                 #[cfg(test)]
                 THREAD_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 other.pid != child.pid && !other.exited && other.tgid == child.tgid

@@ -1,0 +1,554 @@
+//! Real DRM ioctl/ownership/event handlers; native memory/graphics IPC mocked.
+#![allow(dead_code, private_interfaces)]
+extern crate alloc;
+extern crate self as nanami_runtime;
+type Word = usize;
+const LINUX_FD_MAX: usize = 64;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]
+mod constants;
+use constants::*;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxFileKind {
+    Empty,
+    Terminal,
+    MemoryFile,
+    Drm,
+}
+#[derive(Clone, Copy)]
+struct LinuxFile {
+    kind: LinuxFileKind,
+    resource: Word,
+    posix_fd: Word,
+    flags: Word,
+}
+impl LinuxFile {
+    const EMPTY: Self = Self {
+        kind: LinuxFileKind::Empty,
+        resource: 0,
+        posix_fd: 0,
+        flags: 0,
+    };
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
+pub mod poll_objects;
+mod state {
+    pub use super::poll_objects;
+    pub const LINUX_FD_MAX: usize = super::LINUX_FD_MAX;
+    pub mod readiness {
+        pub const READY_OBJECT: usize = 1;
+    }
+}
+#[derive(Clone, Copy)]
+struct Session {
+    width: Word,
+    height: Word,
+    framebuffer_bytes: Word,
+}
+struct Runtime {
+    page_calls: usize,
+    damage: std::cell::RefCell<Vec<[usize; 4]>>,
+    poll_objects: poll_objects::Objects,
+    files: Vec<LinuxFile>,
+    backing: std::collections::BTreeMap<Word, Box<[u8]>>,
+    framebuffer: Box<[u8]>,
+    monotonic_ticks: Word,
+    monotonic_tick_hz: Word,
+    readiness_changes: Word,
+}
+fn runtime() -> Runtime {
+    Runtime {
+        page_calls: 0,
+        damage: Default::default(),
+        poll_objects: poll_objects::Objects::new(),
+        files: Vec::new(),
+        backing: Default::default(),
+        framebuffer: vec![0; 64 * 48 * 4].into_boxed_slice(),
+        monotonic_ticks: 123_456_789,
+        monotonic_tick_hz: 1_000_000,
+        readiness_changes: 0,
+    }
+}
+fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
+    Ok(1)
+}
+fn graphics_session(_: &Runtime, id: Word) -> Result<Session, i32> {
+    if id != 1 {
+        return Err(ENODEV);
+    }
+    Ok(Session {
+        width: 64,
+        height: 48,
+        framebuffer_bytes: 64 * 48 * 4,
+    })
+}
+fn ensure_framebuffer_mapping(
+    runtime: &mut Runtime,
+    _: Word,
+    _: Word,
+    _: Word,
+) -> Result<Word, i32> {
+    Ok(runtime.framebuffer.as_mut_ptr() as Word)
+}
+fn notify_graphics_session(_: Session) -> Result<(), i32> {
+    Ok(())
+}
+mod drm_surface {
+    use super::*;
+    pub(super) fn ensure(runtime: &mut Runtime, id: Word) -> Result<Word, i32> {
+        ensure_framebuffer_mapping(runtime, 1, id, 3)
+    }
+    pub(super) fn damage(runtime: &Runtime, _: Word, x: Word, y: Word, width: Word, height: Word) -> Result<(), i32> {
+        runtime.damage.borrow_mut().push([x, y, width, height]);
+        Ok(())
+    }
+}
+fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
+    Ok(())
+}
+fn map_request_error(_: ()) -> i32 {
+    EIO
+}
+fn copyin_into(_: &Runtime, _: Word, from: Word, to: Word, bytes: Word) -> Result<(), i32> {
+    if bytes != 0 && (from == 0 || to == 0) {
+        return Err(EFAULT);
+    }
+    if bytes != 0 {
+        unsafe {
+            core::ptr::copy(from as *const u8, to as *mut u8, bytes);
+        }
+    }
+    Ok(())
+}
+fn copyout_from(
+    runtime: &Runtime,
+    pid: Word,
+    to: Word,
+    from: Word,
+    bytes: Word,
+) -> Result<(), i32> {
+    copyin_into(runtime, pid, from, to, bytes)
+}
+fn request_process_memory_copy_within(
+    _: Word,
+    from: Word,
+    to: Word,
+    bytes: Word,
+) -> Result<Word, ()> {
+    ALPHA_COPIES.with(|count| count.set(count.get() + 1));
+    unsafe {
+        core::ptr::copy(from as *const u8, to as *mut u8, bytes);
+    }
+    Ok(bytes)
+}
+thread_local! { static ALPHA_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn request_process_memory_write_checked(
+    _: Word,
+    from: Word,
+    to: Word,
+    bytes: Word,
+) -> Result<Word, ()> {
+    request_process_memory_copy_within(0, from, to, bytes)
+}
+mod eventfd {
+    use super::*;
+    pub(super) fn allocate(
+        runtime: &mut Runtime,
+        _: Word,
+        kind: LinuxFileKind,
+        object: poll_objects::Object,
+        flags: Word,
+    ) -> Result<Word, i32> {
+        let id = runtime.poll_objects.insert(object).ok_or(ENOMEM)?;
+        let fd = runtime.files.len();
+        runtime.files.push(LinuxFile {
+            kind,
+            resource: id,
+            posix_fd: id,
+            flags,
+        });
+        Ok(fd)
+    }
+    pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
+        if !runtime
+            .files
+            .iter()
+            .any(|other| other.kind == file.kind && other.resource == file.resource)
+        {
+            runtime.poll_objects.remove(file.resource);
+        }
+    }
+}
+mod memfd {
+    use super::*;
+    pub(super) fn map(
+        runtime: &mut Runtime,
+        pid: Word,
+        _: Word,
+        bytes: Word,
+        prot: Word,
+        _: Word,
+        file: LinuxFile,
+        offset: Word,
+    ) -> Result<Word, i32> {
+        let size = match runtime.poll_objects.get(file.resource) {
+            Some(poll_objects::Object::Memory(memory)) => memory.size,
+            _ => return Err(EBADF),
+        };
+        let data = runtime
+            .backing
+            .entry(file.resource)
+            .or_insert_with(|| vec![0; size].into_boxed_slice());
+        let base = data.as_mut_ptr() as Word;
+        if let Some(poll_objects::Object::Memory(memory)) =
+            runtime.poll_objects.get_mut(file.resource)
+        {
+            memory.maps.push(poll_objects::MemoryMapping {
+                pid,
+                base,
+                bytes,
+                offset,
+                prot,
+                shared: true,
+                attachment: None,
+                readonly_attachment: false,
+            });
+        }
+        Ok(base)
+    }
+    pub(super) fn page(runtime: &mut Runtime, id: Word, index: Word) -> Result<Word, i32> {
+        runtime.page_calls += 1;
+        let file = LinuxFile {
+            kind: LinuxFileKind::MemoryFile,
+            resource: id,
+            posix_fd: id,
+            flags: 0,
+        };
+        if !runtime.backing.contains_key(&id) {
+            map(runtime, 1, 0, 0, 3, 1, file, 0)?;
+        }
+        Ok(runtime.backing.get(&id).unwrap().as_ptr() as Word + index * LINUX_PAGE_SIZE)
+    }
+    pub(super) fn collect(runtime: &mut Runtime, id: Word) {
+        if runtime.poll_objects.iter().any(|(_, object)| {
+            matches!(object, poll_objects::Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
+        }) { return; }
+        if matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::Memory(memory)) if !memory.maps.is_empty())
+        {
+            return;
+        }
+        runtime.poll_objects.remove(id);
+        runtime.backing.remove(&id);
+    }
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm.rs"]
+mod drm;
+fn ioctl(
+    runtime: &mut Runtime,
+    file: LinuxFile,
+    number: Word,
+    data: &mut [u8],
+) -> Result<Word, i32> {
+    let direction = match number {
+        0x09 | 0x0d => 1,
+        0x02 => 2,
+        0x1e | 0x1f => 0,
+        _ => 3,
+    };
+    drm::ioctl(
+        runtime,
+        1,
+        file,
+        (direction << 30) | (data.len() << 16) | (0x64 << 8) | number,
+        data.as_mut_ptr() as Word,
+    )
+}
+fn put(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn get(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+fn put64(data: &mut [u8], offset: usize, value: usize) {
+    data[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
+}
+fn open(runtime: &mut Runtime) -> LinuxFile {
+    let fd = drm::open(runtime, 1, 0).unwrap();
+    runtime.files[fd]
+}
+fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
+    let mut data = [0; 32];
+    put(&mut data, 0, 48);
+    put(&mut data, 4, 64);
+    put(&mut data, 8, 32);
+    assert_eq!(ioctl(runtime, file, 0xb2, &mut data), Ok(0));
+    (
+        get(&data, 16),
+        get(&data, 20),
+        u64::from_le_bytes(data[24..32].try_into().unwrap()) as usize,
+    )
+}
+fn fb(runtime: &mut Runtime, file: LinuxFile, handle: u32, pitch: u32) -> u32 {
+    let mut data = [0; 28];
+    for (offset, value) in [
+        (4, 64),
+        (8, 48),
+        (12, pitch),
+        (16, 32),
+        (20, 24),
+        (24, handle),
+    ] {
+        put(&mut data, offset, value);
+    }
+    assert_eq!(ioctl(runtime, file, 0xae, &mut data), Ok(0));
+    get(&data, 0)
+}
+fn modeset(runtime: &mut Runtime, file: LinuxFile, framebuffer: u32) {
+    let mut connector = [0; 80];
+    put(&mut connector, 48, 3);
+    let mut mode = [0; 68];
+    put64(&mut connector, 8, mode.as_mut_ptr() as usize);
+    put(&mut connector, 32, 1);
+    assert_eq!(ioctl(runtime, file, 0xa7, &mut connector), Ok(0));
+    let connector_id = 3u32;
+    let mut crtc = [0; 104];
+    put64(&mut crtc, 0, &connector_id as *const u32 as usize);
+    for (offset, value) in [(8, 1), (12, 1), (16, framebuffer), (32, 1)] {
+        put(&mut crtc, offset, value);
+    }
+    crtc[36..].copy_from_slice(&mode);
+    assert_eq!(ioctl(runtime, file, 0xa2, &mut crtc), Ok(0));
+}
+#[test]
+fn enumeration_returns_linux_structures_and_virtual_mode() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let mut resources = [0; 64];
+    assert_eq!(ioctl(&mut runtime, file, 0xa0, &mut resources), Ok(0));
+    assert_eq!(
+        [
+            get(&resources, 32),
+            get(&resources, 36),
+            get(&resources, 40),
+            get(&resources, 44)
+        ],
+        [0, 1, 1, 1]
+    );
+    let mut ids = [0u32; 3];
+    for (i, pointer) in [8, 16, 24].into_iter().enumerate() {
+        put64(&mut resources, pointer, &mut ids[i] as *mut u32 as usize);
+    }
+    assert_eq!(ioctl(&mut runtime, file, 0xa0, &mut resources), Ok(0));
+    assert_eq!(ids, [1, 3, 2]);
+    let mut connector = [0; 80];
+    put(&mut connector, 48, 3);
+    assert_eq!(ioctl(&mut runtime, file, 0xa7, &mut connector), Ok(0));
+    assert_eq!(get(&connector, 32), 1);
+    assert_eq!(get(&connector, 52), 15);
+    assert_eq!(get(&connector, 60), 1);
+}
+#[test]
+fn dirtyfb_copies_only_validated_damage_from_shared_pages_without_alpha_copy_rpcs() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, bytes) = buffer(&mut runtime, file);
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    let source = drm::map(&mut runtime, 1, 0, bytes, 3, 1, file, handle as usize * LINUX_PAGE_SIZE).unwrap();
+    modeset(&mut runtime, file, framebuffer);
+    unsafe { std::ptr::write_bytes(source as *mut u8, 0x42, bytes); }
+    runtime.damage.borrow_mut().clear();
+    ALPHA_COPIES.with(|count| count.set(0));
+    let mut clips = [[2u16, 3, 7, 5]];
+    let mut dirty = [0; 24];
+    put(&mut dirty, 0, framebuffer);
+    put(&mut dirty, 12, clips.len() as u32);
+    put64(&mut dirty, 16, clips.as_mut_ptr() as usize);
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    assert_eq!(&*runtime.damage.borrow(), &[[2, 3, 5, 2]]);
+    for y in 0..48 {
+        for x in 0..64 {
+            let expected = if (2..7).contains(&x) && (3..5).contains(&y) { 0x42 } else { 0 };
+            assert_eq!(&runtime.framebuffer[y * 256 + x * 4..][..4], &[expected; 4]);
+        }
+    }
+    ALPHA_COPIES.with(|count| assert_eq!(count.get(), 0));
+    runtime.damage.borrow_mut().clear();
+    clips[0] = [2, 3, 65, 5];
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
+    clips[0] = [2, 3, 2, 5];
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    assert!(runtime.damage.borrow().is_empty());
+}
+
+#[test]
+fn separated_dirty_rectangles_do_not_copy_the_unchanged_space_between_them() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, bytes) = buffer(&mut runtime, file);
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    let source = drm::map(&mut runtime, 1, 0, bytes, 3, 1, file, handle as usize * LINUX_PAGE_SIZE).unwrap();
+    modeset(&mut runtime, file, framebuffer);
+    unsafe { std::ptr::write_bytes(source as *mut u8, 0x42, bytes); }
+    runtime.framebuffer.fill(0);
+    runtime.damage.borrow_mut().clear();
+    let mut clips = [[0u16, 0, 1, 1], [63, 47, 64, 48]];
+    let mut dirty = [0; 24];
+    put(&mut dirty, 0, framebuffer);
+    put(&mut dirty, 12, 2);
+    put64(&mut dirty, 16, clips.as_mut_ptr() as usize);
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    assert_eq!(runtime.framebuffer.iter().filter(|byte| **byte == 0x42).count(), 8);
+    assert_eq!(&*runtime.damage.borrow(), &[[0, 0, 1, 1], [63, 47, 1, 1]]);
+    runtime.framebuffer.fill(0);
+    clips[1][2] = 65;
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
+    assert!(runtime.framebuffer.iter().all(|byte| *byte == 0), "validate the last clip before copying the first");
+    put(&mut dirty, 12, 0);
+    runtime.page_calls = 0;
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    assert_eq!(runtime.page_calls, bytes.div_ceil(LINUX_PAGE_SIZE));
+}
+#[test]
+fn object_properties_return_an_empty_list_only_for_existing_object_types() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let mut properties = [0; 32];
+    for (id, kind) in [(1, 0xcccccccc), (2, 0xe0e0e0e0), (3, 0xc0c0c0c0)] {
+        put(&mut properties, 16, 1);
+        put(&mut properties, 20, id);
+        put(&mut properties, 24, kind);
+        assert_eq!(ioctl(&mut runtime, file, 0xb9, &mut properties), Ok(0));
+        assert_eq!(get(&properties, 16), 0);
+    }
+    put(&mut properties, 20, 1);
+    assert_eq!(ioctl(&mut runtime, file, 0xb9, &mut properties), Err(ENOENT));
+    put(&mut properties, 20, 99);
+    assert_eq!(ioctl(&mut runtime, file, 0xb9, &mut properties), Err(ENOENT));
+}
+#[test]
+fn dumb_buffers_map_present_and_emit_complete_events_without_consuming_faulted_reads() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, bytes) = buffer(&mut runtime, file);
+    assert_eq!((pitch, bytes), (256, 12288));
+    let mut mapping = [0; 16];
+    put(&mut mapping, 0, handle);
+    assert_eq!(ioctl(&mut runtime, file, 0xb3, &mut mapping), Ok(0));
+    let offset = u64::from_le_bytes(mapping[8..].try_into().unwrap()) as usize;
+    let source = drm::map(&mut runtime, 1, 0, bytes, 3, 1, file, offset).unwrap();
+    unsafe {
+        std::ptr::write_bytes(source as *mut u8, 0x42, bytes);
+    }
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    modeset(&mut runtime, file, framebuffer);
+    assert!(runtime.framebuffer.iter().all(|byte| *byte == 0x42));
+    let mut flip = [0; 24];
+    put(&mut flip, 0, 1);
+    put(&mut flip, 4, framebuffer);
+    put(&mut flip, 8, 1);
+    put64(&mut flip, 16, 0x12345678);
+    assert_eq!(ioctl(&mut runtime, file, 0xb0, &mut flip), Ok(0));
+    assert!(drm::ready(&runtime, file.resource));
+    assert_eq!(drm::read(&mut runtime, 1, file, 0, 32), Err(EFAULT));
+    assert!(drm::ready(&runtime, file.resource));
+    let mut event = [0; 32];
+    assert_eq!(
+        drm::read(&mut runtime, 1, file, event.as_mut_ptr() as usize, 32),
+        Ok(32)
+    );
+    assert_eq!(
+        [
+            get(&event, 0),
+            get(&event, 4),
+            get(&event, 8),
+            get(&event, 16),
+            get(&event, 20),
+            get(&event, 28)
+        ],
+        [2, 32, 0x12345678, 123, 456789, 1]
+    );
+    assert!(!drm::ready(&runtime, file.resource));
+}
+#[test]
+fn gem_close_retains_framebuffer_but_forbids_new_mapping_and_releases_after_rmfb() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, _) = buffer(&mut runtime, file);
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    let mut close = [0; 8];
+    put(&mut close, 0, handle);
+    assert_eq!(ioctl(&mut runtime, file, 0x09, &mut close), Ok(0));
+    assert_eq!(
+        drm::map(&mut runtime, 1, 0, 4096, 3, 1, file, handle as usize * 4096),
+        Err(EINVAL)
+    );
+    let mut remove = framebuffer.to_le_bytes();
+    assert_eq!(ioctl(&mut runtime, file, 0xaf, &mut remove), Ok(0));
+    assert_eq!(runtime.poll_objects.iter().count(), 1);
+}
+#[test]
+fn master_is_exclusive_and_dup_keeps_description_alive() {
+    let mut runtime = runtime();
+    let first = open(&mut runtime);
+    let second = open(&mut runtime);
+    assert_eq!(ioctl(&mut runtime, second, 0x1e, &mut []), Err(EBUSY));
+    assert_eq!(ioctl(&mut runtime, second, 0x1f, &mut []), Err(EACCES));
+    drm::release(&mut runtime, first);
+    assert!(runtime.poll_objects.get(first.resource).is_some());
+    runtime.files[0] = LinuxFile::EMPTY;
+    drm::release(&mut runtime, first);
+    assert!(runtime.poll_objects.get(first.resource).is_none());
+    assert_eq!(ioctl(&mut runtime, second, 0x1e, &mut []), Ok(0));
+}
+
+#[test]
+fn getfb_creates_fresh_handles_after_the_original_is_closed() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, _) = buffer(&mut runtime, file);
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    let mut close = [0; 8];
+    put(&mut close, 0, handle);
+    assert_eq!(ioctl(&mut runtime, file, 0x09, &mut close), Ok(0));
+    let mut info = [0; 28];
+    put(&mut info, 0, framebuffer);
+    assert_eq!(ioctl(&mut runtime, file, 0xad, &mut info), Ok(0));
+    let first = get(&info, 24);
+    assert_ne!(first, handle);
+    assert_eq!(ioctl(&mut runtime, file, 0xad, &mut info), Ok(0));
+    let second = get(&info, 24);
+    assert_ne!(second, first);
+    let data = match runtime.poll_objects.get(file.resource).unwrap() {
+        poll_objects::Object::Drm(device) => device,
+        _ => panic!("not a DRM description"),
+    };
+    assert_eq!(data.buffers[&first].memory, data.buffers[&second].memory);
+    assert!(drm::map(&mut runtime, 1, 0, 4096, 3, 1, file, first as usize * 4096).is_ok());
+}
+#[test]
+fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 0), (0x10, 0)] {
+        let mut data = [0; 16];
+        put64(&mut data, 0, cap);
+        assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
+        assert_eq!(get(&data, 8), expected);
+    }
+    let mut cap = [0; 16];
+    put64(&mut cap, 0, 3);
+    put64(&mut cap, 8, 1);
+    assert_eq!(ioctl(&mut runtime, file, 0x0d, &mut cap), Err(EOPNOTSUPP));
+    assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0), Err(ENOTTY));
+    let mut data = [0; 32];
+    put(&mut data, 0, u32::MAX);
+    put(&mut data, 4, u32::MAX);
+    put(&mut data, 8, 32);
+    assert_eq!(ioctl(&mut runtime, file, 0xb2, &mut data), Err(EINVAL));
+    assert_eq!(runtime.poll_objects.iter().count(), 1);
+    for _ in 0..poll_objects::drm::BUFFER_LIMIT {
+        buffer(&mut runtime, file);
+    }
+    put(&mut data, 0, 48);
+    put(&mut data, 4, 64);
+    assert_eq!(ioctl(&mut runtime, file, 0xb2, &mut data), Err(ENOMEM));
+}

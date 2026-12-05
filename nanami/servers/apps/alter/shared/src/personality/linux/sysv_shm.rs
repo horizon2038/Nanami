@@ -2,7 +2,7 @@
 //! memfd's existing fork/unmap/exec machinery, not copied guest snapshots.
 use super::*;
 use crate::state::poll_objects::{MemoryFile, Object, SysvSegment};
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 
 const IPC_CREAT: Word = 0o1000;
 const IPC_EXCL: Word = 0o2000;
@@ -113,7 +113,8 @@ pub(super) fn get(
             }),
             anonymous: true,
             backing: None,
-            pages: BTreeMap::new(),
+            pages: Default::default(),
+            resident: Default::default(),
             size,
             offset: 0,
             status_flags: 0,

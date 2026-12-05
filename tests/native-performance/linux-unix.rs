@@ -19,6 +19,12 @@ use constants::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
 mod numbers;
 use numbers::*;
+enum VirtualNode { DevNull, DevZero }
+impl VirtualNode {
+    fn from_id(id: usize) -> Option<Self> {
+        match id { 4 => Some(Self::DevNull), 5 => Some(Self::DevZero), _ => None }
+    }
+}
 
 struct MeasuredAllocator;
 thread_local! { static MAX_ALLOCATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
@@ -82,6 +88,8 @@ enum LinuxFileKind {
     SocketIcmp,
     SocketNetlink,
     EventFd,
+    Inotify,
+    PidFd,
     TimerFd,
     SignalFd,
     MemoryFile,
@@ -446,7 +454,7 @@ mod descriptors {
     use super::*;
     pub(super) fn release_file_description(r: &mut Runtime, file: LinuxFile) {
         r.released.push(file);
-        if file.kind == LinuxFileKind::EventFd {
+        if matches!(file.kind, LinuxFileKind::EventFd | LinuxFileKind::PidFd) {
             eventfd::release(r, file);
         }
     }
@@ -911,6 +919,46 @@ fn unix_payload_notifications_identify_receivers_and_only_stream_capacity_has_on
 }
 
 #[test]
+fn stream_edges_notify_new_appended_payload_but_not_partial_reads_and_signal_peer_close() {
+    use poll_objects::{Epoll, Object, Watch, EPOLL_EDGE};
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
+    let file = r.linux_file(10, b as Word).unwrap();
+    let id = r
+        .poll_objects
+        .insert(Object::Epoll(Epoll {
+            watches: vec![Watch {
+                fd: b as Word,
+                file,
+                terminal: 0,
+                events: EPOLL_EDGE | LINUX_POLLIN as u32,
+                data: 7,
+                armed: true,
+                pending: 0,
+            }],
+            cursor: 0,
+            source_mask: core::cell::Cell::new(None),
+        }))
+        .unwrap();
+    assert!(unix::supports_edge(&r, file));
+    assert_eq!(send(&mut r, a, b"abc"), EmulationAction::Return(3));
+    assert_eq!(r.poll_objects.epoll_mut(id).unwrap().watches[0].pending, 1);
+    r.poll_objects.epoll_mut(id).unwrap().watches[0].pending = 0;
+    let mut byte = [0];
+    assert_eq!(receive(&mut r, b, &mut byte), EmulationAction::Return(1));
+    assert_eq!(r.poll_objects.epoll_mut(id).unwrap().watches[0].pending, 0);
+    r.readiness_changes = 0;
+    assert_eq!(send(&mut r, a, b"def"), EmulationAction::Return(3));
+    assert_eq!(r.poll_objects.epoll_mut(id).unwrap().watches[0].pending, 1);
+    assert_ne!(r.readiness_changes & READY_UNIX_READ, 0);
+    r.poll_objects.epoll_mut(id).unwrap().watches[0].pending = 0;
+    close_linux_fd(&mut r, 10, a as Word).unwrap();
+    assert_ne!(
+        r.poll_objects.epoll_mut(id).unwrap().watches[0].pending & LINUX_POLLHUP as u32,
+        0
+    );
+}
+#[test]
 fn queued_stream_sends_coalesce_readable_notifications_without_losing_bytes() {
     let mut r = Runtime::new();
     let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
@@ -1349,6 +1397,47 @@ fn header(iov: &mut [Iov], control: &mut [u8]) -> Header {
         tail: 0,
     }
 }
+#[test]
+fn dbus_credentials_authentication_accepts_only_the_actual_sender_identity() {
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
+    let mut control = [0u8; 32];
+    control[..8].copy_from_slice(&28u64.to_ne_bytes());
+    control[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    control[12..16].copy_from_slice(&2u32.to_ne_bytes());
+    let byte = [0u8];
+    let mut iov = [Iov {
+        pointer: byte.as_ptr() as Word,
+        len: 1,
+    }];
+    for (identity, expected) in [
+        ([11u32, 0, 0], -EPERM as isize),
+        ([10, 1000, 0], -EPERM as isize),
+        ([10, 0, 1000], -EPERM as isize),
+        ([10, 0, 0], 1),
+    ] {
+        for (index, value) in identity.iter().enumerate() {
+            control[16 + index * 4..20 + index * 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        let mut msg = header(&mut iov, &mut control);
+        assert_eq!(
+            call(
+                &mut r,
+                10,
+                SYS_SENDMSG,
+                [a as Word, &mut msg as *mut _ as Word, 0, 0, 0, 0]
+            ),
+            EmulationAction::Return(expected)
+        );
+    }
+    let mut out = [1];
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Return(1));
+    assert_eq!(out, [0]);
+    assert_eq!(
+        receive(&mut r, b, &mut out),
+        EmulationAction::Return(-(EAGAIN as isize))
+    );
+}
 fn send_rights(r: &mut Runtime, socket: i32, fds: &[i32], bytes: &[u8]) -> EmulationAction {
     let mut control = vec![0; (16 + fds.len() * 4 + 7) & !7];
     control[..8].copy_from_slice(&((16 + fds.len() * 4) as u64).to_ne_bytes());
@@ -1371,6 +1460,45 @@ fn send_rights(r: &mut Runtime, socket: i32, fds: &[i32], bytes: &[u8]) -> Emula
 }
 fn addr(bytes: &[u8]) -> Vec<u8> {
     [vec![1, 0], bytes.to_vec()].concat()
+}
+#[test]
+fn pidfd_rights_survive_sender_close_and_keep_the_same_process_reference() {
+    let mut runtime = Runtime::new();
+    let [sender, receiver] = pair(&mut runtime, 1);
+    let fd = eventfd::allocate(&mut runtime, 10, LinuxFileKind::PidFd,
+        poll_objects::Object::PidFd(poll_objects::PidFd {
+            pid: 123, exited: false, reaped: false, nonblocking: false,
+        }), 0).unwrap();
+    let id = runtime.linux_file(10, fd).unwrap().resource;
+    assert_eq!(send_rights(&mut runtime, sender, &[fd as i32], b"p"), EmulationAction::Return(1));
+    close_linux_fd(&mut runtime, 10, fd).unwrap();
+    assert!(runtime.poll_objects.get(id).is_some());
+    let mut payload = [0; 1];
+    let mut control = [0; 24];
+    let mut iov = [Iov { pointer: payload.as_mut_ptr() as Word, len: payload.len() }];
+    let mut message = header(&mut iov, &mut control);
+    assert_eq!(call(&mut runtime, 10, SYS_RECVMSG,
+        [receiver as Word, &mut message as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+        EmulationAction::Return(1));
+    let received = i32::from_ne_bytes(control[16..20].try_into().unwrap()) as Word;
+    let file = runtime.linux_file(10, received).unwrap();
+    assert_eq!((file.kind, file.resource, file.flags & LINUX_FD_CLOEXEC),
+        (LinuxFileKind::PidFd, id, LINUX_FD_CLOEXEC));
+    assert!(matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::PidFd(reference)) if reference.pid == 123));
+    close_linux_fd(&mut runtime, 10, received).unwrap();
+    assert!(runtime.poll_objects.get(id).is_none());
+}
+#[test]
+fn stateless_null_and_zero_devices_are_transferable_but_process_relative_views_are_not() {
+    for node in [4, 5, 13] {
+        let mut runtime = Runtime::new();
+        let [sender, _receiver] = pair(&mut runtime, 1);
+        let fd = runtime.allocate_linux_file(10, LinuxFile {
+            kind: LinuxFileKind::VirtualFile, resource: node, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        let expected = if node == 13 { -(EOPNOTSUPP as isize) } else { 1 };
+        assert_eq!(send_rights(&mut runtime, sender, &[fd as i32], b"x"), EmulationAction::Return(expected));
+    }
 }
 fn create_socket(r: &mut Runtime, pid: Word, kind: Word) -> Word {
     value(call(r, pid, SYS_SOCKET, [1, kind, 0, 0, 0, 0]))
@@ -2811,7 +2939,8 @@ fn malformed_or_unsupported_control_headers_never_enqueue_data() {
         (25, 1, 1, EINVAL),
         (17, 1, 1, EINVAL),
         (16, 2, 1, EOPNOTSUPP),
-        (16, 1, 2, EOPNOTSUPP),
+        (16, 1, 2, EINVAL),
+        (16, 1, 3, EOPNOTSUPP),
     ] {
         let mut control = [0; 24];
         control[..8].copy_from_slice(&length.to_ne_bytes());

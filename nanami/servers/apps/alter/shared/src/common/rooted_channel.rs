@@ -20,6 +20,17 @@ impl Channel {
         (self.port != 0).then_some(self.port)
     }
 
+    pub(crate) fn watch_path(&mut self, posix: Word, path: &[u8], cookie: Word, mask: u32)
+        -> Result<(Word, bool), PathError>
+    {
+        let port = self.port(posix).ok_or(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED))?;
+        if path.is_empty() || path.len() > self.bytes {
+            return Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID));
+        }
+        unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), self.shm as *mut u8, path.len()); }
+        vfs_watch_add(port, 0, path.len(), cookie, mask)
+    }
+
     fn connect(&mut self, posix: Word) {
         self.attempted = true;
         let Ok(expected) = nanami_client::posix::posix_vfs_provider(posix) else { return };

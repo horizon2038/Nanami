@@ -45,8 +45,10 @@ const EEXIST: i32 = 17;
 const ENOSPC: i32 = 28;
 const EROFS: i32 = 30;
 const EOPNOTSUPP: i32 = 95;
+const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
+const LINUX_O_RDONLY: Word = 0;
 const LINUX_O_CREAT: Word = 0o100;
 const LINUX_O_TRUNC: Word = 0o1000;
 const LINUX_O_APPEND: Word = 0o2000;
@@ -120,6 +122,9 @@ mod registry {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/rooted_channel.rs"]
 mod rooted_channel;
 mod vfs {
+    pub fn vfs_watch_add(_: usize, _: usize, _: usize, _: usize, _: u32) -> Result<(usize, bool), PathError> {
+        Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED))
+    }
     use super::*;
     pub use nanami_uapi::vfs::*;
     pub enum PathError {
@@ -866,6 +871,18 @@ fn production_open_uses_one_request_and_keeps_local_fd_flags() {
         assert_eq!(p.requests.len(), 1);
         assert_eq!(p.requests[0].operation, if enabled { VFS_PATH_OPEN_READONLY } else { VFS_PATH_RESOLVE });
         assert_eq!(p.legacy_opens, usize::from(!enabled));
+    });
+}
+
+#[test]
+fn tmpfile_is_rejected_without_opening_its_directory_as_a_regular_file() {
+    let mut runtime = Runtime::new();
+    assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+        LINUX_O_TMPFILE_BIT | LINUX_O_DIRECTORY | 2, 0o600), Err(EOPNOTSUPP));
+    assert!(runtime.allocated.is_empty());
+    PROVIDER.with(|p| {
+        assert!(p.borrow().requests.is_empty());
+        assert_eq!(p.borrow().legacy_opens, 0);
     });
 }
 

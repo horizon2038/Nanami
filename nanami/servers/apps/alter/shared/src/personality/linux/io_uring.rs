@@ -4,7 +4,7 @@ use super::*;
 use crate::state::poll_objects::{IoUring, MemoryFile, Object};
 use crate::state::readiness::{PollFd, ReadinessWait, READY_OBJECT};
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -48,7 +48,8 @@ fn allocate_memory(runtime: &mut Runtime, bytes: Word) -> Result<Word, i32> {
             sysv: None,
             backing: None,
             anonymous: true,
-            pages: BTreeMap::new(),
+            pages: Default::default(),
+            resident: Default::default(),
             size: bytes,
             offset: 0,
             status_flags: 0,

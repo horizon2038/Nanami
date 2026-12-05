@@ -44,6 +44,7 @@ mod linux {
     pub fn materialize_stack_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
         record("stack"); r.stack
     }
+    pub fn materialize_file_fault(_: &Runtime, _: Word, _: Word, _: Word) -> bool { false }
     pub(crate) use super::snapshot::materialize_snapshot_fault;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/snapshot_fault.rs"]

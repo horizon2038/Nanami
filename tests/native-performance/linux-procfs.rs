@@ -6,6 +6,9 @@ thread_local! {
     static PROCESS_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 type Word = usize;
+struct SmpInfo { online_cores: Word }
+fn map_request_error(error: i32) -> i32 { error }
+fn request_nanami_info_smp() -> Result<SmpInfo, i32> { Ok(SmpInfo { online_cores: 4 }) }
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EIO: i32 = 5;
@@ -30,6 +33,29 @@ mod virtual_fs;
 use virtual_fs::VirtualNode;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/procfs.rs"]
 mod procfs;
+
+#[test]
+fn system_stat_lists_native_cpus_without_fabricating_cpu_time_and_is_enumerated() {
+    let mut runtime = Runtime::new();
+    let value = virtual_fs::lookup(b"/proc/stat", false).unwrap().id();
+    assert!(matches!(procfs::node(value), Some(VirtualNode::ProcSystemStat)));
+    let mut data = [0; 2048];
+    let len = procfs::read(&mut runtime, 9, value, 0, &mut data).unwrap();
+    let text = core::str::from_utf8(&data[..len]).unwrap();
+    assert!(text.starts_with("cpu  0 0 0 0 0 0 0 0 0 0\n"));
+    for cpu in 0..4 {
+        assert!(text.contains(&format!("cpu{cpu} 0 0 0 0 0 0 0 0 0 0\n")));
+    }
+    assert!(!text.contains("cpu4 "));
+    assert!(text.contains("procs_running 3\n"));
+    let mut tail = [0; 8];
+    assert_eq!(procfs::read(&mut runtime, 9, value, len, &mut tail), Ok(0));
+    for name in [b"mounts".as_slice(), b"stat"] {
+        assert!((0..virtual_fs::PROC_ROOT_ENTRIES).any(|cookie| {
+            virtual_fs::directory_entry(VirtualNode::Proc, cookie, false).unwrap().name == name
+        }));
+    }
+}
 mod state {
     pub use super::Process as ManagedProcess;
     pub mod pty {
@@ -42,6 +68,7 @@ struct Root {
 }
 #[derive(Default)]
 struct Job {
+    nice: i32,
     controlling_terminal: usize,
     group: usize,
     session: usize,
@@ -312,7 +339,7 @@ fn enumeration_uses_stable_pid_cookies_not_reusable_process_table_indices() {
     let mut runtime = Runtime::new();
     let mut name = [0; 20];
     let root = VirtualNode::Proc.id();
-    let first = procfs::directory_entry(&runtime, 9, root, 6, &mut name)
+    let first = procfs::directory_entry(&runtime, 9, root, virtual_fs::PROC_ROOT_ENTRIES, &mut name)
         .unwrap()
         .unwrap();
     assert_eq!(first.name, b"3");

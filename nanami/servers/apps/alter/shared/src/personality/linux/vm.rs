@@ -79,6 +79,7 @@ fn mmap_inner(
                 file,
                 offset,
             ),
+            LinuxFileKind::Drm => super::drm::map(runtime, pid, requested_addr, len, _prot, flags, file, offset),
             LinuxFileKind::Framebuffer => {
                 if requested_addr != 0 && (flags & LINUX_MAP_FIXED) != 0 {
                     return Err(EINVAL);

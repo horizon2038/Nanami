@@ -21,6 +21,7 @@ const KDGKBLED: Word = 0x4b64;
 const KDSKBLED: Word = 0x4b65;
 const K_XLATE: u32 = 1;
 const K_MEDIUMRAW: u32 = 2;
+const K_OFF: u32 = 4;
 
 pub(super) fn device(file: LinuxFile) -> Option<VirtualNode> {
     if !matches!(
@@ -70,7 +71,9 @@ pub(super) fn ready(runtime: &Runtime, file: LinuxFile) -> bool {
             .get(id.wrapping_sub(1))
             .is_some_and(|session| session.active && session.console.mouse.ready())
     } else {
-        keyboard_event_ready(runtime, id)
+        runtime.graphics.get(id.wrapping_sub(1))
+            .is_some_and(|session| session.active && session.console.keyboard_mode == K_MEDIUMRAW)
+            && keyboard_event_ready(runtime, id)
     }
 }
 pub(super) fn writable(runtime: &Runtime, file: LinuxFile) -> bool {
@@ -222,10 +225,11 @@ pub(super) fn ioctl(
             Ok(0)
         }
         KDSKBMODE => {
-            if argument != K_XLATE as Word && argument != K_MEDIUMRAW as Word {
+            if !matches!(argument as u32, K_XLATE | K_MEDIUMRAW | K_OFF) || argument > u32::MAX as Word {
                 return Err(EINVAL);
             }
             state(runtime, file)?.keyboard_mode = argument as u32;
+            runtime.readiness_changes |= crate::state::readiness::READY_INPUT;
             Ok(0)
         }
         KDGKBTYPE => reply(runtime, pid, argument, &[2]), // KB_101

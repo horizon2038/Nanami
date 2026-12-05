@@ -44,6 +44,7 @@ struct LinuxSyscallContext {
 struct Process {
     comm: [u8; 16],
     no_new_privs: bool,
+    keep_capabilities: bool,
 }
 struct Runtime {
     #[cfg(feature = "syscall-scope")]
@@ -65,6 +66,7 @@ impl Runtime {
             process: Process {
                 comm: [0; 16],
                 no_new_privs: false,
+                keep_capabilities: false,
             },
             posix_shm: scratch.as_mut_ptr() as usize,
             scratch,
@@ -188,6 +190,10 @@ fn clone(runtime: &mut Runtime, words: &[u64; 12], bytes: usize) -> Result<usize
 
 #[test]
 fn root_only_credentials_never_fake_a_privilege_drop() {
+    assert_eq!(prctl::setid(0), Ok(0));
+    for id in [1, 1000, u32::MAX as usize, usize::MAX] {
+        assert_eq!(prctl::setid(id), Err(EOPNOTSUPP));
+    }
     assert_eq!(
         prctl::setresid([0, 0xffff_ffff, usize::MAX, 0, 0, 0]),
         Ok(0)
@@ -338,6 +344,18 @@ fn vfork_ignores_all_argument_registers_and_shares_the_inherited_stack() {
     assert_eq!((parent, pid), (1, 77));
     assert_eq!(resumed.args, original.args);
     assert_eq!(resumed.program_counter, original.program_counter);
+}
+
+#[test]
+fn keepcaps_roundtrips_without_accepting_invalid_values_or_missing_tasks() {
+    let mut runtime = Runtime::new();
+    assert_eq!(prctl::prctl(&mut runtime, 1, [7, 0, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(prctl::prctl(&mut runtime, 1, [8, 1, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(prctl::prctl(&mut runtime, 1, [7, 0, 0, 0, 0, 0]), Ok(1));
+    assert_eq!(prctl::prctl(&mut runtime, 1, [8, 2, 0, 0, 0, 0]), Err(EINVAL));
+    assert_eq!(prctl::prctl(&mut runtime, 2, [8, 1, 0, 0, 0, 0]), Err(ESRCH));
+    assert_eq!(prctl::prctl(&mut runtime, 1, [8, 0, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(prctl::prctl(&mut runtime, 1, [7, 0, 0, 0, 0, 0]), Ok(0));
 }
 
 #[test]

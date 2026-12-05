@@ -42,7 +42,7 @@ pub(super) fn file(id: Word, flags: Word) -> LinuxFile {
     }
 }
 
-fn credentials(pid: Word) -> Credentials {
+pub(super) fn credentials(pid: Word) -> Credentials {
     // Alter's current credential backend exposes uid/gid zero.
     Credentials {
         pid: pid as u32,
@@ -335,6 +335,8 @@ fn connect(
         .unwrap()
         .pending
         .push_back(child);
+    notify_edge(runtime, destination, LINUX_POLLIN);
+    notify_edge(runtime, id, LINUX_POLLOUT);
     runtime.readiness_changes |= READY_UNIX;
     Ok(0)
 }
@@ -411,11 +413,45 @@ fn shutdown(runtime: &mut Runtime, id: Word, how: Word) -> Result<Word, i32> {
     if how == 1 || how == 2 {
         socket.write_closed = true;
     }
+    let peer = socket.peer;
     if how == 0 || how == 2 {
         super::unix_message::discard(runtime, id);
     }
+    notify_edge(
+        runtime,
+        id,
+        LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLHUP | LINUX_POLLERR,
+    );
+    if let Some(peer) = peer {
+        notify_edge(
+            runtime,
+            peer,
+            LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLHUP | LINUX_POLLERR,
+        );
+    }
     runtime.readiness_changes |= READY_UNIX;
     Ok(0)
+}
+
+pub(super) fn supports_edge(runtime: &Runtime, file: LinuxFile) -> bool {
+    file.kind == LinuxFileKind::SocketUnix
+        && runtime
+            .unix_sockets
+            .get(file.resource)
+            .is_some_and(|socket| socket.kind == Kind::Stream)
+}
+
+pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool {
+    let mut events = events;
+    if events & LINUX_POLLIN != 0 {
+        events |= LINUX_POLLRDNORM;
+    }
+    if events & LINUX_POLLOUT != 0 {
+        events |= LINUX_POLLWRNORM;
+    }
+    runtime
+        .poll_objects
+        .notify_file(file(id, 0), events as u16 as u32)
 }
 
 pub(super) fn readiness(runtime: &Runtime, id: Word) -> Result<i16, i32> {
@@ -491,6 +527,11 @@ fn option(
             SO_RCVBUF => socket.receive_limit = size,
             SO_REUSEADDR => {} // This does not change UNIX name uniqueness.
             _ => return Err(ENOPROTOOPT),
+        }
+        let peer = socket.peer;
+        notify_edge(runtime, id, LINUX_POLLOUT);
+        if let Some(peer) = peer {
+            notify_edge(runtime, peer, LINUX_POLLOUT);
         }
         runtime.readiness_changes |= READY_UNIX;
         return Ok(0);
@@ -695,6 +736,9 @@ pub(super) fn collect(runtime: &mut Runtime) {
     runtime.unix_sockets.set_sweeping(true);
     let mut cursor = 0;
     while let Some(socket) = runtime.unix_sockets.take_unmarked_from(&mut cursor) {
+        if let Some(peer) = socket.peer {
+            notify_edge(runtime, peer, LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLHUP | LINUX_POLLERR);
+        }
         super::epoll::forget_closed(runtime, 0, file(socket.id, 0));
         if let Some(pin) = socket.inode_pin {
             let _ = posix::posix_close(runtime.posix_port, pin);

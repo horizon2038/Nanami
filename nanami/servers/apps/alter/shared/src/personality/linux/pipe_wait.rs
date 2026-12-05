@@ -17,7 +17,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     };
     let nonblocking = if matches!(
         file.kind,
-        LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
+        LinuxFileKind::Inotify | LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
     ) {
         super::eventfd::nonblocking(runtime, file)
     } else {
@@ -26,10 +26,12 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     if !matches!(
         file.kind,
         LinuxFileKind::PipeRead
+            | LinuxFileKind::Inotify
             | LinuxFileKind::PipeWrite
             | LinuxFileKind::EventFd
             | LinuxFileKind::TimerFd
             | LinuxFileKind::SignalFd
+            | LinuxFileKind::Drm
     ) || nonblocking
     {
         return false;

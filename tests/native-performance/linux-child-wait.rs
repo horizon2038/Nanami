@@ -34,7 +34,7 @@ fn original(r: &Runtime, parent: Word, target: Word, stops: bool, continues: boo
     let group = r.managed_process(parent)?.job.group;
     for p in &r.managed {
         if p.pid == 0 || p.pid != p.tgid
-            || r.managed.iter().any(|t| t.pid != p.pid && !t.exited && t.tgid == p.tgid)
+            || (p.exited && r.managed.iter().any(|t| t.pid != p.pid && !t.exited && t.tgid == p.tgid))
             || p.parent_pid != parent || !wait_target_matches(p.pid,target,p.job.group,group) { continue; }
         if p.exited {
             let signal = p.signals().map_or(0, |s| s.exit_signal);
@@ -69,7 +69,7 @@ fn ordered_events_match_original_with_threads_targets_and_report_masks() {
         for parent in [1,2,16,99] {
             for target in [Word::MAX,0,2,9,16,99,(-3isize) as Word,isize::MIN as Word] {
                 for flags in 0..4 {
-                    assert_eq!(r.child_wait_event(parent,target,flags&1!=0,flags&2!=0), original(&r,parent,target,flags&1!=0,flags&2!=0));
+                    assert_eq!(r.child_wait_event(parent,target,true,flags&1!=0,flags&2!=0), original(&r,parent,target,flags&1!=0,flags&2!=0));
                 }
             }
         }
@@ -82,13 +82,13 @@ fn unrelated_rows_and_eventless_children_do_not_require_thread_discovery() {
         pid,tgid:pid,parent_pid:42,..Process::default()
     }).collect() };
     production::take_thread_checks();
-    assert_eq!(r.child_wait_event(1,Word::MAX,true,true),None);
+    assert_eq!(r.child_wait_event(1,Word::MAX,true,true,true),None);
     let unrelated = production::take_thread_checks();
     for p in &mut r.managed { p.parent_pid=1; }
-    assert_eq!(r.child_wait_event(1,Word::MAX,true,true),None);
+    assert_eq!(r.child_wait_event(1,Word::MAX,true,true,true),None);
     let eventless = production::take_thread_checks();
     r.managed[15].exited=true; r.managed[15].exit_status=7;
-    assert_eq!(r.child_wait_event(1,16,true,true),Some((16,7<<8,true)));
+    assert_eq!(r.child_wait_event(1,16,true,true,true),Some((16,7<<8,true)));
     let selected = production::take_thread_checks();
     println!("CHILD-WAIT-THREAD-CHECKS unrelated={unrelated} eventless={eventless} selected={selected}");
 }

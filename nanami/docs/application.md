@@ -557,6 +557,27 @@ accepted. `negoto run --bundle PATH ID` combines create/start/wait/delete using
 the timer service. `negoto features` prints supported features. CLI bundle
 paths must be absolute.
 
+Graphical bundles (`io.nanami.graphics=true`) accept a content-pixel size at
+creation time, for example:
+
+```text
+negoto run --bundle /alter/linux/debian-desktop --resolution 1280x720 debian-desktop
+```
+
+`create` accepts the same option. To save a bundle default, add the string
+annotation `"io.nanami.graphics.resolution": "1280x720"` to `config.json`.
+The CLI option overrides it. Omitting both retains 800x600. Invalid dimensions
+or a size on a non-graphical bundle are rejected. Honoka clamps the requested
+content size to the space available on the native desktop; fbdev and virtual
+DRM/KMS report that actual size. The size is fixed for the running context:
+stop/delete and recreate it to change resolution. Resizing the surrounding
+window changes only its viewport, not the guest's framebuffer mode.
+
+Virtual DRM's DIRTYFB honors the supplied damage rectangles. Alter copies from
+already-shared dumb-buffer pages into a local Honoka canvas and publishes damage
+through the shared queue. It does not request Alpha copies for each frame or
+enable the legacy periodic fbdev scan for that surface.
+
 Supported inputs include argv, environment, absolute cwd, relative/absolute
 `root.path`, `root.readonly`, and string annotations. Guest paths are normalized
 before the backing-root prefix is added, including host-looking guest paths.

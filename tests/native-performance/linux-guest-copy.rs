@@ -43,6 +43,18 @@ thread_local! { static PERMISSION_CHECKS: std::cell::Cell<usize> = const { std::
 fn map_request_error(_: ()) -> i32 {
     EFAULT
 }
+mod memfd {
+    thread_local! {
+        pub static REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub fn prepare_read(_: &super::Runtime, _: usize, _: usize, _: usize) -> Result<bool, i32> {
+        let repaired = REPAIR.with(|repair| repair.replace(false));
+        if repaired {
+            super::TRANSPORT.with(|transport| transport.borrow_mut().fail = false);
+        }
+        Ok(repaired)
+    }
+}
 mod guest_views {
     pub(super) const MAX_WRITE_BUFFERS: usize = 4;
     pub(super) const MAX_CONTIGUOUS_READ_BYTES: usize = 16384;
@@ -287,6 +299,7 @@ fn transfer(write: bool, pid: usize, guest: usize, server: usize, bytes: usize) 
 mod production;
 use production::*;
 fn runtime(buffer: &mut [u8]) -> Runtime {
+    memfd::REPAIR.with(|repair| repair.set(false));
     private_memory::INVALIDATIONS.with(|count| count.set(0));
     private_memory::PREPARED.with(|p| p.borrow_mut().clear());
     guest_views::COPY_INPUT.with(|copy| copy.set(false));
@@ -307,6 +320,30 @@ fn runtime(buffer: &mut [u8]) -> Runtime {
         posix_shm_size: buffer.len(),
         allowed: true,
         denied: None,
+    }
+}
+
+#[test]
+fn checked_copyin_retries_only_after_a_lazy_file_page_was_loaded() {
+    for repair in [false, true] {
+        let mut destination = [0u8; 32];
+        let source = [91u8; 32];
+        let r = runtime(&mut destination);
+        memfd::REPAIR.with(|value| value.set(repair));
+        TRANSPORT.with(|transport| transport.borrow_mut().fail = true);
+        let result = copyin_into(&r, 7, source.as_ptr() as Word,
+            destination.as_mut_ptr() as Word, source.len());
+        assert_eq!(result, if repair { Ok(()) } else { Err(EFAULT) });
+        if repair {
+            assert_eq!(destination, source);
+        } else {
+            assert_eq!(destination, [0; 32]);
+        }
+        TRANSPORT.with(|transport| {
+            let transport = transport.borrow();
+            assert_eq!(transport.calls.len(), if repair { 2 } else { 1 });
+            assert!(transport.calls.iter().all(|call| !call.0));
+        });
     }
 }
 

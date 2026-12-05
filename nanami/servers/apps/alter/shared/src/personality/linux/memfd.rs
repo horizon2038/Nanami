@@ -1,7 +1,12 @@
 //! Reclaimable RAM files and real shared page aliases. No guest-data snapshots.
 use super::*;
 use crate::state::poll_objects::{MemoryFile, MemoryMapping, Object};
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
+
+#[path = "file_pages.rs"]
+mod file_pages;
+pub(crate) use file_pages::materialize_file_fault;
+pub(super) use file_pages::prepare_read;
 
 const MFD_CLOEXEC: Word = 1;
 const MFD_ALLOW_SEALING: Word = 2;
@@ -94,7 +99,8 @@ pub(super) fn create(
             sysv: None,
             anonymous: false,
             backing: None,
-            pages: BTreeMap::new(),
+            pages: Default::default(),
+            resident: Default::default(),
             size: 0,
             offset: 0,
             status_flags: 0,
@@ -117,9 +123,9 @@ pub(super) fn size(runtime: &Runtime, file: LinuxFile) -> Result<Word, i32> {
     Ok(object(runtime, file.resource)?.size)
 }
 
-pub(super) fn page(runtime: &mut Runtime, id: Word, index: Word) -> Result<Word, i32> {
-    if let Some(address) = object(runtime, id)?.pages.get(&index) {
-        return Ok(*address);
+pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32> {
+    if let Some(address) = object(runtime, id)?.pages.borrow().get(&index).copied() {
+        return Ok(address);
     }
     let address = if let Some(fd) = object(runtime, id)?.backing {
         posix::posix_map_read_page(runtime.posix_port, fd, index * LINUX_PAGE_SIZE)
@@ -127,7 +133,7 @@ pub(super) fn page(runtime: &mut Runtime, id: Word, index: Word) -> Result<Word,
     } else {
         nanami_runtime::request_memory_create(LINUX_PAGE_SIZE).map_err(map_request_error)?
     };
-    object_mut(runtime, id)?.pages.insert(index, address);
+    object(runtime, id)?.pages.borrow_mut().insert(index, address);
     Ok(address)
 }
 
@@ -181,16 +187,17 @@ pub(super) fn io(
                         chunk,
                     );
                 }
-            } else if let Some(address) = object(runtime, file.resource)?
-                .pages
-                .get(&(current / LINUX_PAGE_SIZE))
-            {
-                super::copyout_from(runtime, pid, target, *address + in_page, chunk)?;
             } else {
-                unsafe {
-                    ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, chunk);
+                let address = object(runtime, file.resource)?.pages.borrow()
+                    .get(&(current / LINUX_PAGE_SIZE)).copied();
+                if let Some(address) = address {
+                    super::copyout_from(runtime, pid, target, address + in_page, chunk)?;
+                } else {
+                    unsafe {
+                        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, chunk);
+                    }
+                    write_target_memory(runtime, pid, target, chunk)?;
                 }
-                write_target_memory(runtime, pid, target, chunk)?;
             }
             Ok::<(), i32>(())
         })();
@@ -276,7 +283,7 @@ pub(super) fn seals(
 }
 
 fn alias_page(
-    runtime: &mut Runtime,
+    runtime: &Runtime,
     id: Word,
     mapping: MemoryMapping,
     page_offset: Word,
@@ -289,8 +296,19 @@ fn alias_page(
     let prot = runtime
         .mapping_at(mapping.pid, target)
         .map_or(mapping.prot, |vma| vma.prot);
-    nanami_runtime::request_process_mapping_protect(mapping.pid, target, LINUX_PAGE_SIZE, prot)
-        .map_err(map_request_error)
+    let memory = object(runtime, id)?;
+    if memory.backing.is_some() {
+        memory.resident.borrow_mut().insert((runtime.vm_group(mapping.pid), target));
+    }
+    if let Err(error) = nanami_runtime::request_process_mapping_protect(mapping.pid, target, LINUX_PAGE_SIZE, prot) {
+        if memory.backing.is_some()
+            && nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()
+        {
+            memory.resident.borrow_mut().remove(&(runtime.vm_group(mapping.pid), target));
+        }
+        return Err(map_request_error(error));
+    }
+    Ok(())
 }
 
 pub(super) fn map(
@@ -354,6 +372,11 @@ pub(super) fn map(
             && file.flags & LINUX_O_ACCMODE == LINUX_O_RDONLY,
     };
     object_mut(runtime, file.resource)?.maps.push(mapping);
+    // File pages are faulted from VFS only when read. Eagerly pinning an
+    // entire DSO makes mmap fail at the provider's resident-page budget.
+    if shared && object(runtime, file.resource)?.backing.is_some() {
+        return Ok(base);
+    }
     let valid = bytes.min(align_up_word(
         object(runtime, file.resource)?.size.saturating_sub(offset),
         LINUX_PAGE_SIZE,
@@ -363,7 +386,7 @@ pub(super) fn map(
             if shared {
                 alias_page(runtime, file.resource, mapping, page_offset)?;
             } else {
-                let source = object(runtime, file.resource)?.pages
+                let source = object(runtime, file.resource)?.pages.borrow()
                     .get(&((offset + page_offset) / LINUX_PAGE_SIZE)).copied();
                 // This destination is still an unbacked reservation. Copy
                 // through Alpha's initializer and publish final rights once;
@@ -435,7 +458,8 @@ pub(super) fn map_read_file(
         sysv: None,
         anonymous: false,
         backing: Some(fd),
-        pages: BTreeMap::new(),
+        pages: Default::default(),
+        resident: Default::default(),
         size,
         offset: 0,
         status_flags: 0,
@@ -489,6 +513,14 @@ fn mappings(runtime: &Runtime, pid: Word) -> impl Iterator<Item = (Word, MemoryM
             mapping.pid = pid;
             (id, mapping)
         })
+}
+
+fn file_aliases(runtime: &Runtime, id: Word, pid: Word,
+    start: Word, end: Word) -> Result<Snapshot<Word>, i32>
+{
+    let group = runtime.vm_group(pid);
+    Ok(object(runtime, id)?.resident.borrow().range((group, start)..(group, end))
+        .map(|&(_, address)| address).collect())
 }
 
 pub(super) fn sync_files(runtime: &Runtime, pid: Word, base: Word, bytes: Word) -> Result<(), i32> {
@@ -628,6 +660,15 @@ pub(super) fn inherit(runtime: &mut Runtime, parent: Word, child: Word) -> Resul
             object(runtime, id)?.size.saturating_sub(mapping.offset),
             LINUX_PAGE_SIZE,
         ));
+        if mapping.shared && object(runtime, id)?.backing.is_some() {
+            let pages = file_aliases(runtime, id, parent, mapping.base, mapping.base + valid)?;
+            for &target in pages.iter() {
+                nanami_runtime::request_process_mapping_release_sparse(child, target, LINUX_PAGE_SIZE)
+                    .map_err(map_request_error)?;
+                alias_page(runtime, id, child_mapping, target - mapping.base)?;
+            }
+            continue;
+        }
         // The only caller constructs a suspended, unpublished fork child and
         // discards it on any failure. Equal desired rights can therefore use
         // one Alpha transaction without exposing a different failure prefix.
@@ -727,7 +768,14 @@ pub(super) fn protect(
                 LINUX_PAGE_SIZE,
             ));
             if cursor < file_end {
-                updates.push((cursor, next.min(file_end) - cursor, vma.prot));
+                let stop = next.min(file_end);
+                if mapping.shared && object(runtime, *id)?.backing.is_some() {
+                    for &address in file_aliases(runtime, *id, pid, cursor, stop)?.iter() {
+                        updates.push((address, LINUX_PAGE_SIZE, vma.prot));
+                    }
+                } else {
+                    updates.push((cursor, stop - cursor, vma.prot));
+                }
             }
             cursor = next;
         } else {
@@ -773,9 +821,19 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
             .maps
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
-        for va in (start..stop).step_by(LINUX_PAGE_SIZE) {
-            nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)
-                .map_err(map_request_error)?;
+        if mapping.shared && object(runtime, id)?.backing.is_some() {
+            let pages = file_aliases(runtime, id, pid, start, stop)?;
+            let group = runtime.vm_group(pid);
+            for &va in pages.iter() {
+                nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)
+                    .map_err(map_request_error)?;
+                object(runtime, id)?.resident.borrow_mut().remove(&(group, va));
+            }
+        } else {
+            for va in (start..stop).step_by(LINUX_PAGE_SIZE) {
+                nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)
+                    .map_err(map_request_error)?;
+            }
         }
         let owner = object(runtime, id)?
             .maps
@@ -806,6 +864,26 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
         collect(runtime, id);
     }
     Ok(())
+}
+
+pub(super) fn allocate(runtime: &mut Runtime, file: LinuxFile, offset: Word, end: Word, keep_size: bool) -> Result<Word, i32> {
+    let memory = object(runtime, file.resource)?;
+    if memory.backing.is_some() {
+        return Err(EBADF);
+    }
+    // Reservation does not change existing bytes. WRITE seals forbid writes,
+    // whereas GROW seals also forbid reservations past EOF with KEEP_SIZE.
+    if end > memory.size && memory.seals & SEAL_GROW != 0 {
+        return Err(EPERM);
+    }
+    let old = memory.size;
+    for index in offset / LINUX_PAGE_SIZE..end.div_ceil(LINUX_PAGE_SIZE) {
+        page(runtime, file.resource, index)?;
+    }
+    if !keep_size && end > old {
+        truncate(runtime, file, end)?;
+    }
+    Ok(0)
 }
 
 pub(super) fn truncate(runtime: &mut Runtime, file: LinuxFile, length: Word) -> Result<Word, i32> {
@@ -868,6 +946,7 @@ pub(super) fn truncate(runtime: &mut Runtime, file: LinuxFile, length: Word) -> 
         // Clear truncated bytes, including the partial final page, so regrowth cannot expose them.
         for (&index, &address) in object(runtime, file.resource)?
             .pages
+            .borrow()
             .range(length / LINUX_PAGE_SIZE..)
         {
             let page_start = index * LINUX_PAGE_SIZE;
@@ -897,6 +976,11 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     if !memory.maps.is_empty() {
         return;
     }
+    if runtime.poll_objects.iter().any(|(_, object)| {
+        matches!(object, Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
+    }) {
+        return;
+    }
     // These local retention gates cannot reclaim anything. Search all ring
     // pins only once the memory is otherwise eligible for collection.
     if runtime.poll_objects.ring_references_memory(id) {
@@ -921,7 +1005,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     }
     loop {
         let Some((index, address, backing)) = object(runtime, id).ok().and_then(|memory| {
-            memory.pages.first_key_value().map(|(&index, &address)| {
+            memory.pages.borrow().first_key_value().map(|(&index, &address)| {
                 (index, address, memory.backing)
             })
         }) else {
@@ -936,7 +1020,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
             // Record local release before IPC so a failed lease release can
             // be retried without attempting to release the same alias twice.
             if let Ok(memory) = object_mut(runtime, id) {
-                memory.pages.insert(index, 0);
+                memory.pages.get_mut().insert(index, 0);
             }
             if posix::posix_unmap_read_page(runtime.posix_port, fd, index * LINUX_PAGE_SIZE)
                 .is_err()
@@ -945,7 +1029,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
             }
         }
         if let Ok(memory) = object_mut(runtime, id) {
-            memory.pages.remove(&index);
+            memory.pages.get_mut().remove(&index);
         }
     }
     if let Some(fd) = object(runtime, id).ok().and_then(|memory| memory.backing) {
@@ -985,8 +1069,12 @@ pub(super) fn forget_process(runtime: &mut Runtime, pid: Word) {
                 && process.vm_group == *group.get_or_insert_with(|| runtime.vm_group(pid))
         })
         .map(|process| process.pid);
+    let departing_group = group.unwrap_or_else(|| runtime.vm_group(pid));
     for id in ids.iter().copied() {
         if let Ok(memory) = object_mut(runtime, id) {
+            if replacement.is_none() {
+                memory.resident.get_mut().retain(|&(group, _)| group != departing_group);
+            }
             if let Some(replacement) = replacement {
                 for mapping in &mut memory.maps {
                     if mapping.pid == pid {
@@ -1015,7 +1103,8 @@ pub(super) fn map_anonymous(
             sysv: None,
             anonymous: true,
             backing: None,
-            pages: BTreeMap::new(),
+            pages: Default::default(),
+            resident: Default::default(),
             size: bytes,
             offset: 0,
             status_flags: 0,

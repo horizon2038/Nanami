@@ -1,6 +1,6 @@
 use super::{
-    RequestError, Word, EACCES, EADDRINUSE, EAGAIN, EBUSY, EEXIST, EINVAL, EIO, ENETDOWN, ENOENT,
-    ENOSYS,
+    RequestError, Word, EACCES, EADDRINUSE, EAGAIN, EBUSY, EEXIST, EFBIG, EINVAL, EIO, EISDIR,
+    ENETDOWN, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY,
 };
 
 pub(super) fn map_word(result: Result<Word, RequestError>) -> Result<Word, i32> {
@@ -18,6 +18,11 @@ pub(super) fn map_request_error(error: RequestError) -> i32 {
         RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT) => EINVAL,
         RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED) => EACCES,
         RequestError::Status(nanami_client::vfs::VFS_RESPONSE_MAPPING_BUSY) => EBUSY,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NO_SPACE) => ENOSPC,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_FILE_TOO_LARGE) => EFBIG,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NOT_DIRECTORY) => ENOTDIR,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_IS_DIRECTORY) => EISDIR,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NOT_EMPTY) => ENOTEMPTY,
         RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION) => EIO,
         RequestError::Status(_) | RequestError::Transport | RequestError::Protocol => EIO,
     }
@@ -29,6 +34,13 @@ pub(super) fn map_path_request_error(error: RequestError) -> i32 {
         | RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT)
         | RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)
         | RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION) => ENOENT,
+        other => map_request_error(other),
+    }
+}
+
+pub(super) fn map_remove_request_error(error: RequestError) -> i32 {
+    match error {
+        RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR) => ENOENT,
         other => map_request_error(other),
     }
 }

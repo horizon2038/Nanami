@@ -37,6 +37,48 @@ pub fn request_process_memory_read_checked(pid: Word, page: Word, destination: W
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/exec_strings.rs"]
 mod production;
+use production::ExecStringSnapshot;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/exec_script.rs"]
+mod exec_script;
+
+#[test]
+fn shebang_parser_preserves_a_single_optional_argument_and_rejects_truncated_names() {
+    let script = exec_script::parse(b"#! \t/usr/bin/perl -w \t\nbody").unwrap();
+    assert_eq!(script.interpreter, b"/usr/bin/perl");
+    assert_eq!(script.argument, Some(b"-w".as_slice()));
+    let script = exec_script::parse(b"#!/usr/bin/env -S sh -e\n").unwrap();
+    assert_eq!(script.argument, Some(b"-S sh -e".as_slice()));
+    assert_eq!(exec_script::parse(b"#!/bin/sh").unwrap().argument, None);
+    assert!(exec_script::parse(&[b'x'; 256]).is_err());
+    let mut long = [b'x'; 256];
+    long[..2].copy_from_slice(b"#!");
+    assert!(exec_script::parse(&long).is_err());
+    for header in [b"#! \t\n".as_slice(), b"ELF", b"#!\0"] {
+        assert!(exec_script::parse(header).is_err());
+    }
+}
+
+#[test]
+fn shebang_argv_replaces_arg0_keeps_environment_and_supports_nested_scripts() {
+    let mut buffer = vec![0; LINUX_EXEC_SNAPSHOT_BYTES];
+    buffer[..13].copy_from_slice(b"oldARGK=VALUE");
+    let mut snapshot = ExecStringSnapshot {
+        buffer: buffer.as_mut_ptr() as usize, used: 13, argc: 2, envc: 1,
+        argv_offsets: [0; ALTER_LAUNCH_MAX_ARGS], argv_lens: [0; ALTER_LAUNCH_MAX_ARGS],
+        env_offsets: [0; ALTER_LAUNCH_MAX_ENVS], env_lens: [0; ALTER_LAUNCH_MAX_ENVS],
+    };
+    snapshot.argv_offsets[1] = 3; snapshot.argv_lens[..2].copy_from_slice(&[3, 3]);
+    snapshot.env_offsets[0] = 6; snapshot.env_lens[0] = 7;
+    exec_script::prepend(&mut snapshot, &exec_script::parse(b"#!/wrapper -w\n").unwrap(), b"./script").unwrap();
+    exec_script::prepend(&mut snapshot, &exec_script::parse(b"#!/bin/sh\n").unwrap(), b"/wrapper").unwrap();
+    let args: Vec<_> = (0..snapshot.argc).map(|i| &buffer[snapshot.argv_offsets[i]..][..snapshot.argv_lens[i]]).collect();
+    assert_eq!(args, vec![b"/bin/sh".as_slice(), b"/wrapper", b"-w", b"./script", b"ARG"]);
+    assert_eq!(&buffer[snapshot.env_offsets[0]..][..snapshot.env_lens[0]], b"K=VALUE");
+    let before = snapshot.used;
+    snapshot.argc = ALTER_LAUNCH_MAX_ARGS;
+    assert_eq!(exec_script::prepend(&mut snapshot, &exec_script::parse(b"#!/bin/sh\n").unwrap(), b"script"), Err(E2BIG));
+    assert_eq!(snapshot.used, before);
+}
 
 struct Original { page: Word, valid: bool, pid: Word, buffer: Vec<u8>, memory: Memory }
 impl Original {

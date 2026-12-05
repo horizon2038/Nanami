@@ -433,6 +433,10 @@ name = "linux-network"
 path = "linux-network.rs"
 
 [[test]]
+name = "linux-drm"
+path = "linux-drm.rs"
+
+[[test]]
 name = "linux-sendfile"
 path = "linux-sendfile.rs"
 
@@ -608,6 +612,14 @@ nanami-gpt = { path = "../../nanami/servers/libs/gpt" }
 a9n-types = "0.5.0"
 a9n_abi = "0.9.0"
 rlsf = { version = "=0.2.3", default-features = false, features = ["unstable"] }
+
+[[test]]
+name = "linux-task-watch"
+path = "linux-task-watch.rs"
+
+[[test]]
+name = "linux-fd-range"
+path = "linux-fd-range.rs"
 
 [dev-dependencies]
 pci-ids-rs = "=1.2026.10"

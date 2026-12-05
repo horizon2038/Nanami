@@ -248,6 +248,7 @@ fn restartable(context: LinuxSyscallContext) -> bool {
             | SYS_WRITE
             | SYS_WRITEV
             | SYS_WAIT4
+            | SYS_WAITID
             | SYS_ACCEPT
             | SYS_ACCEPT4
             | SYS_CONNECT
@@ -595,6 +596,9 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
     if snapshot.exited && runtime.has_live_threads(child) {
         return;
     }
+    if snapshot.exited {
+        super::pidfd::notify_exit(runtime, child);
+    }
     let Some(process) = runtime.managed_process_mut(child) else {
         return;
     };
@@ -607,30 +611,34 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
         .managed_process(parent)
         .and_then(|process| process.signals())
         .map_or(Action::default(), |state| state.action(signals::SIGCHLD));
-    if runtime
-        .managed_process(parent)
-        .is_some_and(|process| process.signal_waiting && super::vfork_wait::is_vfork_wait(process.signal_context))
-    {
-        super::wake_waiter_for_child(runtime, child);
-    }
+    super::wait_signals::wake_vfork_waiter(runtime, child);
     if code <= 3
         && (action.handler == signals::SIG_IGN || action.flags & signals::SA_NOCLDWAIT != 0)
     {
         if nanami_runtime::request_process_reap(child).is_ok() {
             close_process_files(runtime, child);
             runtime.remove_process(child);
-            // wait4 must report ECHILD after the last auto-reaped child, not hang.
-            if let Some(parent_process) = runtime.managed_process(parent) {
-                let context = parent_process.signal_context;
-                if parent_process.signal_waiting
-                    && context.number == SYS_WAIT4
-                    && !parent_process.signal_stopped()
-                    && !runtime.has_child(parent, context.args[0])
+            // Any waiting thread, not just the group leader, observes auto-reap.
+            for index in 0..runtime.managed.len() {
+                let waiter = runtime.managed[index];
+                let context = waiter.signal_context;
+                if waiter.pid == 0
+                    || waiter.tgid != parent
+                    || !waiter.signal_waiting
+                    || waiter.signal_stopped()
                 {
-                    let pcb = parent_process.pcb;
-                    runtime.managed_process_mut(parent).unwrap().signal_waiting = false;
-                    if write_syscall_return(pcb, context, -(ECHILD as isize)).is_ok() {
-                        let _ = a9n_abi::arch::process_control_block::resume(pcb);
+                    continue;
+                }
+                let action = match context.number {
+                    SYS_WAIT4 => super::sys_wait4(runtime, waiter.pid, context),
+                    SYS_WAITID => super::wait_signals::sys_waitid(runtime, waiter.pid, context),
+                    _ => continue,
+                };
+                if let EmulationAction::Return(value) = action {
+                    runtime.managed[index].signal_waiting = false;
+                    runtime.managed[index].signal_context = LinuxSyscallContext::EMPTY;
+                    if write_syscall_return(waiter.pcb, context, value).is_ok() {
+                        let _ = a9n_abi::arch::process_control_block::resume(waiter.pcb);
                     }
                 }
             }

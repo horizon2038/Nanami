@@ -317,8 +317,10 @@ profile, limits and QEMU commands.
 
 Execution-context control is scoped to the native owner PID. Children inherit
 root and readonly policy; exec and PT_INTERP use that root. Normalization
-precedes host-prefix insertion. Cross-context signals and host keyboard/mouse/
-raw-socket access are denied. These checks do not implement Linux namespaces
+precedes host-prefix insertion. Cross-context signals and host keyboard/mouse
+access are denied. IPv4 networking, including the supported raw ICMP echo
+sockets used by BusyBox ping, is available by default in execution contexts.
+Other raw IP protocols remain unsupported. These checks do not implement Linux namespaces
 or make the partial Linux ABI a security sandbox.
 
 Each Alter control client has its own shared-memory view; fork/exec use private
@@ -1078,6 +1080,10 @@ Alter/Linux owns `AF_UNIX` stream, datagram and sequenced-packet endpoints.
 Local data and `SCM_RIGHTS` stay in the Alter event loop rather than passing
 through `net-server` or introducing a kernel socket object. Blocking operations
 reuse the existing readiness waiters, including poll/epoll and signal interruption.
+Unix-stream edge-triggered epoll keeps a coalesced pending-event mask per watch;
+queue mutations publish events and successful output consumes them. No Kernel
+object or polling timer is added. Outgoing credential messages must match the
+caller's actual identity; peer authentication uses `SO_PEERCRED`.
 Passed descriptors retain open descriptions until delivery or queue disposal;
 tracing from guest FDs and listener accept queues collects ancillary reference
 cycles without making connected peers strong references.

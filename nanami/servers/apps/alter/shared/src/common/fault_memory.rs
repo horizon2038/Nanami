@@ -14,6 +14,7 @@ pub(super) fn materialize(
     }
     // mmap and its tracked permissions are shared by both personalities.
     // Alpha still validates current initialized backing, ownership and rights.
-    crate::linux::materialize_snapshot_fault(runtime, pid, address, code)
+    crate::linux::materialize_file_fault(runtime, pid, address, code)
+        || crate::linux::materialize_snapshot_fault(runtime, pid, address, code)
         || crate::linux::materialize_stack_fault(runtime, pid, address, code)
 }

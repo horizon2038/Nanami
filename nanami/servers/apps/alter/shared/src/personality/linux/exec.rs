@@ -30,7 +30,7 @@ pub(super) fn sys_execve(
         return Err(ExecError::Errno(ENAMETOOLONG));
     }
     let mut exec_path = [0u8; LINUX_EXEC_PATH_MAX];
-    let path_len = len as usize;
+    let mut path_len = len as usize;
     unsafe {
         ::core::ptr::copy_nonoverlapping(
             runtime.posix_shm as *const u8,
@@ -38,30 +38,79 @@ pub(super) fn sys_execve(
             path_len,
         );
     }
-    let snapshot = snapshot_exec_strings(runtime, pid, argv_ptr, envp_ptr).map_err(|errno| {
-        log_execve_stage_error(runtime, pid, "snapshot-strings", len, errno);
-        errno
-    })?;
-    unsafe {
-        ::core::ptr::copy_nonoverlapping(
-            exec_path.as_ptr(),
-            runtime.posix_shm as *mut u8,
-            path_len,
-        );
-    }
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len).map_err(|errno| {
-        log_execve_stage_error(runtime, pid, "translate-path", len, errno);
-        errno
-    })?;
-    copy_current_path_to_client_shm(runtime, vfs_len).map_err(|errno| {
-        log_execve_stage_error(runtime, pid, "copy-path", vfs_len, errno);
-        errno
-    })?;
-    let loaded = match load_linux_elf_image(runtime, 0, vfs_len) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            log_execve_load_error(runtime, pid, vfs_len, error);
-            return Err(ExecError::Errno(map_load_error(error)));
+    let mut snapshot =
+        snapshot_exec_strings(runtime, pid, argv_ptr, envp_ptr).map_err(|errno| {
+            log_execve_stage_error(runtime, pid, "snapshot-strings", len, errno);
+            errno
+        })?;
+    let mut execfn = exec_path;
+    let mut execfn_len = path_len;
+    let mut script_path = exec_path;
+    let mut script_len = path_len;
+    let mut depth = 0;
+    let loaded = loop {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                exec_path.as_ptr(),
+                runtime.posix_shm as *mut u8,
+                path_len,
+            );
+        }
+        let vfs_len = translate_guest_path_for_vfs(runtime, pid, path_len)?;
+        copy_current_path_to_client_shm(runtime, vfs_len)?;
+        match load_linux_elf_image(runtime, 0, vfs_len) {
+            Ok(loaded) => break loaded,
+            Err(super::LoadError::InvalidElf) => {
+                if depth == super::exec_script::MAX_INTERPRETERS {
+                    return Err(ExecError::Errno(super::ELOOP));
+                }
+                let (header, bytes) = read_script_header(runtime, vfs_len)?;
+                let script = super::exec_script::parse(&header[..bytes]).map_err(|errno| {
+                    log_execve_load_error(runtime, pid, vfs_len, super::LoadError::InvalidElf);
+                    errno
+                })?;
+                if depth == 0 {
+                    execfn_len = super::read_c_string(runtime, pid, path_ptr)?;
+                    if execfn_len > execfn.len() {
+                        return Err(ExecError::Errno(ENAMETOOLONG));
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            runtime.posix_shm as *const u8,
+                            execfn.as_mut_ptr(),
+                            execfn_len,
+                        );
+                    }
+                    script_path = execfn;
+                    script_len = execfn_len;
+                }
+                super::exec_script::prepend(&mut snapshot, &script, &script_path[..script_len])?;
+                script_len = script.interpreter.len();
+                script_path[..script_len].copy_from_slice(script.interpreter);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        script.interpreter.as_ptr(),
+                        runtime.posix_shm as *mut u8,
+                        script_len,
+                    );
+                }
+                path_len = super::paths::resolve_current_shm_path(runtime, pid, script_len)?;
+                if path_len > exec_path.len() {
+                    return Err(ExecError::Errno(ENAMETOOLONG));
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        runtime.posix_shm as *const u8,
+                        exec_path.as_mut_ptr(),
+                        path_len,
+                    );
+                }
+                depth += 1;
+            }
+            Err(error) => {
+                log_execve_load_error(runtime, pid, vfs_len, error);
+                return Err(ExecError::Errno(map_load_error(error)));
+            }
         }
     };
     let personality = runtime
@@ -145,8 +194,8 @@ pub(super) fn sys_execve(
     if let Err(errno) = rewrite_linux_stack(
         runtime,
         pid,
-        &exec_path,
-        path_len,
+        &execfn,
+        execfn_len,
         &snapshot,
         preferred_image_base,
         Some(exec_elf),
@@ -162,6 +211,50 @@ pub(super) fn sys_execve(
     }
     super::wake_waiter_for_child(runtime, pid);
     Ok(())
+}
+
+fn read_script_header(
+    runtime: &mut Runtime,
+    path_len: Word,
+) -> Result<([u8; super::exec_script::HEADER_BYTES], usize), i32> {
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            runtime.client_shm as *const u8,
+            runtime.posix_shm as *mut u8,
+            path_len,
+        );
+    }
+    let fd = super::posix::posix_open(runtime.posix_port, 0, path_len, 0)
+        .map_err(super::map_request_error)?;
+    let result = (|| {
+        let mut header = [0; super::exec_script::HEADER_BYTES];
+        let mut copied = 0;
+        while copied < header.len() {
+            let (bytes, source) = runtime
+                .pread_posix(fd, 0, header.len() - copied, copied)
+                .map_err(super::map_request_error)?;
+            if bytes == 0 {
+                break;
+            }
+            if bytes > header.len() - copied {
+                return Err(super::EIO);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source as *const u8,
+                    header[copied..].as_mut_ptr(),
+                    bytes,
+                );
+            }
+            copied += bytes;
+        }
+        Ok((header, copied))
+    })();
+    let closed =
+        super::posix::posix_close(runtime.posix_port, fd).map_err(super::map_request_error);
+    let header = result?;
+    closed?;
+    Ok(header)
 }
 
 pub(super) fn log_execve_stage_error(

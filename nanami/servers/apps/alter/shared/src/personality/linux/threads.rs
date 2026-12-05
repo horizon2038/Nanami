@@ -38,11 +38,9 @@ pub(super) fn clone_vm(
     if flags & CLONE_CLEAR_SIGHAND != 0 && flags & CLONE_SIGHAND != 0 {
         return Err(EINVAL);
     }
-    // Start with posix_spawn's independent file/signal tables and a single
-    // parent task. Shared tables or a thread-group exec need separate unsharing.
-    if vfork && (flags & (CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0
-        || runtime.has_live_threads(parent_pid) || runtime.thread_group(parent_pid) != parent_pid)
-    {
+    // posix_spawn needs independent file/signal tables. Other parent threads
+    // may keep running: exec detaches only this child's address-space alias.
+    if vfork && flags & (CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0 {
         return Err(ENOSYS);
     }
     if (thread && (flags & CLONE_SIGHAND == 0 || flags & 0xff != 0))
@@ -70,6 +68,7 @@ pub(super) fn clone_vm(
     }
     // Snapshot only fields used below, before creating or installing the task.
     // Keep owned cwd/image bytes across operations that can mutate process slots.
+    let parent_tgid = runtime.thread_group(parent_pid);
     let (parent_pcb, parent_fs_base, owner_pid, terminal_id, image_name, image_name_len,
         cwd, cwd_len, trace_enabled, diagnostics_enabled, personality,
         graphics_enabled, graphics_session, framebuffer_size) = {
@@ -80,7 +79,8 @@ pub(super) fn clone_vm(
          parent.graphics_enabled, parent.graphics_session, parent.framebuffer_size)
     };
     let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
-    let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, LINUX_TASK_PRIORITY)
+    let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
+    let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
         .map_err(map_request_error)?;
     let pcb = nanami_runtime::ipc::process_slot_descriptor(slot);
     let result = (|| {
@@ -122,6 +122,11 @@ pub(super) fn clone_vm(
         }
         let _ = runtime.set_cwd(pid, &cwd[..cwd_len]);
         let child = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+        if !thread {
+            // A child belongs to the creating process, not its calling thread.
+            // Other threads in that process may wait for and reap it.
+            child.parent_pid = parent_tgid;
+        }
         *child.signals_mut() = parent_signals;
         child.fs_base = fs_base;
         child.trace_enabled = trace_enabled;

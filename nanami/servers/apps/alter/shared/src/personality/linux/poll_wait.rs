@@ -347,6 +347,9 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
 }
 
 pub fn handle_readiness_notification(runtime: &mut Runtime, identifier: Word) {
+    if identifier & nanami_client::vfs::watch::NOTIFICATION != 0 {
+        super::inotify::drain(runtime);
+    }
     if identifier & nanami_client::posix::POSIX_NOTIFICATION_LOCK_CHANGE != 0 {
         wake_readiness_waiters(runtime, READY_FLOCK);
     }

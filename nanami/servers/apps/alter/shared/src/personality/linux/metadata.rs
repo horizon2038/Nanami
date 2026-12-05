@@ -140,9 +140,12 @@ pub(super) fn sys_statx(
             | LinuxFileKind::VirtualFile
             | LinuxFileKind::EvdevKeyboard
             | LinuxFileKind::EvdevMouse
+            | LinuxFileKind::Drm
             | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
             LinuxFileKind::Empty => return Err(EBADF),
             LinuxFileKind::EventFd
+            | LinuxFileKind::Inotify
+            | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd
             | LinuxFileKind::SignalFd
             | LinuxFileKind::Epoll => return Err(EOPNOTSUPP),
@@ -277,6 +280,7 @@ pub(super) fn sys_fstat(
                 | LinuxFileKind::VirtualFile
                 | LinuxFileKind::EvdevKeyboard
                 | LinuxFileKind::EvdevMouse
+                | LinuxFileKind::Drm
                 | LinuxFileKind::Framebuffer
         )
     {
@@ -307,7 +311,9 @@ pub(super) fn virtual_node_stat(
     {
         return super::procfs::stat(runtime, pid, file.resource);
     }
-    let node = if file.kind == LinuxFileKind::Framebuffer {
+    let node = if file.kind == LinuxFileKind::Drm {
+        VirtualNode::DevDrm
+    } else if file.kind == LinuxFileKind::Framebuffer {
         VirtualNode::DevFramebuffer
     } else {
         VirtualNode::from_id(file.resource & 0xffff_ffff).ok_or(EBADF)?
@@ -329,6 +335,7 @@ pub(super) fn virtual_node_stat_from_node(
         VirtualNode::DevPtmx => (0, 5, 2),
         VirtualNode::DevKeyboard => (0, 13, 64),
         VirtualNode::DevMouse => (0, 13, 65),
+        VirtualNode::DevDrm => (0, 226, 0),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
             (graphics_session(runtime, session)?.framebuffer_bytes, 29, 0)

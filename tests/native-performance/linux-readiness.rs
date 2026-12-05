@@ -19,6 +19,8 @@ thread_local! {
     static VM_GROUP_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_SYNCS: std::cell::RefCell<(Vec<Word>, Option<usize>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
     static SPARSE_RELEASE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>)>> = const { std::cell::RefCell::new(None) };
+    static FILE_PAGE_READS: std::cell::RefCell<Option<Vec<Word>>> = const { std::cell::RefCell::new(None) };
+    static KILLED_FILE_VMS: std::cell::RefCell<Vec<Word>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 struct MemfdCleanupTrace {
     releases: Vec<Word>,
@@ -68,6 +70,9 @@ pub mod net {
 pub mod input {
     pub const INPUT_NOTIFICATION_IDENTIFIER: usize = 1 << 19;
 }
+pub mod vfs {
+    pub use nanami_uapi::vfs::watch;
+}
 pub mod posix {
     pub fn posix_fsync(_: usize, fd: usize) -> Result<(), super::RequestError> {
         super::MEMFD_SYNCS.with(|trace| {
@@ -78,7 +83,11 @@ pub mod posix {
     }
     pub const POSIX_NOTIFICATION_LOCK_CHANGE: usize = 1 << 21;
     pub fn posix_dup(_: usize, _: usize) -> Result<usize, super::RequestError> {
-        Err(super::RequestError)
+        if super::FILE_PAGE_READS.with(|reads| reads.borrow().is_some()) {
+            Ok(77)
+        } else {
+            Err(super::RequestError)
+        }
     }
     pub fn posix_close(_: usize, fd: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
@@ -87,8 +96,14 @@ pub mod posix {
         });
         if fail { Err(super::RequestError) } else { Ok(()) }
     }
-    pub fn posix_map_read_page(_: usize, _: usize, _: usize) -> Result<usize, super::RequestError> {
-        Err(super::RequestError)
+    pub fn posix_map_read_page(_: usize, _: usize, offset: usize) -> Result<usize, super::RequestError> {
+        super::FILE_PAGE_READS.with(|reads| {
+            let mut reads = reads.borrow_mut();
+            let reads = reads.as_mut().ok_or(super::RequestError)?;
+            assert!(reads.len() < 16, "mapping must not eagerly load the whole file");
+            reads.push(offset);
+            super::request_memory_create(super::LINUX_PAGE_SIZE)
+        })
     }
     pub fn posix_unmap_read_page(_: usize, fd: usize, offset: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
@@ -165,6 +180,9 @@ impl UnixSocketMock {
 }
 mod unix {
     use super::*;
+    pub(super) fn supports_edge(_: &Runtime, file: LinuxFile) -> bool {
+        file.kind == LinuxFileKind::SocketUnix
+    }
     pub(super) fn retry(
         _: &mut Runtime,
         _: Word,
@@ -230,6 +248,7 @@ const EBUSY: i32 = 16;
 const EACCES: i32 = 13;
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_PROT_NONE: Word = 0;
+const LINUX_PROT_READ: Word = 1;
 const LINUX_PROT_WRITE: Word = 2;
 const LINUX_MAP_FIXED: Word = 16;
 const LINUX_MAP_ANONYMOUS: Word = 32;
@@ -300,8 +319,11 @@ enum LinuxFileKind {
     EvdevKeyboard,
     EvdevMouse,
     Framebuffer,
+    Drm,
     Empty,
     EventFd,
+    Inotify,
+    PidFd,
     TimerFd,
     SignalFd,
     MemoryFile,
@@ -528,6 +550,8 @@ mod guest_memory {
     }
 }
 mod private_memory {
+    pub(super) fn with_vm_quiescence<T>(_: &super::Runtime, _: usize,
+        operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> { operation() }
     pub(super) fn with_private_write<T>(_: &super::Runtime, _: usize, _: usize, _: usize,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> { operation() }
 }
@@ -582,6 +606,27 @@ pub mod arch {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/readiness.rs"]
 mod readiness;
+mod drm {
+    pub(super) fn ready(runtime: &super::Runtime, id: usize) -> bool {
+        matches!(runtime.poll_objects.get(id), Some(super::poll_objects::Object::Drm(device)) if !device.events.is_empty())
+    }
+}
+mod inotify {
+    use super::*;
+    pub(super) fn ready(runtime: &mut Runtime, id: Word) -> bool {
+        matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::Inotify(value)) if !value.events.is_empty())
+    }
+    pub(super) fn drain(_: &mut Runtime) {}
+}
+mod pidfd {
+    use super::*;
+    pub(super) fn readiness(runtime: &mut Runtime, file: LinuxFile) -> Result<i16, i32> {
+        match runtime.poll_objects.get(file.resource) {
+            Some(poll_objects::Object::PidFd(value)) => Ok(if value.exited { LINUX_POLLIN } else { 0 }),
+            _ => Err(EBADF),
+        }
+    }
+}
 use readiness::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/poll_set.rs"]
 mod poll_set;
@@ -653,6 +698,7 @@ mod memfd;
 mod baseline_private_protect;
 mod guest_views {
     pub(super) fn invalidate(_: &super::Runtime, _: usize) {}
+    pub(super) fn invalidate_range(_: &super::Runtime, _: usize, _: usize, _: usize) {}
 }
 fn record_action_result(_: &mut Runtime, _: Word, _: Word, _: EmulationAction) {}
 fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
@@ -718,6 +764,10 @@ thread_local! {
 }
 #[derive(Debug)]
 pub struct RequestError;
+pub fn request_process_kill(pid: Word, _: Word) -> Result<(), RequestError> {
+    KILLED_FILE_VMS.with(|killed| killed.borrow_mut().push(pid));
+    Ok(())
+}
 fn map_request_error(_: RequestError) -> i32 {
     EIO
 }
@@ -962,6 +1012,7 @@ fn runtime() -> Runtime {
     OWNED_COPYOUT_CALLS.with(|count|count.set(0));
     MEMFD_SYNCS.with(|trace| *trace.borrow_mut() = (Vec::new(), None));
     MEMFD_CLEANUP_TRACE.with(|trace| *trace.borrow_mut() = None);
+    FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = None);
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
@@ -1696,7 +1747,7 @@ fn alarm_failure_rolls_back_wait_and_invalid_arguments_do_not_park() {
     r.alarm_error = true;
     assert_eq!(poll(&mut r, &mut [], 1), EmulationAction::Return(-5));
     assert!(r.managed[0].readiness_wait.is_none());
-    let mut fds = [fd(-1, 0); 65];
+    let mut fds = [fd(-1, 0); LINUX_POLLFD_MAX + 1];
     assert_eq!(poll(&mut r, &mut fds, 0), EmulationAction::Return(-22));
     assert_eq!(
         sys_poll_action(
@@ -1786,8 +1837,9 @@ fn sparse_select_entries_match_scalar_fd_scan_at_every_nfds_boundary() {
     for number in [SYS_SELECT, SYS_PSELECT6] {
         for nfds in 0..=LINUX_FD_MAX {
             for sample in 0..20 {
-                let mut sets = [0usize; 3];
-                for (index, set) in sets.iter_mut().enumerate() {
+                const WORDS: usize = LINUX_FD_MAX.div_ceil(Word::BITS as usize);
+                let mut sets = [[0usize; WORDS]; 3];
+                for (index, set) in sets.iter_mut().flatten().enumerate() {
                     seed = seed.wrapping_mul(6364136223846793005usize).wrapping_add(1);
                     *set = match sample {
                         0 => 0,
@@ -1805,12 +1857,13 @@ fn sparse_select_entries_match_scalar_fd_scan_at_every_nfds_boundary() {
                         unsafe { sets.as_ptr().add(2) } as Word, 0, 0],
                 };
                 // Exercise absent sets as well as overlapping requested bits.
-                if sample % 3 == 0 { ctx.args[2] = 0; sets[1] = 0; }
+                if sample % 3 == 0 { ctx.args[2] = 0; sets[1].fill(0); }
                 let expected: Vec<_> = (0..nfds).filter_map(|fd| {
-                    let bit = 1usize << fd;
-                    let events = (if sets[0] & bit != 0 { LINUX_POLLIN } else { 0 })
-                        | (if sets[1] & bit != 0 { LINUX_POLLOUT } else { 0 })
-                        | (if sets[2] & bit != 0 { LINUX_POLLPRI } else { 0 });
+                    let word = fd / Word::BITS as usize;
+                    let bit = 1usize << (fd % Word::BITS as usize);
+                    let events = (if sets[0][word] & bit != 0 { LINUX_POLLIN } else { 0 })
+                        | (if sets[1][word] & bit != 0 { LINUX_POLLOUT } else { 0 })
+                        | (if sets[2][word] & bit != 0 { LINUX_POLLPRI } else { 0 });
                     (events != 0).then_some((fd as i32, events, 0i16))
                 }).collect();
                 let wait = read_poll_set(&mut r, 1, ctx).unwrap();
@@ -1848,6 +1901,37 @@ fn select_results_batch_present_sets_in_order_and_preserve_aliases() {
                 }
                 assert_eq!(sets, expected);
                 SELECT_BATCH_CALLS.with(|n| assert_eq!(n.get(), usize::from(mask.count_ones() >= 2)));
+            }
+        }
+    }
+}
+
+#[test]
+fn select_outputs_boundary_fds_without_touching_the_tail() {
+    for number in [SYS_SELECT, SYS_PSELECT6] {
+        for nfds in [1, 31, 63, LINUX_FD_MAX] {
+            let mut r = runtime();
+            let mut sets = [[usize::MAX; 5]; 3];
+            let context = LinuxSyscallContext { number,
+                args: [nfds, sets[0].as_mut_ptr() as Word, sets[1].as_mut_ptr() as Word,
+                    sets[2].as_mut_ptr() as Word, 0, 0] };
+            let mut wait = read_poll_set(&mut r, 1, context).unwrap();
+            for entry in &mut wait.entries[..wait.count] {
+                if entry.fd as usize == nfds - 1 {
+                    entry.revents = LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI;
+                }
+            }
+            assert_eq!(write_poll_set(&mut r, 1, &wait), Ok(3));
+            for set in sets {
+                let words = nfds.div_ceil(64);
+                for (index, value) in set.iter().copied().enumerate() {
+                    let expected = if index >= words {
+                        usize::MAX
+                    } else {
+                        1 << ((nfds - 1) % 64)
+                    };
+                    assert_eq!(value, expected, "nfds={nfds} index={index}");
+                }
             }
         }
     }
@@ -1974,6 +2058,41 @@ fn epoll_context(epfd: Word, output: &mut [u8], timeout: i32) -> LinuxSyscallCon
     }
 }
 
+#[test]
+fn unix_edge_events_coalesce_preserve_failed_copy_and_rearm_without_level_repeats() {
+    let mut r = runtime();
+    let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, file, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let edge = 1 << 31;
+    watch(&mut r, ep, fd, 1, edge | LINUX_POLLIN as u32, 99).unwrap();
+    r.unix_ready = LINUX_POLLIN;
+    let mut output = [0; TEST_EVENT_BYTES];
+    let context = epoll_context(ep, &mut output, 0);
+    let id = r.linux_file(1, ep).unwrap().resource;
+    assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(true));
+    r.copy_error = true;
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(-(EFAULT as isize)));
+    r.copy_error = false;
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    // An unrelated endpoint or a partial read must not re-report this edge.
+    assert!(!r.poll_objects.notify_file(LinuxFile { resource: 112, ..file }, 1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    assert!(r.poll_objects.notify_file(file, 1));
+    assert!(r.poll_objects.notify_file(file, 1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    watch(&mut r, ep, fd, 3, edge | LINUX_POLLIN as u32 | (1 << 30), 100).unwrap();
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert!(!r.poll_objects.notify_file(file, 1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    watch(&mut r, ep, fd, 3, edge | LINUX_POLLIN as u32, 101).unwrap();
+    r.unix_ready = LINUX_POLLHUP;
+    assert!(r.poll_objects.notify_file(file, LINUX_POLLHUP as u32));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+}
 #[test]
 fn unix_endpoint_hints_keep_epoll_open_description_scans() {
     let mut r = runtime();
@@ -2630,7 +2749,7 @@ fn epoll_membership_skips_non_epoll_objects_without_rescanning_on_warm_queries()
     for epolls in [0usize, 2] {
         let mut objects = Objects::new();
         for _ in 0..OBJECT_LIMIT - epolls { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap(); }
-        for _ in 0..epolls { objects.insert(Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: 0, events: 1, data: 3, armed: false }], cursor: 0, source_mask: Cell::new(None) })).unwrap(); }
+        for _ in 0..epolls { objects.insert(Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: 0, events: 1, data: 3, armed: false, pending: 0 }], cursor: 0, source_mask: Cell::new(None) })).unwrap(); }
         let absent = LinuxFile { resource: 78, ..file };
         poll_objects::take_epoll_inspections();
         for _ in 0..100 { assert!(!objects.has_file_watch(absent, 0)); }
@@ -2658,7 +2777,7 @@ fn epoll_membership_matches_linear_lookup_after_variant_changes_swaps_and_insert
     for step in 0..1000 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let make = || if seed & 1 == 0 { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) }
-            else { Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: seed as usize % 3, events: 1, data: seed, armed: seed & 2 != 0 }], cursor: 0, source_mask: Cell::new(None) }) };
+            else { Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: seed as usize % 3, events: 1, data: seed, armed: seed & 2 != 0, pending: 0 }], cursor: 0, source_mask: Cell::new(None) }) };
         if step % 3 == 0 && !ids.is_empty() { let i = seed as usize % ids.len(); objects.remove(ids.swap_remove(i)); }
         else if step % 3 == 1 && !ids.is_empty() { *objects.get_mut(ids[seed as usize % ids.len()]).unwrap() = make(); }
         else if ids.len() < 40 { ids.push(objects.insert(make()).unwrap()); }
@@ -2682,8 +2801,8 @@ fn indexed_watch_removal_keeps_terminal_identity_disabled_watches_and_source_mas
     for _ in 0..100 { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap(); }
     let mut ids = Vec::new();
     for i in 0..4 {
-        let watches = vec![Watch { fd: 4, file, terminal: if i % 2 == 0 { 7 } else { 8 }, events: 1, data: 10, armed: false },
-            Watch { fd: 5, file: other, terminal: 7, events: 1, data: 20, armed: true }];
+        let watches = vec![Watch { fd: 4, file, terminal: if i % 2 == 0 { 7 } else { 8 }, events: 1, data: 10, armed: false, pending: 0 },
+            Watch { fd: 5, file: other, terminal: 7, events: 1, data: 20, armed: true, pending: 0 }];
         ids.push(objects.insert(Object::Epoll(Epoll { watches, cursor: 7, source_mask: Cell::new(Some(99)) })).unwrap());
     }
     poll_objects::take_epoll_inspections(); objects.forget_file(file, 7);
@@ -2762,7 +2881,7 @@ fn poll_typed_accessors_reject_wrong_kinds_and_keep_live_timer_values() {
         Object::Counter(EventCounter { value: 1, semaphore: false, nonblocking: false }),
         Object::Timer(Timer { clock: 1, deadline: Some(100), interval: 0, expirations: 0, nonblocking: false }),
         Object::Signals(SignalFd { mask: 0, nonblocking: false }),
-        Object::Memory(MemoryFile { sysv: None, anonymous: false, backing: None, pages: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
+        Object::Memory(MemoryFile { sysv: None, anonymous: false, backing: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
         Object::Epoll(Epoll { watches: Vec::new(), cursor: 0, source_mask: std::cell::Cell::new(None) }),
         Object::Ring(IoUring { memory: 0, sqes: 0, entries: 0, cq_entries: 0, cq_offset: 0, ring_bytes: 0, sqe_bytes: 0, array: false, head: 0, tail: 0, cancel_next: false, overflow: Default::default() }),
     ];
@@ -3235,7 +3354,7 @@ fn final_memfd_constructor_preserves_sparse_data_permissions_and_private_isolati
                             else { assert!(!a.contains_key(&(1, base + i * LINUX_PAGE_SIZE))); }
                         }
                     });
-                    let sources: Vec<_> = r.poll_objects.memory_mut(file.resource).unwrap().pages.iter().map(|(&i, &p)| (i, p)).collect();
+                    let sources: Vec<_> = r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().iter().map(|(&i, &p)| (i, p)).collect();
                     for (index, source) in sources {
                         let i = index - offset / LINUX_PAGE_SIZE;
                         // The live backing may change after MAP_PRIVATE. The
@@ -3268,7 +3387,7 @@ fn final_memfd_fixture(offset: Word, valid: usize, mode: usize) -> (Runtime, Lin
             page[..bytes].fill((i + 1) as u8);
             let source = request_memory_create(LINUX_PAGE_SIZE).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(page.as_ptr(), source as *mut u8, LINUX_PAGE_SIZE); }
-            r.poll_objects.memory_mut(file.resource).unwrap().pages.insert(offset / LINUX_PAGE_SIZE + i, source);
+            r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().insert(offset / LINUX_PAGE_SIZE + i, source);
         }
         expected.push(page);
     }
@@ -3293,7 +3412,7 @@ fn final_memfd_constructor_failure_cleans_whole_range_without_fallback_or_source
             assert!(r.managed[0].mappings.is_empty());
             let memory = r.poll_objects.memory_mut(file.resource).unwrap();
             assert!(memory.maps.is_empty());
-            for (&index, &source) in &memory.pages {
+            for (&index, &source) in memory.pages.borrow().iter() {
                 let bytes = unsafe { std::slice::from_raw_parts(source as *const u8, LINUX_PAGE_SIZE) };
                 assert_eq!(bytes, expected[index]);
             }
@@ -3357,7 +3476,7 @@ fn memfd_inherit_snapshot_keeps_all_ids_and_order_across_inline_boundary() {
             let mut maps = Vec::with_capacity(2);
             maps.push(poll_objects::MemoryMapping { offset: 0, shared: false, ..lookup_mapping(1, va) });
             ids.push(r.poll_objects.insert(Object::Memory(MemoryFile {
-                sysv: None, anonymous: false, backing: None, pages: Default::default(),
+                sysv: None, anonymous: false, backing: None, pages: Default::default(), resident: Default::default(),
                 size: LINUX_PAGE_SIZE, offset: 0, status_flags: 0, seals: 0, maps,
             })).unwrap());
         }
@@ -3432,7 +3551,7 @@ fn inherit_memfd_fixture(pages: usize, valid: usize, shared: bool, mode: usize) 
         let va = base + i * LINUX_PAGE_SIZE;
         if shared {
             let source = request_memory_create(LINUX_PAGE_SIZE).unwrap();
-            r.poll_objects.memory_mut(id).unwrap().pages.insert(i, source);
+            r.poll_objects.memory_mut(id).unwrap().pages.get_mut().insert(i, source);
             request_mapping_share_at(1, source, LINUX_PAGE_SIZE, va).unwrap();
         }
         ALIASES.with_borrow_mut(|a| a.get_mut(&(1, va)).unwrap().1 = prot);
@@ -3440,6 +3559,7 @@ fn inherit_memfd_fixture(pages: usize, valid: usize, shared: bool, mode: usize) 
         assert!(r.add_mapping(2, va, LINUX_PAGE_SIZE, prot));
     }
     let memory = r.poll_objects.memory_mut(id).unwrap();
+    memory.backing = None;
     // A partial final file page still contributes one whole valid page.
     memory.size = if valid == 0 { 0 } else { (valid - 1) * LINUX_PAGE_SIZE + 17 };
     memory.maps.push(poll_objects::MemoryMapping { bytes: pages * LINUX_PAGE_SIZE, offset: 0, shared, ..lookup_mapping(1, base) });
@@ -3506,6 +3626,7 @@ fn memfd_unmap_range_snapshot_keeps_split_order_shared_owner_and_failure_prefix(
             let middle = poll_objects::MemoryMapping { bytes: 5 * LINUX_PAGE_SIZE, offset: 3 * LINUX_PAGE_SIZE, attachment: Some(0x20000), readonly_attachment: true, ..lookup_mapping(owner, 0x20000) };
             let last = lookup_mapping(owner, 0x40000);
             r.poll_objects.memory_mut(id).unwrap().maps = vec![first, middle, last];
+            r.poll_objects.memory_mut(id).unwrap().backing = None;
             request_process_map_anonymous_at(1, middle.base, middle.bytes).unwrap();
             let start = middle.base + LINUX_PAGE_SIZE;
             SPARSE_RELEASE_TRACE.with(|t| *t.borrow_mut() = Some((Vec::with_capacity(3), fail)));
@@ -3726,7 +3847,7 @@ fn collectible_memfd(pages: usize) -> (Runtime, Word, Vec<Word>) {
     let Some(poll_objects::Object::Memory(memory)) = r.poll_objects.get_mut(id) else { panic!() };
     memory.backing = Some(77);
     memory.size = pages * 3 * LINUX_PAGE_SIZE;
-    for (i, &address) in addresses.iter().enumerate() { memory.pages.insert(i * 3, address); }
+    for (i, &address) in addresses.iter().enumerate() { memory.pages.get_mut().insert(i * 3, address); }
     r.files[fd] = LinuxFile::EMPTY;
     r.managed[0].files[fd] = LinuxFile::EMPTY;
     MEMFD_CLEANUP_TRACE.with(|trace| *trace.borrow_mut() = Some(MemfdCleanupTrace {
@@ -3835,6 +3956,39 @@ fn ring_membership_skips_unrelated_objects_and_tracks_moved_and_mutated_pins() {
             assert_eq!(objects.ring_references_memory(target), expected, "step={step} target={target}");
         }
     }
+}
+
+#[test]
+fn drm_buffers_pin_real_memfd_backing_until_the_description_is_released() {
+    let (mut runtime, memory, _) = collectible_memfd(0);
+    let mut device = poll_objects::drm::Device::new(1, true);
+    device.buffers.insert(1, poll_objects::drm::Buffer {
+        memory, width: 64, height: 48, pitch: 256, bytes: 12288, open: true,
+    });
+    let description = runtime.poll_objects.insert(poll_objects::Object::Drm(device)).unwrap();
+    memfd::collect(&mut runtime, memory);
+    assert!(runtime.poll_objects.get(memory).is_some());
+    runtime.poll_objects.remove(description);
+    memfd::collect(&mut runtime, memory);
+    assert!(runtime.poll_objects.get(memory).is_none());
+}
+
+#[test]
+fn drm_event_readiness_uses_the_existing_blocking_io_wait() {
+    let mut runtime = runtime();
+    let id = runtime.poll_objects.insert(poll_objects::Object::Drm(poll_objects::drm::Device::new(1, true))).unwrap();
+    let file = LinuxFile { kind: LinuxFileKind::Drm, posix_fd: id, resource: id, ..LinuxFile::EMPTY };
+    runtime.files.push(file);
+    let fd = runtime.files.len() - 1;
+    let mut pumped = false;
+    assert_eq!(readiness::file_sources(file, LINUX_POLLIN), READY_OBJECT);
+    assert_eq!(readiness::fd_readiness(&mut runtime, 1, fd, file, LINUX_POLLIN, &mut pumped), Ok(0));
+    let context = LinuxSyscallContext { number: SYS_READ, args: [fd, 1, 32, 0, 0, 0] };
+    assert!(pipe_wait::park(&mut runtime, 1, context));
+    if let Some(poll_objects::Object::Drm(device)) = runtime.poll_objects.get_mut(id) {
+        device.events.push_back([0; poll_objects::drm::EVENT_BYTES]);
+    }
+    assert_eq!(readiness::fd_readiness(&mut runtime, 1, fd, file, LINUX_POLLIN, &mut pumped), Ok(LINUX_POLLIN | LINUX_POLLRDNORM));
 }
 
 #[test]
@@ -3947,7 +4101,7 @@ fn memfd_collection_allocation_and_release_order() {
 fn memfd_collection_retries_local_release_lease_release_and_close() {
     let (mut r, id, a) = collectible_memfd(3);
     let pages = |r: &Runtime| match r.poll_objects.get(id).unwrap() {
-        poll_objects::Object::Memory(memory) => memory.pages.iter().map(|(&i, &a)| (i, a)).collect::<Vec<_>>(),
+        poll_objects::Object::Memory(memory) => memory.pages.borrow().iter().map(|(&i, &a)| (i, a)).collect::<Vec<_>>(),
         _ => panic!(),
     };
     MEMFD_CLEANUP_TRACE.with(|t| t.borrow_mut().as_mut().unwrap().fail_release = Some(a[1]));
@@ -3985,6 +4139,114 @@ fn a_read_only_shared_memfd_mapping_still_prevents_a_new_write_seal() {
     let base = memfd::map(&mut r, 1, 0, 4096, 1, 1, file, 0).unwrap();
     assert_eq!(memfd::seals(&mut r, file, Some(8)), Ok(0));
     assert_eq!(memfd::protect(&r, 1, base, 4096, 3), Err(EACCES));
+}
+
+fn shared_file_fixture() -> (Runtime, Word, Word) {
+    ALIASES.with_borrow_mut(|aliases| aliases.clear());
+    let mut r = runtime();
+    FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
+    let size = 128 * 1024 * 1024;
+    let base = memfd::map_read_file(&mut r, 1, 0, size, 1, 1,
+        LinuxFile { kind: LinuxFileKind::Posix, posix_fd: 3, ..LinuxFile::EMPTY },
+        size, 0).unwrap();
+    let id = memfd::mapping_at(&r, 1, base).unwrap().0;
+    assert!(r.poll_objects.memory_mut(id).unwrap().pages.get_mut().is_empty());
+    FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
+    (r, id, base)
+}
+
+#[test]
+fn shared_file_maps_large_dsos_without_loading_unused_pages() {
+    let (mut r, id, base) = shared_file_fixture();
+    let last = 128 * 1024 * 1024 - LINUX_PAGE_SIZE;
+    assert_eq!(memfd::prepare_read(&r, 1, base + 5, 20), Ok(true));
+    assert_eq!(memfd::prepare_read(&r, 1, base + last, 1), Ok(true));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 40), Ok(false));
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0, last]));
+    assert_eq!(r.poll_objects.memory_mut(id).unwrap().resident.get_mut().len(), 2);
+    let source = *r.poll_objects.memory_mut(id).unwrap().pages.get_mut().get(&0).unwrap();
+    unsafe { *(source as *mut u8) = 91; }
+    assert_eq!(unsafe { *(alias_pointer(1, base, 1).unwrap() as *const u8) }, 91);
+    assert!(!memfd::materialize_file_fault(&r, 1, base, 7));
+    assert_eq!(memfd::protect(&r, 1, base, 128 * 1024 * 1024, 3), Err(EACCES));
+    memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
+    ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+    assert!(!OWNED.with_borrow(|owned| owned.contains_key(&source)));
+}
+
+#[test]
+fn shared_file_protects_holes_and_forks_only_resident_aliases() {
+    let (mut r, id, base) = shared_file_fixture();
+    assert_eq!(memfd::protect(&r, 1, base, LINUX_PAGE_SIZE, 0), Ok(()));
+    assert!(r.protect_mapping(1, base, LINUX_PAGE_SIZE, 0));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 1), Err(EFAULT));
+    assert!(r.protect_mapping(1, base, LINUX_PAGE_SIZE, 1));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 1), Ok(true));
+    r.managed[1].pid = 2;
+    assert!(r.add_mapping(2, base, 128 * 1024 * 1024, 1));
+    // Alpha's child copy contains only the parent's resident page.
+    request_process_map_anonymous_at(2, base, LINUX_PAGE_SIZE).unwrap();
+    memfd::inherit(&mut r, 1, 2).unwrap();
+    assert_eq!(r.poll_objects.memory_mut(id).unwrap().resident.get_mut().len(), 2);
+    assert_eq!(memfd::prepare_read(&r, 2, base + 8 * LINUX_PAGE_SIZE, 1), Ok(true));
+    assert!(alias_pointer(1, base + 8 * LINUX_PAGE_SIZE, 1).is_none());
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0, 8 * LINUX_PAGE_SIZE]));
+    memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
+    assert!(r.poll_objects.get(id).is_some());
+    memfd::unmap(&mut r, 2, base, 128 * 1024 * 1024).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
+}
+
+#[test]
+fn shared_file_failed_page_protection_rolls_back_before_retry() {
+    let (mut r, id, base) = shared_file_fixture();
+    PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, true));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 1), Err(EIO));
+    assert!(alias_pointer(1, base, 1).is_none());
+    assert!(r.poll_objects.memory_mut(id).unwrap().resident.get_mut().is_empty());
+    PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, false));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 1), Ok(true));
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0]));
+    memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
+}
+
+#[test]
+fn shared_file_double_failure_does_not_resume_a_writable_alias() {
+    let (mut r, id, base) = shared_file_fixture();
+    r.managed[0].vm_group = 7;
+    r.managed[1].pid = 2;
+    r.managed[1].vm_group = 7;
+    KILLED_FILE_VMS.with(|killed| killed.borrow_mut().clear());
+    SPARSE_RELEASE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), Some(1))));
+    PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, true));
+    assert_eq!(memfd::prepare_read(&r, 1, base, 1), Err(EIO));
+    KILLED_FILE_VMS.with(|killed| assert_eq!(*killed.borrow(), [1, 2]));
+    assert_eq!(r.poll_objects.memory_mut(id).unwrap().resident.get_mut().len(), 1);
+    SPARSE_RELEASE_TRACE.with(|trace| *trace.borrow_mut() = None);
+    PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, false));
+    memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
+}
+
+#[test]
+fn memory_fallocate_reserves_zero_pages_and_honors_size_cursor_and_grow_seals() {
+    let mut r = runtime();
+    let fd = memfd::create(&mut r, 1, c"allocation".as_ptr() as Word, 2).unwrap();
+    let file = r.linux_file(1, fd).unwrap();
+    memfd::allocate(&mut r, file, 4096, 8192, true).unwrap();
+    assert_eq!(memfd::size(&r, file), Ok(0));
+    let address = memfd::page(&mut r, file.resource, 1).unwrap();
+    assert!(unsafe { core::slice::from_raw_parts(address as *const u8, 4096) }.iter().all(|byte| *byte == 0));
+    memfd::allocate(&mut r, file, 4096, 8192, false).unwrap();
+    assert_eq!(memfd::size(&r, file), Ok(8192));
+    assert_eq!(memfd::page(&mut r, file.resource, 1), Ok(address));
+    memfd::seals(&mut r, file, Some(8)).unwrap();
+    assert_eq!(memfd::allocate(&mut r, file, 0, 4096, true), Ok(0));
+    memfd::seals(&mut r, file, Some(4)).unwrap();
+    assert_eq!(memfd::allocate(&mut r, file, 8192, 12288, true), Err(EPERM));
+    assert_eq!(memfd::allocate(&mut r, file, 8192, 12288, false), Err(EPERM));
 }
 
 #[test]

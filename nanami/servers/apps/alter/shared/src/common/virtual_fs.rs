@@ -46,7 +46,17 @@ pub enum VirtualNode {
     ProcComm,
     ProcStatm,
     ProcUptime,
+    DevDri,
+    DevDrm,
+    SysClassDrm,
+    SysDrmCard,
+    SysDrmDev,
+    SysDrmUevent,
+    ProcMounts,
+    ProcSystemStat,
 }
+
+pub const PROC_ROOT_ENTRIES: Word = 8;
 
 impl VirtualNode {
     pub const fn id(self) -> Word {
@@ -96,6 +106,14 @@ impl VirtualNode {
             39 => Some(Self::ProcComm),
             40 => Some(Self::ProcStatm),
             41 => Some(Self::ProcUptime),
+            42 => Some(Self::DevDri),
+            43 => Some(Self::DevDrm),
+            44 => Some(Self::SysClassDrm),
+            45 => Some(Self::SysDrmCard),
+            46 => Some(Self::SysDrmDev),
+            47 => Some(Self::SysDrmUevent),
+            48 => Some(Self::ProcMounts),
+            49 => Some(Self::ProcSystemStat),
             _ => None,
         }
     }
@@ -107,6 +125,9 @@ impl VirtualNode {
                 | Self::Dev
                 | Self::DevInput
                 | Self::DevPts
+                | Self::DevDri
+                | Self::SysClassDrm
+                | Self::SysDrmCard
                 | Self::Proc
                 | Self::ProcSelf
                 | Self::ProcProcess
@@ -132,6 +153,8 @@ impl VirtualNode {
                 | Self::ProcVersion
                 | Self::ProcCpuInfo
                 | Self::ProcMemInfo
+                | Self::ProcMounts
+                | Self::ProcSystemStat
                 | Self::ProcNetArp
                 | Self::ProcStat
                 | Self::ProcStatus
@@ -141,6 +164,8 @@ impl VirtualNode {
                 | Self::ProcUptime
                 | Self::ResolvConf
                 | Self::Hosts
+                | Self::SysDrmDev
+                | Self::SysDrmUevent
         )
     }
 }
@@ -189,6 +214,12 @@ pub fn root_mounts(private_root: bool) -> &'static [DirectoryEntry] {
 
 pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
     match path {
+        b"/dev/dri" if graphics_enabled => Some(VirtualNode::DevDri),
+        b"/dev/dri/card0" if graphics_enabled => Some(VirtualNode::DevDrm),
+        b"/sys/class/drm" if graphics_enabled => Some(VirtualNode::SysClassDrm),
+        b"/sys/class/drm/card0" if graphics_enabled => Some(VirtualNode::SysDrmCard),
+        b"/sys/class/drm/card0/dev" if graphics_enabled => Some(VirtualNode::SysDrmDev),
+        b"/sys/class/drm/card0/uevent" if graphics_enabled => Some(VirtualNode::SysDrmUevent),
         b"/" => Some(VirtualNode::Root),
         b"/dev" => Some(VirtualNode::Dev),
         b"/dev/ptmx" | b"/dev/pts/ptmx" => Some(VirtualNode::DevPtmx),
@@ -211,7 +242,9 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/self/exe" => Some(VirtualNode::ProcSelfExe),
         b"/proc/version" => Some(VirtualNode::ProcVersion),
         b"/proc/cpuinfo" => Some(VirtualNode::ProcCpuInfo),
+        b"/proc/stat" => Some(VirtualNode::ProcSystemStat),
         b"/proc/meminfo" => Some(VirtualNode::ProcMemInfo),
+        b"/proc/mounts" | b"/proc/self/mounts" => Some(VirtualNode::ProcMounts),
         b"/proc/uptime" => Some(VirtualNode::ProcUptime),
         b"/proc/net" | b"/proc/self/net" => Some(VirtualNode::ProcNet),
         b"/proc/net/arp" | b"/proc/self/net/arp" => Some(VirtualNode::ProcNetArp),
@@ -266,6 +299,7 @@ pub fn directory_entry(
                 name: if index == 7 { b"tty0" } else { b"tty1" },
                 node: VirtualNode::DevConsole,
             },
+            9 if graphics_enabled => DirectoryEntry { name: b"dri", node: VirtualNode::DevDri },
             _ => return None,
         },
         VirtualNode::DevInput => match index {
@@ -308,6 +342,8 @@ pub fn directory_entry(
                 name: b"uptime",
                 node: VirtualNode::ProcUptime,
             },
+            6 => DirectoryEntry { name: b"mounts", node: VirtualNode::ProcMounts },
+            7 => DirectoryEntry { name: b"stat", node: VirtualNode::ProcSystemStat },
             _ => return None,
         },
         VirtualNode::ProcSelf => match index {
@@ -344,6 +380,7 @@ pub fn directory_entry(
                 name: b"graphics",
                 node: VirtualNode::SysClassGraphics,
             },
+            2 if graphics_enabled => DirectoryEntry { name: b"drm", node: VirtualNode::SysClassDrm },
             _ => return None,
         },
         VirtualNode::SysClassInput => match index {
@@ -364,6 +401,19 @@ pub fn directory_entry(
             },
             _ => return None,
         },
+        VirtualNode::DevDri if graphics_enabled => {
+            if index != 0 { return None; }
+            DirectoryEntry { name: b"card0", node: VirtualNode::DevDrm }
+        }
+        VirtualNode::SysClassDrm if graphics_enabled => {
+            if index != 0 { return None; }
+            DirectoryEntry { name: b"card0", node: VirtualNode::SysDrmCard }
+        }
+        VirtualNode::SysDrmCard if graphics_enabled => match index {
+            0 => DirectoryEntry { name: b"dev", node: VirtualNode::SysDrmDev },
+            1 => DirectoryEntry { name: b"uevent", node: VirtualNode::SysDrmUevent },
+            _ => return None,
+        },
         _ => return None,
     };
     Some(entry)
@@ -373,7 +423,10 @@ pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
     match node {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
         VirtualNode::ProcCpuInfo => Some(CPU_INFO),
+        VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
         VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n"),
+        VirtualNode::SysDrmDev => Some(b"226:0\n"),
+        VirtualNode::SysDrmUevent => Some(b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"),
         _ => None,
     }
 }

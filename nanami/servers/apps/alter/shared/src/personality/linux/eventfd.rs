@@ -129,6 +129,8 @@ pub(super) fn nonblocking(runtime: &Runtime, file: LinuxFile) -> bool {
         Some(Object::Counter(counter)) => counter.nonblocking,
         Some(Object::Timer(timer)) => timer.nonblocking,
         Some(Object::Signals(signals)) => signals.nonblocking,
+        Some(Object::Inotify(inotify)) => inotify.nonblocking,
+        Some(Object::PidFd(pidfd)) => pidfd.nonblocking,
         _ => true,
     }
 }

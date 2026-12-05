@@ -2,7 +2,7 @@ use super::{
     arch, clone_registers_for_fork, inherit_linux_files, map_request_error, read_register_value,
     write_guest_u32, LinuxSyscallContext, Runtime, Word, EINVAL, EIO, ENOMEM,
     ENOSYS, ESRCH, LINUX_CLONE_CHILD_SETTID, LINUX_CLONE_PARENT_SETTID, LINUX_CLONE_SETTLS,
-    LINUX_CLONE_VM, LINUX_SIGCHLD, LINUX_TASK_PRIORITY, REG_FS_BASE, SYS_CLONE,
+    LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
 };
 
 pub(super) fn sys_fork(
@@ -60,6 +60,7 @@ pub(super) fn sys_fork(
     };
 
     let pcb_slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
+    let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
     // Mark conservatively before construction: a failed unpublished child can
     // leave a source marker until its references are rolled back by Alpha.
     // RootFS loading tracks ELF permissions as well as stack/heap VMAs.
@@ -76,13 +77,13 @@ pub(super) fn sys_fork(
             nanami_runtime::request_process_fork_shared_readonly(
                 parent_pid,
                 pcb_slot,
-                LINUX_TASK_PRIORITY,
+                priority,
             )
             .map_err(map_request_error)
         })
     } else {
         super::private_memory::with_vm_quiescence(runtime, parent_pid, || {
-            nanami_runtime::request_process_fork(parent_pid, pcb_slot, LINUX_TASK_PRIORITY)
+            nanami_runtime::request_process_fork(parent_pid, pcb_slot, priority)
                 .map_err(map_request_error)
         })
     };

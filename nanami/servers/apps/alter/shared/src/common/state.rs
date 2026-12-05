@@ -72,6 +72,7 @@ pub const LINUX_PIPE_MAX: usize = 16;
 pub const LINUX_PIPE_BYTES: usize = 4096;
 pub const ALTER_GRAPHICS_SESSION_MAX: usize = 4;
 pub const ALTER_EVDEV_QUEUE_CAPACITY: usize = 128;
+pub const ALTER_EVDEV_KEY_BYTES: usize = (0x2ff + 1) / 8; // Linux KEY_MAX
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OsPersonality {
@@ -99,9 +100,12 @@ pub enum LinuxFileKind {
     EvdevKeyboard,
     EvdevMouse,
     Framebuffer,
+    Drm,
     EventFd,
     TimerFd,
     SignalFd,
+    Inotify,
+    PidFd,
     MemoryFile,
     Epoll,
     IoUring,
@@ -324,6 +328,7 @@ pub struct ManagedProcess {
     /// Linux task name, independent of the executable used by fork/exec.
     pub comm: [u8; 16],
     pub no_new_privs: bool,
+    pub keep_capabilities: bool,
     pub cwd: [u8; LINUX_CWD_MAX],
     pub cwd_len: usize,
     pub files: FileTable,
@@ -398,6 +403,7 @@ impl ManagedProcess {
         image_name_len: 0,
         comm: [0; 16],
         no_new_privs: false,
+        keep_capabilities: false,
         cwd: [0; LINUX_CWD_MAX],
         cwd_len: 0,
         files: FileTable::EMPTY,
@@ -441,6 +447,7 @@ pub struct GraphicsSession {
     pub framebuffer: Word,
     pub framebuffer_bytes: Word,
     pub input_queue: Word,
+    pub input_keys: [u8; ALTER_EVDEV_KEY_BYTES],
     pub keyboard_events: [Word; ALTER_EVDEV_QUEUE_CAPACITY],
     pub keyboard_head: usize,
     pub keyboard_tail: usize,
@@ -469,6 +476,7 @@ impl GraphicsSession {
         framebuffer: 0,
         framebuffer_bytes: 0,
         input_queue: 0,
+        input_keys: [0; ALTER_EVDEV_KEY_BYTES],
         keyboard_events: [0; ALTER_EVDEV_QUEUE_CAPACITY],
         keyboard_head: 0,
         keyboard_tail: 0,
@@ -503,6 +511,7 @@ pub struct Runtime {
     /// 2: cursor grants, 1: positioned grants, 0: legacy rooted open.
     pub rooted_grants: u8,
     pub rooted_channel: super::rooted_channel::Channel,
+    pub vfs_watch_queue: Word,
     pub identity_cache: IdentityCache,
     pub posix_shm: Word,
     pub posix_shm_size: Word,
@@ -530,6 +539,7 @@ pub struct Runtime {
     pub input_queue_size: Word,
     pub honoka_port: Word,
     pub honoka_pid: Word,
+    pub input_keys: [u8; ALTER_EVDEV_KEY_BYTES],
     pub keyboard_events: [Word; ALTER_EVDEV_QUEUE_CAPACITY],
     pub keyboard_head: usize,
     pub keyboard_tail: usize,
@@ -556,7 +566,7 @@ pub struct Runtime {
     // hot syscall paths can skip all trace-related process-table scans.
     pub trace_ever_enabled: bool,
     pub signals_pending: bool,
-    pub managed: [ManagedProcess; ALTER_MANAGED_PROCESS_MAX],
+    pub managed: alloc::vec::Vec<ManagedProcess>,
     process_index: process_index::ProcessIndex,
     pub pipes: [LinuxPipe; LINUX_PIPE_MAX],
     pub poll_objects: poll_objects::Objects,
@@ -565,7 +575,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub const fn new(
+    pub fn new(
         posix_port: Word,
         posix_shm: Word,
         posix_shm_size: Word,
@@ -595,6 +605,7 @@ impl Runtime {
                 _ => 2,
             },
             rooted_channel: super::rooted_channel::Channel::new(),
+            vfs_watch_queue: 0,
             identity_cache: IdentityCache::new(),
             posix_shm,
             posix_shm_size,
@@ -622,6 +633,7 @@ impl Runtime {
             input_queue_size: 0,
             honoka_port: 0,
             honoka_pid: 0,
+            input_keys: [0; ALTER_EVDEV_KEY_BYTES],
             keyboard_events: [0; ALTER_EVDEV_QUEUE_CAPACITY],
             keyboard_head: 0,
             keyboard_tail: 0,
@@ -646,7 +658,7 @@ impl Runtime {
             trapped_faults: 0,
             trace_ever_enabled: false,
             signals_pending: false,
-            managed: [ManagedProcess::EMPTY; ALTER_MANAGED_PROCESS_MAX],
+            managed: alloc::vec![ManagedProcess::EMPTY; ALTER_MANAGED_PROCESS_MAX],
             process_index: process_index::ProcessIndex::new(),
             pipes: [LinuxPipe::EMPTY; LINUX_PIPE_MAX],
             poll_objects: poll_objects::Objects::new(),

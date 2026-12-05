@@ -1,6 +1,6 @@
 use super::{
     honoka, input, write_target_memory, write_u16, write_u32, write_u64, LinuxFile, LinuxFileKind,
-    LinuxSyscallContext, Runtime, Word, EAGAIN, EBADF, EFAULT, EINVAL, ENODEV, ENOTTY,
+    LinuxSyscallContext, Runtime, Word, EAGAIN, EBADF, EFAULT, EINVAL, ENODEV, ENOENT, ENOTTY,
     LINUX_EVIOCGID, LINUX_EVIOCGVERSION, LINUX_EV_KEY, LINUX_EV_REL, LINUX_EV_SYN,
     LINUX_INPUT_EVENT_BYTES, LINUX_REL_WHEEL, LINUX_REL_X, LINUX_REL_Y, LINUX_SYN_REPORT,
 };
@@ -161,7 +161,35 @@ pub(super) fn normalize_mouse_movement(
     movement
 }
 
+fn input_keys(runtime: &mut Runtime, session_id: Word) -> Option<&mut [u8]> {
+    if session_id == 0 {
+        return Some(&mut runtime.input_keys);
+    }
+    runtime
+        .graphics
+        .get_mut(session_id - 1)
+        .map(|session| session.input_keys.as_mut_slice())
+}
+
+fn record_key(runtime: &mut Runtime, session_id: Word, event: Word) {
+    let (kind, code, value) = unpack_linux_input_event(event);
+    if kind != LINUX_EV_KEY {
+        return;
+    }
+    if let Some(byte) =
+        input_keys(runtime, session_id).and_then(|keys| keys.get_mut(code as usize / 8))
+    {
+        let bit = 1 << (code & 7);
+        if value == 0 {
+            *byte &= !bit;
+        } else {
+            *byte |= bit;
+        }
+    }
+}
+
 pub(super) fn push_keyboard_event(runtime: &mut Runtime, session_id: Word, event: Word) {
+    record_key(runtime, session_id, event);
     if session_id == 0 {
         runtime.push_keyboard_event(event);
         return;
@@ -178,6 +206,7 @@ pub(super) fn push_keyboard_event(runtime: &mut Runtime, session_id: Word, event
 }
 
 pub(super) fn push_mouse_event(runtime: &mut Runtime, session_id: Word, event: Word) {
+    record_key(runtime, session_id, event);
     if session_id == 0 {
         runtime.push_mouse_event(event);
         return;
@@ -394,6 +423,37 @@ pub(super) fn sys_evdev_ioctl(
     let ioctl_type = (request >> 8) & 0xff;
     let number = request & 0xff;
     let requested_len = ((request >> 16) & 0x3fff).min(runtime.posix_shm_size);
+    if direction == 2 && ioctl_type == 0x45 {
+        match number {
+            0x07 | 0x08 => return Err(ENOENT), // virtual devices have no physical path or serial
+            0x09 | 0x18 | 0x19 | 0x1b => {
+                pump_input_events(runtime);
+                let mut state = [0u8; crate::state::ALTER_EVDEV_KEY_BYTES];
+                if number == 0x18 {
+                    let keys = input_keys(runtime, file.resource >> 32).ok_or(ENODEV)?;
+                    if file.kind == LinuxFileKind::EvdevKeyboard {
+                        state[..32].copy_from_slice(&keys[..32]);
+                    } else {
+                        state[0x110 / 8] = keys[0x110 / 8] & 7;
+                    }
+                } else if number == 0x09 && file.kind == LinuxFileKind::EvdevMouse {
+                    state[0] = 1; // INPUT_PROP_POINTER, not a direct touchscreen
+                }
+                let bitmap_bytes = if number == 0x18 { state.len() } else { 8 };
+                let bytes = requested_len.min(bitmap_bytes);
+                unsafe {
+                    ::core::ptr::copy_nonoverlapping(
+                        state.as_ptr(),
+                        runtime.posix_shm as *mut u8,
+                        bytes,
+                    );
+                }
+                write_target_memory(runtime, pid, argument, bytes)?;
+                return Ok(bytes);
+            }
+            _ => {}
+        }
+    }
     if direction == 2 && ioctl_type == 0x45 && number == 0x06 {
         let name = if file.kind == LinuxFileKind::EvdevKeyboard {
             b"Nanami PS/2 Keyboard\0" as &[u8]

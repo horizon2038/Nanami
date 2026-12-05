@@ -16,7 +16,7 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         LinuxFileKind::PipeWrite => READY_PIPE | if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
             READY_PIPE_WRITE
         } else { 0 },
-        LinuxFileKind::EventFd | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::EventFd | LinuxFileKind::Epoll => READY_OBJECT,
         LinuxFileKind::IoUring => READY_OBJECT,
         LinuxFileKind::TimerFd => READY_OBJECT | READY_TIMER,
         LinuxFileKind::SignalFd => READY_OBJECT,
@@ -98,7 +98,14 @@ pub(super) fn fd_readiness(
     Ok(match file.kind {
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::readiness(runtime, file)?,
         LinuxFileKind::SocketUnix => super::unix::readiness(runtime, file.resource)?,
+        LinuxFileKind::Drm => {
+            if super::drm::ready(runtime, file.resource) { read } else { 0 }
+        }
         LinuxFileKind::EventFd => super::eventfd::readiness(runtime, file),
+        LinuxFileKind::Inotify => {
+            if super::inotify::ready(runtime, file.resource) { read } else { 0 }
+        }
+        LinuxFileKind::PidFd => super::pidfd::readiness(runtime, file)?,
         LinuxFileKind::IoUring => super::io_uring::readiness(runtime, file.resource)?,
         LinuxFileKind::TimerFd | LinuxFileKind::SignalFd => {
             super::fd_events::readiness(runtime, pid, file)?

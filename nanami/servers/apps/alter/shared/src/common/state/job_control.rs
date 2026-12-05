@@ -17,6 +17,7 @@ pub struct ProcessJobControl {
     pub group: Word,
     pub controlling_terminal: Word,
     pub executed: bool,
+    pub nice: i32,
 }
 impl ProcessJobControl {
     pub const EMPTY: Self = Self {
@@ -24,6 +25,7 @@ impl ProcessJobControl {
         group: 0,
         controlling_terminal: 0,
         executed: false,
+        nice: 0,
     };
 }
 

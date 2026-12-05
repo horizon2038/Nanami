@@ -61,6 +61,9 @@ pub(super) fn sys_read(
         LinuxFileKind::EvdevKeyboard | LinuxFileKind::EvdevMouse => {
             return sys_evdev_read(runtime, pid, fd, user_buffer, len);
         }
+        LinuxFileKind::Drm => return super::drm::read(runtime, pid, file, user_buffer, len),
+        LinuxFileKind::Inotify => return super::inotify::read(runtime, pid, file, user_buffer, len),
+        LinuxFileKind::PidFd => return Err(EINVAL),
         LinuxFileKind::Framebuffer => {
             return sys_framebuffer_read(runtime, pid, fd, user_buffer, len);
         }
@@ -189,7 +192,7 @@ pub(super) fn sys_write(
         LinuxFileKind::MemoryFile => {
             return super::memfd::io(runtime, pid, file, user_buffer, len, None, true)
         }
-        LinuxFileKind::TimerFd | LinuxFileKind::SignalFd => return Err(EINVAL),
+        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd => return Err(EINVAL),
         LinuxFileKind::Epoll | LinuxFileKind::IoUring => return Err(EINVAL),
         LinuxFileKind::Terminal => return sys_terminal_write(runtime, pid, user_buffer, len),
         LinuxFileKind::PipeWrite => {

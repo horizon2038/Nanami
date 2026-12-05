@@ -3,7 +3,7 @@ use super::{
     SYS_ACCESS, SYS_ARCH_PRCTL, SYS_BRK, SYS_CHDIR, SYS_CHOWN, SYS_CLOCK_GETTIME, SYS_CLONE,
     SYS_CLOSE, SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP,
     SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FORK,
-    SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_FUTIMESAT, SYS_GETCWD, SYS_GETDENTS64,
+    SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FALLOCATE, SYS_FUTEX, SYS_FUTIMESAT, SYS_GETCWD, SYS_GETDENTS64,
     SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPGID, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
     SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID,
     SYS_IOCTL, SYS_KILL, SYS_LCHOWN, SYS_LINK, SYS_LINKAT, SYS_LSEEK, SYS_LSTAT, SYS_MADVISE,
@@ -12,7 +12,7 @@ use super::{
     SYS_PPOLL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINK,
     SYS_READLINKAT, SYS_READV, SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RMDIR, SYS_RSEQ,
     SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGSUSPEND, SYS_SCHED_GETAFFINITY, SYS_SELECT,
-    SYS_SENDMSG, SYS_SETITIMER, SYS_SETPGID, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
+    SYS_SENDMSG, SYS_SENDMMSG, SYS_SETITIMER, SYS_SETPGID, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
     SYS_SIGALTSTACK, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_SYNCFS, SYS_UNAME, SYS_UNLINK,
     SYS_UNLINKAT, SYS_UTIMENSAT, SYS_UTIMES, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
@@ -192,6 +192,22 @@ pub(super) fn trace_critical_action(
 
 pub(super) fn syscall_arg_count(number: Word) -> usize {
     match number {
+        super::SYS_INOTIFY_INIT => return 0,
+        super::SYS_INOTIFY_INIT1 | super::SYS_SETFSUID | super::SYS_SETFSGID => return 1,
+        super::SYS_INOTIFY_RM_WATCH
+        | super::SYS_PIDFD_OPEN
+        | super::SYS_GETGROUPS
+        | super::SYS_SETGROUPS
+        | super::SYS_CAPGET
+        | super::SYS_CAPSET
+        | super::SYS_GETPRIORITY => return 2,
+        super::SYS_CLOSE_RANGE
+        | super::SYS_INOTIFY_ADD_WATCH
+        | super::SYS_SETPRIORITY
+        | super::SYS_OPEN_BY_HANDLE_AT => return 3,
+        super::SYS_PIDFD_SEND_SIGNAL => return 4,
+        super::SYS_WAITID | super::SYS_NAME_TO_HANDLE_AT => return 5,
+        super::SYS_SETUID | super::SYS_SETGID => return 1,
         super::SYS_SETRESUID
         | super::SYS_SETRESGID
         | super::SYS_SHMGET
@@ -272,6 +288,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_SETITIMER
         | SYS_SCHED_GETAFFINITY => 3,
         SYS_MMAP
+        | SYS_SENDMMSG
         | SYS_SELECT
         | SYS_PSELECT6
         | SYS_PRLIMIT64
@@ -282,6 +299,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_FACCESSAT2
         | SYS_PREAD64
         | SYS_PWRITE64
+        | SYS_FALLOCATE
         | SYS_NEWFSTATAT
         | super::SYS_CLOCK_NANOSLEEP
         | SYS_EPOLL_CTL
@@ -293,6 +311,26 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
 
 pub(super) fn syscall_name(number: Word) -> &'static [u8] {
     match number {
+        super::SYS_CLOSE_RANGE => return b"close_range",
+        super::SYS_INOTIFY_INIT => return b"inotify_init",
+        super::SYS_INOTIFY_INIT1 => return b"inotify_init1",
+        super::SYS_INOTIFY_ADD_WATCH => return b"inotify_add_watch",
+        super::SYS_INOTIFY_RM_WATCH => return b"inotify_rm_watch",
+        super::SYS_PIDFD_OPEN => return b"pidfd_open",
+        super::SYS_PIDFD_SEND_SIGNAL => return b"pidfd_send_signal",
+        super::SYS_GETGROUPS => return b"getgroups",
+        super::SYS_SETGROUPS => return b"setgroups",
+        super::SYS_CAPGET => return b"capget",
+        super::SYS_CAPSET => return b"capset",
+        super::SYS_SETFSUID => return b"setfsuid",
+        super::SYS_SETFSGID => return b"setfsgid",
+        super::SYS_GETPRIORITY => return b"getpriority",
+        super::SYS_SETPRIORITY => return b"setpriority",
+        super::SYS_WAITID => return b"waitid",
+        super::SYS_NAME_TO_HANDLE_AT => return b"name_to_handle_at",
+        super::SYS_OPEN_BY_HANDLE_AT => return b"open_by_handle_at",
+        super::SYS_SETUID => return b"setuid",
+        super::SYS_SETGID => return b"setgid",
         super::SYS_SETRESUID => return b"setresuid",
         super::SYS_SETRESGID => return b"setresgid",
         super::SYS_SHMGET => return b"shmget",
@@ -330,6 +368,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         super::SYS_SENDFILE => b"sendfile",
         SYS_READV => b"readv",
         SYS_SENDMSG => b"sendmsg",
+        SYS_SENDMMSG => b"sendmmsg",
         SYS_RECVMSG => b"recvmsg",
         SYS_OPEN => b"open",
         SYS_DUP => b"dup",
@@ -356,6 +395,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_FSYNC => b"fsync",
         SYS_FDATASYNC => b"fdatasync",
         SYS_FTRUNCATE => b"ftruncate",
+        SYS_FALLOCATE => b"fallocate",
         SYS_SYNC => b"sync",
         SYS_SYNCFS => b"syncfs",
         SYS_STAT => b"stat",

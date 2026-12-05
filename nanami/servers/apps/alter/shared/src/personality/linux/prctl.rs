@@ -1,6 +1,15 @@
 //! Task metadata, without changing executable identity or granting privileges.
 use super::*;
 
+pub(super) fn setid(id: Word) -> Result<Word, i32> {
+    // POSIX/OCI currently expose only uid/gid 0, as for setresid below.
+    // In particular, -1 is not a KEEP value for setuid/setgid.
+    if id as u32 != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    Ok(0)
+}
+
 pub(super) fn setresid(args: [Word; 6]) -> Result<Word, i32> {
     // Native POSIX and OCI currently expose only uid/gid 0. Do not pretend a
     // privilege drop succeeded while VFS would still execute with root rights.
@@ -15,6 +24,12 @@ pub(super) fn setresid(args: [Word; 6]) -> Result<Word, i32> {
 
 pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> {
     match args[0] as u32 {
+        7 => Ok(runtime.managed_process(pid).ok_or(ESRCH)?.keep_capabilities as Word),
+        8 => {
+            if args[1] > 1 { return Err(EINVAL); }
+            runtime.managed_process_mut(pid).ok_or(ESRCH)?.keep_capabilities = args[1] != 0;
+            Ok(0)
+        }
         15 => {
             // PR_SET_NAME: 15 bytes plus terminating NUL, per thread.
             let mut name = [0; 16];

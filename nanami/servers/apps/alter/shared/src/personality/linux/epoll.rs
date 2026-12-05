@@ -1,10 +1,9 @@
 use super::*;
-use crate::state::poll_objects::{Epoll, Object, Watch, WATCH_LIMIT};
+use crate::state::poll_objects::{Epoll, Object, Watch, EPOLL_EDGE as EDGE, WATCH_LIMIT};
 use crate::state::readiness::*;
 use alloc::vec::Vec;
 
 const ONESHOT: u32 = 1 << 30;
-const EDGE: u32 = 1 << 31;
 
 #[cfg(test)]
 static WATCH_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -85,9 +84,10 @@ pub(super) fn control(
         }
         read_target_memory(runtime, pid, event, EVENT_BYTES).map_err(|_| EFAULT)?;
         let events = unsafe { (runtime.posix_shm as *const u32).read_unaligned() };
-        // The initial backend is level-triggered, with one-shot rearming.
-        // Never silently reinterpret edge-triggered or exclusive requests.
-        if events & (EDGE | (1 << 28)) != 0 {
+        // Other providers remain level-triggered until they publish real
+        // edge events. Exclusive wakeups are not implemented.
+        if events & (1 << 28) != 0
+            || (events & EDGE != 0 && !super::unix::supports_edge(runtime, file)) {
             return Err(EOPNOTSUPP);
         }
         let offset = EVENT_BYTES - 8;
@@ -114,6 +114,7 @@ pub(super) fn control(
                 events,
                 data,
                 armed: true,
+                pending: u32::MAX,
             });
         }
         (2, Some(index)) => {
@@ -127,6 +128,7 @@ pub(super) fn control(
                 events,
                 data,
                 armed: true,
+                pending: u32::MAX,
             };
         }
         _ => return Err(ENOENT),
@@ -182,7 +184,12 @@ pub(super) fn sources(runtime: &Runtime, id: Word) -> Word {
     })
 }
 
-fn watch_events(runtime: &mut Runtime, pid: Word, watch: Watch, input_pumped: &mut bool) -> Result<u32, i32> {
+fn watch_events(
+    runtime: &mut Runtime,
+    pid: Word,
+    watch: Watch,
+    input_pumped: &mut bool,
+) -> Result<u32, i32> {
     #[cfg(test)]
     WATCH_QUERIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if !watch.armed {
@@ -227,7 +234,12 @@ fn watch_events(runtime: &mut Runtime, pid: Word, watch: Watch, input_pumped: &m
         watch.events as i16,
         input_pumped,
     )?;
-    Ok(available as u16 as u32 & (watch.events | LINUX_POLLERR as u32 | LINUX_POLLHUP as u32))
+    let mask = watch.events | LINUX_POLLERR as u32 | LINUX_POLLHUP as u32;
+    let available = available as u16 as u32 & mask;
+    if watch.events & EDGE != 0 {
+        return Ok(available & watch.pending);
+    }
+    Ok(available)
 }
 
 pub(super) fn ready(runtime: &mut Runtime, pid: Word, id: Word, input_pumped: &mut bool) -> Result<bool, i32> {
@@ -292,7 +304,9 @@ pub(super) fn complete(
     if let Some((bytes, selected)) = output.as_ref() {
         write_events(runtime, pid, context.args[1], &bytes[..written * EVENT_BYTES])?;
         let epoll = object_mut(runtime, id)?;
-        for index in &selected[..written] {
+        for (position, index) in selected[..written].iter().enumerate() {
+            let events = u32::from_le_bytes(bytes[position * EVENT_BYTES..position * EVENT_BYTES + 4].try_into().unwrap());
+            epoll.watches[*index].pending &= !events;
             if epoll.watches[*index].events & ONESHOT != 0 {
                 epoll.watches[*index].armed = false;
                 epoll.source_mask.set(None);

@@ -12,7 +12,7 @@ pub struct FileTable {
 impl FileTable {
     pub const EMPTY: Self = Self { address: 0 };
 
-    pub(super) fn new(files: [LinuxFile; LINUX_FD_MAX]) -> Self {
+    pub(crate) fn new(files: [LinuxFile; LINUX_FD_MAX]) -> Self {
         Self {
             address: Box::into_raw(Box::new(files)) as Word,
         }
@@ -22,7 +22,7 @@ impl FileTable {
         self.address != 0 && self.address == other.address
     }
 
-    pub(super) fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         if self.address != 0 {
             drop(unsafe { Box::from_raw(self.address as *mut [LinuxFile; LINUX_FD_MAX]) });
             self.address = 0;

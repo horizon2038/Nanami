@@ -10,6 +10,7 @@ mod codec;
 mod input_device;
 mod state {
     pub const ALTER_EVDEV_QUEUE_CAPACITY: usize = 128;
+    pub const ALTER_EVDEV_KEY_BYTES: usize = 96;
 }
 mod input {
     pub use nanami_uapi::input::*;
@@ -89,6 +90,7 @@ const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const ENOTTY: i32 = 25;
+const ENOENT: i32 = 2;
 const LINUX_EVIOCGID: usize = 0x8008_4502;
 const LINUX_EVIOCGVERSION: usize = 0x8004_4501;
 const LINUX_EV_KEY: u16 = 1;
@@ -99,8 +101,14 @@ const LINUX_REL_WHEEL: u16 = 8;
 const LINUX_REL_X: u16 = 0;
 const LINUX_REL_Y: u16 = 1;
 const LINUX_SYN_REPORT: u16 = 0;
-fn write_target_memory(_: &Runtime, _: Word, _: Word, _: Word) -> Result<(), i32> {
-    unreachable!()
+fn write_target_memory(runtime: &Runtime, _: Word, address: Word, bytes: Word) -> Result<(), i32> {
+    if address == 0 {
+        return Err(EFAULT);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, address as *mut u8, bytes);
+    }
+    Ok(())
 }
 unsafe fn write_u16(_: Word, _: u16) {
     unreachable!()
@@ -150,6 +158,7 @@ struct Graphics {
     mouse_y: i32,
     mouse_position_valid: bool,
     console: codec::Console,
+    input_keys: [u8; 96],
     keyboard_events: [Word; 128],
     keyboard_head: usize,
     keyboard_tail: usize,
@@ -171,6 +180,7 @@ impl Graphics {
             mouse_y: 0,
             mouse_position_valid: false,
             console: codec::Console::EMPTY,
+            input_keys: [0; 96],
             keyboard_events: [0; 128],
             keyboard_head: 0,
             keyboard_tail: 0,
@@ -181,6 +191,7 @@ impl Graphics {
     }
 }
 struct Runtime {
+    input_keys: [u8; 96],
     input_queue: Word,
     graphics: [Graphics; 2],
     managed: [Process; 0],
@@ -190,6 +201,7 @@ struct Runtime {
 impl Runtime {
     fn new() -> Self {
         Self {
+            input_keys: [0; 96],
             input_queue: 0,
             graphics: [Graphics::new(), Graphics::new()],
             managed: [],
@@ -231,6 +243,86 @@ fn absolute(runtime: &mut Runtime, id: Word, x: i32, y: i32) {
             input_device::pack_linux_input_event(kind, code, value),
         );
     }
+}
+#[test]
+fn libevdev_queries_preserve_window_local_pressed_keys_after_queue_reads() {
+    let mut runtime = Runtime::new();
+    let mut scratch = [0u8; 256];
+    runtime.posix_shm = scratch.as_mut_ptr() as usize;
+    runtime.posix_shm_size = scratch.len();
+    let keyboard = LinuxFile {
+        kind: LinuxFileKind::EvdevKeyboard,
+        resource: (1 << 32) | 7,
+    };
+    let mouse = LinuxFile {
+        kind: LinuxFileKind::EvdevMouse,
+        resource: (1 << 32) | 8,
+    };
+    let mut bitmap = [0u8; 96];
+    let address = bitmap.as_mut_ptr() as usize;
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, keyboard, 0x80ff4507, address),
+        Err(ENOENT)
+    );
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, keyboard, 0x80ff4508, address),
+        Err(ENOENT)
+    );
+    input_device::push_keyboard_event(
+        &mut runtime,
+        1,
+        input_device::pack_linux_input_event(1, 30, 1),
+    );
+    input_device::push_mouse_event(
+        &mut runtime,
+        1,
+        input_device::pack_linux_input_event(1, 0x110, 1),
+    );
+    input_device::pop_keyboard_event(&mut runtime, 1).unwrap();
+    input_device::pop_mouse_event(&mut runtime, 1).unwrap();
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, keyboard, 0x80604518, address),
+        Ok(96)
+    );
+    assert_eq!(bitmap[30 / 8], 1 << (30 & 7));
+    assert_eq!(bitmap[0x110 / 8], 0);
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, mouse, 0x80604518, address),
+        Ok(96)
+    );
+    assert_eq!(bitmap[30 / 8], 0);
+    assert_eq!(bitmap[0x110 / 8], 1);
+    let other = LinuxFile {
+        resource: (2 << 32) | 7,
+        ..keyboard
+    };
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, other, 0x80604518, address),
+        Ok(96)
+    );
+    assert!(bitmap.iter().all(|byte| *byte == 0));
+    input_device::push_keyboard_event(
+        &mut runtime,
+        1,
+        input_device::pack_linux_input_event(1, 30, 0),
+    );
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, keyboard, 0x80604518, address),
+        Ok(96)
+    );
+    assert!(bitmap.iter().all(|byte| *byte == 0));
+    for number in [0x09, 0x19, 0x1b] {
+        assert_eq!(
+            input_device::sys_evdev_ioctl(&mut runtime, 1, keyboard, 0x80084500 | number, address),
+            Ok(8)
+        );
+        assert_eq!(&bitmap[..8], &[0; 8]);
+    }
+    assert_eq!(
+        input_device::sys_evdev_ioctl(&mut runtime, 1, mouse, 0x80084509, address),
+        Ok(8)
+    );
+    assert_eq!(bitmap[0], 1);
 }
 #[test]
 fn evdev_overflow_cannot_drop_legacy_mouse_displacement() {

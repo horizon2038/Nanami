@@ -63,6 +63,18 @@ pub(super) fn read_target_memory(
     copyin_into(runtime, pid, user_ptr, runtime.posix_shm, len)
 }
 
+// Retry only a pure checked read, after faulting previously untouched shared
+// file pages. Never replay guest I/O or change the ordinary warm-copy path.
+fn checked_read(runtime: &Runtime, pid: Word, source: Word,
+    destination: Word, bytes: Word) -> Result<(), i32>
+{
+    let mut result = nanami_runtime::request_process_memory_read_checked(pid, source, destination, bytes);
+    if result.is_err() && super::memfd::prepare_read(runtime, pid, source, bytes).unwrap_or(false) {
+        result = nanami_runtime::request_process_memory_read_checked(pid, source, destination, bytes);
+    }
+    result.map_err(|_| EFAULT)
+}
+
 /// Copy directly into an owned server buffer without staging through POSIX SHM.
 pub(super) fn copyin_into(
     runtime: &Runtime,
@@ -80,8 +92,7 @@ pub(super) fn copyin_into(
     if super::guest_views::copy_into_scratch(runtime, pid, user_ptr, destination, len) {
         return Ok(());
     }
-    nanami_runtime::request_process_memory_read_checked(pid, user_ptr, destination, len)
-        .map_err(|_| EFAULT)
+    checked_read(runtime, pid, user_ptr, destination, len)
 }
 
 /// Optional read lease into an owned POSIX write buffer. Keep the original
@@ -98,8 +109,7 @@ pub(super) fn copyin_posix_write(
     {
         return Ok(());
     }
-    nanami_runtime::request_process_memory_read_checked(pid, source, destination, bytes)
-        .map_err(|_| EFAULT)
+    checked_read(runtime, pid, source, destination, bytes)
 }
 
 /// Initialize an owned buffer directly. Small inputs may use read leases;
@@ -120,13 +130,12 @@ pub(super) fn copyin_owned(
     if super::guest_views::copy_into_owned(runtime, pid, user_ptr, destination) {
         return Ok(());
     }
-    nanami_runtime::request_process_memory_read_checked(
-        pid,
+    checked_read(
+        runtime, pid,
         user_ptr,
         destination.as_mut_ptr() as Word,
         destination.len(),
     )
-    .map_err(|_| EFAULT)
 }
 
 /// Gather bulk input in one existing checked-vector request. The caller owns
@@ -151,8 +160,20 @@ pub(super) fn copyin_owned_gather(
     }) {
         return Some(Err(EFAULT));
     }
-    let result = nanami_runtime::request_process_memory_readv_checked(pid, plan.entries())
-        .map_err(|_| EFAULT);
+    let mut result = nanami_runtime::request_process_memory_readv_checked(pid, plan.entries());
+    if result.is_err() {
+        let mut changed = false;
+        for entry in plan.entries() {
+            match super::memfd::prepare_read(runtime, pid, entry.target, entry.bytes) {
+                Ok(value) => changed |= value,
+                Err(_) => return Some(Err(EFAULT)),
+            }
+        }
+        if changed {
+            result = nanami_runtime::request_process_memory_readv_checked(pid, plan.entries());
+        }
+    }
+    let result = result.map_err(|_| EFAULT);
     #[cfg(target_os = "none")]
     if result.is_ok() && option_env!("NANAMI_UNIX_GATHER_DIAG") == Some("1") {
         use core::sync::atomic::{AtomicUsize, Ordering};

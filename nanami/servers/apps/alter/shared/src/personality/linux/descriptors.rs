@@ -22,6 +22,8 @@ pub(super) fn sys_close(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Wo
     Ok(0)
 }
 
+pub(super) use super::fd_range::close as close_range;
+
 pub(super) fn sys_dup(runtime: &mut Runtime, pid: Word, old_fd: Word) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, old_fd).ok_or(EBADF)?;
     let mut new_file = duplicate_linux_file(runtime, file)?;
@@ -113,6 +115,8 @@ pub(super) fn sys_lseek(
     if matches!(
         file.kind,
         LinuxFileKind::EventFd
+            | LinuxFileKind::Inotify
+            | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd
             | LinuxFileKind::SignalFd
             | LinuxFileKind::Epoll
@@ -249,14 +253,15 @@ pub(super) fn sys_fcntl(
             }
             if matches!(
                 file.kind,
-                LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
+                LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
             ) {
                 let nonblocking = if super::eventfd::nonblocking(runtime, file) {
                     LINUX_O_NONBLOCK
                 } else {
                     0
                 };
-                return Ok(super::LINUX_O_RDWR | nonblocking);
+                let access = if matches!(file.kind, LinuxFileKind::PidFd | LinuxFileKind::Inotify) { 0 } else { super::LINUX_O_RDWR };
+                return Ok(access | nonblocking);
             }
             if file.kind != LinuxFileKind::Posix {
                 let access = match file.kind {
@@ -304,7 +309,7 @@ pub(super) fn sys_fcntl(
             }
             if matches!(
                 file.kind,
-                LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
+                LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::EventFd | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd
             ) {
                 super::eventfd::set_nonblocking(runtime, file, argument & LINUX_O_NONBLOCK != 0)?;
                 return Ok(0);
@@ -367,6 +372,9 @@ pub(super) fn linux_file_kind_name(kind: LinuxFileKind) -> &'static str {
         LinuxFileKind::EvdevKeyboard => "evdev-keyboard",
         LinuxFileKind::EvdevMouse => "evdev-mouse",
         LinuxFileKind::Framebuffer => "framebuffer",
+        LinuxFileKind::Drm => "drm",
+        LinuxFileKind::Inotify => "inotify",
+        LinuxFileKind::PidFd => "pidfd",
         LinuxFileKind::MemoryFile => "memfd",
         LinuxFileKind::EventFd => "eventfd",
         LinuxFileKind::TimerFd => "timerfd",
@@ -390,6 +398,8 @@ pub(super) fn duplicate_linux_file(
         }
         LinuxFileKind::Empty => Err(EBADF),
         LinuxFileKind::EventFd
+        | LinuxFileKind::Inotify
+        | LinuxFileKind::PidFd
         | LinuxFileKind::PtyMaster
         | LinuxFileKind::PtySlave
         | LinuxFileKind::TimerFd
@@ -403,6 +413,7 @@ pub(super) fn duplicate_linux_file(
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::EvdevKeyboard
         | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::Drm
         | LinuxFileKind::Framebuffer
         | LinuxFileKind::Posix => Ok(file),
         LinuxFileKind::PipeRead => {
@@ -476,8 +487,11 @@ pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
         LinuxFileKind::SocketUnix => super::unix::collect(runtime),
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::collect(runtime, file),
         LinuxFileKind::MemoryFile => super::memfd::collect(runtime, file.resource),
+        LinuxFileKind::Drm => super::drm::release(runtime, file),
+        LinuxFileKind::Inotify => super::inotify::release(runtime, file),
         LinuxFileKind::IoUring => super::io_uring::release(runtime, file),
         LinuxFileKind::EventFd
+        | LinuxFileKind::PidFd
         | LinuxFileKind::TimerFd
         | LinuxFileKind::SignalFd
         | LinuxFileKind::Epoll => super::eventfd::release(runtime, file),

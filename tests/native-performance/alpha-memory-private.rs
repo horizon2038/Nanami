@@ -2219,6 +2219,37 @@ fn deferred_writable_fork_detach_before_access_keeps_replacement_faultable() {
 }
 
 #[test]
+fn fork_of_an_exclusive_deferred_writable_page_does_not_unmap_an_absent_leaf() {
+    let mut a = Alpha::new();
+    let base = 0x1000000;
+    for page in 0..128 {
+        a.page(1, base + page * PAGE_SIZE, 0x59, 3);
+    }
+    a.clone_process_vm_private_cow(1, 2).unwrap();
+    let va = base + 64 * PAGE_SIZE;
+    a.prepare(2, va, PAGE_SIZE, nanami_uapi::os::OS_PRIVATE_WRITE_DETACH).unwrap();
+    let physical = a.physical(2, va);
+    let vm = a.processes.vm_space(2).unwrap();
+    assert!(vm.mapping_deferred(va));
+    assert!(!vm.private_page_shared(va));
+    let unmaps = KERNEL.with_borrow(|kernel| kernel.unmaps.len());
+    a.clone_process_vm_private_cow(2, 3).unwrap();
+    assert_eq!(a.physical(2, va), physical);
+    assert_eq!(a.physical(3, va), physical);
+    assert!(a.processes.vm_space(2).unwrap().mapping_deferred(va));
+    assert!(a.processes.vm_space(2).unwrap().private_page_cow_write(va));
+    KERNEL.with_borrow(|kernel| {
+        assert!(!kernel.unmaps[unmaps..].iter().any(|&(space, address)| space == 502 && address == va));
+    });
+    a.prepare(2, va, PAGE_SIZE, nanami_uapi::os::OS_PRIVATE_WRITE_DETACH).unwrap();
+    let replacement = a.physical(2, va);
+    assert_ne!(replacement, physical);
+    KERNEL.with_borrow_mut(|kernel| kernel.physical.get_mut(&replacement).unwrap()[0] = 0xaa);
+    assert_eq!(a.byte(2, va), 0xaa);
+    assert_eq!(a.byte(3, va), 0x59);
+}
+
+#[test]
 fn writable_fork_descendant_retains_unpopulated_backing_when_parent_detaches() {
     let mut a = Alpha::new();
     let base = 0x1000000;

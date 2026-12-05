@@ -236,20 +236,26 @@ impl Alpha {
                     if permissions & 2 != 0 && !self.processes.vm_space(source)
                         .is_some_and(|vm| vm.private_page_cow_write(va))
                     {
-                        let frame = self.process_frame_for_page(source, va)?;
-                        let old_attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
-                            .ok_or(CapabilityError::Fatal)?;
-                        let readonly = nun::capability_call::address_space::Attribute::from_bits(permissions & !2)
-                            .ok_or(CapabilityError::Fatal)?;
-                        // Revoke WRITE and acknowledge its shootdown before
-                        // registering any child alias. Logical rights stay
-                        // unchanged. A failed downgrade restores the old leaf;
-                        // failed restoration pins ownership as uncertain.
-                        let downgraded = arch::address_space::unmap(source_memory.address_space, frame, va)
-                            .and_then(|()| arch::address_space::map(source_memory.address_space, frame, va, readonly));
-                        if let Err(error) = downgraded {
-                            return self.restore_private_page(source, source_memory.address_space,
-                                va, frame, frame, old_attributes, error);
+                        let deferred = self.processes.vm_space(source)
+                            .ok_or(CapabilityError::Fatal)?.mapping_deferred(va);
+                        // Deferred backing has no leaf to downgrade. Keep it
+                        // absent and mark COW before publishing the child alias.
+                        if !deferred {
+                            let frame = self.process_frame_for_page(source, va)?;
+                            let old_attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
+                                .ok_or(CapabilityError::Fatal)?;
+                            let readonly = nun::capability_call::address_space::Attribute::from_bits(permissions & !2)
+                                .ok_or(CapabilityError::Fatal)?;
+                            // Revoke WRITE and acknowledge its shootdown before
+                            // registering any child alias. Logical rights stay
+                            // unchanged. A failed downgrade restores the old leaf;
+                            // failed restoration pins ownership as uncertain.
+                            let downgraded = arch::address_space::unmap(source_memory.address_space, frame, va)
+                                .and_then(|()| arch::address_space::map(source_memory.address_space, frame, va, readonly));
+                            if let Err(error) = downgraded {
+                                return self.restore_private_page(source, source_memory.address_space,
+                                    va, frame, frame, old_attributes, error);
+                            }
                         }
                         let vm = self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?;
                         vm.mark_private_page_cow_write(va, true);

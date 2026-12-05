@@ -48,7 +48,9 @@ impl Alpha {
             shared_vm,
             share_readonly,
         );
-        if result.is_err() {
+        if let Err(error) = &result {
+            crate::force_info!("[proc.fork.failed] source={} target={} shared-vm={} error={:?}",
+                source.pid, pid, shared_vm, error);
             self.cleanup_failed_spawn(pid, root_slot);
         }
         result.map(|()| pid)

@@ -592,12 +592,12 @@ impl ProcessManager {
 
     /// Trusted fresh-root construction only: these original slots must never
     /// have held Frame caps. Exec must revoke the old Frame directory first.
-    /// The fixed initial stack has at most 64 pages; other zero plans retain
-    /// the ordinary fresh-slot constructor and cannot mint this claim.
+    /// Small native stacks can retain one word of fresh-slot claims. Larger
+    /// demand-backed guest stacks use the ordinary fresh-slot constructor.
     pub fn register_fresh_stack_mapping(
         &mut self, pid: usize, root: CapabilityDescriptor, base: usize, pages: usize, first: usize,
     ) -> Result<(), CapabilityError> {
-        if root == 0 || pages == 0 || pages > 64 || base & (USER_PAGE_SIZE - 1) != 0
+        if root == 0 || pages == 0 || base & (USER_PAGE_SIZE - 1) != 0
             || pages.checked_mul(USER_PAGE_SIZE).and_then(|size| base.checked_add(size)).is_none()
             || first.checked_add(pages).is_none()
         { return Err(CapabilityError::InvalidArgument); }
@@ -608,7 +608,7 @@ impl ProcessManager {
             entry.capabilities_sealed && !entry.exited && !entry.resource_quarantined
                 && entry.memory_owner == pid && entry.root_node == root);
         self.register_lazy_mapping(pid, base, pages, first, ProcessLazyMappingKind::Zero)?;
-        if track {
+        if track && pages <= u64::BITS as usize {
             self.lazy_mappings.last_mut().unwrap().fresh_zero_slots =
                 Some((root, if pages == 64 { u64::MAX } else { (1u64 << pages) - 1 }));
         }

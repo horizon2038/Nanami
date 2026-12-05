@@ -1,9 +1,9 @@
 //! Demand population of the fixed initial stack, including sparse fork copies.
-use super::{Runtime, Word};
+use super::{Runtime, Word, LINUX_STACK_BYTES, LINUX_STACK_TOP};
 
 const PAGE: Word = 4096;
-const BASE: Word = 0x0400_0000;
-const END: Word = 0x0404_0000;
+const END: Word = LINUX_STACK_TOP;
+const BASE: Word = END - LINUX_STACK_BYTES;
 
 pub(crate) fn materialize_stack_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,

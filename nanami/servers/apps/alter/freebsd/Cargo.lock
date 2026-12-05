@@ -25,6 +25,7 @@ dependencies = [
  "a9n_abi",
  "nanami-client",
  "nanami-runtime",
+ "nanami-uapi",
  "rand_chacha",
  "zeroize",
 ]

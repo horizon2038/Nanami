@@ -309,7 +309,8 @@ fn fresh_stack_claim_does_not_reappear_when_backing_records_are_deferred_or_reus
     assert!(m.take_fresh_stack_frame_slot(1,0x4001001,4096).is_none());
     assert!(m.take_fresh_stack_frame_slot(1,0x4001000,16).is_none());
     assert!(m.take_fresh_stack_frame_slot(1,0x4001000,4096).is_some());
-    assert!(m.register_fresh_stack_mapping(1,202,0x6000000,65,200).is_err());
+    assert!(m.register_fresh_stack_mapping(1,202,0x6000000,65,200).is_ok());
+    assert!(m.take_fresh_stack_frame_slot(1,0x6000000,4096).is_none());
     install(&mut m,1,501);
     m.seal_capabilities(1).unwrap();
     assert!(m.take_fresh_stack_frame_slot(1,0x4004000,4096).is_none());

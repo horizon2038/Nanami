@@ -900,8 +900,8 @@ const fn align_down_usize(value: usize, align: usize) -> usize {
     value & !(align - 1)
 }
 
-const LINUX_STACK_TOP: Word = 0x4040000;
-const LINUX_STACK_BYTES: Word = 0x40000;
+const LINUX_STACK_TOP: Word = nanami_client::uapi::alter::LINUX_STACK_TOP;
+const LINUX_STACK_BYTES: Word = nanami_client::uapi::alter::LINUX_STACK_BYTES;
 const LINUX_STACK_GUARD_BYTES: Word = 0x3000;
 const LINUX_INITIAL_STACK_BYTES: usize = 0x4000;
 const LINUX_DEFAULT_IMAGE_BASE: Word = 0x400000;

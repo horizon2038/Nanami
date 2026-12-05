@@ -313,6 +313,10 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
             }
         }
         crate::linux::signals_runtime::Delivery::Terminate(signal) => {
+            nanami_runtime::println!(
+                "[alter/linux] fatal signal={} pid={} reason={} pc={:#x} address={:#x} code={:#x}",
+                signal, pid, fault.reason, fault.program_counter, address, fault.architecture_fault_code
+            );
             return FaultAction::Terminate {
                 pid,
                 status: 128 + signal,

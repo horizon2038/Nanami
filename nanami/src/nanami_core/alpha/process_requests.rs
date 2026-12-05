@@ -293,16 +293,17 @@ impl Alpha {
             return Err(CapabilityError::InvalidArgument);
         }
         let image_pages = (image_end - image_base) / PAGE_SIZE;
-        let total_frames = image_pages + USER_STACK_PAGES;
-        let stack_top = USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE;
+        let raw_fault_process = elf.ipc_buffer_start.is_none() && resolver_port.is_some();
+        let (stack_base, stack_pages) = stack_population::layout(raw_fault_process, USER_STACK_BASE, USER_STACK_PAGES);
+        let total_frames = image_pages + stack_pages;
+        let stack_top = stack_base + stack_pages * PAGE_SIZE;
         // Native runtime reads argc, argv[0], and envp[0] from the initial stack.
         // Keep these zero words inside the mapped stack even when argc == 0.
         let initial_stack_pointer = stack_top - 32;
         let heap_base = align_up(image_end.max(USER_ANONYMOUS_MAP_BASE), PAGE_SIZE);
-        let raw_fault_process = elf.ipc_buffer_start.is_none() && resolver_port.is_some();
         let omit_image_holes = raw_fault_process && !auto_resume && preinstall_image_permissions
             && elf.initial_permissions_complete(PAGE_SIZE,
-                USER_STACK_BASE..USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE);
+                stack_base..stack_top);
         let has_image_holes = omit_image_holes
             && (image_base..image_end).step_by(PAGE_SIZE).any(|va| !elf.is_load_page(va, PAGE_SIZE));
         let prepared_pool = memory_pages::prepared_pool_allowed(raw_fault_process, auto_resume, preinstall_image_permissions);
@@ -336,7 +337,7 @@ impl Alpha {
             image_base,
             image_end,
             image_pages,
-            USER_STACK_PAGES,
+            stack_pages,
             ipc_buffer_va,
             PROCESS_ZERO_TEMP_BASE
         );
@@ -351,8 +352,8 @@ impl Alpha {
         }
         spawn_try!(self.processes.register_lazy_mapping(
             pid,
-            USER_STACK_BASE,
-            USER_STACK_PAGES,
+            stack_base,
+            stack_pages,
             image_pages,
             ProcessLazyMappingKind::Zero,
         ));
@@ -426,9 +427,9 @@ impl Alpha {
             0
         };
         spawn_stage = "stack-pages";
-        let mut stack_page = stack_population::first_page(raw_fault_process, USER_STACK_PAGES);
-        while stack_page < USER_STACK_PAGES {
-            let stack_va = USER_STACK_BASE + stack_page * PAGE_SIZE;
+        let mut stack_page = stack_population::first_page(raw_fault_process, stack_pages);
+        while stack_page < stack_pages {
+            let stack_va = stack_base + stack_page * PAGE_SIZE;
             spawn_try!(self.materialize_lazy_page_with_permissions(
                 pid, child_root, child_address_space, stack_va,
                 stack_population::initial_permissions(raw_fault_process && preinstall_image_permissions),
@@ -1097,11 +1098,13 @@ impl Alpha {
         }
 
         let image_pages = (image_end - image_base) / PAGE_SIZE;
-        let total_frames = image_pages + USER_STACK_PAGES;
+        let raw_stack = target.capabilities_sealed && elf.ipc_buffer_start.is_none();
+        let (stack_base, stack_pages) = stack_population::layout(raw_stack, USER_STACK_BASE, USER_STACK_PAGES);
+        let total_frames = image_pages + stack_pages;
         let heap_base = align_up(image_end.max(USER_ANONYMOUS_MAP_BASE), PAGE_SIZE);
         let omit_image_holes = target.capabilities_sealed
             && elf.initial_permissions_complete(PAGE_SIZE,
-                USER_STACK_BASE..USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE);
+                stack_base..stack_base + stack_pages * PAGE_SIZE);
 
         // Request-local admission selected the staging path. Every alias
         // commit below still revalidates the source after replacing the VM.
@@ -1129,8 +1132,8 @@ impl Alpha {
             self.processes.register_fresh_stack_mapping(
                 pid,
                 target.root_node,
-                USER_STACK_BASE,
-                USER_STACK_PAGES,
+                stack_base,
+                stack_pages,
                 image_pages,
             )?;
 
@@ -1189,10 +1192,10 @@ impl Alpha {
             }
             let image_done = exec_profile::stamp();
             let mut stack_page = stack_population::exec_first_page(
-                target.capabilities_sealed, elf.ipc_buffer_start.is_some(), USER_STACK_PAGES,
+                target.capabilities_sealed, elf.ipc_buffer_start.is_some(), stack_pages,
             );
-            while stack_page < USER_STACK_PAGES {
-                let stack_va = USER_STACK_BASE + stack_page * PAGE_SIZE;
+            while stack_page < stack_pages {
+                let stack_va = stack_base + stack_page * PAGE_SIZE;
                 self.materialize_lazy_page_with_permissions(
                     pid, target.root_node, target.address_space, stack_va,
                     stack_population::initial_permissions(target.capabilities_sealed && elf.ipc_buffer_start.is_none()),

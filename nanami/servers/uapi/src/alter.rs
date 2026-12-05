@@ -1,5 +1,9 @@
 //! Additive Alter/Linux execution-context API; existing launch requests remain unchanged.
 use crate::Word;
+// Raw Linux processes keep the native initial SP, but reserve a demand-backed
+// 8-MiB stack below it. Native Nanami processes retain their own stack layout.
+pub const LINUX_STACK_TOP: Word = 0x0404_0000;
+pub const LINUX_STACK_BYTES: Word = 8 * 1024 * 1024;
 mod framebuffer_size;
 pub use framebuffer_size::FramebufferSize;
 pub const ALTER_REQUEST_CONTROL: Word = 0xb101;

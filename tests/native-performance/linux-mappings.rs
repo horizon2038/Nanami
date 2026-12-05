@@ -2,6 +2,8 @@
 extern crate alloc;
 extern crate self as nanami_runtime;
 pub type Word = usize;
+const LINUX_STACK_TOP: Word = nanami_uapi::alter::LINUX_STACK_TOP;
+const LINUX_STACK_BYTES: Word = nanami_uapi::alter::LINUX_STACK_BYTES;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/abi.rs"]
 mod abi;
 use abi::ALTER_PROCESS_MAPPING_MAX;
@@ -552,6 +554,20 @@ fn demand_stack_faults_enforce_range_access_and_fault_kind_before_alpha() {
             }
         }
     }
+}
+
+#[test]
+fn linux_stack_accepts_wc_stack_probe_below_old_256_kib_boundary() {
+    let mut runtime = Runtime::new();
+    let base = LINUX_STACK_TOP - LINUX_STACK_BYTES;
+    assert!(runtime.add_mapping(1, base, LINUX_STACK_BYTES, 3));
+    STACK_PROTECT_CALLS.with(|calls| calls.borrow_mut().clear());
+    assert_eq!(stack_fault::materialize_stack_fault(&runtime, 1, 0x3fff838, 4), cfg!(target_arch = "x86_64"));
+    assert!(!stack_fault::materialize_stack_fault(&runtime, 1, base - 1, 4));
+    assert!(!stack_fault::materialize_stack_fault(&runtime, 1, LINUX_STACK_TOP, 4));
+    let (native_base, native_pages) = stack_population::layout(false, 0x4000000, 64);
+    assert_eq!((native_base, native_pages), (0x4000000, 64));
+    assert_eq!(stack_population::layout(true, native_base, native_pages), (base, LINUX_STACK_BYTES / 4096));
 }
 
 #[test]

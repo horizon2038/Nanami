@@ -21,6 +21,7 @@ test "$(stat -Lc %F "$dirents/links/test.deb")" = 'regular file'
 test "$(find -P "$dirents/links" -mindepth 1 -printf '%y')" = l
 test "$(find -L "$dirents/links" -mindepth 1 -printf '%y')" = f
 test "$(find -L "$dirents" -type f -name '*.deb' -printf x)" = xx
+test "$(find -L "$dirents" -type f -name '*.deb' | wc -l)" -eq 2
 perl -e '
     use strict;
     use warnings;

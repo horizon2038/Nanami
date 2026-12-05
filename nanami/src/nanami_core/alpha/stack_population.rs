@@ -5,6 +5,15 @@
 // size, permissions, zero-before-publication and the legacy opt-out are unchanged.
 const STARTUP_PAGES: usize = 32;
 
+pub(super) fn layout(raw: bool, native_base: usize, native_pages: usize) -> (usize, usize) {
+    if raw {
+        let bytes = nanami_uapi::alter::LINUX_STACK_BYTES;
+        (nanami_uapi::alter::LINUX_STACK_TOP - bytes, bytes / 4096)
+    } else {
+        (native_base, native_pages)
+    }
+}
+
 pub(super) fn initial_permissions(raw: bool) -> usize {
     if cfg!(target_arch = "x86_64") && raw
         && option_env!("NANAMI_LAZY_RAW_STACK") != Some("0")

@@ -1004,9 +1004,10 @@ Nanami applications and ordinary FreeBSD launches keep their existing roots.
 The empty execution root is one Alpha-owned Node, not a new per-process tree.
 This is a user-level authority boundary, not a Kernel ABI change or COW itself.
 
-The x86_64 Linux fork path additionally opts into read-only private-page sharing.
-Alpha aliases only tracked, owned R/RX/X backing; writable and PROT_NONE pages
-retain eager copies. A separate VM index records shared private backing without
+The x86_64 Linux fork path additionally opts into private-page sharing.
+Alpha aliases only tracked, owned backing; eligible writable runs use COW,
+while the stack, hot allocator prefix and PROT_NONE pages retain eager copies.
+A separate VM index records shared private backing without
 changing R/W/X bits or capability descriptors. Normal native and FreeBSD forks
 retain the zero-option eager protocol, as do production non-x86 backends.
 The opt-in supervisor must control the entire VM from before its first execution;
@@ -1025,7 +1026,14 @@ access to undetached aliases, and invalidates owner-scoped temporary copies
 before replacing child Frame capabilities. Detach copies through permanent pool
 Frames rather than caching a capability slot that it subsequently removes.
 Retired slots are recycled without freeing still-live virtual addresses.
-This requires no Kernel/IPC-fastpath change and is not writable-page COW.
+Initialized deferred backing may remain absent even after a checked syscall
+write detaches it. A later fork marks that backing COW without issuing UNMAP
+for a nonexistent native leaf; subsequent faults retain the same isolation.
+This private COW is implemented in Alpha/Alter without a Kernel/IPC-fastpath change.
+Alpha's reusable page-table capabilities use two-level Nodes. Leaf Nodes are
+added on demand, so a live desktop and fork child are not limited to one
+1,024-slot Node. Released tables retain their existing per-address-space
+ownership and reuse rules; growing metadata never revokes a live table.
 Linux shared-VM tasks use the same priority4 as ordinary Linux tasks and fork
 children. The former priority20 let a syscall-free child starve its priority4
 parent on a single CPU; the running-peer regression covers this case.

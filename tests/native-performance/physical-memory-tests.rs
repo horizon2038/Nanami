@@ -1802,19 +1802,17 @@ fn page_tables_reuse_backing_pages_and_slots_across_process_exit_and_exec() {
 }
 
 #[test]
-fn exhausted_page_table_pool_recovers_without_reclaiming_live_tables() {
+fn page_table_pool_grows_past_one_leaf_without_reclaiming_live_tables() {
     let (mut memory, _) = boot(33, true);
     memory
         .ensure_page_tables(1, 0, &mut PageTableVm::default())
         .unwrap();
     let mut vm = PageTableVm::default();
-    for region in 0..1018 {
+    for region in 0..2050 {
         memory.ensure_page_tables(2, region << 21, &mut vm).unwrap();
     }
-    assert_eq!(
-        memory.ensure_page_tables(2, 1018 << 21, &mut vm),
-        Err(CapabilityError::InvalidArgument)
-    );
+    assert!(vm.slots.len() > 2 * 1024);
+    let cursor = FAKE.with_borrow(|fake| fake.caps[&memory.kernel_object_generic()].cursor);
     destroy_test_address_space(&mut memory, 2).unwrap();
     memory
         .ensure_page_tables(3, 0, &mut PageTableVm::default())
@@ -1822,6 +1820,19 @@ fn exhausted_page_table_pool_recovers_without_reclaiming_live_tables() {
     memory
         .ensure_page_tables(1, 0, &mut PageTableVm::default())
         .unwrap();
+    assert_eq!(FAKE.with_borrow(|fake| fake.caps[&memory.kernel_object_generic()].cursor), cursor);
+}
+
+#[test]
+fn page_table_pool_retries_a_partially_created_node_pair() {
+    for skip in [0, 1] {
+        let (mut memory, _) = boot(33, true);
+        let mut vm = PageTableVm::default();
+        FAKE.with_borrow_mut(|fake| fake.fail_kind = Some((CapabilityType::Node, skip)));
+        assert_eq!(memory.ensure_page_tables(500, 0x2000_0000, &mut vm), Err(CapabilityError::Fatal));
+        memory.ensure_page_tables(500, 0x2000_0000, &mut vm).unwrap();
+        destroy_test_address_space(&mut memory, 500).unwrap();
+    }
 }
 
 #[test]

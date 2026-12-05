@@ -439,7 +439,7 @@ impl MemoryManager {
         self.unmap_private_large_frame(first)?;
         if let Some(slot) = mapping.table {
             arch::address_space::unmap(mapping.space,
-                make_child_slot_descriptor(self.page_tables.node_descriptor(), PAGE_TABLE_POOL_RADIX, slot), mapping.base)?;
+                self.page_tables.table_descriptor(slot), mapping.base)?;
         }
         if !record.huge || record.failed {
             for index in 0..2 { self.clear_private_large_alias(index)?; }

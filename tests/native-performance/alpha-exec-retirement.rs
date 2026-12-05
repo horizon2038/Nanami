@@ -68,7 +68,7 @@ mod arch {
             kernel(Call::RemoveAs, |_| {})
         }
         pub fn revoke(node: usize, slot: usize) -> CapabilityResult {
-            if node == TABLE_GENERICS {
+            if node == make_child_slot_descriptor(TABLE_GENERICS, PAGE_TABLE_POOL_RADIX, 0) {
                 return kernel(Call::Table(slot), |calls| {
                     assert!(!calls.old_as_reachable, "table retired while PCB still holds old AS");
                     calls.tables.remove(&slot);
@@ -92,9 +92,9 @@ mod arch {
             }
             // The other conversions set up actual PageTables pool ownership.
             if matches!(kind, CapabilityType::PageTable) {
-                assert_eq!(node, TABLE_NODE);
+                assert_eq!(node, make_child_slot_descriptor(TABLE_NODE, PAGE_TABLE_POOL_RADIX, 0));
                 CALLS.with_borrow_mut(|calls| { calls.tables.insert(slot); });
-            } else { assert!(matches!(kind, CapabilityType::Generic)); }
+            } else { assert!(matches!(kind, CapabilityType::Generic | CapabilityType::Node)); }
             Ok(())
         }
     }

@@ -78,7 +78,7 @@ pub(super) fn handle_tcp_send_request(
     }
 
     while remaining > 0 {
-        let chunk = min(remaining, TCP_PAYLOAD_MAX);
+        let chunk = min(remaining, runtime.tcp_connections[connection_index].peer_mss as usize);
         let mut seg_flags = flags;
         if remaining > chunk {
             seg_flags &= !TCP_FLAG_FIN;

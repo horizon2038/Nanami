@@ -7,6 +7,7 @@ pub(crate) fn tcp_reset(runtime: &mut NetRuntime, connection_index: usize) {
             .remove(connection_index, &runtime.tcp_connections[connection_index]);
         runtime.tcp_rx.reset(connection_index);
         runtime.tcp_ack.reset(connection_index);
+        runtime.tcp_tx.borrow_mut().reset(connection_index);
         runtime.tcp_connections[connection_index] = TcpConnection::EMPTY;
     }
 }
@@ -129,6 +130,14 @@ pub(crate) fn process_tcp(
         return false;
     }
     let flags = frame[tcp_base + 13];
+    let peer_mss = if flags & TCP_FLAG_SYN != 0 {
+        let Some(mss) = parse_mss(&frame[tcp_base + TCP_HDR_LEN..tcp_base + data_offset]) else {
+            return false;
+        };
+        mss
+    } else {
+        TCP_DEFAULT_MSS
+    };
     let payload = &frame[tcp_base + data_offset..ip_end];
     let payload_len = payload.len() as u32;
 
@@ -180,9 +189,10 @@ pub(crate) fn process_tcp(
             snd_nxt: iss.wrapping_add(1),
             snd_una: iss,
             rcv_nxt: seq.wrapping_add(1),
+            peer_mss,
         };
         let conn = runtime.tcp_connections[connection_index];
-        let _ = emit_tcp_segment(
+        let result = emit_tcp_segment(
             runtime,
             src_mac,
             src_ip,
@@ -194,6 +204,10 @@ pub(crate) fn process_tcp(
             runtime.tcp_rx.window(connection_index),
             &[],
         );
+        if result.is_err() {
+            tcp_reset(runtime, connection_index);
+            return false;
+        }
         stats.tcp_tx = stats.tcp_tx.wrapping_add(1);
         return false;
     }
@@ -207,6 +221,13 @@ pub(crate) fn process_tcp(
         return true;
     }
 
+    let conn = runtime.tcp_connections[connection_index];
+    let tx_progress = flags & TCP_FLAG_ACK != 0
+        && ack_num.wrapping_sub(conn.snd_una) <= conn.snd_nxt.wrapping_sub(conn.snd_una)
+        && runtime
+            .tcp_tx
+            .borrow_mut()
+            .acknowledge(connection_index, ack_num);
     let previous_state = runtime.tcp_connections[connection_index].state;
     let previous_rcv_nxt = runtime.tcp_connections[connection_index].rcv_nxt;
     match previous_state {
@@ -219,6 +240,7 @@ pub(crate) fn process_tcp(
                 conn.snd_una = ack_num;
                 conn.rcv_nxt = seq.wrapping_add(1);
                 conn.state = TCP_STATE_ESTABLISHED;
+                conn.peer_mss = peer_mss;
                 emit_ack(runtime, stats, connection_index, src_mac);
             }
         }
@@ -304,8 +326,98 @@ pub(crate) fn process_tcp(
         }
     }
     let conn = &runtime.tcp_connections[connection_index];
-    // ACK-only progress does not change the public readiness contract: writes
-    // are already ready in ESTABLISHED/CLOSE_WAIT. Wake for data, EOF, connect,
-    // reset and other state changes, not every NIC frame.
-    !conn.active || conn.state != previous_state || conn.rcv_nxt != previous_rcv_nxt
+    // ACKs wake writers only when they release exhausted retry storage.
+    // Otherwise wake for data, EOF and state changes, not every NIC frame.
+    !conn.active || conn.state != previous_state || conn.rcv_nxt != previous_rcv_nxt || tx_progress
+}
+
+fn parse_mss(mut options: &[u8]) -> Option<u16> {
+    let mut mss = TCP_DEFAULT_MSS;
+    while let Some(&kind) = options.first() {
+        match kind {
+            0 => break,
+            1 => options = &options[1..],
+            _ => {
+                let length = *options.get(1)? as usize;
+                if length < 2 || length > options.len() {
+                    return None;
+                }
+                if kind == 2 {
+                    if length != 4 {
+                        return None;
+                    }
+                    mss = u16::from_be_bytes([options[2], options[3]]);
+                    if mss == 0 {
+                        return None;
+                    }
+                    mss = mss.min(TCP_PAYLOAD_MAX as u16);
+                }
+                options = &options[length..];
+            }
+        }
+    }
+    Some(mss)
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn mss_defaults_limits_and_malformed_options_are_explicit() {
+        assert_eq!(parse_mss(&[]), Some(TCP_DEFAULT_MSS));
+        assert_eq!(parse_mss(&[1, 2, 4, 2, 0, 0]), Some(512));
+        assert_eq!(parse_mss(&[2, 4, 0xff, 0xff]), Some(TCP_PAYLOAD_MAX as u16));
+        for bytes in [&[2][..], &[2, 0], &[2, 3, 1], &[2, 4, 0, 0], &[8, 9, 1]] {
+            assert_eq!(parse_mss(bytes), None);
+        }
+        assert_eq!(parse_mss(&[0, 2]), Some(TCP_DEFAULT_MSS));
+    }
+}
+
+pub(super) fn retry_transmissions(runtime: &mut NetRuntime, stats: &mut NetStats, now: u64) {
+    runtime.backend_tx.begin();
+    let failed = runtime
+        .tcp_tx
+        .borrow_mut()
+        .retry(now, |index, seq, flags, data| {
+            let conn = runtime.tcp_connections[index];
+            let Some(mac) = arp_lookup(runtime, next_hop_ip(runtime, conn.peer_ip)) else {
+                let _ = emit_arp_request(runtime, next_hop_ip(runtime, conn.peer_ip));
+                return false;
+            };
+            let sent = tcp_wire::emit_tcp_segment_untracked(
+                runtime,
+                mac,
+                conn.peer_ip,
+                conn.local_port,
+                conn.peer_port,
+                seq,
+                conn.rcv_nxt,
+                flags,
+                runtime.tcp_rx.window(index),
+                data,
+            )
+            .is_ok();
+            if sent {
+                stats.tcp_tx = stats.tcp_tx.wrapping_add(1);
+            }
+            sent
+        });
+    runtime.backend_tx.finish(&mut backend_tx::Device(
+        runtime.net_device_port,
+        runtime.backend_async,
+        runtime.backend_shm_local,
+    ));
+    for (word, bits) in failed.into_iter().enumerate() {
+        let mut pending = bits;
+        while pending != 0 {
+            let index = word * 64 + pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            tcp_reset(runtime, index);
+        }
+    }
+    if failed.iter().any(|bits| *bits != 0) {
+        notify_client_sessions(runtime);
+    }
 }

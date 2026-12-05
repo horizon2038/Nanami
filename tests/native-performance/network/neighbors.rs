@@ -34,6 +34,7 @@ const TCP_STATE_CLOSE_WAIT: u8 = 5;
 const TCP_STATE_LAST_ACK: u8 = 6;
 #[derive(Clone, Copy)]
 struct TcpConnection {
+    peer_mss: u16,
     peer_ip: [u8; 4],
     local_port: u16,
     peer_port: u16,
@@ -187,6 +188,7 @@ fn setup() -> (Vec<u8>, NetRuntime) {
             shm_size: buffer.len(),
         },
         tcp_connections: [TcpConnection {
+            peer_mss: TCP_PAYLOAD_MAX as u16,
             peer_ip: [192, 168, 1, 22],
             local_port: 80,
             peer_port: 1234,

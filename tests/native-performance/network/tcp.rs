@@ -11,6 +11,8 @@ use state::*;
 #[path = "../../../nanami/servers/apps/net-server/src/app/tcp_rx.rs"]
 mod rx;
 use rx::{TcpRxBuffer, TcpRxQueue};
+#[path = "../../../nanami/servers/apps/net-server/src/app/tcp_tx.rs"]
+mod tcp_tx;
 #[path = "../../../nanami/servers/apps/net-server/src/app/tcp_wire.rs"]
 mod tcp_wire;
 use tcp_wire::emit_tcp_segment;
@@ -68,6 +70,7 @@ struct NetRuntime {
     mac: [u8; 6],
     ip: [u8; 4],
     tcp_connections: [TcpConnection; TCP_MAX_CONNECTIONS],
+    tcp_tx: RefCell<tcp_tx::Queue>,
     tcp_index: TcpIndex,
     tcp_ack: tcp_ack::Pending,
     tcp_rx: TcpRxQueue,
@@ -76,6 +79,21 @@ struct NetRuntime {
     session: Session,
     tx: std::cell::UnsafeCell<[u8; 2048]>,
     emitted: RefCell<Vec<Vec<u8>>>,
+    notifications: std::cell::Cell<usize>,
+    _storage: BufferStorage,
+}
+// Release fixture buffers after the queues that borrow them have been dropped.
+struct BufferStorage(
+    *mut [TcpRxBuffer; TCP_MAX_CONNECTIONS],
+    *mut [tcp_tx::Segment; tcp_tx::CAPACITY],
+);
+impl Drop for BufferStorage {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.0));
+            drop(Box::from_raw(self.1));
+        }
+    }
 }
 #[derive(Default)]
 struct NetStats {
@@ -116,6 +134,9 @@ fn emit_frame(runtime: &NetRuntime, len: usize) -> Result<Word, RequestError> {
     let frame = unsafe { std::slice::from_raw_parts(runtime.tx.get().cast::<u8>(), len) };
     runtime.emitted.borrow_mut().push(frame.to_vec());
     Ok(len)
+}
+fn notify_client_sessions(runtime: &NetRuntime) {
+    runtime.notifications.set(runtime.notifications.get() + 1);
 }
 fn session_for(runtime: &NetRuntime, owner: Word) -> Option<Session> {
     (owner == runtime.session.caller_id).then_some(runtime.session)
@@ -237,6 +258,11 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
     let buffers: Box<[TcpRxBuffer]> = (0..TCP_MAX_CONNECTIONS)
         .map(|_| TcpRxBuffer::EMPTY)
         .collect();
+    let tx: Box<[tcp_tx::Segment]> = (0..tcp_tx::CAPACITY)
+        .map(|_| tcp_tx::Segment::EMPTY)
+        .collect();
+    let buffers = Box::into_raw(buffers.try_into().ok().unwrap());
+    let tx = Box::into_raw(tx.try_into().ok().unwrap());
     let runtime = NetRuntime {
         backend_tx: NoTx,
         backend_async: None,
@@ -245,15 +271,12 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
         mac: [4; 6],
         ip: [10, 0, 2, 15],
         tcp_connections: [TcpConnection::EMPTY; TCP_MAX_CONNECTIONS],
+        tcp_tx: RefCell::new(tcp_tx::Queue::new(unsafe { &mut *tx })),
         tcp_index: TcpIndex::EMPTY,
         tcp_ack: tcp_ack::Pending::new(false),
         udp_rx: UdpRxQueue::default(),
         icmp_rx: IcmpRxQueue::default(),
-        tcp_rx: TcpRxQueue::new(
-            Box::leak(buffers)
-                .try_into()
-                .unwrap_or_else(|_| unreachable!()),
-        ),
+        tcp_rx: TcpRxQueue::new(unsafe { &mut *buffers }),
         session: Session {
             caller_id: 1,
             shm_local: shm.as_mut_ptr() as Word,
@@ -261,6 +284,8 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
         },
         tx: std::cell::UnsafeCell::new([0; 2048]),
         emitted: RefCell::default(),
+        notifications: std::cell::Cell::new(0),
+        _storage: BufferStorage(buffers, tx),
     };
     (shm, runtime, NetStats::default())
 }
@@ -325,7 +350,8 @@ fn packet(
     flags: u8,
     data: &[u8],
 ) -> bool {
-    let mut frame = vec![0; ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN + data.len()];
+    let header = TCP_HDR_LEN + if flags & TCP_FLAG_SYN != 0 { 4 } else { 0 };
+    let mut frame = vec![0; ETH_HDR_LEN + IPV4_HDR_LEN + header + data.len()];
     frame[6..12].copy_from_slice(&[2; 6]);
     let tcp = &mut frame[ETH_HDR_LEN + IPV4_HDR_LEN..];
     write_u16_be(&mut tcp[..2], port);
@@ -334,7 +360,11 @@ fn packet(
     write_u32_be(&mut tcp[8..12], ack);
     tcp[12] = 0x50;
     tcp[13] = flags;
-    tcp[TCP_HDR_LEN..].copy_from_slice(data);
+    if header != TCP_HDR_LEN {
+        tcp[TCP_HDR_LEN..header].copy_from_slice(&[2, 4, 5, 180]);
+    }
+    tcp[12] = (header as u8 / 4) << 4;
+    tcp[header..].copy_from_slice(data);
     tcp::process_tcp(runtime, stats, &frame, IPV4_HDR_LEN, PEER_IP, frame.len())
 }
 fn connect(runtime: &mut NetRuntime, stats: &mut NetStats, index: usize, seq: u32) -> u32 {
@@ -352,6 +382,258 @@ fn connect(runtime: &mut NetRuntime, stats: &mut NetStats, index: usize, seq: u3
     packet(runtime, stats, port, seq, ack, TCP_FLAG_ACK, b"");
     assert_eq!(runtime.tcp_connections[index].state, TCP_STATE_ESTABLISHED);
     ack
+}
+
+#[test]
+fn lost_syn_ack_is_retried_with_mss_and_valid_checksums() {
+    let (_shm, mut runtime, mut stats) = setup();
+    packet(&mut runtime, &mut stats, 1000, 99, 0, TCP_FLAG_SYN, b"");
+    let expected = runtime.emitted.borrow()[0].clone();
+    let tcp_base = ETH_HDR_LEN + IPV4_HDR_LEN;
+    assert_eq!(expected[tcp_base + 12], 0x60);
+    assert_eq!(&expected[tcp_base + TCP_HDR_LEN..], &[2, 4, 5, 180]);
+    assert_eq!(checksum16(&expected[ETH_HDR_LEN..tcp_base], 0), 0);
+    let pseudo_sum = expected[ETH_HDR_LEN + 12..tcp_base]
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]) as u32)
+        .sum::<u32>()
+        + 6
+        + (expected.len() - tcp_base) as u32;
+    assert_eq!(checksum16(&expected[tcp_base..], pseudo_sum), 0);
+    runtime.emitted.borrow_mut().clear();
+    tcp::retry_transmissions(&mut runtime, &mut stats, 1000);
+    assert_eq!(runtime.emitted.borrow().as_slice(), &[expected]);
+    let ack = runtime.tcp_connections[0].snd_nxt;
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"");
+    runtime.emitted.borrow_mut().clear();
+    tcp::retry_transmissions(&mut runtime, &mut stats, 100_000);
+    assert!(runtime.emitted.borrow().is_empty());
+    assert_eq!(runtime.tcp_connections[0].state, TCP_STATE_ESTABLISHED);
+}
+
+#[test]
+fn failed_syn_ack_admission_rolls_back_the_unpublished_connection() {
+    let (_shm, mut runtime, mut stats) = setup();
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = Some(0));
+    packet(&mut runtime, &mut stats, 1000, 99, 0, TCP_FLAG_SYN, b"");
+    assert!(!runtime.tcp_connections[0].active);
+    assert!(runtime
+        .tcp_index
+        .find(&runtime.tcp_connections, PEER_IP, 1000, 80)
+        .is_none());
+    FAKE.with(|f| f.borrow_mut().segment_fail_after = None);
+    connect(&mut runtime, &mut stats, 0, 100);
+}
+
+#[test]
+fn retransmission_nic_backpressure_does_not_exhaust_the_wire_retry_budget() {
+    let (_shm, runtime, _) = setup();
+    let mut queue = runtime.tcp_tx.borrow_mut();
+    queue.send(0, 0, TCP_FLAG_SYN, b"", |_| Ok(1)).unwrap();
+    for now in (1000..=10_000).step_by(1000) {
+        assert!(queue
+            .retry(now, |_, _, _, _| false)
+            .iter()
+            .all(|bits| *bits == 0));
+    }
+    let mut emitted = false;
+    let failed = queue.retry(11_000, |_, seq, flags, data| {
+        assert_eq!((seq, flags, data), (0, TCP_FLAG_SYN, &b""[..]));
+        emitted = true;
+        true
+    });
+    assert!(emitted);
+    assert!(failed.iter().all(|bits| *bits == 0));
+}
+
+#[test]
+fn lost_data_retries_the_owned_bytes_and_ack_stops_the_timer() {
+    let (mut shm, mut runtime, mut stats) = setup();
+    let seq = connect(&mut runtime, &mut stats, 0, 100);
+    let id = runtime.tcp_connections[0].connection_id;
+    runtime.emitted.borrow_mut().clear();
+    shm[..5].copy_from_slice(b"hello");
+    let result = handle_tcp_send_request(
+        &mut runtime,
+        ipc::ServiceRequest {
+            identifier: 1,
+            arg0: 0,
+            arg1: 5,
+            arg2: TCP_FLAG_ACK as Word,
+            arg3: id,
+            ..Default::default()
+        },
+        &mut stats,
+    );
+    assert_eq!(result, (OS_RESPONSE_OK, 5, 0));
+    shm[..5].fill(b'x');
+    runtime.emitted.borrow_mut().clear(); // The wire loses the accepted segment.
+    tcp::retry_transmissions(&mut runtime, &mut stats, 999);
+    assert!(runtime.emitted.borrow().is_empty());
+    tcp::retry_transmissions(&mut runtime, &mut stats, 1000);
+    {
+        let frames = runtime.emitted.borrow();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            read_u32_be(&frames[0][ETH_HDR_LEN + IPV4_HDR_LEN + 4..]),
+            seq
+        );
+        assert_eq!(
+            &frames[0][ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN..],
+            b"hello"
+        );
+    }
+    packet(
+        &mut runtime,
+        &mut stats,
+        1000,
+        100,
+        seq.wrapping_add(5),
+        TCP_FLAG_ACK,
+        b"",
+    );
+    runtime.emitted.borrow_mut().clear();
+    tcp::retry_transmissions(&mut runtime, &mut stats, 100_000);
+    assert!(runtime.emitted.borrow().is_empty());
+}
+
+#[test]
+fn partial_ack_wraps_and_keeps_only_the_unacknowledged_fin() {
+    let (_shm, runtime, _) = setup();
+    let mut queue = runtime.tcp_tx.borrow_mut();
+    queue
+        .send(
+            0,
+            u32::MAX - 1,
+            TCP_FLAG_ACK | TCP_FLAG_FIN,
+            b"abcd",
+            |_| Ok(4),
+        )
+        .unwrap();
+    queue.acknowledge(0, 1);
+    queue.retry(1000, |index, seq, flags, data| {
+        assert_eq!(
+            (index, seq, flags, data),
+            (0, 1, TCP_FLAG_ACK | TCP_FLAG_FIN, &b"d"[..])
+        );
+        true
+    });
+    queue.acknowledge(0, 2);
+    queue.retry(2000, |_, seq, flags, data| {
+        assert_eq!(
+            (seq, flags, data),
+            (2, TCP_FLAG_ACK | TCP_FLAG_FIN, &b""[..])
+        );
+        true
+    });
+    queue.acknowledge(0, 3);
+    queue.retry(100_000, |_, _, _, _| panic!("ACKed FIN retransmitted"));
+}
+
+#[test]
+fn retransmit_capacity_and_failed_nic_admission_never_lose_owned_sequence_space() {
+    let (_shm, runtime, _) = setup();
+    let mut queue = runtime.tcp_tx.borrow_mut();
+    assert!(queue
+        .send(0, 0, TCP_FLAG_ACK, b"x", |_| Err(RequestError::Transport))
+        .is_err());
+    queue.retry(100_000, |_, _, _, _| panic!("failed send published"));
+    for seq in 0..tcp_tx::CAPACITY as u32 {
+        queue
+            .send(
+                seq as usize / tcp_tx::PER_CONNECTION,
+                seq % tcp_tx::PER_CONNECTION as u32,
+                TCP_FLAG_ACK,
+                b"x",
+                |_| Ok(1),
+            )
+            .unwrap();
+    }
+    assert!(!queue.writable(0));
+    assert!(matches!(
+        queue.send(0, tcp_tx::PER_CONNECTION as u32, TCP_FLAG_ACK, b"x", |_| {
+            panic!("emitted without retaining retry data")
+        }),
+        Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK))
+    ));
+    assert!(queue.acknowledge(0, 1));
+    assert!(queue.writable(0));
+    for index in 0..TCP_MAX_CONNECTIONS {
+        queue.reset(index);
+    }
+    for seq in 0..tcp_tx::CAPACITY as u32 {
+        queue
+            .send(
+                seq as usize / tcp_tx::PER_CONNECTION,
+                seq % tcp_tx::PER_CONNECTION as u32,
+                TCP_FLAG_ACK,
+                b"y",
+                |_| Ok(1),
+            )
+            .unwrap();
+    }
+    assert!(!queue.writable(0));
+}
+
+#[test]
+fn timed_out_connection_releases_retry_storage_and_wakes_its_owner() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let seq = connect(&mut runtime, &mut stats, 0, 100);
+    emit_tcp_segment(
+        &runtime,
+        [2; 6],
+        PEER_IP,
+        80,
+        1000,
+        seq,
+        100,
+        TCP_FLAG_ACK,
+        TCP_PAYLOAD_MAX as u16,
+        b"lost",
+    )
+    .unwrap();
+    for now in [1000, 3000, 7000, 15_000, 31_000, 47_000, 63_000] {
+        tcp::retry_transmissions(&mut runtime, &mut stats, now);
+    }
+    assert!(!runtime.tcp_connections[0].active);
+    assert_eq!(runtime.notifications.get(), 1);
+    runtime.emitted.borrow_mut().clear();
+    tcp::retry_transmissions(&mut runtime, &mut stats, 100_000);
+    assert!(runtime.emitted.borrow().is_empty());
+}
+
+#[test]
+fn peer_mss_limits_segmentation_instead_of_sending_oversized_tls_records() {
+    let (mut shm, mut runtime, mut stats) = setup();
+    let seq = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_connections[0].peer_mss = 512;
+    let id = runtime.tcp_connections[0].connection_id;
+    shm[..1300].fill(9);
+    runtime.emitted.borrow_mut().clear();
+    assert_eq!(
+        handle_tcp_send_request(
+            &mut runtime,
+            ipc::ServiceRequest {
+                identifier: 1,
+                arg0: 0,
+                arg1: 1300,
+                arg2: TCP_FLAG_ACK as Word,
+                arg3: id,
+                ..Default::default()
+            },
+            &mut stats
+        ),
+        (0, 1300, 0)
+    );
+    let frames = runtime.emitted.borrow();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.len() - ETH_HDR_LEN - IPV4_HDR_LEN - TCP_HDR_LEN)
+            .collect::<Vec<_>>(),
+        [512, 512, 276]
+    );
+    assert_eq!(runtime.tcp_connections[0].snd_nxt, seq.wrapping_add(1300));
 }
 fn receive(
     runtime: &mut NetRuntime,
@@ -406,10 +688,38 @@ fn simultaneous_gets_have_reserved_capacity_not_a_shared_32_packet_limit() {
 }
 
 #[test]
+fn a_packet_flight_is_buffered_and_one_rpc_reads_more_than_one_mss() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    assert_eq!(runtime.tcp_rx.window(0), TCP_RX_CAPACITY as u16);
+    for index in 0..TCP_RX_CAPACITY / TCP_PAYLOAD_MAX {
+        packet(
+            &mut runtime,
+            &mut stats,
+            1000,
+            100 + (index * TCP_PAYLOAD_MAX) as u32,
+            ack,
+            TCP_FLAG_ACK,
+            &[index as u8; TCP_PAYLOAD_MAX],
+        );
+    }
+    assert_eq!(runtime.tcp_rx.window(0), 0);
+    assert_eq!(runtime.tcp_rx.count, 1);
+    assert_eq!(
+        receive(&mut runtime, &mut stats, 1, 3000),
+        (OS_RESPONSE_OK, 3000, 1)
+    );
+    assert_eq!(&shm[128..1588], &[0; TCP_PAYLOAD_MAX]);
+    assert_eq!(&shm[1588..3048], &[1; TCP_PAYLOAD_MAX]);
+    assert_eq!(&shm[3048..3128], &[2; 80]);
+    assert_eq!(ack_window(&runtime), (100 + TCP_RX_CAPACITY as u32, 3000));
+}
+
+#[test]
 fn full_window_does_not_ack_and_drop_and_read_sends_window_update() {
     let (shm, mut runtime, mut stats) = setup();
     let ack = connect(&mut runtime, &mut stats, 0, 100);
-    let data = vec![b'x'; TCP_PAYLOAD_MAX];
+    let data = vec![b'x'; TCP_RX_CAPACITY];
     packet(
         &mut runtime,
         &mut stats,
@@ -432,11 +742,11 @@ fn full_window_does_not_ack_and_drop_and_read_sends_window_update() {
     );
     assert_eq!(ack_window(&runtime), (end, 0));
     assert_eq!(
-        receive(&mut runtime, &mut stats, 1, 1400),
-        (OS_RESPONSE_OK, 1400, 1)
+        receive(&mut runtime, &mut stats, 1, 1460),
+        (OS_RESPONSE_OK, 1460, 1)
     );
-    assert_eq!(&shm[128..1528], &data[..1400]);
-    assert_eq!(ack_window(&runtime), (end, 1400));
+    assert_eq!(&shm[128..1588], &data[..1460]);
+    assert_eq!(ack_window(&runtime), (end, 1460));
     packet(
         &mut runtime,
         &mut stats,
@@ -446,12 +756,16 @@ fn full_window_does_not_ack_and_drop_and_read_sends_window_update() {
         TCP_FLAG_ACK,
         b"next",
     );
-    assert_eq!(
-        receive(&mut runtime, &mut stats, 1, 1400),
-        (OS_RESPONSE_OK, 64, 1)
-    );
-    assert_eq!(&shm[128..188], &data[1400..]);
-    assert_eq!(&shm[188..192], b"next");
+    let mut received = Vec::new();
+    loop {
+        let len = receive(&mut runtime, &mut stats, 1, 1400).1;
+        if len == 0 {
+            break;
+        }
+        received.extend_from_slice(&shm[128..128 + len]);
+    }
+    assert_eq!(&received[..TCP_RX_CAPACITY - 1460], &data[1460..]);
+    assert_eq!(&received[TCP_RX_CAPACITY - 1460..], b"next");
 }
 
 #[test]
@@ -465,32 +779,35 @@ fn small_reads_do_not_shrink_or_prematurely_open_the_advertised_right_edge() {
         100,
         ack,
         TCP_FLAG_ACK,
-        &[0; TCP_PAYLOAD_MAX],
+        &vec![0; TCP_RX_CAPACITY],
     );
     let sent = runtime.emitted.borrow().len();
-    for _ in 0..7 {
+    for _ in 0..14 {
         assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 100);
     }
     assert_eq!(runtime.emitted.borrow().len(), sent);
     assert_eq!(runtime.tcp_rx.window(0), 0);
     receive(&mut runtime, &mut stats, 1, 100);
-    assert_eq!(ack_window(&runtime), (1560, 800));
+    let end = 100 + TCP_RX_CAPACITY as u32;
+    assert_eq!(ack_window(&runtime), (end, 1500));
     packet(
         &mut runtime,
         &mut stats,
         1000,
-        1559,
+        end - 1,
         ack,
         TCP_FLAG_ACK,
         b"x",
     );
-    assert_eq!(ack_window(&runtime), (1560, 800));
+    assert_eq!(ack_window(&runtime), (end, 1500));
 }
 
 #[test]
 fn partial_window_acceptance_retries_only_the_tail_before_fin() {
     let (shm, mut runtime, mut stats) = setup();
     let ack = connect(&mut runtime, &mut stats, 0, 100);
+    let prefix = TCP_RX_CAPACITY - 160;
+    let tail_seq = 100 + prefix as u32;
     packet(
         &mut runtime,
         &mut stats,
@@ -498,32 +815,38 @@ fn partial_window_acceptance_retries_only_the_tail_before_fin() {
         100,
         ack,
         TCP_FLAG_ACK,
-        &[b'a'; 1300],
+        &vec![b'a'; prefix],
     );
     packet(
         &mut runtime,
         &mut stats,
         1000,
-        1400,
+        tail_seq,
         ack,
         TCP_FLAG_ACK | TCP_FLAG_FIN,
         &[b'b'; 300],
     );
-    assert_eq!(ack_window(&runtime), (1560, 0));
+    assert_eq!(ack_window(&runtime), (100 + TCP_RX_CAPACITY as u32, 0));
     assert!(!runtime.tcp_connections[0].eof_pending);
-    assert_eq!(receive(&mut runtime, &mut stats, 1, 1460).1, 1460);
-    assert_eq!(&shm[128..1428], &[b'a'; 1300]);
-    assert_eq!(&shm[1428..1588], &[b'b'; 160]);
+    let mut bytes = vec![0; TCP_RX_CAPACITY];
+    assert_eq!(
+        runtime
+            .tcp_rx
+            .read_for(&runtime.tcp_connections, 1, 1, &mut bytes),
+        Some((0, TCP_RX_CAPACITY, true))
+    );
+    assert_eq!(&bytes[..prefix], &vec![b'a'; prefix]);
+    assert_eq!(&bytes[prefix..], &[b'b'; 160]);
     packet(
         &mut runtime,
         &mut stats,
         1000,
-        1400,
+        tail_seq,
         ack,
         TCP_FLAG_ACK | TCP_FLAG_FIN,
         &[b'b'; 300],
     );
-    assert_eq!(ack_window(&runtime).0, 1701);
+    assert_eq!(ack_window(&runtime).0, tail_seq + 301);
     assert_eq!(receive(&mut runtime, &mut stats, 1, 1460).1, 140);
     assert_eq!(&shm[128..268], &[b'b'; 140]);
     assert_eq!(
@@ -1219,7 +1542,7 @@ fn every_second_segment_duplicates_holes_fin_and_zero_window_are_acked_immediate
         100,
         ack,
         TCP_FLAG_ACK,
-        &vec![1; TCP_PAYLOAD_MAX],
+        &vec![1; TCP_RX_CAPACITY],
     );
     assert_eq!(runtime.emitted.borrow().len(), 1);
     tcp_ack::flush(&mut runtime, &mut stats);
@@ -1336,7 +1659,7 @@ fn reset_removes_only_that_connections_ready_index_before_reuse() {
     }
     tcp::tcp_reset(&mut runtime, 1);
     assert_eq!(runtime.tcp_rx.count, 3);
-    assert_eq!(runtime.tcp_rx.window(1), TCP_PAYLOAD_MAX as u16);
+    assert_eq!(runtime.tcp_rx.window(1), TCP_RX_CAPACITY as u16);
     for index in [0, 2, 3] {
         assert_eq!(
             receive(&mut runtime, &mut stats, 0, 10),
@@ -1358,7 +1681,7 @@ fn slow_reader_cannot_exhaust_another_connections_receive_credit() {
             100,
             ack,
             TCP_FLAG_ACK,
-            &[0; TCP_PAYLOAD_MAX],
+            &vec![0; TCP_RX_CAPACITY],
         );
     }
     assert_eq!(
@@ -1366,8 +1689,8 @@ fn slow_reader_cannot_exhaust_another_connections_receive_credit() {
         (OS_RESPONSE_OK, 1460, 2)
     );
     assert_eq!(runtime.tcp_rx.window(0), 0);
-    assert_eq!(runtime.tcp_rx.window(1), TCP_PAYLOAD_MAX as u16);
-    assert_eq!(runtime.tcp_rx.count, 1);
+    assert_eq!(runtime.tcp_rx.window(1), 1460);
+    assert_eq!(runtime.tcp_rx.count, 2);
 }
 
 #[test]

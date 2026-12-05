@@ -170,4 +170,40 @@ Host and QEMU regression commands are documented in
 measurement of the physical I219/I211 system; repeat the same request count,
 concurrency and keep-alive policy on that system to compare the reported
 approximately 50 rps. The existing stack's outgoing TCP retransmission and
-congestion-control limitations are not resolved by these changes.
+congestion-control limitations are not resolved by the throughput changes alone.
+
+## TCP loss recovery
+
+Each connection has 46,720 bytes of reserved receive capacity (32 local-MSS
+segments), rather than a single 1,460-byte window. The receive RPC can drain
+multiple segments into the caller's requested SHM range, bounded by that
+capacity and the existing 16-bit metadata length. One slow reader cannot
+consume another connection's advertised credit. Reads reopen the window after
+an additional min(MSS, half the buffer) bytes become free; smaller reads never shrink the
+already advertised right edge. The bounded static RX pool is about 46 MiB
+for 1,024 connection records, including bookkeeping. A larger window removes
+the one-packet-per-RTT limit, but is not a measured guarantee of Internet speed.
+
+TCP retains unacknowledged SYN, data and FIN independently of NIC completion.
+A fixed pool holds 2,048 segments, with a maximum of 32 per connection; normal
+queue insertion is O(1). The server copies accepted bytes before transmission,
+so later writes to a client's shared buffer cannot change a retransmission.
+Exhausted storage returns ordinary write backpressure; an ACK that restores
+capacity wakes blocked clients. Partial cumulative ACKs trim the retained
+prefix, including when sequence numbers wrap or only FIN remains outstanding.
+
+The existing service-maintenance timer checks actual monotonic deadlines.
+The oldest outstanding segment is retried after 1 second, with exponential
+backoff capped at 16 seconds. Six unanswered retransmissions close the
+connection and release its storage. NIC admission failures do not consume
+the retry budget or advance sequence space. SYN advertises the local MSS;
+the peer's MSS limits outgoing segments, with the IPv4 default of 536 bytes
+when no MSS option is present. This is not a complete congestion-control,
+SACK, out-of-order buffering or path-MTU implementation.
+
+A QEMU test drops one outgoing APT TLS packet and requires both an identical
+TCP retransmission and a successful HTTPS `apt update`. Before loss recovery,
+the same condition produces APT's `Could not wait for server fd - select
+(11: Resource temporarily unavailable)` error. That message can report a
+socket's earlier `EAGAIN` after a select timeout; it does not by itself prove
+that select returned `EAGAIN`. See the [Debian desktop check](../../thirdparty/debian/README.md).

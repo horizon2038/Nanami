@@ -51,7 +51,9 @@ pub(super) fn handle_readiness_request(
                         NET_READY_READ
                     } else {
                         0
-                    }) | (if matches!(conn.state, TCP_STATE_ESTABLISHED | TCP_STATE_CLOSE_WAIT) {
+                    }) | (if matches!(conn.state, TCP_STATE_ESTABLISHED | TCP_STATE_CLOSE_WAIT)
+                        && runtime.tcp_tx.borrow().writable(index)
+                    {
                         NET_READY_WRITE
                     } else {
                         0

@@ -62,6 +62,8 @@ mod tcp_send;
 mod tcp_state;
 #[path = "app/tcp_wire.rs"]
 mod tcp_wire;
+#[path = "app/tcp_tx.rs"]
+mod tcp_tx;
 #[path = "app/udp.rs"]
 mod udp;
 #[path = "app/util.rs"]
@@ -112,6 +114,8 @@ const UDP_RX_META_LEN: usize = 16;
 // The service loop is the sole owner; keep packet storage off the user stack.
 static mut TCP_RX_BUFFERS: [TcpRxBuffer; TCP_MAX_CONNECTIONS] =
     [const { TcpRxBuffer::EMPTY }; TCP_MAX_CONNECTIONS];
+static mut TCP_TX_BUFFERS: [tcp_tx::Segment; tcp_tx::CAPACITY] =
+    [const { tcp_tx::Segment::EMPTY }; tcp_tx::CAPACITY];
 const UDP_RX_QUEUE_CAP: usize = 8;
 const ICMP_PAYLOAD_MAX: usize = 1480;
 const ICMP_RX_META_LEN: usize = 8;
@@ -459,6 +463,7 @@ struct NetRuntime {
     backend_rx_batch: bool,
     backend_async: Option<backend_async::Backend>,
     backend_tx: backend_tx::Queue,
+    connect_tx_blocked: bool,
     mac: [u8; 6],
     ip: [u8; 4],
     subnet_mask: [u8; 4],
@@ -466,6 +471,8 @@ struct NetRuntime {
     dns_ip: [u8; 4],
     arp: ArpCache,
     tcp_connections: [TcpConnection; TCP_MAX_CONNECTIONS],
+    tcp_tx: core::cell::RefCell<tcp_tx::Queue>,
+    clock_reader: nanami_client::timer::MonotonicReader,
     tcp_index: TcpIndex,
     tcp_ack: tcp_ack::Pending,
     sessions: [ClientSession; CLIENT_SESSION_MAX],
@@ -777,6 +784,7 @@ fn handle_tcp_connect_request(
         snd_nxt: iss.wrapping_add(1),
         snd_una: iss,
         rcv_nxt: 0,
+        peer_mss: TCP_DEFAULT_MSS,
     };
     match emit_tcp_segment(
         runtime,
@@ -796,6 +804,9 @@ fn handle_tcp_connect_request(
         }
         Err(error) => {
             tcp::tcp_reset(runtime, index);
+            if matches!(error, RequestError::Status(nanami_client::net::NET_SERVICE_RESPONSE_WOULD_BLOCK)) {
+                runtime.connect_tx_blocked = true;
+            }
             (map_request_error_to_status(error), 0, 0)
         }
     }
@@ -1409,6 +1420,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             timer_port.is_some()
                 && backend_features & nanami_client::net::NET_DEVICE_FEATURE_SEND_BATCH != 0,
         ),
+        connect_tx_blocked: false,
         mac,
         ip: [0; 4],
         subnet_mask: [0; 4],
@@ -1416,6 +1428,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         dns_ip: [0; 4],
         arp: ArpCache::EMPTY,
         tcp_connections: [TcpConnection::EMPTY; TCP_MAX_CONNECTIONS],
+        tcp_tx: core::cell::RefCell::new(tcp_tx::Queue::new(unsafe {
+            &mut *core::ptr::addr_of_mut!(TCP_TX_BUFFERS)
+        })),
+        clock_reader: nanami_client::timer::MonotonicReader::new(),
         tcp_index: TcpIndex::EMPTY,
         tcp_ack: tcp_ack::Pending::new(timer_port.is_some()),
         sessions: [ClientSession::EMPTY; CLIENT_SESSION_MAX],
@@ -1524,8 +1540,24 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 if network_progress {
                     let _ = pump_backend(&mut runtime, &mut stats);
                 }
+                if identifier & nanami_client::net::NET_NOTIFICATION_RX != 0
+                    && runtime.connect_tx_blocked
+                {
+                    // A rejected SYN is not queued for retransmission. Device
+                    // TX credit must wake its caller even without an RX packet.
+                    runtime.connect_tx_blocked = false;
+                    notify_client_sessions(&runtime);
+                }
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     tcp_ack::flush(&mut runtime, &mut stats);
+                    if let Some(port) = runtime.timer_port {
+                        if let Ok((ticks, hz)) = runtime.clock_reader.sample(port) {
+                            if hz != 0 {
+                                let now = (ticks as u128 * 1000 / hz as u128).min(u64::MAX as u128) as u64;
+                                tcp::retry_transmissions(&mut runtime, &mut stats, now);
+                            }
+                        }
+                    }
                     configuration::maintenance(&mut runtime);
                 }
             }

@@ -12,7 +12,39 @@ pub(crate) fn emit_tcp_segment(
     window: u16,
     payload: &[u8],
 ) -> Result<Word, RequestError> {
-    let frame_len = ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN + payload.len();
+    if !payload.is_empty() || flags & (TCP_FLAG_SYN | TCP_FLAG_FIN) != 0 {
+        let index = runtime
+            .tcp_index
+            .find(&runtime.tcp_connections, dst_ip, dst_port, src_port)
+            .ok_or(RequestError::InvalidArgument)?;
+        return runtime
+            .tcp_tx
+            .borrow_mut()
+            .send(index, seq, flags, payload, |data| {
+                emit_tcp_segment_untracked(
+                    runtime, dst_mac, dst_ip, src_port, dst_port, seq, ack, flags, window, data,
+                )
+            });
+    }
+    emit_tcp_segment_untracked(
+        runtime, dst_mac, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
+    )
+}
+
+pub(super) fn emit_tcp_segment_untracked(
+    runtime: &NetRuntime,
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Result<Word, RequestError> {
+    let header_len = TCP_HDR_LEN + if flags & TCP_FLAG_SYN != 0 { 4 } else { 0 };
+    let frame_len = ETH_HDR_LEN + IPV4_HDR_LEN + header_len + payload.len();
     let tx_ptr = get_backend_shm_ptr(runtime, BACKEND_TX_OFFSET);
     unsafe {
         let frame = core::slice::from_raw_parts_mut(tx_ptr, frame_len);
@@ -25,7 +57,7 @@ pub(crate) fn emit_tcp_segment(
         ip[1] = 0;
         write_u16_be(
             &mut ip[2..4],
-            (IPV4_HDR_LEN + TCP_HDR_LEN + payload.len()) as u16,
+            (IPV4_HDR_LEN + header_len + payload.len()) as u16,
         );
         write_u16_be(&mut ip[4..6], 0);
         write_u16_be(&mut ip[6..8], 0x4000);
@@ -45,15 +77,23 @@ pub(crate) fn emit_tcp_segment(
             write_u16_be(&mut tcp[2..4], dst_port);
             write_u32_be(&mut tcp[4..8], seq);
             write_u32_be(&mut tcp[8..12], ack);
-            tcp[12] = (5u8 << 4) & 0xf0;
+            tcp[12] = (header_len as u8 / 4) << 4;
             tcp[13] = flags;
             write_u16_be(&mut tcp[14..16], window);
             write_u16_be(&mut tcp[16..18], 0);
             write_u16_be(&mut tcp[18..20], 0);
         }
 
+        if header_len != TCP_HDR_LEN {
+            frame[tcp_base + TCP_HDR_LEN..tcp_base + header_len].copy_from_slice(&[
+                2,
+                4,
+                (TCP_PAYLOAD_MAX >> 8) as u8,
+                TCP_PAYLOAD_MAX as u8,
+            ]);
+        }
         if !payload.is_empty() {
-            frame[tcp_base + TCP_HDR_LEN..].copy_from_slice(payload);
+            frame[tcp_base + header_len..].copy_from_slice(payload);
         }
 
         let mut pseudo_sum: u32 = 0;
@@ -62,7 +102,7 @@ pub(crate) fn emit_tcp_segment(
         pseudo_sum += (((dst_ip[0] as u16) << 8) | dst_ip[1] as u16) as u32;
         pseudo_sum += (((dst_ip[2] as u16) << 8) | dst_ip[3] as u16) as u32;
         pseudo_sum += 6u32;
-        pseudo_sum += (TCP_HDR_LEN + payload.len()) as u32;
+        pseudo_sum += (header_len + payload.len()) as u32;
         let tcp_csum = checksum16(&frame[tcp_base..], pseudo_sum);
         {
             let tcp = &mut frame[tcp_base..tcp_base + TCP_HDR_LEN];

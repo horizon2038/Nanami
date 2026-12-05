@@ -3,7 +3,7 @@ use super::*;
 // Each live connection owns the capacity it advertises. A slow reader must
 // not consume another connection's receive credit (or stop the NIC/ARP pump).
 pub(super) struct TcpRxBuffer {
-    data: [u8; TCP_PAYLOAD_MAX],
+    data: [u8; TCP_RX_CAPACITY],
     head: usize,
     len: usize,
     window: u16,
@@ -12,7 +12,7 @@ pub(super) struct TcpRxBuffer {
 
 impl TcpRxBuffer {
     pub(super) const EMPTY: Self = Self {
-        data: [0; TCP_PAYLOAD_MAX],
+        data: [0; TCP_RX_CAPACITY],
         head: 0,
         len: 0,
         window: 0,
@@ -30,7 +30,7 @@ pub(super) struct TcpRxQueue {
 impl TcpRxQueue {
     pub(super) fn new(buffers: &'static mut [TcpRxBuffer; TCP_MAX_CONNECTIONS]) -> Self {
         for buffer in buffers.iter_mut() {
-            buffer.window = TCP_PAYLOAD_MAX as u16;
+            buffer.window = TCP_RX_CAPACITY as u16;
         }
         Self {
             buffers,
@@ -61,8 +61,8 @@ impl TcpRxQueue {
             self.ready[(self.head + self.count) % TCP_MAX_CONNECTIONS] = index;
             self.count += 1;
         }
-        let tail = (buffer.head + buffer.len) % TCP_PAYLOAD_MAX;
-        let first = min(len, TCP_PAYLOAD_MAX - tail);
+        let tail = (buffer.head + buffer.len) % TCP_RX_CAPACITY;
+        let first = min(len, TCP_RX_CAPACITY - tail);
         buffer.data[tail..tail + first].copy_from_slice(&payload[..first]);
         buffer.data[..len - first].copy_from_slice(&payload[first..len]);
         buffer.len += len;
@@ -103,13 +103,13 @@ impl TcpRxQueue {
             let mut window_updated = false;
             if matches {
                 len = min(dst.len(), buffer.len);
-                let first = min(len, TCP_PAYLOAD_MAX - buffer.head);
+                let first = min(len, TCP_RX_CAPACITY - buffer.head);
                 dst[..first].copy_from_slice(&buffer.data[buffer.head..buffer.head + first]);
                 dst[first..len].copy_from_slice(&buffer.data[..len - first]);
-                buffer.head = (buffer.head + len) % TCP_PAYLOAD_MAX;
+                buffer.head = (buffer.head + len) % TCP_RX_CAPACITY;
                 buffer.len -= len;
-                let free = TCP_PAYLOAD_MAX - buffer.len;
-                if free - buffer.window as usize >= TCP_PAYLOAD_MAX / 2 {
+                let free = TCP_RX_CAPACITY - buffer.len;
+                if free - buffer.window as usize >= min(TCP_RX_CAPACITY / 2, TCP_PAYLOAD_MAX) {
                     buffer.window = free as u16;
                     window_updated = true;
                 }
@@ -146,11 +146,13 @@ impl TcpRxQueue {
         // Bytes outside len are never exposed, so no packet-sized clearing.
         buffer.head = 0;
         buffer.len = 0;
-        buffer.window = TCP_PAYLOAD_MAX as u16;
+        buffer.window = TCP_RX_CAPACITY as u16;
         buffer.eof = false;
     }
     pub(super) fn consume_channel_eof(&mut self, index: usize) {
-        if self.buffers[index].len == 0 && self.buffers[index].eof { self.reset(index); }
+        if self.buffers[index].len == 0 && self.buffers[index].eof {
+            self.reset(index);
+        }
     }
 }
 
@@ -164,7 +166,7 @@ pub(super) fn handle_tcp_recv_request(
     };
     let meta_offset = request.arg0;
     let payload_offset = request.arg1;
-    let max_len = min(request.arg2, TCP_PAYLOAD_MAX);
+    let max_len = min(request.arg2, TCP_RX_CAPACITY);
     if meta_offset > session.shm_size
         || TCP_RX_META_LEN > session.shm_size - meta_offset
         || payload_offset > session.shm_size

@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) const TCP_HDR_LEN: usize = 20;
 pub(super) const TCP_PAYLOAD_MAX: usize = 1460;
+// Keep a flight of packets in transit instead of stop-and-wait on one MSS.
+pub(super) const TCP_RX_CAPACITY: usize = 32 * TCP_PAYLOAD_MAX;
+const _: () = assert!(TCP_RX_CAPACITY <= u16::MAX as usize);
+pub(super) const TCP_DEFAULT_MSS: u16 = 536;
 pub(super) const TCP_RX_META_LEN: usize = 12;
 pub(super) const TCP_MAX_CONNECTIONS: usize = 1024;
 pub(super) const TCP_STATE_CLOSED: u8 = 0;
@@ -32,6 +36,7 @@ pub(super) struct TcpConnection {
     pub(super) snd_nxt: u32,
     pub(super) snd_una: u32,
     pub(super) rcv_nxt: u32,
+    pub(super) peer_mss: u16,
 }
 
 impl TcpConnection {
@@ -49,5 +54,6 @@ impl TcpConnection {
         snd_nxt: 0,
         snd_una: 0,
         rcv_nxt: 0,
+        peer_mss: TCP_PAYLOAD_MAX as u16,
     };
 }

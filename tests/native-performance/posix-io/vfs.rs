@@ -5,6 +5,9 @@ pub use constants::*;
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/truncate.rs"]
 mod truncate;
 pub use truncate::*;
+#[path = "../../../nanami/servers/libs/nanami-client/src/vfs/sync.rs"]
+mod sync;
+pub use sync::vfs_sync_range;
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/service.rs"]
 mod service;
 pub use service::vfs_close;

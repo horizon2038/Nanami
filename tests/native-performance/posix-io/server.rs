@@ -397,6 +397,58 @@ fn fsync_forwards_shared_file_handles_and_rejects_invalid_fds() {
 }
 
 #[test]
+fn sync_range_forwards_aliases_and_preserves_the_shared_file_offset() {
+    let mut runtime = runtime();
+    for fd in [3, 4] {
+        let mut request = request(POSIX_REQUEST_SYNC_RANGE, fd, 17, 4095);
+        request.arg3 = vfs::SYNC_RANGE_FLAGS;
+        assert_eq!(sync::handle_sync_range(&mut runtime, request).0, OS_RESPONSE_OK);
+        assert_eq!(runtime.open_files[0].offset, 123);
+    }
+    BACKEND.with(|backend| {
+        let backend = backend.borrow();
+        assert_eq!(backend.calls.len(), 2);
+        for call in &backend.calls {
+            assert_eq!(call, &Call { code: vfs::VFS_REQUEST_SYNC_RANGE, handle: 9,
+                buffer: 17, len: 4095, offset: vfs::SYNC_RANGE_FLAGS, delegate: 0 });
+        }
+    });
+}
+
+#[test]
+fn sync_range_rejects_unknown_sessions_invalid_descriptors_and_directories() {
+    let mut runtime = runtime();
+    let mut unknown = request(POSIX_REQUEST_SYNC_RANGE, 3, 0, 0);
+    unknown.identifier = 999;
+    assert_eq!(sync::handle_sync_range(&mut runtime, unknown).0, OS_RESPONSE_INVALID_ARGUMENT);
+    for fd in [0, usize::MAX] {
+        assert_eq!(sync::handle_sync_range(&mut runtime,
+            request(POSIX_REQUEST_SYNC_RANGE, fd, 0, 0)).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    }
+    runtime.open_files[0].active = false;
+    assert_eq!(sync::handle_sync_range(&mut runtime,
+        request(POSIX_REQUEST_SYNC_RANGE, 3, 0, 0)).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    runtime.open_files[0].active = true;
+    runtime.open_files[0].kind = FdKind::Directory;
+    assert_eq!(sync::handle_sync_range(&mut runtime,
+        request(POSIX_REQUEST_SYNC_RANGE, 3, 0, 0)).0, OS_RESPONSE_INVALID_ARGUMENT);
+    BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
+}
+
+#[test]
+fn sync_range_preserves_vfs_errors_without_moving_the_cursor() {
+    let mut runtime = runtime();
+    for (error, expected) in [(RequestError::Transport, OS_RESPONSE_FATAL),
+        (RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE), vfs::VFS_RESPONSE_NO_SPACE)]
+    {
+        BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(error)));
+        assert_eq!(sync::handle_sync_range(&mut runtime,
+            request(POSIX_REQUEST_SYNC_RANGE, 3, 0, 0)).0, expected);
+        assert_eq!(runtime.open_files[0].offset, 123);
+    }
+}
+
+#[test]
 fn sync_write_waits_for_flush_on_normal_and_positioned_direct_paths() {
     for code in [POSIX_REQUEST_WRITE_DIRECT, POSIX_REQUEST_PWRITE_DIRECT] {
         let mut runtime = runtime();

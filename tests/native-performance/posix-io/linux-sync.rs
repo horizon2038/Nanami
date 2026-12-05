@@ -117,6 +117,25 @@ fn runtime(kind: LinuxFileKind, resource: Word) -> Runtime {
 }
 
 #[test]
+fn sync_file_range_validates_ranges_and_encodes_all_arguments() {
+    let runtime = runtime(LinuxFileKind::Posix, 0);
+    for args in [[7, 0, 0, 8, 0, 0], [7, usize::MAX, 1, 2, 0, 0],
+        [7, 0, usize::MAX, 2, 0, 0], [7, isize::MAX as usize, 1, 2, 0, 0]]
+    {
+        assert_eq!(production::sync_file_range(&runtime, 42, args), Err(EINVAL));
+    }
+    assert_eq!(production::sync_file_range(&runtime, 42, [99, 0, 1, 2, 0, 0]), Err(EBADF));
+    BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
+    assert_eq!(production::sync_file_range(&runtime, 42, [7, 17, 4095, 7, 0, 0]), Ok(0));
+    BACKEND.with(|backend| {
+        assert_eq!(backend.borrow().calls, vec![Call { code: posix::POSIX_REQUEST_SYNC_RANGE,
+            handle: 8, buffer: 17, len: 4095, offset: 7, delegate: 0 }]);
+    });
+    BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Transport)));
+    assert_eq!(production::sync_file_range(&runtime, 42, [7, 0, 0, 7, 0, 0]), Err(5));
+}
+
+#[test]
 fn regular_file_uses_the_posix_fd_and_bad_fds_never_issue_ipc() {
     let mut runtime = runtime(LinuxFileKind::Posix, 0);
     assert_eq!(

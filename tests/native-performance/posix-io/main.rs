@@ -181,6 +181,7 @@ pub fn call_port(
             code,
             vfs::VFS_REQUEST_CREATE | vfs::VFS_REQUEST_OPEN_COMPOUND | vfs::VFS_REQUEST_MKDIR
             | vfs::VFS_REQUEST_FALLOCATE | posix::POSIX_REQUEST_FALLOCATE
+            | vfs::VFS_REQUEST_SYNC_RANGE | posix::POSIX_REQUEST_SYNC_RANGE
         ) {
             5
         } else if code == vfs::VFS_REQUEST_CLOSE {

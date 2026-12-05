@@ -1070,6 +1070,24 @@ pub fn request_process_kill(pid: Word, signal: Word) -> Result<(), RequestError>
     Ok(())
 }
 
+pub fn request_process_memory_residency(pid: Word, base: Word, pages: usize)
+    -> Result<Word, RequestError>
+{
+    if pid == 0 || base == 0 || base & 4095 != 0 || pages == 0
+        || pages > OS_MEMORY_RESIDENCY_PAGES || base.checked_add(pages * 4096).is_none()
+    {
+        return Err(RequestError::InvalidArgument);
+    }
+    let (status, bitmap, count) = call_os_port(OS_REQUEST_PROCESS_MEMORY_RESIDENCY, pid, base, pages, 0, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if count != pages || (pages < Word::BITS as usize && bitmap >> pages != 0) {
+        return Err(RequestError::Protocol);
+    }
+    Ok(bitmap)
+}
+
 pub fn request_process_memory_read(
     target_pid: Word,
     target_vaddr: Word,

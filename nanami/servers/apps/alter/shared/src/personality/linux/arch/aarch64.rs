@@ -151,6 +151,7 @@ pub const SYS_MMAP: Word = 222;
 pub const SYS_FADVISE64: Word = 223;
 pub const SYS_MPROTECT: Word = 226;
 pub const SYS_MSYNC: Word = 227;
+pub const SYS_MINCORE: Word = 232;
 pub const SYS_FSYNC: Word = 82;
 pub const SYS_FDATASYNC: Word = 83;
 pub const SYS_FTRUNCATE: Word = 46;

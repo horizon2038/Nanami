@@ -59,10 +59,18 @@ impl Runtime {
             true
         });
         if invalid { return false; }
-        self.add_mapping(pid, base, size, prot)
+        self.add_anonymous_mapping(pid, base, size, prot)
     }
 
     pub fn add_mapping(&mut self, pid: Word, base: Word, size: Word, prot: Word) -> bool {
+        self.add_mapping_kind(pid, base, size, prot, false)
+    }
+
+    pub fn add_anonymous_mapping(&mut self, pid: Word, base: Word, size: Word, prot: Word) -> bool {
+        self.add_mapping_kind(pid, base, size, prot, true)
+    }
+
+    fn add_mapping_kind(&mut self, pid: Word, base: Word, size: Word, prot: Word, anonymous: bool) -> bool {
         if base == 0 || size == 0 {
             return false;
         }
@@ -81,7 +89,7 @@ impl Runtime {
             // An overflowing entry used to stop the walk after any earlier
             // removals. Keep that entry and all later entries unchanged.
             if invalid { return true; }
-            if mapping.base != 0 && mapping.prot == prot {
+            if mapping.base != 0 && mapping.prot == prot && mapping.anonymous == anonymous {
                 let Some(mapping_end) = mapping.base.checked_add(mapping.size) else {
                     invalid = true;
                     return true;
@@ -99,6 +107,7 @@ impl Runtime {
             base: new_base,
             size: new_end - new_base,
             prot,
+            anonymous,
         })
     }
 
@@ -207,8 +216,35 @@ impl Runtime {
         if !needed { return true; }
         // This preflight proves coverage and reserves one more
         // slot than removal requires. Do not repeat both proofs in remove_mapping.
-        self.remove_mapping_validated(pid, base, base + size)
-            && self.add_mapping(pid, base, size, prot)
+        let end = base + size;
+        let Some(mapping) = self.mapping_at(pid, base) else {
+            return false;
+        };
+        let first = mapping.anonymous;
+        let Some(process) = self.managed_process(pid) else {
+            return false;
+        };
+        let uniform = process.mappings.iter().all(|mapping| {
+            mapping.base >= end || mapping.base + mapping.size <= base || mapping.anonymous == first
+        });
+        if uniform {
+            return self.remove_mapping_validated(pid, base, end)
+                && self.add_mapping_kind(pid, base, size, prot, first);
+        }
+        let mut cursor = base;
+        while cursor < end {
+            let Some(mapping) = self.mapping_at(pid, cursor) else {
+                return false;
+            };
+            let next = end.min(mapping.base + mapping.size);
+            if !self.remove_mapping_validated(pid, cursor, next)
+                || !self.add_mapping_kind(pid, cursor, next - cursor, prot, mapping.anonymous)
+            {
+                return false;
+            }
+            cursor = next;
+        }
+        true
     }
 
     /// One coverage walk proves existence and compares the selected rights.
@@ -288,13 +324,24 @@ impl Runtime {
 
 fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool {
     let mut required = 1; // The replacement protection interval.
+    let mut kind = None;
+    let mut mixed = false;
+    let mut overlaps = 0;
     for mapping in process.mappings.iter().filter(|mapping| mapping.base != 0) {
         let Some(mapping_end) = mapping.base.checked_add(mapping.size) else { return false; };
         if mapping_end <= base || mapping.base >= end { required += 1; }
         else {
+            overlaps += 1;
+            if kind.is_some_and(|previous| previous != mapping.anonymous) {
+                mixed = true;
+            }
+            kind = Some(mapping.anonymous);
             required += usize::from(mapping.base < base);
             required += usize::from(mapping_end > end);
         }
+    }
+    if mixed {
+        required += overlaps - 1;
     }
     required <= process.mappings.capacity()
 }
@@ -424,6 +471,7 @@ fn remove_mapping_fragment(process: &mut ManagedProcess, i: usize, base: Word, e
                 base: mapping.base,
                 size: left_size,
                 prot: mapping.prot,
+                anonymous: mapping.anonymous,
             },
         )
     {
@@ -436,6 +484,7 @@ fn remove_mapping_fragment(process: &mut ManagedProcess, i: usize, base: Word, e
                 base: end,
                 size: right_size,
                 prot: mapping.prot,
+                anonymous: mapping.anonymous,
             },
         )
     {

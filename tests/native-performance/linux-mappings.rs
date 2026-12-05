@@ -51,12 +51,14 @@ pub struct ProcessMapping {
     base: Word,
     size: Word,
     prot: Word,
+    anonymous: bool,
 }
 impl ProcessMapping {
     const EMPTY: Self = Self {
         base: 0,
         size: 0,
         prot: 0,
+        anonymous: false,
     };
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
@@ -69,7 +71,7 @@ fn reservation_history_is_shared_monotonic_and_independent_after_fork() {
     assert_eq!(table.reservation_cursor(), 0);
     table.advance_reservation_cursor(0x1000);
     assert_eq!(table.reservation_cursor(), 0);
-    assert!(table.push(ProcessMapping { base: 0x1000, size: 0x1000, prot: 1 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 1 }));
     let generation = table.generation();
     table.advance_reservation_cursor(0x400000);
     assert_eq!(table.generation(), generation);
@@ -94,12 +96,35 @@ fn reservation_history_is_shared_monotonic_and_independent_after_fork() {
 }
 
 #[test]
+fn anonymous_origin_survives_protection_splits_fork_and_adjacent_file_mappings() {
+    let mut runtime = Runtime::new();
+    assert!(runtime.add_anonymous_mapping(1, 0x1000, 0x3000, 3));
+    assert!(runtime.add_mapping(1, 0x4000, 0x3000, 3));
+    assert_eq!(runtime.process.mappings.len(), 2);
+    assert!(runtime.protect_mapping(1, 0x2000, 0x4000, 1));
+    for address in (0x1000..0x7000).step_by(4096) {
+        let mapping = runtime.mapping_at(1, address).unwrap();
+        assert_eq!(mapping.anonymous, address < 0x4000);
+        assert_eq!(mapping.prot, if (0x2000..0x6000).contains(&address) { 1 } else { 3 });
+    }
+    let mut child = MappingTable::EMPTY;
+    assert!(child.initialize_from(runtime.process.mappings));
+    assert!(runtime.remove_mapping(1, 0x2000, 0x1000));
+    assert!(runtime.add_mapping(1, 0x2000, 0x1000, 1));
+    assert!(!runtime.mapping_at(1, 0x2000).unwrap().anonymous);
+    assert!(child.iter().any(|mapping| mapping.anonymous
+        && mapping.base <= 0x2000 && mapping.base + mapping.size > 0x2000));
+    runtime.process.mappings.release();
+    child.release();
+}
+
+#[test]
 fn permission_interval_proofs_skip_scans_and_stop_at_denied_neighbors() {
     let mut table = MappingTable::EMPTY;
     for index in 0..256 {
-        assert!(table.push(ProcessMapping { base: 0x1000 + index * 0x1000, size: 0x1000, prot: 1 }));
+        assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000 + index * 0x1000, size: 0x1000, prot: 1 }));
     }
-    assert!(table.push(ProcessMapping { base: 0xa00000, size: 0x1000, prot: 0 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0xa00000, size: 0x1000, prot: 0 }));
     MappingTable::take_access_entry_visits();
     assert!(table.access_allowed(0x800000, 0x800010, 2));
     assert_eq!(MappingTable::take_access_entry_visits(), 257);
@@ -123,23 +148,23 @@ fn permission_interval_proofs_skip_scans_and_stop_at_denied_neighbors() {
 #[test]
 fn shared_permission_proofs_expire_on_mutation_and_do_not_cross_fork_or_reuse() {
     let mut table = MappingTable::EMPTY;
-    assert!(table.push(ProcessMapping { base: 0x1000, size: 0x1000, prot: 3 }));
-    assert!(table.push(ProcessMapping { base: 0x8000, size: 0x1000, prot: 0 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 3 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x8000, size: 0x1000, prot: 0 }));
     let alias = table;
     assert!(alias.access_allowed(0x1000, 0x1008, 2));
     let mut fork = MappingTable::EMPTY;
     assert!(fork.initialize_from(table));
     table.remove(0);
-    assert!(table.push(ProcessMapping { base: 0x1000, size: 0x1000, prot: 1 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 1 }));
     assert!(!alias.access_allowed(0x1000, 0x1008, 2));
     assert!(fork.access_allowed(0x1000, 0x1008, 2));
     table.clear();
     // Untracked holes retain their ordinary Alpha checked-copy validation.
     assert!(alias.access_allowed(0x8000, 0x8008, 7));
-    assert!(table.push(ProcessMapping { base: 0x8000, size: 0x1000, prot: 0 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x8000, size: 0x1000, prot: 0 }));
     assert!(!alias.access_allowed(0x8000, 0x8008, 7));
     table.release();
-    assert!(table.push(ProcessMapping { base: 0x1000, size: 0x1000, prot: 0 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 0 }));
     assert!(!table.access_allowed(0x1000, 0x1008, 2));
     assert!(fork.access_allowed(0x1000, 0x1008, 2));
     table.release();
@@ -156,6 +181,7 @@ fn permission_index_matches_full_scan_through_shared_mutations_and_fork() {
             base: if index % 29 == 0 { usize::MAX - 100 } else { 1 + (index % 91) * 31 },
             size: index % 137,
             prot: index % 16,
+            anonymous: false,
         }));
     }
     let alias = table;
@@ -183,7 +209,7 @@ fn permission_index_matches_full_scan_through_shared_mutations_and_fork() {
         } else if !table.is_empty() && (step % 3 != 0 || table.len() == ALTER_PROCESS_MAPPING_MAX) {
             table.remove(seed as usize % table.len());
         } else {
-            assert!(table.push(ProcessMapping {
+            assert!(table.push(ProcessMapping { anonymous: false,
                 base: 1 + seed as usize % 4096,
                 size: (seed >> 13) as usize % 8192,
                 prot: (seed >> 29) as usize % 16,
@@ -205,13 +231,13 @@ fn fresh_dirty_table_exposes_only_initialized_entries_and_empty_permissions() {
     for permission in 0..18 {
         assert!(table.access_allowed(1, usize::MAX, permission));
     }
-    assert!(table.push(ProcessMapping { base: 4096, size: 4096, prot: 7 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 4096, size: 4096, prot: 7 }));
     let alias = table;
-    assert_eq!(&*alias, &[ProcessMapping { base: 4096, size: 4096, prot: 7 }]);
+    assert_eq!(&*alias, &[ProcessMapping { anonymous: false, base: 4096, size: 4096, prot: 7 }]);
     assert!(alias.access_allowed(4096, 8192, 7));
     table.clear();
     assert!(alias.is_empty());
-    assert!(table.push(ProcessMapping { base: 8192, size: 4096, prot: 0 }));
+    assert!(table.push(ProcessMapping { anonymous: false, base: 8192, size: 4096, prot: 0 }));
     assert!(!alias.access_allowed(8192, 12288, 1));
     table.remove(0);
     assert!(alias.is_empty());
@@ -239,7 +265,7 @@ fn legacy_add(entries: &mut Vec<ProcessMapping>, base: Word, size: Word, prot: W
         i += 1;
     }
     if entries.len() == ALTER_PROCESS_MAPPING_MAX { return false; }
-    entries.push(ProcessMapping { base, size: end - base, prot });
+    entries.push(ProcessMapping { anonymous: false, base, size: end - base, prot });
     true
 }
 
@@ -257,7 +283,11 @@ fn legacy_reset(entries: &mut Vec<ProcessMapping>, base: Word, size: Word, prot:
         }
         i += 1;
     }
-    legacy_add(entries, base, size, prot)
+    if !legacy_add(entries, base, size, prot) {
+        return false;
+    }
+    entries.last_mut().unwrap().anonymous = true;
+    true
 }
 
 #[test]
@@ -272,6 +302,7 @@ fn stack_reset_matches_legacy_order_errors_permissions_and_aliases() {
                 base: if index % 23 == 17 { usize::MAX - 10 } else { 1 + seed as usize % 64 * 4096 },
                 size: if index % 23 == 17 { 100 } else { (seed >> 17) as usize % 8 * 4096 },
                 prot: (seed >> 29) as usize % 8,
+                anonymous: false,
             };
             assert!(r.process.mappings.push(mapping)); expected.push(mapping);
         }
@@ -293,9 +324,9 @@ fn stack_reset_matches_legacy_order_errors_permissions_and_aliases() {
     // Earlier removals must survive a later malformed mapping; the suffix
     // must remain in place even when it also touches the replacement range.
     let mut r = Runtime::new();
-    let entries = [ProcessMapping { base: 4096, size: 4096, prot: 1 },
-        ProcessMapping { base: usize::MAX - 10, size: 100, prot: 0 },
-        ProcessMapping { base: 8192, size: 4096, prot: 7 }];
+    let entries = [ProcessMapping { anonymous: false, base: 4096, size: 4096, prot: 1 },
+        ProcessMapping { anonymous: false, base: usize::MAX - 10, size: 100, prot: 0 },
+        ProcessMapping { anonymous: false, base: 8192, size: 4096, prot: 7 }];
     for mapping in entries { assert!(r.process.mappings.push(mapping)); }
     assert!(!r.reset_stack_mapping(1, 4096, 16384, 3));
     assert_eq!(&*r.process.mappings, &entries[1..]);
@@ -306,12 +337,12 @@ fn stack_reset_matches_legacy_order_errors_permissions_and_aliases() {
 fn full_stack_reset_avoids_repeated_tail_moves() {
     let mut r = Runtime::new();
     for index in 0..ALTER_PROCESS_MAPPING_MAX {
-        assert!(r.process.mappings.push(ProcessMapping { base: 4096 * (index + 1), size: 4096, prot: index % 8 }));
+        assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 4096 * (index + 1), size: 4096, prot: index % 8 }));
     }
     MappingTable::take_entry_moves();
     assert!(r.reset_stack_mapping(1, 4096, 4096 * ALTER_PROCESS_MAPPING_MAX, 3));
     let moves = MappingTable::take_entry_moves();
-    assert_eq!(&*r.process.mappings, &[ProcessMapping { base: 4096, size: 4096 * ALTER_PROCESS_MAPPING_MAX, prot: 3 }]);
+    assert_eq!(&*r.process.mappings, &[ProcessMapping { anonymous: true, base: 4096, size: 4096 * ALTER_PROCESS_MAPPING_MAX, prot: 3 }]);
     r.process.mappings.release();
     println!("full-stack-reset entry-moves={moves}");
 }
@@ -328,6 +359,7 @@ fn coalesce_matches_legacy_order_partial_failure_permissions_and_shared_alias() 
                 base: if index % 19 == 0 { usize::MAX - 10 } else { 1 + (seed as usize % 64) * 4096 },
                 size: if index % 19 == 0 { 100 } else { ((seed >> 17) as usize % 8) * 4096 },
                 prot: (seed >> 29) as usize % 8,
+                anonymous: false,
             };
             assert!(r.process.mappings.push(entry)); expected.push(entry);
         }
@@ -355,12 +387,12 @@ fn coalesce_matches_legacy_order_partial_failure_permissions_and_shared_alias() 
 fn coalescing_a_full_table_preserves_extent_without_repeated_tail_moves() {
     let mut r = Runtime::new();
     for index in 0..ALTER_PROCESS_MAPPING_MAX {
-        assert!(r.process.mappings.push(ProcessMapping { base: 4096 * (index + 1), size: 4096, prot: 3 }));
+        assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 4096 * (index + 1), size: 4096, prot: 3 }));
     }
     MappingTable::take_entry_moves();
     assert!(r.add_mapping(1, 4096, 4096 * ALTER_PROCESS_MAPPING_MAX, 3));
     let moves = MappingTable::take_entry_moves();
-    assert_eq!(&*r.process.mappings, &[ProcessMapping { base: 4096, size: 4096 * ALTER_PROCESS_MAPPING_MAX, prot: 3 }]);
+    assert_eq!(&*r.process.mappings, &[ProcessMapping { anonymous: false, base: 4096, size: 4096 * ALTER_PROCESS_MAPPING_MAX, prot: 3 }]);
     r.process.mappings.release();
     println!("full-table coalesce entry-moves={moves}");
 }
@@ -370,10 +402,10 @@ fn permission_index_removes_every_position_across_word_boundaries() {
     for removed in 0..ALTER_PROCESS_MAPPING_MAX {
         let mut table = MappingTable::EMPTY;
         for index in 0..ALTER_PROCESS_MAPPING_MAX {
-            assert!(table.push(ProcessMapping { base: 4096 * (index + 1), size: 4096, prot: index % 8 }));
+            assert!(table.push(ProcessMapping { anonymous: false, base: 4096 * (index + 1), size: 4096, prot: index % 8 }));
         }
         table.remove(removed);
-        assert!(table.push(ProcessMapping { base: 4096 * 1024, size: 4096, prot: 0 }));
+        assert!(table.push(ProcessMapping { anonymous: false, base: 4096 * 1024, size: 4096, prot: 0 }));
         for mapping in table.iter() {
             for permission in 0..8 {
                 assert_eq!(table.access_allowed(mapping.base, mapping.base + mapping.size, permission),
@@ -390,7 +422,7 @@ mod read_window;
 fn mapping_generations_follow_shared_vm_mutations_but_not_fork_snapshots() {
     let mut source = MappingTable::EMPTY;
     assert_eq!(source.generation(), 0);
-    assert!(source.push(ProcessMapping {
+    assert!(source.push(ProcessMapping { anonymous: false,
         base: 4096,
         size: 4096,
         prot: 3
@@ -531,7 +563,7 @@ fn demand_stack_keeps_holes_denied_overlaps_unknown_owners_and_failed_requests_s
     }
     assert!(r.remove_mapping(1, 0x4001000, 4096));
     assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4001001, 6));
-    assert!(r.process.mappings.push(ProcessMapping { base: 0x4000000, size: 4096, prot: 0 }));
+    assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 0x4000000, size: 4096, prot: 0 }));
     assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4000001, 6));
     let before = r.process.mappings.to_vec();
     STACK_PROTECT_FAIL.with(|fail| fail.set(true));
@@ -709,7 +741,7 @@ fn ordinary_fork_copies_only_live_vmas_into_independent_storage() {
 fn fork_preserves_unsorted_overlapping_vma_policy_and_order() {
     let mut r = Runtime::new();
     for (base, size, prot) in [(0x9000, 4096, 3), (0x1000, 16384, 1), (0x3000, 4096, 0)] {
-        assert!(r.process.mappings.push(ProcessMapping { base, size, prot }));
+        assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base, size, prot }));
     }
     assert!(r.inherit_mappings(1, 2));
     assert_eq!(&*r.process.mappings, &*r.child.mappings);
@@ -858,7 +890,7 @@ fn removal_keeps_first_covering_entry_policy_for_unsorted_overlaps() {
             (0x1000, 0x3000, 3),
             (0x4000, 0x3000, 4),
         ] {
-            assert!(r.process.mappings.push(ProcessMapping { base, size, prot }));
+            assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base, size, prot }));
         }
         // Removal follows the first covering entry at each cursor: first the
         // 0x1000 entry, then 0x3000, then 0x4000. The overlapping part of the
@@ -869,14 +901,14 @@ fn removal_keeps_first_covering_entry_policy_for_unsorted_overlaps() {
             assert!(r.remove_mapping(1, 0x2000, 0x4000));
         }
         let mut expected = vec![
-            ProcessMapping { base: 0x9000, size: 0x1000, prot: 3 },
-            ProcessMapping { base: 0x1000, size: 0x1000, prot: 3 },
-            ProcessMapping { base: 0x3000, size: 0x1000, prot: 1 },
-            ProcessMapping { base: 0x4000, size: 0x1000, prot: 4 },
-            ProcessMapping { base: 0x6000, size: 0x1000, prot: 4 },
+            ProcessMapping { anonymous: false, base: 0x9000, size: 0x1000, prot: 3 },
+            ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 3 },
+            ProcessMapping { anonymous: false, base: 0x3000, size: 0x1000, prot: 1 },
+            ProcessMapping { anonymous: false, base: 0x4000, size: 0x1000, prot: 4 },
+            ProcessMapping { anonymous: false, base: 0x6000, size: 0x1000, prot: 4 },
         ];
         if protect {
-            expected.push(ProcessMapping { base: 0x2000, size: 0x4000, prot: 0 });
+            expected.push(ProcessMapping { anonymous: false, base: 0x2000, size: 0x4000, prot: 0 });
         }
         assert_eq!(&*r.process.mappings, expected.as_slice());
     }
@@ -916,8 +948,8 @@ fn scalar_remove_entries(entries: &mut Vec<ProcessMapping>, base: Word, end: Wor
         let right = stop-next;
         if left != 0 && right != 0 && entries.len() == ALTER_PROCESS_MAPPING_MAX { return false; }
         entries.remove(index);
-        if left != 0 { entries.push(ProcessMapping {base:mapping.base,size:left,prot:mapping.prot}); }
-        if right != 0 { entries.push(ProcessMapping {base:next,size:right,prot:mapping.prot}); }
+        if left != 0 { entries.push(ProcessMapping { anonymous: false,base:mapping.base,size:left,prot:mapping.prot}); }
+        if right != 0 { entries.push(ProcessMapping { anonymous: false,base:next,size:right,prot:mapping.prot}); }
         cursor=next;
     }
     true
@@ -928,7 +960,7 @@ fn whole_vma_removal_compacts_once_and_keeps_shared_length_without_allocating() 
     for count in [3,8,64,128,ALTER_PROCESS_MAPPING_MAX] {
         let mut r=Runtime::new();
         for index in 0..count {
-            assert!(r.process.mappings.push(ProcessMapping {base:4096*(index+1),size:4096,prot:index%8}));
+            assert!(r.process.mappings.push(ProcessMapping { anonymous: false,base:4096*(index+1),size:4096,prot:index%8}));
         }
         let alias=r.process.mappings;
         let generation=alias.generation();
@@ -947,11 +979,11 @@ fn whole_vma_removal_compacts_once_and_keeps_shared_length_without_allocating() 
 fn whole_vma_removal_keeps_unselected_overlaps_and_surviving_permission_bits() {
     let mut r=Runtime::new();
     let entries=[
-        ProcessMapping {base:0x1000,size:4096,prot:3},
-        ProcessMapping {base:0x1000,size:2048,prot:0},
-        ProcessMapping {base:0x2000,size:4096,prot:1},
-        ProcessMapping {base:0x9000,size:4096,prot:4},
-        ProcessMapping {base:0x3000,size:4096,prot:5},
+        ProcessMapping { anonymous: false,base:0x1000,size:4096,prot:3},
+        ProcessMapping { anonymous: false,base:0x1000,size:2048,prot:0},
+        ProcessMapping { anonymous: false,base:0x2000,size:4096,prot:1},
+        ProcessMapping { anonymous: false,base:0x9000,size:4096,prot:4},
+        ProcessMapping { anonymous: false,base:0x3000,size:4096,prot:5},
     ];
     for mapping in entries { assert!(r.process.mappings.push(mapping)); }
     let mut expected=entries.to_vec();
@@ -968,13 +1000,13 @@ fn whole_and_partial_vma_removal_match_scalar_order_for_shuffled_overlapping_tab
     let mut random=0x11335577u64;
     for case in 0..512 {
         let mut r=Runtime::new();
-        let mut entries:Vec<_>=(0..16).map(|index| ProcessMapping {base:0x1000+index*4096,size:4096,prot:index%8}).collect();
+        let mut entries:Vec<_>=(0..16).map(|index| ProcessMapping { anonymous: false,base:0x1000+index*4096,size:4096,prot:index%8}).collect();
         for index in (1..entries.len()).rev() {
             random=random.wrapping_mul(6364136223846793005).wrapping_add(1);
             entries.swap(index,(random>>32) as usize%(index+1));
         }
         if case%2==0 {
-            for offset in 0..4 { entries.insert(offset*3,ProcessMapping {base:0x2000+offset*4096,size:8192,prot:offset}); }
+            for offset in 0..4 { entries.insert(offset*3,ProcessMapping { anonymous: false,base:0x2000+offset*4096,size:8192,prot:offset}); }
         }
         for &mapping in &entries { assert!(r.process.mappings.push(mapping)); }
         let base=0x1000+(case%6)*4096+if case%3==0 {123} else {0};
@@ -1003,7 +1035,7 @@ fn clone_vm_alias_observes_length_changes_and_cannot_use_stale_permissions() {
     assert!(!r.memory_access_allowed(1, 0x2000, 4, 1));
     shared.clear();
     assert!(r.process.mappings.is_empty());
-    assert!(shared.push(ProcessMapping {
+    assert!(shared.push(ProcessMapping { anonymous: false,
         base: 0x8000,
         size: 0x1000,
         prot: 1
@@ -1052,7 +1084,7 @@ fn shared_clear_push_and_release_cannot_retain_old_permissions() {
     assert!(r.memory_access_allowed(1, 0x1000, 8, 2));
     let mut shared = r.process.mappings;
     shared.clear();
-    assert!(shared.push(ProcessMapping {
+    assert!(shared.push(ProcessMapping { anonymous: false,
         base: 0x1000,
         size: 0x1000,
         prot: 0
@@ -1111,7 +1143,7 @@ fn reference_coverage(r: &Runtime, base: Word, size: Word, uniform: bool) -> (Op
 fn protection_preflight_walks_coverage_once_without_allocation_or_mutation() {
     for count in [1, 8, 64, 128, ALTER_PROCESS_MAPPING_MAX] {
         let mut r = Runtime::new();
-        for index in 0..count { assert!(r.process.mappings.push(ProcessMapping { base: 0x1000 + index * 4096, size: 4096, prot: 3 })); }
+        for index in 0..count { assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 0x1000 + index * 4096, size: 4096, prot: 3 })); }
         for prot in [1, 3] {
             mappings::take_coverage_visits();
             assert!(r.has_mapping(1, 0x1000, count * 4096));
@@ -1142,6 +1174,7 @@ fn protection_preflight_matches_separate_queries_through_unsorted_overlaps_and_o
                 base: if overflow { Word::MAX - 2 } else { 0x1000 + ((random >> 32) as usize % 32) * 4096 },
                 size: if overflow { 4 } else { ((random >> 24) as usize % 8) * 4096 },
                 prot: (random >> 16) as usize & 7,
+                anonymous: false,
             }));
         }
         for offset in 0..40 {
@@ -1161,7 +1194,7 @@ fn protected_publication_matches_legacy_remove_add_and_keeps_noop_capacity_rules
     for sample in 0..160 {
         let mut actual = Runtime::new(); let mut expected = Runtime::new();
         for i in 0..12 {
-            let mapping = ProcessMapping { base: 0x1000 + ((i * 7 + sample) % 13) * 4096, size: (i % 4 + 1) * 4096, prot: (i + sample) & 7 };
+            let mapping = ProcessMapping { anonymous: false, base: 0x1000 + ((i * 7 + sample) % 13) * 4096, size: (i % 4 + 1) * 4096, prot: (i + sample) & 7 };
             assert!(actual.process.mappings.push(mapping)); assert!(expected.process.mappings.push(mapping));
         }
         let base = 0x1000 + sample % 14 * 4096; let size = (sample % 7 + 1) * 4096; let prot = sample & 7;
@@ -1172,8 +1205,8 @@ fn protected_publication_matches_legacy_remove_add_and_keeps_noop_capacity_rules
         assert_eq!(&*actual.process.mappings, &*expected.process.mappings);
     }
     let mut r = Runtime::new();
-    assert!(r.process.mappings.push(ProcessMapping { base: 4096, size: 4096, prot: 3 }));
-    assert!(r.process.mappings.push(ProcessMapping { base: Word::MAX - 2, size: 4, prot: 1 }));
+    assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 4096, size: 4096, prot: 3 }));
+    assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: Word::MAX - 2, size: 4, prot: 1 }));
     assert_eq!(r.mapping_protection_needed(1, 4096, 4096, 3), Some(false));
     assert_eq!(r.mapping_protection_needed(1, 4096, 4096, 1), None);
 }
@@ -1183,7 +1216,7 @@ fn coverage_cursor_eliminates_passed_vmas_without_allocating_or_changing_table()
     for count in [1, 8, 64, 128, ALTER_PROCESS_MAPPING_MAX] {
         let mut r = Runtime::new();
         for index in 0..count {
-            assert!(r.process.mappings.push(ProcessMapping { base: 0x1000 + index*4096, size: 4096, prot: 3 }));
+            assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 0x1000 + index*4096, size: 4096, prot: 3 }));
         }
         let generation = r.process.mappings.generation();
         for uniform in [false, true] {
@@ -1210,7 +1243,7 @@ fn coverage_cursor_matches_old_walk_for_unsorted_overlaps_holes_and_mutations() 
         if step % 3 == 0 && !r.process.mappings.is_empty() { r.process.mappings.remove((random >> 32) as usize % r.process.mappings.len()); }
         if step % 71 == 0 { r.process.mappings.clear(); }
         if r.process.mappings.len() < 64 {
-            assert!(r.process.mappings.push(ProcessMapping {
+            assert!(r.process.mappings.push(ProcessMapping { anonymous: false,
                 base: 0x1000 + ((random >> 32) as usize % 32)*4096,
                 size: ((random >> 24) as usize % 8)*4096,
                 prot: (random >> 16) as usize & 7,
@@ -1233,7 +1266,7 @@ fn coverage_cursor_keeps_legacy_overflow_and_first_covering_entry_order() {
         [(0x2000,8192,1),(0x1000,8192,3),(usize::MAX-1,4,1)],
     ] {
         let mut r = Runtime::new();
-        for (base,size,prot) in entries { assert!(r.process.mappings.push(ProcessMapping {base,size,prot})); }
+        for (base,size,prot) in entries { assert!(r.process.mappings.push(ProcessMapping { anonymous: false,base,size,prot})); }
         for (base,size) in [(0,1),(0x1000,0),(0x1000,4096),(0x1000,12288),(0x2000,8192),(usize::MAX,2)] {
             assert_eq!(r.has_mapping(1,base,size),reference_coverage(&r,base,size,false).0.is_some());
             assert_eq!(r.mapping_prot(1,base,size),reference_coverage(&r,base,size,true).0);
@@ -1271,7 +1304,7 @@ fn permission_checks_match_the_original_predicate_for_overlapping_unsorted_vmas(
             r.process.mappings.clear();
         }
         if r.process.mappings.len() < 64 {
-            assert!(r.process.mappings.push(ProcessMapping {
+            assert!(r.process.mappings.push(ProcessMapping { anonymous: false,
                 base: 0x1000 + ((random >> 32) as usize % 32) * 4096,
                 size: (1 + ((random >> 24) as usize % 8)) * 4096,
                 prot: (random >> 16) as usize & 7,

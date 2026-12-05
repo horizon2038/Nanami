@@ -93,6 +93,10 @@ name = "fault-reply"
 path = "fault-reply.rs"
 
 [[test]]
+name = "linux-memory-advice"
+path = "linux-memory-advice.rs"
+
+[[test]]
 name = "fault-memory"
 path = "fault-memory.rs"
 

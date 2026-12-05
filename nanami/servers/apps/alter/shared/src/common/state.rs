@@ -273,6 +273,8 @@ pub struct ProcessMapping {
     pub base: Word,
     pub size: Word,
     pub prot: Word,
+    /// Proven private anonymous backing, not a file, shared mapping or device.
+    pub anonymous: bool,
 }
 
 impl ProcessMapping {
@@ -280,6 +282,7 @@ impl ProcessMapping {
         base: 0,
         size: 0,
         prot: 0,
+        anonymous: false,
     };
 }
 

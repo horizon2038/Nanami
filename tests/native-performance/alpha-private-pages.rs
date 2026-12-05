@@ -777,6 +777,48 @@ mod mapping_release;
 mod memory_pages;
 #[path = "../../nanami/src/nanami_core/alpha/memory_anonymous.rs"]
 mod memory_anonymous;
+#[path = "../../nanami/src/nanami_core/alpha/memory_residency.rs"]
+mod memory_residency;
+
+#[test]
+fn residency_query_preserves_deferred_and_none_backing_without_populating_holes() {
+    let mut alpha = Alpha::new();
+    let source = alpha.source(2 * PAGE_SIZE);
+    let vm = alpha.processes.vm_space_mut(1).unwrap();
+    vm.set_permissions(source.address, 0);
+    vm.mark_mapping_deferred(source.address + PAGE_SIZE);
+    let query = OsRequestEvent { identifier: 1, code: 0,
+        arg0: 1, arg1: source.address, arg2: 3, arg3: 0 };
+    assert_eq!(alpha.handle_memory_residency_request(query), Ok((3,3)));
+    assert_eq!(alpha.copy_maps, 0);
+    assert_eq!(alpha.initialization_maps, 0);
+    let vm = alpha.processes.vm_space(1).unwrap();
+    assert_eq!(vm.permissions(source.address), 0);
+    assert!(vm.mapping_deferred(source.address + PAGE_SIZE));
+    assert!(vm.find_frame(source.address + 2 * PAGE_SIZE).is_none());
+}
+
+#[test]
+fn residency_query_rejects_foreign_owners_invalid_ranges_and_uncertain_pages() {
+    let mut alpha = Alpha::new();
+    let source = alpha.source(PAGE_SIZE);
+    let query = || OsRequestEvent { identifier: 1, code: 0,
+        arg0: 1, arg1: source.address, arg2: 1, arg3: 0 };
+    for variant in 0..6 {
+        let mut invalid = query();
+        match variant {
+            0 => invalid.identifier = 99,
+            1 => invalid.arg1 += 1,
+            2 => invalid.arg2 = 0,
+            3 => invalid.arg2 = Word::BITS as usize + 1,
+            4 => invalid.arg3 = 1,
+            _ => invalid.arg1 = Word::MAX & !(PAGE_SIZE - 1),
+        }
+        assert!(alpha.handle_memory_residency_request(invalid).is_err());
+    }
+    alpha.processes.vm_space_mut(1).unwrap().mark_mapping_uncertain(source.address);
+    assert_eq!(alpha.handle_memory_residency_request(query()), Err(CapabilityError::Fatal));
+}
 #[path = "../../nanami/src/nanami_core/alpha/memory_zero.rs"]
 mod memory_zero;
 #[path = "../../nanami/src/nanami_core/alpha/memory_large.rs"]

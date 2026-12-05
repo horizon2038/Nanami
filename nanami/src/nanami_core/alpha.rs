@@ -24,6 +24,7 @@ mod memory_pages;
 mod memory_anonymous;
 mod memory_private;
 mod memory_requests;
+mod memory_residency;
 mod memory_retirement;
 mod memory_snapshot;
 mod memory_staging;
@@ -798,6 +799,9 @@ impl Alpha {
             }
             OS_REQUEST_PROCESS_MEMORY_WRITE => {
                 response_from_status_result(self.handle_process_memory_copy_request(request, true))
+            }
+            nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY => {
+                response_from_details_result(self.handle_memory_residency_request(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_READ_VECTOR => response_from_status_result(
                 self.handle_process_memory_vector_request(request, false),

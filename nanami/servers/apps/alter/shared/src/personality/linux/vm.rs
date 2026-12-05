@@ -1,11 +1,7 @@
 use super::{
     align_up_word, copy_same_process_range, honoka, map_request_error, posix,
     present_graphics_session, sys_framebuffer_mmap, LinuxFile, LinuxFileKind, Runtime, Word,
-    EACCES, EBADF, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, ESRCH, LINUX_MADV_COLD, LINUX_MADV_DODUMP,
-    LINUX_MADV_DONTDUMP, LINUX_MADV_DONTNEED, LINUX_MADV_FREE, LINUX_MADV_HUGEPAGE,
-    LINUX_MADV_MERGEABLE, LINUX_MADV_NOHUGEPAGE, LINUX_MADV_NORMAL, LINUX_MADV_PAGEOUT,
-    LINUX_MADV_POPULATE_READ, LINUX_MADV_POPULATE_WRITE, LINUX_MADV_RANDOM, LINUX_MADV_SEQUENTIAL,
-    LINUX_MADV_UNMERGEABLE, LINUX_MADV_WILLNEED, LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED,
+    EACCES, EBADF, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, ESRCH, LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED,
     LINUX_MREMAP_FIXED, LINUX_MREMAP_MAYMOVE, LINUX_MREMAP_SUPPORTED_FLAGS, LINUX_O_ACCMODE,
     LINUX_O_WRONLY, LINUX_PAGE_SIZE, LINUX_PROT_ALL, LINUX_PROT_EXEC, LINUX_PROT_NONE, LINUX_PROT_READ,
     LINUX_PROT_WRITE, LINUX_STACK_BYTES, LINUX_STACK_GUARD_BYTES, LINUX_STACK_TOP,
@@ -112,7 +108,7 @@ fn mmap_inner(
         // MAP_FIXED replaces every overlap, including partially mapped ranges.
         sys_munmap(runtime, pid, fixed_base, mapped)?;
         if _prot == LINUX_PROT_NONE {
-            if !runtime.add_mapping(pid, fixed_base, mapped, _prot) {
+            if !runtime.add_anonymous_mapping(pid, fixed_base, mapped, _prot) {
                 return Err(ENOMEM);
             }
             return Ok(requested_addr);
@@ -138,7 +134,7 @@ fn mmap_inner(
         return Ok(requested_addr);
     }
     if _prot == LINUX_PROT_NONE {
-        let (base, _mapped) = reserve_none_mapping(runtime, pid, len)?;
+        let (base, _mapped) = reserve_none_mapping(runtime, pid, len, true)?;
         return Ok(base);
     }
 
@@ -216,16 +212,15 @@ fn sys_file_mmap_inner(
     }
     // The outer private file mmap commits the one saved view generation only
     // after population and final protection succeed, not at this reservation.
-    let base = mmap_inner(
-        runtime,
-        pid,
-        addr,
-        mapped,
-        LINUX_PROT_NONE,
-        flags | LINUX_MAP_ANONYMOUS,
-        Word::MAX,
-        0,
-    )?;
+    let base = if flags & LINUX_MAP_FIXED != 0 {
+        sys_munmap(runtime, pid, addr, mapped)?;
+        if !runtime.add_mapping(pid, addr, mapped, LINUX_PROT_NONE) {
+            return Err(ENOMEM);
+        }
+        addr
+    } else {
+        reserve_none_mapping(runtime, pid, mapped, false)?.0
+    };
     let result = (|| {
         if !runtime.can_protect_mapping(pid, base, mapped) {
             return Err(ENOMEM);
@@ -427,47 +422,14 @@ pub(super) fn sys_madvise(
     len: Word,
     advice: Word,
 ) -> Result<Word, i32> {
-    if (addr & (LINUX_PAGE_SIZE - 1)) != 0 {
-        return Err(EINVAL);
-    }
-    if len == 0 {
-        return Ok(0);
-    }
-    if !matches!(
-        advice,
-        LINUX_MADV_NORMAL
-            | LINUX_MADV_RANDOM
-            | LINUX_MADV_SEQUENTIAL
-            | LINUX_MADV_WILLNEED
-            | LINUX_MADV_DONTNEED
-            | LINUX_MADV_FREE
-            | LINUX_MADV_MERGEABLE
-            | LINUX_MADV_UNMERGEABLE
-            | LINUX_MADV_HUGEPAGE
-            | LINUX_MADV_NOHUGEPAGE
-            | LINUX_MADV_DONTDUMP
-            | LINUX_MADV_DODUMP
-            | LINUX_MADV_COLD
-            | LINUX_MADV_PAGEOUT
-            | LINUX_MADV_POPULATE_READ
-            | LINUX_MADV_POPULATE_WRITE
-    ) {
-        return Err(EINVAL);
-    }
-    let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
-    if !runtime.has_mapping(pid, addr, mapped) {
-        return Err(ENOMEM);
-    }
-
-    // Nanami currently keeps anonymous mappings resident. These Linux advice
-    // values are optimization hints, so preserving the mapping is compatible.
-    Ok(0)
+    super::memory_advice::advise(runtime, pid, addr, len, advice)
 }
 
 pub(super) fn reserve_none_mapping(
     runtime: &mut Runtime,
     pid: Word,
     len: Word,
+    anonymous: bool,
 ) -> Result<(Word, Word), i32> {
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
@@ -478,7 +440,12 @@ pub(super) fn reserve_none_mapping(
         LINUX_VIRTUAL_RESERVATION_LIMIT,
         process.mappings.reservation_cursor(),
     ).ok_or(ENOMEM)?;
-    if !runtime.add_mapping(pid, base, mapped, LINUX_PROT_NONE) {
+    let added = if anonymous {
+        runtime.add_anonymous_mapping(pid, base, mapped, LINUX_PROT_NONE)
+    } else {
+        runtime.add_mapping(pid, base, mapped, LINUX_PROT_NONE)
+    };
+    if !added {
         return Err(ENOMEM);
     }
     runtime.managed_process(pid).ok_or(ESRCH)?.mappings
@@ -540,6 +507,10 @@ pub(super) fn sys_mremap(
     let prot = runtime
         .mapping_prot(pid, old_addr, old_mapped)
         .ok_or(EINVAL)?;
+    let old_end = old_addr.checked_add(old_mapped).ok_or(ENOMEM)?;
+    let anonymous = runtime.managed_process(pid).ok_or(ESRCH)?.mappings.iter().all(|mapping| {
+        mapping.base >= old_end || mapping.base.saturating_add(mapping.size) <= old_addr || mapping.anonymous
+    });
 
     if new_mapped == old_mapped && flags & LINUX_MREMAP_FIXED == 0 {
         return Ok(old_addr);
@@ -549,7 +520,6 @@ pub(super) fn sys_mremap(
         return Ok(old_addr);
     }
 
-    let old_end = old_addr.checked_add(old_mapped).ok_or(ENOMEM)?;
     if let Some(target) = super::memfd::remap(
         runtime, pid, old_addr, old_mapped, new_mapped, flags, new_addr, prot,
     )? {
@@ -561,7 +531,12 @@ pub(super) fn sys_mremap(
             runtime, pid, old_end, extra, true, ||
             nanami_runtime::request_process_map_anonymous_at(pid, old_end, extra).map_err(map_request_error))
         {
-            if base == old_end && granted >= extra && runtime.add_mapping(pid, base, granted, prot)
+            let added = base == old_end && granted >= extra && if anonymous {
+                runtime.add_anonymous_mapping(pid, base, granted, prot)
+            } else {
+                runtime.add_mapping(pid, base, granted, prot)
+            };
+            if base == old_end && granted >= extra && added
             {
                 set_hardware_protection(runtime, pid, base, granted, prot)?;
                 return Ok(old_addr);
@@ -596,6 +571,12 @@ pub(super) fn sys_mremap(
             0,
         )?
     };
+    if !anonymous && (!runtime.remove_mapping(pid, target, new_mapped)
+        || !runtime.add_mapping(pid, target, new_mapped, prot))
+    {
+        let _ = sys_munmap(runtime, pid, target, new_mapped);
+        return Err(ENOMEM);
+    }
     if let Err(errno) = copy_same_process_range(
         runtime,
         pid,

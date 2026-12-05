@@ -193,6 +193,10 @@ pub const OS_REQUEST_PROCESS_WRITE_VIEWS: Word = 0x1039;
 /// checks, so an uncertain reply can be retried. Unacknowledged VAs stay pinned
 /// and unusable until confirmed release; no target process may be specified.
 pub const OS_REQUEST_MAPPING_RELEASE_VIEWS: Word = 0x103a;
+/// Read-only supervisor query: (PID, page-aligned VA, page count, 0) -> RAM bitmap.
+/// Retained deferred/PROT_NONE backing is resident; querying never faults pages in.
+pub const OS_REQUEST_PROCESS_MEMORY_RESIDENCY: Word = 0x103b;
+pub const OS_MEMORY_RESIDENCY_PAGES: usize = Word::BITS as usize;
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

@@ -365,6 +365,24 @@ OCI console-socket/PTY allocation policy.
 
 ## Processes and Execution
 
+### Memory advice and residency
+
+`madvise(MADV_DONTNEED)` zeroes proven private anonymous mmap/brk/stack RAM
+through the existing private-write/COW barrier. It retains VMAs, permissions
+and physical backing; unbacked reservations are not faulted in. Fork siblings
+keep their previous contents. Mapping origin survives split/protect/fork and
+file/shared/device ranges return `EOPNOTSUPP` before any zeroing. This backend
+does not yet reload private file mappings or reclaim discarded physical RAM.
+`MADV_FREE` may retain anonymous data; ordinary optimization hints remain
+advisory. Unsupported prefault/eviction operations return `EOPNOTSUPP` rather
+than reporting completion without doing it.
+
+`mincore` returns one residency byte per page using bounded, read-only Alpha
+queries. Retained deferred and PROT_NONE RAM counts as resident; a logical
+reservation alone does not. Inspection does not allocate or populate target
+pages. The bitmap describes backing held by Alpha, not unrelated VFS cache
+pages which have not been attached to the process.
+
 ### Process inspection
 
 The personality-owned `/proc` enumerates numeric thread-group directories from

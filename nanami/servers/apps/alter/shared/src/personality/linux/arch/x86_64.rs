@@ -57,6 +57,7 @@ pub const SYS_SELECT: Word = 23;
 pub const SYS_SCHED_YIELD: Word = 24;
 pub const SYS_MREMAP: Word = 25;
 pub const SYS_MSYNC: Word = 26;
+pub const SYS_MINCORE: Word = 27;
 pub const SYS_FSYNC: Word = 74;
 pub const SYS_FDATASYNC: Word = 75;
 pub const SYS_FTRUNCATE: Word = 77;

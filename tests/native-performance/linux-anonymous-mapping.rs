@@ -46,7 +46,7 @@ pub fn request_process_mapping_protect(_: Word, base: Word, bytes: Word, prot: W
     event(Event::Protect(base, bytes, prot)); EFFECTS.with_borrow(|s| if s.protect_error { Err(13) } else { Ok(()) })
 }
 struct Runtime { reject: bool }
-impl Runtime { fn add_mapping(&mut self, _: Word, base: Word, bytes: Word, prot: Word) -> bool { event(Event::Add(base, bytes, prot)); !self.reject } }
+impl Runtime { fn add_anonymous_mapping(&mut self, _: Word, base: Word, bytes: Word, prot: Word) -> bool { event(Event::Add(base, bytes, prot)); !self.reject } }
 fn sys_munmap(_: &mut Runtime, _: Word, base: Word, bytes: Word) -> Result<Word, i32> { event(Event::Unmap(base, bytes)); Ok(0) }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/anonymous_mapping.rs"]
 mod production;

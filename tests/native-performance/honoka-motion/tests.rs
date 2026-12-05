@@ -104,6 +104,97 @@ fn setup() -> (Compositor, Vec<u32>) {
 }
 
 #[test]
+fn f11_fullscreen_covers_screen_restores_geometry_and_ignores_key_repeat() {
+    let (mut compositor, mut pixels) = setup();
+    let original = compositor.window_content_size(18, 1).unwrap();
+    compositor.attach_logical_framebuffer_to_process(18, 1, 19).unwrap();
+    assert!(compositor.process_input(InputEvent::Key { code: 0x57, pressed: true }));
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (800, 600));
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: true });
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (800, 600));
+    compositor.move_window(18, 1, 200, 200).unwrap();
+    while compositor.render_if_needed() {}
+    // The unchanged 400x300 client surface occupies the upper-left corner;
+    // uncovered screen area is black, not a title bar or desktop menu.
+    assert_eq!(pixels[599 * 800], 0);
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: false });
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: true });
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), original);
+    while compositor.render_if_needed() {}
+    let mut expected = pixels.clone();
+    compositor.render_reference_for_test();
+    assert_eq!(pixels, expected);
+    pixels.clear();
+    expected.clear();
+}
+
+#[test]
+fn maximize_button_resizes_and_restores_without_sending_title_clicks_to_the_client() {
+    let (mut compositor, pixels) = setup();
+    compositor.attach_logical_framebuffer(18, 1).unwrap();
+    let (base, _) = compositor.attach_input_queue(18, 1).unwrap();
+    let mut events = honoka_api::WindowEventQueue::new(base);
+    let menu = pixels[..800 * constants::MENU_BAR_HEIGHT as usize].to_vec();
+    // The new button is immediately to the left of the unchanged close button.
+    compositor.process_input(move_by(449 - 600, 95 - 300));
+    while events.pop().is_some() {}
+    assert!(compositor.process_input(button(true)));
+    assert!(compositor.process_input(button(false)));
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (792, 536));
+    let resize = input::unpack_input_event(events.pop().unwrap());
+    assert_eq!((resize.0, resize.2, resize.3), (input::INPUT_EVENT_KIND_WINDOW_RESIZE, 792, 536));
+    assert!(events.pop().is_none(), "decoration clicks must not enter the client queue");
+    compositor.resize_surface(18, 1, 792, 536).unwrap();
+    compositor.move_window(18, 1, 200, 200).unwrap();
+    compositor.render_if_needed();
+    assert_eq!(&pixels[..menu.len()], menu.as_slice(), "maximization keeps the menu visible");
+    // Restoring via the same button must recover the original position and size.
+    compositor.process_input(move_by(761 - 449, 45 - 95));
+    while events.pop().is_some() {}
+    compositor.process_input(button(true));
+    compositor.process_input(button(false));
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (400, 300));
+    let resize = input::unpack_input_event(events.pop().unwrap());
+    assert_eq!((resize.0, resize.2, resize.3), (input::INPUT_EVENT_KIND_WINDOW_RESIZE, 400, 300));
+    assert!(events.pop().is_none());
+    compositor.resize_surface(18, 1, 400, 300).unwrap();
+    compositor.process_input(move_by(449 - 761, 95 - 45));
+    compositor.process_input(button(true));
+    compositor.process_input(button(false));
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (792, 536));
+}
+
+#[test]
+fn maximized_window_survives_fullscreen_round_trip_and_its_close_button_still_works() {
+    let (mut compositor, _pixels) = setup();
+    let (source, bytes) = compositor.attach_logical_framebuffer_to_process(18, 1, 19).unwrap();
+    assert_eq!(bytes, 400 * 300 * 4);
+    unsafe { (source as *mut u32).add(400 * 300 - 1).write(0x123456); }
+    let (base, _) = compositor.attach_input_queue(18, 1).unwrap();
+    let mut events = honoka_api::WindowEventQueue::new(base);
+    compositor.process_input(move_by(449 - 600, 95 - 300));
+    compositor.process_input(button(true));
+    compositor.process_input(button(false));
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (792, 536));
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: true });
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (800, 600));
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: false });
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: true });
+    assert_eq!(compositor.window_content_size(18, 1).unwrap(), (792, 536));
+    compositor.process_input(InputEvent::Key { code: 0x57, pressed: false });
+    // A fixed-resolution guest retains its surface and viewport mode.
+    compositor.resize_viewport(18, 1, 792, 536).unwrap();
+    assert_eq!(unsafe { (source as *const u32).add(400 * 300 - 1).read() }, 0x123456);
+    compositor.process_input(move_by(783 - 449, 45 - 95));
+    while events.pop().is_some() {}
+    compositor.process_input(button(true));
+    compositor.process_input(button(false));
+    let close = input::unpack_input_event(events.pop().unwrap());
+    assert_eq!(close.0, input::INPUT_EVENT_KIND_WINDOW_CLOSE);
+    assert!(events.pop().is_none());
+}
+
+#[test]
 fn client_only_damage_skips_decoration_rows_and_matches_unpruned_surface() {
     let (mut compositor, mut pixels) = setup();
     let content = framebuffer::Rect::new(84, 110, 400, 300);

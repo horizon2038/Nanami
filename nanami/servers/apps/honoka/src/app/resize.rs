@@ -7,6 +7,9 @@ use nanami_runtime::RequestError;
 impl Compositor {
     pub(super) fn resize_edges(&self, index: usize) -> u8 {
         let w = self.windows[index];
+        if !w.is_normal() {
+            return 0;
+        }
         // Right/bottom borders; a wider lower-right grip remains usable with
         // rounded corners. Title/close-button hit areas retain their behavior.
         if self.cursor_y < w.y + TITLE_BAR_HEIGHT {
@@ -36,6 +39,10 @@ impl Compositor {
     pub(super) fn send_resize(&mut self, index: usize) {
         let width = (self.drag_preview_width - CLIENT_PADDING * 2) as Word;
         let height = (self.drag_preview_height - TITLE_BAR_HEIGHT - CLIENT_PADDING) as Word;
+        self.propose_content_size(index, width, height);
+    }
+
+    fn propose_content_size(&mut self, index: usize, width: Word, height: Word) {
         let w = self.windows[index];
         if w.input_queue == 0 {
             if w.local_fb == 0 {
@@ -49,14 +56,17 @@ impl Compositor {
         }
     }
 
-    fn validate_resize(&self, width: Word, height: Word) -> Result<(), RequestError> {
+    fn validate_resize(&self, index: usize, width: Word, height: Word) -> Result<(), RequestError> {
         let screen = self.framebuffer.screen();
+        let fullscreen = self.windows[index].restore_rect.is_some();
+        let padding_x = if fullscreen { 0 } else { CLIENT_PADDING as usize * 2 };
+        let padding_y = if fullscreen { 0 } else { (TITLE_BAR_HEIGHT + CLIENT_PADDING) as usize };
         if width < 72
             || height < 32
-            || width > (screen.width as usize).saturating_sub(CLIENT_PADDING as usize * 2)
+            || width > (screen.width as usize).saturating_sub(padding_x)
             || height
                 > (screen.height as usize)
-                    .saturating_sub((TITLE_BAR_HEIGHT + CLIENT_PADDING) as usize)
+                    .saturating_sub(padding_y)
             || width > i16::MAX as usize
             || height > i16::MAX as usize
         {
@@ -67,8 +77,10 @@ impl Compositor {
 
     fn commit_size(&mut self, index: usize, width: Word, height: Word) {
         let old = self.windows[index].rect();
-        self.windows[index].width = width as i32 + CLIENT_PADDING * 2;
-        self.windows[index].height = height as i32 + TITLE_BAR_HEIGHT + CLIENT_PADDING;
+        if self.windows[index].is_normal() {
+            self.windows[index].width = width as i32 + CLIENT_PADDING * 2;
+            self.windows[index].height = height as i32 + TITLE_BAR_HEIGHT + CLIENT_PADDING;
+        }
         self.mark_dirty(old);
         self.mark_dirty(self.windows[index].rect());
     }
@@ -81,7 +93,7 @@ impl Compositor {
         height: Word,
     ) -> Result<(Word, Word), RequestError> {
         let index = self.find_owned_window(owner, id)?;
-        self.validate_resize(width, height)?;
+        self.validate_resize(index, width, height)?;
         let old = self.windows[index];
         if old.damage_queue == 0 {
             return Err(RequestError::InvalidArgument);
@@ -122,7 +134,7 @@ impl Compositor {
         height: Word,
     ) -> Result<(), RequestError> {
         let index = self.find_owned_window(owner, id)?;
-        self.validate_resize(width, height)?;
+        self.validate_resize(index, width, height)?;
         // Linux fbdev mmaps retain their resolution/stride until a mode change.
         // Resize the viewport without invalidating those guest mappings.
         if self.windows[index].damage_queue != 0 {
@@ -131,5 +143,43 @@ impl Compositor {
         self.commit_size(index, width, height);
         self.drain_window_damage(index);
         Ok(())
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let old = window.rect();
+        let rect = if let Some(restore) = window.restore_rect.take() {
+            restore
+        } else {
+            window.restore_rect = Some(old);
+            let screen = self.framebuffer.screen();
+            Rect::new(0, 0, screen.width as i32, screen.height as i32)
+        };
+        self.apply_window_geometry(index, rect);
+    }
+
+    pub(super) fn toggle_maximized(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let old = window.rect();
+        let rect = if let Some(restore) = window.maximize_restore_rect.take() {
+            restore
+        } else {
+            window.maximize_restore_rect = Some(old);
+            let screen = self.framebuffer.screen();
+            Rect::new(0, MENU_BAR_HEIGHT, screen.width as i32,
+                screen.height as i32 - MENU_BAR_HEIGHT)
+        };
+        self.apply_window_geometry(index, rect);
+    }
+
+    fn apply_window_geometry(&mut self, index: usize, rect: Rect) {
+        let window = &mut self.windows[index];
+        window.x = rect.x;
+        window.y = rect.y;
+        window.width = rect.width;
+        window.height = rect.height;
+        self.mark_dirty(self.screen_rect());
+        let content = self.windows[index].content_rect();
+        self.propose_content_size(index, content.width as Word, content.height as Word);
     }
 }

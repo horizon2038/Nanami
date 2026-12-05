@@ -27,13 +27,16 @@ const MAX_INDIVIDUAL_DIRTY_RECTS: usize = 64;
 const CLIENT_PADDING: i32 = 4;
 const WINDOW_CORNER_RADIUS: i32 = 8;
 const DRAG_OUTLINE_THICKNESS: i32 = 2;
-const CLOSE_BUTTON_SIZE: i32 = 14;
-const CLOSE_BUTTON_RIGHT_MARGIN: i32 = 10;
+const TITLE_BUTTON_SIZE: i32 = 14;
+const TITLE_BUTTON_RIGHT_MARGIN: i32 = 10;
+const TITLE_BUTTON_GAP: i32 = 8;
+const TITLE_TEXT_LEFT_MARGIN: i32 = 10;
 const TITLE_TEXT_Y_OFFSET: i32 = 10;
 const CLOCK_TEXT_BYTES: usize = 8;
 const SHELL_ICON_RECT: Rect = Rect::new(12, 4, 28, MENU_BAR_HEIGHT - 8);
 const SHELL_PATH: &[u8] = b"/bin/shell";
 const SHELL_PRIORITY: Word = 16;
+const FULLSCREEN_KEY: Word = 0x57; // Set-1 F11, shared by PS/2 and USB input.
 const TITLE_TEXT_MAX: usize = nanami_client::gfx::honoka::HONOKA_WINDOW_TITLE_BYTES;
 const DEFAULT_WALLPAPER_PNM: &[u8] = include_bytes!("../../assets/wallpapers/default.pnm");
 const _: () = assert!(MAX_WINDOWS <= present_windows::HINT_BITS);
@@ -84,6 +87,9 @@ struct Window {
     input_notify_slot: Word,
     title: [u8; TITLE_TEXT_MAX],
     title_len: usize,
+    // Fullscreen restores the preceding mode, including maximized geometry.
+    restore_rect: Option<Rect>,
+    maximize_restore_rect: Option<Rect>,
 }
 
 impl Window {
@@ -109,13 +115,22 @@ impl Window {
         input_notify_slot: 0,
         title: [0; TITLE_TEXT_MAX],
         title_len: 0,
+        restore_rect: None,
+        maximize_restore_rect: None,
     };
 
     fn rect(self) -> Rect {
         Rect::new(self.x, self.y, self.width, self.height)
     }
 
+    fn is_normal(self) -> bool {
+        self.restore_rect.is_none() && self.maximize_restore_rect.is_none()
+    }
+
     fn content_rect(self) -> Rect {
+        if self.restore_rect.is_some() {
+            return self.rect();
+        }
         Rect::new(
             self.x + CLIENT_PADDING,
             self.y + TITLE_BAR_HEIGHT,
@@ -151,6 +166,8 @@ pub struct Compositor {
     cursor_damage: MotionDamage,
     outline_damage: MotionDamage,
     focused_window_id: Word,
+    fullscreen_key_down: bool,
+    title_button_pressed: bool,
     clock_text: [u8; CLOCK_TEXT_BYTES],
     clock_len: usize,
     text: TextRenderer,
@@ -209,6 +226,8 @@ impl Compositor {
             cursor_damage: MotionDamage::default(),
             outline_damage: MotionDamage::default(),
             focused_window_id: 0,
+            fullscreen_key_down: false,
+            title_button_pressed: false,
             clock_text: *b"--:--:--",
             clock_len: CLOCK_TEXT_BYTES,
             text,
@@ -416,6 +435,8 @@ impl Compositor {
             input_notify_slot,
             title: make_default_title(id),
             title_len: default_title_len(id),
+            restore_rect: None,
+            maximize_restore_rect: None,
         };
         self.raise_window(index);
         self.focused_window_id = id;
@@ -607,6 +628,9 @@ impl Compositor {
         y: i32,
     ) -> Result<(), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
+        if !self.windows[index].is_normal() {
+            return Ok(());
+        }
         let old = self.windows[index].rect();
         self.windows[index].x = x;
         self.windows[index].y = y;
@@ -776,6 +800,10 @@ impl Compositor {
     }
 
     fn set_mouse_button(&mut self, code: Word, pressed: bool) -> bool {
+        if code == 1 && !pressed && self.title_button_pressed {
+            self.title_button_pressed = false;
+            return true;
+        }
         let mut redraw_cursor = true;
         if pressed {
             let Some(index) = self.find_window_at(self.cursor_x, self.cursor_y) else {
@@ -839,9 +867,28 @@ impl Compositor {
 
             if resize_edges == 0 && self.point_in_close_button(index, self.cursor_x, self.cursor_y)
             {
+                self.title_button_pressed = true;
                 self.deliver_client_close(index);
                 self.mark_dirty(self.windows[index].rect());
                 self.mark_dirty(self.cursor_rect());
+                return true;
+            }
+
+            if resize_edges == 0
+                && contains_rect(maximize_button_rect(self.windows[index]).inflate(2), self.cursor_x, self.cursor_y)
+            {
+                self.title_button_pressed = true;
+                let id = self.windows[index].id;
+                self.raise_window(index);
+                self.focused_window_id = id;
+                self.toggle_maximized(MAX_WINDOWS - 1);
+                return true;
+            }
+            if self.windows[index].maximize_restore_rect.is_some() {
+                self.title_button_pressed = true;
+                self.focused_window_id = self.windows[index].id;
+                self.raise_window(index);
+                self.mark_dirty(self.screen_rect());
                 return true;
             }
 
@@ -921,6 +968,16 @@ impl Compositor {
     }
 
     fn handle_key(&mut self, code: Word, pressed: bool) -> bool {
+        if code == FULLSCREEN_KEY {
+            let toggle = pressed && !self.fullscreen_key_down;
+            self.fullscreen_key_down = pressed;
+            if toggle && self.dragging_window.is_none() {
+                if let Some(index) = self.find_focused_window() {
+                    self.toggle_fullscreen(index);
+                }
+            }
+            return true;
+        }
         if self.dragging_window.is_some() {
             return false;
         }
@@ -1251,7 +1308,8 @@ impl Compositor {
         while i > 0 {
             i -= 1;
             let w = self.windows[i];
-            if w.used && w.visible && contains_rounded_rect(w.rect(), x, y) {
+            if w.used && w.visible && (contains_rounded_rect(w.rect(), x, y)
+                || (w.restore_rect.is_some() && contains_rect(w.rect(), x, y))) {
                 return Some(i);
             }
         }
@@ -1262,6 +1320,7 @@ impl Compositor {
         let w = self.windows[index];
         w.used
             && w.visible
+            && w.restore_rect.is_none()
             && contains_rounded_rect(w.rect(), x, y)
             && x >= w.x
             && x < w.x + w.width
@@ -1989,11 +2048,21 @@ fn draw_window(
     let Some(area) = intersect_rect(window.rect(), dirty) else {
         return;
     };
+    if window.restore_rect.is_some() {
+        if !damage_misses_window_surface(window, area) {
+            fill_clipped_alpha(framebuffer, area, area.x, area.y, area.width, area.height,
+                framebuffer.color(0, 0, 0), window.opacity);
+        }
+        if window.local_fb != 0 {
+            draw_window_content(framebuffer, window, area);
+        }
+        return;
+    }
     draw_window_surface(framebuffer, window, theme, active, area);
     let title_clip = Rect::new(
-        window.x + 10,
+        window.x + TITLE_TEXT_LEFT_MARGIN,
         window.y + 6,
-        window.width - 44,
+        maximize_button_rect(window).x - window.x - TITLE_TEXT_LEFT_MARGIN - TITLE_BUTTON_GAP,
         TITLE_BAR_HEIGHT - 8,
     );
     if let Some(title_dirty) = intersect_rect(title_clip, dirty) {
@@ -2009,6 +2078,7 @@ fn draw_window(
         );
     }
     draw_close_button(framebuffer, dirty, window, theme.title_text);
+    draw_maximize_button(framebuffer, dirty, window, theme.title_text);
 
     let content = window.content_rect();
     if window.local_fb != 0 {
@@ -2049,11 +2119,37 @@ fn draw_window(
 
 fn close_button_rect(window: Window) -> Rect {
     Rect::new(
-        window.x + window.width - CLOSE_BUTTON_RIGHT_MARGIN - CLOSE_BUTTON_SIZE,
-        window.y + (TITLE_BAR_HEIGHT - CLOSE_BUTTON_SIZE) / 2,
-        CLOSE_BUTTON_SIZE,
-        CLOSE_BUTTON_SIZE,
+        window.x + window.width - TITLE_BUTTON_RIGHT_MARGIN - TITLE_BUTTON_SIZE,
+        window.y + (TITLE_BAR_HEIGHT - TITLE_BUTTON_SIZE) / 2,
+        TITLE_BUTTON_SIZE,
+        TITLE_BUTTON_SIZE,
     )
+}
+
+fn maximize_button_rect(window: Window) -> Rect {
+    let close = close_button_rect(window);
+    Rect::new(close.x - TITLE_BUTTON_GAP - TITLE_BUTTON_SIZE, close.y,
+        TITLE_BUTTON_SIZE, TITLE_BUTTON_SIZE)
+}
+
+fn draw_maximize_button(framebuffer: &Framebuffer, dirty: Rect, window: Window, color: u32) {
+    let button = maximize_button_rect(window);
+    let icon = if window.maximize_restore_rect.is_some() {
+        // Exposed top/right edges of the rear window, then the front outline.
+        fill_clipped_alpha(framebuffer, dirty, button.x + 5, button.y + 2, 7, 1, color, window.opacity);
+        fill_clipped_alpha(framebuffer, dirty, button.x + 11, button.y + 2, 1, 7, color, window.opacity);
+        Rect::new(button.x + 2, button.y + 5, 7, 7)
+    } else {
+        Rect::new(button.x + 3, button.y + 3, 8, 8)
+    };
+    for edge in [
+        Rect::new(icon.x, icon.y, icon.width, 1),
+        Rect::new(icon.x, icon.y + icon.height - 1, icon.width, 1),
+        Rect::new(icon.x, icon.y, 1, icon.height),
+        Rect::new(icon.x + icon.width - 1, icon.y, 1, icon.height),
+    ] {
+        fill_clipped_alpha(framebuffer, dirty, edge.x, edge.y, edge.width, edge.height, color, window.opacity);
+    }
 }
 
 fn draw_close_button(framebuffer: &Framebuffer, dirty: Rect, window: Window, color: u32) {
@@ -2108,6 +2204,9 @@ fn damage_misses_window_surface(window: Window, dirty: Rect) -> bool {
         content.height.min(window.fb_height as i32));
     if !contains_rect_fully(populated, dirty) {
         return false;
+    }
+    if window.restore_rect.is_some() {
+        return true;
     }
     let outer = window.rect();
     let inner = Rect::new(outer.x + 2, outer.y + 2, outer.width - 4, outer.height - 4);

@@ -1179,21 +1179,6 @@ impl Compositor {
         self.mark_dirty(Rect::new(rect.x + rect.width - t, rect.y - t, line, span_h));
     }
 
-    fn mark_dirty_coalesced(&mut self, rect: Rect) {
-        if self.dirty_count != 0 {
-            let mut i = 0usize;
-            let mut merged = rect;
-            while i < self.dirty_count {
-                merged = union_rect(merged, self.dirty_rects[i]);
-                i += 1;
-            }
-            self.dirty_count = 0;
-            self.mark_dirty(merged);
-            return;
-        }
-        self.mark_dirty(rect);
-    }
-
     fn cursor_rect(&self) -> Rect {
         Rect::new(self.cursor_x, self.cursor_y, CURSOR_WIDTH, CURSOR_HEIGHT).inflate(1)
     }
@@ -1528,7 +1513,7 @@ impl Compositor {
         let content = window.content_rect();
         if window.damage_queue == 0 {
             if window.fbdev_capture == 0 {
-                self.mark_dirty_coalesced(content);
+                self.mark_dirty(content);
                 return;
             }
             // Only changed tiles are composed/presented. Reading the stable
@@ -1558,7 +1543,6 @@ impl Compositor {
             self.profile.record_capture(before);
             return;
         }
-        let mut merged = Rect::EMPTY;
         if read_word(window.damage_queue, 4) != 0 {
             let entry = nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_HEADER_WORDS;
             let rect = Rect::new(
@@ -1577,9 +1561,9 @@ impl Compositor {
                 ),
                 content,
             ) {
-                merged = union_rect(merged, clipped);
+                self.mark_dirty(clipped);
             } else {
-                merged = union_rect(merged, content);
+                self.mark_dirty(content);
             }
         }
         let mut drained = 0usize;
@@ -1596,12 +1580,13 @@ impl Compositor {
                 ),
                 content,
             ) {
-                merged = union_rect(merged, clipped);
+                // Retain sparse client updates and unrelated cursor/clock
+                // damage. A bounding box can repaint nearly the whole screen
+                // when only opposite corners changed. The ordinary bounded
+                // damage set already handles overlap and queue pressure.
+                self.mark_dirty(clipped);
             }
             drained += 1;
-        }
-        if !merged.is_empty() {
-            self.mark_dirty_coalesced(merged);
         }
     }
 }

@@ -841,6 +841,53 @@ fn parallel_fbdev_tile_columns_merge_to_two_exact_strips() {
 }
 
 #[test]
+fn queued_client_damage_keeps_distant_updates_and_clock_damage_separate() {
+    use framebuffer::Rect;
+    use honoka_api::*;
+    for legacy in [false, true] {
+        let (mut compositor, pixels) = setup();
+        let (queue, _) = compositor.attach_logical_framebuffer(18, 1).unwrap();
+        let source = queue + HONOKA_DAMAGE_QUEUE_BYTES;
+        compositor.render_if_needed();
+        PRESENTED.with(|rects| rects.borrow_mut().clear());
+        let damage = [Rect::new(1, 2, 8, 6), Rect::new(380, 280, 10, 12)];
+        for rect in damage {
+            for row in rect.y..rect.y + rect.height {
+                for column in rect.x..rect.x + rect.width {
+                    unsafe { (source as *mut u32).add(row as usize * 400 + column as usize).write(0x123456); }
+                }
+            }
+        }
+        unsafe {
+            let words = queue as *mut usize;
+            for (index, rect) in damage.into_iter().enumerate() {
+                let entry = HONOKA_DAMAGE_QUEUE_HEADER_WORDS + index * HONOKA_DAMAGE_ENTRY_WORDS;
+                for (offset, value) in [rect.x, rect.y, rect.width, rect.height].into_iter().enumerate() {
+                    words.add(entry + offset).write(value as usize);
+                }
+            }
+            // The legacy single-slot publication and ordinary ring may coexist.
+            words.add(4).write(usize::from(legacy));
+            words.add(2).write(usize::from(legacy));
+            words.add(3).write(2);
+        }
+        let clock = Rect::new(700, 0, 50, 20);
+        compositor.queue_damage_for_test(clock, false);
+        compositor.invalidate_presented_logical_framebuffer(1);
+        let queued = compositor.pending_damage_for_test();
+        assert_eq!(queued.len(), 3);
+        let area: i32 = queued.iter().map(|rect| rect.width * rect.height).sum();
+        assert_eq!(area, 8 * 6 + 10 * 12 + 50 * 20);
+        compositor.render_if_needed();
+        PRESENTED.with(|rects| assert_eq!(rects.borrow().iter().map(|rect| rect.width * rect.height).sum::<i32>(), area));
+        let actual = pixels.clone();
+        compositor.render_reference_for_test();
+        assert_eq!(pixels, actual);
+        println!("SPARSE-CLIENT-DAMAGE rectangles=3 painted-pixels={area} bounding-pixels={}", (750 - 85) * 402);
+    }
+}
+
+#[test]
 fn damage_strip_bridge_rechecks_earlier_entries_without_joining_l_shapes_or_gaps() {
     use framebuffer::Rect;
     let (mut compositor, _) = setup();

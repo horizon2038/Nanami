@@ -24,11 +24,22 @@ struct CurrentElfMetadata {
 }
 mod common {
     pub mod dynamic { pub struct Interpreter { pub load_bias: usize, pub entry: usize } }
+    pub mod random {
+        pub const AUX_RANDOM_BYTES: usize = 16;
+        pub struct Generator;
+        impl Generator {
+            pub fn fill(&mut self, output: &mut [u8]) -> Result<(), ()> {
+                output.copy_from_slice(&[0x5d,0x8f,0x2a,0x91,0x48,0x3c,0x11,0x67,0x02,0xee,0x70,0x31,0xaa,0x4b,0xd2,0x09]);
+                Ok(())
+            }
+        }
+    }
 }
 struct Process {
     pcb: Word, personality: OsPersonality, argument_vector: Word, argument_count: usize,
 }
 struct Runtime {
+    random: common::random::Generator,
     exec_stack_buffer: Word, exec_stack_buffer_size: Word,
     process: Process, register_ok: bool,
 }
@@ -110,7 +121,7 @@ fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, inte
 #[test]
 fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limits() {
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES + 32];
-    let mut r = Runtime { exec_stack_buffer: work[16..].as_mut_ptr() as Word,
+    let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work[16..].as_mut_ptr() as Word,
         exec_stack_buffer_size: LINUX_EXEC_STACK_BYTES,
         process: Process { pcb: 19, personality: OsPersonality::Linux, argument_vector: 0, argument_count: 0 }, register_ok: true };
     let mut seed = 71u64;
@@ -150,7 +161,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
 #[test]
 fn failed_copyout_or_registration_keeps_publication_order() {
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES];
-    let mut r = Runtime { exec_stack_buffer: work.as_mut_ptr() as Word, exec_stack_buffer_size: work.len(),
+    let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work.as_mut_ptr() as Word, exec_stack_buffer_size: work.len(),
         process: Process { pcb: 19, personality: OsPersonality::Linux, argument_vector: 999, argument_count: 999 }, register_ok: true };
     let mut storage = vec![];let s=snapshot(&[b"hello".to_vec()],&[],&mut storage);let path=[0;LINUX_EXEC_PATH_MAX];
     for fail in [true,false] {

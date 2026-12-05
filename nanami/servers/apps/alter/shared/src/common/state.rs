@@ -496,6 +496,7 @@ impl GraphicsSession {
 }
 
 pub struct Runtime {
+    pub random: super::random::Generator,
     #[cfg(feature = "syscall-scope")]
     pub(crate) syscall_scope: super::scope_controller::Controller,
     #[cfg(feature = "wait-shape")]
@@ -591,6 +592,7 @@ impl Runtime {
     ) -> Self {
         Self {
             read_window: page_window::ReadWindow::new(),
+            random: super::random::Generator::new(),
             #[cfg(feature = "syscall-scope")]
             syscall_scope: super::scope_controller::Controller::new(),
             #[cfg(feature = "wait-shape")]

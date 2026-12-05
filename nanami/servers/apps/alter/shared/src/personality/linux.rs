@@ -17,6 +17,8 @@ mod path_checks;
 mod private_memory;
 #[path = "linux/memory_advice.rs"]
 mod memory_advice;
+#[path = "linux/random.rs"]
+mod random;
 pub(crate) use private_memory::materialize_private_write_fault;
 #[path = "linux/prctl.rs"]
 mod prctl;
@@ -1166,7 +1168,7 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
-        SYS_GETRANDOM => sys_getrandom(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_GETRANDOM => random::getrandom(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
         SYS_GETRLIMIT | SYS_PRLIMIT64 => sys_getrlimit(runtime, native_pid, context),
         SYS_FUTEX => return futex::dispatch(runtime, native_pid, context),
         SYS_RSEQ => Err(ENOSYS),

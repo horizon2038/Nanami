@@ -575,6 +575,28 @@ frames are outside this personality's current scope.
 
 ## Identity and System Information
 
+`getrandom` uses the Alter supervisor's hardware-seeded ChaCha20 generator,
+not a per-guest or fork-copied byte pattern. On x86_64, CPUID gates RDSEED
+(preferred) or RDRAND; only successful 64-bit samples are accepted, with bounded
+retries and rejection of obvious stuck values. No clock/PID/address fallback
+is credited as entropy. AArch64 RNDRRS is available only when the compilation
+target explicitly guarantees FEAT_RNG; otherwise the source is unsupported.
+Hardware/firmware and hypervisor RNG correctness remain platform assumptions.
+
+Each fill replaces its key with private, unreturned ChaCha20 output. After
+1 MiB the generator attempts to mix fresh hardware input with its retained
+secret; temporary reseed failure keeps the already seeded generator usable.
+Seed temporaries use zeroize. Initial launch and exec also obtain fresh
+16-byte AT_RANDOM data from this supervisor-owned source.
+
+The syscall validates NONBLOCK/RANDOM/INSECURE flags and the writable output
+range, and returns at most 256 bytes per call; callers must honor short reads.
+INSECURE does not enable a weaker generator. Before successful seeding, absent
+hardware returns ENOSYS, exhausted NONBLOCK retries return EAGAIN, and a failed
+blocking hardware acquisition returns EIO. There is no entropy-device backend
+or asynchronous pool-initialization wait yet; unsupported CPUs also fail guest
+launch/exec rather than receive fixed stack canaries. No Kernel API is added.
+
 `uname`, `getcwd`, `chdir`, `getuid`, `geteuid`, `getgid`, `getegid`,
 `getresuid`, `getresgid`, `arch_prctl`, `getrandom`, `getrlimit`, and
 `prlimit64`, and `sysinfo`.

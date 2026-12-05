@@ -1,5 +1,5 @@
 use super::{
-    bounded_len, map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
+    map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
     write_register_value, write_target_memory, write_u64, IdentityField, LinuxSyscallContext,
     Runtime, Word, ARCH_GET_FS, ARCH_SET_FS, EFAULT, EINVAL, EIO, ESRCH, REG_FS_BASE,
     SYS_PRLIMIT64, UNAME_MACHINE,
@@ -56,32 +56,6 @@ pub(super) fn sys_arch_prctl(
         }
         _ => Err(EINVAL),
     }
-}
-
-pub(super) fn sys_getrandom(
-    runtime: &mut Runtime,
-    pid: Word,
-    user_buffer: Word,
-    len: Word,
-) -> Result<Word, i32> {
-    if user_buffer == 0 && len != 0 {
-        return Err(EFAULT);
-    }
-    let bytes = bounded_len(runtime, len)?;
-    let mut i = 0;
-    while i < bytes {
-        unsafe {
-            ::core::ptr::write(
-                (runtime.posix_shm + i) as *mut u8,
-                (i as u8).wrapping_mul(37),
-            );
-        }
-        i += 1;
-    }
-    if bytes != 0 {
-        write_target_memory(runtime, pid, user_buffer, bytes)?;
-    }
-    Ok(bytes)
 }
 
 pub(super) fn sys_getrlimit(

@@ -72,15 +72,14 @@ pub(super) fn prepare_initial_stack(
     }
     let execfn_guest = argv_guest[0];
 
-    let random_bytes = [
-        0x91, 0x2a, 0x5d, 0x7c, 0x10, 0x42, 0xb3, 0xc4, 0x09, 0x88, 0x31, 0x65, 0xaa, 0xfe, 0x28,
-        0x53,
-    ];
+    let mut random_bytes = zeroize::Zeroizing::new([0; crate::common::random::AUX_RANDOM_BYTES]);
+    runtime.random.fill(random_bytes.as_mut())
+        .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     let mut random_guest = 0usize;
     string_cursor = push_raw_bytes(
         stack_buffer,
         string_cursor,
-        &random_bytes,
+        random_bytes.as_ref(),
         &mut random_guest,
         stack_base,
     )?;

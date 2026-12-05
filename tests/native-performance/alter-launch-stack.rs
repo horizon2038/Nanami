@@ -23,7 +23,19 @@ mod personality {
         if p==super::OsPersonality::Linux {"linux"} else {"freebsd"}
     }
 }
-mod common {pub mod dynamic {pub struct Interpreter {pub load_bias:usize,pub entry:usize}}}
+mod common {
+    pub mod dynamic {pub struct Interpreter {pub load_bias:usize,pub entry:usize}}
+    pub mod random {
+        pub const AUX_RANDOM_BYTES: usize = 16;
+        pub struct Generator;
+        impl Generator {
+            pub fn fill(&mut self, output: &mut [u8]) -> Result<(), ()> {
+                output.copy_from_slice(&[0x91,0x2a,0x5d,0x7c,0x10,0x42,0xb3,0xc4,0x09,0x88,0x31,0x65,0xaa,0xfe,0x28,0x53]);
+                Ok(())
+            }
+        }
+    }
+}
 #[derive(Clone,Copy)]
 struct TargetElfMetadata {
     entry_point:Word,program_header_vaddr:Word,program_header_entry_size:Word,
@@ -34,7 +46,7 @@ fn elf()->ElfMetadata {ElfMetadata {entry_point:0x401000,program_header_vaddr:0x
     program_header_entry_size:56,program_header_count:9,has_interpreter:false}}
 fn target_elf_metadata_from_loaded(e:&ElfMetadata)->TargetElfMetadata {*e}
 fn read_target_elf_metadata(_: &mut Runtime,_:Word)->TargetElfMetadata {elf()}
-struct Runtime {exec_stack_buffer:Word,exec_stack_buffer_size:Word,client_shm:Word}
+struct Runtime {random:common::random::Generator,exec_stack_buffer:Word,exec_stack_buffer_size:Word,client_shm:Word}
 impl Runtime {fn set_fs_base(&mut self,_:Word,_:Word)->bool {true}}
 struct LaunchInfo {argc:usize,envc:usize,argv_offsets:[usize;64],argv_lens:[usize;64],env_offsets:[usize;64],env_lens:[usize;64]}
 fn linux_argv0(_: &Runtime,i:&LaunchInfo)->Result<(usize,usize),Word> {Ok((i.argv_offsets[0],i.argv_lens[0]))}
@@ -91,7 +103,7 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(W
 #[test]
 fn initial_stack_matches_zeroed_model_with_dirty_reuse_alignment_limits_and_personalities() {
     let mut work=vec![0xa5;LINUX_INITIAL_STACK_BYTES+32];
-    let mut runtime=Runtime {exec_stack_buffer:work[16..].as_mut_ptr() as Word,exec_stack_buffer_size:LINUX_INITIAL_STACK_BYTES,client_shm:0};
+    let mut runtime=Runtime {random:common::random::Generator,exec_stack_buffer:work[16..].as_mut_ptr() as Word,exec_stack_buffer_size:LINUX_INITIAL_STACK_BYTES,client_shm:0};
     let mut seed=91u64;
     for step in 0..512 {
         seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -121,7 +133,7 @@ fn initial_stack_matches_zeroed_model_with_dirty_reuse_alignment_limits_and_pers
 fn initial_stack_preserves_copy_failure_register_failure_and_missing_interpreter_order() {
     let mut work=vec![0xa5;LINUX_INITIAL_STACK_BYTES];let mut strings=vec![];
     let info=fixture(&[b"hello".to_vec()],&[],&mut strings);
-    let mut runtime=Runtime {exec_stack_buffer:work.as_mut_ptr() as Word,exec_stack_buffer_size:work.len(),client_shm:strings.as_ptr() as Word};
+    let mut runtime=Runtime {random:common::random::Generator,exec_stack_buffer:work.as_mut_ptr() as Word,exec_stack_buffer_size:work.len(),client_shm:strings.as_ptr() as Word};
     for copy_fail in [true,false] {
         BACKEND.with(|b|*b.borrow_mut()=Backend {copy_fail,register_fail:!copy_fail,..Backend::default()});
         assert_eq!(production::prepare_initial_stack(&mut runtime,7,19,&info,OsPersonality::Linux,false,Some(&elf()),None),

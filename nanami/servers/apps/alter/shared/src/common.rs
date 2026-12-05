@@ -26,6 +26,8 @@ pub mod loader;
 pub mod nul_scan;
 #[path = "common/process.rs"]
 pub mod process;
+#[path = "common/random.rs"]
+pub mod random;
 #[path = "common/rooted_channel.rs"]
 pub mod rooted_channel;
 #[path = "common/signals.rs"]

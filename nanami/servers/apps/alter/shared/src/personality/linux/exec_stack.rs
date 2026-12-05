@@ -90,15 +90,13 @@ pub(super) fn rewrite_linux_stack(
         &mut execfn_guest,
         stack_base,
     )?;
-    let random_bytes = [
-        0x5d, 0x8f, 0x2a, 0x91, 0x48, 0x3c, 0x11, 0x67, 0x02, 0xee, 0x70, 0x31, 0xaa, 0x4b, 0xd2,
-        0x09,
-    ];
+    let mut random_bytes = zeroize::Zeroizing::new([0; crate::common::random::AUX_RANDOM_BYTES]);
+    runtime.random.fill(random_bytes.as_mut()).map_err(|_| EIO)?;
     let mut random_guest = 0usize;
     cursor = push_bytes_to_stack(
         stack_buffer,
         cursor,
-        &random_bytes,
+        random_bytes.as_ref(),
         &mut random_guest,
         stack_base,
     )?;

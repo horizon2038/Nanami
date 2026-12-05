@@ -4,13 +4,20 @@ This recipe adds a separate Debian 13 (`trixie`), amd64 userspace. It does not
 replace Tiny Core or boot a Linux kernel. The default mmdebstrap include list is:
 
 ```text
-systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl
+systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget
 ```
 
 `systemd-sysv` is installed, but the supplied `/init` starts an ordinary session,
 not systemd as PID 1. Alter owns the virtual devices, process lifecycle, network
 and mounts. Installing these packages does not imply that all their Linux
 syscalls or system services are supported by Alter.
+
+Networking clients are included by default: `ssh`, `scp`, `sftp`, `telnet`,
+`ip`, `ss`, `dig`, `nslookup`, `nc`, `wget`, `curl` and `ping`. No SSH or telnet
+server is installed or started. Telnet is unencrypted; prefer SSH for logins.
+The include list applies when bootstrapping a new archive; reusing an older tar
+does not install newly added packages. Existing guests can use
+`apt install openssh-client inetutils-telnet iproute2 bind9-dnsutils netcat-openbsd wget`.
 
 ## Build on macOS
 
@@ -64,7 +71,7 @@ generate the archive using mmdebstrap with suitable privileges, then import it:
 python3 thirdparty/debian/build.py --print-bootstrap-command
 sudo mmdebstrap --architectures=amd64 --variant=minbase \
   --aptopt=Apt::Install-Recommends=false \
-  --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl \
+  --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget \
   trixie /tmp/trixie-amd64.tar https://deb.debian.org/debian
 ```
 

@@ -24,7 +24,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SUITE = "trixie"
 PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
-            "dbus-x11", "xserver-xorg-input-evdev", "iputils-ping", "ca-certificates", "curl"]
+            "dbus-x11", "xserver-xorg-input-evdev", "iputils-ping", "ca-certificates", "curl",
+            "openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",
+            "netcat-openbsd", "wget"]
 MAX_UNPACKED = 3 * 1024 ** 3
 DOCKER_IMAGE = "debian:trixie-slim"
 DOCKER_SETUP = """\

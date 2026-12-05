@@ -164,6 +164,18 @@ class DebianBuild(unittest.TestCase):
         for package in ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal", "dbus-x11"]:
             self.assertIn(package, build.PACKAGES)
 
+    def test_bootstrap_includes_network_clients_without_enabling_remote_servers(self):
+        packages = ["openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",
+                    "netcat-openbsd", "wget", "curl", "iputils-ping", "ca-certificates"]
+        command = build.bootstrap_command(Path("rootfs.tar"), "https://deb.debian.org/debian")
+        included = next(argument.removeprefix("--include=") for argument in command
+                        if argument.startswith("--include=")).split(",")
+        for package in packages:
+            self.assertIn(package, included)
+        self.assertEqual(len(included), len(set(included)))
+        self.assertNotIn("openssh-server", included)
+        self.assertNotIn("inetutils-telnetd", included)
+
     def test_merged_usr_profiles_dns_and_shared_payload(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)

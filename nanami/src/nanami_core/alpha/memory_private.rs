@@ -204,6 +204,47 @@ impl Alpha {
                     PROCESS_FRAME_TOTAL_PAGES,
                 )?;
                 self.process_root_slot(root)?;
+                // Complete every source WRITE revocation before acquiring the
+                // child's batch of references, not just before its first MAP.
+                // A failed downgrade restores that leaf through the old path;
+                // already-downgraded sole-owner pages remain safe COW pages.
+                for &(va, permissions) in run {
+                    if permissions & 2 != 0 && !self.processes.vm_space(source)
+                        .is_some_and(|vm| vm.private_page_cow_write(va))
+                    {
+                        let deferred = self.processes.vm_space(source)
+                            .ok_or(CapabilityError::Fatal)?.mapping_deferred(va);
+                        if !deferred {
+                            let frame = self.process_frame_for_page(source, va)?;
+                            let old_attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
+                                .ok_or(CapabilityError::Fatal)?;
+                            let readonly = nun::capability_call::address_space::Attribute::from_bits(permissions & !2)
+                                .ok_or(CapabilityError::Fatal)?;
+                            let downgraded = arch::address_space::unmap(source_memory.address_space, frame, va)
+                                .and_then(|()| arch::address_space::map(source_memory.address_space, frame, va, readonly));
+                            if let Err(error) = downgraded {
+                                return self.restore_private_page(source, source_memory.address_space,
+                                    va, frame, frame, old_attributes, error);
+                            }
+                        }
+                        let vm = self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?;
+                        vm.mark_private_page_cow_write(va, true);
+                    }
+                    self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?
+                        .mark_private_page_shared(va, true);
+                }
+                // Retain every alias before publishing any child leaf. Failed
+                // construction leaves this reserved run owned by spawn rollback.
+                // Per-page references remain independent; only the owner-head
+                // lookup/update is shared by the whole contiguous VA run.
+                self.processes.register_pool_aliases(
+                    target,
+                    base,
+                    first,
+                    references[shared_cursor..shared_cursor + run.len()]
+                        .iter()
+                        .map(|reference| reference.allocation.base_page),
+                )?;
                 let deferred_kind = |permissions| match permissions {
                     1 | 4 | 5 if DEFER_FORK_READONLY => 1,
                     3 | 7 if DEFER_FORK_WRITABLE => 2,
@@ -233,45 +274,6 @@ impl Alpha {
                         && offset >= deferred_start + 16 && offset < deferred_end;
                     let allocation = references[shared_cursor + offset].allocation;
                     let cow_write = permissions & 2 != 0;
-                    if permissions & 2 != 0 && !self.processes.vm_space(source)
-                        .is_some_and(|vm| vm.private_page_cow_write(va))
-                    {
-                        let deferred = self.processes.vm_space(source)
-                            .ok_or(CapabilityError::Fatal)?.mapping_deferred(va);
-                        // Deferred backing has no leaf to downgrade. Keep it
-                        // absent and mark COW before publishing the child alias.
-                        if !deferred {
-                            let frame = self.process_frame_for_page(source, va)?;
-                            let old_attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
-                                .ok_or(CapabilityError::Fatal)?;
-                            let readonly = nun::capability_call::address_space::Attribute::from_bits(permissions & !2)
-                                .ok_or(CapabilityError::Fatal)?;
-                            // Revoke WRITE and acknowledge its shootdown before
-                            // registering any child alias. Logical rights stay
-                            // unchanged. A failed downgrade restores the old leaf;
-                            // failed restoration pins ownership as uncertain.
-                            let downgraded = arch::address_space::unmap(source_memory.address_space, frame, va)
-                                .and_then(|()| arch::address_space::map(source_memory.address_space, frame, va, readonly));
-                            if let Err(error) = downgraded {
-                                return self.restore_private_page(source, source_memory.address_space,
-                                    va, frame, frame, old_attributes, error);
-                            }
-                        }
-                        let vm = self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?;
-                        vm.mark_private_page_cow_write(va, true);
-                    }
-                    // Conservative markers survive a failed unpublished child;
-                    // its references remain held until normal spawn rollback.
-                    self.processes
-                        .vm_space_mut(source)
-                        .ok_or(CapabilityError::Fatal)?
-                        .mark_private_page_shared(va, true);
-                    self.processes.register_pool_alias(
-                        target,
-                        va,
-                        first + offset,
-                        allocation.base_page,
-                    )?;
                     let frame = self.memory.physical_frame_descriptor_from_index(allocation.base_page)
                         .ok_or(CapabilityError::Fatal)?;
                     let vm = self

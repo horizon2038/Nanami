@@ -61,6 +61,7 @@ struct Processes {
     snapshots: std::cell::Cell<usize>,
     pool_scalar_calls: usize,
     pool_run_calls: usize,
+    pool_alias_batches: usize,
 }
 impl core::ops::Deref for Processes {
     type Target=ProcessManager;
@@ -70,6 +71,11 @@ impl core::ops::DerefMut for Processes {
     fn deref_mut(&mut self)->&mut ProcessManager {&mut self.inner}
 }
 impl Processes {
+    fn register_pool_aliases(&mut self, pid: usize, base: usize, slot: usize,
+        pages: impl ExactSizeIterator<Item = usize>) -> Result<(), CapabilityError> {
+        self.pool_alias_batches += 1;
+        self.inner.register_pool_aliases(pid, base, slot, pages)
+    }
     fn register_pool_allocation(&mut self, pid: usize, base: usize, slot: usize,
         physical: usize, pages: usize) -> Result<(), CapabilityError> {
         self.pool_scalar_calls += 1;
@@ -620,7 +626,7 @@ impl Alpha {
         Self {
             memory: Memory::default(),
             processes: Processes {inner:processes,snapshots:std::cell::Cell::new(0),
-                pool_scalar_calls: 0, pool_run_calls: 0},
+                pool_scalar_calls: 0, pool_run_calls: 0, pool_alias_batches: 0},
             rollbacks: 0,
             initialization_sources: Default::default(),
             cached_copy_frames: Default::default(),
@@ -1769,6 +1775,77 @@ fn readonly_private_pair(pages: usize, rights: usize) -> (Alpha, Vec<u8>) {
     let expected = transfer_bytes(&a, 2, 0x400000, pages * PAGE_SIZE);
     a.clone_process_vm_private_cow(2, 1).unwrap();
     (a, expected)
+}
+
+#[test]
+fn private_fork_registers_one_alias_batch_with_independently_releasable_pages() {
+    for pages in [1, 31, 32, 129, 512] {
+        for permissions in [1, 3, 5, 7] {
+            if permissions & 2 != 0 && pages < 32 {
+                continue;
+            }
+            let mut a = huge_alpha();
+            a.memory.large_enabled = false;
+            a.processes.seal_capabilities(1).unwrap();
+            let base = 0x800000;
+            a.map_process_initialized_pages_protected(2, Some(base), pages, None, 3).unwrap();
+            fill_private_fork_pattern(&mut a, base, pages);
+            if permissions != 3 {
+                a.handle_mapping_protect_request(OsRequestEvent { identifier: 3, code: 0,
+                    arg0: 2, arg1: base, arg2: pages * PAGE_SIZE, arg3: permissions }).unwrap();
+            }
+            let expected = transfer_bytes(&a, 2, base, pages * PAGE_SIZE);
+            a.processes.pool_alias_batches = 0;
+            a.clone_process_vm_private_cow(2, 1).unwrap();
+            assert_eq!(a.processes.pool_alias_batches, 1);
+            assert_eq!(transfer_bytes(&a, 1, base, pages * PAGE_SIZE), expected);
+            for page in 0..pages {
+                let va = base + page * PAGE_SIZE;
+                let parent = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+                let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+                assert_eq!(parent.base_page, child.base_page);
+                assert_eq!(a.processes.physical_reference_count(parent), 2);
+                assert_eq!(a.processes.vm_space(1).unwrap().permissions(va), permissions);
+            }
+            a.handle_mapping_release_request(OsRequestEvent { identifier: 3, code: 0,
+                arg0: base, arg1: PAGE_SIZE, arg2: 1, arg3: 0 }).unwrap();
+            retire_deferred_pool_pages(&mut a, 1).unwrap();
+            let first = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(first), 1);
+            assert_eq!(transfer_bytes(&a, 2, base, pages * PAGE_SIZE), expected);
+            println!("FORK-ALIAS-REGISTRATION pages={pages} permissions={permissions} owner-head-updates={pages}->1");
+        }
+    }
+}
+
+#[test]
+fn failed_fork_retains_the_unpublished_alias_suffix_until_child_rollback() {
+    for after in [false, true] {
+        let mut a = huge_alpha();
+        a.memory.large_enabled = false;
+        a.processes.seal_capabilities(1).unwrap();
+        let base = 0x800000;
+        let pages = 64;
+        a.map_process_initialized_pages_protected(2, Some(base), pages, None, 3).unwrap();
+        fill_private_fork_pattern(&mut a, base, pages);
+        let expected = transfer_bytes(&a, 2, base, pages * PAGE_SIZE);
+        KERNEL.with_borrow_mut(|kernel| kernel.fail_map_once = Some((kernel.map_attempts + pages + 3, after)));
+        assert_eq!(a.clone_process_vm_private_cow(2, 1), Err(CapabilityError::Fatal));
+        for page in 0..pages {
+            let va = base + page * PAGE_SIZE;
+            let parent = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(parent), 2);
+        }
+        assert_eq!(transfer_bytes(&a, 2, base, pages * PAGE_SIZE), expected);
+        // Model the spawn rollback after the failed child's AS is retired.
+        a.processes.defer_all_active_physical_allocations_for_pid(1);
+        retire_deferred_pool_pages(&mut a, 1).unwrap();
+        for page in 0..pages {
+            let parent = a.processes.find_active_physical_allocation_reference(2, base + page * PAGE_SIZE, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(parent), 1);
+        }
+        assert_eq!(transfer_bytes(&a, 2, base, pages * PAGE_SIZE), expected);
+    }
 }
 
 #[test]

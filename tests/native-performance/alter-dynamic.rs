@@ -36,17 +36,33 @@ mod loader {
 }
 mod state {
     use super::*;
+    #[derive(Default)]
+    pub struct Process {
+        pub vm_private_shared: bool,
+    }
+    pub struct ImageCache(pub bool);
+    impl ImageCache {
+        pub fn immutable_range(&self, _: Word, _: Word) -> bool {
+            self.0
+        }
+    }
     pub struct Runtime {
         pub posix_shm: Word,
         pub posix_shm_size: Word,
         pub posix_port: Word,
+        pub image_cache: ImageCache,
+        pub process: Process,
         _scratch: Box<[u8]>,
     }
     impl Runtime {
         pub fn new() -> Self {
             let mut scratch = vec![0; PAGE].into_boxed_slice();
             let address = scratch.as_mut_ptr() as Word;
-            Self { posix_shm: address, posix_shm_size: scratch.len(), posix_port: address, _scratch: scratch }
+            Self { posix_shm: address, posix_shm_size: scratch.len(), posix_port: address,
+                image_cache: ImageCache(false), process: Process::default(), _scratch: scratch }
+        }
+        pub fn managed_process_mut(&mut self, _: Word) -> Option<&mut Process> {
+            Some(&mut self.process)
         }
         pub fn add_mapping(&mut self, _: Word, base: Word, bytes: Word, rights: Word) -> bool {
             BACKEND.with_borrow_mut(|b| {
@@ -91,6 +107,8 @@ struct Backend {
     protections: Vec<(Word, Word, Word)>,
     fail_track: bool,
     fail_protect: bool,
+    shared: Vec<(Word, Word, Word, Word)>,
+    initialized_rights: Vec<(Word, Word, Word)>,
 }
 thread_local! {
     static BACKEND: RefCell<Backend> = RefCell::new(Backend::default());
@@ -139,6 +157,20 @@ pub fn request_process_map_initialized_at(
     copied: Word,
 ) -> Result<(), ()> {
     BACKEND.with(|backend| backend.borrow_mut().initialized += 1);
+    allocate(base, bytes, source, copied)
+}
+pub fn request_process_map_private_snapshot(
+    _: Word, base: Word, bytes: Word, source: Word, permissions: Word,
+) -> Result<(), ()> {
+    assert_eq!((base | bytes | source) & (PAGE - 1), 0);
+    assert!(matches!(permissions, 1 | 5));
+    BACKEND.with_borrow_mut(|backend| backend.shared.push((base, bytes, source, permissions)));
+    allocate(base, bytes, source, bytes)
+}
+pub fn request_process_map_initialized_protected_at(
+    _: Word, base: Word, bytes: Word, source: Word, copied: Word, permissions: Word,
+) -> Result<(), ()> {
+    BACKEND.with_borrow_mut(|backend| backend.initialized_rights.push((base, bytes, permissions)));
     allocate(base, bytes, source, copied)
 }
 pub fn request_process_memory_write(
@@ -222,6 +254,86 @@ mod tests {
             file_size: file,
             memory_size: memory,
             flags: 7,
+        }
+    }
+
+    #[test]
+    fn immutable_interpreter_shares_only_complete_readonly_pages_and_tracks_final_rights() {
+        let mut segments = [segment(0, 3 * PAGE + 37, 4 * PAGE),
+            segment(4 * PAGE, 9 * PAGE + 17, 10 * PAGE),
+            segment(14 * PAGE, 2 * PAGE, 2 * PAGE),
+            segment(16 * PAGE + 123, PAGE + 321, 2 * PAGE + 7)];
+        for (segment, flags) in segments.iter_mut().zip([4, 5, 4, 6]) {
+            segment.flags = flags;
+        }
+        segments[3].offset = 20 * PAGE + 123;
+        let (source, _, metadata) = fixture_with_metadata(&segments);
+        let mut storage = vec![0; source.len() + PAGE];
+        let address = (storage.as_mut_ptr() as Word).next_multiple_of(PAGE);
+        let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, source.len()) };
+        bytes.copy_from_slice(&source);
+        bytes[20 * PAGE..20 * PAGE + 123].fill(0);
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
+        let mut main = metadata;
+        main.has_interpreter = true;
+        main.interpreter_offset = 0;
+        main.interpreter_size = path.len();
+        main.load_segment_count = 0;
+        let executable = LoadedElfImage { address: path.as_ptr() as Word, size: path.len(), metadata: main };
+        let mut runtime = state::Runtime::new();
+        runtime.image_cache.0 = true;
+        LOADED.with(|loaded| *loaded.borrow_mut() = Some(LoadedElfImage { address, size: source.len(), metadata }));
+        let image = prepare_in_root(&mut runtime, &executable, b"").unwrap().unwrap();
+        BACKEND.with_borrow_mut(|backend| *backend = Backend::default());
+        install(7, &image).unwrap();
+        assert!(track(&mut runtime, 7, &main, Some(&image), true));
+        assert!(runtime.process.vm_private_shared);
+        BACKEND.with_borrow(|backend| {
+            assert_eq!(backend.shared, [(BASE, 3 * PAGE, address, 1),
+                (BASE + 4 * PAGE, 9 * PAGE, address + 4 * PAGE, 5),
+                (BASE + 14 * PAGE, 2 * PAGE, address + 14 * PAGE, 1)]);
+            assert_eq!(backend.initialized_rights, [(BASE + 3 * PAGE, PAGE, 1),
+                (BASE + 13 * PAGE, PAGE, 5), (BASE + 16 * PAGE, 3 * PAGE, 3)]);
+            assert_eq!(backend.anonymous, 0);
+            assert_eq!(backend.writes, 0);
+            assert_eq!(backend.tracked, [(BASE, 4 * PAGE, 1), (BASE + 4 * PAGE, 10 * PAGE, 5),
+                (BASE + 14 * PAGE, 2 * PAGE, 1), (BASE + 16 * PAGE, 3 * PAGE, 3)]);
+            let mut expected = vec![0; 19 * PAGE];
+            for segment in segments {
+                expected[segment.virtual_address..segment.virtual_address + segment.file_size]
+                    .copy_from_slice(&bytes[segment.offset..segment.offset + segment.file_size]);
+            }
+            for (index, expected) in expected.chunks(PAGE).enumerate() {
+                assert_eq!(&backend.pages[&(BASE + index * PAGE)][..], expected);
+            }
+            println!("INTERPRETER-SHARING total-pages=19 shared-pages=14 private-pages=5 separate-file-writes=0");
+        });
+        let calls = BACKEND.with_borrow(|backend| backend.calls);
+        for fail_at in 0..calls {
+            BACKEND.with_borrow_mut(|backend| *backend = Backend { fail_at: Some(fail_at), ..Backend::default() });
+            assert!(matches!(install(7, &image), Err(LoadError::Io)));
+            BACKEND.with_borrow(|backend| assert_eq!(backend.calls, fail_at + 1));
+        }
+        // Nonzero prefix padding, overlap, gaps and writable-only images must
+        // keep the original byte-preserving installer, even in the cache.
+        for invalid in 0..4 {
+            let mut changed = metadata;
+            match invalid {
+                0 => bytes[20 * PAGE] = 1,
+                1 => changed.segments[1].virtual_address -= PAGE,
+                2 => changed.segments[1].virtual_address += PAGE,
+                _ => {
+                    for segment in &mut changed.segments[..4] {
+                        segment.flags = 6;
+                    }
+                }
+            }
+            LOADED.with(|loaded| *loaded.borrow_mut() = Some(LoadedElfImage { address, size: source.len(), metadata: changed }));
+            let image = prepare_in_root(&mut runtime, &executable, b"").unwrap().unwrap();
+            BACKEND.with_borrow_mut(|backend| *backend = Backend::default());
+            install(7, &image).unwrap();
+            BACKEND.with_borrow(|backend| assert!(backend.shared.is_empty()));
+            bytes[20 * PAGE] = 0;
         }
     }
 

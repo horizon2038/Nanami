@@ -69,7 +69,7 @@ impl Runtime {
                 nanami_runtime::ipc::process_slot_descriptor(crate::abi::SLOT_TIMER_SERVICE);
         }
         let started_at = if self.timer_port != 0 {
-            nanami_client::timer::timer_service_monotonic_ticks(self.timer_port)
+            self.clock_reader.sample(self.timer_port)
                 .ok()
                 .filter(|(_, hz)| *hz != 0)
                 .map_or(0, |(ticks, hz)| (ticks as u128 * 100 / hz as u128) as Word)

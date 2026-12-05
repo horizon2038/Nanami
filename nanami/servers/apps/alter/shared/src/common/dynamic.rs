@@ -14,6 +14,7 @@ pub struct Interpreter {
     pub entry: Word,
     base: Word,
     size: Word,
+    shared: bool,
 }
 
 pub fn prepare(
@@ -132,13 +133,57 @@ pub fn prepare_in_root(
     if entry < INTERPRETER_BASE || entry >= INTERPRETER_BASE + size {
         return Err(LoadError::InvalidElf);
     }
+    let shared = cfg!(any(target_arch = "x86_64", test))
+        && runtime.image_cache.immutable_range(image.address, image.size)
+        && shareable_layout(&image);
     Ok(Some(Interpreter {
         image,
         load_bias,
         entry,
         base: INTERPRETER_BASE,
         size,
+        shared,
     }))
+}
+
+/// Only complete, disjoint page ranges use the shared constructor. Preserve
+/// the ordered legacy installer for overlapping LOADs, gaps and nonzero file
+/// padding before an unaligned segment. No source byte may replace a zero.
+fn shareable_layout(image: &LoadedElfImage) -> bool {
+    if image.address & (PAGE - 1) != 0 {
+        return false;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(image.address as *const u8, image.size) };
+    let mut previous = None;
+    let mut shared = false;
+    for segment in image.metadata.segments.iter().take(image.metadata.load_segment_count) {
+        if segment.memory_size == 0 {
+            continue;
+        }
+        let base = segment.virtual_address & !(PAGE - 1);
+        let prefix = segment.virtual_address - base;
+        if previous.is_some_and(|end| end != base)
+            || segment.file_size > segment.memory_size
+            || segment.offset.checked_add(segment.file_size).is_none_or(|end| end > image.size)
+            || segment.flags & !7 != 0 || segment.flags & 4 == 0
+        {
+            return false;
+        }
+        let Some(end) = segment.virtual_address.checked_add(segment.memory_size)
+            .and_then(|end| end.checked_add(PAGE - 1)) else { return false; };
+        previous = Some(end & !(PAGE - 1));
+        if segment.file_size == 0 {
+            continue;
+        }
+        let Some(offset) = segment.offset.checked_sub(prefix) else { return false; };
+        if offset & (PAGE - 1) != 0
+            || !bytes.get(offset..segment.offset).is_some_and(zero_filled)
+        {
+            return false;
+        }
+        shared |= segment.flags & 2 == 0 && segment.file_size >= PAGE;
+    }
+    shared
 }
 
 fn resolve_interpreter(
@@ -173,6 +218,30 @@ fn resolve_interpreter(
 }
 
 pub fn install(pid: Word, interpreter: &Interpreter) -> Result<(), LoadError> {
+    if interpreter.shared {
+        for segment in interpreter.image.metadata.segments.iter()
+            .take(interpreter.image.metadata.load_segment_count).filter(|segment| segment.memory_size != 0)
+        {
+            let base = (interpreter.load_bias + segment.virtual_address) & !(PAGE - 1);
+            let prefix = segment.virtual_address & (PAGE - 1);
+            let size = (prefix + segment.memory_size).next_multiple_of(PAGE);
+            let copied = if segment.file_size == 0 { 0 } else { prefix + segment.file_size };
+            let source = if copied == 0 { 0 } else { interpreter.image.address + segment.offset - prefix };
+            let permissions = ((segment.flags & 4) >> 2) | (segment.flags & 2) | ((segment.flags & 1) << 2);
+            let shared = if permissions & 2 == 0 { copied & !(PAGE - 1) } else { 0 };
+            if shared != 0 {
+                nanami_runtime::request_process_map_private_snapshot(pid, base, shared, source, permissions)
+                    .map_err(|_| LoadError::Io)?;
+            }
+            if shared < size {
+                nanami_runtime::request_process_map_initialized_protected_at(
+                    pid, base + shared, size - shared,
+                    if copied > shared { source + shared } else { 0 }, copied - shared, permissions,
+                ).map_err(|_| LoadError::Io)?;
+            }
+        }
+        return Ok(());
+    }
     let bytes = unsafe {
         core::slice::from_raw_parts(interpreter.image.address as *const u8, interpreter.image.size as usize)
     };
@@ -338,7 +407,25 @@ pub fn track(
                     .filter(|segment| segment.memory_size != 0).count());
         }
     }
-    interpreter
-        .map(|image| runtime.add_mapping(pid, image.base, image.size, 7))
-        .unwrap_or(true)
+    if let Some(image) = interpreter {
+        if !image.shared {
+            return runtime.add_mapping(pid, image.base, image.size, 7);
+        }
+        // Both callers install into a stopped, private VM before exposing it.
+        // Readonly aliases must detach before any later WRITE upgrade.
+        let Some(process) = runtime.managed_process_mut(pid) else { return false; };
+        process.vm_private_shared = true;
+        for segment in image.image.metadata.segments.iter()
+            .take(image.image.metadata.load_segment_count).filter(|segment| segment.memory_size != 0)
+        {
+            let start = image.load_bias + segment.virtual_address;
+            let base = start & !(PAGE - 1);
+            let end = (start + segment.memory_size).next_multiple_of(PAGE);
+            let permissions = ((segment.flags & 4) >> 2) | (segment.flags & 2) | ((segment.flags & 1) << 2);
+            if !runtime.add_mapping(pid, base, end - base, permissions) {
+                return false;
+            }
+        }
+    }
+    true
 }

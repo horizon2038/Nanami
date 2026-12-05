@@ -75,6 +75,18 @@ fn measured(f: impl FnOnce()) -> (usize,usize,usize,usize) {
 pub mod registry { pub fn connect_timer_service(_: usize) -> Result<(), ()> { Ok(()) } }
 pub mod ipc { pub fn process_slot_descriptor(slot: usize) -> usize { slot + 100 } }
 pub mod timer {
+    #[derive(Default)]
+    pub struct MonotonicReader {
+        pub local: Option<(usize, usize)>,
+    }
+    impl MonotonicReader {
+        pub fn sample(&mut self, port: usize) -> Result<(usize, usize), ()> {
+            if let Some(sample) = self.local {
+                return Ok(sample);
+            }
+            timer_service_monotonic_ticks(port)
+        }
+    }
     pub fn timer_service_monotonic_ticks(_: usize) -> Result<(usize,usize), ()> {
         super::CLOCK_CALLS.with(|c| c.set(c.get()+1)); Ok((1234,1000))
     }
@@ -221,9 +233,9 @@ impl ManagedProcess {
 }
 
 
-struct Runtime { managed: [ManagedProcess;16], timer_port: Word }
+struct Runtime { managed: [ManagedProcess;16], timer_port: Word, clock_reader: timer::MonotonicReader }
 impl Runtime {
-    fn new() -> Self { Self { managed: [ManagedProcess::EMPTY;16], timer_port: 0 } }
+    fn new() -> Self { Self { managed: [ManagedProcess::EMPTY;16], timer_port: 0, clock_reader: Default::default() } }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         self.managed.iter().find(|p| pid != 0 && p.pid == pid)
     }
@@ -266,6 +278,20 @@ fn parent(r: &mut Runtime) {
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
+}
+
+#[test]
+fn child_install_samples_the_existing_local_clock_without_a_timer_rpc() {
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    CLOCK_CALLS.with(|calls| calls.set(0));
+    runtime.clock_reader.local = Some((2_345_678_900, 1_000_000_000));
+    assert!(runtime.install_managed_child_task(2, 1, 9, 12, 7, b"child", false));
+    assert_eq!(runtime.managed_process(2).unwrap().started_at, 234);
+    runtime.clock_reader.local = Some((3_456_789_000, 1_000_000_000));
+    assert!(runtime.install_managed_child_task(3, 1, 9, 13, 7, b"child", true));
+    assert_eq!(runtime.managed_process(3).unwrap().started_at, 345);
+    CLOCK_CALLS.with(|calls| assert_eq!(calls.get(), 0));
 }
 #[test]
 fn shared_vm_inherits_both_readonly_and_writable_private_sharing_state() {

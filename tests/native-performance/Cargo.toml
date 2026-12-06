@@ -65,6 +65,10 @@ name = "ext2-directory-accounting"
 path = "ext2-directory-accounting.rs"
 
 [[test]]
+name = "ext2-groups"
+path = "ext2-groups.rs"
+
+[[test]]
 name = "storage-status"
 path = "storage-status.rs"
 

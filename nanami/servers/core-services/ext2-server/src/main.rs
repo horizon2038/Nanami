@@ -52,7 +52,10 @@ mod mapped_pages;
 mod file_versions;
 mod inode_cache;
 mod watch;
+mod groups;
+use groups::adjust_free_count;
 
+use alloc::vec::Vec;
 use core::cmp::min;
 use core::ptr;
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
@@ -82,7 +85,6 @@ const EXT2_S_IFSOCK: u16 = 0xc000;
 const EXT2_S_IFLNK: u16 = 0xa000;
 const EXT2_FT_SYMLINK: u8 = 7;
 const EXT2_NAME_LEN_MAX: usize = 255;
-const EXT2_MAX_BLOCK_GROUPS: usize = 32;
 const EXT2_MAX_DIRECT_BLOCKS: usize = 12;
 const EXT2_SINGLE_INDIRECT_INDEX: usize = 12;
 const EXT2_DOUBLE_INDIRECT_INDEX: usize = 13;
@@ -179,13 +181,6 @@ struct Ext2GroupDescriptor {
     block_count: u32,
 }
 
-const EXT2_GROUP_EMPTY: Ext2GroupDescriptor = Ext2GroupDescriptor {
-    block_bitmap_block: 0,
-    inode_bitmap_block: 0,
-    inode_table_block: 0,
-    block_count: 0,
-};
-
 #[derive(Clone, Copy)]
 struct Ext2Inode {
     mode: u16,
@@ -242,7 +237,7 @@ struct Ext2Runtime {
     device_blocks_per_block: usize,
     block_count: usize,
     superblock: Ext2Superblock,
-    groups: [Ext2GroupDescriptor; EXT2_MAX_BLOCK_GROUPS],
+    groups: Vec<Ext2GroupDescriptor>,
     group_count: usize,
     sessions: [ClientSession; MAX_SESSIONS],
     delegated_sessions: [DelegatedSession; MAX_DELEGATED_SESSIONS],
@@ -298,7 +293,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             inodes_per_group: 0,
             inode_size: 0,
         },
-        groups: [EXT2_GROUP_EMPTY; EXT2_MAX_BLOCK_GROUPS],
+        groups: Vec::new(),
         group_count: 0,
         sessions: [ClientSession::EMPTY; MAX_SESSIONS],
         delegated_sessions: [DelegatedSession::EMPTY; MAX_DELEGATED_SESSIONS],
@@ -949,6 +944,8 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     let inodes_per_group = r32(p + 40);
     if blocks_per_group == 0
         || inodes_per_group == 0
+        || blocks_per_group as usize > block_size * 8
+        || inodes_per_group as usize > block_size * 8
         || first_data_block >= blocks_count
         || blocks_count as usize > runtime.block_count / device_blocks_per_block
         || first_data_block != u32::from(block_size == 1024)
@@ -957,8 +954,8 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     }
     let group_count =
         ((blocks_count - first_data_block) as usize).div_ceil(blocks_per_group as usize);
-    if group_count == 0 || group_count > EXT2_MAX_BLOCK_GROUPS {
-        return Err(RequestError::Unsupported);
+    if inodes_count == 0 || inodes_count as usize > group_count * inodes_per_group as usize {
+        return Err(RequestError::Protocol);
     }
     runtime.superblock = Ext2Superblock {
         inodes_count,
@@ -978,24 +975,8 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     runtime.block_size = block_size;
     runtime.device_blocks_per_block = device_blocks_per_block;
     runtime.block_count = blocks_count as usize;
-    let gd_block = if block_size == 1024 { 2 } else { 1 };
-    read_block(runtime, gd_block)?;
-    let gp = runtime.block_shm as usize;
+    runtime.groups = groups::read_groups(runtime, group_count)?;
     runtime.group_count = group_count;
-    let mut group = 0usize;
-    while group < group_count {
-        let off = gp + group * 32;
-        let start = first_data_block as usize + group * blocks_per_group as usize;
-        let remaining = runtime.block_count.saturating_sub(start);
-        let count = min(remaining, blocks_per_group as usize);
-        runtime.groups[group] = Ext2GroupDescriptor {
-            block_bitmap_block: r32(off + 0),
-            inode_bitmap_block: r32(off + 4),
-            inode_table_block: r32(off + 8),
-            block_count: count as u32,
-        };
-        group += 1;
-    }
     nanami_runtime::print!("[ext2-server] mounted ext2 block-size={}", block_size);
     nanami_runtime::print!(
         " groups={} inode-table={}\n",
@@ -1810,28 +1791,6 @@ fn clear_bitmap_bit(
         *(addr as *mut u8) = byte & !(1u8 << (bit % 8));
     }
     write_block(runtime, bitmap_block)
-}
-
-fn adjust_free_count(
-    runtime: &mut Ext2Runtime,
-    group: usize,
-    is_inode: bool,
-    delta: i32,
-) -> Result<(), RequestError> {
-    let (super_offset, group_offset) = if is_inode {
-        (16usize, 14usize)
-    } else {
-        (12usize, 12usize)
-    };
-    let super_addr = read_superblock(runtime)? + super_offset;
-    w32_mem(super_addr, add_signed_u32(r32(super_addr), delta));
-    write_block(runtime, EXT2_SUPERBLOCK_OFFSET / runtime.block_size)?;
-
-    let gd_block = if runtime.block_size == 1024 { 2 } else { 1 };
-    read_block(runtime, gd_block)?;
-    let group_addr = runtime.block_shm as usize + group * 32 + group_offset;
-    w16_mem(group_addr, add_signed_u16(r16(group_addr), delta));
-    write_block(runtime, gd_block)
 }
 
 fn find_session(runtime: &Ext2Runtime, pid: Word) -> Option<ClientSession> {

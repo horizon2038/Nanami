@@ -785,6 +785,7 @@ fn handle_tcp_connect_request(
         snd_una: iss,
         rcv_nxt: 0,
         peer_mss: TCP_DEFAULT_MSS,
+        peer_sack: false,
     };
     match emit_tcp_segment(
         runtime,

@@ -130,6 +130,95 @@ python3 -B tests/network/qemu-download.py --image out/network-bench.img \
 The subsequent TX queue, RX batch and TCP lookup changes are documented in
 [HTTP throughput follow-up](performance.md).
 
+### Real Debian APT / HTTPS acquisition
+
+For an existing Debian desktop image with curl and apt-helper installed:
+
+```sh
+python3 -B tests/network/qemu-apt-download.py \
+  --image thirdparty/debian/build-desktop/nanami-debian.img \
+  --output out/apt-network.json
+```
+
+Add `--desktop-load` to keep Xfce running during acquisition. The runner boots
+a disposable AHCI snapshot, serves a fixed 2-MiB payload on host loopback,
+compares curl HTTP/HTTPS, HTTPS file writes, and APT HTTP/HTTPS acquisition,
+and checks the file hashes. TLS verification is disabled only for this local
+self-signed fixture; the image's APT configuration is not changed. Temporary
+captures and firmware copies are removed on success unless `--keep-artifacts`
+is supplied. The helper's wall time includes process startup and two `date`
+subprocesses; its own `Fetched` rate is also retained in the JSON report.
+
+A diagnostic run with current native binaries and an existing Debian bundle,
+QEMU TCG / four CPUs / virtio / SLIRP on 2026-12-06, reported APT HTTP rates
+of 5.31 MB/s without Xfce and 4.83 MB/s with Xfce; HTTPS rates were 3.67 and
+3.32 MB/s. All five downloads matched the fixture. These are single diagnostic
+runs, not a before/after optimization comparison. SLIRP proxies TCP: these
+results do not reproduce or resolve the reported roughly 498-kB/s Internet
+download over macOS bridged networking.
+
+For the slow bridged connection, `cargo xtask run --pcap /path/to/net.pcap`
+can capture packets at launch. An already-running `-serial mon:stdio` VM can
+instead start a small header-focused capture without rebooting. Press Ctrl+A,
+then C in its host terminal and enter the following monitor command, choosing
+a new output filename:
+
+```text
+object_add filter-dump,id=aptcap,netdev=net0,file=/tmp/nanami-apt.pcap,maxlen=128
+```
+
+After about 20 seconds of the slow download, run `object_del aptcap` to stop
+and flush it; Ctrl+A, then C returns to serial. Analyze the closed capture:
+
+```sh
+python3 -B tests/network/pcap-download.py /tmp/nanami-apt.pcap
+python3 -B tests/network/test-pcap-download.py
+```
+
+The analyzer supports IPv4 Ethernet TCP, limited-length captures, sequence
+wrap, cumulative ACKs and repeated ranges. It reports receive-to-ACK spans,
+not WAN RTT. Repeated ranges alone do not locate loss. Without both SYNs,
+negotiated window scaling is unknown rather than assumed to be zero. A
+128-byte capture can still contain a short payload prefix; it is not a
+payload-free or anonymous record. Remove captures after summarizing them.
+
+### Bridged download capture / selective receive acknowledgments
+
+The 2026-12-06 bridged APT capture contains a 25.5-ms handshake and a positive
+receive window throughout (4,120–46,720 bytes), not a zero-window stall.
+Receive-to-cumulative-ACK spans have a 1.18-ms median, a 232-ms p95 and a
+1.80-second maximum. Several sequence gaps are visible before frames enter
+the guest, followed by delayed arrivals/retransmissions; these spans are not
+evidence that ordinary ACK processing takes hundreds of milliseconds.
+The capture cannot establish where those packets were delayed or lost.
+
+Two macOS HTTP/1.1 downloads of the same 9,679,304-byte Debian Packages.xz
+from the captured CDN address reported 285 and 499 kB/s. The first pinned
+the address explicitly; the second resolved to the same address normally.
+These were not isolated link-capacity measurements (guest traffic and CDN
+variation may overlap), but they do not support attributing a roughly
+500-kB/s ceiling exclusively to Alter/Linux.
+
+Native TCP now offers SACK permission on active opens, negotiates the peer's
+permission on active/passive opens, and includes up to four retained receive
+ranges in control ACKs. The most recently received range is reported first,
+as required by [RFC 2018](https://www.rfc-editor.org/rfc/rfc2018.html#section-4).
+This reuses the existing reorder ranges and payload ring: no payload queue,
+larger receive window, Kernel/HAL change or APT mirror override is introduced.
+Full-sized application data segments keep their existing MSS-sized layout;
+out-of-order arrivals already generate separate immediate control ACKs.
+The transmit queue still retires bytes only on cumulative ACKs and retains
+its existing timeout retry policy; no sender SACK scoreboard is added here.
+
+Production-code checks cover both handshake directions, peers without SACK,
+four retained ranges, rejection of an unretained fifth range, merging and
+gap filling, sequence wrap, application reads, reset, checksums and MSS size.
+A 28-segment case modeled on the captured 1,420-byte segments verifies that
+one SACK reports all three missing regions and repairs only their bytes.
+The 119 network tests pass, and the x86_64 release net-server links. These
+checks establish protocol behavior, not a measured bridged throughput gain;
+the running user's VM and existing images are not updated by this build.
+
 The current batch/doorbell optimization and its measured limits are documented
 there. Build `NANAMI_NET_PROFILE=1` only for diagnostic local-counter totals;
 normal builds have no profiling clock reads/updates. `net-control report` logs

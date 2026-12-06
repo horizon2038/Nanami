@@ -1,6 +1,7 @@
 use super::*;
 
 const REORDER_RANGES: usize = 4;
+const _: () = assert!(4 + REORDER_RANGES * 8 <= TCP_OPTIONS_MAX);
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -33,6 +34,7 @@ pub(super) struct TcpRxBuffer {
     // consumption leaves that tail unchanged; only ACK progress shifts ranges.
     ranges: [Range; REORDER_RANGES],
     reordered: usize,
+    recent: u16,
 }
 
 impl TcpRxBuffer {
@@ -44,6 +46,7 @@ impl TcpRxBuffer {
         eof: false,
         ranges: [Range::EMPTY; REORDER_RANGES],
         reordered: 0,
+        recent: 0,
     };
 
     fn write(&mut self, offset: usize, payload: &[u8]) {
@@ -80,6 +83,43 @@ impl TcpRxQueue {
 
     pub(super) fn readable(&self, index: usize) -> bool {
         self.buffers[index].len != 0
+    }
+
+    // Report only retained bytes, with the most recently received block first
+    // (RFC 2018). Offsets share the receive ring's contiguous sequence tail.
+    pub(super) fn sack_options(
+        &self,
+        index: usize,
+        ack: u32,
+        options: &mut [u8; TCP_OPTIONS_MAX],
+    ) -> usize {
+        let buffer = &self.buffers[index];
+        let ranges = &buffer.ranges[..buffer.reordered];
+        if ranges.is_empty() {
+            return 0;
+        }
+        let first = ranges
+            .iter()
+            .position(|range| range.start <= buffer.recent && buffer.recent < range.end)
+            .unwrap_or(0);
+        let length = 4 + ranges.len() * 8;
+        options[..4].copy_from_slice(&[1, 1, 5, (length - 2) as u8]);
+        for (slot, range) in core::iter::once(&ranges[first])
+            .chain(
+                ranges.iter().enumerate()
+                    .filter_map(|(i, range)| (i != first).then_some(range)),
+            )
+            .enumerate()
+        {
+            let offset = 4 + slot * 8;
+            write_u32_be(
+                &mut options[offset..offset + 4], ack.wrapping_add(range.start as u32),
+            );
+            write_u32_be(
+                &mut options[offset + 4..offset + 8], ack.wrapping_add(range.end as u32),
+            );
+        }
+        length
     }
 
     pub(super) fn push(&mut self, index: usize, offset: usize, payload: &[u8]) -> usize {
@@ -154,6 +194,11 @@ impl TcpRxQueue {
         buffer.len += advanced;
         buffer.window -= advanced as u16;
         buffer.reordered = count - consumed;
+        buffer.recent = if end > advanced {
+            (end - advanced - 1) as u16
+        } else {
+            buffer.recent.saturating_sub(advanced as u16)
+        };
         for (target, range) in buffer.ranges.iter_mut().zip(&ranges[consumed..count]) {
             *target = Range {
                 start: range.start - advanced as u16,
@@ -242,6 +287,7 @@ impl TcpRxQueue {
         buffer.window = TCP_RX_CAPACITY as u16;
         buffer.eof = false;
         buffer.reordered = 0;
+        buffer.recent = 0;
     }
     pub(super) fn consume_channel_eof(&mut self, index: usize) {
         if self.buffers[index].len == 0 && self.buffers[index].eof {

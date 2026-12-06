@@ -43,7 +43,31 @@ pub(super) fn emit_tcp_segment_untracked(
     window: u16,
     payload: &[u8],
 ) -> Result<Word, RequestError> {
-    let header_len = TCP_HDR_LEN + if flags & TCP_FLAG_SYN != 0 { 4 } else { 0 };
+    let mut options = [0u8; TCP_OPTIONS_MAX];
+    let mut options_len = 0;
+    if flags & TCP_FLAG_SYN != 0 {
+        options[..4].copy_from_slice(&[
+            2, 4, (TCP_PAYLOAD_MAX >> 8) as u8, TCP_PAYLOAD_MAX as u8,
+        ]);
+        options_len = 4;
+        if flags & TCP_FLAG_ACK == 0
+            || runtime.tcp_index
+                .find(&runtime.tcp_connections, dst_ip, dst_port, src_port)
+                .is_some_and(|index| runtime.tcp_connections[index].peer_sack)
+        {
+            options[4..8].copy_from_slice(&[1, 1, 4, 2]);
+            options_len = 8;
+        }
+    } else if payload.is_empty() && flags & (TCP_FLAG_ACK | TCP_FLAG_RST) == TCP_FLAG_ACK {
+        if let Some(index) =
+            runtime.tcp_index.find(&runtime.tcp_connections, dst_ip, dst_port, src_port)
+        {
+            if runtime.tcp_connections[index].peer_sack {
+                options_len = runtime.tcp_rx.sack_options(index, ack, &mut options);
+            }
+        }
+    }
+    let header_len = TCP_HDR_LEN + options_len;
     let frame_len = ETH_HDR_LEN + IPV4_HDR_LEN + header_len + payload.len();
     let tx_ptr = get_backend_shm_ptr(runtime, BACKEND_TX_OFFSET);
     unsafe {
@@ -84,14 +108,7 @@ pub(super) fn emit_tcp_segment_untracked(
             write_u16_be(&mut tcp[18..20], 0);
         }
 
-        if header_len != TCP_HDR_LEN {
-            frame[tcp_base + TCP_HDR_LEN..tcp_base + header_len].copy_from_slice(&[
-                2,
-                4,
-                (TCP_PAYLOAD_MAX >> 8) as u8,
-                TCP_PAYLOAD_MAX as u8,
-            ]);
-        }
+        frame[tcp_base + TCP_HDR_LEN..tcp_base + header_len].copy_from_slice(&options[..options_len]);
         if !payload.is_empty() {
             frame[tcp_base + header_len..].copy_from_slice(payload);
         }

@@ -135,13 +135,15 @@ pub(crate) fn process_tcp(
         return false;
     }
     let flags = frame[tcp_base + 13];
-    let peer_mss = if flags & TCP_FLAG_SYN != 0 {
-        let Some(mss) = parse_mss(&frame[tcp_base + TCP_HDR_LEN..tcp_base + data_offset]) else {
+    let (peer_mss, peer_sack) = if flags & TCP_FLAG_SYN != 0 {
+        let Some(options) =
+            parse_syn_options(&frame[tcp_base + TCP_HDR_LEN..tcp_base + data_offset])
+        else {
             return false;
         };
-        mss
+        options
     } else {
-        TCP_DEFAULT_MSS
+        (TCP_DEFAULT_MSS, false)
     };
     let payload = &frame[tcp_base + data_offset..ip_end];
     let payload_len = payload.len() as u32;
@@ -195,6 +197,7 @@ pub(crate) fn process_tcp(
             snd_una: iss,
             rcv_nxt: seq.wrapping_add(1),
             peer_mss,
+            peer_sack,
         };
         let conn = runtime.tcp_connections[connection_index];
         let result = emit_tcp_segment(
@@ -246,6 +249,7 @@ pub(crate) fn process_tcp(
                 conn.rcv_nxt = seq.wrapping_add(1);
                 conn.state = TCP_STATE_ESTABLISHED;
                 conn.peer_mss = peer_mss;
+                conn.peer_sack = peer_sack;
                 emit_ack(runtime, stats, connection_index, src_mac);
             }
         }
@@ -336,8 +340,9 @@ pub(crate) fn process_tcp(
     !conn.active || conn.state != previous_state || conn.rcv_nxt != previous_rcv_nxt || tx_progress
 }
 
-fn parse_mss(mut options: &[u8]) -> Option<u16> {
+fn parse_syn_options(mut options: &[u8]) -> Option<(u16, bool)> {
     let mut mss = TCP_DEFAULT_MSS;
+    let mut sack = false;
     while let Some(&kind) = options.first() {
         match kind {
             0 => break,
@@ -357,11 +362,17 @@ fn parse_mss(mut options: &[u8]) -> Option<u16> {
                     }
                     mss = mss.min(TCP_PAYLOAD_MAX as u16);
                 }
+                if kind == 4 {
+                    if length != 2 {
+                        return None;
+                    }
+                    sack = true;
+                }
                 options = &options[length..];
             }
         }
     }
-    Some(mss)
+    Some((mss, sack))
 }
 
 #[cfg(test)]
@@ -369,14 +380,18 @@ mod option_tests {
     use super::*;
 
     #[test]
-    fn mss_defaults_limits_and_malformed_options_are_explicit() {
-        assert_eq!(parse_mss(&[]), Some(TCP_DEFAULT_MSS));
-        assert_eq!(parse_mss(&[1, 2, 4, 2, 0, 0]), Some(512));
-        assert_eq!(parse_mss(&[2, 4, 0xff, 0xff]), Some(TCP_PAYLOAD_MAX as u16));
+    fn syn_options_validate_mss_and_sack_permission() {
+        assert_eq!(parse_syn_options(&[]), Some((TCP_DEFAULT_MSS, false)));
+        assert_eq!(parse_syn_options(&[1, 2, 4, 2, 0, 0]), Some((512, false)));
+        assert_eq!(parse_syn_options(&[2, 4, 0xff, 0xff]), Some((TCP_PAYLOAD_MAX as u16, false)));
         for bytes in [&[2][..], &[2, 0], &[2, 3, 1], &[2, 4, 0, 0], &[8, 9, 1]] {
-            assert_eq!(parse_mss(bytes), None);
+            assert_eq!(parse_syn_options(bytes), None);
         }
-        assert_eq!(parse_mss(&[0, 2]), Some(TCP_DEFAULT_MSS));
+        assert_eq!(parse_syn_options(&[0, 2]), Some((TCP_DEFAULT_MSS, false)));
+        assert_eq!(parse_syn_options(&[2, 4, 5, 180, 4, 2, 0, 0]), Some((1460, true)));
+        for bytes in [&[4][..], &[4, 0], &[4, 3, 0], &[4, 4, 0, 0]] {
+            assert_eq!(parse_syn_options(bytes), None);
+        }
     }
 }
 

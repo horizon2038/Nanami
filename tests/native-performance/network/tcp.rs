@@ -350,7 +350,22 @@ fn packet(
     flags: u8,
     data: &[u8],
 ) -> bool {
-    let header = TCP_HDR_LEN + if flags & TCP_FLAG_SYN != 0 { 4 } else { 0 };
+    let options: &[u8] = if flags & TCP_FLAG_SYN != 0 { &[2, 4, 5, 180] } else { &[] };
+    packet_with_options(runtime, stats, port, seq, ack, flags, data, options)
+}
+
+fn packet_with_options(
+    runtime: &mut NetRuntime,
+    stats: &mut NetStats,
+    port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    data: &[u8],
+    options: &[u8],
+) -> bool {
+    assert_eq!(options.len() % 4, 0);
+    let header = TCP_HDR_LEN + options.len();
     let mut frame = vec![0; ETH_HDR_LEN + IPV4_HDR_LEN + header + data.len()];
     frame[6..12].copy_from_slice(&[2; 6]);
     let tcp = &mut frame[ETH_HDR_LEN + IPV4_HDR_LEN..];
@@ -360,9 +375,7 @@ fn packet(
     write_u32_be(&mut tcp[8..12], ack);
     tcp[12] = 0x50;
     tcp[13] = flags;
-    if header != TCP_HDR_LEN {
-        tcp[TCP_HDR_LEN..header].copy_from_slice(&[2, 4, 5, 180]);
-    }
+    tcp[TCP_HDR_LEN..header].copy_from_slice(options);
     tcp[12] = (header as u8 / 4) << 4;
     tcp[header..].copy_from_slice(data);
     tcp::process_tcp(runtime, stats, &frame, IPV4_HDR_LEN, PEER_IP, frame.len())
@@ -701,6 +714,165 @@ fn reordered_payload_is_held_until_the_gap_arrives_then_acked_as_one_prefix() {
     assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 9);
     assert_eq!(&shm[128..137], b"abcdefghi");
     assert_eq!(runtime.tcp_rx.count, 0);
+}
+
+fn sack_blocks(runtime: &NetRuntime) -> Vec<(u32, u32)> {
+    let frames = runtime.emitted.borrow();
+    let frame = frames.last().expect("emitted ACK");
+    let tcp_base = ETH_HDR_LEN + IPV4_HDR_LEN;
+    let tcp = &frame[tcp_base..];
+    let header = (tcp[12] >> 4) as usize * 4;
+    assert_eq!(checksum16(&frame[ETH_HDR_LEN..tcp_base], 0), 0);
+    let pseudo = frame[ETH_HDR_LEN + 12..tcp_base].chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]) as u32).sum::<u32>()
+        + 6 + tcp.len() as u32;
+    assert_eq!(checksum16(tcp, pseudo), 0);
+    if header == TCP_HDR_LEN {
+        return Vec::new();
+    }
+    let options = &tcp[TCP_HDR_LEN..header];
+    assert_eq!(&options[..3], &[1, 1, 5]);
+    assert_eq!(options[3] as usize + 2, options.len());
+    options[4..].chunks_exact(8)
+        .map(|block| (read_u32_be(&block[..4]), read_u32_be(&block[4..]))).collect()
+}
+
+#[test]
+fn sack_permission_is_negotiated_on_both_active_and_passive_connections() {
+    for allowed in [false, true] {
+        let (_shm, mut runtime, mut stats) = setup();
+        let options: &[u8] = if allowed { &[2, 4, 5, 180, 4, 2, 1, 1] } else { &[2, 4, 5, 180] };
+        packet_with_options(&mut runtime, &mut stats, 1000, 99, 0, TCP_FLAG_SYN, b"", options);
+        assert_eq!(runtime.tcp_connections[0].peer_sack, allowed);
+        let syn_ack = runtime.emitted.borrow()[0].clone();
+        let tcp = ETH_HDR_LEN + IPV4_HDR_LEN;
+        assert_eq!(&syn_ack[tcp + TCP_HDR_LEN..tcp + TCP_HDR_LEN + 4], &[2, 4, 5, 180]);
+        assert_eq!(syn_ack[tcp + 12] >> 4, if allowed { 7 } else { 6 });
+        if allowed {
+            assert_eq!(&syn_ack[tcp + TCP_HDR_LEN + 4..], &[1, 1, 4, 2]);
+        }
+        let ack = runtime.tcp_connections[0].snd_nxt;
+        packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"");
+        packet(&mut runtime, &mut stats, 1000, 103, ack, TCP_FLAG_ACK, b"def");
+        assert_eq!(sack_blocks(&runtime), if allowed { vec![(103, 106)] } else { vec![] });
+
+        // Reuse the indexed tuple as an active open. The peer's SYN-ACK,
+        // rather than our offer, decides whether SACKs may be sent to it.
+        tcp::tcp_reset(&mut runtime, 0);
+        connect(&mut runtime, &mut stats, 0, 100);
+        runtime.tcp_connections[0].state = TCP_STATE_SYN_SENT;
+        runtime.tcp_connections[0].rcv_nxt = 0;
+        let conn = runtime.tcp_connections[0];
+        emit_tcp_segment(&runtime, [2; 6], PEER_IP, 80, 1000, conn.snd_iss, 0,
+            TCP_FLAG_SYN, TCP_RX_CAPACITY as u16, b"").unwrap();
+        let syn = runtime.emitted.borrow().last().unwrap().clone();
+        assert_eq!(&syn[tcp + TCP_HDR_LEN..], &[2, 4, 5, 180, 1, 1, 4, 2]);
+        packet_with_options(&mut runtime, &mut stats, 1000, 199, conn.snd_nxt,
+            TCP_FLAG_SYN | TCP_FLAG_ACK, b"", options);
+        assert_eq!(runtime.tcp_connections[0].state, TCP_STATE_ESTABLISHED);
+        assert_eq!(runtime.tcp_connections[0].peer_sack, allowed);
+    }
+}
+
+#[test]
+fn sack_reports_all_retained_blocks_with_the_triggering_block_first() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_connections[0].peer_sack = true;
+    for offset in [10, 30, 20] {
+        packet(&mut runtime, &mut stats, 1000, 100 + offset, ack, TCP_FLAG_ACK, b"xxxxx");
+    }
+    assert_eq!(ack_window(&runtime).0, 100);
+    assert_eq!(sack_blocks(&runtime), [(120, 125), (110, 115), (130, 135)]);
+    packet(&mut runtime, &mut stats, 1000, 114, ack, TCP_FLAG_ACK, b"xxxxxxx");
+    assert_eq!(sack_blocks(&runtime), [(110, 125), (130, 135)]);
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, &[0; 10]);
+    assert_eq!(ack_window(&runtime).0, 125);
+    assert_eq!(sack_blocks(&runtime), [(130, 135)]);
+    packet(&mut runtime, &mut stats, 1000, 125, ack, TCP_FLAG_ACK, &[0; 5]);
+    assert_eq!(ack_window(&runtime).0, 135);
+    assert!(sack_blocks(&runtime).is_empty());
+}
+
+#[test]
+fn sack_excludes_dropped_ranges_and_clears_on_reset() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_connections[0].peer_sack = true;
+    for offset in [2, 4, 6, 8, 10] {
+        packet(&mut runtime, &mut stats, 1000, 100 + offset, ack, TCP_FLAG_ACK, b"x");
+    }
+    assert_eq!(sack_blocks(&runtime), [(108, 109), (102, 103), (104, 105), (106, 107)]);
+    assert_eq!(runtime.emitted.borrow().last().unwrap().len(),
+        ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN + 36);
+    runtime.tcp_rx.reset(0);
+    tcp::emit_ack(&runtime, &mut stats, 0, [2; 6]);
+    assert!(sack_blocks(&runtime).is_empty());
+    tcp::tcp_reset(&mut runtime, 0);
+    assert!(!runtime.tcp_connections[0].peer_sack);
+}
+
+#[test]
+fn sack_sequence_edges_wrap_and_application_reads_do_not_move_them() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let start = u32::MAX - 5;
+    let ack = connect(&mut runtime, &mut stats, 0, start);
+    runtime.tcp_connections[0].peer_sack = true;
+    packet(&mut runtime, &mut stats, 1000, start.wrapping_add(8), ack, TCP_FLAG_ACK, b"xxxx");
+    assert_eq!(sack_blocks(&runtime), [(2, 6)]);
+    packet(&mut runtime, &mut stats, 1000, start, ack, TCP_FLAG_ACK, b"abcd");
+    assert_eq!(ack_window(&runtime).0, start.wrapping_add(4));
+    assert_eq!(sack_blocks(&runtime), [(2, 6)]);
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 4).1, 4);
+    assert_eq!(sack_blocks(&runtime), [(2, 6)]);
+}
+
+#[test]
+fn one_sack_reports_three_receive_holes_without_serial_timeout_recovery() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_connections[0].peer_sack = true;
+    let segment = [b'x'; 1420]; // MSS seen in the bridged APT capture.
+    let missing = [1, 3, 6];
+    for index in 0..28 {
+        if !missing.contains(&index) {
+            packet(&mut runtime, &mut stats, 1000, 100 + index * segment.len() as u32,
+                ack, TCP_FLAG_ACK, &segment);
+        }
+    }
+    let blocks = sack_blocks(&runtime);
+    assert_eq!(ack_window(&runtime).0, 1520);
+    assert_eq!(blocks, [(10040, 39860), (2940, 4360), (5780, 8620)]);
+    // The sender can identify and repair all three gaps from this ACK, without
+    // waiting for one cumulative ACK/timeout per gap. No retained data is resent.
+    for index in missing {
+        packet(&mut runtime, &mut stats, 1000, 100 + index * segment.len() as u32,
+            ack, TCP_FLAG_ACK, &segment);
+    }
+    assert_eq!(ack_window(&runtime).0, 39860);
+    assert!(sack_blocks(&runtime).is_empty());
+    let mut received = Vec::new();
+    loop {
+        let length = receive(&mut runtime, &mut stats, 1, 3000).1;
+        if length == 0 {
+            break;
+        }
+        received.extend_from_slice(&shm[128..128 + length]);
+    }
+    assert_eq!(received, vec![b'x'; 28 * segment.len()]);
+}
+
+#[test]
+fn sack_control_options_do_not_enlarge_full_sized_application_segments() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    runtime.tcp_connections[0].peer_sack = true;
+    packet(&mut runtime, &mut stats, 1000, 110, ack, TCP_FLAG_ACK, b"gap");
+    emit_tcp_segment(&runtime, [2; 6], PEER_IP, 80, 1000, ack, 100, TCP_FLAG_ACK,
+        TCP_RX_CAPACITY as u16, &[b'x'; TCP_PAYLOAD_MAX]).unwrap();
+    let frame = runtime.emitted.borrow().last().unwrap().clone();
+    assert_eq!(frame.len(), ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_LEN + TCP_PAYLOAD_MAX);
+    assert_eq!(frame[ETH_HDR_LEN + IPV4_HDR_LEN + 12] >> 4, 5);
 }
 
 #[test]

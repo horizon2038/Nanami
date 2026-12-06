@@ -24,7 +24,7 @@ impl RootfsContext {
     };
 
     pub fn new(root: &[u8], executable: &[u8], readonly: bool) -> Option<Self> {
-        if root == b"/" || !normalized(root) || !normalized(executable) {
+        if root == b"/" || root.len() >= ALTER_PATH_MAX || !normalized(root) {
             return None;
         }
         let mut result = Self::DEFAULT;
@@ -37,7 +37,7 @@ impl RootfsContext {
     }
 
     pub fn set_executable(&mut self, path: &[u8]) -> Option<()> {
-        if !normalized(path) {
+        if path.len() >= ALTER_PATH_MAX || !normalized(path) {
             return None;
         }
         self.executable[..path.len()].copy_from_slice(path);
@@ -62,7 +62,6 @@ impl RootfsContext {
 
 pub fn normalized(path: &[u8]) -> bool {
     path.first() == Some(&b'/')
-        && path.len() < ALTER_PATH_MAX
         && !path.contains(&0)
         && (path.len() == 1 || !path.ends_with(b"/"))
         && (path.len() == 1

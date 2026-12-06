@@ -118,6 +118,11 @@ fn executable_and_path_buffers_are_checked_without_partial_updates() {
     assert!(context.host_path(b"/bin/busybox", &mut bytes).is_none());
     assert_eq!(bytes, [0; 8]);
     assert!(context.set_executable(b"../native").is_none());
+    let mut too_long = vec![b'a'; abi::ALTER_PATH_MAX];
+    too_long[0] = b'/';
+    assert!(context.set_executable(&too_long).is_none());
+    assert!(RootfsContext::new(&too_long, b"/bin/sh", false).is_none());
+    assert!(RootfsContext::new(b"/bundle/rootfs", &too_long, false).is_none());
     assert_eq!(
         &context.executable[..context.executable_len],
         b"/bin/busybox"

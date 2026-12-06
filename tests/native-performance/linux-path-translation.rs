@@ -6,7 +6,7 @@ const ENAMETOOLONG: i32 = 36;
 const EROFS: i32 = 30;
 const ESRCH: i32 = 3;
 const LINUX_AT_FDCWD: usize = (-100isize) as usize;
-const LINUX_CWD_MAX: usize = 128;
+const LINUX_CWD_MAX: usize = 4096;
 mod abi { pub const ALTER_PATH_MAX: usize = 256; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 pub mod context;
@@ -55,14 +55,56 @@ mod path_string {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/paths.rs"]
 mod paths;
 
+#[test]
+fn private_roots_translate_long_paths_without_using_the_launch_record_limit() {
+    let root = b"/alter/linux/debian/rootfs";
+    for bytes in [103, 112, 129, 255, 256, 512, 2048, LINUX_CWD_MAX - root.len() - 1] {
+        let mut guest = vec![b'a'; bytes];
+        for index in (0..bytes).step_by(16) {
+            guest[index] = b'/';
+        }
+        if guest[bytes - 1] == b'/' {
+            guest[bytes - 1] = b'a';
+        }
+        let mut memory = vec![0xa5; LINUX_CWD_MAX + 32];
+        memory[..bytes].copy_from_slice(&guest);
+        let mut runtime = Runtime {
+            posix_shm: memory.as_mut_ptr() as Word,
+            posix_shm_size: memory.len(), exists: true,
+            process: Process {
+                rootfs: context::RootfsContext::new(root, b"/bin/sh", false).unwrap(),
+                personality: Personality::Linux, cwd: [0; LINUX_CWD_MAX], cwd_len: 0,
+            },
+        };
+        let count = paths::translate_guest_path_at(&mut runtime, 1, 0, bytes).unwrap();
+        assert_eq!(count, root.len() + guest.len());
+        assert_eq!(&memory[..root.len()], root);
+        assert_eq!(&memory[root.len()..count], guest);
+        assert_eq!(memory[count], 0);
+        assert!(memory[count + 1..].iter().all(|&byte| byte == 0xa5));
+    }
+    let mut memory = vec![b'a'; LINUX_CWD_MAX + 32];
+    memory[0] = b'/';
+    let before = memory.clone();
+    let mut runtime = Runtime {
+        posix_shm: memory.as_mut_ptr() as Word, posix_shm_size: memory.len(), exists: true,
+        process: Process {
+            rootfs: context::RootfsContext::new(root, b"/bin/sh", false).unwrap(),
+            personality: Personality::Linux, cwd: [0; LINUX_CWD_MAX], cwd_len: 0,
+        },
+    };
+    assert_eq!(paths::translate_guest_path_at(&mut runtime, 1, 0, LINUX_CWD_MAX - root.len()), Err(ENAMETOOLONG));
+    assert_eq!(memory, before);
+}
+
 fn component(path: &[u8], prefix: &[u8]) -> bool {
     path.starts_with(prefix) && (path.len() == prefix.len() || path[prefix.len()] == b'/')
 }
 fn virtual_path(path: &[u8]) -> bool {
     [b"/dev".as_slice(), b"/proc", b"/sys"].iter().any(|prefix| component(path, prefix))
 }
-// The original staging-buffer algorithm, retaining mutation before /temp retry
-// errors and every capacity/error check. Compare the whole buffer, not just a
+// Staging-buffer reference with the current pathname limit, retaining mutation
+// before /temp retry errors and every capacity check. Compare the whole buffer, not just a
 // successful prefix, so error-side partial changes and NUL bytes stay visible.
 fn original(rootfs: &context::RootfsContext, persona: Personality, exists: bool,
     buffer: &mut [u8], capacity: usize, offset: usize, len: usize) -> Result<usize, i32> {
@@ -74,7 +116,7 @@ fn original(rootfs: &context::RootfsContext, persona: Personality, exists: bool,
     let path = buffer[offset..offset + len].to_vec();
     if rootfs.root_len != 0 {
         if virtual_path(&path) { return Ok(len); }
-        let mut host = [0; abi::ALTER_PATH_MAX];
+        let mut host = [0; LINUX_CWD_MAX - 1];
         let n = rootfs.host_path(&path, &mut host).ok_or(ENAMETOOLONG)?;
         if offset.checked_add(n + 1).is_none_or(|end| end > capacity) { return Err(ENAMETOOLONG); }
         buffer[offset..offset + n].copy_from_slice(&host[..n]);
@@ -94,6 +136,7 @@ fn original(rootfs: &context::RootfsContext, persona: Personality, exists: bool,
     if len >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
     let suffix = if len == 1 { &[][..] } else { &path[..] };
     let n = root.len() + suffix.len();
+    if n >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
     if offset.checked_add(n).and_then(|n| n.checked_add(1)).is_none_or(|end| end > capacity) {
         return Err(ENAMETOOLONG);
     }

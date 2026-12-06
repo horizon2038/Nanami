@@ -62,7 +62,7 @@ const LINUX_O_NOFOLLOW: Word = 0o400000;
 const LINUX_FD_CLOEXEC: Word = 1;
 const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 enum RequestError { Status(Word) }
-const LINUX_CWD_MAX: usize = 128;
+const LINUX_CWD_MAX: usize = 4096;
 const LINUX_AT_FDCWD: Word = (-100i32) as Word;
 mod posix {
     pub use nanami_uapi::posix::*;
@@ -1127,7 +1127,7 @@ fn readonly_open_malformed_replies_close_the_acquired_descriptor() {
             match case {
                 0 => p.reply_bytes = Some(0),
                 1 => p.reply_bytes = Some(std::mem::size_of::<PathOpenResult>()),
-                2 => p.reply_bytes = Some(4096),
+                2 => p.reply_bytes = Some(core::mem::size_of::<PathOpenResult>() + LINUX_CWD_MAX),
                 3 => p.path = b"relative".to_vec(),
                 _ => p.reply_type = Some(VFS_FILE_TYPE_SYMLINK),
             }
@@ -1242,7 +1242,7 @@ fn legacy_resolution_retains_its_path_only_wire_format() {
     PROVIDER.with(|p| {
         let p = p.borrow();
         assert_eq!(p.requests[0].flags & VFS_PATH_WITH_METADATA, 0);
-        assert_eq!(p.requests[0].output_bytes, 127);
+        assert_eq!(p.requests[0].output_bytes, LINUX_CWD_MAX - 1);
     });
 }
 #[test]
@@ -1318,7 +1318,7 @@ fn virtual_mounts_never_issue_a_disk_lookup() {
 #[test]
 fn short_oversized_and_inconsistent_metadata_fail_without_reading_stale_bytes() {
     let metadata_bytes = core::mem::size_of::<PathMetadata>();
-    for count in [0, metadata_bytes - 1, metadata_bytes, 4096] {
+    for count in [0, metadata_bytes - 1, metadata_bytes, metadata_bytes + LINUX_CWD_MAX] {
         let mut runtime = Runtime::new();
         PROVIDER.with(|p| p.borrow_mut().reply_bytes = Some(count));
         let bytes = runtime.path(b"value");
@@ -1505,12 +1505,43 @@ fn readlink_output_can_fill_its_limit_and_preserves_the_following_byte() {
 }
 
 #[test]
+fn long_path_target_and_metadata_reply_regions_remain_disjoint() {
+    let mut runtime = Runtime::new();
+    let mut input = vec![b'p'; LINUX_CWD_MAX - 1];
+    input[0] = b'/';
+    let target = vec![b't'; 4096];
+    namespace::request_path(&mut runtime, 1, VFS_PATH_SYMLINK,
+        VFS_PATH_DIRECTORY_ROOT, &input, &target, 0, 0).unwrap();
+    PROVIDER.with(|p| {
+        let p = p.borrow();
+        assert_eq!(p.inputs, [input.clone()]);
+        assert_eq!(&p.captured_target[..p.captured_target_len], target);
+        let request = p.requests[0];
+        assert!(request.path_offset + request.path_bytes <= request.target_offset);
+        assert!(request.target_offset + request.target_bytes <= request.output_offset);
+    });
+    let mut runtime = Runtime::new();
+    PROVIDER.with_borrow_mut(|p| p.path = input.clone());
+    let bytes = runtime.path(&input);
+    let resolved = namespace::resolve_for_open(&mut runtime, 1, LINUX_AT_FDCWD,
+        bytes, true, 0).unwrap();
+    assert_eq!(resolved.opened, Some(7));
+    assert_eq!(resolved.bytes, input.len());
+    assert_eq!(&runtime.buffer[..resolved.bytes], input);
+    PROVIDER.with(|p| {
+        let p = p.borrow();
+        assert_eq!(p.inputs, [input.clone()]);
+        assert_eq!(&p.captured_target[..p.captured_target_len], 0usize.to_le_bytes());
+    });
+}
+
+#[test]
 fn request_limits_precede_writes_and_nonoutput_replies_preserve_existing_bytes() {
     for size in [
         0,
         128,
         0xc000 + std::mem::size_of::<PathRequest>(),
-        0xd400 - 1,
+        0xc000 + 512 + LINUX_CWD_MAX + 4096 + 127 - 1,
     ] {
         let mut r = Runtime::new();
         r.posix_shm_size = size;

@@ -48,7 +48,7 @@ pub(super) fn translate_guest_path_at(
         }
         let suffix_len = if len == 1 { 0 } else { len };
         let host_len = rootfs.root_len.checked_add(suffix_len)
-            .filter(|length| *length <= crate::abi::ALTER_PATH_MAX)
+            .filter(|length| *length < LINUX_CWD_MAX)
             .ok_or(ENAMETOOLONG)?;
         if offset
             .checked_add(host_len + 1)
@@ -99,7 +99,9 @@ pub(super) fn translate_guest_path_at(
         return Err(ENAMETOOLONG);
     }
     let suffix_len = if len_usize == 1 { 0 } else { len_usize };
-    let new_len = guest_root.len() + suffix_len;
+    let new_len = guest_root.len().checked_add(suffix_len)
+        .filter(|length| *length < LINUX_CWD_MAX)
+        .ok_or(ENAMETOOLONG)?;
     if offset
         .checked_add(new_len as Word)
         .and_then(|value| value.checked_add(1))

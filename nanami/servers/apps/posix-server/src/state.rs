@@ -14,11 +14,10 @@ pub(crate) const IMAGE_NAME_MAX: usize = 24;
 pub(crate) const PATH_MAX: usize = POSIX_PATH_MAX;
 pub(crate) const ENV_NAME_MAX: usize = POSIX_ENV_NAME_MAX;
 pub(crate) const ENV_VALUE_MAX: usize = POSIX_ENV_VALUE_MAX;
-pub(crate) const MAX_COMPONENTS: usize = 16;
 pub(crate) const INVALID_SESSION_INDEX: usize = usize::MAX;
 pub(crate) const VFS_PATH_OFFSET: usize = 0;
-pub(crate) const VFS_PATH2_OFFSET: usize = 256;
-pub(crate) const VFS_IO_OFFSET: usize = 512;
+pub(crate) const VFS_PATH2_OFFSET: usize = VFS_PATH_OFFSET + PATH_MAX;
+pub(crate) const VFS_IO_OFFSET: usize = VFS_PATH2_OFFSET + PATH_MAX;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Session {

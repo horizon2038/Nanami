@@ -5,8 +5,8 @@ use nanami_client::vfs::*;
 const DESCRIPTOR: Word = 0xc000;
 const ROOT: Word = DESCRIPTOR + 128;
 const PATH: Word = DESCRIPTOR + 512;
-const TARGET: Word = DESCRIPTOR + 1024;
-const OUTPUT: Word = DESCRIPTOR + 8192;
+const TARGET: Word = PATH + LINUX_CWD_MAX;
+const OUTPUT: Word = TARGET + 4096;
 
 #[cfg(test)]
 static REPLY_STAGING_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -93,9 +93,15 @@ fn request_path_reply(
     flags: Word,
     output_bytes: Word,
 ) -> Result<(Word, Word), i32> {
+    let reply_prefix = match operation {
+        VFS_PATH_RESOLVE if flags & VFS_PATH_WITH_METADATA != 0 =>
+            core::mem::size_of::<PathMetadata>(),
+        VFS_PATH_OPEN_READONLY => core::mem::size_of::<PathOpenResult>(),
+        _ => 0,
+    };
     if path.len() >= LINUX_CWD_MAX
         || target.len() > 4096
-        || output_bytes > 4096
+        || output_bytes > 4096 + reply_prefix
         || OUTPUT
             .checked_add(output_bytes)
             .is_none_or(|end| end > runtime.posix_shm_size)

@@ -1,5 +1,17 @@
 # Alter/Linux dynamic-loader regression
 
+## Long package paths
+
+`long-paths.c` reproduces dpkg's cleanup and replacement operations on the
+reported `alsa-ucm-conf` MediaTek pathname, under a disposable `/tmp` directory.
+Missing `.dpkg-new`/`.dpkg-tmp` files must return `ENOENT`, not `EINVAL`.
+Create, fsync, rename, hard-link, read and unlink must work after translating
+the guest path to its backing root. Build with `signals-x86_64.S` as shown below,
+install as `nanami-long-paths`, and run it with `qemu-smoke.py --program
+nanami-long-paths`. Host `posix-path` tests use the exact Debian backing path
+(129 bytes, or 138 with `.dpkg-new`) and also cover 4096-byte paths, deep
+directories and the non-overlapping VFS forwarding buffers.
+
 ## Hard links and shadow-utils locks
 
 `hard-links.c` checks `link`/`linkat`, inode identity, shared contents, `EEXIST`,

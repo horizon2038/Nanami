@@ -3,7 +3,7 @@ use core::ptr;
 use nanami_client::posix::*;
 use nanami_runtime::Word;
 
-use crate::state::{FdKind, Runtime, MAX_COMPONENTS, PATH_MAX};
+use crate::state::{FdKind, Runtime, PATH_MAX};
 
 pub(crate) fn resolve_client_path(
     runtime: &Runtime,
@@ -60,47 +60,24 @@ fn push_path_byte(dst: &mut [u8; PATH_MAX], len: usize, byte: u8) -> Option<usiz
 }
 
 fn normalize_path(raw: &[u8]) -> Option<([u8; PATH_MAX], usize)> {
-    let mut starts = [0usize; MAX_COMPONENTS];
-    let mut lens = [0usize; MAX_COMPONENTS];
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < raw.len() {
-        while i < raw.len() && raw[i] == b'/' {
-            i += 1;
-        }
-        let start = i;
-        while i < raw.len() && raw[i] != b'/' {
-            i += 1;
-        }
-        let len = i.saturating_sub(start);
-        if len == 0 || (len == 1 && raw[start] == b'.') {
-            continue;
-        }
-        if len == 2 && raw[start] == b'.' && raw[start + 1] == b'.' {
-            count = count.saturating_sub(1);
-            continue;
-        }
-        if count >= MAX_COMPONENTS {
-            return None;
-        }
-        starts[count] = start;
-        lens[count] = len;
-        count += 1;
+    if raw.contains(&0) {
+        return None;
     }
     let mut out = [0u8; PATH_MAX];
     let mut out_len = 1usize;
     out[0] = b'/';
-    let mut component = 0usize;
-    while component < count {
+    for component in raw.split(|&byte| byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if component == b".." {
+            out_len = out[..out_len].iter().rposition(|&byte| byte == b'/')?.max(1);
+            continue;
+        }
         if out_len != 1 {
             out_len = push_path_byte(&mut out, out_len, b'/')?;
         }
-        let mut j = 0usize;
-        while j < lens[component] {
-            out_len = push_path_byte(&mut out, out_len, raw[starts[component] + j])?;
-            j += 1;
-        }
-        component += 1;
+        out_len = copy_path_part(&mut out, out_len, component)?;
     }
     Some((out, out_len))
 }

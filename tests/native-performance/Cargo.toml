@@ -57,6 +57,10 @@ name = "posix-rooted-open"
 path = "posix-rooted-open.rs"
 
 [[test]]
+name = "posix-path"
+path = "posix-path.rs"
+
+[[test]]
 name = "ext2-readonly-open"
 path = "ext2-readonly-open.rs"
 

@@ -117,7 +117,7 @@ pub const POSIX_CONTROL_VFS_PROVIDER: Word = 3;
 pub const POSIX_WAIT_NOHANG: Word = 1;
 
 pub const POSIX_DEFAULT_SHM_BYTES: Word = 0x10000;
-pub const POSIX_PATH_MAX: usize = 128;
+pub const POSIX_PATH_MAX: usize = 4096;
 pub const POSIX_ENV_NAME_MAX: usize = 32;
 pub const POSIX_ENV_VALUE_MAX: usize = 128;
 

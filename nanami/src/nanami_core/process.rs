@@ -804,6 +804,14 @@ impl ProcessManager {
             .remove_pid(AllocationState::Active, pid, |_, _| {});
     }
 
+    pub fn retire_active_physical_allocations(
+        &mut self,
+        pid: usize,
+        release: impl FnMut(ProcessPhysicalAllocation, bool) -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        self.physical_allocations.try_remove_pid(AllocationState::Active, pid, release)
+    }
+
     pub fn drop_physical_allocations_for_pid(&mut self, pid: usize) {
         self.shared_memory.remove(&pid);
         self.drop_active_physical_allocations_for_pid(pid);

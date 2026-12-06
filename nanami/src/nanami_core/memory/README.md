@@ -71,6 +71,13 @@ Failed-spawn cleanup also waits for successful arena reset before recycling its
 root slot. Cached metadata backing is retained for reuse, not returned as free
 anonymous RAM. Kernel APIs, Slot layout and IPC paths are unchanged.
 
+Unpublished-task rollback revokes the owning arena Generic, not a root Node
+that might never have been created. This removes partial objects and their
+aliases before releasing page-table backing or physical RAM. Active references
+are retired one at a time during rollback and normal reap: a failed later free
+keeps only the unreleased suffix, rather than leaving already freed RAM owned.
+Shared-VM child cleanup remains PID-local and cannot free its live owner's VM.
+
 ## Page-table lifetime
 
 `page_tables.rs` tracks every dynamically created table by its address-space

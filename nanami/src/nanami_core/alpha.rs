@@ -32,6 +32,7 @@ mod memory_transfer;
 mod mmio;
 mod process_policy;
 mod process_requests;
+mod spawn_cleanup;
 mod stack_population;
 mod service_buffers;
 mod service_events;

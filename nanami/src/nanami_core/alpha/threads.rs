@@ -38,6 +38,7 @@ impl Alpha {
         }
         self.validate_legacy_destination(caller.pid, slot)?;
         let (pid, root_slot) = self.processes.alloc_process_slot()?;
+        let mut stage = "process-arena";
         let result = self.create_raw_task(
             pid,
             root_slot,
@@ -47,10 +48,12 @@ impl Alpha {
             request.arg2,
             shared_vm,
             share_readonly,
+            &mut stage,
         );
         if let Err(error) = &result {
-            crate::force_info!("[proc.fork.failed] source={} target={} shared-vm={} error={:?}",
-                source.pid, pid, shared_vm, error);
+            let free_pages = self.memory.physical_memory_info().map(|info| info.free_pages);
+            crate::force_info!("[proc.fork.failed] source={} target={} root-slot={} shared-vm={} stage={} free-pages={:?} error={:?}",
+                source.pid, pid, root_slot, shared_vm, stage, free_pages, error);
             self.cleanup_failed_spawn(pid, root_slot);
         }
         result.map(|()| pid)
@@ -66,9 +69,11 @@ impl Alpha {
         priority: Word,
         shared_vm: bool,
         share_readonly: bool,
+        stage: &mut &'static str,
     ) -> Result<(), CapabilityError> {
         let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
         let generic = self.memory.ensure_process_arena(root_slot)?;
+        *stage = "process-root";
         arch::generic::convert(
             generic,
             CapabilityType::Node,
@@ -77,6 +82,7 @@ impl Alpha {
             self.root.root_descriptor,
             root_slot,
         )?;
+        *stage = "process-objects";
         arch::generic::convert(
             generic,
             CapabilityType::ProcessControlBlock,
@@ -119,6 +125,7 @@ impl Alpha {
                 PROCESS_SLOT_FRAME_NODE,
             )?;
         }
+        *stage = "fault-resolver";
         let resolver = make_child_slot_descriptor(
             caller.root_node,
             PROCESS_ROOT_RADIX,
@@ -132,6 +139,7 @@ impl Alpha {
         let pcb = make_child_slot_descriptor(root, PROCESS_ROOT_RADIX, PROCESS_SLOT_PCB);
         let address_space =
             make_child_slot_descriptor(root, PROCESS_ROOT_RADIX, PROCESS_SLOT_ADDRESS_SPACE);
+        *stage = "execution-root";
         let execution_root = if source.capabilities_sealed {
             self.sealed_capability_root()?
         } else {
@@ -140,6 +148,7 @@ impl Alpha {
         let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
             true, true, false, false, true, false, false, false, true, false,
         );
+        *stage = "pcb-configure";
         arch::process_control_block::configure(
             pcb,
             config,
@@ -154,7 +163,9 @@ impl Alpha {
             priority,
             0,
         )?;
+        *stage = "affinity";
         let affinity = self.configure_process_affinity(pcb, None, priority)?;
+        *stage = "process-record";
         let memory = self
             .processes
             .memory_entry(source.pid)
@@ -176,6 +187,7 @@ impl Alpha {
         if source.capabilities_sealed {
             self.processes.seal_capabilities(pid)?;
         }
+        *stage = "vm-clone";
         if shared_vm {
             self.processes.share_address_space(pid, source.pid)?;
         } else {
@@ -203,6 +215,7 @@ impl Alpha {
             }
         }
         types.ipc(PROCESS_SLOT_FAULT_RESOLVER);
+        *stage = "publish-pcb";
         self.processes
             .root_types_mut(caller.pid)?
             .clear(destination);

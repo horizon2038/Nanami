@@ -563,71 +563,6 @@ impl Alpha {
         )
     }
 
-    pub(super) fn cleanup_failed_spawn(&mut self, pid: usize, root_slot: usize) {
-        if let Err(error) = self.invalidate_process_copy_mappings(pid) {
-            error!(
-                "[proc.err] copy window cleanup failed pid={} err={:?}",
-                pid, error
-            );
-            return;
-        }
-        let revoke = arch::node::revoke(self.root.root_descriptor, root_slot as Word);
-        let remove = arch::node::remove(self.root.root_descriptor, root_slot as Word);
-        if let Err(error) = revoke.and(remove) {
-            error!(
-                "[proc.err] failed spawn root retained pid={} err={:?}",
-                pid, error
-            );
-            return;
-        }
-        let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
-        let address_space =
-            make_child_slot_descriptor(root, PROCESS_ROOT_RADIX, PROCESS_SLOT_ADDRESS_SPACE);
-        if let Err(error) = self.memory.release_page_tables(address_space) {
-            error!(
-                "[proc.err] failed spawn page tables retained pid={} err={:?}",
-                pid, error
-            );
-            return;
-        }
-        if let Err(error) = self.memory.reset_process_arena(root_slot) {
-            error!(
-                "[proc.err] failed spawn arena retained pid={} err={:?}",
-                pid, error
-            );
-            return;
-        }
-
-        let physical_allocations = self.processes.releasable_physical_allocations_for_pid(pid);
-        for allocation in physical_allocations.iter() {
-            if let Err(error) = self.memory.free_physical(
-                allocation.base_page * PAGE_SIZE,
-                allocation.page_count * PAGE_SIZE,
-            ) {
-                error!(
-                    "[proc.err] failed spawn RAM retained pid={} err={:?}",
-                    pid, error
-                );
-                return;
-            }
-        }
-        self.processes.drop_active_physical_allocations_for_pid(pid);
-        if let Err(error) = self.free_deferred_process_allocations(pid, None) {
-            error!(
-                "[proc.err] failed spawn deferred RAM retained pid={} err={:?}",
-                pid, error
-            );
-            return;
-        }
-
-        if self.processes.find_entry_by_pid(pid).is_some() {
-            let _ = self.processes.mark_exited(pid, 0, 1);
-            let _ = self.processes.reap_process(pid, true);
-        } else {
-            self.processes.discard_process_artifacts(pid, root_slot);
-        }
-    }
-
     pub(super) fn try_handle_demand_page_fault(
         &mut self,
         fault: KernelFaultEvent,
@@ -1492,17 +1427,20 @@ impl Alpha {
         let removed = exec_profile::stamp();
         self.memory.release_page_tables(entry.address_space)?;
         let tables = exec_profile::stamp();
-        let physical_allocations = self.processes.releasable_physical_allocations_for_pid(pid);
-        for allocation in physical_allocations.iter() {
-            self.memory.free_physical(
-                allocation.base_page * PAGE_SIZE,
-                allocation.page_count * PAGE_SIZE,
-            )?;
-        }
+        let mut physical_allocations = 0;
+        let memory = &mut self.memory;
+        self.processes.retire_active_physical_allocations(pid, |allocation, last| {
+            if last {
+                memory.free_physical(
+                    allocation.base_page * PAGE_SIZE, allocation.page_count * PAGE_SIZE,
+                )?;
+                physical_allocations += 1;
+            }
+            Ok(())
+        })?;
         let freed = exec_profile::stamp();
         // A deferred alias can become the final reference only after this
         // process's active aliases have retired. Keep peer references intact.
-        self.processes.drop_active_physical_allocations_for_pid(pid);
         self.free_deferred_process_allocations(pid, None)?;
         let deferred = exec_profile::stamp();
         self.processes.drop_physical_allocations_for_pid(pid);
@@ -1513,7 +1451,7 @@ impl Alpha {
         let reaped = exec_profile::stamp();
         exec_profile::report_reap(
             pid,
-            physical_allocations.len(),
+            physical_allocations,
             [
                 begin,
                 invalidated,

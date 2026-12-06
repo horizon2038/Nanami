@@ -1,9 +1,16 @@
 //! Production generator/collector and syscall adapter, with injected failures.
 #![allow(dead_code)]
+extern crate self as nanami_runtime;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/random.rs"]
 pub mod generator;
 mod common { pub use crate::generator as random; }
-type Word = usize;
+pub type Word = usize;
+mod arch {
+    pub const PROC_VERSION: &[u8] = b"test";
+    pub const CPU_INFO: &[u8] = b"test";
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/common/virtual_fs.rs"]
+mod virtual_fs;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EAGAIN: i32 = 11;
@@ -87,5 +94,47 @@ fn hardware_failures_are_explicit_and_never_copy_placeholder_bytes() {
         r.random.error = Some(error);
         assert_eq!(syscall::getrandom(&mut r, 1, 4096, 16, flags), Err(expected));
         assert!(r.output.borrow().is_empty());
+    }
+}
+
+#[test]
+fn random_device_reads_share_the_syscall_generator_and_preserve_failure_semantics() {
+    let mut r = runtime();
+    assert_eq!(syscall::read_device(&mut r, 1, 0, 0, false), Ok(0));
+    assert_eq!(r.random.calls, 0);
+    assert_eq!(syscall::read_device(&mut r, 1, 0, 128, false), Err(EFAULT));
+    assert_eq!(r.random.calls, 0);
+    assert_eq!(syscall::read_device(&mut r, 1, 4096, 128, false), Ok(128));
+    let first = r.output.borrow().clone();
+    assert_eq!(syscall::getrandom(&mut r, 1, 4096, 128, 0), Ok(128));
+    assert_ne!(*r.output.borrow(), first);
+    for (error, nonblock, expected) in [(generator::Error::Unsupported, false, EIO),
+        (generator::Error::Unsupported, true, EIO), (generator::Error::Unavailable, false, EIO),
+        (generator::Error::Unavailable, true, EAGAIN)]
+    {
+        r.random.error = Some(error);
+        let before = r.output.borrow().clone();
+        assert_eq!(syscall::read_device(&mut r, 1, 4096, 128, nonblock), Err(expected));
+        assert_eq!(*r.output.borrow(), before);
+    }
+}
+
+#[test]
+fn random_devices_are_character_nodes_in_every_guest_without_a_graphics_grant() {
+    use virtual_fs::VirtualNode;
+    for graphics in [false, true] {
+        let entries: Vec<_> = (0..).map_while(|index| {
+            virtual_fs::directory_entry(VirtualNode::Dev, index, graphics)
+        }).collect();
+        for (path, name) in [(b"/dev/random".as_slice(), b"random".as_slice()),
+            (b"/dev/urandom", b"urandom")]
+        {
+            let node = virtual_fs::lookup(path, graphics).unwrap();
+            assert!(node.is_random_device());
+            assert!(!node.is_directory());
+            assert!(!node.is_regular_file());
+            assert!(VirtualNode::from_id(node.id()).unwrap().is_random_device());
+            assert!(entries.iter().any(|entry| entry.name == name && entry.node == node));
+        }
     }
 }

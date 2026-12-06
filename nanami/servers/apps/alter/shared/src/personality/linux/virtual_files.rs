@@ -89,6 +89,11 @@ pub(super) fn sys_virtual_read(
 ) -> Result<Word, i32> {
     let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
+    if node.is_random_device() {
+        return super::random::read_device(
+            runtime, pid, user_buffer, len, file.flags & LINUX_O_NONBLOCK != 0,
+        );
+    }
     if file.resource >> 32 != 0 && node != VirtualNode::ProcSelfExe
         || node == VirtualNode::ProcUptime
         || node == VirtualNode::ProcSystemStat
@@ -286,6 +291,11 @@ fn open_virtual_resource(
         return Err(ENOTDIR);
     }
     let access_mode = linux_flags & LINUX_O_ACCMODE;
+    // Random devices currently expose reading only. Do not accept a writable
+    // descriptor and pretend that untrusted seed input has been mixed.
+    if node.is_random_device() && access_mode != LINUX_O_RDONLY {
+        return Err(super::EACCES);
+    }
     if node.is_directory() && access_mode != LINUX_O_RDONLY {
         return Err(EISDIR);
     }

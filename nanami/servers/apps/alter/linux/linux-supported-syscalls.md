@@ -613,8 +613,12 @@ The syscall validates NONBLOCK/RANDOM/INSECURE flags and the writable output
 range, and returns at most 256 bytes per call; callers must honor short reads.
 INSECURE does not enable a weaker generator. Before successful seeding, absent
 hardware returns ENOSYS, exhausted NONBLOCK retries return EAGAIN, and a failed
-blocking hardware acquisition returns EIO. There is no entropy-device backend
-or asynchronous pool-initialization wait yet; unsupported CPUs also fail guest
+blocking hardware acquisition returns EIO. Read-only `/dev/random` and
+`/dev/urandom` expose the same generator, with Linux character-device numbers
+1:8 and 1:9. Reads validate writable output and honor short reads; NONBLOCK
+seed failure returns EAGAIN, and an unsupported hardware source returns EIO.
+Writable opens are rejected rather than claiming to mix caller-supplied seed.
+There is no asynchronous pool-initialization wait; unsupported CPUs also fail guest
 launch/exec rather than receive fixed stack canaries. No Kernel API is added.
 
 `uname`, `getcwd`, `chdir`, `getuid`, `geteuid`, `getgid`, `getegid`,

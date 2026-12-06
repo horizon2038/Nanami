@@ -37,6 +37,22 @@ python3 -B tests/alter-linux/qemu-smoke.py --image out/hardlink.img \
 Repeat with `--smp 1`. Host `linux-stat-metadata` tests the production x86-64,
 AArch64 and statx layouts, including zero links on an open-unlinked inode.
 
+## Random-device reads
+
+`random.c` links against the guest's unmodified glibc. It checks getrandom,
+mkdtemp with occupied historical names, independent fork output and renewed
+AT_RANDOM after exec. It also opens `/dev/random` and `/dev/urandom` without a
+graphics grant, checks character-device mode and native device numbers, and
+verifies fresh data after reads and no-op seeks. Invalid writes and writable
+opens must fail: these devices currently implement read-only access, not
+entropy submission. Install as `/bin/nanami-random`; on merged-/usr Debian,
+the actual backing file belongs in `/usr/bin/nanami-random`.
+
+The host `linux-random` tests inject missing/unavailable hardware entropy and
+check that neither interface copies placeholder bytes on failure. On
+2026-12-06 the glibc fixture passes on four-CPU x86_64 QEMU with the installed
+Debian rootfs. Real Surf also passes its former bmalloc `/dev/urandom` crash.
+
 ## Sparse anonymous reservations
 
 `noreserve.c` reserves 128 GiB with `MAP_PRIVATE | MAP_ANONYMOUS |

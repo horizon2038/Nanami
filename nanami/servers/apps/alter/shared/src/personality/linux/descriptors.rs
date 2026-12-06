@@ -98,6 +98,11 @@ pub(super) fn sys_lseek(
     whence: Word,
 ) -> Result<Word, i32> {
     let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    if file.kind == LinuxFileKind::VirtualFile
+        && super::VirtualNode::from_id(file.resource).is_some_and(|node| node.is_random_device())
+    {
+        return if whence <= 2 { Ok(0) } else { Err(EINVAL) };
+    }
     if file.kind == LinuxFileKind::MemoryFile {
         return super::memfd::seek(runtime, file, offset, whence);
     }

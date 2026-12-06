@@ -7,6 +7,17 @@ const GRND_INSECURE: Word = 4;
 const FLAGS: Word = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
 const SMALL_READ_BYTES: usize = 256;
 
+pub(super) fn read_device(runtime: &mut Runtime, pid: Word, buffer: Word, len: Word, nonblock: bool)
+    -> Result<Word, i32>
+{
+    let flags = if nonblock { GRND_NONBLOCK } else { 0 };
+    // A character-device read must not report an unsupported syscall. Neither
+    // interface substitutes timestamps or placeholder bytes for hardware seed.
+    getrandom(runtime, pid, buffer, len, flags).map_err(|error| {
+        if error == ENOSYS { EIO } else { error }
+    })
+}
+
 pub(super) fn getrandom(runtime: &mut Runtime, pid: Word, buffer: Word, len: Word, flags: Word)
     -> Result<Word, i32>
 {

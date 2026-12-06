@@ -334,6 +334,8 @@ pub(super) fn virtual_node_stat_from_node(
     let (size, major, minor) = match node {
         VirtualNode::DevNull => (0, 1, 3),
         VirtualNode::DevZero => (0, 1, 5),
+        VirtualNode::DevRandom => (0, 1, 8),
+        VirtualNode::DevUrandom => (0, 1, 9),
         VirtualNode::DevTty => (0, 5, 0),
         VirtualNode::DevConsole => (0, 4, 1),
         VirtualNode::DevPs2Mouse => (0, 13, 63),

@@ -11,6 +11,9 @@ extern long write(int, const void *, word);
 extern long read(int, void *, word);
 extern int pipe(int *);
 extern int close(int);
+extern int open(const char *, int, ...);
+extern int fstat(int, void *);
+extern long lseek(int, long, int);
 extern int fork(void);
 extern int waitpid(int, int *, int);
 extern void _exit(int);
@@ -19,6 +22,39 @@ extern word getauxval(word);
 extern int *__errno_location(void);
 extern char **environ;
 #define CHECK(test) do { if (!(test)) { return __LINE__; } } while (0)
+
+static int random_devices(void) {
+    static const char *paths[] = { "/dev/random", "/dev/urandom" };
+    unsigned char previous[128], bytes[128];
+    CHECK(getrandom(previous, sizeof(previous), 0) == sizeof(previous));
+    for (unsigned int device = 0; device < 2; device++) {
+        int fd = open(paths[device], 0x80800);
+        CHECK(fd >= 0);
+        /* glibc's native 64-bit stat layout, not the statx wire layout. */
+        unsigned long metadata[18];
+        CHECK(fstat(fd, metadata) == 0);
+#if defined(__x86_64__)
+        CHECK((*(unsigned int *)((char *)metadata + 24) & 0170000) == 0020000);
+        CHECK(metadata[5] == 0x108 + device);
+#elif defined(__aarch64__)
+        CHECK((*(unsigned int *)((char *)metadata + 16) & 0170000) == 0020000);
+        CHECK(metadata[4] == 0x108 + device);
+#else
+#error unsupported native stat layout
+#endif
+        CHECK(read(fd, (void *)0, 0) == 0);
+        CHECK(read(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+        CHECK(memcmp(bytes, previous, sizeof(bytes)) != 0);
+        memcpy(previous, bytes, sizeof(bytes));
+        CHECK(lseek(fd, 1024, 0) == 0);
+        CHECK(read(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+        CHECK(memcmp(bytes, previous, sizeof(bytes)) != 0);
+        CHECK(write(fd, bytes, sizeof(bytes)) == -1 && *__errno_location() == 9);
+        CHECK(close(fd) == 0);
+        CHECK(open(paths[device], 2) == -1 && *__errno_location() == 13);
+    }
+    return 0;
+}
 
 static int aux_random(char hex[33]) {
     const unsigned char *bytes = (const unsigned char *)getauxval(25);
@@ -41,6 +77,8 @@ int main(int argc, char **argv) {
         CHECK(write(1, pass, sizeof(pass) - 1) == sizeof(pass) - 1);
         return 0;
     }
+    int devices = random_devices();
+    if (devices != 0) { return devices; }
     unsigned char samples[64][32];
     for (unsigned int i = 0; i < 64; ++i) {
         CHECK(getrandom(samples[i], sizeof(samples[i]), i % 6) == sizeof(samples[i]));

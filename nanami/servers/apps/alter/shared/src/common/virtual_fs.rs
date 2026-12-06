@@ -54,6 +54,8 @@ pub enum VirtualNode {
     SysDrmUevent,
     ProcMounts,
     ProcSystemStat,
+    DevRandom,
+    DevUrandom,
     ProcMaps = 52,
 }
 
@@ -115,9 +117,15 @@ impl VirtualNode {
             47 => Some(Self::SysDrmUevent),
             48 => Some(Self::ProcMounts),
             49 => Some(Self::ProcSystemStat),
+            50 => Some(Self::DevRandom),
+            51 => Some(Self::DevUrandom),
             52 => Some(Self::ProcMaps),
             _ => None,
         }
+    }
+
+    pub const fn is_random_device(self) -> bool {
+        matches!(self, Self::DevRandom | Self::DevUrandom)
     }
 
     pub const fn is_directory(self) -> bool {
@@ -230,6 +238,8 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/dev/input" => Some(VirtualNode::DevInput),
         b"/dev/null" => Some(VirtualNode::DevNull),
         b"/dev/zero" => Some(VirtualNode::DevZero),
+        b"/dev/random" => Some(VirtualNode::DevRandom),
+        b"/dev/urandom" => Some(VirtualNode::DevUrandom),
         b"/dev/tty0" | b"/dev/tty1" | b"/dev/console" if graphics_enabled => {
             Some(VirtualNode::DevConsole)
         }
@@ -294,15 +304,17 @@ pub fn directory_entry(
                 name: b"pts",
                 node: VirtualNode::DevPts,
             },
-            6 if graphics_enabled => DirectoryEntry {
+            6 => DirectoryEntry { name: b"random", node: VirtualNode::DevRandom },
+            7 => DirectoryEntry { name: b"urandom", node: VirtualNode::DevUrandom },
+            8 if graphics_enabled => DirectoryEntry {
                 name: b"fb0",
                 node: VirtualNode::DevFramebuffer,
             },
-            7 | 8 if graphics_enabled => DirectoryEntry {
-                name: if index == 7 { b"tty0" } else { b"tty1" },
+            9 | 10 if graphics_enabled => DirectoryEntry {
+                name: if index == 9 { b"tty0" } else { b"tty1" },
                 node: VirtualNode::DevConsole,
             },
-            9 if graphics_enabled => DirectoryEntry { name: b"dri", node: VirtualNode::DevDri },
+            11 if graphics_enabled => DirectoryEntry { name: b"dri", node: VirtualNode::DevDri },
             _ => return None,
         },
         VirtualNode::DevInput => match index {

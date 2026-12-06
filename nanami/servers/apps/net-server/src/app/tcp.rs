@@ -71,10 +71,15 @@ fn receive_segment(
     if !payload.is_empty() {
         // Retransmissions can overlap bytes already acknowledged, including
         // when the previous segment only partly fitted the receive window.
-        let skip = expected_seq.wrapping_sub(seq) as usize;
+        let offset = seq.wrapping_sub(expected_seq) as i32;
+        let skip = if offset < 0 {
+            expected_seq.wrapping_sub(seq) as usize
+        } else {
+            0
+        };
         if skip < payload.len() {
-            let accepted = runtime.tcp_rx.push(index, &payload[skip..]);
-            runtime.tcp_connections[index].rcv_nxt = expected_seq.wrapping_add(accepted as u32);
+            let advanced = runtime.tcp_rx.push(index, offset.max(0) as usize, &payload[skip..]);
+            runtime.tcp_connections[index].rcv_nxt = expected_seq.wrapping_add(advanced as u32);
         }
         stats.tcp_rx = stats.tcp_rx.wrapping_add(1);
     }

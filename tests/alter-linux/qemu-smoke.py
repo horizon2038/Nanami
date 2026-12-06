@@ -7,6 +7,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -16,6 +17,9 @@ ALTER_IMAGE_NAME_MAX = 24
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
+parser.add_argument("--timeout", type=float, default=120, help="guest milestone timeout in seconds")
+parser.add_argument("--pcap", action="store_true", help="capture the test NIC for TCP diagnosis")
+parser.add_argument("--reorder-download", action="store_true", help="reorder one incoming segment per benchmark download")
 parser.add_argument("--storage", choices=("ahci", "virtio", "usb"), default="ahci",
                     help="root-disk transport for driver/PCI regression tests")
 parser.add_argument("--program", action="append", help="guest basename and optional arguments (repeatable)")
@@ -46,6 +50,12 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
+if args.timeout <= 0:
+    parser.error("--timeout must be positive")
+if args.pcap and not (args.network or args.internet):
+    parser.error("--pcap requires --network or --internet")
+if args.reorder_download and not args.internet:
+    parser.error("--reorder-download requires --internet")
 for program in args.program or []:
     words = program.split(maxsplit=1)
     basename = ""
@@ -131,11 +141,21 @@ else:
     command += ["-device", "qemu-xhci,id=xhci,addr=3",
                 "-device", "usb-storage,drive=disk,bus=xhci.0,bootindex=1"]
 command += ["--no-reboot", "--no-shutdown"]
+reorder = None
+if args.reorder_download:
+    sys.path.insert(0, str(repo / "tests/network"))
+    import net_reorder
+    reorder = net_reorder.Relay(expected=2 * len(args.program or []))
+    command += reorder.arguments()
+if args.pcap:
+    command += ["-object", f"filter-dump,id=capture,netdev=net0,file={logs / 'network.pcap'}"]
 monitor = None
 with (logs / "qemu.log").open("w") as diagnostics:
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics)
     try:
-        def wait_for(predicate, timeout=120):
+        def wait_for(predicate, timeout=None):
+            if timeout is None:
+                timeout = args.timeout
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if process.poll() is not None:
@@ -255,6 +275,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
+        if reorder is not None:
+            reorder.assert_reordered()
         if args.native_info:
             for label, command in [("pci", "pci-info"), ("pci-numeric", "pci-info -n"),
                                    ("pci-verbose", "pci-info -nn -v"), ("network", "net-info")]:
@@ -373,3 +395,5 @@ with (logs / "qemu.log").open("w") as diagnostics:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if reorder is not None:
+            reorder.close(logs / "network-reorder.json")

@@ -175,7 +175,7 @@ fn readiness_is_owner_scoped_and_does_not_consume_tcp_data_or_accept() {
         (0, net::NET_READY_WRITE, 0)
     );
     assert_ne!(query(&runtime, net::NET_READINESS_TCP, id, 2).0, 0);
-    runtime.tcp_rx.push(0, b"data");
+    runtime.tcp_rx.push(0, 0, b"data");
     for _ in 0..3 {
         assert_eq!(
             query(&runtime, net::NET_READINESS_TCP, id, 1).1,
@@ -688,6 +688,137 @@ fn simultaneous_gets_have_reserved_capacity_not_a_shared_32_packet_limit() {
 }
 
 #[test]
+fn reordered_payload_is_held_until_the_gap_arrives_then_acked_as_one_prefix() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    packet(&mut runtime, &mut stats, 1000, 103, ack, TCP_FLAG_ACK, b"def");
+    assert_eq!(ack_window(&runtime), (100, TCP_RX_CAPACITY as u16));
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 0);
+    assert_eq!(runtime.tcp_rx.count, 0);
+    packet(&mut runtime, &mut stats, 1000, 106, ack, TCP_FLAG_ACK, b"ghi");
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"abc");
+    assert_eq!(ack_window(&runtime).0, 109);
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 9);
+    assert_eq!(&shm[128..137], b"abcdefghi");
+    assert_eq!(runtime.tcp_rx.count, 0);
+}
+
+#[test]
+fn overlapping_retransmission_preserves_the_first_received_copy() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    packet(&mut runtime, &mut stats, 1000, 103, ack, TCP_FLAG_ACK, b"DEF");
+    packet(&mut runtime, &mut stats, 1000, 102, ack, TCP_FLAG_ACK, b"cxxxg");
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"abXXXXXXX");
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, 109);
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 9);
+    assert_eq!(&shm[128..137], b"abcDEFgXX");
+}
+
+#[test]
+fn range_pressure_drops_only_untracked_bytes_and_never_blocks_gap_filling() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    for offset in [2, 4, 6, 8, 10] {
+        packet(&mut runtime, &mut stats, 1000, 100 + offset, ack,
+            TCP_FLAG_ACK, &[b'a' + offset as u8]);
+        assert_eq!(runtime.tcp_connections[0].rcv_nxt, 100);
+    }
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"abcdefghij");
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, 110);
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 10);
+    assert_eq!(&shm[128..138], b"abcdefghij");
+    packet(&mut runtime, &mut stats, 1000, 110, ack, TCP_FLAG_ACK, b"k");
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 1);
+    assert_eq!(shm[128], b'k');
+}
+
+#[test]
+fn gap_storage_survives_ring_and_sequence_wrap_without_exposing_holes() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let initial = u32::MAX - 100;
+    let ack = connect(&mut runtime, &mut stats, 0, initial);
+    let prefix = TCP_RX_CAPACITY - 20;
+    packet(&mut runtime, &mut stats, 1000, initial, ack, TCP_FLAG_ACK, &vec![b'x'; prefix]);
+    let mut output = vec![0; prefix];
+    assert_eq!(runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, 1, &mut output),
+        Some((0, prefix, true)));
+    let next = initial.wrapping_add(prefix as u32);
+    let tail: Vec<u8> = (10..30).collect();
+    packet(&mut runtime, &mut stats, 1000, next.wrapping_add(10), ack, TCP_FLAG_ACK, &tail);
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, next);
+    assert!(!runtime.tcp_rx.readable(0));
+    packet(&mut runtime, &mut stats, 1000, next, ack, TCP_FLAG_ACK, &(0..10).collect::<Vec<u8>>());
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, next.wrapping_add(30));
+    assert_eq!(runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, 1, &mut output).unwrap().1, 30);
+    assert_eq!(&output[..30], &(0..30).collect::<Vec<u8>>());
+}
+
+#[test]
+fn reorder_credit_never_exceeds_the_advertised_right_edge_and_reset_forgets_it() {
+    let (_shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    packet(&mut runtime, &mut stats, 1000, 100 + TCP_RX_CAPACITY as u32 - 2, ack,
+        TCP_FLAG_ACK, b"abc");
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK,
+        &vec![b'x'; TCP_RX_CAPACITY - 2]);
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, 100 + TCP_RX_CAPACITY as u32);
+    let mut output = vec![0; TCP_RX_CAPACITY];
+    assert_eq!(runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, 1, &mut output).unwrap().1,
+        TCP_RX_CAPACITY);
+    assert_eq!(&output[TCP_RX_CAPACITY - 2..], b"ab");
+    packet(&mut runtime, &mut stats, 1000, 110 + TCP_RX_CAPACITY as u32, ack, TCP_FLAG_ACK, b"stale");
+    runtime.tcp_rx.reset(0);
+    assert_eq!(runtime.tcp_rx.push(0, 0, b"0123456789"), 10);
+    assert_eq!(runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, 1, &mut output).unwrap().1, 10);
+    assert_eq!(&output[..10], b"0123456789");
+}
+
+#[test]
+fn arbitrary_reordering_and_retransmission_deliver_a_single_contiguous_stream() {
+    for seed in 0..24u32 {
+        let (_shm, mut runtime, mut stats) = setup();
+        let initial = u32::MAX - 100;
+        let ack = connect(&mut runtime, &mut stats, 0, initial);
+        let expected: Vec<u8> = (0..20 * 512).map(|index| (index % 251) as u8).collect();
+        let mut order: Vec<usize> = (0..20).collect();
+        let mut random = seed + 1;
+        for index in (1..order.len()).rev() {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            order.swap(index, random as usize % (index + 1));
+        }
+        let mut received = Vec::new();
+        for index in order.into_iter().chain(0..20) {
+            let offset = index * 512;
+            packet(&mut runtime, &mut stats, 1000, initial.wrapping_add(offset as u32), ack,
+                TCP_FLAG_ACK, &expected[offset..offset + 512]);
+            let mut output = [0; 700];
+            while let Some((_, bytes, _)) = runtime.tcp_rx.read_for(&runtime.tcp_connections, 1, 1, &mut output) {
+                received.extend_from_slice(&output[..bytes]);
+            }
+            assert_eq!(received, expected[..received.len()], "seed={seed}");
+        }
+        assert_eq!(received, expected, "seed={seed}");
+        assert_eq!(runtime.tcp_connections[0].rcv_nxt, initial.wrapping_add(expected.len() as u32));
+    }
+}
+
+#[test]
+fn reordered_fin_is_not_reported_before_its_preceding_data() {
+    let (shm, mut runtime, mut stats) = setup();
+    let ack = connect(&mut runtime, &mut stats, 0, 100);
+    packet(&mut runtime, &mut stats, 1000, 103, ack, TCP_FLAG_ACK | TCP_FLAG_FIN, b"def");
+    assert_eq!(runtime.tcp_connections[0].state, TCP_STATE_ESTABLISHED);
+    assert!(!runtime.tcp_connections[0].eof_pending);
+    packet(&mut runtime, &mut stats, 1000, 100, ack, TCP_FLAG_ACK, b"abc");
+    assert_eq!(runtime.tcp_connections[0].rcv_nxt, 106);
+    packet(&mut runtime, &mut stats, 1000, 106, ack, TCP_FLAG_ACK | TCP_FLAG_FIN, b"");
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100).1, 6);
+    assert_eq!(&shm[128..134], b"abcdef");
+    assert_eq!(receive(&mut runtime, &mut stats, 1, 100), (OS_RESPONSE_OK, 0, 1));
+}
+
+#[test]
 fn a_packet_flight_is_buffered_and_one_rpc_reads_more_than_one_mss() {
     let (shm, mut runtime, mut stats) = setup();
     let ack = connect(&mut runtime, &mut stats, 0, 100);
@@ -997,7 +1128,7 @@ fn tcp_batch_validates_every_record_before_any_send_or_receive() {
     runtime.session.shm_size = shm.len();
     connect(&mut runtime, &mut stats, 0, 100);
     connect(&mut runtime, &mut stats, 1, 200);
-    runtime.tcp_rx.push(0, b"GET");
+    runtime.tcp_rx.push(0, 0, b"GET");
     let before = runtime.emitted.borrow().len();
     let request = |tx, count, rx, slots| ipc::ServiceRequest {
         code: NET_SERVICE_REQUEST_TCP_BATCH,
@@ -1051,7 +1182,7 @@ fn tcp_batch_validates_every_record_before_any_send_or_receive() {
 fn exchange_checks_all_ranges_and_ownership_before_any_io() {
     let (_shm, mut r, mut s) = setup();
     connect(&mut r, &mut s, 0, 100);
-    r.tcp_rx.push(0, b"GET");
+    r.tcp_rx.push(0, 0, b"GET");
     let emitted = r.emitted.borrow().len();
     let request = || ipc::ServiceRequest {
         code: net::NET_SERVICE_REQUEST_TCP_EXCHANGE,
@@ -1102,7 +1233,7 @@ fn exchange_checks_all_ranges_and_ownership_before_any_io() {
 fn exchange_tx_backpressure_does_not_hide_received_data() {
     let (shm, mut r, mut s) = setup();
     connect(&mut r, &mut s, 0, 100);
-    r.tcp_rx.push(0, b"GET");
+    r.tcp_rx.push(0, 0, b"GET");
     FAKE.with(|f| {
         f.borrow_mut().send_error =
             Some(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK))
@@ -1176,7 +1307,7 @@ fn exchange_reports_partial_tx_and_rx_independently_without_repeating_fin() {
     r.session.shm_size = shm.len();
     connect(&mut r, &mut s, 0, 100);
     let sequence = r.tcp_connections[0].snd_nxt;
-    r.tcp_rx.push(0, b"GET");
+    r.tcp_rx.push(0, 0, b"GET");
     r.emitted.borrow_mut().clear();
     FAKE.with(|f| f.borrow_mut().segment_fail_after = Some(1));
     let result = tcp_exchange::handle(

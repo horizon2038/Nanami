@@ -1,5 +1,79 @@
 # HTTP / network regressions
 
+## Alter/Linux outbound TCP downloads
+
+`network-download.c` verifies a fixed 2-MiB stream from the host loopback server
+and reports guest monotonic elapsed time back over TCP. It compares blocking
+64-KiB reads with nonblocking, select-before-read calls of 5 bytes followed by
+the remainder of a 16-KiB record. This is a TLS-shaped I/O workload, not TLS:
+encryption, APT verification, package extraction and filesystem writes are not
+included. The clock interval includes payload verification and request I/O,
+not guest process startup. Host submission time is not a download-rate metric.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+  -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+  tests/alter-linux/network-download.c tests/alter-linux/signals-x86_64.S \
+  -o out/nanami-net-download
+cargo xtask build --skip-cpp --no-linux-bins --no-freebsd-bins \
+  --linux-bin out/nanami-net-download --size-mib 128 \
+  --rootfs out/network-bench-rootfs.img --output-image out/network-bench.img
+python3 -B tests/network/qemu-download.py --image out/network-bench.img \
+  --output out/network-clean.json --repeat 3
+python3 -B tests/network/qemu-download.py --image out/network-bench.img \
+  --output out/network-reorder.json --repeat 3 --reorder
+```
+
+`--reorder` holds the third data frame until two later frames have arrived,
+once per connection. Every original frame is forwarded unchanged. The relay
+requires all injected gaps to be released; the guest verifies every byte.
+The Python relay itself adds overhead, so compare before/after within the same
+mode, not clean-vs-relayed timing as though it measured only network latency.
+Successful runs retain JSON and serial logs, and remove temporary pcaps,
+screenshots and firmware copies. `--keep-artifacts` retains the capture.
+Only the baseline and current candidate image/rootfs should be kept.
+
+Local comparison on Apple Silicon macOS, QEMU TCG `-cpu max`, four vCPUs,
+virtio-net and an AHCI snapshot (2026-12-06). Rates are decimal MB/s, medians
+of three complete, byte-verified 2-MiB transfers per mode:
+
+| Network condition / guest reads | Before | After |
+| --- | ---: | ---: |
+| Ordered / blocking | 13.64 | 14.78 |
+| Ordered / select, 16-KiB records | 8.27 | 8.07 |
+| One reordering / blocking | 1.22 | 12.45 |
+| One reordering / select, 16-KiB records | 1.27 | 7.59 |
+
+Timing varies between trials, especially the small-read workload; these samples
+do not establish a clean-network speedup. Reordering recovery improves about
+10.2x and 6.0x in this controlled test. This is not a measurement of APT end to
+end, HTTPS/TLS throughput, Internet RTT, bridged networking or a physical I211.
+Across the six reordered connections, captures contain 24 repeated TCP data
+sequence numbers before the change and none afterward.
+
+The receiver retains up to four disjoint ranges in its existing receive ring,
+without increasing payload storage or allocating packets. Only a contiguous
+prefix becomes readable/acknowledged. Overlaps keep their first received bytes;
+exhausted range metadata drops the untracked interval for normal retransmission.
+SACK and TCP window scaling are not introduced by this change. Kernel/HAL and
+NIC drivers are unchanged.
+
+Alter TCP writes now use shared-memory-sized native requests; the native stack
+still segments at the negotiated MSS and admits only backed retry storage.
+Short writes, EAGAIN and guest-copy faults preserve every completed prefix, and
+zero progress cannot spin or be reported as successful delivery. `sendfile`
+uses the same larger native submission limit and advances only accepted bytes.
+
+Host checks:
+
+```sh
+cargo test --manifest-path tests/native-performance/Cargo.toml \
+  --test network --test linux-tcp-write -- --test-threads=1
+python3 -B tests/network/test_net_reorder.py
+python3 -B tests/negoto/test_net_loss.py
+```
+
 The subsequent TX queue, RX batch and TCP lookup changes are documented in
 [HTTP throughput follow-up](performance.md).
 

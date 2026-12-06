@@ -13,6 +13,10 @@ honoka-frame-events = []
 name = "tcp-channel"
 path = "tcp-channel.rs"
 
+[[test]]
+name = "linux-tcp-write"
+path = "linux-tcp-write.rs"
+
 [lib]
 path = "heap-tests.rs"
 

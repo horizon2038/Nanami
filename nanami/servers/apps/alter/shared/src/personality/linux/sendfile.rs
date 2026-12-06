@@ -69,7 +69,7 @@ fn transfer(
                 return Err(ENOTCONN);
             }
             terminal_id = 0;
-            runtime.network_shm_size.min(TCP_SOCKET_PAYLOAD_MAX)
+            runtime.network_shm_size
         }
         LinuxFileKind::PipeWrite => {
             terminal_id = 0;

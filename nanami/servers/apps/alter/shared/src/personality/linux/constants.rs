@@ -154,8 +154,6 @@ pub(super) const NETWORK_PAYLOAD_OFFSET: Word = 32;
 
 pub(super) const UDP_SOCKET_PAYLOAD_MAX: Word = 1472;
 
-pub(super) const TCP_SOCKET_PAYLOAD_MAX: Word = 1460;
-
 pub(super) const ICMP_SOCKET_PAYLOAD_MAX: Word = 1480;
 
 pub(super) const NETWORK_SEND_RETRIES: usize = 16;

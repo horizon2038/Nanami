@@ -1,5 +1,26 @@
 use super::*;
 
+const REORDER_RANGES: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Range {
+    start: u16,
+    end: u16,
+}
+
+impl Range {
+    const EMPTY: Self = Self { start: 0, end: 0 };
+}
+
+fn append_range(ranges: &mut [Range; REORDER_RANGES + 1], count: &mut usize, range: Range) {
+    if *count != 0 && ranges[*count - 1].end >= range.start {
+        ranges[*count - 1].end = ranges[*count - 1].end.max(range.end);
+    } else {
+        ranges[*count] = range;
+        *count += 1;
+    }
+}
+
 // Each live connection owns the capacity it advertises. A slow reader must
 // not consume another connection's receive credit (or stop the NIC/ARP pump).
 pub(super) struct TcpRxBuffer {
@@ -8,6 +29,10 @@ pub(super) struct TcpRxBuffer {
     len: usize,
     window: u16,
     eof: bool,
+    // Offsets from the contiguous tail, not an extra payload queue. Read-side
+    // consumption leaves that tail unchanged; only ACK progress shifts ranges.
+    ranges: [Range; REORDER_RANGES],
+    reordered: usize,
 }
 
 impl TcpRxBuffer {
@@ -17,7 +42,16 @@ impl TcpRxBuffer {
         len: 0,
         window: 0,
         eof: false,
+        ranges: [Range::EMPTY; REORDER_RANGES],
+        reordered: 0,
     };
+
+    fn write(&mut self, offset: usize, payload: &[u8]) {
+        let tail = (self.head + self.len + offset) % TCP_RX_CAPACITY;
+        let first = min(payload.len(), TCP_RX_CAPACITY - tail);
+        self.data[tail..tail + first].copy_from_slice(&payload[..first]);
+        self.data[..payload.len() - first].copy_from_slice(&payload[first..]);
+    }
 }
 
 pub(super) struct TcpRxQueue {
@@ -48,26 +82,85 @@ impl TcpRxQueue {
         self.buffers[index].len != 0
     }
 
-    pub(super) fn push(&mut self, index: usize, payload: &[u8]) -> usize {
+    pub(super) fn push(&mut self, index: usize, offset: usize, payload: &[u8]) -> usize {
         let buffer = &mut self.buffers[index];
-        if buffer.eof {
+        if buffer.eof || offset >= buffer.window as usize {
             return 0;
         }
-        let len = min(payload.len(), buffer.window as usize);
+        let len = min(payload.len(), buffer.window as usize - offset);
         if len == 0 {
             return 0;
         }
-        if buffer.len == 0 {
+        // Ordinary ordered traffic does not need interval merging or copies
+        // of reorder metadata. Keep the existing one-copy receive path.
+        if offset == 0 && buffer.reordered == 0 {
+            buffer.write(0, &payload[..len]);
+            if buffer.len == 0 {
+                self.ready[(self.head + self.count) % TCP_MAX_CONNECTIONS] = index;
+                self.count += 1;
+            }
+            buffer.len += len;
+            buffer.window -= len as u16;
+            return len;
+        }
+        let incoming = Range {
+            start: offset as u16,
+            end: (offset + len) as u16,
+        };
+        let previous = buffer.ranges;
+        let mut ranges = [Range::EMPTY; REORDER_RANGES + 1];
+        let mut count = 0;
+        let mut inserted = false;
+        for &range in &previous[..buffer.reordered] {
+            if !inserted && incoming.start <= range.start {
+                append_range(&mut ranges, &mut count, incoming);
+                inserted = true;
+            }
+            append_range(&mut ranges, &mut count, range);
+        }
+        if !inserted {
+            append_range(&mut ranges, &mut count, incoming);
+        }
+        let advanced = if ranges[0].start == 0 {
+            ranges[0].end as usize
+        } else {
+            0
+        };
+        let consumed = usize::from(advanced != 0);
+        if count - consumed > REORDER_RANGES {
+            return 0;
+        }
+        // Preserve the first received copy of overlapping bytes. Only holes
+        // are written, and a rejected range never modifies buffered data.
+        let end = offset + len;
+        let mut cursor = offset;
+        for range in &previous[..buffer.reordered] {
+            if range.start as usize >= end {
+                break;
+            }
+            let next = min(range.start as usize, end);
+            if cursor < next {
+                buffer.write(cursor, &payload[cursor - offset..next - offset]);
+            }
+            cursor = cursor.max(range.end as usize);
+        }
+        if cursor < end {
+            buffer.write(cursor, &payload[cursor - offset..len]);
+        }
+        if buffer.len == 0 && advanced != 0 {
             self.ready[(self.head + self.count) % TCP_MAX_CONNECTIONS] = index;
             self.count += 1;
         }
-        let tail = (buffer.head + buffer.len) % TCP_RX_CAPACITY;
-        let first = min(len, TCP_RX_CAPACITY - tail);
-        buffer.data[tail..tail + first].copy_from_slice(&payload[..first]);
-        buffer.data[..len - first].copy_from_slice(&payload[first..len]);
-        buffer.len += len;
-        buffer.window -= len as u16;
-        len
+        buffer.len += advanced;
+        buffer.window -= advanced as u16;
+        buffer.reordered = count - consumed;
+        for (target, range) in buffer.ranges.iter_mut().zip(&ranges[consumed..count]) {
+            *target = Range {
+                start: range.start - advanced as u16,
+                end: range.end - advanced as u16,
+            };
+        }
+        advanced
     }
 
     pub(super) fn mark_eof(&mut self, index: usize) {
@@ -148,6 +241,7 @@ impl TcpRxQueue {
         buffer.len = 0;
         buffer.window = TCP_RX_CAPACITY as u16;
         buffer.eof = false;
+        buffer.reordered = 0;
     }
     pub(super) fn consume_channel_eof(&mut self, index: usize) {
         if self.buffers[index].len == 0 && self.buffers[index].eof {

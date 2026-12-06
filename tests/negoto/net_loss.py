@@ -42,9 +42,10 @@ class DropOnce:
 
 
 class Relay:
-    def __init__(self):
+    def __init__(self, forward=None):
         self.stop = threading.Event()
         self.dropper = DropOnce()
+        self.forward = forward
         self.error = None
         self.listeners = []
         self.clients = []
@@ -100,7 +101,10 @@ class Relay:
                 if not 1 <= length <= 65536:
                     raise ValueError(f"invalid Ethernet frame length: {length}")
                 frame = self.receive(outgoing, length)
-                if not self.dropper.drop(frame):
+                if self.forward is not None:
+                    for forwarded in self.forward(frame):
+                        incoming.sendall(struct.pack("!I", len(forwarded)) + forwarded)
+                elif not self.dropper.drop(frame):
                     incoming.sendall(header + frame)
         except EOFError:
             pass

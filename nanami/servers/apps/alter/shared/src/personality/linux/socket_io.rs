@@ -7,7 +7,7 @@ use super::{
     EFAULT, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
     LINUX_ICMP_HEADER_LEN, LINUX_IOV_MAX, LINUX_IPPROTO_ICMP, LINUX_IPV4_HEADER_LEN,
     LINUX_SOCKADDR_NL_LEN, NETWORK_PAYLOAD_OFFSET, NETWORK_SEND_RETRIES, TCP_FLAG_ACK,
-    TCP_FLAG_PSH, TCP_SOCKET_PAYLOAD_MAX, UDP_SOCKET_PAYLOAD_MAX,
+    TCP_FLAG_PSH, UDP_SOCKET_PAYLOAD_MAX,
 };
 
 pub(super) fn sys_sendto(
@@ -105,27 +105,17 @@ pub(super) fn socket_send_payload(
             if file.posix_fd == 0 {
                 return Err(ENOTCONN);
             }
-            let mut done = 0;
-            while done < len {
-                let chunk = ::core::cmp::min(
-                    len - done,
-                    runtime.network_shm_size.min(TCP_SOCKET_PAYLOAD_MAX),
-                );
-                load(runtime, done, chunk)?;
-                let sent = net::net_service_tcp_send_on_connection(
+            super::tcp_write::send(len, runtime.network_shm_size, |offset, chunk| {
+                load(runtime, offset, chunk)?;
+                net::net_service_tcp_send_on_connection(
                     runtime.network_port,
                     file.posix_fd,
                     0,
                     chunk,
                     TCP_FLAG_ACK | TCP_FLAG_PSH,
                 )
-                .map_err(map_network_error)?;
-                done += sent;
-                if sent < chunk {
-                    break;
-                }
-            }
-            Ok(done)
+                .map_err(map_network_error)
+            })
         }
         LinuxFileKind::SocketIcmp => {
             if len < LINUX_ICMP_HEADER_LEN || len > ICMP_SOCKET_PAYLOAD_MAX {

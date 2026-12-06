@@ -66,6 +66,8 @@ mod socket_ioctl;
 
 #[path = "linux/socket_io.rs"]
 mod socket_io;
+#[path = "linux/tcp_write.rs"]
+mod tcp_write;
 use socket_io::*;
 
 #[path = "linux/message_io.rs"]

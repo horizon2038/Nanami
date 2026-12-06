@@ -365,6 +365,7 @@ impl Provider {
                 size: 123,
                 mode: 0o100640,
                 file_type: VFS_FILE_TYPE_REGULAR,
+                links_count: 1,
             },
             path: b"/lib/value".to_vec(),
             link_target: b"target".to_vec(),
@@ -620,7 +621,7 @@ fn direct_reply_decode_preserves_prefix_tail_and_public_readlink_staging() {
         let canonical = b"/lib/value";
         let mut reply = Vec::new();
         if mode == 0 {
-            for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR] {
+            for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR, 1] {
                 reply.extend_from_slice(&word.to_ne_bytes());
             }
         } else if mode == 1 {
@@ -661,7 +662,7 @@ fn direct_reply_errors_keep_old_staged_prefix_and_owned_fd_cleanup() {
             if open {
                 wire.extend_from_slice(&7usize.to_ne_bytes());
             } else {
-                for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR] {
+                for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR, 1] {
                     wire.extend_from_slice(&word.to_ne_bytes());
                 }
             }
@@ -1211,7 +1212,7 @@ fn successful_and_negative_stats_need_one_lookup_and_no_persistent_cache() {
     assert_eq!(
         stat,
         (
-            42 | (0o100640 << 32),
+            42 | (0o100640 << 32) | (1 << 48),
             123,
             posix::POSIX_FILE_TYPE_REGULAR,
             0,
@@ -1253,12 +1254,13 @@ fn dirfds_symlink_policy_and_kind_translation_are_preserved() {
             size: 11,
             mode: 0o120777,
             file_type: VFS_FILE_TYPE_SYMLINK,
+            links_count: 1,
         }
     });
     let bytes = runtime.path(b"link");
     let stat = namespace::stat_at(&mut runtime, 1, 3, bytes, false).unwrap();
     assert_eq!(stat.2, posix::POSIX_FILE_TYPE_SYMLINK);
-    assert_eq!(stat.0 >> 32, 0o120777);
+    assert_eq!((stat.0 >> 32) & 0xffff, 0o120777);
     PROVIDER.with(|p| {
         let p = p.borrow();
         assert_eq!(p.requests[0].directory, 9);
@@ -1270,7 +1272,8 @@ fn dirfds_symlink_policy_and_kind_translation_are_preserved() {
             inode: 8,
             size: 0,
             mode: 0o140777,
-            file_type: VFS_FILE_TYPE_SOCKET
+            file_type: VFS_FILE_TYPE_SOCKET,
+            links_count: 1,
         })
         .unwrap()
         .unwrap()
@@ -1289,13 +1292,14 @@ fn stat_metadata_keeps_every_defined_vfs_kind_and_its_linux_mode() {
     ] {
         let mut runtime = Runtime::new();
         PROVIDER.with_borrow_mut(|provider| provider.metadata = PathMetadata {
-            inode: 26185, size: 9, mode, file_type: vfs_kind,
+            inode: 26185, size: 9, mode, file_type: vfs_kind, links_count: 2,
         });
         let bytes = runtime.path(b"entry");
         let stat = namespace::stat_at(&mut runtime, 1, 3, bytes, false).unwrap();
         assert_eq!(stat.0 & 0xffff_ffff, 26185);
         assert_eq!(stat.2, posix_kind);
-        assert_eq!(stat.0 >> 32, mode);
+        assert_eq!((stat.0 >> 32) & 0xffff, mode);
+        assert_eq!(stat.0 >> 48, 2);
         assert_eq!(((stat.0 >> 32) & 0o170000) >> 12, dtype);
     }
 }
@@ -1313,7 +1317,8 @@ fn virtual_mounts_never_issue_a_disk_lookup() {
 }
 #[test]
 fn short_oversized_and_inconsistent_metadata_fail_without_reading_stale_bytes() {
-    for count in [0, 31, 32, 4096] {
+    let metadata_bytes = core::mem::size_of::<PathMetadata>();
+    for count in [0, metadata_bytes - 1, metadata_bytes, 4096] {
         let mut runtime = Runtime::new();
         PROVIDER.with(|p| p.borrow_mut().reply_bytes = Some(count));
         let bytes = runtime.path(b"value");
@@ -1328,28 +1333,48 @@ fn short_oversized_and_inconsistent_metadata_fail_without_reading_stale_bytes() 
             size: 1,
             mode: 0,
             file_type: 0,
+            links_count: 0,
         },
         PathMetadata {
             inode: 1,
             size: 0,
             mode: Word::MAX,
             file_type: 1,
+            links_count: 1,
         },
         PathMetadata {
             inode: Word::MAX,
             size: 0,
             mode: 0,
             file_type: 1,
+            links_count: 1,
         },
         PathMetadata {
             inode: 1,
             size: 0,
             mode: 0,
             file_type: 99,
+            links_count: 1,
         },
     ] {
         assert!(matches!(namespace::decode_metadata(value), Err(EIO)));
     }
+}
+
+#[test]
+fn stat_link_counts_are_fresh_and_zero_is_not_replaced_with_one() {
+    let mut runtime = Runtime::new();
+    for links_count in [1, 2, 3, 2, 1, 0, u16::MAX as Word] {
+        PROVIDER.with_borrow_mut(|provider| provider.metadata.links_count = links_count);
+        let bytes = runtime.path(b"value");
+        let stat = namespace::stat_at(&mut runtime, 1, LINUX_AT_FDCWD, bytes, true).unwrap();
+        assert_eq!(stat.0 & u32::MAX as Word, 42);
+        assert_eq!((stat.0 >> 32) & u16::MAX as Word, 0o100640);
+        assert_eq!(stat.0 >> 48, links_count);
+    }
+    PROVIDER.with_borrow_mut(|provider| provider.metadata.links_count = u16::MAX as Word + 1);
+    let bytes = runtime.path(b"value");
+    assert_eq!(namespace::stat_at(&mut runtime, 1, LINUX_AT_FDCWD, bytes, true), Err(EIO));
 }
 
 #[test]

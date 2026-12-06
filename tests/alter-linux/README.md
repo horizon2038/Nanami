@@ -1,5 +1,30 @@
 # Alter/Linux dynamic-loader regression
 
+## Hard links and shadow-utils locks
+
+`hard-links.c` checks `link`/`linkat`, inode identity, shared contents, `EEXIST`,
+live link counts through `stat`/`lstat`/`fstat`/`newfstatat`/`statx`, and open
+files after their last unlink. Both writable POSIX handles and read-only grants
+must see link-count changes immediately. The fixture includes shadow-utils'
+temporary-file hard-link lock sequence and checks that a replacement pathname
+cannot reuse an inode still held by an open descriptor.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+  -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+  tests/alter-linux/hard-links.c tests/alter-linux/signals-x86_64.S \
+  -o out/nanami-hard-links
+cargo xtask build --skip-cpp --no-linux-bins --no-freebsd-bins \
+  --linux-bin out/nanami-hard-links --size-mib 128 \
+  --rootfs out/hardlink-rootfs.img --output-image out/hardlink.img
+python3 -B tests/alter-linux/qemu-smoke.py --image out/hardlink.img \
+  --smp 4 --program nanami-hard-links
+```
+
+Repeat with `--smp 1`. Host `linux-stat-metadata` tests the production x86-64,
+AArch64 and statx layouts, including zero links on an open-unlinked inode.
+
 ## Read-only private fork sharing
 
 `fork-readonly.c` tests a two-MiB private read-only mapping through fork,

@@ -221,6 +221,10 @@ name = "linux-path-lookup"
 path = "linux-path-lookup.rs"
 
 [[test]]
+name = "linux-stat-metadata"
+path = "linux-stat-metadata.rs"
+
+[[test]]
 name = "linux-pty"
 path = "linux-pty.rs"
 

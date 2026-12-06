@@ -703,7 +703,7 @@ fn handle_stat(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Wor
     };
     (
         nanami_runtime::OS_RESPONSE_OK,
-        stat_inode(inode_no, inode.mode, request.arg2),
+        stat_inode(inode_no, inode.mode, inode.links_count, request.arg2),
         pack_stat(inode.size as Word, file_kind(inode.mode)),
     )
 }
@@ -731,9 +731,17 @@ fn file_stat(runtime: &mut Ext2Runtime, file: FileHandle, flags: Word) -> (Word,
             pack_stat(file.size as Word, file_kind(file.mode)),
         );
     }
+    let links_count = if flags & nanami_client::vfs::VFS_STAT_INCLUDE_LINKS != 0 {
+        match read_inode(runtime, file.inode) {
+            Ok(inode) => inode.links_count,
+            Err(error) => return (map_request_error_to_status(error), 0, 0),
+        }
+    } else {
+        0
+    };
     (
         nanami_runtime::OS_RESPONSE_OK,
-        stat_inode(file.inode, file.mode, flags),
+        stat_inode(file.inode, file.mode, links_count, flags),
         pack_stat(file.size as Word, file_kind(file.mode)),
     )
 }
@@ -771,11 +779,15 @@ fn handle_fstatfs(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     (nanami_runtime::OS_RESPONSE_OK, 0, 0)
 }
 
-fn stat_inode(inode: u32, mode: u16, flags: Word) -> Word {
+fn stat_inode(inode: u32, mode: u16, links_count: u16, flags: Word) -> Word {
+    let mut value = inode as Word;
     if flags & nanami_client::vfs::VFS_STAT_INCLUDE_MODE != 0 {
-        return ((mode as Word) << 32) | inode as Word;
+        value |= (mode as Word) << 32;
     }
-    inode as Word
+    if flags & nanami_client::vfs::VFS_STAT_INCLUDE_LINKS != 0 {
+        value |= (links_count as Word) << 48;
+    }
+    value
 }
 
 fn handle_create(

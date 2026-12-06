@@ -17,13 +17,15 @@ pub const fn clone_tls(args: [Word; 6]) -> Word {
     args[3]
 }
 
-pub unsafe fn write_stat_buffer(base: Word, inode: Word, size: Word, mode: Word, rdev: Word) {
+pub unsafe fn write_stat_buffer(
+    base: Word, inode: Word, size: Word, mode: Word, rdev: Word, links_count: Word,
+) {
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, STAT_SIZE);
         write_u64(base, 0);
         write_u64(base + 8, inode);
         write_u32(base + 16, mode as u32);
-        write_u32(base + 20, 1);
+        write_u32(base + 20, links_count as u32);
         write_u32(base + 24, 0);
         write_u32(base + 28, 0);
         write_u64(base + 32, rdev);

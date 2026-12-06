@@ -1,0 +1,95 @@
+//! Production x86-64/AArch64 stat writers and architecture-independent statx.
+#![allow(dead_code)]
+extern crate self as nanami_runtime;
+pub type Word = usize;
+const LINUX_STATX_SIZE: usize = 256;
+const LINUX_STATX_BASIC_STATS: Word = 0x7ff;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/arch/aarch64.rs"]
+mod arm;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/stat.rs"]
+mod production;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/arch/x86_64.rs"]
+mod x86;
+
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn every_stat_layout_preserves_live_link_counts_including_unlinked_open_files() {
+    for inode in [1, 26185, u32::MAX as Word] {
+        for mode in [0o100640, 0o040755, 0o120777, 0o140600] {
+            for links in [0, 1, 2, 3, u16::MAX as Word] {
+                let packed = inode | (mode << 32) | (links << 48);
+                let (number, permissions, count) = production::unpack_inode_metadata(packed, 0);
+                assert_eq!((number, permissions, count), (inode, mode, links));
+                let mut x86_bytes = [0xcc; x86::STAT_SIZE + 16];
+                let mut arm_bytes = [0xcc; arm::STAT_SIZE + 16];
+                let mut statx = [0xcc; LINUX_STATX_SIZE + 16];
+                unsafe {
+                    x86::write_stat_buffer(
+                        x86_bytes.as_mut_ptr() as Word,
+                        number,
+                        513,
+                        permissions,
+                        0,
+                        count,
+                    );
+                    arm::write_stat_buffer(
+                        arm_bytes.as_mut_ptr() as Word,
+                        number,
+                        513,
+                        permissions,
+                        0,
+                        count,
+                    );
+                    production::write_statx_buffer(
+                        statx.as_mut_ptr() as Word,
+                        number,
+                        513,
+                        permissions,
+                        count,
+                    );
+                }
+                assert_eq!(u64_at(&x86_bytes, 8), inode as u64);
+                assert_eq!(u64_at(&arm_bytes, 8), inode as u64);
+                assert_eq!(u64_at(&statx, 32), inode as u64);
+                assert_eq!(u64_at(&x86_bytes, 16), links as u64);
+                assert_eq!(u32_at(&arm_bytes, 20), links as u32);
+                assert_eq!(u32_at(&statx, 16), links as u32);
+                assert_eq!(u32_at(&x86_bytes, 24), mode as u32);
+                assert_eq!(u32_at(&arm_bytes, 16), mode as u32);
+                assert_eq!(
+                    u16::from_le_bytes(statx[28..30].try_into().unwrap()),
+                    mode as u16
+                );
+                assert_eq!(u64_at(&x86_bytes, 48), 513);
+                assert_eq!(u64_at(&arm_bytes, 48), 513);
+                assert_eq!(u64_at(&statx, 40), 513);
+                assert_eq!(
+                    u64_at(&statx, 56),
+                    0,
+                    "do not advertise unsupported statx attributes"
+                );
+                assert_eq!(&x86_bytes[x86::STAT_SIZE..], &[0xcc; 16]);
+                assert_eq!(&arm_bytes[arm::STAT_SIZE..], &[0xcc; 16]);
+                assert_eq!(&statx[LINUX_STATX_SIZE..], &[0xcc; 16]);
+            }
+        }
+    }
+}
+
+#[test]
+fn synthetic_nodes_keep_their_default_without_fabricating_disk_link_counts() {
+    assert_eq!(
+        production::unpack_inode_metadata(42, 0o020666),
+        (42, 0o020666, 1)
+    );
+    assert_eq!(
+        nanami_uapi::posix::POSIX_STAT_INCLUDE_LINKS,
+        nanami_uapi::vfs::VFS_STAT_INCLUDE_LINKS
+    );
+}

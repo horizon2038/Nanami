@@ -138,6 +138,7 @@ pub struct PathMetadata {
     pub size: Word,
     pub mode: Word,
     pub file_type: Word,
+    pub links_count: Word,
 }
 
 /// Word-aligned shared-buffer descriptor for namespace-rooted path operations.
@@ -224,6 +225,10 @@ pub const VFS_STAT_TYPE_SHIFT: Word = 56;
 /// STAT arg2 / FSTAT arg1: detail0 contains (mode << 32) | inode.
 pub const VFS_STAT_INCLUDE_MODE: Word = 1;
 /// FSTAT only: high 32 inode bits contain a non-repeating content token instead
-/// of mode. Zero means uncacheable. Tokens are scoped to this VFS instance.
+/// of mode/link count. Exclusive with MODE and LINKS; zero means uncacheable.
+/// Tokens are scoped to this VFS instance.
 pub const VFS_STAT_INCLUDE_VERSION: Word = 2;
+/// STAT/FSTAT: detail0 bits 48..64 contain the persisted hard-link count.
+/// May be combined with INCLUDE_MODE (mode remains in bits 32..48).
+pub const VFS_STAT_INCLUDE_LINKS: Word = 4;
 pub const VFS_STAT_SIZE_MASK: Word = 0x00ff_ffff_ffff_ffff;

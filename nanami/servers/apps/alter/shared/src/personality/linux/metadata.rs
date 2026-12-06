@@ -1,9 +1,9 @@
 use super::{
-    align_up_word, arch, ensure_graphics_session, graphics_enabled, graphics_session, is_at_fdcwd,
+    arch, ensure_graphics_session, graphics_enabled, graphics_session, is_at_fdcwd,
     is_linux_virtual_path, map_path_request_error, map_request_error, posix, read_c_string,
-    translate_guest_path_for_vfs, virtual_fs, write_target_memory, write_u16, write_u32, write_u64,
+    translate_guest_path_for_vfs, virtual_fs, write_target_memory,
     LinuxFile, LinuxFileKind, Runtime, VirtualNode, Word, EBADF, EFAULT, EINVAL, ENOENT,
-    EOPNOTSUPP, ESRCH, LINUX_AT_EMPTY_PATH, LINUX_STATX_BASIC_STATS, LINUX_STATX_SIZE,
+    EOPNOTSUPP, ESRCH, LINUX_AT_EMPTY_PATH, LINUX_STATX_SIZE,
     LINUX_S_IFIFO, LINUX_S_IFSOCK, POSIX_FILE_TYPE_PIPE, POSIX_FILE_TYPE_SOCKET, STAT_SIZE,
 };
 
@@ -105,7 +105,7 @@ pub(super) fn sys_statx(
             _ if file.is_root_directory() => posix::posix_fstat_flags(
                 runtime.posix_port,
                 file.posix_fd,
-                posix::POSIX_STAT_INCLUDE_MODE,
+                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
             )
             .map_err(map_request_error)?,
             LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
@@ -120,7 +120,7 @@ pub(super) fn sys_statx(
             LinuxFileKind::Posix => posix::posix_fstat_flags(
                 runtime.posix_port,
                 file.posix_fd,
-                posix::POSIX_STAT_INCLUDE_MODE,
+                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
             )
             .map_err(map_request_error)?,
             LinuxFileKind::MemoryFile => (
@@ -210,7 +210,7 @@ pub(super) fn stat_current_path(
             runtime.posix_port,
             0,
             vfs_len,
-            posix::POSIX_STAT_INCLUDE_MODE,
+            posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
         ),
         fallback,
     ) {
@@ -291,10 +291,15 @@ pub(super) fn sys_fstat(
     if !file.has_posix_backend() {
         return Err(EBADF);
     }
-    let stat = runtime.with_file_reader(file, |runtime| runtime.file_reader.fstat(
-        runtime.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_MODE,
-    ))
-    .map_err(map_request_error)?;
+    let stat = runtime
+        .with_file_reader(file, |runtime| {
+            runtime.file_reader.fstat(
+                runtime.posix_port,
+                file.posix_fd,
+                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
+            )
+        })
+        .map_err(map_request_error)?;
     write_linux_stat(runtime, pid, stat_ptr, stat)?;
     Ok(0)
 }
@@ -381,7 +386,7 @@ pub(super) fn write_linux_pipe_stat(
         return Err(EFAULT);
     }
     unsafe {
-        arch::write_stat_buffer(runtime.posix_shm, 0, 4096, LINUX_S_IFIFO | 0o600, 0);
+        arch::write_stat_buffer(runtime.posix_shm, 0, 4096, LINUX_S_IFIFO | 0o600, 0, 1);
     }
     write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
 }
@@ -396,10 +401,10 @@ pub(super) fn write_linux_stat(
         return Err(EFAULT);
     }
     let (inode, size, kind, major, minor) = stat;
-    let (inode, mode) = unpack_inode_mode(inode, kind);
+    let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     let rdev = ((major & 0xfff) << 8) | (minor & 0xff);
     unsafe {
-        arch::write_stat_buffer(runtime.posix_shm, inode, size, mode, rdev);
+        arch::write_stat_buffer(runtime.posix_shm, inode, size, mode, rdev, links_count);
     }
     write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
 }
@@ -411,30 +416,11 @@ pub(super) fn write_linux_statx(
     stat: (Word, Word, Word, Word, Word),
 ) -> Result<(), i32> {
     let (inode, size, kind, _major, _minor) = stat;
-    let (inode, mode) = unpack_inode_mode(inode, kind);
+    let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     unsafe {
-        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, LINUX_STATX_SIZE);
-        write_u32(runtime.posix_shm, LINUX_STATX_BASIC_STATS);
-        write_u32(runtime.posix_shm + 4, 4096);
-        write_u32(runtime.posix_shm + 16, 1);
-        write_u32(runtime.posix_shm + 20, 0);
-        write_u32(runtime.posix_shm + 24, 0);
-        write_u16(runtime.posix_shm + 28, mode as u16);
-        write_u64(runtime.posix_shm + 32, inode);
-        write_u64(runtime.posix_shm + 40, size);
-        write_u64(runtime.posix_shm + 48, align_up_word(size, 512) / 512);
-        write_u64(runtime.posix_shm + 56, LINUX_STATX_BASIC_STATS as Word);
+        super::stat::write_statx_buffer(runtime.posix_shm, inode, size, mode, links_count);
     }
     write_target_memory(runtime, pid, user_ptr, LINUX_STATX_SIZE as Word)
-}
-
-// Extended replies pack an ext2 mode alongside its 32-bit inode number.
-fn unpack_inode_mode(inode: Word, kind: Word) -> (Word, Word) {
-    let mode = inode >> 32;
-    if mode != 0 {
-        return (inode & 0xffff_ffff, mode);
-    }
-    (inode, linux_mode_for_kind(kind))
 }
 
 pub(super) fn linux_mode_for_kind(kind: Word) -> Word {

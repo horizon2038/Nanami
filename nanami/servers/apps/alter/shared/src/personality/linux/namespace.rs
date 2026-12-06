@@ -249,12 +249,14 @@ pub(super) fn decode_metadata(
     value: PathMetadata,
 ) -> Result<Option<(Word, Word, Word, Word, Word)>, i32> {
     if value.inode == 0 {
-        if value.size != 0 || value.mode != 0 || value.file_type != 0 {
+        if value.size != 0 || value.mode != 0 || value.file_type != 0 || value.links_count != 0 {
             return Err(EIO);
         }
         return Ok(None);
     }
-    if value.inode > u32::MAX as Word || value.mode > u16::MAX as Word {
+    if value.inode > u32::MAX as Word || value.mode > u16::MAX as Word
+        || value.links_count > u16::MAX as Word
+    {
         return Err(EIO);
     }
     let kind = match value.file_type {
@@ -265,7 +267,7 @@ pub(super) fn decode_metadata(
         _ => return Err(EIO),
     };
     Ok(Some((
-        value.inode | (value.mode << 32),
+        value.inode | (value.mode << 32) | (value.links_count << 48),
         value.size,
         kind,
         0,

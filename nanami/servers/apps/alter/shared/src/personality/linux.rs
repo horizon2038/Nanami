@@ -194,6 +194,8 @@ use exec_error::ExecError;
 
 #[path = "linux/metadata.rs"]
 mod metadata;
+#[path = "linux/stat.rs"]
+mod stat;
 use metadata::*;
 
 #[path = "linux/sysinfo.rs"]

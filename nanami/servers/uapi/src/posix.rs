@@ -105,8 +105,10 @@ pub const POSIX_NOTIFICATION_LOCK_CHANGE: Word = 1 << 21;
 pub const POSIX_MODE_PRESENT: Word = 1 << 16;
 /// STAT arg2 / FSTAT arg1: detail0 contains (mode << 32) | inode.
 pub const POSIX_STAT_INCLUDE_MODE: Word = 1;
-/// FSTAT only; forwards VFS content identity. Mutually exclusive with MODE.
+/// FSTAT only; forwards VFS content identity. Exclusive with MODE and LINKS.
 pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
+/// STAT/FSTAT: forwards VFS hard-link counts in detail0 bits 48..64.
+pub const POSIX_STAT_INCLUDE_LINKS: Word = 4;
 
 pub const POSIX_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const POSIX_CONTROL_ATTACH_DIRECT_IO: Word = 2;

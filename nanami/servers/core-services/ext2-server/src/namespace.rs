@@ -167,6 +167,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                                 size: inode.size as Word,
                                 mode: inode.mode as Word,
                                 file_type,
+                                links_count: inode.links_count as Word,
                             }
                         }
                         None => PathMetadata::default(),

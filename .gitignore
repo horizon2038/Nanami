@@ -1,6 +1,7 @@
 .DS_Store
 /target/
 /out/
+**/out/usb-resize/
 /init.map
 /nanami/servers/build/
 /nanami/servers/initramfs.cpio

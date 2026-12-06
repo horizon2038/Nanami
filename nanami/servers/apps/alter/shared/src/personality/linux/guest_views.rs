@@ -239,12 +239,13 @@ pub(super) fn copy_into_scratch(
             .is_some_and(|end| end <= size);
     if !owned(runtime.posix_shm, runtime.posix_shm_size)
         && !owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
+        && !owned(runtime.network_shm, runtime.network_shm_size)
     {
         return false;
     }
     // Runtime owns this mapped scratch range for the complete synchronous
-    // request, including the delegated POSIX window. No borrowed guest pointer
-    // is reinterpreted as an owned buffer.
+    // request, including delegated POSIX and synchronous network windows. No
+    // borrowed guest pointer is reinterpreted as an owned buffer.
     let buffer =
         unsafe { core::slice::from_raw_parts_mut(destination as *mut MaybeUninit<u8>, bytes) };
     copy_into_owned(runtime, pid, source, buffer)
@@ -299,7 +300,7 @@ fn copy_from_scratch_inner<const CACHED: bool>(
     if !WRITE_ENABLED || bytes > MAX_CONTIGUOUS_WRITE_BYTES || source.checked_add(bytes).is_none() {
         return false;
     }
-    // Both windows are owned, mapped RAM for this synchronous request. Direct
+    // These windows are owned, mapped RAM for this synchronous request. Direct
     // POSIX reads return the delegated window, not the ordinary control SHM.
     // Keeping that window eligible lets repeated small file reads reuse the
     // same authorized writable guest lease instead of copying through Alpha.
@@ -308,6 +309,7 @@ fn copy_from_scratch_inner<const CACHED: bool>(
             .is_some_and(|end| end <= size);
     if !owned(runtime.posix_shm, runtime.posix_shm_size)
         && !owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
+        && !owned(runtime.network_shm, runtime.network_shm_size)
     {
         return false;
     }

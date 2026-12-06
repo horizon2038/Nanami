@@ -19,7 +19,10 @@ parser.add_argument("--smp", type=int, default=4)
 parser.add_argument("--reorder", action="store_true", help="reorder one data segment per connection")
 parser.add_argument("--repeat", type=int, default=1, choices=range(1, 6))
 parser.add_argument("--keep-artifacts", action="store_true", help="retain packet captures and screenshots")
+parser.add_argument("--program", default="nanami-net-download", help="guest probe basename")
 args = parser.parse_args()
+if re.fullmatch(r"[A-Za-z0-9_.-]+", args.program) is None:
+    parser.error("--program must be a guest executable basename")
 repo = pathlib.Path(__file__).resolve().parents[2]
 records = []
 errors = []
@@ -65,7 +68,7 @@ with Server(("127.0.0.1", 18083), Download) as server:
             sys.executable, "-B", str(repo / "tests/alter-linux/qemu-smoke.py"),
             "--image", str(args.image.resolve()), "--smp", str(args.smp),
             "--internet", "--pcap", "--timeout", "300",
-            *[item for _ in range(args.repeat) for item in ["--program", "nanami-net-download"]],
+            *[item for _ in range(args.repeat) for item in ["--program", args.program]],
             *(["--reorder-download"] if args.reorder else []),
         ], cwd=repo, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         print(result.stdout, end="", flush=True)

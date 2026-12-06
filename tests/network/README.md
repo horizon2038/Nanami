@@ -74,6 +74,59 @@ python3 -B tests/network/test_net_reorder.py
 python3 -B tests/negoto/test_net_loss.py
 ```
 
+### Alter read-ahead and guest-copy follow-up
+
+Network copies now use the existing permission-checked guest RAM views, with
+the checked Alpha copy as fallback. This changes neither Kernel/HAL nor the
+native network protocol. Read/recvmsg copyouts retain typed, owned sources;
+TCP send copyins also admit the synchronous network scratch window.
+
+Small TCP reads may fetch up to 32 KiB into an Alter-owned connection buffer.
+Subsequent reads consume that buffer before asking native TCP again. Native
+connection IDs, not PID/FD pairs, identify the buffer, so dup/fork readers share
+one cursor. The last socket reference closes it. Buffers are allocated lazily,
+and failed allocation keeps exact-size native receive available. Guest payload
+or sockaddr copy faults do not consume buffered bytes. EOF follows buffered
+data, and a different network request cannot overwrite the retained stream.
+Large reads retain their direct shared-memory path without an extra buffer copy.
+
+Read-only select can report locally held bytes without a native readiness IPC.
+Poll, epoll and write/exception interests still query native status; buffered
+readability is combined with the fresh native write/error/hangup flags.
+With two complete 16-KiB records available, four header/body reads use one native
+receive instead of four. Short native deliveries remain legal and can increase
+the guest's read/select count; this is not a promise of one IPC per four reads
+for every network trace.
+
+Using the same QEMU workload above, three trials comparing commit `80456e0`
+against this follow-up gave the following medians (decimal MB/s):
+
+| Ordered network / guest reads | Before | After |
+| --- | ---: | ---: |
+| Blocking | 15.34 | 14.95 |
+| Select, 16-KiB records | 8.21 | 10.11 |
+
+The select-shaped workload improves about 23%; the blocking samples do not
+establish a speed change. Timing includes full byte verification, not only I/O.
+These results do not measure APT/HTTPS end to end or physical network devices.
+
+```sh
+cargo test --manifest-path tests/native-performance/Cargo.toml \
+  --test linux-tcp-receive --test linux-network --test linux-readiness \
+  --test linux-guest-copy --test linux-guest-views -- --test-threads=1
+```
+
+Compile `network-download.c` with `-DCHECK_STREAM_SEMANTICS`, naming the output
+`out/nanami-net-stream-check`, and import it with `--linux-bin` for the QEMU
+stream checks. This variant also duplicates the socket, closes the original,
+and performs failed/zero-length reads before verifying the remaining bytes.
+It is a correctness run, not the timing comparison above:
+
+```sh
+python3 -B tests/network/qemu-download.py --image out/network-bench.img \
+  --program nanami-net-stream-check --output out/network-stream-check.json --reorder
+```
+
 The subsequent TX queue, RX batch and TCP lookup changes are documented in
 [HTTP throughput follow-up](performance.md).
 

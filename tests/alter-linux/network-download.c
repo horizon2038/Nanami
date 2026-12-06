@@ -7,6 +7,7 @@ extern long linux_call(long, word, word, word, word, word, word);
 enum {
     SYS_READ = 0, SYS_WRITE = 1, SYS_CLOSE = 3, SYS_SELECT = 23,
     SYS_SOCKET = 41, SYS_CONNECT = 42, SYS_FCNTL = 72, SYS_CLOCK_GETTIME = 228,
+    SYS_DUP = 32,
     BYTES = 2 * 1024 * 1024,
 };
 static unsigned char data[65536];
@@ -82,6 +83,16 @@ int test_main(void) {
                 CHECK(data[index] == (unsigned char)(total + index));
             }
             total += bytes;
+#ifdef CHECK_STREAM_SEMANTICS
+            if (mode != 0 && total == 5) {
+                long duplicate = call(SYS_DUP, fd, 0, 0, 0, 0);
+                CHECK(duplicate >= 0 && duplicate < 64);
+                CHECK(call(SYS_CLOSE, fd, 0, 0, 0, 0) == 0);
+                fd = duplicate;
+                CHECK(call(SYS_READ, fd, 1, 1, 0, 0) == -14);
+                CHECK(call(SYS_READ, fd, 1, 0, 0, 0) == 0);
+            }
+#endif
         }
         word elapsed = now() - start;
         CHECK(elapsed != 0);

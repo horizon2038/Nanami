@@ -135,13 +135,13 @@ pub(super) fn recv(
         message.bytes,
         message.name,
         name_len_address,
-        |runtime, source, bytes| {
+        |runtime, bytes| {
             let mut copied = 0;
             for index in 0..message.count {
-                let chunk = message.lengths[index].min(bytes - copied);
-                copyout_from(runtime, pid, message.bases[index], source + copied, chunk)?;
+                let chunk = message.lengths[index].min(bytes.len() - copied);
+                super::copyout_owned(runtime, pid, message.bases[index], &bytes[copied..copied + chunk])?;
                 copied += chunk;
-                if copied == bytes {
+                if copied == bytes.len() {
                     break;
                 }
             }

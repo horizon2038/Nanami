@@ -463,7 +463,13 @@ pub(super) fn read_sockaddr_in(
 }
 
 pub(super) fn close_socket_file(runtime: &mut Runtime, file: LinuxFile) {
-    if socket_file_still_open(runtime, file) || runtime.network_port == 0 {
+    if socket_file_still_open(runtime, file) {
+        return;
+    }
+    if file.kind == LinuxFileKind::SocketTcp {
+        runtime.tcp_receive.release(file.posix_fd);
+    }
+    if runtime.network_port == 0 {
         return;
     }
     match file.kind {

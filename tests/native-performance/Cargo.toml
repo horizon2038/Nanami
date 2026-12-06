@@ -17,6 +17,10 @@ path = "tcp-channel.rs"
 name = "linux-tcp-write"
 path = "linux-tcp-write.rs"
 
+[[test]]
+name = "linux-tcp-receive"
+path = "linux-tcp-receive.rs"
+
 [lib]
 path = "heap-tests.rs"
 

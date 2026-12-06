@@ -54,8 +54,7 @@ pub(super) fn read_target_memory_to_network(
     if len > runtime.network_shm_size {
         return Err(EMSGSIZE);
     }
-    nanami_runtime::request_process_memory_read_checked(pid, user_ptr, runtime.network_shm, len)
-        .map_err(|_| EFAULT)
+    super::copyin_into(runtime, pid, user_ptr, runtime.network_shm, len)
 }
 
 pub(super) fn network_ipv4(runtime: &Runtime) -> Result<u32, i32> {

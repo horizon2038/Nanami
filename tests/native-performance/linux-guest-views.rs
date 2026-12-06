@@ -63,6 +63,8 @@ struct Runtime {
     posix_shm_size: Word,
     posix_direct_shm: Word,
     posix_direct_shm_size: Word,
+    network_shm: Word,
+    network_shm_size: Word,
     read_window: page_window::ReadWindow,
     write_window: page_window::WriteWindow,
     process: Process,
@@ -304,6 +306,86 @@ fn delegated_write_destination_bounds_and_failed_read_lease_preserve_bytes() {
 }
 
 #[test]
+fn network_scratch_admission_is_bounded_and_failed_leases_preserve_payload() {
+    let mut network = vec![0xa5u8; 128];
+    let mut runtime = runtime(&[0u8; 32], OsPersonality::Linux);
+    runtime.network_shm = network.as_mut_ptr() as Word;
+    runtime.network_shm_size = network.len();
+    let base = runtime.network_shm;
+    let read_enabled = option_env!("NANAMI_GUEST_READ_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    let write_enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    assert!(!production::copy_into_scratch(&runtime, 7, 4096, base + 120, 8));
+    assert!(!production::copy_from_scratch(&runtime, 7, 4096, base + 120, 8));
+    REQUESTS.with(|count| {
+        assert_eq!(count.replace(0), usize::from(read_enabled) + usize::from(write_enabled));
+    });
+    for (address, bytes) in [
+        (base - 1, 1), (base + 127, 2), (base + 128, 1), (Word::MAX - 3, 8),
+    ] {
+        assert!(!production::copy_into_scratch(&runtime, 7, 4096, address, bytes));
+        assert!(!production::copy_from_scratch(&runtime, 7, 4096, address, bytes));
+    }
+    runtime.network_shm_size = 0;
+    assert!(!production::copy_into_scratch(&runtime, 7, 4096, base, 8));
+    assert!(!production::copy_from_scratch(&runtime, 7, 4096, base, 8));
+    runtime.network_shm_size = network.len();
+    runtime.process.exited = true;
+    assert!(!production::copy_into_scratch(&runtime, 7, 4096, base, 8));
+    assert!(!production::copy_from_scratch(&runtime, 7, 4096, base, 8));
+    REQUESTS.with(|count| assert_eq!(count.get(), 0));
+    assert_eq!(network, vec![0xa5; 128]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn network_copies_reuse_authorized_guest_pages_and_sample_current_payloads() {
+    let read_enabled = option_env!("NANAMI_GUEST_READ_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    let write_enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    if !read_enabled || !write_enabled {
+        return;
+    }
+    let mut network = vec![0xa5u8; 4119];
+    let mut runtime = runtime(&[0u8; 32], OsPersonality::Linux);
+    runtime.network_shm = network.as_mut_ptr() as Word;
+    runtime.network_shm_size = network.len();
+    INSTALL_READ_VIEWS.with(|mode| mode.set(true));
+    INSTALL_VIEWS.with(|mode| mode.set(true));
+    assert!(production::copy_into_scratch(&runtime, 7, 0x5013, runtime.network_shm + 7, 4096));
+    for offset in 0..4096 {
+        assert_eq!(network[7 + offset], read_sample(0x5013 + offset, 0));
+    }
+    assert!(network[..7].iter().chain(&network[4103..]).all(|byte| *byte == 0xa5));
+    for epoch in 0..64 {
+        let bytes = [4096, 5, 163, 1024, 4095][epoch % 5];
+        network[7..7 + bytes].fill(epoch as u8);
+        assert!(production::copy_from_scratch(&runtime, 7, 0x9013,
+            runtime.network_shm + 7, bytes));
+        VIEWS.with(|views| {
+            for &(page, local) in views.borrow().iter().filter(|(page, _)| *page >= 0x9000) {
+                let begin = page.max(0x9013);
+                let end = (page + 4096).min(0x9013 + bytes);
+                if begin < end {
+                    let actual = unsafe {
+                        core::slice::from_raw_parts((local + begin - page) as *const u8, end - begin)
+                    };
+                    assert!(actual.iter().all(|byte| *byte == epoch as u8));
+                }
+            }
+        });
+        REQUESTS.with(|count| assert_eq!(count.get(), 4));
+    }
+    production::invalidate(&runtime, 7);
+    assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x9013, runtime.network_shm + 7, 5));
+    VIEWS.with(|views| assert!(views.borrow().is_empty()));
+    INSTALL_READ_VIEWS.with(|mode| mode.set(false));
+    INSTALL_VIEWS.with(|mode| mode.set(false));
+}
+
+#[test]
 fn actual_native_copy_preserves_every_alignment_tail_and_output_guard() {
     use std::mem::MaybeUninit;
     let lengths: Vec<_> = (0..80).chain([127,128,129,255,256,257,263,264,511,512,513,1023,1024,2047,2048,2049,2055,2056,4095,4096]).collect();
@@ -379,6 +461,8 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
         posix_shm_size: scratch.len(),
         posix_direct_shm: 0,
         posix_direct_shm_size: 0,
+        network_shm: 0,
+        network_shm_size: 0,
         read_window: page_window::ReadWindow::new(),
         write_window: page_window::WriteWindow::new(),
         process: Process {

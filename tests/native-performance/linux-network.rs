@@ -2,7 +2,10 @@
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
 extern crate self as nanami_client;
+extern crate alloc;
 type Word = usize;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/tcp_receive.rs"]
+mod tcp_receive;
 mod vfs { pub use nanami_uapi::vfs::*; }
 mod state {
     pub const LINUX_FD_MAX: usize = 64;
@@ -33,7 +36,7 @@ mod readiness_tests {
     enum LinuxFileKind { SocketTcp, SocketUdp, SocketTcpListener, SocketIcmp }
     #[derive(Clone, Copy)]
     struct LinuxFile { kind: LinuxFileKind, posix_fd: Word, peer_ip: u32, peer_port: u16, local_port: u16 }
-    struct Runtime { network_port: Word, saved: Option<LinuxFile> }
+    struct Runtime { network_port: Word, saved: Option<LinuxFile>, tcp_receive: tcp_receive::TcpReceive }
     impl Runtime {
         fn set_linux_file(&mut self, _: Word, _: Word, file: LinuxFile) -> bool {
             self.saved = Some(file);
@@ -59,7 +62,7 @@ mod readiness_tests {
     }
     #[test]
     fn pending_connect_backpressure_stays_pending_then_becomes_ready() {
-        let mut runtime = Runtime { network_port: 1, saved: None };
+        let mut runtime = Runtime { network_port: 1, saved: None, tcp_receive: tcp_receive::TcpReceive::new() };
         let file = LinuxFile { kind: LinuxFileKind::SocketTcp, posix_fd: 0,
             local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
         for response in [Ok(0), Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)),
@@ -76,7 +79,7 @@ mod readiness_tests {
     }
     #[test]
     fn transient_readiness_is_not_a_select_error_but_real_errors_are_preserved() {
-        let mut runtime = Runtime { network_port: 1, saved: None };
+        let mut runtime = Runtime { network_port: 1, saved: None, tcp_receive: tcp_receive::TcpReceive::new() };
         let file = LinuxFile { kind: LinuxFileKind::SocketTcp, posix_fd: 77,
             local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
         net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK)));
@@ -85,6 +88,23 @@ mod readiness_tests {
         assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(ENETDOWN));
         net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED)));
         assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(EACCES));
+    }
+
+    #[test]
+    fn buffered_tcp_readiness_retains_native_write_hangup_and_error_flags() {
+        let mut runtime = Runtime { network_port: 1, saved: None, tcp_receive: tcp_receive::TcpReceive::new() };
+        let file = LinuxFile { kind: LinuxFileKind::SocketTcp, posix_fd: 77,
+            local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
+        assert!(runtime.tcp_receive.prepare(77, 16));
+        assert!(runtime.tcp_receive.fill(77, b"buffered"));
+        let native = net::NET_READY_WRITE | net::NET_READY_HANGUP | net::NET_READY_ERROR
+            | net::NET_READY_READ_CLOSED;
+        net::READY.with(|value| *value.borrow_mut() = Ok(native));
+        let expected = LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLOUT | LINUX_POLLWRNORM
+            | LINUX_POLLHUP | LINUX_POLLERR | LINUX_POLLRDHUP;
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Ok(expected));
+        net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Transport));
+        assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(ENETDOWN));
     }
 }
 
@@ -136,6 +156,9 @@ fn copyin_into(_: &Runtime, _: Word, source: Word, destination: Word, bytes: Wor
 fn copyout_from(runtime: &Runtime, pid: Word, destination: Word, source: Word, bytes: Word) -> Result<(), i32> {
     copyin_into(runtime, pid, source, destination, bytes)
 }
+fn copyout_owned(runtime: &Runtime, pid: Word, destination: Word, bytes: &[u8]) -> Result<(), i32> {
+    copyout_from(runtime, pid, destination, bytes.as_ptr() as Word, bytes.len())
+}
 fn write_u32_to_target(runtime: &Runtime, pid: Word, address: Word, value: u32) -> Result<(), i32> {
     copyout_from(runtime, pid, address, value.to_le_bytes().as_ptr() as Word, 4)
 }
@@ -163,9 +186,9 @@ mod socket_io {
         Ok(bytes)
     }
     pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, bytes: Word, _: Word, _: Word,
-        store: impl Fn(&Runtime, Word, Word) -> Result<(), i32>) -> Result<Word, i32> {
+        store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>) -> Result<Word, i32> {
         let bytes = bytes.min(runtime.received.len());
-        store(runtime, runtime.received.as_ptr() as Word, bytes)?;
+        store(runtime, &runtime.received[..bytes])?;
         Ok(bytes)
     }
 }

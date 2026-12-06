@@ -4,7 +4,7 @@ use super::{
     read_network_u32_be, read_sockaddr_in, read_target_memory_to_network, sys_netlink_send,
     write_linux_ipv4_header, write_sockaddr_nl_value, write_sockaddr_result, write_target_memory,
     write_u32_to_target, LinuxFileKind, RequestError, Runtime, Word, EAGAIN, EBADF, EDESTADDRREQ,
-    EFAULT, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
+    EFAULT, EIO, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
     LINUX_ICMP_HEADER_LEN, LINUX_IOV_MAX, LINUX_IPPROTO_ICMP, LINUX_IPV4_HEADER_LEN,
     LINUX_SOCKADDR_NL_LEN, NETWORK_PAYLOAD_OFFSET, NETWORK_SEND_RETRIES, TCP_FLAG_ACK,
     TCP_FLAG_PSH, UDP_SOCKET_PAYLOAD_MAX,
@@ -188,8 +188,8 @@ pub(super) fn sys_socket_recv(
     if buffer == 0 && len != 0 {
         return Err(EFAULT);
     }
-    let store = |runtime: &Runtime, source, bytes| {
-        super::copyout_from(runtime, pid, buffer, source, bytes)
+    let store = |runtime: &Runtime, bytes: &[u8]| {
+        super::copyout_owned(runtime, pid, buffer, bytes)
     };
     socket_recv_payload(runtime, pid, fd, len, address, address_len, store)
 }
@@ -201,7 +201,7 @@ pub(super) fn socket_recv_payload(
     len: Word,
     address: Word,
     address_len: Word,
-    store: impl Fn(&Runtime, Word, Word) -> Result<(), i32>,
+    store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>,
 ) -> Result<Word, i32> {
     if len == 0 {
         return Ok(0);
@@ -226,6 +226,9 @@ pub(super) fn socket_recv_payload(
             if received == 0 {
                 return Err(EAGAIN);
             }
+            if received > max_len {
+                return Err(EIO);
+            }
             (
                 received,
                 NETWORK_PAYLOAD_OFFSET,
@@ -234,34 +237,7 @@ pub(super) fn socket_recv_payload(
             )
         }
         LinuxFileKind::SocketTcp => {
-            if file.posix_fd == 0 {
-                return Err(ENOTCONN);
-            }
-            let max_len = len.min(
-                runtime
-                    .network_shm_size
-                    .saturating_sub(NETWORK_PAYLOAD_OFFSET),
-            );
-            let (received, event_connection_id) = net::net_service_tcp_recv_on_connection(
-                runtime.network_port,
-                file.posix_fd,
-                0,
-                NETWORK_PAYLOAD_OFFSET,
-                max_len,
-            )
-            .map_err(map_network_error)?;
-            if received == 0 {
-                if event_connection_id == file.posix_fd {
-                    return Ok(0);
-                }
-                return Err(EAGAIN);
-            }
-            (
-                received,
-                NETWORK_PAYLOAD_OFFSET,
-                file.peer_ip,
-                file.peer_port,
-            )
+            return super::tcp_read::receive(runtime, pid, file, len, address, address_len, store);
         }
         LinuxFileKind::SocketIcmp => {
             if len <= LINUX_IPV4_HEADER_LEN {
@@ -282,6 +258,9 @@ pub(super) fn socket_recv_payload(
             .map_err(map_network_error)?;
             if received == 0 {
                 return Err(EAGAIN);
+            }
+            if received > max_len {
+                return Err(EIO);
             }
             let peer_ip = read_network_u32_be(runtime, 0);
             let ttl = unsafe { ::core::ptr::read((runtime.network_shm + 4) as *const u8) };
@@ -311,7 +290,10 @@ pub(super) fn socket_recv_payload(
         _ => return Err(ENOTSOCK),
     };
     if received != 0 {
-        store(runtime, runtime.network_shm + source_offset, received)?;
+        let bytes = unsafe {
+            core::slice::from_raw_parts((runtime.network_shm + source_offset) as *const u8, received)
+        };
+        store(runtime, bytes)?;
     }
     write_sockaddr_result(runtime, pid, address, address_len, peer_ip, peer_port)?;
     Ok(received)

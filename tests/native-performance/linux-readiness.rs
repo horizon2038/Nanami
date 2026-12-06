@@ -297,6 +297,8 @@ pub mod state {
     pub use crate::readiness_state as readiness;
     pub use crate::task_sync;
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/tcp_receive.rs"]
+mod tcp_receive;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
 pub mod poll_objects;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/task_sync.rs"]
@@ -390,6 +392,7 @@ impl Process {
     }
 }
 struct Runtime {
+    tcp_receive: tcp_receive::TcpReceive,
     posix_port: Word,
     tasks: task_sync::Tasks,
     unix_sockets: UnixSocketMock,
@@ -409,6 +412,7 @@ struct Runtime {
     mouse_ready: bool,
     terminal_ready: bool,
     network_ready: i16,
+    network_queries: usize,
     managed: Vec<Process>,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
@@ -506,6 +510,7 @@ fn terminal_readable(r: &mut Runtime, _: Word) -> Result<bool, i32> {
     Ok(r.terminal_ready)
 }
 fn socket_readiness(r: &mut Runtime, _: Word, _: Word, _: LinuxFile) -> Result<i16, i32> {
+    r.network_queries += 1;
     Ok(r.network_ready)
 }
 fn read_target_memory(r: &mut Runtime, pid: Word, ptr: Word, bytes: Word) -> Result<(), i32> {
@@ -1007,6 +1012,36 @@ use self::simulated_io as sys_write;
 use self::simulated_io as sys_readv;
 use self::simulated_io as sys_writev;
 
+#[test]
+fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
+    let mut r = runtime();
+    r.files[6].posix_fd = 77;
+    assert!(r.tcp_receive.prepare(77, 16));
+    assert!(r.tcp_receive.fill(77, b"buffered"));
+    let mut wait = ReadinessWait {
+        context: LinuxSyscallContext::default(),
+        entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 1,
+        sources: 0, deadline: None, select: true,
+    };
+    wait.entries[0] = PollFd { fd: 6, events: LINUX_POLLIN, revents: 0 };
+    assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(1));
+    assert_eq!(wait.entries[0].revents, LINUX_POLLIN);
+    assert_eq!(r.network_queries, 0);
+    assert_eq!(wait.sources, READY_NETWORK);
+    // Poll and write/exception select retain a fresh native status query.
+    r.network_ready = LINUX_POLLHUP | LINUX_POLLERR;
+    wait.select = false;
+    assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(1));
+    assert_eq!(wait.entries[0].revents, r.network_ready);
+    wait.select = true;
+    wait.entries[0].events |= LINUX_POLLOUT;
+    assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(1));
+    r.tcp_receive.consume(77, 8);
+    wait.entries[0].events = LINUX_POLLIN;
+    assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(1));
+    assert_eq!(r.network_queries, 3);
+}
+
 fn runtime() -> Runtime {
     PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, false));
     COPYOUT_FAIL_AT.with(|at|at.set(None));
@@ -1019,6 +1054,7 @@ fn runtime() -> Runtime {
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
+        tcp_receive: tcp_receive::TcpReceive::new(),
         posix_port: 0,
         tasks: task_sync::Tasks::new(),
         unix_sockets: UnixSocketMock,
@@ -1067,6 +1103,7 @@ fn runtime() -> Runtime {
         mouse_ready: false,
         terminal_ready: false,
         network_ready: 0,
+        network_queries: 0,
         managed: vec![
             Process {
                 pid: 1,

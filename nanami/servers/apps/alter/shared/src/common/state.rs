@@ -5,6 +5,8 @@ mod descriptors;
 #[path = "state/pipe.rs"]
 mod pipe;
 pub use pipe::LinuxPipe;
+#[path = "state/tcp_receive.rs"]
+pub mod tcp_receive;
 #[path = "state/file_table.rs"]
 mod file_table;
 pub use file_table::FileTable;
@@ -537,6 +539,7 @@ pub struct Runtime {
     pub network_port: Word,
     pub network_shm: Word,
     pub network_shm_size: Word,
+    pub tcp_receive: tcp_receive::TcpReceive,
     pub next_ephemeral_port: u16,
     pub input_port: Word,
     pub input_queue: Word,
@@ -633,6 +636,7 @@ impl Runtime {
             network_port: 0,
             network_shm: 0,
             network_shm_size: 0,
+            tcp_receive: tcp_receive::TcpReceive::new(),
             next_ephemeral_port: 49152,
             input_port: 0,
             input_queue: 0,

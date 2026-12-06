@@ -38,11 +38,14 @@ pub(super) fn socket_readiness(
         LinuxFileKind::SocketIcmp => (net::NET_READINESS_ICMP, file.local_port as Word),
         _ => return Err(EBADF),
     };
-    let ready = match net::net_service_readiness(runtime.network_port, kind, id) {
+    let mut ready = match net::net_service_readiness(runtime.network_port, kind, id) {
         Ok(ready) => ready,
         Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK)) => 0,
         Err(error) => return Err(map_network_error(error)),
     };
+    if file.kind == LinuxFileKind::SocketTcp && runtime.tcp_receive.readable(id) {
+        ready |= net::NET_READY_READ;
+    }
     Ok((if ready & net::NET_READY_READ != 0 {
         LINUX_POLLIN | LINUX_POLLRDNORM
     } else {

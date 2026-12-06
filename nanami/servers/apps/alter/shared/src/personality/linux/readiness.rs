@@ -55,14 +55,24 @@ pub(super) fn scan_readiness(
             if file.kind == LinuxFileKind::Epoll {
                 wait.sources |= super::epoll::sources(runtime, file.resource);
             }
-            let available = fd_readiness(
-                runtime,
-                pid,
-                entry.fd as Word,
-                file,
-                entry.events,
-                &mut input_pumped,
-            )?;
+            // Read-only select exposes a boolean, not native ERR/HUP flags.
+            // Locally held stream bytes prove readiness without another IPC.
+            let buffered = wait.select
+                && entry.events == LINUX_POLLIN
+                && file.kind == LinuxFileKind::SocketTcp
+                && runtime.tcp_receive.readable(file.posix_fd);
+            let available = if buffered {
+                LINUX_POLLIN | LINUX_POLLRDNORM
+            } else {
+                fd_readiness(
+                    runtime,
+                    pid,
+                    entry.fd as Word,
+                    file,
+                    entry.events,
+                    &mut input_pumped,
+                )?
+            };
             // ERR/HUP/NVAL are reported even when no events were requested.
             available & (entry.events | LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL)
         } else {

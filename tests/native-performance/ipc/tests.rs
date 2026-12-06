@@ -63,6 +63,30 @@ fn ordinary_reply_receive_keeps_combined_syscall() {
 }
 
 #[test]
+fn fault_decoder_reads_each_faults_actual_architecture_code_field() {
+    for reason in [1, 2, 3, 4, 5, 7] {
+        let _guard = setup();
+        FAKE.with(|fake| {
+            let mut fake = fake.borrow_mut();
+            fake.messages[4] = reason;
+            fake.messages[5] = 0x1002debb7;
+            fake.messages[6] = 3;
+            fake.messages[7] = 0xbad;
+        });
+        incoming(MessageInfo::new(false, 8, 0, a9n_types::MessageSource::Fault), 1586);
+        let ServiceEvent::Fault { reason: decoded, program_counter, architecture_fault_code, .. } =
+            service_receive_event(SERVICE).unwrap()
+        else {
+            panic!("fault was not delivered as a service event");
+        };
+        assert_eq!(decoded, reason);
+        assert_eq!(program_counter, 0x1002debb7);
+        let expected = match reason { 1 | 2 => 0xbad, 5 => 0, _ => 3 };
+        assert_eq!(architecture_fault_code, expected);
+    }
+}
+
+#[test]
 fn reply_failure_does_not_lose_deferred_notification() {
     let _guard = setup();
     preserve_interrupted_notification(1);

@@ -167,11 +167,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 time.sleep(0.2)
             raise RuntimeError("Guest timed out; see serial.log and screen.png")
 
-        # SMP boot messages can interleave inside the logger's shell prefix.
-        wait_for(lambda text: "font init end" in text
-                 and ("[              honoka] online" in text
-                      or "[              honoka] initial render done" in text))
-        # Font initialization precedes creating/focusing the shell window.
+        # SMP can split the one-off font line inside a word. This is only the
+        # input-delivery gate; a guest must still execute and exit successfully.
+        wait_for(lambda text: "[              honoka] online" in text
+                 or "[              honoka] initial render done" in text)
+        # Let the initial shell window become focused before typing.
         time.sleep(2)
         monitor = process.stdin
         if args.expect_framebuffer:

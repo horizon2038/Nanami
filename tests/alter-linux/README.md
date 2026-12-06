@@ -510,6 +510,32 @@ isolated QEMU user-mode network.
 
 ## Asynchronous signal delivery (2026-10-25)
 
+`task-lifetime.c` checks an actual x86 `INT3`: an installed SIGTRAP handler
+receives `SI_KERNEL` and returns at the instruction after the trap; an
+unhandled child trap ends only that child, without breaking Alter's service
+port. It then waits for 1,024 private forks and 1,024 CLONE_VM tasks, checking
+parent-memory isolation. Neither test needs libc, a Debian image or a network.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+  -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+  tests/alter-linux/task-lifetime.c tests/alter-linux/signals-x86_64.S \
+  -o out/nanami-task-lifetime
+cargo xtask build --skip-cpp --no-linux-bins --no-freebsd-bins \
+  --linux-bin out/nanami-task-lifetime --size-mib 128 \
+  --rootfs out/task-lifetime-rootfs.img --output-image out/task-lifetime.img
+python3 -B tests/alter-linux/qemu-smoke.py --image out/task-lifetime.img \
+  --smp 4 --program nanami-task-lifetime
+```
+
+On 2026-12-06 both one- and four-CPU candidates complete all 2,048 task lifetimes.
+The same test disk with only the Kernel replaced by the reported Debian
+image's old Kernel stops at the first INT3 with the FATAL diagnostic and
+times out. This establishes trap isolation, not reproduction of the original
+large Debian `fork` allocation failure. Fork failure logs now include the
+construction phase, root slot and free-page snapshot for that distinction.
+
 Alter uses A9N 0.3.11's synchronous Suspend and continuation contract to deliver
 signals to running processes without another syscall. Parked syscall waits keep
 their EINTR/SA_RESTART behavior; unaccepted syscall faults replay after the

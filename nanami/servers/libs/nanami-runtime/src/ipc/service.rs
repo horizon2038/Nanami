@@ -35,10 +35,10 @@ fn decode_service_event(info: MessageInfo, identifier: Word) -> Result<ServiceEv
             reason,
             program_counter: ipc.get_message(5),
             fault_address: ipc.get_message(6),
-            architecture_fault_code: if reason == INVALID_KERNEL_CALL_FAULT {
-                0
-            } else {
-                ipc.get_message(7)
+            architecture_fault_code: match reason {
+                1 | 2 => ipc.get_message(7),
+                INVALID_KERNEL_CALL_FAULT => 0,
+                _ => ipc.get_message(6),
             },
             hardware_context,
             hardware_context_count,

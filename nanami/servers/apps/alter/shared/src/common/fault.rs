@@ -272,6 +272,8 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
         1 | 2 => 11,
         3 => 4,
         4 => 8,
+        7 if cfg!(target_arch = "x86_64")
+            && matches!(fault.architecture_fault_code, 1 | 3) => 5,
         _ => 11,
     };
     let state = runtime.managed_process_mut(pid).unwrap().signals_mut();
@@ -289,12 +291,15 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
     } else {
         fault.program_counter
     };
-    let code = if signal == 7 || (signal == 11 && runtime.mapping_at(pid, address).is_some()) {
+    let code = if signal == 5 {
+        128 // SI_KERNEL: an x86 user INT3/debug trap, not an inaccessible page.
+    } else if signal == 7 || (signal == 11 && runtime.mapping_at(pid, address).is_some()) {
         2
     } else {
         1
     };
-    let info = crate::common::signals::Info::fault(signal, code, address);
+    let signal_address = if signal == 5 { 0 } else { address };
+    let info = crate::common::signals::Info::fault(signal, code, signal_address);
     let _ = crate::linux::signals_runtime::queue(runtime, pid, info);
     let Ok(mut registers) = crate::process::read_hardware_context(process.pcb) else {
         return FaultAction::Terminate {

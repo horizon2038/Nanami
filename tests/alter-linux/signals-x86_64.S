@@ -26,6 +26,27 @@ signal_restorer:
 invalid_instruction:
     ud2
     ret
+.global breakpoint
+breakpoint:
+    int3
+    ret
+.global clone_vm_exit
+clone_vm_exit:
+    mov %rdi, %rsi
+    mov $0x111, %edi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    xor %r8d, %r8d
+    mov $56, %eax
+    syscall
+    test %rax, %rax
+    jne 5f
+    xor %edi, %edi
+    mov $60, %eax
+    syscall
+    ud2
+5:
+    ret
 .global spin_until_signal
 spin_until_signal:
     push %rbx

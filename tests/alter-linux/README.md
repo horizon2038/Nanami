@@ -104,6 +104,24 @@ WebKit abort and subsequent Surf SIGSEGV no longer occur in this check.
 
 ## Read-only private fork sharing
 
+`mapping-growth.c` exercises DSO-style mapping pressure with 180 independent
+file extents, fixed R/X and R/W LOAD remaps, and a read-only RELRO page in each.
+It exceeds the former 512-VMA ceiling, forks, checks private writable data and
+original file contents, then unmaps every extent. Build with `signals-x86_64.S`,
+install as `nanami-mapping-growth` in a separate test image, and run:
+
+```sh
+python3 -B tests/alter-linux/qemu-smoke.py --image IMAGE \
+  --smp 4 --program nanami-mapping-growth
+```
+
+Repeat with `--smp 1`. Host `linux-mappings` tests also inject both buffer-growth
+allocation failures, check CLONE_VM aliases, independent fork metadata,
+permission bitmap words beyond the old bound, and low-memory coverage fallback.
+On 2026-12-06 the fixture exits successfully on both one- and four-CPU x86_64
+QEMU. The host DSO-pattern test fails at library 127 before the change and
+completes all 180 afterwards; this is not a full Surf/browser execution test.
+
 `fork-readonly.c` tests a two-MiB private read-only mapping through fork,
 PROT_NONE restoration, child write upgrades and a descendant fork. Parent
 contents must remain unchanged. It also detaches with a shared-VM peer parked

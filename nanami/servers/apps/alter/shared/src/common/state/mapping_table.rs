@@ -1,10 +1,10 @@
 //! Lazy, compact VMA metadata. Runtime owns the allocation; process snapshots
 //! borrow it, and CLONE_VM aliases share its active length as well as its entries.
-use super::{ProcessMapping, Word, ALTER_PROCESS_MAPPING_MAX};
+use super::{ProcessMapping, Word};
+use alloc::vec::Vec;
 use core::{
     alloc::Layout,
     cell::Cell,
-    mem::MaybeUninit,
     ops::Deref,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -25,7 +25,7 @@ fn next_generation() -> Word {
 }
 
 const MASK_BITS: usize = Word::BITS as usize;
-const MASK_WORDS: usize = ALTER_PROCESS_MAPPING_MAX.div_ceil(MASK_BITS);
+const INITIAL_CAPACITY: usize = MASK_BITS;
 
 #[derive(Clone, Copy)]
 struct AccessProof { generation: Word, base: Word, end: Word }
@@ -34,20 +34,18 @@ impl AccessProof {
 }
 
 struct Storage {
-    len: usize,
     generation: Cell<Word>,
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
     reservation_cursor: Cell<Word>,
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
-    denied: [[Word; MASK_WORDS]; 3],
+    denied: Vec<[Word; 3]>,
     // One supervisor-only interval proven free of denied VMAs per permission.
     // Shared aliases see the same never-reused mutation generation. This
     // skips only VMA preflight: backing/lease/Alpha checks still run normally.
     access_proofs: [Cell<AccessProof>; 3],
-    // Only 0..len is initialized. Capacity is never exposed through Deref.
-    entries: [MaybeUninit<ProcessMapping>; ALTER_PROCESS_MAPPING_MAX],
+    entries: Vec<ProcessMapping>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,18 +96,18 @@ impl MappingTable {
         let mut allowed_end = Word::MAX;
         #[cfg(not(test))]
         let mut inspected = 0;
-        for word in 0..storage.len.div_ceil(MASK_BITS) {
+        for word in 0..storage.entries.len().div_ceil(MASK_BITS) {
             let mut candidates = 0;
             for bit in 0..3 {
                 if permission & (1 << bit) != 0 {
-                    candidates |= storage.denied[bit][word];
+                    candidates |= storage.denied[word][bit];
                 }
             }
             while candidates != 0 {
                 let index = word * MASK_BITS + candidates.trailing_zeros() as usize;
                 candidates &= candidates - 1;
                 // Denied bits refer only to entries in the initialized prefix.
-                let mapping = unsafe { storage.entries[index].assume_init() };
+                let mapping = storage.entries[index];
                 #[cfg(test)]
                 ACCESS_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed);
                 #[cfg(not(test))]
@@ -181,15 +179,16 @@ impl MappingTable {
             if storage.is_null() {
                 return false;
             }
-            // Initialize every live field before publishing the allocation.
-            // MaybeUninit capacity needs no initialization until push/fork.
+            // The shared header never moves when its buffers grow, so every
+            // CLONE_VM alias observes the same entries, indices and length.
             unsafe {
-                core::ptr::addr_of_mut!((*storage).len).write(0);
-                core::ptr::addr_of_mut!((*storage).generation).write(Cell::new(next_generation()));
-                core::ptr::addr_of_mut!((*storage).reservation_cursor).write(Cell::new(0));
-                core::ptr::addr_of_mut!((*storage).denied).write([[0; MASK_WORDS]; 3]);
-                core::ptr::addr_of_mut!((*storage).access_proofs)
-                    .write([const { Cell::new(AccessProof::EMPTY) }; 3]);
+                storage.write(Storage {
+                    generation: Cell::new(next_generation()),
+                    reservation_cursor: Cell::new(0),
+                    denied: Vec::new(),
+                    entries: Vec::new(),
+                    access_proofs: [const { Cell::new(AccessProof::EMPTY) }; 3],
+                });
             }
             self.address = storage as Word;
         }
@@ -199,6 +198,7 @@ impl MappingTable {
     pub(super) fn release(&mut self) {
         if self.address != 0 {
             unsafe {
+                core::ptr::drop_in_place(self.address as *mut Storage);
                 alloc::alloc::dealloc(self.address as *mut u8, Layout::new::<Storage>());
             }
             self.address = 0;
@@ -206,7 +206,32 @@ impl MappingTable {
     }
 
     pub(super) fn capacity(&self) -> usize {
-        ALTER_PROCESS_MAPPING_MAX
+        if self.address == 0 {
+            return 0;
+        }
+        unsafe { (*(self.address as *const Storage)).entries.capacity() }
+    }
+
+    /// Preflight metadata before any PTE mutation. Like all table mutation,
+    /// this is serialized by Runtime; callers must not retain entry slices.
+    pub(super) fn reserve(&self, required: usize) -> bool {
+        if self.address == 0 {
+            return required == 0;
+        }
+        let storage = unsafe { &mut *(self.address as *mut Storage) };
+        if required <= storage.entries.capacity() && required.div_ceil(MASK_BITS) <= storage.denied.len() {
+            return true;
+        }
+        let capacity = required.max(storage.entries.capacity().saturating_mul(2)).max(INITIAL_CAPACITY);
+        let words = capacity.div_ceil(MASK_BITS);
+        if storage.denied.try_reserve(words.saturating_sub(storage.denied.len())).is_err() {
+            return false;
+        }
+        if storage.entries.try_reserve_exact(capacity - storage.entries.len()).is_err() {
+            return false;
+        }
+        storage.denied.resize(words, [0; 3]);
+        true
     }
 
     // An allocated table may belong to CLONE_VM peers even when its active
@@ -221,21 +246,18 @@ impl MappingTable {
         if !self.ensure() {
             return false;
         }
+        if !self.reserve(source.len()) {
+            self.release();
+            return false;
+        }
         let entries = &*source;
         let storage = unsafe { &mut *(self.address as *mut Storage) };
-        unsafe {
-            // Fresh destination storage cannot alias the source. Publish len
-            // only after every copied entry has been initialized.
-            core::ptr::copy_nonoverlapping(
-                entries.as_ptr(), storage.entries.as_mut_ptr().cast(), entries.len(),
-            );
-        }
-        storage.len = entries.len();
+        storage.entries.extend_from_slice(entries);
         storage.reservation_cursor.set(source.reservation_cursor());
         for (index, mapping) in entries.iter().enumerate() {
             for bit in 0..3 {
                 if mapping.prot & (1 << bit) == 0 {
-                    storage.denied[bit][index / MASK_BITS] |= 1 << (index % MASK_BITS);
+                    storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
                 }
             }
         }
@@ -246,39 +268,40 @@ impl MappingTable {
         if mapping.base == 0 || !self.ensure() {
             return false;
         }
-        let storage = unsafe { &mut *(self.address as *mut Storage) };
-        if storage.len == ALTER_PROCESS_MAPPING_MAX {
+        if !self.reserve(self.len() + 1) {
             return false;
         }
-        storage.entries[storage.len].write(mapping);
+        let storage = unsafe { &mut *(self.address as *mut Storage) };
+        let index = storage.entries.len();
+        storage.entries.push(mapping);
         for bit in 0..3 {
             if mapping.prot & (1 << bit) == 0 {
-                storage.denied[bit][storage.len / MASK_BITS] |= 1 << (storage.len % MASK_BITS);
+                storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
             }
         }
-        storage.len += 1;
         storage.generation.set(next_generation());
         true
     }
 
     pub(super) fn remove(&mut self, index: usize) {
         let storage = unsafe { &mut *(self.address as *mut Storage) };
-        assert!(index < storage.len);
+        let len = storage.entries.len();
+        assert!(index < len);
         #[cfg(test)]
-        ENTRY_MOVES.fetch_add(storage.len - index - 1, Ordering::Relaxed);
+        ENTRY_MOVES.fetch_add(len - index - 1, Ordering::Relaxed);
         // Preserve the relative order of overlapping legacy metadata. Only the
         // active prefix moves; empty capacity is never scanned or copied.
-        storage.entries.copy_within(index + 1..storage.len, index);
+        storage.entries.remove(index);
         let first = index / MASK_BITS;
         let lower = (1usize << (index % MASK_BITS)) - 1;
-        for mask in &mut storage.denied {
-            for word in first..storage.len.div_ceil(MASK_BITS) {
+        for bit in 0..3 {
+            for word in first..len.div_ceil(MASK_BITS) {
                 let keep = if word == first { lower } else { 0 };
-                let carry = mask.get(word + 1).copied().unwrap_or(0) << (MASK_BITS - 1);
-                mask[word] = (mask[word] & keep) | ((mask[word] >> 1) & !keep) | carry;
+                let carry = storage.denied.get(word + 1).map_or(0, |mask| mask[bit]) << (MASK_BITS - 1);
+                let mask = &mut storage.denied[word][bit];
+                *mask = (*mask & keep) | ((*mask >> 1) & !keep) | carry;
             }
         }
-        storage.len -= 1;
         storage.generation.set(next_generation());
     }
 
@@ -296,25 +319,25 @@ impl MappingTable {
         self.remove(first);
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         let mut write = first;
-        for read in first..storage.len {
-            let mapping = unsafe { storage.entries[read].assume_init() };
+        for read in first..storage.entries.len() {
+            let mapping = storage.entries[read];
             if keep(mapping) {
                 if write != read {
-                    storage.entries[write].write(mapping);
+                    storage.entries[write] = mapping;
                     #[cfg(test)]
                     ENTRY_MOVES.fetch_add(1, Ordering::Relaxed);
                 }
                 write += 1;
             }
         }
-        if write == storage.len { return; }
-        storage.len = write;
-        storage.denied = [[0; MASK_WORDS]; 3];
+        if write == storage.entries.len() { return; }
+        storage.entries.truncate(write);
+        storage.denied.fill([0; 3]);
         for index in 0..write {
-            let mapping = unsafe { storage.entries[index].assume_init() };
+            let mapping = storage.entries[index];
             for bit in 0..3 {
                 if mapping.prot & (1 << bit) == 0 {
-                    storage.denied[bit][index / MASK_BITS] |= 1 << (index % MASK_BITS);
+                    storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
                 }
             }
         }
@@ -325,8 +348,8 @@ impl MappingTable {
         if self.address != 0 {
             unsafe {
                 let storage = &mut *(self.address as *mut Storage);
-                storage.len = 0;
-                storage.denied = [[0; MASK_WORDS]; 3];
+                storage.entries.clear();
+                storage.denied.fill([0; 3]);
                 // Clearing logical VMAs need not retire Alpha's leaf tables.
                 // Only releasing this Storage discards its placement history.
             }
@@ -342,8 +365,40 @@ impl Deref for MappingTable {
             return &[];
         }
         let storage = unsafe { &*(self.address as *const Storage) };
-        // All writers initialize entries before increasing the shared length;
-        // remove preserves that prefix and clear makes it empty.
-        unsafe { core::slice::from_raw_parts(storage.entries.as_ptr().cast(), storage.len) }
+        &storage.entries
+    }
+}
+
+// Small coverage walks stay allocation-free. Larger tables need only one bit
+// per VMA; allocation failure lets callers retain their ordinary linear walk.
+const INLINE_MASK_WORDS: usize = 8;
+pub(super) struct MappingMask {
+    inline: [Word; INLINE_MASK_WORDS],
+    extra: Vec<Word>,
+}
+
+impl MappingMask {
+    pub(super) fn new(entries: usize, value: Word) -> Option<Self> {
+        let words = entries.div_ceil(MASK_BITS).saturating_sub(INLINE_MASK_WORDS);
+        let mut extra = Vec::new();
+        extra.try_reserve_exact(words).ok()?;
+        extra.resize(words, value);
+        Some(Self { inline: [value; INLINE_MASK_WORDS], extra })
+    }
+
+    pub(super) fn word(&self, index: usize) -> Word {
+        if index < INLINE_MASK_WORDS {
+            self.inline[index]
+        } else {
+            self.extra[index - INLINE_MASK_WORDS]
+        }
+    }
+
+    pub(super) fn word_mut(&mut self, index: usize) -> &mut Word {
+        if index < INLINE_MASK_WORDS {
+            &mut self.inline[index]
+        } else {
+            &mut self.extra[index - INLINE_MASK_WORDS]
+        }
     }
 }

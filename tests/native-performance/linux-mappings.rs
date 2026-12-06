@@ -6,7 +6,8 @@ const LINUX_STACK_TOP: Word = nanami_uapi::alter::LINUX_STACK_TOP;
 const LINUX_STACK_BYTES: Word = nanami_uapi::alter::LINUX_STACK_BYTES;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/abi.rs"]
 mod abi;
-use abi::ALTER_PROCESS_MAPPING_MAX;
+// Exercise the former VMA ceiling as a workload size, not a production limit.
+const ALTER_PROCESS_MAPPING_MAX: usize = 512;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -14,14 +15,31 @@ use std::{
 
 thread_local! {
     static FAIL_NEXT_ALLOCATION: Cell<bool> = const { Cell::new(false) };
+    static FAIL_ALLOCATION_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
     static ALLOCATION_CALLS: Cell<usize> = const { Cell::new(0) };
     static ZEROED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 struct TestAllocator;
+fn allocation_fails() -> bool {
+    if FAIL_NEXT_ALLOCATION.with(|fail| fail.replace(false)) {
+        return true;
+    }
+    FAIL_ALLOCATION_AFTER.with(|fail| match fail.get() {
+        Some(0) => {
+            fail.set(None);
+            true
+        }
+        Some(remaining) => {
+            fail.set(Some(remaining - 1));
+            false
+        }
+        None => false,
+    })
+}
 unsafe impl GlobalAlloc for TestAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATION_CALLS.with(|calls| calls.set(calls.get() + 1));
-        if FAIL_NEXT_ALLOCATION.with(|fail| fail.replace(false)) {
+        if allocation_fails() {
             return core::ptr::null_mut();
         }
         let pointer = unsafe { System.alloc(layout) };
@@ -33,7 +51,7 @@ unsafe impl GlobalAlloc for TestAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCATION_CALLS.with(|calls| calls.set(calls.get() + 1));
         ZEROED_BYTES.with(|bytes| bytes.set(bytes.get() + layout.size()));
-        if FAIL_NEXT_ALLOCATION.with(|fail| fail.replace(false)) {
+        if allocation_fails() {
             return core::ptr::null_mut();
         }
         unsafe { System.alloc_zeroed(layout) }
@@ -42,6 +60,10 @@ unsafe impl GlobalAlloc for TestAllocator {
         unsafe { System.dealloc(pointer, layout) }
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATION_CALLS.with(|calls| calls.set(calls.get() + 1));
+        if allocation_fails() {
+            return core::ptr::null_mut();
+        }
         unsafe { System.realloc(pointer, layout, size) }
     }
 }
@@ -790,7 +812,7 @@ fn ordinary_fork_copies_only_live_vmas_into_independent_storage() {
     }
     let before = ALLOCATION_CALLS.with(Cell::get);
     assert!(r.inherit_mappings(1, 2));
-    assert_eq!(ALLOCATION_CALLS.with(Cell::get) - before, 1);
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get) - before, 3);
     assert_eq!(&*r.process.mappings, &*r.child.mappings);
     assert!(!r.process.mappings.same_storage(r.child.mappings));
     assert_eq!(r.child.mappings.capacity(), ALTER_PROCESS_MAPPING_MAX);
@@ -848,17 +870,19 @@ fn empty_fork_stays_lazy_and_invalid_or_shared_destinations_are_unchanged() {
 
 #[test]
 fn failed_fork_table_allocation_preserves_parent_and_allows_retry() {
-    let mut r = Runtime::new();
-    assert!(r.add_mapping(1, 0x1000, 4096, 0));
-    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
-    let inherited = r.inherit_mappings(1, 2);
-    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
-    assert!(!inherited);
-    assert!(r.child.mappings.is_empty());
-    assert_eq!(r.mapping_prot(1, 0x1000, 4096), Some(0));
-    assert!(r.inherit_mappings(1, 2));
-    assert!(!r.process.mappings.same_storage(r.child.mappings));
-    assert!(!r.memory_access_allowed(2, 0x1000, 1, 1));
+    for failed_allocation in 0..3 {
+        let mut r = Runtime::new();
+        assert!(r.add_mapping(1, 0x1000, 4096, 0));
+        FAIL_ALLOCATION_AFTER.with(|fail| fail.set(Some(failed_allocation)));
+        let inherited = r.inherit_mappings(1, 2);
+        FAIL_ALLOCATION_AFTER.with(|fail| fail.set(None));
+        assert!(!inherited);
+        assert!(r.child.mappings.is_empty());
+        assert_eq!(r.mapping_prot(1, 0x1000, 4096), Some(0));
+        assert!(r.inherit_mappings(1, 2));
+        assert!(!r.process.mappings.same_storage(r.child.mappings));
+        assert!(!r.memory_access_allowed(2, 0x1000, 1, 1));
+    }
 }
 
 #[test]
@@ -885,14 +909,82 @@ fn mapping_table_is_lazy_and_does_not_expand_process_snapshots_or_server_stack()
     assert!(runtime.process.mappings.is_empty());
     assert!(runtime.add_mapping(1, 0x1000, 0x1000, 3));
     assert_eq!(runtime.process.mappings.len(), 1);
-    assert_eq!(
-        runtime.process.mappings.capacity(),
-        ALTER_PROCESS_MAPPING_MAX
-    );
+    assert!(runtime.process.mappings.capacity() >= 1);
+    assert!(runtime.process.mappings.capacity() < ALTER_PROCESS_MAPPING_MAX);
     runtime.process.mappings.release();
     assert!(runtime.process.mappings.is_empty());
     runtime.process.mappings.release();
     assert!(runtime.add_mapping(1, 0x3000, 0x1000, 3));
+}
+
+#[test]
+fn vma_growth_is_shared_and_both_allocation_failures_preserve_live_metadata() {
+    for failed_allocation in [0, 1] {
+        let mut table = MappingTable::EMPTY;
+        for index in 0..512 {
+            assert!(table.push(ProcessMapping {
+                base: 0x1000 + index * 0x2000, size: 0x1000, prot: index % 8, anonymous: false,
+            }));
+        }
+        let alias = table;
+        let generation = table.generation();
+        let original = table.to_vec();
+        FAIL_ALLOCATION_AFTER.with(|fail| fail.set(Some(failed_allocation)));
+        let added = table.push(ProcessMapping { base: 0x1000000, size: 4096, prot: 0, anonymous: false });
+        FAIL_ALLOCATION_AFTER.with(|fail| fail.set(None));
+        assert!(!added);
+        assert_eq!(&*alias, original.as_slice());
+        assert_eq!(alias.generation(), generation);
+        assert!(table.push(ProcessMapping { base: 0x1000000, size: 4096, prot: 0, anonymous: false }));
+        assert_eq!(alias.len(), 513);
+        assert!(!alias.access_allowed(0x1000000, 0x1000001, 1));
+        table.remove(512);
+        assert!(alias.access_allowed(0x1000000, 0x1000001, 1));
+        table.release();
+    }
+}
+
+#[test]
+fn coverage_and_bulk_removal_include_high_bitmap_words_and_allow_low_memory_fallback() {
+    let mut runtime = Runtime::new();
+    for index in 0..1100 {
+        assert!(runtime.process.mappings.push(ProcessMapping {
+            base: 4096 + index * 4096, size: 4096, prot: index % 8, anonymous: false,
+        }));
+    }
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
+    let covered = runtime.has_mapping(1, 4096, 1100 * 4096);
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
+    assert!(covered);
+    // No access mask can hide a denied VMA beyond the former 512-entry bound.
+    assert!(!runtime.memory_access_allowed(1, 4096 * 1025, 1, 1));
+    assert!(runtime.remove_mapping(1, 4096, 1100 * 4096));
+    assert!(runtime.process.mappings.is_empty());
+}
+
+#[test]
+fn many_shared_objects_can_split_and_reprotect_more_than_512_vmas() {
+    let mut runtime = Runtime::new();
+    // A DSO first reserves its entire extent, then replaces individual LOAD
+    // segments and protects RELRO. Surviving VMAs must not cap library count.
+    for library in 0..180 {
+        let base = 0x100000 + library * 0x10000;
+        assert!(runtime.add_mapping(1, base, 0x8000, 1), "library={library}");
+        assert!(runtime.protect_mapping(1, base + 0x1000, 0x3000, 5), "library={library}");
+        assert!(runtime.protect_mapping(1, base + 0x6000, 0x2000, 3), "library={library}");
+        assert!(runtime.protect_mapping(1, base + 0x6000, 0x1000, 1), "library={library}");
+    }
+    assert!(runtime.process.mappings.len() > 512);
+    assert!(runtime.inherit_mappings(1, 2));
+    for library in 0..180 {
+        let base = 0x100000 + library * 0x10000;
+        assert_eq!(runtime.mapping_prot(2, base + 0x1000, 0x3000), Some(5));
+        assert!(!runtime.memory_access_allowed(2, base + 0x6000, 1, 2));
+        assert!(runtime.memory_access_allowed(2, base + 0x7000, 1, 2));
+        assert!(runtime.remove_mapping(1, base, 0x8000));
+    }
+    assert!(runtime.process.mappings.is_empty());
+    assert!(runtime.child.mappings.len() > 512);
 }
 
 #[test]
@@ -902,7 +994,10 @@ fn editor_sized_fragmented_vmas_survive_capacity_failure_and_reuse() {
     for index in 0..ALTER_PROCESS_MAPPING_MAX {
         assert!(runtime.add_mapping(1, 0x1000 + index * 0x2000, 0x1000, 3));
     }
-    assert!(!runtime.add_mapping(1, 0x1000000, 0x1000, 3));
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
+    let added = runtime.add_mapping(1, 0x1000000, 0x1000, 3);
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
+    assert!(!added);
     for index in 0..ALTER_PROCESS_MAPPING_MAX {
         assert!(runtime.has_mapping(1, 0x1000 + index * 0x2000, 0x1000));
     }
@@ -941,8 +1036,16 @@ fn protection_capacity_failure_leaves_original_vma_unchanged() {
     for index in 1..ALTER_PROCESS_MAPPING_MAX {
         assert!(runtime.add_mapping(1, 0x10000 + index * 0x2000, 0x1000, 3));
     }
-    assert!(!runtime.can_protect_mapping(1, 0x2000, 0x1000));
-    assert!(!runtime.protect_mapping(1, 0x2000, 0x1000, 0));
+    for protect in [false, true] {
+        FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
+        let result = if protect {
+            runtime.protect_mapping(1, 0x2000, 0x1000, 0)
+        } else {
+            runtime.can_protect_mapping(1, 0x2000, 0x1000)
+        };
+        FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
+        assert!(!result);
+    }
     assert_eq!(runtime.mapping_prot(1, 0x1000, 0x3000), Some(3));
     assert!(runtime.protect_mapping(1, 0x1000, 0x3000, 1));
     assert_eq!(runtime.mapping_prot(1, 0x1000, 0x3000), Some(1));

@@ -1,4 +1,5 @@
 use super::*;
+use super::mapping_table::MappingMask;
 
 impl Runtime {
     pub fn inherit_mappings(&mut self, parent_pid: Word, child_pid: Word) -> bool {
@@ -84,6 +85,15 @@ impl Runtime {
         let Some(mut new_end) = base.checked_add(size) else {
             return false;
         };
+        if process.mappings.len() == process.mappings.capacity() {
+            let merges = process.mappings.iter().any(|mapping| {
+                mapping.prot == prot && mapping.anonymous == anonymous
+                    && ranges_touch_or_overlap(base, new_end, mapping.base, mapping.base.saturating_add(mapping.size))
+            });
+            if !merges && !process.mappings.reserve(process.mappings.len() + 1) {
+                return false;
+            }
+        }
         let mut invalid = false;
         process.mappings.retain(|mapping| {
             // An overflowing entry used to stop the walk after any earlier
@@ -284,7 +294,7 @@ impl Runtime {
                 required += usize::from(mapping_end > end);
             }
         }
-        required <= process.mappings.capacity()
+        process.mappings.reserve(required)
     }
 
     /// Reserve enough metadata space before changing hardware permissions.
@@ -343,7 +353,7 @@ fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool 
     if mixed {
         required += overlaps - 1;
     }
-    required <= process.mappings.capacity()
+    process.mappings.reserve(required)
 }
 
 #[cfg(test)]
@@ -359,7 +369,7 @@ struct CoverageCursor<'a> {
     mappings: &'a [ProcessMapping],
     cursor: Word,
     end: Word,
-    candidates: Option<[Word; ALTER_PROCESS_MAPPING_MAX.div_ceil(Word::BITS as usize)]>,
+    candidates: Option<MappingMask>,
 }
 
 impl<'a> CoverageCursor<'a> {
@@ -381,9 +391,10 @@ impl<'a> CoverageCursor<'a> {
                 if mapping.base <= self.cursor && self.cursor < end {
                     self.cursor = end.min(self.end);
                     if self.cursor < self.end {
-                        let mut candidates = [Word::MAX; ALTER_PROCESS_MAPPING_MAX.div_ceil(Word::BITS as usize)];
-                        candidates[index / Word::BITS as usize] &= !(1usize << (index % Word::BITS as usize));
-                        self.candidates = Some(candidates);
+                        if let Some(mut candidates) = MappingMask::new(self.mappings.len(), Word::MAX) {
+                            *candidates.word_mut(index / Word::BITS as usize) &= !(1usize << (index % Word::BITS as usize));
+                            self.candidates = Some(candidates);
+                        }
                     }
                     return Ok(Some((index, mapping)));
                 }
@@ -392,7 +403,7 @@ impl<'a> CoverageCursor<'a> {
         }
         let candidates = self.candidates.as_mut().unwrap();
         for word in 0..self.mappings.len().div_ceil(Word::BITS as usize) {
-            let mut pending = candidates[word];
+            let mut pending = candidates.word(word);
             while pending != 0 {
                 let bit = pending.trailing_zeros() as usize;
                 let mask = 1usize << bit;
@@ -402,15 +413,15 @@ impl<'a> CoverageCursor<'a> {
                 #[cfg(test)]
                 COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 if mapping.base == 0 {
-                    candidates[word] &= !mask;
+                    *candidates.word_mut(word) &= !mask;
                     continue;
                 }
                 let end = mapping.base.checked_add(mapping.size).ok_or(())?;
                 if end <= self.cursor {
-                    candidates[word] &= !mask;
+                    *candidates.word_mut(word) &= !mask;
                 } else if mapping.base <= self.cursor {
                     self.cursor = end.min(self.end);
-                    candidates[word] &= !mask;
+                    *candidates.word_mut(word) &= !mask;
                     return Ok(Some((index, mapping)));
                 }
             }
@@ -420,7 +431,9 @@ impl<'a> CoverageCursor<'a> {
 }
 
 fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> bool {
-    let mut selected = [0usize; ALTER_PROCESS_MAPPING_MAX.div_ceil(Word::BITS as usize)];
+    let Some(mut selected) = MappingMask::new(process.mappings.len(), 0) else {
+        return false;
+    };
     let mut count = 0;
     let mut cursor = CoverageCursor::new(&process.mappings, base, end);
     loop {
@@ -432,7 +445,7 @@ fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> 
                 if mapping.base != start || mapping.base + mapping.size > end {
                     return false;
                 }
-                selected[index / Word::BITS as usize] |= 1usize << (index % Word::BITS as usize);
+                *selected.word_mut(index / Word::BITS as usize) |= 1usize << (index % Word::BITS as usize);
                 count += 1;
             }
             Ok(None) => break,
@@ -445,7 +458,7 @@ fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> 
     // later selection. Stable retain also leaves unselected overlaps in place.
     let mut index = 0;
     process.mappings.retain(|_| {
-        let keep = selected[index / Word::BITS as usize] & (1usize << (index % Word::BITS as usize)) == 0;
+        let keep = selected.word(index / Word::BITS as usize) & (1usize << (index % Word::BITS as usize)) == 0;
         index += 1;
         keep
     });

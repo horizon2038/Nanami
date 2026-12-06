@@ -25,6 +25,15 @@ pub(super) fn sys_mmap(
         || runtime.linux_file(pid, fd).is_some_and(|file| file.kind == LinuxFileKind::Posix));
     let before = private.then(|| super::guest_views::BeforeMmap::capture(runtime, pid)).flatten();
     let result = mmap_inner(runtime, pid, requested_addr, len, prot, flags, fd, offset);
+    if flags & LINUX_MAP_ANONYMOUS == 0 {
+        if let Err(errno) = result {
+            let mappings = runtime.managed_process(pid).map_or(0, |process| process.mappings.len());
+            nanami_runtime::println!(
+                "[alter/linux] mmap file failed pid={} addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x} vmas={} errno={}",
+                pid, requested_addr, len, prot, flags, fd, offset, mappings, errno
+            );
+        }
+    }
     if let (Some(before), Ok(base)) = (before, result) {
         if let Some(mapped) = len.checked_add(LINUX_PAGE_SIZE - 1).map(|bytes| bytes & !(LINUX_PAGE_SIZE - 1)) {
             before.completed(runtime, pid, base, mapped);

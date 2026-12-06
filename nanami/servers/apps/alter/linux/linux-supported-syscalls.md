@@ -316,9 +316,12 @@ remap preserve data. Sparse fork copies visit backed pages instead of scanning
 every page in a large reservation. Supervisor image/debug copies remain
 privileged; checked Linux copyin/copyout refuses inaccessible guest buffers.
 
-VMA metadata supports up to 128 tracked ranges per address space. The table is
-allocated lazily and released on process removal, rather than increasing
-Alter's startup stack or every process snapshot with an inline array.
+VMA metadata grows on demand, without a fixed range-count ceiling. A stable,
+heap-allocated header keeps CLONE_VM peers on the same table during growth;
+fork copies only live entries. Allocation failures return ENOMEM before
+permission changes or mapping splits alter the existing address space.
+Small coverage walks retain their allocation-free bitmap path. Metadata is
+released with the last VM owner, not embedded in process snapshots or stacks.
 
 ## Terminal Applications
 

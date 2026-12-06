@@ -64,7 +64,7 @@ mod waiters;
 use nanami_runtime::{RequestError, Word};
 
 use super::framebuffer_size::FramebufferSize;
-use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_MANAGED_PROCESS_MAX, ALTER_PROCESS_MAPPING_MAX};
+use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_MANAGED_PROCESS_MAX};
 use crate::process::LinuxSyscallContext;
 
 pub const LINUX_FD_MAX: usize = 64;

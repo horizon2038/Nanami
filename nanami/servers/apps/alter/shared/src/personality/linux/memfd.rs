@@ -496,7 +496,7 @@ pub(super) fn map_read_file(
     result
 }
 
-fn mappings(runtime: &Runtime, pid: Word) -> impl Iterator<Item = (Word, MemoryMapping)> + '_ {
+pub(super) fn mappings(runtime: &Runtime, pid: Word) -> impl Iterator<Item = (Word, MemoryMapping)> + '_ {
     let mut group = None;
     runtime
         .poll_objects

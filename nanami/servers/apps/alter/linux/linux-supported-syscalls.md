@@ -414,7 +414,7 @@ caller's bounded native stack frame.
 
 The personality-owned `/proc` enumerates numeric thread-group directories from
 Alter's managed process table, limited to the caller's execution context. It
-provides `stat` (the 52-field Linux layout), `status`, `cmdline`, `comm`, `statm`,
+provides `stat` (the 52-field Linux layout), `status`, `cmdline`, `comm`, `statm`, `maps`,
 `exe` readlink and `task/<tid>` views, plus `/proc/uptime` and `/proc/stat`.
 The latter exposes native online CPUs and context-local runnable tasks;
 CPU-time fields are unmeasured zeros, not utilization data. `/proc/self` selects
@@ -422,6 +422,13 @@ the calling thread group. Directory FDs retain their selected PID across fork;
 `openat`, metadata lookup, short reads, EOF and directory-cookie seeking use the
 same process-backed objects. Reaped subjects disappear rather than exposing
 another execution context.
+
+`maps` streams address-ordered logical VMAs and current permissions, including
+nonresident reservations and shared-object boundaries/offsets. It supports
+glibc's main-thread stack discovery without committing sparse pages. Private
+copied file mappings do not retain source pathnames/offsets and are represented
+as anonymous backing; no file identity or residency is fabricated. Reads have
+no fixed row/total-byte ceiling and can resume within a row.
 
 BusyBox `ps` can enumerate these views. Thread-aware builds can use the `task`
 directories; the availability of `ps -T` also depends on BusyBox's build options.

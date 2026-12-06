@@ -64,10 +64,27 @@ authorization and rollback; guest-copy tests retain ordered faults and check
 that retries operate only on copies, never on guest I/O.
 On 2026-12-06 the fixture passes on both one- and four-CPU x86_64 QEMU with
 4 GiB of RAM, including reuse of initial-stack lazy plans.
-An installed Debian Surf also passes its former large-reservation failures and
-starts WebKit subprocesses, but still encounters a different process crash;
-the reservation checks do not establish full browser operation.
+These reservation checks alone do not establish full browser operation.
 
+## Process maps and glibc stack discovery
+
+`procfs.c` checks sorted `/proc/self/maps` ranges, initial-stack coverage and
+a nonresident 128-GiB reservation, along with process directories, short reads,
+seeks and fork/reap. Build with `signals-x86_64.S`, install as `nanami-procfs`,
+then run `qemu-smoke.py --image IMAGE --smp 4 --program nanami-procfs`.
+The host `linux-procfs` tests cover more than 4 KiB of rows, byte-sized reads,
+EOF, permission intersections, shared-object offsets and context isolation.
+
+glibc's initial-thread `pthread_getattr_np` needs `/proc/self/maps`. Without
+it, WebKit receives empty stack bounds and aborts at `VM::setLastStackTop`;
+Surf subsequently crashes while handling the failed web process. The proc view
+uses actual logical VMAs, including sparse reservations; it does not populate
+their pages. Private copied file mappings have no retained source pathname or
+offset, so their rows use anonymous backing fields.
+On 2026-12-06 the native build, 38 targeted host tests and the extended procfs
+fixture pass. Installed Debian Surf displays a local HTML page and executes
+its JavaScript on four-CPU QEMU without the diagnostic preload; the former
+WebKit abort and subsequent Surf SIGSEGV no longer occur in this check.
 
 ## Read-only private fork sharing
 

@@ -54,6 +54,7 @@ pub enum VirtualNode {
     SysDrmUevent,
     ProcMounts,
     ProcSystemStat,
+    ProcMaps = 52,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -114,6 +115,7 @@ impl VirtualNode {
             47 => Some(Self::SysDrmUevent),
             48 => Some(Self::ProcMounts),
             49 => Some(Self::ProcSystemStat),
+            52 => Some(Self::ProcMaps),
             _ => None,
         }
     }
@@ -161,6 +163,7 @@ impl VirtualNode {
                 | Self::ProcCmdline
                 | Self::ProcComm
                 | Self::ProcStatm
+                | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf
                 | Self::Hosts

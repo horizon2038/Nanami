@@ -77,6 +77,7 @@ struct Job {
 struct Mapping {
     base: usize,
     size: usize,
+    prot: usize,
 }
 #[derive(Default)]
 pub struct Process {
@@ -151,6 +152,7 @@ struct Runtime {
     posix_shm: usize,
     posix_shm_size: usize,
     _shm: Box<[u8; 4096]>,
+    memory_maps: Vec<memfd::Mapping>,
 }
 impl Runtime {
     fn new() -> Self {
@@ -170,6 +172,7 @@ impl Runtime {
             posix_shm: shm.as_mut_ptr() as usize,
             posix_shm_size: 4096,
             _shm: shm,
+            memory_maps: Vec::new(),
         }
     }
     fn managed_process(&self, pid: usize) -> Option<&Process> {
@@ -179,6 +182,18 @@ impl Runtime {
     fn thread_group(&self, pid: usize) -> usize {
         self.managed_process(pid)
             .map_or(pid, |process| process.tgid)
+    }
+}
+mod memfd {
+    #[derive(Clone, Copy)]
+    pub struct Mapping {
+        pub base: usize,
+        pub bytes: usize,
+        pub shared: bool,
+        pub offset: usize,
+    }
+    pub fn mappings(runtime: &super::Runtime, _: usize) -> impl Iterator<Item = (usize, Mapping)> + '_ {
+        runtime.memory_maps.iter().copied().map(|mapping| (1, mapping))
     }
 }
 mod clocks {
@@ -224,6 +239,95 @@ fn read(runtime: &mut Runtime, value: usize) -> String {
 }
 
 #[test]
+fn maps_orders_vmas_and_intersects_overlapping_permissions_without_reporting_holes() {
+    let mut runtime = Runtime::new();
+    runtime.managed[0].mappings = vec![
+        Mapping { base: 0x4000, size: 0x2000, prot: 3 },
+        Mapping { base: 0x1000, size: 0x1000, prot: 5 },
+        Mapping { base: 0x5000, size: 0x1000, prot: 1 },
+        Mapping { base: 0x9000, size: 0x1000, prot: 0 },
+        Mapping { base: 0, size: 0x1000, prot: 7 },
+        Mapping { base: 0x8000, size: 0, prot: 7 },
+    ];
+    let value = entry(&runtime, 9, b"/proc/self/maps");
+    assert_eq!(entry(&runtime, 9, b"/proc/9/maps"), value);
+    assert_eq!(entry(&runtime, 9, b"/proc/9/task/9/maps"), value);
+    assert!(procfs::lookup(&runtime, 9, b"/proc/7/maps").is_none());
+    assert!(procfs::lookup(&runtime, 9, b"/proc/3/task/9/maps").is_none());
+    assert_eq!(read(&mut runtime, value), concat!(
+        "0000000000001000-0000000000002000 r-xp 00000000 00:00 0\n",
+        "0000000000004000-0000000000005000 rw-p 00000000 00:00 0\n",
+        "0000000000005000-0000000000006000 r--p 00000000 00:00 0\n",
+        "0000000000009000-000000000000a000 ---p 00000000 00:00 0\n",
+    ));
+    assert!(VirtualNode::ProcMaps.is_regular_file());
+    assert!(matches!(VirtualNode::from_id(VirtualNode::ProcMaps.id()), Some(VirtualNode::ProcMaps)));
+    assert_eq!(procfs::stat(&runtime, 9, value).unwrap().1, 0);
+    let directory = entry(&runtime, 9, b"/proc/self");
+    let mut name = [0; 32];
+    assert!((0..16).any(|cookie| {
+        procfs::directory_entry(&runtime, 9, directory, cookie, &mut name)
+            .unwrap().is_some_and(|entry| entry.name == b"maps" && entry.resource == value)
+    }));
+}
+
+#[test]
+fn maps_streams_more_than_one_read_window_with_partial_lines_and_eof() {
+    let mut runtime = Runtime::new();
+    runtime.managed[0].mappings = (0..1100).rev().map(|i| Mapping {
+        base: 0x10000 + i * 8192, size: 4096, prot: i % 8,
+    }).collect();
+    let value = entry(&runtime, 9, b"/proc/self/maps");
+    let mut reference = String::new();
+    for i in 0..1100 {
+        use core::fmt::Write;
+        let prot = i % 8;
+        writeln!(reference, "{:016x}-{:016x} {}{}{}p 00000000 00:00 0",
+            0x10000 + i * 8192, 0x11000 + i * 8192,
+            if prot & 1 != 0 { 'r' } else { '-' },
+            if prot & 2 != 0 { 'w' } else { '-' },
+            if prot & 4 != 0 { 'x' } else { '-' },
+        ).unwrap();
+    }
+    let mut result = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let count = procfs::read(&mut runtime, 9, value, result.len(), &mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        result.extend_from_slice(&buffer[..count]);
+    }
+    assert_eq!(result, reference.as_bytes());
+    for offset in [0, 1, 52, 53, 4095, reference.len() - 1, reference.len(), usize::MAX] {
+        let count = procfs::read(&mut runtime, 9, value, offset, &mut buffer[..1]).unwrap();
+        assert_eq!(count, usize::from(offset < reference.len()));
+        if count != 0 {
+            assert_eq!(buffer[0], reference.as_bytes()[offset]);
+        }
+    }
+    assert_eq!(procfs::read(&mut runtime, 7, value, 0, &mut buffer), Err(ENOENT));
+    runtime.managed[0].exited = true;
+    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut buffer), Ok(0));
+    runtime.managed[0].exited = false;
+    runtime.managed[0].mappings.push(Mapping { base: usize::MAX - 1, size: 4096, prot: 3 });
+    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut buffer), Err(EIO));
+}
+
+#[test]
+fn maps_retains_shared_object_boundaries_and_offsets_within_coalesced_vmas() {
+    let mut runtime = Runtime::new();
+    runtime.managed[0].mappings = vec![Mapping { base: 0x1000, size: 0x3000, prot: 3 }];
+    runtime.memory_maps = vec![memfd::Mapping { base: 0x2000, bytes: 0x1000, shared: true, offset: 0x5000 }];
+    let value = entry(&runtime, 9, b"/proc/self/maps");
+    assert_eq!(read(&mut runtime, value), concat!(
+        "0000000000001000-0000000000002000 rw-p 00000000 00:00 0\n",
+        "0000000000002000-0000000000003000 rw-s 00005000 00:00 0\n",
+        "0000000000003000-0000000000004000 rw-p 00000000 00:00 0\n",
+    ));
+}
+
+#[test]
 fn pid_lookup_is_context_local_and_task_membership_is_checked() {
     let runtime = Runtime::new();
     assert_eq!(
@@ -266,12 +370,13 @@ fn self_visibility_avoids_reloading_the_same_pid_but_checks_unknown_identity() {
 #[test]
 fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
     let mut cases = 0;
-    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm, VirtualNode::ProcStatm] {
+    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm, VirtualNode::ProcStatm, VirtualNode::ProcMaps] {
         for caller in [9, 3, 7, 99] {
             for subject in [9, 3, 7, 99] {
                 for offset in [0, 1, 8, 128, 2048, usize::MAX] {
                     for len in [0, 1, 16, 127, 4096, 4097, usize::MAX] {
                         let mut r = Runtime::new();
+                        r.managed[0].mappings.push(Mapping { base: 0x1000, size: 0x2000, prot: 3 });
                         r.posix_shm_size = if subject == 3 { 128 } else { 4096 };
                         // External SHM ownership stays outside Runtime's borrowed fields.
                         let mut shm = [0xa5u8; 4096];
@@ -367,6 +472,7 @@ fn stat_has_52_linux_fields_correct_units_and_signed_foreground() {
     runtime.managed[0].mappings.push(Mapping {
         base: 4096,
         size: 8192,
+        prot: 3,
     });
     let value = entry(&runtime, 9, b"/proc/9/stat");
     let text = read(&mut runtime, value);
@@ -486,7 +592,7 @@ fn comm_reads_do_not_query_parent_or_compute_other_proc_fields() {
     let mut r = Runtime::new();
     let value = entry(&r, 9, b"/proc/9/comm");
     r.managed[0].parent_pid = 3;
-    r.managed[0].mappings = (0..1024).map(|i| Mapping { base: 0x10000 + i * 4096, size: 4096 }).collect();
+    r.managed[0].mappings = (0..1024).map(|i| Mapping { base: 0x10000 + i * 4096, size: 4096, prot: 3 }).collect();
     PROCESS_QUERIES.with(|count| count.set(0));
     let mut out = [0u8; 32];
     assert_eq!(procfs::read(&mut r, 9, value, 0, &mut out), Ok(9));

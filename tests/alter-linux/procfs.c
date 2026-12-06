@@ -26,7 +26,54 @@ static int read_all(long fd, char *out, word limit) {
     }
     return (int)used;
 }
+static word hex(const char **input) {
+    word value = 0;
+    const char *p = *input;
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
+        word digit;
+        if (*p <= '9') { digit = *p - '0'; } else { digit = *p - 'a' + 10; }
+        value = value * 16 + digit;
+        ++p;
+    }
+    *input = p;
+    return value;
+}
+static int check_maps(word reservation) {
+    long fd = call(2, (word)"/proc/self/maps", 0, 0, 0);
+    if (fd < 0) { return 31; }
+    char row[256];
+    word used = 0, previous_end = 0;
+    int stack = 0, sparse = 0;
+    for (;;) {
+        long count = call(0, fd, (word)(row + used), 1, 0);
+        if (count < 0) { return 32; }
+        if (count == 0) { break; }
+        if (row[used++] != '\n') {
+            if (used == sizeof(row) - 1) { return 33; }
+            continue;
+        }
+        row[used] = 0;
+        const char *p = row;
+        word from = hex(&p);
+        if (*p++ != '-') { return 34; }
+        word to = hex(&p);
+        if (from < previous_end || from >= to || *p++ != ' ') { return 35; }
+        previous_end = to;
+        if (from <= (word)&row && (word)&row < to && equal(p, "rw-p", 4)) { stack = 1; }
+        if (from == reservation && to == reservation + (1UL << 37) && equal(p, "rw-p", 4)) { sparse = 1; }
+        used = 0;
+    }
+    if (used != 0 || !stack || !sparse) { return 36; }
+    if (call(8, fd, 0, 0, 0) != 0 || call(0, fd, (word)row, 0, 0) != 0) { return 37; }
+    call(3, fd, 0, 0, 0);
+    return 0;
+}
 int test_main(void) {
+    long reservation = linux_call(9, 0, 1UL << 37, 3, 0x4022, (word)-1, 0);
+    if (reservation < 0) { return 38; }
+    int maps = check_maps((word)reservation);
+    if (maps != 0) { return maps; }
+    if (call(11, reservation, 1UL << 37, 0, 0) != 0) { return 39; }
     char pid[21];
     word me = call(39, 0, 0, 0, 0);
     word pidlen = decimal(pid, me);

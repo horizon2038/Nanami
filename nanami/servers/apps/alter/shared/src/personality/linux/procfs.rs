@@ -101,6 +101,7 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"cmdline" => VirtualNode::ProcCmdline,
         b"comm" => VirtualNode::ProcComm,
         b"statm" => VirtualNode::ProcStatm,
+        b"maps" => VirtualNode::ProcMaps,
         b"exe" => VirtualNode::ProcSelfExe,
         b"net" => return Some(VirtualNode::ProcNet.id()),
         b"net/arp" => return Some(VirtualNode::ProcNetArp.id()),
@@ -153,6 +154,7 @@ pub(super) fn directory_entry<'a>(
             (b"task", VirtualNode::ProcTask),
             (b"exe", VirtualNode::ProcSelfExe),
             (b"net", VirtualNode::ProcNet),
+            (b"maps", VirtualNode::ProcMaps),
         ];
         return Ok(entries.get(cookie).map(|(name, node)| Entry {
             name,
@@ -264,10 +266,10 @@ pub(super) fn try_read_current_shm(
     runtime: &mut Runtime, caller: Word, value: Word, offset: Word, len: Word,
 ) -> Option<Result<usize, i32>> {
     if !matches!(node(value), Some(VirtualNode::ProcStat | VirtualNode::ProcStatus
-        | VirtualNode::ProcComm | VirtualNode::ProcStatm)) {
+        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps)) {
         return None;
     }
-    // These four readers inspect process records and format/copy into out;
+    // These readers inspect process records and format/copy into out;
     // they never use posix_shm as scratch or issue guest-memory/clock IPC.
     // In particular cmdline must keep staging because it overwrites SHM.
     let limit = len.min(4096).min(runtime.posix_shm_size);
@@ -286,6 +288,10 @@ pub(super) fn read(
     validate(runtime, caller, value)?;
     let node = node(value).ok_or(EBADF)?;
     let subject = value >> 32;
+    if node == VirtualNode::ProcMaps {
+        let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
+        return maps(runtime, process, offset, out);
+    }
     if node == VirtualNode::ProcCmdline {
         return cmdline(runtime, subject, offset, out);
     }
@@ -426,6 +432,86 @@ pub(super) fn read(
     let count = bytes.len().min(out.len());
     out[..count].copy_from_slice(&bytes[..count]);
     Ok(count)
+}
+
+// Describe logical VMAs, including nonresident reservations, not just pages
+// currently backed by Alpha. glibc uses this file to discover the initial
+// thread's stack bounds. Private file mappings are copied into anonymous native
+// backing; no source pathname/offset is retained in the VMA table.
+fn maps(runtime: &Runtime, process: &ManagedProcess, offset: Word, out: &mut [u8]) -> Result<usize, i32> {
+    if process.exited || out.is_empty() {
+        return Ok(0);
+    }
+    let mut text = Window { bytes: out, skip: offset, used: 0 };
+    let mut cursor = 0;
+    loop {
+        let mut end = Word::MAX;
+        let mut covered = false;
+        let mut prot = 7;
+        let mut sharing = 'p';
+        let mut file_offset = 0;
+        // The table is not address ordered. Walk its boundaries without a
+        // whole-file allocation or a fixed row/byte ceiling. For overlapping
+        // legacy entries, use the same permission intersection as guest copies.
+        for mapping in process.mappings.iter().filter(|mapping| mapping.base != 0 && mapping.size != 0) {
+            let limit = mapping.base.checked_add(mapping.size).ok_or(EIO)?;
+            if mapping.base > cursor {
+                end = end.min(mapping.base);
+            } else if limit > cursor {
+                end = end.min(limit);
+                covered = true;
+                prot &= mapping.prot;
+            }
+        }
+        // Shared memory can be coalesced with adjacent private VMAs in the
+        // permission table. Its object records supply the missing boundaries,
+        // sharing flag and offset, including aliases in the same CLONE_VM group.
+        for (_, mapping) in super::memfd::mappings(runtime, process.pid) {
+            let limit = mapping.base.checked_add(mapping.bytes).ok_or(EIO)?;
+            if mapping.base > cursor {
+                end = end.min(mapping.base);
+            } else if limit > cursor {
+                end = end.min(limit);
+                if mapping.shared {
+                    sharing = 's';
+                }
+                file_offset = mapping.offset.checked_add(cursor - mapping.base).ok_or(EIO)?;
+            }
+        }
+        if end == Word::MAX {
+            break;
+        }
+        if covered {
+            writeln!(text, "{cursor:016x}-{end:016x} {}{}{}{sharing} {file_offset:08x} 00:00 0",
+                if prot & 1 != 0 { 'r' } else { '-' },
+                if prot & 2 != 0 { 'w' } else { '-' },
+                if prot & 4 != 0 { 'x' } else { '-' },
+            ).map_err(|_| EIO)?;
+            if text.used == text.bytes.len() {
+                break;
+            }
+        }
+        cursor = end;
+    }
+    Ok(text.used)
+}
+
+// A proc file read may start/end inside a row and may extend beyond the SHM
+// window. Count skipped bytes without ever adding the caller's offset to them.
+struct Window<'a> {
+    bytes: &'a mut [u8],
+    skip: usize,
+    used: usize,
+}
+impl Write for Window<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let skip = self.skip.min(text.len());
+        self.skip -= skip;
+        let count = (text.len() - skip).min(self.bytes.len() - self.used);
+        self.bytes[self.used..self.used + count].copy_from_slice(&text.as_bytes()[skip..skip + count]);
+        self.used += count;
+        Ok(())
+    }
 }
 
 fn cmdline(

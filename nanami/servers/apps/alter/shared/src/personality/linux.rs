@@ -5,9 +5,9 @@ mod vfork_wait;
 #[path = "linux/vfork.rs"]
 mod vfork;
 use vfork::sys_vfork;
-#[path = "linux/stack_fault.rs"]
-mod stack_fault;
-pub(crate) use stack_fault::materialize_stack_fault;
+#[path = "linux/anonymous_fault.rs"]
+mod anonymous_fault;
+pub(crate) use anonymous_fault::materialize_anonymous_fault;
 #[path = "linux/snapshot_fault.rs"]
 mod snapshot_fault;
 pub(crate) use snapshot_fault::materialize_snapshot_fault;

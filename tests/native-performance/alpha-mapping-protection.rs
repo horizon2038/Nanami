@@ -219,6 +219,63 @@ mod protection;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod release;
 
+fn supervise(alpha: &mut Alpha, sealed: bool) {
+    let entry = alpha.processes.find_entry_by_pid(1).unwrap();
+    alpha.processes.install_process(1, 2, entry.root_slot, entry.root_node, entry.pcb,
+        entry.address_space, entry.os_port, entry.os_port_identifier,
+        entry.affinity, entry.next_frame_slot, entry.user_heap_next_va, entry.user_heap_limit_va).unwrap();
+    if sealed { alpha.processes.seal_capabilities(1).unwrap(); }
+}
+
+#[test]
+fn sparse_protection_of_128_gib_visits_only_backing_and_preserves_holes() {
+    for permissions in 0..8 {
+        let mut alpha = Alpha::new(3);
+        supervise(&mut alpha, true);
+        protection::take_protection_page_visits();
+        alpha.handle_mapping_protect_request(OsRequestEvent {
+            identifier: 2, arg0: 1, arg1: VA, arg2: 128usize << 30,
+            arg3: permissions | nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY,
+        }).unwrap();
+        assert_eq!(protection::take_protection_page_visits(), 0);
+        let vm = alpha.processes.vm_space_mut(1).unwrap();
+        assert_eq!(vm.permissions(VA), permissions);
+        assert!(vm.find_frame(VA).is_some());
+        assert!(vm.find_frame(VA + PAGE_SIZE).is_none());
+        assert!(vm.find_frame(VA + (128usize << 30) - PAGE_SIZE).is_none());
+    }
+}
+
+#[test]
+fn sparse_protection_requires_a_sealed_task_and_its_external_supervisor() {
+    for sealed in [false, true] {
+        for caller in [1, 2, 3] {
+            let mut alpha = Alpha::new(3);
+            supervise(&mut alpha, sealed);
+            let result = alpha.handle_mapping_protect_request(OsRequestEvent {
+                identifier: caller, arg0: 1, arg1: VA, arg2: PAGE_SIZE,
+                arg3: 1 | nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY,
+            });
+            assert_eq!(result.is_ok(), sealed && caller == 2);
+            if result.is_err() { assert_eq!(alpha.processes.vm_space(1).unwrap().permissions(VA), 3); }
+        }
+    }
+}
+
+#[test]
+fn sparse_protection_failure_restores_resident_rights_without_allocating_holes() {
+    let mut alpha = Alpha::new(3);
+    supervise(&mut alpha, true);
+    KERNEL.with_borrow_mut(|kernel| kernel.map_failure = Some(Failure::After));
+    assert!(alpha.handle_mapping_protect_request(OsRequestEvent {
+        identifier: 2, arg0: 1, arg1: VA, arg2: 128usize << 30,
+        arg3: 1 | nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY,
+    }).is_err());
+    let vm = alpha.processes.vm_space(1).unwrap();
+    assert_eq!(vm.permissions(VA), 3);
+    assert!(vm.find_frame(VA + PAGE_SIZE).is_none());
+}
+
 #[test]
 fn confirmed_deferred_protection_maps_all_pages_without_rechecking_logical_permissions() {
     for rights in [1,4,5] {

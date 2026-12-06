@@ -5,6 +5,21 @@ const USER_ACCESS: usize = nanami_uapi::os::OS_MEMORY_COPY_USER_ACCESS;
 fn align_down(value: usize, alignment: usize) -> usize {
     value & !(alignment - 1)
 }
+
+#[test]
+fn sealed_task_checked_copies_never_populate_a_hole_with_default_rights() {
+    for write in [false, true] {
+        let mut alpha = Alpha::new();
+        alpha.processes.seal_capabilities(2).unwrap();
+        alpha.page(0x1000, 3);
+        assert_eq!(alpha.request(0x1fff, 2, write), Err(CapabilityError::InvalidArgument));
+        assert!(alpha.copies.is_empty());
+        assert!(alpha.processes.vm_space(2).unwrap().find_frame(0x2000).is_none());
+        alpha.page(0x2000, 1);
+        assert_eq!(alpha.request(0x1fff, 2, write).is_ok(), !write);
+        assert_eq!(alpha.copies.len(), usize::from(!write));
+    }
+}
 struct OsRequestEvent {
     identifier: usize,
     arg0: usize,

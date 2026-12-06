@@ -43,6 +43,10 @@ struct Effects {
 thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
 fn map_request_error(error: i32) -> i32 { error }
 mod private_memory {
+    pub(super) fn with_vm_quiescence<T>(runtime: &super::Runtime, pid: usize,
+        operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+        with_private_write(runtime, pid, 0, 0, operation)
+    }
     pub(super) fn with_private_write<T>(_: &super::Runtime, _: usize, _: usize, _: usize,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32>
     {
@@ -55,6 +59,26 @@ mod private_memory {
         super::EFFECTS.with_borrow_mut(|effects| effects.guarded = false);
         result
     }
+}
+mod guest_views {
+    pub(super) fn invalidate_range(_: &super::Runtime, _: usize, _: usize, _: usize) {
+        super::EFFECTS.with_borrow(|effects| assert!(effects.guarded));
+    }
+}
+pub fn request_process_mapping_release_sparse(_: Word, base: Word, bytes: Word) -> Result<(), i32> {
+    EFFECTS.with_borrow_mut(|effects| {
+        assert!(effects.guarded);
+        if effects.fail_write.is_some() { return Err(EIO); }
+        effects.writes.push((base, bytes));
+        // Model backing retirement without allocating or walking virtual holes.
+        let first = (base - BASE) / LINUX_PAGE_SIZE;
+        let end = ((base - BASE + bytes) / LINUX_PAGE_SIZE).min(effects.resident.len());
+        for index in first..end {
+            effects.resident[index] = false;
+            effects.data[index * LINUX_PAGE_SIZE..(index + 1) * LINUX_PAGE_SIZE].fill(0);
+        }
+        Ok(())
+    })
 }
 pub fn request_process_memory_residency(_: Word, base: Word, pages: usize) -> Result<Word, i32> {
     EFFECTS.with_borrow_mut(|effects| {
@@ -102,7 +126,7 @@ fn dontneed_zeroes_only_the_rounded_range_and_keeps_all_permissions() {
 }
 
 #[test]
-fn backing_holes_are_not_faulted_in_and_contiguous_writes_are_bounded() {
+fn sparse_discard_uses_one_release_without_residency_walks_or_population() {
     let runtime = Runtime::new(130);
     EFFECTS.with_borrow_mut(|effects| {
         effects.resident.fill(false);
@@ -111,11 +135,9 @@ fn backing_holes_are_not_faulted_in_and_contiguous_writes_are_bounded() {
     });
     assert_eq!(production::advise(&runtime, 7, BASE, 130 * 4096, LINUX_MADV_DONTNEED), Ok(0));
     EFFECTS.with_borrow(|effects| {
-        assert_eq!(effects.queries, [(BASE,64),(BASE + 64*4096,64),(BASE + 128*4096,2)]);
-        assert!(effects.writes.iter().all(|&(base, bytes)| bytes <= 65536
-            && (base - BASE..base - BASE + bytes).step_by(4096)
-                .all(|offset| effects.resident[offset / 4096])));
-        assert_eq!(effects.writes.len(), 4);
+        assert!(effects.queries.is_empty());
+        assert!(effects.resident.iter().all(|&present| !present));
+        assert_eq!(effects.writes, [(BASE, 130 * 4096)]);
     });
 }
 
@@ -144,7 +166,18 @@ fn failed_preparation_or_copy_is_not_reported_as_success() {
         effects.fail_write = Some(1);
     });
     assert_eq!(production::advise(&runtime, 7, BASE, 32*4096, LINUX_MADV_DONTNEED), Err(EIO));
-    EFFECTS.with_borrow(|effects| assert_eq!(effects.writes, [(BASE,65536)]));
+    EFFECTS.with_borrow(|effects| assert!(effects.writes.is_empty()));
+}
+
+#[test]
+fn hundred_gibibyte_reservations_discard_only_backing_without_a_virtual_page_walk() {
+    let mut runtime = Runtime::new(1);
+    runtime.mappings[0].size = 128usize << 30;
+    assert_eq!(production::advise(&runtime, 7, BASE, 128usize << 30, LINUX_MADV_DONTNEED), Ok(0));
+    EFFECTS.with_borrow(|effects| {
+        assert!(effects.queries.is_empty());
+        assert_eq!(effects.writes, [(BASE, 128usize << 30)]);
+    });
 }
 
 #[test]

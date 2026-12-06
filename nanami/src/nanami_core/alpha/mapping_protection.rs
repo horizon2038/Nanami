@@ -28,11 +28,11 @@ impl ProtectionSnapshot {
         }
     }
 
-    fn reserve_exact(&mut self, count: usize) {
+    fn reserve_exact(&mut self, count: usize) -> Result<(), CapabilityError> {
         // The backed-range snapshot is only used for at least 16 pages.
         match self {
             Self::Inline { .. } => unreachable!(),
-            Self::Heap(rows) => rows.reserve_exact(count),
+            Self::Heap(rows) => rows.try_reserve_exact(count).map_err(|_| CapabilityError::Fatal),
         }
     }
 }
@@ -69,7 +69,8 @@ impl Alpha {
         let pid = request.arg0;
         let base = request.arg1;
         let bytes = request.arg2;
-        let permissions = request.arg3;
+        let sparse = request.arg3 & nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY != 0;
+        let permissions = request.arg3 & !nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY;
         if request.identifier == 0
             || pid == 0
             || base & (PAGE_SIZE - 1) != 0
@@ -87,6 +88,7 @@ impl Alpha {
             return Err(CapabilityError::PermissionDenied);
         }
         let supervised = entry.capabilities_sealed && request.identifier != pid;
+        if sparse && !supervised { return Err(CapabilityError::PermissionDenied); }
         let entry = self
             .processes
             .memory_context(pid)
@@ -140,12 +142,23 @@ impl Alpha {
         // Large fully backed ranges need no materialization. Keep one stable
         // metadata borrow for the ordered rollback snapshot, rather than
         // finding the VM, Frame and permissions again for every page.
-        let snapshot = ordinary_pages >= 16
-            && self.processes.vm_space_mut(pid).is_some_and(|vm| {
-                if ordinary().any(|range| !vm.fully_backed_aligned_range(range.start, range.end)) {
-                    return false;
+        let snapshot = if ordinary_pages >= 16 {
+            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+            if !sparse && ordinary().any(|range| !vm.fully_backed_aligned_range(range.start, range.end)) {
+                false
+            } else {
+                // Reservations can span hundreds of GiB. Size rollback storage
+                // by resident backing, never by the virtual length of holes.
+                let mut count = ordinary_pages;
+                if sparse {
+                    count = 0;
+                    for range in ordinary() {
+                        vm.visit_backed_metadata(range.start, range.end, |va, _, _, _| {
+                            if va & (PAGE_SIZE - 1) == 0 { count += 1; }
+                        });
+                    }
                 }
-                pages.reserve_exact(ordinary_pages);
+                pages.reserve_exact(count)?;
                 for range in ordinary() {
                     vm.visit_backed_metadata(range.start, range.end, |va, frame, rights, uncertain| {
                         // Point-wise protection ignores non-page-aligned keys.
@@ -155,7 +168,8 @@ impl Alpha {
                     });
                 }
                 true
-            });
+            }
+        } else { false };
         if !snapshot {
             for va in ordinary().flat_map(|range| range.step_by(PAGE_SIZE)) {
                 #[cfg(test)]
@@ -166,7 +180,7 @@ impl Alpha {
                     .and_then(|vm| vm.find_frame(va));
                 let frame = if let Some(frame) = frame {
                     frame
-                } else if permissions == 0 {
+                } else if permissions == 0 || sparse {
                     // A never-populated PROT_NONE reservation has no backing yet.
                     continue;
                 } else if let Some((index, _, _)) = self.processes.find_lazy_mapping_plan(pid, va) {

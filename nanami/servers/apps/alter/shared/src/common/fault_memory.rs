@@ -16,5 +16,5 @@ pub(super) fn materialize(
     // Alpha still validates current initialized backing, ownership and rights.
     crate::linux::materialize_file_fault(runtime, pid, address, code)
         || crate::linux::materialize_snapshot_fault(runtime, pid, address, code)
-        || crate::linux::materialize_stack_fault(runtime, pid, address, code)
+        || crate::linux::materialize_anonymous_fault(runtime, pid, address, code)
 }

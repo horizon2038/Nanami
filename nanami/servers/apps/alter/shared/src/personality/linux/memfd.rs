@@ -729,6 +729,14 @@ pub(super) fn protect(
     let maps: Snapshot<_> = mappings(runtime, pid).filter(|(_, mapping)| {
         mapping.base < end && mapping.base + mapping.bytes > base
     }).collect();
+    let protect_backing = |address, bytes, rights| {
+        let protect = if super::anonymous_fault::private_range(runtime, pid, address, address + bytes) {
+            nanami_runtime::request_process_mapping_protect_sparse
+        } else {
+            nanami_runtime::request_process_mapping_protect
+        };
+        protect(pid, address, bytes, rights)
+    };
     // Ordinary private VMAs have no memfd EOF holes or seals to preserve.
     // Alpha already snapshots per-page rights and rolls back a failed range
     // transition. Do not split that transaction at each logical VMA boundary.
@@ -738,8 +746,16 @@ pub(super) fn protect(
         if !runtime.has_mapping(pid, base, bytes) {
             return Err(ENOMEM);
         }
-        return nanami_runtime::request_process_mapping_protect(pid, base, bytes, prot)
-            .map_err(map_request_error);
+        let mut cursor = base;
+        let mut origin = None;
+        let mut mixed = false;
+        while cursor < end {
+            let vma = runtime.mapping_at(pid, cursor).ok_or(ENOMEM)?;
+            if origin.is_some_and(|anonymous| anonymous != vma.anonymous) { mixed = true; break; }
+            origin = Some(vma.anonymous);
+            cursor = end.min(vma.base + vma.size);
+        }
+        if !mixed { return protect_backing(base, bytes, prot).map_err(map_request_error); }
     }
     // Reject a sealed shared mapping before touching any permission.
     for (id, mapping) in maps.iter() {
@@ -797,11 +813,10 @@ pub(super) fn protect(
         }
     }
     for (index, &(address, bytes, _)) in updates.iter().enumerate() {
-        if let Err(error) =
-            nanami_runtime::request_process_mapping_protect(pid, address, bytes, prot)
+        if let Err(error) = protect_backing(address, bytes, prot)
         {
             for &(address, bytes, previous) in updates[..index].iter().rev() {
-                nanami_runtime::request_process_mapping_protect(pid, address, bytes, previous)
+                protect_backing(address, bytes, previous)
                     .map_err(map_request_error)?;
             }
             return Err(map_request_error(error));

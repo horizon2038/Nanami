@@ -1,8 +1,6 @@
 //! Memory advice never silently substitutes a hint for a content-changing call.
 use super::*;
 
-const ZERO_BUFFER_BYTES: usize = 64 * 1024;
-
 pub(super) fn advise(runtime: &Runtime, pid: Word, address: Word, bytes: Word, advice: Word)
     -> Result<Word, i32>
 {
@@ -41,38 +39,13 @@ pub(super) fn advise(runtime: &Runtime, pid: Word, address: Word, bytes: Word, a
         // FREE may retain bytes until pressure; the remaining operations are hints.
         return Ok(0);
     }
-    // Keep VMAs, rights and backing valid even when a write fails partway.
-    // Retained RAM is cleared eagerly; this does not claim physical eviction.
-    private_memory::with_private_write(runtime, pid, address, mapped, || {
-        let chunk_bytes = runtime.posix_shm_size.min(ZERO_BUFFER_BYTES) & !(LINUX_PAGE_SIZE - 1);
-        if runtime.posix_shm == 0 || chunk_bytes == 0 {
-            return Err(ENOMEM);
-        }
-        unsafe {
-            core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, chunk_bytes);
-        }
-        let mut cursor = address;
-        while cursor < end {
-            let pages = ((end - cursor) / LINUX_PAGE_SIZE).min(nanami_runtime::OS_MEMORY_RESIDENCY_PAGES);
-            let bitmap = nanami_runtime::request_process_memory_residency(pid, cursor, pages)
-                .map_err(map_request_error)?;
-            let mut index = 0;
-            while index < pages {
-                if bitmap & (1 << index) == 0 {
-                    index += 1;
-                    continue;
-                }
-                let first = index;
-                while index < pages && bitmap & (1 << index) != 0
-                    && (index - first) * LINUX_PAGE_SIZE < chunk_bytes
-                {
-                    index += 1;
-                }
-                nanami_runtime::request_process_memory_write(pid, cursor + first * LINUX_PAGE_SIZE,
-                    runtime.posix_shm, (index - first) * LINUX_PAGE_SIZE).map_err(map_request_error)?;
-            }
-            cursor += pages * LINUX_PAGE_SIZE;
-        }
+    // Keep logical VMAs/rights but retire this owner's resident backing. A
+    // later CPU fault or checked copy obtains fresh zeroes. Sparse release
+    // visits backed ownership entries, not every page of a huge reservation.
+    private_memory::with_vm_quiescence(runtime, pid, || {
+        super::guest_views::invalidate_range(runtime, pid, address, mapped);
+        nanami_runtime::request_process_mapping_release_sparse(pid, address, mapped)
+            .map_err(map_request_error)?;
         Ok(0)
     })
 }

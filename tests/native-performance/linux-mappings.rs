@@ -497,8 +497,8 @@ impl Drop for Runtime {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mappings.rs"]
 mod mappings;
 
-#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/stack_fault.rs"]
-mod stack_fault;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/anonymous_fault.rs"]
+mod anonymous_fault;
 #[path = "../../nanami/src/nanami_core/alpha/stack_population.rs"]
 mod stack_population;
 thread_local! {
@@ -510,6 +510,17 @@ thread_local! {
     static STACK_QUIESCED: Cell<bool> = const { Cell::new(false) };
 }
 const EIO: i32 = 5;
+const EFAULT: i32 = 14;
+pub const OS_MEMORY_RESIDENCY_PAGES: usize = Word::BITS as usize;
+thread_local! { static DEMAND_RESIDENCY: Cell<Word> = const { Cell::new(0) }; }
+pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Word, ()> {
+    Ok(DEMAND_RESIDENCY.with(Cell::get))
+}
+mod guest_views {
+    pub(super) fn invalidate(runtime: &super::Runtime, pid: super::Word) {
+        if let Some(process) = runtime.managed_process(pid) { process.mappings.invalidate_views(); }
+    }
+}
 mod private_memory {
     use super::*;
     pub fn with_vm_quiescence<T>(_: &Runtime, _: Word, operation: impl FnOnce() -> Result<T, i32>)
@@ -531,7 +542,48 @@ pub fn request_process_mapping_protect(pid: Word, base: Word, bytes: Word, prot:
 }
 
 #[test]
-fn demand_stack_faults_enforce_range_access_and_fault_kind_before_alpha() {
+fn anonymous_reservations_fault_high_pages_and_do_not_fault_files_or_denied_rights() {
+    let mut runtime = Runtime::new();
+    let base = 1usize << 32;
+    let bytes = 128usize << 30;
+    assert!(runtime.add_anonymous_mapping(1, base, bytes, 3));
+    STACK_PROTECT_CALLS.with_borrow_mut(Vec::clear);
+    let address = base + bytes - 1;
+    assert_eq!(anonymous_fault::materialize_anonymous_fault(&runtime, 1, address, 6),
+        cfg!(target_arch = "x86_64"));
+    STACK_PROTECT_CALLS.with_borrow(|calls| {
+        if cfg!(target_arch = "x86_64") { assert_eq!(calls.as_slice(), [(1, address & !4095, 4096, 3)]); }
+    });
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, address, 7));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, address, 20));
+    assert!(runtime.protect_mapping(1, base, bytes, 0));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, address, 4));
+    assert!(runtime.add_mapping(1, base + bytes, 4096, 3));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, base + bytes, 4));
+}
+
+#[test]
+fn anonymous_checked_copy_populates_missing_pages_only_after_quiescence_and_logical_validation() {
+    let mut runtime = Runtime::new();
+    let base = 1usize << 32;
+    assert!(runtime.add_anonymous_mapping(1, base, 3 * 4096, 3));
+    STACK_PROTECT_CALLS.with_borrow_mut(Vec::clear);
+    DEMAND_RESIDENCY.with(|resident| resident.set(2));
+    assert_eq!(anonymous_fault::prepare(&runtime, 1, base + 4095, 4098, 2), Ok(true));
+    STACK_PROTECT_CALLS.with_borrow(|calls|
+        assert_eq!(calls.as_slice(), [(1, base, 4096, 3), (1, base + 8192, 4096, 3)]));
+    STACK_PROTECT_CALLS.with_borrow_mut(Vec::clear);
+    STACK_QUIESCE_FAIL.with(|fail| fail.set(true));
+    assert_eq!(anonymous_fault::prepare(&runtime, 1, base, 1, 1), Err(EIO));
+    STACK_QUIESCE_FAIL.with(|fail| fail.set(false));
+    assert!(runtime.protect_mapping(1, base, 4096, 0));
+    assert_eq!(anonymous_fault::prepare(&runtime, 1, base, 1, 1), Ok(false));
+    STACK_PROTECT_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+    DEMAND_RESIDENCY.with(|resident| resident.set(0));
+}
+
+#[test]
+fn demand_anonymous_faults_enforce_range_access_and_fault_kind_before_alpha() {
     let mut r = Runtime::new();
     for prot in 0..16 {
         r.process.mappings.clear();
@@ -544,7 +596,7 @@ fn demand_stack_faults_enforce_range_access_and_fault_kind_before_alpha() {
                 let expected = cfg!(target_arch = "x86_64")
                     && (0x4000000..0x4040000).contains(&address)
                     && code & !0x16 == 0 && prot <= 7 && prot & required != 0;
-                assert_eq!(stack_fault::materialize_stack_fault(&r, 1, address, code), expected);
+                assert_eq!(anonymous_fault::materialize_anonymous_fault(&r, 1, address, code), expected);
                 STACK_PROTECT_CALLS.with(|calls| {
                     let calls = calls.borrow();
                     assert_eq!(calls.len(), usize::from(expected));
@@ -562,9 +614,9 @@ fn linux_stack_accepts_wc_stack_probe_below_old_256_kib_boundary() {
     let base = LINUX_STACK_TOP - LINUX_STACK_BYTES;
     assert!(runtime.add_mapping(1, base, LINUX_STACK_BYTES, 3));
     STACK_PROTECT_CALLS.with(|calls| calls.borrow_mut().clear());
-    assert_eq!(stack_fault::materialize_stack_fault(&runtime, 1, 0x3fff838, 4), cfg!(target_arch = "x86_64"));
-    assert!(!stack_fault::materialize_stack_fault(&runtime, 1, base - 1, 4));
-    assert!(!stack_fault::materialize_stack_fault(&runtime, 1, LINUX_STACK_TOP, 4));
+    assert_eq!(anonymous_fault::materialize_anonymous_fault(&runtime, 1, 0x3fff838, 4), cfg!(target_arch = "x86_64"));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, base - 1, 4));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&runtime, 1, LINUX_STACK_TOP, 4));
     let (native_base, native_pages) = stack_population::layout(false, 0x4000000, 64);
     assert_eq!((native_base, native_pages), (0x4000000, 64));
     assert_eq!(stack_population::layout(true, native_base, native_pages), (base, LINUX_STACK_BYTES / 4096));
@@ -575,18 +627,18 @@ fn demand_stack_keeps_holes_denied_overlaps_unknown_owners_and_failed_requests_s
     let mut r = Runtime::new();
     assert!(r.add_mapping(1, 0x4000000, 0x40000, 3));
     for pid in [2, 999] {
-        assert!(!stack_fault::materialize_stack_fault(&r, pid, 0x4000000, 6));
+        assert!(!anonymous_fault::materialize_anonymous_fault(&r, pid, 0x4000000, 6));
     }
     assert!(r.remove_mapping(1, 0x4001000, 4096));
-    assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4001001, 6));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4001001, 6));
     assert!(r.process.mappings.push(ProcessMapping { anonymous: false, base: 0x4000000, size: 4096, prot: 0 }));
-    assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4000001, 6));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4000001, 6));
     let before = r.process.mappings.to_vec();
     STACK_PROTECT_FAIL.with(|fail| fail.set(true));
-    assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4002001, 6));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4002001, 6));
     assert_eq!(&*r.process.mappings, before.as_slice());
     STACK_PROTECT_FAIL.with(|fail| fail.set(false));
-    assert_eq!(stack_fault::materialize_stack_fault(&r, 1, 0x4002001, 6), cfg!(target_arch = "x86_64"));
+    assert_eq!(anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4002001, 6), cfg!(target_arch = "x86_64"));
 }
 
 #[test]
@@ -622,11 +674,11 @@ fn demand_stack_cannot_publish_or_invalidate_views_when_peer_stop_fails() {
     STACK_PROTECT_CALLS.with(|calls| calls.borrow_mut().clear());
     let generation = r.process.mappings.generation();
     STACK_QUIESCE_FAIL.with(|fail| fail.set(true));
-    assert!(!stack_fault::materialize_stack_fault(&r, 1, 0x4000000, 6));
+    assert!(!anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4000000, 6));
     assert_eq!(r.process.mappings.generation(), generation);
     STACK_PROTECT_CALLS.with(|calls| assert!(calls.borrow().is_empty()));
     STACK_QUIESCE_FAIL.with(|fail| fail.set(false));
-    assert_eq!(stack_fault::materialize_stack_fault(&r, 1, 0x4000000, 6), cfg!(target_arch = "x86_64"));
+    assert_eq!(anonymous_fault::materialize_anonymous_fault(&r, 1, 0x4000000, 6), cfg!(target_arch = "x86_64"));
     assert!(!STACK_QUIESCED.with(Cell::get));
 }
 

@@ -3,6 +3,21 @@ extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+mod anonymous_fault {
+    pub(super) fn private_range(runtime: &super::Runtime, pid: usize, base: usize, end: usize) -> bool {
+        let mut cursor = base;
+        while cursor < end {
+            let Some(mapping) = runtime.mapping_at(pid, cursor) else { return false; };
+            if !mapping.anonymous { return false; }
+            cursor = end.min(mapping.base + mapping.size);
+        }
+        base < end
+    }
+}
+pub fn request_process_mapping_protect_sparse(pid: usize, base: usize, bytes: usize, prot: usize)
+    -> Result<(), RequestError> {
+    request_process_mapping_protect(pid, base, bytes, prot)
+}
 thread_local! {
     static PROTECT_TRACE: std::cell::RefCell<(Option<Vec<(Word, Word, Word, Word)>>, bool)> = const { std::cell::RefCell::new((None, false)) };
     static PROTECT_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };

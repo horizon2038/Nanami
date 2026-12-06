@@ -55,6 +55,17 @@ mod memfd {
         Ok(repaired)
     }
 }
+mod anonymous_fault {
+    thread_local! {
+        pub static REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub fn prepare(_: &super::Runtime, _: usize, _: usize, _: usize, _: usize) -> Result<bool, i32> {
+        assert!(!super::private_memory::GUARD_HELD.with(std::cell::Cell::get));
+        let repaired = REPAIR.with(|repair| repair.replace(false));
+        if repaired { super::TRANSPORT.with_borrow_mut(|transport| transport.fail = false); }
+        Ok(repaired)
+    }
+}
 mod guest_views {
     pub(super) const MAX_WRITE_BUFFERS: usize = 4;
     pub(super) const MAX_CONTIGUOUS_READ_BYTES: usize = 16384;
@@ -186,6 +197,7 @@ mod private_memory {
     use super::*;
     thread_local! { pub(super) static PREPARED: RefCell<Vec<(Word, Word)>> = const { RefCell::new(Vec::new()) }; }
     thread_local! { pub(super) static INVALIDATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+    thread_local! { pub(super) static GUARD_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
     pub(super) fn invalidate_write_origin(_: &Runtime) {
         INVALIDATIONS.with(|count| count.set(count.get() + 1));
     }
@@ -220,7 +232,10 @@ mod private_memory {
                 if cow.get().is_some_and(|page|address<page+4096 && address.checked_add(bytes).is_some_and(|end|end>page)) { cow.set(None); }
             });
         }
-        operation()
+        GUARD_HELD.with(|held| { assert!(!held.replace(true)); });
+        let result = operation();
+        GUARD_HELD.with(|held| held.set(false));
+        result
     }
 }
 pub fn request_process_memory_read_checked(
@@ -300,6 +315,8 @@ mod production;
 use production::*;
 fn runtime(buffer: &mut [u8]) -> Runtime {
     memfd::REPAIR.with(|repair| repair.set(false));
+    anonymous_fault::REPAIR.with(|repair| repair.set(false));
+    private_memory::GUARD_HELD.with(|held| held.set(false));
     private_memory::INVALIDATIONS.with(|count| count.set(0));
     private_memory::PREPARED.with(|p| p.borrow_mut().clear());
     guest_views::COPY_INPUT.with(|copy| copy.set(false));
@@ -321,6 +338,28 @@ fn runtime(buffer: &mut [u8]) -> Runtime {
         allowed: true,
         denied: None,
     }
+}
+
+#[test]
+fn anonymous_copy_repairs_retry_only_pure_copies_after_the_write_barrier_returns() {
+    let mut scratch = [0; 64];
+    let source = [42u8; 16];
+    let mut destination = [0u8; 16];
+    let mut r = runtime(&mut scratch);
+    r.private_shared = true;
+    TRANSPORT.with_borrow_mut(|transport| transport.fail = true);
+    anonymous_fault::REPAIR.with(|repair| repair.set(true));
+    copyin_into(&r, 7, source.as_ptr() as Word, destination.as_mut_ptr() as Word, 16).unwrap();
+    assert_eq!(destination, source);
+    TRANSPORT.with_borrow_mut(|transport| transport.fail = true);
+    anonymous_fault::REPAIR.with(|repair| repair.set(true));
+    copyout_owned(&r, 7, destination.as_mut_ptr() as Word, &[91; 16]).unwrap();
+    assert_eq!(destination, [91; 16]);
+    TRANSPORT.with_borrow_mut(|transport| transport.fail = true);
+    anonymous_fault::REPAIR.with(|repair| repair.set(true));
+    copyout_owned_many(&r, 7, &[(destination.as_mut_ptr() as Word, &[7; 8]),
+        (destination.as_mut_ptr() as Word + 8, &[8; 8])]).unwrap();
+    assert_eq!(destination, [7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8]);
 }
 
 #[test]

@@ -296,6 +296,8 @@ pub(super) const LINUX_O_CLOEXEC: Word = 0o2000000;
 pub(super) const LINUX_MAP_FIXED: Word = 0x10;
 
 pub(super) const LINUX_MAP_ANONYMOUS: Word = 0x20;
+pub(super) const LINUX_MAP_NORESERVE: Word = 0x4000;
+pub(super) const LINUX_MAP_POPULATE: Word = 0x8000;
 
 pub(super) const LINUX_MREMAP_MAYMOVE: Word = 0x1;
 

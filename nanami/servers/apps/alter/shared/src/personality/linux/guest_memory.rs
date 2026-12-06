@@ -72,6 +72,9 @@ fn checked_read(runtime: &Runtime, pid: Word, source: Word,
     if result.is_err() && super::memfd::prepare_read(runtime, pid, source, bytes).unwrap_or(false) {
         result = nanami_runtime::request_process_memory_read_checked(pid, source, destination, bytes);
     }
+    if result.is_err() && super::anonymous_fault::prepare(runtime, pid, source, bytes, 1)? {
+        result = nanami_runtime::request_process_memory_read_checked(pid, source, destination, bytes);
+    }
     result.map_err(|_| EFAULT)
 }
 
@@ -168,6 +171,8 @@ pub(super) fn copyin_owned_gather(
                 Ok(value) => changed |= value,
                 Err(_) => return Some(Err(EFAULT)),
             }
+            changed |= super::anonymous_fault::prepare(runtime, pid, entry.target, entry.bytes, 1)
+                .unwrap_or(false);
         }
         if changed {
             result = nanami_runtime::request_process_memory_readv_checked(pid, plan.entries());
@@ -204,6 +209,24 @@ pub(super) fn copyout_from(
     source: Word,
     len: Word,
 ) -> Result<(), i32> {
+    retry_anonymous_copy(runtime, pid, user_ptr, len, ||
+        copyout_from_inner(runtime, pid, user_ptr, source, len))
+}
+
+fn retry_anonymous_copy(
+    runtime: &Runtime, pid: Word, address: Word, bytes: Word,
+    operation: impl Fn() -> Result<(), i32>,
+) -> Result<(), i32> {
+    let result = operation();
+    if result.is_err() && super::anonymous_fault::prepare(runtime, pid, address, bytes, 2)? {
+        return operation();
+    }
+    result
+}
+
+fn copyout_from_inner(
+    runtime: &Runtime, pid: Word, user_ptr: Word, source: Word, len: Word,
+) -> Result<(), i32> {
     if !runtime.memory_access_allowed(pid, user_ptr, len, 2) {
         return Err(EFAULT);
     }
@@ -238,6 +261,13 @@ pub(super) fn copyout_owned(
     pid: Word,
     user_ptr: Word,
     source: &[u8],
+) -> Result<(), i32> {
+    retry_anonymous_copy(runtime, pid, user_ptr, source.len(), ||
+        copyout_owned_inner(runtime, pid, user_ptr, source))
+}
+
+fn copyout_owned_inner(
+    runtime: &Runtime, pid: Word, user_ptr: Word, source: &[u8],
 ) -> Result<(), i32> {
     if !runtime.memory_access_allowed(pid, user_ptr, source.len(), 2) {
         return Err(EFAULT);
@@ -289,6 +319,20 @@ pub(super) fn copyout_owned_many<const N: usize>(
     runtime: &Runtime,
     pid: Word,
     buffers: &[(Word, &[u8]); N],
+) -> Result<(), i32> {
+    let result = copyout_owned_many_inner(runtime, pid, buffers);
+    if result.is_err() {
+        let mut changed = false;
+        for &(target, source) in buffers {
+            changed |= super::anonymous_fault::prepare(runtime, pid, target, source.len(), 2)?;
+        }
+        if changed { return copyout_owned_many_inner(runtime, pid, buffers); }
+    }
+    result
+}
+
+fn copyout_owned_many_inner<const N: usize>(
+    runtime: &Runtime, pid: Word, buffers: &[(Word, &[u8]); N],
 ) -> Result<(), i32> {
     if super::private_memory::needs_checked_write_preparation(runtime, pid) {
         let cached_permissions_valid = N != 0 && N <= super::guest_views::MAX_WRITE_BUFFERS
@@ -387,6 +431,20 @@ pub(super) fn copyout_many(
     runtime: &Runtime,
     pid: Word,
     transfers: &[nanami_runtime::ProcessMemoryTransfer],
+) -> Result<(), i32> {
+    let result = copyout_many_inner(runtime, pid, transfers);
+    if result.is_err() {
+        let mut changed = false;
+        for transfer in transfers {
+            changed |= super::anonymous_fault::prepare(runtime, pid, transfer.target, transfer.bytes, 2)?;
+        }
+        if changed { return copyout_many_inner(runtime, pid, transfers); }
+    }
+    result
+}
+
+fn copyout_many_inner(
+    runtime: &Runtime, pid: Word, transfers: &[nanami_runtime::ProcessMemoryTransfer],
 ) -> Result<(), i32> {
     if !super::private_memory::needs_checked_write_preparation(runtime, pid) && !transfers.is_empty()
         && transfers.len() <= nanami_runtime::OS_MEMORY_COPY_VECTOR_MAX

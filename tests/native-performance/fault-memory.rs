@@ -41,7 +41,7 @@ mod linux {
     pub fn materialize_private_write_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
         record("cow"); r.cow
     }
-    pub fn materialize_stack_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
+    pub fn materialize_anonymous_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
         record("stack"); r.stack
     }
     pub fn materialize_file_fault(_: &Runtime, _: Word, _: Word, _: Word) -> bool { false }

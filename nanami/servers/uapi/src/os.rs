@@ -248,6 +248,9 @@ pub const OS_MAP_INITIALIZER_WORDS: usize = 2;
 pub const OS_MEMORY_COPY_USER_ACCESS: Word = 1 << (Word::BITS - 1);
 /// MAPPING_RELEASE arg3: ignore pages without allocated backing (virtual reservations).
 pub const OS_MAPPING_RELEASE_ALLOW_HOLES: Word = 1;
+/// MAPPING_PROTECT arg3: update backed pages only; the sealed-task supervisor
+/// retains permissions for holes and populates them on demand.
+pub const OS_MAPPING_PROTECT_BACKED_ONLY: Word = 8;
 
 pub const OS_REQUEST_DEBUG_PING: Word = 0x10ff;
 

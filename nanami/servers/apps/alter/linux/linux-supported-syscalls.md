@@ -272,6 +272,19 @@ A9N and its IPC fastpath are unchanged.
 
 `mmap`, `mprotect`, `munmap`, `mremap`, `madvise`, `brk`, and `memfd_create`.
 
+Private anonymous `MAP_NORESERVE` records a virtual interval and permissions
+without allocating RAM, Frame slots or per-page reservation metadata. CPU
+faults and checked syscall copies populate missing zero pages after permission
+validation and an acknowledged shared-VM stop/resume barrier. `MAP_POPULATE`
+retains the eager path. Automatic anonymous mmap placement consults all logical
+VMAs, including unbacked reservations. Fork copies the virtual intervals but
+only snapshots actual backing; CLONE_VM uses the same table.
+
+Anonymous protection changes use Alpha's supervised backed-only protection
+flag. Absent pages remain absent and acquire their current VMA permissions on
+first access; native changes still acknowledge completion and retain rollback.
+This is a Userland protocol extension, not a Linux flag or paging policy in A9N.
+
 Regular-file `MAP_PRIVATE` copies the file without disturbing its offset and
 zero-fills the final partial page. `MAP_FIXED` replaces overlapping mappings;
 `munmap` accepts holes. Ordinary regular-file **read-only `MAP_SHARED`** uses
@@ -367,12 +380,12 @@ OCI console-socket/PTY allocation policy.
 
 ### Memory advice and residency
 
-`madvise(MADV_DONTNEED)` zeroes proven private anonymous mmap/brk/stack RAM
-through the existing private-write/COW barrier. It retains VMAs, permissions
-and physical backing; unbacked reservations are not faulted in. Fork siblings
-keep their previous contents. Mapping origin survives split/protect/fork and
-file/shared/device ranges return `EOPNOTSUPP` before any zeroing. This backend
-does not yet reload private file mappings or reclaim discarded physical RAM.
+`madvise(MADV_DONTNEED)` retires resident private anonymous mmap/brk/stack
+backing under the shared-VM stop/resume barrier, keeping VMAs and permissions.
+Subsequent access obtains fresh zeroes; untouched virtual holes are not walked
+or populated. Fork siblings retain their own references and previous contents.
+Mapping origin survives split/protect/fork; file/shared/device ranges return
+`EOPNOTSUPP` before any discard. Private file reload is not implemented here.
 `MADV_FREE` may retain anonymous data; ordinary optimization hints remain
 advisory. Unsupported prefault/eviction operations return `EOPNOTSUPP` rather
 than reporting completion without doing it.

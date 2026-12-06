@@ -98,16 +98,21 @@ fn mmap_inner(
     if flags & 3 == 1 {
         return super::memfd::map_anonymous(runtime, pid, requested_addr, len, _prot, flags);
     }
+    if flags & 3 != 2 { return Err(EINVAL); }
+    let demand = cfg!(target_arch = "x86_64") && flags & super::LINUX_MAP_NORESERVE != 0
+        && flags & super::LINUX_MAP_POPULATE == 0;
+    if flags & LINUX_MAP_FIXED != 0 && requested_addr == 0 { return Err(ENOMEM); }
     if requested_addr != 0 && (flags & LINUX_MAP_FIXED) != 0 {
         let fixed_base = requested_addr & !(LINUX_PAGE_SIZE - 1);
         let fixed_offset = requested_addr - fixed_base;
-        let mapped = align_up_word(
-            len.checked_add(fixed_offset).ok_or(ENOMEM)?,
-            LINUX_PAGE_SIZE,
-        );
+        let mapped = len.checked_add(fixed_offset).and_then(|bytes| bytes.checked_add(LINUX_PAGE_SIZE - 1))
+            .ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
+        if fixed_base.checked_add(mapped).is_none_or(|end| end > (1usize << 47)) {
+            return Err(ENOMEM);
+        }
         // MAP_FIXED replaces every overlap, including partially mapped ranges.
         sys_munmap(runtime, pid, fixed_base, mapped)?;
-        if _prot == LINUX_PROT_NONE {
+        if _prot == LINUX_PROT_NONE || demand {
             if !runtime.add_anonymous_mapping(pid, fixed_base, mapped, _prot) {
                 return Err(ENOMEM);
             }
@@ -133,8 +138,8 @@ fn mmap_inner(
             })?;
         return Ok(requested_addr);
     }
-    if _prot == LINUX_PROT_NONE {
-        let (base, _mapped) = reserve_none_mapping(runtime, pid, len, true)?;
+    if _prot == LINUX_PROT_NONE || demand {
+        let (base, _mapped) = reserve_mapping(runtime, pid, len, true, _prot)?;
         return Ok(base);
     }
 
@@ -431,6 +436,12 @@ pub(super) fn reserve_none_mapping(
     len: Word,
     anonymous: bool,
 ) -> Result<(Word, Word), i32> {
+    reserve_mapping(runtime, pid, len, anonymous, LINUX_PROT_NONE)
+}
+
+fn reserve_mapping(
+    runtime: &mut Runtime, pid: Word, len: Word, anonymous: bool, prot: Word,
+) -> Result<(Word, Word), i32> {
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
     let base = super::address_gap::private_first_fit(
@@ -441,7 +452,7 @@ pub(super) fn reserve_none_mapping(
         process.mappings.reservation_cursor(),
     ).ok_or(ENOMEM)?;
     let added = if anonymous {
-        runtime.add_anonymous_mapping(pid, base, mapped, LINUX_PROT_NONE)
+        runtime.add_anonymous_mapping(pid, base, mapped, prot)
     } else {
         runtime.add_mapping(pid, base, mapped, LINUX_PROT_NONE)
     };
@@ -555,7 +566,7 @@ pub(super) fn sys_mremap(
             new_addr,
             new_mapped,
             prot,
-            LINUX_MAP_FIXED | LINUX_MAP_ANONYMOUS,
+            2 | LINUX_MAP_FIXED | LINUX_MAP_ANONYMOUS,
             !0,
             0,
         )?
@@ -566,7 +577,7 @@ pub(super) fn sys_mremap(
             0,
             new_mapped,
             prot,
-            LINUX_MAP_ANONYMOUS,
+            2 | LINUX_MAP_ANONYMOUS,
             !0,
             0,
         )?
@@ -609,7 +620,24 @@ pub(super) fn map_anonymous_at_tracked(
 fn map_anonymous_tracked_impl(
     runtime: &mut Runtime, pid: Word, requested: Option<Word>, len: Word, prot: Word,
 ) -> Result<(Word, Word), i32> {
-    super::anonymous_mapping::map(runtime, pid, requested, len, prot)
+    // Alpha only owns resident backing, not the personality's virtual holes.
+    // Automatic mmap placement must therefore use the complete logical table
+    // too; its native heap cursor could otherwise land inside MAP_NORESERVE.
+    let selected = if let Some(base) = requested { base } else {
+        let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
+        let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+        super::address_gap::private_first_fit(
+            process.mappings.iter().map(|mapping| (mapping.base, mapping.size)),
+            LINUX_VIRTUAL_RESERVATION_BASE, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT,
+            process.mappings.reservation_cursor(),
+        ).ok_or(ENOMEM)?
+    };
+    let mapped = super::anonymous_mapping::map(runtime, pid, Some(selected), len, prot)?;
+    if requested.is_none() {
+        runtime.managed_process(pid).ok_or(ESRCH)?.mappings
+            .advance_reservation_cursor(mapped.0 + mapped.1);
+    }
+    Ok(mapped)
 }
 
 pub(super) fn register_linux_stack_mappings(runtime: &mut Runtime, pid: Word) -> bool {

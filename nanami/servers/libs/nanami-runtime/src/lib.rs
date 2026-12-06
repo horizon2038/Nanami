@@ -1354,6 +1354,21 @@ pub fn request_process_mapping_protect(
     Ok(())
 }
 
+/// Change existing backing without materializing a supervised virtual reservation.
+pub fn request_process_mapping_protect_sparse(
+    target_pid: Word, base_vaddr: Word, bytes: Word, permissions: Word,
+) -> Result<(), RequestError> {
+    if target_pid == 0 || base_vaddr & 4095 != 0 || bytes == 0 || permissions & !7 != 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    let (status, _, _) = call_os_port(
+        OS_REQUEST_PROCESS_MAPPING_PROTECT, target_pid, base_vaddr, bytes,
+        permissions | OS_MAPPING_PROTECT_BACKED_ONLY, 5,
+    )?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    Ok(())
+}
+
 pub fn request_process_memory_compare_exchange_u32(
     target_pid: Word,
     address: Word,

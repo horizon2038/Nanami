@@ -37,6 +37,38 @@ python3 -B tests/alter-linux/qemu-smoke.py --image out/hardlink.img \
 Repeat with `--smp 1`. Host `linux-stat-metadata` tests the production x86-64,
 AArch64 and statx layouts, including zero links on an open-unlinked inode.
 
+## Sparse anonymous reservations
+
+`noreserve.c` reserves 128 GiB with `MAP_PRIVATE | MAP_ANONYMOUS |
+MAP_NORESERVE`, without touching most pages. It checks `mincore` before/after
+access, a high-address zero fault, ordinary mmap placement outside the reserved
+range, whole-range mprotect, denied accesses, fork separation, concurrent
+CLONE_VM page faults, pipe copy-in/copy-out, mixed anonymous/file protection,
+MAP_FIXED replacement, MADV_DONTNEED, munmap and PROT_NONE upgrades. Discard
+must not affect a fork sibling; POPULATE must retain the eager path. Reusing
+an old initial-stack zero-plan also checks that a readonly checked copy cannot
+materialize pages with old/default writable rights.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+  -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+  tests/alter-linux/noreserve.c tests/alter-linux/signals-x86_64.S \
+  tests/alter-linux/capability-sealing-x86_64.S -o out/nanami-noreserve
+```
+
+Build a separate small test image with `--linux-bin out/nanami-noreserve`, then
+run `qemu-smoke.py --image IMAGE --smp 4 --program nanami-noreserve`, and repeat
+with `--smp 1`. The host protection tests also cover 128-GiB sparse transitions,
+authorization and rollback; guest-copy tests retain ordered faults and check
+that retries operate only on copies, never on guest I/O.
+On 2026-12-06 the fixture passes on both one- and four-CPU x86_64 QEMU with
+4 GiB of RAM, including reuse of initial-stack lazy plans.
+An installed Debian Surf also passes its former large-reservation failures and
+starts WebKit subprocesses, but still encounters a different process crash;
+the reservation checks do not establish full browser operation.
+
+
 ## Read-only private fork sharing
 
 `fork-readonly.c` tests a two-MiB private read-only mapping through fork,

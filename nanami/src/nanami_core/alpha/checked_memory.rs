@@ -130,6 +130,8 @@ impl Alpha {
         let size_bytes = transfer.bytes;
 
         if user_access {
+            let supervised = self.processes.find_entry_by_pid(target_pid)
+                .is_some_and(|entry| entry.capabilities_sealed);
             let end = target_va
                 .checked_add(size_bytes)
                 .ok_or(CapabilityError::InvalidArgument)?;
@@ -140,6 +142,17 @@ impl Alpha {
                 .ok_or(CapabilityError::InvalidArgument)?;
             if !vm.user_range_allowed(target_va, end, permission) {
                 return Err(CapabilityError::PermissionDenied);
+            }
+            // A sealed task's supervisor owns the rights of virtual holes.
+            // In particular an old stack zero-plan must not populate a hole
+            // with Alpha's default rights7 after a backed-only mprotect.
+            // Report the miss without allocating; the supervisor can install
+            // a zero page with current VMA rights and retry this pure copy.
+            let first = target_va & !(PAGE_SIZE - 1);
+            let stop = end.checked_add(PAGE_SIZE - 1).ok_or(CapabilityError::InvalidArgument)?
+                & !(PAGE_SIZE - 1);
+            if supervised && !vm.fully_backed_aligned_range(first, stop) {
+                return Err(CapabilityError::InvalidArgument);
             }
         }
 

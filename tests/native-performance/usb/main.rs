@@ -19,6 +19,8 @@ mod capabilities;
 mod capability_tests;
 #[path = "completion-poll.rs"]
 mod completion_poll;
+#[path = "port-reset.rs"]
+mod port_reset_tests;
 #[path = "../../../nanami/servers/core-services/usb-server/src/usb/descriptors.rs"]
 mod descriptors;
 #[path = "../../../nanami/servers/core-services/usb-server/src/usb/hid.rs"]

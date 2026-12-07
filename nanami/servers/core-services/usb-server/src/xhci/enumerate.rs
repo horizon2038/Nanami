@@ -31,21 +31,27 @@ impl Controller {
                     port_controls(status) | (status & PORT_CHANGE),
                 )
             };
-            if status & 1 == 0 {
-                continue;
-            }
+            let Some(attempt) = self.port_attempts.begin(port, status) else { continue; };
             self.trace_init(format_args!(
                 "stage=attach.begin port={} protocol={} PORTSC={:#010x}",
                 port, self.port_major[port], status
             ));
-            let result = self.attach(port as u8, input);
+            let result = self.attach(port as u8, attempt > 1, input);
             self.trace_init(format_args!(
                 "stage=attach.end port={} ok={}",
                 port,
                 result.is_ok()
             ));
             if let Err(error) = result {
-                nanami_runtime::println!("[usb-server] port {} skipped: {}", port, error);
+                let status = unsafe { read(self.op, offset) };
+                nanami_runtime::println!("[usb-server] port {} skipped attempt={}/3 protocol={} PORTSC={:#010x}: {}",
+                    port, attempt, self.port_major[port], status, error);
+                // Retry an acknowledged enumeration failure on a later scan,
+                // after Disable Slot, with a USB3 warm reset. Never spin in
+                // an unbounded Address Device loop or reuse uncertain DMA.
+                self.dirty |= attempt < 3 && self.running;
+            } else {
+                self.port_attempts.succeeded(port);
             }
         }
     }
@@ -73,48 +79,14 @@ impl Controller {
         }
     }
 
-    fn attach(&mut self, port: u8, input: &mut Input) -> Result<(), RequestError> {
+    fn attach(&mut self, port: u8, retry: bool, input: &mut Input) -> Result<(), RequestError> {
         let offset = PORTSC + (port as usize - 1) * 16;
         self.delay(100)?; // USB connection debounce.
         let status = unsafe { read(self.op, offset) };
         if status & 1 == 0 {
             return Ok(());
         }
-        self.trace_init(format_args!(
-            "stage=reset.begin port={} protocol={} PORTSC={:#010x}",
-            port, self.port_major[port as usize], status
-        ));
-        match self.port_major[port as usize] {
-            2 => {
-                unsafe { write(self.op, offset, port_controls(status) | PORT_RESET) };
-                self.wait_register(offset, PORT_RESET, 0, 1000)?;
-            }
-            3 => {
-                // SuperSpeed performs link training automatically. Warm-reset
-                // only if the connected port has not reached Enabled/U0.
-                if status & 2 == 0 || status & (15 << 5) != 0 {
-                    unsafe { write(self.op, offset, port_controls(status) | (1 << 31)) };
-                    self.wait_register(offset, 1 << 31, 0, 1000)?;
-                }
-            }
-            _ => return Err(RequestError::Unsupported),
-        }
-        let status = unsafe { read(self.op, offset) };
-        self.trace_init(format_args!(
-            "stage=reset.end port={} PORTSC={:#010x}",
-            port, status
-        ));
-        if status & 3 != 3 {
-            return Err(RequestError::Transport);
-        }
-        unsafe {
-            write(
-                self.op,
-                offset,
-                port_controls(status) | (status & PORT_CHANGE),
-            )
-        };
-        self.delay(10)?; // Reset recovery before the first control transaction.
+        let status = self.reset_port(port, retry)?;
         let speed = ((status >> 10) & 15) as u8;
         let speed_class = if self.superspeeds[port as usize] & (1 << speed) != 0 {
             4

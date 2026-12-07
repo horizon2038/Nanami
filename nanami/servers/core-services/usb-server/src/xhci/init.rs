@@ -97,6 +97,7 @@ impl Controller {
             port_major,
             port_speeds,
             superspeeds,
+            port_attempts: port_reset::Attempts::new(),
             generation: 0,
             borrowed_slot: None,
             borrowed_hid: 0,

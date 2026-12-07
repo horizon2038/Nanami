@@ -7,6 +7,9 @@ pub const PORTSC: usize = 0x400;
 pub const PORT_CHANGE: u32 = 0x7f << 17;
 pub const PORT_POWER: u32 = 1 << 9;
 pub const PORT_RESET: u32 = 1 << 4;
+pub const PORT_RESET_CHANGE: u32 = 1 << 21;
+pub const PORT_WARM_RESET: u32 = 1 << 31;
+pub const PORT_WARM_RESET_CHANGE: u32 = 1 << 19;
 
 pub unsafe fn read(base: usize, offset: usize) -> u32 {
     ptr::read_volatile((base + offset) as *const u32)

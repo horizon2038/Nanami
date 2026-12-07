@@ -99,6 +99,36 @@ buttons beyond the first three, high-resolution wheel multiplier negotiation,
 keyboard LEDs, suspend/resume, PCI hotplug, MSI/MSI-X delivery or AArch64 USB.
 Attach test devices directly to xHCI root ports.
 
+## Enumeration after firmware handoff
+
+Every new enumeration resets the attached device before Enable Slot and Address
+Device, even if a USB3 port is already Enabled/U0. Link training alone does not
+put a firmware-configured device back into the USB Default state. Reset waits
+for a fresh PRC with PR/WPR cleared; warm reset also requires WRC, followed by
+connected/enabled/U0 validation. Stale change flags are acknowledged when the
+new reset is issued without echoing PED or link-state write strobes.
+
+After an acknowledged enumeration failure, any enabled slot is disabled through
+the existing cleanup path. A subsequent USB3 attempt uses warm reset. Each physical
+connection gets at most three attempts; driver-generated reset events do not
+restart the budget. A real disconnect/reconnect permits another sequence.
+Uncertain DMA completion still stops the controller instead of reusing memory.
+Failure messages include port, attempt, protocol and PORTSC without per-transfer
+tracing. This is driver policy; A9N, its scheduling and its ABI are unchanged.
+
+Host `usb` tests execute the production reset/attempt logic with MMIO completion
+states for firmware-enabled USB3, USB2 hot reset, warm recovery, stale flags,
+failed/disconnected resets and bounded retry. The sequence follows xHCI 1.2b
+sections 4.3.1 and 4.19.5. Hardware Address Device failures may have other causes;
+these checks do not establish that a particular physical controller is fixed.
+
+Validation on 2026-12-07: 98 USB host checks pass. Four-CPU QEMU boots the
+prepared Debian image from SuperSpeed BOT and passes USB keyboard/mouse,
+hotplug and native filesystem writes with PS/2 disabled. A USB2-only BOT run
+passes the same input checks; the separate 4-KiB ext2 byte-integrity fixture
+passes over SuperSpeed BOT. Filesystem verification of the prepared Debian
+image is clean. No physical disk was modified by these checks.
+
 ## Completion waits and IPC latency
 
 The driver now rearms its IRQ on synchronous completion, including fast

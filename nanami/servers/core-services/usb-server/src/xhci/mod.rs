@@ -7,6 +7,7 @@ mod events;
 mod hid;
 mod init;
 mod poll;
+mod port_reset;
 mod protocol;
 pub mod registers;
 pub mod ring;
@@ -88,6 +89,7 @@ pub struct Controller {
     port_major: [u8; 256],
     port_speeds: [u32; 256],
     superspeeds: [u16; 256],
+    port_attempts: port_reset::Attempts,
     generation: u64,
     borrowed_slot: Option<u8>,
     borrowed_hid: u32,

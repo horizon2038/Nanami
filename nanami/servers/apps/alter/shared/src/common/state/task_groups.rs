@@ -50,19 +50,23 @@ impl Runtime {
         fs: bool,
         thread: bool,
     ) -> bool {
-        let Some(parent_process) = self.managed_process_mut(parent) else {
+        let Some(parent_index) = self.managed_slot(parent) else {
             return false;
         };
+        let Some(child_index) = self.managed_slot(child) else {
+            return false;
+        };
+        if parent_index == child_index {
+            return false;
+        }
+        let parent_process = &mut self.managed[parent_index];
         if !parent_process.mappings.ensure() {
             return false;
         }
         let source = *parent_process;
-        let Some(target) = self.managed_process_mut(child) else {
-            return false;
-        };
+        let target = &mut self.managed[child_index];
         target.mappings.release();
         target.mappings = source.mappings;
-        target.vm_group = source.vm_group;
         target.vm_private_shared = source.vm_private_shared;
         target.vm_writable_private_shared = source.vm_writable_private_shared;
         if files {
@@ -83,17 +87,20 @@ impl Runtime {
         }
         target.program_break = source.program_break;
         target.mapped_break = source.mapped_break;
+        self.share_vm_members(parent_index, child_index);
         true
     }
 
     pub fn sync_program_break(&mut self, pid: Word) {
-        let Some(source) = self.managed_process(pid).copied() else {
+        let Some((group, program_break, mapped_break)) = self.managed_process(pid)
+            .map(|process| (process.vm_group, process.program_break, process.mapped_break)) else {
             return;
         };
-        for process in &mut self.managed {
-            if process.pid != 0 && process.vm_group == source.vm_group {
-                process.program_break = source.program_break;
-                process.mapped_break = source.mapped_break;
+        for index in self.vm_member_indices(pid) {
+            let process = &mut self.managed[index];
+            if process.pid != 0 && process.vm_group == group {
+                process.program_break = program_break;
+                process.mapped_break = mapped_break;
             }
         }
     }
@@ -103,14 +110,16 @@ impl Runtime {
     pub fn detach_exec_mappings(&mut self, pid: Word) -> bool {
         let Some(process) = self.managed_process(pid) else { return false; };
         let group = process.vm_group;
-        let borrowed = self.managed.iter().any(|other| {
+        let borrowed = self.vm_member_indices(pid).any(|index| {
+            let other = &self.managed[index];
             other.pid != 0 && other.pid != pid && other.vm_group == group
         });
-        let Some(process) = self.managed_process_mut(pid) else { return false; };
+        let Some(index) = self.managed_slot(pid) else { return false; };
+        self.detach_vm_member(index);
+        let process = &mut self.managed[index];
         if borrowed {
             process.mappings = MappingTable::EMPTY;
         }
-        process.vm_group = pid;
         process.fs_group = pid;
         true
     }

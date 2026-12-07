@@ -699,6 +699,10 @@ name = "runtime-source-stream"
 path = "runtime-source-stream.rs"
 
 [[test]]
+name = "alter-vm-members"
+path = "alter-vm-members.rs"
+
+[[test]]
 name = "boot-display"
 path = "boot-display.rs"
 

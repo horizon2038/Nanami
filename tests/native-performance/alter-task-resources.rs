@@ -8,6 +8,11 @@ type Word = usize;
 const ALTER_IMAGE_NAME_MAX: usize = 24;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/image_name.rs"]
 mod image_name;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_member_set.rs"]
+mod vm_member_set;
+use vm_member_set::VmMembers;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_members.rs"]
+mod vm_members;
 
 #[test]
 fn executable_names_truncate_only_display_metadata_and_clear_old_suffixes() {
@@ -121,6 +126,7 @@ pub struct ManagedProcess {
     pub pid: Word,
     pub tgid: Word,
     pub vm_group: Word,
+    pub vm_members: VmMembers,
     pub vm_private_shared: bool,
     pub vm_writable_private_shared: bool,
     pub fs_group: Word,
@@ -196,6 +202,7 @@ impl ManagedProcess {
         pid: 0,
         tgid: 0,
         vm_group: 0,
+        vm_members: VmMembers::EMPTY,
         vm_private_shared: false,
         vm_writable_private_shared: false,
         fs_group: 0,
@@ -273,6 +280,9 @@ impl Runtime {
     fn managed_process_mut(&mut self, pid: Word) -> Option<&mut ManagedProcess> {
         self.managed.iter_mut().find(|p| pid != 0 && p.pid == pid)
     }
+    fn managed_slot(&self, pid: Word) -> Option<usize> {
+        self.managed.iter().position(|p| pid != 0 && p.pid == pid)
+    }
     // Job-control dependency is modeled; its production implementation does
     // not inspect or mutate descriptors during installation.
     fn initialize_job_control(&mut self, pid: Word, parent: Word) {
@@ -286,6 +296,7 @@ impl Runtime {
         if !self.managed.iter().any(|p| p.pid != pid && p.files.same_storage(files)) {
             self.managed[index].files.release();
         }
+        self.forget_vm_member(index);
         self.managed[index] = ManagedProcess::EMPTY;
     }
 }
@@ -309,6 +320,66 @@ fn parent(r: &mut Runtime) {
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
+}
+
+fn assert_vm_members(runtime: &Runtime) {
+    for process in &runtime.managed {
+        if process.pid == 0 { continue; }
+        let expected: Vec<_> = runtime.managed.iter().enumerate().filter_map(|(index, peer)|
+            (peer.pid != 0 && peer.vm_group == process.vm_group).then_some(index)).collect();
+        assert_eq!(runtime.vm_member_indices(process.pid).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn actual_install_clone_exec_exit_and_reap_keep_membership_exact_across_leader_loss_and_slot_reuse() {
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    for pid in [129, 257, 385] {
+        assert!(runtime.install_managed_child_process(pid, 1, 9, pid + 10, 7, b"peer"));
+        assert!(runtime.share_task_resources(1, pid, false, false, false));
+        assert_vm_members(&runtime);
+    }
+    runtime.managed_process_mut(129).unwrap().exited = true;
+    assert_vm_members(&runtime); // Exited but unreaped members still own resources.
+    runtime.remove(1);
+    assert_vm_members(&runtime);
+    assert!(runtime.install_managed_process(513, 9, 523, 7, b"independent"));
+    assert_vm_members(&runtime);
+    assert!(runtime.detach_exec_mappings(257));
+    assert_vm_members(&runtime);
+    for pid in [129, 385, 513, 257] { runtime.remove(pid); assert_vm_members(&runtime); }
+}
+
+#[test]
+fn clone_cannot_share_a_process_with_itself_or_modify_parent_for_a_missing_child() {
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    let original = runtime.managed_process(1).unwrap().mappings.address;
+    assert!(!runtime.share_task_resources(1, 1, false, false, false));
+    assert!(!runtime.share_task_resources(1, 999, false, false, false));
+    assert_eq!(runtime.managed_process(1).unwrap().mappings.address, original);
+    assert_vm_members(&runtime);
+    runtime.remove(1);
+}
+
+#[test]
+fn thread_liveness_does_not_assume_that_tgid_members_still_share_one_vm_after_exec() {
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    assert!(runtime.install_managed_child_process(2, 1, 9, 12, 7, b"thread"));
+    assert!(runtime.share_task_resources(1, 2, false, false, true));
+    runtime.managed_process_mut(1).unwrap().exited = true;
+    // Existing nonleader exec retains TGID. Its detached VM must not make the
+    // still-live group disappear from the exited leader's liveness query.
+    assert!(runtime.detach_exec_mappings(2));
+    assert_eq!(runtime.vm_group(1), 1);
+    assert_eq!(runtime.vm_group(2), 2);
+    assert!(runtime.has_live_threads(1));
+    assert!(!runtime.has_live_threads(2));
+    assert_vm_members(&runtime);
+    runtime.remove(1);
+    runtime.remove(2);
 }
 
 #[test]

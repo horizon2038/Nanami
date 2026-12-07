@@ -3,10 +3,40 @@
 extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_runtime;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::alloc::{GlobalAlloc, Layout, System};
+thread_local! {
+    static TRACK_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+struct Allocator;
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_ALLOCATIONS.try_with(Cell::get).unwrap_or(false) { return core::ptr::null_mut(); }
+        if TRACK_ALLOCATIONS.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) { System.dealloc(pointer, layout); }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if FAIL_ALLOCATIONS.try_with(Cell::get).unwrap_or(false) { return core::ptr::null_mut(); }
+        if TRACK_ALLOCATIONS.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        }
+        System.realloc(pointer, layout, size)
+    }
+}
+#[global_allocator] static ALLOCATOR: Allocator = Allocator;
 type Word = usize;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readonly_mapping.rs"]
 mod readonly_mapping;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_member_set.rs"]
+mod vm_member_set;
+use vm_member_set::VmMembers;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_members.rs"]
+mod vm_members;
 mod state { pub use super::readonly_mapping::{ReadonlyMapping, ReadonlyOrigins}; }
 const EIO: i32 = 5;
 const LINUX_PAGE_SIZE: Word = 4096;
@@ -39,6 +69,7 @@ struct Process {
     pid: Word,
     pcb: Word,
     vm_group: Word,
+    vm_members: VmMembers,
     vm_private_shared: bool,
     vm_writable_private_shared: bool,
     exited: bool,
@@ -210,6 +241,7 @@ fn setup() -> Runtime {
                 pid,
                 pcb: pid + 100,
                 vm_group: 1,
+                vm_members: (0..8).fold(VmMembers::EMPTY, VmMembers::with),
                 vm_private_shared: true,
                 vm_writable_private_shared: true,
                 exited: false,
@@ -218,6 +250,67 @@ fn setup() -> Runtime {
                 signals: Signals::default(),
             })
             .collect(),
+    }
+}
+
+fn barrier_fixture(count: usize) -> Runtime {
+    let mut runtime = setup();
+    runtime.managed.truncate(count);
+    for pid in 9..=count {
+        runtime.managed.push(Process {
+            mappings: Mappings(1, Vec::new()), pid, pcb: pid + 100, vm_group: 1,
+            vm_members: VmMembers::EMPTY, vm_private_shared: true,
+            vm_writable_private_shared: true, exited: false, parked: false,
+            rootfs: Rootfs::default(), signals: Signals::default(),
+        });
+    }
+    let mask = (0..count).fold(VmMembers::EMPTY, VmMembers::with);
+    for process in &mut runtime.managed { process.vm_members = mask; }
+    BACKEND.with_borrow_mut(|backend| backend.calls.reserve(2 * count + 8));
+    runtime
+}
+
+#[test]
+fn common_barriers_allocate_no_heap_and_overflow_keeps_all_peers_in_exact_stop_resume_order() {
+    for count in [1, 2, 8, 9, 10, 32, 128] {
+        let runtime = barrier_fixture(count);
+        ALLOCATIONS.with(|counter| counter.set(0));
+        TRACK_ALLOCATIONS.with(|enabled| enabled.set(true));
+        let result = production::with_vm_quiescence(&runtime, 1, write);
+        TRACK_ALLOCATIONS.with(|enabled| enabled.set(false));
+        assert_eq!(result, Ok(91));
+        let allocations = ALLOCATIONS.with(Cell::get);
+        if count <= 9 { assert_eq!(allocations, 0); } else { assert!(allocations > 0); }
+        let mut expected: Vec<_> = (2..=count).map(|pid| Call::Suspend(pid + 100)).collect();
+        expected.push(Call::Write);
+        expected.extend((2..=count).rev().map(|pid| Call::Resume(pid + 100)));
+        calls(&expected);
+    }
+}
+
+#[test]
+fn barrier_scratch_allocation_failure_stops_no_peer_and_runs_no_mutation() {
+    let runtime = barrier_fixture(12);
+    FAIL_ALLOCATIONS.with(|enabled| enabled.set(true));
+    let result = production::with_vm_quiescence(&runtime, 1,
+        || panic!("scratch growth failure cannot execute mutation"));
+    FAIL_ALLOCATIONS.with(|enabled| enabled.set(false));
+    assert_eq!(result, Err::<(), _>(EIO));
+    calls(&[]);
+    // A subsequent full barrier still owns and resumes every peer normally.
+    assert_eq!(production::with_vm_quiescence(&runtime, 1, write), Ok(91));
+}
+
+#[test]
+fn overflow_barriers_resume_only_acknowledged_prefix_on_stop_failure() {
+    for failed in [102, 109, 112, 132] {
+        let runtime = barrier_fixture(32);
+        BACKEND.with_borrow_mut(|backend| backend.fail_stop = failed);
+        assert_eq!(production::with_vm_quiescence(&runtime, 1,
+            || panic!("failed stop cannot execute mutation")), Err::<(), _>(EIO));
+        let mut expected: Vec<_> = (102..=failed).map(Call::Suspend).collect();
+        expected.extend((102..failed).rev().map(Call::Resume));
+        calls(&expected);
     }
 }
 

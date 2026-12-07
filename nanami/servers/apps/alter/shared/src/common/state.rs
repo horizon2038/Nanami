@@ -38,6 +38,11 @@ pub use readonly_mapping::{ReadonlyMapping, ReadonlyOrigins};
 pub mod poll_objects;
 #[path = "state/process_index.rs"]
 mod process_index;
+#[path = "state/vm_member_set.rs"]
+pub mod vm_member_set;
+pub use vm_member_set::VmMembers;
+#[path = "state/vm_members.rs"]
+mod vm_members;
 #[path = "state/processes.rs"]
 mod processes;
 #[path = "state/image_name.rs"]
@@ -295,6 +300,7 @@ pub struct ManagedProcess {
     pub pid: Word,
     pub tgid: Word,
     pub vm_group: Word,
+    pub vm_members: VmMembers,
     pub vm_private_shared: bool,
     // Readonly snapshots alone cannot alias a logically writable destination.
     // A private COW fork sets this conservatively for every VM peer.
@@ -386,6 +392,7 @@ impl ManagedProcess {
         pid: 0,
         tgid: 0,
         vm_group: 0,
+        vm_members: VmMembers::EMPTY,
         vm_private_shared: false,
         vm_writable_private_shared: false,
         fs_group: 0,

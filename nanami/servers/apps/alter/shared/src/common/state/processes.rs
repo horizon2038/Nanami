@@ -45,6 +45,7 @@ impl Runtime {
                 {
                     self.managed[i].mappings.release();
                 }
+                self.forget_vm_member(i);
                 self.managed[i] = ManagedProcess::EMPTY;
                 return true;
             }
@@ -207,17 +208,17 @@ impl Runtime {
         None
     }
 
+    pub(super) fn managed_slot(&self, pid: Word) -> Option<usize> {
+        self.process_index.find(&self.managed, pid, |p| (p.pcb != 0).then_some(p.pid))
+    }
+
     pub fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
-        let index = self
-            .process_index
-            .find(&self.managed, pid, |p| (p.pcb != 0).then_some(p.pid))?;
+        let index = self.managed_slot(pid)?;
         self.managed.get(index)
     }
 
     pub fn managed_process_mut(&mut self, pid: Word) -> Option<&mut ManagedProcess> {
-        let index = self
-            .process_index
-            .find(&self.managed, pid, |p| (p.pcb != 0).then_some(p.pid))?;
+        let index = self.managed_slot(pid)?;
         self.managed.get_mut(index)
     }
 

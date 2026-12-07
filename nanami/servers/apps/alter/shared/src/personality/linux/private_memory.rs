@@ -1,6 +1,7 @@
 //! Cold private-backing mutations. Never stop/replay an already handled wait.
 use super::{map_request_error, Runtime, Word, EIO};
-use alloc::vec::Vec;
+#[path = "vm_peers.rs"]
+mod peers;
 use nanami_runtime::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE_WRITE_DETACH_DEFERRED, OS_PRIVATE_WRITE_DETACH_POPULATE};
 
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
@@ -17,7 +18,7 @@ pub(super) fn can_try_cold_write_view(runtime: &Runtime, pid: Word) -> bool {
         || runtime.current_fault_pid != pid { return false; }
     let Some(process) = runtime.managed_process(pid).filter(|process|
         !process.exited && process.vm_group != 0) else { return false; };
-    !(0..runtime.managed.len()).any(|index| active_vm_user(runtime, index, process.vm_group))
+    !runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, process.vm_group))
 }
 
 pub(super) fn invalidate_write_origin(runtime: &Runtime, pid: Word) {
@@ -51,7 +52,8 @@ pub(super) fn invalidate_checked_write_origin(
 
 pub(super) fn mark_shared(runtime: &mut Runtime, pid: Word) {
     let group = runtime.vm_group(pid);
-    for process in &mut runtime.managed {
+    for index in runtime.vm_member_indices(pid) {
+        let process = &mut runtime.managed[index];
         if process.pid != 0 && process.vm_group == group {
             process.vm_private_shared = true;
             process.vm_writable_private_shared = true;
@@ -63,7 +65,8 @@ pub(super) fn mark_shared(runtime: &mut Runtime, pid: Word) {
 /// still detach them before publishing WRITE. Never clear a prior fork marker.
 pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
     let group = runtime.vm_group(pid);
-    for process in &mut runtime.managed {
+    for index in runtime.vm_member_indices(pid) {
+        let process = &mut runtime.managed[index];
         if process.pid != 0 && process.vm_group == group {
             process.vm_private_shared = true;
         }
@@ -227,7 +230,7 @@ fn with_private_write_inner<T>(
             // cached view, DETACH itself can answer an empty preparation.
             // Never skip the authoritative operation or its VM barrier.
             let group = runtime.vm_group(pid);
-            (0..runtime.managed.len()).any(|index| active_vm_user(runtime, index, group))
+            runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
                 || super::guest_views::has_cached_owner(runtime, pid)
         }
     };
@@ -276,22 +279,27 @@ pub(super) fn with_vm_quiescence<T>(
     operation: impl FnOnce() -> Result<T, i32>,
 ) -> Result<T, i32> {
     let group = runtime.vm_group(pid);
-    let mut stopped = Vec::new();
-    for index in 0..runtime.managed.len() {
+    let mut stopped = peers::StopList::new();
+    for index in runtime.vm_member_indices(pid) {
         if !active_vm_user(runtime, index, group) {
             continue;
         }
         let process = &runtime.managed[index];
+        // Complete all fallible scratch growth before the first suspension.
+        // Allocation failure must not strand an acknowledged stopped peer.
+        stopped.try_push((process.pid, process.pcb))?;
+    }
+    let stopped = stopped.as_slice();
+    for (index, &(_, pcb)) in stopped.iter().enumerate() {
         // An unaccepted fault may be cancelled/replayed: emulation has not run.
         // Do not resume a failed stop whose remote state is not acknowledged.
-        if a9n_abi::arch::process_control_block::suspend(process.pcb).is_err() {
-            resume(&stopped);
+        if a9n_abi::arch::process_control_block::suspend(pcb).is_err() {
+            resume(&stopped[..index]);
             return Err(EIO);
         }
-        stopped.push((process.pid, process.pcb));
     }
     let result = operation();
-    resume(&stopped);
+    resume(stopped);
     result
 }
 

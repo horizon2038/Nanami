@@ -93,6 +93,7 @@ impl Runtime {
                     pid,
                     tgid: pid,
                     vm_group: pid,
+                    vm_members: VmMembers::singleton(i),
                     fs_group: pid,
                     umask,
                     parent_pid,

@@ -15,10 +15,11 @@ pub(super) fn sys_execve(
 ) -> Result<(), ExecError> {
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
     if runtime.has_live_threads(pid) || runtime.files_shared_with_live_task(pid)
-        || (process.pid == process.vm_group && runtime
-            .managed
-            .iter()
-            .any(|other| other.pid != 0 && other.pid != pid && other.vm_group == process.vm_group))
+        || (process.pid == process.vm_group && runtime.vm_member_indices(pid)
+            .any(|index| {
+                let other = &runtime.managed[index];
+                other.pid != 0 && other.pid != pid && other.vm_group == process.vm_group
+            }))
     {
         return Err(ExecError::Errno(super::EOPNOTSUPP));
     }

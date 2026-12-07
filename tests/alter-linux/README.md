@@ -1,5 +1,87 @@
 # Alter/Linux dynamic-loader regression
 
+## Surf launch and event-loop observations
+
+`surf-performance.c` launches Debian's unmodified Surf, discovers its mapped
+X11 window by WM_CLASS and checks actual EWMH ping replies. Window visibility,
+event-loop responsiveness and rendered-page completion are different endpoints;
+this fixture does not describe a ping as a painted frame. Link the fixture with
+the existing glibc startup assembly, guest libX11 and libc, and run it in a
+disposable desktop guest. Its optional second argument `time` requires Alter's
+`syscall-scope` feature and writes the diagnostic packet to `/tmp/surf-scope.bin`.
+Normal latency comparisons must omit that feature and use identical native
+components/rootfs. A separate HTTP server can observe the page's JavaScript
+callback. Source images and physical USB media must remain unchanged.
+
+On 2026-12-07, the startup diagnostic attributes about 6.3 seconds to mmap
+handlers in a roughly 15-second observation interval. These are elapsed
+handler times, including RPC/descheduling, not CPU costs. The normal candidate
+still needs about 13 seconds to map its window; startup responsiveness remains
+variable. A larger snapshot cache and 64-KiB/2-MiB private-file demand-loading
+trials worsen launch latency and were removed, not enabled as defaults.
+
+Concurrent loaders now keep independent, generation-checked remap hints per
+VM group. Eviction only loses a hint; all identity/size/offset, permission,
+COW and rollback checks remain. `linux-file-remap` and `linux-private-memory`
+exercise isolated invalidation, CLONE_VM, stale generations and failures.
+
+`linux-scheduler` checks normal-policy setters/getters, Linux priority bounds,
+PID/domain validation and guest-memory failures. Realtime changes return EPERM
+rather than pretending to grant native authority. `posix-io` also verifies that
+dup2-created regular files at descriptors 0, 1 and 2 retain positioned I/O,
+instead of being misclassified as console placeholders. Rebuild the POSIX
+server in the rootfs as well as Alter to receive that fix.
+
+## Kernel ABI boundary and Debian performance
+
+The added native execution accounting and PCB READ_USAGE interface have been
+removed. Performance work uses the existing Kernel ABI only. `getrusage`
+(x86-64 syscall 98, AArch64 165) explicitly returns EOPNOTSUPP for supported
+Linux selectors and EINVAL for invalid selectors: accurate CPU time is not
+available, and elapsed wall time or zero samples must not masquerade as CPU
+measurements. `linux-resource-usage` checks this boundary. The existing wait4
+and waitid compatibility outputs remain zero-filled, unmaintained rusage
+records; they are not execution measurements.
+
+`debian-performance.c` times three complete samples of 2,048 getpid calls,
+16 fork/wait operations and 16 fork/exec/wait operations using Debian's real
+`/usr/bin/true`. Each result/status is checked. Install it with a guest basename
+of at most 24 bytes, e.g. `nanami-debian-perf`, and run without concurrent Xfce
+startup, host builds or other VMs. Use the same Kernel, Booter and rootfs for
+both Alter variants and retain all observations, including outliers. This is a
+process-path benchmark, not evidence of faster networking or desktop rendering.
+
+The PID hint table now grows with the managed process table and still validates
+every cached live identity. In the deterministic 96-process round-robin host
+check, 96,000 warmed lookups require 96,000 identity checks rather than the old
+16-bucket table's 4,752,000. This work-count reduction is not a whole-desktop
+speedup. Fork/CLONE_VM additionally keep one owned parent-register snapshot
+across Alpha calls, using it for TLS and child installation instead of a second
+native PCB read. The parent remains fault-blocked throughout this snapshot.
+
+Successful raw forks no longer force a serial trace in the normal path. Each
+character previously required a native debug call and synchronous UART output;
+use `NANAMI_PROCESS_TRACE=1` at build time to restore success traces. Failures
+remain unconditional, and startup diagnostics are unchanged.
+
+On 2026-12-07, the baseline/candidate/candidate/baseline comparison completes
+all process checks on four-CPU QEMU, with the same Kernel/rootfs and no GUI or
+host build running during measurement (six observations per variant):
+
+| Fixed work | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 99.769 ms | 100.337 ms |
+| 16 fork/wait operations | 120.820 ms | 109.846 ms |
+| 16 fork/exec/wait operations | 307.544 ms | 303.961 ms |
+
+This supports about 9% lower latency for this ordinary-fork workload, not a
+general Debian speedup. The roughly 1% fork/exec difference is not treated as
+a demonstrated improvement. The earlier PID/TLS-only comparison did not show
+a convincing end-to-end improvement; its results were not discarded. Raw
+reports are retained under `out/rusage-perf-*`. The candidate includes resource
+accounting as well as PID/TLS and fork-trace changes. Networking, full desktop
+startup and rendering are not measured by this comparison.
+
 ## Native Debian compiler tools
 
 Run `sh compiler-smoke.sh clang gcc` inside a disposable Debian guest with

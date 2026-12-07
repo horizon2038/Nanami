@@ -56,7 +56,7 @@ class ProfileTests(unittest.TestCase):
             root = pathlib.Path(directory)
             plugin = root / "plugin"
             plugin.touch()
-            capture = Capture(root, plugin)
+            capture = Capture(root, plugin, scope="before launch through cleanup")
             order = []
 
             def execute(command):
@@ -74,6 +74,7 @@ class ProfileTests(unittest.TestCase):
             metadata = json.loads(capture.metadata.read_text())
             self.assertTrue(metadata["diagnostic_only"])
             self.assertEqual(len(metadata["events"]), 2)
+            self.assertEqual(metadata["scope"], "before launch through cleanup")
             with self.assertRaises(RuntimeError):
                 capture.snapshot("begin")
 

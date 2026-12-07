@@ -88,7 +88,7 @@ def plugin_command(path, command):
 
 
 class Capture:
-    def __init__(self, root, plugin):
+    def __init__(self, root, plugin, *, scope="before mouse press/resume through first-ping observation/stop acknowledgement"):
         self.root = pathlib.Path(root).resolve()
         self.plugin = pathlib.Path(plugin).resolve()
         self.qmp_path = self.root / "profile-qmp.sock"
@@ -104,6 +104,7 @@ class Capture:
             raise ValueError("QEMU plugin paths cannot contain commas")
         self.qmp = None
         self.events = []
+        self.scope = scope
 
     def arguments(self):
         return ["-qmp", f"unix:{self.qmp_path},server=on,wait=off", "-plugin",
@@ -132,7 +133,7 @@ class Capture:
         if command == "end":
             with self.metadata.open("x") as output:
                 json.dump({"diagnostic_only": True, "events": self.events,
-                           "scope": "before mouse press/resume through first-ping observation/stop acknowledgement",
+                           "scope": self.scope,
                            "limits": "TCG TB-entry counts and translated-slot weights, not elapsed CPU time or fully painted/input readiness"},
                           output, indent=2)
                 output.write("\n")

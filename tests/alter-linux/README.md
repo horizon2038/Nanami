@@ -9,8 +9,9 @@ this fixture does not describe a ping as a painted frame. Link the fixture with
 the existing glibc startup assembly, guest libX11 and libc, and run it in a
 disposable desktop guest. Its optional second argument `time` requires Alter's
 `syscall-scope` feature and writes the diagnostic packet to `/tmp/surf-scope.bin`.
-Normal latency comparisons must omit that feature and use identical native
-components/rootfs. A separate HTTP server can observe the page's JavaScript
+Normal latency comparisons must omit that feature, keep the Kernel, rootfs and
+VM resources identical, and vary only the components under test. A separate
+HTTP server can observe the page's JavaScript
 callback. Source images and physical USB media must remain unchanged.
 
 On 2026-12-07, the startup diagnostic attributes about 6.3 seconds to mmap
@@ -34,14 +35,95 @@ server in the rootfs as well as Alter to receive that fix.
 
 ## Kernel ABI boundary and Debian performance
 
-The added native execution accounting and PCB READ_USAGE interface have been
-removed. Performance work uses the existing Kernel ABI only. `getrusage`
+Performance work uses the existing Kernel ABI only, without native execution
+accounting extensions. `getrusage`
 (x86-64 syscall 98, AArch64 165) explicitly returns EOPNOTSUPP for supported
 Linux selectors and EINVAL for invalid selectors: accurate CPU time is not
 available, and elapsed wall time or zero samples must not masquerade as CPU
 measurements. `linux-resource-usage` checks this boundary. The existing wait4
 and waitid compatibility outputs remain zero-filled, unmaintained rusage
 records; they are not execution measurements.
+
+### Userland lookup and descriptor costs
+
+The 2026-12-08 optimization keeps the Kernel unchanged. Alter retains eight
+generation-checked permission intervals per R/W/X mode instead of one, so
+alternating stack, heap and DSO buffers do not continuously displace each other.
+Every mapping mutation still revokes stale proofs, including CLONE_VM aliases;
+backing and Alpha permission checks are not bypassed.
+
+An active native POSIX descriptor 0, 1 or 2 is a valid file reference. Alter now
+accepts the first backend duplicate rather than allocating these three numbers,
+allocating another descriptor and closing the temporary references. That changes
+the empty-low-descriptor case from seven backend RPCs to one. `linux-posix-dup`
+checks this call count and error handling; `posix-io` checks actual low-numbered
+backend descriptions, I/O, close and reference lifetime.
+
+Alpha's user-level physical-allocation metadata activates an exact-key hash
+index only after an ownership lookup walks 1,024 records. This is an optimization
+threshold, not an allocation or mapping limit. Small owners do not allocate
+buckets. Subsequent insertion, retirement and deferral update the index without
+rebuilding it on each mapping change. Full owner/state/address/extent identity,
+newest-duplicate selection and failed-release ownership remain unchanged. An
+optional index allocation failure preserves the original complete walk. On
+64-bit targets each ownership node grows from 80 to 104 bytes, plus buckets
+for indexed owners. Failure injection, randomized chain/index oracles and
+extent/backing/recycling tests cover these paths in `core-process`.
+Its two-owner, 16,384-page-per-owner workload performs 131,072 queries in
+313,871 record inspections including index construction. The old successful
+queries alone require 268,451,840 inspections. These deterministic work counts
+describe the lookup algorithm, not elapsed CPU time or a whole-system speedup.
+
+`fork-descriptors.c` adds real Debian glibc measurements with 0, 8 and 24
+inherited ordinary files. Each child reads ELF magic from every descriptor;
+the parent verifies the shared offset after wait. It takes three samples of
+16 fork/wait and 16 fork/exec/wait operations for each descriptor count. Link
+with the existing glibc startup assembly and guest libc, install as
+`nanami-fork-fds` and run without a GUI or concurrent host build. Use disposable
+QEMU snapshots and never modify their base images while QEMU is running.
+
+Two normal Surf launches per variant on four-CPU, 4-GiB QEMU TCG, without a
+profiling plugin or concurrent host build, give window-map times of
+13.857/14.551 s before and 12.853/12.419 s after these three changes. The median
+is 14.204 -> 12.636 s (about 11% less). Twenty steady EWMH ping replies per
+variant have medians of 61.777 -> 19.854 ms, but these short, variable samples
+are not frame-paint or real-hardware input-latency measurements. All four
+launches execute the local page's JavaScript callback; both fixtures and
+browser ping checks pass. Raw reports are `out/surf-userland-baseline-v2.log`,
+`out/surf-userland-baseline-v5-repeat.log` and
+`out/surf-userland-adaptive-v5{,-repeat}.log`. Kernel ELF SHA-256 is
+`42b3e543aad77336fc49a4a17a86786682a913d73fce49523f884c26abfc2887`
+for both variants. Real-hardware and native-Linux comparisons are not included.
+
+Headless process runs use the same Kernel and Debian rootfs. The medians below
+retain nine baseline observations (three boots) and six candidate observations
+(two boots), including outliers; no host builds run concurrently:
+
+| Fixed work | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 102.933 ms | 107.172 ms |
+| 16 ordinary fork/wait operations | 132.967 ms | 122.207 ms |
+| 16 ordinary fork/exec/wait operations | 323.579 ms | 314.908 ms |
+| 16 fork/wait operations, 0 inherited files | 109.052 ms | 113.461 ms |
+| 16 fork/exec/wait operations, 0 inherited files | 299.164 ms | 325.394 ms |
+| 16 fork/wait operations, 8 inherited files | 152.465 ms | 138.145 ms |
+| 16 fork/exec/wait operations, 8 inherited files | 345.122 ms | 324.559 ms |
+| 16 fork/wait operations, 24 inherited files | 225.244 ms | 189.962 ms |
+| 16 fork/exec/wait operations, 24 inherited files | 417.722 ms | 381.717 ms |
+
+This supports less time in descriptor-heavy forks, not a universal process
+speedup. The zero-extra-file exec case is slower in this sample, and ordinary
+fork results vary across boots. Raw reports are `out/alter-proc-baseline-v3.log`,
+`out/alter-proc-baseline-v3-repeat.log`, `out/alter-proc-baseline-final-v5.log`
+and `out/alter-proc-candidate-adaptive-v5{,-repeat}.log`. Every run passes the
+shared-offset, file-content, exec and exit-status checks (288 descriptor-fixture
+children per run).
+
+A sorted lookup cache which invalidates on mapping changes and a trial that
+disables immutable snapshots were rejected after worsening Surf startup;
+neither is enabled in this tree. No browser-specific flags, reduced memory
+protection, fixed waits, extra default packages or default image growth are
+used to obtain the accepted results.
 
 `debian-performance.c` times three complete samples of 2,048 getpid calls,
 16 fork/wait operations and 16 fork/exec/wait operations using Debian's real
@@ -78,9 +160,9 @@ This supports about 9% lower latency for this ordinary-fork workload, not a
 general Debian speedup. The roughly 1% fork/exec difference is not treated as
 a demonstrated improvement. The earlier PID/TLS-only comparison did not show
 a convincing end-to-end improvement; its results were not discarded. Raw
-reports are retained under `out/rusage-perf-*`. The candidate includes resource
-accounting as well as PID/TLS and fork-trace changes. Networking, full desktop
-startup and rendering are not measured by this comparison.
+reports are retained under `out/rusage-perf-*`. These historical reports predate
+the current Kernel ABI boundary and do not measure the current tree. Networking,
+full desktop startup and rendering are not measured by this comparison.
 
 ## Native Debian compiler tools
 

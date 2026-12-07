@@ -308,12 +308,19 @@ fn page_ranges_keep_exact_owner_keys_duplicates_holes_and_limits() {
         m.register_pool_alias(1, 0x400000 + page * 4096, page, 100000 + page).unwrap();
     }
     let base = 0x401000;
+    // Build the optional exact-key index once, as a large image's point
+    // access does; small-range collection must not build it for small owners.
+    assert!(m.find_active_physical_allocation_reference(2, 0x400000, 1).is_some());
     m.take_physical_page_range_visits();
     m.take_physical_page_point_visits();
     let pages = m.physical_pages_in_range(2, base, base + 16 * 4096);
     assert_eq!(pages.len(), 16);
     let unique = m.try_physical_pages_in_range(2, base, base + 16 * 4096, 16).unwrap();
     assert!(pages == unique);
+    assert_eq!(m.take_physical_page_range_visits(), 0);
+    let visits = m.take_physical_page_point_visits();
+    assert!(visits < 256);
+    println!("SMALL-RANGE-LOOKUP owner-pages=16384 two-queries=16+16 range-visits=0 point-visits={visits}");
     assert!(m.try_physical_pages_in_range(2, base, base + 16 * 4096, 15).is_none());
     // Newest duplicate selection belongs only to the ordinary snapshot API;
     // the bounded unique shortcut must decline ambiguous ownership.
@@ -329,6 +336,88 @@ fn page_ranges_keep_exact_owner_keys_duplicates_holes_and_limits() {
     assert_eq!(pages[6].base_page, 100008);
     let empty = m.try_physical_pages_in_range(2, 0x100000, 0x110000, 0).unwrap();
     assert!(empty.is_empty());
+}
+
+#[test]
+fn small_indexed_range_allocation_failure_falls_back_without_losing_ownership() {
+    use nanami_core::process::ProcessPhysicalAllocation;
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    let base = 0x400000;
+    m.register_pool_page_run(1, base, 0, 100000, 2048).unwrap();
+    assert!(m.find_active_physical_allocation_reference(1, base, 1).is_some());
+    m.take_physical_page_range_visits();
+    FAIL_LOOKUP_BYTES.with(|fail| fail.set(16 * core::mem::size_of::<ProcessPhysicalAllocation>()));
+    let pages = m.physical_pages_in_range(1, base, base + 16 * 4096);
+    assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+    assert!(m.take_physical_page_range_visits() > 0);
+    assert_eq!(pages.len(), 16);
+    for (offset, page) in pages.iter().enumerate() {
+        assert_eq!((page.base_va, page.start_slot, page.base_page),
+            (base + offset * 4096, offset, 100000 + offset));
+        assert_eq!(m.physical_reference_count(*page), 1);
+    }
+}
+
+#[test]
+fn small_unindexed_owner_keeps_the_original_walk_without_building_a_range_index() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    let base = 0x400000;
+    m.register_pool_page_run(1, base, 0, 100000, 64).unwrap();
+    m.take_physical_page_point_visits();
+    m.take_physical_page_range_visits();
+    let pages = m.physical_pages_in_range(1, base, base + 16 * 4096);
+    assert_eq!(pages.len(), 16);
+    assert_eq!(m.take_physical_page_point_visits(), 0);
+    assert_eq!(m.take_physical_page_range_visits(), 64);
+}
+
+#[test]
+fn indexed_range_snapshots_match_independent_walks_through_alias_duplicate_and_extent_churn() {
+    let mut m = manager();
+    for pid in 1..=3 { install(&mut m, pid, 200 + pid); }
+    m.share_address_space(2, 1).unwrap();
+    let base = 0x400000;
+    m.register_pool_page_run(1, base, 0, 100000, 2048).unwrap();
+    m.register_pool_page_run(3, base, 0, 200000, 2048).unwrap();
+    assert!(m.find_active_physical_allocation_reference(1, base, 1).is_some());
+    assert!(m.find_active_physical_allocation_reference(3, base, 1).is_some());
+    let mut random = 71usize;
+    for turn in 0..128 {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        let va = base + (random >> 8) % 256 * 4096;
+        match turn % 6 {
+            0 | 1 => { m.register_pool_alias(1, va, 10000 + turn, 300000 + turn).unwrap(); }
+            2 => { let _ = m.defer_active_physical_allocation(2, va, 1); }
+            3 => { let _ = m.release_physical_allocation_reference(1, va, 1); }
+            4 => { m.register_physical_allocation(1, va, 20000 + turn, 400000 + turn, 2).unwrap(); }
+            _ => { m.register_pool_alias(1, va + 1, 30000 + turn, 500000 + turn).unwrap(); }
+        }
+        for pid in [1, 2, 3, 99] {
+            for offset in [0, 1] {
+                let start = base + (random >> 17) % 256 * 4096 + offset;
+                let end = start + (random >> 24) % 70 * 4096 + turn % 13;
+                let rows: Vec<_> = m.private_page_reference_walk(pid, start, end)
+                    .map(|r| r.allocation)
+                    .filter(|page| page.page_count == 1 && page.base_va >= start && page.base_va < end
+                        && (page.base_va - start) % 4096 == 0).collect();
+                let mut expected = rows.clone();
+                expected.sort_by_key(|page| page.base_va);
+                expected.dedup_by_key(|page| page.base_va);
+                assert!(m.physical_pages_in_range(pid, start, end) == expected);
+                for limit in [0, 4, 64] {
+                    let capacity = ((end - start + 4095) / 4096).min(limit);
+                    let mut expected = rows.clone();
+                    expected.sort_unstable_by_key(|page| page.base_va);
+                    let expected = if expected.len() > capacity
+                        || expected.windows(2).any(|pair| pair[0].base_va == pair[1].base_va)
+                    { None } else { Some(expected) };
+                    assert!(m.try_physical_pages_in_range(pid, start, end, limit) == expected);
+                }
+            }
+        }
+    }
 }
 
 #[test]

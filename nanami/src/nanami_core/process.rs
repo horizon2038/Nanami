@@ -992,6 +992,9 @@ impl ProcessManager {
         end_va: usize,
     ) -> Vec<ProcessPhysicalAllocation> {
         let pid = self.memory_owner_pid(pid);
+        if let Some(pages) = self.physical_allocations.small_indexed_pages(pid, base_va, end_va, usize::MAX) {
+            return pages;
+        }
         let mut pages = Vec::new();
         let mut descending = true;
         let mut previous = None;
@@ -1029,9 +1032,13 @@ impl ProcessManager {
     ) -> Option<Vec<ProcessPhysicalAllocation>> {
         let count = end.checked_sub(start)?.checked_add(USER_PAGE_SIZE - 1)? / USER_PAGE_SIZE;
         let capacity = count.min(limit);
+        let pid = self.memory_owner_pid(pid);
+        if let Some(pages) = self.physical_allocations.small_indexed_pages(pid, start, end, capacity) {
+            return Some(pages);
+        }
         let mut pages = Vec::new();
         pages.try_reserve_exact(capacity).ok()?;
-        for allocation in self.physical_allocations.pages_in_range(self.memory_owner_pid(pid), start, end) {
+        for allocation in self.physical_allocations.pages_in_range(pid, start, end) {
             if allocation.page_count == 1 && allocation.base_va >= start && allocation.base_va < end
                 && (allocation.base_va - start) % USER_PAGE_SIZE == 0
             {

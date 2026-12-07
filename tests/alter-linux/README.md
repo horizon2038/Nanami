@@ -214,6 +214,65 @@ run executes the independent HTTP/JavaScript callback. Reports are
 fragmented-pool search scaling without the earlier small-pool regression;
 real-hardware usability remains unverified.
 
+### Small physical-ownership snapshots
+
+Alpha now uses the existing complete exact-key ownership index for snapshots
+of at most 64 relative 4-KiB pages in owners with at least 1,024 indexed records.
+These numbers select an optimization, not mapping/ownership limits. Small
+owners do not build a new index. The request borrows the index once, probes only
+the requested addresses and produces ascending results without sort scratch.
+No new persistent metadata, content cache, backing alias or authority is added.
+Duplicate identities, large requests, excess rows and optional allocation
+failure retain the complete original walk. Empty ranges allocate no result
+storage. Shared-VM owner normalization, active/deferred state, backing changes
+and recycled nodes are checked against current metadata, not cached contents.
+
+`core-process` compares ordinary/bounded snapshots with independent full walks
+under aliases, duplicate VAs, holes, extents, unaligned relative ranges,
+deferral, retirement, replacement and failure injection. Two 16-page snapshots
+from a 16,384-page owner inspect 74 point-index records and zero ownership-chain
+range nodes, instead of two complete owner walks. This is an algorithmic work
+count, not a claimed wall-time or whole-system speedup. The five related host
+test targets pass 644 tests (four ignored); both Alpha architecture builds pass.
+
+Normal four-CPU/4-GiB QEMU TCG A/B/B/A comparisons change only the Booter's
+embedded Alpha, with identical Kernel/rootfs/resources and no profiler or
+concurrent host build. All four Surf runs pass local HTTP/JavaScript, document
+title, ten loaded-page pings and real HTTPS title/ping checks. Medians are:
+
+| Endpoint | Baseline | Candidate |
+| --- | ---: | ---: |
+| Surf window mapped | 11.356 s | 11.135 s |
+| First event-loop reply, from launch | 13.134 s | 12.298 s |
+| Local HTTP/JavaScript document, from launch | 22.460 s | 22.273 s |
+| Later HTTPS document, from navigation | 2.558 s | 2.491 s |
+
+There are only two observations per variant. Window/document differences are
+small compared with boot variation, so they do not demonstrate a general Surf
+speedup or acceptable real-hardware responsiveness. Four headless runs pass
+all content, shared-offset, exec and exit-status checks; six observations per
+variant give these fixed-work medians:
+
+| Fixed work | Baseline | Candidate |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 103.332 ms | 102.593 ms |
+| 16 ordinary fork/wait operations | 109.777 ms | 106.993 ms |
+| 16 ordinary fork/exec/wait operations | 291.816 ms | 293.540 ms |
+| 16 fork/wait operations, 0 inherited files | 102.999 ms | 102.856 ms |
+| 16 fork/exec/wait operations, 0 inherited files | 284.599 ms | 276.702 ms |
+| 16 fork/wait operations, 8 inherited files | 131.694 ms | 131.013 ms |
+| 16 fork/exec/wait operations, 8 inherited files | 305.145 ms | 307.005 ms |
+| 16 fork/wait operations, 24 inherited files | 175.864 ms | 174.597 ms |
+| 16 fork/exec/wait operations, 24 inherited files | 347.993 ms | 350.300 ms |
+
+This supports removing the unnecessary range walks without the earlier large
+small-process regression, not universal process gains. Raw logs and binary
+hashes are in `out/small-range-QhTgzB/` (`*-document-v3.log`, `metadata.json`).
+The earlier baseline-only failed render-grace trial and the first invalid
+XA_STRING navigation fixture trial remain separate in that directory; they
+are not successful samples. No browser-specific flags or Kernel changes are
+used. These comparisons precede the separate private-large-free optimization.
+
 `debian-performance.c` times three complete samples of 2,048 getpid calls,
 16 fork/wait operations and 16 fork/exec/wait operations using Debian's real
 `/usr/bin/true`. Each result/status is checked. Install it with a guest basename

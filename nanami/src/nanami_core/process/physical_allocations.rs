@@ -117,6 +117,8 @@ impl core::ops::IndexMut<usize> for Nodes {
 // Activate optional buckets only after an expensive ownership walk. This is
 // a work threshold, not a limit on process mappings or physical allocations.
 const LOOKUP_SCAN_THRESHOLD: usize = 1024;
+// Bound request-local probe work, not ownership, mapping or result counts.
+const SMALL_INDEXED_RANGE_PAGES: usize = 64;
 
 /// Intrusive exact-key buckets are separate from the ownership chains. Looking
 /// up each page of a large image must not repeatedly scan all its other pages.
@@ -743,8 +745,46 @@ impl PhysicalAllocations {
     fn find_unique(
         &self, state: AllocationState, pid: usize, base_va: usize, page_count: usize,
     ) -> Result<Option<ProcessPhysicalAllocation>, ()> {
-        let hash = AllocationLookup::hash(pid, base_va, page_count);
         let lookup = self.lookup.borrow();
+        self.find_unique_in(&lookup, state, pid, base_va, page_count)
+    }
+
+    /// Collect a small, request-local snapshot from an already complete index.
+    /// No new index is built for small owners. Ambiguity, large ranges or an
+    /// optional allocation failure retain the original complete range walk.
+    pub(super) fn small_indexed_pages(
+        &self, pid: usize, start: usize, end: usize, limit: usize,
+    ) -> Option<Vec<ProcessPhysicalAllocation>> {
+        let count = end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
+            / super::USER_PAGE_SIZE;
+        if count > SMALL_INDEXED_RANGE_PAGES { return None; }
+        let lookup = self.lookup.borrow();
+        if lookup.owners.get(pid).is_none_or(|rows| rows < LOOKUP_SCAN_THRESHOLD) {
+            return None;
+        }
+        if self.active.get(pid).is_none_or(|head| !self.nodes[head].pages.intersects(start, end)) {
+            return Some(Vec::new());
+        }
+        let capacity = count.min(limit);
+        let mut pages = Vec::new();
+        for offset in 0..count {
+            let va = start.checked_add(offset.checked_mul(super::USER_PAGE_SIZE)?)?;
+            if let Some(page) = self.find_unique_in(&lookup, AllocationState::Active, pid, va, 1).ok()? {
+                if pages.len() == capacity { return None; }
+                if pages.is_empty() { pages.try_reserve_exact(capacity).ok()?; }
+                pages.push(page);
+            }
+        }
+        // Address order follows the query, so neither sort scratch nor a
+        // second copy of the result is needed. No ownership has been mutated.
+        Some(pages)
+    }
+
+    fn find_unique_in(
+        &self, lookup: &AllocationLookup, state: AllocationState,
+        pid: usize, base_va: usize, page_count: usize,
+    ) -> Result<Option<ProcessPhysicalAllocation>, ()> {
+        let hash = AllocationLookup::hash(pid, base_va, page_count);
         let table = &lookup.partitions[AllocationLookup::partition(hash)];
         if table.buckets.is_empty() {
             return Ok(None);
@@ -1675,6 +1715,28 @@ mod tests {
             }
             assert_lookup_integrity(&a, &[1, 2]);
         }
+    }
+
+    #[test]
+    fn indexed_range_snapshots_recheck_live_backing_state_and_recycled_nodes() {
+        let mut a = PhysicalAllocations::default();
+        let base = 0x400000;
+        a.insert_many(Active, 1, (0..2048).map(|offset| sample(base + offset * 4096, 10000 + offset, 1)));
+        assert!(a.index_owner(1));
+        let reference = a.page_references(1, base, base + 4096)[0];
+        let replacement = sample(base, 80000, 1);
+        a.insert(AllocationState::Deferred, 1, replacement);
+        assert!(a.replace_backing(reference, replacement).is_some());
+        let pages = a.small_indexed_pages(1, base, base + 4096, 1).unwrap();
+        assert_eq!(pages[0].base_page, 80000);
+        a.defer_all(1);
+        assert!(a.small_indexed_pages(1, base, base + 4096, 1).unwrap().is_empty());
+        a.take(AllocationState::Deferred, 1, base, 1).unwrap();
+        a.insert(Active, 1, sample(base, 90000, 1));
+        let pages = a.small_indexed_pages(1, base, base + 4096, 1).unwrap();
+        assert_eq!(pages[0].base_page, 90000);
+        assert_eq!(a.count(pages[0]), 1);
+        assert_lookup_integrity(&a, &[1]);
     }
 
     #[test]

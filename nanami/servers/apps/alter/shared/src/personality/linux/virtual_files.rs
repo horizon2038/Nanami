@@ -136,7 +136,7 @@ pub(super) fn sys_virtual_read(
     let image_name;
     let bytes = if node == VirtualNode::ProcMemInfo {
         let info = nanami_runtime::request_nanami_info_memory().map_err(map_request_error)?;
-        (memory_text, memory_text_len) = format_proc_meminfo(info.total_bytes, info.free_bytes);
+        (memory_text, memory_text_len) = super::proc_meminfo::format(info.total_bytes, info.free_bytes);
         &memory_text[..memory_text_len]
     } else if node == VirtualNode::ProcNetArp {
         network_text = [0u8; 4096];
@@ -198,17 +198,6 @@ pub(super) fn sys_virtual_write(
         VirtualNode::DevNull | VirtualNode::DevZero => Ok(len),
         _ => Err(EBADF),
     }
-}
-
-pub(super) fn format_proc_meminfo(total: Word, free: Word) -> ([u8; 96], usize) {
-    let mut out = [0u8; 96];
-    let mut pos = 0usize;
-    pos = append_bytes_to_array(&mut out, pos, b"MemTotal:       ");
-    pos = append_decimal_to_array(&mut out, pos, total / 1024);
-    pos = append_bytes_to_array(&mut out, pos, b" kB\nMemFree:        ");
-    pos = append_decimal_to_array(&mut out, pos, free / 1024);
-    pos = append_bytes_to_array(&mut out, pos, b" kB\n");
-    (out, pos)
 }
 
 pub(super) fn append_bytes_to_array(out: &mut [u8], mut pos: usize, value: &[u8]) -> usize {

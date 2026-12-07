@@ -205,6 +205,10 @@ name = "linux-procfs"
 path = "linux-procfs.rs"
 
 [[test]]
+name = "linux-meminfo"
+path = "linux-meminfo.rs"
+
+[[test]]
 name = "linux-task-control"
 path = "linux-task-control.rs"
 

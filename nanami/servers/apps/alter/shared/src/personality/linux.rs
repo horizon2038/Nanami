@@ -143,6 +143,8 @@ mod console;
 #[path = "linux/virtual_files.rs"]
 mod virtual_files;
 use virtual_files::*;
+#[path = "linux/proc_meminfo.rs"]
+mod proc_meminfo;
 
 #[path = "linux/proc_net.rs"]
 mod proc_net;

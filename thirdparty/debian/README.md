@@ -19,6 +19,11 @@ The include list applies when bootstrapping a new archive; reusing an older tar
 does not install newly added packages. Existing guests can use
 `apt install openssh-client inetutils-telnet iproute2 bind9-dnsutils netcat-openbsd wget`.
 
+Surf can load a website directly with `surf https://example.com`. Starting
+`surf` without a URL opens a blank window. Its Ctrl+G URL prompt additionally
+needs `dmenu` and `xprop` (`apt install suckless-tools x11-utils`); these are
+optional and are not added to the default image.
+
 ## Build on macOS
 
 Start Docker Desktop, then run from the Nanami repository:

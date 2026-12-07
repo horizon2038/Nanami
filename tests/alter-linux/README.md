@@ -1,5 +1,116 @@
 # Alter/Linux dynamic-loader regression
 
+## Native Debian compiler tools
+
+Run `sh compiler-smoke.sh clang gcc` inside a disposable Debian guest with
+those compilers, binutils and libc development files installed. It lists the
+compiler's libgcc archive, exercises a buffered backwards regular-file seek
+through `head`, then compiles, links and executes a C program with each tool.
+
+On 2026-12-07, Clang 19/binutils 2.44 reproduce `libgcc.a: file not recognized:
+file format not recognized` with the old Booter. `head` also reports a failing
+negative relative seek. The same rootfs base, Alter binary and archive hash
+(`c53c33f587ceaf0fc9a4b6bb5c5437082068f64ac70eb3b7a0d899e7ac5ffd3d`)
+pass archive listing, Clang compilation/linking and generated-program execution
+with the fixed Booter. This requires the ext2 provider cursor fix inside the
+Booter as well as the POSIX server fix; replacing only Alter does not update
+the provider. The reported `getrusage` ENOSYS still occurs on the successful
+run, independently of archive parsing. These checks do not provide CPU-usage
+accounting, and neither compiler is added to the default image.
+
+GCC 14's `posix_spawn: Invalid argument` is a different failure: the child
+reaches `EXEC_MEMORY`, but its roughly 33-MiB `cc1` ELF exceeds Alpha's old
+16-MiB scratch-buffer admission limit. Exec now obtains fallible request-local
+storage for larger inputs, and sparse staging extends its loaded-page bitmap
+as needed. The small-exec path retains its reusable scratch allocation. Image
+filling may borrow this storage only until exec completes; persistent lazy
+plans still require static storage, so a completed exec cannot retain a
+dangling staging reference. `alpha-page-fill` exercises both extended bitmap
+boundaries, failed-copy retry, the last partial page and borrowed page filling.
+On 2026-12-07, GCC 14.2 and Clang 19.1 both compile, link and execute the same
+C program on four-CPU Debian QEMU with the fixed Booter and Alter. The original
+Debian image and physical USB were not modified during these checks.
+
+## POSIX timers and Vim timeouts
+
+`posix-timers.c` links against the guest's unmodified glibc. It repeatedly
+arms/disarms a `SIGEV_THREAD` timer and checks real callback threads, then
+checks `SIGEV_SIGNAL`, full-width `sigval`, `SI_TIMER`, periodic overruns,
+fork isolation and deletion. The Linux implementation provides timer_create,
+timer_settime, timer_gettime, timer_getoverrun and timer_delete for REALTIME,
+MONOTONIC and BOOTTIME. CPU-time timers remain unsupported rather than using
+wall time in their place. Notifications use Alter's existing one-shot timer
+service; no kernel polling or fixed-period wait is added. Pending periodic
+notifications suppress further wakeups until consumed.
+
+The host `linux-posix-timers` checks both syscall-number ABIs, 32-bit kernel
+timer IDs, thread targeting, input/output aliasing, absolute deadlines, error
+rollback, lazy overruns and fork/exec lifetime. `linux-readiness` checks the
+signalfd timer record too. On 2026-12-07 the glibc fixture passes on four-CPU
+Debian QEMU; Debian Vim 9.1 with `+reltime` also accepts keyboard input, saves
+the edited file and quits without the timeout error. Vim was installed only
+inside a disposable test snapshot, not added to the default Debian image.
+
+With the fixture glibc library available, a macOS cross-build can use:
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib \
+  -fno-stack-protector -fno-builtin -fPIE -pie -O2 -Wall -Wextra -Werror \
+  -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2,-e,_start \
+  tests/alter-linux/glibc-start-x86_64.S tests/alter-linux/posix-timers.c \
+  out/alter-glibc-root/lib/x86_64-linux-gnu/libc.so.6 -o out/nanami-posix-timers
+```
+
+Install it in a disposable guest rootfs and run `/usr/bin/nanami-posix-timers`.
+
+## Browser memory-pressure information
+
+`linux-meminfo` checks the production `/proc/meminfo` formatter, including
+zero, large and inconsistent accounting inputs. `MemAvailable` is the live
+free-byte count, a conservative estimate until reclaimable cache is accounted
+separately; virtual reservations are not treated as resident RAM. Linux
+slab/LRU/zone statistics are not fabricated.
+
+On 2026-12-07, an installed Debian Xfce/Surf session on four-CPU QEMU received
+an HTTP page, ran its JavaScript callback and navigated to external HTTPS.
+After adding `MemAvailable`, direct `surf https://example.com` also displayed
+the external page without WebKit's `Failed to get the memory usage` warning.
+The source image stayed unchanged under a disposable snapshot. This establishes
+those paths, not compatibility with every website. No browser flags, WebKit
+monitor disable switches or additional default Debian packages were used.
+
+## First package installation and file integrity
+
+`qemu-apt-install.py` runs `apt-get update` and the first
+`apt-get install -y --no-install-recommends surf` against a stopped, fresh Debian
+image. QEMU uses a disposable disk snapshot; the source image is never modified.
+The complete output, package states and native serial log go into a new output
+directory. An image which already contains Surf is rejected by the guest check.
+This needs outbound network access, unlike the isolated syscall fixtures.
+
+```sh
+python3 -B tests/alter-linux/qemu-apt-install.py \
+  --image thirdparty/debian/build-desktop/nanami-debian.img \
+  --storage usb --output out/apt-first-install
+```
+
+`--storage ahci` compares the other storage path. `--desktop` additionally runs
+Xfce. On 2026-12-07 both console configurations complete the first install on
+four-CPU QEMU. This does not reproduce or explain the reported hardware archive
+hash mismatch; success with an already-installed browser is not a replacement
+for this check.
+
+`file-integrity.c` writes an 8-MiB, position-dependent byte pattern with unaligned
+buffers and requests, fsyncs/reopens it, and checks reads using several sizes
+and a forked pipe consumer. It crosses double-indirect allocation boundaries
+with both 1-KiB and 4-KiB ext2 blocks. Backwards SEEK_CUR/SEEK_END check the
+provider-owned cursor; host `posix-io` also checks the legacy POSIX cursor.
+Invalid seeks must leave position unchanged.
+Build with `signals-x86_64.S`, install as `nanami-file-integrity`, and run with
+`qemu-smoke.py --storage usb --program nanami-file-integrity`. Only its private
+`/tmp/nanami-file-integrity` directory is created, and existing data is never
+overwritten. The 4-KiB ext2 fixture passes on four-CPU USB QEMU on 2026-12-07.
+
 ## Long package paths
 
 `long-paths.c` reproduces dpkg's cleanup and replacement operations on the
@@ -81,6 +192,31 @@ that retries operate only on copies, never on guest I/O.
 On 2026-12-06 the fixture passes on both one- and four-CPU x86_64 QEMU with
 4 GiB of RAM, including reuse of initial-stack lazy plans.
 These reservation checks alone do not establish full browser operation.
+
+## Process metadata after RAM pressure
+
+`arena-pressure.c` allocates RAM in a child, reaps it to retire deferred RAM,
+then keeps 96 CLONE_VM tasks live at once. It checks cache reuse with another
+32-MiB mapping after task teardown. This differs from sequential fork/reap,
+which repeatedly reuses one already-created arena and misses metadata growth.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+  -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+  tests/alter-linux/arena-pressure.c tests/alter-linux/signals-x86_64.S \
+  tests/alter-linux/arena-pressure-x86_64.S -o out/nanami-arena-pressure
+```
+
+Build a separate image with this `--linux-bin`, then run `qemu-smoke.py --image
+IMAGE --memory-mib 1024 --smp 4 --program nanami-arena-pressure`. Repeat with
+one CPU. On 2026-12-07 the old Alpha fails at process-arena allocation with
+66,798 free physical pages; the fixed implementation completes all 96 tasks
+on both CPU configurations. Host `physical-memory` checks 2/4/8-MiB pool reuse,
+live-page and temporary-alias exclusion, both identity hints and revoke failure
+quarantine. An installed Debian Xfce session also displays a local Surf HTML
+page and runs its JavaScript after a pressure-only build of the fixture
+(`-DNANAMI_PRESSURE_ONLY=1`); this is not a full web compatibility check.
 
 ## Process maps and glibc stack discovery
 

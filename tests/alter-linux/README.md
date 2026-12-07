@@ -228,6 +228,10 @@ used to obtain the accepted results.
 
 ### Indexed ownership retirement without predecessor searches
 
+The following [Debian mmap diagnosis](../native-performance/alter-file-mmap.md)
+identifies file-source preparation as the next target and records a rejected
+cache-budget expansion; it does not claim an additional runtime speedup.
+
 The next userland change gives Alpha's physical ownership chains compact
 backlinks. Finding an exact indexed record no longer requires a second walk
 from its owner's head to locate the predecessor before unlinking it. Scalar

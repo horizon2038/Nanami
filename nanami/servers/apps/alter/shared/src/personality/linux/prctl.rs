@@ -24,6 +24,19 @@ pub(super) fn setresid(args: [Word; 6]) -> Result<Word, i32> {
 
 pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> {
     match args[0] as u32 {
+        36 | 37 => {
+            // PR_SET/GET_CHILD_SUBREAPER belongs to the process, not its
+            // calling thread. Fork does not inherit it; exec preserves it.
+            runtime.managed_process(pid).ok_or(ESRCH)?;
+            let group = runtime.thread_group(pid);
+            if args[0] == 36 {
+                runtime.managed_process_mut(group).ok_or(ESRCH)?.child_subreaper = args[1] != 0;
+            } else {
+                let value = runtime.managed_process(group).ok_or(ESRCH)?.child_subreaper as u32;
+                copyout_from(runtime, pid, args[1], &value as *const u32 as Word, 4)?;
+            }
+            Ok(0)
+        }
         7 => Ok(runtime.managed_process(pid).ok_or(ESRCH)?.keep_capabilities as Word),
         8 => {
             if args[1] > 1 { return Err(EINVAL); }

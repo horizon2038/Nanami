@@ -101,6 +101,9 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub parent_pid: Word,
+    pub child_subreaper: bool,
+    pub orphaned: bool,
+    pub children_may_exist: bool,
     // Guest argv table survives fork; exec replaces it. No copied command-line buffer.
     pub argument_vector: Word,
     pub argument_count: Word,
@@ -173,6 +176,9 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         parent_pid: 0,
+        child_subreaper: false,
+        orphaned: false,
+        children_may_exist: false,
         argument_vector: 0,
         argument_count: 0,
         started_at: 0,
@@ -278,6 +284,37 @@ fn parent(r: &mut Runtime) {
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
+}
+
+#[test]
+fn fork_does_not_inherit_subreaper_or_implicit_init_adoption_flags() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    let p = r.managed_process_mut(1).unwrap();
+    p.child_subreaper = true;
+    p.orphaned = true;
+    assert!(r.install_managed_child_process(2, 1, 9, 12, 7, b"child"));
+    let child = r.managed_process(2).unwrap();
+    assert_eq!(child.parent_pid, 1);
+    assert!(!child.child_subreaper && !child.orphaned);
+    assert!(!child.children_may_exist);
+    assert!(r.managed_process(1).unwrap().children_may_exist);
+    assert!(r.managed_process(1).unwrap().child_subreaper);
+}
+
+#[test]
+fn installation_by_a_worker_marks_its_group_not_the_worker_as_a_parent() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    assert!(r.install_managed_child_task(2, 1, 9, 12, 7, b"worker", true));
+    assert!(r.share_task_resources(1, 2, true, false, true));
+    // No separate process child exists yet, so resetting this conservative
+    // hint models the valid leaf proof for a group containing only workers.
+    r.managed_process_mut(1).unwrap().children_may_exist = false;
+    assert!(r.install_managed_child_process(3, 2, 9, 13, 7, b"child"));
+    assert!(r.managed_process(1).unwrap().children_may_exist);
+    assert!(!r.managed_process(2).unwrap().children_may_exist);
+    assert!(!r.managed_process(3).unwrap().children_may_exist);
 }
 
 #[test]

@@ -2,9 +2,11 @@
 #![allow(dead_code)]
 type Word = usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ManagedProcess { pid: Word, tgid: Word, parent_pid: Word, payload: [u8; 2264] }
+struct ManagedProcess { pid: Word, tgid: Word, parent_pid: Word, payload: [u8; 2264], orphaned: bool, rootfs: Rootfs }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Rootfs { leader: Word }
 impl ManagedProcess {
-    const EMPTY: Self = Self { pid: 0, tgid: 0, parent_pid: 0, payload: [0; 2264] };
+    const EMPTY: Self = Self { pid: 0, tgid: 0, parent_pid: 0, payload: [0; 2264], orphaned: false, rootfs: Rootfs { leader: 0 } };
 }
 struct Runtime { managed: Vec<ManagedProcess> }
 impl Runtime {
@@ -39,7 +41,7 @@ fn original(r: &Runtime, root: Word) -> Option<ManagedProcess> {
     if best.pid == 0 { None } else { Some(best) }
 }
 fn process(pid: Word, tgid: Word, parent: Word, tag: u8) -> ManagedProcess {
-    ManagedProcess { pid, tgid, parent_pid: parent, payload: [tag; 2264] }
+    ManagedProcess { pid, tgid, parent_pid: parent, payload: [tag; 2264], orphaned: false, rootfs: Rootfs::default() }
 }
 
 #[test]
@@ -79,4 +81,22 @@ fn later_equal_depth_wins_and_removal_walk_is_child_first_with_full_payload() {
     assert_eq!(removed, [5, 4, 3, 2, 1]);
     assert_eq!(r.managed[6].pid, 6);
     assert!(Runtime { managed: vec![] }.deepest_process_in_tree(1).is_none());
+}
+
+#[test]
+fn execution_context_teardown_keeps_adopted_orphans_but_never_other_contexts() {
+    let mut r = Runtime { managed: vec![process(1, 1, 0, 1), process(2, 2, 0, 2),
+        process(3, 3, 2, 3), process(4, 3, 0, 4), process(5, 5, 0, 5)] };
+    for p in &mut r.managed[..4] { p.rootfs.leader = 1; }
+    r.managed[1].orphaned = true;
+    r.managed[4].orphaned = true;
+    r.managed[4].rootfs.leader = 5;
+    let mut order = Vec::new();
+    while let Some(p) = r.deepest_process_in_tree(1) {
+        order.push(p.pid);
+        let slot = r.managed.iter().position(|entry| entry.pid == p.pid).unwrap();
+        r.managed[slot] = ManagedProcess::EMPTY;
+    }
+    assert_eq!(order, [4, 3, 2, 1]);
+    assert_eq!(r.managed[4].pid, 5);
 }

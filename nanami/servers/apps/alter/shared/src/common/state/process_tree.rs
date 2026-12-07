@@ -40,7 +40,11 @@ impl Runtime {
                 continue;
             }
             if process.parent_pid == 0 {
-                return None;
+                // Reparenting changes guest wait/SIGCHLD ancestry, not the
+                // owner-scoped execution context. Its supervisor must still
+                // stop/delete live or quarantined orphans, child first.
+                return (process.orphaned && process.rootfs.leader == root_pid)
+                    .then_some(depth + 1);
             }
             current = process.parent_pid;
             depth += 1;

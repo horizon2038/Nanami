@@ -45,6 +45,7 @@ struct Process {
     comm: [u8; 16],
     no_new_privs: bool,
     keep_capabilities: bool,
+    child_subreaper: bool,
 }
 struct Runtime {
     #[cfg(feature = "syscall-scope")]
@@ -67,6 +68,7 @@ impl Runtime {
                 comm: [0; 16],
                 no_new_privs: false,
                 keep_capabilities: false,
+                child_subreaper: false,
             },
             posix_shm: scratch.as_mut_ptr() as usize,
             scratch,
@@ -77,10 +79,10 @@ impl Runtime {
         }
     }
     fn managed_process(&self, pid: usize) -> Option<&Process> {
-        (pid == 1).then_some(&self.process)
+        (pid == 1 || pid == 17).then_some(&self.process)
     }
     fn managed_process_mut(&mut self, pid: usize) -> Option<&mut Process> {
-        (pid == 1).then_some(&mut self.process)
+        (pid == 1 || pid == 17).then_some(&mut self.process)
     }
     fn memory_access_allowed(&self, _: usize, _: usize, _: usize, _: usize) -> bool {
         true
@@ -90,7 +92,9 @@ impl Runtime {
         true
     }
     fn has_live_threads(&self, _: usize) -> bool { self.threads }
-    fn thread_group(&self, pid: usize) -> usize { pid }
+    fn thread_group(&self, pid: usize) -> usize {
+        if pid == 17 { 1 } else { pid }
+    }
 }
 fn read_target_memory(
     runtime: &Runtime,
@@ -170,6 +174,23 @@ fn scope_controls_follow_successful_checked_name_copy_and_owner_lookup() {
     assert_eq!(u64::from_le_bytes(packet[..8].try_into().unwrap()), scope_controller::REPORT_MAGIC);
     assert_eq!(prctl::prctl(&mut runtime, 1, [0x4e53_0001, packet.as_mut_ptr() as usize, packet.len(), 1, 0, 0]), Err(EINVAL));
     assert_eq!(prctl::prctl(&mut runtime, 1, [0x4e53_0001, packet.as_mut_ptr() as usize, packet.len(), 0, 0, usize::MAX]), Ok(packet.len()));
+}
+
+#[test]
+fn subreaper_is_process_wide_and_get_copies_exactly_one_checked_int() {
+    let mut runtime = Runtime::new();
+    let mut words = [0x55aacc33u32; 3];
+    let pointer = &mut words[1] as *mut u32 as Word;
+    assert_eq!(prctl::prctl(&mut runtime, 17, [37, pointer, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(words, [0x55aacc33, 0, 0x55aacc33]);
+    for value in [1, Word::MAX, 0] {
+        assert_eq!(prctl::prctl(&mut runtime, 17, [36, value, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(prctl::prctl(&mut runtime, 1, [37, pointer, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(words, [0x55aacc33, u32::from(value != 0), 0x55aacc33]);
+    }
+    assert_eq!(prctl::prctl(&mut runtime, 1, [37, 1, 0, 0, 0, 0]), Err(EFAULT));
+    assert_eq!(prctl::prctl(&mut runtime, 2, [36, 1, 0, 0, 0, 0]), Err(ESRCH));
+    assert_eq!(prctl::prctl(&mut runtime, 2, [37, pointer, 0, 0, 0, 0]), Err(ESRCH));
 }
 
 fn clone(runtime: &mut Runtime, words: &[u64; 12], bytes: usize) -> Result<usize, i32> {

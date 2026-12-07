@@ -45,11 +45,11 @@ impl Runtime {
         }
         // These inherited values are captured before any service request or
         // process mutation. One lookup supplies the same parent for all fields.
-        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files) =
+        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files, parent_group) =
             if let Some(parent) = self.managed_process(parent_pid) {
                 (parent.rootfs, parent.umask, parent.comm, parent.no_new_privs, parent.keep_capabilities,
                  parent.argument_vector, parent.argument_count,
-                 if share_files { Some(parent.files) } else { None })
+                 if share_files { Some(parent.files) } else { None }, parent.tgid)
             } else {
                 if share_files {
                     return false;
@@ -57,7 +57,7 @@ impl Runtime {
                 let mut comm = [0; 16];
                 let count = image_name.len().min(15);
                 comm[..count].copy_from_slice(&image_name[..count]);
-                (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None)
+                (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None, 0)
             };
         // Sample once at creation, not from a stale syscall clock cache.
         // If the timer is unavailable, proc reports an unknown start time (0).
@@ -96,6 +96,9 @@ impl Runtime {
                     fs_group: pid,
                     umask,
                     parent_pid,
+                    child_subreaper: false,
+                    orphaned: false,
+                    children_may_exist: false,
                     argument_vector,
                     argument_count,
                     started_at,
@@ -154,6 +157,9 @@ impl Runtime {
                     mappings: MappingTable::EMPTY,
                 };
                 self.initialize_job_control(pid, parent_pid);
+                if let Some(parent) = self.managed_process_mut(parent_group) {
+                    parent.children_may_exist = true;
+                }
                 return true;
             }
             i += 1;

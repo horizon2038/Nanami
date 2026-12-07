@@ -1,0 +1,56 @@
+//! Linux orphan adoption lives in the personality, not in the native Kernel.
+//! Alter is the implicit init/reaper when no live ancestor subreaper exists.
+use super::*;
+
+fn reaper(runtime: &Runtime, parent: Word) -> Word {
+    let Some(process) = runtime.managed_process(parent) else { return 0; };
+    let scope = process.rootfs.leader;
+    let mut ancestor = process.parent_pid;
+    // Guest ancestry is normally acyclic. Bound defensive traversal without
+    // allocating a visited set or crossing an execution-context boundary.
+    for _ in 0..runtime.managed.len() {
+        if ancestor == 0 || ancestor == parent { break; }
+        let Some(process) = runtime.managed_process(ancestor) else { break; };
+        if process.rootfs.leader != scope || process.personality != OsPersonality::Linux { break; }
+        if process.pid != process.tgid {
+            ancestor = process.tgid;
+            continue;
+        }
+        if process.child_subreaper && (!process.exited || runtime.has_live_threads(process.pid)) {
+            return process.pid;
+        }
+        ancestor = process.parent_pid;
+    }
+    0
+}
+
+pub(super) fn reparent_children(runtime: &mut Runtime, parent: Word) {
+    let Some(process) = runtime.managed_process(parent) else { return; };
+    if !process.children_may_exist || process.pid != process.tgid || !process.exited
+        || runtime.has_live_threads(parent)
+    { return; }
+    let scope = process.rootfs.leader;
+    let adopter = reaper(runtime, parent);
+    if let Some(process) = runtime.managed_process_mut(adopter) {
+        process.children_may_exist = true;
+    }
+    // Slots remain stable during notification/reap: remove_process clears a
+    // slot, never swap-removes or installs a new task. Borrow only a row's
+    // changed fields, not the full cwd/rootfs/terminal buffers on every step.
+    for index in 0..runtime.managed.len() {
+        let process = &mut runtime.managed[index];
+        if process.pid == 0 || process.pid == parent || process.parent_pid != parent
+            || process.rootfs.leader != scope || process.personality != OsPersonality::Linux
+        { continue; }
+        process.parent_pid = adopter;
+        process.orphaned = adopter == 0;
+        // Live child groups notify their new parent at final group exit.
+        // Already-dead children must not wait for another exit notification.
+        if process.pid == process.tgid && process.exited {
+            let pid = process.pid;
+            let signal = process.signals().map_or(0, |state| state.exit_signal);
+            let (code, status) = if signal == 0 { (1, process.exit_status) } else { (2, signal) };
+            super::signals_runtime::notify_child(runtime, pid, code, status);
+        }
+    }
+}

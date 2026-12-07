@@ -66,6 +66,85 @@ measurements. `linux-resource-usage` checks this boundary. The existing wait4
 and waitid compatibility outputs remain zero-filled, unmaintained rusage
 records; they are not execution measurements.
 
+### Orphan process groups and native resource lifetime
+
+Alter now reparents children when their parent's final thread exits. Previously
+the dead parent's PID remained in child metadata after it was reaped; nobody
+waited for those orphans, so Alpha's VM/physical ownership could remain retained.
+This is personality/supervisor behavior, not a Kernel change. The existing
+native reap request still performs every resource-release acknowledgement.
+
+The nearest live ancestor subreaper in the same execution context adopts the
+children. Without one, Alter acts as the implicit reaper; an explicit orphan
+marker distinguishes these children from externally supervised root processes,
+whose status must remain available. A dead leader with a live worker does not
+trigger group adoption. Already-dead children notify their adopter immediately.
+Default SIGCHLD still preserves ordinary child wait status; explicit SIG_IGN and
+SA_NOCLDWAIT retain their auto-reap semantics. Failed native reap keeps the
+record/status for retry instead of discarding potentially owned backing.
+Scoped context teardown also finds reparented orphans without crossing into
+another context. Guest parentage is not native capability/reaper authority.
+
+PR_SET/GET_CHILD_SUBREAPER operate on the thread group, with a checked four-byte
+GET output. Fork does not inherit the setting and exec preserves it, following
+the [Linux subreaper contract](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html).
+Installation/adoption conservatively marks a group that may have children.
+Ordinary leaf exits skip the adoption table walk; the mark may overestimate
+after children leave and is never a child-count limit. Notification also borrows
+the needed task fields instead of copying complete rootfs/cwd/terminal buffers.
+
+`orphans.c` uses real Debian glibc, pipes and pidfds to order parent/child exits.
+Run it as `nanami-orphans`, then `nanami-orphans --subreaper` in a disposable
+guest. The latter execs `/usr/bin/nanami-orphans` and verifies that the setting
+survives. Each mode creates eight children with deliberately unfreed, touched
+16-MiB private mappings. Both live-orphan and already-zombie adoption must pass;
+the test checks getppid, wait4 ownership/status, pidfd IN/HUP and disappearance
+from procfs. It prints live sysinfo free RAM after each trial, not CPU accounting.
+
+The old runtime reproduces a stale adopted PPID and leaves a defunct process.
+The final candidate passes all 16 cases and leaves no fixture zombies. In the
+memory-observed run, the final eight trials remain at 3,544,708 KiB free rather
+than losing 16 MiB per iteration. Initial system/pool growth is not zero, and
+this controlled result does not prove a universally bounded desktop footprint.
+Evidence is retained in `out/orphan-v6dWdn/{baseline,candidate-memory,candidate-final}.log`.
+
+The final normal build passes 59 focused host tests (61 with syscall-scope),
+the complete x86-64 server/image build and the AArch64 Alter/Linux build.
+Three sequential stock Surf launches in one boot each pass local HTTP/JS,
+HTTPS and event-loop pings; all three post-close process snapshots contain
+neither WebKit tasks nor zombies. The reap-only diagnostic additionally
+observes native reap completion for all 26 profiled exec events with PID >= 90,
+and 133 native reaps in that range. Diagnostic timings are not benchmarks.
+Alpha, Booter and Kernel normal-build hashes remain unchanged; only Alter is
+replaced in the rootfs. See `surf-final.log`, `surf-reap-profile.log` and
+`metadata.json` in the same evidence directory.
+
+Repeated Surf still consumes more globally available RAM: the second/third
+final runs retain roughly 16/24 MiB after closing, despite acknowledged VM
+reaps. This does not prove a cache explanation or a fully bounded footprint.
+No claim of browser speedup, complete memory-leak elimination or real-hardware
+usability follows from this lifecycle fix.
+
+Four-CPU/4-GiB normal QEMU TCG headless A/B/B/A runs use the same rootfs,
+Kernel, Alpha and Booter, varying only Alter, without a profiler or concurrent
+host build. All four pass content, shared-offset, exec and exit checks. Six
+observations per variant retain all outliers and give these medians:
+
+| Fixed work | Baseline | Candidate |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 103.489 ms | 104.504 ms |
+| 16 ordinary fork/wait operations | 112.635 ms | 111.893 ms |
+| 16 ordinary fork/exec/wait operations | 291.790 ms | 296.750 ms |
+| 16 fork/wait operations, 0 inherited files | 102.190 ms | 102.438 ms |
+| 16 fork/exec/wait operations, 0 inherited files | 284.408 ms | 277.160 ms |
+| 16 fork/wait operations, 8 inherited files | 131.560 ms | 131.007 ms |
+| 16 fork/exec/wait operations, 8 inherited files | 306.327 ms | 308.034 ms |
+| 16 fork/wait operations, 24 inherited files | 172.344 ms | 172.686 ms |
+| 16 fork/exec/wait operations, 24 inherited files | 344.746 ms | 342.253 ms |
+
+The short-workload results are broadly similar, not a demonstrated overall
+speedup. Raw reports are `proc-{baseline,candidate}-{a,b}.log` in that directory.
+
 ### Userland lookup and descriptor costs
 
 The 2026-12-08 optimization keeps the Kernel unchanged. Alter retains eight

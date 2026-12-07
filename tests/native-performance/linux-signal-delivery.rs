@@ -67,6 +67,8 @@ use syscalls::*;
 mod vfork_wait;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/signals_runtime.rs"]
 mod delivery;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/orphans.rs"]
+mod orphans;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/signal_frame.rs"]
 mod signal_frame;
 use delivery as signals_runtime;
@@ -103,6 +105,7 @@ struct TerminalControl {
 #[derive(Clone, Copy, Default)]
 struct Rootfs {
     prepared: bool,
+    leader: Word,
 }
 #[derive(Clone, Copy)]
 struct ManagedProcess {
@@ -110,6 +113,9 @@ struct ManagedProcess {
     tgid: Word,
     exit_status: Word,
     parent_pid: Word,
+    child_subreaper: bool,
+    orphaned: bool,
+    children_may_exist: bool,
     pcb: Word,
     exited: bool,
     signal_state: Word,
@@ -165,7 +171,7 @@ impl Runtime {
         let group = self.thread_group(pid);
         self.managed
             .iter()
-            .any(|other| other.pid != pid && !other.exited && other.tgid == group)
+            .any(|other| other.pid != 0 && other.pid != pid && !other.exited && other.tgid == group)
     }
     fn new() -> Self {
         BACKEND.with(|state| *state.borrow_mut() = Backend::new());
@@ -192,6 +198,9 @@ impl Runtime {
             tgid: 10,
             exit_status: 0,
             parent_pid: 0,
+            child_subreaper: false,
+            orphaned: false,
+            children_may_exist: false,
             pcb: 42,
             exited: false,
             signal_state: Box::into_raw(Box::new(Signals::new())) as Word,
@@ -222,15 +231,24 @@ impl Runtime {
         runtime
     }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
-        self.managed.iter().find(|p| p.pid == pid)
+        self.managed.iter().find(|p| pid != 0 && p.pid == pid)
     }
     fn managed_process_mut(&mut self, pid: Word) -> Option<&mut ManagedProcess> {
-        self.managed.iter_mut().find(|p| p.pid == pid)
+        self.managed.iter_mut().find(|p| pid != 0 && p.pid == pid)
     }
-    fn mark_process_exited(&mut self, pid: Word, _: Word) {
-        self.managed_process_mut(pid).unwrap().exited = true;
+    fn mark_process_exited(&mut self, pid: Word, status: Word) {
+        let process = self.managed_process_mut(pid).unwrap();
+        process.exited = true;
+        process.exit_status = status;
     }
-    fn remove_process(&mut self, _: Word) {}
+    fn remove_process(&mut self, pid: Word) {
+        if let Some(process) = self.managed_process_mut(pid) {
+            drop(unsafe { Box::from_raw(process.signal_state as *mut Signals) });
+            process.signal_state = 0;
+            process.pid = 0;
+            process.exited = true;
+        }
+    }
     fn has_child(&self, _: Word, _: Word) -> bool {
         false
     }
@@ -241,7 +259,9 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         for process in &self.managed {
-            drop(unsafe { Box::from_raw(process.signal_state as *mut Signals) });
+            if process.signal_state != 0 {
+                drop(unsafe { Box::from_raw(process.signal_state as *mut Signals) });
+            }
         }
     }
 }
@@ -257,6 +277,10 @@ struct Backend {
     frame: Vec<u8>,
     input: ring::ByteRing,
     input_shm: Word,
+    fail_reap: Option<Word>,
+    reap_attempts: Vec<Word>,
+    reaped: Vec<Word>,
+    pidfd_exits: Vec<Word>,
 }
 impl Backend {
     fn new() -> Self {
@@ -278,6 +302,10 @@ impl Backend {
             frame: Vec::new(),
             input: ring::ByteRing::EMPTY,
             input_shm: 0,
+            fail_reap: None,
+            reap_attempts: Vec::new(),
+            reaped: Vec::new(),
+            pidfd_exits: Vec::new(),
         }
     }
 }
@@ -446,7 +474,11 @@ unsafe fn write_u64(address: Word, value: Word) {
 fn close_process_files(_: &mut Runtime, _: Word) {}
 fn notify_terminal_process_exit(_: &mut Runtime, _: Word, _: Word) {}
 fn wake_waiter_for_child(_: &mut Runtime, _: Word) {}
-mod pidfd { pub(super) fn notify_exit(_: &mut super::Runtime, _: super::Word) {} }
+mod pidfd {
+    pub(super) fn notify_exit(_: &mut super::Runtime, pid: super::Word) {
+        super::BACKEND.with_borrow_mut(|backend| backend.pidfd_exits.push(pid));
+    }
+}
 mod wait_signals {
     pub(super) fn wake_vfork_waiter(_: &mut super::Runtime, _: super::Word) {}
     pub(super) fn sys_waitid(_: &mut super::Runtime, _: super::Word, _: super::LinuxSyscallContext) -> super::EmulationAction {
@@ -476,8 +508,13 @@ pub fn request_process_kill(_: Word, _: Word) -> Result<(), ()> {
     BACKEND.with(|state| state.borrow_mut().calls.push("kill"));
     Ok(())
 }
-pub fn request_process_reap(_: Word) -> Result<(), ()> {
-    Ok(())
+pub fn request_process_reap(pid: Word) -> Result<(), ()> {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.reap_attempts.push(pid);
+        if backend.fail_reap == Some(pid) { return Err(()); }
+        backend.reaped.push(pid);
+        Ok(())
+    })
 }
 fn saved_context() -> HardwareContext {
     BACKEND.with(|state| {
@@ -872,3 +909,6 @@ fn quit_and_suspend_characters_queue_their_linux_signals() {
         signals::bit(3) | signals::bit(20)
     );
 }
+
+#[path = "linux-orphan-cases.rs"]
+mod orphan_cases;

@@ -573,24 +573,26 @@ pub fn terminate(runtime: &mut Runtime, pid: Word, signal: Word) {
 }
 
 pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word) {
-    let Some(snapshot) = runtime.managed_process(child).copied() else {
+    let Some(process) = runtime.managed_process(child) else {
         return;
     };
-    if snapshot.pid != snapshot.tgid {
+    let (group, exited) = (process.tgid, process.exited);
+    if child != group {
         // Threads are not wait4 children and do not independently generate SIGCHLD.
-        if snapshot.exited && nanami_runtime::request_process_reap(child).is_ok() {
+        if exited && nanami_runtime::request_process_reap(child).is_ok() {
             runtime.remove_process(child);
         }
-        if let Some(leader) = runtime.managed_process(snapshot.tgid).copied() {
+        if let Some(leader) = runtime.managed_process(group) {
             if leader.exited && !runtime.has_live_threads(leader.pid) {
-                crate::notify_terminal_process_exit(runtime, leader.pid, leader.exit_status);
+                let (leader_pid, exit_status) = (leader.pid, leader.exit_status);
                 let signal = leader.signals().map_or(0, |signals| signals.exit_signal);
+                crate::notify_terminal_process_exit(runtime, leader_pid, exit_status);
                 notify_child(
                     runtime,
-                    leader.pid,
+                    leader_pid,
                     if signal == 0 { 1 } else { 2 },
                     if signal == 0 {
-                        leader.exit_status
+                        exit_status
                     } else {
                         signal
                     },
@@ -599,16 +601,18 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
         }
         return;
     }
-    if snapshot.exited && runtime.has_live_threads(child) {
+    if exited && runtime.has_live_threads(child) {
         return;
     }
-    if snapshot.exited {
+    if exited {
+        super::orphans::reparent_children(runtime, child);
         super::pidfd::notify_exit(runtime, child);
     }
     let Some(process) = runtime.managed_process_mut(child) else {
         return;
     };
     let parent = process.parent_pid;
+    let orphaned = process.orphaned;
     if process.signal_state != 0 {
         process.signals_mut().child_notify = false;
     }
@@ -618,8 +622,8 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
         .and_then(|process| process.signals())
         .map_or(Action::default(), |state| state.action(signals::SIGCHLD));
     super::wait_signals::wake_vfork_waiter(runtime, child);
-    if code <= 3
-        && (action.handler == signals::SIG_IGN || action.flags & signals::SA_NOCLDWAIT != 0)
+    if exited && code <= 3
+        && (orphaned || action.handler == signals::SIG_IGN || action.flags & signals::SA_NOCLDWAIT != 0)
     {
         if nanami_runtime::request_process_reap(child).is_ok() {
             close_process_files(runtime, child);

@@ -300,6 +300,16 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub parent_pid: Word,
+    // Guest process-tree policy belongs to Alter, never the native Kernel.
+    // Subreaper state is per thread group and is not inherited by fork.
+    pub child_subreaper: bool,
+    // Parent 0 alone also identifies externally supervised roots. Only an
+    // explicitly adopted orphan belongs to Alter's implicit init/reaper.
+    pub orphaned: bool,
+    // Conservative leaf proof: installation/adoption sets this on the parent
+    // group. It may stay true after the children leave, never false while
+    // children exist. Ordinary leaf exits need no process-table adoption scan.
+    pub children_may_exist: bool,
     // Guest argv table survives fork; exec replaces it. No copied command-line buffer.
     pub argument_vector: Word,
     pub argument_count: Word,
@@ -379,6 +389,9 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         parent_pid: 0,
+        child_subreaper: false,
+        orphaned: false,
+        children_may_exist: false,
         argument_vector: 0,
         argument_count: 0,
         started_at: 0,

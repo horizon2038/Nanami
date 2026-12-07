@@ -201,25 +201,20 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                         // Zombies retain exit status, not open pipe writers.
                         linux::close_process_files(&mut runtime, pid);
                         notify_terminal_process_exit(&mut runtime, pid, status);
-                        let parent_pid = runtime
+                        let _ = nanami_runtime::request_process_kill(pid, status);
+                        let signal = runtime
                             .managed_process(pid)
-                            .map(|process| process.parent_pid)
-                            .unwrap_or(0);
-                        if parent_pid == 0 {
-                            let _ = nanami_runtime::request_process_kill(pid, status);
+                            .and_then(|process| process.signals())
+                            .map_or(0, |state| state.exit_signal);
+                        let (code, detail) = if signal == 0 {
+                            (1, status)
                         } else {
-                            let _ = nanami_runtime::request_process_kill(pid, status);
-                            let signal = runtime
-                                .managed_process(pid)
-                                .and_then(|process| process.signals())
-                                .map_or(0, |state| state.exit_signal);
-                            let (code, detail) = if signal == 0 {
-                                (1, status)
-                            } else {
-                                (2, signal)
-                            };
-                            linux::signals_runtime::notify_child(&mut runtime, pid, code, detail);
-                        }
+                            (2, signal)
+                        };
+                        // Parent 0 includes both externally supervised roots
+                        // and adopted orphans. Notify every final group exit;
+                        // only explicitly adopted orphans are auto-reaped.
+                        linux::signals_runtime::notify_child(&mut runtime, pid, code, detail);
                         ReplyAction::DropReply
                     }
                 }

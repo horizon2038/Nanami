@@ -237,6 +237,8 @@ mod signal_timers;
 mod posix_timers;
 #[path = "linux/signals_runtime.rs"]
 pub mod signals_runtime;
+#[path = "linux/orphans.rs"]
+mod orphans;
 
 #[path = "linux/readiness.rs"]
 mod readiness;

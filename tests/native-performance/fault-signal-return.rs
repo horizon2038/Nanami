@@ -5,8 +5,13 @@ extern crate self as a9n_abi;
 use std::cell::{Cell, RefCell};
 pub type Word = usize;
 #[derive(Debug)]
-pub struct CapabilityError;
+pub enum CapabilityError { Fatal }
 type HardwareContext = [Word; 23];
+fn read_hardware_context(pcb: Word) -> Result<HardwareContext, ()> {
+    arch::process_control_block::read_register(pcb, 23).map_err(|_| ())?;
+    let ipc = arch::ipc_buffer::get_ipc_buffer();
+    Ok(core::array::from_fn(|index| ipc.get_message(3 + index)))
+}
 thread_local! {
     static REGISTER_IPC: RefCell<[Word; 64]> = const { RefCell::new([0; 64]) };
     static TARGET: RefCell<HardwareContext> = const { RefCell::new([0; 23]) };

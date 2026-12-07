@@ -3,6 +3,7 @@
 extern crate self as nanami_runtime;
 pub type Word = usize;
 type HardwareContext = [Word; 23];
+fn read_hardware_context(_: Word) -> Result<HardwareContext, ()> { Ok(original()) }
 const RAX: usize = 0;
 const RIP: usize = 15;
 const RFLAGS: usize = 17;

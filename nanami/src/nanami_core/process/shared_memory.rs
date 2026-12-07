@@ -21,6 +21,16 @@ enum ReferenceUnit {
 }
 
 impl SharedMemoryReservation {
+    /// Metadata view only, not a new reservation or ownership reference.
+    pub fn page_subrange(self, offset: usize, pages: usize) -> Option<Self> {
+        if pages == 0 || offset.checked_add(pages)? > self.page_count { return None; }
+        Some(Self {
+            base_va: self.base_va.checked_add(offset.checked_mul(USER_PAGE_SIZE)?)?,
+            start_slot: self.start_slot.checked_add(offset)?,
+            page_count: pages,
+            ..self
+        })
+    }
     pub fn has_page_references(self) -> bool {
         matches!(self.references, ReferenceUnit::Page | ReferenceUnit::PoolPage | ReferenceUnit::SourcePage)
     }
@@ -39,6 +49,14 @@ pub(super) struct SharedMemorySpace {
     slots: FreeRanges,
     pages: FreeRanges,
     active: BTreeMap<usize, SharedMemoryReservation>,
+    initializing: BTreeMap<usize, SourceInitialization>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceInitialization {
+    pub bytes: usize,
+    // None is a failed/in-flight append, never permission to retry a write.
+    pub copied: Option<usize>,
 }
 
 // Address order supports coalescing; size order supports logarithmic best-fit.
@@ -312,17 +330,58 @@ impl ProcessManager {
             return None;
         }
         let pid = self.memory_owner_pid(pid);
-        let (_, reservation) = self
-            .shared_memory
-            .get(&pid)?
-            .active
+        let space = self.shared_memory.get(&pid)?;
+        let (_, reservation) = space.active
             .range(..=base_va)
             .next_back()?;
+        // Exact release still works, but incomplete bytes grant no aliases.
+        if space.initializing.contains_key(&reservation.base_va) { return None; }
         let limit = reservation
             .page_count
             .checked_mul(USER_PAGE_SIZE)
             .and_then(|bytes| reservation.base_va.checked_add(bytes))?;
         (end <= limit).then_some(*reservation)
+    }
+
+    pub fn begin_source_initialization(&mut self, pid: usize, reservation: SharedMemoryReservation,
+        bytes: usize) -> Result<(), CapabilityError> {
+        let pid = self.memory_owner_pid(pid);
+        if bytes == 0 || bytes.checked_add(USER_PAGE_SIZE - 1).is_none()
+            || bytes.div_ceil(USER_PAGE_SIZE) != reservation.page_count
+            || !reservation.immutable_source() || reservation.has_page_references()
+            || self.shared_memory_reservation(pid, reservation.base_va, reservation.page_count) != Some(reservation)
+        { return Err(CapabilityError::InvalidArgument); }
+        let space = self.shared_memory.get_mut(&pid).ok_or(CapabilityError::InvalidArgument)?;
+        if space.initializing.contains_key(&reservation.base_va) { return Err(CapabilityError::IllegalOperation); }
+        space.initializing.insert(reservation.base_va, SourceInitialization { bytes, copied: Some(0) });
+        Ok(())
+    }
+
+    pub fn source_initialization(&self, pid: usize, base: usize) -> Option<SourceInitialization> {
+        let pid = self.memory_owner_pid(pid);
+        self.shared_memory.get(&pid)?.initializing.get(&base).copied()
+    }
+
+    /// Mark uncertain before touching backing. Failed appends stay closed.
+    pub fn fail_source_initialization(&mut self, pid: usize, base: usize) -> Result<(), CapabilityError> {
+        let pid = self.memory_owner_pid(pid);
+        self.shared_memory.get_mut(&pid).and_then(|space| space.initializing.get_mut(&base))
+            .ok_or(CapabilityError::InvalidArgument)?.copied = None;
+        Ok(())
+    }
+
+    /// Only after chunk initialization and Frame metadata publication succeed.
+    pub fn commit_source_initialization(&mut self, pid: usize, base: usize, copied: usize)
+        -> Result<(), CapabilityError> {
+        let pid = self.memory_owner_pid(pid);
+        let space = self.shared_memory.get_mut(&pid).ok_or(CapabilityError::InvalidArgument)?;
+        let progress = space.initializing.get_mut(&base).ok_or(CapabilityError::InvalidArgument)?;
+        if copied == 0 || copied > progress.bytes || (copied != progress.bytes && copied % USER_PAGE_SIZE != 0) {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        if copied == progress.bytes { space.initializing.remove(&base); }
+        else { progress.copied = Some(copied); }
+        Ok(())
     }
 
     /// Find any reservation overlapping a complete nonempty byte range.
@@ -399,6 +458,7 @@ impl ProcessManager {
         let heap_limit = self.find_entry_by_pid(pid).unwrap().user_heap_limit_va / USER_PAGE_SIZE;
         let space = self.shared_memory.get_mut(&pid).unwrap();
         assert_eq!(space.active.remove(&reservation.base_va), Some(reservation));
+        space.initializing.remove(&reservation.base_va);
         space
             .slots
             .insert(reservation.start_slot, reservation.page_count);

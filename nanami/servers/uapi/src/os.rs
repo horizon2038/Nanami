@@ -175,6 +175,16 @@ pub const OS_MAP_INITIALIZER_COW_ZERO: Word = 1 << 9;
 /// it is not a CPU-accessible pointer. Self MAPPING_PROTECT(R) can map it later.
 /// No writable mapping/share/view of this source is permitted.
 pub const OS_REQUEST_MEMORY_SOURCE_CREATE: Word = 0x1036;
+/// Native streaming modes for MEMORY_SOURCE_CREATE. BEGIN uses
+/// (STREAM_BEGIN, file bytes, source VA, prefix bytes) -> (identity, accepted).
+/// Append uses (identity, accepted offset, source VA, bytes) with the same reply.
+/// Nonfinal chunks end on a page boundary; the final append zeroes its partial
+/// last page and seals the complete source. Pending/failed fills cannot be
+/// shared or used as private snapshots. Ordinary MAPPING_RELEASE retires them.
+/// Never retry an uncertain append or publish an unsealed fill.
+/// Query (STREAM_BEGIN, 0, 0, 0) -> (STREAM_BEGIN, 1) allocates nothing;
+/// older Alpha versions reject it. Clients must negotiate before beginning.
+pub const OS_MEMORY_SOURCE_STREAM_BEGIN: Word = Word::MAX;
 /// Populate initialized deferred snapshot backing, including a bounded cluster.
 /// (supervised PID, page VA, required R/W/X bit, 0) -> populated/already-present.
 pub const OS_REQUEST_PROCESS_POPULATE_SNAPSHOT: Word = 0x1037;

@@ -10,6 +10,8 @@ pub mod ipc;
 mod mmio;
 mod platform;
 mod page_views;
+mod source_stream;
+pub use source_stream::{request_memory_source_append, request_memory_source_begin, request_memory_source_stream_supported};
 pub use page_views::{request_mapping_release_views, request_process_read_views, request_process_write_views};
 pub mod service;
 mod version;

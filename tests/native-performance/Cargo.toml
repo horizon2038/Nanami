@@ -695,6 +695,10 @@ name = "runtime-page-views"
 path = "runtime-page-views.rs"
 
 [[test]]
+name = "runtime-source-stream"
+path = "runtime-source-stream.rs"
+
+[[test]]
 name = "boot-display"
 path = "boot-display.rs"
 

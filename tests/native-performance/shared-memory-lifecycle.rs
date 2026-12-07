@@ -600,6 +600,9 @@ fn owned_request(bytes: usize, source: usize, copied: usize) -> OsRequestEvent {
     OsRequestEvent { identifier:1,arg0:0,arg1:bytes,arg2:source,arg3:copied }
 }
 
+#[path = "memory-source-stream-tests.rs"]
+mod source_stream_tests;
+
 fn large_arena() -> Alpha {
     let mut a=alpha();let e=a.processes.find_entry_by_pid(1).unwrap();
     a.processes.install_process(1,e.reaper_pid,e.root_slot,e.root_node,e.pcb,

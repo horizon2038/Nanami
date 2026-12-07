@@ -1,6 +1,8 @@
 use super::*;
 use crate::nanami_core::process::{ProcessEntry, SharedMemoryReservation};
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
+#[path = "memory_source_stream.rs"]
+mod source_stream;
 
 struct SharedMapping {
     entry: ProcessEntry,
@@ -416,13 +418,25 @@ impl Alpha {
 
     pub(super) fn handle_memory_source_request(&mut self, request: OsRequestEvent)
         -> Result<(usize, usize), CapabilityError> {
-        if request.arg0 != 0 || request.arg2 == 0 || request.arg3 == 0 {
-            return Err(CapabilityError::InvalidArgument);
+        if request.identifier == 0 {
+            return Err(CapabilityError::PermissionDenied);
         }
         self.processes.find_entry_by_pid(request.identifier)
             .filter(|entry| !entry.exited && !entry.resource_quarantined && !entry.capabilities_sealed)
             .ok_or(CapabilityError::PermissionDenied)?;
-        self.create_shared_memory(request, true)
+        if request.arg0 == nanami_uapi::os::OS_MEMORY_SOURCE_STREAM_BEGIN
+            && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0
+        {
+            return Ok((nanami_uapi::os::OS_MEMORY_SOURCE_STREAM_BEGIN, 1));
+        }
+        if request.arg2 == 0 || request.arg3 == 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        match request.arg0 {
+            0 => self.create_shared_memory(request, true),
+            nanami_uapi::os::OS_MEMORY_SOURCE_STREAM_BEGIN => self.begin_streamed_source(request),
+            _ => self.append_streamed_source(request),
+        }
     }
 
     fn create_shared_memory(&mut self, request: OsRequestEvent, source_only: bool)

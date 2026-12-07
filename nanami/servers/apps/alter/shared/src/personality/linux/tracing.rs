@@ -194,6 +194,10 @@ pub(super) fn trace_critical_action(
 pub(super) fn syscall_arg_count(number: Word) -> usize {
     match number {
         super::SYS_GETRUSAGE => return 2,
+        super::SYS_SCHED_GETSCHEDULER | super::SYS_SCHED_GET_PRIORITY_MAX
+        | super::SYS_SCHED_GET_PRIORITY_MIN => return 1,
+        super::SYS_SCHED_SETPARAM | super::SYS_SCHED_GETPARAM => return 2,
+        super::SYS_SCHED_SETSCHEDULER => return 3,
         SYS_TIMER_CREATE => return 3,
         SYS_TIMER_SETTIME => return 4,
         SYS_TIMER_GETTIME => return 2,
@@ -337,6 +341,12 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         super::SYS_SETFSUID => return b"setfsuid",
         super::SYS_SETFSGID => return b"setfsgid",
         super::SYS_GETPRIORITY => return b"getpriority",
+        super::SYS_SCHED_SETPARAM => return b"sched_setparam",
+        super::SYS_SCHED_GETPARAM => return b"sched_getparam",
+        super::SYS_SCHED_SETSCHEDULER => return b"sched_setscheduler",
+        super::SYS_SCHED_GETSCHEDULER => return b"sched_getscheduler",
+        super::SYS_SCHED_GET_PRIORITY_MAX => return b"sched_get_priority_max",
+        super::SYS_SCHED_GET_PRIORITY_MIN => return b"sched_get_priority_min",
         super::SYS_SETPRIORITY => return b"setpriority",
         super::SYS_WAITID => return b"waitid",
         super::SYS_NAME_TO_HANDLE_AT => return b"name_to_handle_at",

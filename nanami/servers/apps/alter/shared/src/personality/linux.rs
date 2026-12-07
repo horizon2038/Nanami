@@ -147,6 +147,8 @@ use virtual_files::*;
 mod proc_meminfo;
 #[path = "linux/resource_usage.rs"]
 mod resource_usage;
+#[path = "linux/scheduler.rs"]
+mod scheduler;
 
 #[path = "linux/proc_net.rs"]
 mod proc_net;
@@ -1080,6 +1082,9 @@ pub fn dispatch_syscall(
         SYS_PIDFD_OPEN => pidfd::open(runtime, native_pid, context.args[0], context.args[1]),
         SYS_PIDFD_SEND_SIGNAL => pidfd::send_signal(runtime, native_pid, context.args),
         SYS_GETPRIORITY | SYS_SETPRIORITY => priority::dispatch(runtime, native_pid, context),
+        SYS_SCHED_SETPARAM | SYS_SCHED_GETPARAM | SYS_SCHED_SETSCHEDULER
+        | SYS_SCHED_GETSCHEDULER | SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN =>
+            scheduler::dispatch(runtime, native_pid, context),
         SYS_NAME_TO_HANDLE_AT => {
             let flags = context.args[4];
             if flags & !(LINUX_AT_EMPTY_PATH | 0x400) != 0 { Err(EINVAL) }

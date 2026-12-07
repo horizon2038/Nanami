@@ -73,6 +73,9 @@ use delivery as signals_runtime;
 mod futex {
     pub(super) fn pump(_: &mut super::Runtime) {}
 }
+mod posix_timers {
+    pub fn refresh_pending(_: &mut super::Runtime, _: usize) {}
+}
 mod threads {
     pub(super) fn exit_peers(_: &mut super::Runtime, _: usize, _: usize) {}
 }

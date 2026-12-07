@@ -19,6 +19,7 @@ use super::{
 use super::{
     SYS_CLOCK_GETRES, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT,
     SYS_EPOLL_WAIT, SYS_EVENTFD, SYS_EVENTFD2,
+    SYS_TIMER_CREATE, SYS_TIMER_SETTIME, SYS_TIMER_GETTIME, SYS_TIMER_GETOVERRUN, SYS_TIMER_DELETE,
 };
 
 pub(super) fn trace_syscall_action(
@@ -192,6 +193,10 @@ pub(super) fn trace_critical_action(
 
 pub(super) fn syscall_arg_count(number: Word) -> usize {
     match number {
+        SYS_TIMER_CREATE => return 3,
+        SYS_TIMER_SETTIME => return 4,
+        SYS_TIMER_GETTIME => return 2,
+        SYS_TIMER_GETOVERRUN | SYS_TIMER_DELETE => return 1,
         super::SYS_INOTIFY_INIT => return 0,
         super::SYS_INOTIFY_INIT1 | super::SYS_SETFSUID | super::SYS_SETFSGID => return 1,
         super::SYS_INOTIFY_RM_WATCH
@@ -311,6 +316,11 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
 
 pub(super) fn syscall_name(number: Word) -> &'static [u8] {
     match number {
+        SYS_TIMER_CREATE => return b"timer_create",
+        SYS_TIMER_SETTIME => return b"timer_settime",
+        SYS_TIMER_GETTIME => return b"timer_gettime",
+        SYS_TIMER_GETOVERRUN => return b"timer_getoverrun",
+        SYS_TIMER_DELETE => return b"timer_delete",
         super::SYS_CLOSE_RANGE => return b"close_range",
         super::SYS_INOTIFY_INIT => return b"inotify_init",
         super::SYS_INOTIFY_INIT1 => return b"inotify_init1",

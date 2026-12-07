@@ -87,6 +87,7 @@ fn queue_to(runtime: &mut Runtime, pid: Word, info: Info, group: bool) -> Result
                 .wait_mask
                 .is_none_or(|mask| mask & signals::bit(signal) == 0));
     let accepted = if ignored {
+        state.posix_timers.borrow_mut().complete(info);
         true
     } else if group {
         state.enqueue_group(info)
@@ -294,6 +295,7 @@ pub fn deliver(
     registers: &mut HardwareContext,
     interrupted: Option<LinuxSyscallContext>,
 ) -> Delivery {
+    super::posix_timers::refresh_pending(runtime, pid);
     // Linux defers ordinary handlers while vfork waits for exec/exit. The child
     // release will wake the parent; SIGKILL must still be able to terminate it.
     if interrupted.is_some_and(super::vfork_wait::is_vfork_wait)
@@ -341,6 +343,10 @@ pub fn deliver(
         };
         let signal = info.signal();
         let action = state.action(signal);
+        if info.timer_id().is_some() {
+            let _ = arm_clock_timer(runtime);
+        }
+        let state = runtime.managed_process_mut(pid).unwrap().signals_mut();
         if signal == signals::SIGKILL {
             state.exit_signal = signal;
             return Delivery::Terminate(signal);

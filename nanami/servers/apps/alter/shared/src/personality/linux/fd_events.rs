@@ -204,12 +204,16 @@ pub(super) fn read(
         return Err(EBADF);
     };
     let mask = object.mask;
+    super::posix_timers::refresh_pending(runtime, pid);
     let mut copied = 0;
     while copied + RECORD_BYTES <= bytes {
         let state = runtime.managed_process_mut(pid).ok_or(ESRCH)?.signals_mut();
         let Some((info, group)) = state.take_matching_record(mask) else {
             break;
         };
+        if info.timer_id().is_some() {
+            let _ = arm_clock_timer(runtime);
+        }
         let record = signal_record(info);
         // Keep the initialized record owned through synchronous copyout so
         // eligible guest buffers can reuse the existing writable lease.
@@ -224,6 +228,9 @@ pub(super) fn read(
                 .ok_or(ESRCH)?
                 .signals_mut()
                 .restore_pending(info, group);
+            if info.timer_id().is_some() {
+                let _ = arm_clock_timer(runtime);
+            }
             if copied == 0 {
                 return Err(errno);
             }
@@ -247,7 +254,12 @@ pub(super) fn signal_record(info: signals::Info) -> [u8; 128] {
     if code == 0 || code == -1 || code == -6 || info.signal() == signals::SIGCHLD {
         output[12..20].copy_from_slice(&info.bytes[16..24]); // pid, uid
     }
-    if code == -1 {
+    if code == -2 {
+        output[24..28].copy_from_slice(&info.bytes[16..20]); // timer ID
+        output[32..36].copy_from_slice(&info.bytes[20..24]); // overrun
+        output[44..48].copy_from_slice(&info.bytes[24..28]); // integer sigval
+        output[48..56].copy_from_slice(&info.bytes[24..32]); // pointer sigval
+    } else if code == -1 {
         output[44..48].copy_from_slice(&info.bytes[24..28]); // integer sigval
         output[48..56].copy_from_slice(&info.bytes[24..32]); // pointer sigval
     } else if info.signal() == signals::SIGCHLD {

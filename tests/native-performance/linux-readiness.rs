@@ -392,8 +392,25 @@ type ManagedProcess = Process;
 mod mappings;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/signals.rs"]
 pub mod signal_state;
+mod posix_timers {
+    pub fn refresh_pending(_: &mut super::Runtime, _: usize) {}
+}
 mod common {
     pub use crate::signal_state as signals;
+}
+
+#[test]
+fn signalfd_encodes_posix_timer_id_overrun_and_full_width_sigval() {
+    let mut info = signal_state::Info::new(32, -2, 0);
+    info.bytes[16..20].copy_from_slice(&17i32.to_le_bytes());
+    info.bytes[20..24].copy_from_slice(&19i32.to_le_bytes());
+    info.bytes[24..32].copy_from_slice(&0x1234567887654321u64.to_le_bytes());
+    let record = fd_events::signal_record(info);
+    assert_eq!(&record[24..28], &17u32.to_le_bytes());
+    assert_eq!(&record[32..36], &19u32.to_le_bytes());
+    assert_eq!(&record[44..48], &0x87654321u32.to_le_bytes());
+    assert_eq!(&record[48..56], &0x1234567887654321u64.to_le_bytes());
+    assert_eq!(&record[12..20], &[0; 8]);
 }
 impl Process {
     fn signals(&self) -> Option<&signal_state::Signals> {

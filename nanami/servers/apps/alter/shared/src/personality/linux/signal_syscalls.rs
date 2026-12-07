@@ -48,6 +48,9 @@ pub(super) fn sys_rt_sigaction(
         {
             state.discard(signal);
         }
+        if !state.posix_timers.borrow().entries.is_empty() {
+            arm_clock_timer(runtime)?;
+        }
     }
     Ok(0)
 }
@@ -107,16 +110,23 @@ pub(super) fn sys_rt_sigpending(
 }
 
 pub(super) fn consume_wait(runtime: &mut Runtime, pid: Word, pointer: Word) -> Option<isize> {
+    super::posix_timers::refresh_pending(runtime, pid);
     let state = runtime.managed_process_mut(pid)?.signals_mut();
     let mask = state.wait_mask?;
     let (info, group) = state.take_matching_record(mask)?;
     state.wait_mask = None;
+    if info.timer_id().is_some() {
+        let _ = arm_clock_timer(runtime);
+    }
     if pointer != 0 {
         if super::copyout_from(runtime, pid, pointer, info.bytes.as_ptr() as Word, 128).is_err() {
             runtime
                 .managed_process_mut(pid)?
                 .signals_mut()
                 .restore_pending(info, group);
+            if info.timer_id().is_some() {
+                let _ = arm_clock_timer(runtime);
+            }
             return Some(-(EFAULT as isize));
         }
     }

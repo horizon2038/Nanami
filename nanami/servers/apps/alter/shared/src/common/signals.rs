@@ -1,9 +1,11 @@
 //! Linux signal state. Runtime owns the lazy allocation; PCB metadata copies do not.
-use alloc::rc::Rc;
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 #[cfg(test)]
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+#[path = "posix_timers.rs"]
+pub mod posix_timers;
 
 pub const NSIG: usize = 64;
 pub const SIGKILL: usize = 9;
@@ -83,6 +85,13 @@ pub struct Info {
 }
 
 impl Info {
+    pub fn timer_id(self) -> Option<i32> {
+        if i32::from_le_bytes(self.bytes[8..12].try_into().unwrap()) != -2 {
+            return None;
+        }
+        Some(i32::from_le_bytes(self.bytes[16..20].try_into().unwrap()))
+    }
+
     pub fn new(signal: usize, code: i32, sender: usize) -> Self {
         let mut info = Self { bytes: [0; 128] };
         info.bytes[..4].copy_from_slice(&(signal as u32).to_le_bytes());
@@ -121,7 +130,10 @@ pub struct Pending {
 impl Pending {
     #[cfg(test)]
     pub fn record_addresses(&self) -> Vec<(Info, usize)> {
-        self.records.iter().map(|info| (*info, info as *const Info as usize)).collect()
+        self.records
+            .iter()
+            .map(|info| (*info, info as *const Info as usize))
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -132,7 +144,7 @@ impl Pending {
         self.records.is_empty()
     }
 
-    fn retain(&mut self, keep: impl Fn(&Info) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&Info) -> bool) {
         let mut mask = 0;
         self.records.retain(|info| {
             if keep(info) {
@@ -147,11 +159,12 @@ impl Pending {
 
     fn enqueue(&mut self, info: Info) -> bool {
         let signal = info.signal();
-        if signal < 32 && self.mask & bit(signal) != 0 {
+        if signal < 32 && self.mask & bit(signal) != 0 && info.timer_id().is_none() {
             return true;
         }
-        // Standard signals retain their finite headroom above the realtime cap.
-        if signal >= 32 && self.len() >= PENDING_LIMIT {
+        // Standard signals retain headroom above the realtime cap. Timers are
+        // bounded separately by one pending notification per created timer.
+        if signal >= 32 && self.len() >= PENDING_LIMIT && info.timer_id().is_none() {
             return false;
         }
         self.records.push_back(info);
@@ -165,12 +178,19 @@ impl Pending {
     }
 
     fn take_signal(&mut self, signal: usize) -> Option<Info> {
-        let index = self.records.iter().position(|info| info.signal() == signal)?;
+        let index = self
+            .records
+            .iter()
+            .position(|info| info.signal() == signal)?;
         let info = self.records.remove(index)?;
         // The removed record was the first match. Earlier records cannot be
         // duplicates; any next match is now at index or later in logical order.
         // Realtime/restored duplicates retain membership until the last one.
-        if !self.records.range(index..).any(|info| info.signal() == signal) {
+        if !self
+            .records
+            .range(index..)
+            .any(|info| info.signal() == signal)
+        {
             self.mask &= !bit(signal);
         }
         Some(info)
@@ -194,6 +214,7 @@ pub struct Signals {
     pub exit_signal: usize,
     pub trampoline: usize,
     pub timer: Rc<Cell<Timer>>,
+    pub posix_timers: Rc<RefCell<posix_timers::Timers>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -219,6 +240,7 @@ impl Signals {
             exit_signal: 0,
             trampoline: 0,
             timer: Rc::new(Cell::new(Timer::default())),
+            posix_timers: Rc::new(RefCell::new(posix_timers::Timers::default())),
         }
     }
 
@@ -233,6 +255,11 @@ impl Signals {
     }
 
     pub fn exec(&mut self) {
+        self.pending.retain(|info| info.timer_id().is_none());
+        self.group_pending
+            .borrow_mut()
+            .retain(|info| info.timer_id().is_none());
+        self.posix_timers = Rc::new(RefCell::new(posix_timers::Timers::default()));
         self.clear_caught_handlers();
         self.altstack = AltStack::DISABLED;
         self.suspend_mask = None;
@@ -260,10 +287,20 @@ impl Signals {
     }
 
     pub fn discard(&mut self, signal: usize) {
-        self.pending.retain(|info| info.signal() != signal);
-        self.group_pending
-            .borrow_mut()
-            .retain(|info| info.signal() != signal);
+        self.discard_matching(|info| info.signal() == signal);
+    }
+
+    fn discard_matching(&mut self, remove: impl Fn(&Info) -> bool) {
+        let mut timers = self.posix_timers.borrow_mut();
+        let mut keep = |info: &Info| {
+            if remove(info) {
+                timers.complete(*info);
+                return false;
+            }
+            true
+        };
+        self.pending.retain(&mut keep);
+        self.group_pending.borrow_mut().retain(keep);
     }
 
     pub fn action(&self, signal: usize) -> Action {
@@ -283,15 +320,13 @@ impl Signals {
         if thread {
             child.group_pending = self.group_pending.clone();
             child.timer = self.timer.clone();
+            child.posix_timers = self.posix_timers.clone();
         }
         child
     }
 
     pub fn discard_stops(&mut self) {
-        self.pending.retain(|info| !stop_signal(info.signal()));
-        self.group_pending
-            .borrow_mut()
-            .retain(|info| !stop_signal(info.signal()));
+        self.discard_matching(|info| stop_signal(info.signal()));
     }
 
     pub fn enqueue_group(&mut self, info: Info) -> bool {
@@ -313,6 +348,7 @@ impl Signals {
     }
 
     pub fn restore_pending(&mut self, info: Info, group: bool) {
+        self.posix_timers.borrow_mut().restore(info);
         if group {
             self.group_pending.borrow_mut().restore(info);
         } else {
@@ -326,11 +362,15 @@ impl Signals {
             return None;
         }
         let signal = eligible.trailing_zeros() as usize + 1;
-        if self.pending.mask & bit(signal) != 0 {
+        let (info, group) = if self.pending.mask & bit(signal) != 0 {
             self.pending.take_signal(signal).map(|info| (info, false))
         } else {
-            self.group_pending.borrow_mut().take_signal(signal).map(|info| (info, true))
-        }
+            self.group_pending
+                .borrow_mut()
+                .take_signal(signal)
+                .map(|info| (info, true))
+        }?;
+        Some((self.posix_timers.borrow_mut().complete(info), group))
     }
 
     pub fn next(&mut self) -> Option<Info> {

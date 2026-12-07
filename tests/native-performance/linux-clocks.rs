@@ -78,6 +78,10 @@ mod signal_timers {
     }
     pub fn expire(_: &mut super::Runtime) {}
 }
+mod posix_timers {
+    pub fn next_deadline(_: &super::Runtime) -> Option<usize> { None }
+    pub fn expire(_: &mut super::Runtime) {}
+}
 mod futex {
     pub fn next_deadline(_: &super::Runtime) -> Option<usize> {
         None

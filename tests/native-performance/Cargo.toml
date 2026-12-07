@@ -461,6 +461,10 @@ name = "linux-clocks"
 path = "linux-clocks.rs"
 
 [[test]]
+name = "linux-posix-timers"
+path = "linux-posix-timers.rs"
+
+[[test]]
 name = "linux-network"
 path = "linux-network.rs"
 

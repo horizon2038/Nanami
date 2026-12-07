@@ -78,6 +78,18 @@ are retired one at a time during rollback and normal reap: a failed later free
 keeps only the unreleased suffix, rather than leaving already freed RAM owned.
 Shared-VM child cleanup remains PID-local and cannot free its live owner's VM.
 
+## Metadata pool reclamation
+
+Metadata refills first reserve untouched RAM. If only cached Frames remain,
+Alpha may reserve a whole unused 2--8 MiB Frame pool through the physical
+allocator, revoke its owning Generic, invalidate both Frame identity hints and
+reuse the reset Generic for metadata. A single live page or temporary cache
+alias prevents retirement. Alias pins are retained across failed mapping or
+unmapping attempts; A9N's Frame revoke does not itself remove PTEs.
+Bootstrap pools and active private-large records are excluded. Failed revokes
+quarantine the complete reservation and block stale Frame lookup and physical
+free; no Kernel policy or new capability call is involved.
+
 ## Page-table lifetime
 
 `page_tables.rs` tracks every dynamically created table by its address-space

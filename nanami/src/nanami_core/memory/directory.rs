@@ -23,6 +23,22 @@ impl Slot {
     pub fn descriptor(self) -> CapabilityDescriptor {
         make_child_slot_descriptor(self.node, DIRECTORY_RADIX, self.index)
     }
+
+    // Only descriptors issued by this directory have DIRECTORY_RADIX as the
+    // final component. Keep the real Generic owner when retiring a Frame pool.
+    pub(super) fn from_descriptor(descriptor: CapabilityDescriptor) -> Option<Self> {
+        let depth = crate::nanami_utils::descriptor::descriptor_depth(descriptor);
+        if depth <= DIRECTORY_RADIX + nun::BYTE_BITS || depth > nun::WORD_BITS {
+            return None;
+        }
+        let shift = nun::WORD_BITS - depth;
+        let index = (descriptor >> shift) & (DIRECTORY_SLOTS - 1);
+        let payload = descriptor & (usize::MAX >> nun::BYTE_BITS)
+            & !((DIRECTORY_SLOTS - 1) << shift);
+        let node = payload | ((depth - DIRECTORY_RADIX - nun::BYTE_BITS)
+            << (nun::WORD_BITS - nun::BYTE_BITS));
+        Some(Self { node, index })
+    }
 }
 
 pub(super) struct CapabilityDirectory {
@@ -32,6 +48,19 @@ pub(super) struct CapabilityDirectory {
 }
 
 impl CapabilityDirectory {
+    pub(super) fn containing_leaf(&self, descriptor: CapabilityDescriptor) -> Option<CapabilityDescriptor> {
+        let depth = crate::nanami_utils::descriptor::descriptor_depth(self.spine[0])
+            + DIRECTORY_LEVELS * DIRECTORY_RADIX;
+        if !self.contains_descriptor(descriptor)
+            || crate::nanami_utils::descriptor::descriptor_depth(descriptor) <= depth
+        {
+            return None;
+        }
+        let payload = descriptor & (usize::MAX >> nun::BYTE_BITS)
+            & (usize::MAX << (nun::WORD_BITS - depth));
+        Some(payload | ((depth - nun::BYTE_BITS) << (nun::WORD_BITS - nun::BYTE_BITS)))
+    }
+
     pub(super) fn contains_descriptor(&self, descriptor: CapabilityDescriptor) -> bool {
         crate::nanami_utils::descriptor::is_within_node_namespace(descriptor, self.spine[0])
     }
@@ -78,18 +107,24 @@ impl CapabilityDirectory {
 pub(super) struct NodePool {
     descriptor: CapabilityDescriptor,
     consumed: usize,
+    capacity: usize,
 }
 
 impl NodePool {
     pub fn new(descriptor: CapabilityDescriptor) -> Self {
+        Self::from_range(descriptor, 1 << FRAME_LEAF_POOL_RADIX)
+    }
+
+    pub(super) fn from_range(descriptor: CapabilityDescriptor, bytes: usize) -> Self {
         Self {
             descriptor,
             consumed: 0,
+            capacity: bytes,
         }
     }
 
     pub fn remaining(&self) -> usize {
-        (1 << FRAME_LEAF_POOL_RADIX) - self.consumed
+        self.capacity - self.consumed
     }
 
     pub fn create_node(&mut self, radix: usize, slot: Slot) -> Result<(), CapabilityError> {
@@ -104,13 +139,13 @@ impl NodePool {
     pub fn can_allocate(&self, bytes: usize, reserve: usize) -> bool {
         self.allocation_end(bytes)
             .and_then(|end| end.checked_add(reserve))
-            .is_some_and(|end| end <= 1 << FRAME_LEAF_POOL_RADIX)
+            .is_some_and(|end| end <= self.capacity)
     }
 
     fn allocation_end(&self, bytes: usize) -> Option<usize> {
         checked_align_up(self.consumed, bytes)
             .and_then(|start| start.checked_add(bytes))
-            .filter(|end| *end <= 1 << FRAME_LEAF_POOL_RADIX)
+            .filter(|end| *end <= self.capacity)
     }
 
     fn convert(

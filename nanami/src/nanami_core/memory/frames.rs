@@ -20,6 +20,8 @@ pub(super) struct FrameRange {
     node: Option<CapabilityDescriptor>,
     ready: bool,
     failed: bool,
+    quarantined: bool,
+    device: bool,
 }
 
 impl FrameRange {
@@ -29,7 +31,9 @@ impl FrameRange {
         (self.contains(page)).then(|| self.node
             .map(|node| make_child_slot_descriptor(node, self.radix, page - self.base_page))).flatten()
     }
-    pub(super) fn private_quarantined(self) -> bool { self.failed && self.source == 0 }
+    pub(super) fn physical_quarantined(self) -> bool {
+        self.quarantined || (self.failed && self.source == 0)
+    }
     pub(super) fn contains_descriptor(self, frame: CapabilityDescriptor) -> bool {
         self.node.is_some_and(|node| {
             crate::nanami_utils::descriptor::is_within_node_namespace(frame, node)
@@ -49,24 +53,68 @@ impl FrameRange {
 }
 
 impl MemoryManager {
+    // A Frame capability cache is not RAM ownership. Once the buddy allocator
+    // can reserve the ENTIRE range, no live allocation/alias may retain it.
+    // Revoke the owning Generic before retyping; never touch bootstrap pools,
+    // private-huge records, a partly busy range, or a failed conversion.
+    pub(crate) fn reclaim_frame_pool_for_metadata(&mut self) -> Result<(), CapabilityError> {
+        let mut selected = None;
+        for (&first, range) in &self.physical_frames {
+            if !range.ready || range.failed || range.device || range.source == 0
+                || range.page_count < (1 << (PROCESS_ARENA_RADIX - PAGE_BITS))
+                || range.node.is_none_or(|node| self.private_large.contains_node(node))
+                || range.node.is_some_and(|node| self.pool_has_temporary_aliases(node))
+            {
+                continue;
+            }
+            let owner = directory::Slot::from_descriptor(range.source)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            let address = first.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+            let bytes = range.page_count.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+            let allocator = self.physical_allocator.as_mut().ok_or(CapabilityError::InvalidArgument)?;
+            if allocator.allocate_at(address, bytes, false).is_ok() {
+                selected = Some((first, *range, owner, bytes));
+                break;
+            }
+        }
+        let (first, mut range, owner, bytes) = selected.ok_or(CapabilityError::InvalidArgument)?;
+        // Clear both identity hints even on an ambiguous/partial revoke error.
+        self.ready_frame_range.set(None);
+        self.ready_frame_range_other.set(None);
+        if let Err(error) = arch::node::revoke(owner.node, owner.index as Word) {
+            range.ready = false;
+            range.failed = true;
+            range.quarantined = true;
+            self.physical_frames.insert(first, range);
+            // Keep the complete physical reservation quarantined: a failed
+            // revoke must not expose stale Frame identities or recycled RAM.
+            return Err(error);
+        }
+        self.physical_frames.remove(&first);
+        self.node_pool = NodePool::from_range(range.source, bytes);
+        crate::info!("memory: free Frame pool retyped for metadata paddr={:#x} bytes={}",
+            first * PAGE_SIZE, bytes);
+        Ok(())
+    }
+
     pub(super) fn record_private_large_range(&mut self, first: usize,
         source: CapabilityDescriptor, node: Option<CapabilityDescriptor>, ready: bool, failed: bool) {
         self.ready_frame_range.set(None);
         self.ready_frame_range_other.set(None);
         self.physical_frames.insert(first, FrameRange { base_page: first, page_count: 512,
-            radix: 9, source, node, ready, failed });
+            radix: 9, source, node, ready, failed, quarantined: false, device: false });
     }
     pub(super) fn record_bootstrap_prefix(&mut self, address: usize, pages: usize,
         source: CapabilityDescriptor, node: CapabilityDescriptor, radix: usize) {
         self.bootstrap_prefix_frames = Some(FrameRange { base_page: address >> PAGE_BITS,
-            page_count: pages, radix, source, node: Some(node), ready: true, failed: false });
+            page_count: pages, radix, source, node: Some(node), ready: true, failed: false, quarantined: false, device: false });
     }
     pub(super) fn record_bootstrap_frame_range(
         &mut self, address: usize, pages: usize, source: CapabilityDescriptor,
         node: CapabilityDescriptor, radix: usize,
     ) {
         self.bootstrap_frames = Some(FrameRange { base_page: address >> PAGE_BITS,
-            page_count: pages, radix, source, node: Some(node), ready: true, failed: false });
+            page_count: pages, radix, source, node: Some(node), ready: true, failed: false, quarantined: false, device: false });
     }
 
     pub(super) fn bootstrap_frame_node(&self, address: usize, pages: usize)
@@ -108,8 +156,8 @@ impl MemoryManager {
             .map(|(_, range)| *range)
             .filter(|range| range.contains(page));
         // Pending/failed conversions can change or remain quarantined. Only
-        // Ready records have permanent node/Frame identity and may bypass the
-        // index on later lookups. Misses do not evict a useful completed range.
+        // Ready records have stable node/Frame identity until whole-range
+        // retirement invalidates both hints. Misses do not evict a useful range.
         if let Some(range) = range.filter(|range| range.ready && !range.failed) {
             self.ready_frame_range_other.set(recent);
             self.ready_frame_range.set(Some(range));
@@ -188,6 +236,8 @@ impl MemoryManager {
             node: Some(node),
             ready: true,
             failed: false,
+            quarantined: false,
+            device: false,
         });
         Ok(())
     }
@@ -338,6 +388,8 @@ impl MemoryManager {
             node: None,
             ready: false,
             failed: false,
+            quarantined: false,
+            device: self.initial_generics[index].is_device(),
         };
         self.physical_frames.insert(range.base_page, range);
         self.complete_frame_range(range)?;

@@ -498,9 +498,9 @@ impl MemoryManager {
         let end_page = ((end - 1) >> PAGE_BITS) + 1;
         // A failed node/source preparation may have only a sentinel, without
         // a private-large record. Check interior chunks of a larger owner too.
-        if self.frame_range(first).is_some_and(|range| range.private_quarantined())
+        if self.frame_range(first).is_some_and(|range| range.physical_quarantined())
             || self.physical_frames.range(first..end_page)
-                .any(|(_, range)| range.private_quarantined())
+                .any(|(_, range)| range.physical_quarantined())
         {
             return Err(CapabilityError::IllegalOperation);
         }

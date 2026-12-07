@@ -17,6 +17,8 @@ ALTER_IMAGE_NAME_MAX = 24
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
+parser.add_argument("--memory-mib", type=int, default=4096,
+                    help="guest RAM size for memory-pressure fixtures")
 parser.add_argument("--timeout", type=float, default=120, help="guest milestone timeout in seconds")
 parser.add_argument("--pcap", action="store_true", help="capture the test NIC for TCP diagnosis")
 parser.add_argument("--reorder-download", action="store_true", help="reorder one incoming segment per benchmark download")
@@ -52,6 +54,8 @@ parser.add_argument("--ui-stress", action="store_true", help="exercise scrollbac
 args = parser.parse_args()
 if args.timeout <= 0:
     parser.error("--timeout must be positive")
+if args.memory_mib < 256:
+    parser.error("--memory-mib must be at least 256")
 if args.pcap and not (args.network or args.internet):
     parser.error("--pcap requires --network or --internet")
 if args.reorder_download and not args.internet:
@@ -116,7 +120,7 @@ serial = logs / "serial.log"
 print(f"Test logs: {logs}", flush=True)
 command = [
     "qemu-system-x86_64", "-machine", "hpet=on", "-cpu", "max", "-smp", str(args.smp),
-    "-m", "4G", "-display", "none", "-serial", f"file:{serial}",
+    "-m", str(args.memory_mib), "-display", "none", "-serial", f"file:{serial}",
     "-monitor", "stdio",
     *(["-netdev", "user,id=net0" + ("" if args.internet else ",restrict=on"), "-device",
        "virtio-net,netdev=net0,addr=5,disable-legacy=off,disable-modern=on"]

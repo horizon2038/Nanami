@@ -456,6 +456,7 @@ impl Alpha {
                     #[cfg(not(test))]
                     super::memory_init::record_mapping(false, false);
                     self.processes.alpha_vm_space_mut().forget_frame(temp_va);
+                    self.memory.release_temporary_pool_alias(old_frame);
                 }
                 Err(CapabilityError::IllegalOperation) => {
                     self.processes.alpha_vm_space_mut().forget_frame(temp_va);
@@ -464,6 +465,7 @@ impl Alpha {
             }
         }
         let vm = self.processes.alpha_vm_space_mut();
+        self.memory.retain_temporary_pool_alias(frame)?;
         self.memory.map_frame_strict(alpha_as, frame, temp_va, vm)?;
         #[cfg(not(test))]
         super::memory_init::record_mapping(false, true);
@@ -491,6 +493,7 @@ impl Alpha {
     ) -> Result<(), CapabilityError> {
         let alpha_as = self.processes.alpha_entry().address_space;
         arch::address_space::unmap(alpha_as, frame, virtual_address)?;
+        self.memory.release_temporary_pool_alias(frame);
         #[cfg(not(test))]
         super::memory_init::record_mapping(false, false);
         self.processes

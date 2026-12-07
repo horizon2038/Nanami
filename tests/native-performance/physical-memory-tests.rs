@@ -58,6 +58,10 @@ mod production {
     pub fn pool_frame(memory: &memory::MemoryManager, frame: usize) -> bool {
         memory.is_pool_frame_descriptor(frame)
     }
+
+    pub fn reclaim_metadata(memory: &mut memory::MemoryManager) -> Result<(), crate::CapabilityError> {
+        memory.reclaim_frame_pool_for_metadata()
+    }
 }
 use descriptor::{make_child_slot_descriptor, make_root_slot_descriptor};
 use memory::MemoryManager;
@@ -1557,6 +1561,113 @@ fn process_arenas_grow_past_bootstrap_pool_and_reuse_root_slots() {
         assert_eq!(memory.ensure_process_arena(slot).unwrap(), descriptor);
     }
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, after);
+}
+
+#[test]
+fn process_metadata_can_reuse_free_ram_after_frame_pool_pressure() {
+    for bits in [21, 22, 23] {
+        let (mut memory, _) = boot(28, true);
+        let mut allocations = Vec::new();
+        while memory.physical_memory_info().unwrap().free_pages > 8192 {
+            let first = memory.allocate_physical_any(1 << bits).unwrap();
+            memory.ensure_alpha_frames_for_allocation(first, 1 << (bits - 12)).unwrap();
+            allocations.push(first);
+        }
+        assert!(allocations.len() > 64);
+        for first in allocations {
+            memory.free_physical(first * 4096, 1 << bits).unwrap();
+        }
+        for slot in 200..300 {
+            let free = memory.physical_memory_info().unwrap().free_pages;
+            assert!(free > 32768);
+            assert!(memory.ensure_process_arena(slot).is_ok(),
+                "arena {slot} failed with {free} free physical pages after Frame reuse");
+        }
+    }
+}
+
+#[test]
+fn frame_pool_retyping_requires_whole_range_ownership_and_clears_both_identity_hints() {
+    let (mut memory, _) = boot(28, true);
+    let first = memory.allocate_physical_any(1 << 23).unwrap();
+    memory.ensure_alpha_frames_for_allocation(first, 2048).unwrap();
+    let frame = memory.physical_frame_descriptor_from_index(first).unwrap();
+    let events = FAKE.with_borrow(|fake| fake.heap_events.len());
+    assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
+    assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), events);
+    // Even a single still-owned page forbids retiring the whole pool.
+    memory.free_physical((first + 1) * 4096, (1 << 23) - 4096).unwrap();
+    assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), Some(frame));
+    memory.free_physical(first * 4096, 4096).unwrap();
+    let other = memory.allocate_physical_any(1 << 23).unwrap();
+    assert_eq!(other, first);
+    // Give both ready-range hints an identity, but retain ownership of the peer.
+    let peer = memory.allocate_physical_any(1 << 23).unwrap();
+    memory.ensure_alpha_frames_for_allocation(peer, 2048).unwrap();
+    let peer_frame = memory.physical_frame_descriptor_from_index(peer).unwrap();
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), Some(frame));
+    memory.free_physical(first * 4096, 1 << 23).unwrap();
+    production::reclaim_metadata(&mut memory).unwrap();
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), None);
+    assert_eq!(memory.physical_frame_descriptor_from_index(peer), Some(peer_frame));
+    assert!(memory.allocate_physical_at(first * 4096, 4096, false).is_err());
+    assert!(memory.ensure_alpha_frame_at_physical_index(first).is_err());
+    // A cached Frame source is now a real arena, not merely counted as free.
+    assert!(memory.ensure_process_arena(200).is_ok());
+}
+
+#[test]
+fn failed_frame_pool_revoke_quarantines_ram_and_never_returns_stale_frames() {
+    for after in [false, true] {
+        let (mut memory, _) = boot(28, true);
+        let first = memory.allocate_physical_any(1 << 23).unwrap();
+        memory.ensure_alpha_frames_for_allocation(first, 2048).unwrap();
+        memory.physical_frame_descriptor_from_index(first).unwrap();
+        memory.free_physical(first * 4096, 1 << 23).unwrap();
+        let free = memory.physical_memory_info().unwrap().free_pages;
+        FAKE.with_borrow_mut(|fake| {
+            fake.fail_revoke = !after;
+            fake.fail_revoke_after = after;
+        });
+        assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::IllegalOperation));
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free - 2048);
+        assert_eq!(memory.physical_frame_descriptor_from_index(first), None);
+        assert!(memory.ensure_alpha_frame_at_physical_index(first).is_err());
+        assert!(memory.allocate_physical_at(first * 4096, 4096, false).is_err());
+        assert!(memory.free_physical(first * 4096, 1 << 23).is_err());
+    }
+}
+
+#[test]
+fn temporary_aliases_pin_free_pools_until_every_confirmed_unmap() {
+    let (mut memory, _) = boot(28, true);
+    let first = memory.allocate_physical_any(1 << 23).unwrap();
+    memory.ensure_alpha_frames_for_allocation(first, 2048).unwrap();
+    let frame = memory.physical_frame_descriptor_from_index(first).unwrap();
+    memory.retain_temporary_pool_alias(frame).unwrap();
+    memory.retain_temporary_pool_alias(frame).unwrap();
+    memory.free_physical(first * 4096, 1 << 23).unwrap();
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    for _ in 0..2 {
+        assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+        assert_eq!(memory.physical_frame_descriptor_from_index(first), Some(frame));
+        memory.release_temporary_pool_alias(frame);
+    }
+    production::reclaim_metadata(&mut memory).unwrap();
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), None);
+}
+
+#[test]
+fn device_frame_pools_are_not_retyped_even_when_firmware_descriptions_overlap_free_ram() {
+    let (mut memory, _) = boot(28, true);
+    let address = 0x200000000;
+    let frame = map(&mut memory, address, true);
+    let events = FAKE.with_borrow(|fake| fake.heap_events.len());
+    assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
+    assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), events);
+    assert_eq!(memory.physical_frame_descriptor_from_index(address / 4096), Some(frame));
 }
 
 #[test]

@@ -65,9 +65,10 @@ pub struct MemoryManager {
     bootstrap_prefix_frames: Option<FrameRange>,
     bootstrap_large_heap: Option<bootstrap_heap::BootstrapHeapFrames>,
     physical_frames: BTreeMap<usize, FrameRange>,
+    temporary_pool_aliases: Vec<(CapabilityDescriptor, usize)>,
     private_large: private_large::PrivateLarge,
-    // Completed pool ranges are permanent. Cache identity/descriptor metadata,
-    // never RAM contents, allocation ownership or process mapping authority.
+    // Cache Frame identity, not contents, ownership or mapping authority.
+    // Whole-range retirement for metadata invalidates both hints before revoke.
     ready_frame_range: core::cell::Cell<Option<FrameRange>>,
     ready_frame_range_other: core::cell::Cell<Option<FrameRange>>,
     #[cfg(test)]
@@ -192,6 +193,7 @@ impl MemoryManager {
             bootstrap_prefix_frames: None,
             bootstrap_large_heap: None,
             physical_frames: BTreeMap::new(),
+            temporary_pool_aliases: Vec::new(),
             private_large: private_large::PrivateLarge::new(environment.capabilities.address_space),
             ready_frame_range: core::cell::Cell::new(None),
             ready_frame_range_other: core::cell::Cell::new(None),
@@ -344,6 +346,35 @@ impl MemoryManager {
                 .bootstrap_frames
                 .is_some_and(|range| range.contains_descriptor(frame))
             || self.bootstrap_prefix_frames.is_some_and(|range| range.contains_descriptor(frame))
+    }
+
+    // A9N does not remove PTEs when a Frame cap is revoked. Pin cache aliases
+    // independently of data ownership, including uncertain MAP/UNMAP attempts.
+    pub(crate) fn retain_temporary_pool_alias(&mut self, frame: CapabilityDescriptor) -> CapabilityResult {
+        let Some(node) = self.capability_directory.containing_leaf(frame) else { return Ok(()); };
+        match self.temporary_pool_aliases.binary_search_by_key(&node, |entry| entry.0) {
+            Ok(index) => {
+                let count = &mut self.temporary_pool_aliases[index].1;
+                *count = count.checked_add(1).ok_or(CapabilityError::InvalidArgument)?;
+            }
+            Err(index) => {
+                self.temporary_pool_aliases.try_reserve(1).map_err(|_| CapabilityError::InvalidArgument)?;
+                self.temporary_pool_aliases.insert(index, (node, 1));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_temporary_pool_alias(&mut self, frame: CapabilityDescriptor) {
+        let Some(node) = self.capability_directory.containing_leaf(frame) else { return; };
+        if let Ok(index) = self.temporary_pool_aliases.binary_search_by_key(&node, |entry| entry.0) {
+            self.temporary_pool_aliases[index].1 = self.temporary_pool_aliases[index].1.saturating_sub(1);
+        }
+    }
+
+    fn pool_has_temporary_aliases(&self, node: CapabilityDescriptor) -> bool {
+        self.temporary_pool_aliases.binary_search_by_key(&node, |entry| entry.0)
+            .is_ok_and(|index| self.temporary_pool_aliases[index].1 != 0)
     }
 
     pub fn ensure_process_arena(

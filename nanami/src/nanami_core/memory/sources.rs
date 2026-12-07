@@ -159,7 +159,9 @@ impl MemoryManager {
                 base = previous;
             }
         }
-        let (index, base) = selected.ok_or(CapabilityError::InvalidArgument)?;
+        let Some((index, base)) = selected else {
+            return self.reclaim_frame_pool_for_metadata();
+        };
         match self.take_physical_source(index, base, FRAME_LEAF_POOL_RADIX) {
             Ok(descriptor) => {
                 self.node_pool = NodePool::new(descriptor);

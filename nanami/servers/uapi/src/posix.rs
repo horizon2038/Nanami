@@ -16,6 +16,8 @@ pub const POSIX_REQUEST_FSTAT: Word = 0xa10d;
 /// Returns unchanged VFS directory records, including VFS_FILE_TYPE_* values.
 /// POSIX_FILE_TYPE_* applies to stat replies, not to these records.
 pub const POSIX_REQUEST_READ_DIR: Word = 0xa10e;
+/// arg0 FD, arg1 signed two's-complement byte offset, arg2 SET/CUR/END.
+/// Negative results and signed overflow fail without changing the position.
 pub const POSIX_REQUEST_SEEK: Word = 0xa10f;
 pub const POSIX_REQUEST_RMDIR: Word = 0xa110;
 pub const POSIX_REQUEST_GETPPID: Word = 0xa111;

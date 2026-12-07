@@ -434,7 +434,11 @@ pub(crate) fn handle_seek(runtime: &mut Runtime, request: ServiceRequest) -> (Wo
         },
         _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };
-    let new_offset = base.saturating_add(request.arg1);
+    let Some(new_offset) = base.checked_add_signed(request.arg1 as isize)
+        .filter(|&next| next <= isize::MAX as Word)
+    else {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    };
     runtime.open_files[open_index].offset = new_offset;
     (nanami_runtime::OS_RESPONSE_OK, new_offset, 0)
 }

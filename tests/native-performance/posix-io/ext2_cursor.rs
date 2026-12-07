@@ -145,14 +145,34 @@ fn storage_failure_does_not_advance_and_a_retry_starts_at_the_same_provider_posi
 }
 
 #[test]
-fn cursor_saturates_like_posix_seek_and_eof_never_wraps_or_reads_storage() {
+fn negative_relative_seeks_read_the_actual_tail_without_changing_file_bytes() {
+    let (mut r, _control, direct, token) = fixture();
+    assert_eq!(file_cursor::seek_granted(seek(token, (-5isize) as Word, vfs::VFS_CURSOR_SEEK_END), &mut r), (OS_RESPONSE_OK, 35, 0));
+    assert_eq!(file_cursor::read_granted(peer(token, 3, 0), &mut r), (OS_RESPONSE_OK, 3, 38));
+    assert_eq!(&direct[..3], &[35, 36, 37]);
+    assert_eq!(file_cursor::seek_granted(seek(token, (-7isize) as Word, vfs::VFS_CURSOR_SEEK_CUR), &mut r), (OS_RESPONSE_OK, 31, 0));
+    assert_eq!(file_cursor::read_granted(peer(token, 3, 0), &mut r), (OS_RESPONSE_OK, 3, 34));
+    assert_eq!(&direct[..3], &[31, 32, 33]);
+    let mut owner = owner(0, 0);
+    owner.arg1 = (-4isize) as Word;
+    owner.arg2 = vfs::VFS_CURSOR_SEEK_CUR;
+    assert_eq!(file_cursor::seek_owned(owner, &mut r), (OS_RESPONSE_OK, 30, 0));
+}
+
+#[test]
+fn invalid_signed_seeks_preserve_the_cursor_and_eof_never_wraps_or_reads_storage() {
     let (mut r, _control, _direct, token) = fixture();
-    assert_eq!(file_cursor::seek_granted(seek(token, Word::MAX, 0), &mut r), (OS_RESPONSE_OK, Word::MAX, 0));
-    assert_eq!(file_cursor::seek_granted(seek(token, 1, 1), &mut r), (OS_RESPONSE_OK, Word::MAX, 0));
-    assert_eq!(file_cursor::read_granted(peer(token, 3, 0), &mut r), (OS_RESPONSE_OK, 0, Word::MAX));
+    for (offset, whence) in [(Word::MAX, 0), (Word::MAX, 1), ((-41isize) as Word, 2), (isize::MIN as Word, 2)] {
+        assert_eq!(file_cursor::seek_granted(seek(token, offset, whence), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
+        assert_eq!(r.handles[0].cursor, Some(0));
+    }
+    let limit = isize::MAX as Word;
+    assert_eq!(file_cursor::seek_granted(seek(token, limit, 0), &mut r), (OS_RESPONSE_OK, limit, 0));
+    assert_eq!(file_cursor::seek_granted(seek(token, 1, 1), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(file_cursor::read_granted(peer(token, 3, 0), &mut r), (OS_RESPONSE_OK, 0, limit));
     assert_eq!(file_cursor::read_granted(peer(token, 0, Word::MAX), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
     assert_eq!(file_cursor::seek_granted(seek(token, 9, 3), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
-    assert_eq!(r.handles[0].cursor, Some(Word::MAX));
+    assert_eq!(r.handles[0].cursor, Some(limit));
     assert_eq!(r.snapshot_reads, 0);
 }
 

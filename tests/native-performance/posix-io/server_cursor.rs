@@ -92,3 +92,17 @@ fn uncertain_provider_replies_do_not_replay_or_replace_the_provider_position() {
 fn cursor_flag_fits_the_existing_open_description_layout() {
     assert_eq!(std::mem::size_of::<OpenFile>(), 7 * std::mem::size_of::<Word>());
 }
+
+#[test]
+fn legacy_posix_seeks_apply_signed_offsets_without_wrapping_or_committing_errors() {
+    let (mut r, _control, _direct, _vfs, _) = setup();
+    r.open_files[0].vfs_cursor = false;
+    assert_eq!(io::handle_seek(&mut r, request(POSIX_REQUEST_SEEK, 3, (-23isize) as Word, POSIX_SEEK_CUR)), (OS_RESPONSE_OK, 100, 0));
+    assert_eq!(io::handle_seek(&mut r, request(POSIX_REQUEST_SEEK, 4, (-1isize) as Word, POSIX_SEEK_SET)).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(io::handle_seek(&mut r, request(POSIX_REQUEST_SEEK, 4, (-101isize) as Word, POSIX_SEEK_CUR)).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(r.open_files[0].offset, 100);
+    let limit = isize::MAX as Word;
+    assert_eq!(io::handle_seek(&mut r, request(POSIX_REQUEST_SEEK, 3, limit, POSIX_SEEK_SET)), (OS_RESPONSE_OK, limit, 0));
+    assert_eq!(io::handle_seek(&mut r, request(POSIX_REQUEST_SEEK, 4, 1, POSIX_SEEK_CUR)).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(r.open_files[0].offset, limit);
+}

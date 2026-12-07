@@ -60,8 +60,9 @@ pub const VFS_REQUEST_OPEN_ROOTED_CURSOR_GRANTED: Word = 0x9120;
 /// A lost/invalid success reply is uncertain and must not be replayed blindly.
 pub const VFS_REQUEST_READ_CURSOR: Word = 0x9121;
 pub const VFS_REQUEST_READ_CURSOR_GRANTED: Word = 0x9122;
-/// Owned handle / peer-bound cursor token, unsigned offset, whence, zero.
-/// Saturating SET/CUR/END semantics match the existing POSIX service.
+/// Owned handle / peer-bound cursor token, signed two's-complement offset,
+/// whence, zero. SET/CUR/END reject negative results and signed overflow,
+/// leaving the cursor unchanged on error.
 pub const VFS_REQUEST_SEEK_CURSOR: Word = 0x9123;
 pub const VFS_REQUEST_SEEK_CURSOR_GRANTED: Word = 0x9124;
 /// arg0: owned writable handle, arg1: offset, arg2: length, arg3: flags.

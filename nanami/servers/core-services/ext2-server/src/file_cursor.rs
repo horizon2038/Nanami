@@ -78,7 +78,13 @@ fn seek(request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usize) -> (W
         VFS_CURSOR_SEEK_END => file.size as Word,
         _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };
-    let next = base.saturating_add(request.arg1);
+    // Linux off_t is signed. Treating -N as an unsigned saturated addition
+    // sends backwards seeks to EOF and silently drops archive input.
+    let Some(next) = base.checked_add_signed(request.arg1 as isize)
+        .filter(|&next| next <= isize::MAX as Word)
+    else {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    };
     runtime.handles[handle].cursor = Some(next);
     (nanami_runtime::OS_RESPONSE_OK, next, 0)
 }

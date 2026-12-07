@@ -1,0 +1,331 @@
+//! Indexed queries compared with independent legacy scans through mutations.
+use super::*;
+fn row(page: usize) -> ProcessMapping {
+    ProcessMapping {
+        base: 0x1000 + page * 0x2000,
+        size: 4096,
+        prot: page & 7,
+        anonymous: page & 1 != 0,
+    }
+}
+fn reference_at(table: &MappingTable, address: Word) -> Option<ProcessMapping> {
+    table.iter().copied().find(|mapping| {
+        mapping.base != 0 && address >= mapping.base && address - mapping.base < mapping.size
+    })
+}
+fn reference_next(table: &MappingTable, address: Word, end: Word) -> Option<ProcessMapping> {
+    table
+        .iter()
+        .copied()
+        .filter(|mapping| {
+            mapping.base != 0
+                && mapping.base < end
+                && mapping.base.saturating_add(mapping.size) > address
+        })
+        .min_by_key(|mapping| mapping.base)
+}
+fn check(table: &MappingTable, seed: usize) {
+    for query in 0..32 {
+        let address = 0x1000 + ((query * 79 + seed * 31) % 1024) * 4096;
+        assert_eq!(table.lookup_address(address), reference_at(table, address));
+        for end in [address, address.saturating_add(7 * 4096), Word::MAX, 1] {
+            assert_eq!(
+                table.next_address(address, end),
+                reference_next(table, address, end)
+            );
+        }
+    }
+    for address in [0, 1, Word::MAX - 1, Word::MAX] {
+        assert_eq!(table.lookup_address(address), reference_at(table, address));
+        assert_eq!(
+            table.next_address(address, Word::MAX),
+            reference_next(table, address, Word::MAX)
+        );
+    }
+}
+
+#[test]
+fn address_queries_preserve_raw_order_through_shared_growth_compaction_and_fork() {
+    let mut table = MappingTable::EMPTY;
+    for index in 0..512 {
+        assert!(table.push(row((index * 197) % 512)));
+    }
+    let alias = table;
+    let mut random = 0x184455937u64;
+    for step in 0..400 {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        if step == 191 {
+            table.clear();
+        }
+        if step % 7 == 0 {
+            table.retain(|mapping| (mapping.base / 4096 + step) % 5 != 0);
+        } else if !table.is_empty() {
+            table.remove((random >> 32) as usize % table.len());
+        }
+        let page = (random >> 24) as usize % 1024;
+        if reference_at(&table, row(page).base).is_none() {
+            assert!(table.push(row(page)));
+        }
+        assert!(table.indexed_at(row(page).base).is_some());
+        check(&table, step);
+        check(&alias, step);
+        if step % 31 == 0 {
+            let original = table.to_vec();
+            let mut fork = MappingTable::EMPTY;
+            assert!(fork.initialize_from(table));
+            check(&fork, step);
+            fork.clear();
+            assert_eq!(&*table, original.as_slice());
+            fork.release();
+        }
+    }
+    table.release();
+}
+
+#[test]
+fn overlapping_and_invalid_ranges_fall_back_and_removal_recovers_the_index() {
+    let mut table = MappingTable::EMPTY;
+    for index in 0..256 {
+        assert!(table.push(row(index)));
+    }
+    for mapping in [
+        ProcessMapping {
+            base: 0x1001,
+            size: 0x8000,
+            prot: 7,
+            anonymous: false,
+        },
+        row(17),
+        ProcessMapping {
+            base: Word::MAX - 100,
+            size: 200,
+            prot: 3,
+            anonymous: true,
+        },
+        ProcessMapping {
+            base: 0x900000,
+            size: 0,
+            prot: 0,
+            anonymous: false,
+        },
+    ] {
+        assert!(table.push(mapping));
+        assert!(table.indexed_at(0x1000).is_none());
+        check(&table, mapping.prot);
+        let mut fork = MappingTable::EMPTY;
+        assert!(fork.initialize_from(table));
+        assert!(fork.indexed_at(0x1000).is_none());
+        check(&fork, mapping.prot);
+        fork.release();
+        table.remove(table.len() - 1);
+        assert!(table.indexed_at(0x1000).is_some());
+    }
+    assert!(table.push(ProcessMapping {
+        base: Word::MAX - 100,
+        size: 100,
+        prot: 1,
+        anonymous: false
+    }));
+    assert!(table.indexed_at(Word::MAX - 1).is_some());
+    check(&table, 0);
+    table.release();
+}
+
+#[test]
+fn optional_index_allocation_failure_keeps_mapping_growth_and_fork_valid() {
+    let mut table = MappingTable::EMPTY;
+    for index in 0..127 {
+        assert!(table.push(row(index)));
+    }
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
+    assert!(table.push(row(127)));
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
+    assert!(table.indexed_at(0x1000).is_none());
+    check(&table, 0);
+    let generation = table.generation();
+    assert!(table.reserve(128));
+    assert_eq!(table.generation(), generation);
+    assert!(table.indexed_at(0x1000).is_some());
+    let mut fork = MappingTable::EMPTY;
+    FAIL_ALLOCATION_AFTER.with(|fail| fail.set(Some(3)));
+    assert!(fork.initialize_from(table));
+    FAIL_ALLOCATION_AFTER.with(|fail| fail.set(None));
+    assert!(fork.indexed_at(0x1000).is_none());
+    assert_eq!(&*fork, &*table);
+    check(&fork, 1);
+    fork.release();
+    table.release();
+}
+
+#[test]
+fn large_address_queries_use_logarithmic_probes_and_no_query_allocations() {
+    let mut table = MappingTable::EMPTY;
+    for page in 0..4096 {
+        assert!(table.push(row(page)));
+    }
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    for page in [0, 2048, 4095, 4096] {
+        MappingTable::take_address_probes();
+        assert_eq!(
+            table.lookup_address(row(page).base),
+            reference_at(&table, row(page).base)
+        );
+        assert!(MappingTable::take_address_probes() <= 14);
+        MappingTable::take_address_probes();
+        assert_eq!(
+            table.next_address(row(page).base + 4096, Word::MAX),
+            reference_next(&table, row(page).base + 4096, Word::MAX)
+        );
+        assert!(MappingTable::take_address_probes() <= 14);
+    }
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    table.release();
+}
+
+#[test]
+fn large_coverage_walk_uses_one_search_then_adjacent_entries_without_bitmap_allocation() {
+    let mut runtime = Runtime::new();
+    for index in 0..4096 {
+        assert!(runtime.process.mappings.push(ProcessMapping {
+            base: 0x1000 + ((index * 197) % 4096) * 4096,
+            size: 4096,
+            prot: 3,
+            anonymous: false,
+        }));
+    }
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    MappingTable::take_address_probes();
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(true));
+    let covered = runtime.has_mapping(1, 0x1000, 4096 * 4096);
+    FAIL_NEXT_ALLOCATION.with(|fail| fail.set(false));
+    assert!(covered);
+    assert!(MappingTable::take_address_probes() <= 4096 + 14);
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    assert_eq!(runtime.mapping_prot(1, 0x1000, 4096 * 4096), Some(3));
+    runtime.process.mappings.release();
+}
+
+#[test]
+fn large_coverage_preserves_legacy_overlap_and_overflow_error_order() {
+    for bad_slot in [None, Some(0), Some(97), Some(256)] {
+        let mut runtime = Runtime::new();
+        for slot in 0..=256 {
+            if bad_slot == Some(slot) {
+                assert!(runtime.process.mappings.push(ProcessMapping {
+                    base: Word::MAX - 2,
+                    size: 4,
+                    prot: 1,
+                    anonymous: false,
+                }));
+            }
+            if slot < 256 {
+                assert!(runtime.process.mappings.push(ProcessMapping {
+                    base: 0x1000 + ((slot * 197) % 256) * 4096,
+                    size: 4096,
+                    prot: slot % 8,
+                    anonymous: false,
+                }));
+            }
+        }
+        for overlap in [false, true] {
+            if overlap {
+                assert!(runtime.process.mappings.push(ProcessMapping {
+                    base: 0x1800,
+                    size: 8 * 4096,
+                    prot: 7,
+                    anonymous: false,
+                }));
+            }
+            for query in 0..64 {
+                let base = 0x1000 + ((query * 179) % 256) * 4096 + query % 3;
+                let size = ((query * 47) % 256) * 4096;
+                assert_eq!(
+                    runtime.has_mapping(1, base, size),
+                    reference_coverage(&runtime, base, size, false).0.is_some()
+                );
+                assert_eq!(
+                    runtime.mapping_prot(1, base, size),
+                    reference_coverage(&runtime, base, size, true).0
+                );
+            }
+        }
+        runtime.process.mappings.release();
+    }
+}
+
+#[test]
+fn bulk_removal_of_bad_entries_restores_the_index_without_reordering_or_allocation() {
+    let mut table = MappingTable::EMPTY;
+    assert!(table.push(ProcessMapping {
+        prot: 99,
+        ..row(17)
+    }));
+    for index in 0..256 {
+        assert!(table.push(row((index * 197) % 256)));
+    }
+    assert!(table.push(ProcessMapping {
+        base: Word::MAX - 2,
+        size: 4,
+        prot: 99,
+        anonymous: false
+    }));
+    assert!(table.push(ProcessMapping {
+        base: 0x1001,
+        size: 0x7000,
+        prot: 99,
+        anonymous: true
+    }));
+    assert!(table.indexed_at(0x1000).is_none());
+    let expected: Vec<_> = table
+        .iter()
+        .copied()
+        .filter(|mapping| mapping.prot != 99)
+        .collect();
+    let original_len = table.len();
+    let mut callbacks = 0;
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    table.retain(|mapping| {
+        callbacks += 1;
+        mapping.prot != 99
+    });
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    assert_eq!(callbacks, original_len);
+    assert_eq!(&*table, expected.as_slice());
+    assert!(table.indexed_at(0x1000).is_some());
+    check(&table, 0);
+    table.release();
+}
+
+#[test]
+#[ignore = "host-only VMA lookup microbenchmark, not syscall or browser latency"]
+fn indexed_address_lookup_cost_against_legacy_scan() {
+    use std::{hint::black_box, time::Instant};
+    for count in [32, 128, 1024, 4096] {
+        let mut table = MappingTable::EMPTY;
+        for index in 0..count {
+            assert!(table.push(row((index * 197) % count)));
+        }
+        for sample in 0..3 {
+            for indexed in [false, true] {
+                let begin = Instant::now();
+                for query in 0..100_000 {
+                    let address = row((query * 179) % count).base;
+                    let found = if indexed {
+                        black_box(&table).lookup_address(black_box(address))
+                    } else {
+                        reference_at(black_box(&table), black_box(address))
+                    };
+                    assert_eq!(black_box(found).unwrap().base, address);
+                }
+                println!(
+                    "VMA-ADDRESS-PERF indexed={} mappings={} sample={} queries=100000 ns={}",
+                    indexed,
+                    count,
+                    sample,
+                    begin.elapsed().as_nanos()
+                );
+            }
+        }
+        table.release();
+    }
+}

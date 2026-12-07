@@ -1,5 +1,5 @@
 use super::*;
-use super::mapping_table::MappingMask;
+use super::mapping_table::{MappingMask, MappingTable};
 
 impl Runtime {
     pub fn inherit_mappings(&mut self, parent_pid: Word, child_pid: Word) -> bool {
@@ -177,28 +177,11 @@ impl Runtime {
     }
 
     pub fn mapping_at(&self, pid: Word, address: Word) -> Option<ProcessMapping> {
-        self.managed_process(pid)?
-            .mappings
-            .iter()
-            .copied()
-            .find(|mapping| {
-                mapping.base != 0
-                    && address >= mapping.base
-                    && address - mapping.base < mapping.size
-            })
+        self.managed_process(pid)?.mappings.lookup_address(address)
     }
 
     pub fn next_mapping(&self, pid: Word, address: Word, end: Word) -> Option<ProcessMapping> {
-        self.managed_process(pid)?
-            .mappings
-            .iter()
-            .copied()
-            .filter(|mapping| {
-                mapping.base != 0
-                    && mapping.base < end
-                    && mapping.base.saturating_add(mapping.size) > address
-            })
-            .min_by_key(|mapping| mapping.base)
+        self.managed_process(pid)?.mappings.next_address(address, end)
     }
 
     pub fn mapping_prot(&self, pid: Word, base: Word, size: Word) -> Option<Word> {
@@ -366,20 +349,41 @@ pub(super) fn take_coverage_visits() -> usize {
 /// Request-local elimination only: never reorder overlapping legacy entries.
 /// Once an entry ends at/before cursor it cannot cover any later cursor.
 struct CoverageCursor<'a> {
-    mappings: &'a [ProcessMapping],
+    mappings: &'a MappingTable,
     cursor: Word,
     end: Word,
-    candidates: Option<MappingMask>,
+    state: CoverageState,
 }
 
+enum CoverageState { Initial, Indexed(usize), Legacy(MappingMask) }
+
 impl<'a> CoverageCursor<'a> {
-    fn new(mappings: &'a [ProcessMapping], cursor: Word, end: Word) -> Self {
-        Self { mappings, cursor, end, candidates: None }
+    fn new(mappings: &'a MappingTable, cursor: Word, end: Word) -> Self {
+        Self { mappings, cursor, end, state: CoverageState::Initial }
     }
 
     fn next_chunk(&mut self) -> Result<Option<(usize, ProcessMapping)>, ()> {
         if self.cursor >= self.end { return Ok(None); }
-        if self.candidates.is_none() {
+        if let CoverageState::Indexed(position) = self.state {
+            if let Some(found) = self.mappings.indexed_after(position, self.cursor) {
+                #[cfg(test)]
+                COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let (index, mapping) = found.ok_or(())?;
+                self.cursor = self.end.min(mapping.base + mapping.size);
+                self.state = CoverageState::Indexed(position + 1);
+                return Ok(Some((index, mapping)));
+            }
+            self.state = CoverageState::Initial;
+        }
+        if let Some(found) = self.mappings.indexed_start(self.cursor) {
+            #[cfg(test)]
+            COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let (next, index, mapping) = found.ok_or(())?;
+            self.cursor = self.end.min(mapping.base + mapping.size);
+            self.state = CoverageState::Indexed(next);
+            return Ok(Some((index, mapping)));
+        }
+        if matches!(self.state, CoverageState::Initial) {
             // The common one-VMA query keeps the original linear first-match
             // walk and never initializes a bitmap. Only continued coverage
             // needs request-local elimination state.
@@ -393,7 +397,7 @@ impl<'a> CoverageCursor<'a> {
                     if self.cursor < self.end {
                         if let Some(mut candidates) = MappingMask::new(self.mappings.len(), Word::MAX) {
                             *candidates.word_mut(index / Word::BITS as usize) &= !(1usize << (index % Word::BITS as usize));
-                            self.candidates = Some(candidates);
+                            self.state = CoverageState::Legacy(candidates);
                         }
                     }
                     return Ok(Some((index, mapping)));
@@ -401,7 +405,7 @@ impl<'a> CoverageCursor<'a> {
             }
             return Err(());
         }
-        let candidates = self.candidates.as_mut().unwrap();
+        let CoverageState::Legacy(candidates) = &mut self.state else { unreachable!(); };
         for word in 0..self.mappings.len().div_ceil(Word::BITS as usize) {
             let mut pending = candidates.word(word);
             while pending != 0 {

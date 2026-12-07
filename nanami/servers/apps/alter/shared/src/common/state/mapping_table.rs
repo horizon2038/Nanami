@@ -8,6 +8,9 @@ use core::{
     ops::Deref,
     sync::atomic::{AtomicUsize, Ordering},
 };
+#[path = "mapping_address_index.rs"]
+mod address_index;
+use address_index::AddressIndex;
 
 // Never reuse a cache generation, including when a table allocation is reused
 // after exec. Exhaustion returns zero, which disables cached views safely.
@@ -35,6 +38,7 @@ impl AccessProof {
 }
 
 struct Storage {
+    addresses: AddressIndex,
     generation: Cell<Word>,
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
@@ -58,6 +62,46 @@ pub struct MappingTable {
 
 impl MappingTable {
     pub const EMPTY: Self = Self { address: 0 };
+
+    /// Some(None) is an indexed hole; None retains legacy first-match/error
+    /// semantics for overlapping, malformed, small or low-memory tables.
+    pub(super) fn indexed_at(&self, address: Word) -> Option<Option<(usize, ProcessMapping)>> {
+        self.indexed_start(address).map(|found| found.map(|(_, slot, mapping)| (slot, mapping)))
+    }
+
+    pub(super) fn indexed_start(&self, address: Word) -> Option<Option<(usize, usize, ProcessMapping)>> {
+        if self.address == 0 { return Some(None); }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        storage.addresses.at(&storage.entries, address)
+    }
+
+    pub(super) fn indexed_after(&self, position: usize, address: Word) -> Option<Option<(usize, ProcessMapping)>> {
+        if self.address == 0 { return Some(None); }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        storage.addresses.after(&storage.entries, position, address)
+    }
+
+    pub(super) fn lookup_address(&self, address: Word) -> Option<ProcessMapping> {
+        if let Some(found) = self.indexed_at(address) { return found.map(|(_, mapping)| mapping); }
+        let found = self.iter().copied().enumerate().find(|(_, mapping)| mapping.base != 0
+            && address >= mapping.base && address - mapping.base < mapping.size);
+        #[cfg(test)]
+        address_index::record_probes(found.map_or(self.len(), |(slot, _)| slot + 1));
+        found.map(|(_, mapping)| mapping)
+    }
+
+    pub(super) fn next_address(&self, address: Word, end: Word) -> Option<ProcessMapping> {
+        if self.address == 0 { return None; }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        if let Some(found) = storage.addresses.next(&storage.entries, address, end) { return found; }
+        #[cfg(test)]
+        address_index::record_probes(self.len());
+        self.iter().copied().filter(|mapping| mapping.base != 0 && mapping.base < end
+            && mapping.base.saturating_add(mapping.size) > address).min_by_key(|mapping| mapping.base)
+    }
+
+    #[cfg(test)]
+    pub fn take_address_probes() -> usize { address_index::take_probes() }
 
     pub fn reservation_cursor(&self) -> Word {
         if self.address == 0 { return 0; }
@@ -192,6 +236,7 @@ impl MappingTable {
             // CLONE_VM alias observes the same entries, indices and length.
             unsafe {
                 storage.write(Storage {
+                    addresses: AddressIndex::new(),
                     generation: Cell::new(next_generation()),
                     reservation_cursor: Cell::new(0),
                     denied: Vec::new(),
@@ -230,6 +275,7 @@ impl MappingTable {
         }
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         if required <= storage.entries.capacity() && required.div_ceil(MASK_BITS) <= storage.denied.len() {
+            storage.addresses.prepare(&storage.entries, storage.entries.capacity(), required);
             return true;
         }
         let capacity = required.max(storage.entries.capacity().saturating_mul(2)).max(INITIAL_CAPACITY);
@@ -241,6 +287,7 @@ impl MappingTable {
             return false;
         }
         storage.denied.resize(words, [0; 3]);
+        storage.addresses.prepare(&storage.entries, storage.entries.capacity(), required);
         true
     }
 
@@ -263,6 +310,8 @@ impl MappingTable {
         let entries = &*source;
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         storage.entries.extend_from_slice(entries);
+        let original = unsafe { &*(source.address as *const Storage) };
+        storage.addresses.initialize_from(&original.addresses, &storage.entries);
         storage.reservation_cursor.set(source.reservation_cursor());
         for (index, mapping) in entries.iter().enumerate() {
             for bit in 0..3 {
@@ -283,6 +332,7 @@ impl MappingTable {
         }
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         let index = storage.entries.len();
+        storage.addresses.pushed(&storage.entries, mapping);
         storage.entries.push(mapping);
         for bit in 0..3 {
             if mapping.prot & (1 << bit) == 0 {
@@ -297,6 +347,7 @@ impl MappingTable {
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         let len = storage.entries.len();
         assert!(index < len);
+        storage.addresses.removed(&storage.entries, index);
         #[cfg(test)]
         ENTRY_MOVES.fetch_add(len - index - 1, Ordering::Relaxed);
         // Preserve the relative order of overlapping legacy metadata. Only the
@@ -328,20 +379,25 @@ impl MappingTable {
         let Some(first) = (0..self.len()).find(|&index| !keep(self[index])) else { return; };
         self.remove(first);
         let storage = unsafe { &mut *(self.address as *mut Storage) };
+        let indexed = storage.addresses.disjoint(&storage.entries);
         let mut write = first;
         for read in first..storage.entries.len() {
             let mapping = storage.entries[read];
             if keep(mapping) {
                 if write != read {
+                    if indexed { storage.addresses.compact_slot(mapping.base, read, write); }
                     storage.entries[write] = mapping;
                     #[cfg(test)]
                     ENTRY_MOVES.fetch_add(1, Ordering::Relaxed);
                 }
                 write += 1;
+            } else if indexed {
+                storage.addresses.compact_slot(mapping.base, read, usize::MAX);
             }
         }
         if write == storage.entries.len() { return; }
         storage.entries.truncate(write);
+        storage.addresses.compacted(&storage.entries, indexed);
         storage.denied.fill([0; 3]);
         for index in 0..write {
             let mapping = storage.entries[index];
@@ -359,6 +415,7 @@ impl MappingTable {
             unsafe {
                 let storage = &mut *(self.address as *mut Storage);
                 storage.entries.clear();
+                storage.addresses.clear();
                 storage.denied.fill([0; 3]);
                 // Clearing logical VMAs need not retire Alpha's leaf tables.
                 // Only releasing this Storage discards its placement history.

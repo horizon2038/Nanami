@@ -88,6 +88,8 @@ impl ProcessMapping {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
 mod mapping_table;
 use mapping_table::MappingTable;
+#[path = "linux-vma-index.rs"]
+mod vma_index_tests;
 
 #[test]
 fn reservation_history_is_shared_monotonic_and_independent_after_fork() {
@@ -846,7 +848,8 @@ fn ordinary_fork_copies_only_live_vmas_into_independent_storage() {
     }
     let before = ALLOCATION_CALLS.with(Cell::get);
     assert!(r.inherit_mappings(1, 2));
-    assert_eq!(ALLOCATION_CALLS.with(Cell::get) - before, 3);
+    // Header, entries, permission bitmap and the optional large-table index.
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get) - before, 4);
     assert_eq!(&*r.process.mappings, &*r.child.mappings);
     assert!(!r.process.mappings.same_storage(r.child.mappings));
     assert_eq!(r.child.mappings.capacity(), ALTER_PROCESS_MAPPING_MAX);

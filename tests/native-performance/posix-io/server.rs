@@ -518,6 +518,27 @@ fn shared_offsets_positioned_offsets_and_short_writes_are_preserved() {
 }
 
 #[test]
+fn duplicated_regular_files_at_standard_fd_numbers_keep_positioned_io_semantics() {
+    for target in 0..=2 {
+        let mut runtime = runtime();
+        BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
+        let (status, duplicate, _) = fd::handle_dup2(&mut runtime,
+            ServiceRequest { identifier: 16, arg0: 3, arg1: target, ..request(POSIX_REQUEST_DUP2, 3, 0, 0) });
+        assert_eq!((status, duplicate), (OS_RESPONSE_OK, target));
+        assert_eq!(io::handle_read_direct(&mut runtime, request(POSIX_REQUEST_PREAD_DIRECT, target, 0, 20)),
+            (OS_RESPONSE_OK, 3, 0));
+        assert_eq!(io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_PWRITE_DIRECT, target, 0, 20)),
+            (OS_RESPONSE_OK, 3, 0));
+        assert_eq!(runtime.open_files[0].offset, 123);
+        BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert_eq!(backend.calls.len(), 2);
+            assert!(backend.calls.iter().all(|call| call.handle == 9 && call.offset == 77));
+        });
+    }
+}
+
+#[test]
 fn append_uses_current_size_including_positioned_writes() {
     let mut runtime = runtime();
     runtime.open_files[0].status_flags = POSIX_O_APPEND;

@@ -27,8 +27,10 @@ pub(crate) fn handle_read_with_mode(
     let out_offset = request.arg1 as usize;
     let len = request.arg2 as usize;
 
-    // stdin/stdout/stderr
+    // Only unallocated standard descriptors are legacy console placeholders.
+    // dup/dup2 may bind 0..2 to ordinary open-file descriptions.
     match fd {
+        0..=2 if runtime.sessions[index].fds[fd].active => {},
         0 => {
             nanami_runtime::println!("[posix-server] read from stdin not supported");
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
@@ -199,6 +201,7 @@ fn handle_write_with_mode(
     }
 
     match fd {
+        0..=2 if runtime.sessions[index].fds[fd].active => {},
         0 => {
             nanami_runtime::println!("[posix-server] write to stdin not supported");
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);

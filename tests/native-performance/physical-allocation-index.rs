@@ -55,6 +55,57 @@ mod production {
             }
         }
 
+        fn linear_add_block(pool: &mut BuddyPool, mut base: usize, mut order: usize,
+            probes: &mut usize) -> Result<(), PhysicalAllocError> {
+            loop {
+                while pool.free_lists.len() <= order { pool.free_lists.push(Vec::new()); }
+                let count = block_pages(order)?;
+                if base % count != 0 { return Err(PhysicalAllocError::InvalidArgument); }
+                let buddy = base ^ count;
+                let mut duplicate = false;
+                let found = pool.free_lists[order].iter().position(|&page| {
+                    *probes += 1;
+                    duplicate |= page == base;
+                    page == buddy
+                });
+                if let Some(index) = found {
+                    pool.free_lists[order].swap_remove(index);
+                    base = base.min(buddy);
+                    order = order.checked_add(1).ok_or(PhysicalAllocError::InvalidArgument)?;
+                } else {
+                    if !duplicate { pool.free_lists[order].push(base); }
+                    return Ok(());
+                }
+            }
+        }
+
+        fn linear_add_range(pool: &mut BuddyPool, mut base: usize, mut pages: usize,
+            probes: &mut usize) -> Result<(), PhysicalAllocError> {
+            while pages != 0 {
+                let order = largest_aligned_order(base, pages)?;
+                linear_add_block(pool, base, order, probes)?;
+                let count = block_pages(order)?;
+                base = base.checked_add(count).ok_or(PhysicalAllocError::InvalidArgument)?;
+                pages -= count;
+            }
+            Ok(())
+        }
+
+        fn check_free_indexes(pool: &BuddyPool) {
+            if pool.free_indexes.len() < usize::BITS as usize {
+                assert_eq!(pool.indexed_orders >> pool.free_indexes.len(), 0);
+            }
+            for (order, index) in pool.free_indexes.iter().enumerate() {
+                assert_eq!(index.active(), pool.indexed_orders & (1usize << order) != 0);
+                if !index.active() { continue; }
+                let pages = &pool.free_lists[order];
+                index.assert_consistent(pages);
+                for (position, &page) in pages.iter().enumerate() {
+                    assert_eq!(index.find(pages, page), Some(position));
+                }
+            }
+        }
+
         // Original complete preflight followed by a fresh first search.
         fn original_allocate(pool: &mut BuddyPool, base: usize, pages: usize)
             -> Result<(), PhysicalAllocError>
@@ -77,9 +128,9 @@ mod production {
                 let limit = block.checked_add(block_pages(order)?)
                     .ok_or(PhysicalAllocError::InvalidArgument)?;
                 pool.free_lists[order].swap_remove(index);
-                if block < current { pool.add_range(block, current - block)?; }
+                if block < current { linear_add_range(pool, block, current - block, &mut 0)?; }
                 let allocated_end = limit.min(end);
-                if allocated_end < limit { pool.add_range(allocated_end, limit - allocated_end)?; }
+                if allocated_end < limit { linear_add_range(pool, allocated_end, limit - allocated_end, &mut 0)?; }
                 current = allocated_end;
             }
             Ok(())
@@ -97,8 +148,8 @@ mod production {
             for lists in pools {
                 for base in [0, 1, 3, 8, 99, 100, 101, 102, 105, usize::MAX - 1] {
                     for pages in [0, 1, 2, 3, 8, 16, usize::MAX] {
-                        let mut actual = BuddyPool { free_lists: lists.clone() };
-                        let mut expected = BuddyPool { free_lists: lists.clone() };
+                        let mut actual = BuddyPool { free_lists: lists.clone(), ..BuddyPool::new() };
+                        let mut expected = BuddyPool { free_lists: lists.clone(), ..BuddyPool::new() };
                         let before = actual.free_lists.clone();
                         let a = status(actual.allocate_range(base, pages));
                         let b = status(original_allocate(&mut expected, base, pages));
@@ -112,7 +163,7 @@ mod production {
             println!("BUDDY-VALIDATED exact-list-cases={cases}");
             let mut actual = BuddyPool::new();
             actual.add_range(BASE, 512).unwrap_or_else(|_| panic!("test region"));
-            let mut expected = BuddyPool { free_lists: actual.free_lists.clone() };
+            let mut expected = BuddyPool { free_lists: actual.free_lists.clone(), ..BuddyPool::new() };
             let mut live = Vec::new();
             let mut seed = 0x9a72_13f5u32;
             for step in 0..10_000 {
@@ -120,7 +171,7 @@ mod production {
                 if seed % 3 == 0 && !live.is_empty() {
                     let (base, pages) = live.swap_remove(seed as usize % live.len());
                     assert_eq!(status(actual.add_range(base, pages)),
-                        status(expected.add_range(base, pages)));
+                        status(linear_add_range(&mut expected, base, pages, &mut 0)));
                 } else {
                     let base = BASE + (seed as usize >> 4) % 512;
                     let pages = 1 + (seed as usize >> 15) % 32;
@@ -129,6 +180,7 @@ mod production {
                     if result == 0 { live.push((base, pages)); }
                 }
                 assert_eq!(actual.free_lists, expected.free_lists, "step={step}");
+                check_free_indexes(&actual);
             }
             println!("BUDDY-VALIDATED churn-steps=10000");
         }
@@ -137,7 +189,7 @@ mod production {
         fn buddy_range_search_work_keeps_full_preflight_before_any_mutation() {
             let mut counts = Vec::new();
             for (base, pages) in [(105, 1), (100, 8), (100, 9)] {
-                let mut pool = BuddyPool { free_lists: vec![vec![100, 101], vec![102], vec![104]] };
+                let mut pool = BuddyPool { free_lists: vec![vec![100, 101], vec![102], vec![104]], ..BuddyPool::new() };
                 let before = pool.free_lists.clone();
                 take_containing_searches();
                 let result = status(pool.allocate_range(base, pages));
@@ -151,6 +203,142 @@ mod production {
             }
             println!("BUDDY-VALIDATED single/multi/hole-searches={counts:?}");
             assert_eq!(counts, [1, 7, 5]);
+        }
+
+        #[test]
+        fn fragmented_free_blocks_keep_exact_lists_and_avoid_quadratic_merging_searches() {
+            let mut pool = BuddyPool::new();
+            let mut linear = BuddyPool::new();
+            let blocks = 8192;
+            let mut old_probes = 0;
+            BLOCK_PROBES.store(0, core::sync::atomic::Ordering::Relaxed);
+            for offset in 0..blocks {
+                let page = BASE + offset * 2;
+                assert!(pool.add_block(page, 0).is_ok());
+                assert!(linear_add_block(&mut linear, page, 0, &mut old_probes).is_ok());
+            }
+            assert_eq!(pool.free_lists, linear.free_lists);
+            assert!(pool.free_indexes[0].active());
+            for offset in 0..blocks {
+                let page = BASE + offset * 2 + 1;
+                assert!(pool.add_block(page, 0).is_ok());
+                assert!(linear_add_block(&mut linear, page, 0, &mut old_probes).is_ok());
+                assert_eq!(pool.free_lists, linear.free_lists);
+                if offset % 512 == 0 { check_free_indexes(&pool); }
+            }
+            let actual_probes = BLOCK_PROBES.swap(0, core::sync::atomic::Ordering::Relaxed);
+            assert_eq!(pool.free_page_count(), blocks * 2);
+            assert!(actual_probes * 16 < old_probes, "old={old_probes} new={actual_probes}");
+            println!("BUDDY-FREE-INDEX blocks={blocks} old-probes={old_probes} new-probes={actual_probes}");
+            check_free_indexes(&pool);
+        }
+
+        #[test]
+        fn indexed_containing_searches_preserve_gaps_dense_positions_and_order() {
+            let mut pool = BuddyPool::new();
+            for page in 0..4096 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            BLOCK_PROBES.store(0, core::sync::atomic::Ordering::Relaxed);
+            let mut linear_probes = 0;
+            for page in BASE..BASE + 8192 {
+                let expected = pool.free_lists[0].iter().position(|&base| {
+                    linear_probes += 1;
+                    base == page
+                }).map(|position| (0, position, page));
+                assert_eq!(pool.find_containing_block(page), expected);
+            }
+            let probes = BLOCK_PROBES.swap(0, core::sync::atomic::Ordering::Relaxed);
+            assert!(probes * 64 < linear_probes);
+            println!("BUDDY-CONTAINING-INDEX queries=8192 old-probes={linear_probes} new-probes={probes}");
+            for page in (0..4096).rev() {
+                assert!(pool.allocate_range(BASE + page * 2, 1).is_ok());
+                check_free_indexes(&pool);
+            }
+            assert_eq!(pool.free_page_count(), 0);
+        }
+
+        #[test]
+        fn small_pool_churn_never_allocates_optional_lookup_metadata() {
+            let mut pool = BuddyPool::new();
+            assert!(pool.add_range(BASE, 4096).is_ok());
+            let mut random = 7usize;
+            for _ in 0..4000 {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                let page = BASE + random % 4096;
+                assert!(pool.allocate_range(page, 1).is_ok());
+                assert!(pool.add_range(page, 1).is_ok());
+                assert!(pool.free_indexes.is_empty());
+                assert_eq!(pool.indexed_orders, 0);
+                assert_eq!(pool.free_page_count(), 4096);
+            }
+        }
+
+        #[test]
+        fn lazy_free_index_header_allocation_failure_keeps_the_original_vector() {
+            let mut pool = BuddyPool::new();
+            for page in 0..64 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            assert!(pool.free_indexes.is_empty());
+            crate::FAIL_BYTES.with(|fail| fail.set(core::mem::size_of::<FreeBlockIndex>()));
+            assert!(pool.add_block(BASE + 128, 0).is_ok());
+            assert_eq!(crate::FAIL_BYTES.with(|fail| fail.replace(0)), 0);
+            assert!(pool.free_indexes.is_empty());
+            assert_eq!(pool.indexed_orders, 0);
+            assert_eq!(pool.free_page_count(), 65);
+            assert!(pool.add_block(BASE + 130, 0).is_ok());
+            assert_ne!(pool.indexed_orders, 0);
+            check_free_indexes(&pool);
+        }
+
+        #[test]
+        fn optional_free_block_index_failure_preserves_every_free_page_and_can_recover() {
+            let mut pool = BuddyPool::new();
+            for page in 0..64 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            assert_eq!(pool.indexed_orders, 0);
+            assert!(pool.free_indexes.is_empty());
+            crate::FAIL_BYTES.with(|fail| fail.set(256 * core::mem::size_of::<usize>()));
+            assert!(pool.add_block(BASE + 128, 0).is_ok());
+            assert_eq!(crate::FAIL_BYTES.with(|fail| fail.replace(0)), 0);
+            assert!(!pool.free_indexes[0].active());
+            for page in 65..257 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            assert!(pool.free_indexes[0].active());
+            let mut capacity = 257;
+            // Grow to exactly half the current bucket count, then fail the
+            // next optional rehash without failing the dense vector growth.
+            while capacity < 512 {
+                assert!(pool.add_block(BASE + capacity * 2, 0).is_ok());
+                capacity += 1;
+            }
+            crate::FAIL_BYTES.with(|fail| fail.set(2048 * core::mem::size_of::<usize>()));
+            assert!(pool.add_block(BASE + capacity * 2, 0).is_ok());
+            assert_eq!(crate::FAIL_BYTES.with(|fail| fail.replace(0)), 0);
+            assert!(!pool.free_indexes[0].active());
+            assert_eq!(pool.free_page_count(), 513);
+            for page in (0..513).rev() {
+                assert!(pool.allocate_range(BASE + page * 2, 1).is_ok());
+            }
+            assert_eq!(pool.free_page_count(), 0);
+            for page in 0..128 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            assert!(pool.free_indexes[0].active());
+            check_free_indexes(&pool);
+        }
+
+        #[test]
+        fn overflow_and_duplicate_legacy_blocks_fall_back_to_original_search_semantics() {
+            let mut pool = BuddyPool::new();
+            for page in 0..128 { assert!(pool.add_block(BASE + page * 2, 0).is_ok()); }
+            assert!(pool.free_indexes[0].active());
+            assert_eq!(status(pool.add_range(usize::MAX, 1)), 1);
+            assert!(!pool.free_indexes[0].active());
+            assert!(pool.find_containing_block(usize::MAX).is_none());
+            for invalid in [BASE, usize::MAX] {
+                let mut pool = BuddyPool::new();
+                pool.free_lists.push((0..128).map(|page| BASE + page * 2).collect());
+                pool.free_lists[0].push(invalid);
+                let mut linear = BuddyPool { free_lists: pool.free_lists.clone(), ..BuddyPool::new() };
+                assert_eq!(status(pool.add_block(BASE + 4096, 0)),
+                    status(linear_add_block(&mut linear, BASE + 4096, 0, &mut 0)));
+                assert!(!pool.free_indexes[0].active());
+                assert_eq!(pool.free_lists, linear.free_lists);
+            }
         }
 
         fn allocator(pages: usize) -> PhysicalAllocator {

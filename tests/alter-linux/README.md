@@ -125,6 +125,73 @@ neither is enabled in this tree. No browser-specific flags, reduced memory
 protection, fixed waits, extra default packages or default image growth are
 used to obtain the accepted results.
 
+### Sparse userland buddy free-block index
+
+Alpha's buddy allocator now keeps optional exact-position hash indexes for
+orders with more than 64 free blocks. Slots refer to the existing dense vectors;
+they do not copy addresses or allocate metadata for every PFN in RAM/MMIO.
+Finding a buddy or an aligned covering block no longer scans that order's
+whole vector. Swap-removal repairs the moved position, preserving first-fit
+selection and the original vector order exactly. Lists deactivate below 32
+entries and reactivate above 64, avoiding threshold churn. A per-order bitmask
+bypasses index-management calls on tiny lists; auxiliary headers are allocated
+only when an order first needs them. Deactivated bucket storage can be reused
+without allocation, so memory use follows peak capacity rather than live count.
+The design follows the direct buddy identification/state-validation principle
+in [Linux's buddy helpers](https://github.com/torvalds/linux/blob/master/mm/page_alloc.h),
+without changing the Kernel or introducing Kernel-owned policy.
+
+Buckets use roughly 16-32 bytes per indexed free block on 64-bit targets, plus
+the existing vectors and a small per-order header; growth temporarily keeps
+both bucket arrays. Optional initial/growth allocation failure falls back to
+the complete vector walk, never an allocation-count limit or lost free RAM.
+Malformed duplicate, unaligned or overflowing legacy lists also retain the
+original first-match/error behavior instead of trusting the index.
+
+`physical-allocation-index` checks dense swap repairs, collision wraparound,
+rehashing, independent linear coalescing, covering queries, allocation failure,
+recovery and exact free-list equality. The 8,192-block fragmented return case
+reduces search probes from 50,339,840 to 176,859, including index construction
+and consistency checks. The 8,192 covering/gap queries require 16,785 probes
+instead of 25,167,872 linear inspections. These are algorithmic search counts,
+not whole-system timing or retired instructions. `physical-allocator` also
+continues to run against the old source through its baseline override.
+
+The first prototype appeared to reduce Surf startup by 7%, but a headless
+fork/exec trial regressed, so it was not accepted. A deactivation-only trial
+still taxed small pools. Reports for both rejected variants remain in
+`out/buddy-{surf,proc}-*-v{1,2}.log`; their apparent startup gain must not be
+attributed to the accepted implementation.
+
+The accepted lazy-header variant changes only the Booter's embedded Alpha.
+Four-CPU/4-GiB QEMU TCG A/B/B/A runs use the same unmodified Kernel hash above,
+identical rootfs/resources, no profiler and no concurrent host build. Six
+headless observations per variant give these medians:
+
+| Fixed work | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 103.790 ms | 104.328 ms |
+| 16 ordinary fork/wait operations | 114.608 ms | 110.945 ms |
+| 16 ordinary fork/exec/wait operations | 307.927 ms | 300.913 ms |
+| 16 fork/wait operations, 0 inherited files | 105.802 ms | 104.431 ms |
+| 16 fork/exec/wait operations, 0 inherited files | 294.597 ms | 292.625 ms |
+| 16 fork/wait operations, 8 inherited files | 135.373 ms | 135.869 ms |
+| 16 fork/exec/wait operations, 8 inherited files | 319.771 ms | 317.043 ms |
+| 16 fork/wait operations, 24 inherited files | 181.947 ms | 182.571 ms |
+| 16 fork/exec/wait operations, 24 inherited files | 372.957 ms | 359.281 ms |
+
+These short samples do not establish a general process speedup. All four
+headless runs pass content, shared-offset, exec and exit-status checks.
+Normal Surf window times are 11.051/12.069 s before and 11.665/11.229 s after
+(medians 11.560 -> 11.447 s). The roughly 1% difference is smaller than observed
+variation and is not a demonstrated startup improvement. First-ping elapsed
+medians are 13.484 -> 13.404 s; steady ping medians are 25.086 -> 13.356 ms,
+again variable observations rather than painted-frame/input latency. Every
+run executes the independent HTTP/JavaScript callback. Reports are
+`out/buddy-{surf,proc}-{baseline,candidate}-{a,b}-v3.log`. This change addresses
+fragmented-pool search scaling without the earlier small-pool regression;
+real-hardware usability remains unverified.
+
 `debian-performance.c` times three complete samples of 2,048 getpid calls,
 16 fork/wait operations and 16 fork/exec/wait operations using Debian's real
 `/usr/bin/true`. Each result/status is checked. Install it with a guest basename

@@ -1,5 +1,9 @@
 use alloc::vec::Vec;
 
+#[path = "physical_allocator/free_blocks.rs"]
+mod free_blocks;
+use free_blocks::FreeBlockIndex;
+
 const PAGE_BITS: usize = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const INITIAL_INDEX_BUCKETS: usize = 32;
@@ -8,6 +12,9 @@ const INDEX_BUCKET_LOAD: usize = 4;
 
 #[cfg(test)]
 static CONTAINING_SEARCHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static BLOCK_PROBES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn take_containing_searches() -> usize {
@@ -46,12 +53,16 @@ struct AllocationRecord {
 
 struct BuddyPool {
     free_lists: Vec<Vec<usize>>,
+    free_indexes: Vec<FreeBlockIndex>,
+    indexed_orders: usize,
 }
 
 impl BuddyPool {
     const fn new() -> Self {
         Self {
             free_lists: Vec::new(),
+            free_indexes: Vec::new(),
+            indexed_orders: 0,
         }
     }
 
@@ -93,12 +104,22 @@ impl BuddyPool {
             // block. Remember duplicates during the buddy scan instead. A
             // buddy still takes priority even if a duplicate appeared first.
             let mut already_free = false;
-            let buddy_index = self.free_lists[order].iter().position(|&page| {
-                already_free |= page == base_page;
-                page == buddy
-            });
+            let buddy_index = if self.indexed_orders & count != 0 {
+                let index = self.free_indexes[order].find(&self.free_lists[order], buddy);
+                if index.is_none() {
+                    already_free = self.free_indexes[order].find(&self.free_lists[order], base_page).is_some();
+                }
+                index
+            } else {
+                self.free_lists[order].iter().position(|&page| {
+                    #[cfg(test)]
+                    BLOCK_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    already_free |= page == base_page;
+                    page == buddy
+                })
+            };
             if let Some(index) = buddy_index {
-                self.free_lists[order].swap_remove(index);
+                self.remove_block(order, index);
                 if buddy < base_page {
                     base_page = buddy;
                 }
@@ -109,7 +130,7 @@ impl BuddyPool {
             }
 
             if !already_free {
-                self.free_lists[order].push(base_page);
+                self.push_block(order, base_page);
             }
             return Ok(());
         }
@@ -179,7 +200,7 @@ impl BuddyPool {
             let block_end = block_base
                 .checked_add(block_count)
                 .ok_or(PhysicalAllocError::InvalidArgument)?;
-            self.free_lists[order].swap_remove(index);
+            self.remove_block(order, index);
 
             if block_base < current {
                 self.add_range(block_base, current - block_base)?;
@@ -222,8 +243,18 @@ impl BuddyPool {
         let mut order = 0usize;
         while order < self.free_lists.len() {
             let count = block_pages(order).ok()?;
+            if self.indexed_orders & count != 0 {
+                let base = page & !(count - 1);
+                if let Some(index) = self.free_indexes[order].find(&self.free_lists[order], base) {
+                    return Some((order, index, base));
+                }
+                order += 1;
+                continue;
+            }
             let mut index = 0usize;
             while index < self.free_lists[order].len() {
+                #[cfg(test)]
+                BLOCK_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 let base = self.free_lists[order][index];
                 let end = base.checked_add(count)?;
                 if page >= base && page < end {
@@ -240,6 +271,43 @@ impl BuddyPool {
         while self.free_lists.len() <= order {
             self.free_lists.push(Vec::new());
         }
+    }
+
+    fn push_block(&mut self, order: usize, base: usize) {
+        let bit = 1usize << order;
+        if self.indexed_orders & bit != 0 || self.free_lists[order].len() >= free_blocks::MIN_BLOCKS {
+            // Most orders stay tiny throughout their lifetime. Do not even
+            // allocate or touch auxiliary headers on their push/pop path.
+            if self.free_indexes.len() <= order
+                && self.free_indexes.try_reserve_exact(order + 1 - self.free_indexes.len()).is_err()
+            {
+                self.free_lists[order].push(base);
+                return;
+            }
+            while self.free_indexes.len() <= order {
+                self.free_indexes.push(FreeBlockIndex::new());
+            }
+            let lookup = &mut self.free_indexes[order];
+            lookup.prepare_push(&self.free_lists[order], order, base);
+            self.free_lists[order].push(base);
+            lookup.inserted(&self.free_lists[order]);
+            if lookup.active() { self.indexed_orders |= bit; }
+            else { self.indexed_orders &= !bit; }
+        } else {
+            self.free_lists[order].push(base);
+        }
+    }
+
+    fn remove_block(&mut self, order: usize, index: usize) {
+        let bit = 1usize << order;
+        if self.indexed_orders & bit != 0 {
+            let lookup = &mut self.free_indexes[order];
+            lookup.removing(&self.free_lists[order], index);
+            if !lookup.active() { self.indexed_orders &= !bit; }
+        } else if self.free_lists[order].len() == free_blocks::MIN_BLOCKS {
+            if let Some(lookup) = self.free_indexes.get_mut(order) { lookup.reset_retry(); }
+        }
+        self.free_lists[order].swap_remove(index);
     }
 
     fn free_page_count(&self) -> usize {

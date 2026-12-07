@@ -49,8 +49,8 @@ mod production {
             for base in [3, 8, 9, 10, usize::MAX] {
                 for order in [0, 1, 2] {
                     let lists = vec![entries.clone(), vec![10, 6], vec![12, 4]];
-                    let mut fused = BuddyPool { free_lists: lists.clone() };
-                    let mut old = BuddyPool { free_lists: lists };
+                    let mut fused = BuddyPool { free_lists: lists.clone(), ..BuddyPool::new() };
+                    let mut old = BuddyPool { free_lists: lists, ..BuddyPool::new() };
                     assert_eq!(status(fused.add_block(base, order)), status(old_add_block(&mut old, base, order)));
                     assert_eq!(fused.free_lists, old.free_lists);
                 }

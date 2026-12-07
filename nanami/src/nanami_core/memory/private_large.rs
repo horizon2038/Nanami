@@ -57,12 +57,17 @@ pub(super) struct PrivateLarge {
     address_space: usize,
     aliases: [Option<Alias>; 2],
     supported: bool,
+    #[cfg(test)]
+    free_candidates: core::cell::Cell<usize>,
 }
 
 impl PrivateLarge {
     pub(super) fn new(address_space: usize) -> Self {
         Self { records: BTreeMap::new(), address_space, aliases: [None; 2],
-            supported: cfg!(target_arch = "x86_64") }
+            supported: cfg!(target_arch = "x86_64"),
+            #[cfg(test)]
+            free_candidates: core::cell::Cell::new(0),
+        }
     }
     pub(super) fn contains_node(&self, node: usize) -> bool { self.records.contains_key(&node) }
     pub(super) fn retire_space(&mut self, space: usize) {
@@ -484,18 +489,57 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Every private-large record has a current physical_frames entry, including
+    /// failed conversions. Reuse that PFN-ordered index instead of walking all
+    /// unrelated process mappings on every small RAM return. Keep minimum node
+    /// order so demotion/error prefixes agree with the original records walk.
+    fn private_large_free_record(&self, first: usize, end_page: usize) -> Option<(usize, Record)> {
+        if self.private_large.records.is_empty() { return None; }
+        let mut selected: Option<(usize, Record)> = None;
+        let covering = self.frame_range(first);
+        for range in covering.into_iter().chain(self.physical_frames.range(first..end_page).map(|(_, range)| *range)) {
+            #[cfg(test)]
+            self.private_large.free_candidates.set(self.private_large.free_candidates.get() + 1);
+            let Some(node) = range.node() else { continue; };
+            let Some(record) = self.private_large.records.get(&node) else { continue; };
+            if record.first < end_page && first < record.first + PAGES
+                && selected.is_none_or(|(previous, _)| node < previous)
+            {
+                selected = Some((node, *record));
+            }
+        }
+        selected
+    }
+
+    #[cfg(test)]
+    pub fn emulate_private_large_support_for_test(&mut self) {
+        // Host tests provide capability mocks, not real architectural support.
+        self.private_large.supported = true;
+    }
+
+    #[cfg(test)]
+    pub fn private_large_free_diagnostics(&self, address: usize, bytes: usize) -> (bool, usize) {
+        assert!(bytes != 0);
+        let first = address >> PAGE_BITS;
+        let end = address.checked_add(bytes).unwrap();
+        let original = self.private_large.records.iter().find(|(_, record)|
+            record.first * PAGE_SIZE < end && address < record.first * PAGE_SIZE + BYTES)
+            .map(|(node, _)| *node);
+        let selected = self.private_large_free_record(first, ((end - 1) >> PAGE_BITS) + 1)
+            .map(|(node, _)| node);
+        (original == selected, self.private_large.free_candidates.replace(0))
+    }
+
     pub(super) fn prepare_private_large_free(&mut self, address: usize, bytes: usize) -> CapabilityResult {
         if bytes == 0 { return Ok(()); }
         let end = address.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
+        let first = address >> PAGE_BITS;
+        let end_page = ((end - 1) >> PAGE_BITS) + 1;
         loop {
-            let selected = self.private_large.records.values().find(|record|
-                record.first * PAGE_SIZE < end && address < record.first * PAGE_SIZE + BYTES).copied();
-            let Some(record) = selected else { break; };
+            let Some((_, record)) = self.private_large_free_record(first, end_page) else { break; };
             if record.mapping.is_some() { return Err(CapabilityError::IllegalOperation); }
             self.demote_private_large_pool(record.first)?;
         }
-        let first = address >> PAGE_BITS;
-        let end_page = ((end - 1) >> PAGE_BITS) + 1;
         // A failed node/source preparation may have only a sentinel, without
         // a private-large record. Check interior chunks of a larger owner too.
         if self.frame_range(first).is_some_and(|range| range.physical_quarantined())

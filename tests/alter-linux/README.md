@@ -233,7 +233,7 @@ deferral, retirement, replacement and failure injection. Two 16-page snapshots
 from a 16,384-page owner inspect 74 point-index records and zero ownership-chain
 range nodes, instead of two complete owner walks. This is an algorithmic work
 count, not a claimed wall-time or whole-system speedup. The five related host
-test targets pass 644 tests (four ignored); both Alpha architecture builds pass.
+test targets pass 645 tests (four ignored); both Alpha architecture builds pass.
 
 Normal four-CPU/4-GiB QEMU TCG A/B/B/A comparisons change only the Booter's
 embedded Alpha, with identical Kernel/rootfs/resources and no profiler or
@@ -272,6 +272,51 @@ The earlier baseline-only failed render-grace trial and the first invalid
 XA_STRING navigation fixture trial remain separate in that directory; they
 are not successful samples. No browser-specific flags or Kernel changes are
 used. These comparisons precede the separate private-large-free optimization.
+
+### Private-large physical-free selection
+
+Returning a small RAM allocation no longer walks every private-large record in
+node order. Alpha reuses its existing PFN-ordered `physical_frames` index to
+find the covering range and ranges starting inside the request. It then selects
+the minimum matching node identity, preserving the old demotion and failure
+prefix order. There is no second persistent index, new metadata allocation or
+change to conversion/revoke/unmap acknowledgements. Failed preparations that
+only published a sentinel still prevent freeing their RAM, and mapped or
+quarantined backing remains protected.
+
+`physical-memory` checks the new selector against the original record scan
+for partial-byte/page boundaries, small and large spans, demotion, mapping
+changes and retained sentinels. A 256-record/4,096-query workload inspects 4,104
+candidate ranges; every 4-KiB query inspects at most two, independently of the
+unrelated record count. Lookup issues no capability operation or RAM free.
+The test's AArch64 host uses an explicitly enabled capability mock for this
+architecture-independent metadata path, not actual AArch64 large-page support.
+All five related host targets pass 647 tests (four ignored); the final extended
+`physical-memory` target passes all 52 tests. Both Alpha architecture builds pass.
+
+Normal A/B/B/A QEMU comparisons again keep the same Kernel, rootfs and resources
+and vary only Alpha. All four Surf and four headless runs pass. Six headless
+observations per variant give these fixed-work medians:
+
+| Fixed work | Baseline | Candidate |
+| --- | ---: | ---: |
+| 2,048 getpid calls | 104.415 ms | 104.328 ms |
+| 16 ordinary fork/wait operations | 115.910 ms | 111.176 ms |
+| 16 ordinary fork/exec/wait operations | 307.184 ms | 300.354 ms |
+| 16 fork/wait operations, 0 inherited files | 105.477 ms | 104.955 ms |
+| 16 fork/exec/wait operations, 0 inherited files | 292.535 ms | 283.775 ms |
+| 16 fork/wait operations, 8 inherited files | 143.582 ms | 137.010 ms |
+| 16 fork/exec/wait operations, 8 inherited files | 324.635 ms | 321.836 ms |
+| 16 fork/wait operations, 24 inherited files | 186.517 ms | 176.326 ms |
+| 16 fork/exec/wait operations, 24 inherited files | 382.246 ms | 354.895 ms |
+
+The roughly 7% reduction in the descriptor-heavy exec loop is a short-workload
+observation, not a general Debian gain. Surf window medians are effectively
+unchanged, 10.517 -> 10.458 s, while local HTTP/JavaScript document completion
+is slightly slower, 21.148 -> 21.543 s. First-ping elapsed medians are
+11.661 -> 12.230 s and later HTTPS document medians 2.252 -> 2.560 s. With only
+two observations per variant and visible boot variance, no browser speedup is
+established. Raw reports and hashes are in `out/private-free-LDm2ck/`.
 
 `debian-performance.c` times three complete samples of 2,048 getpid calls,
 16 fork/wait operations and 16 fork/exec/wait operations using Debian's real

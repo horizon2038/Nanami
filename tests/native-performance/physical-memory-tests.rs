@@ -174,6 +174,90 @@ fn interior_large_preparation_failure_prevents_releasing_the_containing_owner() 
 }
 
 #[test]
+fn small_physical_free_selection_skips_unrelated_private_large_records() {
+    let (mut memory, _) = boot(32, true);
+    // Exercise production metadata on both host architectures. Only the mock
+    // capability backend supports these large Frames on an AArch64 host.
+    memory.emulate_private_large_support_for_test();
+    let mut large = Vec::new();
+    for _ in 0..256 {
+        large.push(memory.allocate_private_large_frame().unwrap().unwrap().first);
+    }
+    let snapshot = FAKE.with_borrow(|fake| (fake.calls, fake.heap_events.len()));
+    let mut probes = 0;
+    for index in 0..4096 {
+        let first = large[index % large.len()];
+        let address = first * 4096 + (index % 512) * 4096;
+        let (matches, count) = memory.private_large_free_diagnostics(address, 4096);
+        assert!(matches);
+        assert!(count <= 2, "a 4K request cannot inspect unrelated large mappings");
+        probes += count;
+    }
+    for first in &large {
+        for (offset, bytes) in [(0, 1), (1, 4095), (4095, 2), (0, (2 << 20) + 1),
+                                ((2 << 20) - 1, (2 << 20) + 2)] {
+            assert!(memory.private_large_free_diagnostics(first * 4096 + offset, bytes).0);
+        }
+    }
+    // Lookup is read-only: no conversion, revoke, mapping or free is issued.
+    assert_eq!(FAKE.with_borrow(|fake| (fake.calls, fake.heap_events.len())), snapshot);
+    println!("PRIVATE-LARGE-FREE-LOOKUP owners=256 queries=4096 candidates={probes}");
+    let page = memory.allocate_physical_any(4096).unwrap();
+    let address = page * 4096;
+    memory.ensure_alpha_frame_at_physical_index(page).unwrap();
+    let (matches, count) = memory.private_large_free_diagnostics(address, 4096);
+    assert!(matches);
+    assert!(count <= 2);
+    let before = FAKE.with_borrow(|fake| fake.heap_events.len());
+    memory.free_physical(address, 4096).unwrap();
+    assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), before);
+
+    // Hints and record membership must remain live after demotion and mapping
+    // changes. A PFN range left behind by a demoted pool is not a private-large
+    // record, and a large request must still choose the original minimum node.
+    for (index, first) in large.iter().copied().enumerate() {
+        if index % 3 == 0 {
+            memory.demote_private_large_pool(first).unwrap();
+        } else if index % 3 == 1 {
+            memory.map_private_large_frame(first, 500, 0x40000000 + index * (2 << 20), 0).unwrap();
+        }
+    }
+    for first in large {
+        for bytes in [1, 4096, (2 << 20) + 1, 32 << 20, 512 << 20] {
+            assert!(memory.private_large_free_diagnostics(first * 4096 + 17, bytes).0);
+        }
+    }
+}
+
+#[test]
+fn indexed_private_large_free_preserves_mapping_errors_and_failed_sentinels() {
+    for failure in [None, Some(CapabilityType::Node), Some(CapabilityType::Generic)] {
+        let (mut memory, _) = boot(30, true);
+        memory.emulate_private_large_support_for_test();
+        let stable = memory.allocate_private_large_frame().unwrap().unwrap();
+        memory.map_private_large_frame(stable.first, 500, 0x20000000, 3).unwrap();
+        assert!(memory.private_large_free_diagnostics(stable.first * 4096 + 1, 4096).0);
+        assert_eq!(memory.free_physical((stable.first + 1) * 4096, 4096),
+                   Err(CapabilityError::IllegalOperation));
+        let address = 0x200400000;
+        memory.allocate_physical_at(address - 4096, (2 << 20) + 8192, false).unwrap();
+        if let Some(kind) = failure {
+            FAKE.with_borrow_mut(|fake| fake.fail_kind = Some((kind, 0)));
+            assert!(memory.prepare_reserved_large_frame(address / 4096).is_err());
+            let free = memory.physical_memory_info().unwrap().free_pages;
+            assert_eq!(memory.free_physical(address - 4096, (2 << 20) + 8192),
+                       Err(CapabilityError::IllegalOperation));
+            assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+        } else {
+            memory.prepare_reserved_large_frame(address / 4096).unwrap().unwrap();
+            assert!(memory.private_large_free_diagnostics(address - 1, (2 << 20) + 2).0);
+            memory.free_physical(address - 4096, (2 << 20) + 8192).unwrap();
+        }
+        assert!(memory.private_large_protection(500, 0x20000000).is_some());
+    }
+}
+
+#[test]
 #[cfg(target_arch = "x86_64")]
 fn failed_temporary_huge_unmap_retains_the_entire_owned_reservation_until_ack() {
     let (mut memory, _) = boot(30, true);

@@ -4,8 +4,19 @@ extern crate self as nun;
 
 thread_local! {
     static PROTECT_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_LOOKUP_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 struct CountedAllocator;
+fn allocation_fails(bytes: usize) -> bool {
+    FAIL_LOOKUP_BYTES.try_with(|fail| {
+        if bytes != 0 && fail.get() == bytes {
+            fail.set(0);
+            true
+        } else {
+            false
+        }
+    }).unwrap_or(false)
+}
 fn count_allocation() {
     let _=PROTECT_ALLOCATIONS.try_with(|count| {
         if let Some(n)=count.get() {count.set(Some(n+1));}
@@ -13,10 +24,12 @@ fn count_allocation() {
 }
 unsafe impl std::alloc::GlobalAlloc for CountedAllocator {
     unsafe fn alloc(&self,layout:std::alloc::Layout)->*mut u8 {
+        if allocation_fails(layout.size()) { return core::ptr::null_mut(); }
         let result=std::alloc::GlobalAlloc::alloc(&std::alloc::System,layout);
         if !result.is_null() {count_allocation();} result
     }
     unsafe fn realloc(&self,pointer:*mut u8,layout:std::alloc::Layout,bytes:usize)->*mut u8 {
+        if allocation_fails(bytes) { return core::ptr::null_mut(); }
         let result=std::alloc::GlobalAlloc::realloc(&std::alloc::System,pointer,layout,bytes);
         if !result.is_null() {count_allocation();} result
     }
@@ -266,6 +279,56 @@ fn retirement_page_order_matches_stable_snapshot_and_avoids_sort_scratch() {
     }
     let newest=m.physical_pages_in_range(1,900*4096,901*4096);
     assert_eq!(newest.len(),1); assert_eq!(newest[0].base_page,30006);
+}
+
+#[test]
+fn optional_owner_lookup_allocation_failure_keeps_the_original_complete_walk() {
+    for bytes in [384, 512] {
+        let mut m = manager();
+        install(&mut m, 1, 201);
+        let base = 0x400000;
+        m.register_pool_page_run(1, base, 0, 100000, 2048).unwrap();
+        FAIL_LOOKUP_BYTES.with(|fail| fail.set(bytes));
+        let allocation = m.find_active_physical_allocation_reference(1, base, 1).unwrap();
+        assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+        assert_eq!(allocation.base_page, 100000);
+        assert_eq!(m.physical_reference_count(allocation), 1);
+        assert!(m.find_active_physical_allocation_reference(1, base, 1) == Some(allocation));
+        assert!(m.find_active_physical_allocation_reference(1, base, 2).is_none());
+    }
+}
+
+#[test]
+fn page_ranges_keep_exact_owner_keys_duplicates_holes_and_limits() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    install(&mut m, 2, 202);
+    m.share_address_space(2, 1).unwrap();
+    for page in 0..16384 {
+        m.register_pool_alias(1, 0x400000 + page * 4096, page, 100000 + page).unwrap();
+    }
+    let base = 0x401000;
+    m.take_physical_page_range_visits();
+    m.take_physical_page_point_visits();
+    let pages = m.physical_pages_in_range(2, base, base + 16 * 4096);
+    assert_eq!(pages.len(), 16);
+    let unique = m.try_physical_pages_in_range(2, base, base + 16 * 4096, 16).unwrap();
+    assert!(pages == unique);
+    assert!(m.try_physical_pages_in_range(2, base, base + 16 * 4096, 15).is_none());
+    // Newest duplicate selection belongs only to the ordinary snapshot API;
+    // the bounded unique shortcut must decline ambiguous ownership.
+    m.register_pool_alias(1, base + 7 * 4096, 20000, 300000).unwrap();
+    let pages = m.physical_pages_in_range(2, base, base + 16 * 4096);
+    assert_eq!(pages[7].base_page, 300000);
+    assert!(m.try_physical_pages_in_range(2, base, base + 16 * 4096, 16).is_none());
+    m.defer_active_physical_allocation(2, base + 7 * 4096, 1).unwrap();
+    m.defer_active_physical_allocation(2, base + 4 * 4096, 1).unwrap();
+    let pages = m.try_physical_pages_in_range(2, base, base + 16 * 4096, 15).unwrap();
+    assert_eq!(pages.len(), 15);
+    assert!(!pages.iter().any(|page| page.base_va == base + 4 * 4096));
+    assert_eq!(pages[6].base_page, 100008);
+    let empty = m.try_physical_pages_in_range(2, 0x100000, 0x110000, 0).unwrap();
+    assert!(empty.is_empty());
 }
 
 #[test]

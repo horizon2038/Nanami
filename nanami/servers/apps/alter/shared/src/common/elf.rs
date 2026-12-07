@@ -207,12 +207,19 @@ pub fn ranges_cover(ranges: &[(Word, Word)], base: Word, size: Word) -> bool {
 }
 
 pub fn parse_elf64_image(image: &[u8]) -> Result<ElfMetadata, ElfError> {
+    parse_elf64_image_prefix(image, image.len())
+}
+
+/// Parse resident headers while checking LOAD extents against the complete
+/// file. Interpreter bytes, when present, must themselves be in this prefix.
+pub fn parse_elf64_image_prefix(image: &[u8], file_bytes: Word) -> Result<ElfMetadata, ElfError> {
+    if image.len() > file_bytes { return Err(ElfError::Invalid); }
     let metadata = parse_elf64_header(image)?;
     for segment in metadata.segments.iter().take(metadata.load_segment_count) {
         if segment
             .offset
             .checked_add(segment.file_size)
-            .filter(|&end| end <= image.len())
+            .filter(|&end| end <= file_bytes)
             .is_none()
         {
             return Err(ElfError::Invalid);

@@ -58,6 +58,9 @@ struct Backend {
     source_creates: usize,
     poison_source: bool,
     source_addresses: Vec<(Word, Word)>,
+    source_progress: Vec<(Word, Word, Word)>,
+    source_append_attempts: usize,
+    fail_source_append: bool,
     protection_attempts: Vec<(Word, Word, Word, Word)>,
     release_attempts: Vec<(Word, Word)>,
     peak_live_bytes: usize,
@@ -143,6 +146,39 @@ pub fn request_memory_create_source(bytes:Word,source:Word,copied:Word)->Result<
             b.source_addresses.push((opaque,address));
             Ok(opaque)
         } else {Ok(address)}
+    })
+}
+
+pub fn request_memory_source_stream_supported() -> Result<bool, RequestError> { Ok(true) }
+pub fn request_memory_source_begin(bytes: Word, source: Word, copied: Word) -> Result<Word, RequestError> {
+    BACKEND.with_borrow_mut(|backend| {
+        if backend.fail_create { return Err(RequestError::Transport); }
+        let capacity = bytes.next_multiple_of(4096);
+        let mut allocation = vec![0xa5; capacity].into_boxed_slice();
+        allocation[..copied].copy_from_slice(unsafe { core::slice::from_raw_parts(source as *const u8, copied) });
+        if copied == bytes { allocation[copied..].fill(0); }
+        let address = allocation.as_ptr() as Word;
+        backend.allocations.push((allocation, false));
+        backend.source_progress.push((address, bytes, copied));
+        backend.source_creates += 1;
+        Ok(address)
+    })
+}
+
+pub fn request_memory_source_append(address: Word, offset: Word, source: Word, bytes: Word) -> Result<(), RequestError> {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.source_append_attempts += 1;
+        if backend.fail_source_append { return Err(RequestError::Transport); }
+        let progress = backend.source_progress.iter_mut().find(|entry| entry.0 == address).unwrap();
+        assert_eq!(offset, progress.2);
+        assert!(offset + bytes <= progress.1);
+        progress.2 += bytes;
+        let size = progress.1;
+        let (allocation, released) = backend.allocations.iter_mut().find(|(allocation, _)| allocation.as_ptr() as Word == address).unwrap();
+        assert!(!*released);
+        allocation[offset..offset + bytes].copy_from_slice(unsafe { core::slice::from_raw_parts(source as *const u8, bytes) });
+        if offset + bytes == size { allocation[size..].fill(0); }
+        Ok(())
     })
 }
 pub fn request_mapping_release(address: Word, size: Word) -> Result<(), RequestError> {
@@ -340,6 +376,103 @@ fn elf_bytes(size: usize) -> Vec<u8> {
     b[96..104].copy_from_slice(&(size as u64).to_le_bytes());
     b[104..112].copy_from_slice(&(size as u64).to_le_bytes());
     b
+}
+
+#[test]
+fn elf_prefix_validates_complete_file_bounds_without_reading_an_absent_payload() {
+    let bytes = elf_bytes(8 * 1024 * 1024);
+    let prefix = &bytes[..4096];
+    let metadata = elf::parse_elf64_image_prefix(prefix, bytes.len()).unwrap();
+    assert_eq!(metadata.segments[0].file_size, bytes.len());
+    assert!(elf::parse_elf64_image(prefix).is_err());
+    assert!(elf::parse_elf64_image_prefix(prefix, bytes.len() - 1).is_err());
+    assert!(elf::parse_elf64_image_prefix(prefix, prefix.len() - 1).is_err());
+    assert!(elf::parse_elf64_image_prefix(&prefix[..100], bytes.len()).is_err());
+}
+
+#[test]
+#[ignore = "requires NANAMI_STREAMED_SOURCES=1 at compile time"]
+fn streamed_source_loader_preserves_short_read_bytes_padding_identity_and_source_ownership() {
+    assert_eq!(option_env!("NANAMI_STREAMED_SOURCES"), Some("1"));
+    for short in [None, Some(17), Some(4093), Some(8193)] {
+        let size = 128 * 1024 + 19;
+        let mut window = vec![0; 64 * 1024];
+        let mut runtime = fixture(&mut window);
+        let mut expected = elf_bytes(size);
+        for (offset, byte) in expected.iter_mut().enumerate().skip(4096) { *byte = (offset % 239) as u8; }
+        BACKEND.with_borrow_mut(|backend| { backend.bytes = expected.clone(); backend.short_read = short; });
+        let address = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).ok().unwrap().unwrap();
+        assert_eq!(unsafe { core::slice::from_raw_parts(address as *const u8, size) }, expected);
+        assert!(unsafe { core::slice::from_raw_parts((address + size) as *const u8, size.next_multiple_of(4096) - size) }.iter().all(|&byte| byte == 0));
+        let entry = runtime.image_cache.get(1 << 32 | 7, size).unwrap();
+        assert!(entry.source_only);
+        assert_eq!(entry.address, address);
+        BACKEND.with_borrow(|backend| {
+            assert_eq!(backend.source_creates, 1);
+            assert_eq!(backend.reclaimable_creates, 0);
+            assert!(backend.protection_attempts.is_empty());
+            assert_eq!(backend.source_progress[0].2, size);
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires NANAMI_STREAMED_SOURCES=1 at compile time"]
+fn streamed_source_loader_does_not_publish_changed_file_identity_after_sealing() {
+    assert_eq!(option_env!("NANAMI_STREAMED_SOURCES"), Some("1"));
+    let size = 128 * 1024 + 19;
+    let mut window = vec![0; 64 * 1024];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|backend| { backend.bytes = elf_bytes(size); backend.change_during_read = true; });
+    assert!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).is_err());
+    assert!(runtime.image_cache.get(1 << 32 | 7, size).is_none());
+    assert_eq!(runtime.image_cache.retained_bytes(), size.next_multiple_of(4096));
+    let failed = runtime.image_cache.entry(0).unwrap();
+    assert_eq!(failed.identity, 0);
+    assert!(failed.source_only);
+}
+
+#[test]
+#[ignore = "requires immutable unmapped sources with streaming enabled"]
+fn streamed_source_loader_retains_failed_append_without_replay_and_retires_before_replacement() {
+    let size = 128 * 1024 + 19;
+    let mut window = vec![0; 64 * 1024];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|backend| {
+        backend.bytes = elf_bytes(size);
+        backend.fail_source_append = true;
+    });
+    assert!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).is_err());
+    assert!(runtime.image_cache.get(1 << 32 | 7, size).is_none());
+    let failed = *runtime.image_cache.entry(0).unwrap();
+    assert_eq!(failed.identity, 0);
+    assert_eq!(failed.size, 0);
+    assert!(failed.source_only);
+    BACKEND.with_borrow(|backend| assert_eq!(backend.source_append_attempts, 1));
+    // Fill empty metadata slots so the next pure replacement plan must retire
+    // the oldest failed owner, rather than admitting into another empty slot.
+    for slot in 1..image_cache::ENTRIES {
+        let address = request_memory_create(4096).unwrap();
+        runtime.image_cache.insert(slot, 1 << 32 | (100 + slot), address, 4096, 4096, None);
+    }
+    BACKEND.with_borrow_mut(|backend| {
+        backend.fail_source_append = false;
+        backend.fail_release = true;
+    });
+    assert!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).is_err());
+    assert_eq!(runtime.image_cache.entry(0).unwrap().address, failed.address);
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.source_append_attempts, 1);
+        assert_eq!(backend.source_creates, 1);
+    });
+    BACKEND.with_borrow_mut(|backend| backend.fail_release = false);
+    let address = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size)
+        .ok().unwrap().unwrap();
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.source_creates, 2);
+        assert!(backend.allocations.iter().any(|(bytes, released)| bytes.as_ptr() as Word == failed.address && *released));
+    });
+    assert_eq!(unsafe { core::slice::from_raw_parts(address as *const u8, size) }, elf_bytes(size));
 }
 fn fixture(shm: &mut [u8]) -> state::Runtime {
     BACKEND.with(|b| {
@@ -1037,7 +1170,8 @@ fn a_preselected_mapping_fill_failure_retains_ownership_without_closing_the_call
     image_cache::take_query_counts();
     assert!(loader::readonly_file_mapping_source(&mut runtime, 7, identity, bytes, 0, bytes).is_err());
     assert_eq!(image_cache::take_query_counts(), (1, 1));
-    let address = if image_cache::IMMUTABLE_STORAGE && capacity >= bytes {
+    let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1");
+    let address = if image_cache::IMMUTABLE_STORAGE && (capacity >= bytes || streamed) {
         assert!(runtime.image_cache.entry(0).is_none());
         None // The failed first read precedes owned-RAM construction.
     } else {
@@ -1189,7 +1323,12 @@ fn readonly_tail_fill_errors_and_changed_versions_never_publish() {
         });
         assert!(loader::readonly_file_mapping_source(&mut runtime, 7, identity, 8193, 0, 8192).is_err());
         assert!(runtime.image_cache.get(identity, 8193).is_none());
-        assert_eq!(runtime.image_cache.entry(0).unwrap().identity, 0);
+        let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1");
+        if !change && streamed {
+            assert!(runtime.image_cache.entry(0).is_none());
+        } else {
+            assert_eq!(runtime.image_cache.entry(0).unwrap().identity, 0);
+        }
         BACKEND.with(|b| assert!(b.borrow().protection_attempts.is_empty()));
     }
 }
@@ -1244,9 +1383,10 @@ fn large_dso_window_uses_sealed_construction_instead_of_mutable_fill_and_protect
             assert!(unsafe{core::slice::from_raw_parts((source+size) as *const u8,capacity-size)}.iter().all(|&b|b==0));
             assert_eq!(loader::readonly_file_mapping_source(&mut r,7,1<<32|7,size,4096,4096).ok().unwrap(),Some(source+4096));
             BACKEND.with(|b|{let b=b.borrow();assert_eq!(b.reads,size.div_ceil(window_bytes));
+                let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1") && window_bytes < size;
                 assert_eq!(b.readonly_creates,usize::from(window_bytes>=size));
-                assert_eq!(b.protection_attempts.len(),usize::from(window_bytes<size));
-                assert_eq!(b.reclaimable_creates,1);
+                assert_eq!(b.protection_attempts.len(),usize::from(window_bytes<size && !streamed));
+                assert_eq!(b.reclaimable_creates,usize::from(!streamed));
                 assert_eq!((b.opens,b.closes),(0,0));
             });
             assert_eq!(r.image_cache.retained_bytes(),capacity);

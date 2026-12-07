@@ -6,6 +6,8 @@ use crate::elf::{parse_elf64_header, parse_elf64_image, ElfError, ElfMetadata};
 use crate::state::Runtime;
 
 const PAGE_BYTES: Word = 4096;
+#[path = "loader_stream.rs"]
+mod stream;
 
 #[derive(Clone, Copy)]
 pub enum LoadError {
@@ -459,6 +461,10 @@ fn create_immutable_snapshot(
     // owned readonly RAM directly from it instead of zeroing the whole image,
     // copying in Alter, then changing every leaf's permissions. A short read
     // keeps its prefix and continues through the ordinary owned-RAM path.
+    if source_only && option_env!("NANAMI_STREAMED_SOURCES") == Some("1")
+        && size > runtime.posix_image_read_buffer_size() && stream::supported()? {
+        return stream::create(runtime, slot, fd, size, capacity);
+    }
     let verified = runtime.pread_versioned_image(fd, size, identity).map_err(|_| LoadError::Io)?;
     let prefix = if let Some(source) = verified {
         Some((size, source))

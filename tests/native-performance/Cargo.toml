@@ -14,6 +14,10 @@ name = "linux-scheduler"
 path = "linux-scheduler.rs"
 
 [[test]]
+name = "linux-posix-dup"
+path = "linux-posix-dup.rs"
+
+[[test]]
 name = "tcp-channel"
 path = "tcp-channel.rs"
 

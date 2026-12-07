@@ -518,6 +518,28 @@ fn shared_offsets_positioned_offsets_and_short_writes_are_preserved() {
 }
 
 #[test]
+fn backend_dup_uses_low_numbers_without_losing_io_or_early_releasing_the_description() {
+    let mut runtime = runtime();
+    let original_refs = runtime.open_files[0].ref_count;
+    for expected in 0..=2 {
+        let (status, duplicate, _) = fd::handle_dup(&mut runtime,
+            request(POSIX_REQUEST_DUP, 3, 0, 0));
+        assert_eq!((status, duplicate), (OS_RESPONSE_OK, expected));
+        assert_eq!(runtime.sessions[0].fds[expected as usize].open_file, 0);
+    }
+    assert_eq!(runtime.open_files[0].ref_count, original_refs + 3);
+    for target in 0..=2 {
+        BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
+        assert_eq!(io::handle_read_direct(&mut runtime, request(POSIX_REQUEST_PREAD_DIRECT, target, 0, 20)),
+            (OS_RESPONSE_OK, 3, 0));
+        assert_eq!(fd::handle_close(&mut runtime, request(POSIX_REQUEST_CLOSE, target, 0, 0)).0,
+            OS_RESPONSE_OK);
+    }
+    assert_eq!(runtime.open_files[0].ref_count, original_refs);
+    assert!(runtime.open_files[0].active && runtime.sessions[0].fds[3].active);
+}
+
+#[test]
 fn duplicated_regular_files_at_standard_fd_numbers_keep_positioned_io_semantics() {
     for target in 0..=2 {
         let mut runtime = runtime();

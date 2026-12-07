@@ -439,32 +439,9 @@ pub(super) fn duplicate_linux_file(
     }
 }
 
-pub(super) fn duplicate_posix_backend_fd(runtime: &mut Runtime, old_fd: Word) -> Result<Word, i32> {
-    let mut low_fds = [usize::MAX as Word; 3];
-    let mut low_count = 0usize;
-    loop {
-        let fd = posix::posix_dup(runtime.posix_port, old_fd).map_err(map_request_error)?;
-        if fd >= 3 {
-            let mut i = 0usize;
-            while i < low_count {
-                let _ = posix::posix_close(runtime.posix_port, low_fds[i]);
-                i += 1;
-            }
-            return Ok(fd);
-        }
-        if low_count >= low_fds.len() {
-            let _ = posix::posix_close(runtime.posix_port, fd);
-            let mut i = 0usize;
-            while i < low_count {
-                let _ = posix::posix_close(runtime.posix_port, low_fds[i]);
-                i += 1;
-            }
-            return Err(EMFILE);
-        }
-        low_fds[low_count] = fd;
-        low_count += 1;
-    }
-}
+#[path = "backend_dup.rs"]
+mod backend_dup;
+pub(super) use backend_dup::duplicate_posix_backend_fd;
 
 pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
     if let Some(file) = runtime.linux_file(pid, fd) {

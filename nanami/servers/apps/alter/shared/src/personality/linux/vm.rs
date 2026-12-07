@@ -267,7 +267,7 @@ fn sys_file_mmap_inner(
                     }
                     super::file_remap::remember(runtime, pid, identity, file_size, base, mapped, offset);
                     if super::file_snapshot::deferred_prefix(runtime, source, bytes, prot).is_some() {
-                        runtime.readonly_mapping.set(runtime.readonly_mapping.get().with_deferred_snapshot());
+                        runtime.readonly_mapping.set(runtime.vm_group(pid), runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
                     }
                     return Ok(base);
                 } else {
@@ -314,7 +314,7 @@ fn sys_file_mmap_inner(
         }
         super::file_remap::remember_copy(runtime, pid, identity, file_size, base, mapped, offset, prot);
         if deferred_initialization {
-            runtime.readonly_mapping.set(runtime.readonly_mapping.get().with_deferred_snapshot());
+            runtime.readonly_mapping.set(runtime.vm_group(pid), runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
         }
         Ok(base)
     })();

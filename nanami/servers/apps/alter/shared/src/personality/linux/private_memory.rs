@@ -20,8 +20,8 @@ pub(super) fn can_try_cold_write_view(runtime: &Runtime, pid: Word) -> bool {
     !(0..runtime.managed.len()).any(|index| active_vm_user(runtime, index, process.vm_group))
 }
 
-pub(super) fn invalidate_write_origin(runtime: &Runtime) {
-    runtime.readonly_mapping.set(crate::state::ReadonlyMapping::EMPTY);
+pub(super) fn invalidate_write_origin(runtime: &Runtime, pid: Word) {
+    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
 }
 
 /// Only for permission-checked guest writes. An ordinary writable guest VA
@@ -29,7 +29,7 @@ pub(super) fn invalidate_write_origin(runtime: &Runtime) {
 pub(super) fn invalidate_checked_write_origin(
     runtime: &Runtime, pid: Word, address: Word, bytes: Word,
 ) {
-    let origin = runtime.readonly_mapping.get();
+    let origin = runtime.readonly_mapping.get(runtime.vm_group(pid));
     if origin.generation == 0 || bytes == 0 { return; }
     if runtime.managed_process(pid).is_some_and(|process| {
         let generation = process.mappings.generation();
@@ -46,7 +46,7 @@ pub(super) fn invalidate_checked_write_origin(
         }
         keep
     }) { return; }
-    invalidate_write_origin(runtime);
+    invalidate_write_origin(runtime, pid);
 }
 
 pub(super) fn mark_shared(runtime: &mut Runtime, pid: Word) {
@@ -88,7 +88,7 @@ pub(crate) fn materialize_private_write_fault(
     if permissions & !7 != 0 || permissions & 2 == 0
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return false; }
-    runtime.readonly_mapping.set(crate::state::ReadonlyMapping::EMPTY);
+    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
     with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate(runtime, pid);
         // Both the sole-owner repair and a copied replacement already install
@@ -206,7 +206,7 @@ fn with_private_write_inner<T>(
         // Independent of optional guest-view flags and of the COW query result.
         match preparation {
             Preparation::Checked => invalidate_checked_write_origin(runtime, pid, address, bytes),
-            _ => invalidate_write_origin(runtime),
+            _ => invalidate_write_origin(runtime, pid),
         }
     }
     let shared = match preparation {

@@ -12,11 +12,11 @@ pub struct ProcessMapping { base: Word, size: Word, prot: Word }
 mod mapping_table;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readonly_mapping.rs"]
 mod readonly_mapping;
-mod state { pub use super::readonly_mapping::ReadonlyMapping; }
+mod state { pub use super::readonly_mapping::{ReadonlyMapping, ReadonlyOrigins}; }
 struct Process { mappings: mapping_table::MappingTable }
 struct Runtime {
     process: Process,
-    readonly_mapping: std::cell::Cell<state::ReadonlyMapping>,
+    readonly_mapping: state::ReadonlyOrigins,
     protections: Vec<(Word, Word, Word)>,
     releases: Vec<(Word, Word)>,
     bytes: Vec<u8>,
@@ -53,7 +53,7 @@ fn fixture() -> Runtime {
     assert!(mappings.push(ProcessMapping { base: BASE, size: 16 * 4096, prot: 1 }));
     let runtime = Runtime {
         process: Process { mappings },
-        readonly_mapping: std::cell::Cell::new(state::ReadonlyMapping::EMPTY),
+        readonly_mapping: state::ReadonlyOrigins::new(),
         protections: Vec::new(), releases: Vec::new(),
         bytes: (0..16 * 4096).map(|i| if i < SIZE { (i % 239) as u8 } else { 0 }).collect(),
         can_protect: true, fail_protect: false,
@@ -69,7 +69,7 @@ fn created_alias_and_copy_origins_are_bound_to_their_vm_and_keep_binding_after_p
         let mut r=fixture();
         if copied { production::remember_copy(&r,7,ID,SIZE,BASE,16*4096,0,1); }
         for prot in [1,5,1] {
-            let origin=r.readonly_mapping.get();
+            let origin=r.readonly_mapping.get(7);
             assert!(origin.checked_write_preserves(8,123,BASE,4096));
             assert!(!origin.checked_write_preserves(7,r.process.mappings.generation(),BASE,4096));
             assert_eq!(production::reuse(&mut r,7,ID,SIZE,BASE+4096,4096,4096,prot,18),Ok(true));
@@ -82,7 +82,7 @@ fn copied_readonly_extent_reuses_segments_without_claiming_shared_snapshot_pages
     for prot in [1, 5] {
         let mut r = fixture();
         production::remember_copy(&r, 7, ID, SIZE, BASE, 16 * 4096, 0, prot);
-        assert!(!r.readonly_mapping.get().shared_file());
+        assert!(!r.readonly_mapping.get(7).shared_file());
         let before = r.bytes.clone();
         assert!(!production::snapshot_write(&r, 7, BASE, 4096, 3));
         for (base, bytes, offset, permissions) in [(BASE+4096,8192,4096,5),
@@ -103,13 +103,13 @@ fn copied_readonly_extent_reuses_segments_without_claiming_shared_snapshot_pages
 #[test]
 fn copied_provenance_requires_readonly_final_rights_version_and_successful_generation() {
     for prot in [0,2,3,4,6,7,8] {
-        let r = fixture(); r.readonly_mapping.set(state::ReadonlyMapping::EMPTY);
+        let r = fixture(); r.readonly_mapping.set(7, state::ReadonlyMapping::EMPTY);
         production::remember_copy(&r,7,ID,SIZE,BASE,16*4096,0,prot);
-        assert_eq!(r.readonly_mapping.get().generation,0);
+        assert_eq!(r.readonly_mapping.get(7).generation,0);
     }
     let mut r = fixture();
     production::remember_copy(&r,7,7,SIZE,BASE,16*4096,0,1);
-    assert_eq!(r.readonly_mapping.get().generation,0);
+    assert_eq!(r.readonly_mapping.get(7).generation,0);
     production::remember_copy(&r,7,ID,SIZE,BASE,16*4096,0,1);
     let origin = production::before_protect(&r,7,3);
     assert_eq!(origin.generation,0);
@@ -222,7 +222,7 @@ fn writable_fixed_remaps_preserve_initial_bytes_and_consume_both_origin_kinds() 
             assert_eq!(r.bytes,initial); // includes the partial EOF zero suffix
             assert_eq!(r.protections,[(BASE+4096,15*4096,prot)]);
             assert!(r.releases.is_empty());
-            assert_eq!(r.readonly_mapping.get().generation,0);
+            assert_eq!(r.readonly_mapping.get(7).generation,0);
             r.bytes[4096]^=0x5a;
             assert_eq!(sys_mprotect(&mut r,7,BASE+4096,15*4096,1),Ok(0));
             assert_eq!(production::reuse(&mut r,7,ID,SIZE,BASE+4096,4096,4096,1,18),Ok(false));
@@ -246,7 +246,7 @@ fn writable_reuse_keeps_fresh_identity_size_offset_generation_and_failure_guards
         assert_eq!(result,if fail {Err(5)} else {Ok(false)});
         if fail {
             assert_eq!(r.releases,[(BASE+4096,4096)]);
-            assert_eq!(r.readonly_mapping.get().generation,0);
+            assert_eq!(r.readonly_mapping.get(7).generation,0);
         }
     }
 }
@@ -257,7 +257,7 @@ fn protection_failure_cleans_requested_range_once_and_never_reuses_old_proof() {
     assert_eq!(production::reuse(&mut runtime, 7, ID, SIZE, BASE+4096, 8192, 4096, 5, 18), Err(5));
     assert_eq!(runtime.releases, [(BASE+4096, 8192)]);
     assert_eq!(runtime.protections.len(), 1);
-    assert_eq!(runtime.readonly_mapping.get().generation, 0);
+    assert_eq!(runtime.readonly_mapping.get(7).generation, 0);
     runtime.fail_protect = false;
     assert_eq!(production::reuse(&mut runtime, 7, ID, SIZE, BASE, 4096, 0, 1, 18), Ok(false));
 }
@@ -270,7 +270,7 @@ fn unversioned_missing_process_overflow_and_exhausted_generations_never_admit() 
         (7, ID, usize::MAX-4095, 4096, 0), (7, ID, BASE, 4096, usize::MAX-4095),
     ] {
         production::remember(&runtime, pid, id, SIZE, base, size, offset);
-        assert_eq!(runtime.readonly_mapping.get().generation, 0);
+        assert_eq!(runtime.readonly_mapping.get(7).generation, 0);
     }
     assert_eq!(state::ReadonlyMapping::new(0, ID, SIZE, BASE, 4096, 0).generation, 0);
 }
@@ -280,9 +280,9 @@ fn readonly_permission_changes_retain_original_extent_for_later_fixed_segments()
     for prot in [0, 1, 4, 5] {
         let mut runtime = fixture();
         let bytes = runtime.bytes.clone();
-        let original = runtime.readonly_mapping.get().generation;
+        let original = runtime.readonly_mapping.get(7).generation;
         assert_eq!(sys_mprotect(&mut runtime, 7, BASE + 4096, 15 * 4096, prot), Ok(0));
-        let updated = runtime.readonly_mapping.get().generation;
+        let updated = runtime.readonly_mapping.get(7).generation;
         assert_ne!(original, updated);
         assert_eq!(updated, runtime.process.mappings.generation());
         assert_eq!(production::reuse(&mut runtime, 7, ID, SIZE, BASE + 4096, 12 * 4096, 4096, 5, 18), Ok(true));
@@ -319,11 +319,11 @@ fn failed_readonly_protection_and_preexisting_stale_generations_never_restore_pr
 #[test]
 fn another_vm_protection_does_not_take_or_replace_unrelated_origin() {
     let runtime = fixture();
-    let before = runtime.readonly_mapping.get().generation;
+    let before = runtime.readonly_mapping.get(7).generation;
     let proof = production::before_protect(&runtime, 8, 0);
     production::after_protect(&runtime, 8, proof);
-    assert_eq!(runtime.readonly_mapping.get().generation, before);
-    assert!(runtime.readonly_mapping.get().covers(runtime.process.mappings.generation(), ID, SIZE, BASE, 4096, 0));
+    assert_eq!(runtime.readonly_mapping.get(7).generation, before);
+    assert!(runtime.readonly_mapping.get(7).covers(runtime.process.mappings.generation(), ID, SIZE, BASE, 4096, 0));
 }
 
 thread_local! {static FORCED: std::cell::RefCell<Vec<(Word,Word,Word)>> = const {std::cell::RefCell::new(Vec::new())};}
@@ -337,10 +337,10 @@ mod private_memory {
 }
 #[test]
 fn deferred_fixed_read_segment_populates_even_when_logical_rights_are_unchanged() {
-    let mut r=fixture();r.readonly_mapping.set(r.readonly_mapping.get().with_deferred_snapshot());
+    let mut r=fixture();r.readonly_mapping.set(7, r.readonly_mapping.get(7).with_deferred_snapshot());
     FORCED.with_borrow_mut(|calls| calls.clear());
     assert_eq!(production::reuse(&mut r,7,ID,SIZE,BASE+4096,8192,4096,1,18),Ok(true));
     FORCED.with_borrow(|calls| assert_eq!(calls.as_slice(),&[(BASE+4096,8192,1)]));
     assert!(r.protections.is_empty());assert!(r.releases.is_empty());
-    assert!(r.readonly_mapping.get().deferred_snapshot());
+    assert!(r.readonly_mapping.get(7).deferred_snapshot());
 }

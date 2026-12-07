@@ -33,7 +33,7 @@ pub mod page_window;
 pub use mapping_table::MappingTable;
 #[path = "state/readonly_mapping.rs"]
 mod readonly_mapping;
-pub use readonly_mapping::ReadonlyMapping;
+pub use readonly_mapping::{ReadonlyMapping, ReadonlyOrigins};
 #[path = "state/poll_objects.rs"]
 pub mod poll_objects;
 #[path = "state/process_index.rs"]
@@ -568,7 +568,7 @@ pub struct Runtime {
     pub exec_stack_buffer_size: Word,
     // Parsed metadata for all cache slots must not occupy the native stack.
     pub image_cache: alloc::boxed::Box<super::image_cache::ImageCache>,
-    pub readonly_mapping: core::cell::Cell<ReadonlyMapping>,
+    pub readonly_mapping: ReadonlyOrigins,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
@@ -664,7 +664,7 @@ impl Runtime {
             exec_stack_buffer: 0,
             exec_stack_buffer_size: 0,
             image_cache: alloc::boxed::Box::new(super::image_cache::ImageCache::new()),
-            readonly_mapping: core::cell::Cell::new(ReadonlyMapping::EMPTY),
+            readonly_mapping: ReadonlyOrigins::new(),
             trapped_faults: 0,
             trace_ever_enabled: false,
             signals_pending: false,

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 type Word = usize;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readonly_mapping.rs"]
 mod readonly_mapping;
-mod state { pub use super::readonly_mapping::ReadonlyMapping; }
+mod state { pub use super::readonly_mapping::{ReadonlyMapping, ReadonlyOrigins}; }
 const EIO: i32 = 5;
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_MAP_FIXED: Word = 16;
@@ -64,7 +64,7 @@ struct Runtime {
     fault_permissions: Option<Word>,
     fault_access: bool,
     cached_owner: bool,
-    readonly_mapping: std::cell::Cell<state::ReadonlyMapping>,
+    readonly_mapping: state::ReadonlyOrigins,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -74,7 +74,7 @@ impl Runtime {
     fn mapping_prot(&self, _: Word, _: Word, _: Word) -> Option<Word> { self.fault_permissions }
     fn memory_access_allowed(&self, _: Word, _: Word, _: Word, _: Word) -> bool { self.fault_access }
     fn vm_group(&self, pid: Word) -> Word {
-        self.managed_process(pid).unwrap().vm_group
+        self.managed_process(pid).map_or(0, |process| process.vm_group)
     }
     fn managed_process(&self, pid: Word) -> Option<&Process> {
         self.managed.iter().find(|p| p.pid == pid)
@@ -202,7 +202,7 @@ fn setup() -> Runtime {
         fault_permissions: Some(3),
         fault_access: true,
         cached_owner: false,
-        readonly_mapping: std::cell::Cell::new(state::ReadonlyMapping::EMPTY),
+        readonly_mapping: state::ReadonlyOrigins::new(),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -282,7 +282,7 @@ fn writable_fixed_reuse_keeps_cow_peer_stop_and_cleanup_ack_failures_authoritati
             let mut r=setup();
             for p in &mut r.managed[2..] { p.parked=true; }
             let constructor=if copied { state::ReadonlyMapping::copied } else { state::ReadonlyMapping::new };
-            r.readonly_mapping.set(constructor(1,1<<32|7,8192,4096,8192,0).in_vm(1));
+            r.readonly_mapping.set(1, constructor(1,1<<32|7,8192,4096,8192,0).in_vm(1));
             BACKEND.with_borrow_mut(|b| match failure {
                 1 => b.fail_stop=102,
                 2 => b.fail_detach=true,
@@ -291,7 +291,7 @@ fn writable_fixed_reuse_keeps_cow_peer_stop_and_cleanup_ack_failures_authoritati
             });
             assert_eq!(remap::reuse(&mut r,1,1<<32|7,8192,4096,4096,0,3,18),
                 if failure==0 {Ok(true)} else {Err(EIO)});
-            assert_eq!(r.readonly_mapping.get().generation,0);
+            assert_eq!(r.readonly_mapping.get(1).generation,0);
             match failure {
                 0 => calls(&[Call::Query,Call::Suspend(102),Call::Detach,Call::Protect,Call::Resume(102)]),
                 1 => calls(&[Call::Query,Call::Suspend(102),Call::Release]),
@@ -302,7 +302,7 @@ fn writable_fixed_reuse_keeps_cow_peer_stop_and_cleanup_ack_failures_authoritati
     }
     let mut r=setup();
     for p in &mut r.managed { p.vm_private_shared=false; }
-    r.readonly_mapping.set(state::ReadonlyMapping::copied(1,1<<32|7,8192,4096,8192,0).in_vm(1));
+    r.readonly_mapping.set(1, state::ReadonlyMapping::copied(1,1<<32|7,8192,4096,8192,0).in_vm(1));
     assert_eq!(remap::reuse(&mut r,1,1<<32|7,8192,4096,4096,0,3,18),Ok(true));
     calls(&[Call::Protect]); // sole-owner copied backing needs no detach
 }
@@ -328,10 +328,10 @@ fn protect_with_quiescent_peers_and_no_views_detaches_without_query() {
 fn quiescent_copyout_preparation_counts_shared_empty_and_failed_detach_requests() {
     for mode in 0..3 {
         let mut runtime = setup(); runtime.managed.truncate(1);
-        runtime.readonly_mapping.set(state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
+        runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| { let mut b=b.borrow_mut(); b.shared=mode!=0; b.fail_detach=mode==2; });
         assert_eq!(production::with_private_write(&runtime, 1, 4096, 4096, write), if mode==2 { Err(EIO) } else { Ok(91) });
-        assert_eq!(runtime.readonly_mapping.get().generation, 0);
+        assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
         BACKEND.with(|b| {
             let b=b.borrow();
             let requests=b.calls.iter().filter(|c| matches!(c, Call::Query | Call::Detach)).count();
@@ -377,11 +377,11 @@ fn protect_preserves_query_for_active_peers_or_any_cached_alias() {
 #[test]
 fn direct_protect_detach_failure_clears_proof_and_never_writes() {
     let mut runtime = setup(); runtime.managed.truncate(1);
-    runtime.readonly_mapping.set(state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
+    runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
     BACKEND.with(|b| b.borrow_mut().fail_detach = true);
     assert_eq!(production::with_private_protect(&runtime, 1, 4096, 4096, write), Err(EIO));
     calls(&[Call::Detach]);
-    assert_eq!(runtime.readonly_mapping.get().generation, 0);
+    assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
 }
 
 #[test]
@@ -447,11 +447,11 @@ fn known_snapshot_skips_query_but_still_detaches_under_vm_quiescence() {
     for marker in [false, true] {
         let mut runtime = setup(); runtime.managed.truncate(2);
         runtime.managed[0].vm_private_shared = marker;
-        runtime.readonly_mapping.set(state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
+        runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| b.borrow_mut().shared = false);
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, write), Ok(91));
         calls(&[Call::Suspend(102), Call::Detach, Call::Write, Call::Resume(102)]);
-        assert_eq!(runtime.readonly_mapping.get().generation, 0);
+        assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
     }
 }
 
@@ -459,7 +459,7 @@ fn known_snapshot_skips_query_but_still_detaches_under_vm_quiescence() {
 fn known_snapshot_stop_detach_and_operation_failures_keep_barrier_order() {
     for stage in 0..3 {
         let mut runtime = setup(); runtime.managed.truncate(2);
-        runtime.readonly_mapping.set(state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
+        runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| {
             let mut b = b.borrow_mut(); b.fail_stop = if stage == 0 { 102 } else { 0 };
             b.fail_detach = stage == 1;
@@ -467,7 +467,7 @@ fn known_snapshot_stop_detach_and_operation_failures_keep_barrier_order() {
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, || {
             write()?; Err::<Word, _>(EIO)
         }), Err(EIO));
-        assert_eq!(runtime.readonly_mapping.get().generation, 0);
+        assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
         match stage {
             0 => calls(&[Call::Suspend(102)]),
             1 => calls(&[Call::Suspend(102), Call::Detach, Call::Resume(102)]),
@@ -578,16 +578,16 @@ fn checked_writes_in_another_vm_preserve_both_immutable_origins_even_at_the_same
         r.managed[7].mappings.0 = 99;
         let constructor = if copied { state::ReadonlyMapping::copied } else { state::ReadonlyMapping::new };
         let origin = constructor(1, 1 << 32 | 7, 8192, 4096, 8192, 0).in_vm(1);
-        r.readonly_mapping.set(origin);
+        r.readonly_mapping.set(1, origin);
         for i in 0..2048 {
             // Coincident VAs in different VMs do not identify the same backing.
             production::with_checked_private_write(&r,8,4096 + i % 8192,8,|| Ok(())).unwrap();
-            assert!(r.readonly_mapping.get().covers(1,1 << 32 | 7,8192,4096,8192,0));
+            assert!(r.readonly_mapping.get(1).covers(1,1 << 32 | 7,8192,4096,8192,0));
         }
         calls(&[]);
-        // Privileged unchecked writes retain full conservative invalidation.
+        // Privileged writes invalidate their own VM, not unrelated loaders.
         production::with_private_write(&r,8,4096,8,|| Ok(())).unwrap();
-        assert_eq!(r.readonly_mapping.get().generation,0);
+        assert_eq!(r.readonly_mapping.get(1).generation,1);
     }
 }
 
@@ -596,7 +596,7 @@ fn foreign_vm_hint_never_authorizes_shared_vm_overlap_or_unknown_stale_and_faile
     let origin = state::ReadonlyMapping::copied(1,1 << 32 | 7,8192,4096,8192,0).in_vm(1);
     for case in 0..7 {
         let mut r=setup();
-        r.readonly_mapping.set(origin);
+        r.readonly_mapping.set(1, origin);
         let pid=if case==5 {99} else {8};
         match case {
             0 => {}, // CLONE_VM peer: same group and overlapping write
@@ -609,15 +609,16 @@ fn foreign_vm_hint_never_authorizes_shared_vm_overlap_or_unknown_stale_and_faile
         }
         let (base,bytes)=if case==6 {(usize::MAX-1,4)} else {(4096,8)};
         production::invalidate_checked_write_origin(&r,pid,base,bytes);
-        assert_eq!(r.readonly_mapping.get().generation,0,"case={case}");
+        let expected = if case <= 1 { 0 } else { 1 };
+        assert_eq!(r.readonly_mapping.get(1).generation,expected,"case={case}");
     }
-    let mut r=setup();r.readonly_mapping.set(origin);
+    let mut r=setup();r.readonly_mapping.set(1, origin);
     production::invalidate_checked_write_origin(&r,8,12288,16);
-    assert!(r.readonly_mapping.get().covers(1,1 << 32 | 7,8192,4096,8192,0));
+    assert!(r.readonly_mapping.get(1).covers(1,1 << 32 | 7,8192,4096,8192,0));
     r.managed[0].mappings.0=2;
     r.managed[7].vm_group=8;r.managed[7].mappings.0=99;
     production::invalidate_checked_write_origin(&r,8,4096,8);
-    assert!(!r.readonly_mapping.get().covers(2,1 << 32 | 7,8192,4096,8192,0),"foreign write cannot revive stale owner generation");
+    assert!(!r.readonly_mapping.get(1).covers(2,1 << 32 | 7,8192,4096,8192,0),"foreign write cannot revive stale owner generation");
 }
 
 #[test]
@@ -625,11 +626,11 @@ fn checked_disjoint_writes_keep_immutable_provenance_but_overlap_and_stale_vm_cl
     let mut r = setup();
     for p in &mut r.managed { p.vm_writable_private_shared = false; }
     let origin = state::ReadonlyMapping::new(1, 1 << 32 | 7, 8192, 4096, 8192, 0);
-    r.readonly_mapping.set(origin);
+    r.readonly_mapping.set(1, origin);
     for i in 0..2048 {
         let address = if i % 2 == 0 { 4080 } else { 12288 };
         production::with_checked_private_write(&r, 1, address, 16, || {
-            assert!(r.readonly_mapping.get().covers(1, 1 << 32 | 7, 8192, 4096, 8192, 0));
+            assert!(r.readonly_mapping.get(1).covers(1, 1 << 32 | 7, 8192, 4096, 8192, 0));
             Ok(())
         }).unwrap();
     }
@@ -637,13 +638,13 @@ fn checked_disjoint_writes_keep_immutable_provenance_but_overlap_and_stale_vm_cl
     for (pid, address, bytes) in [(1,4095,2),(1,4096,1),(1,12287,2),
         (1,usize::MAX-1,4),(99,12288,16),(2,12288,16)] {
         r.managed[1].mappings.0 = 2;
-        r.readonly_mapping.set(origin);
+        r.readonly_mapping.set(1, origin);
         production::invalidate_checked_write_origin(&r, pid, address, bytes);
-        assert_eq!(r.readonly_mapping.get().generation, 0);
+        assert_eq!(r.readonly_mapping.get(1).generation, if pid == 99 { 1 } else { 0 });
     }
-    r.readonly_mapping.set(origin);
+    r.readonly_mapping.set(1, origin);
     production::with_private_write(&r, 1, 12288, 16, || Ok(())).unwrap();
-    assert_eq!(r.readonly_mapping.get().generation, 0);
+    assert_eq!(r.readonly_mapping.get(1).generation, 0);
 }
 
 #[test]
@@ -653,10 +654,10 @@ fn readonly_checked_copyout_skips_preparation_and_preserves_origin_invalidation(
         for p in &mut r.managed { p.vm_private_shared = false; p.vm_writable_private_shared = false; }
         production::mark_readonly_shared(&mut r, 1);
         assert!(r.managed.iter().all(|p| p.vm_private_shared && !p.vm_writable_private_shared));
-        r.readonly_mapping.set(state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0));
+        r.readonly_mapping.set(1, state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0));
         BACKEND.with(|b| b.borrow_mut().fail_detach = true);
         assert_eq!(production::with_checked_private_write(&r, 1, 4096, 16, || {
-            assert_eq!(r.readonly_mapping.get().generation, 0); write()
+            assert_eq!(r.readonly_mapping.get(1).generation, 0); write()
         }), Ok(91));
         calls(&[Call::Write]);
     }}
@@ -769,9 +770,9 @@ fn privileged_writes_clear_immutable_origin_even_without_detach_or_guest_views()
         let mut runtime = setup();
         runtime.managed[0].vm_private_shared = shared_marker;
         BACKEND.with(|backend| backend.borrow_mut().shared = false);
-        runtime.readonly_mapping.set(state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0));
+        runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0));
         assert_eq!(production::with_private_write(&runtime, 1, 4096, 1, || {
-            assert_eq!(runtime.readonly_mapping.get().generation, 0);
+            assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
             write()
         }), Ok(91));
     }
@@ -856,10 +857,10 @@ fn x86_fault_codes_do_not_modify_memory_or_issue_requests_on_arm() {
     for code in [0, 2, 3, 4, 6, 7, 16, 20, usize::MAX] {
         let runtime = setup();
         let origin = state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0);
-        runtime.readonly_mapping.set(origin);
+        runtime.readonly_mapping.set(1, origin);
         assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, code));
         assert!(!snapshot_fault::materialize_snapshot_fault(&runtime, 1, 0x401123, code));
-        assert_eq!(runtime.readonly_mapping.get().generation, origin.generation);
+        assert_eq!(runtime.readonly_mapping.get(1).generation, origin.generation);
         calls(&[]);
     }
 }

@@ -8,17 +8,17 @@ fn generation(runtime: &Runtime, pid: Word) -> Word {
 
 pub(super) fn snapshot_write(runtime: &Runtime, pid: Word, base: Word, bytes: Word, prot: Word) -> bool {
     prot & 2 != 0 && prot & !7 == 0
-        && runtime.readonly_mapping.get().covers_file_page(generation(runtime, pid), base, bytes)
+        && runtime.readonly_mapping.get(runtime.vm_group(pid)).covers_file_page(generation(runtime, pid), base, bytes)
 }
 
 /// Called only after mprotect preflight. Permissions-only changes cannot
 /// modify the snapshot's retained backing. Keep this proof separate from
 /// view generations: aliases must still be invalidated before touching PTEs.
 pub(super) fn before_protect(runtime: &Runtime, pid: Word, prot: Word) -> ReadonlyMapping {
-    let origin = runtime.readonly_mapping.get();
+    let origin = runtime.readonly_mapping.get(runtime.vm_group(pid));
     if origin.generation != 0 && origin.generation == generation(runtime, pid) {
         // A failed or partially rolled-back change must never restore a proof.
-        runtime.readonly_mapping.set(ReadonlyMapping::EMPTY);
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
         if matches!(prot, 0 | 1 | 4 | 5) {
             return origin;
         }
@@ -30,7 +30,7 @@ pub(super) fn before_protect(runtime: &Runtime, pid: Word, prot: Word) -> Readon
 pub(super) fn after_protect(runtime: &Runtime, pid: Word, mut origin: ReadonlyMapping) {
     if origin.generation != 0 {
         origin.generation = generation(runtime, pid);
-        runtime.readonly_mapping.set(origin);
+        runtime.readonly_mapping.set(runtime.vm_group(pid), origin);
         #[cfg(target_os = "none")]
         diagnostic_protect(runtime, pid, origin.generation);
     }
@@ -51,7 +51,7 @@ fn diagnostic_protect(runtime: &Runtime, pid: Word, generation: Word) {
 pub(super) fn remember(runtime: &Runtime, pid: Word, identity: Word, file_size: Word,
     base: Word, mapped: Word, offset: Word)
 {
-    runtime.readonly_mapping.set(ReadonlyMapping::new(
+    runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::new(
         generation(runtime, pid), identity, file_size, base, mapped, offset,
     ).in_vm(runtime.vm_group(pid)));
 }
@@ -62,7 +62,7 @@ pub(super) fn remember_copy(runtime: &Runtime, pid: Word, identity: Word, file_s
     base: Word, mapped: Word, offset: Word, prot: Word)
 {
     if matches!(prot, 1 | 5) {
-        runtime.readonly_mapping.set(ReadonlyMapping::copied(
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::copied(
             generation(runtime, pid), identity, file_size, base, mapped, offset,
         ).in_vm(runtime.vm_group(pid)));
     }
@@ -78,7 +78,7 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     {
         return Ok(false);
     }
-    let mut origin = runtime.readonly_mapping.get();
+    let mut origin = runtime.readonly_mapping.get(runtime.vm_group(pid));
     if !origin.covers(generation(runtime, pid), identity, file_size, base, mapped, offset)
         || !runtime.can_protect_mapping(pid, base, mapped)
     {
@@ -88,7 +88,7 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     // owns whole-range cleanup, just as with a failed new snapshot mapping.
     #[cfg(target_os = "none")]
     let previous_generation = origin.generation;
-    runtime.readonly_mapping.set(ReadonlyMapping::EMPTY);
+    runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
     let protection = if origin.deferred_snapshot() && !writable
         && runtime.mapping_protection_needed(pid, base, mapped, prot) == Some(false) {
         // MAP_FIXED asks for a real segment mapping even when its logical
@@ -108,9 +108,9 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     // consume the whole proof rather than re-certifying any writable extent.
     if !writable {
         origin.generation = generation(runtime, pid);
-        runtime.readonly_mapping.set(origin);
+        runtime.readonly_mapping.set(runtime.vm_group(pid), origin);
     } else {
-        runtime.readonly_mapping.set(ReadonlyMapping::EMPTY);
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
     }
     #[cfg(target_os = "none")]
     if option_env!("NANAMI_READONLY_PROTECT_DIAG") == Some("1") {

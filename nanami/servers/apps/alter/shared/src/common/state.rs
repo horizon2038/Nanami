@@ -40,6 +40,8 @@ pub mod poll_objects;
 mod process_index;
 #[path = "state/processes.rs"]
 mod processes;
+#[path = "state/image_name.rs"]
+mod image_name;
 #[path = "state/process_install.rs"]
 mod process_install;
 #[path = "state/process_tree.rs"]

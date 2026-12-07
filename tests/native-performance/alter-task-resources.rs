@@ -6,6 +6,31 @@ extern crate self as nanami_client;
 use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
 type Word = usize;
 const ALTER_IMAGE_NAME_MAX: usize = 24;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/image_name.rs"]
+mod image_name;
+
+#[test]
+fn executable_names_truncate_only_display_metadata_and_clear_old_suffixes() {
+    let mut process = ManagedProcess::EMPTY;
+    for bytes in [1, 15, 16, 23, 24, 25, 255, 4096] {
+        let name: Vec<u8> = (0..bytes).map(|index| b'a' + (index % 26) as u8).collect();
+        process.image_name.fill(0xff);
+        process.comm.fill(0xff);
+        assert!(process.set_image_name(&name));
+        assert_eq!(process.image_name_len, bytes.min(24));
+        assert_eq!(&process.image_name[..process.image_name_len], &name[..bytes.min(24)]);
+        assert!(process.image_name[process.image_name_len..].iter().all(|byte| *byte == 0));
+        assert_eq!(&process.comm[..bytes.min(15)], &name[..bytes.min(15)]);
+        assert!(process.comm[bytes.min(15)..].iter().all(|byte| *byte == 0));
+    }
+    let previous = (process.image_name, process.image_name_len, process.comm);
+    assert!(!process.set_image_name(b""));
+    assert_eq!((process.image_name, process.image_name_len, process.comm), previous);
+    assert!(process.set_image_name(b"sh"));
+    assert_eq!(process.image_name_len, 2);
+    assert_eq!(&process.image_name[..2], b"sh");
+    assert!(process.image_name[2..].iter().all(|byte| *byte == 0));
+}
 const LINUX_CWD_MAX: usize = 128;
 const LINUX_TERMINAL_LINE_MAX: usize = 256;
 const LINUX_FD_MAX: usize = 64;

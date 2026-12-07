@@ -54,19 +54,10 @@ impl Runtime {
     }
 
     pub fn set_process_image_name(&mut self, pid: Word, image_name: &[u8]) -> bool {
-        if image_name.is_empty() || image_name.len() > ALTER_IMAGE_NAME_MAX {
-            return false;
-        }
         let Some(process) = self.managed_process_mut(pid) else {
             return false;
         };
-        process.image_name = [0; ALTER_IMAGE_NAME_MAX];
-        process.image_name[..image_name.len()].copy_from_slice(image_name);
-        process.image_name_len = image_name.len();
-        process.comm = [0; 16];
-        process.comm[..image_name.len().min(15)]
-            .copy_from_slice(&image_name[..image_name.len().min(15)]);
-        true
+        process.set_image_name(image_name)
     }
 
     pub fn reset_process_runtime_for_exec(&mut self, pid: Word) -> bool {

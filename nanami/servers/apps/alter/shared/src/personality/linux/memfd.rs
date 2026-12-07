@@ -1,11 +1,13 @@
 //! Reclaimable RAM files and real shared page aliases. No guest-data snapshots.
 use super::*;
-use crate::state::poll_objects::{MemoryFile, MemoryMapping, Object};
+use crate::state::poll_objects::{FilePageState, MemoryFile, MemoryMapping, Object};
 use alloc::vec::Vec;
 
 #[path = "file_pages.rs"]
 mod file_pages;
+#[cfg(test)]
 pub(crate) use file_pages::materialize_file_fault;
+pub(crate) use file_pages::try_materialize_file_fault;
 pub(super) use file_pages::prepare_read;
 
 const MFD_CLOEXEC: Word = 1;
@@ -26,6 +28,13 @@ enum Snapshot<T: Copy> {
 }
 
 impl<T: Copy> Snapshot<T> {
+    fn last_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Empty => None,
+            Self::Inline { rows, len } => rows.get_mut(len.checked_sub(1)?),
+            Self::Heap(rows) => rows.last_mut(),
+        }
+    }
     fn push(&mut self, value: T) {
         match self {
             Self::Empty => *self = Self::Inline { rows: [value; 4], len: 1 },
@@ -291,23 +300,25 @@ fn alias_page(
     let index = (mapping.offset + page_offset) / LINUX_PAGE_SIZE;
     let source = page(runtime, id, index)?;
     let target = mapping.base + page_offset;
-    nanami_runtime::request_mapping_share_at(mapping.pid, source, LINUX_PAGE_SIZE, target)
-        .map_err(map_request_error)?;
-    let prot = runtime
-        .mapping_at(mapping.pid, target)
-        .map_or(mapping.prot, |vma| vma.prot);
     let memory = object(runtime, id)?;
-    if memory.backing.is_some() {
-        memory.resident.borrow_mut().insert((runtime.vm_group(mapping.pid), target));
-    }
-    if let Err(error) = nanami_runtime::request_process_mapping_protect(mapping.pid, target, LINUX_PAGE_SIZE, prot) {
-        if memory.backing.is_some()
-            && nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()
-        {
-            memory.resident.borrow_mut().remove(&(runtime.vm_group(mapping.pid), target));
+    let key = memory.backing.map(|_| (runtime.vm_group(mapping.pid), target));
+    if let Some(key) = key { memory.resident.borrow_mut().insert(key, FilePageState::Pending); }
+    if let Err(error) = nanami_runtime::request_mapping_share_at(mapping.pid, source, LINUX_PAGE_SIZE, target) {
+        if let Some(key) = key.filter(|_| nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()) {
+            memory.resident.borrow_mut().remove(&key);
         }
         return Err(map_request_error(error));
     }
+    let prot = runtime
+        .mapping_at(mapping.pid, target)
+        .map_or(mapping.prot, |vma| vma.prot);
+    if let Err(error) = nanami_runtime::request_process_mapping_protect(mapping.pid, target, LINUX_PAGE_SIZE, prot) {
+        if let Some(key) = key.filter(|_| nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()) {
+            memory.resident.borrow_mut().remove(&key);
+        }
+        return Err(map_request_error(error));
+    }
+    if let Some(key) = key { memory.resident.borrow_mut().insert(key, FilePageState::Resident); }
     Ok(())
 }
 
@@ -526,7 +537,7 @@ fn file_aliases(runtime: &Runtime, id: Word, pid: Word,
 {
     let group = runtime.vm_group(pid);
     Ok(object(runtime, id)?.resident.borrow().range((group, start)..(group, end))
-        .map(|&(_, address)| address).collect())
+        .map(|(&(_, address), _)| address).collect())
 }
 
 pub(super) fn sync_files(runtime: &Runtime, pid: Word, base: Word, bytes: Word) -> Result<(), i32> {
@@ -775,7 +786,7 @@ pub(super) fn protect(
             return Err(EACCES);
         }
     }
-    let mut updates = Snapshot::Empty;
+    let mut updates: Snapshot<(Word, Word, Word)> = Snapshot::Empty;
     let mut cursor = base;
     while cursor < end {
         let vma = runtime.mapping_at(pid, cursor).ok_or(ENOMEM)?;
@@ -792,8 +803,15 @@ pub(super) fn protect(
             if cursor < file_end {
                 let stop = next.min(file_end);
                 if mapping.shared && object(runtime, *id)?.backing.is_some() {
+                    let first_update = updates.len();
                     for &address in file_aliases(runtime, *id, pid, cursor, stop)?.iter() {
-                        updates.push((address, LINUX_PAGE_SIZE, vma.prot));
+                        if object(runtime, *id)?.resident.borrow().get(&(runtime.vm_group(pid), address))
+                            != Some(&FilePageState::Resident) { return Err(EIO); }
+                        let extend = updates.len() > first_update;
+                        if let Some(last) = updates.last_mut().filter(|last|
+                            extend && last.0 + last.1 == address && last.2 == vma.prot) {
+                            last.1 += LINUX_PAGE_SIZE;
+                        } else { updates.push((address, LINUX_PAGE_SIZE, vma.prot)); }
                     }
                 } else {
                     updates.push((cursor, stop - cursor, vma.prot));
@@ -846,9 +864,13 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
             let pages = file_aliases(runtime, id, pid, start, stop)?;
             let group = runtime.vm_group(pid);
             for &va in pages.iter() {
+                let memory = object(runtime, id)?;
+                // Each VFS alias is a separate native shared object. Release
+                // exactly that object, retaining uncertainty until its ACK.
+                memory.resident.borrow_mut().insert((group, va), FilePageState::Pending);
                 nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)
                     .map_err(map_request_error)?;
-                object(runtime, id)?.resident.borrow_mut().remove(&(group, va));
+                memory.resident.borrow_mut().remove(&(group, va));
             }
         } else {
             for va in (start..stop).step_by(LINUX_PAGE_SIZE) {
@@ -1094,7 +1116,7 @@ pub(super) fn forget_process(runtime: &mut Runtime, pid: Word) {
     for id in ids.iter().copied() {
         if let Ok(memory) = object_mut(runtime, id) {
             if replacement.is_none() {
-                memory.resident.get_mut().retain(|&(group, _)| group != departing_group);
+                memory.resident.get_mut().retain(|&(group, _), _| group != departing_group);
             }
             if let Some(replacement) = replacement {
                 for mapping in &mut memory.maps {

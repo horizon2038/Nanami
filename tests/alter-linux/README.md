@@ -1,5 +1,10 @@
 # Alter/Linux dynamic-loader regression
 
+[Shared-file protection batching](../native-performance/file-page-protection.md)
+records the normal focused comparison and native sparse-mapping regression.
+[Private-paging trials](../native-performance/alter-private-file-trials.md)
+records the rejected startup variants; none is enabled in production.
+
 ## Surf launch and event-loop observations
 
 `surf-performance.c` launches Debian's unmodified Surf, discovers its mapped

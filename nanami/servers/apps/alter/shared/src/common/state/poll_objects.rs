@@ -1,6 +1,6 @@
 //! Open-file-description state shared by dup and fork, allocated only on use.
 use super::{LinuxFile, Word};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -100,6 +100,9 @@ pub struct SysvSegment {
     pub removed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePageState { Pending, Resident }
+
 pub struct MemoryFile {
     pub sysv: Option<SysvSegment>,
     pub anonymous: bool,
@@ -109,7 +112,7 @@ pub struct MemoryFile {
     /// Page index -> owned server mapping. Aliases reference the same RAM.
     pub pages: RefCell<BTreeMap<Word, Word>>,
     /// File-backed resident aliases, keyed by VM group and guest page address.
-    pub resident: RefCell<BTreeSet<(Word, Word)>>,
+    pub resident: RefCell<BTreeMap<(Word, Word), FilePageState>>,
     pub size: Word,
     pub offset: Word,
     pub status_flags: Word,

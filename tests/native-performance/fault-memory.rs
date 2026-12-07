@@ -23,6 +23,7 @@ mod state {
         pub bus: bool,
         pub cow: bool,
         pub stack: bool,
+        pub file: Option<bool>,
     }
     impl Runtime {
         pub fn mapping_prot(&self, pid: usize, page: usize, bytes: usize) -> Option<usize> {
@@ -44,7 +45,9 @@ mod linux {
     pub fn materialize_anonymous_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
         record("stack"); r.stack
     }
-    pub fn materialize_file_fault(_: &Runtime, _: Word, _: Word, _: Word) -> bool { false }
+    pub fn try_materialize_file_fault(r: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> {
+        record("file"); r.file
+    }
     pub(crate) use super::snapshot::materialize_snapshot_fault;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/snapshot_fault.rs"]
@@ -55,7 +58,19 @@ fn runtime(rights: Option<Word>) -> Runtime {
     CALLS.with_borrow_mut(Vec::clear);
     REQUESTS.with_borrow_mut(Vec::clear);
     POPULATE.with(|result| result.set(Ok(true)));
-    Runtime { rights, access: true, bus: false, cow: false, stack: false }
+    Runtime { rights, access: true, bus: false, cow: false, stack: false, file: None }
+}
+
+#[test]
+fn file_owned_failures_never_fall_through_to_snapshot_or_anonymous_zero_repairs() {
+    for repaired in [false, true] {
+        let mut r = runtime(Some(3));
+        r.file = Some(repaired);
+        r.stack = true;
+        assert_eq!(production::materialize(&r, 7, OsPersonality::Linux, 0x800017, 4), repaired);
+        CALLS.with_borrow(|calls| assert_eq!(*calls, ["bus", "cow", "file"]));
+        REQUESTS.with_borrow(|rows| assert!(rows.is_empty()));
+    }
 }
 
 #[test]

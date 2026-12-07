@@ -119,7 +119,7 @@ use namespace::*;
 mod pipe_wait;
 #[path = "linux/pty.rs"]
 mod pty;
-pub(crate) use memfd::{bus_fault, materialize_file_fault};
+pub(crate) use memfd::{bus_fault, try_materialize_file_fault};
 #[path = "linux/epoll.rs"]
 mod epoll;
 #[path = "linux/unix.rs"]

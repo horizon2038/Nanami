@@ -733,6 +733,8 @@ fn injected_copyout_failure() -> bool {
 mod futex;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memfd.rs"]
 mod memfd;
+#[path = "linux-file-page-ranges.rs"]
+mod file_page_range_tests;
 #[path = "baseline-private-protect.rs"]
 mod baseline_private_protect;
 mod guest_views {

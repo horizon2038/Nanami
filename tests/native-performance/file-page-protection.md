@@ -62,3 +62,31 @@ target and fault routing were repeated after restoring object-bounded release.
 x86-64 and AArch64 release cross-builds pass. Install the C fixture as
 `/usr/bin/nanami-file-page-ranges`; run it without arguments for correctness,
 or with `--bench` for the focused elapsed-time workload.
+
+## Follow-up: direct planning from the range index
+
+The planner now borrows the resident range index while building its stable
+native-update plan. It no longer copies every page address into a temporary
+snapshot, queries the VM group for each record, or looks each key up again to
+recover its state. The borrow ends before protection RPCs begin. Unmap retains
+its separate stable snapshot because it mutates the resident index.
+
+The production allocator-count regression records temporary allocations for
+1/4/8/16 resident pages in one dense VMA. They change from `[0, 0, 1, 2]` to
+`[0, 0, 0, 0]`. This is not a no-allocation claim for arbitrary fragmented
+protection plans. Readiness (122 cases), fault routing and both release
+cross-builds pass again.
+
+The follow-up ELF SHA-256 is
+`8d0bf1bd5429afc1138acb48d5a6908ec2b17f3d85e6aa1c9d344850eeb8b257`.
+One additional normal VM records protection totals of 17.298/13.697/13.361 ms
+and unmap totals of 12.102/10.832/10.678 ms, with all three fixtures successful.
+This confirms preservation of the earlier improvement, not a second interleaved
+claim of additional latency speedup. Its log is `planner-perf.log` in the same
+evidence directory.
+
+The final normal Surf smoke also passes three HTTP/JavaScript acknowledgements,
+three HTTPS navigations and all fixture/cleanup statuses. Window times are
+9.810/11.101/10.311 seconds; document/JS times are 19.707/23.370/22.245 seconds.
+These samples validate the browser path, not an additional browser speedup or
+paint/input-latency claim. `surf-final.log` retains the complete producer output.

@@ -804,9 +804,14 @@ pub(super) fn protect(
                 let stop = next.min(file_end);
                 if mapping.shared && object(runtime, *id)?.backing.is_some() {
                     let first_update = updates.len();
-                    for &address in file_aliases(runtime, *id, pid, cursor, stop)?.iter() {
-                        if object(runtime, *id)?.resident.borrow().get(&(runtime.vm_group(pid), address))
-                            != Some(&FilePageState::Resident) { return Err(EIO); }
+                    let memory = object(runtime, *id)?;
+                    let group = runtime.vm_group(pid);
+                    // Planning performs no mapping mutation. Walk the existing
+                    // range index directly, carrying each page's state instead
+                    // of copying addresses and looking every key up again.
+                    for (&(_, address), &state) in memory.resident.borrow()
+                        .range((group, cursor)..(group, stop)) {
+                        if state != FilePageState::Resident { return Err(EIO); }
                         let extend = updates.len() > first_update;
                         if let Some(last) = updates.last_mut().filter(|last|
                             extend && last.0 + last.1 == address && last.2 == vma.prot) {

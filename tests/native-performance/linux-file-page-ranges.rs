@@ -2,6 +2,24 @@
 use super::*;
 
 #[test]
+fn shared_protection_planning_does_not_allocate_or_copy_page_addresses() {
+    let mut counts = Vec::new();
+    for pages in [1, 4, 8, 16] {
+        let (mut r, _, base) = shared_file_fixture();
+        memfd::prepare_read(&r, 1, base, pages * LINUX_PAGE_SIZE).unwrap();
+        PROTECT_TRACE.with_borrow_mut(|trace| *trace = (None, false));
+        PROTECT_FAIL_AT.with(|at| at.set(None));
+        FUTEX_ALLOCATIONS.with(|count| count.set(Some(0)));
+        let result = memfd::protect(&r, 1, base, 128 << 20, 0);
+        counts.push(FUTEX_ALLOCATIONS.with(|count| count.replace(None).unwrap()));
+        assert_eq!(result, Ok(()));
+        memfd::unmap(&mut r, 1, base, 128 << 20).unwrap();
+    }
+    println!("FILE-PROTECTION-PLAN allocations pages1/4/8/16: {counts:?}");
+    assert_eq!(counts, [0, 0, 0, 0]);
+}
+
+#[test]
 fn contiguous_file_pages_batch_protection_but_release_each_native_object() {
     let (mut r, id, base) = shared_file_fixture();
     memfd::prepare_read(&r, 1, base, 8 * LINUX_PAGE_SIZE).unwrap();

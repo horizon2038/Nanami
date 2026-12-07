@@ -167,7 +167,7 @@ buckets. Subsequent insertion, retirement and deferral update the index without
 rebuilding it on each mapping change. Full owner/state/address/extent identity,
 newest-duplicate selection and failed-release ownership remain unchanged. An
 optional index allocation failure preserves the original complete walk. On
-64-bit targets each ownership node grows from 80 to 104 bytes, plus buckets
+64-bit targets that lookup-index step grew each ownership node from 80 to 104 bytes, plus buckets
 for indexed owners. Failure injection, randomized chain/index oracles and
 extent/backing/recycling tests cover these paths in `core-process`.
 Its two-owner, 16,384-page-per-owner workload performs 131,072 queries in
@@ -225,6 +225,77 @@ disables immutable snapshots were rejected after worsening Surf startup;
 neither is enabled in this tree. No browser-specific flags, reduced memory
 protection, fixed waits, extra default packages or default image growth are
 used to obtain the accepted results.
+
+### Indexed ownership retirement without predecessor searches
+
+The next userland change gives Alpha's physical ownership chains compact
+backlinks. Finding an exact indexed record no longer requires a second walk
+from its owner's head to locate the predecessor before unlinking it. Scalar
+head retirement keeps its direct, no-bucket fast path; an expensive unindexed
+retirement can activate the same optional complete owner index as lookup.
+Duplicate keys still select the newest ownership-chain entry. Indexed hits
+compare full owner/state/VA/extent identity and validate live neighbor links.
+Failed optional index construction retains the complete scalar walk.
+
+Small, strictly increasing page snapshots can preflight up to 64 unique exact
+positions from an existing index, then defer/retire in reverse snapshot order,
+matching the callers' scalar fallback even for shuffled insertion order.
+Unindexed, ambiguous or larger snapshots retain the existing prefix-walk path.
+The 64-entry stack buffer bounds optimization work, never mapping/result count.
+Every allocation field is checked before mutation. Release callbacks still
+precede unlink/refcount retirement, so a failed release preserves that record
+and the unprocessed suffix. Native UNMAP/capability acknowledgements are not
+removed. Deferral changes neither physical reference totals nor their backing.
+
+All insertion, deferral, bulk join, partial-failure restoration and recycling
+paths maintain both chain directions. Randomized lookup/chain tests now also
+check every backlink and free-list node. Shuffled sparse batches, outside
+aliases, callback failure prefixes, stale/duplicate snapshots, PID reuse
+and index-growth failure/recovery are covered by focused production-code tests.
+The added link costs eight bytes per ownership record on 64-bit targets:
+104 -> 112 bytes. No dense per-PFN table or mandatory small-owner index is added.
+
+For a 16,384-record owner, the first deep unlink activates the index after
+1,024 scalar inspections and 32,771 construction/bucket inspections. The next
+64 old-record removals would inspect 1,046,496 ownership-prefix records with
+the scalar algorithm. The candidate inspects none of that prefix and performs
+628 bucket inspections, including its find/failing-release/retry checks.
+These are deterministic algorithmic work counts, not whole-system speedups.
+Raw validation and normal-build native comparisons are retained separately in
+`out/owner-unlink-GIZrHP/`; no user image or USB is changed.
+
+Five focused host targets pass 657 tests (four existing ignored benchmarks),
+including index-activation failure followed by a failed release and successful
+retry. The full x86-64 image build and AArch64 Alpha release build pass.
+The final native lifecycle fixture also passes all 16 implicit-reaper/subreaper
+cases with the new Alpha, including retained private backing and pidfd checks
+(`lifecycle-final.log`).
+Normal four-CPU/4-GiB QEMU TCG comparisons use A/B/B/A order, identical Debian
+rootfs/Alter/Kernel, no profiler and no concurrent host builds. Only Alpha and
+the Booter that embeds it differ. All four headless runs pass content, shared
+offset, exec and exit checks; all 12 Surf launches pass local HTTP/JavaScript,
+real HTTPS navigation and event-loop checks. Six startup samples per variant
+and 60 loaded ping samples per variant retain all outliers:
+
+| Endpoint / fixed work | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Surf launch to mapped window | 10.614 s | 10.349 s |
+| Surf launch through first EWMH reply | 13.140 s | 12.207 s |
+| Surf launch to local document/JS title | 23.108 s | 21.331 s |
+| Loaded EWMH round trip, not frame paint | 7.470 ms | 7.091 ms |
+| Subsequent public HTTPS navigation/title | 2.266 s | 2.434 s |
+| 16 ordinary fork/wait operations | 109.151 ms | 111.221 ms |
+| 16 ordinary fork/exec/wait operations | 295.072 ms | 292.013 ms |
+| 16 fork/exec/wait operations, 24 files | 351.907 ms | 348.101 ms |
+
+The local document endpoint is about 7.7% faster in these samples, whereas
+window mapping changes only about 2.5%. Short process-loop differences remain
+small; HTTPS is slower and includes external network variation. This is not a
+claim of commercial-OS parity, real-hardware input latency or a bounded global
+memory footprint. Larger retained server pools/caches remain visible after
+closing Surf; the previous orphan fix is not a general memory-leak proof.
+Raw reports are `{proc,surf}-{baseline,candidate}-{a,b}.log`, and `analyze.py`
+retains every observation. `metadata.json` identifies exact normal-build ELFs.
 
 ### Sparse userland buddy free-block index
 

@@ -1,0 +1,13 @@
+<!doctype html>
+<title>NETWORK HTML READY</title>
+<h1>Network page received</h1>
+<p id="result">JavaScript pending</p>
+<script>
+fetch('/rendered').then(response => {
+    if (!response.ok) {
+        throw new Error('HTTP observer did not acknowledge the document');
+    }
+    document.getElementById('result').textContent = 'JavaScript and HTTP work';
+    document.title = 'Nanami-JS-Ready';
+});
+</script>

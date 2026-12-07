@@ -14,6 +14,28 @@ VM resources identical, and vary only the components under test. A separate
 HTTP server can observe the page's JavaScript
 callback. Source images and physical USB media must remain unchanged.
 
+For separate document/JS and real HTTPS endpoints, start
+`python3 tests/alter-linux/serve-surf-performance.py` on the host, then run in
+the disposable QEMU user-network guest:
+
+```sh
+nanami-surf-perf http://10.0.2.2:18086/page normal 60000 nanami-js-ready \
+  https://example.com 'example domain'
+```
+
+The third argument is a timeout in milliseconds (at most 120000). The fourth
+is a lowercase title marker: this page publishes it only after JavaScript
+receives the independent server's `/rendered` acknowledgement. The optional
+fifth/sixth arguments navigate using stock Surf's UTF8_STRING `_SURF_GO`
+property and await a distinct HTTPS document title. `SURF-DOCUMENT-NS` is
+elapsed from process launch; `SURF-HTTPS-NS` is from the later navigation
+request. The fixture takes ten `loaded` event-loop pings and one `https` ping.
+These title/JavaScript endpoints still do not establish painted-frame/input
+latency; a loaded-page ping must not be confused with the much slower initial
+browser ping. Without a title argument, the third argument instead controls
+the legacy post-ping render grace (10000 ms by default). Timeouts fail the run,
+and discarded/incomplete trials must remain separate from successful samples.
+
 On 2026-12-07, the startup diagnostic attributes about 6.3 seconds to mmap
 handlers in a roughly 15-second observation interval. These are elapsed
 handler times, including RPC/descheduling, not CPU costs. The normal candidate

@@ -209,6 +209,10 @@ name = "linux-meminfo"
 path = "linux-meminfo.rs"
 
 [[test]]
+name = "linux-resource-usage"
+path = "linux-resource-usage.rs"
+
+[[test]]
 name = "linux-task-control"
 path = "linux-task-control.rs"
 

@@ -193,6 +193,7 @@ pub(super) fn trace_critical_action(
 
 pub(super) fn syscall_arg_count(number: Word) -> usize {
     match number {
+        super::SYS_GETRUSAGE => return 2,
         SYS_TIMER_CREATE => return 3,
         SYS_TIMER_SETTIME => return 4,
         SYS_TIMER_GETTIME => return 2,
@@ -316,6 +317,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
 
 pub(super) fn syscall_name(number: Word) -> &'static [u8] {
     match number {
+        super::SYS_GETRUSAGE => return b"getrusage",
         SYS_TIMER_CREATE => return b"timer_create",
         SYS_TIMER_SETTIME => return b"timer_settime",
         SYS_TIMER_GETTIME => return b"timer_gettime",

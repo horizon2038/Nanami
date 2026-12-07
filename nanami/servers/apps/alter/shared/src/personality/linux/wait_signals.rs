@@ -22,10 +22,8 @@ pub(super) fn sys_wait4(
                 write_u32_to_target(runtime, pid, context.args[1], status)?;
             }
             if context.args[3] != 0 {
-                unsafe {
-                    ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, 144);
-                }
-                write_target_memory(runtime, pid, context.args[3], 144)?;
+                // No execution counter is exposed by the existing Kernel ABI.
+                copyout_owned(runtime, pid, context.args[3], &[0; 144])?;
             }
             if exited {
                 nanami_runtime::request_process_reap(child).map_err(map_request_error)?;

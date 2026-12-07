@@ -145,6 +145,8 @@ mod virtual_files;
 use virtual_files::*;
 #[path = "linux/proc_meminfo.rs"]
 mod proc_meminfo;
+#[path = "linux/resource_usage.rs"]
+mod resource_usage;
 
 #[path = "linux/proc_net.rs"]
 mod proc_net;
@@ -943,6 +945,7 @@ pub fn dispatch_syscall(
             .ok_or(ESRCH),
         SYS_TIME => sys_time(runtime, native_pid, context.args[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(runtime, native_pid, context.args[0]),
+        SYS_GETRUSAGE => resource_usage::get(runtime, native_pid, context.args[0], context.args[1]),
         SYS_TIMER_CREATE => posix_timers::create(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
         SYS_TIMER_SETTIME => posix_timers::set(runtime, native_pid, context.args[0], context.args[1], context.args[2], context.args[3]),
         SYS_TIMER_GETTIME => posix_timers::get(runtime, native_pid, context.args[0], context.args[1]),

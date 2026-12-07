@@ -109,6 +109,7 @@ pub const SYS_UNAME: Word = 160;
 pub const SYS_SYSINFO: Word = 179;
 pub const SYS_GETRLIMIT: Word = 163;
 pub const SYS_GETTIMEOFDAY: Word = 169;
+pub const SYS_GETRUSAGE: Word = 165;
 pub const SYS_GETPID: Word = 172;
 pub const SYS_GETPPID: Word = 173;
 pub const SYS_GETUID: Word = 174;

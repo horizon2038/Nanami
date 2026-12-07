@@ -130,6 +130,7 @@ pub const SYS_FCHMOD: Word = 91;
 pub const SYS_FCHMODAT: Word = 268;
 pub const SYS_FCHMODAT2: Word = 452;
 pub const SYS_GETTIMEOFDAY: Word = 96;
+pub const SYS_GETRUSAGE: Word = 98;
 pub const SYS_GETRLIMIT: Word = 97;
 pub const SYS_SYSINFO: Word = 99;
 pub const SYS_GETUID: Word = 102;

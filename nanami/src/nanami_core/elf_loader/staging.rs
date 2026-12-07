@@ -1,9 +1,12 @@
 //! Sparse, request-local ELF staging. Unloaded bytes must never be consumed.
 use super::{CapabilityError, ElfImage, ElfReader};
+extern crate alloc;
+use self::alloc::vec::Vec;
 
 pub struct StagedImage<'a, F> {
     buffer: &'a mut [u8],
     loaded: [u64; 64],
+    extra_loaded: Vec<u64>,
     page_size: usize,
     copy: F,
 }
@@ -11,10 +14,14 @@ pub struct StagedImage<'a, F> {
 impl<'a, F> StagedImage<'a, F>
 where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
     pub fn new(buffer: &'a mut [u8], page_size: usize, copy: F) -> Result<Self, CapabilityError> {
-        if page_size == 0 || buffer.len().div_ceil(page_size) > 4096 {
+        if page_size == 0 {
             return Err(CapabilityError::InvalidArgument);
         }
-        Ok(Self { buffer, loaded: [0; 64], page_size, copy })
+        let extra = buffer.len().div_ceil(page_size).div_ceil(64).saturating_sub(64);
+        let mut extra_loaded = Vec::new();
+        extra_loaded.try_reserve_exact(extra).map_err(|_| CapabilityError::InvalidArgument)?;
+        extra_loaded.resize(extra, 0);
+        Ok(Self { buffer, loaded: [0; 64], extra_loaded, page_size, copy })
     }
 
     /// Populate every byte used by the ordinary ordered LOAD overlay. Complete
@@ -55,13 +62,23 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
             let last = (end - 1) / self.page_size;
             for page in first..=last {
                 let mask = 1u64 << (page % 64);
-                if self.loaded[page / 64] & mask != 0 { continue; }
+                let word = page / 64;
+                let loaded = if word < self.loaded.len() {
+                    self.loaded[word]
+                } else {
+                    self.extra_loaded[word - self.loaded.len()]
+                };
+                if loaded & mask != 0 { continue; }
                 let start = page * self.page_size;
                 let limit = (start + self.page_size).min(self.buffer.len());
                 (self.copy)(start, &mut self.buffer[start..limit])?;
                 // Publish only a successful complete page. A failed request
                 // cannot leak stale bytes from this or the preceding image.
-                self.loaded[page / 64] |= mask;
+                if word < self.loaded.len() {
+                    self.loaded[word] |= mask;
+                } else {
+                    self.extra_loaded[word - self.loaded.len()] |= mask;
+                }
             }
         }
         Ok(&self.buffer[offset..end])

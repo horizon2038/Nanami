@@ -150,8 +150,10 @@ struct ProcessFrameChunk {
 }
 
 #[derive(Clone, Copy)]
-pub enum ProcessLazyMappingKind {
-    Image { image: &'static [u8], elf: ElfImage },
+pub enum ProcessLazyMappingKind<'image> {
+    // Exec may borrow request-local staging until materialization completes.
+    // Stored lazy plans below still require an independently live static image.
+    Image { image: &'image [u8], elf: ElfImage },
     Zero,
 }
 
@@ -160,7 +162,7 @@ pub struct ProcessLazyMapping {
     pub base_va: usize,
     pub page_count: usize,
     pub start_slot: usize,
-    pub kind: ProcessLazyMappingKind,
+    pub kind: ProcessLazyMappingKind<'static>,
 }
 
 struct ProcessLazyMappingEntry {
@@ -550,7 +552,7 @@ impl ProcessManager {
         base_va: usize,
         page_count: usize,
         start_slot: usize,
-        kind: ProcessLazyMappingKind,
+        kind: ProcessLazyMappingKind<'static>,
     ) -> Result<(), CapabilityError> {
         let pid = self.memory_owner_pid(pid);
         if pid == 0 || page_count == 0 {
@@ -657,7 +659,7 @@ impl ProcessManager {
             .map(|(index, mapping)| (index, mapping.base_va, mapping.start_slot))
     }
 
-    pub fn lazy_mapping_kind(&self, index: usize) -> Option<&ProcessLazyMappingKind> {
+    pub fn lazy_mapping_kind(&self, index: usize) -> Option<&ProcessLazyMappingKind<'static>> {
         self.lazy_mappings.get(index).map(|entry| &entry.mapping.kind)
     }
 

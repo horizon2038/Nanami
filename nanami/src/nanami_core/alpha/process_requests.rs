@@ -943,7 +943,6 @@ impl Alpha {
             || target_pid == 0
             || image_vaddr == 0
             || size_bytes == 0
-            || size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES
         {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -971,13 +970,24 @@ impl Alpha {
                     self.check_private_snapshot_source(*caller, *source, bytes & !(PAGE_SIZE - 1)).is_ok()
                 })
             });
-        let (image_bytes, elf) = if snapshot_source.is_some() {
-            use crate::nanami_core::elf_loader::{parse_elf64_reader, ElfReader, staging::StagedImage};
-            let buffer = unsafe {
+        // Small execs reuse the fixed scratch allocation. Larger inputs own
+        // request-local storage: that scratch size is not an ELF size limit.
+        // Exec materializes/aliases every image page before returning; unlike
+        // legacy spawn, no lazy image plan may retain this borrowed storage.
+        let mut owned_image = alloc::vec::Vec::new();
+        let buffer = if size_bytes <= PROCESS_SPAWN_MEMORY_MAX_BYTES {
+            unsafe {
                 core::slice::from_raw_parts_mut(
                     core::ptr::addr_of_mut!(PROCESS_MEMORY_IMAGE_BUFFER) as *mut u8, size_bytes,
                 )
-            };
+            }
+        } else {
+            owned_image.try_reserve_exact(size_bytes).map_err(|_| CapabilityError::InvalidArgument)?;
+            owned_image.resize(size_bytes, 0);
+            owned_image.as_mut_slice()
+        };
+        let (image_bytes, elf) = if snapshot_source.is_some() {
+            use crate::nanami_core::elf_loader::{parse_elf64_reader, ElfReader, staging::StagedImage};
             let mut image = StagedImage::new(buffer, PAGE_SIZE, |offset, destination: &mut [u8]| {
                 let source = image_vaddr.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
                 self.copy_process_memory_into(caller_pid, source, destination)
@@ -990,8 +1000,9 @@ impl Alpha {
             }
             (image.finish(), elf)
         } else {
-            let image = self.read_process_memory_into_static_buffer(caller_pid, image_vaddr, size_bytes)?;
-            (image, parse_elf64(image)?)
+            self.copy_process_memory_into(caller_pid, image_vaddr, buffer)?;
+            let elf = parse_elf64(buffer)?;
+            (buffer as &[u8], elf)
         };
         let final_permissions = target.capabilities_sealed
             && elf.initial_permissions_complete(PAGE_SIZE,
@@ -1006,7 +1017,7 @@ impl Alpha {
         &mut self,
         pid: usize,
         target: crate::nanami_core::process::ProcessEntry,
-        image_bytes: &'static [u8],
+        image_bytes: &[u8],
         elf: crate::nanami_core::elf_loader::ElfImage,
         _priority: Word,
         image_source: Option<(usize, usize)>,

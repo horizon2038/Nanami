@@ -13,7 +13,7 @@ mod elf_loader;
 use elf_loader::{ElfImage, LoadSegment};
 use elf_loader::page::fill_image_page;
 #[derive(Clone, Copy)]
-enum ProcessLazyMappingKind { Zero, Image { image: &'static [u8], elf: ElfImage } }
+enum ProcessLazyMappingKind<'image> { Zero, Image { image: &'image [u8], elf: ElfImage } }
 fn max_usize(a: usize, b: usize) -> usize { a.max(b) }
 fn min_usize(a: usize, b: usize) -> usize { a.min(b) }
 #[path = "../../nanami/src/nanami_core/alpha/page_fill.rs"]
@@ -452,7 +452,53 @@ fn sparse_read_failure_never_marks_partial_data_ready_and_new_requests_reload() 
         drop(stage); assert_eq!(calls,3);
     }
     let mut oversized = vec![0;4096*PAGE_SIZE+1];
-    assert!(StagedImage::new(&mut oversized,PAGE_SIZE,|_,_: &mut [u8]| Ok(())).is_err());
+    let mut calls = Vec::new();
+    let mut stage = StagedImage::new(&mut oversized,PAGE_SIZE,|offset,dst: &mut [u8]| {
+        calls.push(offset); dst.fill(0x63); Ok(())
+    }).unwrap();
+    assert_eq!(stage.read(4096*PAGE_SIZE,1).unwrap(), &[0x63]);
+    assert_eq!(stage.read(4096*PAGE_SIZE-1,2).unwrap(), &[0x63;2]);
+    assert_eq!(stage.read(4096*PAGE_SIZE,1).unwrap(), &[0x63]);
+    drop(stage);
+    assert_eq!(calls, [4096*PAGE_SIZE,4095*PAGE_SIZE]);
+}
+
+#[test]
+fn large_exec_staging_reads_extended_bitmap_pages_once_and_fills_borrowed_images() {
+    use elf_loader::{ElfReader, staging::StagedImage};
+    // cc1 is about 33 MiB. Exercise both boundaries of the overflow bitmap,
+    // including failure/retry without publishing a partially copied page.
+    let mut buffer = vec![0xa5; 33 * 1024 * 1024 + 19];
+    let last = buffer.len() - 1;
+    let mut copied = Vec::new();
+    let mut failed = false;
+    let mut stage = StagedImage::new(&mut buffer, PAGE_SIZE, |offset, dst: &mut [u8]| {
+        copied.push(offset);
+        dst.fill((offset / PAGE_SIZE % 251) as u8);
+        if offset == 8192 * PAGE_SIZE && !failed {
+            failed = true;
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        Ok(())
+    }).unwrap();
+    for offset in [4096 * PAGE_SIZE, 4095 * PAGE_SIZE, last] {
+        let expected = (offset / PAGE_SIZE % 251) as u8;
+        assert_eq!(stage.read(offset, 1).unwrap(), &[expected]);
+        assert_eq!(stage.read(offset, 1).unwrap(), &[expected]);
+    }
+    assert!(stage.read(8192 * PAGE_SIZE, 1).is_err());
+    assert_eq!(stage.read(8192 * PAGE_SIZE, 1).unwrap(), &[(8192 % 251) as u8]);
+    let image = stage.finish();
+    let mut elf = ElfImage::empty();
+    elf.segment_count = 1;
+    elf.segments[0] = seg(0x400000, last - 18, 19, PAGE_SIZE);
+    let kind = ProcessLazyMappingKind::Image { image, elf };
+    let mut page = [0xa5; PAGE_SIZE];
+    production::fill_lazy_page(&kind, 0x400000, page.as_mut_ptr() as usize).unwrap();
+    assert_eq!(&page[..19], &[(last / PAGE_SIZE % 251) as u8; 19]);
+    assert!(page[19..].iter().all(|byte| *byte == 0));
+    assert_eq!(copied, [4096 * PAGE_SIZE, 4095 * PAGE_SIZE,
+        last / PAGE_SIZE * PAGE_SIZE, 8192 * PAGE_SIZE, 8192 * PAGE_SIZE]);
 }
 
 #[test]

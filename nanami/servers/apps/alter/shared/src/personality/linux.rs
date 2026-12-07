@@ -318,7 +318,7 @@ use crate::elf::ElfMetadata;
 use crate::loader::{load_linux_elf_image, LoadError};
 use crate::personality;
 use crate::process::{
-    clone_registers_for_fork, read_register_value, write_exec_registers, write_register_value,
+    read_register_value, write_exec_registers, write_register_value,
     write_syscall_return, LinuxSyscallContext, REG_FS_BASE,
 };
 use crate::state::{

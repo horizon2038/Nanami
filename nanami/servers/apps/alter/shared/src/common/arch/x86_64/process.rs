@@ -213,8 +213,21 @@ pub fn clone_registers_for_fork(
     child_stack: Word,
     child_fs_base: Word,
 ) -> Result<(), CapabilityError> {
-    a9n_abi::arch::process_control_block::read_register(parent_pcb, REGISTER_COUNT_FULL)?;
+    let registers = super::read_hardware_context(parent_pcb).map_err(|_| CapabilityError::Fatal)?;
+    clone_registers_from_context(&registers, child_pcb, context, child_stack, child_fs_base)
+}
+
+pub fn clone_registers_from_context(
+    registers: &HardwareContext,
+    child_pcb: Word,
+    context: LinuxSyscallContext,
+    child_stack: Word,
+    child_fs_base: Word,
+) -> Result<(), CapabilityError> {
     let ipc = a9n_abi::arch::ipc_buffer::get_ipc_buffer();
+    for (index, value) in registers.iter().enumerate() {
+        ipc.configure_message(REGISTER_MESSAGE_BASE as usize + index, *value);
+    }
     ipc.configure_message((REGISTER_MESSAGE_BASE + REG_RAX) as usize, 0);
     ipc.configure_message(
         (REGISTER_MESSAGE_BASE + REG_RIP) as usize,

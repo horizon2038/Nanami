@@ -69,16 +69,17 @@ pub(super) fn clone_vm(
     // Snapshot only fields used below, before creating or installing the task.
     // Keep owned cwd/image bytes across operations that can mutate process slots.
     let parent_tgid = runtime.thread_group(parent_pid);
-    let (parent_pcb, parent_fs_base, owner_pid, terminal_id, image_name, image_name_len,
+    let (parent_pcb, owner_pid, terminal_id, image_name, image_name_len,
         cwd, cwd_len, trace_enabled, diagnostics_enabled, personality,
         graphics_enabled, graphics_session, framebuffer_size) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
-        (parent.pcb, parent.fs_base, parent.owner_pid, parent.terminal_id,
+        (parent.pcb, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.cwd, parent.cwd_len,
          parent.trace_enabled, parent.diagnostics_enabled, parent.personality,
          parent.graphics_enabled, parent.graphics_session, parent.framebuffer_size)
     };
     let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
+    let parent_registers = crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?;
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
     let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
         .map_err(map_request_error)?;
@@ -87,9 +88,9 @@ pub(super) fn clone_vm(
         let fs_base = if options.set_tls {
             options.tls
         } else {
-            read_register_value(parent_pcb, REG_FS_BASE).unwrap_or(parent_fs_base)
+            parent_registers[REG_FS_BASE as usize]
         };
-        clone_registers_for_fork(parent_pcb, pcb, context, options.child_stack, fs_base)
+        crate::process::clone_registers_from_context(&parent_registers, pcb, context, options.child_stack, fs_base)
             .map_err(|_| EIO)?;
         if !runtime.install_managed_child_task(
             pid,

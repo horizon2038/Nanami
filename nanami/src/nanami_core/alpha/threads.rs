@@ -224,7 +224,10 @@ impl Alpha {
         self.processes
             .root_types_mut(caller.pid)?
             .other(destination);
-        if !shared_vm {
+        // Success traces are opt-in: each formatted character is a native
+        // debug call and synchronous UART output. Keep failures unconditional
+        // above, but never serialize ordinary fork throughput on the console.
+        if !shared_vm && option_env!("NANAMI_PROCESS_TRACE") == Some("1") {
             crate::force_info!(
                 "spawn pid={} fork-vm cpu={} prio={}",
                 pid,

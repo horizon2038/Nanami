@@ -15,7 +15,25 @@ fn alternating_hot_processes_keep_one_identity_check_each() {
     assert_eq!(checks, 16000);
     // The old single hint checks its stale slot, then 1..16 entries each round.
     assert_eq!(1000 * (16 + (1..=16).sum::<usize>()), 152000);
-    assert_eq!(core::mem::size_of::<ProcessIndex>(), 16 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<ProcessIndex>() <= 24 * core::mem::size_of::<usize>());
+}
+
+#[test]
+fn desktop_process_count_does_not_thrash_sixteen_pid_buckets() {
+    let entries: Vec<_> = (1000..1096).collect();
+    let index = ProcessIndex::new();
+    for &pid in &entries {
+        assert_eq!(index.find(&entries, pid, |p| Some(*p)), Some(pid - 1000));
+    }
+    let mut checks = 0;
+    for _ in 0..1000 {
+        for &pid in &entries {
+            assert_eq!(index.find(&entries, pid, |p| { checks += 1; Some(*p) }), Some(pid - 1000));
+        }
+    }
+    assert_eq!(checks, 96_000);
+    // In the former 16-bucket cache every round evicts every hot process.
+    assert_eq!(1000 * (96 + (1..=96).sum::<usize>()), 4_752_000);
 }
 
 #[test]

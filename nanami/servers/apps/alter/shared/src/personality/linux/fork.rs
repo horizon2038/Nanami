@@ -1,5 +1,5 @@
 use super::{
-    arch, clone_registers_for_fork, inherit_linux_files, map_request_error, read_register_value,
+    arch, inherit_linux_files, map_request_error, read_register_value,
     write_guest_u32, LinuxSyscallContext, Runtime, Word, EINVAL, EIO, ENOMEM,
     ENOSYS, ESRCH, LINUX_CLONE_CHILD_SETTID, LINUX_CLONE_PARENT_SETTID, LINUX_CLONE_SETTLS,
     LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
@@ -48,7 +48,11 @@ pub(super) fn sys_fork(
     let image_name =
         ::core::str::from_utf8(&parent_image_name[..parent_image_name_len]).map_err(|_| EINVAL)?;
     let clone_options = clone_options(context);
-    let current_fs_base = read_register_value(parent_pcb, REG_FS_BASE).unwrap_or(parent_fs_base);
+    // The parent is fault-blocked. Keep one owned register snapshot across
+    // Alpha IPC, and use it for TLS and child installation instead of reading
+    // the complete PCB a second time after construction.
+    let parent_registers = crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?;
+    let current_fs_base = parent_registers[REG_FS_BASE as usize];
     if current_fs_base != parent_fs_base {
         let _ = runtime.set_fs_base(parent_pid, current_fs_base);
     }
@@ -103,8 +107,8 @@ pub(super) fn sys_fork(
 
     if let Err(error) = fork_step(
         "clone registers",
-        match clone_registers_for_fork(
-            parent_pcb,
+        match crate::process::clone_registers_from_context(
+            &parent_registers,
             child_pcb,
             context,
             clone_options.child_stack,

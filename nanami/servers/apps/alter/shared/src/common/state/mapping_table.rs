@@ -26,6 +26,7 @@ fn next_generation() -> Word {
 
 const MASK_BITS: usize = Word::BITS as usize;
 const INITIAL_CAPACITY: usize = MASK_BITS;
+const ACCESS_PROOF_SLOTS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct AccessProof { generation: Word, base: Word, end: Word }
@@ -41,10 +42,12 @@ struct Storage {
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
     denied: Vec<[Word; 3]>,
-    // One supervisor-only interval proven free of denied VMAs per permission.
+    // A small supervisor-only working set of intervals free of denied VMAs.
+    // Alternating stack/heap/DSO buffers must not evict each other's proofs.
     // Shared aliases see the same never-reused mutation generation. This
     // skips only VMA preflight: backing/lease/Alpha checks still run normally.
-    access_proofs: [Cell<AccessProof>; 3],
+    access_proofs: [[Cell<AccessProof>; ACCESS_PROOF_SLOTS]; 3],
+    access_next: [Cell<usize>; 3],
     entries: Vec<ProcessMapping>,
 }
 
@@ -85,8 +88,10 @@ impl MappingTable {
         let generation = storage.generation.get();
         if base < end && generation != 0 && (0..3).all(|bit| {
             if permission & (1 << bit) == 0 { return true; }
-            let proof = storage.access_proofs[bit].get();
-            proof.generation == generation && proof.base <= base && end <= proof.end
+            storage.access_proofs[bit].iter().any(|entry| {
+                let proof = entry.get();
+                proof.generation == generation && proof.base <= base && end <= proof.end
+            })
         }) {
             #[cfg(not(test))]
             Self::record_access(true, 0);
@@ -125,7 +130,11 @@ impl MappingTable {
         if base < end && generation != 0 {
             let proof = AccessProof { generation, base: allowed_base, end: allowed_end };
             for bit in 0..3 {
-                if permission & (1 << bit) != 0 { storage.access_proofs[bit].set(proof); }
+                if permission & (1 << bit) != 0 {
+                    let next = storage.access_next[bit].get();
+                    storage.access_proofs[bit][next].set(proof);
+                    storage.access_next[bit].set((next + 1) % ACCESS_PROOF_SLOTS);
+                }
             }
         }
         #[cfg(not(test))]
@@ -187,7 +196,8 @@ impl MappingTable {
                     reservation_cursor: Cell::new(0),
                     denied: Vec::new(),
                     entries: Vec::new(),
-                    access_proofs: [const { Cell::new(AccessProof::EMPTY) }; 3],
+                    access_proofs: [const { [const { Cell::new(AccessProof::EMPTY) }; ACCESS_PROOF_SLOTS] }; 3],
+                    access_next: [const { Cell::new(0) }; 3],
                 });
             }
             self.address = storage as Word;

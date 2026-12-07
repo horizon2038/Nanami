@@ -170,6 +170,40 @@ fn permission_interval_proofs_skip_scans_and_stop_at_denied_neighbors() {
 }
 
 #[test]
+fn permission_working_set_keeps_alternating_stack_heap_and_dso_proofs() {
+    let mut table = MappingTable::EMPTY;
+    for region in 0..8 {
+        for row in 0..128 {
+            assert!(table.push(ProcessMapping { anonymous: false,
+                base: 0x1000 + region * 0x100000 + row * 4096, size: 4096, prot: 0 }));
+        }
+    }
+    for region in 0..8 {
+        let base = 0x90000 + region * 0x100000;
+        assert!(table.access_allowed(base, base + 64, 3));
+    }
+    MappingTable::take_access_entry_visits();
+    for _ in 0..10000 {
+        for region in 0..8 {
+            let base = 0x90000 + region * 0x100000;
+            assert!(table.access_allowed(base, base + 64, 3));
+        }
+    }
+    assert_eq!(MappingTable::take_access_entry_visits(), 0);
+    // Every CLONE_VM alias shares mutation generations, including a warmed
+    // slot other than the most recently populated interval.
+    let mut shared = table;
+    assert!(shared.push(ProcessMapping { anonymous: false, base: 0x90000, size: 4096, prot: 1 }));
+    assert!(!table.access_allowed(0x90000, 0x90040, 2));
+    assert!(table.access_allowed(0x90000, 0x90040, 1));
+    for region in 1..8 {
+        let base = 0x90000 + region * 0x100000;
+        assert!(table.access_allowed(base, base + 64, 3));
+    }
+    table.release();
+}
+
+#[test]
 fn shared_permission_proofs_expire_on_mutation_and_do_not_cross_fork_or_reuse() {
     let mut table = MappingTable::EMPTY;
     assert!(table.push(ProcessMapping { anonymous: false, base: 0x1000, size: 0x1000, prot: 3 }));

@@ -15,7 +15,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { DEFAULT_ENTRIES = 65536, MAX_ENTRIES = 131072, MAX_ROWS = 512 };
+enum { DEFAULT_ENTRIES = 65536, MAX_ENTRIES = 1048576,
+       DEFAULT_ROWS = 512, MAX_ROWS = MAX_ENTRIES };
 struct block_key {
     uint64_t pc, physical, code_hash, instructions;
 };
@@ -334,7 +335,7 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
                         int argc, char **argv) {
     const char *output = NULL, *socket_path = NULL;
     profile.capacity = DEFAULT_ENTRIES;
-    profile.rows = MAX_ROWS;
+    profile.rows = DEFAULT_ROWS;
     profile.listener = -1;
     if (!info->system_emulation || strcmp(info->target_name, "x86_64") != 0
         || info->system.max_vcpus <= 0 || info->system.max_vcpus > 64) {

@@ -88,7 +88,13 @@ def plugin_command(path, command):
 
 
 class Capture:
-    def __init__(self, root, plugin, *, scope="before mouse press/resume through first-ping observation/stop acknowledgement"):
+    def __init__(self, root, plugin, *, scope="before mouse press/resume through first-ping observation/stop acknowledgement",
+                 max_entries=131072, rows=512):
+        if any(type(value) is not int or not 1 <= value <= 1048576
+               for value in (max_entries, rows)):
+            raise ValueError("profile entry/row limits must be integers in 1..1048576")
+        self.max_entries = max_entries
+        self.rows = rows
         self.root = pathlib.Path(root).resolve()
         self.plugin = pathlib.Path(plugin).resolve()
         self.qmp_path = self.root / "profile-qmp.sock"
@@ -108,7 +114,7 @@ class Capture:
 
     def arguments(self):
         return ["-qmp", f"unix:{self.qmp_path},server=on,wait=off", "-plugin",
-                f"{self.plugin},output={self.output},socket={self.control_path},max=131072,top=512"]
+                f"{self.plugin},output={self.output},socket={self.control_path},max={self.max_entries},top={self.rows}"]
 
     def snapshot(self, command):
         if command not in ("begin", "end") or len(self.events) != (0 if command == "begin" else 1):
@@ -134,6 +140,7 @@ class Capture:
             with self.metadata.open("x") as output:
                 json.dump({"diagnostic_only": True, "events": self.events,
                            "scope": self.scope,
+                           "profile_config": {"max_entries": self.max_entries, "max_rows": self.rows},
                            "limits": "TCG TB-entry counts and translated-slot weights, not elapsed CPU time or fully painted/input readiness"},
                           output, indent=2)
                 output.write("\n")

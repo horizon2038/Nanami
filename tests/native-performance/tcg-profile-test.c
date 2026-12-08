@@ -190,6 +190,10 @@ static void parsing_and_order(void) {
     }
     assert(!number("129", 128, &value));
     assert(number("128", 128, &value) && value == 128);
+    assert(number("1048576", MAX_ENTRIES, &value) && value == MAX_ENTRIES);
+    assert(!number("1048577", MAX_ENTRIES, &value));
+    assert(number("1048576", MAX_ROWS, &value) && value == MAX_ROWS);
+    assert(DEFAULT_ROWS == 512);
     setup(2, 1);
     struct qemu_plugin_tb b = block(0x2000, 0x3000, 0x90);
     struct qemu_plugin_tb a = block(0x1000, 0x2000, 0x90);

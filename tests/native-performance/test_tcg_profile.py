@@ -31,6 +31,22 @@ class Connection:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_explicit_bounded_capture_sizes_preserve_default_arguments(self):
+        with tempfile.TemporaryDirectory(prefix="tcg-limits-") as directory:
+            root = pathlib.Path(directory)
+            plugin = root / "plugin"
+            plugin.touch()
+            default = Capture(root, plugin)
+            self.assertTrue(default.arguments()[-1].endswith("max=131072,top=512"))
+            wide = Capture(root, plugin, max_entries=1048576, rows=1048576)
+            self.assertTrue(wide.arguments()[-1].endswith("max=1048576,top=1048576"))
+            for value in (0, -1, 1048577, True, False, 1.5, "512", None):
+                for keyword in ("max_entries", "rows"):
+                    with self.subTest(value=value, keyword=keyword):
+                        with self.assertRaises(ValueError):
+                            Capture(root, plugin, **{keyword: value})
+            self.assertEqual(list(root.iterdir()), [plugin])
+
     def test_qmp_matches_fragmented_acknowledgements_and_skips_events(self):
         connection = Connection([{"QMP": {}}, {"return": {}, "id": 1},
                                  {"event": "STOP"}, {"return": {}, "id": 2}])
@@ -75,6 +91,7 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue(metadata["diagnostic_only"])
             self.assertEqual(len(metadata["events"]), 2)
             self.assertEqual(metadata["scope"], "before launch through cleanup")
+            self.assertEqual(metadata["profile_config"], {"max_entries": 131072, "max_rows": 512})
             with self.assertRaises(RuntimeError):
                 capture.snapshot("begin")
 

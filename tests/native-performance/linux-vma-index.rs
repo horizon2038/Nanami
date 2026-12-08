@@ -33,6 +33,12 @@ fn check(table: &MappingTable, seed: usize) {
                 table.next_address(address, end),
                 reference_next(table, address, end)
             );
+            for bits in [0, 1, 2, 7] {
+                let expected = table.iter().any(|mapping| mapping.base < end
+                    && mapping.base.checked_add(mapping.size).is_some_and(|stop| address < stop)
+                    && mapping.prot & bits == bits);
+                assert_eq!(table.any_checked_overlap(address, end, |mapping| mapping.prot & bits == bits), expected);
+            }
         }
     }
     for address in [0, 1, Word::MAX - 1, Word::MAX] {
@@ -179,6 +185,61 @@ fn large_address_queries_use_logarithmic_probes_and_no_query_allocations() {
         assert!(MappingTable::take_address_probes() <= 14);
     }
     assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    table.release();
+}
+
+#[test]
+fn backing_range_predicates_visit_only_overlaps_without_allocations_or_epoch_changes() {
+    let mut table = MappingTable::EMPTY;
+    for page in 0..4096 {
+        assert!(table.push(row(page)));
+    }
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    let generation = table.generation();
+    for page in [0, 2048, 4095, 4096] {
+        let base = row(page).base;
+        MappingTable::take_address_probes();
+        let mut visits = 0;
+        assert!(!table.any_checked_overlap(base, base + 4096, |mapping| {
+            visits += 1;
+            mapping.size >= 1 << 21
+        }));
+        assert!(MappingTable::take_address_probes() <= 16);
+        assert_eq!(visits, usize::from(page < 4096));
+    }
+    let base = row(2000).base;
+    MappingTable::take_address_probes();
+    let mut visits = 0;
+    assert!(!table.any_checked_overlap(base, row(2008).base, |_| { visits += 1; false }));
+    assert_eq!(visits, 8);
+    assert!(MappingTable::take_address_probes() <= 23);
+    assert_eq!(table.generation(), generation);
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    table.release();
+}
+
+#[test]
+fn backing_range_predicates_include_a_huge_predecessor_and_preserve_degenerate_fallbacks() {
+    let mut table = MappingTable::EMPTY;
+    for page in 0..256 {
+        assert!(table.push(ProcessMapping { base: 0x400000 + page * (4 << 20),
+            size: 2 << 20, prot: page & 7, anonymous: false }));
+    }
+    let base = table[127].base + 4096;
+    assert!(table.any_checked_overlap(base, base + 4096, |mapping| mapping.size >= 1 << 21));
+    assert!(!table.any_checked_overlap(base + (2 << 20), base + (2 << 20) + 4096, |_| true));
+    for mapping in [ProcessMapping { base: 1, size: 1 << 30, prot: 0, anonymous: false },
+        ProcessMapping { base: base + 17, size: 0, prot: 0, anonymous: false },
+        ProcessMapping { base: Word::MAX - 1, size: 4, prot: 0, anonymous: false }]
+    {
+        assert!(table.push(mapping));
+        for (start, end) in [(base, base + 4096), (Word::MAX - 1, Word::MAX), (base + 18, base)] {
+            let expected = table.iter().any(|row| row.base < end
+                && row.base.checked_add(row.size).is_some_and(|stop| start < stop) && row.prot & 2 == 0);
+            assert_eq!(table.any_checked_overlap(start, end, |row| row.prot & 2 == 0), expected);
+        }
+        table.remove(table.len() - 1);
+    }
     table.release();
 }
 

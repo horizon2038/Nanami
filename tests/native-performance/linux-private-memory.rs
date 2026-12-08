@@ -83,6 +83,11 @@ struct Mappings(Word, Vec<Mapping>);
 impl Mappings {
     fn generation(&self) -> Word { self.0 }
     fn iter(&self) -> impl Iterator<Item=&Mapping> { self.1.iter() }
+    fn any_checked_overlap(&self, address: Word, end: Word, mut matches: impl FnMut(&Mapping) -> bool) -> bool {
+        self.1.iter().any(|mapping| mapping.base < end
+            && mapping.base.checked_add(mapping.size).is_some_and(|stop| address < stop)
+            && matches(mapping))
+    }
 }
 impl Process {
     fn parked_context(&self) -> Option<()> {

@@ -151,9 +151,8 @@ pub(super) fn with_anonymous_cow<T>(runtime: &Runtime, pid: Word, _address: Word
 fn may_have_large_backing(runtime: &Runtime, pid: Word, address: Word, bytes: Word) -> bool {
     if bytes == 0 { return false; }
     let Some(end) = address.checked_add(bytes) else { return false; };
-    runtime.managed_process(pid).is_some_and(|process| process.mappings.iter().any(|mapping|
-        mapping.size >= 1 << 21 && mapping.base < end
-            && mapping.base.checked_add(mapping.size).is_some_and(|limit| address < limit)))
+    runtime.managed_process(pid).is_some_and(|process| process.mappings.any_checked_overlap(
+        address, end, |mapping| mapping.size >= 1 << 21))
 }
 
 // Readonly constructors may use shared zero backing without a fork/snapshot
@@ -162,9 +161,8 @@ fn may_have_large_backing(runtime: &Runtime, pid: Word, address: Word, bytes: Wo
 fn may_have_readonly_backing(runtime: &Runtime, pid: Word, address: Word, bytes: Word) -> bool {
     if !cfg!(any(target_arch = "x86_64", test)) { return false; }
     let Some(end) = address.checked_add(bytes) else { return true; };
-    runtime.managed_process(pid).is_some_and(|process| process.mappings.iter().any(|mapping|
-        mapping.prot & 2 == 0 && mapping.base < end
-            && mapping.base.checked_add(mapping.size).is_some_and(|limit| address < limit)))
+    runtime.managed_process(pid).is_some_and(|process| process.mappings.any_checked_overlap(
+        address, end, |mapping| mapping.prot & 2 == 0))
 }
 
 /// Only the synchronous Alpha mutation belongs inside this barrier. Callers

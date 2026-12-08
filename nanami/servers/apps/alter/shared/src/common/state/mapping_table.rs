@@ -103,6 +103,28 @@ impl MappingTable {
     #[cfg(test)]
     pub fn take_address_probes() -> usize { address_index::take_probes() }
 
+    /// Range predicates need not scan unrelated VMAs. Reuse the optional
+    /// address index without allocating or retaining a mutation-sensitive
+    /// iterator. The fallback preserves checked-end behavior even for malformed
+    /// or overlapping tables. Predicates must not mutate this table or its
+    /// aliases; their evaluation order is unspecified.
+    pub fn any_checked_overlap(
+        &self, address: Word, end: Word, mut matches: impl FnMut(ProcessMapping) -> bool,
+    ) -> bool {
+        if self.address == 0 {
+            return false;
+        }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        if let Some(found) = storage.addresses.any_checked_overlap(
+            &storage.entries, address, end, &mut matches,
+        ) {
+            return found;
+        }
+        storage.entries.iter().copied().any(|mapping| mapping.base < end
+            && mapping.base.checked_add(mapping.size).is_some_and(|stop| address < stop)
+            && matches(mapping))
+    }
+
     pub fn reservation_cursor(&self) -> Word {
         if self.address == 0 { return 0; }
         unsafe { (*(self.address as *const Storage)).reservation_cursor.get() }

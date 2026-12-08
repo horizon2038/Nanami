@@ -292,6 +292,35 @@ impl AddressIndex {
         Some(mapping.filter(|mapping| mapping.base < end && mapping.base + mapping.size > address))
     }
 
+    /// Only the predecessor and intersecting successors can satisfy a range
+    /// predicate. The caller retains its conservative scan for invalid tables.
+    pub(super) fn any_checked_overlap(
+        &self, entries: &[ProcessMapping], address: Word, end: Word,
+        matches: &mut impl FnMut(ProcessMapping) -> bool,
+    ) -> Option<bool> {
+        if !self.disjoint(entries) {
+            return None;
+        }
+        let position = self.order.partition_point(|key| {
+            #[cfg(test)]
+            record_probes(1);
+            key.base <= address
+        });
+        for key in &self.order[position.saturating_sub(1)..] {
+            #[cfg(test)]
+            record_probes(1);
+            let mapping = entries[key.slot];
+            if mapping.base >= end {
+                break;
+            }
+            // disjoint() proves nonoverflowing, nonempty extents.
+            if address < mapping.base + mapping.size && matches(mapping) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     /// Search only successors that can conflict with this reservation. An
     /// address ordinal is local to this immutable query, never retained across
     /// VMA mutation. None means unavailable; Some(None) means no fitting hole.

@@ -152,3 +152,41 @@ mapping changes by only about 2.9%; this is not an order-of-magnitude browser
 speedup or commercial-OS parity. The clear result is removal of the isolated
 large-mmap head-of-line stall, while browser/network/response bottlenecks and
 long-tail pauses still require further work.
+
+## Disjoint leases and busy-dispatch health
+
+Deferred jobs now capture the existing BeforeMmap proof before reserving their
+range. Admission has one live VM user, whose original fault remains parked.
+Only successful completion with the same PID/PCB/VM/wait identity rebases Ready
+leases from the exact old generation outside that range. Foreign owners and
+newer generations are untouched. Failure, cancellation, death and reused slots
+never revive a lease. This avoids reacquiring unchanged read/write page grants
+after a successful large mapping; it does not retain a provider-window pointer.
+
+A continuously nonempty IPC queue can delay the bound alarm notification.
+Useful dispatch progress therefore checks the same active-job deadline once
+per 64 events. No pending job means no clock RPC; setup and a successful health
+check reuse their fresh timestamp instead of querying again in that event.
+The existing five-second deadline, process-status check and EIO completion are
+unchanged. This is not an idle loop, extra periodic timer, fixed sleep or Kernel
+change, nor a guaranteed millisecond response bound.
+
+The final Alter ELF is
+`94540c66f9df31fec1aa504652d365c241ed74c740056df0f6f1d1ec07bf59e0`.
+Its Kernel and Booter hashes still match those above. Linux x86_64/AArch64 and
+FreeBSD builds pass; only x86_64 executes here. The serial full host run passes
+3,180 tests, with 25 ignored cases across 172 targets. After the final redundant
+clock-RPC refinement, both affected targets pass 55 tests (11 controller, 44
+real read/write-window effects). The initial incorrectly parallel full-host
+invocation failed four existing shared-global heap mocks; its failed log is
+retained separately, and the documented serial invocation passes.
+
+The final snapshot VM passes the unchanged latency fixture, two simultaneous
+cold-file mappers with holes/EOF-padding/unmap checks, and all 24 inherited-close
+and kill/reap cases. Its four 96-MiB-plus-17-byte whole calls take
+130.383 / 102.126 / 106.930 / 100.994 ms, with sibling maxima
+8.975 / 4.663 / 5.684 / 4.751 ms. These are final correctness-run observations,
+not a new controlled speedup comparison. A 32-MiB cached fill still produces an
+83.342-ms sibling interval: that path remains synchronous. The attempted cache
+extension, mixed browser results and its removal are recorded separately in
+`cached-file-mmap-trial.md`; no unproved cache extension is enabled by default.

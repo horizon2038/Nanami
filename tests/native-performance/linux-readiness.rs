@@ -756,6 +756,8 @@ mod futex;
 mod memfd;
 #[path = "linux-file-page-ranges.rs"]
 mod file_page_range_tests;
+#[path = "shared-inherit-tests.rs"]
+mod shared_inherit_tests;
 #[path = "baseline-private-protect.rs"]
 mod baseline_private_protect;
 mod guest_views {
@@ -3884,6 +3886,7 @@ fn memfd_private_inherit_coalesces_equal_rights_and_preserves_shared_and_eof_pag
                     let (mut r, id, base, rights) = inherit_memfd_fixture(pages, valid, shared, mode);
                     PROTECT_TRACE.with(|t| *t.borrow_mut() = (Some(Vec::with_capacity(pages)), false));
                     SPARSE_RELEASE_TRACE.with(|t| *t.borrow_mut() = Some((Vec::with_capacity(pages), None)));
+                    SHARE_SCALAR_RPCS.with(|calls| calls.set(0));
                     assert_eq!(memfd::inherit(&mut r, 1, 2), Ok(()));
                     let calls = PROTECT_TRACE.with(|t| t.borrow_mut().0.take().unwrap());
                     let releases = SPARSE_RELEASE_TRACE.with(|t| t.borrow_mut().take().unwrap().0);
@@ -3891,7 +3894,14 @@ fn memfd_private_inherit_coalesces_equal_rights_and_preserves_shared_and_eof_pag
                         (0..bytes).step_by(LINUX_PAGE_SIZE).map(move |off| (pid, start + off, prot))).collect();
                     assert_eq!(flattened, (0..valid).map(|i| (2, base + i * LINUX_PAGE_SIZE, rights[i])).collect::<Vec<_>>());
                     assert_eq!(releases, (if shared { 0 } else { valid }..pages).map(|i| (2, base + i * LINUX_PAGE_SIZE, LINUX_PAGE_SIZE)).collect::<Vec<_>>());
-                    if shared { assert_eq!(calls.len(), valid); }
+                    if shared {
+                        let optimized = valid > 1 && option_env!("NANAMI_BATCH_SHARED_INHERIT") != Some("0");
+                        let runs = usize::from(valid != 0) + rights[..valid].windows(2).filter(|pair| pair[0] != pair[1]).count();
+                        assert_eq!(calls.len(), if optimized { runs } else { valid });
+                        let batched = optimized && option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0");
+                        assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), if batched { 0 } else { valid });
+                        SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), if batched { valid.div_ceil(17) } else { 0 }));
+                    }
                     else if mode == 0 { assert_eq!(calls.len(), usize::from(valid != 0)); }
                     ALIASES.with_borrow(|aliases| {
                         for i in 0..pages {

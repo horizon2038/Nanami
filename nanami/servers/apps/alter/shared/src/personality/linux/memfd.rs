@@ -134,16 +134,17 @@ pub(super) fn size(runtime: &Runtime, file: LinuxFile) -> Result<Word, i32> {
 }
 
 pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32> {
-    if let Some(address) = object(runtime, id)?.pages.borrow().get(&index).copied() {
+    let memory = object(runtime, id)?;
+    if let Some(address) = memory.pages.borrow().get(&index).copied() {
         return Ok(address);
     }
-    let address = if let Some(fd) = object(runtime, id)?.backing {
+    let address = if let Some(fd) = memory.backing {
         posix::posix_map_read_page(runtime.posix_port, fd, index * LINUX_PAGE_SIZE)
             .map_err(map_request_error)?
     } else {
         nanami_runtime::request_memory_create(LINUX_PAGE_SIZE).map_err(map_request_error)?
     };
-    object(runtime, id)?.pages.borrow_mut().insert(index, address);
+    memory.pages.borrow_mut().insert(index, address);
     Ok(address)
 }
 
@@ -337,19 +338,7 @@ fn alias_anonymous_range(
         // protection/cleanup path without an additional peer barrier.
         return alias_page(runtime, id, mapping, 0);
     }
-    // Alpha's service stays fixed for this native server lifetime. Negotiate
-    // before alias installation; never infer unsupported from a failed SHARE.
-    let batch = if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { false }
-    else if let Some(supported) = runtime.mapping_share_pages_supported.get() { supported }
-    else {
-        let supported = nanami_runtime::request_mapping_share_pages_supported().map_err(map_request_error)?;
-        runtime.mapping_share_pages_supported.set(Some(supported));
-        #[cfg(target_os = "none")]
-        if option_env!("NANAMI_BATCH_SHARED_RAM_DIAG") == Some("1") {
-            nanami_runtime::println!("[linux.shm-batch] supported={}", supported);
-        }
-        supported
-    };
+    let batch = share_pages_supported(runtime)?;
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
         let mut attempted = 0;
@@ -365,19 +354,7 @@ fn alias_anonymous_range(
                 // malformed batch reply. The untouched suffix is still an
                 // empty fresh reservation, safe for existing sparse rollback.
                 attempted = offset + count * LINUX_PAGE_SIZE;
-                if batch {
-                    let (completed, failure) = nanami_runtime::request_mapping_share_pages(
-                        mapping.pid, &sources[..count], mapping.base + offset,
-                    ).map_err(map_request_error)?;
-                    if failure != 0 {
-                        return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
-                    }
-                    if completed != count { return Err(EIO); }
-                } else {
-                    nanami_runtime::request_mapping_share_at(
-                        mapping.pid, sources[0], LINUX_PAGE_SIZE, mapping.base + offset,
-                    ).map_err(map_request_error)?;
-                }
+                share_page_batch(mapping.pid, &sources[..count], mapping.base + offset, batch)?;
                 offset += count * LINUX_PAGE_SIZE;
             }
             nanami_runtime::request_process_mapping_protect(
@@ -405,6 +382,78 @@ fn alias_anonymous_range(
         }
         result
     })
+}
+
+fn share_pages_supported(runtime: &Runtime) -> Result<bool, i32> {
+    // Alpha stays fixed for this native server lifetime. Only the read-only
+    // query chooses scalar fallback, never a failed mapping operation.
+    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return Ok(false); }
+    if let Some(supported) = runtime.mapping_share_pages_supported.get() { return Ok(supported); }
+    let supported = nanami_runtime::request_mapping_share_pages_supported().map_err(map_request_error)?;
+    runtime.mapping_share_pages_supported.set(Some(supported));
+    #[cfg(target_os = "none")]
+    if option_env!("NANAMI_BATCH_SHARED_RAM_DIAG") == Some("1") {
+        nanami_runtime::println!("[linux.shm-batch] supported={}", supported);
+    }
+    Ok(supported)
+}
+
+fn share_page_batch(pid: Word, sources: &[Word], target: Word, batch: bool) -> Result<(), i32> {
+    if batch {
+        let (completed, failure) = nanami_runtime::request_mapping_share_pages(pid, sources, target)
+            .map_err(map_request_error)?;
+        if failure != 0 {
+            return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
+        }
+        if completed != sources.len() { return Err(EIO); }
+    } else {
+        nanami_runtime::request_mapping_share_at(pid, sources[0], LINUX_PAGE_SIZE, target)
+            .map_err(map_request_error)?;
+    }
+    Ok(())
+}
+
+/// The sole caller is constructing a suspended, unpublished fork child and
+/// discards it on any error. No child or live VM peer may observe these
+/// temporary aliases. Preserve one-page owners; never replay a failed SHARE.
+fn inherit_shared_ram(runtime: &Runtime, id: Word, mapping: MemoryMapping, valid: Word) -> Result<(), i32> {
+    let batch = share_pages_supported(runtime)?;
+    let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
+    let mut first = 0;
+    let mut protection: Option<(Word, Word)> = None;
+    while first < valid {
+        let count = if batch { ((valid - first) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+        for (index, source) in sources[..count].iter_mut().enumerate() {
+            let offset = first + index * LINUX_PAGE_SIZE;
+            nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
+                mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
+            *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
+        }
+        share_page_batch(mapping.pid, &sources[..count], mapping.base + first, batch)?;
+        for index in 0..count {
+            let target = mapping.base + first + index * LINUX_PAGE_SIZE;
+            // Sample exactly the same child page starts as alias_page. Do not
+            // skip to a VMA end: overlapping/legacy tables retain first-match
+            // semantics and may have an earlier-precedence entry inside it.
+            let prot = runtime.mapping_at(mapping.pid, target).map_or(mapping.prot, |vma| vma.prot);
+            if let Some((start, previous)) = protection {
+                if previous == prot { continue; }
+                nanami_runtime::request_process_mapping_protect(mapping.pid, start, target - start, previous)
+                    .map_err(map_request_error)?;
+            }
+            protection = Some((target, prot));
+        }
+        first += count * LINUX_PAGE_SIZE;
+    }
+    if let Some((start, prot)) = protection {
+        nanami_runtime::request_process_mapping_protect(mapping.pid, start,
+            mapping.base + valid - start, prot).map_err(map_request_error)?;
+    }
+    for offset in (valid..mapping.bytes).step_by(LINUX_PAGE_SIZE) {
+        nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
+            mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn map(
@@ -769,6 +818,11 @@ pub(super) fn inherit(runtime: &mut Runtime, parent: Word, child: Word) -> Resul
                     .map_err(map_request_error)?;
                 alias_page(runtime, id, child_mapping, target - mapping.base)?;
             }
+            continue;
+        }
+        if mapping.shared && valid > LINUX_PAGE_SIZE
+            && option_env!("NANAMI_BATCH_SHARED_INHERIT") != Some("0") {
+            inherit_shared_ram(runtime, id, child_mapping, valid)?;
             continue;
         }
         // The only caller constructs a suspended, unpublished fork child and

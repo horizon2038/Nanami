@@ -4,6 +4,8 @@ pub mod abi;
 pub mod arch;
 #[path = "common/console.rs"]
 pub mod console;
+#[path = "common/continuation_worker.rs"]
+pub mod continuation_worker;
 #[path = "common/context.rs"]
 pub mod context;
 #[path = "common/dynamic.rs"]

@@ -1,12 +1,13 @@
 //! Opt-in native FIFO continuation experiment, not shipped in standard images.
-//! This fixture reads its exact injected ELF and changes only its entry in an
-//! owned read window to start isolated helper/observer processes. A production
-//! loader needs an explicit versioned worker export, not runtime-address guesses.
+//! The worker is the embedded production actor. Only the test observer reads
+//! its exact injected ELF and changes its entry in an owned read window.
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
 use nanami_runtime::*;
 use nanami_uapi::posix::*;
+#[path = "../../../apps/alter/shared/src/common/continuation_worker.rs"]
+mod continuation_worker;
 
 const NAME: &str = "continuation-probe";
 const HELLO: Word = 1;
@@ -33,23 +34,6 @@ fn rpc(port: Word, code: Word, args: [Word; 4], count: u8) -> Result<(Word, Word
 fn init() {
     ipc::init_ipc_tls().unwrap();
     heap::init_heap(64 * 1024).unwrap();
-}
-extern "C" fn worker() -> ! {
-    init();
-    // This port is deliberately NOT bound to the PCB: an early wake remains
-    // pending without interrupting an in-flight normal Call/reply exchange.
-    request_notification_port_create(23, 1).unwrap();
-    connect_service_by_name(NAME, 22).unwrap();
-    let port = ipc::process_slot_descriptor(22);
-    rpc(port, HELLO, [23, 0, 0, 0], 2).unwrap();
-    loop {
-        ipc::notification_wait(ipc::process_slot_descriptor(23)).unwrap();
-        loop {
-            let (more, stop) = rpc(port, WORK, [0; 4], 1).unwrap();
-            if stop != 0 { let _ = request_exit(); loop { core::hint::spin_loop(); } }
-            if more == 0 { break; }
-        }
-    }
 }
 extern "C" fn observer() -> ! {
     init();
@@ -83,7 +67,6 @@ macro_rules! entry {
         }
     };
 }
-entry!(worker_start, worker);
 entry!(observer_start, observer);
 
 fn probe() -> NanamiResult {
@@ -104,9 +87,8 @@ fn probe() -> NanamiResult {
     unsafe {
         let header = core::slice::from_raw_parts(window as *const u8, 64);
         assert_eq!(&header[..6], b"\x7fELF\x02\x01");
-        core::ptr::write_unaligned((window + 24) as *mut u64, worker_start as *const () as u64);
     }
-    let worker_pid = request_process_spawn_memory(window, size, 4)?;
+    let worker_pid = continuation_worker::spawn(NAME, HELLO, WORK)?;
     unsafe { core::ptr::write_unaligned((window + 24) as *mut u64, observer_start as *const () as u64); }
     let observer_pid = request_process_spawn_memory(window, size, 4)?;
     rpc(posix, POSIX_REQUEST_CLOSE, [fd, 0, 0, 0], 2)?;

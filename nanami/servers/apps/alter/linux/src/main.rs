@@ -220,9 +220,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
             }
         };
+        let post_before = common::syscall_profile::stamp();
         linux::handle_readiness_changes(&mut runtime);
         linux::signals_runtime::pump(&mut runtime, fault_pid);
         linux::deferred_mmap::advance_health(&mut runtime);
+        common::syscall_profile::record_other(
+            fault_pid, common::syscall_profile::Other::PostDispatch, post_before,
+        );
     }
 }
 
@@ -349,7 +353,11 @@ fn connect_timer_service() -> Word {
 }
 
 fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
+    let work_before = common::syscall_profile::stamp();
     if let Some(reply) = linux::deferred_mmap::request(runtime, request) {
+        common::syscall_profile::record_other(
+            request.identifier, common::syscall_profile::Other::Continuation, work_before,
+        );
         return reply;
     }
     if let Some((address, bytes)) = runtime.client_memory(request.identifier) {

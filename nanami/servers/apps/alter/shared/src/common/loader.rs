@@ -8,6 +8,9 @@ use crate::state::Runtime;
 const PAGE_BYTES: Word = 4096;
 #[path = "loader_stream.rs"]
 mod stream;
+#[path = "loader_profile.rs"]
+mod profile;
+pub(crate) use profile::stage as profile_stage;
 
 #[derive(Clone, Copy)]
 pub enum LoadError {
@@ -129,7 +132,7 @@ fn mapping_cache_slot(
         // Release may unmap a prefix before failing. Stop at the first failure,
         // retaining that exact invalid owner and every unattempted allocation.
         runtime.image_cache.invalidate(index);
-        nanami_runtime::request_mapping_release(owner.address, owner.capacity)
+        profile_stage("evict", owner.capacity, || nanami_runtime::request_mapping_release(owner.address, owner.capacity))
             .map_err(|_| LoadError::Io)?;
         runtime.image_cache.remove(index);
     }
@@ -384,7 +387,7 @@ fn fill_file_snapshot(
         (*address, *capacity)
     };
     let result = (|| {
-        read_image(runtime, fd, image, size, filled)?;
+        profile_stage("populate", size, || read_image(runtime, fd, image, size, filled))?;
         if cache_slot.is_none() || !super::image_cache::IMMUTABLE_STORAGE {
             // Reused heap buffers can retain the previous file's final page.
             let padding = (PAGE_BYTES - size % PAGE_BYTES) % PAGE_BYTES;
@@ -417,7 +420,7 @@ fn fill_file_snapshot(
             // protection. A failed/partial protection leaves identity zero
             // and its exact allocation owned, but unusable as a cache hit.
             let owner = image_cache_owner(runtime)?;
-            nanami_runtime::request_process_mapping_protect(owner, image, allocation_size, 1)
+            profile_stage("seal", allocation_size, || nanami_runtime::request_process_mapping_protect(owner, image, allocation_size, 1))
                 .map_err(|_| LoadError::Io)?;
         }
         runtime
@@ -476,7 +479,7 @@ fn create_immutable_snapshot(
     if let Some((read, source)) = prefix.filter(|&(read, _)| read == size) {
         let constructor = if source_only { nanami_runtime::request_memory_create_source }
             else { nanami_runtime::request_memory_create_readonly };
-        let address = constructor(capacity, source, read)
+        let address = profile_stage("readonly-create", capacity, || constructor(capacity, source, read))
             .map_err(|_| LoadError::Io)?;
         // Retain exact ownership before version checking/parsing can fail.
         runtime.image_cache.insert(slot, 0, address, 0, capacity, None);
@@ -492,7 +495,7 @@ fn create_immutable_snapshot(
     // reference immediately. Future readonly aliases must hold independent
     // references; they may outlive this cache entry without permitting refill
     // of their backing. No guest alias is introduced by this constructor.
-    let address = nanami_runtime::request_memory_create(capacity).map_err(|_| LoadError::Io)?;
+    let address = profile_stage("zero-create", capacity, || nanami_runtime::request_memory_create(capacity)).map_err(|_| LoadError::Io)?;
     // request_memory_create returns zeroed, page-aligned storage. In particular
     // the partial final file page cannot expose an earlier snapshot's suffix.
     runtime
@@ -507,9 +510,9 @@ fn create_immutable_snapshot(
 }
 
 fn copy_image_prefix(destination: Word, source: Word, bytes: Word) {
-    unsafe {
+    profile_stage("copy", bytes, || unsafe {
         ::core::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, bytes);
-    }
+    })
 }
 
 fn read_image(runtime: &mut Runtime, fd: Word, image: Word, size: Word, mut copied: Word) -> Result<(), LoadError> {
@@ -525,7 +528,7 @@ fn read_image(runtime: &mut Runtime, fd: Word, image: Word, size: Word, mut copi
         let chunk = (size - copied).min(chunk_limit);
         // Positioned reads make direct-buffer fallback idempotent: a failed
         // transport cannot silently advance the descriptor's sequential offset.
-        let (read, source) = match runtime.pread_posix(fd, 0, chunk, copied) {
+        let (read, source) = match profile_stage("pread", chunk, || runtime.pread_posix(fd, 0, chunk, copied)) {
             Ok((read, source)) if read != 0 && read <= chunk => (read, source),
             _ => {
                 return Err(LoadError::Io);

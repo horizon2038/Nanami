@@ -259,9 +259,9 @@ fn sys_file_mmap_inner(
             )
             .map_err(super::map_load_error)?
             {
-                if super::file_snapshot::map_readonly(
+                if crate::loader::profile_stage("snapshot-alias", mapped, || super::file_snapshot::map_readonly(
                     runtime, pid, base, mapped, source, bytes, prot, FINAL_PERMISSIONS,
-                )? {
+                ))? {
                     if !runtime.protect_mapping(pid, base, mapped, prot) {
                         return Err(ENOMEM);
                     }

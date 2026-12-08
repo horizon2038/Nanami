@@ -42,9 +42,11 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     if fault.reason != A9N_FAULT_INVALID_KERNEL_CALL {
         if matches!(fault.reason, 1 | 2) {
             if let Some(process) = runtime.process_for_fault_identifier(fault.identifier) {
-                if memory_reply::materialize(runtime, process.pid, process.personality,
-                    fault.kernel_call_number, fault.architecture_fault_code)
-                {
+                let before = syscall_profile::stamp();
+                let repaired = memory_reply::materialize(runtime, process.pid, process.personality,
+                    fault.kernel_call_number, fault.architecture_fault_code);
+                syscall_profile::record_other(process.pid, syscall_profile::Other::MemoryFault, before);
+                if repaired {
                     return FaultAction::Continue {
                         hardware_context: fault.hardware_context,
                         hardware_context_count: 0,

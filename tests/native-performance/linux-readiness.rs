@@ -1761,6 +1761,39 @@ fn stopped_readiness_waiter_only_wakes_after_continue() {
 }
 
 #[test]
+fn readiness_snapshot_boundaries_keep_parked_interests_and_completion_counts() {
+    for count in [0, 1, 8, 9, LINUX_FD_MAX] {
+        let mut r = runtime();
+        let mut output = vec![fd(4, LINUX_POLLIN); count];
+        assert_eq!(poll(&mut r, &mut output, 25), EmulationAction::Park);
+        for entry in &mut output {
+            entry.fd = 999;
+        }
+        for _ in 0..32 {
+            wake_readiness_waiters(&mut r, READY_PIPE);
+            let wait = r.managed[0].readiness_wait.as_ref().unwrap();
+            assert_eq!(wait.count, count);
+            for entry in &wait.entries[..count] {
+                assert_eq!((entry.fd, entry.events, entry.revents), (4, LINUX_POLLIN, 0));
+            }
+        }
+        if count == 0 {
+            r.monotonic_ticks = 125;
+            wake_readiness_waiters(&mut r, READY_TIMER);
+        } else {
+            r.pipe.len = 1;
+            wake_readiness_waiters(&mut r, READY_PIPE);
+        }
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert_eq!(r.clocks, 1);
+        for entry in &output {
+            assert_eq!((entry.fd, entry.revents), (4, LINUX_POLLIN));
+        }
+        RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, count as isize)]));
+    }
+}
+
+#[test]
 fn pending_poll_scans_preserve_interest_tail_and_nonzero_select_error_results() {
     for select in [false, true] {
       for count in [1, 8, 9, LINUX_FD_MAX] {

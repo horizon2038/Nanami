@@ -19,6 +19,8 @@ static NEXT_GENERATION: AtomicUsize = AtomicUsize::new(1);
 static ENTRY_MOVES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static ACCESS_ENTRY_VISITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static RETAIN_ENTRY_VISITS: AtomicUsize = AtomicUsize::new(0);
 fn next_generation() -> Word {
     NEXT_GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
@@ -105,6 +107,44 @@ impl MappingTable {
 
     #[cfg(test)]
     pub fn take_address_probes() -> usize { address_index::take_probes() }
+
+    /// Only a negative indexed result may bypass legacy insertion-order
+    /// coalescing. Inclusive touch at either end can trigger its expansion.
+    pub(super) fn indexed_merge_needed(
+        &self, base: Word, end: Word, prot: Word, anonymous: bool,
+    ) -> Option<bool> {
+        if option_env!("NANAMI_INDEXED_VMA_INSERT") == Some("0")
+            || self.address == 0 || base == 0 || base >= end
+        {
+            return None;
+        }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        let needed = storage.addresses.any_checked_overlap(
+            &storage.entries, base - 1, end.saturating_add(1),
+            &mut |mapping| mapping.prot == prot && mapping.anonymous == anonymous,
+        );
+        #[cfg(not(test))]
+        Self::record_insert_query(needed, storage.entries.len());
+        needed
+    }
+
+    #[cfg(not(test))]
+    fn record_insert_query(needed: Option<bool>, entries: usize) {
+        if option_env!("NANAMI_VMA_INSERT_DIAG") == Some("1") {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            static SKIPS: AtomicUsize = AtomicUsize::new(0);
+            static POSITIVES: AtomicUsize = AtomicUsize::new(0);
+            let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            let skips = SKIPS.fetch_add(usize::from(needed == Some(false)), Ordering::Relaxed)
+                + usize::from(needed == Some(false));
+            let positives = POSITIVES.fetch_add(usize::from(needed == Some(true)), Ordering::Relaxed)
+                + usize::from(needed == Some(true));
+            if calls >= 1024 && calls.is_power_of_two() {
+                nanami_runtime::println!("[vma.insert] calls={} no-merge={} merge={} unindexed={} entries={}",
+                    calls, skips, positives, calls - skips - positives, entries);
+            }
+        }
+    }
 
     /// Range predicates need not scan unrelated VMAs. Reuse the optional
     /// address index without allocating or retaining a mutation-sensitive
@@ -437,9 +477,21 @@ impl MappingTable {
         ENTRY_MOVES.swap(0, Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub fn take_retain_entry_visits() -> usize {
+        RETAIN_ENTRY_VISITS.swap(0, Ordering::Relaxed)
+    }
+
     // Stable bulk removal for coalescing. The predicate does not dispatch or
     // borrow the table; each original entry is visited exactly once in order.
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(ProcessMapping) -> bool) {
+    pub(super) fn retain(&mut self, mut predicate: impl FnMut(ProcessMapping) -> bool) {
+        let mut keep = |mapping| {
+            #[cfg(test)]
+            if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") {
+                RETAIN_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed);
+            }
+            predicate(mapping)
+        };
         // Keep the common zero/one removal case on the existing fast path.
         // After the first tail move, compact all further removals together.
         let Some(first) = (0..self.len()).find(|&index| !keep(self[index])) else { return; };

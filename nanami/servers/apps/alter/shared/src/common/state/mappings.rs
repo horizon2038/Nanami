@@ -85,6 +85,12 @@ impl Runtime {
         let Some(mut new_end) = base.checked_add(size) else {
             return false;
         };
+        if process.mappings.indexed_merge_needed(base, new_end, prot, anonymous) == Some(false) {
+            // No original same-kind range can start a merge, so retain would
+            // remove nothing and cannot expand this extent. Preserve push's
+            // ordinary capacity, index and generation publication behavior.
+            return process.mappings.push(ProcessMapping { base, size, prot, anonymous });
+        }
         if process.mappings.len() == process.mappings.capacity() {
             let merges = process.mappings.iter().any(|mapping| {
                 mapping.prot == prot && mapping.anonymous == anonymous

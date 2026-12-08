@@ -93,6 +93,8 @@ const LINUX_PAGE_SIZE: usize = 4096;
 mod address_gap;
 #[path = "linux-vma-index.rs"]
 mod vma_index_tests;
+#[path = "linux-vma-insert.rs"]
+mod vma_insert_tests;
 #[path = "linux-vma-gaps.rs"]
 mod vma_gap_tests;
 

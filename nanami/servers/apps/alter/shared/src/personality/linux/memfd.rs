@@ -322,6 +322,59 @@ fn alias_page(
     Ok(())
 }
 
+/// Fresh anonymous shared mappings have uniform rights. Install their aliases
+/// while VM peers are stopped, then publish those rights in one transaction.
+/// Keep the one-page owners: partial unmap/truncate still retire exact objects.
+fn alias_anonymous_range(
+    runtime: &Runtime, id: Word, mapping: MemoryMapping, bytes: Word,
+) -> Result<(), i32> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes == LINUX_PAGE_SIZE {
+        // There is no transaction to amortize. Keep the original one-page
+        // protection/cleanup path without an additional peer barrier.
+        return alias_page(runtime, id, mapping, 0);
+    }
+    super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
+        super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
+        let mut attempted = 0;
+        let result = (|| {
+            for offset in (0..bytes).step_by(LINUX_PAGE_SIZE) {
+                let source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
+                // Include an uncertain failed SHARE in rollback, not only ACKs.
+                attempted = offset + LINUX_PAGE_SIZE;
+                nanami_runtime::request_mapping_share_at(
+                    mapping.pid, source, LINUX_PAGE_SIZE, mapping.base + offset,
+                ).map_err(map_request_error)?;
+            }
+            nanami_runtime::request_process_mapping_protect(
+                mapping.pid, mapping.base, bytes, mapping.prot,
+            ).map_err(map_request_error)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let mut uncertain = false;
+            for offset in (0..attempted).step_by(LINUX_PAGE_SIZE) {
+                uncertain |= nanami_runtime::request_process_mapping_release_sparse(
+                    mapping.pid, mapping.base + offset, LINUX_PAGE_SIZE,
+                ).is_err();
+            }
+            if uncertain {
+                // Never resume a VM that might retain SHARE's temporary RWX
+                // rights after both the constructor and rollback failed.
+                let group = runtime.vm_group(mapping.pid);
+                for process in &runtime.managed {
+                    if process.pid != 0 && !process.exited && process.vm_group == group {
+                        let _ = nanami_runtime::request_process_kill(process.pid, 11);
+                    }
+                }
+            }
+        }
+        result
+    })
+}
+
 pub(super) fn map(
     runtime: &mut Runtime,
     pid: Word,
@@ -399,48 +452,47 @@ pub(super) fn map(
         LINUX_PAGE_SIZE,
     ));
     let result = (|| {
+        if shared {
+            return alias_anonymous_range(runtime, file.resource, mapping, valid);
+        }
         for page_offset in (0..valid).step_by(LINUX_PAGE_SIZE) {
-            if shared {
-                alias_page(runtime, file.resource, mapping, page_offset)?;
-            } else {
-                let source = object(runtime, file.resource)?.pages.borrow()
-                    .get(&((offset + page_offset) / LINUX_PAGE_SIZE)).copied();
-                // This destination is still an unbacked reservation. Copy
-                // through Alpha's initializer and publish final rights once;
-                // do not alias mutable memfd backing as an immutable snapshot.
-                // Keep PROT_NONE/unsupported rights and invalid zero backing
-                // on the original path. Constructor failure owns whole-range
-                // cleanup below and must never retry through that path.
-                if prot != 0 && prot & !7 == 0 && source != Some(0) {
-                    nanami_runtime::request_process_map_initialized_protected_at(
-                        pid, base + page_offset, LINUX_PAGE_SIZE,
-                        source.unwrap_or(0), if source.is_some() { LINUX_PAGE_SIZE } else { 0 }, prot,
-                    ).map_err(map_request_error)?;
-                    continue;
-                }
-                nanami_runtime::request_process_map_anonymous_at(
-                    pid,
-                    base + page_offset,
-                    LINUX_PAGE_SIZE,
-                )
-                .map_err(map_request_error)?;
-                if let Some(source) = source {
-                    write_target_memory_from(
-                        runtime,
-                        pid,
-                        base + page_offset,
-                        source,
-                        LINUX_PAGE_SIZE,
-                    )?;
-                }
-                nanami_runtime::request_process_mapping_protect(
-                    pid,
-                    base + page_offset,
-                    LINUX_PAGE_SIZE,
-                    prot,
-                )
-                .map_err(map_request_error)?;
+            let source = object(runtime, file.resource)?.pages.borrow()
+                .get(&((offset + page_offset) / LINUX_PAGE_SIZE)).copied();
+            // This destination is still an unbacked reservation. Copy
+            // through Alpha's initializer and publish final rights once;
+            // do not alias mutable memfd backing as an immutable snapshot.
+            // Keep PROT_NONE/unsupported rights and invalid zero backing
+            // on the original path. Constructor failure owns whole-range
+            // cleanup below and must never retry through that path.
+            if prot != 0 && prot & !7 == 0 && source != Some(0) {
+                nanami_runtime::request_process_map_initialized_protected_at(
+                    pid, base + page_offset, LINUX_PAGE_SIZE,
+                    source.unwrap_or(0), if source.is_some() { LINUX_PAGE_SIZE } else { 0 }, prot,
+                ).map_err(map_request_error)?;
+                continue;
             }
+            nanami_runtime::request_process_map_anonymous_at(
+                pid,
+                base + page_offset,
+                LINUX_PAGE_SIZE,
+            )
+            .map_err(map_request_error)?;
+            if let Some(source) = source {
+                write_target_memory_from(
+                    runtime,
+                    pid,
+                    base + page_offset,
+                    source,
+                    LINUX_PAGE_SIZE,
+                )?;
+            }
+            nanami_runtime::request_process_mapping_protect(
+                pid,
+                base + page_offset,
+                LINUX_PAGE_SIZE,
+                prot,
+            )
+            .map_err(map_request_error)?;
         }
         Ok::<(), i32>(())
     })();

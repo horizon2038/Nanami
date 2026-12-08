@@ -21,6 +21,9 @@ pub fn request_process_mapping_protect_sparse(pid: usize, base: usize, bytes: us
 thread_local! {
     static PROTECT_TRACE: std::cell::RefCell<(Option<Vec<(Word, Word, Word, Word)>>, bool)> = const { std::cell::RefCell::new((None, false)) };
     static PROTECT_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SHARED_CONSTRUCTOR: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    static PROTECT_PARTIAL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHARE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
     static MEMFD_INIT_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word, Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
     static MEMFD_ANONYMOUS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_RAW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -590,7 +593,13 @@ mod guest_memory {
 }
 mod private_memory {
     pub(super) fn with_vm_quiescence<T>(_: &super::Runtime, _: usize,
-        operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> { operation() }
+        operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+        let fail = super::SHARED_CONSTRUCTOR.with(|state| {
+            let (calls, fail) = state.get(); state.set((calls + 1, fail)); fail
+        });
+        if fail { return Err(super::EIO); }
+        operation()
+    }
     pub(super) fn with_private_write<T>(_: &super::Runtime, _: usize, _: usize, _: usize,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> { operation() }
 }
@@ -840,6 +849,14 @@ pub fn request_mapping_share_at(
     _: Word,
     target: Word,
 ) -> Result<Word, RequestError> {
+    let (fail, after) = SHARE_TRACE.with(|trace| {
+        let mut trace = trace.borrow_mut();
+        if let Some((calls, fail, after)) = trace.as_mut() {
+            calls.push((pid, source, target));
+            (*fail == Some(calls.len()), *after)
+        } else { (false, false) }
+    });
+    if fail && !after { return Err(RequestError); }
     let ram = OWNED.with(|owned| owned.borrow().get(&source).unwrap().clone());
     ALIASES.with(|aliases| {
         assert!(aliases
@@ -847,7 +864,7 @@ pub fn request_mapping_share_at(
             .insert((pid, target), (ram, 7))
             .is_none())
     });
-    Ok(target)
+    if fail { Err(RequestError) } else { Ok(target) }
 }
 pub fn request_mapping_release(address: Word, _: Word) -> Result<(), RequestError> {
     let fail = MEMFD_CLEANUP_TRACE.with(|trace| {
@@ -891,7 +908,14 @@ pub fn request_process_mapping_protect(
         if let Some(calls) = &mut trace.0 { calls.push((pid, base, bytes, prot)); }
         trace.1 || PROTECT_FAIL_AT.with(|at| at.get().is_some_and(|at| trace.0.as_ref().is_some_and(|calls| calls.len() == at)))
     });
-    if fail { return Err(RequestError); }
+    if fail {
+        if PROTECT_PARTIAL_FAIL.with(|state| state.get()) {
+            ALIASES.with_borrow_mut(|aliases| {
+                if let Some(alias) = aliases.get_mut(&(pid, base)) { alias.1 = prot; }
+            });
+        }
+        return Err(RequestError);
+    }
     ALIASES.with(|aliases| {
         for va in (base..base + bytes).step_by(LINUX_PAGE_SIZE) {
             aliases
@@ -1077,6 +1101,9 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
 }
 
 fn runtime() -> Runtime {
+    PROTECT_PARTIAL_FAIL.with(|state| state.set(false));
+    SHARED_CONSTRUCTOR.with(|state| state.set((0, false)));
+    SHARE_TRACE.with(|trace| *trace.borrow_mut() = None);
     PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (None, false));
     COPYOUT_FAIL_AT.with(|at|at.set(None));
     COPYOUT_ATTEMPTS.with(|count|count.set(0));
@@ -3444,6 +3471,107 @@ fn final_memfd_constructor_preserves_sparse_data_permissions_and_private_isolati
         }
     }
     assert_eq!(results.len(), 72);
+}
+
+#[test]
+fn shared_anonymous_constructor_batches_uniform_rights_without_copying_backing() {
+    for offset in [0, LINUX_PAGE_SIZE] {
+        for prot in [0, 1, 2, 3, 5, 7] {
+            let (mut r, file, expected) = final_memfd_fixture(offset, 8, 2);
+            PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+            SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), None, false)));
+            let base = memfd::map(&mut r, 1, 0, 9 * LINUX_PAGE_SIZE, prot, 1, file, offset).unwrap();
+            assert_eq!(SHARED_CONSTRUCTOR.with(|state| state.get().0), 1);
+            PROTECT_TRACE.with_borrow(|trace| assert_eq!(trace.0.as_ref().unwrap(), &[(1, base, 8 * LINUX_PAGE_SIZE, prot)]));
+            SHARE_TRACE.with_borrow(|trace| assert_eq!(trace.as_ref().unwrap().0.len(), 8));
+            ALIASES.with_borrow(|aliases| {
+                for (i, bytes) in expected.iter().enumerate() {
+                    let alias = &aliases[&(1, base + i * LINUX_PAGE_SIZE)];
+                    assert_eq!(alias.1, prot);
+                    assert_eq!(&alias.0[..], bytes);
+                    assert_eq!(alias.0.as_ptr() as Word, r.poll_objects.get(file.resource).and_then(|object| match object {
+                        poll_objects::Object::Memory(memory) => memory.pages.borrow().get(&(offset / LINUX_PAGE_SIZE + i)).copied(),
+                        _ => None,
+                    }).unwrap());
+                }
+                assert!(!aliases.contains_key(&(1, base + 8 * LINUX_PAGE_SIZE)));
+            });
+        }
+    }
+}
+
+#[test]
+fn shared_constructor_failures_rollback_aliases_and_keep_original_page_owners() {
+    for after in [false, true] {
+        for fail in 1..=4 {
+            let (mut r, file, expected) = final_memfd_fixture(0, 4, 2);
+            SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), Some(fail), after)));
+            PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+            assert_eq!(memfd::map(&mut r, 1, 0, 4 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+            ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+            PROTECT_TRACE.with_borrow(|trace| assert!(trace.0.as_ref().unwrap().is_empty()));
+            let poll_objects::Object::Memory(memory) = r.poll_objects.get(file.resource).unwrap() else { panic!() };
+            assert!(memory.maps.is_empty());
+            for (i, bytes) in expected.iter().enumerate() {
+                let address = memory.pages.borrow()[&i];
+                assert_eq!(unsafe { core::slice::from_raw_parts(address as *const u8, LINUX_PAGE_SIZE) }, bytes);
+            }
+        }
+    }
+    for partial in [false, true] {
+        let (mut r, file, _) = final_memfd_fixture(0, 4, 2);
+        PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), true));
+        PROTECT_PARTIAL_FAIL.with(|state| state.set(partial));
+        assert_eq!(memfd::map(&mut r, 1, 0, 4 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+        ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+        PROTECT_TRACE.with_borrow(|trace| assert_eq!(trace.0.as_ref().unwrap().len(), 1));
+    }
+}
+
+#[test]
+fn one_page_shared_constructor_keeps_the_original_path_without_an_extra_barrier() {
+    for prot in [0, 1, 2, 3, 5, 7] {
+        let (mut r, file, expected) = final_memfd_fixture(0, 1, 2);
+        PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+        let base = memfd::map(&mut r, 1, 0, LINUX_PAGE_SIZE, prot, 1, file, 0).unwrap();
+        assert_eq!(SHARED_CONSTRUCTOR.with(|state| state.get().0), 0);
+        PROTECT_TRACE.with_borrow(|trace| assert_eq!(trace.0.as_ref().unwrap(), &[(1, base, LINUX_PAGE_SIZE, prot)]));
+        ALIASES.with_borrow(|aliases| {
+            assert_eq!(aliases[&(1, base)].1, prot);
+            assert_eq!(&aliases[&(1, base)].0[..], &expected[0]);
+        });
+    }
+}
+
+#[test]
+fn shared_constructor_with_no_in_range_pages_needs_no_stop_or_native_mapping() {
+    let (mut r, file, _) = final_memfd_fixture(0, 0, 0);
+    PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+    SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), None, false)));
+    memfd::map(&mut r, 1, 0, 4096, 3, 1, file, 0).unwrap();
+    assert_eq!(SHARED_CONSTRUCTOR.with(|state| state.get().0), 0);
+    PROTECT_TRACE.with_borrow(|trace| assert!(trace.0.as_ref().unwrap().is_empty()));
+    SHARE_TRACE.with_borrow(|trace| assert!(trace.as_ref().unwrap().0.is_empty()));
+}
+
+#[test]
+fn shared_constructor_never_exposes_temporary_rights_after_stop_or_rollback_failure() {
+    let (mut r, file, _) = final_memfd_fixture(0, 4, 2);
+    SHARED_CONSTRUCTOR.with(|state| state.set((0, true)));
+    SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), None, false)));
+    assert_eq!(memfd::map(&mut r, 1, 0, 4 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+    SHARE_TRACE.with_borrow(|trace| assert!(trace.as_ref().unwrap().0.is_empty()));
+    ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+
+    let (mut r, file, _) = final_memfd_fixture(0, 4, 2);
+    r.managed[0].vm_group = 7;
+    r.managed[1].pid = 2; r.managed[1].vm_group = 7;
+    KILLED_FILE_VMS.with(|killed| killed.borrow_mut().clear());
+    SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), Some(3), true)));
+    SPARSE_RELEASE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), Some(1))));
+    assert_eq!(memfd::map(&mut r, 1, 0, 4 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+    KILLED_FILE_VMS.with_borrow(|killed| assert_eq!(killed, &[1, 2]));
+    SPARSE_RELEASE_TRACE.with(|trace| *trace.borrow_mut() = None);
 }
 
 fn final_memfd_fixture(offset: Word, valid: usize, mode: usize) -> (Runtime, LinuxFile, Vec<Vec<u8>>) {

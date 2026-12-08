@@ -27,6 +27,8 @@ struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
 struct LinuxSyscallContext { args: [Word; 6], number: Word }
 #[derive(Default)]
 struct Effects {
+    rebased: Vec<Word>,
+    clock_requests: usize,
     pieces: Vec<(Word, Word, Word, Word, Word)>,
     closed: Vec<Word>, released: Vec<Word>, resumed: Vec<Word>, killed: Vec<Word>,
     returned: Vec<isize>, fail_piece: bool, fail_timer: bool, fail_dup: bool,
@@ -97,6 +99,15 @@ mod file_mapping {
     }
 }
 mod file_remap { pub fn remember_copy(_: &mut super::Runtime, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) {} }
+mod guest_views {
+    pub struct BeforeMmap;
+    impl BeforeMmap {
+        pub fn capture(_: &super::Runtime, _: usize) -> Option<Self> { Some(Self) }
+        pub fn completed(self, _: &super::Runtime, pid: usize, _: usize, _: usize) {
+            super::EFFECTS.with_borrow_mut(|e| e.rebased.push(pid));
+        }
+    }
+}
 mod state {
     #[derive(Debug, PartialEq)]
     pub enum ReplyAction { Reply(usize, usize, usize) }
@@ -122,7 +133,9 @@ fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<
 fn request_process_kill(pid: Word, _: Word) -> Result<(), ()> { EFFECTS.with_borrow_mut(|e| e.killed.push(pid)); Ok(()) }
 fn request_process_reap(_: Word) -> Result<(), ()> { Ok(()) }
 fn request_process_status(_: Word) -> Result<(bool, Word), ()> { Ok((EFFECTS.with_borrow(|e| e.worker_dead), 0)) }
-fn refresh_clock(_: &mut Runtime) -> Result<(), i32> { Ok(()) }
+fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
+    EFFECTS.with_borrow_mut(|e| e.clock_requests += 1); Ok(())
+}
 fn arm_clock_timer(_: &mut Runtime) -> Result<(), i32> {
     if EFFECTS.with_borrow(|e| e.fail_timer) { Err(EIO) } else { Ok(()) }
 }
@@ -163,6 +176,7 @@ fn each_request_initializes_at_most_two_mib_and_completion_is_exactly_once() {
         assert_eq!(e.pieces.iter().map(|p| p.4).sum::<usize>(), SIZE);
         assert_eq!(e.closed, [11]); assert_eq!(e.resumed, [101]);
         assert_eq!(e.returned, [0x100000000]);
+        assert_eq!(e.rebased, [1]);
     });
 }
 #[test]
@@ -175,6 +189,7 @@ fn dead_or_reused_targets_are_never_touched_or_resumed() {
         EFFECTS.with_borrow(|e| {
             assert_eq!(e.pieces.len(), 1); assert_eq!(e.closed, [11]);
             assert!(e.resumed.is_empty() && e.released.is_empty());
+            assert!(e.rebased.is_empty());
         });
     }
 }
@@ -185,6 +200,7 @@ fn failed_piece_rolls_back_and_returns_errno_once() {
     EFFECTS.with_borrow(|e| {
         assert_eq!(e.closed, [11]); assert_eq!(e.released, [1]);
         assert_eq!(e.resumed, [101]); assert_eq!(e.returned, [-5]);
+        assert!(e.rebased.is_empty());
     });
 }
 #[test]
@@ -260,4 +276,27 @@ fn cached_fixed_shared_anonymous_and_invalid_requests_keep_the_original_path() {
         assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
         EFFECTS.with_borrow(|e| assert!(e.pieces.is_empty() && e.closed.is_empty()));
     }
+}
+
+#[test]
+fn busy_dispatch_progress_detects_a_dead_worker_without_waiting_for_an_alarm_event() {
+    let mut r = setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+    deferred_mmap::advance_health(&mut r); // deadline is still in the future
+    r.monotonic_ticks = 5010;
+    EFFECTS.with_borrow_mut(|e| e.worker_dead = true);
+    for _ in 0..64 { deferred_mmap::advance_health(&mut r); }
+    assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
+    EFFECTS.with_borrow(|e| { assert_eq!(e.returned, [-5]); assert_eq!(e.closed, [11]); });
+}
+
+#[test]
+fn worker_health_has_no_idle_clock_rpc_and_reuses_the_start_timestamp() {
+    let mut r = setup();
+    for _ in 0..128 { deferred_mmap::advance_health(&mut r); }
+    EFFECTS.with_borrow(|e| assert_eq!(e.clock_requests, 0));
+    start(&mut r, 1).unwrap().unwrap();
+    for _ in 0..63 { deferred_mmap::advance_health(&mut r); }
+    EFFECTS.with_borrow(|e| assert_eq!(e.clock_requests, 1));
+    deferred_mmap::advance_health(&mut r);
+    EFFECTS.with_borrow(|e| assert_eq!(e.clock_requests, 2));
 }

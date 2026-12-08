@@ -14,14 +14,16 @@ pub struct Controller {
     worker: Word,
     ready: bool,
     disabled: bool,
+    health_skip: u8,
     pub(super) deadline: Option<Word>,
 }
 impl Controller {
     pub fn new() -> Self {
-        Self { jobs: VecDeque::new(), worker: 0, ready: false, disabled: false, deadline: None }
+        Self { jobs: VecDeque::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
     }
 }
 struct Job {
+    views: Option<super::guest_views::BeforeMmap>,
     pid: Word,
     pcb: Word,
     group: Word,
@@ -86,6 +88,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     };
     let result = (|| {
         let (pcb, group) = runtime.managed_process(pid).map(|p| (p.pcb, p.vm_group)).ok_or(ESRCH)?;
+        let views = super::guest_views::BeforeMmap::capture(runtime, pid);
         let (base, _) = vm::reserve_none_mapping(runtime, pid, mapped, false)?;
         if !runtime.can_protect_mapping(pid, base, mapped) {
             let _ = vm::sys_munmap(runtime, pid, base, mapped);
@@ -93,12 +96,15 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         }
         runtime.managed_process_mut(pid).ok_or(ESRCH)?.mmap_waiting = true;
         runtime.deferred_mmap.jobs.push_back(Job {
-            pid, pcb, group, context, file, identity, size, base, mapped,
+            views, pid, pcb, group, context, file, identity, size, base, mapped,
             bytes: mapped.min(size.saturating_sub(offset)), done: 0, offset, prot,
         });
         if runtime.deferred_mmap.deadline.is_none() {
             runtime.deferred_mmap.deadline = Some(runtime.monotonic_ticks.saturating_add(
                 runtime.monotonic_tick_hz.saturating_mul(5)));
+            // start already refreshed the clock; do not repeat that RPC at
+            // the end of this same dispatch event.
+            runtime.deferred_mmap.health_skip = 63;
         }
         if let Err(errno) = arm_clock_timer(runtime) {
             let job = runtime.deferred_mmap.jobs.pop_back().unwrap();
@@ -138,12 +144,18 @@ fn rollback(runtime: &mut Runtime, job: &Job) {
     }
 }
 
-fn finish(runtime: &mut Runtime, job: Job, result: Result<Word, i32>) {
+fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
     // Never dereference a reaped task's MappingTable or resume a reused slot.
     if alive(runtime, &job) {
         if result.is_err() {
             rollback(runtime, &job);
         } else {
+            // Admission proved one VM user, and its original fault stayed
+            // parked throughout this range-confined mutation. Rebase only
+            // exact old-generation leases outside the completed mapping.
+            if let Some(before) = job.views.take() {
+                before.completed(runtime, job.pid, job.base, job.mapped);
+            }
             runtime.managed_process_mut(job.pid).unwrap().mmap_waiting = false;
         }
         let value = result_to_linux_return(result);
@@ -245,7 +257,26 @@ pub(super) fn watchdog(runtime: &mut Runtime) {
         Ok((false, _)) => {
             runtime.deferred_mmap.deadline = Some(runtime.monotonic_ticks.saturating_add(
                 runtime.monotonic_tick_hz.saturating_mul(5)));
+            runtime.deferred_mmap.health_skip = 63;
         }
         _ => fail_worker(runtime),
+    }
+}
+
+/// A continuously nonempty IPC queue can delay the bound alarm notification.
+/// Check the SAME active-job deadline from useful dispatch progress as well;
+/// this adds neither an idle polling loop nor a second periodic timer.
+pub fn advance_health(runtime: &mut Runtime) {
+    let Some(deadline) = runtime.deferred_mmap.deadline else {
+        return;
+    };
+    if runtime.deferred_mmap.health_skip != 0 {
+        runtime.deferred_mmap.health_skip -= 1;
+        return;
+    }
+    runtime.deferred_mmap.health_skip = 63;
+    if refresh_clock(runtime).is_ok() && deadline <= runtime.monotonic_ticks {
+        watchdog(runtime);
+        let _ = arm_clock_timer(runtime);
     }
 }

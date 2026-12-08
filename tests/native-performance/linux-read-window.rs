@@ -197,6 +197,28 @@ fn range_invalidation_releases_touched_aliases_and_preserves_exact_disjoint_owne
 }
 
 #[test]
+fn interleaved_dispatch_keeps_foreign_and_exact_old_epoch_leases_without_rebasing_newer_ones() {
+    let reader = ReadWindow::new();
+    let writer = WriteWindow::new();
+    let mut machine = Machine::default();
+    for (owner, generation, page) in [(7, 10, PAGE), (8, 77, PAGE), (7, 11, 2 * PAGE)] {
+        machine.page(owner, page, owner as u8);
+        assert!(reader.copy_into(owner, generation, owner, page, &mut [MaybeUninit::uninit()], &mut machine));
+        assert!(writer.copy_from(owner, generation, owner, page, &[owner as u8], &mut machine));
+    }
+    let requests = (machine.grants, machine.releases);
+    assert_eq!(reader.preserve_disjoint(7, 10, 12, 8 * PAGE, PAGE), 1);
+    assert_eq!(writer.preserve_disjoint(7, 10, 12, 8 * PAGE, PAGE), 1);
+    assert!(writer.copy_from_cached(7, 12, 7, PAGE, &[31], &mut machine));
+    assert!(writer.copy_from_cached(8, 77, 8, PAGE, &[32], &mut machine));
+    assert!(!writer.copy_from_cached(7, 12, 7, 2 * PAGE, &[33], &mut machine));
+    assert_eq!((machine.grants, machine.releases), requests);
+    reader.clear_owner(7, &mut machine); reader.clear_owner(8, &mut machine);
+    writer.clear_owner(7, &mut machine); writer.clear_owner(8, &mut machine);
+    assert!(machine.maps.is_empty());
+}
+
+#[test]
 fn invalid_ranges_clear_the_owner_and_failed_range_releases_remain_inert_and_owned() {
     for (base, bytes) in [(0, PAGE), (PAGE, 0), (Word::MAX - 1, PAGE)] {
         let writer = WriteWindow::new();

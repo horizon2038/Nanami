@@ -427,7 +427,9 @@ pub(super) fn has_cached_owner(runtime: &Runtime, pid: Word) -> bool {
 
 /// Request-local identity for a private mmap or a nonwritable protection edit.
 /// Complete only after the range-confined hardware and metadata commit.
-/// Never carry across dispatch, fork/exec or a failed operation.
+/// Never carry across fork/exec or a failed operation. A deferred mmap may
+/// retain this proof across dispatch only while its SOLE VM user stays parked;
+/// completion also verifies that task's PID/PCB/VM identity before using it.
 pub(super) struct BeforeMmap { owner: Word, generation: Word }
 
 impl BeforeMmap {

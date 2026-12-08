@@ -222,6 +222,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         };
         linux::handle_readiness_changes(&mut runtime);
         linux::signals_runtime::pump(&mut runtime, fault_pid);
+        linux::deferred_mmap::advance_health(&mut runtime);
     }
 }
 

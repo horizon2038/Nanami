@@ -457,7 +457,7 @@ fn exec_drops_only_the_child_borrowed_mapping_handle_including_exited_peers() {
 #[test]
 fn clone_files_installer_avoids_temporary_allocation_and_keeps_parent_table_alive() {
     let mut r=Runtime::new(); parent(&mut r);
-    let size=std::mem::size_of::<[LinuxFile;LINUX_FD_MAX]>();
+    let size=FileTable::allocation_bytes();
     let control=measured(|| {
         assert!(r.install_managed_child_process(2,1,9,12,7,b"child"));
         assert!(r.share_task_resources(1,2,true,true,true));
@@ -497,7 +497,7 @@ fn rollback_before_and_after_resource_sharing_preserves_parent_and_last_owner_re
     assert_eq!(measured(||r.remove(1)),(0,0,0,0));
     assert!(!r.files_shared_with_live_task(2));
     assert_eq!(r.managed_process(2).unwrap().files[9].posix_fd,123);
-    let size=std::mem::size_of::<[LinuxFile;LINUX_FD_MAX]>();
+    let size=FileTable::allocation_bytes();
     assert_eq!(measured(||r.remove(2)),(0,0,1,size));
 }
 #[test]

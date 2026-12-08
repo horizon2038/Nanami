@@ -74,6 +74,9 @@ pub struct ReadinessWait {
     pub entries: [PollFd; LINUX_FD_MAX],
     pub count: usize,
     pub sources: Word,
+    // Only a successful full scan certifies the descriptions used to compute
+    // sources. A shared FD mutation/replacement makes this optional proof stale.
+    pub files_generation: Word,
     pub deadline: Option<Word>,
     pub select: bool,
 }

@@ -92,6 +92,7 @@ pub(super) fn scan_readiness(
         };
         ready += Word::from(reported);
     }
+    wait.files_generation = runtime.files_generation(pid);
     Ok(ready)
 }
 

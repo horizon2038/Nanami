@@ -24,6 +24,7 @@ fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait
     {
         if let Some(stored) = runtime.managed[index].readiness_wait.as_mut() {
             stored.sources = wait.sources;
+            stored.files_generation = wait.files_generation;
             stored.deadline = wait.deadline;
             for (target, scanned) in stored.entries[..wait.count].iter_mut()
                 .zip(&wait.entries[..wait.count])
@@ -33,6 +34,7 @@ fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait
             #[cfg(test)]
             PENDING_WAIT_BYTES.fetch_add(
                 core::mem::size_of_val(&wait.sources) + core::mem::size_of_val(&wait.deadline)
+                    + core::mem::size_of_val(&wait.files_generation)
                     + wait.count * core::mem::size_of::<i16>(),
                 core::sync::atomic::Ordering::Relaxed,
             );
@@ -176,6 +178,9 @@ fn unix_wait_matches(runtime: &Runtime, pid: Word, wait: &ReadinessWait,
 {
     let relevant = wait.sources & sources;
     if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0 { return true; }
+    let descriptions_unchanged = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0")
+        && wait.files_generation != 0
+        && wait.files_generation == runtime.files_generation(pid);
     // Consult current descriptions rather than caching descriptor identities:
     // another task may replace an FD through CLONE_FILES while this one waits.
     for entry in &wait.entries[..wait.count] {
@@ -183,7 +188,17 @@ fn unix_wait_matches(runtime: &Runtime, pid: Word, wait: &ReadinessWait,
         let Some(file) = runtime.linux_file(pid, entry.fd as Word) else { return true; };
         // Epoll follows registered open descriptions, and may be changed by
         // another task. Keep its existing scan and all other provider fallbacks.
-        if file.kind != super::LinuxFileKind::SocketUnix { return true; }
+        if file.kind != super::LinuxFileKind::SocketUnix {
+            // Without the full-scan epoch, this might be a UNIX FD replaced
+            // through CLONE_FILES: preserve the old full rescan. With it,
+            // unrelated providers cannot have changed kind since that scan.
+            // Epoll interests can change without changing the FD table and
+            // may contain UNIX sockets, so they always retain their fallback.
+            if descriptions_unchanged && file.kind != super::LinuxFileKind::Epoll
+                && super::readiness::file_sources(file, entry.events) & relevant == 0
+            { continue; }
+            return true;
+        }
         if targets.matches(relevant, file.resource,
             entry.events & (super::LINUX_POLLIN | super::LINUX_POLLRDNORM) != 0,
             entry.events & (super::LINUX_POLLOUT | super::LINUX_POLLWRNORM) != 0)

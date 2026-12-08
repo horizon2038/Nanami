@@ -1,5 +1,10 @@
 # Alter/Linux dynamic-loader regression
 
+[Stable mixed-provider readiness](../native-performance/stable-fd-readiness.md)
+records `mixed-wait-fds.c`: unrelated UNIX traffic with shared-table dup2 and
+close_range(CLOSE_RANGE_UNSHARE). It is an optional static fixture, not a
+default-image package. The report separates fixed-work and stock Surf results.
+
 [Write-fault provenance](../native-performance/write-fault-provenance.md)
 records `fault-peers.c`: missing private stores with live CLONE_VM readers,
 followed by zero-COW admission and coherent reads. It is an optional static

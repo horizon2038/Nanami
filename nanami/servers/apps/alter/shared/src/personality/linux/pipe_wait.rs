@@ -50,6 +50,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         entries,
         count: 1,
         sources: super::readiness::file_sources(file, events),
+        files_generation: 0,
         deadline: None,
         select: false,
     });

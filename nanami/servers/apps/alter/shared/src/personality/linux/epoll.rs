@@ -162,6 +162,7 @@ pub(super) fn wait_set(
         entries,
         count: 1,
         sources: 0,
+        files_generation: 0,
         deadline: None,
         select: false,
     })

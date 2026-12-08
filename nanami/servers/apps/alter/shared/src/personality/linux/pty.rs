@@ -481,6 +481,7 @@ pub(super) fn park(
         entries,
         count: 1,
         sources: READY_PTY,
+        files_generation: 0,
         deadline: None,
         select: false,
     };

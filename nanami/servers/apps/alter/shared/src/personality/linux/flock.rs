@@ -44,6 +44,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         entries: [PollFd::EMPTY; LINUX_FD_MAX],
         count: 0,
         sources: READY_FLOCK,
+        files_generation: 0,
         deadline: None,
         select: false,
     });

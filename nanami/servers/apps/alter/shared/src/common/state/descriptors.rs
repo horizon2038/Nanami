@@ -1,6 +1,10 @@
 use super::*;
 
 impl Runtime {
+    pub fn files_generation(&self, pid: Word) -> Word {
+        self.managed_process(pid).map_or(0, |process| process.files.generation())
+    }
+
     pub fn linux_file(&self, pid: Word, fd: Word) -> Option<LinuxFile> {
         if fd as usize >= LINUX_FD_MAX {
             return None;

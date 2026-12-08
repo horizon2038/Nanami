@@ -15,6 +15,7 @@ pub(super) fn read_poll_set(
         entries: [PollFd::EMPTY; LINUX_FD_MAX],
         count: 0,
         sources: 0,
+        files_generation: 0,
         deadline: None,
         select,
     };

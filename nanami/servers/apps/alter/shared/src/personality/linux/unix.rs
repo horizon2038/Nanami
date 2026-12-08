@@ -705,6 +705,7 @@ pub(super) fn dispatch(
                 entries,
                 count: 1,
                 sources,
+                files_generation: 0,
                 deadline: None,
                 select: false,
             });

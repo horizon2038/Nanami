@@ -548,6 +548,7 @@ pub(super) fn enter(
             entries: [PollFd::EMPTY; LINUX_FD_MAX],
             count: 0,
             sources: READY_OBJECT,
+            files_generation: 0,
             deadline: None,
             select: false,
         });

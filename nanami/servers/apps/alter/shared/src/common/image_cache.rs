@@ -49,18 +49,31 @@ pub const UNMAPPED_SOURCES: bool = match option_env!("NANAMI_UNMAPPED_IMAGE_SOUR
 /// A loader may map all LOAD bytes while leaving nonloaded file metadata out.
 /// Keep the leading readonly LOAD resident: the dynamic loader reads its hash,
 /// symbol/version and relocation tables before remapping executable LOADs.
+const EXACT_ELF_PREFIX: bool = match option_env!("NANAMI_EXACT_ELF_PREFIX") {
+    Some(value) => value.len() != 1 || value.as_bytes()[0] != b'0',
+    None => true,
+};
+const ELF_DEFER_MIN_BYTES: Word = if EXACT_ELF_PREFIX { 2 * PAGE_BYTES } else { 256 * 1024 };
+
 pub fn deferred_elf_prefix(metadata: &ElfMetadata, bytes: Word) -> Option<Word> {
     const PREFIX: Word = 64 * 1024;
-    if bytes < 256 * 1024 || metadata.elf_type != 3 { return None; }
+    if bytes < ELF_DEFER_MIN_BYTES || metadata.elf_type != 3 { return None; }
     let headers = metadata.program_header_count.checked_mul(metadata.program_header_entry_size)?
         .checked_add(metadata.program_header_offset)?;
     let backed = bytes.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
     let segments = metadata.segments.get(..metadata.load_segment_count)?;
-    if headers > PREFIX
+    if headers > PREFIX || headers > backed
         || !segments.iter().any(|segment| segment.flags & 1 != 0 && segment.file_size != 0)
         || !segments.iter().all(|segment| segment.offset.checked_add(segment.file_size)
             .is_some_and(|end| end <= backed)) { return None; }
-    let mut prefix = PREFIX;
+    // Initial R reservations are followed by segment remaps. Publishing an
+    // arbitrary 64-KiB prefix needlessly installs PTEs which those remaps will
+    // immediately replace, especially for small DSOs. Headers and complete
+    // leading R-only LOADs are the actual eager working set. Other accesses
+    // retain the ordinary initialized-snapshot fault/population path.
+    let mut prefix = if EXACT_ELF_PREFIX {
+        headers.checked_add(PAGE_BYTES - 1)?.max(PAGE_BYTES) & !(PAGE_BYTES - 1)
+    } else { PREFIX };
     for segment in segments {
         if segment.offset == 0 && segment.flags == 4 {
             let end = segment.file_size.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
@@ -159,7 +172,7 @@ mod index_tests {
     }
 
     fn linear_prefix(cache: &ImageCache, address: Word, bytes: Word) -> Option<Word> {
-        if !IMMUTABLE_STORAGE || bytes < 256 * 1024 { return None; }
+        if !IMMUTABLE_STORAGE || bytes < ELF_DEFER_MIN_BYTES { return None; }
         cache.entries.iter().enumerate().find_map(|(index, entry)| {
             let image = entry.as_ref()?;
             if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { return None; }
@@ -592,7 +605,7 @@ impl ImageCache {
     /// The dynamic loader first reserves a whole DSO as R, then remaps its
     /// LOAD segments. Keep its header resident and defer that temporary suffix.
     pub fn elf_snapshot_prefix(&self, address: Word, bytes: Word) -> Option<Word> {
-        if !IMMUTABLE_STORAGE || bytes < 256 * 1024 { return None; }
+        if !IMMUTABLE_STORAGE || bytes < ELF_DEFER_MIN_BYTES { return None; }
         let mut candidates = self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)];
         while candidates != 0 {
             let index = candidates.trailing_zeros() as usize;

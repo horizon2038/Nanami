@@ -17,7 +17,7 @@ pub(super) fn map_uncached_readonly(runtime: &mut Runtime, pid: Word, base: Word
     mapped: Word, source: Word, bytes: Word, offset: Word, permissions: Option<Word>,
 ) -> Result<bool, i32> {
     if !DEFERRED || !crate::common::image_cache::IMMUTABLE_STORAGE || !crate::common::image_cache::UNMAPPED_SOURCES
-        || permissions != Some(1) || offset != 0 || bytes < 256 * 1024
+        || permissions != Some(1) || offset != 0
         || bytes > mapped || mapped > runtime.posix_image_read_buffer_size()
         || source == 0 || source.checked_add(bytes).is_none()
         || base == 0 || base.checked_add(mapped).is_none()

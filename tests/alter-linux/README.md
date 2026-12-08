@@ -1,5 +1,10 @@
 # Alter/Linux dynamic-loader regression
 
+[ELF initial working set](../native-performance/elf-initial-working-set.md)
+records `small-file-elf.c`: small-file cold reads, fixed RX remaps, EOF and
+fork/COW. Its optional `SMALL_ELF_MAP_BENCH` mode separates fixed-work timings
+from stock Surf observations; neither is an OS-wide speedup claim.
+
 [Stable mixed-provider readiness](../native-performance/stable-fd-readiness.md)
 records `mixed-wait-fds.c`: unrelated UNIX traffic with shared-table dup2 and
 close_range(CLOSE_RANGE_UNSHARE). It is an optional static fixture, not a

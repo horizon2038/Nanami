@@ -2139,10 +2139,16 @@ fn immutable_mapping_admission_requires_a_live_complete_owned_range() {
     assert!(!cache.immutable_range(0x10000, 4096));
 }
 
+fn eager_dso_header_floor() -> usize {
+    if option_env!("NANAMI_EXACT_ELF_PREFIX") == Some("0") { 65536 } else { 4096 }
+}
+
 #[test]
 fn deferred_elf_policy_requires_valid_dynamic_executable_whole_file_and_bounded_headers() {
     for (kind,flags,size,identity,expected) in [(3,5,524288,(1<<32)|7,true),(2,5,524288,(1<<32)|7,false),
-        (3,4,524288,(1<<32)|7,false),(3,5,131072,(1<<32)|7,false),(3,5,524288,7,false)] {
+        (3,4,524288,(1<<32)|7,false),
+        (3,5,131072,(1<<32)|7,option_env!("NANAMI_EXACT_ELF_PREFIX") != Some("0")),
+        (3,5,524288,7,false)] {
         let mut shm=vec![0;1024*1024];let mut r=fixture(&mut shm);
         BACKEND.with_borrow_mut(|b| {b.bytes=elf_bytes(size);b.bytes[16..18].copy_from_slice(&(kind as u16).to_le_bytes());
             b.bytes[68..72].copy_from_slice(&(flags as u32).to_le_bytes());b.identity=identity;});
@@ -2150,10 +2156,10 @@ fn deferred_elf_policy_requires_valid_dynamic_executable_whole_file_and_bounded_
         if identity >> 32 == 0 {assert!(source.is_none());continue;}
         let source=source.unwrap();
         let expected = expected && image_cache::IMMUTABLE_STORAGE;
-        assert_eq!(r.image_cache.elf_snapshot_prefix(source,size),expected.then_some(65536));
+        assert_eq!(r.image_cache.elf_snapshot_prefix(source,size),expected.then_some(eager_dso_header_floor()));
         assert_eq!(r.image_cache.elf_snapshot_prefix(source+4096,size-4096),None);
         assert_eq!(r.image_cache.elf_snapshot_prefix(source,size-8192),None);
-        if expected {assert_eq!(r.image_cache.elf_snapshot_prefix(source,size-37),Some(65536));}
+        if expected {assert_eq!(r.image_cache.elf_snapshot_prefix(source,size-37),Some(eager_dso_header_floor()));}
     }
 }
 
@@ -2163,7 +2169,7 @@ fn deferred_cached_dso_accepts_load_complete_prefix_before_nonloaded_footer() {
     BACKEND.with_borrow_mut(|b| {b.bytes=elf_bytes(size);b.bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
         b.bytes[96..104].copy_from_slice(&(loaded as u64).to_le_bytes());});
     let source=loader::readonly_file_mapping_source(&mut r,7,1<<32|7,size,0,size).ok().unwrap().unwrap();
-    assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded),image_cache::IMMUTABLE_STORAGE.then_some(65536));
+    assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded),image_cache::IMMUTABLE_STORAGE.then_some(eager_dso_header_floor()));
     assert_eq!(r.image_cache.elf_snapshot_prefix(source,loaded-4096),None);
     assert_eq!(r.image_cache.elf_snapshot_prefix(source+4096,loaded),None);
 }
@@ -2181,7 +2187,7 @@ fn deferred_dso_maps_the_complete_leading_readonly_load_without_mapping_the_code
         let code = header_bytes.next_multiple_of(4096);
         metadata.segments[1] = elf::LoadSegment { offset: code, virtual_address: 0x400000 + code,
             file_size: size - code, memory_size: size - code, flags: 5 };
-        let expected = 65536.max(code);
+        let expected = eager_dso_header_floor().max(code);
         assert_eq!(image_cache::deferred_elf_prefix(&metadata, size), Some(expected));
         assert!(expected < size);
         let mut cache = image_cache::ImageCache::new();
@@ -2200,7 +2206,7 @@ fn deferred_metadata_prefix_never_expands_from_writable_executable_or_nonleading
         metadata.segments[0].flags = flags;
         metadata.segments[0].offset = offset;
         metadata.segments[0].file_size = 256 * 1024;
-        assert_eq!(image_cache::deferred_elf_prefix(&metadata, 1024 * 1024), Some(65536));
+        assert_eq!(image_cache::deferred_elf_prefix(&metadata, 1024 * 1024), Some(eager_dso_header_floor()));
     }
     let mut metadata = elf::parse_elf64_image(&elf_bytes(1024 * 1024)).unwrap();
     metadata.elf_type = 3;
@@ -2211,4 +2217,29 @@ fn deferred_metadata_prefix_never_expands_from_writable_executable_or_nonleading
     assert_eq!(image_cache::deferred_elf_prefix(&metadata, 1024 * 1024), None);
     metadata.segments[0].file_size = usize::MAX;
     assert_eq!(image_cache::deferred_elf_prefix(&metadata, usize::MAX), None);
+}
+
+#[test]
+fn exact_dso_prefix_covers_headers_and_small_files_without_an_arbitrary_eager_suffix() {
+    let exact = option_env!("NANAMI_EXACT_ELF_PREFIX") != Some("0");
+    for size in [8192usize, 12288, 32768, 65536, 131072, 262144, 524288] {
+        let mut metadata = elf::parse_elf64_image(&elf_bytes(size)).unwrap();
+        metadata.elf_type = 3;
+        for offset in [64usize, 4090, 65536] {
+            metadata.program_header_offset = offset;
+            let headers = offset + metadata.program_header_count * metadata.program_header_entry_size;
+            let expected = if size < 262144 && !exact || headers > 65536 || headers > size {
+                None
+            } else if exact { Some(headers.next_multiple_of(4096)) }
+            else { Some(65536) };
+            assert_eq!(image_cache::deferred_elf_prefix(&metadata, size), expected,
+                "size={size} phoff={offset}");
+            let mut cache = image_cache::ImageCache::new();
+            cache.insert(0, 1 << 32 | 7, 0x2000000, size, size, Some(metadata));
+            assert_eq!(cache.elf_snapshot_prefix(0x2000000, size),
+                expected.filter(|_| image_cache::IMMUTABLE_STORAGE));
+        }
+        metadata.program_header_offset = usize::MAX;
+        assert_eq!(image_cache::deferred_elf_prefix(&metadata, size), None);
+    }
 }

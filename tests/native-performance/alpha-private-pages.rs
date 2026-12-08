@@ -1314,6 +1314,38 @@ fn readonly_protection_cannot_skip_an_uncertain_tail_leaf() {
 }
 
 #[test]
+fn exact_small_metadata_prefix_publishes_only_eager_ptes_but_initializes_and_owns_every_byte() {
+    for pages in [2usize, 3, 8, 16, 32, 65] {
+        for eager in [1, pages.min(16), pages] {
+            let mut a = huge_alpha();
+            a.memory.large_enabled = false;
+            let source = a.source(pages * PAGE_SIZE - 17);
+            let base = 0x800000;
+            a.map_process_initialized_pages_deferred(2, base, pages, Some(source), eager * PAGE_SIZE).unwrap();
+            let space = a.processes.memory_context(2).unwrap().address_space;
+            let actual = transfer_bytes(&a, 2, base, pages * PAGE_SIZE);
+            assert!(actual[..source.bytes].iter().enumerate().all(|(i, &byte)| byte == (i % 239) as u8));
+            assert!(actual[source.bytes..].iter().all(|&byte| byte == 0));
+            KERNEL.with_borrow(|k| {
+                assert_eq!(k.ptes.keys().filter(|&&(s, _)| s == space).count(), eager);
+            });
+            let vm = a.processes.vm_space(2).unwrap();
+            for page in 0..pages {
+                let va = base + page * PAGE_SIZE;
+                assert_eq!(vm.permissions(va), 1);
+                assert_eq!(vm.mapping_deferred(va), page >= eager);
+                assert_eq!(vm.hardware_permissions(va), usize::from(page < eager));
+                let allocation = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+                assert_eq!(a.processes.physical_reference_count(allocation), 1);
+            }
+            release_range(&mut a, base, pages * PAGE_SIZE).unwrap();
+            assert!(!a.processes.vm_space(2).unwrap().has_backed_pages(base, base + pages * PAGE_SIZE));
+            KERNEL.with_borrow(|k| assert!(!k.ptes.keys().any(|&(s, _)| s == space)));
+        }
+    }
+}
+
+#[test]
 fn deferred_constructor_keeps_available_huge_leaf_and_defers_only_small_suffix() {
     let mut a=huge_alpha();let base=0x400000;
     let source = a.source(3514168);

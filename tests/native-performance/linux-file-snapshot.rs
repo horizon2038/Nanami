@@ -175,6 +175,9 @@ fn failures_never_retry_or_copy_after_a_possible_alias_prefix() {
 pub fn request_process_map_private_snapshot_prefix(_: Word, base: Word, bytes: Word, source: Word, prefix: Word) -> Result<(), RequestError> {
     record(Call { kind: 4, base, bytes, source, initialized: prefix, prot: 1 })
 }
+fn eager_dso_header_floor() -> usize {
+    if option_env!("NANAMI_EXACT_ELF_PREFIX") == Some("0") { 65536 } else { 4096 }
+}
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn dynamic_library_prefix_is_used_only_for_initial_readonly_mapping() {
@@ -183,7 +186,7 @@ fn dynamic_library_prefix_is_used_only_for_initial_readonly_mapping() {
         r.image_cache.insert(0,1<<32|7,0x1000000,3514368,3514368,Some(elf::parse_elf64_image(&data).unwrap()));
         assert_eq!(file_snapshot::map_readonly(&mut r,2,0x2000000,3514368,0x1000000,3514368,prot,true),Ok(true));
         CALLS.with_borrow(|calls| {assert_eq!(calls.len(),1);assert_eq!(calls[0].kind,if prot==1 {4}else{0});
-            assert_eq!(calls[0].initialized,if prot==1 {65536}else{3514368});});
+            assert_eq!(calls[0].initialized,if prot==1 {eager_dso_header_floor()}else{3514368});});
     }
 }
 
@@ -250,7 +253,7 @@ fn uncached_complete_dso_read_initializes_private_ram_in_one_request_without_gro
     for i in 0..8 {r.image_cache.insert(i,1<<32|(i+1),0x1000000+i*0x200000,0x200000,0x200000,None);}
     assert_eq!(file_mapping::initialize(&mut r,2,0x20000000,3530752,LinuxFile{posix_fd:7},0,3514168,Some(1)),Ok(true));
     assert_eq!(r.reads,1);assert!(!r.shared);assert_eq!(r.image_cache.retained_bytes(),16*1024*1024);
-    assert_eq!(EAGER.with(|value| value.get()), 65536);
+    assert_eq!(EAGER.with(|value| value.get()), eager_dso_header_floor());
     CALLS.with_borrow(|calls| {assert_eq!(calls.iter().map(|c|c.kind).collect::<Vec<_>>(),[7]);
         assert_eq!(calls[0].initialized,3514168);assert_eq!(calls[0].source,r.data.as_ptr()as usize);assert_eq!(calls[0].bytes,3530752);});
     PAYLOAD.with_borrow(|v|{assert_eq!(&v[..3514168],r.data.as_slice());assert!(v[3514168..].iter().all(|b|*b==0));});
@@ -273,5 +276,53 @@ fn short_read_offset_non_dso_and_writable_mappings_keep_the_streaming_constructo
         match mode {0=>r.read_limit=65536,1=>offset=4096,2=>r.data[0]=0,3=>rights=Some(3),_=>rights=None}
         assert_eq!(file_mapping::initialize(&mut r,2,0x20000000,256*1024,LinuxFile{posix_fd:7},offset,256*1024,rights),Ok(false));
         CALLS.with_borrow(|calls|assert!(calls.iter().all(|c|matches!(c.kind,1|2))));
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn small_cached_dso_defers_only_the_initial_readonly_suffix_without_copying_or_changing_rx() {
+    let exact = option_env!("NANAMI_EXACT_ELF_PREFIX") != Some("0");
+    for bytes in [8192, 32768, 131072] {
+        for prot in [1, 5] {
+            let mut r = fixture();
+            let metadata = elf::parse_elf64_image(&dso(bytes, bytes)).unwrap();
+            r.image_cache.insert(0, 1 << 32 | 7, 0x1000000, bytes, bytes, Some(metadata));
+            assert_eq!(file_snapshot::map_readonly(&mut r, 2, 0x2000000, bytes,
+                0x1000000, bytes, prot, true), Ok(true));
+            assert!(r.shared);
+            assert_eq!(r.reads, 0);
+            CALLS.with_borrow(|calls| {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0], Call { kind: if exact && prot == 1 { 4 } else { 0 },
+                    base: 0x2000000, bytes, source: 0x1000000,
+                    initialized: if exact && prot == 1 { 4096 } else { bytes }, prot });
+            });
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn uncached_small_dso_keeps_one_complete_initialization_but_uses_the_metadata_eager_prefix() {
+    let exact = option_env!("NANAMI_EXACT_ELF_PREFIX") != Some("0");
+    for bytes in [8192, 32768, 131072] {
+        let mut r = fixture();
+        r.data = dso(bytes, bytes);
+        let retained = r.image_cache.retained_bytes();
+        assert_eq!(file_mapping::initialize(&mut r, 2, 0x2000000, bytes,
+            LinuxFile { posix_fd: 7 }, 0, bytes, Some(1)), Ok(exact));
+        assert!(!r.shared);
+        assert_eq!((r.reads, r.image_cache.retained_bytes()), (1, retained));
+        CALLS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], Call { kind: if exact { 7 } else { 1 },
+                base: 0x2000000, bytes, source: r.data.as_ptr() as usize,
+                initialized: bytes, prot: 1 });
+        });
+        if exact {
+            assert_eq!(EAGER.with(|prefix| prefix.get()), 4096);
+            PAYLOAD.with_borrow(|payload| assert_eq!(payload.as_slice(), r.data.as_slice()));
+        }
     }
 }

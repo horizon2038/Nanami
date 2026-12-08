@@ -717,6 +717,10 @@ name = "runtime-share-pages"
 path = "runtime-share-pages.rs"
 
 [[test]]
+name = "runtime-release-pages"
+path = "runtime-release-pages.rs"
+
+[[test]]
 name = "runtime-source-stream"
 path = "runtime-source-stream.rs"
 

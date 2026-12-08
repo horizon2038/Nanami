@@ -222,6 +222,18 @@ pub const OS_REQUEST_MAPPING_SHARE_PAGES: Word = 0x103c;
 /// ownership is created. OK details are (actual target VA, one page bytes).
 /// All-zero args query (magic, version) without allocating or mapping.
 pub const OS_REQUEST_READONLY_DEVICE_VIEW: Word = 0x103d;
+/// Ordered sparse releases of distinct one-page objects in a supervised task.
+/// (target PID, page-aligned base, page count, zero). Validate shape and reaper
+/// before effects; then use ordinary scalar release in ascending VA order.
+/// OK details: (completed prefix, first failure status), or (count, 0).
+/// The failing entry may be partially unmapped; later entries are untouched.
+/// Lost/malformed replies acknowledge nothing. Keep backing and retry only
+/// through the ordinary confirmed-hole/uncertain-release checks.
+/// All-zero args query support without releasing anything: (magic, version).
+pub const OS_REQUEST_PROCESS_MAPPING_RELEASE_PAGES: Word = 0x103e;
+pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = 17;
+pub const OS_MAPPING_RELEASE_PAGES_MAGIC: Word = 0x524c_5350;
+pub const OS_MAPPING_RELEASE_PAGES_VERSION: Word = 1;
 pub const OS_READONLY_DEVICE_VIEW_MAGIC: Word = 0x4445_5652;
 pub const OS_READONLY_DEVICE_VIEW_VERSION: Word = 1;
 pub const OS_MAPPING_SHARE_PAGES_MAX: usize = 17;

@@ -14,6 +14,9 @@ mod platform;
 mod page_views;
 mod share_pages;
 pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
+mod release_pages;
+pub use release_pages::{request_process_mapping_release_pages,
+    request_process_mapping_release_pages_supported};
 mod source_stream;
 pub use source_stream::{request_memory_source_append, request_memory_source_begin, request_memory_source_stream_supported};
 pub use page_views::{request_mapping_release_views, request_process_read_views, request_process_write_views};

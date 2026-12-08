@@ -12,6 +12,7 @@ mod exec_space;
 mod irq_receive;
 mod mapping_protection;
 mod mapping_release;
+mod mapping_release_pages;
 mod memory_clone;
 mod memory_copy;
 mod memory_exec;
@@ -733,6 +734,9 @@ impl Alpha {
             }
             OS_REQUEST_MAPPING_RELEASE => {
                 response_from_status_result(self.handle_mapping_release_request(request))
+            }
+            nanami_uapi::os::OS_REQUEST_PROCESS_MAPPING_RELEASE_PAGES => {
+                response_from_details_result(self.handle_mapping_release_pages_request(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_COMPARE_EXCHANGE => {
                 response_from_detail_result(self.handle_process_compare_exchange(request))

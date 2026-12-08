@@ -43,6 +43,7 @@ struct Machine {
     unmap_calls: usize,
     remove_calls: usize,
     fail_unmap_at: Option<usize>,
+    fail_unmap_after_at: Option<usize>,
     fail_remove_at: Option<usize>,
 }
 
@@ -143,6 +144,9 @@ mod arch {
                     assert_eq!(frame_page(m, mapped), frame_page(m, frame));
                 }
                 m.permissions.remove(&(space, va));
+                if m.fail_unmap_after_at == Some(m.unmap_calls) {
+                    return Err(CapabilityError::IllegalOperation);
+                }
                 Ok(())
             })
         }
@@ -494,6 +498,8 @@ mod mapping_protection;
 mod memory_snapshot;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod mapping_release;
+#[path = "../../nanami/src/nanami_core/alpha/mapping_release_pages.rs"]
+mod mapping_release_pages;
 
 fn release_vector_request(alpha: &mut Alpha, locals: &[Word]) -> OsRequestEvent {
     alpha.descriptor = locals.iter().flat_map(|local| local.to_ne_bytes()).collect();
@@ -614,6 +620,8 @@ fn owned_request(bytes: usize, source: usize, copied: usize) -> OsRequestEvent {
 mod source_stream_tests;
 #[path = "memory-share-pages-tests.rs"]
 mod share_pages_tests;
+#[path = "memory-release-pages-tests.rs"]
+mod release_pages_tests;
 
 fn large_arena() -> Alpha {
     let mut a=alpha();let e=a.processes.find_entry_by_pid(1).unwrap();

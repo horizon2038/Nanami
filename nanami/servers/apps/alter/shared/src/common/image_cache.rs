@@ -2,13 +2,20 @@
 use crate::elf::ElfMetadata;
 use nanami_runtime::Word;
 
-// Leave room for small dependencies while admitting larger readonly images.
-// Xfce's dependencies exceed 64 files and 24 MiB. Bound both metadata and
-// snapshot RAM while keeping its shared-library working set resident.
-// Slot sets still fit one bounded integer.
+// Owner slots fit one bounded bitmap. Prefer expensive readonly dependencies
+// over filling these slots with many tiny cold mmap probes.
 pub const ENTRIES: usize = 128;
-pub const MAX_RETAINED_BYTES: Word = 64 * 1024 * 1024;
+pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LARGE_READONLY") {
+    Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
+    None => cfg!(feature = "large-readonly-cache"),
+};
+pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 256 * 1024 * 1024 } else { 64 * 1024 * 1024 };
+// Retention is not permission to turn a larger mmap into a synchronous fill.
+pub const MAX_MAPPING_BYTES: Word = 64 * 1024 * 1024;
+const SMALL_READONLY_BYTES: Word = 256 * 1024;
+const SMALL_READONLY_OWNERS: usize = 16;
 const _: () = assert!(ENTRIES <= u128::BITS as usize);
+const _: () = assert!(MAX_MAPPING_BYTES <= MAX_RETAINED_BYTES);
 // Writable and ordinary executable fills retain their existing per-image cap.
 pub const MAX_IMAGE_BYTES: Word = 2 * 1024 * 1024;
 const PAGE_BYTES: Word = 4096;
@@ -91,6 +98,26 @@ impl CachedImage {
 #[cfg(test)]
 mod index_tests {
     use super::*;
+
+    #[test]
+    fn small_mapping_admission_accounts_for_retiring_owned_slots_and_never_blocks_large_files() {
+        let mut cache = ImageCache::new();
+        assert!(cache.admit_readonly_mapping(SMALL_READONLY_BYTES - 1));
+        for slot in 0..SMALL_READONLY_OWNERS {
+            cache.insert(slot, 1 << 32 | slot, 0x100000 + slot * PAGE_BYTES,
+                PAGE_BYTES, PAGE_BYTES, None);
+            assert!(cache.begin_retirement(slot));
+            if slot != 0 { cache.quarantine_retirement(slot); }
+        }
+        assert_eq!(cache.admit_readonly_mapping(SMALL_READONLY_BYTES - 1),
+            !LARGE_READONLY_WORKING_SET || !IMMUTABLE_STORAGE);
+        assert!(cache.admit_readonly_mapping(SMALL_READONLY_BYTES));
+        assert!(cache.admit_readonly_mapping(MAX_MAPPING_BYTES));
+        // Model successful retry of the known-negative owner, never a replay
+        // of the quarantined addresses. One acknowledged slot becomes free.
+        cache.remove(0);
+        assert!(cache.admit_readonly_mapping(PAGE_BYTES));
+    }
 
     #[test]
     fn hot_ownership_record_fits_one_cache_line_without_changing_total_capacity() {
@@ -504,6 +531,15 @@ impl ImageCache {
         self.retained_capacity
     }
 
+    /// A miss must not spend most owner slots on tiny mmap probes while large
+    /// reusable dependencies churn. Existing hits and exec admission are
+    /// unchanged; bypassing optional admission uses the ordinary mmap reader.
+    pub fn admit_readonly_mapping(&self, size: Word) -> bool {
+        if !LARGE_READONLY_WORKING_SET || !IMMUTABLE_STORAGE || size >= SMALL_READONLY_BYTES { return true; }
+        self.entries.iter().flatten().filter(|entry| entry.capacity <= SMALL_READONLY_BYTES)
+            .take(SMALL_READONLY_OWNERS).count() < SMALL_READONLY_OWNERS
+    }
+
     pub fn immutable_range(&self, address: Word, bytes: Word) -> bool {
         if !IMMUTABLE_STORAGE || bytes == 0 { return false; }
         let Some(end) = address.checked_add(bytes) else { return false; };
@@ -568,7 +604,7 @@ impl ImageCache {
     /// Whole-file mmap already requests these bytes. Larger admission is useful
     /// only with immutable backing that can be aliased rather than copied again.
     pub fn replacement_mapping(&self, size: Word, readonly_alias: bool, identity: Word) -> Option<usize> {
-        let limit = if IMMUTABLE_STORAGE && readonly_alias { MAX_RETAINED_BYTES } else { MAX_IMAGE_BYTES };
+        let limit = if IMMUTABLE_STORAGE && readonly_alias { MAX_MAPPING_BYTES } else { MAX_IMAGE_BYTES };
         self.replacement_with_limit(size, None, limit, identity)
     }
 
@@ -582,7 +618,7 @@ impl ImageCache {
         }
         #[cfg(test)]
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups, selections + 1)); });
-        if size == 0 || size > MAX_RETAINED_BYTES { return None; }
+        if size == 0 || size > MAX_MAPPING_BYTES { return None; }
         let capacity = size.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
         let mut retained = self.retained_bytes();
         if retained > MAX_RETAINED_BYTES { return None; }

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
+default = ["large-readonly-cache"]
+large-readonly-cache = []
 wait-shape = []
 syscall-scope = []
 

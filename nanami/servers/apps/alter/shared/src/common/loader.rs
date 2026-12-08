@@ -93,6 +93,12 @@ fn mapping_source(
     {
         return Ok(None);
     }
+    // Keep scarce owner slots for expensive readonly dependencies. Small
+    // cold mappings use the ordinary positioned-read constructor; existing
+    // hits (including executable/interpreter owners) remain reusable above.
+    if readonly_alias && !runtime.image_cache.admit_readonly_mapping(size) {
+        return Ok(None);
+    }
     let Some(slot) = mapping_cache_slot(runtime, size, readonly_alias, identity)? else {
         return Ok(None);
     };

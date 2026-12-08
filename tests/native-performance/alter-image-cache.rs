@@ -536,7 +536,9 @@ fn streamed_source_loader_does_not_publish_changed_file_identity_after_sealing()
 #[test]
 #[ignore = "requires immutable unmapped sources with streaming enabled"]
 fn streamed_source_loader_retains_failed_append_without_replay_and_retires_before_replacement() {
-    let size = 128 * 1024 + 19;
+    // This is a retirement test, not a tiny-cold-admission test. Keep the
+    // failed source admissible when all small-owner slots are occupied.
+    let size = 256 * 1024 + 19;
     let mut window = vec![0; 64 * 1024];
     let mut runtime = fixture(&mut window);
     BACKEND.with_borrow_mut(|backend| {
@@ -601,6 +603,62 @@ fn load(runtime: &mut state::Runtime) -> loader::LoadedElfImage {
         std::ptr::copy_nonoverlapping(b"/elf".as_ptr(), runtime.client_shm as *mut u8, 4);
     }
     loader::load_linux_elf_image(runtime, 0, 4).unwrap_or_else(|_| panic!("ELF load failed"))
+}
+
+fn small_owner_slots(runtime: &mut state::Runtime, start: usize, count: usize) {
+    for slot in start..start + count {
+        runtime.image_cache.insert(slot, 99 << 32 | (100 + slot), 0x1000000 + slot * 4096,
+            4096, 4096, None);
+    }
+}
+
+#[test]
+fn cold_small_readonly_mapping_bypasses_source_construction_at_the_owner_quota() {
+    let mut shm = vec![0; 16384];
+    let mut runtime = fixture(&mut shm);
+    small_owner_slots(&mut runtime, 0, 16);
+    let source = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 0, 8193).ok().unwrap();
+    let bypass = image_cache::LARGE_READONLY_WORKING_SET && image_cache::IMMUTABLE_STORAGE;
+    assert_eq!(source.is_none(), bypass);
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.reads, usize::from(!bypass));
+        if bypass { assert!(backend.allocations.is_empty()); }
+    });
+    assert_eq!(runtime.image_cache.retained_bytes(), 16 * 4096 + if bypass { 0 } else { 12288 });
+}
+
+#[test]
+fn small_warm_hits_and_writable_admission_survive_the_readonly_owner_quota() {
+    let mut shm = vec![0; 16384];
+    let mut runtime = fixture(&mut shm);
+    let first = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 0, 8193).ok().unwrap().unwrap();
+    small_owner_slots(&mut runtime, 1, 16);
+    assert_eq!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 4096, 17).ok().unwrap(), Some(first + 4096));
+    BACKEND.with_borrow(|backend| assert_eq!(backend.reads, 1));
+    BACKEND.with_borrow_mut(|backend| backend.identity = 2 << 32 | 7);
+    assert!(loader::file_mapping_source(&mut runtime, 7, 2 << 32 | 7, 8193, 0, 8193).ok().unwrap().is_some());
+}
+
+#[test]
+fn large_readonly_dependencies_remain_admissible_after_small_owner_quota() {
+    let size = 512 * 1024 + 17usize;
+    let mut shm = vec![0; size.next_multiple_of(4096)];
+    let mut runtime = fixture(&mut shm);
+    small_owner_slots(&mut runtime, 0, 16);
+    BACKEND.with_borrow_mut(|backend| backend.bytes = elf_bytes(size));
+    let source = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).ok().unwrap().unwrap();
+    assert_eq!(unsafe { std::slice::from_raw_parts(source as *const u8, size) }, elf_bytes(size));
+}
+
+#[test]
+fn larger_retention_never_enlarges_a_single_synchronous_mapping_fill() {
+    let mut shm = vec![0; 16384];
+    let mut runtime = fixture(&mut shm);
+    for size in [image_cache::MAX_MAPPING_BYTES + 1, 96 * 1024 * 1024, usize::MAX] {
+        assert!(runtime.image_cache.mapping_replacement(size, true, 1 << 32 | 7).is_none());
+        assert!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).ok().unwrap().is_none());
+    }
+    BACKEND.with_borrow(|backend| { assert_eq!(backend.reads, 0); assert!(backend.allocations.is_empty()); });
 }
 
 #[test]
@@ -817,13 +875,14 @@ fn mapping_plan_retires_multiple_cold_owners_instead_of_the_hot_large_library() 
     if !image_cache::IMMUTABLE_STORAGE { return; }
     let mut cache = image_cache::ImageCache::new();
     let mb = 1024 * 1024;
-    let owners = image_cache::MAX_RETAINED_BYTES / mb - 2;
+    let owners = FRAGMENTED_OWNERS;
     for index in 0..owners {
-        let size = if index == owners - 1 { 3 * mb } else { mb };
-        cache.insert(index, 1 << 32 | (100 + index), 0x1000000 + index * 4 * mb, size, size, None);
+        let size = fragmented_owner_bytes(index);
+        cache.insert(index, 1 << 32 | (100 + index), 0x1000000 + index * image_cache::MAX_MAPPING_BYTES, size, size, None);
     }
     assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES);
-    assert!(cache.replacement_mapping(7 * mb / 2, true, 1 << 32 | 7).is_none());
+    assert_eq!(cache.replacement_mapping(7 * mb / 2, true, 1 << 32 | 7),
+        (image_cache::MAX_RETAINED_BYTES > image_cache::MAX_MAPPING_BYTES).then_some(4));
     let plan = cache.mapping_replacement(7 * mb / 2, true, 1 << 32 | 7).unwrap();
     assert_eq!((plan.slot, plan.victims), (owners, 0b1111));
     assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES); // Planning never mutates ownership.
@@ -846,24 +905,40 @@ fn mapping_plan_uses_empty_room_then_lru_and_prioritizes_superseded_generations(
     let plan = cache.mapping_replacement(4097, true, 1 << 32 | 7).unwrap();
     assert_eq!((plan.slot, plan.victims), (0, 1)); // Slot pressure alone.
     let last = image_cache::ENTRIES - 1;
-    cache.insert(last, 1 << 32 | 7, 0x100000 + last * 4096, 4096, 4096, None);
+    let capacity = image_cache::MAX_RETAINED_BYTES / image_cache::ENTRIES;
+    for index in 0..image_cache::ENTRIES {
+        cache.insert(index, 1 << 32 | (100 + index), 0x100000 + index * capacity, capacity, capacity, None);
+    }
+    cache.insert(last, 1 << 32 | 7, 0x100000 + last * capacity, capacity, capacity, None);
     cache.invalidate(last - 1);
-    let plan = cache.mapping_replacement(image_cache::MAX_RETAINED_BYTES - 4096, true, 2 << 32 | 7).unwrap();
+    let victims = image_cache::MAX_MAPPING_BYTES / capacity;
+    let plan = cache.mapping_replacement(image_cache::MAX_MAPPING_BYTES - capacity, true, 2 << 32 | 7).unwrap();
     assert_eq!(plan.slot, last - 1);
-    assert_eq!(plan.victims.count_ones(), last as u32);
+    assert_eq!(plan.victims.count_ones(), victims as u32 - 1);
     assert_eq!(plan.victims & (3u128 << (last - 1)), 3u128 << (last - 1));
     assert_eq!(plan.victims & (1u128 << (last - 2)), 0); // Newest unrelated owner survives.
-    let rounded = cache.mapping_replacement(image_cache::MAX_RETAINED_BYTES - 1, true, 2 << 32 | 7).unwrap();
-    assert_eq!(rounded.victims.count_ones(), image_cache::ENTRIES as u32);
+    let rounded = cache.mapping_replacement(image_cache::MAX_MAPPING_BYTES - 1, true, 2 << 32 | 7).unwrap();
+    assert_eq!(rounded.victims.count_ones(), victims as u32);
     cache.insert(0, 1 << 32 | 100, 0x100000, 4096, image_cache::MAX_RETAINED_BYTES, None);
     assert!(cache.mapping_replacement(4096, true, 1 << 32 | 8).is_none());
 }
 
-fn fragmented_mapping_cache(runtime: &mut state::Runtime) -> Vec<(Word, Word)> {
+const FRAGMENTED_OWNERS: usize = image_cache::MAX_MAPPING_BYTES / (1024 * 1024) - 2;
+
+fn fragmented_owner_bytes(index: usize) -> usize {
     let mb = 1024 * 1024;
-    let owners = image_cache::MAX_RETAINED_BYTES / mb - 2;
-    (0..owners).map(|index| {
-        let bytes = if index == owners - 1 { 3 * mb } else { mb };
+    let cold = if index == FRAGMENTED_OWNERS - 1 { 3 * mb } else { mb };
+    // Keep the four coldest owners at 1 MiB in both policies. Additional
+    // retention belongs to later, hotter owners, each still <= 64 MiB.
+    let padding = if (4..8).contains(&index) {
+        (image_cache::MAX_RETAINED_BYTES - image_cache::MAX_MAPPING_BYTES) / 4
+    } else { 0 };
+    cold + padding
+}
+
+fn fragmented_mapping_cache(runtime: &mut state::Runtime) -> Vec<(Word, Word)> {
+    (0..FRAGMENTED_OWNERS).map(|index| {
+        let bytes = fragmented_owner_bytes(index);
         let address = request_memory_create(bytes).unwrap();
         runtime.image_cache.insert(index, 1 << 32 | (100 + index), address, bytes, bytes, None);
         (address, bytes)
@@ -1029,18 +1104,30 @@ fn interpreter_falls_back_instead_of_overwriting_the_only_fitting_main_buffer() 
         b.bytes[8000] = 0x5a;
     });
     let main = load(&mut r);
-    let remaining_pages = (image_cache::MAX_RETAINED_BYTES - image_cache::MAX_IMAGE_BYTES) / 4096;
-    for index in 1..image_cache::ENTRIES {
-        let pages = if index == image_cache::ENTRIES - 1 {
+    // At a 256-MiB budget, all 128 ordinary 2-MiB owners could be exchanged.
+    // A quarantined large owner holds some of the budget but cannot retire;
+    // every remaining cold owner must still be smaller than the interpreter.
+    let quarantined = if image_cache::MAX_RETAINED_BYTES > image_cache::MAX_MAPPING_BYTES {
+        image_cache::MAX_MAPPING_BYTES
+    } else { 0 };
+    let cold = image_cache::ENTRIES - 1 - usize::from(quarantined != 0);
+    let remaining_pages = (image_cache::MAX_RETAINED_BYTES - image_cache::MAX_IMAGE_BYTES - quarantined) / 4096;
+    for index in 1..=cold {
+        let pages = if index == cold {
             remaining_pages
-                - (image_cache::ENTRIES - 2) * (remaining_pages / (image_cache::ENTRIES - 1))
+                - (cold - 1) * (remaining_pages / cold)
         } else {
-            remaining_pages / (image_cache::ENTRIES - 1)
+            remaining_pages / cold
         };
         // Metadata-only cold entries. None can admit the largest cacheable
         // interpreter at a full budget; the live main ELF is the only fit.
         r.image_cache
             .insert(index, (index + 1) << 32 | 9, index, 1, pages * 4096, None);
+    }
+    if quarantined != 0 {
+        let slot = image_cache::ENTRIES - 1;
+        r.image_cache.insert(slot, 999 << 32 | 99, 0x100000000, quarantined, quarantined, None);
+        r.image_cache.quarantine_retirement(slot);
     }
     assert_eq!(
         r.image_cache.retained_bytes(),

@@ -109,6 +109,7 @@ struct Rootfs {
 }
 #[derive(Clone, Copy)]
 struct ManagedProcess {
+    mmap_waiting: bool,
     pid: Word,
     tgid: Word,
     exit_status: Word,
@@ -194,6 +195,7 @@ impl Runtime {
             }],
         };
         runtime.managed.push(ManagedProcess {
+            mmap_waiting: false,
             pid: 10,
             tgid: 10,
             exit_status: 0,
@@ -606,6 +608,19 @@ fn active_fault_masked_signal_and_unstarted_bundle_do_not_get_suspended() {
             signals::bit(10)
         );
     }
+}
+
+#[test]
+fn pending_mmap_defers_handlers_without_replaying_the_syscall_but_remains_killable() {
+    let mut runtime = Runtime::new();
+    runtime.managed[0].mmap_waiting = true;
+    runtime.queue(10);
+    delivery::pump(&mut runtime, 0);
+    assert!(calls().is_empty() && runtime.signals_pending);
+    runtime.queue(signals::SIGKILL);
+    delivery::pump(&mut runtime, 0);
+    assert_eq!(calls(), ["kill"]);
+    assert!(runtime.managed[0].exited);
 }
 
 #[test]

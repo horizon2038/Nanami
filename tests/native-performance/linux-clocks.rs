@@ -78,6 +78,11 @@ mod signal_timers {
     }
     pub fn expire(_: &mut super::Runtime) {}
 }
+mod deferred_mmap {
+    #[derive(Default)]
+    pub struct Controller { pub deadline: Option<usize> }
+    pub fn watchdog(_: &mut super::Runtime) {}
+}
 mod posix_timers {
     pub fn next_deadline(_: &super::Runtime) -> Option<usize> { None }
     pub fn expire(_: &mut super::Runtime) {}
@@ -110,6 +115,7 @@ struct Graphics {
 }
 #[derive(Default)]
 struct Runtime {
+    deferred_mmap: deferred_mmap::Controller,
     poll_objects: PollObjects,
     posix_shm: Word,
     timer_port: Word,
@@ -732,6 +738,23 @@ fn poll_sleep_and_framebuffer_share_the_earliest_deadline() {
     runtime.managed[0].readiness_wait = None;
     arm_clock_timer(&mut runtime).unwrap();
     assert_eq!(runtime.clock_deadline, Some(100));
+}
+
+#[test]
+fn continuation_health_deadline_shares_the_alarm_and_idle_work_has_no_polling_timer() {
+    let mut runtime = runtime(1000);
+    arm_clock_timer(&mut runtime).unwrap();
+    assert_eq!(runtime.clock_deadline, None);
+    runtime.deferred_mmap.deadline = Some(5000);
+    arm_clock_timer(&mut runtime).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(5000));
+    runtime.managed[0].readiness_wait = Some(ReadinessWait { deadline: Some(50) });
+    arm_clock_timer(&mut runtime).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(50));
+    runtime.managed[0].readiness_wait = None;
+    runtime.deferred_mmap.deadline = None;
+    arm_clock_timer(&mut runtime).unwrap();
+    assert_eq!(runtime.clock_deadline, None);
 }
 
 #[test]

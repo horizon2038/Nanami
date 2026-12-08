@@ -11,6 +11,24 @@ pub(super) fn initialize(
     bytes: Word,
     permissions: Option<Word>,
 ) -> Result<bool, i32> {
+    initialize_inner(runtime, pid, base, mapped, file, offset, bytes, permissions, true)
+}
+
+/// A bounded continuation piece must finish its whole extent before yielding;
+/// never install a deferred snapshot whose proof belongs to a larger syscall.
+pub(super) fn initialize_piece(
+    runtime: &mut Runtime, pid: Word, base: Word, mapped: Word,
+    file: LinuxFile, offset: Word, bytes: Word, permissions: Word,
+) -> Result<(), i32> {
+    initialize_inner(runtime, pid, base, mapped, file, offset, bytes, Some(permissions), false)
+        .map(|_| ())
+}
+
+fn initialize_inner(
+    runtime: &mut Runtime, pid: Word, base: Word, mapped: Word,
+    file: LinuxFile, offset: Word, bytes: Word, permissions: Option<Word>,
+    allow_snapshot: bool,
+) -> Result<bool, i32> {
     // Full pages go directly from the POSIX read window to new backing.
     // Only a short read's partial page needs bounded local buffering.
     // Only [..buffered] is initialized or published. A full-page publish
@@ -41,7 +59,7 @@ pub(super) fn initialize(
         if buffered == 0 && read == bytes - copied
             && read <= mapped.saturating_sub(initialized)
         {
-            if copied == 0 && super::file_snapshot::map_uncached_readonly(
+            if allow_snapshot && copied == 0 && super::file_snapshot::map_uncached_readonly(
                 runtime, pid, base, mapped, source, read, offset, permissions,
             )? { return Ok(true); }
             publish(

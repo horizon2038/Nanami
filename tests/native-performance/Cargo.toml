@@ -10,6 +10,10 @@ syscall-scope = []
 honoka-frame-events = []
 
 [[test]]
+name = "linux-deferred-mmap"
+path = "linux-deferred-mmap.rs"
+
+[[test]]
 name = "linux-scheduler"
 path = "linux-scheduler.rs"
 

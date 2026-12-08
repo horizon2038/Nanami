@@ -310,6 +310,7 @@ fn active_vm_user(runtime: &Runtime, index: usize, group: Word) -> bool {
             || process.vm_group != group
             || process.pid == runtime.current_fault_pid
             || process.rootfs.prepared
+            || process.mmap_waiting
             || process.parked_context().is_some()
             || process
                 .signals()

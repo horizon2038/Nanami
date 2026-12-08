@@ -6,6 +6,10 @@ to `dad1a66`; the exploratory generic poll helper was withdrawn. The Kernel,
 A9N ABI, Alpha, Booter, cache budget, guest packages and standard image contents
 are unchanged. The existing three owned test images are reused.
 
+The sections below preserve the original `dad1a66` diagnosis/probe results.
+The subsequent integrated implementation and new measurements are documented
+in [deferred-file-mmap.md](deferred-file-mmap.md).
+
 ## Isolate service latency from rendering
 
 `tests/alter-linux/mmap-latency.c` is an integer-only Linux ABI fixture. One

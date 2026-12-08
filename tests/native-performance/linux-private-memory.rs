@@ -74,6 +74,7 @@ struct Process {
     vm_writable_private_shared: bool,
     exited: bool,
     parked: bool,
+    mmap_waiting: bool,
     rootfs: Rootfs,
     signals: Signals,
 }
@@ -246,6 +247,7 @@ fn setup() -> Runtime {
                 vm_writable_private_shared: true,
                 exited: false,
                 parked: false,
+                mmap_waiting: false,
                 rootfs: Rootfs::default(),
                 signals: Signals::default(),
             })
@@ -260,7 +262,7 @@ fn barrier_fixture(count: usize) -> Runtime {
         runtime.managed.push(Process {
             mappings: Mappings(1, Vec::new()), pid, pcb: pid + 100, vm_group: 1,
             vm_members: VmMembers::EMPTY, vm_private_shared: true,
-            vm_writable_private_shared: true, exited: false, parked: false,
+            vm_writable_private_shared: true, exited: false, parked: false, mmap_waiting: false,
             rootfs: Rootfs::default(), signals: Signals::default(),
         });
     }
@@ -415,6 +417,14 @@ fn protect_with_quiescent_peers_and_no_views_detaches_without_query() {
         assert_eq!(production::with_private_protect(&runtime, 1, 4096, 4096, write), Ok(91));
         calls(&[Call::Detach, Call::Write]);
     }
+}
+
+#[test]
+fn accepted_mmap_is_not_a_running_vm_user_to_suspend_and_replay() {
+    let mut runtime = barrier_fixture(2);
+    runtime.managed[1].mmap_waiting = true;
+    assert_eq!(production::with_vm_quiescence(&runtime, 1, write), Ok(91));
+    calls(&[Call::Write]);
 }
 
 #[test]

@@ -34,6 +34,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
             deadline.filter(|_| !runtime.is_signal_stopped(process.pid))
         })
         .chain(runtime.framebuffer_deadline)
+        .chain(runtime.deferred_mmap.deadline)
         .chain(super::signal_timers::next_deadline(runtime))
         .chain(super::posix_timers::next_deadline(runtime))
         .chain(runtime.poll_objects.timer_deadline())
@@ -85,6 +86,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     }
 
     super::signal_timers::expire(runtime);
+    super::deferred_mmap::watchdog(runtime);
     super::posix_timers::expire(runtime);
     runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump(runtime);

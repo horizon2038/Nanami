@@ -1,0 +1,263 @@
+//! Execute the production continuation state machine with explicit I/O effects.
+#![allow(dead_code)]
+extern crate alloc;
+extern crate self as nanami_runtime;
+extern crate self as a9n_abi;
+use std::cell::RefCell;
+type Word = usize;
+type RequestError = ();
+const LINUX_MAP_ANONYMOUS: Word = 32;
+const LINUX_MAP_FIXED: Word = 16;
+const LINUX_PROT_READ: Word = 1;
+const LINUX_O_ACCMODE: Word = 3;
+const LINUX_O_WRONLY: Word = 1;
+const LINUX_PAGE_SIZE: Word = 4096;
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ESRCH: i32 = 3;
+const OS_RESPONSE_OK: Word = 0;
+const OS_RESPONSE_PERMISSION_DENIED: Word = 1;
+const OS_RESPONSE_INVALID_ARGUMENT: Word = 4;
+const SIZE: Word = 96 * 1024 * 1024 + 17;
+#[derive(Clone, Copy, PartialEq)]
+enum LinuxFileKind { Posix, Other }
+#[derive(Clone, Copy)]
+struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
+#[derive(Clone, Copy)]
+struct LinuxSyscallContext { args: [Word; 6], number: Word }
+#[derive(Default)]
+struct Effects {
+    pieces: Vec<(Word, Word, Word, Word, Word)>,
+    closed: Vec<Word>, released: Vec<Word>, resumed: Vec<Word>, killed: Vec<Word>,
+    returned: Vec<isize>, fail_piece: bool, fail_timer: bool, fail_dup: bool,
+    fail_spawn: bool, fail_notify: bool, worker_dead: bool,
+}
+thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
+struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
+struct Reader;
+impl Reader {
+    fn fstat(&self, _: Word, _: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
+        Ok((72, SIZE, 1, 0, 0))
+    }
+}
+struct Runtime {
+    deferred_mmap: deferred_mmap::Controller,
+    managed: Vec<Process>, file_reader: Reader, posix_port: Word,
+    monotonic_ticks: Word, monotonic_tick_hz: Word, protected: bool,
+}
+impl Runtime {
+    fn linux_file(&self, _: Word, _: Word) -> Option<LinuxFile> {
+        Some(LinuxFile { kind: LinuxFileKind::Posix, resource: 0, posix_fd: 10 })
+    }
+    fn vm_member_indices(&self, pid: Word) -> impl Iterator<Item = usize> + '_ {
+        let group = self.managed_process(pid).unwrap().vm_group;
+        self.managed.iter().enumerate().filter(move |(_, p)| p.vm_group == group).map(|(i, _)| i)
+    }
+    fn managed_process(&self, pid: Word) -> Option<&Process> { self.managed.iter().find(|p| p.pid == pid) }
+    fn managed_process_mut(&mut self, pid: Word) -> Option<&mut Process> { self.managed.iter_mut().find(|p| p.pid == pid) }
+    fn with_file_reader<T>(&mut self, _: LinuxFile, f: impl FnOnce(&mut Self) -> T) -> T { f(self) }
+    fn can_protect_mapping(&self, _: Word, _: Word, _: Word) -> bool { true }
+    fn protect_mapping(&mut self, _: Word, _: Word, _: Word, _: Word) -> bool { self.protected = true; true }
+}
+mod common {
+pub mod image_cache { pub const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024; }
+pub mod continuation_worker {
+    pub const WAKE_SLOT: usize = 23;
+    pub fn spawn(_: &str, _: usize, _: usize) -> Result<usize, ()> {
+        if super::super::EFFECTS.with_borrow(|e| e.fail_spawn) { Err(()) } else { Ok(500) }
+    }
+} }
+mod posix { pub const POSIX_STAT_INCLUDE_VERSION: usize = 1; pub const POSIX_FILE_TYPE_REGULAR: usize = 1; }
+mod descriptors {
+    use super::*;
+    pub fn duplicate_linux_file(_: &mut Runtime, mut f: LinuxFile) -> Result<LinuxFile, i32> {
+        if EFFECTS.with_borrow(|e| e.fail_dup) { return Err(ENOMEM); }
+        f.posix_fd = 11;
+        Ok(f)
+    }
+    pub fn release_file_description(_: &mut Runtime, f: LinuxFile) { EFFECTS.with_borrow_mut(|e| e.closed.push(f.posix_fd)); }
+}
+mod vm {
+    use super::*;
+    pub fn reserve_none_mapping(_: &mut Runtime, pid: Word, size: Word, _: bool) -> Result<(Word, Word), i32> { Ok((pid * 0x100000000, size)) }
+    pub fn sys_munmap(_: &mut Runtime, pid: Word, _: Word, _: Word) -> Result<Word, i32> {
+        EFFECTS.with_borrow_mut(|e| e.released.push(pid)); Ok(0)
+    }
+}
+mod file_mapping {
+    use super::*;
+    pub fn initialize_piece(_: &mut Runtime, pid: Word, base: Word, mapped: Word, f: LinuxFile,
+        offset: Word, bytes: Word, _: Word) -> Result<(), i32>
+    {
+        assert_eq!(f.posix_fd, 11);
+        EFFECTS.with_borrow_mut(|e| {
+            e.pieces.push((pid, base, mapped, offset, bytes));
+            if e.fail_piece { Err(EIO) } else { Ok(()) }
+        })
+    }
+}
+mod file_remap { pub fn remember_copy(_: &mut super::Runtime, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) {} }
+mod state {
+    #[derive(Debug, PartialEq)]
+    pub enum ReplyAction { Reply(usize, usize, usize) }
+    pub enum OsPersonality { Linux }
+}
+mod ipc {
+    #[derive(Clone, Copy)]
+    pub struct ServiceRequest { pub identifier: usize, pub code: usize, pub arg0: usize }
+    pub fn process_slot_descriptor(s: usize) -> usize { s }
+    pub fn notification_notify(_: usize) -> Result<(), ()> {
+        if super::EFFECTS.with_borrow(|e| e.fail_notify) { Err(()) } else { Ok(()) }
+    }
+}
+mod arch { pub mod process_control_block {
+    pub fn resume(pcb: usize) -> Result<(), ()> { super::super::EFFECTS.with_borrow_mut(|e| e.resumed.push(pcb)); Ok(()) }
+} }
+mod process {
+    pub fn write_personality_syscall_return(_: usize, _: super::LinuxSyscallContext, v: isize, _: super::state::OsPersonality) -> Result<(), ()> {
+        super::EFFECTS.with_borrow_mut(|e| e.returned.push(v)); Ok(())
+    }
+}
+fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), ()> { Ok(()) }
+fn request_process_kill(pid: Word, _: Word) -> Result<(), ()> { EFFECTS.with_borrow_mut(|e| e.killed.push(pid)); Ok(()) }
+fn request_process_reap(_: Word) -> Result<(), ()> { Ok(()) }
+fn request_process_status(_: Word) -> Result<(bool, Word), ()> { Ok((EFFECTS.with_borrow(|e| e.worker_dead), 0)) }
+fn refresh_clock(_: &mut Runtime) -> Result<(), i32> { Ok(()) }
+fn arm_clock_timer(_: &mut Runtime) -> Result<(), i32> {
+    if EFFECTS.with_borrow(|e| e.fail_timer) { Err(EIO) } else { Ok(()) }
+}
+fn map_request_error(_: ()) -> i32 { EIO }
+fn result_to_linux_return(r: Result<Word, i32>) -> isize { match r { Ok(v) => v as isize, Err(e) => -(e as isize) } }
+fn record_syscall_result(_: &mut Runtime, _: Word, _: Word, _: isize) {}
+enum EmulationAction { Return(isize) }
+fn trace_syscall_action(_: &mut Runtime, _: Word, _: LinuxSyscallContext, _: EmulationAction) {}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/deferred_mmap.rs"]
+mod deferred_mmap;
+fn setup() -> Runtime {
+    EFFECTS.with_borrow_mut(|e| *e = Effects::default());
+    Runtime { deferred_mmap: deferred_mmap::Controller::new(),
+        managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
+        file_reader: Reader, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000, protected: false }
+}
+fn start(r: &mut Runtime, pid: Word) -> Option<Result<(), i32>> {
+    deferred_mmap::start(r, pid, LinuxSyscallContext { number: 9, args: [0, SIZE, 1, 2, 10, 0] })
+}
+fn hello(r: &mut Runtime) { assert_eq!(deferred_mmap::request(r, ipc::ServiceRequest {
+    identifier: 500, code: deferred_mmap::HELLO, arg0: 23 }), Some(state::ReplyAction::Reply(0, 0, 0))); }
+fn work(r: &mut Runtime) -> Option<state::ReplyAction> {
+    deferred_mmap::request(r, ipc::ServiceRequest { identifier: 500, code: deferred_mmap::WORK, arg0: 0 })
+}
+#[test]
+fn each_request_initializes_at_most_two_mib_and_completion_is_exactly_once() {
+    let mut r = setup();
+    assert_eq!(start(&mut r, 1), Some(Ok(())));
+    assert!(r.managed[0].mmap_waiting);
+    hello(&mut r);
+    for _ in 0..49 { work(&mut r); }
+    assert!(!r.managed[0].mmap_waiting && r.protected);
+    assert!(r.deferred_mmap.deadline.is_none());
+    work(&mut r); // stale coalesced wake is harmless
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.pieces.len(), 49);
+        assert!(e.pieces.iter().all(|p| p.2 <= 2 * 1024 * 1024));
+        assert_eq!(e.pieces.iter().map(|p| p.4).sum::<usize>(), SIZE);
+        assert_eq!(e.closed, [11]); assert_eq!(e.resumed, [101]);
+        assert_eq!(e.returned, [0x100000000]);
+    });
+}
+#[test]
+fn dead_or_reused_targets_are_never_touched_or_resumed() {
+    for reused in [false, true] {
+        let mut r = setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+        work(&mut r);
+        if reused { r.managed[0].pcb = 999; } else { r.managed[0].exited = true; }
+        work(&mut r);
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.pieces.len(), 1); assert_eq!(e.closed, [11]);
+            assert!(e.resumed.is_empty() && e.released.is_empty());
+        });
+    }
+}
+#[test]
+fn failed_piece_rolls_back_and_returns_errno_once() {
+    let mut r = setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+    work(&mut r); EFFECTS.with_borrow_mut(|e| e.fail_piece = true); work(&mut r); work(&mut r);
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.closed, [11]); assert_eq!(e.released, [1]);
+        assert_eq!(e.resumed, [101]); assert_eq!(e.returned, [-5]);
+    });
+}
+#[test]
+fn helper_failure_finishes_pending_jobs_instead_of_stranding_the_caller() {
+    let mut r = setup(); start(&mut r, 1).unwrap().unwrap();
+    EFFECTS.with_borrow_mut(|e| e.worker_dead = true);
+    r.monotonic_ticks = 5010; deferred_mmap::watchdog(&mut r);
+    EFFECTS.with_borrow(|e| { assert_eq!(e.closed, [11]); assert_eq!(e.resumed, [101]); assert_eq!(e.returned, [-5]); });
+    assert_eq!(start(&mut r, 1), None); // synchronous safe fallback after a failed helper
+}
+#[test]
+fn setup_errors_never_leave_a_wait_marker_or_pinned_fd() {
+    for timer in [false, true] {
+        let mut r = setup();
+        EFFECTS.with_borrow_mut(|e| { e.fail_timer = timer; e.fail_notify = !timer; });
+        if !timer { hello_ready_for_test(&mut r); }
+        assert_eq!(start(&mut r, 1), Some(Err(EIO)));
+        assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
+        EFFECTS.with_borrow(|e| { assert_eq!(e.closed, [11]); assert_eq!(e.released, [1]); assert!(e.resumed.is_empty()); });
+    }
+}
+fn hello_ready_for_test(r: &mut Runtime) {
+    // Create the worker without inducing a notify failure during its handshake.
+    EFFECTS.with_borrow_mut(|e| e.fail_notify = false);
+    start(r, 1).unwrap().unwrap(); hello(r);
+    for _ in 0..49 { work(r); }
+    EFFECTS.with_borrow_mut(|e| { *e = Effects::default(); e.fail_notify = true; });
+}
+#[test]
+fn multiple_jobs_make_round_robin_progress_and_vm_peers_use_the_original_path() {
+    let mut r = setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+    r.managed.push(Process { pid: 2, pcb: 102, vm_group: 2, mmap_waiting: false, exited: false });
+    r.monotonic_ticks = 1000;
+    start(&mut r, 2).unwrap().unwrap();
+    assert_eq!(r.deferred_mmap.deadline, Some(5010)); // new arrivals cannot postpone health checks
+    for _ in 0..4 { work(&mut r); }
+    EFFECTS.with_borrow(|e| assert_eq!(e.pieces.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2, 1, 2]));
+    r.managed.push(Process { pid: 3, pcb: 103, vm_group: 2, mmap_waiting: false, exited: false });
+    assert_eq!(start(&mut r, 2), None);
+}
+#[test]
+fn foreign_requests_cannot_run_or_replace_the_worker() {
+    let mut r = setup(); start(&mut r, 1).unwrap().unwrap();
+    assert_eq!(deferred_mmap::request(&mut r, ipc::ServiceRequest { identifier: 22,
+        code: deferred_mmap::WORK, arg0: 0 }), Some(state::ReplyAction::Reply(1, 0, 0)));
+    EFFECTS.with_borrow(|e| assert!(e.pieces.is_empty()));
+}
+
+#[test]
+fn optional_worker_and_dup_failure_fall_back_without_vma_side_effects() {
+    let mut r = setup();
+    EFFECTS.with_borrow_mut(|e| e.fail_spawn = true);
+    assert_eq!(start(&mut r, 1), None);
+    assert!(!r.managed[0].mmap_waiting);
+    EFFECTS.with_borrow(|e| assert!(e.closed.is_empty() && e.released.is_empty()));
+    let mut r = setup();
+    EFFECTS.with_borrow_mut(|e| e.fail_dup = true);
+    assert_eq!(start(&mut r, 1), None);
+    assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
+    EFFECTS.with_borrow(|e| assert!(e.closed.is_empty() && e.released.is_empty()));
+}
+
+#[test]
+fn cached_fixed_shared_anonymous_and_invalid_requests_keep_the_original_path() {
+    let original = [0, SIZE, 1, 2, 10, 0];
+    for (field, value) in [(0, 4096), (1, 64 * 1024 * 1024), (2, 3),
+        (2, 0), (3, 1), (3, 2 | 16), (3, 2 | 32), (5, 1)]
+    {
+        let mut r = setup();
+        let mut args = original;
+        args[field] = value;
+        assert_eq!(deferred_mmap::start(&mut r, 1, LinuxSyscallContext { number: 9, args }), None);
+        assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
+        EFFECTS.with_borrow(|e| assert!(e.pieces.is_empty() && e.closed.is_empty()));
+    }
+}

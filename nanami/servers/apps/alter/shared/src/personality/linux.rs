@@ -352,6 +352,8 @@ mod pidfd;
 mod priority;
 #[path = "linux/drm_surface.rs"]
 mod drm_surface;
+#[path = "linux/deferred_mmap.rs"]
+pub mod deferred_mmap;
 
 #[derive(Clone, Copy)]
 pub enum EmulationAction {
@@ -765,7 +767,13 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
-        SYS_MMAP => sys_mmap(
+        SYS_MMAP => {
+            if let Some(started) = deferred_mmap::start(runtime, native_pid, context) {
+                match started {
+                    Ok(()) => return EmulationAction::Park,
+                    Err(errno) => Err(errno),
+                }
+            } else { sys_mmap(
             runtime,
             native_pid,
             context.args[0],
@@ -774,7 +782,8 @@ pub fn dispatch_syscall(
             context.args[3],
             context.args[4],
             context.args[5],
-        ),
+            ) }
+        },
         SYS_MPROTECT => sys_mprotect(
             runtime,
             native_pid,

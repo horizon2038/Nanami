@@ -468,7 +468,7 @@ pub fn pump(runtime: &mut Runtime, excluded: Word) {
             continue;
         }
         // A created OCI process must not start merely because it has a signal.
-        if prepared {
+        if prepared || runtime.managed[index].mmap_waiting {
             continue;
         }
         let eligible = pending_mask & (!state.blocked | state.wait_mask.unwrap_or(0));

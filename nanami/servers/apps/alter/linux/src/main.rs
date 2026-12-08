@@ -348,6 +348,9 @@ fn connect_timer_service() -> Word {
 }
 
 fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
+    if let Some(reply) = linux::deferred_mmap::request(runtime, request) {
+        return reply;
+    }
     if let Some((address, bytes)) = runtime.client_memory(request.identifier) {
         runtime.client_shm = address;
         runtime.client_shm_size = bytes;

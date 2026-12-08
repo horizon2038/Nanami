@@ -1,0 +1,251 @@
+//! Yield large, uncached private file population between ordinary FIFO IPC
+//! requests. Only the mapper is parked; no VM peer is suspended across dispatch.
+use alloc::collections::VecDeque;
+use super::*;
+
+pub const HELLO: Word = 0xb1f0;
+pub const WORK: Word = 0xb1f1;
+const WAKE_SLOT: Word = 34; // 20..33 are services; managed PCB slots start at 40.
+const PIECE: Word = 2 * 1024 * 1024;
+const CACHE_BUDGET: Word = crate::common::image_cache::MAX_RETAINED_BYTES;
+
+pub struct Controller {
+    jobs: VecDeque<Job>,
+    worker: Word,
+    ready: bool,
+    disabled: bool,
+    pub(super) deadline: Option<Word>,
+}
+impl Controller {
+    pub fn new() -> Self {
+        Self { jobs: VecDeque::new(), worker: 0, ready: false, disabled: false, deadline: None }
+    }
+}
+struct Job {
+    pid: Word,
+    pcb: Word,
+    group: Word,
+    context: LinuxSyscallContext,
+    file: LinuxFile,
+    identity: Word,
+    size: Word,
+    base: Word,
+    mapped: Word,
+    bytes: Word,
+    done: Word,
+    offset: Word,
+    prot: Word,
+}
+
+/// None preserves the ordinary mmap path, including all its validation/errors.
+/// Every optional allocation and helper startup precedes VMA mutation.
+pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext)
+    -> Option<Result<(), i32>>
+{
+    let [addr, len, prot, flags, fd, offset] = context.args;
+    if runtime.deferred_mmap.disabled || len <= CACHE_BUDGET || addr != 0
+        || flags & (LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED) != 0 || flags & 3 != 2
+        || !matches!(prot, LINUX_PROT_READ | 5)
+        || offset & (LINUX_PAGE_SIZE - 1) != 0 || offset > isize::MAX as Word
+    {
+        return None;
+    }
+    let file = runtime.linux_file(pid, fd)?;
+    if file.kind != LinuxFileKind::Posix || file.resource & LINUX_O_ACCMODE == LINUX_O_WRONLY {
+        return None;
+    }
+    // CLONE_VM requires a separate multi-task transaction. Do not hold a
+    // Suspend ACK, or permit any peer to observe a partial mapping, here.
+    if runtime.vm_member_indices(pid).filter(|&i| !runtime.managed[i].exited).count() != 1 {
+        return None;
+    }
+    let (identity, size, kind, _, _) = runtime.with_file_reader(file, |r|
+        r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)).ok()?;
+    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= CACHE_BUDGET {
+        return None;
+    }
+    let mapped = len.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
+    // try_reserve is an optimization failure, not an application memory limit.
+    if runtime.deferred_mmap.jobs.try_reserve(1).is_err() {
+        return None;
+    }
+    if runtime.deferred_mmap.worker == 0 {
+        match crate::common::continuation_worker::spawn("alter-linux", HELLO, WORK) {
+            Ok(pid) => runtime.deferred_mmap.worker = pid,
+            Err(_) => { runtime.deferred_mmap.disabled = true; return None; }
+        }
+    }
+    if refresh_clock(runtime).is_err() || runtime.monotonic_tick_hz == 0 {
+        return None;
+    }
+    let file = match descriptors::duplicate_linux_file(runtime, file) {
+        Ok(file) => file,
+        // mmap on an already-open FD must not acquire a new FD-table limit
+        // merely because this optional path pins a descriptor across dispatch.
+        Err(_) => return None,
+    };
+    let result = (|| {
+        let (pcb, group) = runtime.managed_process(pid).map(|p| (p.pcb, p.vm_group)).ok_or(ESRCH)?;
+        let (base, _) = vm::reserve_none_mapping(runtime, pid, mapped, false)?;
+        if !runtime.can_protect_mapping(pid, base, mapped) {
+            let _ = vm::sys_munmap(runtime, pid, base, mapped);
+            return Err(ENOMEM);
+        }
+        runtime.managed_process_mut(pid).ok_or(ESRCH)?.mmap_waiting = true;
+        runtime.deferred_mmap.jobs.push_back(Job {
+            pid, pcb, group, context, file, identity, size, base, mapped,
+            bytes: mapped.min(size.saturating_sub(offset)), done: 0, offset, prot,
+        });
+        if runtime.deferred_mmap.deadline.is_none() {
+            runtime.deferred_mmap.deadline = Some(runtime.monotonic_ticks.saturating_add(
+                runtime.monotonic_tick_hz.saturating_mul(5)));
+        }
+        if let Err(errno) = arm_clock_timer(runtime) {
+            let job = runtime.deferred_mmap.jobs.pop_back().unwrap();
+            rollback(runtime, &job);
+            return Err(errno);
+        }
+        if runtime.deferred_mmap.ready {
+            if let Err(error) = nanami_runtime::ipc::notification_notify(
+                nanami_runtime::ipc::process_slot_descriptor(WAKE_SLOT))
+            {
+                let job = runtime.deferred_mmap.jobs.pop_back().unwrap();
+                rollback(runtime, &job);
+                return Err(map_request_error(error));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        descriptors::release_file_description(runtime, file);
+        if runtime.deferred_mmap.jobs.is_empty() {
+            runtime.deferred_mmap.deadline = None;
+            let _ = arm_clock_timer(runtime);
+        }
+    }
+    Some(result)
+}
+
+fn alive(runtime: &Runtime, job: &Job) -> bool {
+    runtime.managed_process(job.pid).is_some_and(|p|
+        !p.exited && p.pcb == job.pcb && p.vm_group == job.group && p.mmap_waiting)
+}
+
+fn rollback(runtime: &mut Runtime, job: &Job) {
+    if alive(runtime, job) {
+        let _ = vm::sys_munmap(runtime, job.pid, job.base, job.mapped);
+        runtime.managed_process_mut(job.pid).unwrap().mmap_waiting = false;
+    }
+}
+
+fn finish(runtime: &mut Runtime, job: Job, result: Result<Word, i32>) {
+    // Never dereference a reaped task's MappingTable or resume a reused slot.
+    if alive(runtime, &job) {
+        if result.is_err() {
+            rollback(runtime, &job);
+        } else {
+            runtime.managed_process_mut(job.pid).unwrap().mmap_waiting = false;
+        }
+        let value = result_to_linux_return(result);
+        record_syscall_result(runtime, job.pid, job.context.number, value);
+        trace_syscall_action(runtime, job.pid, job.context, EmulationAction::Return(value));
+        if crate::process::write_personality_syscall_return(
+            job.pcb, job.context, value, crate::state::OsPersonality::Linux).is_err()
+            || a9n_abi::arch::process_control_block::resume(job.pcb).is_err()
+        {
+            let _ = nanami_runtime::request_process_kill(job.pid, 11);
+        }
+    }
+    descriptors::release_file_description(runtime, job.file);
+}
+
+pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceRequest)
+    -> Option<crate::state::ReplyAction>
+{
+    use crate::state::ReplyAction;
+    if !matches!(request.code, HELLO | WORK) {
+        return None;
+    }
+    if request.identifier != runtime.deferred_mmap.worker || request.identifier == 0 {
+        return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0));
+    }
+    if request.code == HELLO {
+        if runtime.deferred_mmap.ready || request.arg0 != crate::common::continuation_worker::WAKE_SLOT {
+            return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+        }
+        let result = nanami_runtime::request_notification_port_copy(
+            request.identifier, request.arg0, WAKE_SLOT, 1).and_then(|()|
+            nanami_runtime::ipc::notification_notify(nanami_runtime::ipc::process_slot_descriptor(WAKE_SLOT)));
+        if result.is_err() {
+            fail_worker(runtime);
+            return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+        }
+        runtime.deferred_mmap.ready = true;
+        return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 0));
+    }
+    if !runtime.deferred_mmap.ready || runtime.deferred_mmap.disabled {
+        return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 1));
+    }
+    if let Some(mut job) = runtime.deferred_mmap.jobs.pop_front() {
+        if !alive(runtime, &job) {
+            descriptors::release_file_description(runtime, job.file);
+        } else {
+            let piece = (job.mapped - job.done).min(PIECE);
+            let result = runtime.with_file_reader(job.file, |r|
+                file_mapping::initialize_piece(r, job.pid, job.base + job.done, piece,
+                    job.file, job.offset + job.done, piece.min(job.bytes.saturating_sub(job.done)), job.prot));
+            match result {
+                Err(errno) => finish(runtime, job, Err(errno)),
+                Ok(()) => {
+                    job.done += piece;
+                    if job.done == job.mapped {
+                        let result = if runtime.protect_mapping(job.pid, job.base, job.mapped, job.prot) {
+                            file_remap::remember_copy(runtime, job.pid, job.identity, job.size,
+                                job.base, job.mapped, job.offset, job.prot);
+                            Ok(job.base)
+                        } else { Err(ENOMEM) };
+                        finish(runtime, job, result);
+                    } else {
+                        // Capacity was reserved before accepting the syscall;
+                        // moving this small job never copies file payloads.
+                        runtime.deferred_mmap.jobs.push_back(job);
+                    }
+                }
+            }
+        }
+    }
+    if runtime.deferred_mmap.jobs.is_empty() {
+        runtime.deferred_mmap.deadline = None;
+        let _ = arm_clock_timer(runtime);
+    }
+    Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK,
+        Word::from(!runtime.deferred_mmap.jobs.is_empty()), 0))
+}
+
+fn fail_worker(runtime: &mut Runtime) {
+    runtime.deferred_mmap.disabled = true;
+    runtime.deferred_mmap.deadline = None;
+    while let Some(job) = runtime.deferred_mmap.jobs.pop_front() {
+        finish(runtime, job, Err(EIO));
+    }
+    let pid = runtime.deferred_mmap.worker;
+    if pid != 0 {
+        let _ = nanami_runtime::request_process_kill(pid, 15);
+        let _ = nanami_runtime::request_process_reap(pid);
+    }
+}
+
+/// An active-job one-shot health check, not an idle polling loop. A crashed
+/// helper must never leave an accepted guest syscall parked indefinitely.
+pub(super) fn watchdog(runtime: &mut Runtime) {
+    if runtime.deferred_mmap.deadline.is_none_or(|d| d > runtime.monotonic_ticks) {
+        return;
+    }
+    match nanami_runtime::request_process_status(runtime.deferred_mmap.worker) {
+        Ok((false, _)) => {
+            runtime.deferred_mmap.deadline = Some(runtime.monotonic_ticks.saturating_add(
+                runtime.monotonic_tick_hz.saturating_mul(5)));
+        }
+        _ => fail_worker(runtime),
+    }
+}

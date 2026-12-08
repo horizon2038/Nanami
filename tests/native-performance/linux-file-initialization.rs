@@ -149,6 +149,30 @@ fn large_uncached_file_initializes_each_destination_page_once() {
         );
     }
 }
+
+#[test]
+fn bounded_pieces_keep_offsets_short_reads_and_zero_suffix_without_deferred_snapshots() {
+    DESTINATION.with(|state| *state.borrow_mut() = Destination::default());
+    let count = 5 * 1024 * 1024 + 17;
+    let mapped = (count + 4095) & !4095;
+    let mut r = Runtime {
+        image_read_capacity: 4 * 1024 * 1024,
+        data: (0..count + 4096).map(|i| (i % 239) as u8).collect(),
+        short_reads: vec![3, 4091, 12001], reads: 0, fail_after: None,
+    };
+    for done in (0..mapped).step_by(2 * 1024 * 1024) {
+        let piece = (mapped - done).min(2 * 1024 * 1024);
+        file_mapping::initialize_piece(&mut r, 1, 0x10000 + done, piece,
+            LinuxFile { posix_fd: 7 }, 4096 + done, piece.min(count - done), 1).unwrap();
+    }
+    DESTINATION.with(|state| {
+        let state = state.borrow();
+        assert!(state.requests.iter().all(|r| r.0 <= 2 * 1024 * 1024));
+        let actual: Vec<_> = state.pages.iter().flat_map(|(_, p)| p.iter().copied()).collect();
+        assert_eq!(&actual[..count], &r.data[4096..4096 + count]);
+        assert!(actual[count..].iter().all(|&byte| byte == 0));
+    });
+}
 #[test]
 fn arbitrary_short_reads_preserve_partial_pages_and_eof_zero_tail() {
     for permissions in [None, Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)] {

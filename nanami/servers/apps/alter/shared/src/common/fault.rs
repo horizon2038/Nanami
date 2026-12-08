@@ -130,6 +130,7 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
         EmulationAction::Return(value) => {
             let mut hardware_context = fault.hardware_context;
             if process.personality == crate::state::OsPersonality::Linux && runtime.signals_pending
+                && !runtime.managed_process(pid).is_some_and(|p| p.mmap_waiting)
             {
                 return signal_return(
                     runtime,

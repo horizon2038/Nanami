@@ -374,6 +374,8 @@ pub struct ManagedProcess {
     pub device_read_len: Word,
     pub device_read_context: LinuxSyscallContext,
     pub sleep_waiting: bool,
+    /// Accepted private mmap; saved registers and pinned FD live in its job.
+    pub mmap_waiting: bool,
     pub sleep_deadline: Word,
     pub sleep_context: LinuxSyscallContext,
     pub readiness_wait: Option<readiness::ReadinessWait>,
@@ -453,6 +455,7 @@ impl ManagedProcess {
         device_read_len: 0,
         device_read_context: LinuxSyscallContext::EMPTY,
         sleep_waiting: false,
+        mmap_waiting: false,
         sleep_deadline: 0,
         sleep_context: LinuxSyscallContext::EMPTY,
         readiness_wait: None,
@@ -520,6 +523,7 @@ impl GraphicsSession {
 }
 
 pub struct Runtime {
+    pub deferred_mmap: crate::personality::linux::deferred_mmap::Controller,
     pub random: super::random::Generator,
     #[cfg(feature = "syscall-scope")]
     pub(crate) syscall_scope: super::scope_controller::Controller,
@@ -616,6 +620,7 @@ impl Runtime {
         terminal_shm_size: Word,
     ) -> Self {
         Self {
+            deferred_mmap: crate::personality::linux::deferred_mmap::Controller::new(),
             read_window: page_window::ReadWindow::new(),
             random: super::random::Generator::new(),
             #[cfg(feature = "syscall-scope")]

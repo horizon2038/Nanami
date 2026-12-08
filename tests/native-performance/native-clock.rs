@@ -12,6 +12,7 @@ enum RequestError {
     Status(Word),
 }
 const TIMER_COUNTER_SOURCE_HPET64: Word = 1;
+const TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS: Word = 2;
 
 struct Fake {
     memory: usize,
@@ -23,6 +24,8 @@ struct Fake {
     maps: usize,
     releases: Vec<Word>,
     map_error: bool,
+    continuous: Result<(Word, Word), RequestError>,
+    continuous_queries: usize,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -44,6 +47,8 @@ impl Default for Fake {
             maps: 0,
             releases: Vec::new(),
             map_error: false,
+            continuous: Ok((0x1000, 10_000_000)),
+            continuous_queries: 0,
         }
     }
 }
@@ -57,6 +62,9 @@ fn timer_service_monotonic_ticks(port: Word) -> Result<(Word, Word), RequestErro
 }
 fn timer_service_counter_source(port: Word, kind: Word) -> Result<(Word, Word), RequestError> {
     assert_ne!(port, 0);
+    if kind == TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS {
+        return FAKE.with_borrow_mut(|f| { f.continuous_queries += 1; f.continuous });
+    }
     assert_eq!(kind, TIMER_COUNTER_SOURCE_HPET64);
     FAKE.with_borrow_mut(|f| {
         f.queries += 1;
@@ -82,6 +90,27 @@ fn request_mapping_release(base: Word, bytes: Word) -> Result<(), RequestError> 
 #[path = "../../nanami/servers/libs/nanami-client/src/timer/counter.rs"]
 mod counter;
 use counter::MonotonicReader;
+
+#[test]
+fn guest_source_requires_matching_explicit_continuity_and_retries_transport_errors() {
+    for reply in [Ok((0x1000, 10_000_000)), Ok((0x2000, 10_000_000)),
+        Ok((0x1000, 10_000_001)), Err(RequestError::Status(2)), Err(RequestError::Transport)] {
+        let page = fixture();
+        FAKE.with_borrow_mut(|f| f.continuous = reply);
+        let mut reader = MonotonicReader::new();
+        assert!(reader.continuous_hpet_source().is_none());
+        reader.sample(7).unwrap();
+        for _ in 0..2 {
+            let source = reader.continuous_hpet_source();
+            if reply == Ok((0x1000, 10_000_000)) {
+                let source = source.unwrap();
+                assert_eq!((source.page, source.offset, source.period_fs),
+                    (page.0.as_ptr() as Word, 0, 10_000_000));
+            } else { assert!(source.is_none()); }
+        }
+        FAKE.with_borrow(|f| assert_eq!(f.continuous_queries, if reply == Err(RequestError::Transport) { 2 } else { 1 }));
+    }
+}
 
 #[repr(align(4096))]
 struct Page([u64; 512]);

@@ -6,7 +6,7 @@ use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 
 #[path = "timer/counter.rs"]
 mod counter;
-pub use counter::MonotonicReader;
+pub use counter::{HpetSource, MonotonicReader};
 
 /// Optional source metadata, never a device/IRQ ownership transfer. Native
 /// clients must explicitly map and validate the source before reading it.

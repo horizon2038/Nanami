@@ -163,7 +163,11 @@ impl PreparedTimer {
     pub fn start(&mut self) -> Result<(), RequestError> {
         let base = self.resource;
         unsafe {
-            write64(base, REG_CONFIGURATION, 0);
+            // Wide readers (including sealed guest aliases) share the raw
+            // hardware epoch. Reconfiguring interrupt ownership must neither
+            // stop a running wide counter nor reset it back to zero.
+            let running = read64(base, REG_CONFIGURATION) & GENERAL_ENABLE;
+            write64(base, REG_CONFIGURATION, if self.clock.wide { running } else { 0 });
             let count = ((read64(base, REG_CAPABILITIES) >> 8) & 0x1f) + 1;
             for index in 0..count as usize {
                 let offset = REG_TIMER0_CONFIGURATION + index * 0x20;
@@ -171,7 +175,9 @@ impl PreparedTimer {
                 write64(base, offset, config);
             }
             write64(base, REG_INTERRUPT_STATUS, (1u64 << count) - 1);
-            write64(base, REG_MAIN_COUNTER, 0);
+            if !self.clock.wide {
+                write64(base, REG_MAIN_COUNTER, 0);
+            }
             self.configuration = read64(base, REG_TIMER0_CONFIGURATION)
                 & !(TIMER_LEVEL
                     | TIMER_INTERRUPT_ENABLE

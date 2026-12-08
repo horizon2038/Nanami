@@ -10,7 +10,8 @@ pub(super) fn run(source: &mut Counter) -> Result<(), RequestError> {
     readonly_device_views_supported()?;
     let pid = get_self_pid()?;
     let mapping = request_readonly_device_view(0, source.mapping, 0)?;
-    let mut view = Counter { mapping, base: mapping + (source.base - source.mapping),
+    let mut view = Counter { physical: source.physical, continuous: source.continuous,
+        mapping, base: mapping + (source.base - source.mapping),
         period_fs: source.period_fs, high: None };
     let before = source.nanoseconds().ok_or(RequestError::Protocol)?;
     let local = view.nanoseconds().ok_or(RequestError::Protocol)?;

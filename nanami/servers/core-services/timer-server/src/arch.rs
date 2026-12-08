@@ -27,7 +27,8 @@ pub fn counter_source(
     kind: nanami_runtime::Word,
 ) -> Option<(nanami_runtime::Word, nanami_runtime::Word)> {
     #[cfg(all(target_arch = "x86_64", feature = "hpet"))]
-    if kind == nanami_client::timer::TIMER_COUNTER_SOURCE_HPET64 {
+    if matches!(kind, nanami_client::timer::TIMER_COUNTER_SOURCE_HPET64
+        | nanami_client::timer::TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS) {
         return timer.counter_source();
     }
     let _ = (timer, kind);

@@ -18,6 +18,10 @@ pub const TIMER_SERVICE_REQUEST_COUNTER_SOURCE: Word = 0x4006;
 /// Its clock is the same absolute nanosecond clock used by timer-service.
 /// Narrow HPET/PIT/unsupported backends decline; clients must retain RPC.
 pub const TIMER_COUNTER_SOURCE_HPET64: Word = 1;
+/// Same raw HPET units, with a wide counter preserved across timer ownership
+/// changes. Native clients may publish readonly guest views only after this
+/// explicit capability query; kind1 alone does not promise a stable epoch.
+pub const TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS: Word = 2;
 
 pub const TIMER_NOTIFICATION_IDENTIFIER_BIT: Word =
     1usize << (core::mem::size_of::<Word>() * 8 - 1);

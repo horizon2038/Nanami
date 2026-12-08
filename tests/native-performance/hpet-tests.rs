@@ -82,6 +82,31 @@ fn optional_counter_source_requires_running_wide_owner() {
 }
 
 #[test]
+fn wide_owner_start_and_replacement_preserve_the_shared_hardware_epoch() {
+    for enabled in [false, true] {
+        let mut mmio = device(true);
+        mmio[0x10 / 8] = usize::from(enabled) as u64;
+        mmio[0xf0 / 8] = 0x1234_5678_9abc;
+        let mut first = hpet::prepare(16).unwrap();
+        first.start().unwrap();
+        assert_eq!(mmio[0xf0 / 8], 0x1234_5678_9abc);
+        assert_eq!(first.now(), 0x1234_5678_9abc * 10);
+        drop(first);
+        assert_ne!(mmio[0x10 / 8] & 1, 0);
+        mmio[0xf0 / 8] += 500;
+        let mut replacement = hpet::prepare(16).unwrap();
+        replacement.start().unwrap();
+        assert_eq!(mmio[0xf0 / 8], 0x1234_5678_9abc + 500);
+        assert_eq!(replacement.now(), (0x1234_5678_9abc + 500) * 10);
+    }
+    let mut mmio = device(false);
+    mmio[0xf0 / 8] = 0x123456;
+    let mut narrow = hpet::prepare(16).unwrap();
+    narrow.start().unwrap();
+    assert_eq!(mmio[0xf0 / 8], 0);
+}
+
+#[test]
 fn message_format_validation_does_not_depend_on_kernel_vector_reservations() {
     let mut mmio = device(true);
     mmio[0x100 / 8] |= 1 << 15;

@@ -19,6 +19,15 @@ pub struct MonotonicReader {
     last: Word,
 }
 
+/// Validated native MMIO backing, not a RAM buffer or a guest address. Only
+/// the typed readonly-device-view API may propagate this page to a guest.
+#[derive(Clone, Copy, Debug)]
+pub struct HpetSource {
+    pub page: Word,
+    pub offset: Word,
+    pub period_fs: u64,
+}
+
 impl MonotonicReader {
     pub const fn new() -> Self {
         Self {
@@ -31,6 +40,34 @@ impl MonotonicReader {
 
     pub fn uses_local_counter(&self) -> bool {
         self.counter.is_some()
+    }
+
+    pub fn continuous_hpet_source(&mut self) -> Option<HpetSource> {
+        let counter = self.counter.as_mut()?;
+        let continuous = match counter.continuous {
+            Some(continuous) => continuous,
+            None => {
+                match timer_service_counter_source(self.provider,
+                    super::TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS) {
+                    Ok((physical, period)) => {
+                        let valid = physical == counter.physical && period as u64 == counter.period_fs;
+                        counter.continuous = Some(valid);
+                        valid
+                    }
+                    Err(RequestError::Status(_)) => {
+                        counter.continuous = Some(false);
+                        false
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        if !continuous { return None; }
+        if unsafe { core::ptr::read_volatile((counter.base + 0x10) as *const u32) } & 1 == 0 {
+            return None;
+        }
+        Some(HpetSource { page: counter.mapping, offset: counter.base - counter.mapping,
+            period_fs: counter.period_fs })
     }
 
     pub fn sample(&mut self, provider: Word) -> Result<(Word, Word), RequestError> {
@@ -89,6 +126,8 @@ impl Default for MonotonicReader {
 }
 
 struct Counter {
+    physical: Word,
+    continuous: Option<bool>,
     mapping: Word,
     base: Word,
     period_fs: u64,
@@ -118,6 +157,8 @@ impl Counter {
             return Err(RequestError::Protocol);
         }
         let mut counter = Self {
+            physical,
+            continuous: None,
             mapping,
             base: mapping + offset,
             period_fs: period as u64,

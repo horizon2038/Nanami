@@ -9,7 +9,9 @@ pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LAR
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => cfg!(feature = "large-readonly-cache"),
 };
-pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 256 * 1024 * 1024 } else { 64 * 1024 * 1024 };
+// The readonly DSO working set plus completed large sources exceeds 256 MiB.
+// This bounds optional retained sources, not guest allocations or mmap sizes.
+pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
 // Retention is not permission to turn a larger mmap into a synchronous fill.
 pub const MAX_MAPPING_BYTES: Word = 64 * 1024 * 1024;
 const SMALL_READONLY_BYTES: Word = 256 * 1024;
@@ -648,9 +650,25 @@ impl ImageCache {
             return self.replacement_mapping(size, readonly_alias, identity)
                 .map(|slot| MappingReplacement { slot, victims: 0 });
         }
+        self.readonly_replacement(size, identity, MAX_MAPPING_BYTES)
+    }
+
+    /// Already populated outside dispatch's synchronous fill path. This does
+    /// not increase the per-dispatch cold-read limit or the retained budget.
+    pub fn completed_mapping_replacement(&self, size: Word, identity: Word) -> Option<MappingReplacement> {
+        if !IMMUTABLE_STORAGE { return None; }
+        self.readonly_replacement(size, identity, MAX_RETAINED_BYTES)
+    }
+
+    /// Admission checks must not promote an entry that the caller has not used.
+    pub fn contains(&self, identity: Word, size: Word) -> bool {
+        self.find_index(identity, size).is_some()
+    }
+
+    fn readonly_replacement(&self, size: Word, identity: Word, limit: Word) -> Option<MappingReplacement> {
         #[cfg(test)]
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups, selections + 1)); });
-        if size == 0 || size > MAX_MAPPING_BYTES { return None; }
+        if size == 0 || size > limit { return None; }
         let capacity = size.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
         let mut retained = self.retained_bytes();
         if retained > MAX_RETAINED_BYTES { return None; }

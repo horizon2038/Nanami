@@ -13,6 +13,9 @@ const SYNCHRONOUS_LIMIT: Word = crate::common::image_cache::MAX_MAPPING_BYTES;
 
 pub struct Controller {
     jobs: VecDeque<Job>,
+    // A failed release may already have recycled the native VA. Remember the
+    // exact owners, never retry them, and never reuse them as cache entries.
+    uncertain_sources: alloc::vec::Vec<(Word, Word)>,
     worker: Word,
     ready: bool,
     disabled: bool,
@@ -21,10 +24,11 @@ pub struct Controller {
 }
 impl Controller {
     pub fn new() -> Self {
-        Self { jobs: VecDeque::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
+        Self { jobs: VecDeque::new(), uncertain_sources: alloc::vec::Vec::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
     }
 }
 struct Job {
+    source: Option<crate::loader::SourceBuilder>,
     views: Option<super::guest_views::BeforeMmap>,
     pid: Word,
     pcb: Word,
@@ -58,21 +62,37 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     if file.kind != LinuxFileKind::Posix || file.resource & LINUX_O_ACCMODE == LINUX_O_WRONLY {
         return None;
     }
-    // CLONE_VM requires a separate multi-task transaction. Do not hold a
-    // Suspend ACK, or permit any peer to observe a partial mapping, here.
-    if runtime.vm_member_indices(pid).filter(|&i| !runtime.managed[i].exited).count() != 1 {
-        return None;
-    }
     let (identity, size, kind, _, _) = runtime.with_file_reader(file, |r|
         r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)).ok()?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
         return None;
     }
+    // Hits use the ordinary immutable alias path without starting a worker or
+    // reading the file again. This probe must not promote the LRU twice.
+    if runtime.image_cache.contains(identity, size) { return None; }
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
+    let source = if offset == 0 && mapped >= size && identity >> 32 != 0
+        && runtime.deferred_mmap.uncertain_sources.is_empty()
+        && size <= crate::common::image_cache::MAX_RETAINED_BYTES
+        && runtime.posix_image_read_buffer_size() != 0
+        && crate::loader::continuation_sources_supported().ok()?
+    {
+        let capacity = size.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
+        Some(crate::loader::SourceBuilder::new(size, capacity, None).ok()?)
+    } else { None };
+    // A private guest-RAM fill reserves a VMA up front, so it remains limited
+    // to one parked VM user. A source fill owns NO guest VMA until completion;
+    // CLONE_VM peers can run, mmap, fork and exec between its pieces safely.
+    if source.is_none()
+        && runtime.vm_member_indices(pid).filter(|&i| !runtime.managed[i].exited).count() != 1 { return None; }
     // try_reserve is an optimization failure, not an application memory limit.
     if runtime.deferred_mmap.jobs.try_reserve(1).is_err() {
         return None;
     }
+    // Reserve a failure-owner slot for every accepted source before its first
+    // RPC. Error cleanup must not allocate when the system is under pressure.
+    if source.is_some() && runtime.deferred_mmap.uncertain_sources
+        .try_reserve(runtime.deferred_mmap.jobs.len().checked_add(1)?).is_err() { return None; }
     if runtime.deferred_mmap.worker == 0 {
         match crate::common::continuation_worker::spawn("alter-linux", HELLO, WORK) {
             Ok(pid) => runtime.deferred_mmap.worker = pid,
@@ -90,15 +110,24 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     };
     let result = (|| {
         let (pcb, group) = runtime.managed_process(pid).map(|p| (p.pcb, p.vm_group)).ok_or(ESRCH)?;
-        let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-        let (base, _) = vm::reserve_none_mapping(runtime, pid, mapped, false)?;
-        if !runtime.can_protect_mapping(pid, base, mapped) {
-            let _ = vm::sys_munmap(runtime, pid, base, mapped);
-            return Err(ENOMEM);
-        }
+        let (views, base) = if source.is_some() { (None, 0) } else {
+            let views = super::guest_views::BeforeMmap::capture(runtime, pid);
+            let (base, _) = vm::reserve_none_mapping(runtime, pid, mapped, false)?;
+            if !runtime.can_protect_mapping(pid, base, mapped) {
+                let _ = vm::sys_munmap(runtime, pid, base, mapped);
+                return Err(ENOMEM);
+            }
+            (views, base)
+        };
         runtime.managed_process_mut(pid).ok_or(ESRCH)?.mmap_waiting = true;
+        #[cfg(target_os = "none")]
+        if option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1")
+            || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
+            nanami_runtime::println!("[loader.continuation] pid={} identity={:#x} size={} source={}",
+                pid, identity, size, source.is_some());
+        }
         runtime.deferred_mmap.jobs.push_back(Job {
-            views, pid, pcb, group, context, file, identity, size, base, mapped,
+            source, views, pid, pcb, group, context, file, identity, size, base, mapped,
             bytes: mapped.min(size.saturating_sub(offset)), done: 0, offset, prot,
         });
         if runtime.deferred_mmap.deadline.is_none() {
@@ -141,8 +170,20 @@ fn alive(runtime: &Runtime, job: &Job) -> bool {
 
 fn rollback(runtime: &mut Runtime, job: &Job) {
     if alive(runtime, job) {
-        let _ = vm::sys_munmap(runtime, job.pid, job.base, job.mapped);
+        if job.base != 0 { let _ = vm::sys_munmap(runtime, job.pid, job.base, job.mapped); }
         runtime.managed_process_mut(job.pid).unwrap().mmap_waiting = false;
+    }
+}
+
+fn release_source(runtime: &mut Runtime, job: &Job) {
+    if let Some(owner) = job.source.as_ref().and_then(|source| source.owner()) {
+        if nanami_runtime::request_mapping_release(owner.0, owner.1).is_err() {
+            runtime.deferred_mmap.uncertain_sources.push(owner);
+            // Stop admitting more source owners after an uncertain release.
+            // Already accepted jobs still drain; ordinary mapping remains live.
+            #[cfg(target_os = "none")]
+            nanami_runtime::println!("[loader] source retirement uncertain va={:#x} bytes={}; not retried, new source fills disabled", owner.0, owner.1);
+        }
     }
 }
 
@@ -170,6 +211,7 @@ fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
             let _ = nanami_runtime::request_process_kill(job.pid, 11);
         }
     }
+    release_source(runtime, &job);
     descriptors::release_file_description(runtime, job.file);
 }
 
@@ -202,7 +244,34 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
     }
     if let Some(mut job) = runtime.deferred_mmap.jobs.pop_front() {
         if !alive(runtime, &job) {
+            release_source(runtime, &job);
             descriptors::release_file_description(runtime, job.file);
+        } else if job.source.is_some() {
+            let result = runtime.with_file_reader(job.file, |r|
+                job.source.as_mut().unwrap().advance(r, job.file.posix_fd, PIECE))
+                .map_err(super::map_load_error);
+            match result {
+                Err(errno) => finish(runtime, job, Err(errno)),
+                Ok(false) => runtime.deferred_mmap.jobs.push_back(job),
+                Ok(true) => {
+                    let result = (|| {
+                        let current = runtime.with_file_reader(job.file, |r|
+                            r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))
+                            .map_err(map_request_error)?;
+                        if current.0 != job.identity || current.1 != job.size
+                            || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
+                        let source = job.source.as_ref().unwrap().completed().map_err(super::map_load_error)?;
+                        let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, &source)?;
+                        // Guest aliases retain independent backing references.
+                        // Retention failure never invalidates the completed mmap.
+                        if crate::loader::retain_completed_source(runtime, job.identity, &source) {
+                            job.source = None;
+                        }
+                        Ok(base)
+                    })();
+                    finish(runtime, job, result);
+                }
+            }
         } else {
             let piece = (job.mapped - job.done).min(PIECE);
             let result = runtime.with_file_reader(job.file, |r|

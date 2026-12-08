@@ -1,5 +1,12 @@
 # Alter/Linux dynamic-loader regression
 
+[Completed large-file sources](../native-performance/completed-file-sources.md)
+records the bounded readonly/RX construction, actual Surf comparison and
+`large-source-peers.c` regression. Build that integer-only fixture with
+`threads-x86_64.S` and `signals-x86_64.S`; it exercises shared-FD reuse and
+concurrent VM mutation during a cold 96-MiB mapping, without adding packages
+to the default image.
+
 [Shared-file protection batching](../native-performance/file-page-protection.md)
 records the normal focused comparison and native sparse-mapping regression.
 [Private-paging trials](../native-performance/alter-private-file-trials.md)

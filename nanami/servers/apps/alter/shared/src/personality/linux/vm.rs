@@ -193,6 +193,29 @@ pub(super) fn sys_file_mmap(
     })
 }
 
+/// Commit a continuation's immutable source against the CURRENT VM layout.
+/// No guest address or read-view generation survives a dispatch boundary.
+pub(super) fn map_completed_source(runtime: &mut Runtime, pid: Word, mapped: Word, prot: Word,
+    identity: Word, source: &crate::loader::CompletedSource,
+) -> Result<Word, i32> {
+    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
+    let base = reserve_none_mapping(runtime, pid, mapped, false)?.0;
+    let result = (|| {
+        if !runtime.can_protect_mapping(pid, base, mapped) { return Err(ENOMEM); }
+        if !super::file_snapshot::map_completed_readonly(runtime, pid, base, mapped, source, prot)?
+            || !runtime.protect_mapping(pid, base, mapped, prot) { return Err(ENOMEM); }
+        super::file_remap::remember(runtime, pid, identity, source.size(), base, mapped, 0);
+        if super::file_snapshot::completed_prefix(source, mapped.min(source.size()), prot).is_some() {
+            runtime.readonly_mapping.set(runtime.vm_group(pid),
+                runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
+        }
+        if let Some(before) = views { before.completed(runtime, pid, base, mapped); }
+        Ok(base)
+    })();
+    if result.is_err() { let _ = sys_munmap(runtime, pid, base, mapped); }
+    result
+}
+
 fn sys_file_mmap_inner(
     runtime: &mut Runtime,
     pid: Word,

@@ -8,6 +8,9 @@ use crate::state::Runtime;
 const PAGE_BYTES: Word = 4096;
 #[path = "loader_stream.rs"]
 mod stream;
+pub(crate) use stream::Builder as SourceBuilder;
+#[cfg(test)]
+pub(crate) use stream::Builder as TestSourceBuilder;
 #[path = "loader_profile.rs"]
 mod profile;
 pub(crate) use profile::stage as profile_stage;
@@ -40,6 +43,52 @@ struct ImmutableSnapshot {
     source_only: bool,
     metadata: Option<ElfMetadata>,
     version_verified: bool,
+}
+
+/// Proof of a fully populated, sealed source. It is not a native CPU mapping.
+/// The builder remains its owner until cache transfer or acknowledged release.
+pub(crate) struct CompletedSource {
+    address: Word,
+    capacity: Word,
+    size: Word,
+    metadata: Option<ElfMetadata>,
+}
+
+impl CompletedSource {
+    pub(crate) fn address(&self) -> Word { self.address }
+    pub(crate) fn size(&self) -> Word { self.size }
+    pub(crate) fn prefix(&self, bytes: Word) -> Option<Word> {
+        super::image_cache::deferred_elf_prefix(self.metadata.as_ref()?, bytes)
+    }
+}
+
+pub(crate) fn continuation_sources_supported() -> Result<bool, LoadError> {
+    if option_env!("NANAMI_ASYNC_FILE_SOURCES") == Some("0")
+        || !cfg!(target_arch = "x86_64") || !super::image_cache::IMMUTABLE_STORAGE
+        || !super::image_cache::UNMAPPED_SOURCES { return Ok(false); }
+    stream::supported()
+}
+
+/// Optional ownership transfer, after the caller rechecked its pinned file's
+/// content identity. Never evict a slot while a source is being constructed.
+pub(crate) fn retain_completed_source(runtime: &mut Runtime, identity: Word, source: &CompletedSource) -> bool {
+    if identity >> 32 == 0 || runtime.image_cache.contains(identity, source.size) { return false; }
+    let Some(plan) = runtime.image_cache.completed_mapping_replacement(source.size, identity) else { return false; };
+    let mut victims = plan.victims;
+    while victims != 0 {
+        let index = victims.trailing_zeros() as usize;
+        victims &= victims - 1;
+        if retire_cached_image(runtime, index).is_err() { return false; }
+    }
+    runtime.image_cache.insert(plan.slot, identity, source.address, source.size, source.capacity, source.metadata);
+    runtime.image_cache.mark_source_only(plan.slot);
+    #[cfg(target_os = "none")]
+    if option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1")
+        || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
+        nanami_runtime::println!("[loader.cache] reason=completed identity={:#x} size={} retained={}",
+            identity, source.size, runtime.image_cache.retained_bytes());
+    }
+    true
 }
 
 /// mmap uses a fresh identity from its own FD. Writable cold mappings fill

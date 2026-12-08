@@ -57,13 +57,38 @@ pub(super) fn map_readonly(
     if backed > mapped || !runtime.image_cache.immutable_range(source, backed) {
         return Ok(false);
     }
+    let prefix = deferred_prefix(runtime, source, bytes, prot);
+    map_validated_readonly(runtime, pid, base, mapped, source, bytes, backed, prot, final_permissions, prefix)
+}
+
+/// The proof can only be made by the sealed-source builder. No cache entry
+/// needs to be visible (or pinned against eviction) while the fill is pending.
+pub(super) fn map_completed_readonly(runtime: &mut Runtime, pid: Word, base: Word, mapped: Word,
+    source: &crate::loader::CompletedSource, prot: Word,
+) -> Result<bool, i32> {
+    let bytes = source.size().min(mapped);
+    if !cfg!(target_arch = "x86_64") || !matches!(prot, 1 | 5) || bytes == 0
+        || (source.address() | mapped) & (LINUX_PAGE_SIZE - 1) != 0 { return Err(EINVAL); }
+    let backed = bytes.checked_add(LINUX_PAGE_SIZE - 1).ok_or(EINVAL)? & !(LINUX_PAGE_SIZE - 1);
+    let prefix = completed_prefix(source, bytes, prot);
+    map_validated_readonly(runtime, pid, base, mapped, source.address(), bytes, backed, prot, true, prefix)
+}
+
+pub(super) fn completed_prefix(source: &crate::loader::CompletedSource, bytes: Word, prot: Word) -> Option<Word> {
+    if !DEFERRED || prot != 1 { return None; }
+    source.prefix(bytes)
+}
+
+fn map_validated_readonly(runtime: &mut Runtime, pid: Word, base: Word, mapped: Word,
+    source: Word, bytes: Word, backed: Word, prot: Word, final_permissions: bool, prefix: Option<Word>,
+) -> Result<bool, i32> {
     if base & (LINUX_PAGE_SIZE - 1) != 0 || base.checked_add(mapped).is_none() {
         return Err(EINVAL);
     }
     private_memory::mark_readonly_shared(runtime, pid);
     // From here, errors may leave published aliases. The mmap caller owns
     // whole-range cleanup; never retry with a copy constructor.
-    if let Some(prefix) = deferred_prefix(runtime, source, bytes, prot) {
+    if let Some(prefix) = prefix {
         nanami_runtime::request_process_map_private_snapshot_prefix(pid, base, backed, source, prefix)
             .map_err(map_request_error)?;
         #[cfg(target_os = "none")]

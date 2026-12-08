@@ -1,5 +1,9 @@
 # Chunked immutable-source construction
 
+The under-limit synchronous integration below remains opt-in. A later
+[bounded large-file continuation](completed-file-sources.md) reuses this
+negotiated constructor by default without increasing the synchronous fill limit.
+
 Large readonly cache fills previously allocated and zeroed a native RW object,
 copied successive positioned-read windows in Alter, then changed every leaf to
 readonly. The new path copies each window once into an opaque source owned by

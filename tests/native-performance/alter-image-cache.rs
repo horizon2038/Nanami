@@ -259,7 +259,12 @@ pub fn request_memory_source_begin(bytes: Word, source: Word, copied: Word) -> R
         backend.allocations.push((allocation, false));
         backend.source_progress.push((address, bytes, copied));
         backend.source_creates += 1;
-        Ok(address)
+        if backend.poison_source {
+            let opaque = 0x5000_0000_0000 + backend.source_creates * 0x1000_0000;
+            backend.source_addresses.push((opaque, address));
+            backend.source_progress.last_mut().unwrap().0 = opaque;
+            Ok(opaque)
+        } else { Ok(address) }
     })
 }
 
@@ -267,12 +272,14 @@ pub fn request_memory_source_append(address: Word, offset: Word, source: Word, b
     BACKEND.with_borrow_mut(|backend| {
         backend.source_append_attempts += 1;
         if backend.fail_source_append { return Err(RequestError::Transport); }
+        let actual = backend.source_addresses.iter().find(|&&(opaque, _)| opaque == address)
+            .map_or(address, |&(_, actual)| actual);
         let progress = backend.source_progress.iter_mut().find(|entry| entry.0 == address).unwrap();
         assert_eq!(offset, progress.2);
         assert!(offset + bytes <= progress.1);
         progress.2 += bytes;
         let size = progress.1;
-        let (allocation, released) = backend.allocations.iter_mut().find(|(allocation, _)| allocation.as_ptr() as Word == address).unwrap();
+        let (allocation, released) = backend.allocations.iter_mut().find(|(allocation, _)| allocation.as_ptr() as Word == actual).unwrap();
         assert!(!*released);
         allocation[offset..offset + bytes].copy_from_slice(unsafe { core::slice::from_raw_parts(source as *const u8, bytes) });
         if offset + bytes == size { allocation[size..].fill(0); }
@@ -489,6 +496,173 @@ fn elf_prefix_validates_complete_file_bounds_without_reading_an_absent_payload()
     assert!(elf::parse_elf64_image_prefix(prefix, bytes.len() - 1).is_err());
     assert!(elf::parse_elf64_image_prefix(prefix, prefix.len() - 1).is_err());
     assert!(elf::parse_elf64_image_prefix(&prefix[..100], bytes.len()).is_err());
+}
+
+#[test]
+fn bounded_source_pieces_own_every_byte_before_the_read_window_is_reused() {
+    for opaque in [false, true] {
+      for short in [None, Some(17), Some(4093), Some(8193)] {
+        let size: usize = 4 * 4096 + 19;
+        let capacity = size.next_multiple_of(4096);
+        let mut window = vec![0; 8192];
+        let mut runtime = fixture(&mut window);
+        let expected: Vec<_> = (0..size).map(|offset| (offset % 239) as u8).collect();
+        BACKEND.with_borrow_mut(|backend| {
+            backend.bytes = expected.clone(); backend.short_read = short; backend.poison_source = opaque;
+        });
+        let mut builder = loader::TestSourceBuilder::new(size, capacity, None).ok().unwrap();
+        assert_eq!(builder.owner(), None);
+        for step in 1..=5 {
+            let done = builder.advance(&mut runtime, 7, 4096).ok().unwrap();
+            let copied = (step * 4096).min(size);
+            assert_eq!(builder.copied(), copied);
+            assert_eq!(done, copied == size);
+            assert_eq!(runtime.image_cache.retained_bytes(), 0);
+            window.fill(0xee);
+            BACKEND.with_borrow(|backend| {
+                assert_eq!(backend.source_creates, 1);
+                assert_eq!(backend.source_progress[0].2, copied);
+                let allocation = &backend.allocations[0].0;
+                assert_eq!(&allocation[..copied], &expected[..copied]);
+                let tail = if done { 0 } else { 0xa5 };
+                assert!(allocation[copied..].iter().all(|&byte| byte == tail));
+            });
+        }
+        let reads = BACKEND.with_borrow(|backend| backend.reads);
+        assert_eq!(builder.advance(&mut runtime, 7, 1).ok(), Some(true));
+        BACKEND.with_borrow(|backend| assert_eq!(backend.reads, reads));
+        let (address, bytes) = builder.owner().unwrap();
+        assert_eq!(bytes, capacity);
+        request_mapping_release(address, bytes).unwrap();
+      }
+    }
+}
+
+#[test]
+fn bounded_source_failure_retains_the_exact_owner_and_never_replays_an_append() {
+    let size = 4 * 4096 + 17;
+    let mut window = vec![0; 4096];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|backend| { backend.bytes = elf_bytes(size); backend.poison_source = true; });
+    let mut builder = loader::TestSourceBuilder::new(size, size.next_multiple_of(4096), None).ok().unwrap();
+    assert_eq!(builder.advance(&mut runtime, 7, 4096).ok(), Some(false));
+    let owner = builder.owner().unwrap();
+    BACKEND.with_borrow_mut(|backend| backend.fail_source_append = true);
+    assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+    assert_eq!(builder.owner(), Some(owner));
+    assert_eq!(builder.copied(), 4096);
+    let reads = BACKEND.with_borrow(|backend| backend.reads);
+    BACKEND.with_borrow_mut(|backend| backend.fail_source_append = false);
+    assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.reads, reads);
+        assert_eq!(backend.source_append_attempts, 1);
+        assert_eq!(backend.source_progress[0].2, 4096);
+    });
+    assert_eq!(runtime.image_cache.retained_bytes(), 0);
+    request_mapping_release(owner.0, owner.1).unwrap();
+}
+
+#[test]
+fn bounded_source_rejects_invalid_pieces_before_io_and_keeps_begin_failure_terminal() {
+    assert!(loader::TestSourceBuilder::new(0, 0, None).is_err());
+    assert!(loader::TestSourceBuilder::new(17, 17, None).is_err());
+    assert!(loader::TestSourceBuilder::new(usize::MAX, 4096, None).is_err());
+    for budget in [0, 4097] {
+        let mut window = vec![0; 4096];
+        let mut runtime = fixture(&mut window);
+        let mut builder = loader::TestSourceBuilder::new(8193, 12288, None).ok().unwrap();
+        assert!(builder.advance(&mut runtime, 7, budget).is_err());
+        assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+        assert_eq!(builder.owner(), None);
+        BACKEND.with_borrow(|backend| assert_eq!(backend.reads, 0));
+    }
+    let mut window = vec![0; 4096];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|backend| backend.fail_create = true);
+    let mut builder = loader::TestSourceBuilder::new(8193, 12288, None).ok().unwrap();
+    assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+    let reads = BACKEND.with_borrow(|backend| backend.reads);
+    BACKEND.with_borrow_mut(|backend| backend.fail_create = false);
+    assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+    assert_eq!(builder.owner(), None);
+    BACKEND.with_borrow(|backend| { assert_eq!(backend.reads, reads); assert_eq!(backend.source_creates, 0); });
+}
+
+#[test]
+fn bounded_source_eof_keeps_only_acknowledged_bytes_and_does_not_publish_a_cache_hit() {
+    for available in [17, 4096 + 17] {
+        let mut window = vec![0; 4096];
+        let mut runtime = fixture(&mut window);
+        BACKEND.with_borrow_mut(|backend| backend.bytes = vec![0x39; available]);
+        let mut builder = loader::TestSourceBuilder::new(8193, 12288, None).ok().unwrap();
+        assert!(builder.advance(&mut runtime, 7, 8193).is_err());
+        assert_eq!(builder.copied(), available & !4095);
+        assert_eq!(builder.owner().is_some(), available >= 4096);
+        assert_eq!(runtime.image_cache.retained_bytes(), 0);
+        let reads = BACKEND.with_borrow(|backend| backend.reads);
+        assert!(builder.advance(&mut runtime, 7, 4096).is_err());
+        BACKEND.with_borrow(|backend| assert_eq!(backend.reads, reads));
+        if let Some((address, bytes)) = builder.owner() { request_mapping_release(address, bytes).unwrap(); }
+    }
+}
+
+#[test]
+fn bounded_large_source_advances_without_a_synchronous_whole_file_read_or_early_cache_entry() {
+    let size = 96 * 1024 * 1024 + 17;
+    let mut window = vec![0; 64 * 1024];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|backend| { backend.bytes = elf_bytes(size); backend.poison_source = true; });
+    let mut builder = loader::TestSourceBuilder::new(size, size.next_multiple_of(4096), None).ok().unwrap();
+    let mut previous = 0;
+    let mut pieces = 0;
+    loop {
+        let done = builder.advance(&mut runtime, 7, 2 * 1024 * 1024).ok().unwrap();
+        let copied = builder.copied();
+        assert!(copied > previous && copied - previous <= 2 * 1024 * 1024);
+        assert_eq!(runtime.image_cache.retained_bytes(), 0);
+        previous = copied;
+        pieces += 1;
+        if done { break; }
+    }
+    assert_eq!(pieces, 49);
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.source_creates, 1);
+        assert_eq!(&backend.allocations[0].0[..size], &backend.bytes);
+        assert!(backend.allocations[0].0[size..].iter().all(|&byte| byte == 0));
+        assert!(backend.read_ranges.iter().all(|&(_, bytes, _)| bytes <= 64 * 1024));
+    });
+    let owner = builder.owner().unwrap();
+    request_mapping_release(owner.0, owner.1).unwrap();
+}
+
+#[test]
+fn completed_source_reuse_avoids_a_second_large_read_without_relaxing_synchronous_admission() {
+    if !image_cache::IMMUTABLE_STORAGE || image_cache::MAX_RETAINED_BYTES <= image_cache::MAX_MAPPING_BYTES { return; }
+    let size = image_cache::MAX_MAPPING_BYTES + 17;
+    let identity = 1 << 32 | 7;
+    let mut window = vec![0; 64 * 1024];
+    let mut runtime = fixture(&mut window);
+    BACKEND.with_borrow_mut(|b| { b.bytes = elf_bytes(size); b.poison_source = true; });
+    assert!(runtime.image_cache.mapping_replacement(size, true, identity).is_none());
+    let mut builder = loader::TestSourceBuilder::new(size, size.next_multiple_of(4096), None).ok().unwrap();
+    assert!(builder.completed().is_err());
+    while !builder.advance(&mut runtime, 7, 2 * 1024 * 1024).ok().unwrap() {
+        assert!(builder.completed().is_err());
+        assert!(!runtime.image_cache.contains(identity, size));
+    }
+    let source = builder.completed().ok().unwrap();
+    assert!(loader::retain_completed_source(&mut runtime, identity, &source));
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    let address = loader::readonly_file_mapping_source(&mut runtime, 7, identity, size, 4096, 8192).ok().unwrap();
+    assert_eq!(address, Some(source.address() + 4096));
+    BACKEND.with_borrow(|b| assert_eq!(b.reads, reads));
+    assert!(!loader::retain_completed_source(&mut runtime, identity, &source));
+    assert_eq!(runtime.image_cache.retained_bytes(), size.next_multiple_of(4096));
+    let entry = *runtime.image_cache.get(identity, size).unwrap();
+    assert!(entry.source_only);
+    assert!(runtime.image_cache.retained_bytes() <= image_cache::MAX_RETAINED_BYTES);
+    request_mapping_release(entry.address, entry.capacity).unwrap();
 }
 
 #[test]
@@ -899,12 +1073,25 @@ fn generation_victims_keep_empty_capacity_protected_main_and_lru_within_the_grou
 #[test]
 fn generation_preference_never_overrides_rounded_byte_budget() {
     let mut cache = image_cache::ImageCache::new();
-    for index in 0..image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES {
+    fill_small_owner_budget(&mut cache);
+    assert_eq!(cache.replacement_mapping(3514168, true, 2 << 32 | 7), None);
+    assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES);
+}
+
+// Exhaust bytes AND respect the finite owner table. Any extra budget is held
+// by an unretirable source, never by invented out-of-bounds owner indices.
+fn fill_small_owner_budget(cache: &mut image_cache::ImageCache) {
+    let owners = (image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES)
+        .min(image_cache::ENTRIES - 1);
+    for index in 0..owners {
         cache.insert(index, 1 << 32 | (index + 7), 0x1000000 + index * 0x200000,
             image_cache::MAX_IMAGE_BYTES, image_cache::MAX_IMAGE_BYTES, None);
     }
-    assert_eq!(cache.replacement_mapping(3514168, true, 2 << 32 | 7), None);
-    assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES);
+    let extra = image_cache::MAX_RETAINED_BYTES - owners * image_cache::MAX_IMAGE_BYTES;
+    if extra != 0 {
+        cache.insert(owners, 1 << 32 | 999, 0x500000000000, extra, extra, None);
+        cache.quarantine_retirement(owners);
+    }
 }
 
 #[test]
@@ -1117,7 +1304,7 @@ fn large_library_churn_cannot_expand_the_original_snapshot_byte_budget() {
         let expected_allocations = if image_cache::IMMUTABLE_STORAGE {
             image_cache::ENTRIES + 5
         } else {
-            image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES
+            (image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES).min(image_cache::ENTRIES)
         };
         assert_eq!(b.allocations.len(), expected_allocations);
         assert_eq!(
@@ -1125,7 +1312,7 @@ fn large_library_churn_cannot_expand_the_original_snapshot_byte_budget() {
                 .iter()
                 .filter(|(_, released)| !released)
                 .count(),
-            image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES
+            (image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES).min(image_cache::ENTRIES)
         );
         assert!(b.peak_live_bytes <= image_cache::MAX_RETAINED_BYTES);
     });
@@ -1141,12 +1328,10 @@ fn interpreter_falls_back_instead_of_overwriting_the_only_fitting_main_buffer() 
         b.bytes[8000] = 0x5a;
     });
     let main = load(&mut r);
-    // At a 256-MiB budget, all 128 ordinary 2-MiB owners could be exchanged.
-    // A quarantined large owner holds some of the budget but cannot retire;
-    // every remaining cold owner must still be smaller than the interpreter.
-    let quarantined = if image_cache::MAX_RETAINED_BYTES > image_cache::MAX_MAPPING_BYTES {
-        image_cache::MAX_MAPPING_BYTES
-    } else { 0 };
+    // Hold excess budget in an unretirable owner so every eligible cold
+    // owner is STRICTLY smaller than the interpreter, at every cache budget.
+    let quarantined = image_cache::MAX_RETAINED_BYTES.saturating_sub(image_cache::MAX_IMAGE_BYTES
+        + (image_cache::ENTRIES - 2) * (image_cache::MAX_IMAGE_BYTES - 4096));
     let cold = image_cache::ENTRIES - 1 - usize::from(quarantined != 0);
     let remaining_pages = (image_cache::MAX_RETAINED_BYTES - image_cache::MAX_IMAGE_BYTES - quarantined) / 4096;
     for index in 1..=cold {
@@ -1630,10 +1815,7 @@ fn readonly_mapping_admission_never_exceeds_the_configured_total_budget() {
         .unwrap_or_else(|_| panic!("budget rejection failed")), None);
     BACKEND.with(|b| { let b = b.borrow(); assert_eq!(b.reads, 0); assert!(b.allocations.is_empty()); });
     let mut cache = image_cache::ImageCache::new();
-    for index in 0..image_cache::MAX_RETAINED_BYTES / image_cache::MAX_IMAGE_BYTES {
-        cache.insert(index, ((index + 1) << 32) | 7, 0x10000 + index * 0x200000,
-            image_cache::MAX_IMAGE_BYTES, image_cache::MAX_IMAGE_BYTES, None);
-    }
+    fill_small_owner_budget(&mut cache);
     assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES);
     assert_eq!(cache.replacement_mapping(3514168, true, 0), None);
     assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES);

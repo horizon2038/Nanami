@@ -15,6 +15,14 @@ mod elf;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/image_cache.rs"]
 pub(crate) mod image_cache;
 mod common { pub(crate) use super::image_cache; }
+mod loader {
+    pub struct CompletedSource { pub address: usize, pub size: usize, pub prefix: Option<usize> }
+    impl CompletedSource {
+        pub fn address(&self) -> usize { self.address }
+        pub fn size(&self) -> usize { self.size }
+        pub fn prefix(&self, _: usize) -> Option<usize> { self.prefix }
+    }
+}
 struct Runtime { image_cache: image_cache::ImageCache, shared: bool, data: Vec<u8>, reads: usize, read_limit: usize }
 impl Runtime {
     fn posix_image_read_buffer_size(&self) -> usize { 8*1024*1024 }
@@ -114,6 +122,25 @@ fn no_zero_suffix_needs_only_the_alias_request() {
     let mut runtime = fixture();
     assert_eq!(file_snapshot::map_readonly(&mut runtime, 2, 0x2000000, 4096, 0x1001000, 4096, 1, true), Ok(true));
     CALLS.with(|calls| assert_eq!(calls.borrow().len(), 1));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn owned_completed_source_aliases_without_publishing_a_cache_entry_or_writable_alias() {
+    for prot in [1, 5] {
+        let mut r = fixture();
+        let source = loader::CompletedSource { address: 0x500000000000, size: 4096 + 17, prefix: Some(4096) };
+        assert!(!r.image_cache.immutable_range(source.address, 8192));
+        assert_eq!(file_snapshot::map_completed_readonly(&mut r, 2, 0x2000000, 12288, &source, prot), Ok(true));
+        CALLS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].source, source.address);
+            assert_eq!(calls[0].bytes, 8192);
+            assert_eq!(calls[0].kind, if prot == 1 { 4 } else { 0 });
+            assert_eq!(calls[0].prot, prot);
+            assert_eq!(calls[1], Call { kind: 1, base: 0x2002000, bytes: 4096, source: 0, initialized: 0, prot });
+        });
+    }
 }
 #[test]
 fn unsupported_rights_unaligned_sources_and_outside_ranges_decline_before_publication() {

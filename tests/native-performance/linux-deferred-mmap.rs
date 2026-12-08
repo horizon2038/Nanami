@@ -31,6 +31,9 @@ struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
 struct LinuxSyscallContext { args: [Word; 6], number: Word }
 #[derive(Default)]
 struct Effects {
+    source_enabled: bool, source_steps: Vec<(Word, Word)>, source_owners: Vec<Word>,
+    source_releases: Vec<(Word, Word)>, source_retained: Vec<Word>, source_maps: Vec<Word>,
+    reservations: Vec<Word>, fail_source: bool, fail_release: bool, fail_map: bool, retain_source: bool,
     rebased: Vec<Word>,
     clock_requests: usize,
     pieces: Vec<(Word, Word, Word, Word, Word)>,
@@ -40,18 +43,20 @@ struct Effects {
 }
 thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
-struct Reader { size: Word }
+struct Reader { size: Word, identity: Word }
 impl Reader {
     fn fstat(&self, _: Word, _: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
-        Ok((72, self.size, 1, 0, 0))
+        Ok((self.identity, self.size, 1, 0, 0))
     }
 }
 struct Runtime {
     deferred_mmap: deferred_mmap::Controller,
     managed: Vec<Process>, file_reader: Reader, posix_port: Word,
     monotonic_ticks: Word, monotonic_tick_hz: Word, protected: bool,
+    image_cache: image_cache::ImageCache,
 }
 impl Runtime {
+    fn posix_image_read_buffer_size(&self) -> Word { 64 * 1024 }
     fn linux_file(&self, _: Word, _: Word) -> Option<LinuxFile> {
         Some(LinuxFile { kind: LinuxFileKind::Posix, resource: 0, posix_fd: 10 })
     }
@@ -85,10 +90,67 @@ mod descriptors {
 }
 mod vm {
     use super::*;
-    pub fn reserve_none_mapping(_: &mut Runtime, pid: Word, size: Word, _: bool) -> Result<(Word, Word), i32> { Ok((pid * 0x100000000, size)) }
+    pub fn reserve_none_mapping(_: &mut Runtime, pid: Word, size: Word, _: bool) -> Result<(Word, Word), i32> {
+        EFFECTS.with_borrow_mut(|e| e.reservations.push(pid));
+        Ok((pid * 0x100000000, size))
+    }
+    pub fn map_completed_source(r: &mut Runtime, pid: Word, _: Word, _: Word, _: Word,
+        source: &loader::CompletedSource) -> Result<Word, i32> {
+        EFFECTS.with_borrow_mut(|e| {
+            assert_eq!(source.copied, source.size);
+            e.source_maps.push(pid);
+            if e.fail_map { return Err(EIO); }
+            r.protected = true;
+            Ok(pid * 0x100000000)
+        })
+    }
     pub fn sys_munmap(_: &mut Runtime, pid: Word, _: Word, _: Word) -> Result<Word, i32> {
         EFFECTS.with_borrow_mut(|e| e.released.push(pid)); Ok(0)
     }
+}
+// Explicit effects at the same sealed-source boundary. The production builder
+// byte/short-read/opaque-owner behavior is covered by alter-image-cache.rs.
+mod loader {
+    use super::*;
+    pub struct SourceBuilder { owner: Word, size: Word, capacity: Word, copied: Word }
+    pub struct CompletedSource { pub size: Word, pub copied: Word, owner: Word }
+    pub fn continuation_sources_supported() -> Result<bool, ()> { Ok(EFFECTS.with_borrow(|e| e.source_enabled)) }
+    impl SourceBuilder {
+        pub fn new(size: Word, capacity: Word, _: Option<usize>) -> Result<Self, ()> {
+            Ok(Self { owner: 0, size, capacity, copied: 0 })
+        }
+        pub fn owner(&self) -> Option<(Word, Word)> { (self.owner != 0).then_some((self.owner, self.capacity)) }
+        pub fn advance(&mut self, _: &mut Runtime, fd: Word, budget: Word) -> Result<bool, ()> {
+            assert_eq!(fd, 11);
+            EFFECTS.with_borrow_mut(|e| {
+                if self.owner == 0 {
+                    self.owner = 0x500000000000 + e.source_owners.len() * 0x10000000;
+                    e.source_owners.push(self.owner);
+                }
+                e.source_steps.push((fd, budget));
+                if e.fail_source { return Err(()); }
+                self.copied += budget.min(self.size - self.copied);
+                Ok(self.copied == self.size)
+            })
+        }
+        pub fn completed(&self) -> Result<CompletedSource, ()> {
+            assert_eq!(self.copied, self.size);
+            Ok(CompletedSource { size: self.size, copied: self.copied, owner: self.owner })
+        }
+    }
+    pub fn retain_completed_source(_: &mut Runtime, _: Word, source: &CompletedSource) -> bool {
+        EFFECTS.with_borrow_mut(|e| {
+            if e.retain_source { e.source_retained.push(source.owner); }
+            e.retain_source
+        })
+    }
+}
+fn map_load_error(_: ()) -> i32 { EIO }
+fn request_mapping_release(address: Word, bytes: Word) -> Result<(), ()> {
+    EFFECTS.with_borrow_mut(|e| {
+        e.source_releases.push((address, bytes));
+        if e.fail_release { Err(()) } else { Ok(()) }
+    })
 }
 mod file_mapping {
     use super::*;
@@ -156,7 +218,8 @@ fn setup() -> Runtime {
     EFFECTS.with_borrow_mut(|e| *e = Effects::default());
     Runtime { deferred_mmap: deferred_mmap::Controller::new(),
         managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
-        file_reader: Reader { size: SIZE }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000, protected: false }
+        file_reader: Reader { size: SIZE, identity: 72 }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000,
+        protected: false, image_cache: image_cache::ImageCache::new() }
 }
 fn start(r: &mut Runtime, pid: Word) -> Option<Result<(), i32>> {
     deferred_mmap::start(r, pid, LinuxSyscallContext { number: 9, args: [0, SIZE, 1, 2, 10, 0] })
@@ -338,4 +401,125 @@ fn worker_health_has_no_idle_clock_rpc_and_reuses_the_start_timestamp() {
     EFFECTS.with_borrow(|e| assert_eq!(e.clock_requests, 1));
     deferred_mmap::advance_health(&mut r);
     EFFECTS.with_borrow(|e| assert_eq!(e.clock_requests, 2));
+}
+
+fn source_setup() -> Runtime {
+    let mut runtime = setup();
+    runtime.file_reader.identity = 1 << 32 | 72;
+    EFFECTS.with_borrow_mut(|e| e.source_enabled = true);
+    runtime
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn source_fill_parks_only_the_caller_and_does_not_reserve_guest_ram_between_dispatches() {
+    let mut r = source_setup();
+    r.managed.push(Process { pid: 2, pcb: 102, vm_group: 1, mmap_waiting: false, exited: false });
+    assert_eq!(start(&mut r, 1), Some(Ok(())));
+    hello(&mut r);
+    for _ in 0..48 { work(&mut r); }
+    assert!(r.managed[0].mmap_waiting && !r.managed[1].mmap_waiting);
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_steps.len(), 48);
+        assert!(e.reservations.is_empty() && e.pieces.is_empty() && e.source_maps.is_empty());
+        assert!(e.resumed.is_empty() && e.source_retained.is_empty() && e.source_releases.is_empty());
+    });
+    work(&mut r);
+    work(&mut r);
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_steps.len(), 49);
+        assert_eq!(e.source_maps, [1]);
+        assert_eq!(e.returned, [0x100000000]);
+        assert_eq!(e.resumed, [101]);
+        assert_eq!(e.closed, [11]);
+        assert_eq!(e.source_releases, [(0x500000000000, SIZE.next_multiple_of(4096))]);
+        assert!(e.rebased.is_empty()); // final VM commit, not a stale saved view
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn source_completion_transfers_ownership_only_after_map_success() {
+    for fail in [false, true] {
+        let mut r = source_setup();
+        EFFECTS.with_borrow_mut(|e| { e.retain_source = true; e.fail_map = fail; });
+        start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+        for _ in 0..49 { work(&mut r); }
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.source_retained.len(), usize::from(!fail));
+            assert_eq!(e.source_releases.len(), usize::from(fail));
+            assert_eq!(e.closed, [11]); assert_eq!(e.resumed, [101]);
+            assert!(e.released.is_empty()); // never munmap address 0
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn changed_file_version_or_size_never_publishes_completed_source() {
+    for version in [false, true] {
+        let mut r = source_setup();
+        EFFECTS.with_borrow_mut(|e| e.retain_source = true);
+        start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+        for _ in 0..48 { work(&mut r); }
+        if version { r.file_reader.identity += 1 << 32; } else { r.file_reader.size -= 1; }
+        work(&mut r);
+        EFFECTS.with_borrow(|e| {
+            assert!(e.source_maps.is_empty() && e.source_retained.is_empty() && e.released.is_empty());
+            assert_eq!(e.source_releases.len(), 1);
+            assert_eq!(e.returned, [-5]); assert_eq!(e.closed, [11]);
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn source_cancellation_and_worker_failure_release_exact_owner_without_touching_reused_vm() {
+    for reason in 0..4 {
+        let mut r = source_setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r); work(&mut r);
+        match reason {
+            0 => r.managed[0].pcb = 999,
+            1 => r.managed[0].vm_group = 999,
+            2 => r.managed[0].exited = true,
+            _ => {
+                r.monotonic_ticks = 5010;
+                EFFECTS.with_borrow_mut(|e| e.worker_dead = true);
+                for _ in 0..64 { deferred_mmap::advance_health(&mut r); }
+            }
+        }
+        work(&mut r); work(&mut r);
+        EFFECTS.with_borrow(|e| {
+            assert!(e.source_maps.is_empty() && e.source_retained.is_empty() && e.released.is_empty());
+            assert_eq!(e.source_steps.len(), 1); assert_eq!(e.source_releases.len(), 1); assert_eq!(e.closed, [11]);
+            if reason != 3 { assert!(e.resumed.is_empty()); }
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn uncertain_source_release_is_owned_but_never_retried_or_reused() {
+    let mut r = source_setup(); start(&mut r, 1).unwrap().unwrap(); hello(&mut r);
+    EFFECTS.with_borrow_mut(|e| { e.fail_source = true; e.fail_release = true; });
+    work(&mut r);
+    for _ in 0..3 { work(&mut r); }
+    EFFECTS.with_borrow_mut(|e| { assert_eq!(e.source_releases.len(), 1); e.fail_source = false; e.fail_release = false; });
+    start(&mut r, 1).unwrap().unwrap();
+    for _ in 0..49 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_releases.len(), 1);
+        assert_eq!(e.source_owners.len(), 1);
+        assert!(e.source_maps.is_empty());
+        assert_eq!(e.pieces.len(), 49); // safe fallback, not new uncertain owners
+        assert_eq!(e.resumed, [101, 101]);
+    });
+}
+
+#[test]
+fn warm_large_source_does_not_start_or_pin_a_continuation() {
+    let mut r = source_setup();
+    r.image_cache.insert(0, r.file_reader.identity, 0x500000000000, SIZE, SIZE.next_multiple_of(4096), None);
+    assert_eq!(start(&mut r, 1), None);
+    EFFECTS.with_borrow(|e| assert!(e.closed.is_empty() && e.reservations.is_empty() && e.source_steps.is_empty()));
+    assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
 }

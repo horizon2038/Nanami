@@ -1,5 +1,9 @@
 # Retain the expensive readonly working set
 
+These are historical 256-MiB measurements. The later completed-source path and
+its separately measured 512-MiB retention policy are recorded in
+[completed-file-sources.md](completed-file-sources.md).
+
 The measurements below belong to the exact recorded binaries. A follow-up
 found that continuation admission still referred to the retention budget:
 64–256-MiB uncached files could take the synchronous path after this change.

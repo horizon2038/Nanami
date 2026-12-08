@@ -7,7 +7,7 @@ const LINUX_MAP_FIXED: Word = 16;
 const LINUX_PAGE_SIZE: Word = 4096;
 const ALTER_PROCESS_MAPPING_MAX: usize = 128;
 #[derive(Clone, Copy)]
-pub struct ProcessMapping { base: Word, size: Word, prot: Word }
+pub struct ProcessMapping { base: Word, size: Word, prot: Word, anonymous: bool }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
 mod mapping_table;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readonly_mapping.rs"]
@@ -50,7 +50,7 @@ const ID: usize = (17 << 32) | 9;
 const SIZE: usize = 16 * 4096 - 37;
 fn fixture() -> Runtime {
     let mut mappings = mapping_table::MappingTable::EMPTY;
-    assert!(mappings.push(ProcessMapping { base: BASE, size: 16 * 4096, prot: 1 }));
+    assert!(mappings.push(ProcessMapping { base: BASE, size: 16 * 4096, prot: 1, anonymous: false }));
     let runtime = Runtime {
         process: Process { mappings },
         readonly_mapping: state::ReadonlyOrigins::new(),
@@ -178,7 +178,7 @@ fn generation_changes_fork_exec_unmap_and_pid_reuse_decline_without_effects() {
         let mut runtime = fixture();
         match mutation {
             0 => runtime.process.mappings.invalidate_views(),
-            1 => { assert!(runtime.process.mappings.push(ProcessMapping { base: BASE + 0x20000, size: 4096, prot: 3 })); },
+            1 => { assert!(runtime.process.mappings.push(ProcessMapping { base: BASE + 0x20000, size: 4096, prot: 3, anonymous: false })); },
             2 => runtime.process.mappings.clear(),
             3 => {
                 let old = runtime.process.mappings;
@@ -187,7 +187,7 @@ fn generation_changes_fork_exec_unmap_and_pid_reuse_decline_without_effects() {
                 runtime.process.mappings = fork;
                 let mut old = old; old.release();
             },
-            _ => { runtime.process.mappings.release(); assert!(runtime.process.mappings.push(ProcessMapping { base: BASE, size: 4096, prot: 1 })); },
+            _ => { runtime.process.mappings.release(); assert!(runtime.process.mappings.push(ProcessMapping { base: BASE, size: 4096, prot: 1, anonymous: false })); },
         }
         assert_eq!(production::reuse(&mut runtime, 7, ID, SIZE, BASE, 4096, 0, 1, 18), Ok(false));
         assert!(runtime.protections.is_empty() && runtime.releases.is_empty());

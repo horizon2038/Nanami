@@ -7,6 +7,10 @@ The ongoing evidence, acceptance rules and rejected experiments are recorded in
 supervised page-release protocol, preserved failure order and uncertain ACKs,
 and the separate host/guest and normal application checks.
 
+[Rejected private-file COW](private-file-cow-trial.md) records the optional
+remap/first-store probe and why delayed copying was withdrawn after ordinary
+Surf comparisons and a separate event census.
+
 The suite runs natively on x86_64 and AArch64 hosts. ELF fixtures match the
 compilation target. Tests of x86_64-only large-page and fault mechanisms are
 restricted to that architecture; AArch64 tests check refusal without side

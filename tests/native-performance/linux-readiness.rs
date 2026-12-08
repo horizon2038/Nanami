@@ -438,6 +438,7 @@ impl Process {
     }
 }
 struct Runtime {
+    install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
     tcp_receive: tcp_receive::TcpReceive,
     posix_port: Word,
@@ -545,6 +546,9 @@ impl Runtime {
 }
 fn pump_input_events(r: &mut Runtime) {
     r.pumps += 1;
+    if let Some((pid, wait)) = r.install_wait_on_pump.take() {
+        r.managed_process_mut(pid).unwrap().readiness_wait = Some(wait);
+    }
 }
 fn keyboard_event_ready(r: &Runtime, _: Word) -> bool {
     r.key_ready
@@ -1242,6 +1246,7 @@ fn runtime() -> Runtime {
         terminal_ready: false,
         network_ready: 0,
         network_queries: 0,
+        install_wait_on_pump: None,
         managed: vec![
             Process {
                 pid: 1,
@@ -1741,6 +1746,72 @@ fn unix_status_changes_wake_zero_event_interests_and_report_hup_or_invalid_fd() 
         assert_eq!(fds[0].revents, expected);
         RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
     }
+}
+
+#[test]
+fn readiness_cancelled_slot_reuse_never_resumes_the_previous_owner() {
+    let mut r = runtime();
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    // Cancellation/retirement clears the old wait; a new owner may occupy
+    // the same physical process-record slot before another notification.
+    r.managed[0] = Process { pid: 2, pcb: 102, ..Process::default() };
+    wake_readiness_waiters(&mut r, READY_PIPE);
+    RETURNS.with(|values| assert!(values.borrow().is_empty()));
+    let context = LinuxSyscallContext { number: SYS_POLL,
+        args: [fds.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 2, context), EmulationAction::Park);
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE);
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(102, 1)]));
+}
+
+#[test]
+fn readiness_wake_preserves_live_slot_order_when_a_query_installs_a_waiter() {
+    for later in [false, true] {
+        let mut r = runtime();
+        if !later { r.managed.swap(0, 1); }
+        let new_slot = usize::from(later);
+        r.managed[new_slot] = Process { pid: 2, pcb: 102, ..Process::default() };
+        let mut input = [fd(1, LINUX_POLLIN)];
+        let mut pipe = [fd(4, LINUX_POLLIN)];
+        assert_eq!(poll(&mut r, &mut input, -1), EmulationAction::Park);
+        let context = LinuxSyscallContext { number: SYS_POLL,
+            args: [pipe.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+        let mut wait = read_poll_set(&mut r, 2, context).unwrap();
+        wait.sources = READY_PIPE;
+        r.install_wait_on_pump = Some((2, wait));
+        r.pipe.len = 1;
+        r.mouse_ready = true;
+        wake_readiness_waiters(&mut r, READY_INPUT | READY_PIPE);
+        assert_eq!(input[0].revents, LINUX_POLLIN);
+        if later {
+            RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1), (102, 1)]));
+            assert!(r.managed[new_slot].readiness_wait.is_none());
+        } else {
+            RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+            assert!(r.managed[new_slot].readiness_wait.is_some());
+            wake_readiness_waiters(&mut r, READY_PIPE);
+            RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1), (102, 1)]));
+        }
+        assert_eq!(pipe[0].revents, LINUX_POLLIN);
+    }
+}
+
+#[test]
+fn readiness_walk_completes_a_waiter_after_slot_127() {
+    let mut r = runtime();
+    let slot = 131;
+    r.managed.resize_with(slot + 1, Process::default);
+    r.managed[slot] = Process { pid: 2, pcb: 102, ..Process::default() };
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    let context = LinuxSyscallContext { number: SYS_POLL,
+        args: [fds.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 2, context), EmulationAction::Park);
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(102, 1)]));
 }
 
 #[test]

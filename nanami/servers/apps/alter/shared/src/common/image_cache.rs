@@ -73,7 +73,6 @@ pub struct CachedImage {
     pub address: Word,
     pub size: Word,
     pub capacity: Word,
-    pub metadata: Option<ElfMetadata>,
     // Alpha can use backing without native PTEs. CPU consumers must first
     // finish a read-only mapping and clear this bit after its acknowledgement.
     pub source_only: bool,
@@ -92,6 +91,69 @@ impl CachedImage {
 #[cfg(test)]
 mod index_tests {
     use super::*;
+
+    #[test]
+    fn hot_ownership_record_fits_one_cache_line_without_changing_total_capacity() {
+        assert!(core::mem::size_of::<CachedImage>() <= 64);
+        assert_eq!(core::mem::size_of_val(&ImageCache::new().metadata),
+            ENTRIES * core::mem::size_of::<Option<ElfMetadata>>());
+    }
+
+    fn linear_prefix(cache: &ImageCache, address: Word, bytes: Word) -> Option<Word> {
+        if !IMMUTABLE_STORAGE || bytes < 256 * 1024 { return None; }
+        cache.entries.iter().enumerate().find_map(|(index, entry)| {
+            let image = entry.as_ref()?;
+            if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { return None; }
+            deferred_elf_prefix(cache.metadata[index].as_ref()?, bytes)
+        })
+    }
+
+    #[test]
+    fn indexed_cold_metadata_matches_linear_prefixes_through_collisions_and_retirement() {
+        let mut bytes = [0; 120];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        for (start, value, count) in [(16,3u64,2), (18,crate::arch::ELF_MACHINE as u64,2),
+            (32,64,8), (54,56,2), (56,1,2), (64,1,4), (68,5,4),
+            (96,524288,8), (104,524288,8)] {
+            bytes[start..start + count].copy_from_slice(&value.to_le_bytes()[..count]);
+        }
+        let template = crate::elf::parse_elf64_header(&bytes).unwrap();
+        let mut cache = ImageCache::new();
+        let mut rng = 0xd973_97a1u32;
+        for step in 0..5000 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let slot = (rng as usize >> 4) % ENTRIES;
+            // Few addresses and aliased coarse regions force duplicate owners
+            // and collisions. A missing first metadata table must not hide a
+            // later valid candidate at the same address.
+            let address = 0x100000 + (rng as usize % 4) * 0x4000000;
+            let identity = ((step % 5) << 32) | slot;
+            let mut metadata = template;
+            metadata.entry_point = step;
+            metadata.elf_type = if step % 3 == 0 { 2 } else { 3 };
+            match step % 11 {
+                0 => cache.invalidate(slot),
+                1 => cache.remove(slot),
+                2 => { cache.begin_retirement(slot); }
+                3 => cache.quarantine_retirement(slot),
+                _ => cache.insert(slot, identity, address, 524288, 524288,
+                    (step % 4 != 0).then_some(metadata)),
+            }
+            for base in [0, 0x100000, 0x4100000, 0x8100000, 0xc100000, usize::MAX - 1] {
+                for size in [0, 1, 131072, 262144, 524288, 524289, usize::MAX] {
+                    assert_eq!(cache.elf_snapshot_prefix(base, size), linear_prefix(&cache, base, size),
+                        "step={step} base={base} size={size}");
+                }
+            }
+            let expected = cache.entries.iter().enumerate().find_map(|(index, entry)| {
+                entry.as_ref().filter(|image| !image.retiring() && image.identity == identity
+                    && identity >> 32 != 0 && image.size == 524288).map(|image|
+                    (image.address, cache.metadata[index].as_ref().map(|metadata| metadata.entry_point)))
+            });
+            assert_eq!(cache.get_snapshot(identity, 524288).map(|(image, metadata)|
+                (image.address, metadata.map(|metadata| metadata.entry_point))), expected);
+        }
+    }
 
     fn linear_range(cache: &ImageCache, address: Word, bytes: Word) -> bool {
         IMMUTABLE_STORAGE && bytes != 0 && cache.entries.iter().flatten().any(|image| {
@@ -230,7 +292,7 @@ mod index_tests {
         fn insert(&mut self, slot: usize, identity: Word, size: Word) {
             let used = self.tick();
             self.entries[slot] = Some(CachedImage { identity, size, address: 0x100000 + slot * 0x10000,
-                capacity: size.next_multiple_of(PAGE_BYTES), metadata: None, source_only: false,
+                capacity: size.next_multiple_of(PAGE_BYTES), source_only: false,
                 retirement: Retirement::Live, used });
         }
         fn get(&mut self, identity: Word, size: Word) -> Option<&CachedImage> {
@@ -242,7 +304,7 @@ mod index_tests {
         }
         fn invalidate(&mut self, slot: usize) {
             if let Some(entry) = self.entries[slot].as_mut() {
-                entry.identity = 0; entry.size = 0; entry.metadata = None;
+                entry.identity = 0; entry.size = 0;
             }
         }
     }
@@ -265,7 +327,8 @@ mod index_tests {
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
         assert_eq!(core::mem::size_of::<ImageCache>(), core::mem::size_of::<Linear>()
             + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<u128>() + core::mem::size_of::<Word>()
-            + core::mem::size_of::<Option<Word>>());
+            + core::mem::size_of::<Option<Word>>()
+            + ENTRIES * core::mem::size_of::<Option<ElfMetadata>>());
         let mut rng = 0x87ad_119bu32;
         for step in 0..20_000 {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -338,6 +401,9 @@ pub struct ImageCache {
     // Coarse address regions only select candidates; each query still checks
     // the current identity and complete, checked allocation extent.
     ranges: [u128; RANGE_BUCKETS],
+    // Cold ELF tables are not part of the ownership/LRU scan or copied during
+    // retirement. Slot-indexed storage needs no per-image heap allocation.
+    metadata: [Option<ElfMetadata>; ENTRIES],
 }
 
 impl ImageCache {
@@ -350,6 +416,7 @@ impl ImageCache {
             retained_capacity: 0,
             keys: [0; KEY_BUCKETS],
             ranges: [0; RANGE_BUCKETS],
+            metadata: [None; ENTRIES],
         }
     }
 
@@ -396,7 +463,7 @@ impl ImageCache {
         }
     }
 
-    pub fn get(&mut self, identity: Word, size: Word) -> Option<&CachedImage> {
+    fn get_index(&mut self, identity: Word, size: Word) -> Option<usize> {
         #[cfg(test)]
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups + 1, selections)); });
         if identity >> 32 == 0 {
@@ -418,7 +485,19 @@ impl ImageCache {
         let used = self.tick();
         let entry = self.entries[index].as_mut()?;
         entry.used = used;
-        Some(entry)
+        Some(index)
+    }
+
+    pub fn get(&mut self, identity: Word, size: Word) -> Option<&CachedImage> {
+        let index = self.get_index(identity, size)?;
+        self.entries[index].as_ref()
+    }
+
+    /// Exec needs an owned parsed header across native requests. Ordinary mmap
+    /// hits need only the hot record and must not copy the cold ELF tables.
+    pub fn get_snapshot(&mut self, identity: Word, size: Word) -> Option<(CachedImage, Option<ElfMetadata>)> {
+        let index = self.get_index(identity, size)?;
+        Some((*self.entries[index].as_ref()?, self.metadata[index]))
     }
 
     pub fn retained_bytes(&self) -> Word {
@@ -444,10 +523,18 @@ impl ImageCache {
     /// LOAD segments. Keep its header resident and defer that temporary suffix.
     pub fn elf_snapshot_prefix(&self, address: Word, bytes: Word) -> Option<Word> {
         if !IMMUTABLE_STORAGE || bytes < 256 * 1024 { return None; }
-        self.entries.iter().flatten().find_map(|image| {
-            if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { return None; }
-            deferred_elf_prefix(&image.metadata?, bytes)
-        })
+        let mut candidates = self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)];
+        while candidates != 0 {
+            let index = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if let Some(image) = self.entries[index].as_ref() {
+                if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { continue; }
+                if let Some(prefix) = self.metadata[index].as_ref().and_then(|metadata| deferred_elf_prefix(metadata, bytes)) {
+                    return Some(prefix);
+                }
+            }
+        }
+        None
     }
 
     #[cfg(target_os = "none")]
@@ -601,8 +688,8 @@ impl ImageCache {
         if let Some(entry) = self.entries[index].as_mut() {
             entry.identity = 0;
             entry.size = 0;
-            entry.metadata = None;
         }
+        self.metadata[index] = None;
     }
 
     /// Only after successful release of the recorded allocation.
@@ -611,6 +698,7 @@ impl ImageCache {
         self.retained_capacity = self.retained_capacity
             .wrapping_sub(self.entries[index].as_ref().map_or(0, |image| image.capacity));
         self.entries[index] = None;
+        self.metadata[index] = None;
     }
 
     pub fn insert(
@@ -632,11 +720,11 @@ impl ImageCache {
             address,
             size,
             capacity,
-            metadata,
             source_only: false,
             retirement: Retirement::Live,
             used,
         });
+        self.metadata[index] = metadata;
         if identity >> 32 != 0 {
             self.keys[Self::key_bucket(identity, size)] |= 1u128 << index;
         }

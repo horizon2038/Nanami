@@ -278,7 +278,7 @@ fn load_file_snapshot(
     size: Word,
     buffer: ImageBuffer,
 ) -> Result<FileSnapshot, LoadError> {
-    if let Some(cached) = runtime.image_cache.get(identity, size).copied() {
+    if let Some((cached, metadata)) = runtime.image_cache.get_snapshot(identity, size) {
         // mmap constructors only pass this backing identity back to Alpha.
         // Exec/interpreter consumers also read bytes on the native CPU.
         if cached.source_only {
@@ -289,7 +289,7 @@ fn load_file_snapshot(
         }
         return Ok(FileSnapshot {
             address: cached.address,
-            metadata: cached.metadata,
+            metadata,
         });
     }
     let protected_address = match buffer {

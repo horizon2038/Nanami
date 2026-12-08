@@ -611,8 +611,8 @@ fn readonly_mmap_cache_uses_opaque_unmapped_source_without_native_dereference_or
     let identity=1<<32|7;
     let source=loader::readonly_file_mapping_source(&mut r,7,identity,size,0,size).ok().unwrap().unwrap();
     assert!(source>=0x5000_0000_0000);
-    let cached=r.image_cache.get(identity,size).unwrap();
-    assert!(cached.source_only);assert!(cached.metadata.is_some());
+    let (cached, metadata)=r.image_cache.get_snapshot(identity,size).unwrap();
+    assert!(cached.source_only);assert!(metadata.is_some());
     assert!(r.image_cache.immutable_range(source,3*4096));
     for readonly in [false,true] {
         let get=if readonly {loader::readonly_file_mapping_source} else {loader::file_mapping_source};

@@ -9,6 +9,10 @@ const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const INITIAL_INDEX_BUCKETS: usize = 32;
 const MAX_INDEX_BYTES: usize = 256 * 1024;
 const INDEX_BUCKET_LOAD: usize = 4;
+const INTERVAL_INDEX: bool = match option_env!("NANAMI_INTERVAL_ALLOCATIONS") {
+    Some(value) => value.len() != 1 || value.as_bytes()[0] != b'0',
+    None => true,
+};
 
 #[cfg(test)]
 static CONTAINING_SEARCHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -327,6 +331,11 @@ pub struct PhysicalAllocator {
     device: BuddyPool,
     allocations: Vec<AllocationRecord>,
     allocation_buckets: Vec<u32>,
+    // Existing intrusive links, indexed by the smallest power-of-two address
+    // prefix covering each WHOLE extent. No per-page index or record growth.
+    allocation_orders: [usize; usize::BITS as usize + 1],
+    allocation_orders_mask: u128,
+    allocation_index_complete: bool,
     // Keep the exact ledger sum until the query clamps to usize. A saturated
     // cached usize could not recover correctly after removing a large record.
     // The 32/64-bit platforms' Vec length and record widths bound this sum
@@ -341,6 +350,9 @@ impl PhysicalAllocator {
             device: BuddyPool::new(),
             allocations: Vec::new(),
             allocation_buckets: Vec::new(),
+            allocation_orders: [0; usize::BITS as usize + 1],
+            allocation_orders_mask: 0,
+            allocation_index_complete: true,
             allocated_normal_pages: 0,
         }
     }
@@ -493,15 +505,19 @@ impl PhysicalAllocator {
         };
         // Process pages are normally released newest-first. Check the last
         // live allocation before scanning unrelated, longer-lived allocations.
-        // Interleaved exact-base releases use the compact index; interior
-        // partial releases retain the same validated linear fallback.
+        // Preserve last-record, exact-base, then first-containing selection.
+        // Complete interval indexes can prove absence; unavailable/incomplete
+        // optional indexes retain the original validated fallback.
         let index = self
             .allocations
             .len()
             .checked_sub(1)
             .filter(|&index| contains(&self.allocations[index]))
-            .or_else(|| self.find_exact_record(req_base, req_end))
-            .or_else(|| self.allocations.iter().position(contains))
+            .or_else(|| match self.find_release_record(req_base, req_end) {
+                Some(found) => found,
+                None => self.find_exact_record(req_base, req_end)
+                    .or_else(|| self.allocations.iter().position(contains)),
+            })
             .ok_or(PhysicalAllocError::InvalidArgument)?;
 
         self.unindex_record(index);
@@ -579,6 +595,9 @@ impl PhysicalAllocator {
         {
             self.allocation_buckets.resize(desired, 0);
             self.allocation_buckets.fill(0);
+            self.allocation_orders.fill(0);
+            self.allocation_orders_mask = 0;
+            self.allocation_index_complete = true;
             for index in 0..self.allocations.len() {
                 self.index_record(index);
             }
@@ -592,7 +611,11 @@ impl PhysicalAllocator {
     }
 
     fn record_bucket(&self, base_page: usize) -> usize {
-        let mut hash = base_page as u64;
+        self.prefix_bucket(base_page, 0)
+    }
+
+    fn prefix_bucket(&self, prefix: usize, order: usize) -> usize {
+        let mut hash = (prefix as u64) ^ (order as u64).wrapping_mul(0x9e3779b97f4a7c15);
         hash ^= hash >> 30;
         hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
         hash ^= hash >> 27;
@@ -603,14 +626,22 @@ impl PhysicalAllocator {
 
     fn index_record(&mut self, index: usize) {
         let Some(link) = Self::record_link(index) else {
+            self.allocation_index_complete = false;
             return;
         };
         if self.allocation_buckets.is_empty() {
+            self.allocation_index_complete = false;
             return;
         }
-        let bucket = self.record_bucket(self.allocations[index].base_page);
+        let Some((prefix, order)) = Self::allocation_prefix(self.allocations[index]) else {
+            self.allocation_index_complete = false;
+            return;
+        };
+        let bucket = self.prefix_bucket(prefix, order);
         self.allocations[index].next = self.allocation_buckets[bucket];
         self.allocation_buckets[bucket] = link;
+        self.allocation_orders[order] += 1;
+        self.allocation_orders_mask |= 1u128 << order;
     }
 
     fn unindex_record(&mut self, index: usize) {
@@ -620,7 +651,8 @@ impl PhysicalAllocator {
         if self.allocation_buckets.is_empty() {
             return;
         }
-        let bucket = self.record_bucket(self.allocations[index].base_page);
+        let Some((prefix, order)) = Self::allocation_prefix(self.allocations[index]) else { return; };
+        let bucket = self.prefix_bucket(prefix, order);
         let mut link = self.allocation_buckets[bucket];
         let mut previous: Option<usize> = None;
         while link != 0 {
@@ -632,6 +664,10 @@ impl PhysicalAllocator {
                 } else {
                     self.allocation_buckets[bucket] = next;
                 }
+                self.allocation_orders[order] -= 1;
+                if self.allocation_orders[order] == 0 {
+                    self.allocation_orders_mask &= !(1u128 << order);
+                }
                 return;
             }
             previous = Some(current);
@@ -640,8 +676,15 @@ impl PhysicalAllocator {
     }
 
     fn find_exact_record(&self, base_page: usize, end_page: usize) -> Option<usize> {
-        if self.allocation_buckets.is_empty() {
-            return None;
+        if self.allocation_buckets.is_empty() { return None; }
+        if INTERVAL_INDEX {
+            if self.allocation_index_complete && !self.allocation_buckets.is_empty()
+                && end_page > base_page {
+                return self.find_prefix_record(base_page, end_page, true);
+            }
+            return self.allocations.iter().position(|allocation| !allocation.reserved
+                && allocation.base_page == base_page
+                && end_page <= allocation.base_page.wrapping_add(allocation.page_count));
         }
         let mut link = self.allocation_buckets[self.record_bucket(base_page)];
         let mut found = None;
@@ -657,6 +700,48 @@ impl PhysicalAllocator {
             link = allocation.next;
         }
         found
+    }
+
+    fn allocation_prefix(allocation: AllocationRecord) -> Option<(usize, usize)> {
+        if !INTERVAL_INDEX { return Some((allocation.base_page, 0)); }
+        let last = allocation.base_page.checked_add(allocation.page_count)?.checked_sub(1)?;
+        if last < allocation.base_page { return None; }
+        let order = (usize::BITS - (allocation.base_page ^ last).leading_zeros()) as usize;
+        Some((allocation.base_page.checked_shr(order as u32).unwrap_or(0), order))
+    }
+
+    /// Some(None) proves absence in a complete optional index. None keeps the
+    /// original lookup/fallback path, never permission to release RAM.
+    fn find_release_record(&self, base_page: usize, end_page: usize) -> Option<Option<usize>> {
+        if !INTERVAL_INDEX || !self.allocation_index_complete
+            || self.allocation_buckets.is_empty() || end_page <= base_page { return None; }
+        Some(self.find_prefix_record(base_page, end_page, false))
+    }
+
+    fn find_prefix_record(&self, base_page: usize, end_page: usize, exact_only: bool) -> Option<usize> {
+        let mut orders = self.allocation_orders_mask;
+        let mut exact: Option<usize> = None;
+        let mut containing: Option<usize> = None;
+        while orders != 0 {
+            let order = orders.trailing_zeros();
+            orders &= orders - 1;
+            let prefix = base_page.checked_shr(order).unwrap_or(0);
+            let mut link = self.allocation_buckets[self.prefix_bucket(prefix, order as usize)];
+            while link != 0 {
+                let index = link as usize - 1;
+                let allocation = self.allocations[index];
+                if !allocation.reserved && allocation.base_page <= base_page
+                    && end_page <= allocation.base_page + allocation.page_count {
+                    if allocation.base_page == base_page {
+                        exact = Some(exact.map_or(index, |previous| previous.min(index)));
+                    } else if !exact_only {
+                        containing = Some(containing.map_or(index, |previous| previous.min(index)));
+                    }
+                }
+                link = allocation.next;
+            }
+        }
+        exact.or(containing)
     }
 
     fn pool_mut(&mut self, is_device: bool) -> &mut BuddyPool {

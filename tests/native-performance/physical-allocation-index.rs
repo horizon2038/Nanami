@@ -358,6 +358,7 @@ mod production {
         }
         fn check_index(allocator: &PhysicalAllocator) {
             let mut seen = vec![false; allocator.allocations.len()];
+            let mut orders = [0; usize::BITS as usize + 1];
             for (bucket, &head) in allocator.allocation_buckets.iter().enumerate() {
                 let mut link = head;
                 while link != 0 {
@@ -365,10 +366,17 @@ mod production {
                     assert!(!seen[index], "duplicate index or cyclic chain");
                     seen[index] = true;
                     let record = allocator.allocations[index];
-                    assert_eq!(allocator.record_bucket(record.base_page), bucket);
+                    let (prefix, order) = PhysicalAllocator::allocation_prefix(record).unwrap();
+                    assert_eq!(allocator.prefix_bucket(prefix, order), bucket);
+                    orders[order] += 1;
                     link = record.next;
                 }
             }
+            assert_eq!(allocator.allocation_orders, orders);
+            let mask = orders.iter().enumerate().fold(0u128, |mask, (order, &count)| {
+                if count == 0 { mask } else { mask | (1u128 << order) }
+            });
+            assert_eq!(allocator.allocation_orders_mask, mask);
             for (index, record) in allocator.allocations.iter().enumerate() {
                 assert!(seen[index], "record absent from index");
                 let expected = allocator.allocations.iter().position(|candidate| {
@@ -546,6 +554,128 @@ mod production {
             assert!(seen.iter().all(|&seen| seen));
             for index in [0, count / 2, count - 1] {
                 assert_eq!(allocator.find_exact_record(index, index + 1), Some(index));
+            }
+        }
+
+        fn original_release_position(a: &PhysicalAllocator, base: usize, end: usize) -> Option<usize> {
+            let contains = |r: &AllocationRecord| !r.reserved
+                && base >= r.base_page && end <= r.base_page.wrapping_add(r.page_count);
+            a.allocations.len().checked_sub(1).filter(|&i| contains(&a.allocations[i]))
+                .or_else(|| {
+                    if a.allocation_buckets.is_empty() { return None; }
+                    a.allocations.iter().position(|r| r.base_page == base && contains(r))
+                })
+                .or_else(|| a.allocations.iter().position(contains))
+        }
+
+        fn actual_release_position(a: &PhysicalAllocator, base: usize, end: usize) -> Option<usize> {
+            a.allocations.len().checked_sub(1).filter(|&i| {
+                let r = a.allocations[i];
+                !r.reserved && base >= r.base_page && end <= r.base_page.wrapping_add(r.page_count)
+            }).or_else(|| match a.find_release_record(base, end) {
+                Some(found) => found,
+                None => a.find_exact_record(base, end).or_else(|| a.allocations.iter().position(|r|
+                    !r.reserved && base >= r.base_page
+                        && end <= r.base_page.wrapping_add(r.page_count))),
+            })
+        }
+
+        #[test]
+        fn interval_prefixes_preserve_original_release_selection_at_every_address_width() {
+            let mut a = PhysicalAllocator::new();
+            for bit in 1..usize::BITS {
+                let boundary = 1usize << bit;
+                for (base, count, reserved) in [(boundary - 1, 2, false),
+                    (boundary - 1, 1, false), (boundary - 1, 3, true),
+                    (boundary, 1, false)] {
+                    a.push_record(AllocationRecord { base_page: base, page_count: count,
+                        is_device: bit % 2 == 0, reserved, next: 0 });
+                }
+                for base in [boundary - 2, boundary - 1, boundary, boundary + 1] {
+                    for count in [1, 2, 3] {
+                        assert_eq!(actual_release_position(&a, base, base + count),
+                            original_release_position(&a, base, base + count));
+                    }
+                }
+                check_index(&a);
+            }
+            if INTERVAL_INDEX {
+                assert_eq!(PhysicalAllocator::allocation_prefix(AllocationRecord {
+                    base_page: (1usize << (usize::BITS - 1)) - 1, page_count: 2,
+                    is_device: false, reserved: false, next: 0 }), Some((0, usize::BITS as usize)));
+                assert!(a.allocation_orders_mask & (1u128 << usize::BITS) != 0);
+            }
+        }
+
+        #[test]
+        fn interval_index_matches_linear_selection_during_partial_release_and_slot_churn() {
+            let mut a = allocator(32768);
+            let mut live = Vec::new();
+            let mut random = 0x8bad_f00du64;
+            for iteration in 0..12000 {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if live.is_empty() || random & 3 != 0 {
+                    if let Ok(r) = a.allocate_any(((random >> 16) as usize % 128 + 1) * PAGE_SIZE) {
+                        live.push((r.base_page, r.page_count));
+                    }
+                } else {
+                    let slot = (random >> 24) as usize % live.len();
+                    let (base, count) = live.swap_remove(slot);
+                    let offset = (random >> 32) as usize % count;
+                    let pages = 1 + (random >> 40) as usize % (count - offset);
+                    assert_eq!(actual_release_position(&a, base + offset, base + offset + pages),
+                        original_release_position(&a, base + offset, base + offset + pages));
+                    release(&mut a, base + offset, pages);
+                    if offset != 0 { live.push((base, offset)); }
+                    if offset + pages < count { live.push((base + offset + pages, count - offset - pages)); }
+                }
+                for base in [BASE - 1, BASE + 16000, BASE + 32768] {
+                    assert_eq!(actual_release_position(&a, base, base + 3),
+                        original_release_position(&a, base, base + 3));
+                }
+                if iteration % 251 == 0 { check_index(&a); }
+            }
+            for (base, count) in live { release(&mut a, base, count); }
+            check_index(&a);
+            assert_eq!(a.memory_info().free_pages, 32768);
+        }
+
+        #[test]
+        fn incomplete_interval_geometry_never_proves_absence_or_changes_record_selection() {
+            let mut a = PhysicalAllocator::new();
+            a.push_record(AllocationRecord { base_page: 32, page_count: 16,
+                is_device: false, reserved: false, next: 0 });
+            a.push_record(AllocationRecord { base_page: usize::MAX, page_count: 2,
+                is_device: true, reserved: true, next: 0 });
+            if INTERVAL_INDEX {
+                assert!(!a.allocation_index_complete);
+                assert!(a.find_release_record(34, 35).is_none());
+            }
+            assert_eq!(actual_release_position(&a, 34, 35), original_release_position(&a, 34, 35));
+            assert_eq!(actual_release_position(&a, 17, 19), original_release_position(&a, 17, 19));
+            a.allocation_buckets.clear();
+            assert_eq!(actual_release_position(&a, 34, 35), original_release_position(&a, 34, 35));
+        }
+
+        #[test]
+        #[ignore = "host index-query benchmark only; excludes capabilities, IPC and payload memory"]
+        fn interior_allocation_query_benchmark() {
+            use std::{hint::black_box, time::Instant};
+            for records in [1024, 8192, 32768] {
+                let mut a = PhysicalAllocator::new();
+                for index in 0..records {
+                    a.push_record(AllocationRecord { base_page: 4096 + index * 128,
+                        page_count: 65 + index % 32, is_device: false, reserved: false, next: 0 });
+                }
+                let begin = Instant::now();
+                let mut checksum = 0;
+                for query in 0..20000 {
+                    let slot = (query * 257) % (records - 1);
+                    let base = 4096 + slot * 128 + 17;
+                    checksum ^= actual_release_position(black_box(&a), base, base + 1).unwrap();
+                }
+                println!("interior-query-benchmark enabled={} records={} queries=20000 elapsed-ns={} checksum={}",
+                    INTERVAL_INDEX, records, begin.elapsed().as_nanos(), black_box(checksum));
             }
         }
     }

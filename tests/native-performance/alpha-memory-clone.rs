@@ -20,6 +20,10 @@ struct Alpha {
     next_frame: usize,
 }
 impl Alpha {
+    fn clone_device_view(&mut self, _: usize, _: usize, _: usize, _: usize,
+        _: crate::vm_space::DevicePage, _: usize) -> Result<(), CapabilityError> {
+        unreachable!("RAM traversal fixture cannot supply device provenance")
+    }
     fn split_private_large_mappings(&mut self, _: usize, _: usize, _: usize, _: bool) -> Result<(), CapabilityError> {
         self.split_calls += 1;
         Ok(())

@@ -3,6 +3,60 @@
 extern crate alloc;
 
 #[test]
+fn device_provenance_preserves_identity_maximum_cache_and_lifetime() {
+    use vm_space::DevicePage;
+    let cache = a9n_abi::capability_call::address_space::Attribute::UNCACHED.bits();
+    let mut vm = VmSpace::new();
+    let page = DevicePage { frame: 77, canonical: 99, cache, maximum: 1, view: true };
+    assert_eq!(vm.record_device_page(0x10000, page), Ok(()));
+    assert!(!vm.frame_mapping_allowed(0x10000, 77, 1));
+    assert!(!vm.frame_mapping_allowed(0x10000, 78, cache | 1));
+    assert!(!vm.frame_mapping_allowed(0x10000, 77, cache | 3));
+    assert!(!vm.frame_mapping_allowed(0x10000, 77, cache | 5));
+    assert!(vm.frame_mapping_allowed(0x10000, 77, cache | 1));
+    assert_eq!(vm.record_frame(0x10000, 78), Err(()));
+    assert_eq!(vm.find_frame(0x10000), None);
+    vm.confirm_unmapped(0x10000);
+    vm.mark_mapping_uncertain(0x10000);
+    vm.record_frame(0x10000, 77).unwrap();
+    assert_eq!(vm.confirm_device_mapping(0x10000, 3), Err(()));
+    assert!(vm.mapping_is_uncertain(0x10000));
+    vm.confirm_device_mapping(0x10000, 1).unwrap();
+    assert_eq!(vm.permissions(0x10000), 1);
+    assert_eq!(vm.device_copy_attributes(77), Some(cache | 1));
+    vm.confirm_unmapped(0x10000);
+    assert_eq!(vm.device_page(0x10000), Some(page));
+    assert!(!vm.device_permissions_allowed(0x10000, 0x12000, 3));
+    assert!(vm.device_permissions_allowed(0x11000, 0x12000, 7));
+    assert_eq!(vm.forget_frame(0x10000), Some(77));
+    assert_eq!(vm.device_copy_attributes(77), None);
+    assert_eq!(vm.device_page(0x10000), None);
+    assert!(vm.frame_mapping_allowed(0x10000, 78, 7));
+    assert!(vm.device_page_snapshot(0, usize::MAX).is_empty());
+}
+
+#[test]
+fn pending_device_tags_prevent_bulk_ram_reclassification_and_duplicate_caps() {
+    use vm_space::DevicePage;
+    let cache = a9n_abi::capability_call::address_space::Attribute::UNCACHED.bits();
+    let mut vm = VmSpace::new();
+    let page = DevicePage { frame: 77, canonical: 99, cache, maximum: 1, view: true };
+    assert_eq!(vm.record_device_page(0x80000, page), Ok(()));
+    assert_eq!(vm.record_device_page(0x81000, page), Err(()));
+    assert_eq!(vm.record_device_page(0x80000, DevicePage { frame: 78, ..page }), Err(()));
+    let frames = [88; 64];
+    assert_eq!(vm.record_deferred_frame_word(0x80000, &frames, false), Err(()));
+    assert_eq!(vm.record_unmapped_frame_word(0x80000, &frames), Err(()));
+    assert_eq!(vm.record_immutable_source_frame_word(0x80000, &frames), Err(()));
+    assert_eq!(vm.find_frame(0x80000), None);
+    vm.forget_frame(0x80000);
+    assert_eq!(vm.record_device_page(0x81000, page), Ok(()));
+    vm = VmSpace::new();
+    assert!(vm.frame_mapping_allowed(0x81000, 77, 7));
+    assert!(vm.device_page_snapshot(0, usize::MAX).is_empty());
+}
+
+#[test]
 fn snapshot_page_cursor_replaces_repeated_dense_queries_without_allocating() {
     let base = 0x800000;
     let mut vm = VmSpace::new();

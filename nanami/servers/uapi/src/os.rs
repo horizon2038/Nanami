@@ -215,6 +215,15 @@ pub const OS_REQUEST_PROCESS_MEMORY_RESIDENCY: Word = 0x103b;
 /// VM peers quiescent until final permissions or rollback are acknowledged.
 /// All-zero args query support without mapping: (magic, version).
 pub const OS_REQUEST_MAPPING_SHARE_PAGES: Word = 0x103c;
+/// A native caller's existing device page -> readonly device alias. Arguments:
+/// (target PID, source page VA in caller, requested target VA, zero flags).
+/// Target0 means caller; target VA0 requests ordinary shared-VA placement.
+/// Foreign targets must be sealed tasks supervised by this caller. No RAM
+/// ownership is created. OK details are (actual target VA, one page bytes).
+/// All-zero args query (magic, version) without allocating or mapping.
+pub const OS_REQUEST_READONLY_DEVICE_VIEW: Word = 0x103d;
+pub const OS_READONLY_DEVICE_VIEW_MAGIC: Word = 0x4445_5652;
+pub const OS_READONLY_DEVICE_VIEW_VERSION: Word = 1;
 pub const OS_MAPPING_SHARE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_SHARE_PAGES_MAGIC: Word = 0x5348_5250;
 pub const OS_MAPPING_SHARE_PAGES_VERSION: Word = 1;

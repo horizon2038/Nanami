@@ -746,6 +746,7 @@ impl Alpha {
         entry: ProcessEntry,
         reservation: SharedMemoryReservation,
     ) -> Result<(), CapabilityError> {
+        if reservation.is_device() { return self.release_device_view(entry, reservation); }
         self.remove_shared_mapping(&mut SharedMapping {
             entry,
             reservation,

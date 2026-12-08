@@ -5,6 +5,10 @@ use super::{
 };
 use crate::{RequestError, Word};
 
+#[cfg(not(test))]
+#[path = "device_view_selftest.rs"]
+mod device_view_selftest;
+
 /// Bind this reader to a live provider capability. Replacing that capability
 /// (even in the same slot) requires a new reader. Unsupported providers retain
 /// one fresh clock RPC per sample, without repeating optional discovery.
@@ -133,6 +137,13 @@ impl Counter {
         if hz != 1_000_000_000 || local < before || local > after {
             return Err(RequestError::Protocol);
         }
+        #[cfg(not(test))]
+        if option_env!("NANAMI_DEVICE_VIEW_SELFTEST") == Some("1") {
+            match device_view_selftest::run(&mut counter) {
+                Ok(()) => nanami_runtime::println!("[clock.device-view] PASS read/protect/copy/release"),
+                Err(error) => nanami_runtime::println!("[clock.device-view] FAIL {:?}", error),
+            }
+        }
         Ok((counter, after))
     }
 
@@ -162,7 +173,9 @@ impl Drop for Counter {
     fn drop(&mut self) {
         // Alpha retains failed cleanup in its VM accounting. Never recycle
         // device backing as RAM or hand the alias to a Linux guest.
-        let _ = nanami_runtime::request_mapping_release(self.mapping, 4096);
+        if self.mapping != 0 {
+            let _ = nanami_runtime::request_mapping_release(self.mapping, 4096);
+        }
     }
 }
 

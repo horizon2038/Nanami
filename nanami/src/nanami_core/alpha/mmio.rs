@@ -73,6 +73,13 @@ impl Alpha {
                     .memory
                     .physical_frame_descriptor_from_index(converted_base_index + skip_pages)
                     .ok_or(CapabilityError::InvalidArgument)?;
+                let va = base_va + i * PAGE_SIZE;
+                let frame = process_frame_descriptor(root_node, start_slot + i);
+                let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+                vm.record_device_page(va, crate::nanami_core::vm_space::DevicePage {
+                    frame, canonical: source_frame, cache: mapping.bits(), maximum: 7, view: false,
+                }).map_err(|_| CapabilityError::IllegalOperation)?;
+                vm.confirm_unmapped(va);
                 arch::node::copy(
                     process_frame_chunk_descriptor(
                         root_node,
@@ -85,23 +92,11 @@ impl Alpha {
             }
 
             stage = "map-frames";
-            let memory = &mut self.memory;
-            let processes = &mut self.processes;
             let mut j = 0usize;
             while j < page_count {
                 page = j;
-                let frame = process_frame_descriptor(root_node, start_slot + j);
                 let va = base_va + j * PAGE_SIZE;
-                let vm = processes
-                    .vm_space_mut(pid)
-                    .ok_or(CapabilityError::InvalidArgument)?;
-                memory.map_frame_with_attribute(
-                    address_space,
-                    frame,
-                    va,
-                    Attribute::ALL | mapping,
-                    vm,
-                )?;
+                self.map_device_page(pid, address_space, va, 7)?;
                 j += 1;
             }
 

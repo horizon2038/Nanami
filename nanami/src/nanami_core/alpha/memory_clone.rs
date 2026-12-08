@@ -16,10 +16,13 @@ impl Alpha {
             return Err(CapabilityError::Fatal);
         }
         let pages = vm.backed_pages(0, usize::MAX);
+        let devices = vm.device_page_snapshot(0, usize::MAX);
+        if devices.iter().any(|(va, page)| vm.find_frame(*va) != Some(page.frame)
+            || vm.mapping_deferred(*va)) { return Err(CapabilityError::Fatal); }
         let fresh = self
             .processes
             .vm_space_mut(destination_pid)
-            .is_some_and(|vm| !vm.has_backed_pages(0, usize::MAX));
+            .is_some_and(|vm| !vm.has_backed_pages(0, usize::MAX) && !vm.has_device_pages(0, usize::MAX));
         if !fresh {
             return self.clone_backed_pages(source_pid, 0, destination_pid, 0, pages);
         }
@@ -30,7 +33,21 @@ impl Alpha {
         // A raw private child is suspended and initially empty. Reserve each
         // backed run once, but copy every page into independent storage. Never
         // include sparse holes, including unbacked PROT_NONE reservations.
-        for run in pages.chunk_by(|a, b| a.0.checked_add(PAGE_SIZE) == Some(b.0) && a.1 == b.1) {
+        let mut begin = 0;
+        let mut device_cursor = 0;
+        while begin < pages.len() {
+            if let Some(&(va, page)) = devices.get(device_cursor).filter(|(va, _)| *va == pages[begin].0) {
+                self.clone_device_view(source_pid, va, destination_pid, va, page, pages[begin].1)?;
+                device_cursor += 1;
+                begin += 1;
+                continue;
+            }
+            let mut end = begin + 1;
+            while end < pages.len() && pages[end - 1].0.checked_add(PAGE_SIZE) == Some(pages[end].0)
+                && pages[end - 1].1 == pages[end].1
+                && devices.get(device_cursor).is_none_or(|(va, _)| *va != pages[end].0) { end += 1; }
+            let run = &pages[begin..end];
+            begin = end;
             let base = run[0].0;
             let permissions = run[0].1;
             self.map_process_initialized_pages_protected(
@@ -96,6 +113,7 @@ impl Alpha {
                 .ok_or(CapabilityError::InvalidArgument)?;
             let permissions = source.permissions(base_va);
             if !source.has_uncertain_mappings(base_va, end)
+                && !source.has_device_pages(base_va, end)
                 && !source.has_deferred_mappings(base_va, end)
                 && source.backed_range_with_permissions(base_va, end, permissions)
                 && self.processes.vm_space(destination_pid).is_some_and(|target|
@@ -152,6 +170,10 @@ impl Alpha {
         // populated pages, not the size of a reserved virtual address range.
         for (va, permissions) in pages {
             let target = target_va + va - base_va;
+            if let Some(page) = self.processes.vm_space(source_pid).and_then(|vm| vm.device_page(va)) {
+                self.clone_device_view(source_pid, va, destination_pid, target, page, permissions)?;
+                continue;
+            }
             if self
                 .processes
                 .vm_space_mut(destination_pid)

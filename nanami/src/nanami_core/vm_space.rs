@@ -2,6 +2,10 @@ use crate::nanami_utils::avl::AvlTree;
 use crate::nanami_utils::static_avl::StaticAvlTree;
 use alloc::collections::{BTreeMap, BTreeSet};
 use nun::CapabilityDescriptor;
+#[path = "vm_space/device_pages.rs"]
+mod device_pages;
+pub use device_pages::DevicePage;
+use device_pages::DevicePages;
 
 pub const FRAME_WORD_PAGES: usize = 64;
 pub const FRAME_WORD_BYTES: usize = FRAME_WORD_PAGES * 4096;
@@ -239,6 +243,9 @@ impl PagePermissions {
 }
 
 pub trait VmTracker {
+    /// Userland device provenance may restrict identity, access and cache
+    /// attributes. Bootstrap and ordinary RAM trackers keep their old policy.
+    fn frame_mapping_allowed(&self, _va: usize, _frame: CapabilityDescriptor, _attributes: usize) -> bool { true }
     /// Large leaves are restricted to permanent bootstrap mappings. Ordinary
     /// process trackers reject them before any PTE can be installed.
     fn record_bootstrap_frame(&mut self, address: usize, frame: CapabilityDescriptor, leaf_bits: usize)
@@ -587,6 +594,7 @@ impl SnapshotPageCursor<'_> {
 
 pub struct VmSpace {
     frame_by_va: FrameIndex,
+    device_pages: DevicePages,
     page_table_by_va: AvlTree,
     // Successful leaf mappings prove that all table levels exist in their
     // region. Keep several regions when faults alternate between stack/heap.
@@ -679,7 +687,8 @@ impl VmSpace {
         &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES], shared: bool,
     ) -> Result<(), ()> {
         let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
-        if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_pages(base, end) {
+        if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_pages(base, end)
+            || self.has_device_pages(base, end) {
             return Err(());
         }
         let word = base >> 18;
@@ -702,7 +711,7 @@ impl VmSpace {
     ) -> Result<(), ()> {
         let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
         if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_aligned_pages(base, end)
-            || self.has_uncertain_mappings(base, end)
+            || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
         { return Err(()); }
         self.frame_by_va.insert_full_word(base, frames)?;
         self.invalidate_page_table_region(base);
@@ -716,7 +725,7 @@ impl VmSpace {
     ) -> Result<(), ()> {
         let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
         if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_aligned_pages(base, end)
-            || self.has_uncertain_mappings(base, end)
+            || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
         {
             return Err(());
         }
@@ -730,6 +739,7 @@ impl VmSpace {
     pub const fn new() -> Self {
         Self {
             frame_by_va: FrameIndex::new(),
+            device_pages: DevicePages::new(),
             page_table_by_va: AvlTree::new(),
             page_table_regions: [NO_PAGE_TABLE_REGION; BOOTSTRAP_PT_REGIONS],
             next_page_table_region: 0,
@@ -744,6 +754,7 @@ impl VmSpace {
     }
 
     pub fn forget_frame(&mut self, virtual_address: usize) -> Option<CapabilityDescriptor> {
+        self.device_pages.remove(virtual_address);
         self.forget_deferred_snapshot(virtual_address);
         self.clear_readonly_backing(virtual_address);
         self.permissions.remove(virtual_address);
@@ -1209,11 +1220,19 @@ impl VmSpace {
 }
 
 impl VmTracker for VmSpace {
+    fn frame_mapping_allowed(&self, va: usize, frame: CapabilityDescriptor, attributes: usize) -> bool {
+        self.device_pages.get(va).is_none_or(|page| page.frame == frame
+            && attributes & 7 != 0 && attributes & 7 & !page.maximum == 0
+            && attributes & !7 == page.cache)
+    }
     fn record_frame(
         &mut self,
         virtual_address: usize,
         frame_descriptor: CapabilityDescriptor,
     ) -> Result<(), ()> {
+        if self.device_pages.get(virtual_address).is_some_and(|page| page.frame != frame_descriptor) {
+            return Err(());
+        }
         #[cfg(test)]
         FRAME_POINT_RECORDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.frame_by_va.insert(virtual_address, frame_descriptor)?;

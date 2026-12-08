@@ -310,6 +310,13 @@ fn response_from_status_result(result: Result<(), CapabilityError>) -> (Word, Wo
     }, 0, 0)
 }
 impl Alpha {
+    fn release_device_view(&mut self, _: crate::nanami_core::process::ProcessEntry,
+        _: crate::nanami_core::process::SharedMemoryReservation) -> Result<(), CapabilityError> {
+        unreachable!("RAM sharing fixture cannot supply a device reservation")
+    }
+    fn map_device_copy_frame(&mut self, _: usize, _: usize, _: usize) -> Result<(), CapabilityError> {
+        unreachable!("RAM sharing fixture cannot supply device provenance")
+    }
     fn split_private_large_mappings(&mut self, _: usize, _: usize, _: usize, _: bool) -> Result<(), CapabilityError> { Ok(()) }
     fn prepare_large_protection(&mut self, _: usize, _: usize, _: usize, _: usize)
         -> Result<Vec<mapping_protection::LargeProtection>, CapabilityError> { Ok(Vec::new()) }

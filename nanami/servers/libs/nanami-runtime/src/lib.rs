@@ -8,6 +8,8 @@ pub mod heap;
 pub mod io;
 pub mod ipc;
 mod mmio;
+mod device_views;
+pub use device_views::{readonly_device_views_supported, request_readonly_device_view};
 mod platform;
 mod page_views;
 mod share_pages;

@@ -20,6 +20,7 @@ struct OsRequestEvent {
 enum CapabilityError {
     PermissionDenied,
     InvalidArgument,
+    IllegalOperation,
     Fatal,
 }
 #[derive(Default)]
@@ -46,7 +47,28 @@ fn step(stage: &'static str) -> Result<(), CapabilityError> {
     })
 }
 struct Processes {
-    vm: (),
+    vm: Vm,
+}
+#[derive(Default)]
+struct Vm(std::collections::BTreeMap<usize, nanami_core::vm_space::DevicePage>);
+mod nanami_core {
+    pub mod vm_space {
+        #[derive(Clone, Copy)]
+        pub struct DevicePage {
+            pub frame: usize, pub canonical: usize, pub cache: usize,
+            pub maximum: usize, pub view: bool,
+        }
+    }
+}
+impl Vm {
+    fn record_device_page(&mut self, va: usize, page: nanami_core::vm_space::DevicePage) -> Result<(), ()> {
+        assert!(!page.view);
+        assert_eq!(page.maximum, 7);
+        assert_ne!(page.canonical, 0);
+        assert!(self.0.insert(va, page).is_none());
+        Ok(())
+    }
+    fn confirm_unmapped(&mut self, va: usize) { assert!(self.0.contains_key(&va)); }
 }
 impl Processes {
     fn reserve_process_heap(
@@ -59,7 +81,7 @@ impl Processes {
         step("reserve-virtual")?;
         Ok((1, 2, 0x10000000, 0))
     }
-    fn vm_space_mut(&mut self, _: Word) -> Option<&mut ()> {
+    fn vm_space_mut(&mut self, _: Word) -> Option<&mut Vm> {
         Some(&mut self.vm)
     }
 }
@@ -114,6 +136,11 @@ struct Alpha {
     initial_framebuffer: FramebufferInformation,
 }
 impl Alpha {
+    fn map_device_page(&mut self, _: usize, space: usize, va: usize, rights: usize) -> Result<(), CapabilityError> {
+        let page = self.processes.vm.0[&va];
+        self.memory.map_frame_with_attribute(space, page.frame, va,
+            Attribute::from_bits(rights | page.cache).unwrap(), &mut ())
+    }
     fn release_boot_display(&mut self) -> Result<(), CapabilityError> {
         step("release-boot-display")
     }
@@ -161,7 +188,7 @@ fn run(
     });
     let mut alpha = Alpha {
         memory: Memory,
-        processes: Processes { vm: () },
+        processes: Processes { vm: Vm::default() },
         initial_framebuffer: FramebufferInformation::default(),
     };
     alpha.handle_mmio_request(request)
@@ -249,7 +276,7 @@ fn framebuffer_mapping_releases_boot_display_before_allocating() {
     FAKE.with(|fake| *fake.borrow_mut() = Fake::default());
     let mut alpha = Alpha {
         memory: Memory,
-        processes: Processes { vm: () },
+        processes: Processes { vm: Vm::default() },
         initial_framebuffer: FramebufferInformation {
             address: request.arg0,
             size_bytes: PAGE_SIZE,

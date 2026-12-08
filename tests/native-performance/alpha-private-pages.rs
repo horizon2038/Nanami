@@ -128,13 +128,22 @@ struct Kernel {
     cap_copies: usize,
     cap_copy_operations: Vec<(usize, usize, usize)>,
     fail_cap_copy: Option<(usize, bool)>,
+    cap_removes: Vec<(usize, usize)>,
+    fail_cap_remove: Option<bool>,
     chunk_calls: usize,
     huge: std::collections::BTreeSet<(usize, usize)>,
 }
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 mod arch {
     pub mod node {
-        pub fn remove(_: usize, _: usize) -> Result<(), crate::CapabilityError> { Ok(()) }
+        pub fn remove(node: usize, slot: usize) -> Result<(), crate::CapabilityError> {
+            super::super::KERNEL.with_borrow_mut(|kernel| {
+                if kernel.fail_cap_remove == Some(false) { return Err(crate::CapabilityError::Fatal); }
+                kernel.cap_removes.push((node, slot));
+                if kernel.fail_cap_remove == Some(true) { return Err(crate::CapabilityError::Fatal); }
+                Ok(())
+            })
+        }
         pub fn copy(node: usize, slot: usize, source: usize) -> Result<(), crate::CapabilityError> {
             super::super::KERNEL.with_borrow_mut(|kernel| {
                 let fail = kernel.fail_cap_copy.filter(|(index, _)| *index == kernel.cap_copies);
@@ -261,6 +270,7 @@ struct Memory {
     fail_frame_record: bool,
     child_allocations: usize,
     fail_ensure: Option<usize>,
+    fail_table_va: Option<usize>,
     allocation_requests: Vec<usize>,
     fragmented: bool,
     freed_pages: usize,
@@ -451,6 +461,7 @@ impl Memory {
     }
     fn quarantine_private_large_mapping(&mut self,first:usize) {self.large.get_mut(&first).unwrap().quarantined=true;}
     fn ensure_page_tables(&mut self,_:usize,va:usize,vm:&mut vm_space::VmSpace)->Result<(),CapabilityError> {
+        if self.fail_table_va == Some(va) { return Err(CapabilityError::Fatal); }
         self.table_preparations.push(va);
         vm.record_page_table(va, 321).unwrap();
         Ok(())
@@ -550,6 +561,9 @@ impl Memory {
         attribute: capability_call::address_space::Attribute,
         vm: &mut vm_space::VmSpace,
     ) -> Result<(), CapabilityError> {
+        if !vm.frame_mapping_allowed(va, frame, attribute.bits()) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         let fails = self.fail_map == Some(self.published.len());
         if fails && !self.fail_after_map {
             return Err(CapabilityError::Fatal);
@@ -769,14 +783,19 @@ impl Alpha {
     }
     fn release_shared_memory(
         &mut self,
-        _: nanami_core::process::ProcessEntry,
-        _: nanami_core::process::SharedMemoryReservation,
+        entry: nanami_core::process::ProcessEntry,
+        reservation: nanami_core::process::SharedMemoryReservation,
     ) -> Result<(), CapabilityError> {
+        if reservation.is_device() { return self.release_device_view(entry, reservation); }
         panic!("private constructor tests do not release shared objects");
     }
 }
 #[path = "../../nanami/src/nanami_core/alpha/mapping_protection.rs"]
 mod mapping_protection;
+#[path = "../../nanami/src/nanami_core/alpha/device_views.rs"]
+mod device_views;
+#[path = "alpha-device-views.rs"]
+mod device_view_tests;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod mapping_release;
 #[path = "../../nanami/src/nanami_core/alpha/memory_pages.rs"]

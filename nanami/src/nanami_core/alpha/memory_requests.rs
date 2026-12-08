@@ -384,7 +384,9 @@ impl Alpha {
             return Err(CapabilityError::InvalidArgument);
         }
         let frame = self.process_frame_for_page(pid, page_va)?;
-        self.map_alpha_temporary_frame(frame, temp_va)?;
+        let attributes = self.processes.vm_space(pid).and_then(|vm| vm.device_copy_attributes(frame));
+        if let Some(attributes) = attributes { self.map_device_copy_frame(frame, temp_va, attributes)?; }
+        else { self.map_alpha_temporary_frame(frame, temp_va)?; }
         Ok((frame, temp_va))
     }
 
@@ -420,6 +422,9 @@ impl Alpha {
             .processes
             .vm_space_mut(pid)
             .map(|vm| {
+                if writing && vm.device_page(page_va).is_some_and(|page| page.maximum & 2 == 0) {
+                    return Err(CapabilityError::PermissionDenied);
+                }
                 if writing && vm.private_page_shared(page_va) {
                     return Err(CapabilityError::IllegalOperation);
                 }
@@ -442,6 +447,20 @@ impl Alpha {
             }
         };
         Ok(frame)
+    }
+
+    pub(super) fn map_device_copy_frame(&mut self, frame: usize, va: usize,
+        attributes: usize) -> Result<(), CapabilityError> {
+        let attributes = nun::capability_call::address_space::Attribute::from_bits(attributes)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        let space = self.processes.alpha_entry().address_space;
+        if let Some(old) = self.processes.alpha_vm_space_mut().find_frame(va) {
+            self.unmap_alpha_frame(old, va)?;
+        }
+        let vm = self.processes.alpha_vm_space_mut();
+        // This is not a RAM-pool reference. The caller retains a failed MAP
+        // until strict UNMAP/ACK; cache class and readonly access are explicit.
+        self.memory.map_frame_strict_with_attribute(space, frame, va, attributes, vm)
     }
 
     pub(super) fn map_alpha_temporary_frame(

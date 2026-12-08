@@ -983,6 +983,18 @@ impl ProcessManager {
         )?.ok_or(CapabilityError::InvalidArgument).map(|_| ())
     }
 
+    /// Cold device-view admission must not overlay retained RAM ownership,
+    /// even if a failed construction has no recorded leaf. No snapshot copies.
+    pub fn physical_ownership_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
+        let owner = self.memory_owner_pid(pid);
+        [AllocationState::Active, AllocationState::Deferred].into_iter().any(|state|
+            self.physical_allocations.for_pid(state, owner).any(|allocation| {
+                allocation.page_count.checked_mul(USER_PAGE_SIZE)
+                    .and_then(|bytes| allocation.base_va.checked_add(bytes))
+                    .is_none_or(|stop| allocation.base_va < end && start < stop)
+            }))
+    }
+
     /// Snapshot one-page ownership references for a request-local range walk.
     /// Mapping release and ELF staging avoid a full search for every page.
     pub fn physical_pages_in_range(

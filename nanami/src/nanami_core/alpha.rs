@@ -30,6 +30,7 @@ mod memory_snapshot;
 mod memory_staging;
 mod memory_transfer;
 mod mmio;
+mod device_views;
 mod process_policy;
 mod process_requests;
 mod spawn_cleanup;
@@ -711,6 +712,9 @@ impl Alpha {
             }
             OS_REQUEST_MMIO_REQUEST => {
                 response_from_details_result(self.handle_mmio_request(request))
+            }
+            nanami_uapi::os::OS_REQUEST_READONLY_DEVICE_VIEW => {
+                response_from_details_result(self.handle_readonly_device_view(request))
             }
             OS_REQUEST_SHARED_MEMORY_CREATE => {
                 response_from_details_result(self.handle_shared_memory_request(request))

@@ -11,6 +11,7 @@ enum CapabilityError {
 }
 
 const POOL_FRAME: usize = 0x4000_0000;
+const DEVICE_CACHE: usize = a9n_abi::capability_call::address_space::Attribute::UNCACHED.bits();
 struct Memory;
 impl Memory {
     fn map_private_large_alias(&mut self, _: usize, _: Option<usize>) -> Result<Option<(usize, usize)>, CapabilityError> { Ok(None) }
@@ -28,6 +29,7 @@ struct Alpha {
     copy_window: memory_copy::CopyWindow,
     initialization_window: memory_init::InitializationWindow,
     mappings: BTreeMap<usize, usize>,
+    device_maps: Vec<(usize, usize, usize)>,
     maps: usize,
     unmaps: usize,
     fail_map: bool,
@@ -43,6 +45,7 @@ impl Alpha {
             copy_window: memory_copy::CopyWindow::new(),
             initialization_window: memory_init::InitializationWindow::new(),
             mappings: BTreeMap::new(),
+            device_maps: Vec::new(),
             maps: 0,
             unmaps: 0,
             fail_map: false,
@@ -65,6 +68,10 @@ impl Alpha {
             Ok(())
         }
     }
+    fn map_device_copy_frame(&mut self, frame: usize, va: usize, attributes: usize) -> Result<(), CapabilityError> {
+        self.device_maps.push((frame, va, attributes));
+        self.map_alpha_temporary_frame(frame, va)
+    }
     fn unmap_alpha_frame(&mut self, frame: usize, va: usize) -> Result<(), CapabilityError> {
         self.unmap_attempts.push((frame, va));
         if self.fail_unmap || self.fail_after_unmaps == Some(self.unmaps) {
@@ -76,8 +83,16 @@ impl Alpha {
     }
 }
 #[derive(Default)]
-struct Processes(BTreeMap<usize, usize>);
+struct Processes(BTreeMap<usize, usize>, BTreeMap<usize, DeviceVm>);
+#[derive(Default)]
+struct DeviceVm(BTreeMap<usize, usize>);
+impl DeviceVm {
+    fn device_copy_attributes(&self, frame: usize) -> Option<usize> {
+        self.0.get(&frame).copied()
+    }
+}
 impl Processes {
+    fn vm_space(&self, pid: usize) -> Option<&DeviceVm> { self.1.get(&pid) }
     fn memory_owner_pid(&self, pid: usize) -> usize {
         self.0.get(&pid).copied().unwrap_or(pid)
     }
@@ -86,6 +101,48 @@ impl Processes {
 mod memory_copy;
 #[path = "../../nanami/src/nanami_core/alpha/memory_init.rs"]
 mod memory_init;
+
+#[test]
+fn device_copy_uses_owner_policy_and_never_promotes_to_a_pool_alias() {
+    let mut a = Alpha::new();
+    a.processes.0.insert(77, 1);
+    a.processes.1.entry(1).or_default().0.insert(1234, DEVICE_CACHE | 1);
+    let va = a.map_process_copy_frame(77, 1234, None).unwrap();
+    assert_eq!(a.device_maps, [(1234, va, DEVICE_CACHE | 1)]);
+    assert_eq!(a.cached_pool_copy_frame(1234), None);
+    assert_eq!(a.map_process_copy_frame(1, 1234, None).unwrap(), va);
+    assert_eq!(a.map_process_copy_frame(77, 1234, None).unwrap(), va);
+    assert_eq!((a.maps, a.unmaps), (1, 0));
+    a.fail_unmap = true;
+    assert!(a.invalidate_process_copy_mappings(77).is_err());
+    assert_eq!(a.mappings[&va], 1234);
+    a.fail_unmap = false;
+    a.invalidate_process_copy_mappings(1).unwrap();
+    assert!(a.mappings.is_empty());
+    // Native RW device aliases keep their exact cache policy as well.
+    a.processes.1.get_mut(&1).unwrap().0.insert(1234, DEVICE_CACHE | 3);
+    let next = a.map_process_copy_frame(77, 1234, None).unwrap();
+    assert_eq!(a.device_maps.last(), Some(&(1234, next, DEVICE_CACHE | 3)));
+}
+
+#[test]
+fn failed_device_copy_map_is_not_a_hit_and_requires_acknowledged_cleanup() {
+    let mut a = Alpha::new();
+    a.processes.1.entry(1).or_default().0.insert(1234, DEVICE_CACHE | 1);
+    a.fail_map = true;
+    assert!(a.map_process_copy_frame(1, 1234, None).is_err());
+    let (_, va, attrs) = a.device_maps[0];
+    assert_eq!(attrs, DEVICE_CACHE | 1);
+    a.fail_map = false;
+    a.fail_unmap = true;
+    assert!(a.map_process_copy_frame(1, 1234, None).is_err());
+    assert_eq!(a.device_maps.len(), 1);
+    assert_eq!(a.mappings[&va], 1234);
+    a.fail_unmap = false;
+    assert_eq!(a.map_process_copy_frame(1, 1234, None).unwrap(), va);
+    assert_eq!(a.device_maps.len(), 2);
+    assert_eq!(a.unmaps, 1);
+}
 
 #[test]
 fn pool_copy_probe_requires_exact_ready_permanent_frame_without_mutating_windows() {

@@ -268,6 +268,9 @@ impl MemoryManager {
         attribute: Attribute,
         vm_space: &mut impl VmTracker,
     ) -> CapabilityResult {
+        if !vm_space.frame_mapping_allowed(virtual_address, frame_descriptor, attribute.bits()) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         if private_large::is_slice_key(frame_descriptor) { return Err(CapabilityError::InvalidArgument); }
         if !vm_space.page_tables_ready(virtual_address) {
             self.ensure_page_tables(address_space, virtual_address, vm_space)?;
@@ -303,6 +306,9 @@ impl MemoryManager {
         attribute: Attribute,
         vm_space: &mut impl VmTracker,
     ) -> CapabilityResult {
+        if !vm_space.frame_mapping_allowed(virtual_address, frame_descriptor, attribute.bits()) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         if private_large::is_slice_key(frame_descriptor) { return Err(CapabilityError::InvalidArgument); }
         if !vm_space.page_tables_ready(virtual_address) {
             self.ensure_page_tables(address_space, virtual_address, vm_space)?;

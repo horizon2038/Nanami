@@ -151,7 +151,9 @@ impl Alpha {
             self.copy_window.mappings[next as usize].as_mut().unwrap().previous = index as u16;
         }
         self.copy_window.owner_heads[bucket] = index as u16;
-        self.map_alpha_temporary_frame(frame, va)?;
+        let attributes = self.processes.vm_space(pid).and_then(|vm| vm.device_copy_attributes(frame));
+        if let Some(attributes) = attributes { self.map_device_copy_frame(frame, va, attributes)?; }
+        else { self.map_alpha_temporary_frame(frame, va)?; }
         self.copy_window.mappings[index].as_mut().unwrap().ready = true;
         self.copy_window.next[set] = ((way + 1) % COPY_WINDOW_WAYS) as u8;
         Ok(va)

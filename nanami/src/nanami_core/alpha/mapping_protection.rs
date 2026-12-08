@@ -99,6 +99,10 @@ impl Alpha {
             .ok_or(CapabilityError::InvalidArgument)?
             & !(PAGE_SIZE - 1);
         let source_backing = self.processes.immutable_source_overlapping_range(pid, base, end - base);
+        if self.processes.vm_space(pid).is_some_and(|vm|
+            !vm.device_permissions_allowed(base, end, permissions)) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         if source_backing && permissions & !1 != 0 {
             return Err(CapabilityError::PermissionDenied);
         }
@@ -318,6 +322,10 @@ impl Alpha {
         frame: CapabilityDescriptor,
         permissions: Word,
     ) -> Result<(), CapabilityError> {
+        if self.processes.vm_space(pid).is_some_and(|vm|
+            !vm.device_permissions_allowed(va, va.saturating_add(PAGE_SIZE), permissions)) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         let frame = if frame & (1 << (usize::BITS - 1)) != 0
             && self.processes.vm_space(pid).is_some_and(|vm|
                 vm.mapping_is_uncertain(va) || vm.permissions(va) != permissions) {
@@ -345,6 +353,8 @@ impl Alpha {
         frame: CapabilityDescriptor,
         permissions: Word,
     ) -> Result<(), CapabilityError> {
+        vm.device_mapping_attributes(va, frame, permissions)
+            .ok_or(CapabilityError::PermissionDenied)?;
         if permissions & 2 != 0 && vm.private_page_shared(va)
             && (!vm.private_page_cow_write(va) || permissions & 1 == 0)
         {
@@ -376,9 +386,11 @@ impl Alpha {
         address_space: CapabilityDescriptor,
         va: Word, frame: CapabilityDescriptor, permissions: Word,
     ) -> Result<(), CapabilityError> {
+        let full = vm.device_mapping_attributes(va, frame, permissions)
+            .ok_or(CapabilityError::PermissionDenied)?;
         if permissions != 0 {
             let hardware = if permissions & 2 != 0 && vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
-            let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)
+            let attributes = nun::capability_call::address_space::Attribute::from_bits((full & !7) | hardware)
                 .ok_or(CapabilityError::InvalidArgument)?;
             if let Err(error) = arch::address_space::map(address_space, frame, va, attributes) {
                 vm.mark_mapping_uncertain(va);

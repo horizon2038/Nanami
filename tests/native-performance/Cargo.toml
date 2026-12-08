@@ -595,6 +595,10 @@ name = "mmio-runtime"
 path = "mmio-runtime.rs"
 
 [[test]]
+name = "runtime-device-views"
+path = "runtime-device-views.rs"
+
+[[test]]
 name = "text-editor"
 path = "text-editor.rs"
 

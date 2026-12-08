@@ -18,6 +18,7 @@ enum ReferenceUnit {
     PoolPage,
     SourceExtent,
     SourcePage,
+    Device,
 }
 
 impl SharedMemoryReservation {
@@ -36,8 +37,9 @@ impl SharedMemoryReservation {
     }
 
     pub fn owns_frame_caps(self) -> bool {
-        matches!(self.references, ReferenceUnit::Extent | ReferenceUnit::Page)
+        matches!(self.references, ReferenceUnit::Extent | ReferenceUnit::Page | ReferenceUnit::Device)
     }
+    pub fn is_device(self) -> bool { self.references == ReferenceUnit::Device }
 
     pub fn immutable_source(self) -> bool {
         matches!(self.references, ReferenceUnit::SourceExtent | ReferenceUnit::SourcePage)
@@ -187,6 +189,16 @@ impl ProcessManager {
         max_frame_slots: usize,
     ) -> Result<SharedMemoryReservation, CapabilityError> {
         self.reserve_shared_memory_at(pid, page_count, max_frame_slots, 0)
+    }
+
+    pub fn reserve_device_view_at(&mut self, pid: usize, max_slots: usize, address: usize)
+        -> Result<SharedMemoryReservation, CapabilityError> {
+        let reservation = self.reserve_shared_memory_at(pid, 1, max_slots, address)?;
+        let owner = self.memory_owner_pid(pid);
+        let stored = self.shared_memory.get_mut(&owner).unwrap().active
+            .get_mut(&reservation.base_va).unwrap();
+        stored.references = ReferenceUnit::Device;
+        Ok(*stored)
     }
 
     pub fn reserve_owned_pool_memory(
@@ -423,6 +435,7 @@ impl ProcessManager {
         {
             return Err(CapabilityError::InvalidArgument);
         }
+        if reservation.is_device() { return Err(CapabilityError::PermissionDenied); }
         if reservation.has_page_references() || reservation.page_count == 1 {
             return Ok(());
         }

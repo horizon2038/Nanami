@@ -238,6 +238,10 @@ struct Alpha {
     fail_frame_chunks: bool,
 }
 impl Alpha {
+    fn clone_device_view(&mut self, _: usize, _: usize, _: usize, _: usize,
+        _: crate::vm_space::DevicePage, _: usize) -> Result<(), CapabilityError> {
+        unreachable!("RAM COW fixture cannot supply device provenance")
+    }
     fn split_private_large_mappings(&mut self, _: usize, _: usize, _: usize, _: bool) -> Result<(), CapabilityError> { Ok(()) }
     fn split_private_large_mappings_for_fork(&mut self, _: usize, _: bool) -> Result<(), CapabilityError> { Ok(()) }
     fn read_process_memory_into_static_buffer(

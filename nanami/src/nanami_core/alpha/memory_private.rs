@@ -64,7 +64,7 @@ impl Alpha {
         if self
             .processes
             .vm_space_mut(target)
-            .is_none_or(|vm| vm.has_backed_pages(0, usize::MAX))
+            .is_none_or(|vm| vm.has_backed_pages(0, usize::MAX) || vm.has_device_pages(0, usize::MAX))
         {
             return Err(CapabilityError::IllegalOperation);
         }
@@ -84,6 +84,9 @@ impl Alpha {
             return Err(CapabilityError::Fatal);
         }
         let pages = vm.backed_pages(0, usize::MAX);
+        let devices = vm.device_page_snapshot(0, usize::MAX);
+        if devices.iter().any(|(va, page)| vm.find_frame(*va) != Some(page.frame)
+            || vm.mapping_deferred(*va)) { return Err(CapabilityError::Fatal); }
         // One request-local ownership snapshot, never a list search per page.
         // Write-only and PROT_NONE pages retain eager copies. COW writable
         // pages must also be readable so removing WRITE leaves a real leaf.
@@ -181,11 +184,19 @@ impl Alpha {
         let mut deferred_pages = 0usize;
         #[cfg(not(test))]
         let mut deferred_writable_pages = 0usize;
+        let mut device_cursor = 0;
         while begin < pages.len() {
+            if let Some(&(va, page)) = devices.get(device_cursor).filter(|(va, _)| *va == pages[begin].0) {
+                self.clone_device_view(source, va, target, va, page, pages[begin].1)?;
+                device_cursor += 1;
+                begin += 1;
+                continue;
+            }
             let share = references.get(shared_cursor)
                 .is_some_and(|reference| reference.allocation.base_va == pages[begin].0);
             let mut end = begin + 1;
             while end < pages.len()
+                && devices.get(device_cursor).is_none_or(|(va, _)| *va != pages[end].0)
                 && pages[end - 1].0.checked_add(PAGE_SIZE) == Some(pages[end].0)
                 && references.get(shared_cursor + if share { end - begin } else { 0 })
                     .is_some_and(|reference| reference.allocation.base_va == pages[end].0) == share

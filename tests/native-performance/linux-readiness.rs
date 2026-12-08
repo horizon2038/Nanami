@@ -4,6 +4,7 @@ extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
+pub const OS_MAPPING_SHARE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_SHARE_PAGES_MAX;
 mod anonymous_fault {
     pub(super) fn private_range(runtime: &super::Runtime, pid: usize, base: usize, end: usize) -> bool {
         let mut cursor = base;
@@ -25,6 +26,12 @@ thread_local! {
     static SHARED_CONSTRUCTOR: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
     static PROTECT_PARTIAL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
+    static SHARE_PAGES_SUPPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
+    static SHARE_PAGES_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHARE_SCALAR_RPCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHARE_PAGES_CALLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHARE_PAGES_LOST_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SHARE_PAGES_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MEMFD_INIT_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word, Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
     static MEMFD_ANONYMOUS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_RAW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -100,7 +107,7 @@ pub mod posix {
         super::MEMFD_SYNCS.with(|trace| {
             let mut trace = trace.borrow_mut();
             trace.0.push(fd);
-            if trace.1 == Some(trace.0.len()) { Err(super::RequestError) } else { Ok(()) }
+            if trace.1 == Some(trace.0.len()) { Err(super::RequestError::Transport) } else { Ok(()) }
         })
     }
     pub const POSIX_NOTIFICATION_LOCK_CHANGE: usize = 1 << 21;
@@ -108,7 +115,7 @@ pub mod posix {
         if super::FILE_PAGE_READS.with(|reads| reads.borrow().is_some()) {
             Ok(77)
         } else {
-            Err(super::RequestError)
+            Err(super::RequestError::Transport)
         }
     }
     pub fn posix_close(_: usize, fd: usize) -> Result<(), super::RequestError> {
@@ -116,12 +123,12 @@ pub mod posix {
             let mut trace = trace.borrow_mut();
             if let Some(trace) = trace.as_mut() { trace.closes.push(fd); trace.fail_close } else { false }
         });
-        if fail { Err(super::RequestError) } else { Ok(()) }
+        if fail { Err(super::RequestError::Transport) } else { Ok(()) }
     }
     pub fn posix_map_read_page(_: usize, _: usize, offset: usize) -> Result<usize, super::RequestError> {
         super::FILE_PAGE_READS.with(|reads| {
             let mut reads = reads.borrow_mut();
-            let reads = reads.as_mut().ok_or(super::RequestError)?;
+            let reads = reads.as_mut().ok_or(super::RequestError::Transport)?;
             assert!(reads.len() < 16, "mapping must not eagerly load the whole file");
             reads.push(offset);
             super::request_memory_create(super::LINUX_PAGE_SIZE)
@@ -132,7 +139,7 @@ pub mod posix {
             let mut trace = trace.borrow_mut();
             if let Some(trace) = trace.as_mut() { trace.unmaps.push((fd, offset)); trace.fail_unmap == Some(offset) } else { false }
         });
-        if fail { Err(super::RequestError) } else { Ok(()) }
+        if fail { Err(super::RequestError::Transport) } else { Ok(()) }
     }
 }
 const SYS_FLOCK: Word = 73;
@@ -431,6 +438,7 @@ impl Process {
     }
 }
 struct Runtime {
+    mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
     tcp_receive: tcp_receive::TcpReceive,
     posix_port: Word,
     tasks: task_sync::Tasks,
@@ -813,11 +821,11 @@ fn alias_pointer(pid: Word, pointer: Word, bytes: Word) -> Option<Word> {
 }
 type Ram = std::rc::Rc<Box<[u8]>>;
 thread_local! {
+    static MEMORY_CREATE_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static OWNED: std::cell::RefCell<std::collections::BTreeMap<Word, Ram>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     static ALIASES: std::cell::RefCell<std::collections::BTreeMap<(Word, Word), (Ram, Word)>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
-#[derive(Debug)]
-pub struct RequestError;
+pub use nanami_uapi::RequestError;
 pub fn request_process_kill(pid: Word, _: Word) -> Result<(), RequestError> {
     KILLED_FILE_VMS.with(|killed| killed.borrow_mut().push(pid));
     Ok(())
@@ -826,6 +834,12 @@ fn map_request_error(_: RequestError) -> i32 {
     EIO
 }
 pub fn request_memory_create(bytes: Word) -> Result<Word, RequestError> {
+    let fail = MEMORY_CREATE_FAIL_AFTER.with(|after| match after.get() {
+        Some(0) => true,
+        Some(remaining) => { after.set(Some(remaining - 1)); false },
+        None => false,
+    });
+    if fail { return Err(RequestError::Transport); }
     let ram = std::rc::Rc::new(vec![0u8; bytes].into_boxed_slice());
     let address = ram.as_ptr() as Word;
     OWNED.with(|owned| owned.borrow_mut().insert(address, ram));
@@ -847,7 +861,7 @@ pub fn request_process_memory_compare_exchange_u32(
         },
     )
 }
-pub fn request_mapping_share_at(
+fn install_shared_alias(
     pid: Word,
     source: Word,
     _: Word,
@@ -860,7 +874,7 @@ pub fn request_mapping_share_at(
             (*fail == Some(calls.len()), *after)
         } else { (false, false) }
     });
-    if fail && !after { return Err(RequestError); }
+    if fail && !after { return Err(RequestError::Transport); }
     let ram = OWNED.with(|owned| owned.borrow().get(&source).unwrap().clone());
     ALIASES.with(|aliases| {
         assert!(aliases
@@ -868,14 +882,40 @@ pub fn request_mapping_share_at(
             .insert((pid, target), (ram, 7))
             .is_none())
     });
-    if fail { Err(RequestError) } else { Ok(target) }
+    if fail { Err(RequestError::Transport) } else { Ok(target) }
+}
+pub fn request_mapping_share_at(pid: Word, source: Word, bytes: Word, target: Word)
+    -> Result<Word, RequestError> {
+    SHARE_SCALAR_RPCS.with(|calls| calls.set(calls.get() + 1));
+    install_shared_alias(pid, source, bytes, target)
+}
+pub fn request_mapping_share_pages_supported() -> Result<bool, RequestError> {
+    SHARE_PAGES_QUERIES.with(|queries| queries.set(queries.get() + 1));
+    SHARE_PAGES_SUPPORT.with(|supported| supported.get().ok_or(RequestError::Transport))
+}
+pub fn request_mapping_share_pages(pid: Word, sources: &[Word], target: Word)
+    -> Result<(Word, Word), RequestError> {
+    SHARE_PAGES_CALLS.with_borrow_mut(|calls| calls.push(sources.len()));
+    for (index, &source) in sources.iter().enumerate() {
+        if SHARE_PAGES_LOST_AFTER.with(|after| after.get() == Some(index)) {
+            return Err(RequestError::Transport);
+        }
+        if install_shared_alias(pid, source, LINUX_PAGE_SIZE, target + index * LINUX_PAGE_SIZE).is_err() {
+            return Ok((index, nanami_uapi::os::OS_RESPONSE_FATAL));
+        }
+    }
+    if SHARE_PAGES_LOST_AFTER.with(|after| after.get() == Some(sources.len())) {
+        return Err(RequestError::Transport);
+    }
+    if SHARE_PAGES_MALFORMED.with(|bad| bad.get()) { return Err(RequestError::Protocol); }
+    Ok((sources.len(), 0))
 }
 pub fn request_mapping_release(address: Word, _: Word) -> Result<(), RequestError> {
     let fail = MEMFD_CLEANUP_TRACE.with(|trace| {
         let mut trace = trace.borrow_mut();
         if let Some(trace) = trace.as_mut() { trace.releases.push(address); trace.fail_release == Some(address) } else { false }
     });
-    if fail { return Err(RequestError); }
+    if fail { return Err(RequestError::Transport); }
     OWNED.with(|owned| {
         owned.borrow_mut().remove(&address);
     });
@@ -887,14 +927,14 @@ pub fn request_mapping_release_views(addresses: &[Word]) -> Result<Word, Request
     let mut acknowledged = 0;
     for (index, &address) in addresses.iter().enumerate() {
         if MEMFD_RETIRE_LOST_AFTER.with(|at| at.get() == Some(index)) {
-            return Err(RequestError);
+            return Err(RequestError::Transport);
         }
         if request_mapping_release(address, LINUX_PAGE_SIZE).is_ok() {
             acknowledged |= 1 << index;
         }
     }
     if MEMFD_RETIRE_LOST_AFTER.with(|at| at.get() == Some(addresses.len())) {
-        return Err(RequestError);
+        return Err(RequestError::Transport);
     }
     if MEMFD_RETIRE_BAD_MASK.with(|bad| bad.get()) {
         return Ok(acknowledged | (1 << addresses.len()));
@@ -913,7 +953,7 @@ pub fn request_process_mapping_release_sparse(
             *failure == Some(calls.len())
         } else { false }
     });
-    if fail { return Err(RequestError); }
+    if fail { return Err(RequestError::Transport); }
     ALIASES.with(|aliases| {
         aliases
             .borrow_mut()
@@ -938,14 +978,14 @@ pub fn request_process_mapping_protect(
                 if let Some(alias) = aliases.get_mut(&(pid, base)) { alias.1 = prot; }
             });
         }
-        return Err(RequestError);
+        return Err(RequestError::Transport);
     }
     ALIASES.with(|aliases| {
         for va in (base..base + bytes).step_by(LINUX_PAGE_SIZE) {
             aliases
                 .borrow_mut()
                 .get_mut(&(pid, va))
-                .ok_or(RequestError)?
+                .ok_or(RequestError::Transport)?
                 .1 = prot;
         }
         Ok(())
@@ -978,17 +1018,17 @@ pub fn request_process_map_initialized_protected_at(
             (*fail == Some(calls.len()), *after)
         } else { (false, false) }
     });
-    if fail && !after { return Err(RequestError); }
+    if fail && !after { return Err(RequestError::Transport); }
     map_anonymous_pages(pid, base, bytes)?;
     for offset in (0..bytes).step_by(LINUX_PAGE_SIZE) {
         let count = source_bytes.saturating_sub(offset).min(LINUX_PAGE_SIZE);
         if count != 0 {
-            let target = alias_pointer(pid, base + offset, count).ok_or(RequestError)?;
+            let target = alias_pointer(pid, base + offset, count).ok_or(RequestError::Transport)?;
             unsafe { std::ptr::copy_nonoverlapping((source + offset) as *const u8, target as *mut u8, count); }
         }
         ALIASES.with_borrow_mut(|a| a.get_mut(&(pid, base + offset)).unwrap().1 = prot);
     }
-    if fail { Err(RequestError) } else { Ok(()) }
+    if fail { Err(RequestError::Transport) } else { Ok(()) }
 }
 pub fn request_process_memory_clone(
     parent: Word,
@@ -998,8 +1038,8 @@ pub fn request_process_memory_clone(
 ) -> Result<(), RequestError> {
     ALIASES.with(|aliases| {
         let aliases = aliases.borrow();
-        let source = aliases.get(&(parent, base)).ok_or(RequestError)?.0.as_ptr();
-        let destination = aliases.get(&(child, base)).ok_or(RequestError)?.0.as_ptr();
+        let source = aliases.get(&(parent, base)).ok_or(RequestError::Transport)?.0.as_ptr();
+        let destination = aliases.get(&(child, base)).ok_or(RequestError::Transport)?.0.as_ptr();
         unsafe {
             std::ptr::copy_nonoverlapping(source, destination as *mut u8, bytes);
         }
@@ -1125,6 +1165,13 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
 }
 
 fn runtime() -> Runtime {
+    MEMORY_CREATE_FAIL_AFTER.with(|after| after.set(None));
+    SHARE_PAGES_SUPPORT.with(|supported| supported.set(Some(true)));
+    SHARE_PAGES_QUERIES.with(|queries| queries.set(0));
+    SHARE_SCALAR_RPCS.with(|calls| calls.set(0));
+    SHARE_PAGES_CALLS.with_borrow_mut(|calls| calls.clear());
+    SHARE_PAGES_LOST_AFTER.with(|after| after.set(None));
+    SHARE_PAGES_MALFORMED.with(|bad| bad.set(false));
     MEMFD_RETIRE_VECTORS.with(|calls| calls.set(0));
     MEMFD_RETIRE_LOST_AFTER.with(|after| after.set(None));
     MEMFD_RETIRE_BAD_MASK.with(|bad| bad.set(false));
@@ -1142,6 +1189,7 @@ fn runtime() -> Runtime {
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
+        mapping_share_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
         posix_port: 0,
         tasks: task_sync::Tasks::new(),
@@ -3528,6 +3576,107 @@ fn shared_anonymous_constructor_batches_uniform_rights_without_copying_backing()
 }
 
 #[test]
+fn shared_constructor_negotiates_once_and_preserves_scalar_fallback_and_permissions() {
+    for support in [Some(true), Some(false), None] {
+        let (mut r, file, expected) = final_memfd_fixture(0, 37, 2);
+        SHARE_PAGES_SUPPORT.with(|supported| supported.set(support));
+        let enabled = option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0");
+        for _ in 0..2 {
+            let result = memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 1, 1, file, 0);
+            if enabled && support.is_none() {
+                assert_eq!(result, Err(EIO));
+                ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+                continue;
+            }
+            let base = result.unwrap();
+            ALIASES.with_borrow(|aliases| {
+                for (index, bytes) in expected.iter().enumerate() {
+                    let alias = &aliases[&(1, base + index * LINUX_PAGE_SIZE)];
+                    assert_eq!(alias.1, 1); assert_eq!(&alias.0[..], bytes);
+                }
+            });
+        }
+        let batched = enabled && support == Some(true);
+        let failed = enabled && support.is_none();
+        assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), if batched || failed { 0 } else { 74 });
+        SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.as_slice(),
+            if batched { &[17, 17, 3, 17, 17, 3][..] } else { &[][..] }));
+        assert_eq!(SHARE_PAGES_QUERIES.with(|queries| queries.get()), if !enabled { 0 } else if failed { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn shared_constructor_rolls_back_every_partial_batch_without_scalar_replay() {
+    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return; }
+    for after in [false, true] {
+        for fail in [1usize, 17, 18, 34, 37] {
+            let (mut r, file, expected) = final_memfd_fixture(0, 37, 2);
+            SHARE_TRACE.with(|trace| *trace.borrow_mut() = Some((Vec::new(), Some(fail), after)));
+            PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+            assert_eq!(memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+            assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), 0);
+            SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), fail.div_ceil(17)));
+            ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+            PROTECT_TRACE.with_borrow(|trace| assert!(trace.0.as_ref().unwrap().is_empty()));
+            let memory = r.poll_objects.memory_mut(file.resource).unwrap();
+            assert!(memory.maps.is_empty());
+            for (index, bytes) in expected.iter().enumerate() {
+                let source = memory.pages.get_mut()[&index];
+                assert_eq!(unsafe { core::slice::from_raw_parts(source as *const u8, LINUX_PAGE_SIZE) }, bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_constructor_lost_and_malformed_batch_replies_never_publish_temporary_rights() {
+    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return; }
+    for after in 0..=17 {
+        let (mut r, file, _) = final_memfd_fixture(0, 37, 2);
+        SHARE_PAGES_LOST_AFTER.with(|at| at.set(Some(after)));
+        assert_eq!(memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+        ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+        SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls, &[17]));
+        assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), 0);
+    }
+    let (mut r, file, _) = final_memfd_fixture(0, 37, 2);
+    SHARE_PAGES_MALFORMED.with(|bad| bad.set(true));
+    assert_eq!(memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+    ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+    assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), 0);
+}
+
+#[test]
+fn shared_constructor_source_prefetch_failure_keeps_owners_and_rolls_back_prior_chunks() {
+    for fail in [0, 1, 16, 17, 18, 33, 34, 36] {
+        ALIASES.with_borrow_mut(|aliases| aliases.clear());
+        let mut r = runtime();
+        let fd = memfd::create(&mut r, 1, c"source-failure".as_ptr() as Word, 2).unwrap();
+        let file = r.linux_file(1, fd).unwrap();
+        memfd::truncate(&mut r, file, 37 * LINUX_PAGE_SIZE).unwrap();
+        PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
+        MEMORY_CREATE_FAIL_AFTER.with(|after| after.set(Some(fail)));
+        assert_eq!(memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 1, 1, file, 0), Err(EIO));
+        MEMORY_CREATE_FAIL_AFTER.with(|after| after.set(None));
+        ALIASES.with_borrow(|aliases| assert!(aliases.keys().all(|(pid, _)| *pid != 1)));
+        PROTECT_TRACE.with_borrow(|trace| assert!(trace.0.as_ref().unwrap().is_empty()));
+        assert!(r.managed[0].mappings.is_empty());
+        let memory = r.poll_objects.memory_mut(file.resource).unwrap();
+        assert!(memory.maps.is_empty());
+        assert_eq!(memory.pages.borrow().len(), fail);
+        for &source in memory.pages.borrow().values() {
+            OWNED.with_borrow(|owned| assert!(owned.contains_key(&source)));
+        }
+        if option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0") {
+            assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), 0);
+            SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), fail / 17));
+        } else {
+            assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), fail);
+        }
+    }
+}
+
+#[test]
 fn shared_constructor_failures_rollback_aliases_and_keep_original_page_owners() {
     for after in [false, true] {
         for fail in 1..=4 {
@@ -3986,7 +4135,7 @@ fn memfd_sync_keeps_reference_order_boundaries_and_first_failure() {
                 for failure in 0..=expected.len() {
                     MEMFD_SYNCS.with(|trace| *trace.borrow_mut() = (Vec::new(), if failure == 0 { None } else { Some(failure) }));
                     let result = memfd::sync_files(&r, pid, base, bytes);
-                    assert_eq!(result, if overflow { Err(EINVAL) } else if failure != 0 { Err(map_request_error(RequestError)) } else { Ok(()) });
+                    assert_eq!(result, if overflow { Err(EINVAL) } else if failure != 0 { Err(map_request_error(RequestError::Transport)) } else { Ok(()) });
                     let count = if failure == 0 { expected.len() } else { failure };
                     MEMFD_SYNCS.with(|trace| assert_eq!(trace.borrow().0, expected[..count]));
                 }

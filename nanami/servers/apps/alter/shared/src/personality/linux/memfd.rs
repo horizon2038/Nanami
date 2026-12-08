@@ -337,17 +337,48 @@ fn alias_anonymous_range(
         // protection/cleanup path without an additional peer barrier.
         return alias_page(runtime, id, mapping, 0);
     }
+    // Alpha's service stays fixed for this native server lifetime. Negotiate
+    // before alias installation; never infer unsupported from a failed SHARE.
+    let batch = if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { false }
+    else if let Some(supported) = runtime.mapping_share_pages_supported.get() { supported }
+    else {
+        let supported = nanami_runtime::request_mapping_share_pages_supported().map_err(map_request_error)?;
+        runtime.mapping_share_pages_supported.set(Some(supported));
+        #[cfg(target_os = "none")]
+        if option_env!("NANAMI_BATCH_SHARED_RAM_DIAG") == Some("1") {
+            nanami_runtime::println!("[linux.shm-batch] supported={}", supported);
+        }
+        supported
+    };
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
         let mut attempted = 0;
         let result = (|| {
-            for offset in (0..bytes).step_by(LINUX_PAGE_SIZE) {
-                let source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
-                // Include an uncertain failed SHARE in rollback, not only ACKs.
-                attempted = offset + LINUX_PAGE_SIZE;
-                nanami_runtime::request_mapping_share_at(
-                    mapping.pid, source, LINUX_PAGE_SIZE, mapping.base + offset,
-                ).map_err(map_request_error)?;
+            let mut offset = 0;
+            let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
+            while offset < bytes {
+                let count = if batch { ((bytes - offset) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+                for (index, source) in sources[..count].iter_mut().enumerate() {
+                    *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE + index)?;
+                }
+                // Include every potentially installed target after a lost or
+                // malformed batch reply. The untouched suffix is still an
+                // empty fresh reservation, safe for existing sparse rollback.
+                attempted = offset + count * LINUX_PAGE_SIZE;
+                if batch {
+                    let (completed, failure) = nanami_runtime::request_mapping_share_pages(
+                        mapping.pid, &sources[..count], mapping.base + offset,
+                    ).map_err(map_request_error)?;
+                    if failure != 0 {
+                        return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
+                    }
+                    if completed != count { return Err(EIO); }
+                } else {
+                    nanami_runtime::request_mapping_share_at(
+                        mapping.pid, sources[0], LINUX_PAGE_SIZE, mapping.base + offset,
+                    ).map_err(map_request_error)?;
+                }
+                offset += count * LINUX_PAGE_SIZE;
             }
             nanami_runtime::request_process_mapping_protect(
                 mapping.pid, mapping.base, bytes, mapping.prot,

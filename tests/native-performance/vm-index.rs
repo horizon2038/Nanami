@@ -479,6 +479,116 @@ mod nanami_utils {
 mod vm_space {
     include!(env!("NANAMI_VM_SPACE_SOURCE"));
 
+    fn absent_word_fixture() -> VmSpace {
+        let base = 0x800000;
+        let mut vm = VmSpace::new();
+        vm.record_immutable_source_frame_word(base, &core::array::from_fn(|i| i + 19)).unwrap();
+        for page in 0..64 {
+            let va = base + page * 4096;
+            if page % 3 != 0 {
+                vm.set_permissions(va, if page % 3 == 1 { 1 } else { 3 });
+                vm.mark_mapping_deferred(va);
+                vm.mark_private_page_cow_write(va, page % 3 == 2);
+            }
+        }
+        // Scalar retirement of aligned pages must not remove legacy byte keys
+        // or either neighboring word. Keep a dirty promoted permission word.
+        for va in [base - 4096, base + 19, base + FRAME_WORD_BYTES] {
+            vm.record_frame(va, va + 1).unwrap();
+            vm.set_permissions(va, 5);
+            vm.mark_private_page_shared(va, true);
+        }
+        vm
+    }
+
+    fn word_state(vm: &VmSpace) -> Vec<(usize, Option<usize>, usize, bool, bool, bool, bool, bool)> {
+        let base = 0x800000;
+        (0..66).map(|i| base - 4096 + i * 4096).chain([base + 19])
+            .map(|va| (va, vm.find_frame(va), vm.permissions(va), vm.private_page_shared(va),
+                vm.private_page_cow_write(va), vm.mapping_deferred(va), vm.snapshot_page_managed(va),
+                vm.mapping_is_uncertain(va))).collect()
+    }
+
+    #[test]
+    fn absent_word_retirement_matches_scalar_state_without_point_lookups_or_allocation() {
+        let base = 0x800000;
+        let mut batch = absent_word_fixture();
+        let mut scalar = absent_word_fixture();
+        for page in (0..64).rev() {
+            let va = base + page * 4096;
+            assert!(!scalar.frame_may_be_present(va));
+            scalar.forget_frame(va);
+        }
+        FRAME_POINT_QUERIES.store(0, core::sync::atomic::Ordering::Relaxed);
+        PERMISSION_POINT_QUERIES.store(0, core::sync::atomic::Ordering::Relaxed);
+        super::DENIED.with(|count| count.set(0));
+        super::DENY_AT_OR_ABOVE.with(|limit| limit.set(0));
+        assert!(batch.try_forget_absent_frame_word(base));
+        super::DENY_AT_OR_ABOVE.with(|limit| limit.set(usize::MAX));
+        assert_eq!(super::DENIED.with(core::cell::Cell::get), 0);
+        assert_eq!(FRAME_POINT_QUERIES.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(PERMISSION_POINT_QUERIES.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(word_state(&batch), word_state(&scalar));
+        assert_eq!(batch.frame_by_va.sparse, scalar.frame_by_va.sparse);
+        assert_eq!(batch.shared_private, scalar.shared_private);
+        assert_eq!(batch.private_cow_write, scalar.private_cow_write);
+        assert_eq!(batch.deferred_snapshots, scalar.deferred_snapshots);
+        assert_eq!(batch.permissions.exceptional, scalar.permissions.exceptional);
+        assert!(!batch.try_forget_absent_frame_word(base));
+    }
+
+    #[test]
+    fn absent_word_retirement_declines_live_uncertain_device_and_exceptional_metadata_without_edits() {
+        let base = 0x800000;
+        for shape in 0..7 {
+            let mut vm = absent_word_fixture();
+            let at = base + 9 * 4096;
+            match shape {
+                0 => vm.set_permissions(at, 1),
+                1 => vm.mark_mapping_uncertain(at),
+                2 => { vm.forget_frame(at); vm.record_device_page(at, DevicePage {
+                    frame: 28, canonical: 28, cache: 0, maximum: 1, view: true,
+                }).unwrap(); },
+                3 => vm.set_permissions(at, usize::MAX),
+                4 => { vm.frame_by_va.sparse.insert(at, 28); },
+                5 => vm.mark_mapping_uncertain(base + 19),
+                _ => { vm.frame_by_va.dense.remove(&(base >> 18)); },
+            }
+            let before = word_state(&vm);
+            let device = vm.device_page(at);
+            for start in [base, base + 4096, usize::MAX & !(FRAME_WORD_BYTES - 1)] {
+                assert!(!vm.try_forget_absent_frame_word(start), "shape={shape}");
+                assert_eq!(word_state(&vm), before);
+                assert_eq!(vm.device_page(at), device);
+            }
+        }
+    }
+
+    #[test]
+    fn absent_word_retirement_keeps_another_words_current_unflushed_permissions() {
+        let base = 0x800000;
+        let other = base + 2 * FRAME_WORD_BYTES;
+        let mut batch = absent_word_fixture();
+        let mut scalar = absent_word_fixture();
+        for vm in [&mut batch, &mut scalar] {
+            vm.record_immutable_source_frame_word(other, &[99; 64]).unwrap();
+            vm.set_permissions(other + 7 * 4096, 1);
+            assert_eq!(vm.permissions.hot_word, other >> 18);
+            assert_eq!(vm.permissions.pages[&(other >> 18)], [u64::MAX; 3]);
+        }
+        for page in (0..64).rev() {
+            scalar.forget_frame(base + page * 4096);
+        }
+        assert!(batch.try_forget_absent_frame_word(base));
+        for page in 0..64 {
+            let va = other + page * 4096;
+            assert_eq!(batch.permissions(va), scalar.permissions(va));
+            assert_eq!(batch.find_frame(va), scalar.find_frame(va));
+        }
+        assert_eq!(batch.permissions(other + 7 * 4096), 1);
+        assert_eq!(word_state(&batch), word_state(&scalar));
+    }
+
     pub fn unreserved_backed_pages(vm: &VmSpace, start: usize, end: usize) -> Vec<(usize, usize)> {
         let mut pages = Vec::new();
         vm.visit_backed_metadata(start, end, |va, _, rights, uncertain| {

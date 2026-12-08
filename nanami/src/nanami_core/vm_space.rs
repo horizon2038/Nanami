@@ -24,6 +24,8 @@ static FRAME_POINT_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic
 static SHARED_POINT_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static SNAPSHOT_SHARED_WORD_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static ABSENT_FRAME_WORD_RETIREMENTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // Bootstrap mappings are recorded before the alpha heap is available, so this
 // tracker intentionally remains fixed-size and allocation-free.
@@ -822,6 +824,47 @@ impl VmSpace {
         self.mark_private_page_shared(virtual_address, false);
         self.uncertain_mappings.remove(&virtual_address);
         self.frame_by_va.remove(virtual_address)
+    }
+
+    /// Retire one complete metadata word only when every PTE is confirmed
+    /// absent by the same rules as frame_may_be_present(). No capability or
+    /// RAM reference is released here. The caller retains ordinary ownership
+    /// cleanup, and scalar unmapping for uncertain, present or device pages.
+    pub fn try_forget_absent_frame_word(&mut self, base: usize) -> bool {
+        let Some(end) = base.checked_add(FRAME_WORD_BYTES) else { return false; };
+        if base & (FRAME_WORD_BYTES - 1) != 0
+            || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
+            || self.permissions.exceptional.range(base..end).any(|(&va, _)| va & 4095 == 0)
+        {
+            return false;
+        }
+        let word = base >> 18;
+        let Some(backing) = self.frame_by_va.dense.get(&word) else { return false; };
+        // Dense words contain every aligned Frame in their interval. Keep a
+        // conservative fallback if scalar aligned records ever coexist; all
+        // unaligned legacy keys must survive exactly as in 64 scalar removals.
+        if self.frame_by_va.sparse.range(base..end).any(|(&va, _)| va & 4095 == 0) {
+            return false;
+        }
+        let zero = self.permissions.packed_word(word).map_or(0, |planes|
+            planes[0] & planes[1] & planes[2]);
+        let deferred = self.deferred_snapshots.get(&word).map_or(0, |bits| bits[0]);
+        if backing.present & !(zero | deferred) != 0 {
+            return false;
+        }
+        self.permissions.remove_word(word);
+        self.shared_private.remove(&word);
+        self.private_cow_write.remove(&word);
+        self.deferred_snapshots.remove(&word);
+        self.frame_by_va.dense.remove(&word);
+        #[cfg(test)]
+        ABSENT_FRAME_WORD_RETIREMENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn take_absent_frame_word_retirements() -> usize {
+        ABSENT_FRAME_WORD_RETIREMENTS.swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn private_page_shared(&self, va: usize) -> bool {

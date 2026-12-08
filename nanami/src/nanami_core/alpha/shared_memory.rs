@@ -804,6 +804,20 @@ impl Alpha {
             self.processes.vm_space_mut(entry.pid)
         };
         while mapping.mapped != 0 {
+            // Opaque sources and deferred aliases often have no PTEs at all.
+            // A complete absent word needs no per-page tree removals or MAP
+            // calls. Advance the same reverse-order committed suffix only
+            // after the proof and metadata retirement both succeed.
+            if mapping.mapped >= FRAME_WORD_PAGES {
+                let end = r.base_va + mapping.mapped * PAGE_SIZE;
+                if end & (FRAME_WORD_BYTES - 1) == 0
+                    && vm.as_mut().is_some_and(|vm|
+                        vm.try_forget_absent_frame_word(end - FRAME_WORD_BYTES))
+                {
+                    mapping.mapped -= FRAME_WORD_PAGES;
+                    continue;
+                }
+            }
             let page = mapping.mapped - 1;
             let va = r.base_va + page * PAGE_SIZE;
             if vm

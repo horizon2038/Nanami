@@ -673,7 +673,11 @@ fn unmapped_immutable_source_removes_every_native_map_and_releases_without_unmap
         machine(|m|assert_eq!((m.user_map_calls,m.unmap_calls,m.cap_copy_calls,m.initialization_calls),
             (before.0,before.1,before.2,before.3+1)));
         let descriptors = machine(|m| m.descriptor_lookups);
+        vm_space::VmSpace::take_absent_frame_word_retirements();
         release(&mut a,1,source,pages).unwrap();
+        let words = ((source + pages * PAGE_SIZE) / vm_space::FRAME_WORD_BYTES)
+            .saturating_sub(source.div_ceil(vm_space::FRAME_WORD_BYTES));
+        assert_eq!(vm_space::VmSpace::take_absent_frame_word_retirements(), words);
         assert_eq!(machine(|m|m.unmap_calls),before.1);
         assert_eq!(machine(|m| m.descriptor_lookups), descriptors);
         // The uniquely owned object is retired as one whole extent.
@@ -681,6 +685,38 @@ fn unmapped_immutable_source_removes_every_native_map_and_releases_without_unmap
         release(&mut a,1,input,pages).unwrap();assert_empty();
         println!("UNMAPPED-SOURCE pages={pages} native-map-before={pages} native-map-after=0");
     }
+}
+
+#[test]
+fn absent_word_release_keeps_the_failed_scalar_unmap_prefix_and_all_ram_until_retry() {
+    const PAGES: usize = 192;
+    let mut a = large_arena();
+    let (input, _) = a.handle_shared_memory_request(owned_request(PAGES * PAGE_SIZE, 0, 0)).unwrap();
+    let (source, _) = a.handle_memory_source_request(owned_request(PAGES * PAGE_SIZE, input, PAGES * PAGE_SIZE)).unwrap();
+    assert_eq!(source & (vm_space::FRAME_WORD_BYTES - 1), 0);
+    let live_page = 71;
+    let va = source + live_page * PAGE_SIZE;
+    a.handle_mapping_protect_request(OsRequestEvent {
+        identifier: 1, arg0: 1, arg1: va, arg2: PAGE_SIZE, arg3: 1,
+    }).unwrap();
+    let before = machine(|m| (m.freed, m.live.clone(), m.unmap_calls));
+    machine(|m| m.fail_unmap_at = Some(m.unmap_calls + 1));
+    vm_space::VmSpace::take_absent_frame_word_retirements();
+    assert_eq!(release(&mut a, 1, source, PAGES), Err(CapabilityError::IllegalOperation));
+    assert_eq!(vm_space::VmSpace::take_absent_frame_word_retirements(), 1);
+    let vm = a.processes.vm_space(1).unwrap();
+    for page in 0..PAGES {
+        assert_eq!(vm.find_frame(source + page * PAGE_SIZE).is_some(), page <= live_page);
+    }
+    assert!(vm.mapping_is_uncertain(va));
+    machine(|m| {
+        assert_eq!((m.freed, &m.live), (before.0, &before.1));
+        assert_eq!(m.unmap_calls, before.2 + 1);
+        m.fail_unmap_at = None;
+    });
+    release(&mut a, 1, source, PAGES).unwrap();
+    release(&mut a, 1, input, PAGES).unwrap();
+    assert_empty();
 }
 
 #[test]

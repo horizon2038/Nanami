@@ -59,6 +59,7 @@ fn min_usize(a: usize, b: usize) -> usize { a.min(b) }
 struct Processes {
     inner: ProcessManager,
     snapshots: std::cell::Cell<usize>,
+    skip_range_snapshot: bool,
     pool_scalar_calls: usize,
     pool_run_calls: usize,
     pool_alias_batches: usize,
@@ -89,6 +90,7 @@ impl Processes {
     fn try_physical_pages_in_range(&self,pid:usize,base:usize,end:usize,max:usize)
         ->Option<Vec<nanami_core::process::ProcessPhysicalAllocation>> {
         self.snapshots.set(self.snapshots.get()+1);
+        if self.skip_range_snapshot { return None; }
         self.inner.try_physical_pages_in_range(pid,base,end,max)
     }
 }
@@ -639,7 +641,7 @@ impl Alpha {
         }
         Self {
             memory: Memory::default(),
-            processes: Processes {inner:processes,snapshots:std::cell::Cell::new(0),
+            processes: Processes {inner:processes,snapshots:std::cell::Cell::new(0),skip_range_snapshot:false,
                 pool_scalar_calls: 0, pool_run_calls: 0, pool_alias_batches: 0},
             rollbacks: 0,
             initialization_sources: Default::default(),
@@ -1197,6 +1199,53 @@ fn direct_deferred_image_has_one_private_owner_and_initialized_bytes_before_any_
     a.handle_mapping_protect_request(OsRequestEvent{identifier:3,code:0,arg0:2,arg1:base+700*PAGE_SIZE,arg2:PAGE_SIZE,arg3:3}).unwrap();
     assert!(!a.processes.vm_space(2).unwrap().mapping_deferred(base+700*PAGE_SIZE));
     assert_eq!(transfer_bytes(&a,2,base,pages*PAGE_SIZE),actual);
+}
+
+#[test]
+fn snapshot_population_preserves_reference_counts_and_failed_map_prefix() {
+    for ordinal in [1, 17, memory_snapshot::SNAPSHOT_POPULATE_PAGES,
+        memory_snapshot::SNAPSHOT_POPULATE_PAGES + 1] {
+        for (after, point_lookup) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut a = huge_alpha();
+            a.memory.large_enabled = false;
+            let base = 0x800000;
+            let pages = memory_snapshot::SNAPSHOT_POPULATE_PAGES;
+            // The constructor requires a nonempty eager prefix. Place it in
+            // the preceding cluster, leaving the entire tested word deferred.
+            let start = base - pages * PAGE_SIZE;
+            a.map_process_initialized_pages_deferred(2, start, pages * 2, None, PAGE_SIZE).unwrap();
+            let context = a.processes.memory_context(2).unwrap();
+            let backing: Vec<_> = (0..pages).map(|index| {
+                let allocation = a.processes.find_active_physical_allocation_reference(2, base + index * PAGE_SIZE, 1).unwrap();
+                (allocation, a.processes.physical_reference_count(allocation))
+            }).collect();
+            a.processes.skip_range_snapshot = point_lookup;
+            KERNEL.with_borrow_mut(|k| k.fail_map_once = Some((k.map_attempts + ordinal, after)));
+            assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
+                identifier: 3, code: 0, arg0: 2, arg1: base, arg2: 1, arg3: 0,
+            }), if ordinal > pages { Ok(1) } else { Err(CapabilityError::Fatal) });
+            for (index, &(allocation, references)) in backing.iter().enumerate() {
+                let va = base + index * PAGE_SIZE;
+                let vm = a.processes.vm_space(2).unwrap();
+                assert_eq!(vm.permissions(va), if index == ordinal - 1 { 0 } else { 1 });
+                assert_eq!(vm.mapping_deferred(va), index >= ordinal - 1);
+                assert_eq!(vm.mapping_is_uncertain(va), index == ordinal - 1);
+                assert!(a.processes.find_active_physical_allocation_reference(2, va, 1) == Some(allocation));
+                assert_eq!(a.processes.physical_reference_count(allocation), references);
+                KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(context.address_space, va)),
+                    index < ordinal - 1 || (after && index == ordinal - 1)));
+            }
+            if ordinal <= pages {
+                assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
+                    identifier: 3, code: 0, arg0: 2, arg1: base + (ordinal - 1) * PAGE_SIZE, arg2: 1, arg3: 0,
+                }), Ok(0));
+            }
+            KERNEL.with_borrow_mut(|k| k.fail_map_once = None);
+            release_range(&mut a, start, pages * 2 * PAGE_SIZE).unwrap();
+            assert!(!a.processes.vm_space(2).unwrap().has_backed_pages(start, base + pages * PAGE_SIZE));
+            KERNEL.with_borrow(|k| assert!(!k.ptes.keys().any(|&(space, _)| space == context.address_space)));
+        }
+    }
 }
 
 #[test]

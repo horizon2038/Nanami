@@ -8,10 +8,11 @@ issues one ordinary mmap, not the experimental application's MAP_FIXED loop.
 ## Work and ownership
 
 The first path covers regular, private R/RX mappings without MAP_FIXED or an
-address hint, when both length and file size exceed the existing snapshot
-cache budget and the target has one live managed VM member. Other mappings
-retain their existing paths. Cache budget, image size and application packages
-are not increased. There is no new application mapping-size/process limit.
+address hint, when both length and file size exceed the 64-MiB single-fill
+limit and the target has one live managed VM member. Retaining more snapshots
+does not change this dispatch limit. Other mappings
+retain their existing paths. The continuation does not change the cache budget,
+image size or application packages. There is no new application mapping-size/process limit.
 Failure to allocate the optional queue/worker or pin an extra native FD falls
 back before changing guest mappings; a full FD table does not create a new
 mmap failure just because an optimization needs a duplicate.
@@ -190,3 +191,95 @@ not a new controlled speedup comparison. A 32-MiB cached fill still produces an
 83.342-ms sibling interval: that path remains synchronous. The attempted cache
 extension, mixed browser results and its removal are recorded separately in
 `cached-file-mmap-trial.md`; no unproved cache extension is enabled by default.
+
+## Retention-independent admission
+
+The later `large-readonly-cache` policy raises retained immutable snapshot RAM
+to 256 MiB while keeping single synchronous snapshot fills capped at 64 MiB.
+The continuation mistakenly still read `MAX_RETAINED_BYTES`, so eligible
+64–256-MiB uncached R/RX requests reverted to synchronous dispatch. The installed
+WebKit library is 96,302,176 bytes and falls in this gap. The repair uses
+`MAX_MAPPING_BYTES` for both the mapping-length and file-size checks. It does
+not change the 2-MiB piece size, FIFO worker protocol, FD lifetime, VM-peer
+exclusions, rollback, signal policy, active-job watchdog or Kernel.
+
+The old host harness hid this regression by stubbing retention at 64 MiB.
+It now imports the production image cache and ELF definitions. With immutable
+storage and the new retention policy enabled, the explicit 96-MiB admission
+test fails before the fix (`None` instead of a parked job) and passes after.
+Boundary cases cover both length and file size at/above the 64-MiB limit,
+requests above the retention limit and checked-length overflow. Existing tests
+still check once-only completion/close, queue rotation, dead/reused targets,
+partial failure, authenticated helpers and helper/FD startup fallback.
+
+All 23 tests in this target pass with 64-MiB and 256-MiB retention. The full
+serial host suite passes 3,238 tests with 25 opt-in cases ignored across 173
+targets. Linux x86_64/AArch64 and FreeBSD builds pass; only x86_64 runs here.
+
+The unchanged `mmap-latency.c` fixture runs once per variant in separate
+uncontended four-CPU/4-GiB TCG snapshot VMs, corrected candidate first then
+baseline. Its four 96-MiB-plus-17-byte whole calls are not app-side MAP_FIXED
+loops. There are no overlapping VMs, builds or host tests. All payload, hole,
+EOF-padding, syscall-result and cleanup checks pass in both variants.
+
+- Baseline whole-call elapsed: 147.948 / 139.336 / 123.790 / 124.914 ms.
+- Corrected whole-call elapsed: 132.614 / 111.725 / 114.695 / 109.916 ms.
+- Baseline longest independent-sibling intervals: 148.243 / 139.580 / 123.756 / 125.150 ms.
+- Corrected longest intervals: 6.381 / 4.926 / 5.110 / 4.780 ms.
+- Baseline progress counts: 2 / 2 / 3 / 2; corrected counts: 27 / 27 / 27 / 27.
+
+These are local sparse-file elapsed observations from one VM per variant,
+not CPU accounting, hardware/browser parity or a millisecond latency bound.
+The implementation bounds useful bytes per step, not storage-RPC wait time.
+The candidate also passes two concurrent 16-MiB mappers and all 24 in-flight
+inherited-FD-close / kill-and-reap cases, including repeated task-slot reuse.
+Closing an inherited parent FD is not a claim about shared CLONE_FILES tables.
+
+Baseline Alter: `6f08699e28328e51270350f4888562eb4677c5f07a882589268a2ec90e1ffef2`.
+Corrected Alter: `fc0dbf9442e88efc953c85d8df566f4c782fe899ff53e544a5adba823f8d833c`.
+The unchanged Kernel remains `42b3e543aad77336fc49a4a17a86786682a913d73fce49523f884c26abfc2887`;
+the current unchanged Booter is `ed4c86399ee3ec9398937714387cf60542e9cb4914b1907637fab1dacef47f60`.
+Raw producers, frozen binaries and the red/green logs use the `deferred-limit-*`
+prefix under `out/vm-peers-8t4X3i/`. One owned image is reused with snapshot-only
+guest writes; no user image, USB or recovery metadata is changed.
+
+### Post-fix stock Surf check
+
+Four uninstrumented four-CPU/4-GiB TCG VMs run baseline/candidate/candidate/
+baseline, three launches each, with no overlapping VM, build or host test.
+Both variants retain the same 256-MiB cache policy. All twelve launches pass
+HTTP, JavaScript callback/title, HTTPS, EWMH responses and child cleanup.
+
+| Median, six launches per variant | Baseline | Corrected |
+| --- | ---: | ---: |
+| Window map | 7,214.815 ms | 6,888.589 ms |
+| Document / JavaScript title | 15,376.017 ms | 15,103.724 ms |
+| Launch to first ping | 8,096.274 ms | 7,772.903 ms |
+| Initial browser ping roundtrip | 864.6725 ms | 871.095 ms |
+| HTTPS navigation | 2,105.088 ms | 2,086.412 ms |
+| Loaded ping roundtrip, 60 samples per variant | 4.6015 ms | 4.067 ms |
+
+Window/document medians are about 4.52%/1.77% shorter in this small comparison.
+Do not infer an order-of-magnitude browser gain or uniformly faster responses.
+Loaded-ping maxima worsen from 14.653 to 109.061 ms; the candidate also has a
+96.090-ms observation. Its initial-browser maximum is 1,776.705 ms versus
+933.117 ms. These outliers are retained, not rerun or discarded. The native
+sibling-progress result above addresses an active large-mmap stall, not every
+GUI, scheduling, network or cleanup pause. Practical hardware speed and
+commercial-OS parity remain unproven.
+
+Window samples in producer order:
+
+- Baseline: 7935.043 / 7168.898 / 6939.072 / 8237.961 / 7260.732 / 7080.413 ms.
+- Corrected: 7472.626 / 6835.897 / 6941.280 / 8066.360 / 6831.901 / 6648.925 ms.
+
+Document/title samples in producer order:
+
+- Baseline: 16368.210 / 14750.319 / 15269.779 / 16603.241 / 14989.247 / 15482.254 ms.
+- Corrected: 15008.503 / 12886.030 / 15198.944 / 15617.762 / 21248.685 / 13815.509 ms.
+
+Final post-close free RAM is 2,621,980 / 2,623,056 KiB in baseline VMs and
+2,613,396 / 2,605,352 KiB in candidates. This is not an RSS or leak-freedom
+claim. The byte-retention budget remains 256 MiB, not a new process limit.
+The exact binaries are the baseline/corrected hashes above. Raw final browser
+producers use `deferred-limit-surf-*` in the same owned evidence directory.

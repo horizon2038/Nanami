@@ -4,6 +4,10 @@ extern crate alloc;
 extern crate self as nanami_runtime;
 extern crate self as a9n_abi;
 use std::cell::RefCell;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/elf.rs"]
+mod elf;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/image_cache.rs"]
+pub mod image_cache;
 type Word = usize;
 type RequestError = ();
 const LINUX_MAP_ANONYMOUS: Word = 32;
@@ -36,10 +40,10 @@ struct Effects {
 }
 thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
-struct Reader;
+struct Reader { size: Word }
 impl Reader {
     fn fstat(&self, _: Word, _: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
-        Ok((72, SIZE, 1, 0, 0))
+        Ok((72, self.size, 1, 0, 0))
     }
 }
 struct Runtime {
@@ -62,7 +66,7 @@ impl Runtime {
     fn protect_mapping(&mut self, _: Word, _: Word, _: Word, _: Word) -> bool { self.protected = true; true }
 }
 mod common {
-pub mod image_cache { pub const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024; }
+pub use crate::image_cache;
 pub mod continuation_worker {
     pub const WAKE_SLOT: usize = 23;
     pub fn spawn(_: &str, _: usize, _: usize) -> Result<usize, ()> {
@@ -121,7 +125,9 @@ mod ipc {
         if super::EFFECTS.with_borrow(|e| e.fail_notify) { Err(()) } else { Ok(()) }
     }
 }
-mod arch { pub mod process_control_block {
+mod arch {
+    pub const ELF_MACHINE: u16 = 62;
+    pub mod process_control_block {
     pub fn resume(pcb: usize) -> Result<(), ()> { super::super::EFFECTS.with_borrow_mut(|e| e.resumed.push(pcb)); Ok(()) }
 } }
 mod process {
@@ -150,7 +156,7 @@ fn setup() -> Runtime {
     EFFECTS.with_borrow_mut(|e| *e = Effects::default());
     Runtime { deferred_mmap: deferred_mmap::Controller::new(),
         managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
-        file_reader: Reader, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000, protected: false }
+        file_reader: Reader { size: SIZE }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000, protected: false }
 }
 fn start(r: &mut Runtime, pid: Word) -> Option<Result<(), i32>> {
     deferred_mmap::start(r, pid, LinuxSyscallContext { number: 9, args: [0, SIZE, 1, 2, 10, 0] })
@@ -159,6 +165,39 @@ fn hello(r: &mut Runtime) { assert_eq!(deferred_mmap::request(r, ipc::ServiceReq
     identifier: 500, code: deferred_mmap::HELLO, arg0: 23 }), Some(state::ReplyAction::Reply(0, 0, 0))); }
 fn work(r: &mut Runtime) -> Option<state::ReplyAction> {
     deferred_mmap::request(r, ipc::ServiceRequest { identifier: 500, code: deferred_mmap::WORK, arg0: 0 })
+}
+#[test]
+fn mmap_admission_uses_the_single_fill_limit_not_cache_retention() {
+    assert!(image_cache::MAX_MAPPING_BYTES < SIZE);
+    if image_cache::IMMUTABLE_STORAGE && image_cache::LARGE_READONLY_WORKING_SET {
+        assert!(SIZE < image_cache::MAX_RETAINED_BYTES);
+    }
+    let mut runtime = setup();
+    assert_eq!(start(&mut runtime, 1), Some(Ok(())));
+    assert!(runtime.managed[0].mmap_waiting);
+    EFFECTS.with_borrow(|effects| {
+        assert!(effects.pieces.is_empty());
+        assert!(effects.resumed.is_empty());
+    });
+}
+#[test]
+fn both_file_and_mapping_must_exceed_the_synchronous_boundary() {
+    let limit = image_cache::MAX_MAPPING_BYTES;
+    for (size, len, queued) in [(limit, limit + 1, false), (limit + 1, limit, false),
+        (limit + 1, limit + 1, true), (SIZE, SIZE, true),
+        (image_cache::MAX_RETAINED_BYTES + 4096, image_cache::MAX_RETAINED_BYTES + 4096, true),
+        (SIZE, usize::MAX, false)] {
+        let mut runtime = setup();
+        runtime.file_reader.size = size;
+        assert_eq!(deferred_mmap::start(&mut runtime, 1,
+            LinuxSyscallContext { number: 9, args: [0, len, 1, 2, 10, 0] }),
+            queued.then_some(Ok(())), "size={size} len={len}");
+        assert_eq!(runtime.managed[0].mmap_waiting, queued);
+        EFFECTS.with_borrow(|effects| {
+            assert!(effects.pieces.is_empty() && effects.resumed.is_empty());
+            assert_eq!(effects.clock_requests, usize::from(queued));
+        });
+    }
 }
 #[test]
 fn each_request_initializes_at_most_two_mib_and_completion_is_exactly_once() {

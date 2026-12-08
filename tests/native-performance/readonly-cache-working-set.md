@@ -1,5 +1,12 @@
 # Retain the expensive readonly working set
 
+The measurements below belong to the exact recorded binaries. A follow-up
+found that continuation admission still referred to the retention budget:
+64–256-MiB uncached files could take the synchronous path after this change.
+That separate regression and its fix are recorded in
+[deferred-file-mmap.md](deferred-file-mmap.md#retention-independent-admission).
+Do not treat the table below as proof of continuation fairness in those builds.
+
 The preceding hot/cold metadata change improved a lookup but did not materially
 shorten Surf startup. A diagnostic run of one desktop boot, three stock Surf
 launches and cleanup therefore recorded every mmap-cache hit/fill/admission.

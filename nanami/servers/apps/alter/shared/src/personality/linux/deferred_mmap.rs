@@ -7,7 +7,9 @@ pub const HELLO: Word = 0xb1f0;
 pub const WORK: Word = 0xb1f1;
 const WAKE_SLOT: Word = 34; // 20..33 are services; managed PCB slots start at 40.
 const PIECE: Word = 2 * 1024 * 1024;
-const CACHE_BUDGET: Word = crate::common::image_cache::MAX_RETAINED_BYTES;
+// Retaining more old snapshots must not turn an uncached file population
+// back into one long, blocking event-loop dispatch.
+const SYNCHRONOUS_LIMIT: Word = crate::common::image_cache::MAX_MAPPING_BYTES;
 
 pub struct Controller {
     jobs: VecDeque<Job>,
@@ -45,7 +47,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     -> Option<Result<(), i32>>
 {
     let [addr, len, prot, flags, fd, offset] = context.args;
-    if runtime.deferred_mmap.disabled || len <= CACHE_BUDGET || addr != 0
+    if runtime.deferred_mmap.disabled || len <= SYNCHRONOUS_LIMIT || addr != 0
         || flags & (LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED) != 0 || flags & 3 != 2
         || !matches!(prot, LINUX_PROT_READ | 5)
         || offset & (LINUX_PAGE_SIZE - 1) != 0 || offset > isize::MAX as Word
@@ -63,7 +65,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     }
     let (identity, size, kind, _, _) = runtime.with_file_reader(file, |r|
         r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)).ok()?;
-    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= CACHE_BUDGET {
+    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
         return None;
     }
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);

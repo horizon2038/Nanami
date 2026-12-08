@@ -7,7 +7,7 @@ const MIN_ENTRIES: usize = 128;
 static PROBES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(super) fn record_probes(count: usize) {
-    PROBES.fetch_add(count, core::sync::atomic::Ordering::Relaxed);
+    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { PROBES.fetch_add(count, core::sync::atomic::Ordering::Relaxed); }
 }
 #[cfg(test)]
 pub(super) fn take_probes() -> usize {
@@ -319,6 +319,57 @@ impl AddressIndex {
             }
         }
         Some(false)
+    }
+
+    /// A permission proof contained in the predecessor/gap and intersecting
+    /// successors. Do not scan unrelated denied VMAs to enlarge a cold proof.
+    /// Holes remain eligible for Alpha's authoritative backing check; this
+    /// proves only that no tracked VMA denies the requested logical rights.
+    pub(super) fn access_interval(
+        &self, entries: &[ProcessMapping], base: Word, end: Word, permission: Word,
+        inspected: &mut usize,
+    ) -> Option<Result<(Word, Word), ()>> {
+        if !self.disjoint(entries) || base >= end {
+            return None;
+        }
+        if permission == 0 {
+            return Some(Ok((0, Word::MAX)));
+        }
+        let position = self.order.partition_point(|key| {
+            #[cfg(test)]
+            record_probes(1);
+            key.base <= base
+        });
+        let mut first = position;
+        let mut lower = 0;
+        if let Some(previous) = position.checked_sub(1) {
+            let mapping = entries[self.order[previous].slot];
+            // disjoint() proves nonempty, nonoverflowing and ordered ranges.
+            let stop = mapping.base + mapping.size;
+            if base < stop {
+                first = previous;
+                lower = mapping.base;
+            } else {
+                lower = stop;
+            }
+        }
+        for key in &self.order[first..] {
+            #[cfg(test)]
+            record_probes(1);
+            *inspected += 1;
+            let mapping = entries[key.slot];
+            if mapping.base >= end {
+                return Some(Ok((lower, mapping.base)));
+            }
+            if mapping.prot & permission != permission {
+                return Some(Err(()));
+            }
+            let stop = mapping.base + mapping.size;
+            if end <= stop {
+                return Some(Ok((lower, stop)));
+            }
+        }
+        Some(Ok((lower, Word::MAX)))
     }
 
     /// Search only successors that can conflict with this reservation. An

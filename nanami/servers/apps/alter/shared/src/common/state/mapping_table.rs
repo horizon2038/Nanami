@@ -46,6 +46,9 @@ struct Storage {
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
     denied: Vec<[Word; 3]>,
+    // Query-plan hint only: a sparse denial bitmap is cheaper than a binary
+    // address search and can yield broader interval proofs. Never authority.
+    denied_counts: [usize; 3],
     // A small supervisor-only working set of intervals free of denied VMAs.
     // Alternating stack/heap/DSO buffers must not evict each other's proofs.
     // Shared aliases see the same never-reused mutation generation. This
@@ -183,32 +186,51 @@ impl MappingTable {
         }
         let mut allowed_base = 0;
         let mut allowed_end = Word::MAX;
-        #[cfg(not(test))]
         let mut inspected = 0;
-        for word in 0..storage.entries.len().div_ceil(MASK_BITS) {
-            let mut candidates = 0;
-            for bit in 0..3 {
-                if permission & (1 << bit) != 0 {
-                    candidates |= storage.denied[word][bit];
-                }
-            }
-            while candidates != 0 {
-                let index = word * MASK_BITS + candidates.trailing_zeros() as usize;
-                candidates &= candidates - 1;
-                // Denied bits refer only to entries in the initialized prefix.
-                let mapping = storage.entries[index];
-                #[cfg(test)]
-                ACCESS_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed);
-                #[cfg(not(test))]
-                if option_env!("NANAMI_ACCESS_CACHE_DIAG") == Some("1") { inspected += 1; }
-                let stop = mapping.base.saturating_add(mapping.size);
-                if mapping.base < end && stop > base {
+        let denial_work = (0..3).filter(|bit| permission & (1 << bit) != 0)
+            .fold(0usize, |sum, bit| sum.saturating_add(storage.denied_counts[bit]));
+        let indexed = if option_env!("NANAMI_INDEXED_ACCESS") == Some("0") || denial_work <= 8 {
+            None
+        } else {
+            storage.addresses.access_interval(&storage.entries, base, end, permission, &mut inspected)
+        };
+        #[cfg(test)]
+        if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.fetch_add(inspected, Ordering::Relaxed); }
+        if let Some(proof) = indexed {
+            match proof {
+                Ok((lower, upper)) => { allowed_base = lower; allowed_end = upper; }
+                Err(()) => {
                     #[cfg(not(test))]
                     Self::record_access(false, inspected);
                     return false;
                 }
-                if stop <= base { allowed_base = allowed_base.max(stop); }
-                if mapping.base >= end { allowed_end = allowed_end.min(mapping.base); }
+            }
+        } else {
+            for word in 0..storage.entries.len().div_ceil(MASK_BITS) {
+                let mut candidates = 0;
+                for bit in 0..3 {
+                    if permission & (1 << bit) != 0 {
+                        candidates |= storage.denied[word][bit];
+                    }
+                }
+                while candidates != 0 {
+                    let index = word * MASK_BITS + candidates.trailing_zeros() as usize;
+                    candidates &= candidates - 1;
+                    // Denied bits refer only to entries in the initialized prefix.
+                    let mapping = storage.entries[index];
+                    #[cfg(test)]
+                    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed); }
+                    #[cfg(not(test))]
+                    if option_env!("NANAMI_ACCESS_CACHE_DIAG") == Some("1") { inspected += 1; }
+                    let stop = mapping.base.saturating_add(mapping.size);
+                    if mapping.base < end && stop > base {
+                        #[cfg(not(test))]
+                        Self::record_access(false, inspected);
+                        return false;
+                    }
+                    if stop <= base { allowed_base = allowed_base.max(stop); }
+                    if mapping.base >= end { allowed_end = allowed_end.min(mapping.base); }
+                }
             }
         }
         if base < end && generation != 0 {
@@ -280,6 +302,7 @@ impl MappingTable {
                     generation: Cell::new(next_generation()),
                     reservation_cursor: Cell::new(0),
                     denied: Vec::new(),
+                    denied_counts: [0; 3],
                     entries: Vec::new(),
                     access_proofs: [const { [const { Cell::new(AccessProof::EMPTY) }; ACCESS_PROOF_SLOTS] }; 3],
                     access_next: [const { Cell::new(0) }; 3],
@@ -357,6 +380,7 @@ impl MappingTable {
             for bit in 0..3 {
                 if mapping.prot & (1 << bit) == 0 {
                     storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
+                    storage.denied_counts[bit] += 1;
                 }
             }
         }
@@ -377,6 +401,7 @@ impl MappingTable {
         for bit in 0..3 {
             if mapping.prot & (1 << bit) == 0 {
                 storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
+                storage.denied_counts[bit] += 1;
             }
         }
         storage.generation.set(next_generation());
@@ -392,10 +417,11 @@ impl MappingTable {
         ENTRY_MOVES.fetch_add(len - index - 1, Ordering::Relaxed);
         // Preserve the relative order of overlapping legacy metadata. Only the
         // active prefix moves; empty capacity is never scanned or copied.
-        storage.entries.remove(index);
+        let removed = storage.entries.remove(index);
         let first = index / MASK_BITS;
         let lower = (1usize << (index % MASK_BITS)) - 1;
         for bit in 0..3 {
+            if removed.prot & (1 << bit) == 0 { storage.denied_counts[bit] -= 1; }
             for word in first..len.div_ceil(MASK_BITS) {
                 let keep = if word == first { lower } else { 0 };
                 let carry = storage.denied.get(word + 1).map_or(0, |mask| mask[bit]) << (MASK_BITS - 1);
@@ -439,11 +465,13 @@ impl MappingTable {
         storage.entries.truncate(write);
         storage.addresses.compacted(&storage.entries, indexed);
         storage.denied.fill([0; 3]);
+        storage.denied_counts = [0; 3];
         for index in 0..write {
             let mapping = storage.entries[index];
             for bit in 0..3 {
                 if mapping.prot & (1 << bit) == 0 {
                     storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
+                    storage.denied_counts[bit] += 1;
                 }
             }
         }
@@ -457,6 +485,7 @@ impl MappingTable {
                 storage.entries.clear();
                 storage.addresses.clear();
                 storage.denied.fill([0; 3]);
+                storage.denied_counts = [0; 3];
                 // Clearing logical VMAs need not retire Alpha's leaf tables.
                 // Only releasing this Storage discards its placement history.
             }

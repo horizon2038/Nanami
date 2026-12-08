@@ -34,6 +34,11 @@ fn check(table: &MappingTable, seed: usize) {
                 reference_next(table, address, end)
             );
             for bits in [0, 1, 2, 7] {
+                let expected_access = table.iter().all(|mapping| mapping.base == 0
+                    || mapping.base >= end || mapping.base.saturating_add(mapping.size) <= address
+                    || mapping.prot & bits == bits);
+                assert_eq!(table.access_allowed(address, end, bits), expected_access,
+                    "access seed={seed} address={address:#x} end={end:#x} bits={bits}");
                 let expected = table.iter().any(|mapping| mapping.base < end
                     && mapping.base.checked_add(mapping.size).is_some_and(|stop| address < stop)
                     && mapping.prot & bits == bits);
@@ -48,6 +53,120 @@ fn check(table: &MappingTable, seed: usize) {
             reference_next(table, address, Word::MAX)
         );
     }
+}
+
+#[test]
+fn indexed_permission_proofs_bound_holes_and_survive_alias_mutations() {
+    let mut table = MappingTable::EMPTY;
+    for index in (0..512).rev() {
+        assert!(table.push(ProcessMapping { base: 0x10000 + index * 0x3000,
+            size: 0x2000, prot: index % 8, anonymous: false }));
+    }
+    let alias = table;
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    let generation = table.generation();
+    // Exercise every boundary from either side, including cross-VMA requests,
+    // holes, combined rights and the empty/reversed legacy query fallback.
+    for index in 0..512 {
+        let address = 0x10000 + index * 0x3000;
+        for offset in [0, 1, 0x1fff, 0x2000, 0x2fff] {
+            let base = address + offset;
+            for bytes in [1, 2, 0x1000, 0x3001] {
+                for permission in 0..16 {
+                    let end = base + bytes;
+                    let expected = table.iter().all(|mapping| mapping.base >= end
+                        || mapping.base.saturating_add(mapping.size) <= base
+                        || mapping.prot & permission == permission);
+                    assert_eq!(alias.access_allowed(base, end, permission), expected,
+                        "index={index} offset={offset} bytes={bytes} permission={permission}");
+                }
+            }
+        }
+    }
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    assert_eq!(table.generation(), generation);
+    // An allowed gap proof cannot survive a peer inserting a denied mapping.
+    let hole = 0x10000 + 37 * 0x3000 + 0x2000;
+    assert!(alias.access_allowed(hole, hole + 16, 7));
+    let mut fork = MappingTable::EMPTY;
+    assert!(fork.initialize_from(table));
+    assert!(table.push(ProcessMapping { base: hole, size: 4096, prot: 0, anonymous: false }));
+    assert!(!alias.access_allowed(hole, hole + 16, 7));
+    assert!(fork.access_allowed(hole, hole + 16, 7));
+    table.remove(table.len() - 1);
+    assert!(alias.access_allowed(hole, hole + 16, 7));
+    table.clear();
+    assert!(alias.access_allowed(0, Word::MAX, 7));
+    table.release();
+    fork.release();
+}
+
+#[test]
+fn sparse_denials_keep_broad_permission_proofs_without_address_searches() {
+    let mut table = MappingTable::EMPTY;
+    for index in 0..256 {
+        assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
+            size: 4096, prot: 3, anonymous: false }));
+    }
+    MappingTable::take_access_entry_visits();
+    MappingTable::take_address_probes();
+    for index in 0..256 {
+        let base = 0x10000 + index * 8192;
+        assert!(table.access_allowed(base, base + 16, 3));
+    }
+    assert_eq!(MappingTable::take_access_entry_visits(), 0);
+    assert_eq!(MappingTable::take_address_probes(), 0);
+    // Sparse forbidden neighbors still delimit the broad proof exactly.
+    assert!(table.push(ProcessMapping { base: 0x4000, size: 4096, prot: 0, anonymous: false }));
+    assert!(table.access_allowed(0x10000, 0x10010, 3));
+    assert_eq!(MappingTable::take_access_entry_visits(), 1);
+    assert_eq!(MappingTable::take_address_probes(), 0);
+    assert!(!table.access_allowed(0x4000, 0x4001, 1));
+    table.release();
+}
+
+#[test]
+fn permission_query_plan_tracks_push_remove_compaction_clear_and_fork() {
+    fn check(table: &MappingTable) {
+        for permission in [1, 2, 3, 4, 7] {
+            // A fresh small fork deliberately allocates no address index,
+            // even when its larger parent still retains optional index space.
+            let available = table.indexed_at(0x70000000).is_some();
+            table.invalidate_views();
+            MappingTable::take_address_probes();
+            assert!(table.access_allowed(0x70000000, 0x70000010, permission));
+            let denied = table.iter().map(|mapping|
+                (0..3).filter(|bit| permission & (1 << bit) != 0
+                    && mapping.prot & (1 << bit) == 0).count()).sum::<usize>();
+            let indexed = available && denied > 8 && option_env!("NANAMI_INDEXED_ACCESS") != Some("0");
+            assert_eq!(MappingTable::take_address_probes() != 0, indexed);
+        }
+    }
+    let mut table = MappingTable::EMPTY;
+    for index in 0..256 {
+        assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
+            size: 4096, prot: index % 8, anonymous: false }));
+    }
+    let alias = table;
+    for step in 0..128 {
+        check(&alias);
+        table.remove((step * 17) % table.len());
+    }
+    // Stable compaction updates hints after its first scalar removal as well.
+    table.retain(|mapping| mapping.prot == 7 || mapping.base % 32768 == 0);
+    check(&alias);
+    let mut fork = MappingTable::EMPTY;
+    assert!(fork.initialize_from(table));
+    check(&fork);
+    table.clear();
+    for index in 0..128 {
+        assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
+            size: 4096, prot: if index < 3 { 0 } else { 7 }, anonymous: false }));
+    }
+    check(&alias);
+    check(&fork);
+    table.release();
+    fork.release();
 }
 
 #[test]

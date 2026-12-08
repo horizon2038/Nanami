@@ -157,8 +157,14 @@ fn permission_interval_proofs_skip_scans_and_stop_at_denied_neighbors() {
     }
     assert!(table.push(ProcessMapping { anonymous: false, base: 0xa00000, size: 0x1000, prot: 0 }));
     MappingTable::take_access_entry_visits();
+    MappingTable::take_address_probes();
     assert!(table.access_allowed(0x800000, 0x800010, 2));
-    assert_eq!(MappingTable::take_access_entry_visits(), 257);
+    if option_env!("NANAMI_INDEXED_ACCESS") == Some("0") {
+        assert_eq!(MappingTable::take_access_entry_visits(), 257);
+    } else {
+        assert_eq!(MappingTable::take_access_entry_visits(), 1);
+        assert!(MappingTable::take_address_probes() < 12);
+    }
     for offset in 0..10_000 {
         let base = 0x700000 + offset;
         assert!(table.access_allowed(base, base + 64, 2));
@@ -1611,6 +1617,36 @@ fn permission_check_cost_at_normal_and_fragmented_vma_counts() {
                 );
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "host fixed-work permission lookup benchmark; no IPC or guest latency"]
+fn cold_permission_check_cost_with_many_unrelated_denied_vmas() {
+    use std::{hint::black_box, time::Instant};
+    for count in [128, 1024, 4096] {
+        let mut table = MappingTable::EMPTY;
+        for index in 0..count {
+            assert!(table.push(ProcessMapping { anonymous: false,
+                base: 0x10000 + index * 8192, size: 4096,
+                prot: if index % 4 == 0 { 3 } else { 1 },
+            }));
+        }
+        for cold in [true, false] {
+            for sample in 0..5 {
+                let begin = Instant::now();
+                for query in 0..20_000 {
+                    if cold { table.invalidate_views(); }
+                    let address = 0x10000 + (query * 4 % count) * 8192;
+                    assert!(black_box(&table).access_allowed(
+                        black_box(address), black_box(address + 16), black_box(2)));
+                }
+                println!("ALTER-ACCESS-PERF indexed={} mappings={} cold={} sample={} checks=20000 ns={}",
+                    option_env!("NANAMI_INDEXED_ACCESS") != Some("0"), count, cold, sample,
+                    begin.elapsed().as_nanos());
+            }
+        }
+        table.release();
     }
 }
 

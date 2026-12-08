@@ -150,34 +150,19 @@ impl Runtime {
 
         let mut cursor = base;
         while cursor < end {
-            let mut found = false;
-            let mut i = 0usize;
-            while i < process.mappings.len() {
-                let mapping = process.mappings[i];
-                if mapping.base != 0 {
-                    let Some(mapping_end) = mapping.base.checked_add(mapping.size) else {
-                        return false;
-                    };
-                    if mapping.base <= cursor && cursor < mapping_end {
-                        if cursor == base && mapping.base == base && mapping_end < end
-                            && remove_whole_entries(process, base, end)
-                        {
-                            return true;
-                        }
-                        let chunk_end = ::core::cmp::min(mapping_end, end);
-                        if !remove_mapping_fragment(process, i, cursor, chunk_end) {
-                            return false;
-                        }
-                        cursor = chunk_end;
-                        found = true;
-                        break;
-                    }
-                }
-                i += 1;
+            let Some((i, mapping, mapping_end)) = first_covering_mapping(&process.mappings, cursor) else {
+                return false;
+            };
+            if cursor == base && mapping.base == base && mapping_end < end
+                && remove_whole_entries(process, base, end)
+            {
+                return true;
             }
-            if !found {
+            let chunk_end = ::core::cmp::min(mapping_end, end);
+            if !remove_mapping_fragment(process, i, cursor, chunk_end) {
                 return false;
             }
+            cursor = chunk_end;
         }
         true
     }
@@ -271,6 +256,9 @@ impl Runtime {
         let Some(process) = self.managed_process(pid) else {
             return false;
         };
+        if let Some(required) = process.mappings.indexed_edit_capacity(base, end, false) {
+            return process.mappings.reserve(required);
+        }
         let mut required = 0;
         for mapping in process.mappings.iter().filter(|mapping| mapping.base != 0) {
             let Some(mapping_end) = mapping.base.checked_add(mapping.size) else {
@@ -322,6 +310,9 @@ impl Runtime {
 }
 
 fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool {
+    if let Some(required) = process.mappings.indexed_edit_capacity(base, end, true) {
+        return process.mappings.reserve(required);
+    }
     let mut required = 1; // The replacement protection interval.
     let mut kind = None;
     let mut mixed = false;
@@ -343,6 +334,26 @@ fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool 
         required += overlaps - 1;
     }
     process.mappings.reserve(required)
+}
+
+fn first_covering_mapping(mappings: &MappingTable, address: Word) -> Option<(usize, ProcessMapping, Word)> {
+    if let Some(found) = mappings.indexed_at(address) {
+        let (index, mapping) = found?;
+        return Some((index, mapping, mapping.base + mapping.size));
+    }
+    // Preserve the first-covering entry and prefix-overflow failure policy
+    // when address order cannot certify the table. No temporary mask is needed
+    // because each caller mutates metadata before selecting the next fragment.
+    for (index, &mapping) in mappings.iter().enumerate() {
+        if mapping.base == 0 {
+            continue;
+        }
+        let end = mapping.base.checked_add(mapping.size)?;
+        if mapping.base <= address && address < end {
+            return Some((index, mapping, end));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

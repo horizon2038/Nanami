@@ -74,6 +74,30 @@ impl MappingTable {
         self.indexed_start(address).map(|found| found.map(|(_, slot, mapping)| (slot, mapping)))
     }
 
+    /// Exact fragment capacity for an edit of a validated disjoint table.
+    /// Count only intersecting entries; the address index has already proved
+    /// that every other entry is nonempty, nonoverflowing and nonoverlapping.
+    /// None leaves malformed, overlapping and unindexed tables to the ordered
+    /// legacy scan. No query result or borrowed storage survives this call.
+    pub(super) fn indexed_edit_capacity(&self, base: Word, end: Word, protection: bool) -> Option<usize> {
+        if self.address == 0 || base >= end {
+            return None;
+        }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        let mut overlaps = 0;
+        let mut fragments = 0;
+        let mut kinds = 0u8;
+        storage.addresses.any_checked_overlap(&storage.entries, base, end, &mut |mapping| {
+            overlaps += 1;
+            fragments += usize::from(mapping.base < base)
+                + usize::from(mapping.base + mapping.size > end);
+            kinds |= 1 << u8::from(mapping.anonymous);
+            false
+        })?;
+        let replacement = if !protection { 0 } else if kinds == 3 { overlaps } else { 1 };
+        Some(storage.entries.len() - overlaps + fragments + replacement)
+    }
+
     pub(super) fn indexed_start(&self, address: Word) -> Option<Option<(usize, usize, ProcessMapping)>> {
         if self.address == 0 { return Some(None); }
         let storage = unsafe { &*(self.address as *const Storage) };

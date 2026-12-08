@@ -1169,11 +1169,48 @@ fn scalar_remove_entries(entries: &mut Vec<ProcessMapping>, base: Word, end: Wor
         let right = stop-next;
         if left != 0 && right != 0 && entries.len() == ALTER_PROCESS_MAPPING_MAX { return false; }
         entries.remove(index);
-        if left != 0 { entries.push(ProcessMapping { anonymous: false,base:mapping.base,size:left,prot:mapping.prot}); }
-        if right != 0 { entries.push(ProcessMapping { anonymous: false,base:next,size:right,prot:mapping.prot}); }
+        if left != 0 { entries.push(ProcessMapping { anonymous: mapping.anonymous,base:mapping.base,size:left,prot:mapping.prot}); }
+        if right != 0 { entries.push(ProcessMapping { anonymous: mapping.anonymous,base:next,size:right,prot:mapping.prot}); }
         cursor=next;
     }
     true
+}
+
+#[test]
+fn indexed_fragment_removal_preserves_scalar_order_origin_aliases_and_fork() {
+    let mut random = 0x3c0f_19a7u64;
+    for count in [128, 512] {
+        for case in 0..16 {
+            let mut r = Runtime::new();
+            let mut entries: Vec<_> = (0..count).map(|index| ProcessMapping {
+                base: 0x10000 + index * 8192, size: 8192, prot: index % 8,
+                anonymous: index & 1 != 0,
+            }).collect();
+            for index in (1..entries.len()).rev() {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                entries.swap(index, (random >> 32) as usize % (index + 1));
+            }
+            for &mapping in &entries {
+                assert!(r.process.mappings.push(mapping));
+            }
+            let alias = r.process.mappings;
+            let mut fork = MappingTable::EMPTY;
+            assert!(fork.initialize_from(alias));
+            let base = 0x10000 + (case + count / 2) * 8192 + if case & 1 == 0 { 123 } else { 0 };
+            let end = base + 16 * 8192 - if case & 2 == 0 { 77 } else { 0 };
+            let mut expected = entries.clone();
+            assert!(scalar_remove_entries(&mut expected, base, end));
+            assert!(r.remove_mapping(1, base, end - base));
+            assert_eq!(&*alias, expected.as_slice());
+            assert_eq!(&*fork, entries.as_slice());
+            for address in (base - 1..=end + 1).step_by(4096) {
+                let scalar = expected.iter().copied().find(|mapping|
+                    mapping.base <= address && address < mapping.base + mapping.size);
+                assert_eq!(r.mapping_at(1, address), scalar);
+            }
+            fork.release();
+        }
+    }
 }
 
 #[test]

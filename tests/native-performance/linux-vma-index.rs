@@ -1,5 +1,87 @@
 //! Indexed queries compared with independent legacy scans through mutations.
 use super::*;
+
+fn legacy_edit_capacity(table: &MappingTable, base: Word, end: Word, protection: bool) -> Option<usize> {
+    let mut required = usize::from(protection);
+    let mut kind = None;
+    let mut mixed = false;
+    let mut overlaps = 0;
+    for mapping in table.iter().filter(|mapping| mapping.base != 0) {
+        let stop = mapping.base.checked_add(mapping.size)?;
+        if stop <= base || mapping.base >= end {
+            required += 1;
+        } else {
+            overlaps += 1;
+            mixed |= kind.is_some_and(|previous| previous != mapping.anonymous);
+            kind = Some(mapping.anonymous);
+            required += usize::from(mapping.base < base) + usize::from(stop > end);
+        }
+    }
+    if protection && mixed {
+        required += overlaps - 1;
+    }
+    Some(required)
+}
+
+#[test]
+fn indexed_edit_capacity_matches_legacy_counts_without_copies_or_allocation() {
+    for count in [128, 512, 1024] {
+        let mut table = MappingTable::EMPTY;
+        for index in (0..count).rev() {
+            assert!(table.push(ProcessMapping { base: 0x10000 + index * 0x3000,
+                size: 0x2000, prot: index % 8, anonymous: index & 1 != 0 }));
+        }
+        let alias = table;
+        let allocations = ALLOCATION_CALLS.with(Cell::get);
+        let generation = table.generation();
+        for index in [0, 1, count / 2, count - 1, count] {
+            let address = 0x10000 + index * 0x3000;
+            for offset in [0, 1, 0x1000, 0x1fff, 0x2000, 0x2fff] {
+                let base = address + offset;
+                for end in [base + 1, base + 0x1000, base + 0x9000, Word::MAX] {
+                    for protection in [false, true] {
+                        assert_eq!(alias.indexed_edit_capacity(base, end, protection),
+                            legacy_edit_capacity(&table, base, end, protection),
+                            "count={count} base={base:#x} end={end:#x} protection={protection}");
+                    }
+                }
+            }
+        }
+        assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+        assert_eq!(table.generation(), generation);
+        MappingTable::take_address_probes();
+        let base = 0x10000 + (count / 2) * 0x3000 + 1;
+        assert_eq!(alias.indexed_edit_capacity(base, base + 1, true), Some(count + 2));
+        let probes = MappingTable::take_address_probes();
+        assert!(probes <= count.ilog2() as usize + 4, "{count} entries: {probes} probes");
+        println!("VMA-EDIT-CAPACITY entries={count} single-fragment-probes={probes}");
+        for (base, end) in [(0, 0), (0x2000, 0x1000), (Word::MAX, Word::MAX)] {
+            assert_eq!(alias.indexed_edit_capacity(base, end, false), None);
+        }
+        for bad in [ProcessMapping { base: Word::MAX - 4096, size: 0, prot: 3, anonymous: false },
+            ProcessMapping { base: 0x10000, size: 0x1000, prot: 3, anonymous: false },
+            ProcessMapping { base: Word::MAX - 2, size: 4, prot: 3, anonymous: false }]
+        {
+            assert!(table.push(bad));
+            assert_eq!(alias.indexed_edit_capacity(base, base + 1, true), None);
+            table.remove(table.len() - 1);
+            assert_eq!(alias.indexed_edit_capacity(base, base + 1, true), Some(count + 2));
+        }
+        table.release();
+    }
+}
+
+#[test]
+fn indexed_edit_capacity_falls_back_for_small_and_unallocated_tables() {
+    let mut table = MappingTable::EMPTY;
+    assert_eq!(table.indexed_edit_capacity(1, 2, true), None);
+    for index in 0..16 {
+        assert!(table.push(row(index)));
+    }
+    assert_eq!(table.indexed_edit_capacity(0x1000, 0x2000, true), None);
+    table.release();
+}
+
 fn row(page: usize) -> ProcessMapping {
     ProcessMapping {
         base: 0x1000 + page * 0x2000,

@@ -243,7 +243,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             }
             continue;
         }
-        if runtime.is_signal_stopped(process.pid) {
+        if process.signal_stopped() {
             continue;
         }
         let (pid, pcb, personality) = (process.pid, process.pcb, process.personality);

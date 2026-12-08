@@ -114,13 +114,16 @@ pub(super) fn sys_recvmsg_action(
 pub fn wake_network_waiters(runtime: &mut Runtime) {
     let mut index = 0usize;
     while index < runtime.managed.len() {
-        let process = runtime.managed[index];
-        if process.pid == 0 || !process.network_waiting || runtime.is_signal_stopped(process.pid) {
+        let process = &runtime.managed[index];
+        if process.pid == 0 || !process.network_waiting || process.signal_stopped() {
             index += 1;
             continue;
         }
 
-        let result = retry_network_syscall(runtime, process.pid, process.network_wait_context);
+        let (pid, pcb, personality, context) = (
+            process.pid, process.pcb, process.personality, process.network_wait_context,
+        );
+        let result = retry_network_syscall(runtime, pid, context);
         let return_value = match result {
             Err(errno) if is_network_pending_errno(errno) => {
                 index += 1;
@@ -134,33 +137,33 @@ pub fn wake_network_waiters(runtime: &mut Runtime) {
         runtime.managed[index].network_wait_context = LinuxSyscallContext::EMPTY;
         record_syscall_result(
             runtime,
-            process.pid,
-            process.network_wait_context.number,
+            pid,
+            context.number,
             return_value,
         );
 
         if crate::process::write_personality_syscall_return(
-            process.pcb,
-            process.network_wait_context,
+            pcb,
+            context,
             return_value,
-            process.personality,
+            personality,
         )
         .is_err()
         {
             nanami_runtime::println!(
                 "[alter/{}] network wake register write failed pid={} pcb={:#x}",
-                personality::name(process.personality),
-                process.pid,
-                process.pcb
+                personality::name(personality),
+                pid,
+                pcb
             );
             index += 1;
             continue;
         }
-        if let Err(error) = a9n_abi::arch::process_control_block::resume(process.pcb) {
+        if let Err(error) = a9n_abi::arch::process_control_block::resume(pcb) {
             nanami_runtime::println!(
                 "[alter/linux] network wake resume failed pid={} pcb={:#x} err={:?}",
-                process.pid,
-                process.pcb,
+                pid,
+                pcb,
                 error
             );
         }

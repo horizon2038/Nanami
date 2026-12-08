@@ -519,21 +519,19 @@ pub fn wake_device_readers(runtime: &mut Runtime) {
     pump_input_events(runtime);
     let mut index = 0usize;
     while index < runtime.managed.len() {
-        let process = runtime.managed[index];
+        let process = &runtime.managed[index];
         if process.pid == 0
             || !process.device_read_waiting
-            || runtime.is_signal_stopped(process.pid)
+            || process.signal_stopped()
         {
             index += 1;
             continue;
         }
-        let result = sys_evdev_read(
-            runtime,
-            process.pid,
-            process.device_read_fd,
-            process.device_read_buffer,
-            process.device_read_len,
+        let (pid, pcb, personality, context, fd, buffer, len) = (
+            process.pid, process.pcb, process.personality, process.device_read_context,
+            process.device_read_fd, process.device_read_buffer, process.device_read_len,
         );
+        let result = sys_evdev_read(runtime, pid, fd, buffer, len);
         let return_value = match result {
             Err(EAGAIN) => {
                 index += 1;
@@ -548,14 +546,14 @@ pub fn wake_device_readers(runtime: &mut Runtime) {
         runtime.managed[index].device_read_len = 0;
         runtime.managed[index].device_read_context = LinuxSyscallContext::EMPTY;
         if crate::process::write_personality_syscall_return(
-            process.pcb,
-            process.device_read_context,
+            pcb,
+            context,
             return_value,
-            process.personality,
+            personality,
         )
         .is_ok()
         {
-            let _ = a9n_abi::arch::process_control_block::resume(process.pcb);
+            let _ = a9n_abi::arch::process_control_block::resume(pcb);
         }
         index += 1;
     }

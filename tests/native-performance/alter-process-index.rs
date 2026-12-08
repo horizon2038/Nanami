@@ -3,6 +3,32 @@ mod process_index;
 use process_index::ProcessIndex;
 
 #[test]
+fn growing_rows_do_not_grow_or_mutably_borrow_the_index_on_valid_hits() {
+    let mut entries: Vec<_> = (1..=16).collect();
+    let index = ProcessIndex::new();
+    assert_eq!(index.find(&entries, 16, |p| Some(*p)), Some(15));
+    assert_eq!(index.expanded_slots(), 0);
+    entries.extend(17..=128);
+    for _ in 0..1000 {
+        assert_eq!(index.find(&entries, 16, |p| Some(*p)), Some(15));
+        assert_eq!(index.expanded_slots(), 0);
+    }
+    assert_eq!(index.find(&entries, usize::MAX, |p| Some(*p)), None);
+    assert_eq!(index.expanded_slots(), 0);
+    assert_eq!(index.find(&entries, 128, |p| Some(*p)), Some(127));
+    assert_eq!(index.expanded_slots(), 512);
+    entries.extend(129..=1024);
+    for _ in 0..1000 {
+        assert_eq!(index.find(&entries, 128, |p| Some(*p)), Some(127));
+        assert_eq!(index.expanded_slots(), 512);
+    }
+    assert_eq!(index.find(&entries, 4096, |p| Some(*p)), None);
+    assert_eq!(index.expanded_slots(), 512);
+    assert_eq!(index.find(&entries, 1024, |p| Some(*p)), Some(1023));
+    assert_eq!(index.expanded_slots(), 4096);
+}
+
+#[test]
 fn alternating_hot_processes_keep_one_identity_check_each() {
     let entries: Vec<_> = (1..=16).collect(); let index = ProcessIndex::new();
     for pid in 1..=16 { assert_eq!(index.find(&entries, pid, |p| Some(*p)), Some(pid - 1)); }

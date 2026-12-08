@@ -447,21 +447,20 @@ pub(super) fn terminal_id_for_pid(runtime: &Runtime, pid: Word) -> Result<Word, 
 pub fn wake_terminal_readers(runtime: &mut Runtime) {
     let mut index = 0usize;
     while index < runtime.managed.len() {
-        let process = runtime.managed[index];
+        let process = &runtime.managed[index];
         if process.pid == 0
             || !process.terminal_read_waiting
-            || runtime.is_signal_stopped(process.pid)
+            || process.signal_stopped()
         {
             index += 1;
             continue;
         }
 
-        let result = sys_terminal_read_now(
-            runtime,
-            process.pid,
-            process.terminal_read_buffer,
-            process.terminal_read_len,
+        let (pid, pcb, personality, context, buffer, len) = (
+            process.pid, process.pcb, process.personality, process.terminal_read_context,
+            process.terminal_read_buffer, process.terminal_read_len,
         );
+        let result = sys_terminal_read_now(runtime, pid, buffer, len);
         let return_value = match result {
             Ok(Some(bytes)) => bytes as isize,
             Ok(None) => {
@@ -477,27 +476,27 @@ pub fn wake_terminal_readers(runtime: &mut Runtime) {
         runtime.managed[index].terminal_read_context = LinuxSyscallContext::EMPTY;
 
         if crate::process::write_personality_syscall_return(
-            process.pcb,
-            process.terminal_read_context,
+            pcb,
+            context,
             return_value,
-            process.personality,
+            personality,
         )
         .is_err()
         {
             nanami_runtime::println!(
                 "[alter/{}] terminal wake register write failed pid={} pcb={:#x}",
-                personality::name(process.personality),
-                process.pid,
-                process.pcb
+                personality::name(personality),
+                pid,
+                pcb
             );
             index += 1;
             continue;
         }
-        if let Err(error) = a9n_abi::arch::process_control_block::resume(process.pcb) {
+        if let Err(error) = a9n_abi::arch::process_control_block::resume(pcb) {
             nanami_runtime::println!(
                 "[alter/linux] terminal wake resume failed pid={} pcb={:#x} err={:?}",
-                process.pid,
-                process.pcb,
+                pid,
+                pcb,
                 error
             );
         }

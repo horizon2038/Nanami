@@ -17,14 +17,37 @@ impl ProcessIndex {
         }
     }
 
+    #[inline]
     pub fn find<T>(
         &self,
         entries: &[T],
         pid: usize,
         mut identity: impl FnMut(&T) -> Option<usize>,
     ) -> Option<usize> {
-        // Collisions only restore the linear lookup. Full current identity,
-        // rather than the PID bucket or saved slot, proves every hit.
+        // A validated hit needs neither growth arithmetic nor a mutable table
+        // borrow. Capacity follows misses, not every access to a growing task
+        // array. No borrowed process or table storage escapes this lookup.
+        let cached = {
+            let expanded = self.expanded.borrow();
+            let slots = if expanded.is_empty() { &self.inline[..] } else { &expanded[..] };
+            slots[pid & (slots.len() - 1)].get()
+        };
+        if entries.get(cached).is_some_and(|entry| identity(entry) == Some(pid)) {
+            return Some(cached);
+        }
+        self.find_uncached(entries, pid, identity)
+    }
+
+    #[inline(never)]
+    fn find_uncached<T>(
+        &self,
+        entries: &[T],
+        pid: usize,
+        mut identity: impl FnMut(&T) -> Option<usize>,
+    ) -> Option<usize> {
+        // Collisions, removed rows and recycled slots keep the exact linear
+        // fallback. Failed queries do not allocate or displace a valid hint.
+        let index = entries.iter().position(|entry| identity(entry) == Some(pid))?;
         let mut expanded = self.expanded.borrow_mut();
         if entries.len() > self.inline.len() {
             if let Some(target) = entries.len().checked_mul(4).and_then(usize::checked_next_power_of_two) {
@@ -37,18 +60,14 @@ impl ProcessIndex {
             }
         }
         let slots = if expanded.is_empty() { &self.inline[..] } else { &expanded[..] };
-        let hint = &slots[pid % slots.len()];
-        let cached = hint.get();
-        if entries
-            .get(cached)
-            .is_some_and(|entry| identity(entry) == Some(pid))
-        {
-            return Some(cached);
-        }
-        let index = entries
-            .iter()
-            .position(|entry| identity(entry) == Some(pid))?;
-        hint.set(index);
+        // Both the inline length and every successful expansion are powers
+        // of two. The full identity check above, not this mask, proves a hit.
+        slots[pid & (slots.len() - 1)].set(index);
         Some(index)
+    }
+
+    #[cfg(test)]
+    pub fn expanded_slots(&self) -> usize {
+        self.expanded.borrow().len()
     }
 }

@@ -29,9 +29,9 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
                 (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
                 (None, None) => None,
             };
-            // No deadline means this row cannot affect the alarm. A process
-            // with both waits needs only one current stopped-state lookup.
-            deadline.filter(|_| !runtime.is_signal_stopped(process.pid))
+            // The current row already owns the stopped state; do not resolve
+            // its PID again while walking the task array.
+            deadline.filter(|_| !process.signal_stopped())
         })
         .chain(runtime.framebuffer_deadline)
         .chain(runtime.deferred_mmap.deadline)
@@ -96,7 +96,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         if process.pid == 0
             || !process.sleep_waiting
             || process.sleep_deadline > runtime.monotonic_ticks
-            || runtime.is_signal_stopped(process.pid)
+            || process.signal_stopped()
         {
             continue;
         }

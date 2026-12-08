@@ -377,7 +377,7 @@ fn notify(runtime: &mut Runtime, ticks: Word) {
 }
 
 #[test]
-fn timer_notification_only_queries_stop_state_for_due_sleepers() {
+fn timer_notification_reads_stopped_rows_without_pid_queries() {
     let mut counts = Vec::new();
     for shape in 0..4 {
         let mut r = runtime(1_000_000_000);
@@ -391,7 +391,7 @@ fn timer_notification_only_queries_stop_state_for_due_sleepers() {
         assert_eq!(r.managed[0].sleep_waiting, shape == 1 || shape == 3);
     }
     println!("TIMER-EXPIRY-FILTER idle/future/due/stopped={counts:?}");
-    assert_eq!(counts, [0, 1, 1, 2]);
+    assert_eq!(counts, [0, 0, 0, 0]);
 }
 
 #[test]
@@ -681,7 +681,7 @@ fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
     let dual_queries = STOPPED_QUERIES.with(|count| count.get());
     assert_eq!(dual.clock_deadline, Some(40));
     println!("CLOCK-DEADLINE-PASS processes=4 idle-stop-queries={idle_queries} dual-waiter-stop-queries={dual_queries}");
-    assert_eq!((idle_queries, dual_queries), (0, 1));
+    assert_eq!((idle_queries, dual_queries), (0, 0));
     let mut random = 0x39c5_172bu32;
     for _ in 0..2048 {
         let mut r = runtime(1000);

@@ -146,6 +146,11 @@ struct Process {
     device_read_len: Word,
     device_read_context: LinuxSyscallContext,
 }
+impl Process {
+    fn signal_stopped(&self) -> bool {
+        false
+    }
+}
 struct Graphics {
     active: bool,
     root_pid: Word,
@@ -229,9 +234,6 @@ impl Runtime {
     }
     fn linux_file(&self, _: Word, _: Word) -> Option<LinuxFile> {
         None
-    }
-    fn is_signal_stopped(&self, _: Word) -> bool {
-        false
     }
 }
 fn absolute(runtime: &mut Runtime, id: Word, x: i32, y: i32) {

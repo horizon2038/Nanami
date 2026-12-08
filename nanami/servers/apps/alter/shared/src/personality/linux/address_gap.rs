@@ -4,6 +4,7 @@ use super::{Word, LINUX_PAGE_SIZE};
 /// Prefer an unused aligned interval for a large private reservation. History
 /// is only a starting hint: scan every current VMA and retain ordinary first
 /// fit when the preferred region/alignment cannot satisfy the request.
+#[cfg(test)]
 pub(super) fn private_first_fit(
     mappings: impl Iterator<Item = (Word, Word)> + Clone,
     base: Word,
@@ -11,16 +12,28 @@ pub(super) fn private_first_fit(
     limit: Word,
     cursor: Word,
 ) -> Option<Word> {
+    private_first_fit_with(mappings, base, bytes, limit, cursor, |_, _| None)
+}
+
+/// An optional current-table index may answer each placement attempt. Retain
+/// the exact legacy search (including malformed-entry error ordering) whenever
+/// that index is unavailable. No history value itself proves a hole is free.
+pub(super) fn private_first_fit_with(
+    mappings: impl Iterator<Item = (Word, Word)> + Clone,
+    base: Word, bytes: Word, limit: Word, cursor: Word,
+    indexed: impl Fn(Word, Word) -> Option<Option<Word>>,
+) -> Option<Word> {
     const LARGE: Word = 1 << 21;
     if cfg!(target_arch = "x86_64") && bytes >= LARGE {
         if let Some(preferred) = base.max(cursor).checked_add(LARGE - 1)
             .map(|base| base & !(LARGE - 1)) {
-            if let Some(found) = scan(mappings.clone(), preferred, bytes, limit, LARGE) {
+            if let Some(found) = indexed(preferred, LARGE)
+                .unwrap_or_else(|| scan(mappings.clone(), preferred, bytes, limit, LARGE)) {
                 return Some(found);
             }
         }
     }
-    first_fit(mappings, base, bytes, limit)
+    indexed(base, LINUX_PAGE_SIZE).unwrap_or_else(|| first_fit(mappings, base, bytes, limit))
 }
 
 pub(super) fn first_fit(

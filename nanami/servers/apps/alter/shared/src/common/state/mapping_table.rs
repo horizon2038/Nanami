@@ -108,6 +108,24 @@ impl MappingTable {
         unsafe { (*(self.address as *const Storage)).reservation_cursor.get() }
     }
 
+    /// Optional acceleration only; callers keep their existing unordered
+    /// scanner for small/overlapping/malformed or allocation-failed tables.
+    pub fn indexed_gap(&self, base: Word, bytes: Word, limit: Word, alignment: Word)
+        -> Option<Option<Word>>
+    {
+        if option_env!("NANAMI_INDEXED_GAPS") == Some("0") {
+            return None;
+        }
+        if !alignment.is_power_of_two() || base & (alignment - 1) != 0 {
+            return None;
+        }
+        if self.address == 0 {
+            return Some(base.checked_add(bytes).filter(|end| *end <= limit).map(|_| base));
+        }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        storage.addresses.gap(&storage.entries, base, bytes, limit, alignment)
+    }
+
     /// Only a hint for finding a new hole, never evidence that it is free.
     /// Call after successful VMA publication; do not allocate just for a hint.
     pub fn advance_reservation_cursor(&self, end: Word) {

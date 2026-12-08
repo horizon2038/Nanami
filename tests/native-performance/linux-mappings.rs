@@ -88,8 +88,13 @@ impl ProcessMapping {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
 mod mapping_table;
 use mapping_table::MappingTable;
+const LINUX_PAGE_SIZE: usize = 4096;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/address_gap.rs"]
+mod address_gap;
 #[path = "linux-vma-index.rs"]
 mod vma_index_tests;
+#[path = "linux-vma-gaps.rs"]
+mod vma_gap_tests;
 
 #[test]
 fn reservation_history_is_shared_monotonic_and_independent_after_fork() {

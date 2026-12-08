@@ -291,4 +291,43 @@ impl AddressIndex {
         };
         Some(mapping.filter(|mapping| mapping.base < end && mapping.base + mapping.size > address))
     }
+
+    /// Search only successors that can conflict with this reservation. An
+    /// address ordinal is local to this immutable query, never retained across
+    /// VMA mutation. None means unavailable; Some(None) means no fitting hole.
+    pub(super) fn gap(
+        &self, entries: &[ProcessMapping], mut base: Word, bytes: Word,
+        limit: Word, alignment: Word,
+    ) -> Option<Option<Word>> {
+        if !self.disjoint(entries) || !alignment.is_power_of_two()
+            || base & (alignment - 1) != 0
+        {
+            return None;
+        }
+        Some((|| {
+            let mut end = base.checked_add(bytes).filter(|end| *end <= limit)?;
+            let position = self.order.partition_point(|key| {
+                #[cfg(test)]
+                record_probes(1);
+                key.base <= base
+            });
+            // Only the immediate predecessor can extend over the starting
+            // address: the index is usable only for disjoint, valid ranges.
+            for key in &self.order[position.saturating_sub(1)..] {
+                #[cfg(test)]
+                record_probes(1);
+                let mapping = entries[key.slot];
+                let stop = mapping.base + mapping.size;
+                if stop <= base {
+                    continue;
+                }
+                if mapping.base >= end {
+                    break;
+                }
+                base = stop.checked_add(alignment - 1)? & !(alignment - 1);
+                end = base.checked_add(bytes).filter(|end| *end <= limit)?;
+            }
+            Some(base)
+        })())
+    }
 }

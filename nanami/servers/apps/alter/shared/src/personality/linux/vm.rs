@@ -453,12 +453,13 @@ fn reserve_mapping(
 ) -> Result<(Word, Word), i32> {
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
-    let base = super::address_gap::private_first_fit(
+    let base = super::address_gap::private_first_fit_with(
         process.mappings.iter().map(|mapping| (mapping.base, mapping.size)),
         LINUX_VIRTUAL_RESERVATION_BASE,
         mapped,
         LINUX_VIRTUAL_RESERVATION_LIMIT,
         process.mappings.reservation_cursor(),
+        |start, alignment| process.mappings.indexed_gap(start, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT, alignment),
     ).ok_or(ENOMEM)?;
     let added = if anonymous {
         runtime.add_anonymous_mapping(pid, base, mapped, prot)
@@ -635,10 +636,11 @@ fn map_anonymous_tracked_impl(
     let selected = if let Some(base) = requested { base } else {
         let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
         let process = runtime.managed_process(pid).ok_or(ESRCH)?;
-        super::address_gap::private_first_fit(
+        super::address_gap::private_first_fit_with(
             process.mappings.iter().map(|mapping| (mapping.base, mapping.size)),
             LINUX_VIRTUAL_RESERVATION_BASE, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT,
             process.mappings.reservation_cursor(),
+            |start, alignment| process.mappings.indexed_gap(start, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT, alignment),
         ).ok_or(ENOMEM)?
     };
     let mapped = super::anonymous_mapping::map(runtime, pid, Some(selected), len, prot)?;

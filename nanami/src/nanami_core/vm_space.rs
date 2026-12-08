@@ -39,6 +39,15 @@ const BOOTSTRAP_PT_REGIONS: usize = 8;
 // their tracker and are discarded when that address space is replaced.
 const PAGE_TABLE_REGION_SHIFT: u32 = 12 + 9;
 const NO_PAGE_TABLE_REGION: usize = usize::MAX;
+const HOT_PERMISSION_WORD: bool = match option_env!("NANAMI_HOT_PERMISSION_WORD") {
+    Some(value) => value.len() != 1 || value.as_bytes()[0] != b'0',
+    None => true,
+};
+const NO_PERMISSION_WORD: usize = usize::MAX;
+
+#[cfg(test)]
+#[path = "vm_space/permission_word_tests.rs"]
+mod permission_word_tests;
 
 /// Exact logical permissions. Default7 needs no bits; the three planes record
 /// revoked R/W/X bits for 64 aligned pages. Sparse and exceptional keys/values
@@ -46,16 +55,70 @@ const NO_PAGE_TABLE_REGION: usize = usize::MAX;
 struct PagePermissions {
     pages: BTreeMap<usize, [u64; 3]>,
     exceptional: BTreeMap<usize, usize>,
+    // Authoritative current planes for one PROMOTED word. Its existing tree
+    // key remains present; readers merge this value, never its stale payload.
+    // Eviction writes back through that existing key without allocating.
+    // No pointer into BTree storage survives mutations or rotations.
+    hot_word: usize,
+    hot_planes: [u64; 3],
 }
 
 impl PagePermissions {
     const fn new() -> Self {
-        Self { pages: BTreeMap::new(), exceptional: BTreeMap::new() }
+        Self { pages: BTreeMap::new(), exceptional: BTreeMap::new(),
+            hot_word: NO_PERMISSION_WORD, hot_planes: [0; 3] }
+    }
+
+    fn packed_word(&self, word: usize) -> Option<&[u64; 3]> {
+        if HOT_PERMISSION_WORD && self.hot_word == word { return Some(&self.hot_planes); }
+        self.pages.get(&word)
+    }
+
+    fn flush_word(&mut self) {
+        if self.hot_word != NO_PERMISSION_WORD {
+            *self.pages.get_mut(&self.hot_word).expect("promoted permission word retained") = self.hot_planes;
+            self.hot_word = NO_PERMISSION_WORD;
+        }
+    }
+
+    fn packed_word_mut(&mut self, word: usize) -> Option<&mut [u64; 3]> {
+        if !HOT_PERMISSION_WORD { return self.pages.get_mut(&word); }
+        if self.hot_word != word {
+            let planes = *self.pages.get(&word)?;
+            self.flush_word();
+            self.hot_word = word;
+            self.hot_planes = planes;
+        }
+        Some(&mut self.hot_planes)
+    }
+
+    fn promote_word(&mut self, word: usize, planes: [u64; 3]) {
+        self.flush_word();
+        self.pages.insert(word, planes);
+        if HOT_PERMISSION_WORD { self.hot_word = word; self.hot_planes = planes; }
+    }
+
+    fn replace_word(&mut self, word: usize, planes: [u64; 3]) {
+        if HOT_PERMISSION_WORD && self.hot_word == word { self.hot_planes = planes; }
+        else { self.pages.insert(word, planes); }
+    }
+
+    fn remove_word(&mut self, word: usize) {
+        if self.hot_word == word { self.hot_word = NO_PERMISSION_WORD; }
+        self.pages.remove(&word);
+    }
+
+    fn words(&self, first: usize, last: usize)
+        -> impl Iterator<Item = (&usize, &[u64; 3])> {
+        self.pages.range(first..=last).map(move |(word, stored)| {
+            let planes = if HOT_PERMISSION_WORD && self.hot_word == *word { &self.hot_planes } else { stored };
+            (word, planes)
+        })
     }
 
     fn get(&self, va: usize) -> Option<usize> {
         if va & 4095 == 0 {
-            if let Some(planes) = self.pages.get(&(va >> 18)) {
+            if let Some(planes) = self.packed_word(va >> 18) {
                 let bit = (va >> 12) & 63;
                 let revoked = ((planes[0] >> bit) & 1)
                     | (((planes[1] >> bit) & 1) << 1) | (((planes[2] >> bit) & 1) << 2);
@@ -68,10 +131,10 @@ impl PagePermissions {
     fn remove(&mut self, va: usize) {
         self.exceptional.remove(&va);
         if va & 4095 != 0 { return; }
-        if let Some(planes) = self.pages.get_mut(&(va >> 18)) {
+        if let Some(planes) = self.packed_word_mut(va >> 18) {
             let bit = !(1u64 << ((va >> 12) & 63));
             for plane in planes.iter_mut() { *plane &= bit; }
-            if planes.iter().all(|plane| *plane == 0) { self.pages.remove(&(va >> 18)); }
+            if planes.iter().all(|plane| *plane == 0) { self.remove_word(va >> 18); }
         }
     }
 
@@ -82,13 +145,13 @@ impl PagePermissions {
             self.remove(va);
             self.exceptional.insert(va, rights);
         } else {
-            if let Some(planes) = self.pages.get_mut(&(va >> 18)) {
-                self.exceptional.remove(&va);
+            if let Some(planes) = self.packed_word_mut(va >> 18) {
                 let bit = 1u64 << ((va >> 12) & 63);
                 for (index, plane) in planes.iter_mut().enumerate() {
                     if (7 ^ rights) & (1 << index) != 0 { *plane |= bit; }
                     else { *plane &= !bit; }
                 }
+                self.exceptional.remove(&va);
                 return;
             }
             use alloc::collections::btree_map::Entry;
@@ -114,7 +177,7 @@ impl PagePermissions {
             if selected.count_ones() < 4 { return; }
             // Install the complete destination before removing scalar keys.
             // No fallible operation or event dispatch follows publication.
-            self.pages.insert(va >> 18, planes);
+            self.promote_word(va >> 18, planes);
             while selected != 0 {
                 let bit = selected.trailing_zeros() as usize;
                 selected &= selected - 1;
@@ -132,7 +195,7 @@ impl PagePermissions {
     fn allows_aligned(&self, start: usize, end: usize, permission: usize) -> bool {
         debug_assert!(start < end && matches!(permission, 1 | 2));
         let plane = usize::from(permission == 2);
-        self.pages.range((start >> 18)..=((end - 1) >> 18))
+        self.words(start >> 18, (end - 1) >> 18)
             .all(|(&word, planes)| planes[plane] & Self::mask(word, start, end) == 0)
             && self.exceptional.range(start..end)
                 .all(|(&va, &rights)| va & 4095 != 0 || rights & permission != 0)
@@ -142,7 +205,7 @@ impl PagePermissions {
         debug_assert!(start < end && rights <= 7);
         let first = start >> 18;
         let last = (end - 1) >> 18;
-        let mut words = self.pages.range(first..=last).peekable();
+        let mut words = self.words(first, last).peekable();
         let mut exact = self.exceptional.range(start..end)
             .filter(|(va, _)| **va & 4095 == 0).peekable();
         let mut next = first;
@@ -181,7 +244,7 @@ impl PagePermissions {
         debug_assert!(start < end && (start | end) & 4095 == 0);
         let first = start >> 18;
         let last = (end - 1) >> 18;
-        let mut words = self.pages.range(first..=last).peekable();
+        let mut words = self.words(first, last).peekable();
         let mut exact = self.exceptional.range(start..end)
             .filter(|(va, _)| **va & 4095 == 0).peekable();
         let mut next = first;
@@ -214,7 +277,7 @@ impl PagePermissions {
 
     fn range(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         debug_assert!(start < end);
-        let mut words = self.pages.range((start >> 18)..=((end - 1) >> 18));
+        let mut words = self.words(start >> 18, (end - 1) >> 18);
         let mut pending = 0u64;
         let mut planes = [0u64; 3];
         let mut base = 0usize;
@@ -1084,9 +1147,9 @@ impl VmSpace {
                 continue;
             };
             if permissions == 7 {
-                self.permissions.pages.remove(&word);
+                self.permissions.remove_word(word);
             } else {
-                self.permissions.pages.insert(word, planes);
+                self.permissions.replace_word(word, planes);
             }
             if permissions == 0 {
                 if let Some(bits) = self.deferred_snapshots.get_mut(&word) { bits[0] = 0; }

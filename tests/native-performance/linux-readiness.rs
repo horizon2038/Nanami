@@ -5,6 +5,7 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 pub const OS_MAPPING_SHARE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_SHARE_PAGES_MAX;
+pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_RELEASE_PAGES_MAX;
 mod anonymous_fault {
     pub(super) fn private_range(runtime: &super::Runtime, pid: usize, base: usize, end: usize) -> bool {
         let mut cursor = base;
@@ -33,6 +34,12 @@ thread_local! {
     static SHARE_PAGES_CALLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static SHARE_PAGES_LOST_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SHARE_PAGES_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RELEASE_PAGES_SUPPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
+    static RELEASE_PAGES_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RELEASE_SCALAR_RPCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RELEASE_PAGES_CALLS: std::cell::RefCell<Vec<(Word, Word, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RELEASE_PAGES_LOST_AFTER: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static RELEASE_PAGES_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MEMFD_INIT_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word, Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
     static MEMFD_ANONYMOUS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_RAW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -441,6 +448,7 @@ impl Process {
 struct Runtime {
     install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
+    mapping_release_pages_supported: std::cell::Cell<Option<bool>>,
     tcp_receive: tcp_receive::TcpReceive,
     posix_port: Word,
     tasks: task_sync::Tasks,
@@ -766,6 +774,8 @@ mod memfd;
 mod file_page_range_tests;
 #[path = "shared-inherit-tests.rs"]
 mod shared_inherit_tests;
+#[path = "shared-release-tests.rs"]
+mod shared_release_tests;
 #[path = "baseline-private-protect.rs"]
 mod baseline_private_protect;
 mod guest_views {
@@ -956,6 +966,38 @@ pub fn request_process_mapping_release_sparse(
     base: Word,
     bytes: Word,
 ) -> Result<(), RequestError> {
+    RELEASE_SCALAR_RPCS.with(|calls| calls.set(calls.get() + 1));
+    release_sparse_page(pid, base, bytes)
+}
+pub fn request_process_mapping_release_pages_supported() -> Result<bool, RequestError> {
+    RELEASE_PAGES_QUERIES.with(|queries| queries.set(queries.get() + 1));
+    RELEASE_PAGES_SUPPORT.with(|support| support.get().ok_or(RequestError::Transport))
+}
+pub fn request_process_mapping_release_pages(pid: Word, base: Word, count: usize)
+    -> Result<(Word, Word), RequestError>
+{
+    assert!((1..=OS_MAPPING_RELEASE_PAGES_MAX).contains(&count));
+    let call = RELEASE_PAGES_CALLS.with_borrow_mut(|calls| {
+        calls.push((pid, base, count));
+        calls.len()
+    });
+    for index in 0..count {
+        if RELEASE_PAGES_LOST_AFTER.with(|lost| lost.get() == Some((call, index))) {
+            return Err(RequestError::Transport);
+        }
+        if release_sparse_page(pid, base + index * LINUX_PAGE_SIZE, LINUX_PAGE_SIZE).is_err() {
+            return Ok((index, nanami_uapi::os::OS_RESPONSE_FATAL));
+        }
+    }
+    if RELEASE_PAGES_LOST_AFTER.with(|lost| lost.get() == Some((call, count))) {
+        return Err(RequestError::Transport);
+    }
+    if RELEASE_PAGES_MALFORMED.with(|bad| bad.get()) {
+        return Err(RequestError::Protocol);
+    }
+    Ok((count, 0))
+}
+fn release_sparse_page(pid: Word, base: Word, bytes: Word) -> Result<(), RequestError> {
     let fail = SPARSE_RELEASE_TRACE.with(|trace| {
         let mut trace = trace.borrow_mut();
         if let Some((calls, failure)) = trace.as_mut() {
@@ -1183,6 +1225,12 @@ fn runtime() -> Runtime {
     SHARE_PAGES_CALLS.with_borrow_mut(|calls| calls.clear());
     SHARE_PAGES_LOST_AFTER.with(|after| after.set(None));
     SHARE_PAGES_MALFORMED.with(|bad| bad.set(false));
+    RELEASE_PAGES_SUPPORT.with(|support| support.set(Some(true)));
+    RELEASE_PAGES_QUERIES.with(|queries| queries.set(0));
+    RELEASE_SCALAR_RPCS.with(|calls| calls.set(0));
+    RELEASE_PAGES_CALLS.with_borrow_mut(|calls| calls.clear());
+    RELEASE_PAGES_LOST_AFTER.with(|lost| lost.set(None));
+    RELEASE_PAGES_MALFORMED.with(|bad| bad.set(false));
     MEMFD_RETIRE_VECTORS.with(|calls| calls.set(0));
     MEMFD_RETIRE_LOST_AFTER.with(|after| after.set(None));
     MEMFD_RETIRE_BAD_MASK.with(|bad| bad.set(false));
@@ -1201,6 +1249,7 @@ fn runtime() -> Runtime {
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
         mapping_share_pages_supported: std::cell::Cell::new(None),
+        mapping_release_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
         posix_port: 0,
         tasks: task_sync::Tasks::new(),

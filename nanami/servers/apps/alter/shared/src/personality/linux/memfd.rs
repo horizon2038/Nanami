@@ -413,6 +413,47 @@ fn share_page_batch(pid: Word, sources: &[Word], target: Word, batch: bool) -> R
     Ok(())
 }
 
+/// Fresh anonymous/shared RAM retains distinct native page objects. Batch the
+/// IPC only: preserve increasing-VA release, stop on the first failure, and
+/// leave the caller's mapping/source records intact until the whole span ACKs.
+fn release_anonymous_range(runtime: &Runtime, pid: Word, start: Word, end: Word) -> Result<(), i32> {
+    if start >= end { return Ok(()); }
+    let bytes = end - start;
+    let batch = if bytes > LINUX_PAGE_SIZE && (start | bytes) & (LINUX_PAGE_SIZE - 1) == 0
+        && option_env!("NANAMI_BATCH_SHARED_RELEASE") != Some("0")
+    {
+        match runtime.mapping_release_pages_supported.get() {
+            Some(supported) => supported,
+            None => {
+                let supported = nanami_runtime::request_process_mapping_release_pages_supported()
+                    .map_err(map_request_error)?;
+                runtime.mapping_release_pages_supported.set(Some(supported));
+                supported
+            }
+        }
+    } else { false };
+    let mut next = start;
+    loop {
+        let count = if batch {
+            ((end - next) / LINUX_PAGE_SIZE).min(nanami_runtime::OS_MAPPING_RELEASE_PAGES_MAX)
+        } else { 1 };
+        if batch {
+            let (completed, failure) = nanami_runtime::request_process_mapping_release_pages(pid, next, count)
+                .map_err(map_request_error)?;
+            if failure != 0 {
+                return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
+            }
+            if completed != count { return Err(EIO); }
+        } else {
+            nanami_runtime::request_process_mapping_release_sparse(pid, next, LINUX_PAGE_SIZE)
+                .map_err(map_request_error)?;
+        }
+        let step = count * LINUX_PAGE_SIZE;
+        if end - next <= step { return Ok(()); }
+        next += step;
+    }
+}
+
 /// The sole caller is constructing a suspended, unpublished fork child and
 /// discards it on any error. No child or live VM peer may observe these
 /// temporary aliases. Preserve one-page owners; never replay a failed SHARE.
@@ -1016,6 +1057,8 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
                     .map_err(map_request_error)?;
                 memory.resident.borrow_mut().remove(&(group, va));
             }
+        } else if mapping.shared {
+            release_anonymous_range(runtime, pid, start, stop)?;
         } else {
             for va in (start..stop).step_by(LINUX_PAGE_SIZE) {
                 nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)

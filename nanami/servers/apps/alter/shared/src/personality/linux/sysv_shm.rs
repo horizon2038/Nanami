@@ -19,8 +19,11 @@ fn scope(runtime: &Runtime, pid: Word) -> Result<Word, i32> {
 
 fn segment(runtime: &Runtime, pid: Word, id: Word) -> Result<&MemoryFile, i32> {
     let scope = scope(runtime, pid)?;
+    // Failed physical reclamation may retain this object after the final
+    // detach. Its stale ID must not expose partially retired page owners.
     match runtime.poll_objects.get(id) {
-        Some(Object::Memory(memory)) if memory.sysv.as_ref().is_some_and(|s| s.scope == scope) => {
+        Some(Object::Memory(memory)) if memory.sysv.as_ref().is_some_and(|s|
+            s.scope == scope && (!s.removed || !memory.maps.is_empty())) => {
             Ok(memory)
         }
         _ => Err(EINVAL),

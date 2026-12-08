@@ -89,6 +89,7 @@ struct Runtime {
     vm_queries: core::cell::Cell<usize>,
     unmaps: Vec<(Word, Word)>,
     fail_unmap: Option<usize>,
+    retain_collection: bool,
     clocks: usize,
     clock_error: bool,
 }
@@ -123,6 +124,7 @@ impl Runtime {
             vm_queries: core::cell::Cell::new(0),
             unmaps: Vec::new(),
             fail_unmap: None,
+            retain_collection: false,
             clocks: 0,
             clock_error: false,
         }
@@ -178,6 +180,7 @@ mod realtime {
 mod memfd {
     use super::*;
     pub fn collect(runtime: &mut Runtime, id: Word) {
+        if runtime.retain_collection { return; }
         if matches!(runtime.poll_objects.get(id), Some(Object::Memory(memory)) if memory.maps.is_empty() && memory.sysv.as_ref().is_some_and(|s| s.removed))
         {
             runtime.poll_objects.remove(id);
@@ -380,6 +383,38 @@ fn removed_key_can_be_recreated_while_old_aliases_stay_attached() {
     assert!(runtime.poll_objects.get(old).is_none());
     assert!(runtime.poll_objects.get(new).is_some());
 }
+#[test]
+fn removed_ids_cannot_reopen_pages_retained_only_for_failed_reclamation() {
+    for initially_attached in [false, true] {
+        let mut r = Runtime::new();
+        r.retain_collection = true;
+        let id = sysv_shm::get(&mut r, 1, 0x4455, 8192, 0o1600).unwrap();
+        let address = if initially_attached {
+            Some(sysv_shm::attach(&mut r, 1, id, 0, 0).unwrap())
+        } else { None };
+        assert_eq!(sysv_shm::control(&mut r, 1, id, 0, 0), Ok(0));
+        if let Some(first) = address {
+            // Linux permits reattachment to a marked segment while another
+            // attachment still keeps the logical segment alive.
+            let second = sysv_shm::attach(&mut r, 2, id, 0, 0o10000).unwrap();
+            assert_eq!(sysv_shm::detach(&mut r, 1, first), Ok(0));
+            assert_eq!(sysv_shm::detach(&mut r, 2, second), Ok(0));
+        }
+        assert!(r.poll_objects.get(id).is_some());
+        assert_eq!(sysv_shm::attach(&mut r, 1, id, 0, 0), Err(EINVAL));
+        let mut stat = [0xa5u64; 14];
+        assert_eq!(sysv_shm::control(&mut r, 1, id, 2, stat.as_mut_ptr() as Word), Err(EINVAL));
+        assert_eq!(stat, [0xa5; 14]);
+        assert_eq!(sysv_shm::control(&mut r, 1, id, 0, 0), Err(EINVAL));
+        let replacement = sysv_shm::get(&mut r, 1, 0x4455, 8192, 0o1600).unwrap();
+        assert_ne!(replacement, id);
+        r.retain_collection = false;
+        memfd::collect(&mut r, id);
+        assert!(r.poll_objects.get(id).is_none());
+        assert!(r.poll_objects.get(replacement).is_some());
+    }
+}
+
 #[test]
 fn last_task_cleans_only_its_own_namespace() {
     let mut runtime = Runtime::new();

@@ -131,6 +131,9 @@ const SMALL_INDEXED_RANGE_PAGES: usize = 64;
 #[derive(Default)]
 struct AllocationLookup {
     owners: Index<usize>,
+    // Include deferred records conservatively. A page-grid query must not
+    // silently omit an unaligned record accepted by the original range walk.
+    unaligned: Index<usize>,
     partitions: [LookupPartition; REFERENCE_PARTITIONS],
     #[cfg(test)]
     fail_growth: bool,
@@ -215,11 +218,17 @@ impl AllocationLookup {
             }
         }
         self.owners.remove(pid);
+        self.unaligned.remove(pid);
     }
 
     fn insert(&mut self, nodes: &Nodes, index: usize) {
         let pid = nodes[index].owner;
         let Some(count) = self.owners.get(pid) else { return; };
+        if node_is_unaligned(&nodes[index]) && self.unaligned.get(pid).is_none()
+            && self.unaligned.try_reserve(1).is_err() {
+            self.drop_owner(nodes, pid);
+            return;
+        }
         if self.insert_raw(nodes, index).is_err() {
             // Optional acceleration must not limit ownership or leak a
             // partially indexed owner after a failed bucket allocation.
@@ -227,6 +236,9 @@ impl AllocationLookup {
             return;
         }
         self.owners.insert(pid, count + 1);
+        if node_is_unaligned(&nodes[index]) {
+            self.unaligned.update(pid, |count| count.unwrap_or(0) + 1);
+        }
     }
 
     fn remove(&mut self, nodes: &Nodes, index: usize) {
@@ -247,6 +259,11 @@ impl AllocationLookup {
                 }
                 nodes[index].lookup_next.set(Link::new(None));
                 table.len -= 1;
+                if node_is_unaligned(node) {
+                    let unaligned = self.unaligned.get(node.owner).unwrap();
+                    if unaligned == 1 { self.unaligned.remove(node.owner); }
+                    else { self.unaligned.insert(node.owner, unaligned - 1); }
+                }
                 if count == 1 { self.owners.remove(node.owner); }
                 else { self.owners.insert(node.owner, count - 1); }
                 return;
@@ -255,6 +272,43 @@ impl AllocationLookup {
             next = following.get();
         }
         panic!("missing physical lookup record");
+    }
+}
+
+fn node_is_unaligned(node: &Node) -> bool {
+    node.allocation.page_count == 1
+        && node.allocation.base_va & (super::USER_PAGE_SIZE - 1) != 0
+}
+
+/// Request-local, allocation-free range plan over an already complete exact
+/// index. Unique keys are preflighted before returning any records; duplicates
+/// preserve the original newest-first chain and stable-dedup path instead.
+/// The immutable ownership borrow prevents record changes during either pass.
+/// Do not pin a RefCell borrow across yields: another read-only query may
+/// activate/rehash an unrelated owner's optional index between two records.
+struct IndexedPageWalk<'a> {
+    allocations: &'a PhysicalAllocations,
+    pid: usize,
+    start: usize,
+    remaining: usize,
+}
+
+impl Iterator for IndexedPageWalk<'_> {
+    type Item = (usize, ProcessPhysicalAllocation);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let lookup = self.allocations.lookup.borrow();
+        while self.remaining != 0 {
+            self.remaining -= 1;
+            let va = self.start + self.remaining * super::USER_PAGE_SIZE;
+            let index = self.allocations.unique_position(&lookup,
+                AllocationState::Active, self.pid, va, 1)
+                .expect("unique range preflight under immutable borrow");
+            if let Some(index) = index {
+                return Some((index, self.allocations.nodes[index].allocation));
+            }
+        }
+        None
     }
 }
 
@@ -473,10 +527,11 @@ impl PhysicalAllocations {
         let _ = references.try_reserve_exact(capacity);
         let mut descending = true;
         let mut previous = None;
-        for (index, allocation) in self.page_nodes_in_range(pid, start, end) {
+        for reference in self.page_reference_walk(pid, start, end) {
+            let allocation = reference.allocation;
             if previous.is_some_and(|va| va <= allocation.base_va) { descending = false; }
             previous = Some(allocation.base_va);
-            references.push(PhysicalPageReference { allocation, owner: pid, index });
+            references.push(reference);
         }
         // Strict order proves unique VAs. Duplicates must retain the original
         // stable sort so their newest chain entry continues to win dedup.
@@ -486,12 +541,20 @@ impl PhysicalAllocations {
         references
     }
 
-    /// Newest-first active records, borrowed only for this metadata walk.
-    /// Consumers must not infer VA order or uniqueness from chain order.
+    /// Active records, borrowed only for this metadata walk. The indexed path
+    /// returns unique descending VAs; ambiguous keys retain newest chain order.
+    /// Consumers must not infer VA order or uniqueness without checking it.
     pub(super) fn page_reference_walk(
         &self, pid: usize, start: usize, end: usize,
     ) -> impl Iterator<Item = PhysicalPageReference> + '_ {
-        self.page_nodes_in_range(pid, start, end)
+        let mut indexed = if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0") {
+            None
+        } else { self.indexed_page_walk(pid, start, end) };
+        let mut linear = self.page_nodes_in_range(pid, start, end);
+        core::iter::from_fn(move || {
+            if let Some(walk) = &mut indexed { walk.next() }
+            else { linear.next() }
+        })
             .map(move |(index, allocation)| PhysicalPageReference { allocation, owner: pid, index })
     }
 
@@ -679,13 +742,18 @@ impl PhysicalAllocations {
         let mut lookup = self.lookup.borrow_mut();
         if lookup.owners.get(pid).is_some() { return true; }
         if lookup.owners.try_reserve(1).is_err() { return false; }
+        if lookup.unaligned.try_reserve(1).is_err() { return false; }
         let mut additional = [0usize; REFERENCE_PARTITIONS];
         let mut count = 0;
+        let mut unaligned = 0;
         for state in [AllocationState::Active, AllocationState::Deferred] {
             for allocation in self.for_pid(state, pid) {
                 let hash = AllocationLookup::hash(pid, allocation.base_va, allocation.page_count);
                 additional[AllocationLookup::partition(hash)] += 1;
                 count += 1;
+                if allocation.page_count == 1
+                    && allocation.base_va & (super::USER_PAGE_SIZE - 1) != 0
+                { unaligned += 1; }
                 #[cfg(test)]
                 self.point_visits.set(self.point_visits.get() + 1);
             }
@@ -706,6 +774,7 @@ impl PhysicalAllocations {
             }
         }
         lookup.owners.insert(pid, count);
+        if unaligned != 0 { lookup.unaligned.insert(pid, unaligned); }
         true
     }
 
@@ -759,34 +828,49 @@ impl PhysicalAllocations {
         self.find_unique_in(&lookup, state, pid, base_va, page_count)
     }
 
-    /// Collect a small, request-local snapshot from an already complete index.
-    /// No new index is built for small owners. Ambiguity, large ranges or an
-    /// optional allocation failure retain the original complete range walk.
+    /// Prefer exact probes only when the bounded query is small relative to
+    /// the owner. Large/sparse address spans must not enumerate a huge hole.
+    fn indexed_page_walk(&self, pid: usize, start: usize, end: usize)
+        -> Option<IndexedPageWalk<'_>> {
+        if start & (super::USER_PAGE_SIZE - 1) != 0 { return None; }
+        let count = end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
+            / super::USER_PAGE_SIZE;
+        let lookup = self.lookup.borrow();
+        let rows = lookup.owners.get(pid)?;
+        if rows < LOOKUP_SCAN_THRESHOLD || lookup.unaligned.get(pid).is_some()
+            || count > (rows / 4).max(SMALL_INDEXED_RANGE_PAGES).min(65536)
+        { return None; }
+        // The conservative suffix bounds can prove an entirely disjoint range
+        // without probing individual empty addresses.
+        let count = if self.active.get(pid).is_none_or(|head|
+            !self.nodes[head].pages.intersects(start, end)) { 0 } else { count };
+        for offset in 0..count {
+            let va = start.checked_add(offset.checked_mul(super::USER_PAGE_SIZE)?)?;
+            self.unique_position(&lookup, AllocationState::Active, pid, va, 1).ok()?;
+        }
+        Some(IndexedPageWalk { allocations: self, pid, start, remaining: count })
+    }
+
+    /// Collect an address-ordered snapshot without scanning unrelated records.
+    /// No new persistent index is built. Ambiguity, excessive query cost or an
+    /// optional output allocation failure retains the original complete walk.
     pub(super) fn small_indexed_pages(
         &self, pid: usize, start: usize, end: usize, limit: usize,
     ) -> Option<Vec<ProcessPhysicalAllocation>> {
-        let count = end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
-            / super::USER_PAGE_SIZE;
-        if count > SMALL_INDEXED_RANGE_PAGES { return None; }
-        let lookup = self.lookup.borrow();
-        if lookup.owners.get(pid).is_none_or(|rows| rows < LOOKUP_SCAN_THRESHOLD) {
-            return None;
-        }
-        if self.active.get(pid).is_none_or(|head| !self.nodes[head].pages.intersects(start, end)) {
-            return Some(Vec::new());
-        }
-        let capacity = count.min(limit);
+        // The comparison switch retains the previously existing <=64-page
+        // shortcut; only the newly extended query paths are disabled.
+        if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0")
+            && end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
+                / super::USER_PAGE_SIZE > SMALL_INDEXED_RANGE_PAGES { return None; }
+        let walk = self.indexed_page_walk(pid, start, end)?;
+        let capacity = walk.remaining.min(limit);
         let mut pages = Vec::new();
-        for offset in 0..count {
-            let va = start.checked_add(offset.checked_mul(super::USER_PAGE_SIZE)?)?;
-            if let Some(page) = self.find_unique_in(&lookup, AllocationState::Active, pid, va, 1).ok()? {
-                if pages.len() == capacity { return None; }
-                if pages.is_empty() { pages.try_reserve_exact(capacity).ok()?; }
-                pages.push(page);
-            }
+        for (_, page) in walk {
+            if pages.len() == capacity { return None; }
+            if pages.is_empty() { pages.try_reserve_exact(capacity).ok()?; }
+            pages.push(page);
         }
-        // Address order follows the query, so neither sort scratch nor a
-        // second copy of the result is needed. No ownership has been mutated.
+        pages.reverse();
         Some(pages)
     }
 
@@ -1735,6 +1819,12 @@ mod tests {
         let mut live = alloc::vec![false; a.nodes.len()];
         for (position, &pid) in pids.iter().enumerate() {
             assert_eq!(lookup.owners.get(pid).unwrap_or(0), counts[position]);
+            let unaligned = [Active, AllocationState::Deferred].into_iter()
+                .flat_map(|state| a.for_pid(state, pid))
+                .filter(|allocation| allocation.page_count == 1
+                    && allocation.base_va & (super::super::USER_PAGE_SIZE - 1) != 0).count();
+            let expected = if lookup.owners.get(pid).is_some() { unaligned } else { 0 };
+            assert_eq!(lookup.unaligned.get(pid).unwrap_or(0), expected);
             for state in [Active, AllocationState::Deferred] {
                 let mut next = a.heads(state).get(pid);
                 let mut previous = None;
@@ -2166,6 +2256,115 @@ mod tests {
                 }).collect();
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn indexed_ranges_visit_requested_keys_instead_of_the_unrelated_owner_prefix() {
+        let mut a = PhysicalAllocations::default();
+        for page in 0..20000 {
+            a.insert(Active, 1, sample(0x10000000 + page * 4096, page + 1, 1));
+        }
+        assert!(a.index_owner(1));
+        for count in [1, 16, 65, 256, 1024, 4096] {
+            let start = 0x10000000 + 4096;
+            let end = start + count * 4096;
+            a.take_range_visits();
+            a.take_point_visits();
+            let actual = a.page_references(1, start, end);
+            assert_eq!(actual.len(), count);
+            for (offset, reference) in actual.iter().enumerate() {
+                assert_eq!(reference.allocation.base_va, start + offset * 4096);
+                assert_eq!(reference.allocation.base_page, offset + 2);
+                assert!(a.nodes[reference.index].allocation == reference.allocation);
+                assert_eq!(a.count(reference.allocation), 1);
+            }
+            if option_env!("NANAMI_INDEXED_PAGE_RANGES") != Some("0") {
+                assert_eq!(a.take_range_visits(), 0);
+                assert!(a.take_point_visits() < count * 32);
+                assert!(a.indexed_page_walk(1, start, end).is_some());
+            }
+        }
+        assert!(a.indexed_page_walk(1, 0, usize::MAX).is_none());
+        assert!(a.indexed_page_walk(1, 0x10000000, 0x10000000 + 8192 * 4096).is_none());
+        assert_range_oracle(&a);
+    }
+
+    #[test]
+    fn indexed_range_preflight_preserves_duplicates_unaligned_records_and_recycled_nodes() {
+        let mut a = PhysicalAllocations::default();
+        for page in 0..4096 { a.insert(Active, 1, sample(page * 4096, page + 1, 1)); }
+        assert!(a.index_owner(1));
+        let start = 4096;
+        let end = start + 256 * 4096;
+        let older = a.find(Active, 1, start, 1).unwrap();
+        a.insert(Active, 1, sample(start, 80000, 1));
+        assert!(a.indexed_page_walk(1, start, end).is_none());
+        assert_eq!(a.page_references(1, start, end)[0].allocation.base_page, 80000);
+        assert_range_oracle(&a);
+        a.take(Active, 1, start, 1).unwrap();
+        assert!(a.page_references(1, start, end)[0].allocation == older);
+        a.insert(Active, 1, sample(start + 1, 90000, 1));
+        assert!(a.indexed_page_walk(1, start, end).is_none());
+        assert_eq!(a.page_references(1, start, end).len(), 257);
+        a.defer(1, start + 1, 1).unwrap();
+        // Deferred unaligned records conservatively keep the shortcut disabled.
+        assert!(a.indexed_page_walk(1, start, end).is_none());
+        a.take(AllocationState::Deferred, 1, start + 1, 1).unwrap();
+        a.insert(Active, 2, sample(start + 1, 90001, 1));
+        if option_env!("NANAMI_INDEXED_PAGE_RANGES") != Some("0") {
+            assert!(a.indexed_page_walk(1, start, end).is_some());
+        }
+        for page in 1..=32 { a.defer(1, page * 4096, 1).unwrap(); }
+        assert_eq!(a.page_references(1, start, end).len(), 224);
+        assert_range_oracle(&a);
+        a.remove_pid(Active, 1, |_, _| {});
+        a.remove_pid(AllocationState::Deferred, 1, |_, _| {});
+        assert!(a.lookup.borrow().owners.get(1).is_none());
+        assert!(a.lookup.borrow().unaligned.get(1).is_none());
+        assert_range_oracle(&a);
+    }
+
+    #[test]
+    fn indexed_range_iterator_allows_unrelated_read_only_queries_to_activate_an_index() {
+        let mut a = PhysicalAllocations::default();
+        for pid in [1, 2] {
+            for page in 0..4096 { a.insert(Active, pid, sample(page * 4096, page + pid * 8192, 1)); }
+        }
+        assert!(a.index_owner(1));
+        let mut walk = a.page_reference_walk(1, 4096, 257 * 4096);
+        assert_eq!(walk.next().unwrap().allocation.base_va, 256 * 4096);
+        assert!(a.lookup.borrow().owners.get(2).is_none());
+        assert!(a.find(Active, 2, 0, 1).is_some());
+        assert!(a.lookup.borrow().owners.get(2).is_some());
+        assert_eq!(walk.count(), 255);
+        assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    #[ignore = "opt-in host metadata microbenchmark, not native or hardware latency"]
+    fn indexed_range_query_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut a = PhysicalAllocations::default();
+        for page in 0..32768 {
+            a.insert(Active, 1, sample(0x10000000 + page * 4096, page + 1, 1));
+        }
+        assert!(a.index_owner(1));
+        for count in [16, 256, 1024] {
+            let start = 0x10000000 + 4096;
+            let end = start + count * 4096;
+            let begin = Instant::now();
+            let mut checksum = 0;
+            a.take_range_visits();
+            a.take_point_visits();
+            for _ in 0..1000 {
+                for reference in a.page_reference_walk(1, black_box(start), black_box(end)) {
+                    checksum ^= black_box(reference.allocation.base_page);
+                }
+            }
+            println!("range-benchmark enabled={} pages={} queries=1000 elapsed-ns={} chain-visits={} key-visits={} checksum={}",
+                option_env!("NANAMI_INDEXED_PAGE_RANGES") != Some("0"), count,
+                begin.elapsed().as_nanos(), a.take_range_visits(), a.take_point_visits(), checksum);
         }
     }
 

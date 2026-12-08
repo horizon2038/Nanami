@@ -42,6 +42,8 @@ pub mod nanami_core {
     pub use crate::{kernel_object, physical_allocator};
     pub mod vm_space {
         pub trait VmTracker {
+            // Ordinary RAM trackers use the production trait's default policy.
+            fn frame_mapping_allowed(&self, _va: usize, _frame: usize, _attributes: usize) -> bool { true }
             fn record_bootstrap_frame(&mut self, address: usize, frame: usize, leaf_bits: usize) -> Result<(), ()> {
                 if leaf_bits == 12 { self.record_frame(address, frame) } else { Err(()) }
             }

@@ -83,7 +83,11 @@ pub(crate) fn materialize_private_write_fault(
     const PAGE: Word = 4096;
     if !cfg!(target_arch = "x86_64") || architecture_code & !7 != 0
         || architecture_code & 2 == 0
-        || !runtime.managed_process(pid).is_some_and(|process| process.vm_private_shared)
+        // Readonly image/file aliases cannot cover a logically writable VMA.
+        // As with permission-checked copyout, only a fork or writable zero-COW
+        // construction can require detachment here. Those paths mark all VM
+        // peers; a WRITE upgrade of readonly backing already detaches it.
+        || !needs_checked_write_preparation(runtime, pid)
     { return false; }
     let page = address & !(PAGE - 1);
     if page.checked_add(PAGE).is_none() { return false; }

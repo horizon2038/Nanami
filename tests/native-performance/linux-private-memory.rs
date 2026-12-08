@@ -933,6 +933,53 @@ fn cow_fault_detaches_and_restores_rights_inside_acknowledged_vm_barrier() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+fn readonly_aliases_cannot_require_detachment_of_a_logically_writable_fault() {
+    for code in [2, 3, 6, 7] {
+        for permissions in [3, 7] {
+            let mut r = setup();
+            r.fault_permissions = Some(permissions);
+            for process in &mut r.managed {
+                process.vm_private_shared = false;
+                process.vm_writable_private_shared = false;
+            }
+            production::mark_readonly_shared(&mut r, 1);
+            assert!(r.managed.iter().all(|p| p.vm_private_shared && !p.vm_writable_private_shared));
+            assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, code));
+            calls(&[]);
+            // A subsequent fork or zero-COW constructor must immediately
+            // restore the complete barrier for every member of this same VM.
+            production::mark_shared(&mut r, 1);
+            assert!(r.managed.iter().all(|p| p.vm_writable_private_shared));
+            assert!(production::materialize_private_write_fault(&r, 1, 0x12345, code));
+            let mut expected: Vec<_> = (102..=108).map(Call::Suspend).collect();
+            expected.push(Call::Detach);
+            expected.extend((102..=108).rev().map(Call::Resume));
+            calls(&expected);
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn parked_stopped_foreign_or_unaccepted_mapper_peers_keep_one_detach_request() {
+    for state in 0..6 {
+        let mut r = setup();
+        r.managed.truncate(2);
+        match state {
+            0 => r.managed[1].parked = true,
+            1 => r.managed[1].signals.stopped = true,
+            2 => r.managed[1].vm_group = 2,
+            3 => r.managed[1].mmap_waiting = true,
+            4 => r.managed[1].rootfs.prepared = true,
+            _ => r.managed[1].exited = true,
+        }
+        assert!(production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+        calls(&[Call::Detach]);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn missing_or_present_write_faults_use_the_sealed_population_mode_under_the_same_barrier() {
     for code in [2,3,6,7] {for shared in [false,true] {
         let mut r=setup();r.managed.truncate(1);

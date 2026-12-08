@@ -1,5 +1,10 @@
 # Alter/Linux dynamic-loader regression
 
+[Write-fault provenance](../native-performance/write-fault-provenance.md)
+records `fault-peers.c`: missing private stores with live CLONE_VM readers,
+followed by zero-COW admission and coherent reads. It is an optional static
+fixture, not a default image package; the linked report includes its build.
+
 [Coalesced source construction](../native-performance/coalesced-file-sources.md)
 records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
 per-version byte patterns, independent R/RX aliases and private writes.

@@ -291,7 +291,7 @@ fn load_file_snapshot(
             let owner = image_cache_owner(runtime)?;
             nanami_runtime::request_process_mapping_protect(owner, cached.address, cached.capacity, 1)
                 .map_err(|_| LoadError::Io)?;
-            runtime.image_cache.mark_source_mapped(cached.address);
+            runtime.image_cache.mark_source_mapped(identity, size, cached.address);
         }
         return Ok(FileSnapshot {
             address: cached.address,

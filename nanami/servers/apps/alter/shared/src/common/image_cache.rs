@@ -100,6 +100,36 @@ mod index_tests {
     use super::*;
 
     #[test]
+    fn source_mapping_acknowledgement_requires_the_exact_live_key_and_does_not_promote_lru() {
+        let mut cache = ImageCache::new();
+        let identity = 1 << 32 | 7;
+        let address = 0x100000;
+        let size = 8193;
+        cache.insert(0, identity, address, size, 12288, None);
+        cache.mark_source_only(0);
+        assert!(cache.begin_retirement(0));
+        cache.quarantine_retirement(0);
+        cache.insert(ENTRIES - 1, identity, address, size, 12288, None);
+        cache.mark_source_only(ENTRIES - 1);
+        cache.clock = u64::MAX;
+        let used = cache.entry(ENTRIES - 1).unwrap().used;
+        for (key, bytes, va) in [(7, size, address), (identity + (1 << 32), size, address),
+            (identity, size + 1, address), (identity, size, address + 4096)] {
+            cache.mark_source_mapped(key, bytes, va);
+            assert!(cache.entry(ENTRIES - 1).unwrap().source_only);
+        }
+        cache.mark_source_mapped(identity, size, address);
+        assert!(cache.entry(0).unwrap().source_only);
+        assert!(!cache.entry(ENTRIES - 1).unwrap().source_only);
+        assert_eq!(cache.clock, u64::MAX);
+        assert_eq!(cache.entry(ENTRIES - 1).unwrap().used, used);
+        cache.mark_source_only(ENTRIES - 1);
+        assert!(cache.begin_retirement(ENTRIES - 1));
+        cache.mark_source_mapped(identity, size, address);
+        assert!(cache.entry(ENTRIES - 1).unwrap().source_only);
+    }
+
+    #[test]
     fn small_mapping_admission_accounts_for_retiring_owned_slots_and_never_blocks_large_files() {
         let mut cache = ImageCache::new();
         assert!(cache.admit_readonly_mapping(SMALL_READONLY_BYTES - 1));
@@ -490,25 +520,27 @@ impl ImageCache {
         }
     }
 
-    fn get_index(&mut self, identity: Word, size: Word) -> Option<usize> {
-        #[cfg(test)]
-        QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups + 1, selections)); });
+    fn find_index(&self, identity: Word, size: Word) -> Option<usize> {
         if identity >> 32 == 0 {
             return None;
         }
         let mut candidates = self.keys[Self::key_bucket(identity, size)];
-        let mut found = None;
         while candidates != 0 {
             let index = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
             if self.entries[index].as_ref()
                 .is_some_and(|image| !image.retiring() && image.identity == identity && image.size == size)
             {
-                found = Some(index);
-                break;
+                return Some(index);
             }
         }
-        let index = found?;
+        None
+    }
+
+    fn get_index(&mut self, identity: Word, size: Word) -> Option<usize> {
+        #[cfg(test)]
+        QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups + 1, selections)); });
+        let index = self.find_index(identity, size)?;
         let used = self.tick();
         let entry = self.entries[index].as_mut()?;
         entry.used = used;
@@ -693,10 +725,13 @@ impl ImageCache {
         self.entries[index].as_mut().expect("owned snapshot").source_only = true;
     }
 
-    pub fn mark_source_mapped(&mut self, address: Word) {
-        if let Some(image) = self.entries.iter_mut().flatten().find(|image| image.address == address) {
-            image.source_only = false;
-        }
+    pub fn mark_source_mapped(&mut self, identity: Word, size: Word, address: Word) {
+        // An uncertain retired owner may keep the same VA as a newer object.
+        // Use the exact live key, without a full owner scan or another LRU hit.
+        let Some(index) = self.find_index(identity, size) else { return; };
+        let image = self.entries[index].as_mut().unwrap();
+        if image.address != address { return; }
+        image.source_only = false;
     }
 
     pub fn begin_retirement(&mut self, index: usize) -> bool {

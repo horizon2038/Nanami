@@ -709,6 +709,43 @@ fn exec_hit_maps_an_unmapped_source_once_before_cpu_use_and_retries_failed_mappi
 }
 
 #[test]
+fn exec_mapping_acknowledges_the_live_snapshot_not_a_quarantined_reused_address() {
+    if !image_cache::IMMUTABLE_STORAGE || !image_cache::UNMAPPED_SOURCES { return; }
+    for fail_first in [false, true] {
+        let size = 8193;
+        let identity = 1 << 32 | 7;
+        let mut shm = vec![0; 16384];
+        let mut runtime = fixture(&mut shm);
+        BACKEND.with_borrow_mut(|backend| backend.bytes = elf_bytes(size));
+        let address = loader::readonly_file_mapping_source(&mut runtime, 7,
+            identity, size, 0, size).ok().unwrap().unwrap();
+        let (snapshot, metadata) = runtime.image_cache.get_snapshot(identity, size).unwrap();
+        // A lost retirement reply can leave an obsolete record at a VA that
+        // native allocation subsequently recycles. Only the live key may change.
+        assert!(runtime.image_cache.begin_retirement(0));
+        runtime.image_cache.quarantine_retirement(0);
+        let live = image_cache::ENTRIES - 1;
+        runtime.image_cache.insert(live, identity, address, size, snapshot.capacity, metadata);
+        runtime.image_cache.mark_source_only(live);
+        BACKEND.with_borrow_mut(|backend| backend.fail_protect = fail_first);
+        if fail_first {
+            assert!(loader::load_linux_elf_image(&mut runtime, 0, 4).is_err());
+            assert!(runtime.image_cache.entry(0).unwrap().source_only);
+            assert!(runtime.image_cache.entry(live).unwrap().source_only);
+            BACKEND.with_borrow_mut(|backend| backend.fail_protect = false);
+        }
+        assert_eq!(load(&mut runtime).address, address);
+        assert!(runtime.image_cache.entry(0).unwrap().source_only);
+        assert!(!runtime.image_cache.entry(live).unwrap().source_only);
+        assert_eq!(load(&mut runtime).address, address);
+        BACKEND.with_borrow(|backend| {
+            assert_eq!(backend.source_creates, 1);
+            assert_eq!(backend.protection_attempts.len(), if fail_first { 2 } else { 1 });
+        });
+    }
+}
+
+#[test]
 fn short_reads_and_nonreadonly_cold_fills_keep_native_storage() {
     if !image_cache::IMMUTABLE_STORAGE || !image_cache::UNMAPPED_SOURCES {return;}
     for readonly in [false,true] {

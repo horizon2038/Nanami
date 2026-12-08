@@ -491,23 +491,32 @@ mod vm_space {
         vm.frame_by_va.dense_range_count(start, end)
     }
 
-    // Previous registration path, including its redundant presence lookup
-    // and ineligible-bit clear. Keep it independent of record_frame below.
-    fn old_record_frame(vm: &mut VmSpace, va: usize, frame: usize) {
-        vm.frame_by_va.insert(va, frame).unwrap();
-        let permissions = vm.permissions.get(va).unwrap_or(7);
-        vm.update_readonly_backing(va, permissions);
-        let region = va >> PAGE_TABLE_REGION_SHIFT;
-        if !vm.page_table_regions.contains(&region) {
-            vm.page_table_regions[vm.next_page_table_region] = region;
-            vm.next_page_table_region = (vm.next_page_table_region + 1) % BOOTSTRAP_PT_REGIONS;
-        }
-    }
-
     #[test]
-    fn known_inserted_frame_presence_preserves_readonly_metadata_after_all_mutations() {
+    fn frame_and_permission_mutations_match_independent_maps_without_derived_backing_state() {
+        fn readonly(frames: &BTreeMap<usize, usize>, rights: &BTreeMap<usize, usize>,
+            uncertain: &BTreeSet<usize>, start: usize, end: usize) -> bool {
+            start < end && (start | end) & 4095 == 0
+                && (start..end).step_by(4096).all(|va| frames.contains_key(&va)
+                    && rights.get(&va).copied().unwrap_or(7) == 1 && !uncertain.contains(&va))
+        }
+        fn check(vm: &VmSpace, frames: &BTreeMap<usize, usize>, rights: &BTreeMap<usize, usize>,
+            uncertain: &BTreeSet<usize>, va: usize) {
+            assert_eq!(vm.find_frame(va), frames.get(&va).copied());
+            let expected = if uncertain.contains(&va) { 0 } else { rights.get(&va).copied().unwrap_or(7) };
+            assert_eq!(vm.permissions(va), expected);
+            let base = va & !4095;
+            for (start, end) in [(0, 192 * 4096), (0, 4096), (64 * 4096, 128 * 4096),
+                (base, base.checked_add(4096).unwrap_or(base))] {
+                assert_eq!(vm.readonly_backed_range(start, end),
+                    readonly(frames, rights, uncertain, start, end), "range {start:#x}..{end:#x}");
+            }
+        }
         let mut vm = VmSpace::new();
-        let mut old = VmSpace::new();
+        let mut frames = BTreeMap::new();
+        let mut rights = BTreeMap::new();
+        let mut uncertain = BTreeSet::new();
+        let mut regions = [NO_PAGE_TABLE_REGION; BOOTSTRAP_PT_REGIONS];
+        let mut next_region = 0;
         let mut random = 91u64;
         for turn in 0..12000 {
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -522,34 +531,40 @@ mod vm_space {
                 0 | 1 | 2 => {
                     let frame = if turn % 2 == 0 { 0 } else { usize::MAX };
                     vm.record_frame(va, frame).unwrap();
-                    old_record_frame(&mut old, va, frame);
+                    frames.insert(va, frame);
+                    let region = va >> PAGE_TABLE_REGION_SHIFT;
+                    if !regions.contains(&region) {
+                        regions[next_region] = region;
+                        next_region = (next_region + 1) % BOOTSTRAP_PT_REGIONS;
+                    }
                 }
                 3 => {
-                    let rights = (random >> 48) as usize % 10;
-                    vm.set_permissions(va, rights); old.set_permissions(va, rights);
+                    let permission = (random >> 48) as usize % 10;
+                    vm.set_permissions(va, permission); rights.insert(va, permission);
                 }
-                4 => { vm.mark_mapping_uncertain(va); old.mark_mapping_uncertain(va); }
-                5 => { vm.confirm_unmapped(va); old.confirm_unmapped(va); }
-                _ => { assert_eq!(vm.forget_frame(va), old.forget_frame(va)); }
+                4 => { vm.mark_mapping_uncertain(va); uncertain.insert(va); }
+                5 => { vm.confirm_unmapped(va); uncertain.remove(&va); rights.insert(va, 0); }
+                _ => {
+                    assert_eq!(vm.forget_frame(va), frames.remove(&va));
+                    uncertain.remove(&va); rights.remove(&va);
+                }
             }
-            assert_eq!(vm.readonly_backing, old.readonly_backing);
-            assert_eq!(vm.find_frame(va), old.find_frame(va));
-            assert_eq!(vm.permissions(va), old.permissions(va));
-            assert_eq!(vm.page_tables_ready(va), old.page_tables_ready(va));
+            check(&vm, &frames, &rights, &uncertain, va);
+            assert_eq!(vm.page_tables_ready(va), regions.contains(&(va >> PAGE_TABLE_REGION_SHIFT)));
         }
-        assert_eq!(vm.backed_pages(0,usize::MAX), old.backed_pages(0,usize::MAX));
         // Rights-before-Frame, replacement, downgrade, uncertainty and removal
-        // all retain exact bitmap semantics, including descriptor zero.
-        for rights in 0..=9 {
+        // retain exact observable semantics, including descriptor zero.
+        for permission in 0..=9 {
             for page in 0..128 {
                 let va = page * 4096;
-                vm.set_permissions(va,rights); old.set_permissions(va,rights);
-                vm.record_frame(va,0).unwrap(); old_record_frame(&mut old,va,0);
-                vm.record_frame(va,usize::MAX).unwrap(); old_record_frame(&mut old,va,usize::MAX);
-                assert_eq!(vm.readonly_backing,old.readonly_backing);
+                vm.set_permissions(va, permission); rights.insert(va, permission);
+                vm.record_frame(va, 0).unwrap(); frames.insert(va, 0);
+                check(&vm, &frames, &rights, &uncertain, va);
+                vm.record_frame(va, usize::MAX).unwrap(); frames.insert(va, usize::MAX);
+                check(&vm, &frames, &rights, &uncertain, va);
             }
         }
-        println!("FRAME-RECORD known-presence oracle-mutations=12000 rights=0..9 descriptors=0/MAX");
+        println!("FRAME-RIGHTS independent-map-mutations=12000 rights=0..9 descriptors=0/MAX");
     }
 
     #[test]
@@ -1126,7 +1141,7 @@ fn shared_page_bitmap_keeps_actual_old_reversed_range_behavior_after_each_tree_h
 }
 
 #[test]
-fn readonly_bitmap_tracks_every_mutation_against_current_tree_metadata() {
+fn readonly_range_tracks_every_mutation_against_independent_point_queries() {
     let mut vm=VmSpace::new();let mut seed=0x98137_u64;
     for turn in 0..20000 {
         seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1145,7 +1160,10 @@ fn readonly_bitmap_tracks_every_mutation_against_current_tree_metadata() {
         for (start,end) in [(0,1024*4096),(base,base.saturating_add(4096)),
             (page/64*64*4096,(page/64+1)*64*4096),(base,base),
             (base.saturating_add(1),base.saturating_add(8192))] {
-            assert_eq!(vm.readonly_backed_range(start,end),vm.backed_range_with_permissions(start,end,1),
+            let expected = start < end && (start | end) & 4095 == 0
+                && (start..end).step_by(4096).all(|va| !vm.mapping_is_uncertain(va)
+                    && vm.permissions(va) == 1 && vm.find_frame(va).is_some());
+            assert_eq!(vm.readonly_backed_range(start,end), expected,
                 "turn={turn} range={start:x}..{end:x}");
         }
     }
@@ -1153,7 +1171,7 @@ fn readonly_bitmap_tracks_every_mutation_against_current_tree_metadata() {
 }
 
 #[test]
-fn readonly_bitmap_handles_word_boundaries_holes_and_rights_before_backing() {
+fn readonly_range_handles_word_boundaries_holes_and_rights_before_backing() {
     for base in [0,0x60000000,(usize::MAX&!4095)-192*4096] {
         let mut vm=VmSpace::new();
         for page in 0..192 {
@@ -1177,7 +1195,7 @@ fn readonly_bitmap_handles_word_boundaries_holes_and_rights_before_backing() {
 }
 
 #[test]
-fn readonly_bitmap_queries_downgrades_and_retirement_do_not_allocate() {
+fn readonly_range_queries_downgrades_and_retirement_do_not_allocate() {
     let mut vm=VmSpace::new();
     for page in 0..512 {vm.record_frame(page*4096,page).unwrap();vm.set_permissions(page*4096,1);}
     DENIED.with(|count|count.set(0));DENY_AT_OR_ABOVE.with(|limit|limit.set(0));
@@ -1193,19 +1211,58 @@ fn readonly_bitmap_queries_downgrades_and_retirement_do_not_allocate() {
 }
 
 #[test]
-#[ignore = "host readonly metadata query work; excludes A9N and application launch"]
-fn readonly_bitmap_query_work() {
+#[ignore = "host VM metadata only; excludes guest execution, capabilities and IPC"]
+fn readonly_metadata_update_and_query_work() {
     use std::{hint::black_box,time::Instant};
-    for pages in [64,394,2048,16384] {
+    for pages in [64,4096,16384] {
+        COUNTS.with(|counts| counts.set(Allocations::default()));
+        TRACK.with(|track| track.set(true));
         let mut vm=VmSpace::new();
         for page in 0..pages {vm.record_frame(page*4096,page).unwrap();vm.set_permissions(page*4096,1);}
+        TRACK.with(|track| track.set(false));
+        let setup = COUNTS.with(Cell::get);
+        let begin = Instant::now();
+        let mut checksum = 0;
+        for step in 0..131072 {
+            let va = black_box((step % pages) * 4096);
+            let permission = black_box(if step & 64 == 0 { 1 } else { 5 });
+            vm.set_permissions(va, permission);
+            checksum ^= black_box(&vm).permissions(va);
+        }
+        let update_ns = begin.elapsed().as_nanos();
+        for page in 0..pages {vm.set_permissions(page*4096,1);}
         let begin=Instant::now();
-        for _ in 0..1000 {assert!(black_box(vm.backed_range_with_permissions(0,black_box(pages*4096),1)));}
-        let old_ns=begin.elapsed().as_nanos();let begin=Instant::now();
         for _ in 0..1000 {assert!(black_box(vm.readonly_backed_range(0,black_box(pages*4096))));}
-        let bitmap_ns=begin.elapsed().as_nanos();
-        println!("READONLY-BACKING pages={pages} bitmap-words={} queries=1000 tree-ns={old_ns} bitmap-ns={bitmap_ns}",pages.div_ceil(64));
+        let range_ns=begin.elapsed().as_nanos();
+        let begin=Instant::now();
+        for query in 0..1000 {
+            let base = black_box((query % pages) * 4096);
+            assert!(black_box(vm.readonly_backed_range(base, base + 4096)));
+        }
+        let point_ns=begin.elapsed().as_nanos();
+        println!("READONLY-METADATA pages={pages} updates=131072 update-ns={update_ns} queries=1000 range-ns={range_ns} point-ns={point_ns} setup-calls={} setup-live={} checksum={}",
+            setup.calls,setup.live,black_box(checksum));
     }
+}
+
+#[test]
+fn uniform_permission_words_do_not_query_backing_or_publish_presence() {
+    let mut vm = VmSpace::new();
+    vm.mark_mapping_uncertain(4096);
+    vm.mark_mapping_deferred(8192);
+    VmSpace::take_snapshot_point_queries();
+    vm.set_permission_words(0, 64 * 4096, 1);
+    assert_eq!(VmSpace::take_snapshot_point_queries().0, 0);
+    assert_eq!(vm.permissions(0), 1);
+    assert_eq!(vm.permissions(4096), 0);
+    assert!(vm.mapping_is_uncertain(4096));
+    assert_eq!(vm.hardware_permissions(8192), 0);
+    assert!(vm.mapping_deferred(8192));
+    assert!(!vm.has_backed_pages(0, 64 * 4096));
+    assert!(!vm.readonly_backed_range(0, 64 * 4096));
+    vm.set_permission_words(0, 64 * 4096, 0);
+    assert!(!vm.mapping_deferred(8192));
+    assert!(vm.mapping_is_uncertain(4096));
 }
 
 #[test]

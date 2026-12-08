@@ -543,9 +543,13 @@ impl FrameIndex {
 
     fn aligned_range_backed(&self, start: usize, end: usize) -> bool {
         debug_assert!(start < end && (start | end) & 4095 == 0);
+        // Traverse existing dense words once. Sparse fallback stays local to
+        // missing words, so unrelated unaligned rows in dense words are not
+        // scanned merely to prove ordinary aligned coverage.
+        let mut dense = self.dense.range((start >> 18)..=((end - 1) >> 18)).peekable();
         for key in (start >> 18)..=((end - 1) >> 18) {
             let required = PagePermissions::mask(key, start, end);
-            if let Some(word) = self.dense.get(&key) {
+            if let Some((_, word)) = dense.next_if(|(word, _)| **word == key) {
                 if word.present & required != required { return false; }
             } else {
                 let base = key << 18;
@@ -667,10 +671,6 @@ pub struct VmSpace {
     // Only non-default permissions need metadata. PROT_NONE retains its Frame
     // record and allocation reference while the hardware leaf is absent.
     permissions: PagePermissions,
-    // Exact aligned pages with a Frame, rights1 and confirmed mapping state.
-    // Updated with every Frame/rights/uncertainty mutation; no source admission
-    // or capability validity is cached here. One word describes 64 pages.
-    readonly_backing: BTreeMap<usize, u64>,
     // Private fork aliases, never packed into opaque descriptors or R/W/X bits.
     shared_private: BTreeMap<usize, u64>,
     // Writable private COW pages retain logical permissions while their leaf
@@ -807,7 +807,6 @@ impl VmSpace {
             page_table_regions: [NO_PAGE_TABLE_REGION; BOOTSTRAP_PT_REGIONS],
             next_page_table_region: 0,
             permissions: PagePermissions::new(),
-            readonly_backing: BTreeMap::new(),
             shared_private: BTreeMap::new(),
             private_cow_write: BTreeMap::new(),
             shared_private_unaligned: BTreeSet::new(),
@@ -819,7 +818,6 @@ impl VmSpace {
     pub fn forget_frame(&mut self, virtual_address: usize) -> Option<CapabilityDescriptor> {
         self.device_pages.remove(virtual_address);
         self.forget_deferred_snapshot(virtual_address);
-        self.clear_readonly_backing(virtual_address);
         self.permissions.remove(virtual_address);
         self.mark_private_page_shared(virtual_address, false);
         self.uncertain_mappings.remove(&virtual_address);
@@ -1013,23 +1011,10 @@ impl VmSpace {
     }
 
     /// Every page in an aligned snapshot extent has confirmed exact rights1
-    /// and a Frame. No persistent seal hint: inspect current metadata each time.
+    /// and a Frame. Derive this at admission from current authoritative word
+    /// metadata instead of maintaining a duplicate bitmap on every mutation.
     pub fn readonly_backed_range(&self, start: usize, end: usize) -> bool {
-        if start >= end || (start | end) & 4095 != 0 { return false; }
-        let first_page = start >> 12;
-        let last_page = (end >> 12) - 1;
-        let first = first_page >> 6;
-        let last = last_page >> 6;
-        let mut next = first;
-        for (&word, &bits) in self.readonly_backing.range(first..=last) {
-            if word != next { return false; }
-            let low = if word == first { first_page & 63 } else { 0 };
-            let high = if word == last { last_page & 63 } else { 63 };
-            let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-            if bits & mask != mask { return false; }
-            next += 1;
-        }
-        next == last + 1
+        self.backed_range_with_permissions(start, end, 1)
     }
 
     /// Confirmed, fully backed aligned range with exact rights, including
@@ -1099,7 +1084,6 @@ impl VmSpace {
     }
 
     pub fn mark_mapping_uncertain(&mut self, virtual_address: usize) {
-        self.clear_readonly_backing(virtual_address);
         self.uncertain_mappings.insert(virtual_address);
     }
 
@@ -1118,12 +1102,11 @@ impl VmSpace {
     pub fn set_permissions(&mut self, virtual_address: usize, permissions: usize) {
         if permissions == 0 { self.clear_deferred_pending(virtual_address); }
         self.permissions.set(virtual_address, permissions);
-        self.update_readonly_backing(virtual_address, permissions);
     }
 
-    /// Apply uniform rights to complete, aligned 64-page words. Use the
-    /// point setter when a word needs scalar cleanup or a readonly proof
-    /// that cannot be copied from its packed Frame bitmap.
+    /// Apply uniform logical rights to complete, aligned 64-page words.
+    /// No Frame/presence proof is published: backing and uncertainty stay
+    /// independent. Only existing aligned scalar exceptions need point cleanup.
     pub fn set_permission_words(&mut self, start: usize, end: usize, permissions: usize) {
         assert!(start <= end && (start | end) & (FRAME_WORD_BYTES - 1) == 0 && permissions <= 7);
         let denied = 7 ^ permissions;
@@ -1133,19 +1116,12 @@ impl VmSpace {
         for base in (start..end).step_by(FRAME_WORD_BYTES) {
             let word = base >> 18;
             let limit = base + FRAME_WORD_BYTES;
-            let readonly = if permissions != 1 {
-                Some(0)
-            } else if self.has_uncertain_mappings(base, limit) {
-                None
-            } else {
-                self.frame_by_va.dense.get(&word).map(|frames| frames.present)
-            };
             let exceptional = self.permissions.exceptional.range(base..limit)
                 .any(|(&va, _)| va & 4095 == 0);
-            let Some(readonly) = readonly.filter(|_| !exceptional) else {
+            if exceptional {
                 for va in (base..limit).step_by(4096) { self.set_permissions(va, permissions); }
                 continue;
-            };
+            }
             if permissions == 7 {
                 self.permissions.remove_word(word);
             } else {
@@ -1154,36 +1130,7 @@ impl VmSpace {
             if permissions == 0 {
                 if let Some(bits) = self.deferred_snapshots.get_mut(&word) { bits[0] = 0; }
             }
-            if readonly == 0 {
-                self.readonly_backing.remove(&word);
-            } else {
-                self.readonly_backing.insert(word, readonly);
-            }
         }
-    }
-
-    fn clear_readonly_backing(&mut self, va: usize) {
-        if va & 4095 != 0 { return; }
-        let word = va >> 18;
-        if let Some(bits) = self.readonly_backing.get_mut(&word) {
-            *bits &= !(1u64 << ((va >> 12) & 63));
-            if *bits == 0 { self.readonly_backing.remove(&word); }
-        }
-    }
-
-    fn update_readonly_backing(&mut self, va: usize, permissions: usize) {
-        if va & 4095 != 0 { return; }
-        if permissions == 1 && !self.mapping_is_uncertain(va)
-            && self.frame_by_va.find(va).is_some()
-        {
-            self.mark_readonly_backed(va);
-        } else {
-            self.clear_readonly_backing(va);
-        }
-    }
-
-    fn mark_readonly_backed(&mut self, va: usize) {
-        *self.readonly_backing.entry(va >> 18).or_default() |= 1u64 << ((va >> 12) & 63);
     }
 
     pub fn backed_pages(&self, start: usize, end: usize) -> alloc::vec::Vec<(usize, usize)> {
@@ -1299,16 +1246,6 @@ impl VmTracker for VmSpace {
         #[cfg(test)]
         FRAME_POINT_RECORDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.frame_by_va.insert(virtual_address, frame_descriptor)?;
-        // Successful insertion already proves this exact key has a Frame.
-        // Recording never changes rights/uncertainty: their mutators already
-        // clear any ineligible readonly bit, so only newly eligible backing
-        // needs an update here. Do not re-find the Frame or clear other bits.
-        if virtual_address & 4095 == 0
-            && self.permissions.get(virtual_address) == Some(1)
-            && !self.mapping_is_uncertain(virtual_address)
-        {
-            self.mark_readonly_backed(virtual_address);
-        }
         if !self.mapping_deferred(virtual_address) { self.remember_page_table_region(virtual_address); }
         Ok(())
     }

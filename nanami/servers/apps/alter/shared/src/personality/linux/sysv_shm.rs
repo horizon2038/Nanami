@@ -115,6 +115,7 @@ pub(super) fn get(
                 removed: false,
             }),
             anonymous: true,
+            retirement_uncertain: false,
             backing: None,
             pages: Default::default(),
             resident: Default::default(),

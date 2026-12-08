@@ -3,6 +3,7 @@ extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 mod anonymous_fault {
     pub(super) fn private_range(runtime: &super::Runtime, pid: usize, base: usize, end: usize) -> bool {
         let mut cursor = base;
@@ -34,6 +35,9 @@ thread_local! {
     static FUTEX_DEADLINE_PROCESS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FUTEX_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static MEMFD_CLEANUP_TRACE: std::cell::RefCell<Option<MemfdCleanupTrace>> = const { std::cell::RefCell::new(None) };
+    static MEMFD_RETIRE_VECTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMFD_RETIRE_LOST_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static MEMFD_RETIRE_BAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VM_GROUP_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_SYNCS: std::cell::RefCell<(Vec<Word>, Option<usize>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
     static SPARSE_RELEASE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>)>> = const { std::cell::RefCell::new(None) };
@@ -877,6 +881,26 @@ pub fn request_mapping_release(address: Word, _: Word) -> Result<(), RequestErro
     });
     Ok(())
 }
+pub fn request_mapping_release_views(addresses: &[Word]) -> Result<Word, RequestError> {
+    assert!(!addresses.is_empty() && addresses.len() <= OS_PAGE_VIEW_VECTOR_MAX);
+    MEMFD_RETIRE_VECTORS.with(|calls| calls.set(calls.get() + 1));
+    let mut acknowledged = 0;
+    for (index, &address) in addresses.iter().enumerate() {
+        if MEMFD_RETIRE_LOST_AFTER.with(|at| at.get() == Some(index)) {
+            return Err(RequestError);
+        }
+        if request_mapping_release(address, LINUX_PAGE_SIZE).is_ok() {
+            acknowledged |= 1 << index;
+        }
+    }
+    if MEMFD_RETIRE_LOST_AFTER.with(|at| at.get() == Some(addresses.len())) {
+        return Err(RequestError);
+    }
+    if MEMFD_RETIRE_BAD_MASK.with(|bad| bad.get()) {
+        return Ok(acknowledged | (1 << addresses.len()));
+    }
+    Ok(acknowledged)
+}
 pub fn request_process_mapping_release_sparse(
     pid: Word,
     base: Word,
@@ -1101,6 +1125,9 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
 }
 
 fn runtime() -> Runtime {
+    MEMFD_RETIRE_VECTORS.with(|calls| calls.set(0));
+    MEMFD_RETIRE_LOST_AFTER.with(|after| after.set(None));
+    MEMFD_RETIRE_BAD_MASK.with(|bad| bad.set(false));
     PROTECT_PARTIAL_FAIL.with(|state| state.set(false));
     SHARED_CONSTRUCTOR.with(|state| state.set((0, false)));
     SHARE_TRACE.with(|trace| *trace.borrow_mut() = None);
@@ -2982,7 +3009,7 @@ fn poll_typed_accessors_reject_wrong_kinds_and_keep_live_timer_values() {
         Object::Counter(EventCounter { value: 1, semaphore: false, nonblocking: false }),
         Object::Timer(Timer { clock: 1, deadline: Some(100), interval: 0, expirations: 0, nonblocking: false }),
         Object::Signals(SignalFd { mask: 0, nonblocking: false }),
-        Object::Memory(MemoryFile { sysv: None, anonymous: false, backing: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
+        Object::Memory(MemoryFile { sysv: None, anonymous: false, retirement_uncertain: false, backing: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
         Object::Epoll(Epoll { watches: Vec::new(), cursor: 0, source_mask: std::cell::Cell::new(None) }),
         Object::Ring(IoUring { memory: 0, sqes: 0, entries: 0, cq_entries: 0, cq_offset: 0, ring_bytes: 0, sqe_bytes: 0, array: false, head: 0, tail: 0, cancel_next: false, overflow: Default::default() }),
     ];
@@ -3678,7 +3705,7 @@ fn memfd_inherit_snapshot_keeps_all_ids_and_order_across_inline_boundary() {
             let mut maps = Vec::with_capacity(2);
             maps.push(poll_objects::MemoryMapping { offset: 0, shared: false, ..lookup_mapping(1, va) });
             ids.push(r.poll_objects.insert(Object::Memory(MemoryFile {
-                sysv: None, anonymous: false, backing: None, pages: Default::default(), resident: Default::default(),
+                sysv: None, anonymous: false, retirement_uncertain: false, backing: None, pages: Default::default(), resident: Default::default(),
                 size: LINUX_PAGE_SIZE, offset: 0, status_flags: 0, seals: 0, maps,
             })).unwrap());
         }
@@ -4297,6 +4324,106 @@ fn memfd_collection_allocation_and_release_order() {
     }
     println!("memfd collector allocation counts: {counts:?}");
     assert_eq!(counts, [0; 5]);
+}
+
+#[test]
+fn native_owned_collection_batches_acknowledgements_without_allocating_or_copying_payload() {
+    let mut counts = Vec::new();
+    for pages in [0usize, 1, 2, 17, 18, 128, 1024] {
+        let (mut r, id, addresses) = collectible_memfd(pages);
+        r.poll_objects.memory_mut(id).unwrap().backing = None;
+        FUTEX_ALLOCATIONS.with(|count| count.set(Some(0)));
+        memfd::collect(&mut r, id);
+        counts.push(FUTEX_ALLOCATIONS.with(|count| count.replace(None).unwrap()));
+        assert!(r.poll_objects.get(id).is_none());
+        let expected = if option_env!("NANAMI_MEMFD_PAGE_RETIRE") == Some("0") { 0 }
+            else { pages.div_ceil(OS_PAGE_VIEW_VECTOR_MAX) };
+        assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), expected);
+        MEMFD_CLEANUP_TRACE.with_borrow(|trace| {
+            let trace = trace.as_ref().unwrap();
+            assert_eq!(trace.releases, addresses);
+            assert!(trace.unmaps.is_empty() && trace.closes.is_empty());
+        });
+        OWNED.with_borrow(|owned| assert!(addresses.iter().all(|address| !owned.contains_key(address))));
+    }
+    assert_eq!(counts, [0; 7]);
+}
+
+#[test]
+fn native_owned_partial_ack_retries_only_failed_and_unattempted_owners() {
+    if option_env!("NANAMI_MEMFD_PAGE_RETIRE") == Some("0") { return; }
+    for failed in 0..17 {
+        let (mut r, id, addresses) = collectible_memfd(37);
+        r.poll_objects.memory_mut(id).unwrap().backing = None;
+        MEMFD_CLEANUP_TRACE.with_borrow_mut(|trace| trace.as_mut().unwrap().fail_release = Some(addresses[failed]));
+        memfd::collect(&mut r, id);
+        let memory = r.poll_objects.memory_mut(id).unwrap();
+        assert!(!memory.retirement_uncertain);
+        let retained: Vec<_> = memory.pages.get_mut().iter().map(|(&i, &a)| (i, a)).collect();
+        let expected: Vec<_> = core::iter::once(failed).chain(17..37).map(|i| (i * 3, addresses[i])).collect();
+        assert_eq!(retained, expected);
+        assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), 1);
+        MEMFD_CLEANUP_TRACE.with_borrow_mut(|trace| trace.as_mut().unwrap().fail_release = None);
+        memfd::collect(&mut r, id);
+        assert!(r.poll_objects.get(id).is_none());
+        assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), 3);
+        MEMFD_CLEANUP_TRACE.with_borrow(|trace| {
+            let releases = &trace.as_ref().unwrap().releases;
+            assert_eq!(&releases[..17], &addresses[..17]);
+            assert_eq!(&releases[17..], expected.iter().map(|&(_, a)| a).collect::<Vec<_>>());
+        });
+    }
+}
+
+#[test]
+fn unacknowledged_owned_release_never_replays_a_recycled_virtual_address() {
+    if option_env!("NANAMI_MEMFD_PAGE_RETIRE") == Some("0") { return; }
+    for pages in [1, 17] {
+        for after in 0..=pages {
+            let (mut r, id, addresses) = collectible_memfd(pages);
+            r.poll_objects.memory_mut(id).unwrap().backing = None;
+            MEMFD_RETIRE_LOST_AFTER.with(|at| at.set(Some(after)));
+            memfd::collect(&mut r, id);
+            let memory = r.poll_objects.memory_mut(id).unwrap();
+            assert!(memory.retirement_uncertain);
+            assert_eq!(memory.pages.get_mut().len(), pages);
+            // Model Alpha recycling an already-released VA to another owner.
+            let replacement = request_memory_create(LINUX_PAGE_SIZE).unwrap();
+            let fresh = OWNED.with_borrow(|owned| owned[&replacement].clone());
+            if after != 0 { OWNED.with_borrow_mut(|owned| { owned.insert(addresses[0], fresh.clone()); }); }
+            MEMFD_RETIRE_LOST_AFTER.with(|at| at.set(None));
+            for _ in 0..3 { memfd::collect(&mut r, id); }
+            assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), 1);
+            if after != 0 {
+                OWNED.with_borrow(|owned| assert!(std::rc::Rc::ptr_eq(&owned[&addresses[0]], &fresh)));
+            }
+            assert!(r.poll_objects.memory_mut(id).unwrap().retirement_uncertain);
+        }
+    }
+}
+
+#[test]
+fn malformed_owned_ack_and_legacy_zero_sentinels_do_not_guess_retirement() {
+    if option_env!("NANAMI_MEMFD_PAGE_RETIRE") == Some("0") { return; }
+    let (mut r, id, _) = collectible_memfd(17);
+    r.poll_objects.memory_mut(id).unwrap().backing = None;
+    MEMFD_RETIRE_BAD_MASK.with(|bad| bad.set(true));
+    memfd::collect(&mut r, id);
+    assert!(r.poll_objects.memory_mut(id).unwrap().retirement_uncertain);
+    MEMFD_RETIRE_BAD_MASK.with(|bad| bad.set(false));
+    memfd::collect(&mut r, id);
+    assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), 1);
+
+    let (mut r, id, addresses) = collectible_memfd(4);
+    request_mapping_release(addresses[1], LINUX_PAGE_SIZE).unwrap();
+    r.poll_objects.memory_mut(id).unwrap().backing = None;
+    r.poll_objects.memory_mut(id).unwrap().pages.get_mut().insert(3, 0);
+    MEMFD_CLEANUP_TRACE.with_borrow_mut(|trace| trace.as_mut().unwrap().releases.clear());
+    memfd::collect(&mut r, id);
+    assert!(r.poll_objects.get(id).is_none());
+    assert_eq!(MEMFD_RETIRE_VECTORS.with(|calls| calls.get()), 1);
+    MEMFD_CLEANUP_TRACE.with_borrow(|trace| assert_eq!(trace.as_ref().unwrap().releases,
+        [addresses[0], addresses[2], addresses[3]]));
 }
 
 #[test]

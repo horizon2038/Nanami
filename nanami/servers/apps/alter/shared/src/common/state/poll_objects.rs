@@ -106,6 +106,9 @@ pub enum FilePageState { Pending, Resident }
 pub struct MemoryFile {
     pub sysv: Option<SysvSegment>,
     pub anonymous: bool,
+    /// An unacknowledged owned-page release may have recycled its VA. Keep
+    /// diagnostic metadata, but never retry/dereference those stale addresses.
+    pub retirement_uncertain: bool,
     /// A retained POSIX FD for VFS-owned, read-only shared file pages. The FD
     /// outlives every guest alias; normal memfd/anonymous RAM has no backing.
     pub backing: Option<Word>,

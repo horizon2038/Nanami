@@ -525,6 +525,7 @@ fn create_buffer(runtime: &mut Runtime, id: Word, data: &mut [u8]) -> Result<(),
         .insert(Object::Memory(MemoryFile {
             sysv: None,
             anonymous: false,
+            retirement_uncertain: false,
             backing: None,
             pages: Default::default(),
             resident: Default::default(),

@@ -48,6 +48,7 @@ fn allocate_memory(runtime: &mut Runtime, bytes: Word) -> Result<Word, i32> {
             sysv: None,
             backing: None,
             anonymous: true,
+            retirement_uncertain: false,
             pages: Default::default(),
             resident: Default::default(),
             size: bytes,

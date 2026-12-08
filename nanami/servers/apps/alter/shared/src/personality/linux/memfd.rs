@@ -107,6 +107,7 @@ pub(super) fn create(
         Object::Memory(MemoryFile {
             sysv: None,
             anonymous: false,
+            retirement_uncertain: false,
             backing: None,
             pages: Default::default(),
             resident: Default::default(),
@@ -526,6 +527,7 @@ pub(super) fn map_read_file(
     let Some(id) = runtime.poll_objects.insert(Object::Memory(MemoryFile {
         sysv: None,
         anonymous: false,
+        retirement_uncertain: false,
         backing: Some(fd),
         pages: Default::default(),
         resident: Default::default(),
@@ -1066,6 +1068,87 @@ pub(super) fn truncate(runtime: &mut Runtime, file: LinuxFile, length: Word) -> 
     Ok(0)
 }
 
+/// Reclaim unreachable native one-page owners with bounded stack metadata.
+/// The existing vector protocol acknowledges each page independently; failed
+/// pages retain their reservation. An unacknowledged reply is quarantined:
+/// Alpha can recycle a released VA before this server's next allocation.
+fn retire_owned_pages(runtime: &mut Runtime, id: Word) -> bool {
+    const MAX: usize = nanami_runtime::OS_PAGE_VIEW_VECTOR_MAX;
+    const _: () = assert!(MAX < Word::BITS as usize);
+    loop {
+        let mut indices = [0; MAX];
+        let mut addresses = [0; MAX];
+        let mut count = 0;
+        let mut requests = 0;
+        let mut zeros = 0;
+        let Ok(memory) = object(runtime, id) else { return false; };
+        if memory.retirement_uncertain { return false; }
+        for (&index, &address) in memory.pages.borrow().iter().take(MAX) {
+            indices[count] = index;
+            if address == 0 {
+                zeros |= 1 << count;
+            } else {
+                addresses[requests] = address;
+                requests += 1;
+            }
+            count += 1;
+        }
+        if count == 0 { return true; }
+        let complete = (1 << requests) - 1;
+        let acknowledged = if requests == 0 { 0 }
+        else if option_env!("NANAMI_MEMFD_PAGE_RETIRE") == Some("0") {
+            // Explicit comparison mode retains the old scalar prefix behavior.
+            let mut acknowledged = 0;
+            for (index, &address) in addresses[..requests].iter().enumerate() {
+                if nanami_runtime::request_mapping_release(address, LINUX_PAGE_SIZE).is_err() {
+                    break;
+                }
+                acknowledged |= 1 << index;
+            }
+            acknowledged
+        } else {
+            match nanami_runtime::request_mapping_release_views(&addresses[..requests]) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => {
+                    quarantine_retirement(runtime, id);
+                    return false;
+                }
+            }
+        };
+        if acknowledged & !complete != 0 {
+            quarantine_retirement(runtime, id);
+            return false;
+        }
+        let Ok(memory) = object_mut(runtime, id) else { return false; };
+        let mut request = 0;
+        for (index, &key) in indices[..count].iter().enumerate() {
+            let retired = if zeros & (1 << index) != 0 { true }
+            else {
+                let retired = acknowledged & (1 << request) != 0;
+                request += 1;
+                retired
+            };
+            if retired {
+                memory.pages.get_mut().remove(&key);
+            }
+        }
+        if acknowledged != complete {
+            // A well-formed ACK records independent successes. The ordinary
+            // release handler retains a failed reservation, so later retries
+            // may attempt those exact keys, never any already-ACKed address.
+            return false;
+        }
+    }
+}
+
+fn quarantine_retirement(runtime: &mut Runtime, id: Word) {
+    if let Ok(memory) = object_mut(runtime, id) {
+        memory.retirement_uncertain = true;
+    }
+    #[cfg(target_os = "none")]
+    nanami_runtime::println!("[alter/linux] memfd release unacknowledged id={}; metadata quarantined until server restart", id);
+}
+
 pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     let Ok(memory) = object(runtime, id) else {
         return;
@@ -1101,6 +1184,12 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
                     .any(|other| eventfd::same_file(*other, file))
         })
     {
+        return;
+    }
+    if object(runtime, id).is_ok_and(|memory| memory.backing.is_none()) {
+        if retire_owned_pages(runtime, id) {
+            runtime.poll_objects.remove(id);
+        }
         return;
     }
     loop {
@@ -1202,6 +1291,7 @@ pub(super) fn map_anonymous(
         .insert(Object::Memory(MemoryFile {
             sysv: None,
             anonymous: true,
+            retirement_uncertain: false,
             backing: None,
             pages: Default::default(),
             resident: Default::default(),

@@ -1,0 +1,147 @@
+# Direct guest monotonic clocks
+
+Alter/Linux can now supply a real, versioned x86_64 vDSO, instead of trapping
+every glibc monotonic-clock call into the supervisor. The hot path has no PID,
+VMA or Frame lookup, guest copyout, heap allocation or IPC. It reads the current
+HPET value and stores the caller's result directly. Kernel and ABI crates are
+unchanged; timer policy and device mappings remain userland responsibilities.
+
+## Source and epoch
+
+Native `MonotonicReader` was already HPET-local; this is not another claim to
+remove native clock RPCs. Its new optional source accessor requires a separate
+`TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS` query (kind2), whose physical address
+and period must exactly match the previously validated native mapping. Query
+results are reader/provider-local; a transport failure is retryable. Merely
+supporting the older kind1 query does **not** enable guest acceleration.
+
+The HPET driver preserves a wide main counter when starting/replacing timer
+ownership. It does not zero that counter or stop an already enabled wide
+counter while resetting comparator/IRQ configuration. Owner drop/failure still
+stops comparator interrupts, not the shared completion clock. Narrow-counter
+reset/wrap maintenance is unchanged and never advertises a guest source.
+Raw HPET time has an arbitrary hardware origin, not a new boot-zero promise.
+This does not promise continuity across physical counter power loss/reset or
+unrelated privileged native MMIO writers. Provider-cap replacement still
+requires replacing the native reader as documented by that API.
+
+An old/unsupported timer, unavailable counter or old Alpha leaves the normal
+syscall ABI in use. Capability discovery precedes guest effects; transient
+Alpha-query errors do not permanently cache unsupported status. Once device
+alias construction starts, any failure aborts spawn/new exec installation,
+using existing cleanup/reap ownership. It is not silently replayed or treated
+as proof that nothing was mapped.
+
+## Guest image and lifetime
+
+Both initial-launch and exec stacks publish `AT_SYSINFO_EHDR` only after a
+successful installation. FreeBSD and AArch64 retain their previous paths.
+The image is one initialized RX RAM page, containing ELF64 ET_DYN headers,
+PT_LOAD/PT_DYNAMIC, section headers, dynamic strings/symbols, SysV hash,
+version definition/symbol version and `linux-vdso.so.1` soname. The exported
+`__vdso_clock_gettime` has version `LINUX_2.6`; there are no relocations or TLS.
+The source page is separately mapped with the typed **readonly UC device**
+API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
+Normal VMA tracking includes the image and source. Shared-object retirement
+splits at the known source-page boundary before issuing effects.
+
+The machine code uses caller-saved integer registers only. It samples fresh
+high/low/high words, retries incoherent reads at most eight times, checks the
+wide-counter flag, current period and enable state, and computes nanoseconds
+with a full-width integer multiply/divide. It supports the existing syscall's
+monotonic-family IDs 1/4/6/7/9. Unsupported clocks, disabled/mismatched sources,
+incoherence and quotient overflow execute the real syscall228 with the original
+arguments. There is no raw TSC conversion, cached NOW value, periodic clock
+update, fixed1ms wait or Kernel CPU accounting.
+
+The fallback must be inside the vDSO: glibc propagates a found vDSO function's
+error rather than necessarily retrying ENOSYS. Versioned, prelinked dynamic
+metadata also matters to its loader. See the primary
+[glibc clock implementation](https://raw.githubusercontent.com/bminor/glibc/glibc-2.41/sysdeps/unix/sysv/linux/clock_gettime.c)
+and [vDSO setup](https://raw.githubusercontent.com/bminor/glibc/glibc-2.41/elf/setup-vdso.h).
+
+Fork aliases the device's canonical cap while inheriting normal image/VMA
+metadata; the device is never copied into RAM. Exec installs fresh mappings
+after retiring the old address space. User modifications/unmaps of their own
+vDSO/code/source can of course invalidate their cached function pointer, just
+as modifying an ordinary DSO can. The device's maximum readonly permissions
+remain enforced by Alpha even if a guest requests WRITE or EXEC on that page.
+`NANAMI_GUEST_VDSO=0` is a build-time opt-out.
+
+## Correctness evidence
+
+Release host tests exercise the real image builder and installation path,
+real initial/exec stack serializers against independent zeroed serializers,
+continuity negotiation and the HPET driver. Stack cases cover vDSO present/
+absent, both personalities, interpreters, dirty buffer reuse, alignment and
+argument/environment limits. The x86_64/Rosetta test executes the generated
+machine code against owned mock registers and checks exact wide-integer
+results and absence of writes. ELF tests inspect load, dynamic, symbol, version,
+section bounds and alignment. Installation tests cover no-effect fallback,
+negotiation caching, distinct target PIDs, unknown post-effect failures and
+release-boundary splitting. AArch64 exercises the disabled/compatibility path,
+not an ARM fast path.
+
+The final extended suites pass149 cases on x86_64/Rosetta and146 on AArch64,
+with six intentionally ignored VMA benchmarks per architecture. Linux builds
+pass on both architectures and the shared FreeBSD build passes on x86_64.
+
+`tests/alter-linux/vdso-clock.c` is an optional dynamically linked glibc probe,
+not a replacement libc or a standard package. It verifies `getauxval(33)`,
+`dlopen`/`dlvsym` with the exact version, fresh syscall bracketing, real-time
+and invalid-ID fallback, fork, parent alias removal/cap retirement, child
+survival and new exec. A copied private code image and mock register RAM test
+disabled/narrow/period-mismatch/overflow/null-source fallback without ever
+changing real HPET registers. All these cases pass under four-CPU/4-GiB x86_64
+QEMU TCG. The first normal run's 4,096 glibc calls take roughly7.5ms versus
+95–224ms for explicit syscalls, with parent/exec-child phases retained
+separately in the raw log; this is not a whole-browser or hardware ratio.
+
+A separate `syscall-scope` **diagnostic** run counts exactly zero syscall228
+entries for4,096 glibc calls and4,096 for the explicit-syscall control. The
+diagnostic timing values are not used for normal comparisons. It reports
+`VDSO-SCOPE-CLOCK-TRAPS raw=0 count=0`,
+`VDSO-SCOPE-CLOCK-TRAPS raw=1 count=4096` and status0.
+
+The final normal image also passes the six existing source-cohort, live-peer,
+small-wait, streamed-ELF, mmap-cohort and cancellation/reap fixtures. A separate
+run of the new Alter ELF with the **old** userland Booter/timer prints
+`VDSO-AUX=0`, `VDSO-LEGACY-PASS no-aux/source-query-unsupported` and status0:
+glibc correctly keeps its ordinary syscall path. No guest effects are inferred
+from a missing feature, and there is no change to the Kernel for this fallback.
+
+## Normal Surf comparison
+
+The opt-out and enabled builds use identical sources, Kernel, Alpha and
+continuous-epoch HPET server. Only the vDSO build-time switch differs. An
+old/new/new/old comparison uses the one owned snapshot-testing image; every
+injected Alter ELF is read back and hashed. No host build/test, profiler or
+second VM overlaps the timed comparison. All12 stock Surf launches pass
+HTTP, JavaScript callbacks, HTTPS, EWMH/event-loop probes and cleanup. Cold
+observations and outliers are retained. Each variant has six startup
+observations from two VMs, not six independent boots, plus60 loaded replies.
+
+| Elapsed median, ms | Syscall opt-out | vDSO |
+| --- | ---: | ---: |
+| Window visible | 5977.8525 | 5950.8660 |
+| First event-loop reply | 6860.5145 | 6550.4490 |
+| Document ready | 12375.3065 | 11245.3640 |
+| HTTPS navigation | 1981.8710 | 1562.6085 |
+| Initial event-loop RTT | 867.0885 | 454.3115 |
+| Loaded event-loop RTT | 4.3120 | 3.9485 |
+| Post-HTTPS event-loop RTT | 45.1810 | 28.3545 |
+
+Window startup is essentially unchanged. Post-HTTPS worst RTT is worse in
+this trial (58.540→69.540ms), despite its better median; no universal tail
+latency claim is made. The clock boundary reduction is proven by the separate
+counter probe. These small QEMU trials do not establish commercial-OS parity,
+hardware performance or completion of the broader optimization goal.
+
+Raw evidence resides in `out/vm-peers-8t4X3i/`:
+`vdso-{first,parent-unmap,scope}-qemu.log`, `vdso-scope-serial.log`,
+`vdso-surf-{baseline,candidate}-{a,b}.log`, `vdso-surf-analysis.json` and
+`vdso-*-host-*.log`. Normal Alter SHA256 is
+`421f346d56d9a1fb75228a94a3eadb187169f61fca595a6f1ec0f15e335ed33e`;
+opt-out is `1bfb0855b89be3b9636cd4a661ae142d0b4a450353d4f00dde64e600c8721796`;
+the shared userland Booter is
+`ef33a5c08141b5f3b9830bd5566db5c2929ca7ba5106ba43ec7a0b6c4274a194`.

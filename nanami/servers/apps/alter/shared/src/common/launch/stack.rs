@@ -9,7 +9,7 @@ pub(super) fn prepare_initial_stack(
     diagnostics: bool,
     loaded_metadata: Option<&ElfMetadata>,
     interpreter: Option<&crate::common::dynamic::Interpreter>,
-) -> Result<Word, Word> {
+) -> Result<(Word, Word), Word> {
     let elf = loaded_metadata
         .map(target_elf_metadata_from_loaded)
         .unwrap_or_else(|| read_target_elf_metadata(runtime, pid));
@@ -92,7 +92,9 @@ pub(super) fn prepare_initial_stack(
         stack_base,
     )?;
 
-    let aux_pairs = 18usize;
+    let vdso = crate::common::vdso::install(runtime, pid, personality)
+        .map_err(map_request_error_to_status)?;
+    let aux_pairs = 18usize + usize::from(vdso != 0);
     let word_count = 1 + info.argc + 1 + info.envc + 1 + aux_pairs * 2;
     let table_bytes = word_count * ::core::mem::size_of::<Word>();
     let aligned_cursor = align_down_usize(string_cursor, 16);
@@ -142,6 +144,9 @@ pub(super) fn prepare_initial_stack(
     out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
     out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);
     out = write_aux(stack_buffer, out, AT_PLATFORM, platform_guest as Word);
+    if vdso != 0 {
+        out = write_aux(stack_buffer, out, crate::common::vdso::AT_SYSINFO_EHDR, vdso);
+    }
     out = write_aux(stack_buffer, out, AT_NULL, 0);
     // Payload/table bytes are initialized by their writers; only the gap
     // between table and aligned strings still needs zeroing before publication.
@@ -204,7 +209,7 @@ pub(super) fn prepare_initial_stack(
             personality::name(personality)
         );
     }
-    Ok(guest_sp)
+    Ok((guest_sp, vdso))
 }
 
 fn initial_stack_table_offset(

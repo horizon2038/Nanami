@@ -507,7 +507,8 @@ pub(super) fn release_present_mapping_pages(
     let end = base.checked_add(size).ok_or(ENOMEM)?;
     while cursor < end {
         let mapping = runtime.mapping_at(pid, cursor).ok_or(ENOMEM)?;
-        let next = end.min(mapping.base.checked_add(mapping.size).ok_or(ENOMEM)?);
+        let next = crate::common::vdso::release_end(cursor,
+            end.min(mapping.base.checked_add(mapping.size).ok_or(ENOMEM)?));
         super::private_memory::with_mapping_mutation(runtime, pid, cursor, next - cursor, false, ||
             nanami_runtime::request_process_mapping_release_sparse(pid, cursor, next - cursor)
                 .map_err(map_request_error))?;

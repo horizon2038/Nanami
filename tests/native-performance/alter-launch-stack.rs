@@ -16,6 +16,7 @@ const ALTER_LAUNCH_MAX_ENVS: usize=64;
 const PLATFORM_NUL: &[u8]=b"x86_64\0";
 const REG_PC: Word=0;const REG_RSP: Word=1;
 fn align_down_usize(n:usize,a:usize)->usize {n&!(a-1)}
+thread_local! { static VDSO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[derive(Clone,Copy,PartialEq)]
 enum OsPersonality {Linux,FreeBsd}
 mod personality {
@@ -24,6 +25,13 @@ mod personality {
     }
 }
 mod common {
+    pub mod vdso {
+        pub const AT_SYSINFO_EHDR: usize = 33;
+        pub fn install(_: &mut super::super::Runtime, _: usize, p: super::super::OsPersonality)
+            -> Result<usize, i32> {
+            Ok(if p == super::super::OsPersonality::Linux { super::super::VDSO.with(|v|v.get()) } else { 0 })
+        }
+    }
     pub mod dynamic {pub struct Interpreter {pub load_bias:usize,pub entry:usize}}
     pub mod random {
         pub const AUX_RANDOM_BYTES: usize = 16;
@@ -87,10 +95,13 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(W
     let execfn=argv.first().copied().unwrap_or(0);
     let random=push(&[0x91,0x2a,0x5d,0x7c,0x10,0x42,0xb3,0xc4,0x09,0x88,0x31,0x65,0xaa,0xfe,0x28,0x53],false)?;
     let platform=push(PLATFORM_NUL,false)?;
-    let aux=[(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,4096),
+    let mut aux=vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,4096),
         (AT_BASE,if interp {0x700000} else {0}),(AT_FLAGS,0),(AT_ENTRY,0x401000),(AT_HWCAP,0),
         (AT_CLKTCK,100),(AT_UID,0),(AT_EUID,0),(AT_GID,0),(AT_EGID,0),(AT_SECURE,0),
-        (AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform),(AT_NULL,0)];
+        (AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
+    let vdso=VDSO.with(|v|v.get());
+    if !freebsd && vdso != 0 { aux.push((33,vdso)); }
+    aux.push((AT_NULL,0));
     let mut words=vec![args.len()];words.extend(argv);words.push(0);words.extend(envp);words.push(0);
     for (k,v) in aux {words.extend([k,v]);}
     let table=words.len()*8;let aligned=cursor/16*16;
@@ -113,10 +124,13 @@ fn initial_stack_matches_zeroed_model_with_dirty_reuse_alignment_limits_and_pers
         let env:Vec<_>=(0..envc).map(|i|vec![b'A'+(i%26) as u8;size+i%16]).collect();
         let mut strings=vec![];let info=fixture(&args,&env,&mut strings);runtime.client_shm=strings.as_ptr() as Word;
         let freebsd=step&1!=0;let interp=step&2!=0;let personality=if freebsd {OsPersonality::FreeBsd} else {OsPersonality::Linux};
+        VDSO.with(|v|v.set(if step&4==0 {0} else {0x7fff_ff00_0000}));
         let interpreter=common::dynamic::Interpreter {load_bias:0x700000,entry:0x701000};
         work.fill((step as u8).wrapping_add(1));BACKEND.with(|b|*b.borrow_mut()=Backend::default());
         let expected=reference(&args,&env,freebsd,interp);
-        let actual=production::prepare_initial_stack(&mut runtime,7,19,&info,personality,false,Some(&elf()),if interp {Some(&interpreter)} else {None});
+        let actual=production::prepare_initial_stack(&mut runtime,7,19,&info,personality,false,Some(&elf()),if interp {Some(&interpreter)} else {None}).map(|(pointer, vdso)| {
+            assert_eq!(vdso,if freebsd {0} else {VDSO.with(|v|v.get())});pointer
+        });
         match expected {
             Ok((sp,data))=>{
                 assert_eq!(actual,Ok(sp));BACKEND.with(|b|{let b=b.borrow();assert_eq!(b.writes,[(sp,data)]);assert_eq!(b.registers,1);});

@@ -109,7 +109,9 @@ pub(super) fn rewrite_linux_stack(
         stack_base,
     )?;
 
-    let aux_pairs = 18usize;
+    let vdso = crate::common::vdso::install(runtime, pid, personality).map_err(map_request_error)?;
+    if !crate::common::vdso::track(runtime, pid, vdso) { return Err(ENOMEM); }
+    let aux_pairs = 18usize + usize::from(vdso != 0);
     let word_count = 1 + argc + 1 + snapshot.envc + 1 + aux_pairs * 2;
     let table_bytes = word_count * ::core::mem::size_of::<Word>();
     let aligned_cursor = align_down_usize(cursor, 16);
@@ -165,6 +167,9 @@ pub(super) fn rewrite_linux_stack(
     out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
     out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);
     out = write_aux(stack_buffer, out, AT_PLATFORM, platform_guest as Word);
+    if vdso != 0 {
+        out = write_aux(stack_buffer, out, crate::common::vdso::AT_SYSINFO_EHDR, vdso);
+    }
     out = write_aux(stack_buffer, out, AT_NULL, 0);
     // Strings initialize their payload, terminator and alignment padding. The
     // table overwrites every word; only its gap to the strings still needs zero.

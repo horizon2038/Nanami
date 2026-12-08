@@ -10,6 +10,7 @@ const ALTER_LAUNCH_MAX_ARGS: usize = 64;
 const ALTER_LAUNCH_MAX_ENVS: usize = 64;
 const PLATFORM: &[u8] = b"x86_64";
 fn align_down_usize(n: usize, align: usize) -> usize { n & !(align - 1) }
+thread_local! { static VDSO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 struct ExecStringSnapshot {
     buffer: Word, used: usize, argc: usize, envc: usize,
     argv_offsets: [usize; 64], argv_lens: [usize; 64],
@@ -23,6 +24,14 @@ struct CurrentElfMetadata {
     program_header_entry_size: Word, program_header_count: Word,
 }
 mod common {
+    pub mod vdso {
+        pub const AT_SYSINFO_EHDR: usize = 33;
+        pub fn install(_: &mut super::super::Runtime, _: usize, p: super::super::OsPersonality)
+            -> Result<usize, i32> {
+            Ok(if p == super::super::OsPersonality::Linux { super::super::VDSO.with(|v|v.get()) } else { 0 })
+        }
+        pub fn track(_: &mut super::super::Runtime, _: usize, _: usize) -> bool { true }
+    }
     pub mod dynamic { pub struct Interpreter { pub load_bias: usize, pub entry: usize } }
     pub mod random {
         pub const AUX_RANDOM_BYTES: usize = 16;
@@ -104,10 +113,13 @@ fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, inte
     let execfn = push(path)?;
     let random = push(&[0x5d,0x8f,0x2a,0x91,0x48,0x3c,0x11,0x67,0x02,0xee,0x70,0x31,0xaa,0x4b,0xd2,0x09])?;
     let platform = push(PLATFORM)?;
-    let aux = [(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,LINUX_PAGE_SIZE),
+    let mut aux = vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,LINUX_PAGE_SIZE),
         (AT_BASE,if interp { 0x700000 } else { 0 }),(AT_FLAGS,0),(AT_ENTRY,0x401000),
         (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,0),(AT_EUID,0),(AT_GID,0),(AT_EGID,0),
-        (AT_SECURE,0),(AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform),(AT_NULL,0)];
+        (AT_SECURE,0),(AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
+    let vdso=VDSO.with(|v|v.get());
+    if !freebsd && vdso != 0 { aux.push((33,vdso)); }
+    aux.push((AT_NULL,0));
     let mut words = vec![argv.len()];words.extend(&argv);words.push(0);words.extend(&envp);words.push(0);
     for (key,value) in aux { words.extend([key,value]); }
     let table = words.len() * 8;
@@ -136,6 +148,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
         let mut path = [0; LINUX_EXEC_PATH_MAX];let pathlen = step % path.len();path[..pathlen].fill(b'p');
         let mut strings = vec![];let s = snapshot(&args,&env,&mut strings);
         let freebsd = step & 1 != 0;let interp = step & 2 != 0;
+        VDSO.with(|v|v.set(if step&4==0 {0} else {0x7fff_ff00_0000}));
         r.process.personality = if freebsd { OsPersonality::FreeBsd } else { OsPersonality::Linux };
         r.process.argument_vector = 0;r.process.argument_count = 0;
         BACKEND.with(|b| *b.borrow_mut() = Backend::default());

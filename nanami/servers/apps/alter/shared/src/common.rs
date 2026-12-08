@@ -10,6 +10,8 @@ pub mod continuation_worker;
 pub mod context;
 #[path = "common/dynamic.rs"]
 pub mod dynamic;
+#[path = "common/vdso.rs"]
+pub mod vdso;
 #[path = "common/elf.rs"]
 pub mod elf;
 #[path = "common/fault.rs"]

@@ -619,6 +619,14 @@ name = "native-clock"
 path = "native-clock.rs"
 
 [[test]]
+name = "vdso-image"
+path = "vdso-image.rs"
+
+[[test]]
+name = "vdso-install"
+path = "vdso-install.rs"
+
+[[test]]
 name = "linux-guest-views"
 path = "linux-guest-views.rs"
 

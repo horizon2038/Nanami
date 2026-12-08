@@ -297,6 +297,7 @@ struct Alpha {
     memory: Memory,
     copy_window: memory_copy::CopyWindow,
     descriptor: Vec<u8>,
+    descriptor_reads: usize,
 }
 fn response_from_status_result(result: Result<(), CapabilityError>) -> (Word, Word, Word) {
     use nanami_uapi::os::*;
@@ -362,6 +363,7 @@ impl Alpha {
         address: usize,
         bytes: usize,
     ) -> Result<&[u8], CapabilityError> {
+        self.descriptor_reads += 1;
         let start = address.checked_sub(1).ok_or(CapabilityError::InvalidArgument)?;
         let end = start.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
         self.descriptor.get(start..end).ok_or(CapabilityError::InvalidArgument)
@@ -577,6 +579,7 @@ fn alpha() -> Alpha {
         memory: Memory,
         copy_window: memory_copy::CopyWindow::new(),
         descriptor: Vec::new(),
+        descriptor_reads: 0,
     }
 }
 
@@ -602,6 +605,8 @@ fn owned_request(bytes: usize, source: usize, copied: usize) -> OsRequestEvent {
 
 #[path = "memory-source-stream-tests.rs"]
 mod source_stream_tests;
+#[path = "memory-share-pages-tests.rs"]
+mod share_pages_tests;
 
 fn large_arena() -> Alpha {
     let mut a=alpha();let e=a.processes.find_entry_by_pid(1).unwrap();

@@ -12,6 +12,46 @@ struct SharedMapping {
 }
 
 impl Alpha {
+    pub(super) fn handle_mapping_share_pages_request(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<(Word, Word), CapabilityError> {
+        use nanami_uapi::os::{OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_MAX,
+            OS_MAPPING_SHARE_PAGES_VERSION};
+        if request.identifier == 0 { return Err(CapabilityError::PermissionDenied); }
+        if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0 {
+            return Ok((OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION));
+        }
+        if request.arg0 == 0 || request.arg0 == request.identifier || request.arg1 == 0
+            || request.arg2 == 0 || request.arg2 > OS_MAPPING_SHARE_PAGES_MAX
+            || request.arg3 == 0 || request.arg3 & (PAGE_SIZE - 1) != 0
+            || request.arg1.checked_add(request.arg2 * core::mem::size_of::<Word>()).is_none()
+            || request.arg3.checked_add(request.arg2 * PAGE_SIZE).is_none() {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
+            request.arg1, request.arg2 * core::mem::size_of::<Word>())?;
+        let mut sources = [0; OS_MAPPING_SHARE_PAGES_MAX];
+        for (index, source) in sources[..request.arg2].iter_mut().enumerate() {
+            *source = unsafe { ptr::read_unaligned(descriptor.as_ptr()
+                .add(index * core::mem::size_of::<Word>()) as *const Word) };
+        }
+        // Never reread the caller's header after the first SHARE. The client
+        // may have intentionally included header backing among the sources.
+        let sources = &sources[..request.arg2];
+        if sources.iter().any(|&source| source == 0 || source & (PAGE_SIZE - 1) != 0
+            || source.checked_add(PAGE_SIZE).is_none()) {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        for (index, &source) in sources.iter().enumerate() {
+            let single = OsRequestEvent { arg1: source, arg2: PAGE_SIZE,
+                arg3: request.arg3 + index * PAGE_SIZE, ..request };
+            if let Err(error) = self.handle_mapping_share_request(single) {
+                return Ok((index, response_from_status_result(Err(error)).0));
+            }
+        }
+        Ok((sources.len(), 0))
+    }
+
     pub(super) fn handle_release_views_request(
         &mut self, request: OsRequestEvent,
     ) -> Result<(Word, Word), CapabilityError> {

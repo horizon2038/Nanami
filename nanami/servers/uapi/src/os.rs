@@ -206,6 +206,18 @@ pub const OS_REQUEST_MAPPING_RELEASE_VIEWS: Word = 0x103a;
 /// Read-only supervisor query: (PID, page-aligned VA, page count, 0) -> RAM bitmap.
 /// Retained deferred/PROT_NONE backing is resident; querying never faults pages in.
 pub const OS_REQUEST_PROCESS_MEMORY_RESIDENCY: Word = 0x103b;
+/// Bounded, ordered scalar SHAREs with distinct one-page reservations.
+/// (supervised PID, caller Word-array VA, count, fixed target base).
+/// Copy/validate the whole header before effects. OK details are
+/// (completed prefix, first failing entry's status), or (count, 0). Previous
+/// successes remain installed; the failing entry has scalar SHARE's uncertain
+/// rollback semantics and later entries are untouched. The supervisor keeps
+/// VM peers quiescent until final permissions or rollback are acknowledged.
+/// All-zero args query support without mapping: (magic, version).
+pub const OS_REQUEST_MAPPING_SHARE_PAGES: Word = 0x103c;
+pub const OS_MAPPING_SHARE_PAGES_MAX: usize = 17;
+pub const OS_MAPPING_SHARE_PAGES_MAGIC: Word = 0x5348_5250;
+pub const OS_MAPPING_SHARE_PAGES_VERSION: Word = 1;
 pub const OS_MEMORY_RESIDENCY_PAGES: usize = Word::BITS as usize;
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 #[repr(C)]

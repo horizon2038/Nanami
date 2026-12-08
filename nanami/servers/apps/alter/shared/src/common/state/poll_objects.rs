@@ -460,6 +460,18 @@ impl Objects {
         let slot = self.index(id)?;
         match &mut self.entries[slot].1 { Object::Memory(value) => Some(value), _ => None }
     }
+    pub fn drm_mut(&mut self, id: Word) -> Option<&mut drm::Device> {
+        let slot = self.index(id)?;
+        match &mut self.entries[slot].1 { Object::Drm(value) => Some(value), _ => None }
+    }
+    pub fn inotify_by_id_mut(&mut self, id: Word) -> Option<&mut Inotify> {
+        let slot = self.index(id)?;
+        match &mut self.entries[slot].1 { Object::Inotify(value) => Some(value), _ => None }
+    }
+    pub fn pidfd_mut(&mut self, id: Word) -> Option<&mut PidFd> {
+        let slot = self.index(id)?;
+        match &mut self.entries[slot].1 { Object::PidFd(value) => Some(value), _ => None }
+    }
     pub fn epoll_mut(&mut self, id: Word) -> Option<&mut Epoll> {
         let slot = self.index(id)?;
         match &mut self.entries[slot].1 { Object::Epoll(value) => Some(value), _ => None }

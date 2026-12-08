@@ -25,10 +25,7 @@ fn device(runtime: &Runtime, id: Word) -> Result<&Device, i32> {
 }
 
 fn device_mut(runtime: &mut Runtime, id: Word) -> Result<&mut Device, i32> {
-    match runtime.poll_objects.get_mut(id) {
-        Some(Object::Drm(device)) => Ok(device),
-        _ => Err(EBADF),
-    }
+    runtime.poll_objects.drm_mut(id).ok_or(EBADF)
 }
 
 fn has_other_master(runtime: &Runtime, id: Word, session: Word) -> bool {

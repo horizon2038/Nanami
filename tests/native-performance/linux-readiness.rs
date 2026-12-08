@@ -4565,6 +4565,60 @@ fn memfd_forget_process_keeps_first_live_replacement_and_mapping_order() {
     }
 }
 
+
+#[test]
+fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm() {
+    use poll_objects::{Object, Objects, Timer, Epoll, IoUring, Inotify, PidFd};
+    let mut objects = Objects::new();
+    let drm = objects.insert(Object::Drm(poll_objects::drm::Device::new(7, true))).unwrap();
+    let notify = objects.insert(Object::Inotify(Inotify {
+        nonblocking: false, next_watch: 1, watches: Default::default(), events: Default::default(),
+    })).unwrap();
+    let pid = objects.insert(Object::PidFd(PidFd {
+        pid: 77, exited: false, reaped: false, nonblocking: false,
+    })).unwrap();
+    let timer = objects.insert(Object::Timer(Timer {
+        clock: 1, deadline: Some(100), interval: 10, expirations: 0, nonblocking: false,
+    })).unwrap();
+    objects.insert(Object::Epoll(Epoll { watches: Vec::new(), cursor: 0, source_mask: Default::default() })).unwrap();
+    objects.insert(Object::Ring(IoUring {
+        memory: 11, sqes: 12, entries: 1, cq_entries: 1, cq_offset: 0, ring_bytes: 4096,
+        sqe_bytes: 4096, array: false, head: 0, tail: 0, cancel_next: false, overflow: Default::default(),
+    })).unwrap();
+    for _ in 6..poll_objects::OBJECT_LIMIT {
+        objects.insert(Object::Counter(poll_objects::EventCounter {
+            value: 0, semaphore: false, nonblocking: false,
+        })).unwrap();
+    }
+    let query = |objects: &mut Objects, now| {
+        objects.expire_timers(now);
+        assert_eq!(objects.timer_deadline(), Some(100));
+        assert!(!objects.has_file_watch(LinuxFile::EMPTY, 0));
+        assert!(!objects.ring_references_memory(13));
+    };
+    query(&mut objects, 0);
+    poll_objects::take_timer_inspections();
+    poll_objects::take_epoll_inspections();
+    poll_objects::take_ring_inspections();
+    for step in 0..100 {
+        objects.drm_mut(drm).unwrap().sequence = step;
+        objects.inotify_by_id_mut(notify).unwrap().next_watch = step + 1;
+        objects.pidfd_mut(pid).unwrap().exited = step & 1 != 0;
+        assert!(objects.drm_mut(notify).is_none());
+        assert!(objects.inotify_by_id_mut(timer).is_none());
+        assert!(objects.pidfd_mut(Word::MAX).is_none());
+        query(&mut objects, step as Word);
+    }
+    // One member of each kind per query; no full-table rebuild, and no
+    // timer-expiry inspection before its existing conservative deadline.
+    assert_eq!(poll_objects::take_timer_inspections(), 100);
+    assert_eq!(poll_objects::take_epoll_inspections(), 100);
+    assert_eq!(poll_objects::take_ring_inspections(), 100);
+    objects.expire_timers(100);
+    assert_eq!(objects.timer_deadline(), Some(110));
+    assert_eq!(objects.timer_mut(timer).unwrap().expirations, 1);
+}
+
 #[test]
 fn ring_membership_skips_unrelated_objects_and_tracks_moved_and_mutated_pins() {
     use poll_objects::{EventCounter, Object, Objects, IoUring, OBJECT_LIMIT};

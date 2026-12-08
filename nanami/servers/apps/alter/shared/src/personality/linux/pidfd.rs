@@ -45,7 +45,7 @@ pub(super) fn readiness(runtime: &mut Runtime, file: LinuxFile) -> Result<i16, i
     let reaped = process.is_none();
     let exited = reaped
         || process.is_some_and(|process| process.exited && !runtime.has_live_threads(process.pid));
-    if let Some(Object::PidFd(value)) = runtime.poll_objects.get_mut(file.resource) {
+    if let Some(value) = runtime.poll_objects.pidfd_mut(file.resource) {
         value.exited |= exited;
         value.reaped |= reaped;
         return Ok(if value.exited {

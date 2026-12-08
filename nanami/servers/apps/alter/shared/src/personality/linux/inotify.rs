@@ -11,10 +11,7 @@ fn object(runtime: &Runtime, id: Word) -> Result<&Inotify, i32> {
     }
 }
 fn object_mut(runtime: &mut Runtime, id: Word) -> Result<&mut Inotify, i32> {
-    match runtime.poll_objects.get_mut(id) {
-        Some(Object::Inotify(value)) => Ok(value),
-        _ => Err(EINVAL),
-    }
+    runtime.poll_objects.inotify_by_id_mut(id).ok_or(EINVAL)
 }
 fn port(runtime: &mut Runtime) -> Result<Word, i32> {
     runtime

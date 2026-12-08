@@ -57,6 +57,7 @@ pub(crate) struct CompletedSource {
 impl CompletedSource {
     pub(crate) fn address(&self) -> Word { self.address }
     pub(crate) fn size(&self) -> Word { self.size }
+    pub(crate) fn owner(&self) -> (Word, Word) { (self.address, self.capacity) }
     pub(crate) fn prefix(&self, bytes: Word) -> Option<Word> {
         super::image_cache::deferred_elf_prefix(self.metadata.as_ref()?, bytes)
     }

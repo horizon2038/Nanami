@@ -145,6 +145,11 @@ impl Builder {
             self.address = nanami_runtime::request_memory_source_begin(self.size, source, bytes)
                 .map_err(|_| LoadError::Io)?;
             if self.address == 0 { return Err(LoadError::Io); }
+            #[cfg(target_os = "none")]
+            if option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1")
+                || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
+                nanami_runtime::println!("[loader.source] begin size={} va={:#x}", self.size, self.address);
+            }
             if let Some(slot) = self.cache_slot {
                 // Synchronous fills retain their existing early failure owner.
                 // Standalone continuation builders remain owned by their job.

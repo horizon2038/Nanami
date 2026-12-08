@@ -13,6 +13,9 @@ const SYNCHRONOUS_LIMIT: Word = crate::common::image_cache::MAX_MAPPING_BYTES;
 
 pub struct Controller {
     jobs: VecDeque<Job>,
+    // Stable indices, not pointers into a reallocating vector. One source per
+    // in-flight content identity, with references held only by accepted jobs.
+    sources: alloc::vec::Vec<Option<SourceFill>>,
     // A failed release may already have recycled the native VA. Remember the
     // exact owners, never retry them, and never reuse them as cache entries.
     uncertain_sources: alloc::vec::Vec<(Word, Word)>,
@@ -24,11 +27,11 @@ pub struct Controller {
 }
 impl Controller {
     pub fn new() -> Self {
-        Self { jobs: VecDeque::new(), uncertain_sources: alloc::vec::Vec::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
+        Self { jobs: VecDeque::new(), sources: alloc::vec::Vec::new(), uncertain_sources: alloc::vec::Vec::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
     }
 }
 struct Job {
-    source: Option<crate::loader::SourceBuilder>,
+    source: Option<usize>,
     views: Option<super::guest_views::BeforeMmap>,
     pid: Word,
     pcb: Word,
@@ -43,6 +46,101 @@ struct Job {
     done: Word,
     offset: Word,
     prot: Word,
+}
+// A queued request carries only control data, never the source's cold ELF
+// tables. Keep this bound relative to the real per-architecture context.
+const _: () = assert!(core::mem::size_of::<Job>() <= core::mem::size_of::<LinuxSyscallContext>()
+    + core::mem::size_of::<LinuxFile>() + 20 * core::mem::size_of::<Word>());
+
+enum SourceState {
+    Filling(crate::loader::SourceBuilder),
+    Ready(crate::loader::CompletedSource),
+    Failed { owner: Option<(Word, Word)>, errno: i32 },
+    Retained,
+}
+struct SourceFill {
+    identity: Word,
+    size: Word,
+    users: usize,
+    state: SourceState,
+}
+enum SourcePlan {
+    Shared(usize),
+    New { index: usize, builder: crate::loader::SourceBuilder },
+}
+
+impl SourceFill {
+    fn advance(&mut self, runtime: &mut Runtime, file: LinuxFile) -> Result<bool, i32> {
+        let builder = match &mut self.state {
+            SourceState::Filling(builder) => builder,
+            SourceState::Ready(_) => return Ok(true),
+            SourceState::Failed { errno, .. } => return Err(*errno),
+            SourceState::Retained => unreachable!("retained source has no pending users"),
+        };
+        let result = runtime.with_file_reader(file, |r| builder.advance(r, file.posix_fd, PIECE))
+            .map_err(super::map_load_error);
+        match result {
+            Ok(false) => Ok(false),
+            Ok(true) => match builder.completed().map_err(super::map_load_error) {
+                Ok(source) => { self.state = SourceState::Ready(source); Ok(true) }
+                Err(errno) => {
+                    self.state = SourceState::Failed { owner: builder.owner(), errno };
+                    Err(errno)
+                }
+            },
+            Err(errno) => {
+                self.state = SourceState::Failed { owner: builder.owner(), errno };
+                Err(errno)
+            }
+        }
+    }
+
+    fn owner(&self) -> Option<(Word, Word)> {
+        match &self.state {
+            SourceState::Filling(builder) => builder.owner(),
+            SourceState::Ready(source) => Some(source.owner()),
+            SourceState::Failed { owner, .. } => *owner,
+            SourceState::Retained => None,
+        }
+    }
+}
+
+/// Pure selection / fallible metadata reservation. No source RAM or user
+/// reference exists until the syscall is accepted below. IPC is synchronous;
+/// no other Alter dispatch can change these indices before attach_source.
+fn plan_source(runtime: &mut Runtime, identity: Word, size: Word, capacity: Word) -> Option<SourcePlan> {
+    if option_env!("NANAMI_COALESCE_FILE_SOURCES") != Some("0") {
+        if let Some(index) = runtime.deferred_mmap.sources.iter().position(|entry|
+            entry.as_ref().is_some_and(|fill| fill.identity == identity && fill.size == size
+                && !matches!(fill.state, SourceState::Failed { .. } | SourceState::Retained))) {
+            return Some(SourcePlan::Shared(index));
+        }
+    }
+    let index = runtime.deferred_mmap.sources.iter().position(Option::is_none)
+        .unwrap_or(runtime.deferred_mmap.sources.len());
+    if index == runtime.deferred_mmap.sources.len()
+        && runtime.deferred_mmap.sources.try_reserve(1).is_err() { return None; }
+    let builder = crate::loader::SourceBuilder::new(size, capacity, None).ok()?;
+    Some(SourcePlan::New { index, builder })
+}
+
+fn attach_source(runtime: &mut Runtime, plan: SourcePlan, identity: Word, size: Word) -> usize {
+    match plan {
+        SourcePlan::Shared(index) => {
+            runtime.deferred_mmap.sources[index].as_mut().unwrap().users += 1;
+            index
+        }
+        SourcePlan::New { index, builder } => {
+            let fill = Some(SourceFill { identity, size, users: 1, state: SourceState::Filling(builder) });
+            if index == runtime.deferred_mmap.sources.len() {
+                runtime.deferred_mmap.sources.push(fill);
+            } else {
+                debug_assert!(runtime.deferred_mmap.sources[index].is_none());
+                runtime.deferred_mmap.sources[index] = fill;
+            }
+            index
+        }
+    }
 }
 
 /// None preserves the ordinary mmap path, including all its validation/errors.
@@ -78,7 +176,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         && crate::loader::continuation_sources_supported().ok()?
     {
         let capacity = size.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
-        Some(crate::loader::SourceBuilder::new(size, capacity, None).ok()?)
+        Some(plan_source(runtime, identity, size, capacity)?)
     } else { None };
     // A private guest-RAM fill reserves a VMA up front, so it remains limited
     // to one parked VM user. A source fill owns NO guest VMA until completion;
@@ -120,11 +218,13 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
             (views, base)
         };
         runtime.managed_process_mut(pid).ok_or(ESRCH)?.mmap_waiting = true;
+        let source = source.map(|plan| attach_source(runtime, plan, identity, size));
         #[cfg(target_os = "none")]
         if option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1")
             || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
-            nanami_runtime::println!("[loader.continuation] pid={} identity={:#x} size={} source={}",
-                pid, identity, size, source.is_some());
+            nanami_runtime::println!("[loader.continuation] pid={} identity={:#x} size={} source={} shared={}",
+                pid, identity, size, source.is_some(), source.is_some_and(|index|
+                    runtime.deferred_mmap.sources[index].as_ref().unwrap().users > 1));
         }
         runtime.deferred_mmap.jobs.push_back(Job {
             source, views, pid, pcb, group, context, file, identity, size, base, mapped,
@@ -140,6 +240,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         if let Err(errno) = arm_clock_timer(runtime) {
             let job = runtime.deferred_mmap.jobs.pop_back().unwrap();
             rollback(runtime, &job);
+            release_source(runtime, &job);
             return Err(errno);
         }
         if runtime.deferred_mmap.ready {
@@ -148,6 +249,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
             {
                 let job = runtime.deferred_mmap.jobs.pop_back().unwrap();
                 rollback(runtime, &job);
+                release_source(runtime, &job);
                 return Err(map_request_error(error));
             }
         }
@@ -176,7 +278,13 @@ fn rollback(runtime: &mut Runtime, job: &Job) {
 }
 
 fn release_source(runtime: &mut Runtime, job: &Job) {
-    if let Some(owner) = job.source.as_ref().and_then(|source| source.owner()) {
+    let Some(index) = job.source else { return; };
+    let fill = runtime.deferred_mmap.sources[index].as_mut().unwrap();
+    debug_assert!(fill.users != 0);
+    fill.users -= 1;
+    if fill.users != 0 { return; }
+    let fill = runtime.deferred_mmap.sources[index].take().unwrap();
+    if let Some(owner) = fill.owner() {
         if nanami_runtime::request_mapping_release(owner.0, owner.1).is_err() {
             runtime.deferred_mmap.uncertain_sources.push(owner);
             // Stop admitting more source owners after an uncertain release.
@@ -246,31 +354,33 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
         if !alive(runtime, &job) {
             release_source(runtime, &job);
             descriptors::release_file_description(runtime, job.file);
-        } else if job.source.is_some() {
-            let result = runtime.with_file_reader(job.file, |r|
-                job.source.as_mut().unwrap().advance(r, job.file.posix_fd, PIECE))
-                .map_err(super::map_load_error);
+        } else if let Some(index) = job.source {
+            // Dispatch does not reenter across native IPC. Move only the Vec
+            // HEADER while borrowing its row through I/O: never copy the cold
+            // ELF tables on every piece. Restore before completion drops users.
+            let mut sources = core::mem::take(&mut runtime.deferred_mmap.sources);
+            let fill = sources[index].as_mut().unwrap();
+            let result = (|| {
+                if !fill.advance(runtime, job.file)? { return Ok(None); }
+                let current = runtime.with_file_reader(job.file, |r|
+                    r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))
+                    .map_err(map_request_error)?;
+                if current.0 != job.identity || current.1 != job.size
+                    || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
+                let SourceState::Ready(source) = &fill.state else { unreachable!(); };
+                let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, source)?;
+                // Pending users pin the source OUTSIDE the evictable cache.
+                // Transfer only after its last consumer has installed aliases.
+                if fill.users == 1 && crate::loader::retain_completed_source(runtime, job.identity, source) {
+                    fill.state = SourceState::Retained;
+                }
+                Ok(Some(base))
+            })();
+            runtime.deferred_mmap.sources = sources;
             match result {
                 Err(errno) => finish(runtime, job, Err(errno)),
-                Ok(false) => runtime.deferred_mmap.jobs.push_back(job),
-                Ok(true) => {
-                    let result = (|| {
-                        let current = runtime.with_file_reader(job.file, |r|
-                            r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))
-                            .map_err(map_request_error)?;
-                        if current.0 != job.identity || current.1 != job.size
-                            || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
-                        let source = job.source.as_ref().unwrap().completed().map_err(super::map_load_error)?;
-                        let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, &source)?;
-                        // Guest aliases retain independent backing references.
-                        // Retention failure never invalidates the completed mmap.
-                        if crate::loader::retain_completed_source(runtime, job.identity, &source) {
-                            job.source = None;
-                        }
-                        Ok(base)
-                    })();
-                    finish(runtime, job, result);
-                }
+                Ok(None) => runtime.deferred_mmap.jobs.push_back(job),
+                Ok(Some(base)) => finish(runtime, job, Ok(base)),
             }
         } else {
             let piece = (job.mapped - job.done).min(PIECE);

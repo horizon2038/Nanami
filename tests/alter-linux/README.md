@@ -1,5 +1,12 @@
 # Alter/Linux dynamic-loader regression
 
+[Coalesced source construction](../native-performance/coalesced-file-sources.md)
+records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
+per-version byte patterns, independent R/RX aliases and private writes.
+Build it with `signals-x86_64.S`; it is an opt-in native fixture.
+Adding `-DSOURCE_COHORT_EVICTION` also checks reading/COW after cache pressure
+retires and recycles the original source owner while all four aliases remain.
+
 [Completed large-file sources](../native-performance/completed-file-sources.md)
 records the bounded readonly/RX construction, actual Surf comparison and
 `large-source-peers.c` regression. Build that integer-only fixture with

@@ -31,6 +31,8 @@ struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
 struct LinuxSyscallContext { args: [Word; 6], number: Word }
 #[derive(Default)]
 struct Effects {
+    unique_fds: bool, pins: usize, stat_overrides: Vec<(Word, Word, Word)>, fail_stat: Option<Word>,
+    source_map_details: Vec<(Word, Word, Word, Word)>,
     source_enabled: bool, source_steps: Vec<(Word, Word)>, source_owners: Vec<Word>,
     source_releases: Vec<(Word, Word)>, source_retained: Vec<Word>, source_maps: Vec<Word>,
     reservations: Vec<Word>, fail_source: bool, fail_release: bool, fail_map: bool, retain_source: bool,
@@ -45,8 +47,13 @@ thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
 struct Reader { size: Word, identity: Word }
 impl Reader {
-    fn fstat(&self, _: Word, _: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
-        Ok((self.identity, self.size, 1, 0, 0))
+    fn fstat(&self, _: Word, fd: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
+        EFFECTS.with_borrow(|e| {
+            if e.fail_stat == Some(fd) { return Err(()); }
+            let (identity, size) = e.stat_overrides.iter().find(|entry| entry.0 == fd)
+                .map_or((self.identity, self.size), |entry| (entry.1, entry.2));
+            Ok((identity, size, 1, 0, 0))
+        })
     }
 }
 struct Runtime {
@@ -81,9 +88,14 @@ pub mod continuation_worker {
 mod posix { pub const POSIX_STAT_INCLUDE_VERSION: usize = 1; pub const POSIX_FILE_TYPE_REGULAR: usize = 1; }
 mod descriptors {
     use super::*;
-    pub fn duplicate_linux_file(_: &mut Runtime, mut f: LinuxFile) -> Result<LinuxFile, i32> {
+    pub fn duplicate_linux_file(r: &mut Runtime, mut f: LinuxFile) -> Result<LinuxFile, i32> {
         if EFFECTS.with_borrow(|e| e.fail_dup) { return Err(ENOMEM); }
-        f.posix_fd = 11;
+        f.posix_fd = EFFECTS.with_borrow_mut(|e| {
+            let fd = if e.unique_fds { 11 + e.pins } else { 11 };
+            e.pins += 1;
+            if e.unique_fds { e.stat_overrides.push((fd, r.file_reader.identity, r.file_reader.size)); }
+            fd
+        });
         Ok(f)
     }
     pub fn release_file_description(_: &mut Runtime, f: LinuxFile) { EFFECTS.with_borrow_mut(|e| e.closed.push(f.posix_fd)); }
@@ -94,11 +106,12 @@ mod vm {
         EFFECTS.with_borrow_mut(|e| e.reservations.push(pid));
         Ok((pid * 0x100000000, size))
     }
-    pub fn map_completed_source(r: &mut Runtime, pid: Word, _: Word, _: Word, _: Word,
+    pub fn map_completed_source(r: &mut Runtime, pid: Word, mapped: Word, prot: Word, _: Word,
         source: &loader::CompletedSource) -> Result<Word, i32> {
         EFFECTS.with_borrow_mut(|e| {
             assert_eq!(source.copied, source.size);
             e.source_maps.push(pid);
+            e.source_map_details.push((pid, mapped, prot, source.owner().0));
             if e.fail_map { return Err(EIO); }
             r.protected = true;
             Ok(pid * 0x100000000)
@@ -114,6 +127,9 @@ mod loader {
     use super::*;
     pub struct SourceBuilder { owner: Word, size: Word, capacity: Word, copied: Word }
     pub struct CompletedSource { pub size: Word, pub copied: Word, owner: Word }
+    impl CompletedSource {
+        pub fn owner(&self) -> (Word, Word) { (self.owner, self.size.next_multiple_of(4096)) }
+    }
     pub fn continuation_sources_supported() -> Result<bool, ()> { Ok(EFFECTS.with_borrow(|e| e.source_enabled)) }
     impl SourceBuilder {
         pub fn new(size: Word, capacity: Word, _: Option<usize>) -> Result<Self, ()> {
@@ -121,7 +137,7 @@ mod loader {
         }
         pub fn owner(&self) -> Option<(Word, Word)> { (self.owner != 0).then_some((self.owner, self.capacity)) }
         pub fn advance(&mut self, _: &mut Runtime, fd: Word, budget: Word) -> Result<bool, ()> {
-            assert_eq!(fd, 11);
+            assert!(fd >= 11);
             EFFECTS.with_borrow_mut(|e| {
                 if self.owner == 0 {
                     self.owner = 0x500000000000 + e.source_owners.len() * 0x10000000;
@@ -522,4 +538,285 @@ fn warm_large_source_does_not_start_or_pin_a_continuation() {
     assert_eq!(start(&mut r, 1), None);
     EFFECTS.with_borrow(|e| assert!(e.closed.is_empty() && e.reservations.is_empty() && e.source_steps.is_empty()));
     assert!(!r.managed[0].mmap_waiting && r.deferred_mmap.deadline.is_none());
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn cohort(count: Word) -> Runtime {
+    let mut r = source_setup();
+    EFFECTS.with_borrow_mut(|e| e.unique_fds = true);
+    for pid in 2..=count {
+        r.managed.push(Process { pid, pcb: 100 + pid, vm_group: pid, mmap_waiting: false, exited: false });
+    }
+    for pid in 1..=count { assert_eq!(start(&mut r, pid), Some(Ok(()))); }
+    hello(&mut r);
+    r
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn concurrent_same_file_has_one_fill_and_does_not_publish_into_an_evictable_cache_early() {
+    let mut r = cohort(4);
+    EFFECTS.with_borrow_mut(|e| e.retain_source = true);
+    for _ in 0..48 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 1);
+        assert_eq!(e.source_steps.len(), 48);
+        assert!(e.source_maps.is_empty() && e.source_retained.is_empty() && e.source_releases.is_empty());
+    });
+    for count in 1..=4 {
+        work(&mut r);
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.source_steps.len(), 49);
+            assert_eq!(e.source_maps.len(), count);
+            assert_eq!(e.source_retained.len(), usize::from(count == 4));
+            assert!(e.source_releases.is_empty());
+        });
+    }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.closed, [11, 12, 13, 14]);
+        assert_eq!(e.resumed, [101, 102, 103, 104]);
+        assert!(e.source_map_details.iter().all(|entry| entry.3 == e.source_owners[0]));
+    });
+    assert!(r.managed.iter().all(|p| !p.mmap_waiting));
+    assert!(r.deferred_mmap.deadline.is_none());
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn creator_or_follower_cancellation_preserves_confirmed_progress_for_other_pinned_readers() {
+    for cancelled in 1..=3 {
+        let mut r = cohort(3);
+        work(&mut r);
+        r.managed_process_mut(cancelled).unwrap().exited = true;
+        for _ in 0..55 { work(&mut r); }
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.source_owners.len(), 1);
+            assert_eq!(e.source_steps.len(), 49);
+            assert_eq!(e.source_releases.len(), 1);
+            assert_eq!(e.source_maps.len(), 2);
+            assert!(!e.source_maps.contains(&cancelled));
+            assert!(!e.resumed.contains(&(100 + cancelled)));
+            let mut closed = e.closed.clone(); closed.sort_unstable();
+            assert_eq!(closed, [11, 12, 13]);
+            // A surviving reader continues at the confirmed offset; no new
+            // source is made and no cancelled native FD is read again.
+            assert!(e.source_steps[1..].iter().all(|entry| entry.0 != 10 + cancelled));
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn all_consumers_cancelled_release_once_without_more_reads_or_resuming_any_task() {
+    let mut r = cohort(4);
+    for _ in 0..3 { work(&mut r); }
+    for process in &mut r.managed { process.exited = true; }
+    for _ in 0..6 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 1);
+        assert_eq!(e.source_steps.len(), 3);
+        assert_eq!(e.source_releases.len(), 1);
+        assert_eq!(e.closed.len(), 4);
+        assert!(e.source_maps.is_empty() && e.resumed.is_empty());
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn failed_append_is_not_replayed_by_followers_and_a_later_request_can_retry_independently() {
+    let mut r = cohort(4);
+    work(&mut r);
+    EFFECTS.with_borrow_mut(|e| e.fail_source = true);
+    work(&mut r);
+    EFFECTS.with_borrow_mut(|e| e.fail_source = false);
+    r.managed.push(Process { pid: 5, pcb: 105, vm_group: 5, mmap_waiting: false, exited: false });
+    assert_eq!(start(&mut r, 5), Some(Ok(())));
+    for _ in 0..60 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 2);
+        assert_eq!(e.source_steps.len(), 2 + 49);
+        assert_eq!(e.source_releases.len(), 2);
+        assert_eq!(e.source_maps, [5]);
+        assert_eq!(e.returned.iter().filter(|&&value| value == -5).count(), 4);
+        assert!(e.source_steps[2..].iter().all(|entry| entry.0 == 15));
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn each_consumer_checks_its_own_pinned_file_before_receiving_a_ready_alias() {
+    for fail in [false, true] {
+        let mut r = cohort(3);
+        for _ in 0..48 { work(&mut r); }
+        EFFECTS.with_borrow_mut(|e| {
+            if fail { e.fail_stat = Some(12); } else {
+                e.stat_overrides.iter_mut().find(|entry| entry.0 == 12).unwrap().1 += 1 << 32;
+            }
+        });
+        for _ in 0..6 { work(&mut r); }
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.source_owners.len(), 1);
+            assert_eq!(e.source_steps.len(), 49);
+            assert_eq!(e.source_maps, [1, 3]);
+            assert_eq!(e.returned.iter().filter(|&&value| value == -5).count(), 1);
+            assert_eq!(e.source_releases.len(), 1);
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn joining_syscall_rollback_does_not_drop_the_active_source_or_change_its_creator() {
+    for timer in [false, true] {
+        let mut r = cohort(1);
+        work(&mut r);
+        r.managed.push(Process { pid: 2, pcb: 102, vm_group: 2, mmap_waiting: false, exited: false });
+        EFFECTS.with_borrow_mut(|e| { e.fail_timer = timer; e.fail_notify = !timer; });
+        assert_eq!(start(&mut r, 2), Some(Err(EIO)));
+        assert!(!r.managed_process(2).unwrap().mmap_waiting);
+        EFFECTS.with_borrow_mut(|e| {
+            assert_eq!(e.closed, [12]); assert!(e.source_releases.is_empty());
+            e.fail_timer = false; e.fail_notify = false;
+        });
+        for _ in 0..55 { work(&mut r); }
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.source_owners.len(), 1);
+            assert_eq!(e.source_steps.len(), 49);
+            assert_eq!(e.source_maps, [1]);
+            assert_eq!(e.resumed, [101]);
+            assert_eq!(e.source_releases.len(), 1);
+        });
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn different_versions_sizes_and_protections_keep_their_exact_per_consumer_semantics() {
+    let mut r = source_setup();
+    EFFECTS.with_borrow_mut(|e| e.unique_fds = true);
+    for pid in 2..=4 {
+        r.managed.push(Process { pid, pcb: 100 + pid, vm_group: pid, mmap_waiting: false, exited: false });
+    }
+    assert_eq!(start(&mut r, 1), Some(Ok(())));
+    assert_eq!(deferred_mmap::start(&mut r, 2, LinuxSyscallContext {
+        number: 9, args: [0, 128 * 1024 * 1024, 5, 2, 10, 0] }), Some(Ok(())));
+    r.file_reader.identity += 1 << 32;
+    assert_eq!(start(&mut r, 3), Some(Ok(())));
+    r.file_reader.size -= 4096;
+    assert_eq!(start(&mut r, 4), Some(Ok(())));
+    hello(&mut r);
+    for _ in 0..160 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 3); // 1+2 share; 3+4 must not
+        assert_eq!(e.source_maps.len(), 4);
+        let first = e.source_map_details.iter().find(|entry| entry.0 == 1).unwrap();
+        let second = e.source_map_details.iter().find(|entry| entry.0 == 2).unwrap();
+        assert_eq!((first.1, first.2), (SIZE.next_multiple_of(4096), 1));
+        assert_eq!((second.1, second.2), (128 * 1024 * 1024, 5));
+        assert_eq!(first.3, second.3);
+        assert_eq!(e.source_releases.len(), 3);
+        assert!(e.returned.iter().all(|&value| value > 0));
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn worker_failure_releases_shared_sources_once_and_reused_arena_slots_are_fresh() {
+    let mut r = cohort(4);
+    work(&mut r);
+    r.monotonic_ticks = 5010;
+    EFFECTS.with_borrow_mut(|e| e.worker_dead = true);
+    for _ in 0..64 { deferred_mmap::advance_health(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_steps.len(), 1);
+        assert_eq!(e.source_releases.len(), 1);
+        assert_eq!(e.returned, [-5; 4]); assert_eq!(e.closed.len(), 4);
+    });
+    // Ordinary completion reuses its empty row without retaining a stale user.
+    let mut r = cohort(2);
+    for _ in 0..55 { work(&mut r); }
+    r.file_reader.identity += 1 << 32;
+    assert_eq!(start(&mut r, 1), Some(Ok(())));
+    for _ in 0..55 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 2);
+        assert_eq!(e.source_steps.len(), 98);
+        assert_eq!(e.source_releases.len(), 2);
+        assert_eq!(e.source_maps, [1, 2, 1]);
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn remaining_consumers_cancelling_after_the_first_alias_release_ready_ownership_once() {
+    let mut r = cohort(3);
+    EFFECTS.with_borrow_mut(|e| e.retain_source = true);
+    for _ in 0..49 { work(&mut r); }
+    for pid in 2..=3 { r.managed_process_mut(pid).unwrap().exited = true; }
+    for _ in 0..5 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_maps, [1]); assert_eq!(e.resumed, [101]);
+        assert_eq!(e.source_steps.len(), 49);
+        assert!(e.source_retained.is_empty());
+        assert_eq!(e.source_releases.len(), 1); assert_eq!(e.closed.len(), 3);
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn changed_content_for_all_consumers_never_publishes_even_a_completed_source() {
+    let mut r = cohort(3);
+    for _ in 0..16 { work(&mut r); }
+    EFFECTS.with_borrow_mut(|e| {
+        e.retain_source = true;
+        for entry in &mut e.stat_overrides { entry.1 += 1 << 32; }
+    });
+    for _ in 0..55 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_steps.len(), 49); assert_eq!(e.source_owners.len(), 1);
+        assert!(e.source_maps.is_empty() && e.source_retained.is_empty());
+        assert_eq!(e.returned, [-5; 3]); assert_eq!(e.source_releases.len(), 1);
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn a_failed_cohort_does_not_poison_another_file_already_in_progress() {
+    let mut r = cohort(2);
+    r.file_reader.identity += 1 << 32;
+    for pid in 3..=4 {
+        r.managed.push(Process { pid, pcb: 100 + pid, vm_group: pid, mmap_waiting: false, exited: false });
+        assert_eq!(start(&mut r, pid), Some(Ok(())));
+    }
+    work(&mut r);
+    EFFECTS.with_borrow_mut(|e| e.fail_source = true);
+    work(&mut r);
+    EFFECTS.with_borrow_mut(|e| e.fail_source = false);
+    for _ in 0..110 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 2); assert_eq!(e.source_steps.len(), 51);
+        assert_eq!(e.source_releases.len(), 2); assert_eq!(e.source_maps, [3, 4]);
+        assert_eq!(e.returned.iter().filter(|&&value| value == -5).count(), 2);
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn arena_growth_preserves_indices_and_live_builder_progress_without_raw_pointers() {
+    let mut r = cohort(1);
+    work(&mut r);
+    for pid in 2..=20 {
+        r.managed.push(Process { pid, pcb: 100 + pid, vm_group: pid, mmap_waiting: false, exited: false });
+        r.file_reader.identity = 1 << 32 | (72 + pid);
+        assert_eq!(start(&mut r, pid), Some(Ok(())));
+    }
+    for _ in 0..1020 { work(&mut r); }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.source_owners.len(), 20);
+        assert_eq!(e.source_steps.len(), 20 * 49);
+        assert_eq!(e.source_maps.len(), 20);
+        assert_eq!(e.source_releases.len(), 20); assert_eq!(e.closed.len(), 20);
+        assert!(e.returned.iter().all(|&value| value > 0));
+    });
+    assert!(r.managed.iter().all(|p| !p.mmap_waiting));
 }

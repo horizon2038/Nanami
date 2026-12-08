@@ -1,5 +1,9 @@
 # Reuse large readonly sources after bounded population
 
+The following [coalesced-source change](coalesced-file-sources.md) shares
+in-flight construction as well as the completed cache entry. Its concurrent
+load and ordinary browser comparisons are recorded separately.
+
 This change is confined to Alter. Kernel, Alpha, Booter, ABI crates, guest
 packages and standard image sizes are unchanged. It improves measured Surf
 startup, not steady-state rendering or commercial-OS parity.

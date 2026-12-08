@@ -77,7 +77,16 @@ pub struct CachedImage {
     // Alpha can use backing without native PTEs. CPU consumers must first
     // finish a read-only mapping and clear this bit after its acknowledgement.
     pub source_only: bool,
+    retirement: Retirement,
     used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement { Live, Retry, Uncertain }
+
+impl CachedImage {
+    pub fn retiring(&self) -> bool { self.retirement != Retirement::Live }
+    pub fn can_retire(&self) -> bool { self.retirement != Retirement::Uncertain }
 }
 
 #[cfg(test)]
@@ -221,7 +230,8 @@ mod index_tests {
         fn insert(&mut self, slot: usize, identity: Word, size: Word) {
             let used = self.tick();
             self.entries[slot] = Some(CachedImage { identity, size, address: 0x100000 + slot * 0x10000,
-                capacity: size.next_multiple_of(PAGE_BYTES), metadata: None, source_only: false, used });
+                capacity: size.next_multiple_of(PAGE_BYTES), metadata: None, source_only: false,
+                retirement: Retirement::Live, used });
         }
         fn get(&mut self, identity: Word, size: Word) -> Option<&CachedImage> {
             if identity >> 32 == 0 { return None; }
@@ -398,7 +408,7 @@ impl ImageCache {
             let index = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
             if self.entries[index].as_ref()
-                .is_some_and(|image| image.identity == identity && image.size == size)
+                .is_some_and(|image| !image.retiring() && image.identity == identity && image.size == size)
             {
                 found = Some(index);
                 break;
@@ -423,7 +433,7 @@ impl ImageCache {
             let index = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
             if self.entries[index].as_ref().is_some_and(|image| {
-                image.identity != 0 && address >= image.address
+                !image.retiring() && image.identity != 0 && address >= image.address
                     && image.address.checked_add(image.capacity).is_some_and(|limit| end <= limit)
             }) { return true; }
         }
@@ -435,7 +445,7 @@ impl ImageCache {
     pub fn elf_snapshot_prefix(&self, address: Word, bytes: Word) -> Option<Word> {
         if !IMMUTABLE_STORAGE || bytes < 256 * 1024 { return None; }
         self.entries.iter().flatten().find_map(|image| {
-            if image.identity >> 32 == 0 || image.address != address || bytes > image.size { return None; }
+            if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { return None; }
             deferred_elf_prefix(&image.metadata?, bytes)
         })
     }
@@ -443,7 +453,7 @@ impl ImageCache {
     #[cfg(target_os = "none")]
     pub fn unmapped_source_range(&self, address: Word, bytes: Word) -> bool {
         let Some(end) = address.checked_add(bytes) else { return false; };
-        bytes != 0 && self.entries.iter().flatten().any(|image| image.identity != 0
+        bytes != 0 && self.entries.iter().flatten().any(|image| !image.retiring() && image.identity != 0
             && image.source_only && image.address <= address
             && image.address.checked_add(image.capacity).is_some_and(|limit| end <= limit))
     }
@@ -500,7 +510,7 @@ impl ImageCache {
             }
             let (index, image) = self.entries.iter().enumerate()
                 .filter(|(index, _)| victims & (1u128 << index) == 0)
-                .filter_map(|(index, entry)| entry.as_ref().map(|image| (index, image)))
+                .filter_map(|(index, entry)| entry.as_ref().filter(|image| image.can_retire()).map(|image| (index, image)))
                 .min_by_key(|(index, image)| (
                     if generation && (superseded(image) || image.identity == 0) { 0 } else { 1 },
                     image.used, *index,
@@ -529,7 +539,7 @@ impl ImageCache {
         let mut failed: Option<(u64, usize)> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             let image = entry.as_ref();
-            if image.is_some_and(|image| Some(image.address) == protected_address) { continue; }
+            if image.is_some_and(|image| !image.can_retire() || Some(image.address) == protected_address) { continue; }
             let previous = image.map_or(0, |image| image.capacity);
             if retained - previous + self.allocation_capacity(index, size) > MAX_RETAINED_BYTES { continue; }
             // An eligible empty slot beats every owned allocation. Iteration
@@ -563,6 +573,24 @@ impl ImageCache {
     pub fn mark_source_mapped(&mut self, address: Word) {
         if let Some(image) = self.entries.iter_mut().flatten().find(|image| image.address == address) {
             image.source_only = false;
+        }
+    }
+
+    pub fn begin_retirement(&mut self, index: usize) -> bool {
+        if self.entries[index].as_ref().is_none_or(|entry| !entry.can_retire()) { return false; }
+        self.invalidate(index);
+        if let Some(entry) = self.entries[index].as_mut() {
+            entry.retirement = Retirement::Retry;
+        }
+        true
+    }
+
+    /// A lost/malformed ACK may follow a successful recycle. Never release or
+    /// refill that VA again: a later native object may already own it.
+    pub fn quarantine_retirement(&mut self, index: usize) {
+        self.invalidate(index);
+        if let Some(entry) = self.entries[index].as_mut() {
+            entry.retirement = Retirement::Uncertain;
         }
     }
 
@@ -606,6 +634,7 @@ impl ImageCache {
             capacity,
             metadata,
             source_only: false,
+            retirement: Retirement::Live,
             used,
         });
         if identity >> 32 != 0 {

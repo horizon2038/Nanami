@@ -128,15 +128,30 @@ fn mapping_cache_slot(
     while victims != 0 {
         let index = victims.trailing_zeros() as usize;
         victims &= victims - 1;
-        let owner = runtime.image_cache.entry(index).copied().ok_or(LoadError::Io)?;
-        // Release may unmap a prefix before failing. Stop at the first failure,
-        // retaining that exact invalid owner and every unattempted allocation.
-        runtime.image_cache.invalidate(index);
-        profile_stage("evict", owner.capacity, || nanami_runtime::request_mapping_release(owner.address, owner.capacity))
-            .map_err(|_| LoadError::Io)?;
-        runtime.image_cache.remove(index);
+        retire_cached_image(runtime, index)?;
     }
     Ok(Some(plan.slot))
+}
+
+fn retire_cached_image(runtime: &mut Runtime, index: usize) -> Result<(), LoadError> {
+    let owner = runtime.image_cache.entry(index).copied().ok_or(LoadError::Io)?;
+    if !owner.can_retire() { return Err(LoadError::Io); }
+    // Even a negative ACK may have unmapped a prefix. Its source can no longer
+    // supply cache hits or an in-place legacy refill, but remains releasable.
+    if !runtime.image_cache.begin_retirement(index) { return Err(LoadError::Io); }
+    match profile_stage("evict", owner.capacity, ||
+        nanami_runtime::request_mapping_release(owner.address, owner.capacity)) {
+        Ok(()) => runtime.image_cache.remove(index),
+        Err(error) => {
+            if matches!(error, RequestError::Transport | RequestError::Protocol) {
+                runtime.image_cache.quarantine_retirement(index);
+                #[cfg(target_os = "none")]
+                nanami_runtime::println!("[loader] snapshot retirement uncertain va={:#x} bytes={}; not retried", owner.address, owner.capacity);
+            }
+            return Err(LoadError::Io);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -318,8 +333,8 @@ fn fill_file_snapshot(
             version_verified = snapshot.version_verified;
             (snapshot.address, snapshot.capacity)
         } else {
-            let previous = runtime.image_cache.entry(slot);
-            let allocation = match previous.filter(|entry| entry.capacity >= size) {
+            let previous = runtime.image_cache.entry(slot).copied();
+            let allocation = match previous.filter(|entry| !entry.retiring() && entry.capacity >= size) {
                 Some(entry) => (entry.address, entry.capacity),
                 None => {
                     // Alpha may defer physical-page reuse after mapping release.
@@ -332,10 +347,8 @@ fn fill_file_snapshot(
                         let _ = nanami_runtime::request_mapping_release(allocation.0, allocation.1);
                         return Err(LoadError::Io);
                     }
-                    if let Some(entry) = previous {
-                        if nanami_runtime::request_mapping_release(entry.address, entry.capacity)
-                            .is_err()
-                        {
+                    if previous.is_some() {
+                        if retire_cached_image(runtime, slot).is_err() {
                             let _ =
                                 nanami_runtime::request_mapping_release(allocation.0, allocation.1);
                             return Err(LoadError::Io);
@@ -376,7 +389,12 @@ fn fill_file_snapshot(
                 return Err(LoadError::Io);
             }
             if *address != 0 {
-                if nanami_runtime::request_mapping_release(*address, *capacity).is_err() {
+                let previous = (*address, *capacity);
+                // An unsuccessful release can already have invalidated PTEs
+                // or recycled this VA. Do not keep it as a writable buffer.
+                *address = 0;
+                *capacity = 0;
+                if nanami_runtime::request_mapping_release(previous.0, previous.1).is_err() {
                     let _ = nanami_runtime::request_mapping_release(image, image_size);
                     return Err(LoadError::Io);
                 }
@@ -450,15 +468,12 @@ fn create_immutable_snapshot(
     source_only: bool,
 ) -> Result<ImmutableSnapshot, LoadError> {
     let capacity = runtime.image_cache.allocation_capacity(slot, size);
-    if let Some(previous) = runtime.image_cache.entry(slot).copied() {
-        // Release can fail after unmapping a prefix. Invalidate before that
-        // call, retain the exact owner record on failure, and retry retirement
-        // before allocating/refilling anything. PT_INTERP's live main entry
-        // was excluded by replacement(), so it cannot be retired here.
-        runtime.image_cache.invalidate(slot);
-        nanami_runtime::request_mapping_release(previous.address, previous.capacity)
-            .map_err(|_| LoadError::Io)?;
-        runtime.image_cache.remove(slot);
+    if runtime.image_cache.entry(slot).is_some() {
+        // Negative ACKs retain a retryable owner but forbid refill. Lost or
+        // malformed ACKs quarantine the address instead of risking release of
+        // a new owner after VA recycling. PT_INTERP's live main entry was
+        // excluded by replacement(), so it cannot be retired here.
+        retire_cached_image(runtime, slot)?;
     }
     // A complete positioned read fits in one stable service window. Build
     // owned readonly RAM directly from it instead of zeroing the whole image,

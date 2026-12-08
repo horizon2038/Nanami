@@ -48,6 +48,7 @@ struct Backend {
     versioned_read: bool,
     fail_release: bool,
     fail_release_after: Option<usize>,
+    release_fault: Option<(RequestError, bool)>,
     fail_create: bool,
     fail_protect: bool,
     fail_self_pid: bool,
@@ -75,6 +76,103 @@ pub fn get_self_pid() -> Result<Word, RequestError> {
         }
         Ok(18)
     })
+}
+#[test]
+fn uncertain_cached_retirement_never_replays_against_a_reused_native_address() {
+    for error in [RequestError::Transport, RequestError::Protocol] {
+        for after in [false, true] {
+            let mut window = vec![0; 4096];
+            let mut r = fixture(&mut window);
+            let first = load(&mut r).address;
+            for version in 2..=image_cache::ENTRIES {
+                BACKEND.with_borrow_mut(|b| b.identity = version << 32 | 7);
+                load(&mut r);
+            }
+            let next_size = if image_cache::IMMUTABLE_STORAGE { 8193 } else { 16385 };
+            BACKEND.with_borrow_mut(|b| {
+                b.identity = (image_cache::ENTRIES + 1) << 32 | 7;
+                b.bytes = elf_bytes(next_size);
+                b.release_fault = Some((error, after));
+            });
+            assert!(loader::load_interpreter_elf_image(&mut r, b"/elf", 0).is_err());
+            assert!(r.image_cache.get(1 << 32 | 7, 8193).is_none());
+            assert!(!r.image_cache.immutable_range(first, 1));
+            // Model Alpha's acknowledged recycle followed by another native
+            // allocation at exactly this VA. The cache no longer owns it.
+            BACKEND.with_borrow_mut(|b| {
+                b.release_fault = None;
+                b.allocations[0].1 = false;
+                b.allocations[0].0.fill(0x9b);
+            });
+            let result = loader::load_interpreter_elf_image(&mut r, b"/elf", 0).ok().unwrap();
+            assert_ne!(result.address, first);
+            BACKEND.with_borrow(|b| {
+                assert_eq!(b.release_attempts.iter().filter(|(address, _)| *address == first).count(), 1);
+                assert!(!b.allocations[0].1, "released a replacement owner through an obsolete cache record");
+                assert!(b.allocations[0].0.iter().all(|byte| *byte == 0x9b));
+            });
+        }
+    }
+}
+
+#[test]
+fn quarantined_cache_owners_cannot_supply_hits_ranges_or_replacement_slots() {
+    let mut cache = image_cache::ImageCache::new();
+    for slot in 0..image_cache::ENTRIES {
+        let address = 0x10000 + slot * 0x10000;
+        let identity = (slot + 1) << 32 | 7;
+        cache.insert(slot, identity, address, 4096, 4096, None);
+        assert!(cache.begin_retirement(slot));
+        cache.quarantine_retirement(slot);
+        assert!(!cache.begin_retirement(slot));
+        cache.invalidate(slot);
+        assert!(cache.get(identity, 4096).is_none());
+        assert!(!cache.immutable_range(address, 1));
+        assert!(!cache.entry(slot).unwrap().can_retire());
+    }
+    assert_eq!(cache.retained_bytes(), image_cache::ENTRIES * 4096);
+    assert!(cache.replacement(4096, None, 999 << 32 | 7).is_none());
+    assert!(cache.replacement_mapping(4096, true, 999 << 32 | 7).is_none());
+    assert!(cache.mapping_replacement(4096, true, 999 << 32 | 7).is_none());
+}
+
+#[test]
+fn reusable_uncached_buffers_never_reuse_an_unacknowledged_retired_pointer() {
+    for interpreter in [false, true] {
+        for error in [RequestError::Transport, RequestError::Protocol,
+            RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)] {
+            let mut window = vec![0; 65536];
+            let mut r = fixture(&mut window);
+            BACKEND.with_borrow_mut(|b| b.bytes = elf_bytes(3 * 1024 * 1024 + 17));
+            let first = if interpreter {
+                loader::load_interpreter_elf_image(&mut r, b"/elf", 0).ok().unwrap().address
+            } else { load(&mut r).address };
+            BACKEND.with_borrow_mut(|b| {
+                b.bytes = elf_bytes(4 * 1024 * 1024 + 17);
+                b.release_fault = Some((error, true));
+            });
+            window[..4].copy_from_slice(b"/elf");
+            let failed = if interpreter { loader::load_interpreter_elf_image(&mut r, b"/elf", 0) }
+                else { loader::load_linux_elf_image(&mut r, 0, 4) };
+            assert!(failed.is_err());
+            assert_eq!(if interpreter { (r.interpreter_image_buffer, r.interpreter_image_buffer_size) }
+                else { (r.exec_image_buffer, r.exec_image_buffer_size) }, (0, 0));
+            BACKEND.with_borrow_mut(|b| {
+                b.release_fault = None;
+                b.allocations[0].1 = false;
+                b.allocations[0].0.fill(0x9b);
+            });
+            window[..4].copy_from_slice(b"/elf");
+            let result = if interpreter { loader::load_interpreter_elf_image(&mut r, b"/elf", 0) }
+                else { loader::load_linux_elf_image(&mut r, 0, 4) };
+            assert_ne!(result.ok().unwrap().address, first);
+            BACKEND.with_borrow(|b| {
+                assert_eq!(b.release_attempts.iter().filter(|(address, _)| *address == first).count(), 1);
+                assert!(!b.allocations[0].1);
+                assert!(b.allocations[0].0.iter().all(|byte| *byte == 0x9b));
+            });
+        }
+    }
 }
 pub fn request_process_mapping_protect(
     pid: Word,
@@ -186,8 +284,10 @@ pub fn request_mapping_release(address: Word, size: Word) -> Result<(), RequestE
         let mut b = b.borrow_mut();
         b.release_attempts.push((address, size));
         if b.fail_release || b.fail_release_after.is_some_and(|count| b.release_attempts.len() > count) {
-            return Err(RequestError::Transport);
+            return Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION));
         }
+        let fault = b.release_fault;
+        if let Some((error, false)) = fault { return Err(error); }
         let address=b.source_addresses.iter().find(|&&(opaque,_)|opaque==address)
             .map_or(address,|&(_,actual)|actual);
         let (buffer, released) = b
@@ -198,6 +298,7 @@ pub fn request_mapping_release(address: Word, size: Word) -> Result<(), RequestE
         assert!(!*released);
         assert_eq!(buffer.len(), size);
         *released = true;
+        if let Some((error, true)) = fault { return Err(error); }
         Ok(())
     })
 }
@@ -787,7 +888,8 @@ fn mapping_fill_acknowledges_all_cold_owners_and_reuses_the_sealed_large_snapsho
     assert_eq!(unsafe { core::slice::from_raw_parts(source as *const u8, size) }, elf_bytes(size));
     BACKEND.with_borrow(|b| {
         assert_eq!(b.release_attempts, owners[..4]);
-        assert_eq!((b.reads, b.reclaimable_creates, b.source_creates), (1, owners.len() + 1, 1));
+        assert_eq!((b.reads, b.reclaimable_creates, b.source_creates),
+            (1, owners.len() + 1, usize::from(image_cache::UNMAPPED_SOURCES)));
         assert!(b.peak_live_bytes <= image_cache::MAX_RETAINED_BYTES);
     });
     assert_eq!(loader::readonly_file_mapping_source(&mut runtime, 7, identity, size, 4096, 65536)

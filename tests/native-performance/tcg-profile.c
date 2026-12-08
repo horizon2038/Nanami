@@ -43,6 +43,9 @@ struct profile {
     atomic_bool stopping;
 };
 static struct profile profile;
+#ifdef NANAMI_TCG_CALLSITE
+#include "tcg-callsite.h"
+#endif
 int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 static guint key_hash(gconstpointer data) {
@@ -89,6 +92,9 @@ static uint64_t delta(uint64_t current, uint64_t baseline) {
 }
 static void translate(struct qemu_plugin_tb *tb, void *unused) {
     (void)unused;
+#ifdef NANAMI_TCG_CALLSITE
+    callsite_translate(tb);
+#endif
     size_t count = qemu_plugin_tb_n_insns(tb);
     if (count == 0) {
         return;
@@ -159,6 +165,9 @@ static bool begin_phase(void) {
         profile.blocks[i].baseline = sum_counter(profile.blocks[i].slot);
     }
     profile.phase = ACTIVE;
+#ifdef NANAMI_TCG_CALLSITE
+    callsite_begin();
+#endif
     return !profile.invalid;
 }
 static bool export_phase(bool complete) {
@@ -210,6 +219,9 @@ static bool export_phase(bool complete) {
         fputc('\n', profile.output);
     }
     fprintf(profile.output, "# end rows=%zu populated=%zu\n", rows, populated);
+#ifdef NANAMI_TCG_CALLSITE
+    callsite_export();
+#endif
     if (fflush(profile.output) != 0 || ferror(profile.output)) {
         profile.io_error = true;
     }
@@ -284,6 +296,9 @@ static void finish(void *unused) {
         fputs("# tcg-profile-v1 complete=0 phase=not-started\n", profile.output);
     }
     g_mutex_unlock(&profile.mutex);
+#ifdef NANAMI_TCG_CALLSITE
+    callsite_finish();
+#endif
     fclose(profile.output);
     if (profile.listener >= 0) {
         close(profile.listener);
@@ -379,6 +394,9 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
     profile.scores = qemu_plugin_scoreboard_new((profile.capacity + 2) * sizeof(uint64_t));
     g_mutex_init(&profile.mutex);
     profile.worker = g_thread_new("tcg-profile-control", control_worker, NULL);
+#ifdef NANAMI_TCG_CALLSITE
+    qemu_plugin_register_vcpu_init_cb(id, callsite_init, NULL);
+#endif
     qemu_plugin_register_vcpu_tb_trans_cb(id, translate, NULL);
     qemu_plugin_register_atexit_cb(id, finish, NULL);
     return 0;

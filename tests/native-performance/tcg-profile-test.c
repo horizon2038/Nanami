@@ -10,8 +10,8 @@ struct qemu_plugin_scoreboard {
     unsigned char *cpu[4];
 };
 struct qemu_plugin_insn {
-    uint64_t physical;
-    unsigned char bytes[3];
+    uint64_t physical, virtual_address;
+    unsigned char bytes[4];
 };
 struct qemu_plugin_tb {
     uint64_t pc;
@@ -83,6 +83,7 @@ static struct qemu_plugin_tb block(uint64_t pc, uint64_t physical, unsigned char
     tb.count = 2;
     for (size_t i = 0; i < tb.count; ++i) {
         tb.insns[i].physical = physical + i;
+        tb.insns[i].virtual_address = pc + i;
         tb.insns[i].bytes[0] = byte;
         tb.insns[i].bytes[1] = (unsigned char)i;
     }

@@ -1720,6 +1720,11 @@ fn pipe_direction_notifications_filter_interests_and_general_close_still_wakes()
     }
 }
 
+fn stable_unix_filter_enabled() -> bool {
+    option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0")
+        && option_env!("NANAMI_UNIX_ENDPOINT_WAKE") != Some("0")
+}
+
 #[test]
 fn unix_endpoint_notifications_reduce_32_waiter_scans_to_one_in_both_directions() {
     for (events, source) in [(LINUX_POLLIN, READY_UNIX_READ), (LINUX_POLLOUT, READY_UNIX_WRITE)] {
@@ -1745,7 +1750,8 @@ fn unix_endpoint_notifications_reduce_32_waiter_scans_to_one_in_both_directions(
         else { r.unix_wake_targets.note_write(Some(17)); }
         r.readiness_changes = source;
         handle_readiness_changes(&mut r);
-        assert_eq!(r.unix_queries.get(), 1);
+        let scans = if option_env!("NANAMI_UNIX_ENDPOINT_WAKE") == Some("0") { 32 } else { 1 };
+        assert_eq!(r.unix_queries.get(), scans);
         assert!(r.managed.iter().all(|p| p.readiness_wait.is_some()));
         assert_eq!(r.readiness_changes, 0);
         assert!(!r.unix_wake_targets.qualified(source));
@@ -1754,7 +1760,7 @@ fn unix_endpoint_notifications_reduce_32_waiter_scans_to_one_in_both_directions(
         r.readiness_changes = source;
         handle_readiness_changes(&mut r);
         assert_eq!(r.unix_queries.get(), 32);
-        println!("UNIX-ENDPOINT-WAKE source={source} provider-scans=32->1");
+        println!("UNIX-ENDPOINT-WAKE source={source} provider-scans=32->{scans}");
     }
 }
 
@@ -1802,7 +1808,7 @@ fn unchanged_mixed_waitsets_filter_unrelated_unix_endpoints_in_either_entry_orde
                 if source == READY_UNIX_READ { r.unix_wake_targets.note_read(5); }
                 else { r.unix_wake_targets.note_write(Some(5)); }
                 handle_readiness_changes(&mut r);
-                let skipped = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0");
+                let skipped = stable_unix_filter_enabled();
                 assert_eq!(r.unix_queries.get(), usize::from(!skipped));
                 if skipped { assert_eq!((r.network_queries, r.pumps), (0, pumps)); }
                 assert!(r.managed[0].readiness_wait.is_some());
@@ -1836,7 +1842,7 @@ fn a_changed_description_epoch_rescans_and_a_pending_wait_retains_the_new_proof(
         r.readiness_changes = READY_UNIX_READ;
         r.unix_wake_targets.note_read(5);
         handle_readiness_changes(&mut r);
-        let rescan = changed || option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+        let rescan = changed || !stable_unix_filter_enabled();
         assert_eq!(r.unix_queries.get(), usize::from(rescan));
         assert_eq!(r.managed[0].readiness_wait.unwrap().files_generation, epoch);
     }
@@ -1875,7 +1881,7 @@ fn stable_mixed_32_waiters_query_and_retain_only_the_matching_endpoint() {
     r.readiness_changes = READY_UNIX_READ;
     r.unix_wake_targets.note_read(17);
     handle_readiness_changes(&mut r);
-    let scans = if option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0") { 32 } else { 1 };
+    let scans = if stable_unix_filter_enabled() { 1 } else { 32 };
     assert_eq!(r.unix_queries.get(), scans);
     let wait = r.managed[0].readiness_wait.unwrap();
     let bytes = core::mem::size_of_val(&wait.sources) + core::mem::size_of_val(&wait.deadline)
@@ -2852,7 +2858,7 @@ fn unix_endpoint_hints_filter_epoll_using_current_open_description_interests() {
     // Cached interests follow registered descriptions, not reused FD numbers.
     handle_readiness_changes(&mut r);
     assert_eq!(r.unix_queries.get(),
-        usize::from(option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0")));
+        usize::from(!stable_unix_filter_enabled()));
     assert!(r.managed[0].readiness_wait.is_some());
     r.unix_ready = LINUX_POLLIN;
     r.readiness_changes = READY_UNIX_READ;
@@ -2898,7 +2904,7 @@ fn unrelated_unix_wakes_borrow_waiter_files_without_per_fd_pid_lookups() {
     r.readiness_changes = READY_UNIX_READ;
     r.unix_wake_targets.note_read(3);
     handle_readiness_changes(&mut r);
-    let fallback = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+    let fallback = !stable_unix_filter_enabled();
     assert_eq!(FILE_LOOKUPS.with(|count| count.get()), if fallback { 2 } else { 0 });
     assert_eq!(r.unix_queries.get(), usize::from(fallback));
     assert!(r.managed[0].readiness_wait.is_some());
@@ -2959,6 +2965,131 @@ fn poll_of_epoll_observes_shared_registrations_without_fd_table_mutation() {
 }
 
 #[test]
+fn qualified_unix_notifications_keep_live_order_when_a_provider_parks_another_task() {
+    for later in [false, true] {
+        let mut r = runtime();
+        r.managed[1].pid = 2;
+        if !later { r.managed.swap(0, 1); }
+        let socket = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        r.mouse_ready = false;
+        watch(&mut r, ep, 1, 1, LINUX_POLLIN as u32, 1).unwrap();
+        watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 2).unwrap();
+        FILES_GENERATION.with(|epoch| epoch.set(41));
+        let mut child_output = [fd(socket as i32, LINUX_POLLIN)];
+        let child_context = LinuxSyscallContext { number: SYS_POLL,
+            args: [child_output.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+        let mut child_wait = read_poll_set(&mut r, 2, child_context).unwrap();
+        assert_eq!(readiness::scan_readiness(&mut r, 2, &mut child_wait), Ok(0));
+        let mut output = [0u8; TEST_EVENT_BYTES];
+        let parent_context = epoll_context(ep, &mut output, -1);
+        assert_eq!(sys_poll_action(&mut r, 1, parent_context), EmulationAction::Park);
+        r.install_wait_on_pump = Some((2, child_wait));
+        r.unix_ready_by_id.insert(17, LINUX_POLLIN);
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(17);
+        handle_readiness_changes(&mut r);
+        assert!(r.managed_process(1).unwrap().readiness_wait.is_none());
+        assert_eq!(r.managed_process(2).unwrap().readiness_wait.is_none(), later);
+        if !later {
+            wake_readiness_waiters(&mut r, READY_UNIX_READ);
+            assert!(r.managed_process(2).unwrap().readiness_wait.is_none());
+        }
+        assert_eq!(child_output[0].revents, LINUX_POLLIN);
+    }
+}
+
+#[test]
+fn qualified_unix_wakes_revalidate_shared_state_and_reused_slots_after_empty_passes() {
+    for mutation in 0..5 {
+        let mut r = runtime();
+        let old = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        let added = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: 60, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        watch(&mut r, ep, old, 1, LINUX_POLLIN as u32, 1).unwrap();
+        let descriptor = if mutation == 3 { ep } else { old };
+        let mut output = [fd(descriptor as i32, LINUX_POLLIN)];
+        FILES_GENERATION.with(|epoch| epoch.set(41));
+        assert_eq!(poll(&mut r, &mut output, -1), EmulationAction::Park);
+        // Exercise empty wake routing before changing shared state.
+        for _ in 0..2 {
+            r.readiness_changes = READY_UNIX_READ;
+            r.unix_wake_targets.note_read(60);
+            handle_readiness_changes(&mut r);
+            assert!(r.managed[0].readiness_wait.is_some());
+        }
+        match mutation {
+            0 | 1 => {
+                r.files[old].resource = 60;
+                FILES_GENERATION.with(|epoch| epoch.set(if mutation == 0 { 42 } else { 0 }));
+            }
+            2 => {
+                r.files[old] = LinuxFile::EMPTY;
+                FILES_GENERATION.with(|epoch| epoch.set(42));
+            }
+            3 => { watch(&mut r, ep, added, 1, LINUX_POLLIN as u32, 2).unwrap(); }
+            _ => {
+                // Cancellation leaves the sparse bit set. A new owner of the
+                // same slot must nevertheless replace its old subscriptions.
+                r.managed[0].readiness_wait = None;
+                r.managed[0].pid = 2;
+                output[0].fd = added as i32;
+                let context = LinuxSyscallContext { number: SYS_POLL,
+                    args: [output.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+                assert_eq!(sys_poll_action(&mut r, 2, context), EmulationAction::Park);
+            }
+        }
+        r.unix_ready_by_id.insert(60, LINUX_POLLIN);
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(60);
+        handle_readiness_changes(&mut r);
+        assert!(r.managed[0].readiness_wait.is_none(), "mutation={mutation}");
+        assert_eq!(output[0].revents,
+            if mutation == 2 { LINUX_POLLNVAL } else { LINUX_POLLIN });
+        RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+    }
+}
+
+#[test]
+fn pending_select_error_bits_disable_partial_unix_wake_proofs() {
+    let mut r = runtime();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut reads = 1usize << socket;
+    let mut exceptions = 1usize << 5;
+    let context = LinuxSyscallContext { number: SYS_SELECT,
+        args: [socket + 1, &mut reads as *mut _ as Word, 0,
+            &mut exceptions as *mut _ as Word, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Park);
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(60);
+    handle_readiness_changes(&mut r);
+    r.pipe.readers = 0;
+    wake_readiness_waiters(&mut r, READY_PIPE);
+    let saved = r.managed[0].readiness_wait.as_ref().unwrap();
+    assert!(saved.entries[..saved.count].iter().any(|entry| entry.revents == LINUX_POLLERR));
+    // On a matching notification, a nonempty snapshot must retain the full
+    // provider scan rather than the proved-empty partial-scan shortcut.
+    r.unix_ready_by_id.insert(17, LINUX_POLLIN);
+    FILE_LOOKUPS.with(|count| count.set(0));
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(17);
+    handle_readiness_changes(&mut r);
+    assert_eq!(FILE_LOOKUPS.with(|count| count.get()), 2);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!((reads, exceptions), (1 << socket, 0));
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+}
+
+#[test]
 fn unrestricted_object_mutation_discards_derived_epoll_subscriptions() {
     let mut r = runtime();
     let socket = r.allocate_linux_file(1, LinuxFile {
@@ -3014,7 +3145,7 @@ fn matching_unix_notifications_scan_only_changed_entries_in_all_four_poll_apis()
             if events == LINUX_POLLIN { r.unix_wake_targets.note_read(17); }
             else { r.unix_wake_targets.note_write(Some(17)); }
             handle_readiness_changes(&mut r);
-            let scans = if option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0") { 32 } else { 1 };
+            let scans = if stable_unix_filter_enabled() { 1 } else { 32 };
             assert_eq!(r.unix_queries.get(), scans, "syscall={number} events={events}");
             assert_eq!(FILE_LOOKUPS.with(|count| count.get()), scans);
             assert!(r.managed[0].readiness_wait.is_none());
@@ -3051,7 +3182,7 @@ fn selected_empty_scans_keep_every_independent_provider_subscription() {
         r.readiness_changes = READY_UNIX_READ;
         r.unix_wake_targets.note_read(1);
         handle_readiness_changes(&mut r);
-        let full = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+        let full = !stable_unix_filter_enabled();
         assert_eq!(r.unix_queries.get(), if full { 2 } else { 1 });
         assert_eq!(r.network_queries, usize::from(full));
         assert_eq!(r.pumps, pumps + usize::from(full));
@@ -3208,7 +3339,7 @@ fn sixteen_parked_epolls_skip_unrelated_unix_scans_and_query_only_matching_watch
         assert_eq!(sys_poll_action(&mut r, index + 1, epoll_context(ep, output, -1)),
             EmulationAction::Park);
     }
-    let fallback = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+    let fallback = !stable_unix_filter_enabled();
     for (endpoint, matching) in [(61, false), (7, true)] {
         r.unix_queries.set(0);
         epoll::take_watch_queries();

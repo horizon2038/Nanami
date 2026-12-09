@@ -322,6 +322,12 @@ fn versioned_read_checks_identity_size_and_delegate_before_publishing_bytes() {
     runtime.snapshot_bytes = Some((0..24).collect());
     let file = runtime.handles[0];
     let identity = file_io::versioned_file_identity(&mut runtime, file);
+    // Other readers must not invalidate an unchanged open file's versioned
+    // content grant merely by exceeding the former 256-entry token table.
+    for inode in 20_000..24_096 {
+        assert_ne!(runtime.file_versions.get(inode), 0);
+    }
+    assert_eq!(file_io::versioned_file_identity(&mut runtime, file), identity);
     let req = ServiceRequest { code: vfs::VFS_REQUEST_READ_VERSIONED, arg1: identity, ..request(1, 2, 24) };
     assert_eq!(file_io::handle_read_versioned(ServiceRequest {identifier: 11, ..req}, &mut runtime),
         (OS_RESPONSE_INVALID_ARGUMENT, 0, 0));

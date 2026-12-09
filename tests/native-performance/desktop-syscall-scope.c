@@ -5,6 +5,7 @@
 static int equal(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int saved, opened, closed, synced, controls, failure, error;
 static unsigned long written;
+static unsigned long clock_kind = 1;
 static int report(int fd, const char *prefix, const char *label) {
     assert(fd == 9 && equal(prefix, "APP-SCOPE-SAVED ") && equal(label, "files"));
     ++saved;
@@ -36,7 +37,7 @@ int prctl(int option, ...) {
     assert(size == sizeof(app_scope_packet));
     memset(p, 0, size);
     p[0] = 0x00315043534e414eUL; p[1] = 1; p[2] = app_scope_mode;
-    p[3] = 10; p[4] = 20; p[5] = 1; p[6] = 513; p[7] = 1;
+    p[3] = 10; p[4] = 20; p[5] = 1; p[6] = 513; p[7] = clock_kind;
     if (failure == 2) { p[5] = 0; }
     va_end(args);
     return failure == 3 ? -1 : (int)size;
@@ -74,6 +75,15 @@ int main(void) {
         assert(saved == 1 && opened == 1 && closed == 1 && synced == 2);
         assert(written == sizeof(app_scope_packet) && controls == 3);
     }
+    clock_kind = 2;
+    reset(0);
+    assert(app_scope_start("time") && app_scope_stop() && app_scope_save(9, "files"));
+    assert(saved == 1);
+    clock_kind = 3;
+    reset(0);
+    assert(app_scope_start("time") && app_scope_stop());
+    assert(!app_scope_save(9, "files") && saved == 0 && opened == 0);
+    clock_kind = 1;
     reset(0);
     assert(!app_scope_start("invalid"));
     assert(app_scope_start("off") && app_scope_stop() && app_scope_save(9, "files"));

@@ -38,7 +38,8 @@ static int app_scope_save(int output, const char *label) {
             || app_scope_packet[0] != 0x00315043534e414eUL
             || app_scope_packet[1] != 1 || app_scope_packet[2] != (unsigned long)app_scope_mode
             || app_scope_packet[4] < app_scope_packet[3]
-            || app_scope_packet[5] != 1 || app_scope_packet[6] != 513 || app_scope_packet[7] != 1) {
+            || app_scope_packet[5] != 1 || app_scope_packet[6] != 513
+            || (app_scope_packet[7] != 1 && app_scope_packet[7] != 2)) {
             return 0;
         }
         int fd = open("/tmp/app-syscall-scope.bin", 1 | 64 | 512, 0600);

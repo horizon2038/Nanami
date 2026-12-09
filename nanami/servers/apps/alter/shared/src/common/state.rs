@@ -627,7 +627,7 @@ impl Runtime {
             read_window: page_window::ReadWindow::new(),
             random: super::random::Generator::new(),
             #[cfg(feature = "syscall-scope")]
-            syscall_scope: super::scope_controller::Controller::new(),
+            syscall_scope: super::scope_controller::Controller::monotonic(),
             #[cfg(feature = "wait-shape")]
             wait_shape: super::wait_shape::Trace::new(),
             write_window: page_window::WriteWindow::new(),

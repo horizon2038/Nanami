@@ -13,14 +13,29 @@ pub(crate) struct Controller {
     // Never remove/recreate a ledger: its epoch must survive stop/cancel.
     ledger: Vec<Ledger>,
     completed: Option<(usize, Summary)>,
+    clock: u64,
 }
 
 pub(crate) const REPORT_MAGIC: u64 = 0x0031_5043_534e_414e;
 pub(crate) const REPORT_BYTES: usize = 64 + (SYSCALLS + 1) * 16;
+pub(crate) const MONOTONIC_NANOSECONDS: u64 = 2;
+
+/// Normalize a timer-service sample, never an uncalibrated CPU counter.
+/// Failure invalidates timed records rather than inventing a rate or clamp.
+pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
+    if rate == 0 { return None; }
+    u64::try_from((ticks as u128 * 1_000_000_000) / rate as u128).ok()
+}
 
 impl Controller {
     pub(crate) const fn new() -> Self {
-        Self { ledger: Vec::new(), completed: None }
+        Self { ledger: Vec::new(), completed: None, clock: 1 }
+    }
+
+    /// Every supplied timestamp must come from the monotonic timer service,
+    /// normalized by its advertised nonzero rate using nanoseconds().
+    pub(crate) const fn monotonic() -> Self {
+        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS }
     }
 
     pub(crate) fn command(
@@ -85,7 +100,7 @@ impl Controller {
         let mode = if summary.mode == Mode::Count { 0 } else { 1 };
         for value in [REPORT_MAGIC, summary.epoch, mode, summary.start, summary.end,
                       u64::from(summary.valid), (SYSCALLS + 1) as u64,
-                      1 /* local counter identity/rate NOT verified */] {
+                      self.clock /* 1: unverified local ticks; 2: monotonic nanoseconds */] {
             packet.extend_from_slice(&value.to_le_bytes());
         }
         let rows = self.totals().ok_or(Error::Inactive)?;

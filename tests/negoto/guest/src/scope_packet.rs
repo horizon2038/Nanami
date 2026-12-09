@@ -4,7 +4,8 @@ pub fn validate(packet: &[u8], mode: u64) {
     assert_eq!(packet.len(), 8272);
     let word = |index: usize| u64::from_le_bytes(packet[index * 8..index * 8 + 8].try_into().unwrap());
     assert_eq!(word(0), 0x0031_5043_534e_414e);
-    assert_eq!((word(1), word(2), word(5), word(6), word(7)), (mode + 1, mode, 1, 513, 1));
+    assert_eq!((word(1), word(2), word(5), word(6)), (mode + 1, mode, 1, 513));
+    assert!(matches!(word(7), 1 | 2)); // Legacy local ticks or timer-service nanoseconds.
     assert!(word(4) >= word(3));
     for number in 0..513 {
         let expected = match number {

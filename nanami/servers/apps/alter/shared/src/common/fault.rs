@@ -112,15 +112,22 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     let before = syscall_profile::stamp();
     #[cfg(feature = "syscall-scope")]
     let scoped_before = if process.personality == crate::state::OsPersonality::Linux {
-        runtime.syscall_scope.sample(nanami_runtime::diagnostics::local_stamp)
+        let provider = runtime.timer_port;
+        let reader = &mut runtime.clock_reader;
+        runtime.syscall_scope.sample(|| reader.sample(provider).ok().and_then(|(ticks, rate)|
+            super::scope_controller::nanoseconds(ticks as u64, rate as u64)))
     } else {
         None
     };
     let action = personality::dispatch_syscall(process.personality, runtime, pid, context);
     #[cfg(feature = "syscall-scope")]
-    let _ = runtime.syscall_scope.record(
-        scoped_before, context.number, nanami_runtime::diagnostics::local_stamp,
-    );
+    {
+        let provider = runtime.timer_port;
+        let reader = &mut runtime.clock_reader;
+        let _ = runtime.syscall_scope.record(scoped_before, context.number,
+            || reader.sample(provider).ok().and_then(|(ticks, rate)|
+                super::scope_controller::nanoseconds(ticks as u64, rate as u64)));
+    }
     syscall_profile::record(
         pid,
         context.number,

@@ -28,8 +28,13 @@ fn fixture_packet(mode: u64) -> Vec<u8> {
 fn native_fixture_decoder_rejects_corrupt_or_unverified_protocol_fields() {
     scope_packet::validate(&fixture_packet(0), 0);
     scope_packet::validate(&fixture_packet(1), 1);
+    for mode in [0, 1] {
+        let mut packet = fixture_packet(mode);
+        packet[56..64].copy_from_slice(&2u64.to_le_bytes());
+        scope_packet::validate(&packet, mode);
+    }
     for (mode, word, value) in [(0, 0, 0), (0, 1, 9), (0, 2, 1), (0, 4, 0),
-                              (0, 5, 0), (0, 6, 512), (0, 7, 0),
+                              (0, 5, 0), (0, 6, 512), (0, 7, 0), (0, 7, 3),
                               (0, 8 + 39 * 2, 8), (0, 9 + 39 * 2, 1),
                               (1, 9 + 39 * 2, 0), (1, 9 + 39 * 2, 1000)] {
         let mut packet = fixture_packet(mode);
@@ -37,6 +42,24 @@ fn native_fixture_decoder_rejects_corrupt_or_unverified_protocol_fields() {
         assert!(std::panic::catch_unwind(|| scope_packet::validate(&packet, mode)).is_err());
     }
     assert!(std::panic::catch_unwind(|| scope_packet::validate(&[0; 16], 0)).is_err());
+}
+
+#[test]
+fn timer_samples_normalize_checked_full_width_ticks_and_identify_nanosecond_reports() {
+    assert_eq!(controller::nanoseconds(0, 0), None);
+    assert_eq!(controller::nanoseconds(0, 1), Some(0));
+    assert_eq!(controller::nanoseconds(17, 1_000_000_000), Some(17));
+    assert_eq!(controller::nanoseconds(25_000_000, 10_000_000), Some(2_500_000_000));
+    assert_eq!(controller::nanoseconds(u64::MAX, u64::MAX), Some(1_000_000_000));
+    assert_eq!(controller::nanoseconds(u64::MAX, 1), None);
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let sample = observer.sample(|| Some(12));
+    observer.record(sample, 9, || Some(17)).unwrap();
+    observer.command(42, b"nscope.stop", || Some(20)).unwrap();
+    let packet = observer.report(42).unwrap();
+    assert_eq!(u64::from_le_bytes(packet[56..64].try_into().unwrap()), controller::MONOTONIC_NANOSECONDS);
+    assert_eq!(observer.totals().unwrap()[9], Total { calls: 1, ticks: 5 });
 }
 
 #[test]

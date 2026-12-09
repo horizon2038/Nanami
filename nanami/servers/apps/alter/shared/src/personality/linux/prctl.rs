@@ -63,8 +63,11 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
             runtime.managed_process_mut(pid).ok_or(ESRCH)?.comm = name;
             #[cfg(feature = "syscall-scope")]
             {
+                let provider = runtime.timer_port;
+                let reader = &mut runtime.clock_reader;
                 let _command = runtime.syscall_scope.command(
-                    pid, &name, nanami_runtime::diagnostics::local_stamp,
+                    pid, &name, || reader.sample(provider).ok().and_then(|(ticks, rate)|
+                        crate::common::scope_controller::nanoseconds(ticks as u64, rate as u64)),
                 ).map_err(|_| EINVAL)?;
                 #[cfg(not(test))]
                 match _command {

@@ -127,6 +127,41 @@ static int copy_lease_trial(void) {
         || call(11, peer, 3 * PAGE, 0) != 0 || call(11, buffers, 2 * PAGE, 0) != 0) { return 0; }
     return 1;
 }
+static int fault_lease_trial(void) {
+    long fd = call(319, (word)"fault-copy-regression", 2, 0);
+    long buffers = linux_call(9, 0, 2 * PAGE, 3, 0x22, -1, 0);
+    if (fd < 0 || buffers < 0 || call(77, fd, PAGE, 0) != 0) { return 0; }
+    volatile unsigned char *input = (volatile unsigned char *)buffers;
+    volatile unsigned char *output = input + PAGE;
+    /* Less than a huge leaf, but large enough for shared-zero COW backing. */
+    const word pages = 257;
+    for (word round = 0; round < 4; ++round) {
+        long area = linux_call(9, 0, pages * PAGE, 3, 0x22, -1, 0);
+        if (area < 0) { return 0; }
+        volatile unsigned char *cow = (volatile unsigned char *)area;
+        for (word page = 0; page < pages; ++page) {
+            for (word i = 0; i < 64; ++i) { input[i] = (page + round + i) % 251; }
+            if (linux_call(18, fd, buffers, 64, 0, 0, 0) != 64
+                || call(228, 1, buffers + PAGE + 128, 0) != 0) { return 0; }
+            if (cow[page * PAGE] != 0) { return 0; }
+            cow[page * PAGE] = 1 + (page + round) % 251;
+            if (linux_call(17, fd, buffers + PAGE, 64, 0, 0, 0) != 64
+                || call(228, 1, buffers + PAGE + 128, 0) != 0) { return 0; }
+            for (word i = 0; i < 64; ++i) {
+                if (output[i] != input[i]) { return 0; }
+            }
+        }
+        for (word page = 0; page < pages; ++page) {
+            if (cow[page * PAGE] != 1 + (page + round) % 251) { return 0; }
+            for (word i = 1; i < PAGE; ++i) {
+                if (cow[page * PAGE + i] != 0) { return 0; }
+            }
+        }
+        if (call(11, area, pages * PAGE, 0) != 0) { return 0; }
+    }
+    if (call(3, fd, 0, 0) != 0 || call(11, buffers, 2 * PAGE, 0) != 0) { return 0; }
+    return 1;
+}
 int test_main(void) {
     const word sizes[] = {17, 17 * PAGE + 17, 4 * 1024 * 1024 + 17};
     for (word i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
@@ -134,6 +169,8 @@ int test_main(void) {
     }
     if (!reuse_trial()) { TEXT("MEMFD-PAGE-REUSE-FAIL\n"); return 1; }
     if (!copy_lease_trial()) { TEXT("MEMFD-UNMAP-COPY-FAIL\n"); return 1; }
+    if (!fault_lease_trial()) { TEXT("COW-FAULT-COPY-FAIL\n"); return 1; }
+    TEXT("COW-FAULT-COPY-PASS\n");
     TEXT("MEMFD-UNMAP-COPY-PASS\n");
     TEXT("MEMFD-PAGE-REUSE-PASS\n");
     TEXT("MEMFD-PAGE-SPANS-PASS\n");

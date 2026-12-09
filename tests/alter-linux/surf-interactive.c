@@ -99,6 +99,8 @@ static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
     return result;
 }
 
+static int move_pointer(AppDisplay *display, int x, int y);
+
 static int await_stage(AppDisplay *display, const char *title, unsigned long rgb,
     const char *stage, unsigned long begin) {
     unsigned long deadline = stamp() + 90000000000UL;
@@ -106,6 +108,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
     char last_title[256] = {0};
     unsigned long previous_titles = title_queries, previous_pixels = pixel_queries;
     int refresh = 1, match = 0;
+    int clear_navigation_hover = equal(stage, "navigation");
     while (stamp() < deadline) {
         while (XPending(display) != 0) {
             union app_event event;
@@ -131,6 +134,15 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
                 XFree(actual);
             }
             refresh = 0;
+        }
+        if (!match && clear_navigation_hover && painted(display, rgb, 0)) {
+            // Surf's hovered URI hides WM_NAME even after a successful load.
+            // Move only after destination pixels prove the click completed.
+            if (!move_pointer(display, 550, 240)) { return 0; }
+            XFlush(display);
+            clear_navigation_hover = 0;
+            refresh = 1;
+            continue;
         }
         if (match && painted(display, rgb, 0)) {
             unsigned long painted_at = stamp();
@@ -267,8 +279,9 @@ int main(int argc, char **argv) {
         if (passed) { passed = await_stage(display, "Nanami-Top", 0x1256a1, "top", begin); }
     }
     if (passed) {
-        /* Surf shows the hovered link URI instead of the document title. */
-        begin = stamp(); passed = click(display, 320, 165) && move_pointer(display, 550, 240); XSync(display, 0);
+        /* Do not race GTK/WebKit's asynchronous click with a pointer leave.
+         * await_stage clears hover only after the destination has painted. */
+        begin = stamp(); passed = click(display, 320, 165); XSync(display, 0);
         if (passed) { passed = await_stage(display, "Nanami-Navigation", 0x6d46a5, "navigation", begin); }
     }
     /* The owned VM controller captures the still-live browser on failure too,

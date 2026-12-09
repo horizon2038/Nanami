@@ -5,8 +5,9 @@ pub const PLATFORM: &[u8] = b"x86_64";
 pub const PLATFORM_NUL: &[u8] = b"x86_64\0";
 pub const UNAME_MACHINE: &[u8] = b"x86_64";
 pub const PROC_VERSION: &[u8] = b"Linux version 6.1.0-alter (Nanami/A9N) x86_64\n";
-pub const CPU_INFO: &[u8] =
-    b"processor\t: 0\nvendor_id\t: A9N Project\nmodel name\t: Alter virtual x86_64 processor\n";
+#[path = "x86_cpu_info.rs"]
+mod cpu_info;
+pub use cpu_info::write as write_cpu_info;
 pub const STAT_SIZE: usize = 144;
 
 pub const fn clone_child_tid(args: [Word; 6]) -> Word {

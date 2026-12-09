@@ -1,5 +1,8 @@
 # Alter/Linux dynamic-loader regression
 
+[CPU feature reporting](../native-performance/linux-cpu-info.md) records
+`cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
+
 [Pipe request/reply bursts](../native-performance/pipe-capacity.md) records
 `pipe-duplex-burst.c`: forked two-pipe traffic, payload integrity and wait/reap,
 including the previously deadlocked GStreamer-sized exchange.

@@ -97,6 +97,7 @@ pub(super) fn sys_virtual_read(
     if file.resource >> 32 != 0 && node != VirtualNode::ProcSelfExe
         || node == VirtualNode::ProcUptime
         || node == VirtualNode::ProcSystemStat
+        || node == VirtualNode::ProcCpuInfo
     {
         let amount = if let Some(result) = super::procfs::try_read_current_shm(
             runtime, pid, file.resource, file.offset, len,

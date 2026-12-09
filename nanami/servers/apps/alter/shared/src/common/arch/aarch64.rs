@@ -5,8 +5,12 @@ pub const PLATFORM: &[u8] = b"aarch64";
 pub const PLATFORM_NUL: &[u8] = b"aarch64\0";
 pub const UNAME_MACHINE: &[u8] = b"aarch64";
 pub const PROC_VERSION: &[u8] = b"Linux version 6.1.0-alter (Nanami/A9N) aarch64\n";
-pub const CPU_INFO: &[u8] =
-    b"processor\t: 0\nmodel name\t: Alter virtual AArch64 processor\nFeatures\t: fp asimd\n";
+pub fn write_cpu_info(out: &mut impl core::fmt::Write, cores: usize) -> core::fmt::Result {
+    for cpu in 0..cores {
+        writeln!(out, "processor\t: {cpu}\nmodel name\t: Alter virtual AArch64 processor\nFeatures\t: fp asimd\n")?;
+    }
+    Ok(())
+}
 pub const STAT_SIZE: usize = 128;
 
 pub const fn clone_child_tid(args: [Word; 6]) -> Word {

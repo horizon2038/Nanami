@@ -1,6 +1,6 @@
 use nanami_runtime::Word;
 
-use crate::arch::{CPU_INFO, PROC_VERSION};
+use crate::arch::PROC_VERSION;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -437,7 +437,6 @@ pub fn directory_entry(
 pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
     match node {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
-        VirtualNode::ProcCpuInfo => Some(CPU_INFO),
         VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
         VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n"),
         VirtualNode::SysDrmDev => Some(b"226:0\n"),

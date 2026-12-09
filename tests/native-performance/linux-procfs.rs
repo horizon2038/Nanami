@@ -20,10 +20,12 @@ const ALTER_LAUNCH_MAX_ARGS: usize = 64;
 const LINUX_EXEC_STRING_MAX: usize = 4096;
 const LINUX_SIGCHLD: usize = 17;
 const LINUX_FD_MAX: usize = 64;
-mod arch {
-    pub const PROC_VERSION: &[u8] = b"test";
-    pub const CPU_INFO: &[u8] = b"test";
-}
+#[path = "../../nanami/servers/apps/alter/shared/src/common/arch.rs"]
+mod arch;
+// Exercise x86 feature decoding on ARM hosts too, without executing x86 code.
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/arch/x86_cpu_info.rs"]
+mod x86_cpu_info;
 mod posix {
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
@@ -33,6 +35,43 @@ mod virtual_fs;
 use virtual_fs::VirtualNode;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/procfs.rs"]
 mod procfs;
+
+#[test]
+fn cpuinfo_streams_all_native_cpus_with_short_reads_eof_and_seek_offsets() {
+    let mut runtime = Runtime::new();
+    let value = virtual_fs::lookup(b"/proc/cpuinfo", false).unwrap().id();
+    assert!(virtual_fs::static_file(VirtualNode::ProcCpuInfo).is_none());
+    let mut full = vec![0; 16384];
+    let len = procfs::read(&mut runtime, 9, value, 0, &mut full).unwrap();
+    full.truncate(len);
+    let text = core::str::from_utf8(&full).unwrap();
+    for cpu in 0..4 {
+        assert!(text.contains(&format!("processor\t: {cpu}\n")));
+    }
+    assert!(!text.contains("processor\t: 4\n"));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let supported = core::arch::x86_64::__cpuid(1).ecx & 1 != 0;
+        for line in text.lines().filter(|line| line.starts_with("flags")) {
+            assert_eq!(line.split_whitespace().any(|flag| flag == "pni"), supported);
+        }
+        assert_eq!(text.lines().filter(|line| line.starts_with("flags")).count(), 4);
+    }
+    for size in [1, 7, 63, 512, 4096] {
+        let mut actual = Vec::new();
+        let mut chunk = vec![0; size];
+        loop {
+            let count = procfs::read(&mut runtime, 9, value, actual.len(), &mut chunk).unwrap();
+            if count == 0 { break; }
+            actual.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(actual, full);
+    }
+    for offset in [len, len + 1, usize::MAX] {
+        assert_eq!(procfs::read(&mut runtime, 9, value, offset, &mut [0; 8]), Ok(0));
+    }
+    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut []), Ok(0));
+}
 
 #[test]
 fn system_stat_lists_native_cpus_without_fabricating_cpu_time_and_is_enumerated() {

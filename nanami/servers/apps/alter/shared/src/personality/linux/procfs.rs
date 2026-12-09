@@ -288,6 +288,12 @@ pub(super) fn read(
     validate(runtime, caller, value)?;
     let node = node(value).ok_or(EBADF)?;
     let subject = value >> 32;
+    if node == VirtualNode::ProcCpuInfo {
+        let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        crate::arch::write_cpu_info(&mut text, cores).map_err(|_| EIO)?;
+        return Ok(text.used);
+    }
     if node == VirtualNode::ProcMaps {
         let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
         return maps(runtime, process, offset, out);

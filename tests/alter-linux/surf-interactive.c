@@ -29,7 +29,7 @@ static int (*fake_key)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_button)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_motion)(AppDisplay *, int, int, int, unsigned long);
 static unsigned long title_queries, pixel_queries, discovery_visits;
-static int host_pixels;
+static int host_pixels, native_only_pixels;
 
 static WindowId find_surf(AppDisplay *display, WindowId window, unsigned int depth) {
     ++discovery_visits;
@@ -107,7 +107,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
     struct app_pollfd socket = {XConnectionNumber(display), 1, 0};
     char last_title[256] = {0};
     unsigned long previous_titles = title_queries, previous_pixels = pixel_queries;
-    int refresh = 1, match = 0;
+    int refresh = 1, match = 0, native_confirmed = 0;
     int clear_navigation_hover = equal(stage, "navigation");
     while (stamp() < deadline) {
         while (XPending(display) != 0) {
@@ -135,7 +135,18 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             }
             refresh = 0;
         }
-        if (!match && clear_navigation_hover && painted(display, rgb, 0)) {
+        // A diagnostic-only mode removes XGetImage polling while retaining the
+        // independent full native marker gate and exact page-title check.
+        // Navigation can hide the title behind the hovered URI: confirm the
+        // destination on the native display BEFORE clearing that hover.
+        if (native_only_pixels && !native_confirmed && (match || clear_navigation_hover)) {
+            if (!surf_host_pixel_ack(stage, rgb)) {
+                printf("SURF-HOST-PIXELS stage=%s status=fail\n", stage);
+                return 0;
+            }
+            native_confirmed = 1;
+        }
+        if (!match && clear_navigation_hover && (native_confirmed || painted(display, rgb, 0))) {
             // Surf's hovered URI hides WM_NAME even after a successful load.
             // Move only after destination pixels prove the click completed.
             if (!move_pointer(display, 550, 240)) { return 0; }
@@ -144,19 +155,29 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             refresh = 1;
             continue;
         }
-        if (match && painted(display, rgb, 0)) {
+        if (match && (native_confirmed || painted(display, rgb, 0))) {
             unsigned long painted_at = stamp();
-            printf("SURF-INTERACTIVE stage=%s x11-pixels=pass elapsed-ns=%lu\n", stage, painted_at - begin);
+            if (native_only_pixels) {
+                printf("SURF-INTERACTIVE stage=%s native-pixels=pass elapsed-ns=%lu\n", stage, painted_at - begin);
+            } else {
+                printf("SURF-INTERACTIVE stage=%s x11-pixels=pass elapsed-ns=%lu\n", stage, painted_at - begin);
+            }
             if (host_pixels) {
-                if (!surf_host_pixel_ack(stage, rgb)) {
+                if (!native_confirmed && !surf_host_pixel_ack(stage, rgb)) {
                     printf("SURF-HOST-PIXELS stage=%s status=fail\n", stage);
                     return 0;
                 }
-                printf("SURF-HOST-PIXELS stage=%s status=pass x11-painted-ns=%lu ack-ns=%lu\n",
-                    stage, painted_at, stamp());
+                if (native_only_pixels) {
+                    printf("SURF-HOST-PIXELS stage=%s status=pass native-confirmed-ns=%lu ack-ns=%lu\n",
+                        stage, painted_at, stamp());
+                } else {
+                    printf("SURF-HOST-PIXELS stage=%s status=pass x11-painted-ns=%lu ack-ns=%lu\n",
+                        stage, painted_at, stamp());
+                }
             }
             printf("SURF-OBSERVATION stage=%s title-queries=%lu pixel-queries=%lu\n", stage,
                 title_queries - previous_titles, pixel_queries - previous_pixels);
+            if (native_only_pixels && pixel_queries != previous_pixels) { return 0; }
             return 1;
         }
         // Xlib may have queued a title event during a synchronous query.
@@ -191,7 +212,8 @@ static int click(AppDisplay *display, int x, int y) {
 
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { return 2; }
-    host_pixels = argc == 3 && equal(argv[2], "--host-pixels");
+    native_only_pixels = argc == 3 && equal(argv[2], "--native-pixels-only");
+    host_pixels = native_only_pixels || (argc == 3 && equal(argv[2], "--host-pixels"));
     if (argc == 3 && !host_pixels) { return 2; }
     void *extension = dlopen("libXtst.so.6", 2);
     if (extension == 0) { printf("SURF-INTERACTIVE-FAIL missing-XTest-library\n"); return 3; }

@@ -27,8 +27,11 @@ extern int XGetClassHint(AppDisplay *, WindowId, struct probe_class *);
 static int (*fake_key)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_button)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_motion)(AppDisplay *, int, int, int, unsigned long);
+static unsigned long title_queries, pixel_queries, discovery_visits;
 
 static WindowId find_surf(AppDisplay *display, WindowId window, unsigned int depth) {
+    ++discovery_visits;
+    watch_window(display, window);
     struct probe_class hint = {0};
     int match = XGetClassHint(display, window, &hint) != 0
         && ((hint.name != 0 && equal(hint.name, "surf"))
@@ -68,6 +71,7 @@ static int channel(unsigned short actual, unsigned int expected) {
 }
 
 static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
+    ++pixel_queries;
     struct app_window_attributes attributes;
     if (XGetWindowAttributes(display, candidate, &attributes) == 0 || attributes.map_state != 2
         || attributes.width < 144 || attributes.height < 144) { return 0; }
@@ -96,32 +100,47 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
     unsigned long deadline = stamp() + 90000000000UL;
     struct app_pollfd socket = {XConnectionNumber(display), 1, 0};
     char last_title[256] = {0};
+    unsigned long previous_titles = title_queries, previous_pixels = pixel_queries;
+    int refresh = 1, match = 0;
     while (stamp() < deadline) {
-        char *actual = 0;
-        int match = 0;
-        if (XFetchName(display, candidate, &actual) != 0 && actual != 0) {
-            /* Stock Surf prepends its security/configuration indicators. Keep
-             * those enabled and require the exact page title at the end. */
-            unsigned long actual_length = length(actual), title_length = length(title);
-            match = actual_length >= title_length
-                && equal(actual + actual_length - title_length, title);
-        }
-        if (actual != 0) {
-            unsigned int i = 0;
-            while (actual[i] != 0 && i < sizeof(last_title) - 1) { last_title[i] = actual[i]; ++i; }
-            last_title[i] = 0;
-        }
-        if (actual != 0) { XFree(actual); }
-        if (match && painted(display, rgb, 0)) {
-            printf("SURF-INTERACTIVE stage=%s x11-pixels=pass elapsed-ns=%lu\n", stage, stamp() - begin);
-            return 1;
-        }
         while (XPending(display) != 0) {
             union app_event event;
             XNextEvent(display, &event);
             if (event.structure.type == 17 && event.structure.window == candidate) { return 0; }
+            if (event.property.type == 28 && event.property.window == candidate
+                && event.property.atom == 39) { refresh = 1; }
         }
-        if (poll(&socket, 1, 20) < 0) { return 0; }
+        if (refresh) {
+            char *actual = 0;
+            match = 0;
+            ++title_queries;
+            if (XFetchName(display, candidate, &actual) != 0 && actual != 0) {
+                /* Stock Surf prepends indicators; require the exact page-title suffix. */
+                unsigned long actual_length = length(actual), title_length = length(title);
+                match = actual_length >= title_length
+                    && equal(actual + actual_length - title_length, title);
+            }
+            if (actual != 0) {
+                unsigned int i = 0;
+                while (actual[i] != 0 && i < sizeof(last_title) - 1) { last_title[i] = actual[i]; ++i; }
+                last_title[i] = 0;
+                XFree(actual);
+            }
+            refresh = 0;
+        }
+        if (match && painted(display, rgb, 0)) {
+            printf("SURF-INTERACTIVE stage=%s x11-pixels=pass elapsed-ns=%lu\n", stage, stamp() - begin);
+            printf("SURF-OBSERVATION stage=%s title-queries=%lu pixel-queries=%lu\n", stage,
+                title_queries - previous_titles, pixel_queries - previous_pixels);
+            return 1;
+        }
+        // Xlib may have queued a title event during a synchronous query.
+        if (XPending(display) != 0) { continue; }
+        // A matching title can precede paint. Only that interval needs pixel
+        // polling; otherwise wait for WM_NAME rather than querying at50Hz.
+        int ready = poll(&socket, 1, match ? 20 : 1000);
+        if (ready < 0) { return 0; }
+        if (ready == 0 && !match) { refresh = 1; }
     }
     printf("SURF-INTERACTIVE-FAIL stage=%s expected-title=%s actual-title=%s\n", stage, title, last_title);
     (void)painted(display, rgb, 1);
@@ -160,6 +179,9 @@ int main(int argc, char **argv) {
         || query(display, &event, &error, &major, &minor) == 0) { return 4; }
     XSetErrorHandler(ignore_destroyed_window);
     observer_root = XDefaultRootWindow(display);
+    // Subscribe before launching, and reject an already-running visible Surf.
+    if (find_surf(display, observer_root, 5) != 0) { return 6; }
+    XSync(display, 0);
     unsigned long begin = stamp();
     int child = fork();
     if (child < 0) { return 5; }
@@ -170,10 +192,34 @@ int main(int argc, char **argv) {
     struct app_pollfd socket = {XConnectionNumber(display), 1, 0};
     unsigned long deadline = begin + 90000000000UL;
     while (candidate == 0 && stamp() < deadline) {
-        candidate = find_surf(display, observer_root, 5);
-        if (candidate == 0) { poll(&socket, 1, 20); }
+        while (candidate == 0 && XPending(display) != 0) {
+            union app_event event;
+            XNextEvent(display, &event);
+            WindowId changed = 0;
+            switch (event.structure.type) {
+                case 16: // CreateNotify.
+                case 19: // MapNotify.
+                case 21: // ReparentNotify.
+                    changed = event.structure.window;
+                    break;
+                case 28: // WM_CLASS can be set after CreateNotify.
+                    if (event.property.atom == 67 || event.property.atom == 39) {
+                        changed = event.property.window;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            if (changed != 0) { candidate = find_surf(display, changed, 1); }
+        }
+        if (candidate != 0) { break; }
+        int ready = poll(&socket, 1, 1000);
+        if (ready < 0) { break; }
+        // Bounded fallback covers subscription/reparent races, not a busy poll.
+        if (ready == 0) { candidate = find_surf(display, observer_root, 5); }
     }
     int passed = candidate != 0;
+    printf("SURF-OBSERVATION discovery-visits=%lu window=%lx\n", discovery_visits, candidate);
     if (passed) {
         XSelectInput(display, candidate, (1L << 17) | (1L << 22));
         passed = await_stage(display, "Nanami-Interactive-Ready", 0x1256a1, "first-paint", begin);

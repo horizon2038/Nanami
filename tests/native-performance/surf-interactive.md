@@ -20,11 +20,21 @@ document title. A focus/title/pixel timeout is a failure, not a skipped gate.
 The browser remains alive for the owned VM controller's independent final
 framebuffer screenshot; that controller terminates and reaps its snapshot VM.
 
+Observation subscribes to root/child creation, mapping, reparenting and
+property changes before launching Surf, and rejects an existing visible Surf
+window. A bounded one-second discovery fallback covers subscription races.
+Stage-title queries follow WM_NAME events (with a one-second fallback), rather
+than unconditional20-ms queries. Only a matching title awaiting its expected
+pixels uses20-ms pixel polling. Pending Xlib events are drained before waiting
+on the connection, including events queued by a synchronous query. Query and
+discovery-visit counts are reported separately from the functional gates.
+
 This is a functional X11-level test, **not** physical keyboard/mouse or
-end-to-end display latency. It polls every 20 ms and makes synchronous Xlib
-queries, so its nanosecond fields are observer elapsed intervals, not an
-unperturbed performance measurement. It does not establish commercial-OS
-parity. Ctrl+Home did not return to the top in the preceding trial and is not
+end-to-end display latency. It still makes synchronous Xlib queries, and has
+fallback/pixel polling, so its nanosecond fields are observer elapsed intervals,
+not an unperturbed performance measurement. Old and new observer intervals
+must not be treated as a product speed comparison. It does not establish
+commercial-OS parity. Ctrl+Home did not return to the top in the preceding trial and is not
 covered by the passing PageUp gate; its failure log is retained.
 
 Strict x86_64 Linux compilation uses the existing LP64 Xlib declarations,
@@ -38,6 +48,16 @@ Its producer exited and was collected; the ordinary session was restored
 with exact readback. The final screenshot remains in `/private/tmp/nsp-nlz2jzz8/`.
 Earlier selection, focus, Ctrl+Home and hovered-title failures remain in
 separate logs rather than being overwritten.
+
+The event-driven refresh is `bootstrap-events-interactive.log` under the same
+owned directory. Strict Linux compilation passes with`-Wall -Wextra -Werror`.
+All seven gates pass on the ordinary bootstrap-hash Alpha, unchanged Alter and
+unchanged Kernel. The run reports289 discovery visits and54 stage-title queries,
+with20 pixel checks across the seven stages. No speed ratio is inferred from
+these counts. Its producer completed and was collected, the original ordinary
+session was restored exactly, and the independent final framebuffer in
+`/private/tmp/nsp-lipt9s0q/clang-finished.png` shows the purple navigation marker
+and stock Surf title. The browser's configuration/security indicators stay on.
 
 The refreshed, separate normal full-phase execution profile is
 `current-normal-fullphase.tsv.gz` in the same owned directory. Its producer

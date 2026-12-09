@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nanami-Interactive-Loading</title>
+<style>
+html,body { margin:0; font:16px sans-serif; }
+body { min-height:3000px; background:repeating-linear-gradient(#edf3f8 0px,#edf3f8 500px,#d0dce8 500px,#d0dce8 1000px); }
+#marker { position:fixed; left:16px; top:16px; width:128px; height:128px; background:#1256a1; }
+#text { position:absolute; left:200px; top:32px; width:240px; height:32px; }
+#button { position:absolute; left:200px; top:90px; width:240px; height:40px; }
+#next { position:absolute; left:200px; top:150px; width:240px; height:32px; }
+#instructions { position:absolute; left:16px; top:200px; }
+</style>
+<div id="marker"></div>
+<input id="text" aria-label="Input test" autocomplete="off">
+<button id="button">Change the painted marker</button>
+<a id="next" href="/page2">Navigate to another page</a>
+<p id="instructions">Scroll this real browser page, then return to the top.</p>
+<script>
+'use strict';
+const marker = document.getElementById('marker');
+let scrolled = false;
+function mark(title, color, event) {
+    marker.style.backgroundColor = color;
+    document.title = title;
+    requestAnimationFrame(() => fetch('/interactive-event?event=' + encodeURIComponent(event)));
+}
+document.getElementById('text').addEventListener('input', event => {
+    mark('Nanami-Input-' + event.target.value, '#3a9c57', 'input:' + event.target.value);
+});
+document.getElementById('text').addEventListener('focus', () => {
+    mark('Nanami-Focus', '#237ca3', 'focus');
+});
+document.getElementById('button').addEventListener('click', () => {
+    mark('Nanami-Click', '#b53f6a', 'click');
+});
+addEventListener('scroll', () => {
+    if (scrollY > 128) {
+        scrolled = true;
+        mark('Nanami-Scroll', '#be8c19', 'scroll:' + scrollY);
+    } else if (scrolled && scrollY === 0) {
+        mark('Nanami-Top', '#1256a1', 'top');
+    }
+});
+if (location.pathname === '/page2') {
+    mark('Nanami-Navigation', '#6d46a5', 'navigation');
+} else {
+    mark('Nanami-Interactive-Ready', '#1256a1', 'ready:dpr=' + devicePixelRatio);
+}
+</script>

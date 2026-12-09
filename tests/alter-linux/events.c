@@ -106,6 +106,83 @@ static int unix_edges(void)
     return 0;
 }
 
+/* A parked multi-watch LT epoll must wake for the changed socket, keep cursor
+ * fairness with maxevents=1, and observe shared registrations after fork. */
+static int unix_levels(void)
+{
+    int pairs[8][2];
+    unsigned char event[12] = {0}, output[12] = {0};
+    long ep = sc(291, 0, 0, 0);
+    long counter = sc(290, 1, 0, 0);
+    if (ep < 0 || counter < 0) { return 60; }
+    for (int i = 0; i < 8; ++i) {
+        if (sc4(53, 1, 1 | 0x800, 0, pairs[i]) != 0) { return 61; }
+        put32(event, 1);
+        put64(event + 4, (U64)i + 100);
+        if (sc4(233, ep, 1, pairs[i][1], event) != 0) { return 62; }
+    }
+    if (sc4(232, ep, output, 1, 0) != 0) { return 63; }
+    long child = sc(57, 0, 0, 0);
+    if (child < 0) { return 64; }
+    if (child == 0) {
+        long delay[2] = {0, 2000000};
+        int failed = sc(35, delay, 0, 0) != 0;
+        for (int i = 1; i < 8; i += 3) {
+            if (sc(1, pairs[i][0], "x", 1) != 1) { failed = 1; }
+        }
+        sc(231, failed ? 65 : 0, 0, 0);
+        return 65;
+    }
+    unsigned seen = 0;
+    char byte;
+    for (int i = 0; i < 3; ++i) {
+        if (sc4(232, ep, output, 1, 1000) != 1) { return 66; }
+        U64 token = get64(output + 4);
+        if (token < 100 || token >= 108) { return 67; }
+        unsigned index = (unsigned)(token - 100);
+        if ((seen & (1U << index)) != 0 || sc(0, pairs[index][1], &byte, 1) != 1
+            || byte != 'x') { return 68; }
+        seen |= 1U << index;
+    }
+    int status = -1;
+    if (seen != ((1U << 1) | (1U << 4) | (1U << 7))
+        || sc4(61, child, &status, 0, 0) != child || status != 0) { return 69; }
+    // Leave three LT sockets readable and require one turn for each.
+    for (int i = 1; i < 8; i += 3) {
+        if (sc(1, pairs[i][0], "y", 1) != 1) { return 70; }
+    }
+    seen = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (sc4(232, ep, output, 1, 0) != 1) { return 71; }
+        U64 token = get64(output + 4);
+        if (token < 100 || token >= 108) { return 72; }
+        unsigned index = (unsigned)(token - 100);
+        if ((seen & (1U << index)) != 0) { return 73; }
+        seen |= 1U << index;
+    }
+    for (int i = 1; i < 8; i += 3) {
+        if (sc(0, pairs[i][1], &byte, 1) != 1 || byte != 'y') { return 74; }
+    }
+    child = sc(57, 0, 0, 0);
+    if (child < 0) { return 75; }
+    if (child == 0) {
+        long delay[2] = {0, 2000000};
+        put64(event + 4, 900);
+        int failed = sc(35, delay, 0, 0) != 0
+            || sc4(233, ep, 1, counter, event) != 0;
+        sc(231, failed ? 76 : 0, 0, 0);
+        return 76;
+    }
+    if (sc4(232, ep, output, 1, 1000) != 1 || get64(output + 4) != 900
+        || sc4(61, child, &status, 0, 0) != child || status != 0) { return 77; }
+    if (sc4(233, ep, 2, counter, 0) != 0 || sc(3, counter, 0, 0) != 0) { return 78; }
+    for (int i = 0; i < 8; ++i) {
+        if (sc(3, pairs[i][0], 0, 0) != 0 || sc(3, pairs[i][1], 0, 0) != 0) { return 79; }
+    }
+    if (sc4(232, ep, output, 1, 0) != 0 || sc(3, ep, 0, 0) != 0) { return 80; }
+    return 0;
+}
+
 int test_main(void)
 {
     if ((sc(72, 0, 3, 0) & 3) != 2 || (sc(72, 1, 3, 0) & 3) != 2) {
@@ -208,6 +285,8 @@ int test_main(void)
     }
     int edges = unix_edges();
     if (edges != 0) { return edges; }
+    int levels = unix_levels();
+    if (levels != 0) { return levels; }
     const char message[] = "events-ok\n";
     sc(1, 1, message, sizeof(message) - 1);
     return 0;

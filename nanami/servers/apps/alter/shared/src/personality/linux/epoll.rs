@@ -288,6 +288,9 @@ pub(super) fn complete(
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, context.args[0]).ok_or(EBADF)?;
+    if file.kind != LinuxFileKind::Epoll {
+        return Err(EINVAL);
+    }
     let id = file.resource;
     let count = object(runtime, id)?.watches.len();
     let max = (context.args[2] as usize)

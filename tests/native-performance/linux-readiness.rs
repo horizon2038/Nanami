@@ -2711,6 +2711,18 @@ fn epoll_context(epfd: Word, output: &mut [u8], timeout: i32) -> LinuxSyscallCon
 }
 
 #[test]
+fn epoll_collection_rejects_foreign_fd_kinds_even_when_resource_ids_collide() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let id = r.linux_file(1, ep).unwrap().resource;
+    let foreign = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: id, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let mut output = [0; TEST_EVENT_BYTES];
+    assert_eq!(epoll::complete(&mut r, 1, epoll_context(foreign, &mut output, 0)), Err(EINVAL));
+}
+
+#[test]
 fn quiet_edge_watches_skip_provider_queries_until_a_new_matching_notification() {
     for edge in [false, true] {
         let mut r = runtime();

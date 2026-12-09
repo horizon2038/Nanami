@@ -128,7 +128,7 @@ python3 -B tests/network/qemu-download.py --image out/network-bench.img \
 ```
 
 The subsequent TX queue, RX batch and TCP lookup changes are documented in
-[HTTP throughput follow-up](performance.md).
+HTTP throughput follow-up.
 
 ### Real Debian APT / HTTPS acquisition
 

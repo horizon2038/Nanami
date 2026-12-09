@@ -1,6 +1,25 @@
 .DS_Store
 /target/
 /out/
+# Local measurement records; keep implementation and harness documentation tracked.
+/tests/native-performance/measurement-history.md
+/tests/native-performance/*-trial.md
+/tests/native-performance/*-trials.md
+/tests/native-performance/*-profile.md
+/tests/native-performance/*-experiment.md
+/tests/native-performance/alter-event-scope.md
+/tests/native-performance/alter-file-mmap.md
+/tests/native-performance/deferred-protection-journal.md
+/tests/native-performance/mmap-concurrency.md
+/tests/native-performance/mmap-leaf-intervals.md
+/tests/native-performance/open-read-intervals.md
+/tests/native-performance/optimization-cycles.md
+/tests/native-performance/readiness-candidates.md
+/tests/native-performance/receive-gap-provenance.md
+/tests/native-performance/snapshot-population-borrows.md
+/tests/native-performance/tinycore-desktop.md
+/tests/native-performance/usb-completion-latency.md
+/tests/network/performance.md
 **/out/usb-resize/
 /init.map
 /nanami/servers/build/

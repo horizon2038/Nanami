@@ -43,7 +43,7 @@ Baseline Alter SHA-256 is
 the batched-protection ELF is
 `f80f46f5b919afbc64bef3d3c7247ed347021e40e9c8382e87900bec762b1d2b`.
 Kernel/Alpha/Booter hashes match the normal artifacts in
-[the mmap diagnostic](alter-file-mmap.md). The identical C fixture ELF is
+the mmap diagnostic. The identical C fixture ELF is
 `2c45e5a2136400aee2fca834f84e120b8cc58c00a77be9263061e7fa34fe7b83`.
 Producer logs, runner and injection scripts are in `out/private-file-sLhZLX/`.
 

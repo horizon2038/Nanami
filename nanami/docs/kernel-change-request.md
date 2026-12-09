@@ -263,7 +263,7 @@ release path merely because a task is marked exited or REVOKE returned success.
 
 Verified handoff evidence is summarized in
 [Architecture migration gates](architecture.md#architecture-migration-gates)
-and the [native test record](../../tests/native-performance/README.md#event-handover-capability-provenance-and-boot-regressions-2026-10-16).
+and the [native regression harness](../../tests/native-performance/README.md).
 At that handoff the native suite passed 699 tests (7 timing tests ignored);
 135 selected AddressSanitizer tests passed (1 timing test ignored), xtask passed
 24 tests, and the C++ wire test passed AddressSanitizer/UBSan. Event/permission,

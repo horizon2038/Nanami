@@ -3,7 +3,7 @@
 [CPU feature reporting](../native-performance/linux-cpu-info.md) records
 `cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
 
-[Deferred protection journal trial](../native-performance/deferred-protection-journal.md)
+Deferred protection journal trial
 records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
 The proposed journal was rejected after slower stock-Surf results.
 
@@ -11,7 +11,7 @@ The proposed journal was rejected after slower stock-Surf results.
 `pipe-duplex-burst.c`: forked two-pipe traffic, payload integrity and wait/reap,
 including the previously deadlocked GStreamer-sized exchange.
 
-[Managed wait deadlines](../native-performance/managed-deadlines-trial.md)
+Managed wait deadlines
 records `managed-deadlines.c`: fork/reap repetition, stopped-child deadlines,
 timerfd/poll and continue delivery. It is an optional freestanding functional
 fixture; the derived deadline index tested alongside it was rejected.
@@ -47,7 +47,7 @@ to the default image.
 
 [Shared-file protection batching](../native-performance/file-page-protection.md)
 records the normal focused comparison and native sparse-mapping regression.
-[Private-paging trials](../native-performance/alter-private-file-trials.md)
+Private-paging trials
 records the rejected startup variants; none is enabled in production.
 
 ## Surf launch and event-loop observations
@@ -93,14 +93,14 @@ uses timer-service nanoseconds and separates measured handlers from the
 unmeasured remainder. Startup responsiveness remains variable. A larger
 snapshot cache and 64-KiB/2-MiB private-file demand-loading trials worsen launch
 latency and were removed, not enabled as defaults. The later
-[grouped page-key indexes](../native-performance/grouped-page-keys-trial.md)
+grouped page-key indexes
 were also rejected after ordinary browser regressions.
 
-[Whole event-loop intervals](../native-performance/alter-event-scope.md)
+Whole event-loop intervals
 further separates faults, notifications, mmap continuations and reply/receive
 gaps. It does not classify the gaps as idle or Kernel CPU time.
 
-[Receive-gap provenance](../native-performance/receive-gap-provenance.md)
+Receive-gap provenance
 adds bounded histograms/message observations and an optional host-only
 receive-window code filter. It distinguishes long gaps from processing costs.
 
@@ -289,7 +289,7 @@ used to obtain the accepted results.
 
 ### Indexed ownership retirement without predecessor searches
 
-The following [Debian mmap diagnosis](../native-performance/alter-file-mmap.md)
+The following Debian mmap diagnosis
 identifies file-source preparation as the next target and records a rejected
 cache-budget expansion; it does not claim an additional runtime speedup.
 
@@ -1673,7 +1673,7 @@ the saved output, then terminates and reaps the child.
 
 The related fbdev/UNIX-socket performance changes, allocation/copy counts and
 fixed-work QEMU benchmark are documented in
-[Tiny Core desktop performance](../native-performance/tinycore-desktop.md).
+Tiny Core desktop performance.
 
 `desktop-syscalls.c` and `desktop-syscalls-x86_64.S` exercise the real 64-bit
 Linux syscall ABI without libc or FPU: root-only setresuid/setresgid validation,
@@ -1764,7 +1764,7 @@ hardlinks, replaces their pathname and truncates them to check cache freshness.
 Both are included by the Tiny Core builder's `--with-tests` option. Run them
 together with `qemu-smoke.py --tinycore-process-perf` (also reports Alpha-only
 construction and Negoto create timings). See
-[the measurement notes](../native-performance/tinycore-desktop.md).
+the measurement notes.
 `qemu-smoke.py --tinycore-startup-perf` separately measures OCI create/start
 through a real X11 terminal's fresh readiness marker, including three complete
 startup/forced-stop/delete cycles with the same container ID.

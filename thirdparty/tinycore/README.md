@@ -407,5 +407,5 @@ regressions (eight timing benchmarks ignored), real application windows on
 one/four-core QEMU, and two complete desktop sessions in one four-core boot.
 The latter checks Terminal/Editor/Information launching and fresh second-session
 commands rather than accepting stale result files. See the
-[desktop test notes](../../tests/native-performance/tinycore-desktop.md) for
+desktop test notes for
 the metadata-arena fix, input synchronization and validation boundaries.

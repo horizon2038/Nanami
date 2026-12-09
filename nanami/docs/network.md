@@ -177,7 +177,7 @@ timer, ACKs remain immediate. Failed ACK submission remains pending; connection
 reset clears its generation's pending ACK. See
 [RFC 9293 section 3.8.6.3](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.3).
 Neither Kernel/HAL, memory attributes nor NIC interrupt moderation changed.
-See the [measurements](../../tests/network/performance.md).
+See the measurements.
 
 `net-control report` explicitly writes software counters, DMA state and MAC
 counter deltas to the system log without changing IP settings or resetting the

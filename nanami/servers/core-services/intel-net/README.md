@@ -115,7 +115,7 @@ Both RX and TX publish one tail update per batch after the required ordering
 fence. RX still returns malformed-only/short batches' recycled descriptors and
 TX publishes partial prefixes. Descriptor-level completion/RS policy is unchanged.
 REPORT_STATUS also logs cumulative RX-overrun interrupt events, which can
-coalesce and are not an exact lost-packet count. See the [performance evidence](../../../../tests/network/performance.md).
+coalesce and are not an exact lost-packet count. See the performance evidence.
 
 INTx routing first uses the ACPI service and otherwise a usable firmware PCI
 Interrupt Line. Only GSI routes supported by the current A9N HAL are accepted;

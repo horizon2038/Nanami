@@ -438,7 +438,7 @@ brokers and priority-22 VFS broker on CPU 2 when available. Guest priority-4
 tasks, rendering and device-driver placement remain automatic or explicitly
 configured. This favors Tiny Core metadata traffic; a native client on another
 CPU can instead pay more for direct bulk VFS reads. The
-[paired measurements](../../tests/native-performance/optimization-cycles.md#cycle-73-retain-configurable-metadata-broker-locality)
+paired measurements
 preserve both outcomes. These are editable
 user-level scheduling defaults, not built-in meanings of priorities or names.
 Tune/remove the declarations for a different topology or workload; this is not a

@@ -108,6 +108,42 @@ fn request(base: usize, bytes: usize, sparse: bool) -> OsRequestEvent {
 }
 
 #[test]
+fn failed_retirement_metadata_reservation_precedes_unmap_and_keeps_active_ownership() {
+    for pages in [1, 3, 64] {
+        let mut alpha = Alpha::new();
+        let base = 0x100000;
+        alpha.processes.register_physical_allocation(1, base, 71, 811, pages).unwrap();
+        let root = alpha.processes.memory_entry(1).unwrap().root_node;
+        for offset in 0..pages {
+            alpha.processes.vm_space_mut(1).unwrap().record_frame(base + offset * PAGE_SIZE,
+                process_frame_descriptor(root, 71 + offset)).unwrap();
+            alpha.processes.vm_space_mut(1).unwrap().set_permissions(base + offset * PAGE_SIZE, 5);
+        }
+        // The initially empty PID index reserves 16 Option<(usize, usize)>
+        // slots. Deny that exact allocation, not arbitrary VM storage.
+        let bytes = 16 * core::mem::size_of::<Option<(usize, usize)>>();
+        crate::FAIL_LOOKUP_BYTES.with(|fail| fail.set(bytes));
+        let result = alpha.release(base, pages * PAGE_SIZE, false);
+        let remaining = crate::FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0));
+        assert_eq!(result, Err(CapabilityError::Fatal));
+        assert_eq!(remaining, 0);
+        CALLS.with(|calls| assert!(calls.borrow().unmaps.is_empty()));
+        assert_eq!(alpha.processes.deferred_physical_allocations_for_pid(1).count(), 0);
+        let allocation = alpha.processes.find_active_physical_allocation_reference(1, base, pages).unwrap();
+        assert_eq!(alpha.processes.physical_reference_count(allocation), 1);
+        for offset in 0..pages {
+            assert!(alpha.processes.vm_space_mut(1).unwrap().find_frame(base + offset * PAGE_SIZE).is_some());
+        }
+        alpha.release(base, pages * PAGE_SIZE, false).unwrap();
+        CALLS.with(|calls| assert_eq!(calls.borrow().unmaps.len(), pages));
+        let deferred: Vec<_> = alpha.processes.deferred_physical_allocations_for_pid(1).collect();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].base_page, 811);
+        assert_eq!(alpha.processes.physical_reference_count(deferred[0]), 1);
+    }
+}
+
+#[test]
 fn releasing_an_old_large_mapping_keeps_newer_backing_and_defers_in_scalar_order() {
     let mut alpha = Alpha::new();
     for page in 0..513 { alpha.page(0x1000 + page * PAGE_SIZE, page, 3); }

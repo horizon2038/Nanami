@@ -111,6 +111,11 @@ impl Alpha {
         } else {
             allocations.as_slice()
         };
+        if !spans.is_empty() {
+            // UNMAPs below cannot dispatch another process event or consume
+            // this owner-index capacity. Commit must not allocate after them.
+            self.processes.prepare_physical_deferral(target_pid)?;
+        }
         // Synchronous UNMAP cannot dispatch a process event. Keep one borrow
         // of the current VM for presence checks, success and error metadata.
         // Empty sparse releases retain their no-update-lookup path.

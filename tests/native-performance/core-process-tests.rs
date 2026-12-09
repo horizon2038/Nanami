@@ -121,6 +121,44 @@ fn manager() -> ProcessManager {
 }
 
 #[test]
+fn prepared_snapshot_deferral_moves_existing_records_without_allocating_or_recounting_ram() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    let base = 0x400000;
+    m.register_pool_page_run(1, base, 71, 811, 4096).unwrap();
+    let end = base + 4096 * 4096;
+    assert!(m.find_active_physical_allocation_reference(1, base, 1).is_some());
+    let pages = m.physical_pages_in_range(1, base, end);
+    assert_eq!(pages.len(), 4096);
+    m.prepare_physical_deferral(1).unwrap();
+    PROTECT_ALLOCATIONS.with(|count| count.set(Some(0)));
+    let committed = m.try_defer_physical_pages(1, base, end, &pages);
+    let allocations = PROTECT_ALLOCATIONS.with(|count| count.replace(None)).unwrap();
+    assert!(committed);
+    assert_eq!(allocations, 0);
+    assert!(m.deferred_physical_allocations_for_pid(1).eq(pages.iter().copied()));
+    for page in pages { assert_eq!(m.physical_reference_count(page), 1); }
+}
+
+#[test]
+fn failed_point_deferral_reservation_does_not_unlink_the_active_reference() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    m.register_pool_alias(1, 4096, 71, 811).unwrap();
+    let original = m.find_active_physical_allocation_reference(1, 4096, 1).unwrap();
+    let bytes = 16 * core::mem::size_of::<Option<(usize, usize)>>();
+    FAIL_LOOKUP_BYTES.with(|fail| fail.set(bytes));
+    let result = m.defer_active_physical_allocation(1, 4096, 1);
+    assert!(result == Err(CapabilityError::InvalidArgument));
+    assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+    assert!(m.find_active_physical_allocation_reference(1, 4096, 1) == Some(original));
+    assert_eq!(m.deferred_physical_allocations_for_pid(1).count(), 0);
+    assert_eq!(m.physical_reference_count(original), 1);
+    assert!(m.defer_active_physical_allocation(1, 4096, 1) == Ok(original));
+    assert_eq!(m.physical_reference_count(original), 1);
+}
+
+#[test]
 fn replacement_slot_batches_share_the_owner_and_preserve_holes_on_failed_reservations() {
     let mut m = manager();
     install(&mut m, 1, 201); install(&mut m, 2, 202);

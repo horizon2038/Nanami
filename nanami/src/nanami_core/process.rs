@@ -861,6 +861,13 @@ impl ProcessManager {
             .ok_or(CapabilityError::InvalidArgument)
     }
 
+    /// Prepare the only potentially new owner index before external UNMAPs.
+    /// This reserves storage only; active rows and all RAM references stay live.
+    pub fn prepare_physical_deferral(&mut self, pid: usize) -> Result<(), CapabilityError> {
+        let pid = self.memory_owner_pid(pid);
+        self.physical_allocations.prepare_deferral(pid).map_err(|_| CapabilityError::Fatal)
+    }
+
     pub fn try_defer_physical_pages(
         &mut self, pid: usize, start: usize, end: usize,
         pages: &[ProcessPhysicalAllocation],

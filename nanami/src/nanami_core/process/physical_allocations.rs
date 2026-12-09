@@ -972,14 +972,22 @@ impl PhysicalAllocations {
         Ok(Some(allocation))
     }
 
-    /// Change list ownership without dropping or re-adding the RAM reference.
+    /// Reserve deferred-owner storage without changing links or RAM references.
+    pub(super) fn prepare_deferral(&mut self, pid: usize) -> Result<(), ()> {
+        if self.deferred.get(pid).is_none() { self.deferred.try_reserve(1)?; }
+        Ok(())
+    }
+
+    /// Change list ownership only after reserving a potentially new PID entry.
     pub(super) fn defer(
         &mut self,
         pid: usize,
         base_va: usize,
         page_count: usize,
     ) -> Option<ProcessPhysicalAllocation> {
-        let index = self.detach(AllocationState::Active, pid, base_va, page_count, false)?;
+        let index = self.position(AllocationState::Active, pid, base_va, page_count)?;
+        self.prepare_deferral(pid).ok()?;
+        self.unlink(index);
         self.prepend_deferred(pid, index);
         Some(self.nodes[index].allocation)
     }

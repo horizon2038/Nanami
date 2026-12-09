@@ -6,9 +6,84 @@ use scope::*;
 use scope as syscall_scope;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
-use controller::{Command, Controller};
+use controller::{Command, Controller, EventKind};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
+
+#[test]
+fn top_level_events_include_dispatch_without_overlapping_its_ledger() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let event = observer.event_sample(|| Some(12));
+    let handler = observer.sample(|| Some(13));
+    observer.record(handler, 9, || Some(18)).unwrap();
+    observer.record_event(event, EventKind::SyscallFault, || Some(20)).unwrap();
+    let receive = observer.event_sample(|| Some(22));
+    observer.record_event(receive, EventKind::ReceiveGap, || Some(29)).unwrap();
+    let fault = observer.event_sample(|| Some(31));
+    observer.record_event(fault, EventKind::OtherFault, || Some(37)).unwrap();
+    let post = observer.event_sample(|| Some(38));
+    observer.record_event(post, EventKind::PostDispatch, || Some(40)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(50)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.totals().unwrap()[9], Total { calls: 1, ticks: 5 });
+    let events = observer.event_totals().unwrap();
+    assert_eq!(events[EventKind::SyscallFault as usize], Total { calls: 1, ticks: 8 });
+    assert_eq!(events.iter().map(|row| row.ticks).sum::<u64>(), 23);
+    // 5 dispatch ns are inside 8 fault ns, not another exclusive interval.
+    assert_eq!(summary.end - summary.start - 23, 17);
+}
+
+#[test]
+fn event_lifecycle_is_lazy_counted_and_epoch_checked_with_dispatch() {
+    let mut observer = Controller::monotonic();
+    assert!(observer.event_sample(|| panic!("inactive event read clock")).is_none());
+    observer.record_event(None, EventKind::Notification, || panic!("unarmed record clock")).unwrap();
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let event = observer.event_sample(|| panic!("count event read clock"));
+    observer.record_event(event, EventKind::Notification, || panic!("count record clock")).unwrap();
+    assert_eq!(observer.event_totals().unwrap()[EventKind::Notification as usize], Total { calls: 1, ticks: 0 });
+    assert!(!observer.retire(99));
+    assert!(observer.retire(42));
+    assert!(observer.event_sample(|| panic!("retired event read clock")).is_none());
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    assert_eq!(observer.record_event(event, EventKind::ServiceRequest, || Some(101)), Err(Error::StaleSample));
+    let fresh = observer.event_sample(|| Some(102));
+    observer.record_event(fresh, EventKind::ServiceRequest, || Some(104)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(110)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.event_totals().unwrap()[EventKind::ServiceRequest as usize], Total { calls: 1, ticks: 2 });
+    assert_eq!(observer.event_totals().unwrap()[EventKind::Notification as usize], Total::default());
+}
+
+#[test]
+fn invalid_event_intervals_invalidate_the_joint_report() {
+    for missing in [false, true] {
+        let mut observer = Controller::monotonic();
+        observer.command(42, b"nscope.time", || Some(10)).unwrap();
+        let first = observer.event_sample(|| Some(11));
+        observer.record_event(first, EventKind::ReceiveGap, || Some(20)).unwrap();
+        let bad = observer.event_sample(|| if missing { None } else { Some(19) });
+        assert!(observer.record_event(bad, EventKind::OtherFault, || Some(21)).is_err());
+        let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(30)).unwrap() else {
+            panic!("expected stopped scope");
+        };
+        assert!(!summary.valid);
+        assert_eq!(&observer.report(42).unwrap()[40..48], &0u64.to_le_bytes());
+    }
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let event = observer.event_sample(|| Some(12));
+    observer.record_event(event, EventKind::OtherFault, || Some(20)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(19)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
+}
 
 fn fixture_packet(mode: u64) -> Vec<u8> {
     let mut words = vec![0u64; 1034];

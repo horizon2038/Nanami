@@ -96,6 +96,10 @@ latency and were removed, not enabled as defaults. The later
 [grouped page-key indexes](../native-performance/grouped-page-keys-trial.md)
 were also rejected after ordinary browser regressions.
 
+[Whole event-loop intervals](../native-performance/alter-event-scope.md)
+further separates faults, notifications, mmap continuations and reply/receive
+gaps. It does not classify the gaps as idle or Kernel CPU time.
+
 Concurrent loaders now keep independent, generation-checked remap hints per
 VM group. Eviction only loses a hint; all identity/size/offset, permission,
 COW and rollback checks remain. `linux-file-remap` and `linux-private-memory`

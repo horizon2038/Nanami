@@ -1,0 +1,75 @@
+"""Join one stopped monotonic syscall packet with its event-loop serial rows.
+
+Times include descheduling/service work. Reply/receive gaps are not idle time.
+Syscall-fault intervals include dispatch and must not be double-counted.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import struct
+
+EVENTS = (
+    'receive-without-reply', 'syscall-fault-inclusive', 'other-fault',
+    'notification', 'service-request', 'post-dispatch',
+    'fault-continue-receive', 'service-reply-receive', 'memory-fault',
+    'mmap-continuation',
+)
+
+
+def decode(packet, serial):
+    if len(packet) != 8272:
+        raise ValueError('unexpected dispatch packet size')
+    magic, epoch, mode, start, end, valid, count, clock = struct.unpack_from('<8Q', packet)
+    if (magic != 0x00315043534E414E or epoch == 0 or mode != 1 or valid != 1
+            or count != 513 or clock != 2 or end < start):
+        raise ValueError('requires a valid monotonic time scope')
+    headers = re.findall(r'\[\s*alter.scope-events\] epoch=(\d+) valid=(\w+) start=(\d+) end=(\d+) clock=(\d+)', serial)
+    if headers != [(str(epoch), 'true', str(start), str(end), '2')]:
+        raise ValueError('event header does not match the exact dispatch scope')
+    events = {}
+    for row_epoch, name, calls, ns in re.findall(
+            r'\[\s*alter.scope-event\] epoch=(\d+) kind=([a-z-]+) calls=(\d+) ns=(\d+)', serial):
+        if row_epoch != str(epoch) or name not in EVENTS or name in events:
+            raise ValueError('unexpected, stale or duplicate event row')
+        events[name] = {'calls': int(calls), 'elapsed_ns': int(ns)}
+    if set(events) != set(EVENTS):
+        raise ValueError('incomplete event rows')
+    syscalls = [{'number': number, 'calls': calls, 'elapsed_ns': ns}
+                for number, (calls, ns) in enumerate(struct.iter_unpack('<2Q', packet[64:]))]
+    dispatch = sum(row['elapsed_ns'] for row in syscalls)
+    inclusive = events['syscall-fault-inclusive']['elapsed_ns']
+    span = end - start
+    observed = sum(row['elapsed_ns'] for row in events.values())
+    if dispatch > inclusive or observed > span:
+        raise ValueError('negative remainder or overlapping/mismatched ledgers')
+    mmap = syscalls[9]['elapsed_ns']
+    exclusive = {
+        'mmap-dispatch': mmap,
+        'other-syscall-dispatch': dispatch - mmap,
+        'syscall-fault-outside-dispatch': inclusive - dispatch,
+        **{name: row['elapsed_ns'] for name, row in events.items() if name != 'syscall-fault-inclusive'},
+        'unclassified-and-observer-boundaries': span - observed,
+    }
+    if sum(exclusive.values()) != span:
+        raise ValueError('exclusive intervals do not reconstruct the scope')
+    return {
+        'epoch': epoch, 'scope_span_ns': span, 'dispatch_elapsed_ns': dispatch,
+        'not_in_dispatch_ns': span - dispatch, 'events_inclusive': events,
+        'exclusive_intervals': sorted([
+            {'kind': kind, 'elapsed_ns': ns, 'fraction_of_scope': ns / span if span else None}
+            for kind, ns in exclusive.items()], key=lambda row: row['elapsed_ns'], reverse=True),
+        'syscalls': syscalls, 'is_cpu_accounting': False,
+        'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '
+            'time, Kernel attribution, idle time or bare-metal timings. Receive gaps include guest '
+            'execution, other tasks, transport and descheduling. Observer changes timing. Nested '
+            'dispatch is subtracted only once. Residual boundaries remain explicitly unclassified.',
+    }
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('packet', type=Path)
+    parser.add_argument('serial', type=Path)
+    args = parser.parse_args()
+    print(json.dumps(decode(args.packet.read_bytes(), args.serial.read_text(errors='replace')), indent=2))

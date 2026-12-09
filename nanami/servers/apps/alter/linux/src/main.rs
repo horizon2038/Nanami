@@ -98,6 +98,14 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut pending = ReplyAction::DropReply;
 
     loop {
+        #[cfg(feature = "syscall-scope")]
+        let receive_scope = common::scope_events::sample(&mut runtime);
+        #[cfg(feature = "syscall-scope")]
+        let receive_kind = match &pending {
+            ReplyAction::Reply(..) => common::scope_events::EventKind::ServiceReplyGap,
+            ReplyAction::FaultContinue { .. } => common::scope_events::EventKind::FaultContinueGap,
+            ReplyAction::DropReply => common::scope_events::EventKind::ReceiveGap,
+        };
         let event = match pending {
             ReplyAction::Reply(status, detail0, detail1) => {
                 nanami_runtime::ipc::service_reply_receive_event(
@@ -120,6 +128,21 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         let event = match event {
             Ok(event) => event,
             Err(e) => return Err(log_error("[alter] ipc receive failed: ", e)),
+        };
+        #[cfg(feature = "syscall-scope")]
+        common::scope_events::record(&mut runtime, receive_scope, receive_kind);
+        #[cfg(feature = "syscall-scope")]
+        let event_scope = common::scope_events::sample(&mut runtime);
+        #[cfg(feature = "syscall-scope")]
+        let event_kind = match &event {
+            ServiceEvent::Request(request) if request.code == linux::deferred_mmap::WORK =>
+                common::scope_events::EventKind::Continuation,
+            ServiceEvent::Request(_) => common::scope_events::EventKind::ServiceRequest,
+            ServiceEvent::Notification { .. } => common::scope_events::EventKind::Notification,
+            ServiceEvent::Fault { reason, .. } if *reason == A9N_FAULT_INVALID_KERNEL_CALL =>
+                common::scope_events::EventKind::SyscallFault,
+            ServiceEvent::Fault { reason: 1 | 2, .. } => common::scope_events::EventKind::MemoryFault,
+            ServiceEvent::Fault { .. } => common::scope_events::EventKind::OtherFault,
         };
 
         runtime.current_fault_pid = 0;
@@ -220,13 +243,20 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
             }
         };
+        #[cfg(feature = "syscall-scope")]
+        common::scope_events::record(&mut runtime, event_scope, event_kind);
         let post_before = common::syscall_profile::stamp();
+        #[cfg(feature = "syscall-scope")]
+        let post_scope = common::scope_events::sample(&mut runtime);
         linux::handle_readiness_changes(&mut runtime);
         linux::signals_runtime::pump(&mut runtime, fault_pid);
         linux::deferred_mmap::advance_health(&mut runtime);
         common::syscall_profile::record_other(
             fault_pid, common::syscall_profile::Other::PostDispatch, post_before,
         );
+        #[cfg(feature = "syscall-scope")]
+        common::scope_events::record(&mut runtime, post_scope,
+            common::scope_events::EventKind::PostDispatch);
     }
 }
 

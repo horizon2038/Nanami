@@ -9,8 +9,30 @@ pub(crate) enum Command {
     Stopped(Summary),
 }
 
+/// Disjoint top-level Alter loop intervals. SyscallFault is inclusive of
+/// dispatch timing, so the two ledgers must never simply be added together.
+#[derive(Clone, Copy)]
+pub(crate) enum EventKind {
+    ReceiveGap,
+    SyscallFault,
+    OtherFault,
+    Notification,
+    ServiceRequest,
+    PostDispatch,
+    FaultContinueGap,
+    ServiceReplyGap,
+    MemoryFault,
+    Continuation,
+}
+pub(crate) const EVENT_NAMES: [&str; 10] = [
+    "receive-without-reply", "syscall-fault-inclusive", "other-fault",
+    "notification", "service-request", "post-dispatch",
+    "fault-continue-receive", "service-reply-receive", "memory-fault", "mmap-continuation",
+];
+
 pub(crate) struct Controller {
-    // Never remove/recreate a ledger: its epoch must survive stop/cancel.
+    // Dispatch and top-level events use independent ledgers because the
+    // latter encloses the former. Never recreate either epoch on stop/cancel.
     ledger: Vec<Ledger>,
     completed: Option<(usize, Summary)>,
     clock: u64,
@@ -50,17 +72,24 @@ impl Controller {
         };
         if let Some(mode) = mode {
             if self.ledger.is_empty() {
-                self.ledger.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+                self.ledger.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+                self.ledger.push(Ledger::new());
                 self.ledger.push(Ledger::new());
             }
             let now = clock().ok_or(Error::MissingClock)?;
             let epoch = self.ledger[0].start(owner, mode, now)?;
+            if let Err(error) = self.ledger[1].start(owner, mode, now) {
+                let _ = self.ledger[0].cancel(owner);
+                return Err(error);
+            }
             self.completed = None;
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
             let now = clock().ok_or(Error::MissingClock)?;
-            let summary = ledger.stop(owner, now)?;
+            let mut summary = ledger.stop(owner, now)?;
+            let events = self.ledger[1].stop(owner, now)?;
+            summary.valid &= events.valid && events.epoch == summary.epoch;
             self.completed = Some((owner, summary));
             Ok(Command::Stopped(summary))
         }
@@ -81,11 +110,34 @@ impl Controller {
         ledger.record(sample, number, now)
     }
 
+    pub(crate) fn event_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
+        let ledger = self.ledger.get(1)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.sample(now)
+    }
+
+    pub(crate) fn record_event(
+        &mut self, sample: Option<Sample>, kind: EventKind, clock: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), Error> {
+        let Some(sample) = sample else { return Ok(()); };
+        let ledger = self.ledger.get_mut(1).ok_or(Error::StaleSample)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.record(sample, kind as usize, now)
+    }
+
+    pub(crate) fn event_totals(&self) -> Option<&[Total]> {
+        Some(&self.ledger.get(1)?.totals()[..EVENT_NAMES.len()])
+    }
+
     pub(crate) fn retire(&mut self, owner: usize) -> bool {
         if self.completed.is_some_and(|(expected, _)| expected == owner) {
             self.completed = None;
         }
-        self.ledger.first_mut().is_some_and(|ledger| ledger.cancel(owner).is_ok())
+        let cancelled = self.ledger.first_mut().is_some_and(|ledger| ledger.cancel(owner).is_ok());
+        if cancelled {
+            let _ = self.ledger[1].cancel(owner);
+        }
+        cancelled
     }
 
     /// Bounded owned LE packet, copied with the ordinary checked guest writer.

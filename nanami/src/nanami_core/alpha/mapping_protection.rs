@@ -1,6 +1,29 @@
 use super::*;
 
-type ProtectionPage = (Word, Option<CapabilityDescriptor>, Word, bool);
+/// Request-local rollback data, not a capability or persistent mapping key.
+/// Page VAs have twelve zero low bits. Store only the two boolean flags there;
+/// Frame descriptors and old rights retain their full, unchanged usize width.
+#[derive(Clone, Copy)]
+struct ProtectionPage {
+    address_flags: Word,
+    frame: CapabilityDescriptor,
+    old: Word,
+}
+
+impl ProtectionPage {
+    const EMPTY: Self = Self { address_flags: 0, frame: 0, old: 0 };
+
+    fn new(va: Word, frame: Option<CapabilityDescriptor>, old: Word, deferred: bool) -> Self {
+        assert_eq!(va & (PAGE_SIZE - 1), 0);
+        Self { address_flags: va | Word::from(frame.is_some()) | (Word::from(deferred) << 1),
+            frame: frame.unwrap_or(0), old }
+    }
+
+    fn fields(self) -> (Word, Option<CapabilityDescriptor>, Word, bool) {
+        (self.address_flags & !3, (self.address_flags & 1 != 0).then_some(self.frame),
+            self.old, self.address_flags & 2 != 0)
+    }
+}
 
 pub(super) struct LargeProtection {
     pub(super) range: core::ops::Range<usize>,
@@ -17,7 +40,7 @@ enum ProtectionSnapshot {
 
 impl ProtectionSnapshot {
     fn new(pages: usize) -> Self {
-        if pages <= 4 { Self::Inline { rows: [(0, None, 0, false); 4], len: 0 } }
+        if pages <= 4 { Self::Inline { rows: [ProtectionPage::EMPTY; 4], len: 0 } }
         else { Self::Heap(Vec::new()) }
     }
 
@@ -157,9 +180,7 @@ impl Alpha {
                 if sparse {
                     count = 0;
                     for range in ordinary() {
-                        vm.visit_backed_metadata(range.start, range.end, |va, _, _, _| {
-                            if va & (PAGE_SIZE - 1) == 0 { count += 1; }
-                        });
+                        count += vm.count_backed_aligned_pages(range.start, range.end);
                     }
                 }
                 pages.reserve_exact(count)?;
@@ -167,7 +188,8 @@ impl Alpha {
                     vm.visit_backed_metadata(range.start, range.end, |va, frame, rights, uncertain| {
                         // Point-wise protection ignores non-page-aligned keys.
                         if va & (PAGE_SIZE - 1) == 0 {
-                            pages.push((va, Some(frame), if uncertain { 0 } else { rights }, vm.mapping_deferred(va)));
+                            pages.push(ProtectionPage::new(va, Some(frame),
+                                if uncertain { 0 } else { rights }, vm.mapping_deferred(va)));
                         }
                     });
                 }
@@ -200,7 +222,7 @@ impl Alpha {
                             // requests still run the initialized constructor below.
                             let old = self.processes.vm_space_mut(pid)
                                 .ok_or(CapabilityError::InvalidArgument)?.permissions(va);
-                            pages.push((va, None, old, false));
+                            pages.push(ProtectionPage::new(va, None, old, false));
                             continue;
                         }
                         // Demand stack faults may have live VM peers. The private
@@ -232,7 +254,7 @@ impl Alpha {
                     .ok_or(CapabilityError::InvalidArgument)?
                     .permissions(va);
                 let deferred = self.processes.vm_space(pid).is_some_and(|vm| vm.mapping_deferred(va));
-                pages.push((va, Some(frame), old, deferred));
+                pages.push(ProtectionPage::new(va, Some(frame), old, deferred));
             }
         }
         self.invalidate_process_copy_mappings(pid)?;
@@ -247,7 +269,8 @@ impl Alpha {
         let mut confirmed_deferred_pages = 0usize;
         #[cfg(not(test))]
         let mut kept_deferred_pages = 0usize;
-        for (index, &(va, frame, old, deferred)) in pages.iter().enumerate() {
+        for (index, &page) in pages.iter().enumerate() {
+            let (va, frame, old, deferred) = page.fields();
             let Some(frame) = frame else {
                 vm.set_permissions(va, permissions);
                 continue;
@@ -302,7 +325,8 @@ impl Alpha {
 
     fn restore_protection_pages(vm: &mut crate::nanami_core::vm_space::VmSpace,
         space: usize, pages: &[ProtectionPage]) -> Result<(), CapabilityError> {
-        for &(va, frame, old, deferred) in pages.iter().rev() {
+        for &page in pages.iter().rev() {
+            let (va, frame, old, deferred) = page.fields();
             let Some(frame) = frame else {
                 vm.set_permissions(va, old);
                 continue;
@@ -414,5 +438,26 @@ impl Alpha {
         vm.set_permissions(va, permissions);
         if permissions != 0 { vm.mark_mapping_deferred(va); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rollback_record_tests {
+    use super::*;
+
+    #[test]
+    fn compact_record_preserves_full_width_frames_rights_and_each_flag() {
+        assert_eq!(core::mem::size_of::<ProtectionPage>(), 3 * core::mem::size_of::<Word>());
+        assert_eq!(ProtectionPage::EMPTY.fields(), (0, None, 0, false));
+        for va in [0, PAGE_SIZE, 0x800000, usize::MAX & !(PAGE_SIZE - 1)] {
+            for frame in [None, Some(0), Some(7), Some(usize::MAX)] {
+                for old in [0, 1, 2, 3, 4, 5, 6, 7, 8, usize::MAX] {
+                    for deferred in [false, true] {
+                        let row = ProtectionPage::new(va, frame, old, deferred);
+                        assert_eq!(row.fields(), (va, frame, old, deferred));
+                    }
+                }
+            }
+        }
     }
 }

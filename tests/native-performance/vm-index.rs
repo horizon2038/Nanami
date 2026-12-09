@@ -90,6 +90,92 @@ fn snapshot_page_cursor_replaces_repeated_dense_queries_without_allocating() {
 }
 
 #[test]
+fn aligned_backing_count_matches_exact_model_through_sparse_dense_mutations() {
+    let mut vm = VmSpace::new();
+    let mut model = BTreeMap::new();
+    let base = 0x800000;
+    let top = usize::MAX & !4095;
+    for page in 0..512 {
+        let va = base + page * 4096;
+        vm.record_frame(va, page).unwrap();
+        model.insert(va, page);
+        vm.set_permissions(va, page & 7);
+        if page % 3 == 0 { vm.mark_mapping_deferred(va); }
+        if page % 7 == 0 { vm.mark_mapping_uncertain(va); }
+    }
+    vm.record_frame(top, usize::MAX).unwrap();
+    model.insert(top, usize::MAX);
+    let mut random = 713u64;
+    for step in 0..4000 {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let va = base + (random >> 32) as usize % 1024 * 4096 + step % 3;
+        if step % 4 == 0 {
+            assert_eq!(vm.forget_frame(va), model.remove(&va));
+        } else {
+            vm.record_frame(va, step).unwrap();
+            model.insert(va, step);
+        }
+        if step % 53 != 0 { continue; }
+        let split = base + (step % 1024) * 4096;
+        for (start, end) in [(0, usize::MAX), (base, base + 64 * 4096),
+            (base + 1, base + 64 * 4096 + 1), (split, split + 1),
+            (split + 1, split + 63 * 4096 + 17), (top, usize::MAX),
+            (0, 0), (top, base)] {
+            let expected = if start < end {
+                model.range(start..end).filter(|(va, _)| **va & 4095 == 0).count()
+            } else { 0 };
+            assert_eq!(vm.count_backed_aligned_pages(start, end), expected,
+                "step={step} start={start:x} end={end:x}");
+        }
+    }
+    VmSpace::take_snapshot_point_queries();
+    VmSpace::take_immutable_permission_counts();
+    DENIED.with(|count| count.set(0));
+    DENY_AT_OR_ABOVE.with(|limit| limit.set(0));
+    let count = vm.count_backed_aligned_pages(0, usize::MAX);
+    DENY_AT_OR_ABOVE.with(|limit| limit.set(usize::MAX));
+    assert_eq!(count, model.keys().filter(|va| **va & 4095 == 0).count());
+    assert_eq!(VmSpace::take_snapshot_point_queries(), (0, 0));
+    assert_eq!(VmSpace::take_immutable_permission_counts(), (0, 0));
+    assert_eq!(DENIED.with(Cell::get), 0);
+}
+
+#[test]
+#[ignore = "host snapshot-capacity count only; excludes protection, capabilities, IPC and guest execution"]
+fn protection_backing_count_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    for pages in [4096, 65536] {
+        let base = 0x800000;
+        let end = base + pages * 4096;
+        let mut vm = VmSpace::new();
+        for page in 0..pages {
+            vm.record_frame(base + page * 4096, page).unwrap();
+            vm.set_permissions(base + page * 4096, page & 7);
+            if page % 31 == 0 { vm.mark_mapping_uncertain(base + page * 4096); }
+        }
+        let turns = 256;
+        let start = Instant::now();
+        let mut previous = 0;
+        for _ in 0..turns {
+            let mut count = 0;
+            black_box(&vm).visit_backed_metadata(base, end, |va, _, _, _| {
+                if va & 4095 == 0 { count += 1; }
+            });
+            previous += black_box(count);
+        }
+        let old = start.elapsed().as_nanos();
+        let start = Instant::now();
+        let mut current = 0;
+        for _ in 0..turns {
+            current += black_box(&vm).count_backed_aligned_pages(base, end);
+        }
+        let new = start.elapsed().as_nanos();
+        assert_eq!((previous, current), (pages * turns, pages * turns));
+        println!("PROTECTION-COUNT pages={pages} turns={turns} metadata-walk-ns={old} bitmap-count-ns={new} rollback-row-bytes=40->24");
+    }
+}
+
+#[test]
 fn snapshot_page_cursor_matches_sparse_dense_holes_and_fresh_views_after_mutation() {
     let base = 0x800000;
     let top = usize::MAX & !4095;

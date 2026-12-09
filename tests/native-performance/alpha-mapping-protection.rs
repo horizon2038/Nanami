@@ -583,6 +583,53 @@ fn backed_protection_ranges_keep_preflight_failure_and_large_prefix_rollback() {
 }
 
 #[test]
+fn compact_rollback_allocation_failure_preserves_dense_sparse_and_uncertain_backing() {
+    for sparse in [false, true] {
+        let mut alpha = Alpha::new(3);
+        let stride = if sparse { 2 } else { 1 };
+        if sparse { supervise(&mut alpha, true); }
+        for page in 1..64 {
+            alpha.page(1, VA + page * stride * PAGE_SIZE, [3, 0, 5, 1][page % 4]);
+        }
+        let uncertain = VA + 17 * stride * PAGE_SIZE;
+        alpha.processes.vm_space_mut(1).unwrap().mark_mapping_uncertain(uncertain);
+        let original = KERNEL.with_borrow(|kernel| kernel.ptes.clone());
+        let bytes = (63 * stride + 1) * PAGE_SIZE;
+        let request = OsRequestEvent { identifier: if sparse { 2 } else { 1 },
+            arg0: 1, arg1: VA, arg2: bytes,
+            arg3: 4 | if sparse { nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY } else { 0 } };
+        // The production row-size test independently proves three full words.
+        // Fail its exact reserve, not an unrelated optional metadata allocation.
+        FAIL_LOOKUP_BYTES.with(|fail| fail.set(64 * 3 * core::mem::size_of::<Word>()));
+        let result = alpha.handle_mapping_protect_request(request);
+        let remaining = FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0));
+        assert_eq!(result, Err(CapabilityError::Fatal));
+        assert_eq!(remaining, 0);
+        assert_eq!(alpha.invalidations, 0);
+        KERNEL.with_borrow(|kernel| {
+            assert_eq!(kernel.ptes, original);
+            assert_eq!((kernel.maps, kernel.unmaps), (0, 0));
+        });
+        let vm = alpha.processes.vm_space(1).unwrap();
+        assert_eq!(vm.count_backed_aligned_pages(VA, VA + bytes), 64);
+        for page in 0..64 {
+            let va = VA + page * stride * PAGE_SIZE;
+            let expected = if va == uncertain { 0 } else { [3, 0, 5, 1][page % 4] };
+            assert_eq!(vm.permissions(va), expected);
+            assert_eq!(vm.mapping_is_uncertain(va), va == uncertain);
+            let allocation = alpha.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+            assert_eq!(alpha.processes.physical_reference_count(allocation), 1);
+            if sparse && page < 63 { assert!(vm.find_frame(va + PAGE_SIZE).is_none()); }
+        }
+        alpha.handle_mapping_protect_request(request).unwrap();
+        for page in 0..64 {
+            assert_eq!(alpha.processes.vm_space(1).unwrap()
+                .permissions(VA + page * stride * PAGE_SIZE), 4);
+        }
+    }
+}
+
+#[test]
 fn equal_rights_do_not_bypass_cow_write_or_uncertain_unmap_guards() {
     let mut a=Alpha::new(3);a.processes.vm_space_mut(1).unwrap().mark_private_page_shared(VA,true);
     assert!(a.protect(3).is_err());assert!(a.owns_page());

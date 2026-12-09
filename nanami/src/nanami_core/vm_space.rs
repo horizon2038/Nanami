@@ -1254,6 +1254,16 @@ impl VmSpace {
         self.frame_by_va.has_range(start, end)
     }
 
+    /// Count current aligned Frame keys, including PROT_NONE, deferred and
+    /// uncertain backing. This is snapshot capacity only, not access or PTE
+    /// evidence. Dense presence words avoid decoding every Frame/permission.
+    pub fn count_backed_aligned_pages(&self, start: usize, end: usize) -> usize {
+        if start >= end { return 0; }
+        self.frame_by_va.dense_range_count(start, end)
+            + self.frame_by_va.sparse.range(start..end)
+                .filter(|(va, _)| **va & 4095 == 0).count()
+    }
+
     /// Equivalent to find_frame at each page of an aligned range, including
     /// PROT_NONE and uncertain Frames. Scalar unaligned keys are not sampled
     /// by that walk and must not create additional collisions here.

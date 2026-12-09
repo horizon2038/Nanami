@@ -1,6 +1,14 @@
 //! Recycled metadata keeps process/reference index churn and heap traffic bounded.
 use super::{PhysicalPageReference, ProcessPhysicalAllocation};
 use alloc::vec::Vec;
+#[path = "physical_page_counts.rs"]
+mod page_counts;
+use page_counts::PageCounts;
+
+const PAGE_WORD_COUNTS: bool = match option_env!("NANAMI_PFN_WORD_COUNTS") {
+    Some(value) => value.len() != 1 || value.as_bytes()[0] != b'0',
+    None => true,
+};
 
 #[derive(Default)]
 pub(super) struct PhysicalAllocations {
@@ -366,13 +374,18 @@ const REFERENCE_PARTITIONS: usize = 1 << REFERENCE_PARTITION_BITS;
 #[derive(Default)]
 struct ReferenceCounts {
     partitions: [Index<(usize, usize)>; REFERENCE_PARTITIONS],
+    pages: PageCounts,
 }
 
 // Request-local location: valid only until this reference index is mutated.
 struct ReferenceEntry {
-    partition: usize,
-    slot: usize,
+    location: ReferenceLocation,
     count: usize,
+}
+
+enum ReferenceLocation {
+    Extent { partition: usize, slot: usize },
+    Page { word: usize, offset: usize },
 }
 
 impl ReferenceCounts {
@@ -381,35 +394,45 @@ impl ReferenceCounts {
     }
 
     fn get(&self, key: (usize, usize)) -> Option<usize> {
+        if PAGE_WORD_COUNTS && key.1 == 1 { return self.pages.get(key.0); }
         self.partitions[Self::partition(key)].get(key)
     }
 
     #[cfg(test)]
     fn insert(&mut self, key: (usize, usize), count: usize) {
+        if PAGE_WORD_COUNTS && key.1 == 1 { self.pages.insert(key.0, count); return; }
         self.partitions[Self::partition(key)].insert(key, count);
     }
 
     fn increment(&mut self, key: (usize, usize)) {
+        if PAGE_WORD_COUNTS && key.1 == 1 { self.pages.increment(key.0); return; }
         self.partitions[Self::partition(key)].update(key, |count| count.unwrap_or(0) + 1);
     }
 
     fn remove(&mut self, key: (usize, usize)) -> Option<usize> {
+        if PAGE_WORD_COUNTS && key.1 == 1 { return self.pages.remove(key.0); }
         self.partitions[Self::partition(key)].remove(key)
     }
 
     fn entry(&self, key: (usize, usize)) -> ReferenceEntry {
+        if PAGE_WORD_COUNTS && key.1 == 1 {
+            let (word, offset, count) = self.pages.entry(key.0);
+            return ReferenceEntry { location: ReferenceLocation::Page { word, offset }, count };
+        }
         let partition = Self::partition(key);
         let index = &self.partitions[partition];
         let slot = index.locate(key).expect("registered physical allocation");
-        ReferenceEntry { partition, slot, count: index.slots[slot].unwrap().1 }
+        ReferenceEntry { location: ReferenceLocation::Extent { partition, slot }, count: index.slots[slot].unwrap().1 }
     }
 
     fn retire(&mut self, entry: ReferenceEntry) {
-        let index = &mut self.partitions[entry.partition];
-        if entry.count == 1 {
-            index.remove_at(entry.slot);
-        } else {
-            index.slots[entry.slot].as_mut().unwrap().1 = entry.count - 1;
+        match entry.location {
+            ReferenceLocation::Page { word, offset } => self.pages.retire(word, offset, entry.count),
+            ReferenceLocation::Extent { partition, slot } => {
+                let index = &mut self.partitions[partition];
+                if entry.count == 1 { index.remove_at(slot); }
+                else { index.slots[slot].as_mut().unwrap().1 = entry.count - 1; }
+            }
         }
     }
 }
@@ -453,11 +476,15 @@ impl PhysicalAllocations {
             if self.references.get(key).is_some() {
                 return Err(());
             }
-            additional[ReferenceCounts::partition(key)] += 1;
+            if !PAGE_WORD_COUNTS { additional[ReferenceCounts::partition(key)] += 1; }
         }
         self.nodes.try_reserve(pages - 1).map_err(|_| ())?;
-        for (partition, count) in self.references.partitions.iter_mut().zip(additional) {
-            partition.try_reserve(count)?;
+        if PAGE_WORD_COUNTS {
+            self.references.pages.reserve_range(allocation.base_page, pages)?;
+        } else {
+            for (partition, count) in self.references.partitions.iter_mut().zip(additional) {
+                partition.try_reserve(count)?;
+            }
         }
         // The existing active PID index already has capacity for this owner.
         // Request-local PhysicalPageReference handles must not survive this
@@ -1461,6 +1488,7 @@ mod tests {
         }
         allocations.remove_pid(AllocationState::Active, 1, |_, last| assert!(last));
         assert_eq!(allocations.references.partitions.iter().map(|index| index.len).sum::<usize>(), 0);
+        assert_eq!(allocations.references.pages.entries().count(), 0);
         assert_eq!(allocations.nodes.len(), pages * 2);
     }
 
@@ -1485,7 +1513,11 @@ mod tests {
             let mut additional=[0;REFERENCE_PARTITIONS];
             for offset in 0..extent.page_count { additional[ReferenceCounts::partition((extent.base_page+offset,1))]+=1; }
             a.nodes.try_reserve(extent.page_count-1).unwrap();
-            for (partition,count) in a.references.partitions.iter_mut().zip(additional) { partition.try_reserve(count).unwrap(); }
+            if PAGE_WORD_COUNTS {
+                a.references.pages.reserve_range(extent.base_page, extent.page_count).unwrap();
+            } else {
+                for (partition,count) in a.references.partitions.iter_mut().zip(additional) { partition.try_reserve(count).unwrap(); }
+            }
             a.take(AllocationState::Active,1,extent.base_va,extent.page_count).unwrap();
             for offset in 0..extent.page_count {
                 a.insert(AllocationState::Active,1,ProcessPhysicalAllocation {
@@ -1513,6 +1545,7 @@ mod tests {
                     assert_eq!(a.references.partitions[p].slots,old.references.partitions[p].slots);
                     assert_eq!(a.references.partitions[p].len,old.references.partitions[p].len);
                 }
+                assert_eq!(reference_values(&a.references), reference_values(&old.references));
                 for offset in 0..pages {
                     let page=a.find(AllocationState::Active,1,extent.base_va+offset*4096,1).unwrap();
                     assert_eq!(page.base_page,extent.base_page+offset);
@@ -1555,7 +1588,11 @@ mod tests {
             let actual=a.releasable(state,1);
             let after=INDEX_SLOT_READS.swap(0,Relaxed);
             assert!(actual==expected && actual.is_empty());
-            assert_eq!(before-common,(after-common)*2);
+            if PAGE_WORD_COUNTS {
+                // The two word hints can retain a boundary word between the
+                // reverse ownership walk and the ascending alias-group walk.
+                assert!(after <= before && before - common <= (after - common) * 2 + 4);
+            } else { assert_eq!(before-common,(after-common)*2); }
             println!("RELEASABLE-SINGLETON active={} pages=4096 old-probe-reads={before} new-probe-reads={after} common-pid-probes={common}",matches!(state,AllocationState::Active));
             // Complete groups in this stage remain releasable; groups with
             // an outside reference remain held. Keep original result ordering.
@@ -1628,6 +1665,7 @@ mod tests {
                     [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);
             }
             for p in 0..REFERENCE_PARTITIONS { assert_eq!(a.references.partitions[p].slots,b.references.partitions[p].slots); }
+            assert_eq!(reference_values(&a.references), reference_values(&b.references));
         }
         let (mut a,pages)=fixture(4096,false); let (mut old,_)=fixture(4096,false);
         INDEX_SLOT_READS.store(0,Relaxed);
@@ -1689,6 +1727,7 @@ mod tests {
                 assert_eq!(a.references.partitions[p].slots,b.references.partitions[p].slots);
                 assert_eq!(a.references.partitions[p].len,b.references.partitions[p].len);
             }
+            assert_eq!(reference_values(&a.references), reference_values(&b.references));
         }
         let pids: Vec<_>=(0..usize::MAX).filter(|pid|pid.hash()&63==15).take(16).collect();
         for state in [AllocationState::Active,AllocationState::Deferred] {
@@ -1701,7 +1740,8 @@ mod tests {
                 let before=INDEX_SLOT_READS.swap(0,Relaxed);
                 for (i,&pid) in pids.iter().enumerate() { a.insert(state,pid,sample((i+1+pass*16)*4096,700,1)); }
                 let after=INDEX_SLOT_READS.swap(0,Relaxed);
-                assert_eq!((before,after),(288,152)); same(&a,&old);
+                let expected = if PAGE_WORD_COUNTS { (272,136) } else { (288,152) };
+                assert_eq!((before,after),expected); same(&a,&old);
                 println!("HEAD-UPDATE active={} pass={pass} colliding-pids=16 old-probe-reads={before} new-probe-reads={after}",matches!(state,AllocationState::Active));
             }
             for turn in 0..1000 {
@@ -2568,12 +2608,21 @@ mod tests {
     }
 
     fn reference_slots(allocations: &PhysicalAllocations) -> Vec<Option<((usize, usize), usize)>> {
-        allocations
+        let mut rows: Vec<_> = allocations
             .references
             .partitions
             .iter()
             .flat_map(|index| index.slots.iter().copied())
-            .collect()
+            .collect();
+        let mut pages: Vec<_> = allocations.references.pages.entries().collect();
+        pages.sort_unstable_by_key(|entry| entry.0);
+        rows.extend(pages.into_iter().map(|(page, count)| Some(((page, 1), count))));
+        rows
+    }
+
+    fn reference_values(references: &ReferenceCounts) -> alloc::collections::BTreeMap<(usize, usize), usize> {
+        references.partitions.iter().flat_map(|index| index.slots.iter().flatten().copied())
+            .chain(references.pages.entries().map(|(page, count)| ((page, 1), count))).collect()
     }
 
     fn reference_count(allocations: &PhysicalAllocations) -> usize {
@@ -2582,7 +2631,7 @@ mod tests {
             .partitions
             .iter()
             .map(|index| index.len)
-            .sum()
+            .sum::<usize>() + allocations.references.pages.entries().count()
     }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     struct Colliding(usize);
@@ -2597,7 +2646,9 @@ mod tests {
         use core::sync::atomic::Ordering::Relaxed;
         let mut keys=Vec::new();
         for page in 0..usize::MAX {
-            let key=(page,1);
+            // Exercise the legacy extent index's exact collision/probe
+            // invariant independently of the new single-page representation.
+            let key=(page,2);
             if ReferenceCounts::partition(key)==0 && key.hash()&63==15 { keys.push(key); }
             if keys.len()==16 { break; }
         }
@@ -2621,6 +2672,7 @@ mod tests {
                 assert_eq!(current.partitions[partition].len,old.partitions[partition].len);
                 assert!(current.partitions[partition].slots==old.partitions[partition].slots);
             }
+            assert_eq!(reference_values(&current), reference_values(&old));
         }
         for key in keys {
             while current.get(key).is_some() {
@@ -3155,19 +3207,19 @@ mod tests {
             .partitions
             .iter()
             .map(|index| index.slots.len() * slot_bytes)
-            .sum();
+            .sum::<usize>() + references.pages.bytes();
         let largest_bytes = references
             .partitions
             .iter()
             .map(|index| index.slots.len() * slot_bytes)
             .max()
-            .unwrap();
+            .unwrap().max(references.pages.largest_allocation());
         assert_eq!(
             references
                 .partitions
                 .iter()
                 .map(|index| index.len)
-                .sum::<usize>(),
+                .sum::<usize>() + references.pages.entries().count(),
             65537
         );
         assert!(total_bytes < 8 * 1024 * 1024);
@@ -3178,6 +3230,7 @@ mod tests {
             assert_eq!(references.get((page, 1)), None);
         }
         assert!(references.partitions.iter().all(|index| index.len == 0));
+        assert_eq!(references.pages.indexed_words(), 0);
     }
 
     fn fields(value: ProcessPhysicalAllocation) -> [usize; 4] {

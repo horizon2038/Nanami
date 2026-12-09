@@ -3,6 +3,40 @@ use nanami_core::process::SharedMemoryReservation;
 
 const SLOTS: usize = 1 << 19;
 
+#[test]
+fn page_count_preflight_allocation_failures_keep_the_original_extent_and_allow_retry() {
+    if option_env!("NANAMI_PFN_WORD_COUNTS") == Some("0") { return; }
+    // Index buckets, chunk-directory growth, and the first count-word chunk.
+    // The production word-size test verifies the LP64 layout used here.
+    let word_bytes = (64 + 3) * core::mem::size_of::<usize>();
+    for bytes in [16 * core::mem::size_of::<Option<(usize, usize)>>(),
+        4 * core::mem::size_of::<Vec<usize>>(), 32 * word_bytes]
+    {
+        let mut manager = manager();
+        install(&mut manager, 1, 201);
+        let original = reserve(&mut manager, 1, 512);
+        manager.register_physical_allocation(1, original.base_va, original.start_slot, 0x800, 512).unwrap();
+        let before = manager.releasable_physical_allocations_for_pid(1);
+        FAIL_LOOKUP_BYTES.with(|fail| fail.set(bytes));
+        assert!(manager.canonicalize_shared_memory(1, original).is_err(), "bytes={bytes}");
+        assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0, "injection bytes={bytes}");
+        assert_eq!(manager.shared_memory_reservation(1, original.base_va, 512), Some(original));
+        assert!(manager.releasable_physical_allocations_for_pid(1) == before);
+        assert!(manager.physical_pages_in_range(1, original.base_va,
+            original.base_va + 512 * 4096).is_empty());
+        assert_eq!(manager.physical_reference_count(before[0]), 1);
+        manager.canonicalize_shared_memory(1, original).unwrap();
+        let current = manager.shared_memory_reservation(1, original.base_va, 512).unwrap();
+        assert!(current.has_page_references());
+        let pages = manager.releasable_physical_allocations_for_pid(1);
+        assert_eq!(pages.len(), 512);
+        for page in pages {
+            assert_eq!(page.page_count, 1);
+            assert_eq!(manager.physical_reference_count(page), 1);
+        }
+    }
+}
+
 fn reserve(manager: &mut ProcessManager, pid: usize, pages: usize) -> SharedMemoryReservation {
     manager.reserve_shared_memory(pid, pages, SLOTS).unwrap()
 }

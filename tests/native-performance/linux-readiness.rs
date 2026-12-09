@@ -2959,6 +2959,29 @@ fn poll_of_epoll_observes_shared_registrations_without_fd_table_mutation() {
 }
 
 #[test]
+fn unrestricted_object_mutation_discards_derived_epoll_subscriptions() {
+    let mut r = runtime();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 1).unwrap();
+    let resource = r.linux_file(1, ep).unwrap().resource;
+    assert_ne!(epoll::sources(&r, resource) & READY_UNIX_READ, 0);
+    let Some(poll_objects::Object::Epoll(object)) = r.poll_objects.get_mut(resource) else {
+        panic!("missing epoll object");
+    };
+    object.watches[0].file.resource = 60;
+    assert!(object.source_mask.get().is_none());
+    let mut targets = UnixWakeTargets::EMPTY;
+    targets.note_read(60);
+    assert!(epoll::unix_targets_match(&r, resource, READY_UNIX_READ, targets));
+    let mut old = UnixWakeTargets::EMPTY;
+    old.note_read(17);
+    assert!(!epoll::unix_targets_match(&r, resource, READY_UNIX_READ, old));
+}
+
+#[test]
 fn matching_unix_notifications_scan_only_changed_entries_in_all_four_poll_apis() {
     for number in [SYS_POLL, SYS_PPOLL, SYS_SELECT, SYS_PSELECT6] {
         for events in [LINUX_POLLIN, LINUX_POLLOUT] {

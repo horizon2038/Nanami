@@ -394,6 +394,11 @@ impl Objects {
 
     pub fn get_mut(&mut self, id: Word) -> Option<&mut Object> {
         let slot = self.index(id)?;
+        // An unrestricted borrow may also change an epoll's watch list.
+        // Discard its derived subscriptions before exposing that mutation.
+        if let Object::Epoll(epoll) = &self.entries[slot].1 {
+            epoll.source_mask.set(None);
+        }
         self.timer_slots.set(None);
         self.epoll_slots.set(None);
         self.ring_slots.set(None);

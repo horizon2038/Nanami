@@ -1914,8 +1914,9 @@ fn stable_mixed_waits_keep_general_timer_close_and_epoll_fallbacks() {
                 let ep = epoll::create(&mut r, 1, 0).unwrap();
                 watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 123).unwrap();
                 r.files[event] = r.files[ep];
-                // Epoll's watched open descriptions may change independently
-                // of FD-table mutation. Even an equal epoch cannot filter it.
+                // The production FileTable invalidates its epoch on this
+                // replacement. Epoll registration edits alone do not do so.
+                FILES_GENERATION.with(|epoch| epoch.set(12));
                 r.unix_queries.set(0);
             }
         }
@@ -2901,6 +2902,60 @@ fn unrelated_unix_wakes_borrow_waiter_files_without_per_fd_pid_lookups() {
     assert_eq!(FILE_LOOKUPS.with(|count| count.get()), if fallback { 2 } else { 0 });
     assert_eq!(r.unix_queries.get(), usize::from(fallback));
     assert!(r.managed[0].readiness_wait.is_some());
+}
+
+#[test]
+fn qualified_unix_wakes_observe_fd_replacement_after_changed_or_unknown_epochs() {
+    for replacement in 0..4 {
+        let mut r = runtime();
+        let descriptor = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        FILES_GENERATION.with(|epoch| epoch.set(41));
+        let mut fds = [fd(descriptor as i32, LINUX_POLLIN)];
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        match replacement {
+            0 => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLIN; }
+            1 => { r.files[descriptor] = LinuxFile::EMPTY; }
+            2 => { r.files[descriptor].kind = LinuxFileKind::PipeRead; r.pipe.len = 1; }
+            _ => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLHUP; }
+        }
+        FILES_GENERATION.with(|epoch| epoch.set(if replacement == 3 { 0 } else { 42 }));
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(60);
+        handle_readiness_changes(&mut r);
+        assert!(r.managed[0].readiness_wait.is_none(), "replacement={replacement}");
+        assert_eq!(fds[0].revents, match replacement {
+            1 => LINUX_POLLNVAL,
+            3 => LINUX_POLLHUP,
+            _ => LINUX_POLLIN,
+        });
+    }
+}
+
+#[test]
+fn poll_of_epoll_observes_shared_registrations_without_fd_table_mutation() {
+    let mut r = runtime();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let added = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 60, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 1).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut fds = [fd(ep as i32, LINUX_POLLIN), fd(socket as i32, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    watch(&mut r, ep, added, 1, LINUX_POLLIN as u32, 2).unwrap();
+    assert_eq!(r.files_generation(1), 41);
+    r.unix_ready_by_id.insert(60, LINUX_POLLIN);
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(60);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert_eq!(fds[1].revents, 0);
 }
 
 #[test]

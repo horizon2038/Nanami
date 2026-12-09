@@ -1,6 +1,6 @@
 use super::{
     arm_clock_timer, poll_deadline, poll_timeout, read_poll_set, record_syscall_result,
-    refresh_clock, scan_readiness, write_poll_set, write_poll_timeout, EmulationAction,
+    refresh_clock, write_poll_set, write_poll_timeout, EmulationAction,
     LinuxSyscallContext, Runtime, Word, EAGAIN, ESRCH,
 };
 use crate::state::readiness::*;
@@ -96,6 +96,7 @@ fn completion_needs_clock(context: LinuxSyscallContext) -> bool {
 
 fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
+    selected: Option<Word>,
 ) -> Result<(Word, Option<Word>), i32> {
     if super::epoll::is_wait(wait.context.number) {
         if let Some(file) = runtime.linux_file(pid, wait.context.args[0])
@@ -106,13 +107,14 @@ fn scan_wait(
             // scan also attaches the same input interests before parking.
             wait.sources = READY_OBJECT | super::epoll::sources(runtime, file.resource);
             let value = super::epoll::complete(runtime, pid, wait.context)?;
+            wait.files_generation = runtime.files_generation(pid);
             let ready = Word::from(value != 0);
             wait.entries[0].revents = if ready != 0 { super::LINUX_POLLIN } else { 0 };
             return Ok((ready, Some(value)));
         }
     }
     // A closed or recycled descriptor keeps the ordinary scan/error path.
-    scan_readiness(runtime, pid, wait).map(|ready| (ready, None))
+    super::readiness::scan_selected(runtime, pid, wait, selected).map(|ready| (ready, None))
 }
 
 fn start_wait(
@@ -130,7 +132,7 @@ fn start_wait(
             nanos,
         ));
     }
-    let (ready, completion) = scan_wait(runtime, pid, &mut wait)?;
+    let (ready, completion) = scan_wait(runtime, pid, &mut wait, None)?;
     if ready != 0 || timeout == Some(0) {
         if wait.deadline.is_some() && completion_needs_clock(context) {
             refresh_clock(runtime)?;
@@ -173,38 +175,55 @@ pub fn wake_readiness_waiters(runtime: &mut Runtime, sources: Word) {
     wake_readiness_targets(runtime, sources, UnixWakeTargets::default());
 }
 
-fn unix_wait_matches(runtime: &Runtime, pid: Word, wait: &ReadinessWait,
-    sources: Word, targets: UnixWakeTargets) -> bool
+fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
+    sources: Word, targets: UnixWakeTargets) -> Option<Word>
 {
     let relevant = wait.sources & sources;
-    if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0 { return true; }
+    if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0
+        || wait.count > Word::BITS as usize { return None; }
+    let (files, generation) = runtime.linux_files_at(index)?;
     let descriptions_unchanged = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0")
         && wait.files_generation != 0
-        && wait.files_generation == runtime.files_generation(pid);
+        && wait.files_generation == generation;
+    let mut selected = 0;
+    let mut previously_empty = true;
     // Consult current descriptions rather than caching descriptor identities:
     // another task may replace an FD through CLONE_FILES while this one waits.
-    for entry in &wait.entries[..wait.count] {
+    for (position, entry) in wait.entries[..wait.count].iter().enumerate() {
+        previously_empty &= entry.revents == 0;
         if entry.fd < 0 { continue; }
-        let Some(file) = runtime.linux_file(pid, entry.fd as Word) else { return true; };
-        // Epoll follows registered open descriptions, and may be changed by
-        // another task. Keep its existing scan and all other provider fallbacks.
+        let Some(file) = files.get(entry.fd as usize)
+            .filter(|file| file.kind != super::LinuxFileKind::Empty) else { return None; };
+        if descriptions_unchanged && file.kind == super::LinuxFileKind::Epoll {
+            // Consult the object's current registration cache, not the wait's
+            // old snapshot: another task can MOD/DEL/rearm it while parked.
+            if super::epoll::unix_targets_match(runtime, file.resource, relevant, targets) {
+                selected |= 1 << position;
+            }
+            continue;
+        }
         if file.kind != super::LinuxFileKind::SocketUnix {
             // Without the full-scan epoch, this might be a UNIX FD replaced
             // through CLONE_FILES: preserve the old full rescan. With it,
             // unrelated providers cannot have changed kind since that scan.
-            // Epoll interests can change without changing the FD table and
-            // may contain UNIX sockets, so they always retain their fallback.
+            // Epoll reaches this fallback only without a stable description
+            // proof; its current interest cache is consulted above otherwise.
             if descriptions_unchanged && file.kind != super::LinuxFileKind::Epoll
-                && super::readiness::file_sources(file, entry.events) & relevant == 0
+                && super::readiness::file_sources(*file, entry.events) & relevant == 0
             { continue; }
-            return true;
+            return None;
         }
         if targets.matches(relevant, file.resource,
             entry.events & (super::LINUX_POLLIN | super::LINUX_POLLRDNORM) != 0,
             entry.events & (super::LINUX_POLLOUT | super::LINUX_POLLWRNORM) != 0)
-        { return true; }
+        { selected |= 1 << position; }
     }
-    false
+    // Non-poll I/O retry contexts, epoll's open-description collection and any
+    // stale/partly-ready snapshot keep their ordinary full scan on a match.
+    if selected == 0 || (descriptions_unchanged && previously_empty
+        && matches!(wait.context.number,
+            super::SYS_POLL | super::SYS_PPOLL | super::SYS_SELECT | super::SYS_PSELECT6))
+    { Some(selected) } else { None }
 }
 
 fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWakeTargets) {
@@ -227,10 +246,10 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         if !expired && wait.sources & sources == 0 {
             continue;
         }
-        if !expired && targets.qualified(sources)
+        let selected = if !expired && targets.qualified(sources)
             && option_env!("NANAMI_UNIX_ENDPOINT_WAKE") != Some("0")
-            && !unix_wait_matches(runtime, process.pid, wait, sources, targets)
-        {
+        { unix_wait_selection(runtime, index, wait, sources, targets) } else { None };
+        if selected == Some(0) {
             #[cfg(target_os = "none")]
             if option_env!("NANAMI_UNIX_ENDPOINT_WAKE_DIAG") == Some("1") {
                 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -258,7 +277,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         }
         #[cfg(feature = "wait-shape")]
         let mut scanned = None;
-        let result = scan_wait(runtime, pid, &mut wait).and_then(|(ready, completion)| {
+        let result = scan_wait(runtime, pid, &mut wait, selected).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
             if let Some(result) = super::pty::retry(runtime, pid, wait.context) {

@@ -39,15 +39,30 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
     }
 }
 
+#[cfg(test)]
 pub(super) fn scan_readiness(
     runtime: &mut Runtime,
     pid: Word,
     wait: &mut ReadinessWait,
 ) -> Result<Word, i32> {
+    scan_selected(runtime, pid, wait, None)
+}
+
+/// A mask is admitted only for a stable, previously empty ordinary poll set.
+/// Other sources and changed descriptions retain the full provider scan.
+pub(super) fn scan_selected(runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
+    selected: Option<Word>) -> Result<Word, i32>
+{
     let mut ready = 0;
     let mut input_pumped = false;
-    wait.sources = 0;
-    for entry in &mut wait.entries[..wait.count] {
+    if selected.is_none() { wait.sources = 0; }
+    for (index, entry) in wait.entries[..wait.count].iter_mut().enumerate() {
+        if selected.is_some_and(|mask| index < Word::BITS as usize && mask & (1 << index) == 0) {
+            // Zero was proved by the preceding scan. Preserve its source
+            // subscriptions, not a cached live-ready result or guest bytes.
+            entry.revents = 0;
+            continue;
+        }
         entry.revents = if entry.fd < 0 {
             0
         } else if let Some(file) = runtime.linux_file(pid, entry.fd as Word) {

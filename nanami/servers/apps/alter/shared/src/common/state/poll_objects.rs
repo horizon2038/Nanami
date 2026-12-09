@@ -138,7 +138,15 @@ pub struct Epoll {
     pub watches: Vec<Watch>,
     pub cursor: usize,
     // Derived only from armed watch kinds/events, never from live readiness.
-    pub source_mask: core::cell::Cell<Option<Word>>,
+    pub source_mask: core::cell::Cell<Option<EpollSources>>,
+}
+
+/// Registration-derived hints, invalidated together on MOD/DEL/ONESHOT/close.
+/// Never cache live readiness or descriptor-number ownership here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpollSources {
+    pub sources: Word,
+    pub unix: (Word, Word),
 }
 
 pub struct IoUring {

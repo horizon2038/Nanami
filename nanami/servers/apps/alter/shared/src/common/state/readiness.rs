@@ -19,7 +19,7 @@ pub const READY_PIPE_WRITE: Word = 4096;
 
 /// Bounded hints for data/capacity notifications, never socket identities.
 /// Colliding IDs and unqualified notifications may cause extra scans only.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnixWakeTargets {
     read: Word,
     write: Word,
@@ -47,6 +47,18 @@ impl UnixWakeTargets {
             && (self.read == 0 || self.read & Self::bit(id) != 0))
             || (write && sources & READY_UNIX_WRITE != 0
                 && (self.write == 0 || self.write & Self::bit(id) != 0))
+    }
+
+    /// Intersect producer hints with a snapshot of registered interests.
+    /// Zero producer hints mean broadcast; zero interests mean no subscriber.
+    /// Hash collisions can only cause an extra scan, never omit a matching ID.
+    pub fn masks(self) -> (Word, Word) { (self.read, self.write) }
+
+    pub fn intersects(self, sources: Word, interests: (Word, Word)) -> bool {
+        (sources & READY_UNIX_READ != 0 && interests.0 != 0
+            && (self.read == 0 || self.read & interests.0 != 0))
+            || (sources & READY_UNIX_WRITE != 0 && interests.1 != 0
+                && (self.write == 0 || self.write & interests.1 != 0))
     }
 }
 

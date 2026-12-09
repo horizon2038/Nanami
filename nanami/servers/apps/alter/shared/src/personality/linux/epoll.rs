@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::poll_objects::{Epoll, Object, Watch, EPOLL_EDGE as EDGE, WATCH_LIMIT};
+use crate::state::poll_objects::{Epoll, EpollSources, Object, Watch, EPOLL_EDGE as EDGE, WATCH_LIMIT};
 use crate::state::readiness::*;
 use alloc::vec::Vec;
 
@@ -169,20 +169,37 @@ pub(super) fn wait_set(
 }
 
 pub(super) fn sources(runtime: &Runtime, id: Word) -> Word {
-    object(runtime, id).map_or(READY_OBJECT, |epoll| {
-        if let Some(sources) = epoll.source_mask.get() {
-            return sources;
+    interests(runtime, id).map_or(READY_OBJECT, |interests| interests.sources)
+}
+
+fn interests(runtime: &Runtime, id: Word) -> Result<EpollSources, i32> {
+    let epoll = object(runtime, id)?;
+    if let Some(interests) = epoll.source_mask.get() { return Ok(interests); }
+    let mut interests = EpollSources { sources: READY_OBJECT, unix: (0, 0) };
+    let mut unix = UnixWakeTargets::EMPTY;
+    for watch in epoll.watches.iter().filter(|watch| watch.armed) {
+        let events = watch.events as i16;
+        interests.sources |= super::readiness::file_sources(watch.file, events);
+        if watch.file.kind == LinuxFileKind::SocketUnix {
+            if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
+                unix.note_read(watch.file.resource);
+            }
+            if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
+                unix.note_write(Some(watch.file.resource));
+            }
         }
-        let sources = epoll
-            .watches
-            .iter()
-            .filter(|watch| watch.armed)
-            .fold(READY_OBJECT, |sources, watch| {
-                sources | super::readiness::file_sources(watch.file, watch.events as i16)
-            });
-        epoll.source_mask.set(Some(sources));
-        sources
-    })
+    }
+    interests.unix = unix.masks();
+    epoll.source_mask.set(Some(interests));
+    Ok(interests)
+}
+
+pub(super) fn unix_targets_match(runtime: &Runtime, id: Word, sources: Word,
+    targets: UnixWakeTargets) -> bool
+{
+    // The caller excludes general close/state, object and timer notifications.
+    // Unknown objects retain the ordinary error/readiness path.
+    interests(runtime, id).map_or(true, |interests| targets.intersects(sources, interests.unix))
 }
 
 fn watch_events(

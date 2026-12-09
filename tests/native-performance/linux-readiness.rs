@@ -22,6 +22,7 @@ pub fn request_process_mapping_protect_sparse(pid: usize, base: usize, bytes: us
     request_process_mapping_protect(pid, base, bytes, prot)
 }
 thread_local! {
+    static FILE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FILES_GENERATION: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
     static PROTECT_TRACE: std::cell::RefCell<(Option<Vec<(Word, Word, Word, Word)>>, bool)> = const { std::cell::RefCell::new((None, false)) };
     static PROTECT_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -227,9 +228,9 @@ mod unix {
     ) -> Option<Result<Word, i32>> {
         None
     }
-    pub(super) fn readiness(runtime: &Runtime, _: Word) -> Result<i16, i32> {
+    pub(super) fn readiness(runtime: &Runtime, id: Word) -> Result<i16, i32> {
         runtime.unix_queries.set(runtime.unix_queries.get() + 1);
-        Ok(runtime.unix_ready)
+        Ok(runtime.unix_ready_by_id.get(&id).copied().unwrap_or(runtime.unix_ready))
     }
 }
 const EFAULT: i32 = 14;
@@ -486,6 +487,7 @@ struct Runtime {
     pty_deadline_override: Option<Option<Word>>,
     pty_observed_deadline: std::cell::Cell<Option<Word>>,
     unix_ready: i16,
+    unix_ready_by_id: std::collections::BTreeMap<Word, i16>,
     unix_queries: std::cell::Cell<usize>,
 }
 impl Runtime {
@@ -519,10 +521,15 @@ impl Runtime {
             .is_some_and(Process::signal_stopped)
     }
     fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
+        FILE_LOOKUPS.with(|count| count.set(count.get() + 1));
         self.files
             .get(fd)
             .copied()
             .filter(|file| file.kind != LinuxFileKind::Empty)
+    }
+    fn linux_files_at(&self, index: usize) -> Option<(&[LinuxFile], Word)> {
+        self.managed.get(index).filter(|process| process.pid != 0)?;
+        Some((&self.files, self.files_generation(0)))
     }
     fn terminal_id(&self, pid: Word) -> Option<Word> {
         CLOSE_TERMINAL_LOOKUPS.with(|count| count.set(count.get() + 1));
@@ -1265,6 +1272,7 @@ fn runtime() -> Runtime {
         pty_deadline_override: None,
         pty_observed_deadline: std::cell::Cell::new(None),
         unix_ready: 0,
+        unix_ready_by_id: std::collections::BTreeMap::new(),
         unix_queries: std::cell::Cell::new(0),
         posix_shm: scratch.as_mut_ptr() as Word,
         scratch,
@@ -2589,7 +2597,7 @@ fn unix_edge_events_coalesce_preserve_failed_copy_and_rearm_without_level_repeat
     assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
 }
 #[test]
-fn unix_endpoint_hints_keep_epoll_open_description_scans() {
+fn unix_endpoint_hints_filter_epoll_using_current_open_description_interests() {
     let mut r = runtime();
     let socket = r.allocate_linux_file(1, LinuxFile {
         kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY
@@ -2598,14 +2606,16 @@ fn unix_endpoint_hints_keep_epoll_open_description_scans() {
     watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 123).unwrap();
     let mut output = [0u8; TEST_EVENT_BYTES];
     let ctx = epoll_context(ep, &mut output, -1);
+    FILES_GENERATION.with(|epoch| epoch.set(41));
     assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Park);
+    assert_eq!(r.managed[0].readiness_wait.unwrap().files_generation, 41);
     r.readiness_changes = READY_UNIX_READ;
     r.unix_wake_targets.note_read(5);
     r.unix_queries.set(0);
-    // Epoll conservatively retains its full registered-description scan,
-    // including a shared registration that changes while the owner sleeps.
+    // Cached interests follow registered descriptions, not reused FD numbers.
     handle_readiness_changes(&mut r);
-    assert_eq!(r.unix_queries.get(), 1);
+    assert_eq!(r.unix_queries.get(),
+        usize::from(option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0")));
     assert!(r.managed[0].readiness_wait.is_some());
     r.unix_ready = LINUX_POLLIN;
     r.readiness_changes = READY_UNIX_READ;
@@ -2613,6 +2623,291 @@ fn unix_endpoint_hints_keep_epoll_open_description_scans() {
     handle_readiness_changes(&mut r);
     assert!(r.managed[0].readiness_wait.is_none());
     assert_eq!(&output[TEST_EVENT_BYTES - 8..], &123u64.to_le_bytes());
+}
+
+#[test]
+fn unix_interest_masks_match_single_endpoints_in_both_directions_and_keep_broadcasts() {
+    for read in [false, true] {
+        let source = if read { READY_UNIX_READ } else { READY_UNIX_WRITE };
+        for id in 0..2 * Word::BITS as Word {
+            let mut interests = UnixWakeTargets::EMPTY;
+            if read { interests.note_read(id); } else { interests.note_write(Some(id)); }
+            assert!(UnixWakeTargets::EMPTY.intersects(source, interests.masks()));
+            for notified in 0..2 * Word::BITS as Word {
+                let mut targets = UnixWakeTargets::EMPTY;
+                if read { targets.note_read(notified); } else { targets.note_write(Some(notified)); }
+                assert_eq!(targets.intersects(source, interests.masks()),
+                    targets.matches(source, id, read, !read));
+                assert!(!targets.intersects(source, (0, 0)));
+            }
+        }
+    }
+    assert_eq!(core::mem::size_of::<poll_objects::EpollSources>(),
+        3 * core::mem::size_of::<Word>());
+}
+
+#[test]
+fn unrelated_unix_wakes_borrow_waiter_files_without_per_fd_pid_lookups() {
+    let mut r = runtime();
+    let event = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut fds = [fd(event as i32, LINUX_POLLIN), fd(socket as i32, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    FILE_LOOKUPS.with(|count| count.set(0));
+    r.unix_queries.set(0);
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(3);
+    handle_readiness_changes(&mut r);
+    let fallback = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+    assert_eq!(FILE_LOOKUPS.with(|count| count.get()), if fallback { 2 } else { 0 });
+    assert_eq!(r.unix_queries.get(), usize::from(fallback));
+    assert!(r.managed[0].readiness_wait.is_some());
+}
+
+#[test]
+fn matching_unix_notifications_scan_only_changed_entries_in_all_four_poll_apis() {
+    for number in [SYS_POLL, SYS_PPOLL, SYS_SELECT, SYS_PSELECT6] {
+        for events in [LINUX_POLLIN, LINUX_POLLOUT] {
+            let mut r = runtime();
+            let mut fds = Vec::new();
+            let mut bits = 0usize;
+            for id in 1..=32 {
+                let socket = r.allocate_linux_file(1, LinuxFile {
+                    kind: LinuxFileKind::SocketUnix, resource: id, ..LinuxFile::EMPTY
+                }, 0).unwrap();
+                fds.push(fd(socket as i32, events));
+                bits |= 1 << socket;
+            }
+            FILES_GENERATION.with(|epoch| epoch.set(41));
+            let context = LinuxSyscallContext { number, args: match number {
+                SYS_POLL => [fds.as_mut_ptr() as Word, fds.len(), Word::MAX, 0, 0, 0],
+                SYS_PPOLL => [fds.as_mut_ptr() as Word, fds.len(), 0, 0, 0, 0],
+                _ => {
+                    let pointer = &mut bits as *mut _ as Word;
+                    if events == LINUX_POLLIN { [40, pointer, 0, 0, 0, 0] }
+                    else { [40, 0, pointer, 0, 0, 0] }
+                }
+            } };
+            assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Park);
+            r.unix_ready_by_id.insert(17, events);
+            r.unix_queries.set(0);
+            FILE_LOOKUPS.with(|count| count.set(0));
+            let source = if events == LINUX_POLLIN { READY_UNIX_READ } else { READY_UNIX_WRITE };
+            r.readiness_changes = source;
+            if events == LINUX_POLLIN { r.unix_wake_targets.note_read(17); }
+            else { r.unix_wake_targets.note_write(Some(17)); }
+            handle_readiness_changes(&mut r);
+            let scans = if option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0") { 32 } else { 1 };
+            assert_eq!(r.unix_queries.get(), scans, "syscall={number} events={events}");
+            assert_eq!(FILE_LOOKUPS.with(|count| count.get()), scans);
+            assert!(r.managed[0].readiness_wait.is_none());
+            if number == SYS_POLL || number == SYS_PPOLL {
+                for (index, file) in fds.iter().enumerate() {
+                    assert_eq!(file.revents, if index == 16 { events } else { 0 });
+                }
+            } else { assert_eq!(bits, 1 << fds[16].fd); }
+            RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+        }
+    }
+}
+
+#[test]
+fn selected_empty_scans_keep_every_independent_provider_subscription() {
+    for provider in 0..4 {
+        let mut r = runtime();
+        r.key_ready = false;
+        let event = eventfd::create(&mut r, 1, 0, 0).unwrap();
+        let mut fds = vec![fd(6, LINUX_POLLIN), fd(0, LINUX_POLLIN),
+            fd(4, LINUX_POLLIN), fd(event as i32, LINUX_POLLIN)];
+        for id in [1, 2] {
+            let socket = r.allocate_linux_file(1, LinuxFile {
+                kind: LinuxFileKind::SocketUnix, resource: id, ..LinuxFile::EMPTY
+            }, 0).unwrap();
+            fds.push(fd(socket as i32, LINUX_POLLIN));
+        }
+        FILES_GENERATION.with(|epoch| epoch.set(41));
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        let sources = r.managed[0].readiness_wait.unwrap().sources;
+        r.unix_queries.set(0);
+        r.network_queries = 0;
+        let pumps = r.pumps;
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(1);
+        handle_readiness_changes(&mut r);
+        let full = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+        assert_eq!(r.unix_queries.get(), if full { 2 } else { 1 });
+        assert_eq!(r.network_queries, usize::from(full));
+        assert_eq!(r.pumps, pumps + usize::from(full));
+        assert_eq!(r.managed[0].readiness_wait.unwrap().sources, sources);
+        let source = match provider {
+            0 => { r.network_ready = LINUX_POLLIN; READY_NETWORK }
+            1 => { r.key_ready = true; READY_INPUT }
+            2 => { r.pipe.len = 1; READY_PIPE_READ }
+            _ => { counter_write(&mut r, event, 1).unwrap(); READY_OBJECT }
+        };
+        wake_readiness_waiters(&mut r, source);
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert_ne!(fds[provider].revents & LINUX_POLLIN, 0);
+    }
+}
+
+#[test]
+fn selected_unix_scans_fall_back_on_stale_epochs_general_changes_and_nonempty_snapshots() {
+    for mode in 0..6 {
+        let mut r = runtime();
+        let mut fds = Vec::new();
+        for id in 1..=3 {
+            let socket = r.allocate_linux_file(1, LinuxFile {
+                kind: LinuxFileKind::SocketUnix, resource: id, ..LinuxFile::EMPTY
+            }, 0).unwrap();
+            fds.push(fd(socket as i32, LINUX_POLLIN));
+        }
+        FILES_GENERATION.with(|epoch| epoch.set(41));
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        r.unix_ready_by_id.insert(3, LINUX_POLLHUP);
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(1);
+        match mode {
+            0 => { FILES_GENERATION.with(|epoch| epoch.set(42)); }
+            1 => { FILES_GENERATION.with(|epoch| epoch.set(0)); }
+            2 => { r.readiness_changes |= READY_UNIX; }
+            3 => { // An expired timer still performs the complete query.
+                r.readiness_changes |= READY_TIMER;
+                r.managed[0].readiness_wait.as_mut().unwrap().deadline = Some(99);
+            }
+            4 => {
+                r.managed[0].readiness_wait.as_mut().unwrap().entries[2].revents = LINUX_POLLHUP;
+            }
+            _ => { // An I/O retry context is not an ordinary poll snapshot.
+                r.managed[0].readiness_wait.as_mut().unwrap().context.number = SYS_READ;
+            }
+        }
+        r.unix_queries.set(0);
+        handle_readiness_changes(&mut r);
+        assert_eq!(r.unix_queries.get(), 3, "mode={mode}");
+        assert!(r.managed[0].readiness_wait.is_none());
+    }
+}
+
+#[test]
+fn selected_unix_masks_keep_high_entry_bits_duplicates_and_hash_collisions() {
+    let mut r = runtime();
+    let first = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 1, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let collision = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 1 + Word::BITS as Word, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let mut fds = [PollFd::EMPTY; LINUX_FD_MAX];
+    fds[0] = fd(first as i32, LINUX_POLLIN);
+    fds[31] = fd(collision as i32, LINUX_POLLIN);
+    fds[63] = fd(first as i32, LINUX_POLLIN);
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    r.unix_ready_by_id.insert(1, LINUX_POLLIN);
+    r.unix_queries.set(0);
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(1);
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.unix_queries.get(), 3);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert_eq!(fds[31].revents, 0);
+    assert_eq!(fds[63].revents, LINUX_POLLIN);
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 2)]));
+}
+
+#[test]
+fn epoll_interest_cache_tracks_shared_mod_del_and_oneshot_without_fd_epoch_changes() {
+    let mut r = runtime();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let id = r.linux_file(1, ep).unwrap().resource;
+    watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 12).unwrap();
+    let mut read = UnixWakeTargets::EMPTY;
+    read.note_read(17);
+    let mut write = UnixWakeTargets::EMPTY;
+    write.note_write(Some(17));
+    assert!(epoll::unix_targets_match(&r, id, READY_UNIX_READ, read));
+    assert!(!epoll::unix_targets_match(&r, id, READY_UNIX_WRITE, write));
+    watch(&mut r, ep, socket, 3, LINUX_POLLOUT as u32 | (1 << 30), 13).unwrap();
+    assert!(!epoll::unix_targets_match(&r, id, READY_UNIX_READ, read));
+    assert!(epoll::unix_targets_match(&r, id, READY_UNIX_WRITE, write));
+    r.unix_ready = LINUX_POLLOUT;
+    let mut output = [0u8; TEST_EVENT_BYTES];
+    let context = epoll_context(ep, &mut output, 0);
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert!(!epoll::unix_targets_match(&r, id, READY_UNIX_WRITE, write));
+    watch(&mut r, ep, socket, 3, LINUX_POLLIN as u32, 14).unwrap();
+    assert!(epoll::unix_targets_match(&r, id, READY_UNIX_READ, read));
+    watch(&mut r, ep, socket, 2, 0, 0).unwrap();
+    assert!(!epoll::unix_targets_match(&r, id, READY_UNIX_READ, read));
+    assert!(epoll::unix_targets_match(&r, Word::MAX, READY_UNIX_READ, read));
+}
+
+#[test]
+fn shared_epoll_registration_of_an_already_ready_other_provider_wakes_a_parked_wait() {
+    let mut r = runtime();
+    let socket = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    let event = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, 12).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut output = [0u8; TEST_EVENT_BYTES];
+    let context = epoll_context(ep, &mut output, -1);
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Park);
+    r.readiness_changes = 0;
+    counter_write(&mut r, event, 1).unwrap();
+    watch(&mut r, ep, event, 1, LINUX_POLLIN as u32, 13).unwrap();
+    r.readiness_changes |= READY_UNIX_READ;
+    r.unix_wake_targets.note_read(5);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(&output[TEST_EVENT_BYTES - 8..], &13u64.to_le_bytes());
+}
+
+#[test]
+fn sixteen_parked_epolls_skip_unrelated_unix_scans_and_query_only_matching_watches() {
+    let mut r = runtime();
+    r.managed.truncate(1);
+    let mut epolls = Vec::new();
+    // Populate the shared description set completely before any wait parks.
+    for index in 0..16 {
+        let pid = index + 1;
+        if index != 0 { r.managed.push(Process { pid, pcb: pid + 100, ..Process::default() }); }
+        let socket = r.allocate_linux_file(pid, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: pid, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        let ep = epoll::create(&mut r, pid, 0).unwrap();
+        watch(&mut r, ep, socket, 1, LINUX_POLLIN as u32, pid as u64).unwrap();
+        epolls.push(ep);
+    }
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut outputs = vec![[0u8; TEST_EVENT_BYTES]; 16];
+    for (index, (ep, output)) in epolls.into_iter().zip(&mut outputs).enumerate() {
+        assert_eq!(sys_poll_action(&mut r, index + 1, epoll_context(ep, output, -1)),
+            EmulationAction::Park);
+    }
+    let fallback = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0");
+    for (endpoint, matching) in [(61, false), (7, true)] {
+        r.unix_queries.set(0);
+        epoll::take_watch_queries();
+        FILE_LOOKUPS.with(|count| count.set(0));
+        r.readiness_changes = READY_UNIX_READ;
+        r.unix_wake_targets.note_read(endpoint);
+        handle_readiness_changes(&mut r);
+        let scans = if fallback { 16 } else { usize::from(matching) };
+        assert_eq!(r.unix_queries.get(), scans);
+        assert_eq!(epoll::take_watch_queries(), scans);
+        if !fallback && !matching { assert_eq!(FILE_LOOKUPS.with(|count| count.get()), 0); }
+        assert!(r.managed.iter().all(|process| process.readiness_wait.is_some()));
+    }
 }
 
 #[test]
@@ -2943,7 +3238,7 @@ fn epoll_source_mask_tracks_registration_disarm_rearm_and_final_close() {
             .fold(READY_OBJECT, |mask, w| mask | readiness::file_sources(w.file, w.events as i16));
         for _ in 0..8 {
             assert_eq!(epoll::sources(r, file.resource), expected);
-            assert_eq!(object.source_mask.get(), Some(expected));
+            assert_eq!(object.source_mask.get().map(|cached| cached.sources), Some(expected));
         }
         expected
     }
@@ -3298,7 +3593,8 @@ fn indexed_watch_removal_keeps_terminal_identity_disabled_watches_and_source_mas
     for i in 0..4 {
         let watches = vec![Watch { fd: 4, file, terminal: if i % 2 == 0 { 7 } else { 8 }, events: 1, data: 10, armed: false, pending: 0 },
             Watch { fd: 5, file: other, terminal: 7, events: 1, data: 20, armed: true, pending: 0 }];
-        ids.push(objects.insert(Object::Epoll(Epoll { watches, cursor: 7, source_mask: Cell::new(Some(99)) })).unwrap());
+        ids.push(objects.insert(Object::Epoll(Epoll { watches, cursor: 7,
+            source_mask: Cell::new(Some(poll_objects::EpollSources { sources: 99, unix: (0, 0) })) })).unwrap());
     }
     poll_objects::take_epoll_inspections(); objects.forget_file(file, 7);
     assert_eq!(poll_objects::take_epoll_inspections(), 4);
@@ -3306,7 +3602,8 @@ fn indexed_watch_removal_keeps_terminal_identity_disabled_watches_and_source_mas
         let Some(Object::Epoll(epoll)) = objects.get(id) else { panic!() };
         assert_eq!(epoll.cursor, 7);
         assert_eq!(epoll.watches.iter().map(|watch| (watch.data, watch.armed)).collect::<Vec<_>>(), if i % 2 == 0 { vec![(20, true)] } else { vec![(10, false), (20, true)] });
-        assert_eq!(epoll.source_mask.get(), if i % 2 == 0 { None } else { Some(99) });
+        assert_eq!(epoll.source_mask.get().map(|cached| cached.sources),
+            if i % 2 == 0 { None } else { Some(99) });
     }
     assert!(!objects.has_file_watch(file, 7)); assert!(objects.has_file_watch(file, 8)); assert!(objects.has_file_watch(other, 100));
 }

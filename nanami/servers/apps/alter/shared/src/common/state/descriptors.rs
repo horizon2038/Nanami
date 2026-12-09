@@ -13,6 +13,14 @@ impl Runtime {
         file.is_open().then_some(file)
     }
 
+    /// Borrow the description set for an already-known managed task slot.
+    /// The borrow prevents mutation, and CLONE_FILES aliases share its epoch.
+    pub fn linux_files_at(&self, index: usize) -> Option<(&[LinuxFile], Word)> {
+        let process = self.managed.get(index)?;
+        if process.pid == 0 || process.pcb == 0 { return None; }
+        Some((&process.files, process.files.generation()))
+    }
+
     pub fn terminal_id(&self, pid: Word) -> Option<Word> {
         Some(self.managed_process(pid)?.terminal_id)
     }

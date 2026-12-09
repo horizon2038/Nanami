@@ -17,6 +17,28 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_gap_distributions_reconstruct_events_and_keep_endpoint_observations(self):
+        packet, serial = fixture()
+        for kind in scope_events.GAPS:
+            serial += f'[alter.scope-gap-max] epoch=7 kind={kind} ns=2\n'
+            for bucket, upper in enumerate(scope_events.LIMITS_NS):
+                calls, ns = (1, 2) if bucket == 0 else (0, 0)
+                serial += (f'[alter.scope-gap-bin] epoch=7 kind={kind} bucket={bucket} '
+                           f'upper={upper} calls={calls} ns={ns}\n')
+        for rank, kind in enumerate(scope_events.GAPS):
+            serial += (f'[alter.scope-gap] epoch=7 rank={rank} kind={kind} ns=2 '
+                       'from=3/99/45553 to=1/17/9\n')
+        result = scope_events.decode(packet, serial)['gap_distributions']
+        self.assertEqual(result['largest'][0]['from'], [3, 99, 45553])
+        for wrong in [serial.replace('upper=10000', 'upper=9999', 1),
+                      serial.replace('kind=service-reply-receive ns=2', 'kind=service-reply-receive ns=0', 1),
+                      serial.replace('rank=1', 'rank=0'),
+                      serial[:serial.rfind('[alter.scope-gap]')],
+                      serial.replace('upper=10000 calls=1 ns=2', 'upper=10000 calls=1 ns=3', 1),
+                      serial + serial[serial.rfind('[alter.scope-gap-bin]'):serial.rfind('[alter.scope-gap]')]]:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, wrong)
+
     def test_nested_dispatch_subtracted_once_and_residual_kept(self):
         result = scope_events.decode(*fixture())
         rows = {row['kind']: row['elapsed_ns'] for row in result['exclusive_intervals']}

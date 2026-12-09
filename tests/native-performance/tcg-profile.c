@@ -44,6 +44,9 @@ struct profile {
     atomic_bool stopping;
 };
 static struct profile profile;
+#if defined(NANAMI_TCG_CALLSITE) && defined(NANAMI_TCG_RECEIVE)
+#error "select either callsite sampling or receive filtering"
+#endif
 #ifdef NANAMI_TCG_CALLSITE
 #include "tcg-callsite.h"
 #endif
@@ -62,6 +65,9 @@ static gboolean key_equal(gconstpointer left, gconstpointer right) {
 static qemu_plugin_u64 counter(size_t slot) {
     return (qemu_plugin_u64){profile.scores, slot * sizeof(uint64_t)};
 }
+#ifdef NANAMI_TCG_RECEIVE
+#include "tcg-receive.h"
+#endif
 static bool add_checked(uint64_t *value, uint64_t added) {
     if (UINT64_MAX - *value < added) {
         profile.invalid = true;
@@ -93,6 +99,9 @@ static uint64_t delta(uint64_t current, uint64_t baseline) {
 }
 static void translate(struct qemu_plugin_tb *tb, void *unused) {
     (void)unused;
+#ifdef NANAMI_TCG_RECEIVE
+    receive_translate(tb);
+#endif
 #ifdef NANAMI_TCG_CALLSITE
     callsite_translate(tb);
 #endif
@@ -113,11 +122,13 @@ static void translate(struct qemu_plugin_tb *tb, void *unused) {
             key.code_hash = (key.code_hash ^ data[j]) * UINT64_C(1099511628211);
         }
     }
-    /* Total counts include blocks rejected by the metadata budget. */
+    /* Default total counts include blocks rejected by the metadata budget. */
+#ifndef NANAMI_TCG_RECEIVE
     qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(tb,
         QEMU_PLUGIN_INLINE_ADD_U64, counter(0), 1);
     qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(tb,
         QEMU_PLUGIN_INLINE_ADD_U64, counter(1), count);
+#endif
     g_mutex_lock(&profile.mutex);
     struct block *block = g_hash_table_lookup(profile.index, &key);
     if (block == NULL && profile.used < profile.capacity) {
@@ -128,10 +139,18 @@ static void translate(struct qemu_plugin_tb *tb, void *unused) {
         g_hash_table_insert(profile.index, &block->key, block);
     }
     if (block != NULL) {
+#ifdef NANAMI_TCG_RECEIVE
+        qemu_plugin_register_vcpu_tb_exec_cb(tb, receive_count, QEMU_PLUGIN_CB_NO_REGS, block);
+#else
         qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(tb,
             QEMU_PLUGIN_INLINE_ADD_U64, counter(block->slot), 1);
+#endif
     } else {
         ++profile.dropped;
+#ifdef NANAMI_TCG_RECEIVE
+        /* Missing callbacks would omit receive work. Refuse the whole capture. */
+        profile.invalid = true;
+#endif
     }
     g_mutex_unlock(&profile.mutex);
 }
@@ -159,6 +178,9 @@ static bool begin_phase(void) {
     if (profile.phase != IDLE) {
         return false;
     }
+#ifdef NANAMI_TCG_RECEIVE
+    receive_begin();
+#endif
     profile.base_entries = sum_counter(0);
     profile.base_weight = sum_counter(1);
     profile.base_dropped = profile.dropped;
@@ -175,6 +197,9 @@ static bool export_phase(bool complete) {
     if (profile.phase != ACTIVE) {
         return false;
     }
+#ifdef NANAMI_TCG_RECEIVE
+    receive_validate();
+#endif
     uint64_t total_entries = delta(sum_counter(0), profile.base_entries);
     uint64_t total_weight = delta(sum_counter(1), profile.base_weight);
     uint64_t tracked_entries = 0, tracked_weight = 0;
@@ -207,6 +232,9 @@ static bool export_phase(bool complete) {
     fprintf(profile.output, "# total-tb-entries=%" PRIu64 " total-translated-slot-weight=%" PRIu64 " tracked-tb-entries=%" PRIu64 " tracked-translated-slot-weight=%" PRIu64 "\n",
         total_entries, total_weight, tracked_entries, tracked_weight);
     fprintf(profile.output, "# stopped-vcpu snapshots; diagnostic counts, not CPU time or retired instructions\n");
+#ifdef NANAMI_TCG_RECEIVE
+    receive_report();
+#endif
     fprintf(profile.output, "pc\tphysical\tcode-hash\ttranslated-insns\ttb-entries\ttranslated-slot-weight\tfirst-insn-bytes\n");
     size_t rows = MIN(populated, profile.rows);
     for (size_t i = 0; i < rows; ++i) {

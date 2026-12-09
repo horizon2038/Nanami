@@ -4,11 +4,64 @@ extern crate alloc;
 mod scope;
 use scope::*;
 use scope as syscall_scope;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_gaps.rs"]
+mod scope_gaps;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
 use controller::{Command, Controller, EventKind};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
+
+#[test]
+fn gap_histograms_reconstruct_timed_event_rows_and_reset_at_the_next_epoch() {
+    use scope_gaps::{Endpoint, GapKind};
+    let mut observer = Controller::monotonic();
+    observer.record_gap(None, GapKind::NoReply, Endpoint::EMPTY, Endpoint::EMPTY,
+        || panic!("inactive gap clock")).unwrap();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let event = observer.event_sample(|| Some(12));
+    let from = Endpoint { kind: 3, identifier: usize::MAX, detail: 0xb1f1 };
+    let to = Endpoint { kind: 1, identifier: 17, detail: 9 };
+    observer.record_gap(event, GapKind::ServiceReply, from, to, || Some(50_012)).unwrap();
+    let event = observer.event_sample(|| Some(50_013));
+    observer.record_gap(event, GapKind::ServiceReply, from, to, || Some(150_014)).unwrap();
+    let row = observer.event_totals().unwrap()[EventKind::ServiceReplyGap as usize];
+    let bins = observer.gaps().bins[1];
+    assert_eq!(bins.iter().map(|bin| bin.calls).sum::<u64>(), row.calls);
+    assert_eq!(bins.iter().map(|bin| bin.ns).sum::<u64>(), row.ticks);
+    assert_eq!(observer.gaps().top()[0].from, from);
+    assert_eq!(observer.gaps().top()[0].to, to);
+    assert_eq!(observer.gaps().maximum_ns[1], 100_001);
+    observer.command(42, b"nscope.stop", || Some(150_015)).unwrap();
+    observer.command(42, b"nscope.time", || Some(200_000)).unwrap();
+    assert!(observer.gaps().top().is_empty());
+    assert_eq!(observer.gaps().maximum_ns, [0; 3]);
+    assert_eq!(observer.record_gap(event, GapKind::ServiceReply, from, to, || Some(200_001)), Err(Error::StaleSample));
+    assert!(observer.gaps().top().is_empty());
+}
+
+#[test]
+fn count_mode_and_invalid_event_samples_do_not_create_fake_gap_times() {
+    use scope_gaps::{Endpoint, GapKind};
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let event = observer.event_sample(|| panic!("count gap clock"));
+    observer.record_gap(event, GapKind::FaultContinue, Endpoint::EMPTY, Endpoint::EMPTY,
+        || panic!("count record gap clock")).unwrap();
+    assert_eq!(observer.event_totals().unwrap()[EventKind::FaultContinueGap as usize].calls, 1);
+    assert!(observer.gaps().top().is_empty());
+    observer.command(42, b"nscope.stop", || Some(20)).unwrap();
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    let event = observer.event_sample(|| Some(102));
+    assert_eq!(observer.record_gap(event, GapKind::NoReply, Endpoint::EMPTY, Endpoint::EMPTY,
+        || Some(101)), Err(Error::NonMonotonic));
+    assert!(observer.gaps().top().is_empty());
+    assert!(observer.gaps().bins.iter().flatten().all(|bin| bin.calls == 0 && bin.ns == 0));
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(110)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
+}
 
 #[test]
 fn top_level_events_include_dispatch_without_overlapping_its_ledger() {

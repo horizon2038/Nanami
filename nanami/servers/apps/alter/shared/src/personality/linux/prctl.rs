@@ -85,6 +85,23 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                     summary.epoch, name, row.calls, row.ticks);
                             }
                         }
+                        let gaps = runtime.syscall_scope.gaps();
+                        for (kind, bins) in gaps.bins.iter().enumerate() {
+                            let name = crate::common::scope_gaps::GAP_NAMES[kind];
+                            nanami_runtime::println!("[alter.scope-gap-max] epoch={} kind={} ns={}",
+                                summary.epoch, name, gaps.maximum_ns[kind]);
+                            for (bucket, bin) in bins.iter().enumerate() {
+                                nanami_runtime::println!("[alter.scope-gap-bin] epoch={} kind={} bucket={} upper={} calls={} ns={}",
+                                    summary.epoch, name, bucket,
+                                    crate::common::scope_gaps::LIMITS_NS[bucket], bin.calls, bin.ns);
+                            }
+                        }
+                        for (rank, gap) in gaps.top().iter().enumerate() {
+                            nanami_runtime::println!("[alter.scope-gap] epoch={} rank={} kind={} ns={} from={}/{}/{} to={}/{}/{}",
+                                summary.epoch, rank, crate::common::scope_gaps::GAP_NAMES[gap.kind as usize], gap.ns,
+                                gap.from.kind, gap.from.identifier, gap.from.detail,
+                                gap.to.kind, gap.to.identifier, gap.to.detail);
+                        }
                     }
                     _ => {},
                 }

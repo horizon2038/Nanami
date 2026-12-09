@@ -1,6 +1,7 @@
-//! Feature-gated observer control. One ledger lives for the event-loop lifetime.
+//! Feature-gated observer control; ledgers live for the event-loop lifetime.
 use alloc::vec::Vec;
 use super::syscall_scope::{Error, Ledger, Mode, Sample, Summary, Total, SYSCALLS};
+use super::scope_gaps::{Endpoint, GapKind, Gaps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -36,6 +37,7 @@ pub(crate) struct Controller {
     ledger: Vec<Ledger>,
     completed: Option<(usize, Summary)>,
     clock: u64,
+    gaps: Gaps,
 }
 
 pub(crate) const REPORT_MAGIC: u64 = 0x0031_5043_534e_414e;
@@ -51,13 +53,13 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 
 impl Controller {
     pub(crate) const fn new() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: 1 }
+        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new() }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS }
+        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new() }
     }
 
     pub(crate) fn command(
@@ -83,13 +85,14 @@ impl Controller {
                 return Err(error);
             }
             self.completed = None;
+            self.gaps = Gaps::new();
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
             let now = clock().ok_or(Error::MissingClock)?;
             let mut summary = ledger.stop(owner, now)?;
             let events = self.ledger[1].stop(owner, now)?;
-            summary.valid &= events.valid && events.epoch == summary.epoch;
+            summary.valid &= events.valid && events.epoch == summary.epoch && self.gaps.valid;
             self.completed = Some((owner, summary));
             Ok(Command::Stopped(summary))
         }
@@ -128,6 +131,29 @@ impl Controller {
     pub(crate) fn event_totals(&self) -> Option<&[Total]> {
         Some(&self.ledger.get(1)?.totals()[..EVENT_NAMES.len()])
     }
+
+    pub(crate) fn record_gap(
+        &mut self, sample: Option<Sample>, kind: GapKind, from: Endpoint, to: Endpoint,
+        clock: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), Error> {
+        if sample.is_none() { return Ok(()); }
+        let event = match kind {
+            GapKind::FaultContinue => EventKind::FaultContinueGap,
+            GapKind::ServiceReply => EventKind::ServiceReplyGap,
+            GapKind::NoReply => EventKind::ReceiveGap,
+        };
+        let ledger = self.ledger.get(1).ok_or(Error::StaleSample)?;
+        let timed = ledger.needs_clock();
+        let before = ledger.totals()[event as usize].ticks;
+        self.record_event(sample, event, clock)?;
+        if timed {
+            let ns = self.ledger[1].totals()[event as usize].ticks - before;
+            self.gaps.record(kind, ns, from, to);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn gaps(&self) -> &Gaps { &self.gaps }
 
     pub(crate) fn retire(&mut self, owner: usize) -> bool {
         if self.completed.is_some_and(|(expected, _)| expected == owner) {

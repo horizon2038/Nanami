@@ -100,6 +100,10 @@ were also rejected after ordinary browser regressions.
 further separates faults, notifications, mmap continuations and reply/receive
 gaps. It does not classify the gaps as idle or Kernel CPU time.
 
+[Receive-gap provenance](../native-performance/receive-gap-provenance.md)
+adds bounded histograms/message observations and an optional host-only
+receive-window code filter. It distinguishes long gaps from processing costs.
+
 Concurrent loaders now keep independent, generation-checked remap hints per
 VM group. Eviction only loses a hint; all identity/size/offset, permission,
 COW and rollback checks remain. `linux-file-remap` and `linux-private-memory`

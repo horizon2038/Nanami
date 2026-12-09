@@ -15,6 +15,65 @@ EVENTS = (
     'fault-continue-receive', 'service-reply-receive', 'memory-fault',
     'mmap-continuation',
 )
+GAPS = ('fault-continue-receive', 'service-reply-receive', 'receive-without-reply')
+LIMITS_NS = (10_000, 50_000, 100_000, 250_000, 1_000_000, 10_000_000,
+             100_000_000, 1_000_000_000, 2**64 - 1)
+
+
+def decode_gaps(serial, epoch, events):
+    if 'alter.scope-gap' not in serial:
+        return None
+    bins = {kind: {} for kind in GAPS}
+    maxima = {}
+    for row_epoch, kind, bucket, upper, calls, ns in re.findall(
+            r'\[\s*alter.scope-gap-bin\] epoch=(\d+) kind=([a-z-]+) bucket=(\d+) upper=(\d+) calls=(\d+) ns=(\d+)', serial):
+        bucket, upper, calls, ns = map(int, (bucket, upper, calls, ns))
+        if (row_epoch != str(epoch) or kind not in GAPS or bucket >= len(LIMITS_NS)
+                or upper != LIMITS_NS[bucket] or bucket in bins[kind]):
+            raise ValueError('stale, duplicate or unknown gap bucket')
+        lower = LIMITS_NS[bucket - 1] + 1 if bucket else 0
+        if not lower * calls <= ns <= upper * calls:
+            raise ValueError('gap bucket violates its time bounds')
+        bins[kind][bucket] = {'upper_ns': upper, 'calls': calls, 'elapsed_ns': ns}
+    for row_epoch, kind, ns in re.findall(
+            r'\[\s*alter.scope-gap-max\] epoch=(\d+) kind=([a-z-]+) ns=(\d+)', serial):
+        if row_epoch != str(epoch) or kind not in GAPS or kind in maxima:
+            raise ValueError('stale, duplicate or unknown gap maximum')
+        maxima[kind] = int(ns)
+    for kind, rows in bins.items():
+        if set(rows) != set(range(len(LIMITS_NS))) or kind not in maxima:
+            raise ValueError('incomplete gap distribution')
+        if (sum(row['calls'] for row in rows.values()) != events[kind]['calls']
+                or sum(row['elapsed_ns'] for row in rows.values()) != events[kind]['elapsed_ns']):
+            raise ValueError('gap histogram does not reconstruct its event ledger')
+        occupied = [index for index, row in rows.items() if row['calls']]
+        if not occupied:
+            if maxima[kind] != 0:
+                raise ValueError('maximum without a gap')
+        else:
+            if not maxima[kind] <= events[kind]['elapsed_ns'] <= events[kind]['calls'] * maxima[kind]:
+                raise ValueError('maximum contradicts the aggregate duration')
+            last = max(occupied)
+            lower = LIMITS_NS[last - 1] + 1 if last else 0
+            if not lower <= maxima[kind] <= LIMITS_NS[last]:
+                raise ValueError('maximum outside the highest occupied bucket')
+    largest = []
+    for row in re.findall(r'\[\s*alter.scope-gap\] epoch=(\d+) rank=(\d+) kind=([a-z-]+) ns=(\d+) '
+                          r'from=(\d+)/(\d+)/(\d+) to=(\d+)/(\d+)/(\d+)', serial):
+        row_epoch, rank, kind, ns, *endpoints = row
+        ns = int(ns)
+        endpoints = list(map(int, endpoints))
+        if (row_epoch != str(epoch) or int(rank) != len(largest) or kind not in GAPS
+                or ns > maxima[kind] or (largest and ns > largest[-1]['elapsed_ns'])
+                or endpoints[0] > 4 or endpoints[3] > 4):
+            raise ValueError('invalid or unsorted longest gap')
+        largest.append({'kind': kind, 'elapsed_ns': ns, 'from': endpoints[:3], 'to': endpoints[3:]})
+    count = sum(events[kind]['calls'] for kind in GAPS)
+    if (len(largest) != min(16, count)
+            or (count and largest[0]['elapsed_ns'] != max(maxima.values()))):
+        raise ValueError('missing longest gaps')
+    return {'histograms': {kind: [rows[index] for index in range(len(LIMITS_NS))]
+                           for kind, rows in bins.items()}, 'maximum_ns': maxima, 'largest': largest}
 
 
 def decode(packet, serial):
@@ -60,6 +119,7 @@ def decode(packet, serial):
             {'kind': kind, 'elapsed_ns': ns, 'fraction_of_scope': ns / span if span else None}
             for kind, ns in exclusive.items()], key=lambda row: row['elapsed_ns'], reverse=True),
         'syscalls': syscalls, 'is_cpu_accounting': False,
+        'gap_distributions': decode_gaps(serial, epoch, events),
         'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '
             'time, Kernel attribution, idle time or bare-metal timings. Receive gaps include guest '
             'execution, other tasks, transport and descheduling. Observer changes timing. Nested '

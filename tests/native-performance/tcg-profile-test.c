@@ -11,7 +11,10 @@ struct qemu_plugin_scoreboard {
 };
 struct qemu_plugin_insn {
     uint64_t physical, virtual_address;
-    unsigned char bytes[4];
+    unsigned char bytes[16];
+    size_t bytes_count;
+    qemu_plugin_vcpu_udata_cb_t callback;
+    void *userdata;
 };
 struct qemu_plugin_tb {
     uint64_t pc;
@@ -19,6 +22,8 @@ struct qemu_plugin_tb {
     struct qemu_plugin_insn insns[3];
     qemu_plugin_u64 entries[3];
     uint64_t additions[3];
+    qemu_plugin_vcpu_udata_cb_t callback;
+    void *userdata;
 };
 struct qemu_plugin_scoreboard *qemu_plugin_scoreboard_new(size_t bytes) {
     struct qemu_plugin_scoreboard *score = calloc(1, sizeof(*score));
@@ -42,6 +47,10 @@ uint64_t qemu_plugin_u64_get(qemu_plugin_u64 entry, unsigned int cpu) {
     memcpy(&value, entry.score->cpu[cpu] + entry.offset, sizeof(value));
     return value;
 }
+void qemu_plugin_u64_add(qemu_plugin_u64 entry, unsigned int cpu, uint64_t added) {
+    uint64_t value = qemu_plugin_u64_get(entry, cpu) + added;
+    memcpy(entry.score->cpu[cpu] + entry.offset, &value, sizeof(value));
+}
 static void set_counter(size_t slot, unsigned int cpu, uint64_t value) {
     qemu_plugin_u64 entry = counter(slot);
     memcpy(entry.score->cpu[cpu] + entry.offset, &value, sizeof(value));
@@ -57,7 +66,9 @@ void *qemu_plugin_insn_haddr(const struct qemu_plugin_insn *insn) {
     return (void *)(uintptr_t)insn->physical;
 }
 size_t qemu_plugin_insn_data(const struct qemu_plugin_insn *insn, void *buffer, size_t capacity) {
-    size_t bytes = MIN(capacity, sizeof(insn->bytes));
+    size_t length = insn->bytes_count;
+    if (length == 0) { length = 4; }
+    size_t bytes = MIN(capacity, length);
     memcpy(buffer, insn->bytes, bytes);
     return bytes;
 }
@@ -67,6 +78,20 @@ void qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(struct qemu_plugin_tb *tb
     tb->entries[tb->operations] = entry;
     tb->additions[tb->operations++] = addition;
 }
+void qemu_plugin_register_vcpu_tb_exec_cb(struct qemu_plugin_tb *tb,
+        qemu_plugin_vcpu_udata_cb_t callback, enum qemu_plugin_cb_flags flags, void *data) {
+    assert(flags == QEMU_PLUGIN_CB_NO_REGS && tb->callback == NULL);
+    tb->callback = callback;
+    tb->userdata = data;
+}
+#ifndef NANAMI_TCG_CALLSITE
+void qemu_plugin_register_vcpu_insn_exec_cb(struct qemu_plugin_insn *insn,
+        qemu_plugin_vcpu_udata_cb_t callback, enum qemu_plugin_cb_flags flags, void *data) {
+    assert(flags == QEMU_PLUGIN_CB_NO_REGS && insn->callback == NULL);
+    insn->callback = callback;
+    insn->userdata = data;
+}
+#endif
 void qemu_plugin_register_vcpu_tb_trans_cb(qemu_plugin_id_t id,
         qemu_plugin_vcpu_tb_trans_cb_t cb, void *unused) {
     (void)id; (void)unused;
@@ -95,6 +120,19 @@ static void execute(struct qemu_plugin_tb *tb, unsigned int cpu, uint64_t times)
         qemu_plugin_u64 entry = tb->entries[i];
         uint64_t value = qemu_plugin_u64_get(entry, cpu) + times * tb->additions[i];
         memcpy(entry.score->cpu[cpu] + entry.offset, &value, sizeof(value));
+    }
+    bool callbacks = tb->callback != NULL;
+    for (size_t i = 0; i < tb->count; ++i) {
+        callbacks |= tb->insns[i].callback != NULL;
+    }
+    if (callbacks) {
+        for (uint64_t repeat = 0; repeat < times; ++repeat) {
+            if (tb->callback != NULL) { tb->callback(cpu, tb->userdata); }
+            for (size_t i = 0; i < tb->count; ++i) {
+                struct qemu_plugin_insn *insn = &tb->insns[i];
+                if (insn->callback != NULL) { insn->callback(cpu, insn->userdata); }
+            }
+        }
     }
 }
 static void setup(size_t capacity, size_t rows) {

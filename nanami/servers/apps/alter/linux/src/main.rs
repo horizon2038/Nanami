@@ -96,16 +96,20 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     runtime.client_shm = scratch;
     runtime.client_shm_size = scratch_bytes;
     let mut pending = ReplyAction::DropReply;
+    #[cfg(feature = "syscall-scope")]
+    let mut previous_event = common::scope_events::Endpoint::EMPTY;
 
     loop {
         #[cfg(feature = "syscall-scope")]
         let receive_scope = common::scope_events::sample(&mut runtime);
         #[cfg(feature = "syscall-scope")]
         let receive_kind = match &pending {
-            ReplyAction::Reply(..) => common::scope_events::EventKind::ServiceReplyGap,
-            ReplyAction::FaultContinue { .. } => common::scope_events::EventKind::FaultContinueGap,
-            ReplyAction::DropReply => common::scope_events::EventKind::ReceiveGap,
+            ReplyAction::Reply(..) => common::scope_events::GapKind::ServiceReply,
+            ReplyAction::FaultContinue { .. } => common::scope_events::GapKind::FaultContinue,
+            ReplyAction::DropReply => common::scope_events::GapKind::NoReply,
         };
+        #[cfg(feature = "syscall-scope")]
+        common::scope_events::receive_marker(receive_scope.is_some(), true);
         let event = match pending {
             ReplyAction::Reply(status, detail0, detail1) => {
                 nanami_runtime::ipc::service_reply_receive_event(
@@ -124,13 +128,20 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             ),
             ReplyAction::DropReply => nanami_runtime::ipc::service_receive_event(service_port),
         };
+        #[cfg(feature = "syscall-scope")]
+        common::scope_events::receive_marker(receive_scope.is_some(), false);
 
         let event = match event {
             Ok(event) => event,
             Err(e) => return Err(log_error("[alter] ipc receive failed: ", e)),
         };
         #[cfg(feature = "syscall-scope")]
-        common::scope_events::record(&mut runtime, receive_scope, receive_kind);
+        {
+            let next_event = common::scope_events::endpoint(&event);
+            common::scope_events::record_gap(&mut runtime, receive_scope, receive_kind,
+                previous_event, next_event);
+            previous_event = next_event;
+        }
         #[cfg(feature = "syscall-scope")]
         let event_scope = common::scope_events::sample(&mut runtime);
         #[cfg(feature = "syscall-scope")]

@@ -51,11 +51,36 @@ static int trial(word size) {
     if (b[size - 1] != 0xef || call(11, second, bytes, 0) != 0) { return 0; }
     return 1;
 }
+static int reuse_trial(void) {
+    const word bytes = 37 * PAGE;
+    for (word round = 0; round < 4; ++round) {
+        long fd = call(319, (word)"page-reuse-regression", 2, 0);
+        if (fd < 0 || call(77, fd, bytes - 17, 0) != 0) { return 0; }
+        long first = linux_call(9, 0, bytes, 3, 1, fd, 0);
+        long second = linux_call(9, 0, bytes, 3, 1, fd, 0);
+        if (first < 0 || second < 0 || call(3, fd, 0, 0) != 0) { return 0; }
+        volatile unsigned char *a = (volatile unsigned char *)first;
+        volatile unsigned char *b = (volatile unsigned char *)second;
+        for (word i = 0; i < bytes; ++i) {
+            if (a[i] != 0 || b[i] != 0) { return 0; }
+            a[i] = 1 + (i + round) % 251;
+            if (b[i] != a[i]) { return 0; }
+        }
+        if (call(11, first, bytes, 0) != 0) { return 0; }
+        for (word i = 0; i < bytes; ++i) {
+            if (b[i] != 1 + (i + round) % 251) { return 0; }
+        }
+        if (call(11, second, bytes, 0) != 0) { return 0; }
+    }
+    return 1;
+}
 int test_main(void) {
     const word sizes[] = {17, 17 * PAGE + 17, 4 * 1024 * 1024 + 17};
     for (word i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (!trial(sizes[i])) { TEXT("MEMFD-PAGE-SPANS-FAIL\n"); return 1; }
     }
+    if (!reuse_trial()) { TEXT("MEMFD-PAGE-REUSE-FAIL\n"); return 1; }
+    TEXT("MEMFD-PAGE-REUSE-PASS\n");
     TEXT("MEMFD-PAGE-SPANS-PASS\n");
     return 0;
 }

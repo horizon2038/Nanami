@@ -659,6 +659,7 @@ fn arm_clock_timer(r: &mut Runtime) -> Result<(), i32> {
         r.managed
             .iter()
             .filter_map(|p| p.readiness_wait.as_ref().and_then(|w| w.deadline))
+            .chain(r.poll_objects.timer_deadline())
             .min(),
     );
     if r.alarm_error {
@@ -1498,6 +1499,82 @@ fn poll(r: &mut Runtime, fds: &mut [PollFd], timeout: i32) -> EmulationAction {
         },
     )
 }
+#[test]
+fn indefinite_poll_apis_and_epoll_do_not_rearm_unchanged_alarms_on_park_or_completion() {
+    for number in [SYS_POLL, SYS_PPOLL, SYS_SELECT, SYS_PSELECT6, SYS_EPOLL_WAIT, SYS_EPOLL_PWAIT] {
+        let mut r = runtime();
+        let mut fds = [fd(4, LINUX_POLLIN)];
+        let mut bits = 1usize << 4;
+        let mut output = [0u8; TEST_EVENT_BYTES];
+        let context = if epoll::is_wait(number) {
+            let ep = epoll::create(&mut r, 1, 0).unwrap();
+            watch(&mut r, ep, 4, 1, LINUX_POLLIN as u32, 123).unwrap();
+            let mut context = epoll_context(ep, &mut output, -1);
+            context.number = number;
+            context
+        } else {
+            LinuxSyscallContext { number, args: match number {
+                SYS_POLL => [fds.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0],
+                SYS_PPOLL => [fds.as_mut_ptr() as Word, 1, 0, 0, 0, 0],
+                _ => [5, &mut bits as *mut _ as Word, 0, 0, 0, 0],
+            } }
+        };
+        // No timeout needs the timer service; an unrelated alarm error must
+        // neither reject the wait nor force a global deadline collection.
+        r.alarm_error = true;
+        assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Park);
+        assert!(r.arms.is_empty(), "syscall={number}");
+        r.pipe.len = 1;
+        wake_readiness_waiters(&mut r, READY_PIPE_READ);
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert!(r.arms.is_empty(), "syscall={number}");
+        RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 1)]));
+    }
+}
+
+#[test]
+fn finite_poll_completion_rearms_the_next_tasks_deadline() {
+    let mut r = runtime();
+    r.managed[1].pid = 2;
+    r.managed[1].pcb = 102;
+    let other = LinuxSyscallContext { number: SYS_POLL, args: [0, 0, 150, 0, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 2, other), EmulationAction::Park);
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, 25), EmulationAction::Park);
+    assert_eq!(r.arms, [Some(250), Some(125)]);
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE_READ);
+    assert_eq!(r.arms, [Some(250), Some(125), Some(250)]);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(r.managed[1].readiness_wait.unwrap().deadline, Some(250));
+}
+
+#[test]
+fn replacing_a_finite_wait_with_an_indefinite_wait_cancels_its_alarm() {
+    let mut r = runtime();
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, 25), EmulationAction::Park);
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    assert_eq!(r.arms, [Some(125), None]);
+    assert_eq!(r.managed[0].readiness_wait.unwrap().deadline, None);
+}
+
+#[test]
+fn timerfd_queries_keep_provider_rearming_even_when_the_wait_stays_pending() {
+    let mut r = runtime();
+    let timer = fd_events::timer_create(&mut r, 1, 1, LINUX_O_NONBLOCK).unwrap();
+    let input = [0usize, 0, 0, 25_000_000];
+    fd_events::timer_set(&mut r, 1, timer, 0, input.as_ptr() as Word, 0).unwrap();
+    r.arms.clear();
+    let mut fds = [fd(timer as i32, 0)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    assert_eq!(r.arms, [Some(125)]);
+    r.monotonic_ticks = 125;
+    wake_readiness_waiters(&mut r, READY_OBJECT);
+    assert!(r.managed[0].readiness_wait.is_some());
+    assert_eq!(r.arms, [Some(125), None]);
+}
+
 #[test]
 fn finite_poll_samples_deadline_once_and_ready_wake_needs_no_clock() {
     let mut r = runtime();

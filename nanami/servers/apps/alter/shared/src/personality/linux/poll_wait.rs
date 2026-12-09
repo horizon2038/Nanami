@@ -94,6 +94,12 @@ fn completion_needs_clock(context: LinuxSyscallContext) -> bool {
     context.number != super::SYS_POLL && !super::epoll::is_wait(context.number)
 }
 
+fn ordinary_wait(context: LinuxSyscallContext) -> bool {
+    matches!(context.number,
+        super::SYS_POLL | super::SYS_PPOLL | super::SYS_SELECT | super::SYS_PSELECT6)
+        || super::epoll::is_wait(context.number)
+}
+
 fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
     selected: Option<Word>,
@@ -146,13 +152,16 @@ fn start_wait(
     }
     // Notifications are attached before the readiness query. IPC preserves
     // notifications received during the query, closing the check/park race.
-    runtime
-        .managed_process_mut(pid)
-        .ok_or(ESRCH)?
-        .readiness_wait = Some(wait);
-    if let Err(errno) = arm_clock_timer(runtime) {
-        runtime.managed_process_mut(pid).unwrap().readiness_wait = None;
-        return Err(errno);
+    let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+    let previous_deadline = process.readiness_wait.as_ref().and_then(|old| old.deadline);
+    process.readiness_wait = Some(wait);
+    // An indefinite wait adds no alarm. TimerFD queries can expire/advance
+    // provider deadlines, and replacing an old finite wait must cancel it.
+    if wait.deadline.is_some() || previous_deadline.is_some() || wait.sources & READY_TIMER != 0 {
+        if let Err(errno) = arm_clock_timer(runtime) {
+            runtime.managed_process_mut(pid).unwrap().readiness_wait = None;
+            return Err(errno);
+        }
     }
     #[cfg(feature = "wait-shape")]
     super::wait_shape::note(runtime, pid, &wait, 1, timeout, Some(ready), 0, false, 0);
@@ -229,7 +238,6 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
 fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWakeTargets) {
     let timer = sources & READY_TIMER != 0;
     let mut clock_sampled = timer;
-    let mut completed = false;
     let mut deadline_changed = false;
     for index in 0..runtime.managed.len() {
         let process = &runtime.managed[index];
@@ -328,6 +336,9 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
                 result => result.map(Some),
             }
         });
+        // A TimerFD readiness query may advance an underlying timer even if
+        // its events were not requested. Preserve that provider's re-arm path.
+        deadline_changed |= wait.sources & READY_TIMER != 0;
         #[cfg(feature = "wait-shape")]
         {
             let (phase, value) = match result {
@@ -350,7 +361,10 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         };
         runtime.managed[index].readiness_wait = None;
         restore_signal_mask(runtime, pid);
-        completed = true;
+        // Ordinary indefinite poll/epoll completion removes no deadline.
+        // I/O retries retain their conservative path because completion can
+        // change provider state beyond the wait snapshot itself.
+        deadline_changed |= wait.deadline.is_some() || !ordinary_wait(wait.context);
         record_syscall_result(runtime, pid, wait.context.number, value);
         if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
             .is_ok()
@@ -358,7 +372,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             let _ = a9n_abi::arch::process_control_block::resume(pcb);
         }
     }
-    if (completed || deadline_changed) && !timer {
+    if deadline_changed && !timer {
         if let Err(errno) = arm_clock_timer(runtime) {
             nanami_runtime::println!("[alter/linux] poll alarm failed errno={}", errno);
         }

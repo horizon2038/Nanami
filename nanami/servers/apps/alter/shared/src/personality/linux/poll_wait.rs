@@ -154,7 +154,7 @@ fn start_wait(
     // notifications received during the query, closing the check/park race.
     let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
     let previous_deadline = process.readiness_wait.as_ref().and_then(|old| old.deadline);
-    process.readiness_wait = Some(wait);
+    if !runtime.park_readiness_wait(pid, wait) { return Err(ESRCH); }
     // An indefinite wait adds no alarm. TimerFD queries can expire/advance
     // provider deadlines, and replacing an old finite wait must cancel it.
     if wait.deadline.is_some() || previous_deadline.is_some() || wait.sources & READY_TIMER != 0 {
@@ -239,12 +239,16 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
     let timer = sources & READY_TIMER != 0;
     let mut clock_sampled = timer;
     let mut deadline_changed = false;
-    for index in 0..runtime.managed.len() {
+    let mut cursor = 0;
+    while let Some(index) = runtime.readiness_waiters.next(cursor, runtime.managed.len()) {
+        cursor = index + 1;
         let process = &runtime.managed[index];
         let Some(wait) = process.readiness_wait.as_ref() else {
+            runtime.readiness_waiters.remove(index);
             continue;
         };
         if process.pid == 0 || process.exited {
+            runtime.readiness_waiters.remove(index);
             continue;
         }
         let expired = timer
@@ -360,6 +364,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             Err(errno) => -(errno as isize),
         };
         runtime.managed[index].readiness_wait = None;
+        runtime.readiness_waiters.remove(index);
         restore_signal_mask(runtime, pid);
         // Ordinary indefinite poll/epoll completion removes no deadline.
         // I/O retries retain their conservative path because completion can

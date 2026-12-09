@@ -36,10 +36,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     if context.number != SYS_FLOCK || context.args[1] & 4 != 0 {
         return false;
     }
-    let Some(process) = runtime.managed_process_mut(pid) else {
-        return false;
-    };
-    process.readiness_wait = Some(ReadinessWait {
+    runtime.park_readiness_wait(pid, ReadinessWait {
         context,
         entries: [PollFd::EMPTY; LINUX_FD_MAX],
         count: 0,
@@ -47,6 +44,5 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         files_generation: 0,
         deadline: None,
         select: false,
-    });
-    true
+    })
 }

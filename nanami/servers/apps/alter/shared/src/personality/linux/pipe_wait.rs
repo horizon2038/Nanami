@@ -42,10 +42,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         events,
         revents: 0,
     };
-    let Some(process) = runtime.managed_process_mut(pid) else {
-        return false;
-    };
-    process.readiness_wait = Some(ReadinessWait {
+    runtime.park_readiness_wait(pid, ReadinessWait {
         context,
         entries,
         count: 1,
@@ -53,8 +50,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         files_generation: 0,
         deadline: None,
         select: false,
-    });
-    true
+    })
 }
 
 pub(super) fn retry(

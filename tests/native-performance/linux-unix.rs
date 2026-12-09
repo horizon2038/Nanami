@@ -154,6 +154,7 @@ struct Runtime {
     posix_shm_size: Word,
     posix_port: Word,
     readiness_changes: Word,
+    readiness_waiters: WaiterSlots,
     unix_wake_targets: UnixWakeTargets,
     bad_read: Word,
     bad_write: Word,
@@ -166,6 +167,9 @@ struct Runtime {
     signals: Vec<Word>,
 }
 impl Runtime {
+    fn managed_slot(&self, pid: Word) -> Option<usize> {
+        self.managed.iter().position(|process| process.pid == pid)
+    }
     fn thread_group(&self, pid: Word) -> Word {
         pid
     }
@@ -190,6 +194,7 @@ impl Runtime {
             posix_shm_size: 65536,
             posix_port: address,
             readiness_changes: 0,
+            readiness_waiters: WaiterSlots::new(),
             unix_wake_targets: UnixWakeTargets::default(),
             bad_read: Word::MAX,
             bad_write: Word::MAX,

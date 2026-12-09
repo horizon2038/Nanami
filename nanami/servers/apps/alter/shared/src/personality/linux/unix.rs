@@ -700,7 +700,7 @@ pub(super) fn dispatch(
                 events,
                 revents: 0,
             };
-            runtime.managed_process_mut(pid)?.readiness_wait = Some(ReadinessWait {
+            if !runtime.park_readiness_wait(pid, ReadinessWait {
                 context,
                 entries,
                 count: 1,
@@ -708,7 +708,7 @@ pub(super) fn dispatch(
                 files_generation: 0,
                 deadline: None,
                 select: false,
-            });
+            }) { return None; }
             return Some(EmulationAction::Park);
         }
     }

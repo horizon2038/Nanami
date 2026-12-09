@@ -1,4 +1,4 @@
-use super::{LinuxSyscallContext, Word, LINUX_FD_MAX};
+use super::{LinuxSyscallContext, Runtime, Word, LINUX_FD_MAX};
 
 pub const READY_INPUT: Word = 1;
 pub const READY_TERMINAL: Word = 2;
@@ -16,6 +16,65 @@ pub const READY_UNIX_WRITE: Word = 1024;
 // READY_PIPE remains the EOF/EPIPE/description state-change source.
 pub const READY_PIPE_READ: Word = 2048;
 pub const READY_PIPE_WRITE: Word = 4096;
+
+/// Sparse hints for the common task-slot prefix. The unindexed tail is always
+/// scanned, so this is neither a task limit nor an allocation requirement.
+/// Cancellation may leave a bit set; the wake walker prunes stale records.
+pub struct WaiterSlots {
+    words: [Word; 4],
+}
+
+impl WaiterSlots {
+    pub const PREFIX: usize = 4 * Word::BITS as usize;
+
+    pub const fn new() -> Self { Self { words: [0; 4] } }
+
+    pub fn insert(&mut self, slot: usize) {
+        if slot < Self::PREFIX {
+            self.words[slot / Word::BITS as usize] |= 1 << (slot % Word::BITS as usize);
+        }
+    }
+
+    pub fn remove(&mut self, slot: usize) {
+        if slot < Self::PREFIX {
+            self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
+        }
+    }
+
+    /// Read live bits rather than snapshotting them: a provider may install a
+    /// later-slot waiter during this pass. Earlier slots wait for the next pass,
+    /// preserving the existing ascending process-table traversal semantics.
+    pub fn next(&self, from: usize, limit: usize) -> Option<usize> {
+        if option_env!("NANAMI_SPARSE_READINESS") == Some("0") || from >= Self::PREFIX {
+            return (from < limit).then_some(from);
+        }
+        let mut word = from / Word::BITS as usize;
+        let mut bits = self.words[word] & (Word::MAX << (from % Word::BITS as usize));
+        loop {
+            if bits != 0 {
+                let slot = word * Word::BITS as usize + bits.trailing_zeros() as usize;
+                return (slot < limit).then_some(slot);
+            }
+            word += 1;
+            if word == self.words.len() || word * Word::BITS as usize >= limit {
+                return (Self::PREFIX < limit).then_some(Self::PREFIX);
+            }
+            bits = self.words[word];
+        }
+    }
+}
+
+impl Runtime {
+    /// All new readiness parks register here before returning control to the
+    /// event loop. Clearing/cancelling a wait needs no index update: stale bits
+    /// only cause an extra checked visit, never a false-negative notification.
+    pub fn park_readiness_wait(&mut self, pid: Word, wait: ReadinessWait) -> bool {
+        let Some(slot) = self.managed_slot(pid) else { return false; };
+        self.managed[slot].readiness_wait = Some(wait);
+        self.readiness_waiters.insert(slot);
+        true
+    }
+}
 
 /// Bounded hints for data/capacity notifications, never socket identities.
 /// Colliding IDs and unqualified notifications may cause extra scans only.

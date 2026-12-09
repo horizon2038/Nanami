@@ -477,6 +477,7 @@ struct Runtime {
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
     readiness_changes: Word,
+    readiness_waiters: readiness_state::WaiterSlots,
     unix_wake_targets: UnixWakeTargets,
     clock_error: bool,
     alarm_error: bool,
@@ -491,6 +492,9 @@ struct Runtime {
     unix_queries: std::cell::Cell<usize>,
 }
 impl Runtime {
+    fn managed_slot(&self, pid: Word) -> Option<usize> {
+        self.managed.iter().position(|process| process.pid == pid)
+    }
     fn files_generation(&self, _: Word) -> Word {
         FILES_GENERATION.with(std::cell::Cell::get)
     }
@@ -568,7 +572,7 @@ impl Runtime {
 fn pump_input_events(r: &mut Runtime) {
     r.pumps += 1;
     if let Some((pid, wait)) = r.install_wait_on_pump.take() {
-        r.managed_process_mut(pid).unwrap().readiness_wait = Some(wait);
+        assert!(r.park_readiness_wait(pid, wait));
     }
 }
 fn keyboard_event_ready(r: &Runtime, _: Word) -> bool {
@@ -1312,6 +1316,7 @@ fn runtime() -> Runtime {
         network_ready: 0,
         network_queries: 0,
         install_wait_on_pump: None,
+        readiness_waiters: readiness_state::WaiterSlots::new(),
         managed: vec![
             Process {
                 pid: 1,
@@ -2097,8 +2102,8 @@ fn readiness_wake_preserves_live_slot_order_when_a_query_installs_a_waiter() {
 
 #[test]
 fn readiness_walk_completes_a_waiter_after_slot_127() {
+  for slot in [131, WaiterSlots::PREFIX, WaiterSlots::PREFIX + 17] {
     let mut r = runtime();
-    let slot = 131;
     r.managed.resize_with(slot + 1, Process::default);
     r.managed[slot] = Process { pid: 2, pcb: 102, ..Process::default() };
     let mut fds = [fd(4, LINUX_POLLIN)];
@@ -2109,6 +2114,73 @@ fn readiness_walk_completes_a_waiter_after_slot_127() {
     wake_readiness_waiters(&mut r, READY_PIPE);
     assert_eq!(fds[0].revents, LINUX_POLLIN);
     RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(102, 1)]));
+  }
+}
+
+#[test]
+fn readiness_sparse_slots_match_prefix_bits_and_keep_the_unindexed_tail() {
+    let mut slots = WaiterSlots::new();
+    let word = Word::BITS as usize;
+    let prefix = WaiterSlots::PREFIX;
+    let indices = [0, word - 1, word, 2 * word - 1, 2 * word, 3 * word,
+        prefix - 1, prefix, prefix + 17];
+    for index in indices { slots.insert(index); }
+    for limit in [0, 1, word, word + 1, 2 * word, prefix - 1, prefix, prefix + 20] {
+        for from in 0..=limit + 1 {
+            let expected = (from..limit).find(|index| {
+                option_env!("NANAMI_SPARSE_READINESS") == Some("0")
+                    || *index >= prefix || indices.contains(index)
+            });
+            assert_eq!(slots.next(from, limit), expected, "from={from} limit={limit}");
+        }
+    }
+    for index in indices { slots.remove(index); }
+    let expected = if option_env!("NANAMI_SPARSE_READINESS") == Some("0") {
+        Some(0)
+    } else { None };
+    assert_eq!(slots.next(0, prefix), expected);
+    assert_eq!(slots.next(prefix, prefix + 1), Some(prefix));
+}
+
+#[test]
+fn readiness_sparse_cancellation_is_pruned_and_reparking_registers_again() {
+    let mut r = runtime();
+    r.managed.resize_with(128, Process::default);
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    for _ in 0..8 {
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        r.managed[0].readiness_wait = None; // Signal cancellation/exec cleanup.
+        wake_readiness_waiters(&mut r, READY_PIPE);
+        if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
+            assert_eq!(r.readiness_waiters.next(0, r.managed.len()), None);
+        }
+        RETURNS.with(|values| assert!(values.borrow().is_empty()));
+    }
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+}
+
+#[test]
+fn readiness_sparse_retired_slots_do_not_resume_but_new_owners_can_park() {
+    for retired_pid in [false, true] {
+        let mut r = runtime();
+        let mut fds = [fd(4, LINUX_POLLIN)];
+        assert_eq!(poll(&mut r, &mut fds, 25), EmulationAction::Park);
+        if retired_pid { r.managed[0].pid = 0; } else { r.managed[0].exited = true; }
+        r.monotonic_ticks = 125;
+        wake_readiness_waiters(&mut r, READY_TIMER);
+        RETURNS.with(|values| assert!(values.borrow().is_empty()));
+        r.managed[0] = Process { pid: 2, pcb: 102, ..Process::default() };
+        let context = LinuxSyscallContext { number: SYS_POLL,
+            args: [fds.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
+        assert_eq!(sys_poll_action(&mut r, 2, context), EmulationAction::Park);
+        r.pipe.len = 1;
+        wake_readiness_waiters(&mut r, READY_PIPE);
+        RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(102, 1)]));
+    }
 }
 
 #[test]
@@ -2180,9 +2252,9 @@ fn pending_poll_scans_preserve_interest_tail_and_nonzero_select_error_results() 
             args: if select { [6, 0, 0, 0, 0, 0] }
                 else { [output.as_mut_ptr() as Word, count, Word::MAX, 0, 0, 0] },
         };
-        r.managed[0].readiness_wait = Some(ReadinessWait {
+        assert!(r.park_readiness_wait(1, ReadinessWait {
             context, entries, count, sources: READY_PIPE, files_generation: 0, deadline: None, select,
-        });
+        }));
         poll_wait::take_pending_wait_bytes();
         for _ in 0..32 {
             wake_readiness_waiters(&mut r, READY_PIPE);
@@ -2230,7 +2302,7 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         number: SYS_READ,
         args: [descriptor as Word, 17, 29, 0, 0, 0],
     };
-    r.managed[0].readiness_wait = Some(ReadinessWait {
+    assert!(r.park_readiness_wait(1, ReadinessWait {
         context,
         entries,
         count: 1,
@@ -2238,7 +2310,7 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         files_generation: 0,
         deadline: Some(110),
         select: false,
-    });
+    }));
     r.pty_deadline_override = Some(Some(180));
     wake_readiness_waiters(&mut r, READY_PTY);
     assert_eq!(r.pty_observed_deadline.get(), Some(180));

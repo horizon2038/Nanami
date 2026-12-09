@@ -543,7 +543,7 @@ pub(super) fn enter(
             state.suspend_mask = Some(state.blocked);
             state.blocked = mask;
         }
-        process.readiness_wait = Some(ReadinessWait {
+        if !runtime.park_readiness_wait(pid, ReadinessWait {
             context,
             entries: [PollFd::EMPTY; LINUX_FD_MAX],
             count: 0,
@@ -551,7 +551,7 @@ pub(super) fn enter(
             files_generation: 0,
             deadline: None,
             select: false,
-        });
+        }) { return Err(ESRCH); }
         Ok(None)
     })();
     match result {

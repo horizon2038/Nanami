@@ -486,10 +486,7 @@ pub(super) fn park(
         select: false,
     };
     update_deadline(runtime, pid, &mut wait);
-    runtime
-        .managed_process_mut(pid)
-        .ok_or(ESRCH)?
-        .readiness_wait = Some(wait);
+    if !runtime.park_readiness_wait(pid, wait) { return Err(ESRCH); }
     if let Err(error) = arm_clock_timer(runtime) {
         runtime
             .managed_process_mut(pid)

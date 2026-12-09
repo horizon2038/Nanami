@@ -55,5 +55,8 @@ pub(crate) mod scope_events;
 #[cfg(feature = "syscall-scope")]
 #[path = "common/scope_gaps.rs"]
 pub(crate) mod scope_gaps;
+#[cfg(feature = "syscall-scope")]
+#[path = "common/scope_mmap.rs"]
+pub(crate) mod scope_mmap;
 #[path = "common/virtual_fs.rs"]
 pub mod virtual_fs;

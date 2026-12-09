@@ -3,6 +3,10 @@
 The ongoing evidence, acceptance rules and rejected experiments are recorded in
 [Nanami / Alter optimization cycles](optimization-cycles.md).
 
+[Whole-loop mapping leaf intervals](mmap-leaf-intervals.md) separates mapping
+source/snapshot work from receive gaps and other syscall dispatches; nested
+elapsed totals are not CPU time or additional whole-startup time.
+
 [Ordered shared-RAM release](shared-page-release.md) records the register-only
 supervised page-release protocol, preserved failure order and uncertain ACKs,
 and the separate host/guest and normal application checks.

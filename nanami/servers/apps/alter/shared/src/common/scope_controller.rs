@@ -31,6 +31,20 @@ pub(crate) const EVENT_NAMES: [&str; 10] = [
     "fault-continue-receive", "service-reply-receive", "memory-fault", "mmap-continuation",
 ];
 
+/// Leaf stages only: their ledger is independent of enclosing dispatch/event
+/// intervals and rejects nested/overlapping stages rather than double-counting.
+#[derive(Clone, Copy)]
+pub(crate) enum MmapPhase {
+    FileStat, FileRemap, FileReserve, FileSource, FileSnapshot, FileCopy,
+    FileStream, HardwareProtect, FileBookkeeping, AnonymousConstruct,
+    AnonymousReserve, SourceFill, SourceFinish, ViewMaintenance,
+}
+pub(crate) const MMAP_PHASE_NAMES: [&str; 14] = [
+    "file-stat", "file-remap", "file-reserve", "file-source", "file-snapshot", "file-copy",
+    "file-stream", "hardware-protect", "file-bookkeeping", "anonymous-construct",
+    "anonymous-reserve", "source-fill", "source-finish", "view-maintenance",
+];
+
 pub(crate) struct Controller {
     // Dispatch and top-level events use independent ledgers because the
     // latter encloses the former. Never recreate either epoch on stop/cancel.
@@ -74,15 +88,16 @@ impl Controller {
         };
         if let Some(mode) = mode {
             if self.ledger.is_empty() {
-                self.ledger.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
-                self.ledger.push(Ledger::new());
-                self.ledger.push(Ledger::new());
+                self.ledger.try_reserve_exact(3).map_err(|_| Error::NoMemory)?;
+                for _ in 0..3 { self.ledger.push(Ledger::new()); }
             }
             let now = clock().ok_or(Error::MissingClock)?;
             let epoch = self.ledger[0].start(owner, mode, now)?;
-            if let Err(error) = self.ledger[1].start(owner, mode, now) {
-                let _ = self.ledger[0].cancel(owner);
-                return Err(error);
+            for index in 1..self.ledger.len() {
+                if let Err(error) = self.ledger[index].start(owner, mode, now) {
+                    for ledger in &mut self.ledger[..index] { let _ = ledger.cancel(owner); }
+                    return Err(error);
+                }
             }
             self.completed = None;
             self.gaps = Gaps::new();
@@ -91,8 +106,11 @@ impl Controller {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
             let now = clock().ok_or(Error::MissingClock)?;
             let mut summary = ledger.stop(owner, now)?;
-            let events = self.ledger[1].stop(owner, now)?;
-            summary.valid &= events.valid && events.epoch == summary.epoch && self.gaps.valid;
+            for ledger in &mut self.ledger[1..] {
+                let other = ledger.stop(owner, now)?;
+                summary.valid &= other.valid && other.epoch == summary.epoch;
+            }
+            summary.valid &= self.gaps.valid;
             self.completed = Some((owner, summary));
             Ok(Command::Stopped(summary))
         }
@@ -155,13 +173,32 @@ impl Controller {
 
     pub(crate) fn gaps(&self) -> &Gaps { &self.gaps }
 
+    pub(crate) fn mmap_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
+        let ledger = self.ledger.get(2)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.sample(now)
+    }
+
+    pub(crate) fn record_mmap(
+        &mut self, sample: Option<Sample>, phase: MmapPhase, clock: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), Error> {
+        let Some(sample) = sample else { return Ok(()); };
+        let ledger = self.ledger.get_mut(2).ok_or(Error::StaleSample)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.record(sample, phase as usize, now)
+    }
+
+    pub(crate) fn mmap_totals(&self) -> Option<&[Total]> {
+        Some(&self.ledger.get(2)?.totals()[..MMAP_PHASE_NAMES.len()])
+    }
+
     pub(crate) fn retire(&mut self, owner: usize) -> bool {
         if self.completed.is_some_and(|(expected, _)| expected == owner) {
             self.completed = None;
         }
         let cancelled = self.ledger.first_mut().is_some_and(|ledger| ledger.cancel(owner).is_ok());
         if cancelled {
-            let _ = self.ledger[1].cancel(owner);
+            for ledger in &mut self.ledger[1..] { let _ = ledger.cancel(owner); }
         }
         cancelled
     }

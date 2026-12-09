@@ -7,6 +7,7 @@ use super::{
     LINUX_PROT_WRITE, LINUX_STACK_BYTES, LINUX_STACK_GUARD_BYTES, LINUX_STACK_TOP,
     LINUX_VIRTUAL_RESERVATION_BASE, LINUX_VIRTUAL_RESERVATION_LIMIT,
 };
+include!("mmap_scope_macros.rs");
 
 pub(super) fn sys_mmap(
     runtime: &mut Runtime,
@@ -23,7 +24,8 @@ pub(super) fn sys_mmap(
     // invalidation. A failed request may have changed a prefix: never rebase.
     let private = flags & 3 == 2 && (flags & LINUX_MAP_ANONYMOUS != 0
         || runtime.linux_file(pid, fd).is_some_and(|file| file.kind == LinuxFileKind::Posix));
-    let before = private.then(|| super::guest_views::BeforeMmap::capture(runtime, pid)).flatten();
+    let before = private.then(|| mmap_stage!(runtime, ViewMaintenance,
+        super::guest_views::BeforeMmap::capture(runtime, pid))).flatten();
     let result = mmap_inner(runtime, pid, requested_addr, len, prot, flags, fd, offset);
     if flags & LINUX_MAP_ANONYMOUS == 0 {
         if let Err(errno) = result {
@@ -36,7 +38,7 @@ pub(super) fn sys_mmap(
     }
     if let (Some(before), Ok(base)) = (before, result) {
         if let Some(mapped) = len.checked_add(LINUX_PAGE_SIZE - 1).map(|bytes| bytes & !(LINUX_PAGE_SIZE - 1)) {
-            before.completed(runtime, pid, base, mapped);
+            mmap_stage!(runtime, ViewMaintenance, before.completed(runtime, pid, base, mapped));
         }
     }
     result
@@ -120,14 +122,14 @@ fn mmap_inner(
             return Err(ENOMEM);
         }
         // MAP_FIXED replaces every overlap, including partially mapped ranges.
-        sys_munmap(runtime, pid, fixed_base, mapped)?;
+        mmap_stage!(runtime, AnonymousReserve, sys_munmap(runtime, pid, fixed_base, mapped))?;
         if _prot == LINUX_PROT_NONE || demand {
-            if !runtime.add_anonymous_mapping(pid, fixed_base, mapped, _prot) {
+            if !mmap_stage!(runtime, AnonymousReserve, runtime.add_anonymous_mapping(pid, fixed_base, mapped, _prot)) {
                 return Err(ENOMEM);
             }
             return Ok(requested_addr);
         }
-        map_anonymous_at_tracked(runtime, pid, fixed_base, mapped, _prot)
+        mmap_stage!(runtime, AnonymousConstruct, map_anonymous_at_tracked(runtime, pid, fixed_base, mapped, _prot))
             .map_err(|err| {
                 let errno = err;
                 nanami_runtime::println!(
@@ -148,11 +150,11 @@ fn mmap_inner(
         return Ok(requested_addr);
     }
     if _prot == LINUX_PROT_NONE || demand {
-        let (base, _mapped) = reserve_mapping(runtime, pid, len, true, _prot)?;
+        let (base, _mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
         return Ok(base);
     }
 
-    let (base, _) = map_anonymous_tracked(runtime, pid, len, _prot).map_err(|errno| {
+    let (base, _) = mmap_stage!(runtime, AnonymousConstruct, map_anonymous_tracked(runtime, pid, len, _prot)).map_err(|errno| {
         nanami_runtime::println!(
             "[alter/linux] mmap failed pid={} addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={:#x} off={:#x} errno={}",
             pid,
@@ -198,18 +200,18 @@ pub(super) fn sys_file_mmap(
 pub(super) fn map_completed_source(runtime: &mut Runtime, pid: Word, mapped: Word, prot: Word,
     identity: Word, source: &crate::loader::CompletedSource,
 ) -> Result<Word, i32> {
-    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    let base = reserve_none_mapping(runtime, pid, mapped, false)?.0;
+    let views = mmap_stage!(runtime, ViewMaintenance, super::guest_views::BeforeMmap::capture(runtime, pid));
+    let base = mmap_stage!(runtime, FileReserve, reserve_none_mapping(runtime, pid, mapped, false))?.0;
     let result = (|| {
-        if !runtime.can_protect_mapping(pid, base, mapped) { return Err(ENOMEM); }
-        if !super::file_snapshot::map_completed_readonly(runtime, pid, base, mapped, source, prot)?
-            || !runtime.protect_mapping(pid, base, mapped, prot) { return Err(ENOMEM); }
-        super::file_remap::remember(runtime, pid, identity, source.size(), base, mapped, 0);
+        if !mmap_stage!(runtime, FileBookkeeping, runtime.can_protect_mapping(pid, base, mapped)) { return Err(ENOMEM); }
+        if !mmap_stage!(runtime, FileSnapshot, super::file_snapshot::map_completed_readonly(runtime, pid, base, mapped, source, prot))?
+            || !mmap_stage!(runtime, FileBookkeeping, runtime.protect_mapping(pid, base, mapped, prot)) { return Err(ENOMEM); }
+        mmap_stage!(runtime, FileBookkeeping, super::file_remap::remember(runtime, pid, identity, source.size(), base, mapped, 0));
         if super::file_snapshot::completed_prefix(source, mapped.min(source.size()), prot).is_some() {
             runtime.readonly_mapping.set(runtime.vm_group(pid),
                 runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
         }
-        if let Some(before) = views { before.completed(runtime, pid, base, mapped); }
+        if let Some(before) = views { mmap_stage!(runtime, ViewMaintenance, before.completed(runtime, pid, base, mapped)); }
         Ok(base)
     })();
     if result.is_err() { let _ = sys_munmap(runtime, pid, base, mapped); }
@@ -226,11 +228,11 @@ fn sys_file_mmap_inner(
     file: LinuxFile,
     offset: Word,
 ) -> Result<Word, i32> {
-    let (identity, file_size, kind, _, _) = runtime.file_reader.fstat(
+    let (identity, file_size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.file_reader.fstat(
         runtime.posix_port,
         file.posix_fd,
         posix::POSIX_STAT_INCLUDE_VERSION,
-    )
+    ))
     .map_err(map_request_error)?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR {
         return Err(ENODEV);
@@ -244,22 +246,22 @@ fn sys_file_mmap_inner(
         return Err(EOPNOTSUPP);
     }
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
-    if super::file_remap::reuse(runtime, pid, identity, file_size, addr, mapped, offset, prot, flags)? {
+    if mmap_stage!(runtime, FileRemap, super::file_remap::reuse(runtime, pid, identity, file_size, addr, mapped, offset, prot, flags))? {
         return Ok(addr);
     }
     // The outer private file mmap commits the one saved view generation only
     // after population and final protection succeed, not at this reservation.
     let base = if flags & LINUX_MAP_FIXED != 0 {
-        sys_munmap(runtime, pid, addr, mapped)?;
-        if !runtime.add_mapping(pid, addr, mapped, LINUX_PROT_NONE) {
+        mmap_stage!(runtime, FileReserve, sys_munmap(runtime, pid, addr, mapped))?;
+        if !mmap_stage!(runtime, FileReserve, runtime.add_mapping(pid, addr, mapped, LINUX_PROT_NONE)) {
             return Err(ENOMEM);
         }
         addr
     } else {
-        reserve_none_mapping(runtime, pid, mapped, false)?.0
+        mmap_stage!(runtime, FileReserve, reserve_none_mapping(runtime, pid, mapped, false))?.0
     };
     let result = (|| {
-        if !runtime.can_protect_mapping(pid, base, mapped) {
+        if !mmap_stage!(runtime, FileBookkeeping, runtime.can_protect_mapping(pid, base, mapped)) {
             return Err(ENOMEM);
         }
         let bytes = mapped.min(file_size.saturating_sub(offset));
@@ -272,29 +274,29 @@ fn sys_file_mmap_inner(
             } else {
                 crate::loader::file_mapping_source
             };
-            if let Some(source) = file_source(
+            if let Some(source) = mmap_stage!(runtime, FileSource, file_source(
                 runtime,
                 file.posix_fd,
                 identity,
                 file_size,
                 offset,
                 bytes,
-            )
+            ))
             .map_err(super::map_load_error)?
             {
-                if crate::loader::profile_stage("snapshot-alias", mapped, || super::file_snapshot::map_readonly(
+                if mmap_stage!(runtime, FileSnapshot, crate::loader::profile_stage("snapshot-alias", mapped, || super::file_snapshot::map_readonly(
                     runtime, pid, base, mapped, source, bytes, prot, FINAL_PERMISSIONS,
-                ))? {
-                    if !runtime.protect_mapping(pid, base, mapped, prot) {
+                )))? {
+                    if !mmap_stage!(runtime, FileBookkeeping, runtime.protect_mapping(pid, base, mapped, prot)) {
                         return Err(ENOMEM);
                     }
-                    super::file_remap::remember(runtime, pid, identity, file_size, base, mapped, offset);
+                    mmap_stage!(runtime, FileBookkeeping, super::file_remap::remember(runtime, pid, identity, file_size, base, mapped, offset));
                     if super::file_snapshot::deferred_prefix(runtime, source, bytes, prot).is_some() {
                         runtime.readonly_mapping.set(runtime.vm_group(pid), runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
                     }
                     return Ok(base);
                 } else {
-                    super::private_memory::with_mapping_mutation(runtime, pid, base, mapped, true, || {
+                    mmap_stage!(runtime, FileCopy, super::private_memory::with_mapping_mutation(runtime, pid, base, mapped, true, || {
                     if FINAL_PERMISSIONS {
                         nanami_runtime::request_process_map_initialized_protected_at(
                             pid, base, mapped, source, bytes, prot,
@@ -305,17 +307,17 @@ fn sys_file_mmap_inner(
                         ).map_err(map_request_error)?;
                     }
                     Ok(())
-                    })?;
+                    }))?;
                     final_permissions = FINAL_PERMISSIONS;
                 }
                 initialized = true;
             }
         }
         if !initialized {
-            deferred_initialization = super::file_mapping::initialize(
+            deferred_initialization = mmap_stage!(runtime, FileStream, super::file_mapping::initialize(
                 runtime, pid, base, mapped, file, offset, bytes,
                 STREAMED_FINAL_PERMISSIONS.then_some(prot),
-            )?;
+            ))?;
             final_permissions = STREAMED_FINAL_PERMISSIONS;
             #[cfg(target_os = "none")]
             if final_permissions && option_env!("NANAMI_STREAMED_MMAP_DIAG") == Some("1") {
@@ -330,12 +332,12 @@ fn sys_file_mmap_inner(
             }
         }
         if !final_permissions {
-            set_hardware_protection(runtime, pid, base, mapped, prot)?;
+            mmap_stage!(runtime, HardwareProtect, set_hardware_protection(runtime, pid, base, mapped, prot))?;
         }
-        if !runtime.protect_mapping(pid, base, mapped, prot) {
+        if !mmap_stage!(runtime, FileBookkeeping, runtime.protect_mapping(pid, base, mapped, prot)) {
             return Err(ENOMEM);
         }
-        super::file_remap::remember_copy(runtime, pid, identity, file_size, base, mapped, offset, prot);
+        mmap_stage!(runtime, FileBookkeeping, super::file_remap::remember_copy(runtime, pid, identity, file_size, base, mapped, offset, prot));
         if deferred_initialization {
             runtime.readonly_mapping.set(runtime.vm_group(pid), runtime.readonly_mapping.get(runtime.vm_group(pid)).with_deferred_snapshot());
         }

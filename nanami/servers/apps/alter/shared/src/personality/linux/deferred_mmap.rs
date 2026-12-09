@@ -2,6 +2,7 @@
 //! requests. Only the mapper is parked; no VM peer is suspended across dispatch.
 use alloc::collections::VecDeque;
 use super::*;
+include!("mmap_scope_macros.rs");
 
 pub const HELLO: Word = 0xb1f0;
 pub const WORK: Word = 0xb1f1;
@@ -77,11 +78,12 @@ impl SourceFill {
             SourceState::Failed { errno, .. } => return Err(*errno),
             SourceState::Retained => unreachable!("retained source has no pending users"),
         };
-        let result = runtime.with_file_reader(file, |r| builder.advance(r, file.posix_fd, PIECE))
+        let result = mmap_stage!(runtime, SourceFill,
+            runtime.with_file_reader(file, |r| builder.advance(r, file.posix_fd, PIECE)))
             .map_err(super::map_load_error);
         match result {
             Ok(false) => Ok(false),
-            Ok(true) => match builder.completed().map_err(super::map_load_error) {
+            Ok(true) => match mmap_stage!(runtime, SourceFinish, builder.completed()).map_err(super::map_load_error) {
                 Ok(source) => { self.state = SourceState::Ready(source); Ok(true) }
                 Err(errno) => {
                     self.state = SourceState::Failed { owner: builder.owner(), errno };
@@ -160,8 +162,8 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     if file.kind != LinuxFileKind::Posix || file.resource & LINUX_O_ACCMODE == LINUX_O_WRONLY {
         return None;
     }
-    let (identity, size, kind, _, _) = runtime.with_file_reader(file, |r|
-        r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)).ok()?;
+    let (identity, size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.with_file_reader(file, |r|
+        r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))).ok()?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
         return None;
     }
@@ -296,6 +298,7 @@ fn release_source(runtime: &mut Runtime, job: &Job) {
 }
 
 fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
+    mmap_stage!(runtime, SourceFinish, {
     // Never dereference a reaped task's MappingTable or resume a reused slot.
     if alive(runtime, &job) {
         if result.is_err() {
@@ -321,6 +324,7 @@ fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
     }
     release_source(runtime, &job);
     descriptors::release_file_description(runtime, job.file);
+    });
 }
 
 pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceRequest)
@@ -362,8 +366,8 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
             let fill = sources[index].as_mut().unwrap();
             let result = (|| {
                 if !fill.advance(runtime, job.file)? { return Ok(None); }
-                let current = runtime.with_file_reader(job.file, |r|
-                    r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))
+                let current = mmap_stage!(runtime, FileStat, runtime.with_file_reader(job.file, |r|
+                    r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)))
                     .map_err(map_request_error)?;
                 if current.0 != job.identity || current.1 != job.size
                     || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
@@ -371,7 +375,8 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
                 let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, source)?;
                 // Pending users pin the source OUTSIDE the evictable cache.
                 // Transfer only after its last consumer has installed aliases.
-                if fill.users == 1 && crate::loader::retain_completed_source(runtime, job.identity, source) {
+                if fill.users == 1 && mmap_stage!(runtime, FileBookkeeping,
+                    crate::loader::retain_completed_source(runtime, job.identity, source)) {
                     fill.state = SourceState::Retained;
                 }
                 Ok(Some(base))
@@ -384,9 +389,9 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
             }
         } else {
             let piece = (job.mapped - job.done).min(PIECE);
-            let result = runtime.with_file_reader(job.file, |r|
+            let result = mmap_stage!(runtime, FileStream, runtime.with_file_reader(job.file, |r|
                 file_mapping::initialize_piece(r, job.pid, job.base + job.done, piece,
-                    job.file, job.offset + job.done, piece.min(job.bytes.saturating_sub(job.done)), job.prot));
+                    job.file, job.offset + job.done, piece.min(job.bytes.saturating_sub(job.done)), job.prot)));
             match result {
                 Err(errno) => finish(runtime, job, Err(errno)),
                 Ok(()) => {

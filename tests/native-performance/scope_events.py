@@ -18,6 +18,32 @@ EVENTS = (
 GAPS = ('fault-continue-receive', 'service-reply-receive', 'receive-without-reply')
 LIMITS_NS = (10_000, 50_000, 100_000, 250_000, 1_000_000, 10_000_000,
              100_000_000, 1_000_000_000, 2**64 - 1)
+MMAP_PHASES = (
+    'file-stat', 'file-remap', 'file-reserve', 'file-source', 'file-snapshot', 'file-copy',
+    'file-stream', 'hardware-protect', 'file-bookkeeping', 'anonymous-construct',
+    'anonymous-reserve', 'source-fill', 'source-finish', 'view-maintenance',
+)
+
+
+def decode_mmap_phases(serial, epoch, span):
+    if 'alter.scope-mmap' not in serial:
+        return None
+    phases = {}
+    for row_epoch, name, calls, ns in re.findall(
+            r'\[\s*alter.scope-mmap\] epoch=(\d+) phase=([a-z-]+) calls=(\d+) ns=(\d+)', serial):
+        if row_epoch != str(epoch) or name not in MMAP_PHASES or name in phases:
+            raise ValueError('stale, duplicate or unknown mmap phase')
+        calls, ns = int(calls), int(ns)
+        if (calls == 0 and ns != 0) or ns > span:
+            raise ValueError('impossible mmap phase total')
+        phases[name] = {'calls': calls, 'elapsed_ns': ns}
+    total = sum(row['elapsed_ns'] for row in phases.values())
+    if set(phases) != set(MMAP_PHASES) or total > span:
+        raise ValueError('missing or overlapping mmap phases')
+    return {'measured_leaf_ns': total, 'phases': phases,
+            'limits': 'Independent nested breakdown, not added to dispatch/event elapsed. '
+                'Includes continuation work and VM helpers used by other syscalls. Recursive '
+                'shared/device outer maps and unhooked work remain unclassified; not CPU time.'}
 
 
 def decode_gaps(serial, epoch, events):
@@ -120,6 +146,7 @@ def decode(packet, serial):
             for kind, ns in exclusive.items()], key=lambda row: row['elapsed_ns'], reverse=True),
         'syscalls': syscalls, 'is_cpu_accounting': False,
         'gap_distributions': decode_gaps(serial, epoch, events),
+        'mmap_phases': decode_mmap_phases(serial, epoch, span),
         'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '
             'time, Kernel attribution, idle time or bare-metal timings. Receive gaps include guest '
             'execution, other tasks, transport and descheduling. Observer changes timing. Nested '

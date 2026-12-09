@@ -17,6 +17,22 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_mmap_phase_rows_are_complete_same_epoch_and_not_added_to_outer_time(self):
+        packet, serial = fixture()
+        for name in scope_events.MMAP_PHASES:
+            serial += f'[alter.scope-mmap] epoch=7 phase={name} calls=1 ns=1\n'
+        result = scope_events.decode(packet, serial)
+        self.assertEqual(result['mmap_phases']['measured_leaf_ns'], len(scope_events.MMAP_PHASES))
+        self.assertEqual(sum(row['elapsed_ns'] for row in result['exclusive_intervals']), 100)
+        for wrong in [serial.replace('phase=file-stat', 'phase=unknown'),
+                      serial.replace('epoch=7 phase=file-stat', 'epoch=8 phase=file-stat'),
+                      serial[:serial.rfind('[alter.scope-mmap]')],
+                      serial + serial[serial.rfind('[alter.scope-mmap]'):],
+                      serial.replace('phase=file-stat calls=1 ns=1', 'phase=file-stat calls=0 ns=1'),
+                      serial.replace('phase=file-stat calls=1 ns=1', 'phase=file-stat calls=1 ns=99')]:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, wrong)
+
     def test_gap_distributions_reconstruct_events_and_keep_endpoint_observations(self):
         packet, serial = fixture()
         for kind in scope_events.GAPS:

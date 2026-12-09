@@ -8,9 +8,78 @@ use scope as syscall_scope;
 mod scope_gaps;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
-use controller::{Command, Controller, EventKind};
+use controller::{Command, Controller, EventKind, MmapPhase};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
+
+#[test]
+fn mmap_leaf_phases_do_not_double_count_their_enclosing_dispatch_and_event() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let event = observer.event_sample(|| Some(12));
+    let dispatch = observer.sample(|| Some(14));
+    let stat = observer.mmap_sample(|| Some(15));
+    observer.record_mmap(stat, MmapPhase::FileStat, || Some(20)).unwrap();
+    let source = observer.mmap_sample(|| Some(21));
+    observer.record_mmap(source, MmapPhase::FileSource, || Some(30)).unwrap();
+    observer.record(dispatch, 9, || Some(32)).unwrap();
+    observer.record_event(event, EventKind::SyscallFault, || Some(34)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(40)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.mmap_totals().unwrap()[MmapPhase::FileStat as usize], Total { calls: 1, ticks: 5 });
+    assert_eq!(observer.mmap_totals().unwrap().iter().map(|row| row.ticks).sum::<u64>(), 14);
+    assert_eq!(observer.totals().unwrap()[9].ticks, 18);
+    assert_eq!(observer.event_totals().unwrap()[EventKind::SyscallFault as usize].ticks, 22);
+    assert_eq!(controller::MMAP_PHASE_NAMES.len(), MmapPhase::ViewMaintenance as usize + 1);
+}
+
+#[test]
+fn overlapping_mmap_phases_invalidate_the_joint_report_without_partial_totals() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let outer = observer.mmap_sample(|| Some(12));
+    let inner = observer.mmap_sample(|| Some(14));
+    observer.record_mmap(inner, MmapPhase::FileCopy, || Some(16)).unwrap();
+    assert_eq!(observer.record_mmap(outer, MmapPhase::FileSource, || Some(20)), Err(Error::Overlap));
+    assert_eq!(observer.mmap_totals().unwrap()[MmapPhase::FileSource as usize], Total::default());
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(30)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
+}
+
+#[test]
+fn mmap_phase_lifecycle_is_lazy_and_retires_with_both_other_ledgers() {
+    let mut observer = Controller::monotonic();
+    assert!(observer.mmap_sample(|| panic!("inactive stage clock")).is_none());
+    observer.record_mmap(None, MmapPhase::FileStat, || panic!("unarmed stage clock")).unwrap();
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let sample = observer.mmap_sample(|| panic!("count stage clock"));
+    observer.record_mmap(sample, MmapPhase::FileStat, || panic!("count stage end clock")).unwrap();
+    assert_eq!(observer.mmap_totals().unwrap()[0], Total { calls: 1, ticks: 0 });
+    assert!(observer.retire(42));
+    assert!(observer.mmap_sample(|| panic!("retired stage clock")).is_none());
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    assert_eq!(observer.record_mmap(sample, MmapPhase::FileStat, || Some(102)), Err(Error::StaleSample));
+    assert!(observer.mmap_totals().unwrap().iter().all(|row| *row == Total::default()));
+}
+
+#[cfg(not(feature = "syscall-scope"))]
+mod ordinary_mmap_expression {
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/mmap_scope_macros.rs");
+    #[test]
+    fn errors_and_borrowed_results_are_evaluated_once_without_observer_state() {
+        let mut calls = 0;
+        let result = mmap_stage!(unused_runtime, FileSource, { calls += 1; Err::<usize, _>(17) });
+        assert_eq!(result, Err(17));
+        assert_eq!(calls, 1);
+        let values = [5usize, 7];
+        let borrowed = mmap_stage!(unused_runtime, FileSource, &values[1]);
+        assert!(core::ptr::eq(borrowed, &values[1]));
+    }
+}
 
 #[test]
 fn gap_histograms_reconstruct_timed_event_rows_and_reset_at_the_next_epoch() {

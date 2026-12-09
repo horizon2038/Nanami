@@ -664,6 +664,7 @@ fn arm_clock_timer(r: &mut Runtime) -> Result<(), i32> {
             .iter()
             .filter_map(|p| p.readiness_wait.as_ref().and_then(|w| w.deadline))
             .chain(r.poll_objects.timer_deadline())
+            .chain(futex::next_deadline(r))
             .min(),
     );
     if r.alarm_error {
@@ -5828,6 +5829,77 @@ fn futex_timeout_and_exit_clear_tid_use_real_wait_queue() {
     futex::exit(&mut r, 1);
     assert_eq!(tid, 0);
     assert!(r.tasks.get(1).is_none());
+}
+
+#[test]
+fn untimed_futex_registration_and_noop_or_untimed_wake_preserve_other_deadlines() {
+    let mut r = runtime();
+    r.managed[1].pid = 2;
+    r.managed[1].vm_group = 1;
+    r.poll_objects.insert(poll_objects::Object::Timer(poll_objects::Timer {
+        clock: 1, deadline: Some(250), interval: 0, expirations: 0, nonblocking: false,
+    })).unwrap();
+    arm_clock_timer(&mut r).unwrap();
+    let word = 42u32;
+    let wait = LinuxSyscallContext { number: SYS_FUTEX,
+        args: [&word as *const _ as Word, 128, 42, 0, 0, 0] };
+    assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
+    let wake = LinuxSyscallContext { number: SYS_FUTEX,
+        args: [wait.args[0], 129, 0, 0, 0, 0] };
+    assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(0));
+    assert!(r.managed[0].signal_waiting);
+    let wake = LinuxSyscallContext { args: [wake.args[0], 129, 1, 0, 0, 0], ..wake };
+    assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(1));
+    assert!(!r.managed[0].signal_waiting);
+    assert!(r.arms.iter().all(|deadline| *deadline == Some(250)));
+}
+
+#[test]
+fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys() {
+    for mode in 0..3 {
+        let mut r = runtime();
+        r.managed[1].pid = 2;
+        r.managed[1].vm_group = 1;
+        let word = 42u32;
+        let timeout = [0usize, 1_000_000];
+        let wait = LinuxSyscallContext { number: SYS_FUTEX,
+            args: [&word as *const _ as Word, 128, 42, timeout.as_ptr() as Word, 0, 0] };
+        assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
+        assert_eq!(r.arms, [Some(101)]);
+        let wake = LinuxSyscallContext { number: SYS_FUTEX,
+            args: [wait.args[0], 129, 0, 0, 0, 0] };
+        assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(0));
+        assert_eq!(r.arms.last(), Some(&Some(101)));
+        if mode == 1 { r.managed[0].signals_mut().stopped = true; }
+        let count = if mode == 2 {
+            r.monotonic_ticks = 101;
+            0 // A zero-count wake still pumps an independently expired waiter.
+        } else { 1 };
+        let wake = LinuxSyscallContext { args: [wait.args[0], 129, count, 0, 0, 0], ..wake };
+        assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(count as isize));
+        assert_eq!(r.arms.last(), Some(&None));
+        assert_eq!(futex::next_deadline(&r), None);
+        if mode == 1 {
+            assert!(r.managed[0].signal_waiting);
+            assert_eq!(r.tasks.get(1).unwrap().wait.unwrap().result, Some(0));
+            r.managed[0].signals_mut().stopped = false;
+            futex::pump(&mut r);
+        }
+        assert!(!r.managed[0].signal_waiting);
+    }
+}
+
+#[test]
+fn timed_futex_alarm_failure_rolls_back_the_new_waiter() {
+    let mut r = runtime();
+    r.alarm_error = true;
+    let word = 42u32;
+    let timeout = [0usize, 1_000_000];
+    let wait = LinuxSyscallContext { number: SYS_FUTEX,
+        args: [&word as *const _ as Word, 128, 42, timeout.as_ptr() as Word, 0, 0] };
+    assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Return(-(EIO as isize)));
+    assert!(r.tasks.get(1).unwrap().wait.is_none());
+    assert!(!r.managed[0].signal_waiting);
 }
 
 #[test]

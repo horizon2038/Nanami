@@ -7,6 +7,10 @@ The ongoing evidence, acceptance rules and rejected experiments are recorded in
 source/snapshot work from receive gaps and other syscall dispatches; nested
 elapsed totals are not CPU time or additional whole-startup time.
 
+[Owner-index insertion trial](owner-index-insertion-trial.md) records two
+withdrawn batching shapes, their ordinary Surf regressions and retained
+ownership/failed-index registration checks.
+
 [Ordered shared-RAM release](shared-page-release.md) records the register-only
 supervised page-release protocol, preserved failure order and uncertain ACKs,
 and the separate host/guest and normal application checks.

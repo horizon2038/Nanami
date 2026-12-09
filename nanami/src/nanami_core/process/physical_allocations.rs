@@ -3015,6 +3015,107 @@ mod tests {
         assert!(a.for_pid(AllocationState::Deferred, 1).collect::<Vec<_>>() == [low, high]);
     }
 
+    fn scalar_owner_insert(a: &mut PhysicalAllocations, state: AllocationState,
+        pid: usize, rows: &[ProcessPhysicalAllocation]) {
+        if rows.is_empty() { return; }
+        let heads = match state {
+            AllocationState::Active => &mut a.active,
+            AllocationState::Deferred => &mut a.deferred,
+        };
+        let lookup = a.lookup.get_mut();
+        heads.update(pid, |mut head| {
+            for &row in rows {
+                a.references.increment(PhysicalAllocations::key(row));
+                let index = PhysicalAllocations::push_node(&mut a.nodes, &mut a.free,
+                    state, pid, row, head);
+                lookup.insert(&a.nodes, index);
+                head = Some(index);
+            }
+            head.unwrap()
+        });
+    }
+
+    #[test]
+    fn owner_insert_batch_matches_scalar_order_counts_duplicates_and_recycled_nodes() {
+        for indexed in [false, true] {
+            for state in [AllocationState::Active, AllocationState::Deferred] {
+                for length in [0, 1, 64, 257, 4096] {
+                    let fixture = || {
+                        let mut a = PhysicalAllocations::default();
+                        for owner in [1, 2] {
+                            for page in 0..64 {
+                                a.insert(Active, owner, sample((page + 1) * 4096, 10000 + page, 1));
+                            }
+                            if indexed { assert!(a.index_owner(owner)); }
+                        }
+                        for page in 16..32 { a.take(Active, 1, (page + 1) * 4096, 1).unwrap(); }
+                        a
+                    };
+                    let mut actual = fixture();
+                    let mut scalar = fixture();
+                    let rows: Vec<_> = (0..length).map(|page| {
+                        let mut row = sample((page % 1024 + 1) * 4096, 10000 + page % 41,
+                            if page % 5 == 0 { 2 } else { 1 });
+                        if page % 7 == 0 { row.base_va += 1; }
+                        row.owns_frame_cap = page % 3 == 0;
+                        row
+                    }).collect();
+                    actual.insert_many(state, 1, rows.iter().copied());
+                    scalar_owner_insert(&mut scalar, state, 1, &rows);
+                    for owner in [1, 2] {
+                        for state in [Active, AllocationState::Deferred] {
+                            assert!(actual.for_pid(state, owner).eq(scalar.for_pid(state, owner)));
+                        }
+                    }
+                    assert_eq!(reference_values(&actual.references), reference_values(&scalar.references));
+                    assert_lookup_integrity(&actual, &[1, 2]);
+                    assert_lookup_integrity(&scalar, &[1, 2]);
+                    for row in rows.iter().rev().take(67) {
+                        assert!(actual.find(state, 1, row.base_va, row.page_count)
+                            == scalar.find(state, 1, row.base_va, row.page_count));
+                        assert!(actual.take(state, 1, row.base_va, row.page_count)
+                            == scalar.take(state, 1, row.base_va, row.page_count));
+                    }
+                    assert_eq!(reference_values(&actual.references), reference_values(&scalar.references));
+                    assert_lookup_integrity(&actual, &[1, 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_insert_batch_drops_only_failed_optional_index_and_keeps_every_reference() {
+        for unaligned in [false, true] {
+            let fixture = || {
+                let mut a = PhysicalAllocations::default();
+                for owner in [1, 2] {
+                    for page in 0..64 {
+                        a.insert(Active, owner, sample((page + 1) * 4096, 10000 + page, 1));
+                    }
+                    assert!(a.index_owner(owner));
+                }
+                a.lookup.get_mut().fail_growth = true;
+                a
+            };
+            let mut actual = fixture();
+            let mut scalar = fixture();
+            let rows: Vec<_> = (0..4096).map(|page| sample((page + 65) * 4096
+                + usize::from(unaligned && page % 7 == 0), 20000 + page % 127, 1)).collect();
+            actual.insert_many(Active, 1, rows.iter().copied());
+            scalar_owner_insert(&mut scalar, Active, 1, &rows);
+            assert!(!actual.lookup.borrow().fail_growth);
+            assert!(actual.lookup.borrow().owners.get(1).is_none());
+            assert!(actual.lookup.borrow().owners.get(2).is_some());
+            for owner in [1, 2] {
+                assert!(actual.for_pid(Active, owner).eq(scalar.for_pid(Active, owner)));
+            }
+            assert_eq!(reference_values(&actual.references), reference_values(&scalar.references));
+            assert_lookup_integrity(&actual, &[1, 2]);
+            assert!(actual.index_owner(1));
+            assert_lookup_integrity(&actual, &[1, 2]);
+        }
+    }
+
     #[test]
     fn splitting_unique_extent_preserves_every_page_without_releasing_backing() {
         for pages in [1, 2, 512] {

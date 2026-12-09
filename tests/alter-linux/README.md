@@ -635,6 +635,32 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib \
 
 Install it in a disposable guest rootfs and run `/usr/bin/nanami-posix-timers`.
 
+## Xorg shared-memory drawing
+
+`xshm.c` checks the real Xorg MIT-SHM extension in a disposable graphical
+Debian context, using its installed Xlib, Xext and glibc. It verifies every
+pixel of a nonuniform client image after `XShmPutImage`, server-to-client
+`XShmGetImage`, and direct server writes to a shared pixmap when advertised.
+X errors are synchronized before accepting each result. This tests the Xorg
+path in addition to the isolated SysV memory regressions; it is not a browser
+performance benchmark or proof of which path GTK selects.
+
+Check the LP64 declarations against local development headers before a
+header-free cross-build:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -DNANAMI_XSHM_CHECK_LAYOUT \
+  -I/opt/X11/include tests/alter-linux/xshm.c -o out/xshm-layout
+out/xshm-layout
+```
+
+Link `glibc-start-x86_64.S` and `xshm.c` with the guest's actual `libXext.so.6`,
+`libX11.so.6` and `libc.so.6`, using the compiler flags in the POSIX timer
+example above and `-Wl,--allow-shlib-undefined`. Run the resulting executable
+inside the disposable Xorg session with `DISPLAY` set. Require exit status
+zero, `XSHM-TRANSFER-PASS` and `XSHM-STATUS=0 errors=0`; require
+`XSHM-PIXMAP-PASS` only if shared ZPixmap pixmaps are advertised.
+
 ## Browser memory-pressure information
 
 `linux-meminfo` checks the production `/proc/meminfo` formatter, including

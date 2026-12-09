@@ -6,6 +6,9 @@ use nun::CapabilityDescriptor;
 mod device_pages;
 pub use device_pages::DevicePage;
 use device_pages::DevicePages;
+#[path = "vm_space/bootstrap_frames.rs"]
+mod bootstrap_frames;
+use bootstrap_frames::BootstrapFrames;
 
 pub const FRAME_WORD_PAGES: usize = 64;
 pub const FRAME_WORD_BYTES: usize = FRAME_WORD_PAGES * 4096;
@@ -336,7 +339,7 @@ pub trait VmTracker {
 
 #[derive(Clone, Copy)]
 pub struct BootstrapVmSpace {
-    frame_by_va: StaticAvlTree<BOOTSTRAP_VM_FRAME_MAPS>,
+    frame_by_va: BootstrapFrames<BOOTSTRAP_VM_FRAME_MAPS>,
     page_table_by_va: StaticAvlTree<BOOTSTRAP_VM_PT_MAPS>,
     page_table_regions: [usize; BOOTSTRAP_PT_REGIONS],
     next_page_table_region: usize,
@@ -345,7 +348,7 @@ pub struct BootstrapVmSpace {
 impl BootstrapVmSpace {
     pub const fn new() -> Self {
         Self {
-            frame_by_va: StaticAvlTree::new(),
+            frame_by_va: BootstrapFrames::new(),
             page_table_by_va: StaticAvlTree::new(),
             page_table_regions: [NO_PAGE_TABLE_REGION; BOOTSTRAP_PT_REGIONS],
             next_page_table_region: 0,

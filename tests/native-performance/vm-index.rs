@@ -2194,7 +2194,7 @@ fn permission_metadata_density_and_release() {
     }
 }
 
-// Bootstrap's allocation-free tree is deliberately large. Keep test fixture
+// Bootstrap's allocation-free metadata is deliberately large. Keep test fixture
 // construction off the small default harness stack, including sanitizer runs.
 fn bootstrap_vm_test(test: impl FnOnce(&mut vm_space::BootstrapVmSpace) + Send + 'static) {
     std::thread::Builder::new()
@@ -2319,10 +2319,11 @@ fn bootstrap_readiness_reuses_eight_regions_without_heap_allocations() {
         const REGION: usize = 0x20_0000;
         let trees = core::mem::size_of::<static_avl::StaticAvlTree<{ 1 << 14 }>>()
             + core::mem::size_of::<static_avl::StaticAvlTree<256>>();
-        assert_eq!(
-            core::mem::size_of::<vm_space::BootstrapVmSpace>(),
-            trees + 9 * core::mem::size_of::<usize>()
-        );
+        assert!(core::mem::size_of::<vm_space::BootstrapVmSpace>()
+            < trees + 9 * core::mem::size_of::<usize>());
+        println!("BOOTSTRAP-METADATA-BYTES previous={} current={}",
+            trees + 9 * core::mem::size_of::<usize>(),
+            core::mem::size_of::<vm_space::BootstrapVmSpace>());
         COUNTS.with(|counts| counts.set(Allocations::default()));
         TRACK.with(|track| track.set(true));
         for turn in 0..16 {
@@ -2340,6 +2341,46 @@ fn bootstrap_readiness_reuses_eight_regions_without_heap_allocations() {
             assert!(vm.page_tables_ready(0x6600_0000 + index * REGION));
         }
         assert!(!vm.page_tables_ready(0x6600_0000 + 8 * REGION));
+    });
+}
+
+#[test]
+#[ignore = "host metadata microbenchmark only; excludes capabilities, IPC and guest execution"]
+fn bootstrap_exact_frame_churn_benchmark() {
+    bootstrap_vm_test(|vm| {
+        use std::{hint::black_box, time::Instant};
+        const TURNS: usize = 100_000;
+        for count in [1024, 4096, 9216, 14000] {
+            let mut previous = static_avl::StaticAvlTree::<16384>::new();
+            *vm = vm_space::BootstrapVmSpace::new();
+            for page in 0..count {
+                let va = 0x1000_0000 + page * 4096;
+                previous.insert(va, page).unwrap();
+                vm.record_frame(va, page).unwrap();
+            }
+            let start = Instant::now();
+            for turn in 0..TURNS {
+                let va = black_box(0x2000_0000 + (turn % 8) * 4096);
+                previous.insert(va, black_box(turn)).unwrap();
+                assert_eq!(black_box(previous.find(va)), Some(turn));
+                assert_eq!(black_box(previous.remove(va)), Some(turn));
+            }
+            let before = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for turn in 0..TURNS {
+                let va = black_box(0x2000_0000 + (turn % 8) * 4096);
+                vm.record_frame(va, black_box(turn)).unwrap();
+                assert_eq!(black_box(vm.find_frame(va)), Some(turn));
+                assert_eq!(black_box(vm.forget_frame(va)), Some(turn));
+            }
+            println!("BOOTSTRAP-CHURN live={count} turns={TURNS} previous-ns={before} current-ns={}",
+                start.elapsed().as_nanos());
+            for page in 0..count {
+                let va = 0x1000_0000 + page * 4096;
+                assert_eq!(previous.find(va), Some(page));
+                assert_eq!(vm.find_frame(va), Some(page));
+            }
+        }
     });
 }
 

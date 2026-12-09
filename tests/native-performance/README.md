@@ -30,3 +30,19 @@ ignored and are not required test inputs.
 Use disposable snapshots for guest validation. Do not write to a user's image
 or physical USB device. Run normal timing comparisons without profilers or
 overlapping build/test/VM jobs; keep diagnostic and normal observations separate.
+
+The optional stock-Surf fixture flag `--host-pixels` waits for independent
+native-display pixel acknowledgements after each X11 paint. Its companion
+`surf_native_pixels.py OWNED_PREPARED_IMAGE` runs a disposable USB-root QEMU
+snapshot; the fixture binary and session hook must already be installed in the
+owned image. Run from the repository root, with no existing image readers.
+Review the native profile start/stop screenshots separately. XTest bypasses
+native input delivery, and acknowledgement intervals include network and
+screenshot overhead; neither measures hardware scanout or CPU utilization.
+
+```sh
+python3 -m unittest discover -s tests/native-performance -p test_host_display.py
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  tests/native-performance/surf-host-pixels-test.c -o out/surf-host-pixels-test
+out/surf-host-pixels-test
+```

@@ -75,12 +75,15 @@ browser ping. Without a title argument, the third argument instead controls
 the legacy post-ping render grace (10000 ms by default). Timeouts fail the run,
 and discarded/incomplete trials must remain separate from successful samples.
 
-On 2026-12-07, the startup diagnostic attributes about 6.3 seconds to mmap
-handlers in a roughly 15-second observation interval. These are elapsed
-handler times, including RPC/descheduling, not CPU costs. The normal candidate
-still needs about 13 seconds to map its window; startup responsiveness remains
-variable. A larger snapshot cache and 64-KiB/2-MiB private-file demand-loading
-trials worsen launch latency and were removed, not enabled as defaults.
+Earlier startup captures used unverified local-counter ticks; those values
+must not be converted to seconds or described as CPU time. The current
+[monotonic dispatch capture](../native-performance/monotonic-syscall-scope.md)
+uses timer-service nanoseconds and separates measured handlers from the
+unmeasured remainder. Startup responsiveness remains variable. A larger
+snapshot cache and 64-KiB/2-MiB private-file demand-loading trials worsen launch
+latency and were removed, not enabled as defaults. The later
+[grouped page-key indexes](../native-performance/grouped-page-keys-trial.md)
+were also rejected after ordinary browser regressions.
 
 Concurrent loaders now keep independent, generation-checked remap hints per
 VM group. Eviction only loses a hint; all identity/size/offset, permission,

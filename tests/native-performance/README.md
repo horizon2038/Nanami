@@ -40,6 +40,12 @@ Review the native profile start/stop screenshots separately. XTest bypasses
 native input delivery, and acknowledgement intervals include network and
 screenshot overhead; neither measures hardware scanout or CPU utilization.
 
+`--timing-split` separately records input injection, XSync, first matching
+title, pixel-query work and socket waits. These are diagnostic wall intervals;
+the title interval overlaps the queries/waits and must not be added to them.
+Normal comparisons omit this flag. This mode retains the usual title/pixel
+checks and does not measure native input delivery or hardware scanout.
+
 ```sh
 python3 -m unittest discover -s tests/native-performance -p test_host_display.py
 cc -std=c11 -O2 -Wall -Wextra -Werror \

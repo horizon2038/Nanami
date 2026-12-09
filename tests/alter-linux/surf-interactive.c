@@ -30,6 +30,9 @@ static int (*fake_button)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_motion)(AppDisplay *, int, int, int, unsigned long);
 static unsigned long title_queries, pixel_queries, discovery_visits;
 static int host_pixels, native_only_pixels;
+static int timing_split;
+static int timing_valid = 1;
+static unsigned long action_injected, action_synced, pixel_query_ns;
 
 static WindowId find_surf(AppDisplay *display, WindowId window, unsigned int depth) {
     ++discovery_visits;
@@ -66,6 +69,23 @@ static unsigned long stamp(void) {
     return now.seconds * 1000000000UL + now.nanoseconds;
 }
 
+static unsigned long split_interval(unsigned long before, unsigned long after) {
+    if (before == 0 || after == 0 || after < before) {
+        timing_valid = 0;
+        return 0;
+    }
+    return after - before;
+}
+
+static void sync_action(AppDisplay *display) {
+    if (timing_split) { action_injected = stamp(); }
+    XSync(display, 0);
+    if (timing_split) {
+        action_synced = stamp();
+        (void)split_interval(action_injected, action_synced);
+    }
+}
+
 #include "surf-host-pixels.h"
 
 static int channel(unsigned short actual, unsigned int expected) {
@@ -99,6 +119,14 @@ static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
     return result;
 }
 
+static int checked_paint(AppDisplay *display, unsigned long rgb, int diagnostic) {
+    if (!timing_split) { return painted(display, rgb, diagnostic); }
+    unsigned long before = stamp();
+    int result = painted(display, rgb, diagnostic);
+    pixel_query_ns += split_interval(before, stamp());
+    return result;
+}
+
 static int move_pointer(AppDisplay *display, int x, int y);
 
 static int await_stage(AppDisplay *display, const char *title, unsigned long rgb,
@@ -107,6 +135,9 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
     struct app_pollfd socket = {XConnectionNumber(display), 1, 0};
     char last_title[256] = {0};
     unsigned long previous_titles = title_queries, previous_pixels = pixel_queries;
+    unsigned long first_title = 0, title_query_ns = 0, poll_title_ns = 0, poll_paint_ns = 0;
+    unsigned long title_timeouts = 0, paint_timeouts = 0;
+    pixel_query_ns = 0;
     int refresh = 1, match = 0, native_confirmed = 0;
     int clear_navigation_hover = equal(stage, "navigation");
     while (stamp() < deadline) {
@@ -121,6 +152,8 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             char *actual = 0;
             match = 0;
             ++title_queries;
+            unsigned long query_begin = 0;
+            if (timing_split) { query_begin = stamp(); }
             if (XFetchName(display, candidate, &actual) != 0 && actual != 0) {
                 /* Stock Surf prepends indicators; require the exact page-title suffix. */
                 unsigned long actual_length = length(actual), title_length = length(title);
@@ -132,6 +165,11 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
                 while (actual[i] != 0 && i < sizeof(last_title) - 1) { last_title[i] = actual[i]; ++i; }
                 last_title[i] = 0;
                 XFree(actual);
+            }
+            if (timing_split) {
+                unsigned long now = stamp();
+                title_query_ns += split_interval(query_begin, now);
+                if (match && first_title == 0) { first_title = now; }
             }
             refresh = 0;
         }
@@ -146,7 +184,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             }
             native_confirmed = 1;
         }
-        if (!match && clear_navigation_hover && (native_confirmed || painted(display, rgb, 0))) {
+        if (!match && clear_navigation_hover && (native_confirmed || checked_paint(display, rgb, 0))) {
             // Surf's hovered URI hides WM_NAME even after a successful load.
             // Move only after destination pixels prove the click completed.
             if (!move_pointer(display, 550, 240)) { return 0; }
@@ -155,7 +193,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             refresh = 1;
             continue;
         }
-        if (match && (native_confirmed || painted(display, rgb, 0))) {
+        if (match && (native_confirmed || checked_paint(display, rgb, 0))) {
             unsigned long painted_at = stamp();
             if (native_only_pixels) {
                 printf("SURF-INTERACTIVE stage=%s native-pixels=pass elapsed-ns=%lu\n", stage, painted_at - begin);
@@ -177,6 +215,18 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             }
             printf("SURF-OBSERVATION stage=%s title-queries=%lu pixel-queries=%lu\n", stage,
                 title_queries - previous_titles, pixel_queries - previous_pixels);
+            if (timing_split) {
+                unsigned long injected_ns = 0, synced_ns = 0, title_ns = 0;
+                if (action_injected >= begin) { injected_ns = split_interval(begin, action_injected); }
+                if (action_synced >= action_injected && action_injected >= begin) {
+                    synced_ns = split_interval(action_injected, action_synced);
+                }
+                if (first_title >= begin) { title_ns = split_interval(begin, first_title); }
+                printf("SURF-TIMING-SPLIT stage=%s valid=%d inject-ns=%lu sync-ns=%lu first-title-ns=%lu "
+                    "title-query-ns=%lu pixel-query-ns=%lu poll-title-ns=%lu poll-paint-ns=%lu "
+                    "title-timeouts=%lu paint-timeouts=%lu\n", stage, timing_valid, injected_ns, synced_ns, title_ns,
+                    title_query_ns, pixel_query_ns, poll_title_ns, poll_paint_ns, title_timeouts, paint_timeouts);
+            }
             if (native_only_pixels && pixel_queries != previous_pixels) { return 0; }
             return 1;
         }
@@ -184,12 +234,24 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
         if (XPending(display) != 0) { continue; }
         // A matching title can precede paint. Only that interval needs pixel
         // polling; otherwise wait for WM_NAME rather than querying at50Hz.
+        unsigned long poll_begin = 0;
+        if (timing_split) { poll_begin = stamp(); }
         int ready = poll(&socket, 1, match ? 20 : 1000);
+        if (timing_split) {
+            unsigned long waited = split_interval(poll_begin, stamp());
+            if (match) {
+                poll_paint_ns += waited;
+                if (ready == 0) { ++paint_timeouts; }
+            } else {
+                poll_title_ns += waited;
+                if (ready == 0) { ++title_timeouts; }
+            }
+        }
         if (ready < 0) { return 0; }
         if (ready == 0 && !match) { refresh = 1; }
     }
     printf("SURF-INTERACTIVE-FAIL stage=%s expected-title=%s actual-title=%s\n", stage, title, last_title);
-    (void)painted(display, rgb, 1);
+    (void)checked_paint(display, rgb, 1);
     return 0;
 }
 
@@ -213,8 +275,9 @@ static int click(AppDisplay *display, int x, int y) {
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { return 2; }
     native_only_pixels = argc == 3 && equal(argv[2], "--native-pixels-only");
+    timing_split = argc == 3 && equal(argv[2], "--timing-split");
     host_pixels = native_only_pixels || (argc == 3 && equal(argv[2], "--host-pixels"));
-    if (argc == 3 && !host_pixels) { return 2; }
+    if (argc == 3 && !host_pixels && !timing_split) { return 2; }
     void *extension = dlopen("libXtst.so.6", 2);
     if (extension == 0) { printf("SURF-INTERACTIVE-FAIL missing-XTest-library\n"); return 3; }
     fake_key = (int (*)(AppDisplay *, unsigned int, int, unsigned long))dlsym(extension, "XTestFakeKeyEvent");
@@ -278,32 +341,32 @@ int main(int argc, char **argv) {
         XSetInputFocus(display, candidate, 2, 0);
         begin = stamp();
         passed = click(display, 320, 48);
-        XSync(display, 0);
+        sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Focus", 0x237ca3, "focus", begin); }
         begin = stamp();
         const char *text = "nanami";
         for (unsigned int i = 0; passed && text[i] != 0; ++i) { passed = key(display, text[i]); }
-        XSync(display, 0);
+        sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Input-nanami", 0x3a9c57, "input", begin); }
     }
     if (passed) {
-        begin = stamp(); passed = click(display, 320, 110); XSync(display, 0);
+        begin = stamp(); passed = click(display, 320, 110); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Click", 0xb53f6a, "click", begin); }
     }
     if (passed) {
-        begin = stamp(); passed = click(display, 550, 240) && key(display, 0xff56); XSync(display, 0);
+        begin = stamp(); passed = click(display, 550, 240) && key(display, 0xff56); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Scroll", 0xbe8c19, "scroll", begin); }
     }
     if (passed) {
         begin = stamp();
         passed = key(display, 0xff55);
-        XSync(display, 0);
+        sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Top", 0x1256a1, "top", begin); }
     }
     if (passed) {
         /* Do not race GTK/WebKit's asynchronous click with a pointer leave.
          * await_stage clears hover only after the destination has painted. */
-        begin = stamp(); passed = click(display, 320, 165); XSync(display, 0);
+        begin = stamp(); passed = click(display, 320, 165); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Navigation", 0x6d46a5, "navigation", begin); }
     }
     /* The owned VM controller captures the still-live browser on failure too,

@@ -1,5 +1,10 @@
 # Alter/Linux dynamic-loader regression
 
+[Managed wait deadlines](../native-performance/managed-deadlines-trial.md)
+records `managed-deadlines.c`: fork/reap repetition, stopped-child deadlines,
+timerfd/poll and continue delivery. It is an optional freestanding functional
+fixture; the derived deadline index tested alongside it was rejected.
+
 [ELF initial working set](../native-performance/elf-initial-working-set.md)
 records `small-file-elf.c`: small-file cold reads, fixed RX remaps, EOF and
 fork/COW. Its optional `SMALL_ELF_MAP_BENCH` mode separates fixed-work timings

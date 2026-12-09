@@ -3,6 +3,10 @@
 [CPU feature reporting](../native-performance/linux-cpu-info.md) records
 `cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
 
+[Deferred protection journal trial](../native-performance/deferred-protection-journal.md)
+records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
+The proposed journal was rejected after slower stock-Surf results.
+
 [Pipe request/reply bursts](../native-performance/pipe-capacity.md) records
 `pipe-duplex-burst.c`: forked two-pipe traffic, payload integrity and wait/reap,
 including the previously deadlocked GStreamer-sized exchange.

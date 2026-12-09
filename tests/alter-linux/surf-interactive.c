@@ -87,6 +87,7 @@ static void sync_action(AppDisplay *display) {
 }
 
 #include "surf-host-pixels.h"
+#include "surf-wait-policy.h"
 
 static int channel(unsigned short actual, unsigned int expected) {
     int difference = (int)actual - (int)(expected * 257);
@@ -232,14 +233,16 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
         }
         // Xlib may have queued a title event during a synchronous query.
         if (XPending(display) != 0) { continue; }
-        // A matching title can precede paint. Only that interval needs pixel
-        // polling; otherwise wait for WM_NAME rather than querying at50Hz.
+        // A matching title can precede paint. A hovered navigation URI also
+        // hides WM_NAME changes until destination paint permits pointer leave.
+        // Both states need bounded paint polling, never a 1s property wait.
+        int paint_wait = surf_waiting_for_paint(match, clear_navigation_hover);
         unsigned long poll_begin = 0;
         if (timing_split) { poll_begin = stamp(); }
-        int ready = poll(&socket, 1, match ? 20 : 1000);
+        int ready = poll(&socket, 1, paint_wait ? 20 : 1000);
         if (timing_split) {
             unsigned long waited = split_interval(poll_begin, stamp());
-            if (match) {
+            if (paint_wait) {
                 poll_paint_ns += waited;
                 if (ready == 0) { ++paint_timeouts; }
             } else {
@@ -248,7 +251,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             }
         }
         if (ready < 0) { return 0; }
-        if (ready == 0 && !match) { refresh = 1; }
+        if (ready == 0 && !paint_wait) { refresh = 1; }
     }
     printf("SURF-INTERACTIVE-FAIL stage=%s expected-title=%s actual-title=%s\n", stage, title, last_title);
     (void)checked_paint(display, rgb, 1);

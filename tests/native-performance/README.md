@@ -46,9 +46,17 @@ the title interval overlaps the queries/waits and must not be added to them.
 Normal comparisons omit this flag. This mode retains the usual title/pixel
 checks and does not measure native input delivery or hardware scanout.
 
+During navigation, Surf's hovered URI can hide page-title changes. Keep bounded
+paint polling until destination pixels allow pointer leave, then require the
+exact page title as usual. Waiting only for a title event in that state adds an
+observer-side delay even when the destination has already painted.
+
 ```sh
 python3 -m unittest discover -s tests/native-performance -p test_host_display.py
 cc -std=c11 -O2 -Wall -Wextra -Werror \
   tests/native-performance/surf-host-pixels-test.c -o out/surf-host-pixels-test
 out/surf-host-pixels-test
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  tests/native-performance/surf-wait-policy-test.c -o out/surf-wait-policy-test
+out/surf-wait-policy-test
 ```

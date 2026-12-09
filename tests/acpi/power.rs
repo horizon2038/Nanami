@@ -23,6 +23,9 @@ mod references;
 mod deref;
 
 #[cfg(test)]
+mod pci_regions;
+
+#[cfg(test)]
 mod host {
     pub use super::tests::Mock as Host;
 }
@@ -49,6 +52,8 @@ mod tests {
         enable: bool,
         acquire_timeout: bool,
         memory: Vec<u64>,
+        pci: Option<Vec<u8>>,
+        pci_accesses: Vec<(bool, u16, usize)>,
     }
     #[derive(Clone, Default)]
     pub struct Mock(Rc<RefCell<State>>);
@@ -57,6 +62,44 @@ mod tests {
             self.0.borrow_mut().acquire_timeout = timeout;
         }
         pub fn set_pci(&self, _: acpi::platform::PciConfigRegions) {}
+
+        pub fn set_pci_bytes(&self, offset: usize, bytes: &[u8]) {
+            let mut state = self.0.borrow_mut();
+            let config = state.pci.get_or_insert_with(|| vec![0; 4096]);
+            config[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+
+        pub fn pci_bytes(&self, offset: usize, bytes: usize) -> Vec<u8> {
+            self.0.borrow().pci.as_ref().unwrap()[offset..offset + bytes].to_vec()
+        }
+
+        pub fn pci_accesses(&self) -> Vec<(bool, u16, usize)> {
+            self.0.borrow().pci_accesses.clone()
+        }
+
+        fn read_pci(&self, address: PciAddress, offset: u16, width: usize) -> u32 {
+            assert_eq!(
+                (address.segment(), address.bus(), address.device(), address.function()),
+                (0, 0, 1, 0)
+            );
+            let mut state = self.0.borrow_mut();
+            state.pci_accesses.push((false, offset, width));
+            let config = state.pci.as_ref().expect("unexpected PCI");
+            let mut bytes = [0; 4];
+            bytes[..width].copy_from_slice(&config[offset as usize..offset as usize + width]);
+            u32::from_le_bytes(bytes)
+        }
+
+        fn write_pci(&self, address: PciAddress, offset: u16, width: usize, value: u32) {
+            assert_eq!(
+                (address.segment(), address.bus(), address.device(), address.function()),
+                (0, 0, 1, 0)
+            );
+            let mut state = self.0.borrow_mut();
+            state.pci_accesses.push((true, offset, width));
+            state.pci.as_mut().expect("unexpected PCI")[offset as usize..offset as usize + width]
+                .copy_from_slice(&value.to_le_bytes()[..width]);
+        }
 
         fn write_port(&self, port: u16, value: u32, width: usize) {
             if port == 0x400 || port == 0x500 {
@@ -85,11 +128,11 @@ mod tests {
     }
     macro_rules! pci {
         ($read:ident, $write:ident, $ty:ty) => {
-            fn $read(&self, _: PciAddress, _: u16) -> $ty {
-                panic!("unexpected PCI")
+            fn $read(&self, address: PciAddress, offset: u16) -> $ty {
+                self.read_pci(address, offset, std::mem::size_of::<$ty>()) as $ty
             }
-            fn $write(&self, _: PciAddress, _: u16, _: $ty) {
-                panic!("unexpected PCI")
+            fn $write(&self, address: PciAddress, offset: u16, value: $ty) {
+                self.write_pci(address, offset, std::mem::size_of::<$ty>(), value as u32);
             }
         };
     }

@@ -8,6 +8,27 @@ pub struct OpRegion {
     pub parent_device_path: AmlName,
 }
 
+impl OpRegion {
+    /// Native field offsets are relative to this region, not PCI register zero.
+    /// Reject invalid accesses before an infallible host callback can touch a
+    /// different register after truncation, overflow or an out-of-range access.
+    pub(super) fn pci_offset(&self, offset: usize, length: usize) -> Result<u16, AmlError> {
+        if !matches!(length, 1 | 2 | 4) {
+            return Err(AmlError::LibUnimplemented);
+        }
+        let offset = u64::try_from(offset).map_err(|_| AmlError::IndexOutOfBounds)?;
+        let length = length as u64;
+        if offset.checked_add(length).is_none_or(|end| end > self.length) {
+            return Err(AmlError::IndexOutOfBounds);
+        }
+        let register = self.base.checked_add(offset).ok_or(AmlError::IndexOutOfBounds)?;
+        if register % length != 0 || register.checked_add(length).is_none_or(|end| end > 4096) {
+            return Err(AmlError::IndexOutOfBounds);
+        }
+        Ok(register as u16)
+    }
+}
+
 pub trait RegionHandler {
     fn read_u8(&self, region: &OpRegion) -> Result<u8, AmlError>;
     fn read_u16(&self, region: &OpRegion) -> Result<u16, AmlError>;

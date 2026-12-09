@@ -2642,12 +2642,13 @@ where
                 }
             }),
             RegionSpace::PciConfig => {
+                let offset = region.pci_offset(offset, length)?;
                 let address = self.pci_address_for_device(&region.parent_device_path)?;
                 match length {
-                    1 => Ok(self.handler.read_pci_u8(address, offset as u16) as u64),
-                    2 => Ok(self.handler.read_pci_u16(address, offset as u16) as u64),
-                    4 => Ok(self.handler.read_pci_u32(address, offset as u16) as u64),
-                    _ => panic!(),
+                    1 => Ok(self.handler.read_pci_u8(address, offset) as u64),
+                    2 => Ok(self.handler.read_pci_u16(address, offset) as u64),
+                    4 => Ok(self.handler.read_pci_u32(address, offset) as u64),
+                    _ => unreachable!(),
                 }
             }
 
@@ -2708,12 +2709,13 @@ where
                 Ok(())
             }
             RegionSpace::PciConfig => {
+                let offset = region.pci_offset(offset, length)?;
                 let address = self.pci_address_for_device(&region.parent_device_path)?;
                 match length {
-                    1 => self.handler.write_pci_u8(address, offset as u16, value as u8),
-                    2 => self.handler.write_pci_u16(address, offset as u16, value as u16),
-                    4 => self.handler.write_pci_u32(address, offset as u16, value as u32),
-                    _ => panic!(),
+                    1 => self.handler.write_pci_u8(address, offset, value as u8),
+                    2 => self.handler.write_pci_u16(address, offset, value as u16),
+                    4 => self.handler.write_pci_u32(address, offset, value as u32),
+                    _ => unreachable!(),
                 }
                 Ok(())
             }

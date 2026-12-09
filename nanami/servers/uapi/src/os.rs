@@ -262,6 +262,11 @@ pub const OS_PRIVATE_WRITE_DETACH_DEFERRED: Word = 2;
 /// rights even when the old initialized pool leaf was absent. Repeated COW
 /// aliases of one Frame may be detached in a bounded neighboring cluster.
 pub const OS_PRIVATE_WRITE_DETACH_POPULATE: Word = 3;
+/// A one-page POPULATE may also repair matching COW aliases inside this aligned
+/// window, but must not change any page outside it. Supervisors must invalidate
+/// the whole window, not just the faulting page, before issuing that request.
+/// Widening this footprint requires a different operation contract.
+pub const OS_PRIVATE_WRITE_POPULATE_WINDOW: Word = 64 * 4096;
 // PRIVATE_WRITE response arg0 is a boolean: QUERY found shared private pages,
 // or DETACH successfully repaired a nonempty set. No shared pages returns 0.
 /// PROCESS_FORK arg3 opt-in (legacy name). Sealed tasks share eligible private

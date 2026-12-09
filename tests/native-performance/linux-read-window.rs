@@ -219,6 +219,48 @@ fn interleaved_dispatch_keeps_foreign_and_exact_old_epoch_leases_without_rebasin
 }
 
 #[test]
+fn private_fault_commit_excludes_neighbor_aliases_in_the_entire_population_window() {
+    let window = nanami_uapi::os::OS_PRIVATE_WRITE_POPULATE_WINDOW;
+    let base = 3 * window;
+    let outside = [base - PAGE, base + window];
+    let inside = [base + PAGE, base + window - PAGE];
+    let reader = ReadWindow::new();
+    let writer = WriteWindow::new();
+    let mut machine = Machine::default();
+    for page in outside.into_iter().chain(inside) {
+        machine.page(7, page, 11);
+        assert!(reader.copy_into(7, 1, 7, page, &mut [MaybeUninit::uninit(); 8], &mut machine));
+        assert!(writer.copy_from(7, 1, 7, page, &[19; 8], &mut machine));
+    }
+    reader.clear_range(7, base, window, &mut machine);
+    writer.clear_range(7, base, window, &mut machine);
+    let old: Vec<_> = inside.iter().map(|page| machine.pages[&(7, *page)].clone()).collect();
+    for page in inside { machine.page(7, page, 37); }
+    let requests = (machine.grants, machine.releases);
+    assert_eq!(reader.preserve_disjoint(7, 1, 2, base, window), 2);
+    assert_eq!(writer.preserve_disjoint(7, 1, 2, base, window), 2);
+    for page in outside {
+        assert!(writer.copy_from_cached(7, 2, 7, page, &[43; 8], &mut machine));
+        let mut bytes = [MaybeUninit::uninit(); 8];
+        assert!(reader.copy_into(7, 2, 7, page, &mut bytes, &mut machine));
+        assert_eq!(bytes.map(|byte| unsafe { byte.assume_init() }), [43; 8]);
+    }
+    for page in inside { assert!(!writer.copy_from_cached(7, 2, 7, page, &[59; 8], &mut machine)); }
+    assert_eq!((machine.grants, machine.releases), requests);
+    for (index, page) in inside.into_iter().enumerate() {
+        let mut bytes = [MaybeUninit::uninit(); 8];
+        assert!(reader.copy_into(7, 2, 7, page, &mut bytes, &mut machine));
+        assert_eq!(bytes.map(|byte| unsafe { byte.assume_init() }), [37; 8]);
+        assert!(writer.copy_from(7, 2, 7, page, &[59; 8], &mut machine));
+        assert_eq!(&machine.pages[&(7, page)].borrow()[..8], &[59; 8]);
+        assert_eq!(&old[index].borrow()[..8], &[19; 8]);
+    }
+    reader.clear_owner(7, &mut machine);
+    writer.clear_owner(7, &mut machine);
+    assert!(machine.maps.is_empty());
+}
+
+#[test]
 fn invalid_ranges_clear_the_owner_and_failed_range_releases_remain_inert_and_owned() {
     for (base, bytes) in [(0, PAGE), (PAGE, 0), (Word::MAX - 1, PAGE)] {
         let writer = WriteWindow::new();

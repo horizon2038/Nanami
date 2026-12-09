@@ -1117,6 +1117,51 @@ fn zero_cluster_fault_never_changes_readonly_none_uncertain_or_different_frame_n
 }
 
 #[test]
+fn populated_write_fault_never_changes_pages_outside_its_contract_window() {
+    if option_env!("NANAMI_SHARED_WRITABLE_ZERO") == Some("0") { return; }
+    let window = nanami_uapi::os::OS_PRIVATE_WRITE_POPULATE_WINDOW;
+    assert!(window.is_power_of_two());
+    assert!(window >= PAGE_SIZE);
+    for base in [0x800000, 0x801000] {
+        for index in [16, 63, 64, 127, 128, 255] {
+            let mut a = huge_alpha();
+            a.memory.large_enabled = false;
+            let pages = 256;
+            a.map_process_anonymous_zero_cow(2, Some(base), pages, 3).unwrap();
+            let before: Vec<_> = (0..pages).map(|i| {
+                let va = base + i * PAGE_SIZE;
+                let vm = a.processes.vm_space(2).unwrap();
+                (vm.find_frame(va), vm.permissions(va), vm.hardware_permissions(va),
+                    vm.private_page_shared(va), vm.private_page_cow_write(va),
+                    vm.mapping_deferred(va), vm.mapping_is_uncertain(va))
+            }).collect();
+            let fault = base + index * PAGE_SIZE;
+            let first = fault & !(window - 1);
+            let end = first + window;
+            assert_eq!(a.handle_process_private_write(OsRequestEvent {
+                identifier: 3, code: 0, arg0: 2, arg1: fault, arg2: PAGE_SIZE,
+                arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE,
+            }), Ok(1));
+            let vm = a.processes.vm_space(2).unwrap();
+            assert_eq!(vm.hardware_permissions(fault), 3);
+            assert!(!vm.private_page_shared(fault));
+            for (i, &previous) in before.iter().enumerate() {
+                let va = base + i * PAGE_SIZE;
+                if va < first || va >= end {
+                    assert_eq!((vm.find_frame(va), vm.permissions(va), vm.hardware_permissions(va),
+                        vm.private_page_shared(va), vm.private_page_cow_write(va),
+                        vm.mapping_deferred(va), vm.mapping_is_uncertain(va)), previous,
+                        "fault={fault:x} outside={va:x} window={first:x}..{end:x}");
+                }
+            }
+            release_range(&mut a, base, pages * PAGE_SIZE).unwrap();
+            retire_deferred_pool_pages(&mut a, 2).unwrap();
+            assert!(a.memory.pages.is_empty());
+        }
+    }
+}
+
+#[test]
 fn absent_zero_cluster_map_failures_keep_backing_until_all_required_unmap_acks() {
     if option_env!("NANAMI_SHARED_WRITABLE_ZERO")==Some("0") {return;}
     for after in [false,true] {for fail_unmap in [false,true] {

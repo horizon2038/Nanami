@@ -327,7 +327,7 @@ use crate::process::{
 };
 use crate::state::{
     IdentityField, LinuxFile, LinuxFileKind, OsPersonality, Runtime, LINUX_CWD_MAX, LINUX_FD_MAX,
-    LINUX_PIPE_BYTES, LINUX_TERMINAL_LINE_MAX,
+    LINUX_PIPE_BUF, LINUX_PIPE_BYTES, LINUX_TERMINAL_LINE_MAX,
 };
 
 #[cfg(target_arch = "x86_64")]

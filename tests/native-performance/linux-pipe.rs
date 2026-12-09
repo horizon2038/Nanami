@@ -4,7 +4,9 @@ type Word = usize;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]
 mod constants;
 use constants::*;
-const LINUX_PIPE_BYTES: usize = 4096;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/pipe_limits.rs"]
+mod pipe_limits;
+use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 mod state {
     pub const LINUX_FD_MAX: usize = 64;
     pub mod readiness {
@@ -55,6 +57,7 @@ struct Runtime {
     files: [LinuxFile; 4],
     scratch: Box<[u8; 8192]>,
     posix_shm: Word,
+    copy_quantum: usize,
     readiness_changes: Word,
     fail_copy: bool,
     partial_copy: usize,
@@ -71,6 +74,7 @@ impl Runtime {
             files: [LinuxFile::EMPTY; 4],
             scratch,
             posix_shm,
+            copy_quantum: 8192,
             readiness_changes: 0,
             fail_copy: false,
             partial_copy: 0,
@@ -122,10 +126,7 @@ impl Runtime {
     }
 }
 fn bounded_len(runtime: &Runtime, bytes: Word) -> Result<Word, i32> {
-    if bytes > runtime.scratch.len() {
-        return Err(EINVAL);
-    }
-    Ok(bytes)
+    Ok(bytes.min(runtime.copy_quantum).min(runtime.scratch.len()))
 }
 fn read_target_memory(
     runtime: &mut Runtime,
@@ -279,7 +280,7 @@ fn bulk_ring_matches_byte_queue_through_wrap_full_capacity_and_copy_faults() {
             let source: Vec<_> = (0..count).map(|i| (i + step) as u8).collect();
             let available = LINUX_PIPE_BYTES - queue.len();
             let expected = if count == 0 { Ok(0) }
-                else if available == 0 || (count <= LINUX_PIPE_BYTES && available < count) { Err(EAGAIN) }
+                else if available == 0 || (count <= LINUX_PIPE_BUF && available < count) { Err(EAGAIN) }
                 else if runtime.fail_copy { Err(EFAULT) }
                 else { Ok(count.min(available)) };
             let result = pipe::sys_pipe_write(&mut runtime, 1, 0, source.as_ptr() as Word, count);
@@ -372,7 +373,7 @@ fn atomic_writes_wait_but_large_writes_can_be_short() {
     let mut runtime = Runtime::new();
     runtime.allocate_pipe().unwrap();
     runtime.pipe.as_mut().unwrap().len = LINUX_PIPE_BYTES - 4;
-    let source = [1; LINUX_PIPE_BYTES + 1];
+    let source = [1; LINUX_PIPE_BUF + 1];
     assert_eq!(
         pipe::sys_pipe_write(&mut runtime, 1, 0, source.as_ptr() as Word, 8),
         Err(EAGAIN)
@@ -386,6 +387,72 @@ fn atomic_writes_wait_but_large_writes_can_be_short() {
         pipe::sys_pipe_write(&mut runtime, 1, 0, source.as_ptr() as Word, 1),
         Err(EPIPE)
     );
+}
+
+#[test]
+fn atomic_limit_is_independent_of_capacity_and_original_large_write_quantum() {
+    assert!(LINUX_PIPE_BYTES > LINUX_PIPE_BUF);
+    for bytes in [LINUX_PIPE_BUF, LINUX_PIPE_BUF + 1, 6784, 16384] {
+        let mut runtime = Runtime::new();
+        runtime.allocate_pipe().unwrap();
+        runtime.pipe.as_mut().unwrap().len = LINUX_PIPE_BYTES - 127;
+        runtime.pipe.as_mut().unwrap().write = LINUX_PIPE_BYTES - 127;
+        let input = vec![0x37u8; bytes];
+        let before = runtime.pipe.unwrap();
+        let result = pipe::sys_pipe_write(&mut runtime, 1, 0, input.as_ptr() as Word, bytes);
+        if bytes <= LINUX_PIPE_BUF {
+            assert_eq!(result, Err(EAGAIN));
+            assert_eq!(runtime.pipe.unwrap().len, before.len);
+            assert_eq!(runtime.readiness_changes, 0);
+        } else {
+            assert_eq!(result, Ok(127));
+            assert_eq!(runtime.pipe.unwrap().len, LINUX_PIPE_BYTES);
+            assert_eq!(&runtime.pipe_storage.as_ref().unwrap()[LINUX_PIPE_BYTES - 127..], &[0x37; 127]);
+        }
+    }
+}
+
+#[test]
+fn default_pipe_accepts_scanner_request_burst_and_reply_without_circular_write_wait() {
+    let mut requests = Runtime::new();
+    let mut replies = Runtime::new();
+    requests.allocate_pipe().unwrap();
+    replies.allocate_pipe().unwrap();
+    // Match the real stalled traffic: the scanner starts a 6784-byte reply
+    // while its parent is still sending 70-byte plugin requests. A one-page
+    // pipe blocks both writers before either side returns to its read loop.
+    let request: Vec<_> = (0..64 * 70).map(|index| (index % 251) as u8).collect();
+    let response: Vec<_> = (0..6784).map(|index| (index % 239) as u8).collect();
+    assert_eq!(pipe::sys_pipe_write(&mut requests, 1, 0, request.as_ptr() as Word, request.len()), Ok(request.len()));
+    let mut head = [0; 70];
+    assert_eq!(pipe::sys_pipe_read(&mut requests, 1, 0, head.as_mut_ptr() as Word, head.len()), Ok(head.len()));
+    assert_eq!(&head, &request[..head.len()]);
+    assert_eq!(pipe::sys_pipe_write(&mut replies, 1, 0, response.as_ptr() as Word, response.len()), Ok(response.len()));
+    let mut output = vec![0; response.len()];
+    assert_eq!(pipe::sys_pipe_read(&mut replies, 1, 0, output.as_mut_ptr() as Word, output.len()), Ok(output.len()));
+    assert_eq!(output, response);
+    let mut rest = vec![0; request.len() - head.len()];
+    assert_eq!(pipe::sys_pipe_read(&mut requests, 1, 0, rest.as_mut_ptr() as Word, rest.len()), Ok(rest.len()));
+    assert_eq!(&rest, &request[head.len()..]);
+    assert_eq!(requests.pipe.unwrap().len, 0);
+    assert_eq!(replies.pipe.unwrap().len, 0);
+}
+
+#[test]
+fn bounded_large_write_does_not_become_atomic_when_copy_quantum_is_small() {
+    for quantum in [64, 127, 4096] {
+        let mut runtime = Runtime::new();
+        runtime.allocate_pipe().unwrap();
+        runtime.copy_quantum = quantum;
+        runtime.pipe.as_mut().unwrap().len = LINUX_PIPE_BYTES - 127;
+        runtime.pipe.as_mut().unwrap().write = LINUX_PIPE_BYTES - 127;
+        let input = vec![0x79u8; LINUX_PIPE_BUF + 1];
+        let accepted = quantum.min(127);
+        assert_eq!(pipe::sys_pipe_write(&mut runtime, 1, 0, input.as_ptr() as Word, input.len()), Ok(accepted));
+        assert_eq!(runtime.pipe.unwrap().len, LINUX_PIPE_BYTES - 127 + accepted);
+        assert!(runtime.pipe_storage.as_ref().unwrap()[LINUX_PIPE_BYTES - 127..LINUX_PIPE_BYTES - 127 + accepted]
+            .iter().all(|byte| *byte == 0x79));
+    }
 }
 
 #[test]

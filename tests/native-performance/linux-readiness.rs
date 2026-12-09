@@ -249,7 +249,9 @@ const LINUX_O_ACCMODE: usize = 3;
 const LINUX_O_RDONLY: usize = 0;
 const EOPNOTSUPP: i32 = 95;
 const LINUX_FD_MAX: usize = 64;
-const LINUX_PIPE_BYTES: usize = 4096;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/pipe_limits.rs"]
+mod pipe_limits;
+use pipe_limits::LINUX_PIPE_BYTES;
 const LINUX_POLLFD_BYTES: usize = 8;
 const LINUX_POLLFD_MAX: usize = LINUX_FD_MAX;
 const LINUX_TIMESPEC_BYTES: usize = 16;

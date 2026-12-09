@@ -1,5 +1,9 @@
 # Alter/Linux dynamic-loader regression
 
+[Pipe request/reply bursts](../native-performance/pipe-capacity.md) records
+`pipe-duplex-burst.c`: forked two-pipe traffic, payload integrity and wait/reap,
+including the previously deadlocked GStreamer-sized exchange.
+
 [Managed wait deadlines](../native-performance/managed-deadlines-trial.md)
 records `managed-deadlines.c`: fork/reap repetition, stopped-child deadlines,
 timerfd/poll and continue delivery. It is an optional freestanding functional

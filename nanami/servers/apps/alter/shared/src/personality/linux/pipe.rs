@@ -1,7 +1,7 @@
 use super::{
     bounded_len, read_target_memory, write_target_memory, write_u32, LinuxFile, LinuxFileKind,
     Runtime, Word, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, LINUX_FD_CLOEXEC, LINUX_O_CLOEXEC,
-    LINUX_PIPE_BYTES,
+    LINUX_PIPE_BUF, LINUX_PIPE_BYTES,
 };
 
 pub(super) fn sys_pipe_read(
@@ -66,7 +66,9 @@ pub(super) fn sys_pipe_write(
     }
     let available = LINUX_PIPE_BYTES - pipe.len;
     // Writes up to PIPE_BUF are atomic; larger writes may return a short count.
-    if available == 0 || (max as usize <= LINUX_PIPE_BYTES && available < max as usize) {
+    // Judge atomicity using the ORIGINAL write, not a bounded copy quantum.
+    // A large write may make partial progress even when this chunk is small.
+    if available == 0 || (len <= LINUX_PIPE_BUF && available < max as usize) {
         return Err(EAGAIN);
     }
     let accepted = (max as usize).min(available);

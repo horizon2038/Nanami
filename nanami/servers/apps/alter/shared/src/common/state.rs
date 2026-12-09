@@ -5,6 +5,9 @@ mod descriptors;
 #[path = "state/pipe.rs"]
 mod pipe;
 pub use pipe::LinuxPipe;
+#[path = "state/pipe_limits.rs"]
+mod pipe_limits;
+pub use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 #[path = "state/tcp_receive.rs"]
 pub mod tcp_receive;
 #[path = "state/file_table.rs"]
@@ -78,7 +81,6 @@ pub const LINUX_FD_MAX: usize = 64;
 pub const LINUX_CWD_MAX: usize = 4096;
 pub const LINUX_TERMINAL_LINE_MAX: usize = 256;
 pub const LINUX_PIPE_MAX: usize = 16;
-pub const LINUX_PIPE_BYTES: usize = 4096;
 pub const ALTER_GRAPHICS_SESSION_MAX: usize = 4;
 pub const ALTER_EVDEV_QUEUE_CAPACITY: usize = 128;
 pub const ALTER_EVDEV_KEY_BYTES: usize = (0x2ff + 1) / 8; // Linux KEY_MAX

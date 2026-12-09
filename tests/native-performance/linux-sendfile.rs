@@ -16,7 +16,9 @@ mod state {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]
 mod constants;
 use constants::*;
-const LINUX_PIPE_BYTES: usize = 4096;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/pipe_limits.rs"]
+mod pipe_limits;
+use pipe_limits::LINUX_PIPE_BYTES;
 #[derive(Clone, Copy, PartialEq)]
 enum LinuxFileKind {
     Posix,

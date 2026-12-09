@@ -234,6 +234,39 @@ fn unmapped_frame_words_keep_slice_identity_and_flags_without_claiming_a_leaf_ta
 }
 
 #[test]
+fn pending_small_frame_words_keep_all_existing_table_hints_without_creating_readiness() {
+    use vm_space::{VmSpace, VmTracker, FRAME_WORD_BYTES, FRAME_WORD_PAGES};
+    let mut vm = VmSpace::new();
+    for region in 0..8 {
+        vm.record_frame(region * (1 << 21), 10 + region).unwrap();
+    }
+    let frames = core::array::from_fn(|index| 1000 + index);
+    // Record all unused words in a warm leaf-table region, away from its
+    // existing page. No hardware operation has occurred in this metadata API.
+    for word in 1..8 {
+        let base = word * FRAME_WORD_BYTES;
+        vm.record_pending_small_frame_word(base, &frames).unwrap();
+        for region in 0..8 {
+            assert!(vm.page_tables_ready(region * (1 << 21)));
+        }
+        for page in 0..FRAME_WORD_PAGES {
+            let va = base + page * 4096;
+            assert_eq!(vm.find_frame(va), Some(frames[page]));
+            assert_eq!(vm.permissions(va), 0);
+            assert!(!vm.frame_may_be_present(va));
+            assert!(!vm.mapping_deferred(va));
+        }
+    }
+    let cold = 16 * (1 << 21);
+    vm.record_pending_small_frame_word(cold, &frames).unwrap();
+    assert!(!vm.page_tables_ready(cold));
+    assert!(vm.record_pending_small_frame_word(cold, &frames).is_err());
+    assert!(vm.record_pending_small_frame_word(cold + 4096, &frames).is_err());
+    vm.record_unmapped_frame_word(8 * FRAME_WORD_BYTES + FRAME_WORD_BYTES, &frames).unwrap();
+    assert!(!vm.page_tables_ready(1 << 21));
+}
+
+#[test]
 fn aligned_frame_walk_stops_at_a_hole_and_ignores_unaligned_records() {
     let mut vm = VmSpace::new();
     let base = 0x240000;

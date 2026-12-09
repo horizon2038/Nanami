@@ -11,6 +11,10 @@ and the separate host/guest and normal application checks.
 remap/first-store probe and why delayed copying was withdrawn after ordinary
 Surf comparisons and a separate event census.
 
+[Eager snapshot words](eager-snapshot-words.md) documents bounded Frame/sharing/
+permission updates without changing leaf MAP order, RAM ownership or Kernel
+policy, with failed-prefix and table-hint coverage.
+
 The suite runs natively on x86_64 and AArch64 hosts. ELF fixtures match the
 compilation target. Tests of x86_64-only large-page and fault mechanisms are
 restricted to that architecture; AArch64 tests check refusal without side

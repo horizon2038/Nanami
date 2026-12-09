@@ -774,12 +774,28 @@ impl VmSpace {
     pub fn record_unmapped_frame_word(
         &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
     ) -> Result<(), ()> {
+        self.record_pending_frame_word(base, frames, false)
+    }
+
+    /// Initialized small-page backing, with no PTE presence or new table
+    /// readiness inferred. Installing these records does not replace a leaf
+    /// table; unlike preparation for a huge MAP, retain existing table hints.
+    pub fn record_pending_small_frame_word(
+        &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
+    ) -> Result<(), ()> {
+        self.record_pending_frame_word(base, frames, true)
+    }
+
+    fn record_pending_frame_word(
+        &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
+        preserve_tables: bool,
+    ) -> Result<(), ()> {
         let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
         if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_aligned_pages(base, end)
             || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
         { return Err(()); }
         self.frame_by_va.insert_full_word(base, frames)?;
-        self.invalidate_page_table_region(base);
+        if !preserve_tables { self.invalidate_page_table_region(base); }
         self.set_permission_words(base, end, 0);
         Ok(())
     }

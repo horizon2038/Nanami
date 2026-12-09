@@ -7,6 +7,11 @@ pub(super) const SNAPSHOT_POPULATE_PAGES: usize = match option_env!("NANAMI_SNAP
     _ => 64,
 };
 
+pub(super) const EAGER_SNAPSHOT_WORDS: bool = match option_env!("NANAMI_EAGER_SNAPSHOT_WORDS") {
+    Some(value) => value.len() != 1 || value.as_bytes()[0] != b'0',
+    None => true,
+};
+
 // Request-local admission only. Construct once, consume before aliasing; no
 // source mutation or reentrant dispatch occurs during target conflict checks.
 struct SnapshotSourceAdmission {
@@ -207,10 +212,14 @@ impl Alpha {
         self.processes.register_pool_aliases(target, base, first,
             (0..page_count).map(|page| backing.physical_page(page)))?;
         let mut offset = 0;
+        let mut eager_words = 0usize;
         while offset < page_count {
             let va = base + offset * PAGE_SIZE;
             let deferred = eager.is_some_and(|prefix| offset * PAGE_SIZE >= prefix);
-            if deferred && va & (FRAME_WORD_BYTES - 1) == 0 && page_count - offset >= FRAME_WORD_PAGES {
+            let eager_word = EAGER_SNAPSHOT_WORDS && !deferred && eager.is_none_or(|prefix|
+                (offset + FRAME_WORD_PAGES) <= prefix / PAGE_SIZE);
+            if (deferred || eager_word) && va & (FRAME_WORD_BYTES - 1) == 0
+                && page_count - offset >= FRAME_WORD_PAGES {
                 let mut frames = [0; FRAME_WORD_PAGES];
                 // The contiguous plan already checked every source reference.
                 // Resolve Ready conversion ranges once per word, retaining the
@@ -227,9 +236,45 @@ impl Alpha {
                             .ok_or(CapabilityError::PermissionDenied)?;
                     }
                 }
-                self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?
-                    .record_deferred_frame_word(va, &frames, true)
-                    .map_err(|_| CapabilityError::Fatal)?;
+                let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
+                if deferred {
+                    vm.record_deferred_frame_word(va, &frames, true)
+                        .map_err(|_| CapabilityError::Fatal)?;
+                } else {
+                    // One aligned word cannot cross a 512-page leaf table.
+                    // Resolve its table before recording initialized, absent
+                    // backing. No process event can interleave this request.
+                    if !vm.page_tables_ready(va) {
+                        self.memory.ensure_page_tables(space, va, vm)?;
+                    }
+                    vm.record_pending_small_frame_word(va, &frames)
+                        .map_err(|_| CapabilityError::Fatal)?;
+                    vm.mark_private_range_shared(va, va + FRAME_WORD_BYTES);
+                    // Record the already-ensured table through the ordinary
+                    // tracker once, without evicting/reinserting a warm hint.
+                    vm.record_frame(va, frames[0]).map_err(|_| CapabilityError::Fatal)?;
+                    for (index, &frame) in frames.iter().enumerate() {
+                        let address = va + index * PAGE_SIZE;
+                        if let Err(error) = arch::address_space::map(space, frame, address, attributes) {
+                            // Ownership of the complete source-alias batch was
+                            // already registered. Drop only known-unattempted
+                            // metadata, not references or RAM, and restore the
+                            // exact scalar prefix, including a possible PTE.
+                            for tail in index + 1..FRAME_WORD_PAGES {
+                                vm.forget_frame(va + tail * PAGE_SIZE);
+                            }
+                            for prefix in 0..=index {
+                                vm.set_permissions(va + prefix * PAGE_SIZE, permissions);
+                            }
+                            vm.mark_mapping_uncertain(address);
+                            return Err(error);
+                        }
+                    }
+                    vm.set_permission_words(va, va + FRAME_WORD_BYTES, permissions);
+                    if option_env!("NANAMI_EAGER_SNAPSHOT_DIAG") == Some("1") {
+                        eager_words += 1;
+                    }
+                }
                 offset += FRAME_WORD_PAGES;
                 continue;
             }
@@ -256,6 +301,12 @@ impl Alpha {
                 return Err(error);
             }
         }
+        #[cfg(not(test))]
+        if eager_words != 0 && option_env!("NANAMI_EAGER_SNAPSHOT_DIAG") == Some("1") {
+            crate::force_info!("[snapshot.eager-words] pid={} pages={} words={} rights={}",
+                target, page_count, eager_words, permissions);
+        }
+        let _ = eager_words;
         Ok(())
     }
 

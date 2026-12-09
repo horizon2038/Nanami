@@ -21,6 +21,91 @@ static U64 get64(const unsigned char *p)
     return value;
 }
 
+static void put32(unsigned char *p, unsigned value)
+{
+    for (Word i = 0; i < 4; ++i) { p[i] = (unsigned char)(value >> (8 * i)); }
+}
+
+static unsigned get32(const unsigned char *p)
+{
+    unsigned value = 0;
+    for (Word i = 0; i < 4; ++i) { value |= (unsigned)p[i] << (8 * i); }
+    return value;
+}
+
+/* Exercise the real notifier and epoll consumer together, including a parked
+ * parent. Empty scans must not consume future edges or copyout-failure retries. */
+static int unix_edges(void)
+{
+    int pair[2];
+    unsigned char event[12] = {0};
+    unsigned char output[12] = {0};
+    const unsigned edge = 0x80000000U, oneshot = 0x40000000U, rdhup = 8192;
+    const U64 token = 0x1122334455667788ULL;
+    if (sc4(53, 1, 1 | 0x800, 0, pair) != 0) { return 40; }
+    long ep = sc(291, 0, 0, 0);
+    put32(event, edge | 1 | rdhup);
+    put64(event + 4, token);
+    if (ep < 0 || sc4(233, ep, 1, pair[1], event) != 0) { return 41; }
+    for (int i = 0; i < 64; ++i) {
+        if (sc4(232, ep, output, 1, 0) != 0) { return 42; }
+    }
+    char bytes[2];
+    if (sc(1, pair[0], "a", 1) != 1 || sc4(232, ep, output, 1, 0) != 1
+        || get64(output + 4) != token || get32(output) != 1
+        || sc4(232, ep, output, 1, 0) != 0) { return 43; }
+    if (sc(0, pair[1], bytes, 1) != 1 || bytes[0] != 'a') { return 44; }
+    if (sc(1, pair[0], "b", 1) != 1 || sc4(232, ep, 0, 1, 0) != -14
+        || sc4(232, ep, output, 1, 0) != 1 || get64(output + 4) != token
+        || sc(0, pair[1], bytes, 1) != 1 || bytes[0] != 'b') { return 45; }
+    put32(event, edge | oneshot | 1 | rdhup);
+    if (sc4(233, ep, 3, pair[1], event) != 0
+        || sc4(232, ep, output, 1, 0) != 0
+        || sc(1, pair[0], "c", 1) != 1 || sc4(232, ep, output, 1, 0) != 1
+        || sc(0, pair[1], bytes, 1) != 1 || bytes[0] != 'c'
+        || sc(1, pair[0], "d", 1) != 1 || sc4(232, ep, output, 1, 0) != 0) { return 46; }
+    // MOD re-arms existing data without requiring another send notification.
+    put32(event, edge | 1 | rdhup);
+    if (sc4(233, ep, 3, pair[1], event) != 0
+        || sc4(232, ep, output, 1, 0) != 1
+        || sc(0, pair[1], bytes, 1) != 1 || bytes[0] != 'd') { return 47; }
+    long alias = sc(32, pair[1], 0, 0);
+    if (alias < 0 || sc(3, pair[1], 0, 0) != 0) { return 48; }
+    long replacement = sc(290, 0, 0, 0);
+    if (replacement != pair[1] || sc(1, pair[0], "e", 1) != 1
+        || sc4(232, ep, output, 1, 0) != 1 || get64(output + 4) != token
+        || sc(0, alias, bytes, 1) != 1 || bytes[0] != 'e') { return 49; }
+    long child = sc(57, 0, 0, 0);
+    if (child < 0) { return 50; }
+    if (child == 0) {
+        long delay[2] = {0, 2000000};
+        long result = sc(35, delay, 0, 0);
+        if (result == 0) { result = sc(1, pair[0], "f", 1); }
+        sc(231, result == 1 ? 0 : 51, 0, 0);
+        return 51;
+    }
+    if (sc4(232, ep, output, 1, 1000) != 1 || get64(output + 4) != token
+        || sc(0, alias, bytes, 1) != 1 || bytes[0] != 'f') { return 52; }
+    int status = -1;
+    if (sc4(61, child, &status, 0, 0) != child || status != 0) { return 53; }
+    long half = sc(291, 0, 0, 0);
+    put32(event, edge | rdhup);
+    if (half < 0 || sc4(233, half, 1, alias, event) != 0
+        || sc4(232, half, output, 1, 0) != 0
+        || sc(48, pair[0], 1, 0) != 0
+        || sc4(232, half, output, 1, 0) != 1
+        || get32(output) != rdhup || get64(output + 4) != token
+        || sc4(232, half, output, 1, 0) != 0
+        || sc(0, alias, bytes, 1) != 0) { return 54; }
+    if (sc(3, pair[0], 0, 0) != 0 || sc4(232, half, output, 1, 0) != 1
+        || (get32(output) & 16) == 0) { return 55; }
+    if (sc(3, alias, 0, 0) != 0 || sc4(232, ep, output, 1, 0) != 0
+        || sc4(232, half, output, 1, 0) != 0
+        || sc(3, half, 0, 0) != 0 || sc(3, ep, 0, 0) != 0
+        || sc(3, replacement, 0, 0) != 0) { return 56; }
+    return 0;
+}
+
 int test_main(void)
 {
     if ((sc(72, 0, 3, 0) & 3) != 2 || (sc(72, 1, 3, 0) & 3) != 2) {
@@ -121,6 +206,8 @@ int test_main(void)
         || sc(3, fd, 0, 0) != 0 || sc(3, ep, 0, 0) != 0) {
         return 12;
     }
+    int edges = unix_edges();
+    if (edges != 0) { return edges; }
     const char message[] = "events-ok\n";
     sc(1, 1, message, sizeof(message) - 1);
     return 0;

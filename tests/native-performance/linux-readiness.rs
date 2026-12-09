@@ -2711,6 +2711,80 @@ fn epoll_context(epfd: Word, output: &mut [u8], timeout: i32) -> LinuxSyscallCon
 }
 
 #[test]
+fn quiet_edge_watches_skip_provider_queries_until_a_new_matching_notification() {
+    for edge in [false, true] {
+        let mut r = runtime();
+        let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };
+        let fd = r.allocate_linux_file(1, file, 0).unwrap();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        let id = r.linux_file(1, ep).unwrap().resource;
+        let flags = if edge { 1 << 31 } else { 0 };
+        watch(&mut r, ep, fd, 1, flags | LINUX_POLLIN as u32, 91).unwrap();
+        assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(false));
+        let mut output = [0; TEST_EVENT_BYTES];
+        let context = epoll_context(ep, &mut output, 0);
+        r.unix_queries.set(0);
+        for _ in 0..32 {
+            assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(false));
+            assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+        }
+        let filtered = edge && option_env!("NANAMI_EPOLL_EDGE_QUIET") != Some("0");
+        assert_eq!(r.unix_queries.get(), if filtered { 0 } else { 64 });
+        assert!(!r.poll_objects.notify_file(LinuxFile { resource: 112, ..file }, 1));
+        assert!(!r.poll_objects.notify_file(file, LINUX_POLLOUT as u32));
+        assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(false));
+        if filtered { assert_eq!(r.unix_queries.get(), 0); }
+        r.unix_ready = LINUX_POLLIN;
+        if edge { assert!(r.poll_objects.notify_file(file, LINUX_POLLIN as u32)); }
+        assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+        assert_eq!(&output[TEST_EVENT_BYTES - 8..], &91u64.to_le_bytes());
+        r.unix_queries.set(0);
+        let expected = if edge { 0 } else { 1 };
+        assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(expected));
+        assert_eq!(r.unix_queries.get(), usize::from(!filtered));
+        // MOD must query existing readability even without another provider edge.
+        watch(&mut r, ep, fd, 3, flags | LINUX_POLLIN as u32, 92).unwrap();
+        assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+        assert_eq!(&output[TEST_EVENT_BYTES - 8..], &92u64.to_le_bytes());
+    }
+}
+
+#[test]
+fn quiet_edge_rechecks_stale_notifications_and_preserves_peeks_failed_output_and_hangup() {
+    let mut r = runtime();
+    let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, file, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let id = r.linux_file(1, ep).unwrap().resource;
+    watch(&mut r, ep, fd, 1, (1 << 31) | LINUX_POLLIN as u32, 99).unwrap();
+    let mut output = [0; TEST_EVENT_BYTES];
+    let context = epoll_context(ep, &mut output, 0);
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    assert!(r.poll_objects.notify_file(file, LINUX_POLLIN as u32));
+    r.unix_queries.set(0);
+    // Another consumer drained the queue before this epoll could observe it.
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+    assert_eq!(r.unix_queries.get(), 1);
+    r.unix_queries.set(0);
+    assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(false));
+    assert_eq!(r.unix_queries.get(), usize::from(option_env!("NANAMI_EPOLL_EDGE_QUIET") == Some("0")));
+    r.unix_ready = LINUX_POLLIN;
+    assert!(r.poll_objects.notify_file(file, LINUX_POLLIN as u32));
+    for _ in 0..2 { assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(true)); }
+    r.copy_error = true;
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(-(EFAULT as isize)));
+    assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(true));
+    r.copy_error = false;
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert_eq!(epoll::ready(&mut r, 1, id, &mut false), Ok(false));
+    r.unix_ready = LINUX_POLLERR | LINUX_POLLHUP;
+    assert!(r.poll_objects.notify_file(file, r.unix_ready as u32));
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
+    assert_eq!(u32::from_le_bytes(output[..4].try_into().unwrap()), (LINUX_POLLERR | LINUX_POLLHUP) as u32);
+    assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+}
+
+#[test]
 fn unix_edge_events_coalesce_preserve_failed_copy_and_rearm_without_level_repeats() {
     let mut r = runtime();
     let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };

@@ -205,12 +205,15 @@ pub(super) fn unix_targets_match(runtime: &Runtime, id: Word, sources: Word,
 fn watch_events(
     runtime: &mut Runtime,
     pid: Word,
-    watch: Watch,
+    id: Word,
+    index: usize,
     input_pumped: &mut bool,
 ) -> Result<u32, i32> {
     #[cfg(test)]
     WATCH_QUERIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if !watch.armed {
+    let watch = object(runtime, id)?.watches[index];
+    let quiet_edges = option_env!("NANAMI_EPOLL_EDGE_QUIET") != Some("0");
+    if !watch.armed || (quiet_edges && watch.events & EDGE != 0 && watch.pending == 0) {
         return Ok(0);
     }
     // A registration follows the open description, not a recycled FD number.
@@ -255,7 +258,16 @@ fn watch_events(
     let mask = watch.events | LINUX_POLLERR as u32 | LINUX_POLLHUP as u32;
     let available = available as u16 as u32 & mask;
     if watch.events & EDGE != 0 {
-        return Ok(available & watch.pending);
+        let ready = available & watch.pending;
+        if quiet_edges && ready != watch.pending {
+            // Stream readiness is supervisor-local, and every send/capacity/
+            // shutdown change publishes a new edge. Clear only events proved
+            // absent by this query; no future quiet scan needs to repeat it.
+            // Initial ADD/MOD uses MAX to request the first readiness check.
+            // Deliverable bits stay pending until copyout succeeds below.
+            object_mut(runtime, id)?.watches[index].pending = ready;
+        }
+        return Ok(ready);
     }
     Ok(available)
 }
@@ -263,8 +275,7 @@ fn watch_events(
 pub(super) fn ready(runtime: &mut Runtime, pid: Word, id: Word, input_pumped: &mut bool) -> Result<bool, i32> {
     let count = object(runtime, id)?.watches.len();
     for index in 0..count {
-        let watch = object(runtime, id)?.watches[index];
-        if watch_events(runtime, pid, watch, input_pumped)? != 0 {
+        if watch_events(runtime, pid, id, index, input_pumped)? != 0 {
             return Ok(true);
         }
     }
@@ -302,8 +313,7 @@ pub(super) fn complete(
         if next_index == count {
             next_index = 0;
         }
-        let watch = object(runtime, id)?.watches[index];
-        let events = watch_events(runtime, pid, watch, &mut input_pumped)?;
+        let events = watch_events(runtime, pid, id, index, &mut input_pumped)?;
         if events == 0 {
             continue;
         }
@@ -312,7 +322,7 @@ pub(super) fn complete(
         ));
         let event = &mut bytes[written * EVENT_BYTES..(written + 1) * EVENT_BYTES];
         event[..4].copy_from_slice(&events.to_le_bytes());
-        event[EVENT_BYTES - 8..].copy_from_slice(&watch.data.to_le_bytes());
+        event[EVENT_BYTES - 8..].copy_from_slice(&object(runtime, id)?.watches[index].data.to_le_bytes());
         selected[written] = index;
         written += 1;
         if written == max {

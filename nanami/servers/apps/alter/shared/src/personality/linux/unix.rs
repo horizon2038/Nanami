@@ -449,6 +449,12 @@ pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool 
     if events & LINUX_POLLOUT != 0 {
         events |= LINUX_POLLWRNORM;
     }
+    if events & LINUX_POLLHUP != 0 {
+        // Shutdown/last-close hints also dirty the independently requested
+        // read-half-close bit. The subsequent readiness query filters out a
+        // full HUP when only the peer's write side has closed.
+        events |= LINUX_POLLRDHUP;
+    }
     runtime
         .poll_objects
         .notify_file(file(id, 0), events as u16 as u32)

@@ -924,6 +924,36 @@ fn unix_payload_notifications_identify_receivers_and_only_stream_capacity_has_on
 }
 
 #[test]
+fn quiet_stream_edges_publish_read_half_close_for_shutdown_and_last_peer_close() {
+    use poll_objects::{Epoll, Object, Watch, EPOLL_EDGE};
+    for how in [0, 1, 2, 3] {
+        let mut r = Runtime::new();
+        let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
+        let watched = if how == 0 { a } else { b };
+        let file = r.linux_file(10, watched as Word).unwrap();
+        let id = r.poll_objects.insert(Object::Epoll(Epoll {
+            watches: vec![Watch { fd: watched as Word, file, terminal: 0,
+                events: EPOLL_EDGE | LINUX_POLLRDHUP as u32, data: 7,
+                armed: true, pending: 0 }],
+            cursor: 0, source_mask: core::cell::Cell::new(None),
+        })).unwrap();
+        assert_eq!(unix::readiness(&r, file.resource).unwrap() & LINUX_POLLRDHUP, 0);
+        if how == 3 {
+            close_linux_fd(&mut r, 10, a as Word).unwrap();
+        } else {
+            assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [a as Word, how, 0, 0, 0, 0]),
+                EmulationAction::Return(0));
+        }
+        let watch = r.poll_objects.epoll_mut(id).unwrap().watches[0];
+        assert_ne!(watch.pending & LINUX_POLLRDHUP as u32, 0, "how={how}");
+        let ready = unix::readiness(&r, file.resource).unwrap();
+        assert_ne!(ready & LINUX_POLLRDHUP, 0);
+        if how < 2 { assert_eq!(ready & LINUX_POLLHUP, 0); }
+        assert_ne!(r.readiness_changes & READY_UNIX, 0);
+    }
+}
+
+#[test]
 fn stream_edges_notify_new_appended_payload_but_not_partial_reads_and_signal_peer_close() {
     use poll_objects::{Epoll, Object, Watch, EPOLL_EDGE};
     let mut r = Runtime::new();

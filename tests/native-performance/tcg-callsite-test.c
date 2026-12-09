@@ -55,6 +55,43 @@ int main(void) {
     for (size_t i = 0; i < CALLSITE_REGS; ++i) {
         registers[i] = (struct qemu_plugin_register){.value = UINT64_C(0x123456789abcdef0) + i, .valid = true};
     }
+    if (NANAMI_CALLSITE_SAMPLE_STRIDE != 1 || CALLSITE_MIN_BYTES != 65536) {
+        registers[2].value = CALLSITE_MIN_BYTES;
+        callsite_init(0, NULL);
+        assert(begin_phase());
+        uint64_t stride = NANAMI_CALLSITE_SAMPLE_STRIDE;
+        callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        assert(callsite_used == 1 && callsite_samples[0].valid == 255);
+        size_t reads = register_reads, memory = memory_reads;
+        for (uint64_t i = 1; i < stride; ++i) {
+            callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        }
+        assert(callsite_used == 1 && register_reads == reads && memory_reads == memory);
+        callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        assert(callsite_used == 2 && register_reads == 2 * reads && memory_reads == 2 * memory);
+        while (callsite_used < CALLSITE_LIMIT) {
+            callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        }
+        reads = register_reads; memory = memory_reads;
+        callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        assert(callsite_after_limit == 1 && register_reads == reads && memory_reads == memory);
+        callsite_export();
+        char configuration[160];
+        snprintf(configuration, sizeof(configuration),
+            "limit=128 min-bytes=%u stride=%" PRIu64 " samples=128", CALLSITE_MIN_BYTES, stride);
+        fflush(profile.output);
+        rewind(profile.output);
+        char header[512];
+        assert(fgets(header, sizeof(header), profile.output) != NULL);
+        assert(strstr(header, configuration) != NULL);
+        assert(fseek(profile.output, 0, SEEK_END) == 0);
+        assert(export_phase(true));
+        callsite_enter(0, (void *)(uintptr_t)NANAMI_CALLSITE_PC);
+        assert(register_reads == reads && memory_reads == memory);
+        callsite_finish(); teardown();
+        puts("TCG-CALLSITE-CONFIG-TEST-PASS periodic=true bounds=true no-between-sample-reads=true");
+        return 0;
+    }
     registers[2].value = CALLSITE_MIN_BYTES - 1;
     callsite_init(0, NULL);
     struct qemu_plugin_tb tb = {.count = 2};
@@ -85,7 +122,7 @@ int main(void) {
     entry_callback(0, entry_site);
     assert(callsite_used == 2 && callsite_failures == 1);
     callsite_export();
-    output_contains("# callsite-v1 diagnostic-only=1 overflow=0 limit=128 min-bytes=65536 samples=2");
+    output_contains("# callsite-v1 diagnostic-only=1 overflow=0 limit=128 min-bytes=65536 stride=1 samples=2");
     registers[2].short_read = false;
     entry_callback(64, entry_site); assert(callsite_used == 2);
     while (callsite_used < CALLSITE_LIMIT) { entry_callback(0, entry_site); }
@@ -100,6 +137,14 @@ int main(void) {
     entry_callback(0, entry_site); assert(register_reads == reads);
     assert(ftell(profile.output) < 131072);
     callsite_finish(); teardown();
+    assert(!callsite_selected(0, 1));
+    assert(!callsite_selected(1, 0));
+    for (uint64_t stride = 1; stride <= 1024; stride *= 2) {
+        for (uint64_t entry = 1; entry <= 4096; ++entry) {
+            assert(callsite_selected(entry, stride) == (entry % stride == 1 % stride));
+        }
+        assert(callsite_selected(UINT64_MAX, stride) == ((UINT64_MAX - 1) % stride == 0));
+    }
     puts("TCG-CALLSITE-TEST-PASS phase=true signature=true bounds=true failed-reads=true overflow=true");
     return 0;
 }

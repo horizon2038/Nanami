@@ -7,7 +7,20 @@
 #ifndef NANAMI_CALLSITE_PC2
 #define NANAMI_CALLSITE_PC2 0
 #endif
-enum { CALLSITE_LIMIT = 128, CALLSITE_MIN_BYTES = 65536, CALLSITE_REGS = 7 };
+// Keep the original large-entry capture as the default. Periodic sampling
+// can instead span an interaction phase without retaining every call or
+// allowing early small calls to consume the entire bounded sample budget.
+#ifndef NANAMI_CALLSITE_MIN_BYTES
+#define NANAMI_CALLSITE_MIN_BYTES 65536
+#endif
+#ifndef NANAMI_CALLSITE_SAMPLE_STRIDE
+#define NANAMI_CALLSITE_SAMPLE_STRIDE 1
+#endif
+#if NANAMI_CALLSITE_SAMPLE_STRIDE < 1
+#error "NANAMI_CALLSITE_SAMPLE_STRIDE must be positive"
+#endif
+enum { CALLSITE_LIMIT = 128, CALLSITE_MIN_BYTES = NANAMI_CALLSITE_MIN_BYTES,
+       CALLSITE_REGS = 7 };
 static const char *const callsite_names[CALLSITE_REGS] = {
     "rdi", "rsi", "rdx", "rsp", "rbp", "cr3", "fs_base",
 };
@@ -23,6 +36,10 @@ static struct callsite_sample callsite_samples[CALLSITE_LIMIT];
 static size_t callsite_used;
 static uint64_t callsite_entries, callsite_after_limit, callsite_failures;
 static bool callsite_overflow;
+
+static bool callsite_selected(uint64_t entry, uint64_t stride) {
+    return entry != 0 && stride != 0 && (entry - 1) % stride == 0;
+}
 
 static void callsite_count(uint64_t *count) {
     if (*count == UINT64_MAX) { callsite_overflow = true; }
@@ -74,6 +91,9 @@ static void callsite_enter(unsigned int cpu, void *site) {
         callsite_count(&callsite_after_limit);
         g_mutex_unlock(&profile.mutex); return;
     }
+    if (!callsite_selected(callsite_entries, NANAMI_CALLSITE_SAMPLE_STRIDE)) {
+        g_mutex_unlock(&profile.mutex); return;
+    }
     struct callsite_sample sample = {.cpu = cpu, .pc = (uintptr_t)site};
     if (!callsite_read(cpu, 2, &sample.args[2])) {
         callsite_count(&callsite_failures);
@@ -118,8 +138,10 @@ static void callsite_begin(void) {
     callsite_overflow = false;
 }
 static void callsite_export(void) {
-    fprintf(profile.output, "# callsite-v1 diagnostic-only=1 overflow=%u limit=%u min-bytes=%u samples=%zu entries=%" PRIu64 " after-limit=%" PRIu64 " register-failures=%" PRIu64 "\n",
-        callsite_overflow, CALLSITE_LIMIT, CALLSITE_MIN_BYTES, callsite_used, callsite_entries, callsite_after_limit, callsite_failures);
+    fprintf(profile.output, "# callsite-v1 diagnostic-only=1 overflow=%u limit=%u min-bytes=%u stride=%" PRIu64 " samples=%zu entries=%" PRIu64 " after-limit=%" PRIu64 " register-failures=%" PRIu64 "\n",
+        callsite_overflow, CALLSITE_LIMIT, CALLSITE_MIN_BYTES,
+        (uint64_t)NANAMI_CALLSITE_SAMPLE_STRIDE, callsite_used, callsite_entries,
+        callsite_after_limit, callsite_failures);
     for (size_t i = 0; i < callsite_used; ++i) {
         const struct callsite_sample *sample = &callsite_samples[i];
         fprintf(profile.output, "# callsite cpu=%u pc=%" PRIx64 " valid=%x", sample->cpu, sample->pc, sample->valid);

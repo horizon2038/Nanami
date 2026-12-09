@@ -45,6 +45,19 @@ pub(crate) const MMAP_PHASE_NAMES: [&str; 14] = [
     "anonymous-reserve", "source-fill", "source-finish", "view-maintenance",
 ];
 
+/// Independent, nonoverlapping open leaves and valid-FD read-dispatch bodies.
+/// Read bodies include provider waits/copyout, never time parked after return.
+#[derive(Clone, Copy)]
+pub(crate) enum IoPhase {
+    OpenPath, OpenResolve, OpenInstall, OpenVirtual, OpenProvider,
+    ReadPosix, ReadPosixCursor, ReadUnix, ReadPipe, ReadNetwork, ReadVirtual, ReadTerminal, ReadResource,
+}
+pub(crate) const IO_PHASE_NAMES: [&str; 13] = [
+    "open-path", "open-resolve", "open-install", "open-virtual", "open-provider",
+    "read-posix", "read-posix-cursor", "read-unix", "read-pipe", "read-network", "read-virtual",
+    "read-terminal", "read-resource",
+];
+
 pub(crate) struct Controller {
     // Dispatch and top-level events use independent ledgers because the
     // latter encloses the former. Never recreate either epoch on stop/cancel.
@@ -88,8 +101,8 @@ impl Controller {
         };
         if let Some(mode) = mode {
             if self.ledger.is_empty() {
-                self.ledger.try_reserve_exact(3).map_err(|_| Error::NoMemory)?;
-                for _ in 0..3 { self.ledger.push(Ledger::new()); }
+                self.ledger.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
+                for _ in 0..4 { self.ledger.push(Ledger::new()); }
             }
             let now = clock().ok_or(Error::MissingClock)?;
             let epoch = self.ledger[0].start(owner, mode, now)?;
@@ -190,6 +203,25 @@ impl Controller {
 
     pub(crate) fn mmap_totals(&self) -> Option<&[Total]> {
         Some(&self.ledger.get(2)?.totals()[..MMAP_PHASE_NAMES.len()])
+    }
+
+    pub(crate) fn io_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
+        let ledger = self.ledger.get(3)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.sample(now)
+    }
+
+    pub(crate) fn record_io(
+        &mut self, sample: Option<Sample>, phase: IoPhase, clock: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), Error> {
+        let Some(sample) = sample else { return Ok(()); };
+        let ledger = self.ledger.get_mut(3).ok_or(Error::StaleSample)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.record(sample, phase as usize, now)
+    }
+
+    pub(crate) fn io_totals(&self) -> Option<&[Total]> {
+        Some(&self.ledger.get(3)?.totals()[..IO_PHASE_NAMES.len()])
     }
 
     pub(crate) fn retire(&mut self, owner: usize) -> bool {

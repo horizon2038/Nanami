@@ -91,6 +91,12 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                     summary.epoch, name, row.calls, row.ticks);
                             }
                         }
+                        if let Some(rows) = runtime.syscall_scope.io_totals() {
+                            for (name, row) in crate::common::scope_controller::IO_PHASE_NAMES.iter().zip(rows) {
+                                nanami_runtime::println!("[alter.scope-io] epoch={} phase={} calls={} ns={}",
+                                    summary.epoch, name, row.calls, row.ticks);
+                            }
+                        }
                         let gaps = runtime.syscall_scope.gaps();
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];

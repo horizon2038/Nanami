@@ -8,6 +8,7 @@ use super::{
     EINVAL, EIO, EISDIR, ENOTCONN, EOPNOTSUPP, ESRCH, LINUX_IOV_MAX, LINUX_O_ACCMODE,
     LINUX_O_NONBLOCK, LINUX_O_RDONLY, LINUX_O_WRONLY, LINUX_SOCK_NONBLOCK,
 };
+include!("io_scope_macros.rs");
 
 pub(super) fn sys_read(
     runtime: &mut Runtime,
@@ -111,6 +112,7 @@ pub(super) fn sys_read_action(
     let Some(file) = runtime.linux_file(pid, fd) else {
         return EmulationAction::Return(-(EBADF as isize));
     };
+    io_stage!(runtime, @body crate::common::scope_io::read_phase(file), {
     if matches!(
         file.kind,
         LinuxFileKind::SocketUdp | LinuxFileKind::SocketTcp | LinuxFileKind::SocketIcmp
@@ -157,6 +159,7 @@ pub(super) fn sys_read_action(
         }
         Err(errno) => EmulationAction::Return(-(errno as isize)),
     }
+    })
 }
 
 pub(super) fn sys_write(

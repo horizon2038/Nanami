@@ -58,5 +58,8 @@ pub(crate) mod scope_gaps;
 #[cfg(feature = "syscall-scope")]
 #[path = "common/scope_mmap.rs"]
 pub(crate) mod scope_mmap;
+#[cfg(feature = "syscall-scope")]
+#[path = "common/scope_io.rs"]
+pub(crate) mod scope_io;
 #[path = "common/virtual_fs.rs"]
 pub mod virtual_fs;

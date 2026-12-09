@@ -23,6 +23,37 @@ MMAP_PHASES = (
     'file-stream', 'hardware-protect', 'file-bookkeeping', 'anonymous-construct',
     'anonymous-reserve', 'source-fill', 'source-finish', 'view-maintenance',
 )
+IO_PHASES = (
+    'open-path', 'open-resolve', 'open-install', 'open-virtual', 'open-provider',
+    'read-posix', 'read-posix-cursor', 'read-unix', 'read-pipe', 'read-network', 'read-virtual',
+    'read-terminal', 'read-resource',
+)
+
+
+def decode_io_phases(serial, epoch, span):
+    if 'alter.scope-io' not in serial:
+        return None
+    rows = re.findall(
+        r'\[\s*alter.scope-io\] epoch=(\d+) phase=([a-z-]+) calls=(\d+) ns=(\d+)', serial)
+    if len(rows) != serial.count('alter.scope-io'):
+        raise ValueError('malformed or interrupted IO phase')
+    phases = {}
+    for row_epoch, name, calls, ns in rows:
+        if row_epoch != str(epoch) or name not in IO_PHASES or name in phases:
+            raise ValueError('stale, duplicate or unknown IO phase')
+        calls, ns = int(calls), int(ns)
+        if (calls == 0 and ns != 0) or ns > span:
+            raise ValueError('impossible IO phase total')
+        phases[name] = {'calls': calls, 'elapsed_ns': ns}
+    total = sum(row['elapsed_ns'] for row in phases.values())
+    if set(phases) != set(IO_PHASES) or total > span:
+        raise ValueError('missing or overlapping IO phases')
+    return {'measured_leaf_ns': total, 'phases': phases,
+            'limits': 'Independent nested breakdown, not added to dispatch/event/mapping elapsed. '
+                'Read rows cover valid-FD read-dispatch bodies after early argument checks; include '
+                'provider waits and copyout, exclude parked time after return. Posix cursor means '
+                'a negotiated descriptor flag, not successful direct transport. Open helpers also '
+                'serve open/openat and io_uring. Unhooked work remains unclassified; not CPU time.'}
 
 
 def decode_mmap_phases(serial, epoch, span):
@@ -147,6 +178,7 @@ def decode(packet, serial):
         'syscalls': syscalls, 'is_cpu_accounting': False,
         'gap_distributions': decode_gaps(serial, epoch, events),
         'mmap_phases': decode_mmap_phases(serial, epoch, span),
+        'io_phases': decode_io_phases(serial, epoch, span),
         'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '
             'time, Kernel attribution, idle time or bare-metal timings. Receive gaps include guest '
             'execution, other tasks, transport and descheduling. Observer changes timing. Nested '

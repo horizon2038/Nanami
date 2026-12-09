@@ -1,5 +1,6 @@
 //! Read-only rooted open fusion and legacy/virtual open fallbacks.
 use super::*;
+include!("io_scope_macros.rs");
 
 pub(super) fn sys_open(
     runtime: &mut Runtime,
@@ -26,7 +27,7 @@ fn open_current_path(
     {
         return Err(super::EROFS);
     }
-    if let Some(fd) = open_virtual_path(runtime, pid, len, linux_flags)? {
+    if let Some(fd) = io_stage!(runtime, OpenVirtual, open_virtual_path(runtime, pid, len, linux_flags))? {
         return Ok(fd);
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
@@ -35,7 +36,7 @@ fn open_current_path(
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     let mode = super::filesystem::creation_mode(runtime, pid, mode)?;
     let fd = match (
-        posix::posix_open_mode(runtime.posix_port, 0, vfs_len, flags, mode),
+        io_stage!(runtime, OpenProvider, posix::posix_open_mode(runtime.posix_port, 0, vfs_len, flags, mode)),
         fallback,
     ) {
         (
@@ -57,14 +58,14 @@ fn allocate_posix_file(runtime: &mut Runtime, pid: Word, fd: Word, linux_flags: 
     } else {
         0
     };
-    match runtime.allocate_linux_file(pid, LinuxFile::posix(fd, fd_flags, linux_flags)
+    io_stage!(runtime, OpenInstall, { match runtime.allocate_linux_file(pid, LinuxFile::posix(fd, fd_flags, linux_flags)
         .with_posix_read_grant(grant).with_posix_read_cursor(cursor), 0) {
         Some(local) => Ok(local),
         None => {
             let _ = posix::posix_close(runtime.posix_port, fd);
             Err(EMFILE)
         }
-    }
+    } })
 }
 
 pub(super) fn sys_openat(
@@ -75,7 +76,7 @@ pub(super) fn sys_openat(
     linux_flags: Word,
     mode: Word,
 ) -> Result<Word, i32> {
-    let raw_len = read_c_string(runtime, pid, path_ptr)?;
+    let raw_len = io_stage!(runtime, OpenPath, read_c_string(runtime, pid, path_ptr))?;
     // O_TMPFILE is not an ordinary directory open. Reject it so callers can
     // use their create/unlink fallback instead of receiving a directory FD.
     if linux_flags & super::LINUX_O_TMPFILE_BIT != 0 {
@@ -92,7 +93,8 @@ pub(super) fn sys_openat(
         let flags = if linux_flags & LINUX_O_DIRECTORY != 0 {
             nanami_client::vfs::VFS_OPEN_DIRECTORY
         } else { 0 };
-        let resolved = super::namespace::resolve_for_open(runtime, pid, dirfd, raw_len, follow, flags)?;
+        let resolved = io_stage!(runtime, OpenResolve,
+            super::namespace::resolve_for_open(runtime, pid, dirfd, raw_len, follow, flags))?;
         if let Some(fd) = resolved.opened {
             // Personality-owned mounts take precedence even when a disk path
             // (including a symlink) resolves into one. Release before delegating.
@@ -121,13 +123,13 @@ pub(super) fn sys_openat(
         }
         resolved.bytes
     } else {
-        super::resolve_at(
+        io_stage!(runtime, OpenResolve, super::resolve_at(
         runtime,
         pid,
         dirfd,
         raw_len,
         follow,
-        )?
+        ))?
     };
     if linux_flags & super::LINUX_O_NOFOLLOW != 0 {
         check_no_follow(runtime, pid, len)?;

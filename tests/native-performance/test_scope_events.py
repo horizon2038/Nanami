@@ -17,6 +17,24 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_io_phases_are_complete_and_independent_of_outer_and_mapping_totals(self):
+        packet, serial = fixture()
+        for name in scope_events.IO_PHASES:
+            serial += f'[alter.scope-io] epoch=7 phase={name} calls=1 ns=1\n'
+        result = scope_events.decode(packet, serial)
+        self.assertEqual(result['io_phases']['measured_leaf_ns'], len(scope_events.IO_PHASES))
+        self.assertEqual(sum(row['elapsed_ns'] for row in result['exclusive_intervals']), 100)
+        self.assertIsNone(result['mmap_phases'])
+        for wrong in [serial.replace('phase=read-unix', 'phase=unknown'),
+                      serial.replace('epoch=7 phase=read-unix', 'epoch=8 phase=read-unix'),
+                      serial[:serial.rfind('[alter.scope-io]')],
+                      serial + serial[serial.rfind('[alter.scope-io]'):],
+                      serial.replace('phase=read-unix calls=1 ns=1', 'phase=read-unix calls=0 ns=1'),
+                      serial.replace('phase=read-unix calls=1 ns=1', 'phase=read-unix calls=1 ns=99'),
+                      serial + '[alter.scope-io] damaged row\n']:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, wrong)
+
     def test_mmap_phase_rows_are_complete_same_epoch_and_not_added_to_outer_time(self):
         packet, serial = fixture()
         for name in scope_events.MMAP_PHASES:

@@ -8,9 +8,131 @@ use scope as syscall_scope;
 mod scope_gaps;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
-use controller::{Command, Controller, EventKind, MmapPhase};
+use controller::{Command, Controller, EventKind, MmapPhase, IoPhase};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
+
+#[cfg(feature = "syscall-scope")]
+mod common {
+    pub mod scope_io {
+        pub(crate) use crate::controller::IoPhase;
+        pub(crate) struct Runtime { pub observer: crate::Controller, pub tick: u64 }
+        pub(crate) fn sample(runtime: &mut Runtime) -> Option<crate::scope::Sample> {
+            runtime.tick += 1;
+            runtime.observer.io_sample(|| Some(runtime.tick))
+        }
+        pub(crate) fn record(runtime: &mut Runtime, sample: Option<crate::scope::Sample>, phase: IoPhase) {
+            runtime.tick += 2;
+            runtime.observer.record_io(sample, phase, || Some(runtime.tick)).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "syscall-scope")]
+mod diagnostic_io_body {
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/io_scope_macros.rs");
+    #[test]
+    fn function_body_early_returns_and_expression_errors_are_recorded_once() {
+        use crate::common::scope_io::{IoPhase, Runtime};
+        fn run(runtime: &mut Runtime, fail: bool) -> Result<usize, usize> {
+            io_stage!(runtime, @body IoPhase::ReadUnix, {
+                if fail { return Err(17); }
+                Ok(23)
+            })
+        }
+        let mut runtime = Runtime { observer: crate::Controller::monotonic(), tick: 0 };
+        runtime.observer.command(42, b"nscope.time", || Some(0)).unwrap();
+        assert_eq!(run(&mut runtime, true), Err(17));
+        assert_eq!(run(&mut runtime, false), Ok(23));
+        let row = runtime.observer.io_totals().unwrap()[IoPhase::ReadUnix as usize];
+        assert_eq!(row, crate::Total { calls: 2, ticks: 4 });
+        let mut calls = 0;
+        let runtime = &mut runtime;
+        let result = io_stage!(runtime, OpenResolve, { calls += 1; Err::<usize, _>(19) });
+        assert_eq!(result, Err(19));
+        assert_eq!(calls, 1);
+        assert_eq!(runtime.observer.io_totals().unwrap()[IoPhase::OpenResolve as usize],
+            crate::Total { calls: 1, ticks: 2 });
+    }
+}
+
+#[test]
+fn io_phases_preserve_independent_enclosing_dispatch_event_and_mapping_totals() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let event = observer.event_sample(|| Some(12));
+    let dispatch = observer.sample(|| Some(14));
+    let read = observer.io_sample(|| Some(15));
+    let mapping = observer.mmap_sample(|| Some(16));
+    observer.record_mmap(mapping, MmapPhase::AnonymousConstruct, || Some(20)).unwrap();
+    observer.record_io(read, IoPhase::ReadPosix, || Some(25)).unwrap();
+    observer.record(dispatch, 0, || Some(27)).unwrap();
+    observer.record_event(event, EventKind::SyscallFault, || Some(29)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(30)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.io_totals().unwrap()[IoPhase::ReadPosix as usize], Total { calls: 1, ticks: 10 });
+    assert_eq!(observer.mmap_totals().unwrap()[MmapPhase::AnonymousConstruct as usize].ticks, 4);
+    assert_eq!(observer.totals().unwrap()[0].ticks, 13);
+    assert_eq!(observer.event_totals().unwrap()[EventKind::SyscallFault as usize].ticks, 17);
+    assert_eq!(controller::IO_PHASE_NAMES.len(), IoPhase::ReadResource as usize + 1);
+    assert_eq!(observer.report(42).unwrap().len(), controller::REPORT_BYTES);
+}
+
+#[test]
+fn io_overlap_invalidates_the_joint_report_without_publishing_the_outer_row() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let outer = observer.io_sample(|| Some(12));
+    let inner = observer.io_sample(|| Some(14));
+    observer.record_io(inner, IoPhase::OpenResolve, || Some(20)).unwrap();
+    assert_eq!(observer.record_io(outer, IoPhase::ReadPosix, || Some(25)), Err(Error::Overlap));
+    assert_eq!(observer.io_totals().unwrap()[IoPhase::ReadPosix as usize], Total::default());
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(30)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
+}
+
+#[test]
+fn io_lifecycle_is_clock_lazy_epoch_checked_and_cancelled_with_the_owner() {
+    let mut observer = Controller::monotonic();
+    assert!(observer.io_sample(|| panic!("inactive clock")).is_none());
+    observer.record_io(None, IoPhase::ReadPipe, || panic!("unarmed clock")).unwrap();
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let sample = observer.io_sample(|| panic!("count start clock"));
+    observer.record_io(sample, IoPhase::ReadPipe, || panic!("count end clock")).unwrap();
+    assert_eq!(observer.io_totals().unwrap()[IoPhase::ReadPipe as usize], Total { calls: 1, ticks: 0 });
+    assert!(observer.retire(42));
+    assert!(observer.io_sample(|| panic!("retired clock")).is_none());
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    assert_eq!(observer.record_io(sample, IoPhase::ReadPipe, || Some(101)), Err(Error::StaleSample));
+    assert!(observer.io_totals().unwrap().iter().all(|row| *row == Total::default()));
+}
+
+#[cfg(not(feature = "syscall-scope"))]
+mod ordinary_io_expression {
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/io_scope_macros.rs");
+    #[test]
+    fn expressions_are_evaluated_once_and_body_returns_keep_function_semantics() {
+        let mut calls = 0;
+        let result = io_stage!(unused_runtime, OpenPath, { calls += 1; Err::<usize, _>(17) });
+        assert_eq!(calls, 1);
+        assert_eq!(result, Err(17));
+        let values = [5usize, 7];
+        let borrowed = io_stage!(unused_runtime, OpenResolve, &values[1]);
+        assert!(core::ptr::eq(borrowed, &values[1]));
+        fn run(error: bool) -> Result<usize, usize> {
+            io_stage!(unused_runtime, @body panic!("normal build evaluated phase"), {
+                if error { return Err(19); }
+                Ok(23)
+            })
+        }
+        assert_eq!(run(true), Err(19));
+        assert_eq!(run(false), Ok(23));
+    }
+}
 
 #[test]
 fn mmap_leaf_phases_do_not_double_count_their_enclosing_dispatch_and_event() {

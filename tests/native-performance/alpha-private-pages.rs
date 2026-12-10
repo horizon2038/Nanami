@@ -2066,6 +2066,34 @@ fn readonly_private_pair(pages: usize, rights: usize) -> (Alpha, Vec<u8>) {
 }
 
 #[test]
+fn protecting_an_absent_writable_fork_page_preserves_cow_before_the_present_write_fault() {
+    let (mut a, original) = readonly_private_pair(128, 3);
+    let va = 0x400000 + 20 * PAGE_SIZE;
+    assert!(a.processes.vm_space(1).unwrap().mapping_deferred(va));
+    a.handle_mapping_protect_request(OsRequestEvent { identifier: 3, code: 0, arg0: 1,
+        arg1: va, arg2: PAGE_SIZE, arg3: 3 }).unwrap();
+    let vm = a.processes.vm_space(1).unwrap();
+    assert_eq!(vm.permissions(va), 3);
+    assert_eq!(vm.hardware_permissions(va), 1);
+    assert!(vm.private_page_shared(va) && vm.private_page_cow_write(va));
+    assert!(!vm.mapping_deferred(va));
+    let parent = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+    let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+    assert_eq!(parent.base_page, child.base_page);
+    assert_eq!(a.processes.physical_reference_count(parent), 2);
+    assert_eq!(transfer_bytes(&a, 1, 0x400000, 128 * PAGE_SIZE), original);
+    a.handle_process_private_write(OsRequestEvent { identifier: 3, code: 0, arg0: 1,
+        arg1: va, arg2: PAGE_SIZE, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE }).unwrap();
+    let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+    assert_ne!(child.base_page, parent.base_page);
+    assert_eq!(a.processes.vm_space(1).unwrap().hardware_permissions(va), 3);
+    a.memory.pages.get_mut(&child.base_page).unwrap()[0] = 0xa7;
+    assert_eq!(transfer_bytes(&a, 1, va, 1), [0xa7]);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, 128 * PAGE_SIZE), original);
+    assert_eq!(a.processes.physical_reference_count(parent), 1);
+}
+
+#[test]
 fn private_fork_registers_one_alias_batch_with_independently_releasable_pages() {
     for pages in [1, 31, 32, 129, 512] {
         for permissions in [1, 3, 5, 7] {

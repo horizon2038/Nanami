@@ -40,6 +40,12 @@ readers, fork/zero COW isolation, permission revocation and fixed shared/private
 replacement. Build it with `threads-x86_64.S` and `signals-x86_64.S` using the
 integer-only static command below; it is not included in the default image.
 
+`fork-cow-write.c` checks write-first access to a fork child's deferred COW
+tail with three live CLONE_VM readers. It verifies the child's new bytes,
+unchanged neighboring bytes, parent isolation and complete joins/reaping.
+Build it with `threads-x86_64.S` and `signals-x86_64.S` using the same static
+command; it is an optional functional fixture, not a default-image package.
+
 [Coalesced source construction](../native-performance/coalesced-file-sources.md)
 records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
 per-version byte patterns, independent R/RX aliases and private writes.

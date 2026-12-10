@@ -216,45 +216,54 @@ fn watch_events(
     if !watch.armed || (quiet_edges && watch.events & EDGE != 0 && watch.pending == 0) {
         return Ok(0);
     }
-    // A registration follows the open description, not a recycled FD number.
-    let current = runtime.linux_file(pid, watch.fd).filter(|file| {
-        super::eventfd::same_file(*file, watch.file)
-            && (file.kind != LinuxFileKind::Terminal
-                || runtime.terminal_id(pid) == Some(watch.terminal))
-    });
-    let owner = current.map(|_| (pid, watch.fd)).or_else(|| {
-        runtime.managed.iter().find_map(|process| {
-            if process.pid == 0
-                || (watch.file.kind == LinuxFileKind::Terminal
-                    && process.terminal_id != watch.terminal)
-            {
-                return None;
-            }
-            process
-                .files
-                .iter()
-                .position(|file| super::eventfd::same_file(*file, watch.file))
-                .map(|fd| (process.pid, fd))
-        })
-    });
-    let Some((owner, fd)) = owner else {
-        return Ok(0);
+    let available = if watch.file.kind == LinuxFileKind::SocketUnix {
+        // The registration follows the open description. UNIX readiness
+        // needs only its stable resource ID, not a current FD-table owner.
+        // SCM_RIGHTS may be its only live reference; final-close/GC cleanup
+        // retires the watch with the description. Socket IDs are not reused.
+        super::unix::readiness(runtime, watch.file.resource)?
+    } else {
+        // Context-dependent providers still resolve a live descriptor. The
+        // original number may have been closed or reused after registration.
+        let current = runtime.linux_file(pid, watch.fd).filter(|file| {
+            super::eventfd::same_file(*file, watch.file)
+                && (file.kind != LinuxFileKind::Terminal
+                    || runtime.terminal_id(pid) == Some(watch.terminal))
+        });
+        let owner = current.map(|_| (pid, watch.fd)).or_else(|| {
+            runtime.managed.iter().find_map(|process| {
+                if process.pid == 0
+                    || (watch.file.kind == LinuxFileKind::Terminal
+                        && process.terminal_id != watch.terminal)
+                {
+                    return None;
+                }
+                process
+                    .files
+                    .iter()
+                    .position(|file| super::eventfd::same_file(*file, watch.file))
+                    .map(|fd| (process.pid, fd))
+            })
+        });
+        let Some((owner, fd)) = owner else {
+            return Ok(0);
+        };
+        super::readiness::fd_readiness(
+            runtime,
+            if matches!(
+                watch.file.kind,
+                LinuxFileKind::Terminal | LinuxFileKind::SignalFd
+            ) {
+                pid
+            } else {
+                owner
+            },
+            fd,
+            watch.file,
+            watch.events as i16,
+            input_pumped,
+        )?
     };
-    let available = super::readiness::fd_readiness(
-        runtime,
-        if matches!(
-            watch.file.kind,
-            LinuxFileKind::Terminal | LinuxFileKind::SignalFd
-        ) {
-            pid
-        } else {
-            owner
-        },
-        fd,
-        watch.file,
-        watch.events as i16,
-        input_pumped,
-    )?;
     let mask = watch.events | LINUX_POLLERR as u32 | LINUX_POLLHUP as u32;
     let available = available as u16 as u32 & mask;
     if watch.events & EDGE != 0 {

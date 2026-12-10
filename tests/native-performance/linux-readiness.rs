@@ -208,12 +208,13 @@ type Word = usize;
 thread_local! {
     static CLOSE_TERMINAL_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLOSE_RIGHTS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HELD_UNIX_FILES: std::cell::RefCell<Vec<LinuxFile>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 struct UnixSocketMock;
 impl UnixSocketMock {
-    fn references(&self, _: LinuxFile) -> bool {
+    fn references(&self, file: LinuxFile) -> bool {
         CLOSE_RIGHTS_LOOKUPS.with(|count| count.set(count.get() + 1));
-        false
+        HELD_UNIX_FILES.with(|files| files.borrow().iter().any(|held| eventfd::same_file(*held, file)))
     }
 }
 mod unix {
@@ -1232,6 +1233,7 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
 }
 
 fn runtime() -> Runtime {
+    HELD_UNIX_FILES.with(|files| files.borrow_mut().clear());
     FILES_GENERATION.with(|generation| generation.set(0));
     MEMORY_CREATE_FAIL_AFTER.with(|after| after.set(None));
     SHARE_PAGES_SUPPORT.with(|supported| supported.set(Some(true)));
@@ -2728,6 +2730,71 @@ fn epoll_collection_rejects_foreign_fd_kinds_even_when_resource_ids_collide() {
     }, 0).unwrap();
     let mut output = [0; TEST_EVENT_BYTES];
     assert_eq!(epoll::complete(&mut r, 1, epoll_context(foreign, &mut output, 0)), Err(EINVAL));
+}
+
+#[test]
+fn unix_epoll_readiness_uses_registered_descriptions_without_repeating_fd_lookup() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let mut expected = Vec::new();
+    for resource in 100..116 {
+        let fd = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        watch(&mut r, ep, fd, 1, LINUX_POLLIN as u32, resource as u64).unwrap();
+        r.unix_ready_by_id.insert(resource, LINUX_POLLIN);
+        expected.push(resource as u64);
+    }
+    let mut output = [0; TEST_EVENT_BYTES * 16];
+    let context = epoll_context(ep, &mut output, 0);
+    FILE_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(epoll::complete(&mut r, 1, context), Ok(16));
+    assert_eq!(FILE_LOOKUPS.with(|count| count.get()), 1,
+        "only the caller's epoll descriptor needs an FD-table lookup");
+    assert_eq!(r.unix_queries.get(), 16);
+    let actual: Vec<_> = output.chunks_exact(TEST_EVENT_BYTES).map(|event| {
+        assert_eq!(u32::from_le_bytes(event[..4].try_into().unwrap()), LINUX_POLLIN as u32);
+        u64::from_le_bytes(event[TEST_EVENT_BYTES - 8..].try_into().unwrap())
+    }).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unix_epoll_inflight_description_survives_fd_reuse_and_failed_oneshot_copy() {
+    for flags in [0, 1 << 31, (1 << 31) | (1 << 30)] {
+        let mut r = runtime();
+        let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };
+        let fd = r.allocate_linux_file(1, file, 0).unwrap();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        watch(&mut r, ep, fd, 1, flags | LINUX_POLLIN as u32, 99).unwrap();
+        // Model SCM_RIGHTS retaining the registered description, not an FD
+        // slot. The actual socket collector/ancillary lifecycle is also
+        // exercised by the freestanding epoll-unix-description.c fixture.
+        HELD_UNIX_FILES.with(|files| files.borrow_mut().push(file));
+        r.files[fd] = LinuxFile::EMPTY;
+        r.managed[0].files[fd] = LinuxFile::EMPTY;
+        epoll::forget_closed(&mut r, 1, file);
+        let replacement = eventfd::create(&mut r, 1, 1, 0).unwrap();
+        assert_eq!(replacement, fd);
+        let mut output = [0; TEST_EVENT_BYTES];
+        let context = epoll_context(ep, &mut output, 0);
+        assert_eq!(epoll::complete(&mut r, 1, context), Ok(0),
+            "the ready replacement must not substitute for the watched UNIX description");
+        r.unix_ready_by_id.insert(file.resource, LINUX_POLLIN);
+        // The real writer publishes this edge after the initial empty scan.
+        r.poll_objects.notify_file(file, LINUX_POLLIN as u32);
+        r.copy_error = true;
+        assert_eq!(epoll::complete(&mut r, 1, context), Err(EFAULT));
+        r.copy_error = false;
+        assert_eq!(epoll::complete(&mut r, 1, context), Ok(1));
+        assert_eq!(&output[TEST_EVENT_BYTES - 8..], &99u64.to_le_bytes());
+        let repeated = Word::from(flags == 0);
+        assert_eq!(epoll::complete(&mut r, 1, context), Ok(repeated));
+        HELD_UNIX_FILES.with(|files| files.borrow_mut().clear());
+        epoll::forget_closed(&mut r, 1, file);
+        // A ready, recycled descriptor must never revive the old watch.
+        assert_eq!(epoll::complete(&mut r, 1, context), Ok(0));
+    }
 }
 
 #[test]

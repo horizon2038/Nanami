@@ -6,11 +6,85 @@ use scope::*;
 use scope as syscall_scope;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_gaps.rs"]
 mod scope_gaps;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_callers.rs"]
+mod scope_callers;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
 use controller::{Command, Controller, EventKind, MmapPhase, IoPhase, SharedPhase};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
+
+#[test]
+fn caller_attribution_reuses_the_admitted_interval_and_preserves_epoch_lifecycle() {
+    use scope_callers::{Identity, Outcome};
+    let identity = Identity { pid: 7, tgid: 7, comm: [b'x'; 16], image: [b'X'; 24] };
+    let mut observer = Controller::monotonic();
+    observer.record_attributed(None, 47, Some(identity), Outcome::Again, || panic!("unarmed clock")).unwrap();
+    assert!(observer.caller_rows().is_empty());
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let stale = observer.sample(|| panic!("count start clock"));
+    observer.record_attributed(stale, 47, Some(identity), Outcome::Again, || panic!("count end clock")).unwrap();
+    assert_eq!(observer.caller_rows()[0].counts[Outcome::Again as usize], 1);
+    assert_eq!(observer.caller_rows()[0].elapsed, 0);
+    assert_eq!(observer.command(43, b"nscope.time", || Some(12)), Err(Error::Busy));
+    assert!(!observer.retire(43));
+    assert!(observer.retire(42));
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    assert!(observer.caller_rows().is_empty());
+    assert_eq!(observer.record_attributed(stale, 47, Some(identity), Outcome::Again, || Some(101)), Err(Error::StaleSample));
+    let sample = observer.sample(|| Some(102));
+    let mut clocks = 0;
+    observer.record_attributed(sample, 47, Some(identity), Outcome::Park, || { clocks += 1; Some(108) }).unwrap();
+    assert_eq!(clocks, 1);
+    assert_eq!(observer.caller_rows()[0].elapsed, 6);
+    assert_eq!(observer.caller_rows()[0].counts[Outcome::Park as usize], 1);
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(110)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.totals().unwrap()[47], Total { calls: 1, ticks: 6 });
+}
+
+#[test]
+fn caller_identity_loss_and_incomplete_rollups_invalidate_the_joint_report() {
+    use scope_callers::{Identity, Outcome};
+    for missing in [true, false] {
+        let mut observer = Controller::monotonic();
+        observer.command(42, b"nscope.time", || Some(10)).unwrap();
+        let sample = observer.sample(|| Some(12));
+        let identity = Identity { pid: 7, tgid: 7, comm: [0; 16], image: [0; 24] };
+        let result = observer.record_attributed(sample, 47, if missing { None } else { Some(identity) },
+            Outcome::Again, || Some(14));
+        assert_eq!(result.is_err(), missing);
+        if !missing {
+            let sample = observer.sample(|| Some(16));
+            observer.record(sample, 47, || Some(18)).unwrap();
+        }
+        let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(20)).unwrap() else {
+            panic!("expected stopped scope");
+        };
+        assert!(!summary.valid);
+    }
+}
+
+pub(crate) const EAGAIN: i32 = 11;
+pub(crate) const EINTR: i32 = 4;
+#[derive(Clone, Copy)]
+pub(crate) enum EmulationAction { Return(isize), Park, Resume, RestoreSignalFrame, Exit(usize), Unsupported(usize) }
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/scope_outcome.rs"]
+mod outcome_production;
+mod caller_outcome {
+    use super::*;
+    #[test]
+    fn every_dispatch_outcome_has_a_distinct_stable_bucket() {
+        use EmulationAction::*;
+        for (action, expected) in [(Return(1), 0), (Return(0), 1), (Return(-11), 2),
+            (Return(-4), 3), (Return(-22), 4), (Return(isize::MIN), 4), (Park, 5),
+            (Resume, 6), (RestoreSignalFrame, 7), (Exit(0), 8), (Unsupported(0), 9)] {
+            assert_eq!(outcome_production::outcome(action) as usize, expected);
+        }
+    }
+}
 
 #[test]
 fn graphics_quantities_follow_scope_lifetime_without_reading_a_clock() {
@@ -85,8 +159,9 @@ fn drm_leaves_are_nonoverlapping_and_never_added_to_the_enclosing_ioctl() {
     assert_eq!(observer.io_totals().unwrap().iter().map(|row| row.ticks).sum::<u64>(), 8);
 }
 
-#[cfg(feature = "syscall-scope")]
 mod common {
+    pub(crate) use crate::scope_callers;
+    #[cfg(feature = "syscall-scope")]
     pub mod scope_mmap {
         pub(crate) use crate::controller::MmapPhase;
         pub(crate) fn sample(runtime: &mut super::scope_io::Runtime) -> Option<crate::scope::Sample> {
@@ -100,6 +175,7 @@ mod common {
             runtime.observer.record_mmap(sample, phase, || Some(runtime.tick)).unwrap();
         }
     }
+    #[cfg(feature = "syscall-scope")]
     pub mod scope_io {
         pub(crate) use crate::controller::IoPhase;
         pub(crate) struct Runtime { pub observer: crate::Controller, pub tick: u64 }

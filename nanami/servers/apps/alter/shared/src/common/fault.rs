@@ -119,12 +119,19 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     } else {
         None
     };
+    #[cfg(feature = "syscall-scope")]
+    let scoped_identity = if scoped_before.is_some() {
+        runtime.managed_process(pid).map(|task| super::scope_callers::Identity {
+            pid: task.pid, tgid: task.tgid, comm: task.comm, image: task.image_name,
+        })
+    } else { None };
     let action = personality::dispatch_syscall(process.personality, runtime, pid, context);
     #[cfg(feature = "syscall-scope")]
     {
         let provider = runtime.timer_port;
         let reader = &mut runtime.clock_reader;
-        let _ = runtime.syscall_scope.record(scoped_before, context.number,
+        let _ = runtime.syscall_scope.record_attributed(scoped_before, context.number,
+            scoped_identity, crate::linux::scoped_outcome(action),
             || reader.sample(provider).ok().and_then(|(ticks, rate)|
                 super::scope_controller::nanoseconds(ticks as u64, rate as u64)));
     }

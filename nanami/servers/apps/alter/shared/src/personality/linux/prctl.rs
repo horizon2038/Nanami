@@ -79,6 +79,16 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         // totals INCLUDE dispatch; do not add both as exclusive time.
                         nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock=2",
                             summary.epoch, summary.valid, summary.start, summary.end);
+                        let callers = runtime.syscall_scope.caller_rows();
+                        nanami_runtime::println!("[alter.scope-callers] epoch={} rows={} version=1", summary.epoch, callers.len());
+                        for row in callers {
+                            use crate::common::scope_callers::Hex;
+                            let c = &row.counts;
+                            nanami_runtime::println!("[alter.scope-caller] epoch={} pid={} tgid={} comm={} image={} number={} counts={},{},{},{},{},{},{},{},{},{} ns={}",
+                                summary.epoch, row.identity.pid, row.identity.tgid, Hex(&row.identity.comm),
+                                Hex(&row.identity.image), row.number,
+                                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], row.elapsed);
+                        }
                         if let Some(rows) = runtime.syscall_scope.event_totals() {
                             for (name, row) in crate::common::scope_controller::EVENT_NAMES.iter().zip(rows) {
                                 nanami_runtime::println!("[alter.scope-event] epoch={} kind={} calls={} ns={}",

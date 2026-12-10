@@ -17,6 +17,50 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_caller_counts_and_time_must_exactly_reconstruct_dispatch(self):
+        packet, serial = fixture()
+        name = b'Xorg'.ljust(16, b'\0').hex()
+        image = b'Xorg'.ljust(24, b'\0').hex()
+        header = '[alter.scope-callers] epoch=7 rows=1 version=1\n'
+        row = (f'[alter.scope-caller] epoch=7 pid=28 tgid=28 comm={name} image={image} '
+               'number=9 counts=0,0,0,0,0,1,0,0,0,0 ns=15\n')
+        result = scope_events.decode(packet, serial + header + row)
+        self.assertEqual(result['callers']['rows'][0]['comm'], 'Xorg')
+        self.assertEqual(result['callers']['rows'][0]['outcomes']['park'], 1)
+        self.assertEqual(sum(item['elapsed_ns'] for item in result['exclusive_intervals']), 100)
+        self.assertIsNone(scope_events.decode(packet, serial)['callers'])
+        for wrong in [header + row + row, header.replace('rows=1', 'rows=2') + row,
+                      header.replace('version=1', 'version=2') + row,
+                      header.replace('epoch=7', 'epoch=8') + row,
+                      header + row.replace('pid=28', 'pid=0'),
+                      header + row.replace('tgid=28', 'tgid=0'),
+                      header + row.replace('number=9', 'number=47'),
+                      header + row.replace('ns=15', 'ns=14'),
+                      header + row.replace('ns=15', 'ns=101'),
+                      header + row.replace('0,1,0,0,0,0', '0,2,0,0,0,0'),
+                      header + row.replace('counts=0,0,', 'counts=0,'),
+                      header + row.replace('0,1,0,0,0,0', '0,0,0,0,0,0'),
+                      header + row.replace('0,1,0,0,0,0', f'0,{2**64},0,0,0,0'),
+                      header + row.rstrip('\n') + 'garbage\n',
+                      header + row + '[alter.scope-caller] interrupted\n']:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, serial + wrong)
+
+    def test_distinct_entry_names_and_raw_outside_numbers_keep_separate_caller_rows(self):
+        packet, serial = fixture()
+        struct.pack_into('<2Q', packet, 64 + 512 * 16, 2, 3)
+        name = b'probe'.ljust(16, b'\0').hex()
+        image = b'observer'.ljust(24, b'\0').hex()
+        rows = []
+        for pid, number, ns in [(1, 9, 15), (2, 65539, 1), (3, 2**64 - 1, 2)]:
+            rows.append(f'[alter.scope-caller] epoch=7 pid={pid} tgid=1 comm={name} image={image} '
+                        f'number={number} counts=1,0,0,0,0,0,0,0,0,0 ns={ns}\n')
+        header = '[alter.scope-callers] epoch=7 rows=3 version=1\n'
+        result = scope_events.decode(packet, serial + header + ''.join(rows))
+        self.assertEqual(len(result['callers']['rows']), 3)
+        with self.assertRaises(ValueError):
+            scope_events.decode(packet, serial + header + ''.join(reversed(rows)))
+
     def test_shared_inner_phases_are_complete_and_enclosed_without_double_counting(self):
         packet, serial = fixture()
         for name in scope_events.MMAP_PHASES:

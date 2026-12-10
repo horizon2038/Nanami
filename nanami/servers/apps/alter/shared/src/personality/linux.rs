@@ -1,5 +1,10 @@
 #[path = "linux/clone3.rs"]
 mod clone3;
+#[cfg(feature = "syscall-scope")]
+#[path = "linux/scope_outcome.rs"]
+mod scope_outcome;
+#[cfg(feature = "syscall-scope")]
+pub(crate) use scope_outcome::outcome as scoped_outcome;
 #[path = "linux/vfork_wait.rs"]
 mod vfork_wait;
 #[path = "linux/vfork.rs"]

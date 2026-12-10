@@ -31,6 +31,48 @@ IO_PHASES = (
     'drm-clips', 'drm-surface', 'drm-copy', 'drm-publish',
 )
 SHARED_PHASES = ('single-page', 'backing-pages', 'alias-pages', 'publish-rights')
+CALLER_OUTCOMES = ('positive', 'zero', 'again', 'interrupted', 'error', 'park',
+                   'resume', 'signal-return', 'exit', 'unsupported')
+
+
+def decode_callers(serial, epoch, span, syscalls):
+    if 'alter.scope-caller' not in serial:
+        return None
+    headers = re.findall(r'\[\s*alter.scope-callers\] epoch=(\d+) rows=(\d+) version=(\d+)(?:\r?\n|$)', serial)
+    if len(headers) != 1 or headers[0][0] != str(epoch) or headers[0][2] != '1':
+        raise ValueError('missing, stale or unsupported caller header')
+    rows = re.findall(
+        r'\[\s*alter.scope-caller\] epoch=(\d+) pid=(\d+) tgid=(\d+) comm=([0-9a-f]{32}) '
+        r'image=([0-9a-f]{48}) number=(\d+) counts=([0-9,]+) ns=(\d+)(?:\r?\n|$)', serial)
+    if (len(rows) != int(headers[0][1]) or serial.count('alter.scope-caller') != len(rows) + 1):
+        raise ValueError('missing, malformed or interrupted caller row')
+    rollup = [[0, 0] for _ in syscalls]
+    result = []
+    previous = None
+    for row_epoch, pid, tgid, comm, image, number, counts, ns in rows:
+        pid, tgid, number, ns = map(int, (pid, tgid, number, ns))
+        counts = [int(value) for value in counts.split(',')]
+        key = (pid, tgid, comm, image, number)
+        if (row_epoch != str(epoch) or not 0 < pid < 2**64 or not 0 < tgid < 2**64
+                or number >= 2**64 or ns > span or len(counts) != len(CALLER_OUTCOMES)
+                or any(count >= 2**64 for count in counts) or not any(counts)
+                or (previous is not None and previous >= key)):
+            raise ValueError('invalid, duplicate or unordered caller attribution')
+        previous = key
+        bucket = min(number, 512)
+        rollup[bucket][0] += sum(counts)
+        rollup[bucket][1] += ns
+        result.append({'pid': pid, 'tgid': tgid, 'comm_hex': comm, 'image_hex': image,
+                       'comm': bytes.fromhex(comm).split(b'\0', 1)[0].decode(errors='replace'),
+                       'image': bytes.fromhex(image).split(b'\0', 1)[0].decode(errors='replace'),
+                       'number': number, 'calls': sum(counts), 'elapsed_ns': ns,
+                       'outcomes': dict(zip(CALLER_OUTCOMES, counts))})
+    if rollup != [[row['calls'], row['elapsed_ns']] for row in syscalls]:
+        raise ValueError('caller counts or time do not reconstruct the dispatch packet')
+    return {'rows': result, 'limits': 'Existing admitted Linux dispatch intervals, not extra clock '
+            'samples or CPU time. Entry-time PID/TGID/names distinguish the observer from guests. '
+            'Park is dispatch admission, not the final result or duration of its later completion. '
+            'Positive results are not necessarily bytes. Counts alone do not prove busy waiting.'}
 
 
 def decode_shared_phases(serial, epoch, span, mmap):
@@ -232,6 +274,7 @@ def decode(packet, serial):
             {'kind': kind, 'elapsed_ns': ns, 'fraction_of_scope': ns / span if span else None}
             for kind, ns in exclusive.items()], key=lambda row: row['elapsed_ns'], reverse=True),
         'syscalls': syscalls, 'is_cpu_accounting': False,
+        'callers': decode_callers(serial, epoch, span, syscalls),
         'gap_distributions': decode_gaps(serial, epoch, events),
         'mmap_phases': mmap_phases,
         'shared_phases': decode_shared_phases(serial, epoch, span, mmap_phases),

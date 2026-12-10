@@ -22,6 +22,9 @@ pub(crate) mod scope_gaps;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 pub(crate) mod scope_controller;
 #[cfg(feature = "syscall-scope")]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_callers.rs"]
+pub(crate) mod scope_callers;
+#[cfg(feature = "syscall-scope")]
 mod common { pub(crate) use crate::{scope_controller, syscall_scope}; }
 type Word = usize;
 const EINVAL: i32 = 22;

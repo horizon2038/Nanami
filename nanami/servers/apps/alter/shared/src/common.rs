@@ -47,6 +47,9 @@ pub(crate) mod wait_shape;
 #[path = "common/syscall_scope.rs"]
 pub(crate) mod syscall_scope;
 #[cfg(feature = "syscall-scope")]
+#[path = "common/scope_callers.rs"]
+pub(crate) mod scope_callers;
+#[cfg(feature = "syscall-scope")]
 #[path = "common/scope_controller.rs"]
 pub(crate) mod scope_controller;
 #[cfg(feature = "syscall-scope")]

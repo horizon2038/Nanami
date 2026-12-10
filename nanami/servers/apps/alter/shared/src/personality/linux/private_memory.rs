@@ -96,14 +96,29 @@ pub(crate) fn materialize_private_write_fault(
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return false; }
     runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
+    // A missing anonymous write often has no shared backing to detach. Keep
+    // the same acknowledged barrier across the empty DETACH and initialized
+    // population instead of resuming peers only to stop them again. File and
+    // protection faults retain their existing ordered fallback paths.
+    let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
+        && architecture_code & 1 == 0
+        && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
     with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate(runtime, pid);
         // Both the sole-owner repair and a copied replacement already install
         // the final logical rights. A second PROTECT only repeats validation
         // and copy-window invalidation after that authoritative commit.
         // The commit result distinguishes an unrelated fault without QUERY.
-        nanami_runtime::request_process_private_write(pid, page, PAGE, OS_PRIVATE_WRITE_DETACH_POPULATE)
-            .map_err(map_request_error)
+        if nanami_runtime::request_process_private_write(pid, page, PAGE, OS_PRIVATE_WRITE_DETACH_POPULATE)
+            .map_err(map_request_error)?
+        {
+            return Ok(true);
+        }
+        if anonymous {
+            super::anonymous_fault::materialize_stopped(runtime, pid, page, permissions)?;
+            return Ok(true);
+        }
+        Ok(false)
     }) == Ok(true)
 }
 

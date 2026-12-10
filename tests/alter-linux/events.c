@@ -183,14 +183,68 @@ static int unix_levels(void)
     return 0;
 }
 
+/* POLLOUT can be true while a particular blocking write still needs more
+ * capacity. Both semaphore reads must notify that writer, not just the first
+ * transition out of a completely full counter. Sleeps schedule the test peer;
+ * they are not production polling or timer policy. */
+static int counter_write_capacity(void)
+{
+    long fd = sc(290, 0, 1, 0);
+    int sync[2];
+    U64 value = ~0ULL - 1;
+    if (fd < 0 || sc4(293, sync, 0, 0, 0) != 0
+        || sc(1, fd, &value, 8) != 8) { return 80; }
+    sc(37, 5, 0, 0); // A lost wake fails this disposable native regression.
+    long child = sc(57, 0, 0, 0);
+    if (child < 0) { return 81; }
+    if (child == 0) {
+        sc(3, sync[0], 0, 0);
+        value = 2;
+        int failed = sc(1, sync[1], "r", 1) != 1 || sc(1, fd, &value, 8) != 8;
+        sc(231, failed ? 82 : 0, 0, 0);
+        return 82;
+    }
+    char ready;
+    long delay[2] = {0, 2000000};
+    int status = -1;
+    sc(3, sync[1], 0, 0);
+    if (sc(0, sync[0], &ready, 1) != 1 || ready != 'r'
+        || sc(35, delay, 0, 0) != 0
+        || sc(0, fd, &value, 8) != 8 || value != 1
+        || sc(35, delay, 0, 0) != 0
+        || sc4(61, child, &status, 1, 0) != 0) { return 83; }
+    if (sc(0, fd, &value, 8) != 8 || value != 1
+        || sc4(61, child, &status, 0, 0) != child || status != 0) { return 84; }
+    sc(37, 0, 0, 0);
+    unsigned char event[12] = {0}, output[12] = {0};
+    put32(event, 4);
+    put64(event + 4, 0xdecaf);
+    long ep = sc(291, 0, 0, 0);
+    if (ep < 0 || sc4(233, ep, 1, fd, event) != 0
+        || sc4(232, ep, output, 1, 0) != 0
+        || sc(0, fd, &value, 8) != 8 || value != 1
+        || sc4(232, ep, output, 1, 0) != 1
+        || get32(output) != 4 || get64(output + 4) != 0xdecaf) { return 85; }
+    if (sc(3, ep, 0, 0) != 0 || sc(3, fd, 0, 0) != 0
+        || sc(3, sync[0], 0, 0) != 0) { return 86; }
+    const char message[] = "eventfd-directions-ok\n";
+    sc(1, 1, message, sizeof(message) - 1);
+    return 0;
+}
+
 int test_main(void)
 {
+#ifndef EVENTS_REDIRECTED_STDIO
+    /* The default fixture requires an interactive O_RDWR terminal. Redirected
+     * counter/epoll runs omit only these terminal-specific preconditions. */
     if ((sc(72, 0, 3, 0) & 3) != 2 || (sc(72, 1, 3, 0) & 3) != 2) {
         return 16;
     }
+#endif
     int pipes[2];
     int nonblocking = 1;
     char byte;
+#ifndef EVENTS_REDIRECTED_STDIO
     if (sc(16, 0, 0x5421, &nonblocking) != 0 || sc(0, 0, &byte, 1) != -11) {
         return 17;
     }
@@ -199,6 +253,7 @@ int test_main(void)
         return 18;
     }
     nonblocking = 1;
+#endif
     if (sc(293, pipes, 0x80000, 0) != 0) {
         return 13;
     }
@@ -287,6 +342,8 @@ int test_main(void)
     if (edges != 0) { return edges; }
     int levels = unix_levels();
     if (levels != 0) { return levels; }
+    int capacity = counter_write_capacity();
+    if (capacity != 0) { return capacity; }
     const char message[] = "events-ok\n";
     sc(1, 1, message, sizeof(message) - 1);
     return 0;

@@ -846,6 +846,144 @@ fn residency_query_rejects_foreign_owners_invalid_ranges_and_uncertain_pages() {
     alpha.processes.vm_space_mut(1).unwrap().mark_mapping_uncertain(source.address);
     assert_eq!(alpha.handle_memory_residency_request(query()), Err(CapabilityError::Fatal));
 }
+
+fn fresh_range_fixture() -> Alpha {
+    let mut alpha = Alpha::new();
+    alpha.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    alpha.processes.ensure_vm_space_for_pid(3).unwrap();
+    alpha.processes.seal_capabilities(2).unwrap();
+    alpha
+}
+
+fn fresh_range_query(base: Word) -> OsRequestEvent {
+    OsRequestEvent { identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
+        arg0: 2, arg1: base, arg2: 8, arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE }
+}
+
+const FRESH_RANGE_REPLY: Word = nanami_uapi::os::OS_MEMORY_FRESH_RANGE_REPLY_TAG | 8;
+
+#[test]
+fn supervisor_fresh_range_proves_absence_without_allocating_initializing_or_mapping_guest_ram() {
+    let alpha = fresh_range_fixture();
+    let before = KERNEL.with_borrow(|kernel| kernel.ptes.clone());
+    assert_eq!(alpha.handle_memory_residency_request(fresh_range_query(0x400000)), Ok((0, FRESH_RANGE_REPLY)));
+    assert_eq!(alpha.copy_maps, 0);
+    assert_eq!(alpha.initialization_maps, 0);
+    assert!(alpha.memory.pages.is_empty());
+    assert!(alpha.processes.physical_pages_in_range(2, 0x400000, 0x408000).is_empty());
+    KERNEL.with_borrow(|kernel| assert_eq!(kernel.ptes, before));
+}
+
+#[test]
+fn fresh_range_never_mistakes_unrecorded_active_or_deferred_ownership_for_empty_ram() {
+    let base = 0x400000;
+    for (address, pages) in [(base + 4096, 1), (base - 4096, 3), (base - 1, 1)] {
+        let mut alpha = fresh_range_fixture();
+        alpha.processes.register_physical_allocation(2, address, 77, 999, pages).unwrap();
+        let mut ordinary = fresh_range_query(base);
+        ordinary.arg3 = 0;
+        assert_eq!(alpha.handle_memory_residency_request(ordinary), Ok((0, 8)));
+        assert_eq!(alpha.handle_memory_residency_request(fresh_range_query(base)), Ok((1, FRESH_RANGE_REPLY)));
+        alpha.processes.defer_active_physical_allocation(2, address, pages).unwrap();
+        assert_eq!(alpha.handle_memory_residency_request(fresh_range_query(base)), Ok((1, FRESH_RANGE_REPLY)));
+        alpha.processes.retire_deferred_physical_allocations(2,
+            |_, _| Ok::<(), CapabilityError>(())).unwrap();
+        assert_eq!(alpha.handle_memory_residency_request(fresh_range_query(base)), Ok((0, FRESH_RANGE_REPLY)));
+    }
+}
+
+#[test]
+fn fresh_range_preserves_lazy_plans_shared_reservations_and_device_provenance_without_frames() {
+    let base = 0x400000;
+    for kind in 0..3 {
+        let mut alpha = fresh_range_fixture();
+        match kind {
+            0 => alpha.processes.register_lazy_mapping(2, base + 4096, 2, 77,
+                ProcessLazyMappingKind::Zero).unwrap(),
+            1 => { alpha.processes.reserve_shared_memory_at(2, 8, 4096, base).unwrap(); }
+            _ => alpha.processes.vm_space_mut(2).unwrap().record_device_page(base + 4096,
+                vm_space::DevicePage { frame: 888, canonical: 999, cache: 0, maximum: 1, view: true }).unwrap(),
+        }
+        assert_eq!(alpha.handle_memory_residency_request(fresh_range_query(base)), Ok((1, FRESH_RANGE_REPLY)));
+        assert!(alpha.processes.vm_space(2).unwrap().find_frame(base + 4096).is_none());
+        assert_eq!(alpha.copy_maps, 0);
+        assert_eq!(alpha.initialization_maps, 0);
+    }
+}
+
+#[test]
+fn fresh_range_keeps_backed_deferred_none_and_uncertain_pages_out_of_new_construction() {
+    let base = 0x400000;
+    for kind in 0..4 {
+        let mut alpha = fresh_range_fixture();
+        let vm = alpha.processes.vm_space_mut(2).unwrap();
+        vm.record_frame(base, 999).unwrap();
+        match kind {
+            0 => vm.set_permissions(base, 3),
+            1 => vm.mark_mapping_deferred(base),
+            2 => vm.set_permissions(base, 0),
+            _ => vm.mark_mapping_uncertain(base),
+        }
+        let result = alpha.handle_memory_residency_request(fresh_range_query(base));
+        assert_eq!(result, if kind == 3 { Err(CapabilityError::Fatal) } else { Ok((1, FRESH_RANGE_REPLY)) });
+    }
+}
+
+#[test]
+fn fresh_range_requires_a_live_native_reaper_and_live_sealed_target() {
+    for kind in 0..9 {
+        let mut alpha = fresh_range_fixture();
+        let mut query = fresh_range_query(0x400000);
+        match kind {
+            0 => query.identifier = 2,
+            1 => query.identifier = 99,
+            2 => { alpha.processes.seal_capabilities(3).unwrap(); }
+            3 => { query.arg0 = 1; }
+            4 => query.arg3 = 2,
+            5 => { alpha.processes.mark_exited(2, 0, 11).unwrap(); }
+            6 => { alpha.processes.mark_exited(3, 0, 11).unwrap(); }
+            7 => { alpha.processes.quarantine_resources(2).unwrap(); }
+            _ => { alpha.processes.quarantine_resources(3).unwrap(); }
+        }
+        assert!(alpha.handle_memory_residency_request(query).is_err());
+    }
+}
+
+#[test]
+fn fresh_range_resolves_the_current_shared_vm_owner_including_a_retained_exited_leader() {
+    let base = 0x400000;
+    let mut alpha = fresh_range_fixture();
+    alpha.processes.install_process(4, 3, 204, 104, 15, 25, 0, 4,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    alpha.processes.seal_capabilities(4).unwrap();
+    alpha.processes.share_address_space(4, 2).unwrap();
+    let query = || {
+        let mut query = fresh_range_query(base);
+        query.arg0 = 4;
+        query
+    };
+    assert_eq!(alpha.handle_memory_residency_request(query()), Ok((0, FRESH_RANGE_REPLY)));
+    alpha.processes.mark_exited(2, 0, 11).unwrap();
+    assert_eq!(alpha.handle_memory_residency_request(query()), Ok((0, FRESH_RANGE_REPLY)));
+    alpha.processes.register_physical_allocation(2, base, 77, 999, 1).unwrap();
+    assert_eq!(alpha.handle_memory_residency_request(query()), Ok((1, FRESH_RANGE_REPLY)));
+    alpha.processes.quarantine_resources(2).unwrap();
+    assert_eq!(alpha.handle_memory_residency_request(query()), Err(CapabilityError::PermissionDenied));
+}
+
+#[test]
+fn fresh_range_support_query_is_read_only_and_does_not_require_a_guest_target() {
+    let alpha = fresh_range_fixture();
+    let query = || OsRequestEvent { identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
+        arg0: 0, arg1: 0, arg2: 0, arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE };
+    assert_eq!(alpha.handle_memory_residency_request(query()),
+        Ok((nanami_uapi::os::OS_MEMORY_FRESH_RANGE_MAGIC, nanami_uapi::os::OS_MEMORY_FRESH_RANGE_VERSION)));
+    assert_eq!(alpha.initialization_maps, 0);
+    let mut foreign = query();
+    foreign.identifier = 99;
+    assert!(alpha.handle_memory_residency_request(foreign).is_err());
+}
 #[path = "../../nanami/src/nanami_core/alpha/memory_zero.rs"]
 mod memory_zero;
 #[path = "../../nanami/src/nanami_core/alpha/memory_large.rs"]

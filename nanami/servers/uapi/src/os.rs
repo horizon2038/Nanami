@@ -240,6 +240,16 @@ pub const OS_MAPPING_SHARE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_SHARE_PAGES_MAGIC: Word = 0x5348_5250;
 pub const OS_MAPPING_SHARE_PAGES_VERSION: Word = 1;
 pub const OS_MEMORY_RESIDENCY_PAGES: usize = Word::BITS as usize;
+/// Supervisor-only, read-only mode of PROCESS_MEMORY_RESIDENCY (arg3).
+/// Reply detail0 is 0 only for a range with no backing, ownership, device,
+/// shared reservation or lazy plan; 1 means occupied. detail1 is REPLY_TAG|pages.
+/// All-zero range arguments query support: (MAGIC, VERSION), without a target.
+/// This is a point-in-time proof: the supervisor must keep VM users quiescent
+/// until any dependent construction has completed.
+pub const OS_MEMORY_RESIDENCY_FRESH_RANGE: Word = 1;
+pub const OS_MEMORY_FRESH_RANGE_MAGIC: Word = 0x4652_5348;
+pub const OS_MEMORY_FRESH_RANGE_VERSION: Word = 1;
+pub const OS_MEMORY_FRESH_RANGE_REPLY_TAG: Word = 0x4652_0100;
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

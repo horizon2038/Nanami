@@ -5,17 +5,17 @@ impl Alpha {
     pub(super) fn handle_memory_residency_request(&self, request: OsRequestEvent)
         -> Result<(Word, Word), CapabilityError>
     {
-        let target = self.processes.find_entry_by_pid(request.arg0)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        if request.identifier == 0
-            || (request.identifier != request.arg0 && target.reaper_pid != request.identifier)
-        {
-            return Err(CapabilityError::PermissionDenied);
+        let fresh = request.arg3 == nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE;
+        if fresh && request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
+            self.processes.authorize_memory_inspection(request.identifier, request.identifier, false)?;
+            return Ok((nanami_uapi::os::OS_MEMORY_FRESH_RANGE_MAGIC,
+                nanami_uapi::os::OS_MEMORY_FRESH_RANGE_VERSION));
         }
+        self.processes.authorize_memory_inspection(request.identifier, request.arg0, fresh)?;
         let base = request.arg1;
         let pages = request.arg2;
         if base == 0 || base & (PAGE_SIZE - 1) != 0 || pages == 0
-            || pages > nanami_uapi::os::OS_MEMORY_RESIDENCY_PAGES || request.arg3 != 0
+            || pages > nanami_uapi::os::OS_MEMORY_RESIDENCY_PAGES || (request.arg3 != 0 && !fresh)
         {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -23,6 +23,17 @@ impl Alpha {
         let vm = self.processes.vm_space(request.arg0).ok_or(CapabilityError::InvalidArgument)?;
         if vm.has_uncertain_mappings(base, end) {
             return Err(CapabilityError::Fatal);
+        }
+        if fresh {
+            // Ordinary residency intentionally ignores retained ownership that
+            // has no recorded Frame. A fresh constructor cannot: failed UNMAP
+            // or initialization can retain such active/deferred references.
+            // Only the current trusted reaper can depend on this absence proof.
+            let occupied = vm.has_backed_pages(base, end) || vm.has_device_pages(base, end)
+                || self.processes.shared_memory_overlapping_range(request.arg0, base, end - base).is_some()
+                || self.processes.lazy_mapping_overlaps(request.arg0, base, end)
+                || self.processes.physical_ownership_overlaps(request.arg0, base, end);
+            return Ok((Word::from(occupied), nanami_uapi::os::OS_MEMORY_FRESH_RANGE_REPLY_TAG | pages));
         }
         let mut bitmap = 0;
         for index in 0..pages {

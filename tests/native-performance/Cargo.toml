@@ -179,6 +179,10 @@ name = "alpha-private-pages"
 path = "alpha-private-pages.rs"
 
 [[test]]
+name = "runtime-memory-fresh"
+path = "runtime-memory-fresh.rs"
+
+[[test]]
 name = "ext2-file-versions"
 path = "ext2-file-versions.rs"
 

@@ -142,6 +142,9 @@ struct AllocationLookup {
     // Include deferred records conservatively. A page-grid query must not
     // silently omit an unaligned record accepted by the original range walk.
     unaligned: Index<usize>,
+    // Exact one-page probes prove absence only when this owner has no extents.
+    // Count both states; deferral must not make retained ownership disappear.
+    extents: Index<usize>,
     partitions: [LookupPartition; REFERENCE_PARTITIONS],
     #[cfg(test)]
     fail_growth: bool,
@@ -227,6 +230,7 @@ impl AllocationLookup {
         }
         self.owners.remove(pid);
         self.unaligned.remove(pid);
+        self.extents.remove(pid);
     }
 
     fn insert(&mut self, nodes: &Nodes, index: usize) {
@@ -234,6 +238,12 @@ impl AllocationLookup {
         let Some(count) = self.owners.get(pid) else { return; };
         if node_is_unaligned(&nodes[index]) && self.unaligned.get(pid).is_none()
             && self.unaligned.try_reserve(1).is_err() {
+            self.drop_owner(nodes, pid);
+            return;
+        }
+        if nodes[index].allocation.page_count != 1 && self.extents.get(pid).is_none()
+            && self.extents.try_reserve(1).is_err()
+        {
             self.drop_owner(nodes, pid);
             return;
         }
@@ -246,6 +256,9 @@ impl AllocationLookup {
         self.owners.insert(pid, count + 1);
         if node_is_unaligned(&nodes[index]) {
             self.unaligned.update(pid, |count| count.unwrap_or(0) + 1);
+        }
+        if nodes[index].allocation.page_count != 1 {
+            self.extents.update(pid, |count| count.unwrap_or(0) + 1);
         }
     }
 
@@ -271,6 +284,14 @@ impl AllocationLookup {
                     let unaligned = self.unaligned.get(node.owner).unwrap();
                     if unaligned == 1 { self.unaligned.remove(node.owner); }
                     else { self.unaligned.insert(node.owner, unaligned - 1); }
+                }
+                if node.allocation.page_count != 1 {
+                    let extents = self.extents.get(node.owner).unwrap();
+                    if extents == 1 {
+                        self.extents.remove(node.owner);
+                    } else {
+                        self.extents.insert(node.owner, extents - 1);
+                    }
                 }
                 if count == 1 { self.owners.remove(node.owner); }
                 else { self.owners.insert(node.owner, count - 1); }
@@ -698,6 +719,61 @@ impl PhysicalAllocations {
         })
     }
 
+    /// Complete ownership, not just page-table records. Small page-grid queries
+    /// reuse the optional exact-key index without allocating a copied snapshot.
+    /// Extents, unaligned records and unavailable indexes keep the full walk.
+    pub(super) fn ownership_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
+        if let Some(overlaps) = self.indexed_ownership_overlap(pid, start, end) {
+            return overlaps;
+        }
+        let mut inspected = 0;
+        for state in [AllocationState::Active, AllocationState::Deferred] {
+            for allocation in self.for_pid(state, pid) {
+                #[cfg(test)]
+                self.range_visits.set(self.range_visits.get() + 1);
+                if allocation.page_count.checked_mul(super::USER_PAGE_SIZE)
+                    .and_then(|bytes| allocation.base_va.checked_add(bytes))
+                    .is_none_or(|stop| allocation.base_va < end && start < stop)
+                {
+                    return true;
+                }
+                inspected += 1;
+                if inspected == LOOKUP_SCAN_THRESHOLD && self.index_owner(pid) {
+                    if let Some(overlaps) = self.indexed_ownership_overlap(pid, start, end) {
+                        return overlaps;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn indexed_ownership_overlap(&self, pid: usize, start: usize, end: usize) -> Option<bool> {
+        if start >= end || (start | end) & (super::USER_PAGE_SIZE - 1) != 0 {
+            return None;
+        }
+        let count = (end - start) / super::USER_PAGE_SIZE;
+        if count > SMALL_INDEXED_RANGE_PAGES {
+            return None;
+        }
+        let lookup = self.lookup.borrow();
+        lookup.owners.get(pid)?;
+        if lookup.unaligned.get(pid).is_some() || lookup.extents.get(pid).is_some() {
+            return None;
+        }
+        for offset in 0..count {
+            let va = start + offset * super::USER_PAGE_SIZE;
+            for state in [AllocationState::Active, AllocationState::Deferred] {
+                match self.unique_position(&lookup, state, pid, va, 1) {
+                    Ok(None) => {}
+                    // Duplicate keys are occupied too, never an empty proof.
+                    Ok(Some(_)) | Err(()) => return Some(true),
+                }
+            }
+        }
+        Some(false)
+    }
+
     pub(super) fn count(&self, allocation: ProcessPhysicalAllocation) -> usize {
         self.references.get(Self::key(allocation)).unwrap_or(0)
     }
@@ -770,9 +846,11 @@ impl PhysicalAllocations {
         if lookup.owners.get(pid).is_some() { return true; }
         if lookup.owners.try_reserve(1).is_err() { return false; }
         if lookup.unaligned.try_reserve(1).is_err() { return false; }
+        if lookup.extents.try_reserve(1).is_err() { return false; }
         let mut additional = [0usize; REFERENCE_PARTITIONS];
         let mut count = 0;
         let mut unaligned = 0;
+        let mut extents = 0;
         for state in [AllocationState::Active, AllocationState::Deferred] {
             for allocation in self.for_pid(state, pid) {
                 let hash = AllocationLookup::hash(pid, allocation.base_va, allocation.page_count);
@@ -781,6 +859,9 @@ impl PhysicalAllocations {
                 if allocation.page_count == 1
                     && allocation.base_va & (super::USER_PAGE_SIZE - 1) != 0
                 { unaligned += 1; }
+                if allocation.page_count != 1 {
+                    extents += 1;
+                }
                 #[cfg(test)]
                 self.point_visits.set(self.point_visits.get() + 1);
             }
@@ -802,6 +883,7 @@ impl PhysicalAllocations {
         }
         lookup.owners.insert(pid, count);
         if unaligned != 0 { lookup.unaligned.insert(pid, unaligned); }
+        if extents != 0 { lookup.extents.insert(pid, extents); }
         true
     }
 
@@ -1889,6 +1971,11 @@ mod tests {
                     && allocation.base_va & (super::super::USER_PAGE_SIZE - 1) != 0).count();
             let expected = if lookup.owners.get(pid).is_some() { unaligned } else { 0 };
             assert_eq!(lookup.unaligned.get(pid).unwrap_or(0), expected);
+            let extents = [Active, AllocationState::Deferred].into_iter()
+                .flat_map(|state| a.for_pid(state, pid))
+                .filter(|allocation| allocation.page_count != 1).count();
+            let expected_extents = if lookup.owners.get(pid).is_some() { extents } else { 0 };
+            assert_eq!(lookup.extents.get(pid).unwrap_or(0), expected_extents);
             for state in [Active, AllocationState::Deferred] {
                 let mut next = a.heads(state).get(pid);
                 let mut previous = None;
@@ -2814,6 +2901,89 @@ mod tests {
             page_count: pages,
             owns_frame_cap: true,
         }
+    }
+
+    #[test]
+    fn indexed_absence_includes_deferred_owners_and_never_copies_the_whole_chain() {
+        let mut allocations = PhysicalAllocations::default();
+        for page in 0..8192 {
+            allocations.insert(Active, 1, sample((page + 1) * 4096, page + 10000, 1));
+        }
+        let base = 0x8000000;
+        assert!(!allocations.ownership_overlaps(1, base, base + 8 * 4096));
+        assert!(allocations.lookup.borrow().owners.get(1).is_some());
+        allocations.take_range_visits();
+        allocations.take_point_visits();
+        for query in 0..64 {
+            let start = base + query * 8 * 4096;
+            assert!(!allocations.ownership_overlaps(1, start, start + 8 * 4096));
+        }
+        assert_eq!(allocations.take_range_visits(), 0);
+        assert!(allocations.take_point_visits() < 8192);
+        allocations.insert(Active, 1, sample(base + 4096, 30000, 1));
+        assert!(allocations.ownership_overlaps(1, base, base + 8 * 4096));
+        assert!(allocations.defer(1, base + 4096, 1).is_some());
+        assert!(allocations.ownership_overlaps(1, base, base + 8 * 4096));
+        assert!(allocations.take(AllocationState::Deferred, 1, base + 4096, 1).is_some());
+        assert!(!allocations.ownership_overlaps(1, base, base + 8 * 4096));
+        assert_lookup_integrity(&allocations, &[1]);
+    }
+
+    #[test]
+    fn ownership_absence_declines_exact_probes_for_extents_unaligned_and_malformed_rows() {
+        let base = 0x8000000;
+        for row in [sample(base - 4096, 90000, 3), sample(base - 1, 90000, 1),
+            sample(usize::MAX & !4095, 90000, 4)]
+        {
+            let mut allocations = PhysicalAllocations::default();
+            allocations.insert(Active, 1, row);
+            assert!(allocations.index_owner(1));
+            assert!(allocations.indexed_ownership_overlap(1, base, base + 4096).is_none());
+            assert!(allocations.ownership_overlaps(1, base, base + 4096));
+            allocations.defer(1, row.base_va, row.page_count).unwrap();
+            assert!(allocations.ownership_overlaps(1, base, base + 4096));
+            assert_lookup_integrity(&allocations, &[1]);
+            allocations.take(AllocationState::Deferred, 1, row.base_va, row.page_count).unwrap();
+            assert!(!allocations.ownership_overlaps(1, base, base + 4096));
+            assert_lookup_integrity(&allocations, &[1]);
+        }
+    }
+
+    #[test]
+    fn ownership_queries_match_full_walk_through_indexed_mutations_and_duplicate_keys() {
+        fn reference(a: &PhysicalAllocations, pid: usize, start: usize, end: usize) -> bool {
+            [Active, AllocationState::Deferred].into_iter().any(|state|
+                a.for_pid(state, pid).any(|row| row.page_count.checked_mul(super::super::USER_PAGE_SIZE)
+                    .and_then(|bytes| row.base_va.checked_add(bytes))
+                    .is_none_or(|stop| row.base_va < end && start < stop)))
+        }
+        let mut allocations = PhysicalAllocations::default();
+        let mut seed = 0x839ab2e6u64;
+        for turn in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let pid = 1 + (seed as usize >> 8) % 3;
+            let base = (1 + (seed as usize >> 16) % 128) * 4096;
+            match turn % 5 {
+                0 | 1 => allocations.insert(Active, pid,
+                    sample(base, 10000 + turn, if turn % 13 == 0 { 3 } else { 1 })),
+                2 => { allocations.defer(pid, base, 1); }
+                3 => { allocations.take(Active, pid, base, 1); }
+                _ => { allocations.take(AllocationState::Deferred, pid, base, 1); }
+            }
+            assert!(allocations.index_owner(pid));
+            for owner in 1..=3 {
+                for delta in [0, 4096, 8 * 4096] {
+                    let start = base + delta;
+                    let end = start + 8 * 4096;
+                    assert_eq!(allocations.ownership_overlaps(owner, start, end),
+                        reference(&allocations, owner, start, end));
+                }
+            }
+            if turn % 64 == 0 {
+                assert_lookup_integrity(&allocations, &[1, 2, 3]);
+            }
+        }
+        assert_lookup_integrity(&allocations, &[1, 2, 3]);
     }
 
     fn retirement_fixture() -> (PhysicalAllocations, Vec<ProcessPhysicalAllocation>) {

@@ -663,6 +663,31 @@ impl ProcessManager {
         self.lazy_mappings.get(index).map(|entry| &entry.mapping.kind)
     }
 
+    /// Even an unmaterialized plan may retain file or cloned bytes. Absence
+    /// checks must not replace it with anonymous zero RAM. No plan is consumed.
+    pub fn lazy_mapping_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let owner = self.memory_owner_pid(pid);
+        let mut next = self.lazy_heads[owner % LAZY_MAPPING_BUCKETS];
+        while next != 0 {
+            let entry = &self.lazy_mappings[next - 1];
+            next = entry.next_in_bucket;
+            if entry.pid != owner {
+                continue;
+            }
+            let Some(limit) = entry.mapping.page_count.checked_mul(USER_PAGE_SIZE)
+                .and_then(|bytes| entry.mapping.base_va.checked_add(bytes)) else {
+                return true;
+            };
+            if entry.mapping.base_va < end && start < limit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// One plan only when every sampled page has the same first-match entry.
     /// Earlier partial overlaps and malformed owner entries decline the hint;
     /// callers can retain their ordinary per-page lookup in those cases.
@@ -993,13 +1018,7 @@ impl ProcessManager {
     /// Cold device-view admission must not overlay retained RAM ownership,
     /// even if a failed construction has no recorded leaf. No snapshot copies.
     pub fn physical_ownership_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
-        let owner = self.memory_owner_pid(pid);
-        [AllocationState::Active, AllocationState::Deferred].into_iter().any(|state|
-            self.physical_allocations.for_pid(state, owner).any(|allocation| {
-                allocation.page_count.checked_mul(USER_PAGE_SIZE)
-                    .and_then(|bytes| allocation.base_va.checked_add(bytes))
-                    .is_none_or(|stop| allocation.base_va < end && start < stop)
-            }))
+        self.physical_allocations.ownership_overlaps(self.memory_owner_pid(pid), start, end)
     }
 
     /// Snapshot one-page ownership references for a request-local range walk.
@@ -1270,6 +1289,30 @@ impl ProcessManager {
 
     pub fn find_entry_by_pid(&self, pid: usize) -> Option<ProcessEntry> {
         self.entry_by_pid(pid).copied()
+    }
+
+    /// Scalar admission through borrowed current entries, without copying the
+    /// task's IRQ/I/O arrays. Ordinary residency retains its cleanup semantics;
+    /// fresh construction additionally requires a live native supervisor and
+    /// a sealed, live target whose shared memory owner is not quarantined.
+    pub fn authorize_memory_inspection(&self, caller: usize, pid: usize, fresh: bool)
+        -> Result<(), CapabilityError>
+    {
+        let target = self.entry_by_pid(pid).ok_or(CapabilityError::InvalidArgument)?;
+        if caller == 0 || (caller != pid && target.reaper_pid != caller) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        if fresh {
+            let supervisor = self.entry_by_pid(caller).ok_or(CapabilityError::PermissionDenied)?;
+            let owner = self.memory_entry_ref(pid).ok_or(CapabilityError::PermissionDenied)?;
+            if caller == pid || !target.capabilities_sealed || target.exited || target.resource_quarantined
+                || supervisor.capabilities_sealed || supervisor.exited || supervisor.resource_quarantined
+                || !owner.capabilities_sealed || owner.resource_quarantined
+            {
+                return Err(CapabilityError::PermissionDenied);
+            }
+        }
+        Ok(())
     }
 
     fn entry_by_pid(&self, pid: usize) -> Option<&ProcessEntry> {

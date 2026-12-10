@@ -35,6 +35,11 @@ records `fault-peers.c`: missing private stores with live CLONE_VM readers,
 followed by zero-COW admission and coherent reads. It is an optional static
 fixture, not a default image package; the linked report includes its build.
 
+`copyout-peers.c` checks real syscall copyout with three runnable CLONE_VM
+readers, fork/zero COW isolation, permission revocation and fixed shared/private
+replacement. Build it with `threads-x86_64.S` and `signals-x86_64.S` using the
+integer-only static command below; it is not included in the default image.
+
 [Coalesced source construction](../native-performance/coalesced-file-sources.md)
 records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
 per-version byte patterns, independent R/RX aliases and private writes.

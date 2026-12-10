@@ -1252,6 +1252,56 @@ fn write_view_pins_only_current_writable_private_ram_without_exec_permission() {
 }
 
 #[test]
+fn write_view_with_vm_peers_changes_only_the_supervisors_alias() {
+    for failure in 0..4 {
+        let mut alpha = alpha();
+        let source = private_source(&mut alpha);
+        install(&mut alpha.processes, 3, 203);
+        alpha.processes.seal_capabilities(3).unwrap();
+        alpha.processes.share_address_space(3, 2).unwrap();
+        assert!(alpha.processes.has_memory_peers(2));
+        match failure {
+            1 => alpha.processes.vm_space_mut(2).unwrap().set_permissions(source, 1),
+            2 => alpha.processes.vm_space_mut(2).unwrap().mark_private_page_shared(source, true),
+            3 => alpha.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(source),
+            _ => {},
+        }
+        let allocation = alpha.processes
+            .find_active_physical_allocation_reference(2, source, 1).unwrap();
+        let owner = alpha.processes.memory_entry(2).unwrap();
+        assert_eq!(alpha.processes.memory_entry(3).unwrap().address_space, owner.address_space);
+        let before = machine(|m| (m.maps[&(owner.address_space, source)],
+            m.permissions[&(owner.address_space, source)], m.unmap_calls));
+        let metadata = {
+            let vm = alpha.processes.vm_space(2).unwrap();
+            (vm.find_frame(source), vm.permissions(source), vm.private_page_shared(source))
+        };
+        let local = 0x8000_0000;
+        let result = alpha.handle_process_page_view_request(view_request(source, local), true);
+        if failure == 0 {
+            result.unwrap();
+            assert_eq!(alpha.processes.physical_reference_count(allocation), 2);
+            assert_eq!(alpha.processes.vm_space(1).unwrap().permissions(local), 3);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(alpha.processes.physical_reference_count(allocation), 1);
+            assert!(alpha.processes.shared_memory_reservation(1, local, 1).is_none());
+        }
+        machine(|m| assert_eq!((m.maps[&(owner.address_space, source)],
+            m.permissions[&(owner.address_space, source)], m.unmap_calls), before));
+        for pid in [2, 3] {
+            let vm = alpha.processes.vm_space(pid).unwrap();
+            assert_eq!((vm.find_frame(source), vm.permissions(source),
+                vm.private_page_shared(source)), metadata);
+        }
+        if failure == 0 {
+            release(&mut alpha, 1, local, 1).unwrap();
+        }
+        assert_eq!(alpha.processes.physical_reference_count(allocation), 1);
+    }
+}
+
+#[test]
 fn write_view_never_upgrades_readonly_or_private_fork_backing() {
     for failure in 0..9 {
         let mut alpha = alpha();

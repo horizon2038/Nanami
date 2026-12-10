@@ -499,6 +499,9 @@ fn cached_owned_vectors_skip_preparation_and_keep_fault_prefix_on_misses() {
             r.denied = denied.then_some(target + 8);
             guest_views::WRITE_HIT.with(|hit| hit.set(true));
             guest_views::CACHED_WRITE_HIT.with(|hit| hit.set(cached));
+            if !cached {
+                guest_views::COW_PAGE.with(|cow| cow.set(Some(target & !4095)));
+            }
             let buffers = [(target, &[1u8; 8][..]), (target + 8, &[2u8; 8][..])];
             let result = copyout_owned_many(&r, 7, &buffers);
             assert_eq!(result, if cached && !denied { Ok(()) } else { Err(EFAULT) });
@@ -525,6 +528,9 @@ fn cached_writable_copy_skips_preparation_but_misses_and_permissions_do_not() {
             r.private_failure = Some(target);
             guest_views::WRITE_HIT.with(|hit| hit.set(true));
             guest_views::CACHED_WRITE_HIT.with(|hit| hit.set(cached));
+            if !cached {
+                guest_views::COW_PAGE.with(|cow| cow.set(Some(target & !4095)));
+            }
             let result = if scratch {
                 copyout_from(&r, 7, target, r.posix_shm, 32)
             } else { copyout_owned(&r, 7, target, &source) };
@@ -1291,6 +1297,7 @@ fn cow_owned_fields_on_one_page_prepare_once_and_keep_overlapping_store_order() 
         let mut scratch=[0u8;32]; let mut r=runtime(&mut scratch); r.private_shared=true;
         let mut output=Box::new(Page([99;1024])); let base=output.0.as_mut_ptr() as Word;
         guest_views::WRITE_HIT.with(|v| v.set(hit));
+        guest_views::COW_PAGE.with(|cow| cow.set(Some(base)));
         let values=[7u32.to_ne_bytes(),8u32.to_ne_bytes(),9u32.to_ne_bytes()];
         let fields=[(base+12,values[0].as_slice()),(base+4,values[1].as_slice()),(base+12,values[2].as_slice())];
         copyout_owned_many(&r,1,&fields).unwrap();

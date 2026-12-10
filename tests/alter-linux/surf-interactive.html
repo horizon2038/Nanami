@@ -25,7 +25,12 @@ function mark(title, color, event) {
     requestAnimationFrame(() => fetch('/interactive-event?event=' + encodeURIComponent(event)));
 }
 document.getElementById('text').addEventListener('input', event => {
-    mark('Nanami-Input-' + event.target.value, '#3a9c57', 'input:' + event.target.value);
+    // The completion color must not already be visible from an earlier key.
+    let color = '#4d805f';
+    if (event.target.value === 'nanami') {
+        color = '#3a9c57';
+    }
+    mark('Nanami-Input-' + event.target.value, color, 'input:' + event.target.value);
 });
 document.getElementById('text').addEventListener('focus', () => {
     mark('Nanami-Focus', '#237ca3', 'focus');

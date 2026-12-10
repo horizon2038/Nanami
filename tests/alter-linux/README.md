@@ -661,6 +661,14 @@ inside the disposable Xorg session with `DISPLAY` set. Require exit status
 zero, `XSHM-TRANSFER-PASS` and `XSHM-STATUS=0 errors=0`; require
 `XSHM-PIXMAP-PASS` only if shared ZPixmap pixmaps are advertised.
 
+## Interactive browser paint markers
+
+Run `node tests/alter-linux/surf-input-paint.cjs` on the host to check that
+`surf-interactive.html` reserves its input-completion color for the complete
+`nanami` value. Earlier keystrokes must not satisfy the final paint gate.
+This checks the JavaScript contract only; actual drawing still needs the
+graphical guest's independent native-pixel and title checks.
+
 ## Browser memory-pressure information
 
 `linux-meminfo` checks the production `/proc/meminfo` formatter, including

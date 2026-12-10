@@ -16,6 +16,9 @@ mod diagnostics {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/syscall_scope.rs"]
 pub(crate) mod syscall_scope;
 #[cfg(feature = "syscall-scope")]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_gaps.rs"]
+pub(crate) mod scope_gaps;
+#[cfg(feature = "syscall-scope")]
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 pub(crate) mod scope_controller;
 #[cfg(feature = "syscall-scope")]
@@ -50,6 +53,10 @@ struct Process {
 struct Runtime {
     #[cfg(feature = "syscall-scope")]
     syscall_scope: scope_controller::Controller,
+    #[cfg(feature = "syscall-scope")]
+    timer_port: usize,
+    #[cfg(feature = "syscall-scope")]
+    clock_reader: ClockReader,
     process: Process,
     posix_shm: usize,
     scratch: Box<[u8; 4096]>,
@@ -58,12 +65,24 @@ struct Runtime {
     threads: bool,
     used_shared: bool,
 }
+#[cfg(feature = "syscall-scope")]
+struct ClockReader;
+#[cfg(feature = "syscall-scope")]
+impl ClockReader {
+    fn sample(&mut self, _: usize) -> Result<(usize, usize), ()> {
+        Ok((diagnostics::local_stamp().unwrap() as usize, 1_000_000_000))
+    }
+}
 impl Runtime {
     fn new() -> Self {
         let mut scratch = Box::new([0; 4096]);
         Self {
             #[cfg(feature = "syscall-scope")]
-            syscall_scope: scope_controller::Controller::new(),
+            syscall_scope: scope_controller::Controller::monotonic(),
+            #[cfg(feature = "syscall-scope")]
+            timer_port: 0,
+            #[cfg(feature = "syscall-scope")]
+            clock_reader: ClockReader,
             process: Process {
                 comm: [0; 16],
                 no_new_privs: false,

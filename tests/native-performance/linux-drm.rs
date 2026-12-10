@@ -7,6 +7,31 @@ const LINUX_FD_MAX: usize = 64;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]
 mod constants;
 use constants::*;
+#[cfg(feature = "syscall-scope")]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/syscall_scope.rs"]
+mod syscall_scope;
+#[cfg(feature = "syscall-scope")]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_gaps.rs"]
+mod scope_gaps;
+#[cfg(feature = "syscall-scope")]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
+mod scope_controller;
+#[cfg(feature = "syscall-scope")]
+mod common {
+    pub mod scope_io {
+        pub(crate) use crate::scope_controller::IoPhase;
+        pub(crate) fn sample(runtime: &mut crate::Runtime) -> Option<crate::syscall_scope::Sample> {
+            runtime.scope_tick += 1;
+            runtime.syscall_scope.io_sample(|| Some(runtime.scope_tick))
+        }
+        pub(crate) fn record(runtime: &mut crate::Runtime,
+            sample: Option<crate::syscall_scope::Sample>, phase: IoPhase)
+        {
+            runtime.scope_tick += 1;
+            runtime.syscall_scope.record_io(sample, phase, || Some(runtime.scope_tick)).unwrap();
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxFileKind {
     Empty,
@@ -45,6 +70,12 @@ struct Session {
     framebuffer_bytes: Word,
 }
 struct Runtime {
+    #[cfg(feature = "syscall-scope")]
+    syscall_scope: scope_controller::Controller,
+    #[cfg(feature = "syscall-scope")]
+    scope_tick: u64,
+    page_fail_at: Option<usize>,
+    damage_error: bool,
     page_calls: usize,
     damage: std::cell::RefCell<Vec<[usize; 4]>>,
     poll_objects: poll_objects::Objects,
@@ -57,6 +88,12 @@ struct Runtime {
 }
 fn runtime() -> Runtime {
     Runtime {
+        #[cfg(feature = "syscall-scope")]
+        syscall_scope: scope_controller::Controller::monotonic(),
+        #[cfg(feature = "syscall-scope")]
+        scope_tick: 0,
+        page_fail_at: None,
+        damage_error: false,
         page_calls: 0,
         damage: Default::default(),
         poll_objects: poll_objects::Objects::new(),
@@ -99,7 +136,7 @@ mod drm_surface {
     }
     pub(super) fn damage(runtime: &Runtime, _: Word, x: Word, y: Word, width: Word, height: Word) -> Result<(), i32> {
         runtime.damage.borrow_mut().push([x, y, width, height]);
-        Ok(())
+        if runtime.damage_error { Err(EIO) } else { Ok(()) }
     }
 }
 fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
@@ -217,6 +254,7 @@ mod memfd {
     }
     pub(super) fn page(runtime: &mut Runtime, id: Word, index: Word) -> Result<Word, i32> {
         runtime.page_calls += 1;
+        if runtime.page_fail_at == Some(runtime.page_calls) { return Err(EIO); }
         let file = LinuxFile {
             kind: LinuxFileKind::MemoryFile,
             resource: id,
@@ -406,6 +444,70 @@ fn separated_dirty_rectangles_do_not_copy_the_unchanged_space_between_them() {
     runtime.page_calls = 0;
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
     assert_eq!(runtime.page_calls, bytes.div_ceil(LINUX_PAGE_SIZE));
+}
+
+#[cfg(feature = "syscall-scope")]
+#[test]
+fn drm_profile_counts_actual_copy_progress_on_success_page_fault_and_publish_error() {
+    for failure in 0..3 {
+        let mut runtime = runtime();
+        let file = open(&mut runtime);
+        let (handle, pitch, bytes) = buffer(&mut runtime, file);
+        let framebuffer = fb(&mut runtime, file, handle, pitch);
+        modeset(&mut runtime, file, framebuffer);
+        runtime.page_calls = 0;
+        runtime.page_fail_at = if failure == 1 { Some(2) } else { None };
+        runtime.damage_error = failure == 2;
+        runtime.syscall_scope.command(1, b"nscope.time", || Some(0)).unwrap();
+        let mut dirty = [0; 24];
+        put(&mut dirty, 0, framebuffer);
+        let expected = if failure == 0 { Ok(0) } else { Err(EIO) };
+        assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), expected);
+        let quantities = *runtime.syscall_scope.graphics_totals();
+        assert_eq!((quantities.regions, quantities.full_regions, quantities.pixels), (1, 1, 64 * 48));
+        assert_eq!(quantities.page_queries, runtime.page_calls as u64);
+        if failure == 1 {
+            assert_eq!((quantities.copied_bytes, quantities.publishes, quantities.publish_errors), (4096, 0, 0));
+        } else {
+            assert_eq!((quantities.copied_bytes, quantities.publishes), (bytes as u64, 1));
+            assert_eq!(quantities.publish_errors, u64::from(failure == 2));
+        }
+        assert!(!quantities.overflow);
+        let phases = runtime.syscall_scope.io_totals().unwrap();
+        assert_eq!(phases[scope_controller::IoPhase::DrmCopy as usize].calls, 1);
+        assert_eq!(phases[scope_controller::IoPhase::DrmSurface as usize].calls, 1);
+        assert_eq!(phases[scope_controller::IoPhase::DrmPublish as usize].calls,
+            u64::from(failure != 1));
+    }
+}
+
+#[cfg(feature = "syscall-scope")]
+#[test]
+fn drm_profile_keeps_separate_small_clips_and_rejects_bad_damage_before_counting_copy() {
+    let mut runtime = runtime();
+    let file = open(&mut runtime);
+    let (handle, pitch, _) = buffer(&mut runtime, file);
+    let framebuffer = fb(&mut runtime, file, handle, pitch);
+    modeset(&mut runtime, file, framebuffer);
+    runtime.page_calls = 0;
+    runtime.syscall_scope.command(1, b"nscope.time", || Some(0)).unwrap();
+    let mut clips = [[0u16, 0, 1, 1], [63, 47, 64, 48]];
+    let mut dirty = [0; 24];
+    put(&mut dirty, 0, framebuffer);
+    put(&mut dirty, 12, 2);
+    put64(&mut dirty, 16, clips.as_mut_ptr() as usize);
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    let expected = *runtime.syscall_scope.graphics_totals();
+    assert_eq!((expected.regions, expected.full_regions, expected.pixels), (2, 0, 2));
+    assert_eq!((expected.copied_bytes, expected.page_queries, expected.publishes), (8, 2, 2));
+    clips[1][2] = 65;
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
+    assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);
+    assert_eq!(runtime.syscall_scope.io_totals().unwrap()[scope_controller::IoPhase::DrmClips as usize].calls, 2);
+    runtime.syscall_scope.command(1, b"nscope.stop", || Some(runtime.scope_tick + 1)).unwrap();
+    put(&mut dirty, 12, 0);
+    assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+    assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);
 }
 #[test]
 fn object_properties_return_an_empty_list_only_for_existing_object_types() {

@@ -97,6 +97,13 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                     summary.epoch, name, row.calls, row.ticks);
                             }
                         }
+                        let graphics = runtime.syscall_scope.graphics_totals();
+                        nanami_runtime::println!(
+                            "[alter.scope-graphics] epoch={} regions={} full={} pixels={} copied-bytes={} page-queries={} publishes={} publish-errors={} overflow={}",
+                            summary.epoch, graphics.regions, graphics.full_regions, graphics.pixels,
+                            graphics.copied_bytes, graphics.page_queries, graphics.publishes,
+                            graphics.publish_errors, graphics.overflow,
+                        );
                         let gaps = runtime.syscall_scope.gaps();
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];

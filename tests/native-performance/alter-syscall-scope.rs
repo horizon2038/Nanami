@@ -12,6 +12,79 @@ use controller::{Command, Controller, EventKind, MmapPhase, IoPhase};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
 
+#[test]
+fn graphics_quantities_follow_scope_lifetime_without_reading_a_clock() {
+    let mut observer = Controller::monotonic();
+    observer.graphics_region(64, 48, true);
+    observer.graphics_copy(4096, 1);
+    observer.graphics_publish(false);
+    assert_eq!(*observer.graphics_totals(), controller::GraphicsTotals::default());
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    observer.graphics_region(64, 48, true);
+    observer.graphics_region(4, 3, false);
+    observer.graphics_copy(64 * 48 * 4, 3);
+    observer.graphics_copy(4 * 3 * 4, 1);
+    observer.graphics_publish(true);
+    observer.graphics_publish(false);
+    let expected = controller::GraphicsTotals {
+        regions: 2, full_regions: 1, pixels: 64 * 48 + 4 * 3,
+        copied_bytes: (64 * 48 + 4 * 3) * 4, page_queries: 4,
+        publishes: 2, publish_errors: 1, overflow: false,
+    };
+    assert_eq!(*observer.graphics_totals(), expected);
+    assert_eq!(observer.command(43, b"nscope.count", || Some(11)), Err(Error::Busy));
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(12)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    observer.graphics_copy(1, 1);
+    observer.graphics_publish(true);
+    assert_eq!(*observer.graphics_totals(), expected);
+    observer.command(42, b"nscope.time", || Some(20)).unwrap();
+    assert_eq!(*observer.graphics_totals(), controller::GraphicsTotals::default());
+    observer.graphics_region(1, 1, false);
+    assert!(!observer.retire(43));
+    assert!(observer.retire(42));
+    observer.graphics_copy(4, 1);
+    assert_eq!(observer.graphics_totals().copied_bytes, 0);
+    assert_eq!(observer.report(42), Err(Error::Inactive));
+}
+
+#[test]
+fn graphics_overflow_invalidates_the_scope_instead_of_wrapping_counts() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    observer.graphics_copy(u64::MAX, 1);
+    observer.graphics_copy(1, 1);
+    assert_eq!(observer.graphics_totals().copied_bytes, u64::MAX);
+    assert!(observer.graphics_totals().overflow);
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(20)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
+}
+
+#[test]
+fn drm_leaves_are_nonoverlapping_and_never_added_to_the_enclosing_ioctl() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let dispatch = observer.sample(|| Some(11));
+    for (index, phase) in [IoPhase::DrmClips, IoPhase::DrmSurface, IoPhase::DrmCopy, IoPhase::DrmPublish]
+        .into_iter().enumerate()
+    {
+        let before = 12 + index as u64 * 3;
+        let sample = observer.io_sample(|| Some(before));
+        observer.record_io(sample, phase, || Some(before + 2)).unwrap();
+    }
+    observer.record(dispatch, 16, || Some(25)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(26)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.totals().unwrap()[16].ticks, 14);
+    assert_eq!(observer.io_totals().unwrap().iter().map(|row| row.ticks).sum::<u64>(), 8);
+}
+
 #[cfg(feature = "syscall-scope")]
 mod common {
     pub mod scope_io {
@@ -76,7 +149,7 @@ fn io_phases_preserve_independent_enclosing_dispatch_event_and_mapping_totals() 
     assert_eq!(observer.mmap_totals().unwrap()[MmapPhase::AnonymousConstruct as usize].ticks, 4);
     assert_eq!(observer.totals().unwrap()[0].ticks, 13);
     assert_eq!(observer.event_totals().unwrap()[EventKind::SyscallFault as usize].ticks, 17);
-    assert_eq!(controller::IO_PHASE_NAMES.len(), IoPhase::ReadResource as usize + 1);
+    assert_eq!(controller::IO_PHASE_NAMES.len(), IoPhase::DrmPublish as usize + 1);
     assert_eq!(observer.report(42).unwrap().len(), controller::REPORT_BYTES);
 }
 

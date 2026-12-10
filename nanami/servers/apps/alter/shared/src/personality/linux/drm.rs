@@ -1,5 +1,6 @@
 //! Software-only DRM/KMS device for an Alter graphics session, not a GPU driver.
 //! Linux LP64 UAPI; native scanout remains owned by Honoka and its driver.
+include!("io_scope_macros.rs");
 use super::*;
 use crate::state::poll_objects::{
     drm::{Buffer, Device, BUFFER_LIMIT, EVENT_BYTES, EVENT_LIMIT},
@@ -427,13 +428,16 @@ pub(super) fn ioctl(
                 core::array::from_fn(|index| u16::from_le_bytes([clip[index * 2], clip[index * 2 + 1]]) as Word)
             };
             if count != 0 {
-                super::copyin_into(runtime, pid, get64(&data, 16), clips.as_mut_ptr() as Word, clips.len())?;
-                for clip in clips.chunks_exact(8) {
-                    let [x1, y1, x2, y2] = rectangle(clip);
-                    if x1 > x2 || y1 > y2 || x2 > session.width || y2 > session.height {
-                        return Err(EINVAL);
+                io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmClips, {
+                    super::copyin_into(runtime, pid, get64(&data, 16), clips.as_mut_ptr() as Word, clips.len())?;
+                    for clip in clips.chunks_exact(8) {
+                        let [x1, y1, x2, y2] = rectangle(clip);
+                        if x1 > x2 || y1 > y2 || x2 > session.width || y2 > session.height {
+                            return Err(EINVAL);
+                        }
                     }
-                }
+                    Ok::<(), i32>(())
+                })?;
             }
             if device(runtime, id)?.current == framebuffer {
                 if count == 0 {
@@ -610,36 +614,55 @@ fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word
     if buffer.width as Word != session.width || buffer.height as Word != session.height {
         return Err(EINVAL);
     }
-    let destination = super::drm_surface::ensure(runtime, session_id)?;
+    #[cfg(feature = "syscall-scope")]
+    runtime.syscall_scope.graphics_region(area[2] - area[0], area[3] - area[1],
+        area == [0, 0, session.width, session.height]);
+    let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id))?;
     let stride = session.width * 4;
     let [left, top, right, bottom] = area;
     let mut cached_page = None;
-    for row in top..bottom {
-        let mut copied = left * 4;
-        while copied < right * 4 {
-            let offset = row * buffer.pitch as Word + copied;
-            let index = offset / LINUX_PAGE_SIZE;
-            let page = match cached_page {
-                Some((previous, address)) if previous == index => address,
-                _ => {
-                    let address = super::memfd::page(runtime, buffer.memory, index)?;
-                    cached_page = Some((index, address));
-                    address
+    #[cfg(feature = "syscall-scope")]
+    let (mut copied_bytes, mut page_queries) = (0u64, 0u64);
+    let copied: Result<(), i32> = io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmCopy, {
+        for row in top..bottom {
+            let mut copied = left * 4;
+            while copied < right * 4 {
+                let offset = row * buffer.pitch as Word + copied;
+                let index = offset / LINUX_PAGE_SIZE;
+                let page = match cached_page {
+                    Some((previous, address)) if previous == index => address,
+                    _ => {
+                        #[cfg(feature = "syscall-scope")]
+                        { page_queries += 1; }
+                        let address = super::memfd::page(runtime, buffer.memory, index)?;
+                        cached_page = Some((index, address));
+                        address
+                    }
+                };
+                let within = offset % LINUX_PAGE_SIZE;
+                let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (page + within) as *const u8,
+                        (destination + row * stride + copied) as *mut u8,
+                        bytes,
+                    );
                 }
-            };
-            let within = offset % LINUX_PAGE_SIZE;
-            let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (page + within) as *const u8,
-                    (destination + row * stride + copied) as *mut u8,
-                    bytes,
-                );
+                #[cfg(feature = "syscall-scope")]
+                { copied_bytes += bytes as u64; }
+                copied += bytes;
             }
-            copied += bytes;
         }
-    }
-    super::drm_surface::damage(runtime, session_id, left, top, right - left, bottom - top)?;
+        Ok(())
+    });
+    #[cfg(feature = "syscall-scope")]
+    runtime.syscall_scope.graphics_copy(copied_bytes, page_queries);
+    copied?;
+    let published = io_stage!(runtime, DrmPublish,
+        super::drm_surface::damage(runtime, session_id, left, top, right - left, bottom - top));
+    #[cfg(feature = "syscall-scope")]
+    runtime.syscall_scope.graphics_publish(published.is_ok());
+    published?;
     device_mut(runtime, id)?.current = framebuffer;
     Ok(())
 }

@@ -45,18 +45,51 @@ pub(crate) const MMAP_PHASE_NAMES: [&str; 14] = [
     "anonymous-reserve", "source-fill", "source-finish", "view-maintenance",
 ];
 
-/// Independent, nonoverlapping open leaves and valid-FD read-dispatch bodies.
-/// Read bodies include provider waits/copyout, never time parked after return.
+/// Independent, nonoverlapping open/read and DRM transfer leaves. Read bodies
+/// include provider waits/copyout, never time parked after return. DRM copying
+/// and publishing exclude one another; publishing is not native scanout time.
 #[derive(Clone, Copy)]
 pub(crate) enum IoPhase {
     OpenPath, OpenResolve, OpenInstall, OpenVirtual, OpenProvider,
     ReadPosix, ReadPosixCursor, ReadUnix, ReadPipe, ReadNetwork, ReadVirtual, ReadTerminal, ReadResource,
+    DrmClips, DrmSurface, DrmCopy, DrmPublish,
 }
-pub(crate) const IO_PHASE_NAMES: [&str; 13] = [
+pub(crate) const IO_PHASE_NAMES: [&str; 17] = [
     "open-path", "open-resolve", "open-install", "open-virtual", "open-provider",
     "read-posix", "read-posix-cursor", "read-unix", "read-pipe", "read-network", "read-virtual",
     "read-terminal", "read-resource",
+    "drm-clips", "drm-surface", "drm-copy", "drm-publish",
 ];
+
+/// Quantities, not timing samples. Copied bytes count completed stores, even
+/// when a later page lookup or publication fails. No guest data is retained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraphicsTotals {
+    pub regions: u64,
+    pub full_regions: u64,
+    pub pixels: u64,
+    pub copied_bytes: u64,
+    pub page_queries: u64,
+    pub publishes: u64,
+    pub publish_errors: u64,
+    pub overflow: bool,
+}
+
+impl GraphicsTotals {
+    const EMPTY: Self = Self {
+        regions: 0, full_regions: 0, pixels: 0, copied_bytes: 0,
+        page_queries: 0, publishes: 0, publish_errors: 0, overflow: false,
+    };
+
+    fn add(field: &mut u64, amount: u64, overflow: &mut bool) {
+        if let Some(value) = field.checked_add(amount) {
+            *field = value;
+        } else {
+            *field = u64::MAX;
+            *overflow = true;
+        }
+    }
+}
 
 pub(crate) struct Controller {
     // Dispatch and top-level events use independent ledgers because the
@@ -65,6 +98,7 @@ pub(crate) struct Controller {
     completed: Option<(usize, Summary)>,
     clock: u64,
     gaps: Gaps,
+    graphics: GraphicsTotals,
 }
 
 pub(crate) const REPORT_MAGIC: u64 = 0x0031_5043_534e_414e;
@@ -80,13 +114,13 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 
 impl Controller {
     pub(crate) const fn new() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new() }
+        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new() }
+        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY }
     }
 
     pub(crate) fn command(
@@ -114,6 +148,7 @@ impl Controller {
             }
             self.completed = None;
             self.gaps = Gaps::new();
+            self.graphics = GraphicsTotals::EMPTY;
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
@@ -124,6 +159,7 @@ impl Controller {
                 summary.valid &= other.valid && other.epoch == summary.epoch;
             }
             summary.valid &= self.gaps.valid;
+            summary.valid &= !self.graphics.overflow;
             self.completed = Some((owner, summary));
             Ok(Command::Stopped(summary))
         }
@@ -223,6 +259,40 @@ impl Controller {
     pub(crate) fn io_totals(&self) -> Option<&[Total]> {
         Some(&self.ledger.get(3)?.totals()[..IO_PHASE_NAMES.len()])
     }
+
+    fn graphics_active(&self) -> bool {
+        // Only inspect scope ownership: quantity collection needs no clock,
+        // and must stop immediately on stop/cancel or owner retirement.
+        self.ledger.first().is_some_and(|ledger| ledger.sample(None).is_some())
+    }
+
+    pub(crate) fn graphics_region(&mut self, width: usize, height: usize, full: bool) {
+        if !self.graphics_active() { return; }
+        let g = &mut self.graphics;
+        GraphicsTotals::add(&mut g.regions, 1, &mut g.overflow);
+        GraphicsTotals::add(&mut g.full_regions, u64::from(full), &mut g.overflow);
+        if let Some(pixels) = width.checked_mul(height).and_then(|n| u64::try_from(n).ok()) {
+            GraphicsTotals::add(&mut g.pixels, pixels, &mut g.overflow);
+        } else {
+            g.overflow = true;
+        }
+    }
+
+    pub(crate) fn graphics_copy(&mut self, bytes: u64, queries: u64) {
+        if !self.graphics_active() { return; }
+        let g = &mut self.graphics;
+        GraphicsTotals::add(&mut g.copied_bytes, bytes, &mut g.overflow);
+        GraphicsTotals::add(&mut g.page_queries, queries, &mut g.overflow);
+    }
+
+    pub(crate) fn graphics_publish(&mut self, success: bool) {
+        if !self.graphics_active() { return; }
+        let g = &mut self.graphics;
+        GraphicsTotals::add(&mut g.publishes, 1, &mut g.overflow);
+        GraphicsTotals::add(&mut g.publish_errors, u64::from(!success), &mut g.overflow);
+    }
+
+    pub(crate) fn graphics_totals(&self) -> &GraphicsTotals { &self.graphics }
 
     pub(crate) fn retire(&mut self, owner: usize) -> bool {
         if self.completed.is_some_and(|(expected, _)| expected == owner) {

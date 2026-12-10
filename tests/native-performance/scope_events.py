@@ -27,6 +27,7 @@ IO_PHASES = (
     'open-path', 'open-resolve', 'open-install', 'open-virtual', 'open-provider',
     'read-posix', 'read-posix-cursor', 'read-unix', 'read-pipe', 'read-network', 'read-virtual',
     'read-terminal', 'read-resource',
+    'drm-clips', 'drm-surface', 'drm-copy', 'drm-publish',
 )
 
 
@@ -53,7 +54,9 @@ def decode_io_phases(serial, epoch, span):
                 'Read rows cover valid-FD read-dispatch bodies after early argument checks; include '
                 'provider waits and copyout, exclude parked time after return. Posix cursor means '
                 'a negotiated descriptor flag, not successful direct transport. Open helpers also '
-                'serve open/openat and io_uring. Unhooked work remains unclassified; not CPU time.'}
+                'serve open/openat and io_uring. DRM rows separate clip import, surface attachment, '
+                'source-page lookup/copy and damage publication; publication is not native '
+                'composition or scanout. Unhooked work remains unclassified; not CPU time.'}
 
 
 def decode_mmap_phases(serial, epoch, span):
@@ -75,6 +78,31 @@ def decode_mmap_phases(serial, epoch, span):
             'limits': 'Independent nested breakdown, not added to dispatch/event elapsed. '
                 'Includes continuation work and VM helpers used by other syscalls. Recursive '
                 'shared/device outer maps and unhooked work remain unclassified; not CPU time.'}
+
+
+def decode_graphics(serial, epoch):
+    if 'alter.scope-graphics' not in serial:
+        return None
+    rows = re.findall(
+        r'\[\s*alter.scope-graphics\] epoch=(\d+) regions=(\d+) full=(\d+) pixels=(\d+) '
+        r'copied-bytes=(\d+) page-queries=(\d+) publishes=(\d+) publish-errors=(\d+) overflow=(true|false)', serial)
+    if len(rows) != 1 or serial.count('alter.scope-graphics') != 1:
+        raise ValueError('missing, malformed or duplicate graphics quantities')
+    row_epoch, *values, overflow = rows[0]
+    if row_epoch != str(epoch) or overflow != 'false':
+        raise ValueError('stale or overflowing graphics quantities')
+    regions, full, pixels, copied, queries, publishes, errors = map(int, values)
+    if (any(value >= 2**64 for value in map(int, values))
+            or full > regions or errors > publishes or publishes > regions
+            or copied > pixels * 4 or copied % 4 != 0
+            or (copied != 0 and queries == 0) or (regions == 0 and pixels != 0)):
+        raise ValueError('impossible graphics quantities')
+    return {'regions': regions, 'full_regions': full, 'requested_pixels': pixels,
+            'copied_bytes': copied, 'source_page_queries': queries,
+            'publishes': publishes, 'publish_errors': errors,
+            'limits': 'Completed copy stores, not memory bandwidth or display/GPU transfer bytes. '
+                'Requested regions include later failures; copies may complete only a prefix. '
+                'All graphics clients of the scoped Alter are included, not one application.'}
 
 
 def decode_gaps(serial, epoch, events):
@@ -179,6 +207,7 @@ def decode(packet, serial):
         'gap_distributions': decode_gaps(serial, epoch, events),
         'mmap_phases': decode_mmap_phases(serial, epoch, span),
         'io_phases': decode_io_phases(serial, epoch, span),
+        'graphics': decode_graphics(serial, epoch),
         'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '
             'time, Kernel attribution, idle time or bare-metal timings. Receive gaps include guest '
             'execution, other tasks, transport and descheduling. Observer changes timing. Nested '

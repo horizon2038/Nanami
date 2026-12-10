@@ -17,6 +17,28 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_graphics_quantities_do_not_turn_bytes_into_elapsed_time(self):
+        packet, serial = fixture()
+        row = ('[alter.scope-graphics] epoch=7 regions=2 full=1 pixels=3073 '
+               'copied-bytes=12292 page-queries=4 publishes=2 publish-errors=1 overflow=false\n')
+        result = scope_events.decode(packet, serial + row)
+        self.assertEqual(result['graphics']['copied_bytes'], 12292)
+        self.assertEqual(result['graphics']['full_regions'], 1)
+        self.assertEqual(sum(value['elapsed_ns'] for value in result['exclusive_intervals']), 100)
+        self.assertIsNone(scope_events.decode(packet, serial)['graphics'])
+        for bad in [row + row, row.replace('epoch=7', 'epoch=8'),
+                    row.replace('overflow=false', 'overflow=true'),
+                    row.replace('full=1', 'full=3'), row.replace('publishes=2', 'publishes=3'),
+                    row.replace('publish-errors=1', 'publish-errors=3'),
+                    row.replace('copied-bytes=12292', 'copied-bytes=12293'),
+                    row.replace('pixels=3073', 'pixels=3072'),
+                    row.replace('page-queries=4', 'page-queries=0'),
+                    row.replace('regions=2', 'regions=0'),
+                    row.replace('pixels=3073', f'pixels={2**64}'),
+                    '[alter.scope-graphics] interrupted\n']:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, serial + bad)
+
     def test_io_phases_are_complete_and_independent_of_outer_and_mapping_totals(self):
         packet, serial = fixture()
         for name in scope_events.IO_PHASES:

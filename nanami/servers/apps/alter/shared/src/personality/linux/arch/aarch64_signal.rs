@@ -60,8 +60,12 @@ pub fn restore(frame: &[u8], registers: &mut [usize]) -> bool {
     true
 }
 
-pub fn restart(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
+pub fn restore_syscall_arguments(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
     registers[..6].copy_from_slice(&context.args);
+}
+
+pub fn restart(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
+    restore_syscall_arguments(registers, context);
     registers[8] = context.number;
     registers[PC] = context.program_counter - 4;
 }

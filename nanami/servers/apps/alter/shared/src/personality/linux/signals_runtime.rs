@@ -186,20 +186,28 @@ fn enter_handler(
         return Err(EFAULT);
     }
     if let Some(context) = context {
-        configure_personality_syscall_reply(
-            registers,
-            context,
-            if context.number == SYS_IO_URING_ENTER && submitted != 0 {
-                submitted as isize
-            } else {
-                -(EINTR as isize)
-            },
-            OsPersonality::Linux,
-        );
         if action.flags & SA_RESTART != 0 && restartable(context) {
+            // Restart already restores arguments, syscall number and PC.
+            // Do not prepare a return value or copy those arguments twice.
             signal_frame::restart(registers, context);
-        } else if context.number == SYS_NANOSLEEP || context.number == SYS_CLOCK_NANOSLEEP {
-            sleep_remainder(runtime, pid, context)?;
+        } else {
+            // Fault IPC may have overwritten native argument registers.
+            // Restore before setting the result: ARM X0 is both argument zero
+            // and the return register. A non-restarting frame must keep both.
+            signal_frame::restore_syscall_arguments(registers, context);
+            configure_personality_syscall_reply(
+                registers,
+                context,
+                if context.number == SYS_IO_URING_ENTER && submitted != 0 {
+                    submitted as isize
+                } else {
+                    -(EINTR as isize)
+                },
+                OsPersonality::Linux,
+            );
+            if context.number == SYS_NANOSLEEP || context.number == SYS_CLOCK_NANOSLEEP {
+                sleep_remainder(runtime, pid, context)?;
+            }
         }
     }
     if runtime.posix_shm_size < signal_frame::FRAME_BYTES {
@@ -313,6 +321,7 @@ pub fn deliver(
             if let Some(value) = super::signal_syscalls::consume_wait(runtime, pid, context.args[1])
             {
                 runtime.cancel_signal_wait(pid);
+                signal_frame::restore_syscall_arguments(registers, context);
                 configure_personality_syscall_reply(
                     registers,
                     context,

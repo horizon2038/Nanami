@@ -66,10 +66,14 @@ pub fn restore(frame: &[u8], registers: &mut [usize]) -> bool {
     true
 }
 
-pub fn restart(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
-    registers[0] = context.number;
+pub fn restore_syscall_arguments(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
     for (index, register) in [4, 5, 3, 9, 7, 8].iter().enumerate() {
         registers[*register] = context.args[index];
     }
+}
+
+pub fn restart(registers: &mut [usize], context: crate::process::LinuxSyscallContext) {
+    registers[0] = context.number;
+    restore_syscall_arguments(registers, context);
     registers[PC] = context.program_counter - 2;
 }

@@ -151,6 +151,7 @@ impl ManagedProcess {
     }
 }
 struct Runtime {
+    consumed_signal_wait: Option<isize>,
     readiness_changes: Word,
     managed: Vec<ManagedProcess>,
     signals_pending: bool,
@@ -183,6 +184,7 @@ impl Runtime {
         BACKEND.with(|state| *state.borrow_mut() = Backend::new());
         let mut scratch = Box::new([0; 8192]);
         let mut runtime = Self {
+            consumed_signal_wait: None,
             readiness_changes: 0,
             managed: Vec::new(),
             signals_pending: false,
@@ -507,8 +509,10 @@ fn write_syscall_return(_: Word, _: LinuxSyscallContext, _: isize) -> Result<(),
 }
 mod signal_syscalls {
     use super::*;
-    pub(super) fn consume_wait(_: &mut Runtime, _: Word, _: Word) -> Option<isize> {
-        None
+    pub(super) fn consume_wait(runtime: &mut Runtime, _: Word, _: Word) -> Option<isize> {
+        let result = runtime.consumed_signal_wait.take()?;
+        let _ = runtime.managed[0].signals_mut().next();
+        Some(result)
     }
 }
 pub fn request_process_kill(_: Word, _: Word) -> Result<(), ()> {
@@ -932,3 +936,71 @@ fn quit_and_suspend_characters_queue_their_linux_signals() {
 
 #[path = "linux-orphan-cases.rs"]
 mod orphan_cases;
+
+fn syscall_argument_registers() -> [usize; 6] {
+    #[cfg(target_arch = "x86_64")]
+    { [4, 5, 3, 9, 7, 8] }
+    #[cfg(target_arch = "aarch64")]
+    { [0, 1, 2, 3, 4, 5] }
+}
+
+fn clobber_parked_arguments() {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.stopped = true;
+        for register in syscall_argument_registers() { backend.registers[register] = 0; }
+    });
+}
+
+fn assert_completed_arguments(registers: &HardwareContext, context: LinuxSyscallContext, value: isize) {
+    let expected = context.args;
+    #[cfg(target_arch = "aarch64")]
+    let expected = {
+        let mut expected = expected;
+        expected[0] = value as Word;
+        expected
+    };
+    let observed = syscall_argument_registers().map(|index| registers[index]);
+    assert_eq!(observed, expected);
+    assert_eq!(registers[0] as isize, value);
+    assert_eq!(registers[signal_frame::PC], context.program_counter);
+}
+
+#[test]
+fn interrupted_poll_and_partial_uring_restore_arguments_in_the_signal_frame() {
+    for restart in [false, true] {
+        for number in [SYS_PPOLL, SYS_IO_URING_ENTER] {
+            let mut runtime = Runtime::new();
+            let context = LinuxSyscallContext { number,
+                args: [7, 3, 0x5000, 0x6000, 8, 0x7000], program_counter: 0x4000 };
+            runtime.managed[0].signal_waiting = true;
+            runtime.managed[0].signal_context = context;
+            if restart { runtime.managed[0].signals_mut().actions.borrow_mut()[9].flags |= signals::SA_RESTART; }
+            clobber_parked_arguments();
+            runtime.queue(10);
+            delivery::pump(&mut runtime, 0);
+            assert_eq!(calls(), ["read", "write", "resume"]);
+            let value = if number == SYS_IO_URING_ENTER { 3 } else { -(EINTR as isize) };
+            assert_completed_arguments(&saved_context(), context, value);
+            assert!(!runtime.managed[0].signal_waiting);
+        }
+    }
+}
+
+#[test]
+fn consumed_signal_wait_restores_arguments_without_entering_a_handler() {
+    let mut runtime = Runtime::new();
+    let context = LinuxSyscallContext { number: SYS_RT_SIGTIMEDWAIT,
+        args: [0x5000, 0x6000, 0x7000, 8, 0x8000, 0x9000], program_counter: 0x4000 };
+    runtime.managed[0].signal_waiting = true;
+    runtime.managed[0].signal_context = context;
+    runtime.consumed_signal_wait = Some(10);
+    clobber_parked_arguments();
+    runtime.queue(10);
+    delivery::pump(&mut runtime, 0);
+    assert_eq!(calls(), ["read", "write", "resume"]);
+    BACKEND.with_borrow(|backend| {
+        assert!(backend.frame.is_empty());
+        assert_completed_arguments(&backend.registers, context, 10);
+    });
+    assert!(!runtime.managed[0].signal_waiting);
+}

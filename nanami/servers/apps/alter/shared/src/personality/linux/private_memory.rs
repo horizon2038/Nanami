@@ -79,7 +79,7 @@ pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
 /// before clearing COW. All VM peers remain stopped and views invalidated.
 pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
-) -> bool {
+) -> Option<bool> {
     const PAGE: Word = 4096;
     if !cfg!(target_arch = "x86_64") || architecture_code & !7 != 0
         || architecture_code & 2 == 0
@@ -88,13 +88,13 @@ pub(crate) fn materialize_private_write_fault(
         // construction can require detachment here. Those paths mark all VM
         // peers; a WRITE upgrade of readonly backing already detaches it.
         || !needs_checked_write_preparation(runtime, pid)
-    { return false; }
+    { return None; }
     let page = address & !(PAGE - 1);
-    if page.checked_add(PAGE).is_none() { return false; }
-    let Some(permissions) = runtime.mapping_prot(pid, page, PAGE) else { return false; };
+    if page.checked_add(PAGE).is_none() { return None; }
+    let Some(permissions) = runtime.mapping_prot(pid, page, PAGE) else { return None; };
     if permissions & !7 != 0 || permissions & 2 == 0
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
-    { return false; }
+    { return None; }
     runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
     // A missing anonymous write often has no shared backing to detach. Keep
     // the same acknowledged barrier across the empty DETACH and initialized
@@ -103,7 +103,7 @@ pub(crate) fn materialize_private_write_fault(
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
-    with_vm_quiescence(runtime, pid, || {
+    let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate(runtime, pid);
         // Both the sole-owner repair and a copied replacement already install
         // the final logical rights. A second PROTECT only repeats validation
@@ -119,7 +119,15 @@ pub(crate) fn materialize_private_write_fault(
             return Ok(true);
         }
         Ok(false)
-    }) == Ok(true)
+    });
+    match result {
+        Ok(true) => Some(true),
+        Ok(false) => None,
+        // An attempted COW/backing transaction is not an unrelated fault.
+        // Do not retry it as file/snapshot/anonymous initialization after a
+        // failed stop, detach, constructor, or uncertain cleanup.
+        Err(_) => Some(false),
+    }
 }
 
 pub(super) fn with_private_write<T>(

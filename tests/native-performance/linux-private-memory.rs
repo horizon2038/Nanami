@@ -239,6 +239,10 @@ fn sys_munmap(_: &mut Runtime, _: Word, _: Word, _: Word) -> Result<Word,i32> {
     BACKEND.with_borrow_mut(|b| b.calls.push(Call::Release));
     Ok(0)
 }
+fn private_repaired(runtime: &Runtime, pid: Word, address: Word, code: Word) -> bool {
+    production::materialize_private_write_fault(runtime, pid, address, code) == Some(true)
+}
+
 fn setup() -> Runtime {
     RANGE_INVALIDATIONS.with_borrow_mut(Vec::clear);
     BACKEND.with(|backend| {
@@ -375,7 +379,7 @@ fn protection_writes_and_faults_select_their_distinct_detach_contracts() {
             2 => production::with_private_write(&r, 1, 4096, 4096, write),
             3 => production::with_checked_private_write(&r, 1, 4096, 4096, write),
             _ => {
-                let repaired = production::materialize_private_write_fault(&r, 1, 4099, 3);
+                let repaired = private_repaired(&r, 1, 4099, 3);
                 if !cfg!(target_arch = "x86_64") {
                     assert!(!repaired);
                     calls(&[]);
@@ -907,19 +911,19 @@ fn privileged_writes_clear_immutable_origin_even_without_detach_or_guest_views()
 fn cow_fault_rejects_non_write_faults_and_requires_logical_rights_and_alpha_sharing() {
     for code in [0, 1, 4, 5, 15, 23, 39, 71] {
         let r = setup();
-        assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, code));
+        assert!(!private_repaired(&r, 1, 0x12345, code));
         calls(&[]);
     }
     for rights in [None, Some(0), Some(1), Some(4), Some(5), Some(11)] {
         let mut r = setup(); r.fault_permissions = rights;
-        assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+        assert!(!private_repaired(&r, 1, 0x12345, 7));
         calls(&[]);
     }
     let mut r = setup(); r.fault_access = false;
-    assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7)); calls(&[]);
+    assert!(!private_repaired(&r, 1, 0x12345, 7)); calls(&[]);
     let mut r = setup(); r.managed.truncate(1);
     BACKEND.with(|b| b.borrow_mut().shared = false);
-    assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+    assert!(!private_repaired(&r, 1, 0x12345, 7));
     if cfg!(target_arch = "x86_64") {
         calls(&[Call::Detach]);
     } else {
@@ -937,7 +941,7 @@ fn cow_fault_detaches_and_restores_rights_inside_acknowledged_vm_barrier() {
             b.fail_stop = if failure == 1 { 103 } else { 0 };
             b.fail_detach = failure == 2;
         });
-        assert_eq!(production::materialize_private_write_fault(&r, 1, 0x12345, 7), failure == 0);
+        assert_eq!(private_repaired(&r, 1, 0x12345, 7), failure == 0);
         let mut expected = vec![Call::Suspend(102), Call::Suspend(103)];
         if failure != 1 {
             expected.push(Call::Detach);
@@ -961,13 +965,13 @@ fn readonly_aliases_cannot_require_detachment_of_a_logically_writable_fault() {
             }
             production::mark_readonly_shared(&mut r, 1);
             assert!(r.managed.iter().all(|p| p.vm_private_shared && !p.vm_writable_private_shared));
-            assert!(!production::materialize_private_write_fault(&r, 1, 0x12345, code));
+            assert!(!private_repaired(&r, 1, 0x12345, code));
             calls(&[]);
             // A subsequent fork or zero-COW constructor must immediately
             // restore the complete barrier for every member of this same VM.
             production::mark_shared(&mut r, 1);
             assert!(r.managed.iter().all(|p| p.vm_writable_private_shared));
-            assert!(production::materialize_private_write_fault(&r, 1, 0x12345, code));
+            assert!(private_repaired(&r, 1, 0x12345, code));
             let mut expected: Vec<_> = (102..=108).map(Call::Suspend).collect();
             expected.push(Call::Detach);
             expected.extend((102..=108).rev().map(Call::Resume));
@@ -990,7 +994,7 @@ fn parked_stopped_foreign_or_unaccepted_mapper_peers_keep_one_detach_request() {
             4 => r.managed[1].rootfs.prepared = true,
             _ => r.managed[1].exited = true,
         }
-        assert!(production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+        assert!(private_repaired(&r, 1, 0x12345, 7));
         calls(&[Call::Detach]);
     }
 }
@@ -1001,7 +1005,7 @@ fn missing_or_present_write_faults_use_the_sealed_population_mode_under_the_same
     for code in [2,3,6,7] {for shared in [false,true] {
         let mut r=setup();r.managed.truncate(1);
         BACKEND.with_borrow_mut(|b|b.shared=shared);
-        assert_eq!(production::materialize_private_write_fault(&r,1,0x12345,code),shared);
+        assert_eq!(private_repaired(&r,1,0x12345,code),shared);
         calls(&[Call::Detach]);
         BACKEND.with_borrow(|b|assert_eq!(b.detach_modes,vec![OS_PRIVATE_WRITE_DETACH_POPULATE]));
     }}
@@ -1015,7 +1019,7 @@ fn cow_fault_success_is_final_without_an_extra_protection_transport() {
         r.managed.truncate(1);
         // The old redundant transport would fail after a successful repair.
         BACKEND.with(|b| b.borrow_mut().fail_protect = true);
-        assert!(production::materialize_private_write_fault(&r, 1, 0x12345, 7));
+        assert!(private_repaired(&r, 1, 0x12345, 7));
         calls(&[Call::Detach]);
     }
 }
@@ -1030,7 +1034,7 @@ fn x86_fault_codes_do_not_modify_memory_or_issue_requests_on_arm() {
         let runtime = setup();
         let origin = state::ReadonlyMapping::new(1, 1 << 32, 4096, 4096, 4096, 0);
         runtime.readonly_mapping.set(1, origin);
-        assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, code));
+        assert!(!private_repaired(&runtime, 1, 0x12345, code));
         assert!(!snapshot_fault::materialize_snapshot_fault(&runtime, 1, 0x401123, code));
         assert_eq!(runtime.readonly_mapping.get(1).generation, origin.generation);
         calls(&[]);
@@ -1129,7 +1133,7 @@ fn missing_anonymous_write_populates_before_the_single_vm_barrier_resumes() {
         return;
     }
     let runtime = anonymous_fault_fixture();
-    assert!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6));
+    assert!(private_repaired(&runtime, 1, 0x12345, 6));
     calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
         Call::Invalidate, Call::Protect, Call::Resume(103), Call::Resume(102)]);
 }
@@ -1142,7 +1146,7 @@ fn non_anonymous_or_present_fault_never_turns_an_empty_detach_into_zero_memory()
     for (anonymous, code) in [(false, 6), (true, 7)] {
         let mut runtime = anonymous_fault_fixture();
         runtime.managed[0].mappings.1[0].anonymous = anonymous;
-        assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, code));
+        assert!(!private_repaired(&runtime, 1, 0x12345, code));
         calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
             Call::Resume(103), Call::Resume(102)]);
     }
@@ -1158,7 +1162,7 @@ fn a_file_replacing_the_initial_stack_keeps_the_file_fault_fallback() {
     runtime.managed[0].mappings.1[0] = Mapping {
         base: address, size: 4096, prot: 3, anonymous: false,
     };
-    assert!(!production::materialize_private_write_fault(&runtime, 1, address, 6));
+    assert!(!private_repaired(&runtime, 1, address, 6));
     calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
         Call::Resume(103), Call::Resume(102)]);
 }
@@ -1170,7 +1174,7 @@ fn repaired_cow_never_runs_the_anonymous_constructor() {
     }
     let runtime = anonymous_fault_fixture();
     BACKEND.with_borrow_mut(|backend| backend.shared = true);
-    assert!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6));
+    assert!(private_repaired(&runtime, 1, 0x12345, 6));
     calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
         Call::Resume(103), Call::Resume(102)]);
 }
@@ -1187,7 +1191,7 @@ fn combined_fault_errors_resume_only_acknowledged_peers_and_keep_fallback() {
             backend.fail_detach = stage == 1;
             backend.fail_protect = stage == 2;
         });
-        assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, 6));
+        assert!(!private_repaired(&runtime, 1, 0x12345, 6));
         let expected = match stage {
             0 => vec![Call::Suspend(102), Call::Suspend(103), Call::Resume(102)],
             1 => vec![Call::Suspend(102), Call::Suspend(103), Call::Detach,
@@ -1209,7 +1213,7 @@ fn missing_anonymous_writes_still_require_current_rights_and_checked_access() {
             2 => runtime.fault_access = false,
             _ => runtime.fault_permissions = Some(11),
         }
-        assert!(!production::materialize_private_write_fault(&runtime, 1, 0x12345, 6));
+        assert!(!private_repaired(&runtime, 1, 0x12345, 6));
         calls(&[]);
     }
 }
@@ -1222,7 +1226,27 @@ fn combined_fault_does_not_stop_parked_peers_or_leave_active_peers_stopped_on_re
     let mut runtime = anonymous_fault_fixture();
     runtime.managed[1].parked = true;
     BACKEND.with_borrow_mut(|backend| backend.fail_resume = 103);
-    assert!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6));
+    assert!(private_repaired(&runtime, 1, 0x12345, 6));
     calls(&[Call::Suspend(103), Call::Detach, Call::Invalidate, Call::Protect,
         Call::Resume(103), Call::Kill(3)]);
+}
+
+#[test]
+fn private_fault_distinguishes_failed_work_from_an_unrelated_fault() {
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    for stage in 0..3 {
+        let runtime = anonymous_fault_fixture();
+        BACKEND.with_borrow_mut(|backend| {
+            backend.fail_stop = if stage == 0 { 102 } else { 0 };
+            backend.fail_detach = stage == 1;
+            backend.fail_protect = stage == 2;
+        });
+        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6), Some(false));
+    }
+    let runtime = anonymous_fault_fixture();
+    assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 4), None);
+    BACKEND.with_borrow_mut(|backend| backend.shared = true);
+    assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6), Some(true));
 }

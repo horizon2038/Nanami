@@ -21,7 +21,7 @@ mod state {
         pub rights: Option<usize>,
         pub access: bool,
         pub bus: bool,
-        pub cow: bool,
+        pub cow: Option<bool>,
         pub stack: bool,
         pub file: Option<bool>,
     }
@@ -39,7 +39,7 @@ use state::{OsPersonality, Runtime};
 mod linux {
     use super::*;
     pub fn bus_fault(r: &Runtime, _: Word, _: Word) -> bool { record("bus"); r.bus }
-    pub fn materialize_private_write_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
+    pub fn materialize_private_write_fault(r: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> {
         record("cow"); r.cow
     }
     pub fn materialize_anonymous_fault(r: &Runtime, _: Word, _: Word, _: Word) -> bool {
@@ -58,7 +58,7 @@ fn runtime(rights: Option<Word>) -> Runtime {
     CALLS.with_borrow_mut(Vec::clear);
     REQUESTS.with_borrow_mut(Vec::clear);
     POPULATE.with(|result| result.set(Ok(true)));
-    Runtime { rights, access: true, bus: false, cow: false, stack: false, file: None }
+    Runtime { rights, access: true, bus: false, cow: None, stack: false, file: None }
 }
 
 #[test]
@@ -124,11 +124,24 @@ fn rejected_or_failed_authoritative_population_keeps_the_existing_fallback() {
 fn both_personalities_try_authoritative_cow_before_other_fault_repairs() {
     for personality in [OsPersonality::Linux, OsPersonality::FreeBsd] {
         let mut r = runtime(Some(3));
-        r.cow = true;
+        r.cow = Some(true);
         assert!(production::materialize(&r, 7, personality, 0x800017, 7));
         CALLS.with_borrow(|calls| assert_eq!(*calls, vec!["bus", "cow"]));
         let mut r = runtime(None);
         r.stack = true;
         assert!(production::materialize(&r, 7, personality, 0x800017, 4));
+    }
+}
+
+#[test]
+fn failed_private_backing_work_never_falls_through_to_another_initializer() {
+    for personality in [OsPersonality::Linux, OsPersonality::FreeBsd] {
+        let mut r = runtime(Some(3));
+        r.cow = Some(false);
+        r.file = Some(true);
+        r.stack = true;
+        assert!(!production::materialize(&r, 7, personality, 0x800017, 6));
+        CALLS.with_borrow(|calls| assert_eq!(*calls, ["bus", "cow"]));
+        REQUESTS.with_borrow(|rows| assert!(rows.is_empty()));
     }
 }

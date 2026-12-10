@@ -8,9 +8,9 @@ pub(super) fn materialize(
     if crate::linux::bus_fault(runtime, pid, address) {
         return false;
     }
-    if crate::linux::materialize_private_write_fault(runtime, pid, address, code)
-    {
-        return true;
+    if let Some(repaired) = crate::linux::materialize_private_write_fault(runtime, pid, address, code) {
+        // Failed COW/backing work must not become a second initialization.
+        return repaired;
     }
     // mmap and its tracked permissions are shared by both personalities.
     // Alpha still validates current initialized backing, ownership and rights.

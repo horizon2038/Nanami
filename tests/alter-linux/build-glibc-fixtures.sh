@@ -11,6 +11,7 @@ gcc -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=/lib/absent-interp
 case $(uname -m) in
   x86_64)
     gcc -O2 -Wall -Wextra -Werror -fPIE -pie -mno-sse -mno-sse2 -mno-mmx "$test_source/parked-registers.c" "$test_source/parked-registers-x86_64.S" -o "$fixture_root/bin/parked-registers"
+    gcc -O2 -Wall -Wextra -Werror -fPIE -pie -mno-sse -mno-sse2 -mno-mmx "$test_source/anonymous-hole.c" -o "$fixture_root/bin/anonymous-hole"
     mkdir -p "$fixture_root/lib64" "$fixture_root/lib/x86_64-linux-gnu"
     cp -L /lib64/ld-linux-x86-64.so.2 "$fixture_root/lib64/"
     cp -L /lib/x86_64-linux-gnu/libc.so.6 "$fixture_root/lib/x86_64-linux-gnu/"

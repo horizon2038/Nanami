@@ -3,6 +3,10 @@
 [CPU feature reporting](../native-performance/linux-cpu-info.md) records
 `cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
 
+`anonymous-hole.c` checks write-first anonymous pages, zero padding, fork/COW,
+protection changes, shared fixed replacements and a sparse 256-GiB reservation.
+Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
+
 Deferred protection journal trial
 records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
 The proposed journal was rejected after slower stock-Surf results.

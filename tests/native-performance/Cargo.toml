@@ -491,6 +491,10 @@ name = "linux-drm"
 path = "linux-drm.rs"
 
 [[test]]
+name = "drm-damage-queue"
+path = "drm-damage-queue.rs"
+
+[[test]]
 name = "linux-sendfile"
 path = "linux-sendfile.rs"
 

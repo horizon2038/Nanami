@@ -28,6 +28,8 @@ struct framebuffer { u32 id, width, height, pitch, bpp, depth, handle; };
 struct crtc { u64 connectors; u32 count_connectors, id, framebuffer, x, y, gamma_size, valid; struct mode mode; };
 struct flip { u32 crtc, framebuffer, flags, reserved; u64 user; };
 struct event { u32 type, length; u64 user; u32 seconds, micros, sequence, crtc; };
+struct clip { unsigned short x1, y1, x2, y2; };
+struct dirty { u32 framebuffer, flags, color, count; u64 clips; };
 _Static_assert(sizeof(struct mode) == 68, "mode ABI");
 _Static_assert(sizeof(struct connector) == 80, "connector ABI");
 _Static_assert(sizeof(struct crtc) == 104, "CRTC ABI");
@@ -67,6 +69,24 @@ long test_main(void) {
     struct event event = {0};
     CHECK(call6(0, fd, (long)&event, sizeof(event), 0, 0, 0) == sizeof(event));
     CHECK(event.type == 2 && event.user == flip.user && event.crtc == crtc_id);
+    // More rectangles than the shared damage ring can hold. The last update
+    // must survive overflow RPCs and compositor notifications.
+    // Its distinct color also permits independent native-display observation.
+    u32 side = dumb.width < dumb.height ? dumb.width : dumb.height;
+    if (side > 128) { side = 128; }
+    for (u32 row = 0; row < side; ++row) {
+        u32 *pixels = (u32 *)(address + row * dumb.pitch);
+        for (u32 col = 0; col < side; ++col) { pixels[col] = 0x001256a1; }
+    }
+    struct clip clips[256];
+    for (u32 index = 0; index < 255; ++index) {
+        unsigned short x = (unsigned short)(index % dumb.width);
+        unsigned short y = (unsigned short)(dumb.height - 1);
+        clips[index] = (struct clip){x, y, (unsigned short)(x + 1), (unsigned short)(y + 1)};
+    }
+    clips[255] = (struct clip){0, 0, (unsigned short)side, (unsigned short)side};
+    struct dirty dirty = { .framebuffer = framebuffer.id, .count = 256, .clips = (word)clips };
+    CHECK(control(fd, IOCTL(0xb1, dirty), &dirty) == 0);
     CHECK(call6(11, address, dumb.size, 0, 0, 0, 0) == 0);
     CHECK(control(fd, IOCTL(0xaf, framebuffer.id), &framebuffer.id) == 0);
     CHECK(control(fd, IOCTL(0xb4, dumb.handle), &dumb.handle) == 0);

@@ -54,7 +54,7 @@ Xorg/Wayland and Mesa support beyond these operations is not implied.
 ```sh
 cargo test --manifest-path tests/native-performance/Cargo.toml \
   --target-dir target --target aarch64-apple-darwin \
-  --test linux-drm --test linux-readiness -- --test-threads=1
+  --test linux-drm --test drm-damage-queue --test linux-readiness -- --test-threads=1
 ```
 
 The host tests exercise production ioctl encodings and handlers, ownership,
@@ -62,9 +62,13 @@ master exclusion, events, copy failures and exact dirty-rectangle copying with
 zero Alpha copy RPCs. The readiness suite also checks
 retention through the real memfd collector and the existing blocking-read
 wait. Native graphics and memory IPC are mocked.
+`drm-damage-queue` also exercises the production shared queue with the actual
+protocol capacity, including overflow RPCs, wraparound and failure retention.
 
 The freestanding `drm.c` fixture exercises guest ioctls, shared mmap, software
-modeset, flip, poll/event read and teardown inside a negoto context:
+modeset, flip, poll/event read, a 256-rectangle DIRTYFB batch and teardown inside
+a negoto context. The batch's final blue square can also be checked on the
+native display independently of guest framebuffer queries:
 
 ```sh
 python3 thirdparty/tinycore/build.py --offline --no-shared-linux \

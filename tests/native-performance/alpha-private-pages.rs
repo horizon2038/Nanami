@@ -266,6 +266,8 @@ struct Memory {
     next: usize,
     initializing: usize,
     published: Vec<(usize, Vec<u8>)>,
+    audit_initialization_maps: bool,
+    attempted_publications: Vec<(usize, usize, usize, Vec<u8>)>,
     fail_allocate: Option<usize>,
     fail_map: Option<usize>,
     fail_after_map: bool,
@@ -573,6 +575,9 @@ impl Memory {
         let page = frame.checked_sub(100000).filter(|p|self.pages.contains_key(p))
             .unwrap_or(self.initializing);
         self.frames.insert(frame, page);
+        if self.audit_initialization_maps {
+            self.attempted_publications.push((va, frame, attribute.bits(), self.pages[&page].to_vec()));
+        }
         arch::address_space::map(
             space,
             frame,
@@ -4185,6 +4190,108 @@ fn final_rights_map_failure_keeps_uncertain_backing_until_unmap_is_confirmed() {
             arg2: 2, arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
         }).unwrap();
         assert!(!a.processes.vm_space_mut(2).unwrap().mapping_is_uncertain(0x80000));
+    }
+}
+
+#[test]
+fn fresh_zero_batch_failures_confine_every_possible_leaf_to_initialized_final_rights() {
+    const BASE: usize = 0x400000;
+    const SENTINEL: usize = 0x900000;
+    const PAGES: usize = 8;
+    for index in 0..PAGES {
+        for stage in 0..6 {
+            for unmap in [None, Some(UnmapFailure::Before), Some(UnmapFailure::After)] {
+                for free_fails in [false, true] {
+                    let mut a = fresh_range_fixture();
+                    a.processes.install_process(4, 3, 204, 104, 15, 25, 0, 4,
+                        0, 0, 0x100000, 0x1000000).unwrap();
+                    a.processes.seal_capabilities(4).unwrap();
+                    a.processes.share_address_space(4, 2).unwrap();
+                    a.map_process_initialized_pages_protected(2, Some(SENTINEL), 1, None, 1).unwrap();
+                    let sentinel = a.processes.find_active_physical_allocation_reference(2, SENTINEL, 1).unwrap();
+                    a.memory.pages.get_mut(&sentinel.base_page).unwrap().fill(0x6b);
+                    let space = a.processes.memory_entry(2).unwrap().address_space;
+                    let prior = KERNEL.with_borrow(|kernel| kernel.ptes[&(space, SENTINEL)]);
+                    // This is the authoritative precondition held by Alter's
+                    // VM barrier, not an ordinary zero residency bitmap.
+                    assert_eq!(a.handle_memory_residency_request(fresh_range_query(BASE)),
+                        Ok((0, FRESH_RANGE_REPLY)));
+                    a.memory.audit_initialization_maps = true;
+                    let first = a.memory.next + 1;
+                    match stage {
+                        0 => a.memory.fail_ensure = Some(first + index),
+                        1 => a.fail_initialization_map = Some(first + index),
+                        2 | 3 => {
+                            a.memory.fail_map = Some(a.memory.published.len() + index);
+                            a.memory.fail_after_map = stage == 3;
+                        }
+                        _ => KERNEL.with_borrow_mut(|kernel| {
+                            kernel.fail_map_once = Some((kernel.map_attempts + index + 1, stage == 5));
+                        }),
+                    }
+                    a.memory.fail_free = free_fails;
+                    KERNEL.with_borrow_mut(|kernel| kernel.fail_unmap = unmap);
+                    assert!(a.map_process_initialized_pages_protected(2, Some(BASE), PAGES, None, 3).is_err());
+                    // Audit BEFORE the capability MAP, including a primitive
+                    // that installed a PTE but returned failure afterwards.
+                    for (va, _, rights, bytes) in &a.memory.attempted_publications {
+                        assert!((BASE..BASE + PAGES * PAGE_SIZE).contains(va));
+                        assert_eq!(*rights, 3);
+                        assert!(bytes.iter().all(|byte| *byte == 0));
+                    }
+                    let active = a.processes.releasable_physical_allocations_for_pid(2);
+                    let deferred = a.processes.releasable_deferred_physical_allocations_for_pid(2);
+                    KERNEL.with_borrow(|kernel| {
+                        assert_eq!(kernel.ptes[&(space, SENTINEL)], prior);
+                        for (&(owner, va), &(frame, rights)) in &kernel.ptes {
+                            if va == SENTINEL {
+                                continue;
+                            }
+                            assert_eq!(owner, space);
+                            assert!((BASE..BASE + PAGES * PAGE_SIZE).contains(&va));
+                            assert_eq!(rights, 3);
+                            assert!(a.memory.attempted_publications.iter().any(|entry|
+                                entry.0 == va && entry.1 == frame && entry.2 == rights));
+                            let page = a.memory.frames[&frame];
+                            assert!(a.memory.pages[&page].iter().all(|byte| *byte == 0));
+                            assert!(active.iter().chain(&deferred).any(|allocation|
+                                allocation.base_page <= page && page - allocation.base_page < allocation.page_count));
+                        }
+                    });
+                    assert_eq!(a.memory.pages[&sentinel.base_page], [0x6b; PAGE_SIZE]);
+                    assert_eq!(a.processes.physical_reference_count(sentinel), 1);
+                    assert_eq!(a.processes.vm_space(4).unwrap().permissions(SENTINEL), 1);
+                    // Do not retry construction on an ambiguous cleanup.
+                    // A separately acknowledged sparse release is enough to
+                    // retry a SINGLE fault, even if deferred ownership remains.
+                    a.memory.fail_ensure = None;
+                    a.fail_initialization_map = None;
+                    a.memory.fail_map = None;
+                    a.memory.fail_after_map = false;
+                    a.memory.fail_free = false;
+                    KERNEL.with_borrow_mut(|kernel| {
+                        kernel.fail_unmap = None;
+                        kernel.fail_map_once = None;
+                    });
+                    a.handle_mapping_release_request(OsRequestEvent {
+                        identifier: 3, code: nanami_uapi::os::OS_REQUEST_MAPPING_RELEASE,
+                        arg0: BASE, arg1: PAGES * PAGE_SIZE, arg2: 2,
+                        arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+                    }).unwrap();
+                    KERNEL.with_borrow(|kernel| assert!(kernel.ptes.keys().all(|&(_, va)| va == SENTINEL)));
+                    assert!(!a.processes.vm_space(2).unwrap().has_uncertain_mappings(BASE, BASE + PAGES * PAGE_SIZE));
+                    // The original point repair has its own rights protocol;
+                    // it is not part of the bounded final-rights batch above.
+                    a.memory.audit_initialization_maps = false;
+                    a.handle_mapping_protect_request(OsRequestEvent {
+                        identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_MAPPING_PROTECT,
+                        arg0: 2, arg1: BASE, arg2: PAGE_SIZE, arg3: 3,
+                    }).unwrap();
+                    assert_eq!(a.processes.vm_space(2).unwrap().permissions(BASE), 3);
+                    assert_eq!(a.memory.pages[&sentinel.base_page], [0x6b; PAGE_SIZE]);
+                }
+            }
+        }
     }
 }
 

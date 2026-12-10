@@ -605,6 +605,12 @@ fn attempt(
         return None;
     }
     let file = runtime.linux_file(pid, context.args[0])?;
+    attempt_file(runtime, pid, context, file)
+}
+
+fn attempt_file(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, file: LinuxFile,
+) -> Option<Result<Word, i32>> {
     if file.kind != LinuxFileKind::SocketUnix {
         return None;
     }
@@ -669,6 +675,21 @@ pub(super) fn retry(
     context: LinuxSyscallContext,
 ) -> Option<Result<Word, i32>> {
     let result = attempt(runtime, pid, context)?;
+    finish_retry(runtime, pid, context, result)
+}
+
+/// The caller must resolve this description from an actual FD or a parked I/O
+/// root. It must never substitute an untrusted guest-supplied resource number.
+pub(super) fn retry_file(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, file: LinuxFile,
+) -> Option<Result<Word, i32>> {
+    let result = attempt_file(runtime, pid, context, file)?;
+    finish_retry(runtime, pid, context, result)
+}
+
+fn finish_retry(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, result: Result<Word, i32>,
+) -> Option<Result<Word, i32>> {
     if result == Err(EPIPE) && message_flags(context) & MSG_NOSIGNAL == 0 {
         let _ = signals_runtime::queue(runtime, pid, crate::common::signals::Info::new(13, 0, pid));
     }
@@ -708,6 +729,7 @@ pub(super) fn dispatch(
             };
             if !runtime.park_readiness_wait(pid, ReadinessWait {
                 context,
+                unix_io_resource: file.resource,
                 entries,
                 count: 1,
                 sources,
@@ -734,6 +756,13 @@ pub(super) fn collect(runtime: &mut Runtime) {
         for file in process.files.iter() {
             if file.kind == LinuxFileKind::SocketUnix {
                 runtime.unix_sockets.mark(file.resource);
+            }
+        }
+        if !process.exited {
+            if let Some(wait) = process.readiness_wait.as_ref() {
+                if wait.unix_io_resource != 0 {
+                    runtime.unix_sockets.mark(wait.unix_io_resource);
+                }
             }
         }
     }

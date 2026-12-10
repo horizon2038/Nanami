@@ -141,6 +141,7 @@ mod filesystem {
 }
 struct Process {
     pid: Word,
+    exited: bool,
     files: [LinuxFile; LINUX_FD_MAX],
     rootfs: Rootfs,
     readiness_wait: Option<ReadinessWait>,
@@ -184,6 +185,7 @@ impl Runtime {
                 .into_iter()
                 .map(|pid| Process {
                     pid,
+                    exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
                     rootfs: Rootfs { leader: 0 },
                     readiness_wait: None,
@@ -220,6 +222,9 @@ impl Runtime {
             .get(fd)
             .copied()
             .filter(|f| f.kind != LinuxFileKind::Empty)
+    }
+    fn linux_files_at(&self, index: usize) -> Option<(&[LinuxFile], Word)> {
+        Some((&self.managed.get(index)?.files, 0))
     }
     fn allocate_linux_file(&mut self, pid: Word, file: LinuxFile, from: Word) -> Option<Word> {
         let process = self.managed_process_mut(pid)?;
@@ -889,7 +894,7 @@ fn blocked_unix_reader_subscribes_to_data_and_last_close_state_changes() {
     assert_eq!(r.readiness_changes, READY_UNIX_READ);
     assert_eq!(unix::retry(&mut r, 10, wait.context), Some(Ok(1)));
     assert_eq!(&out, b"x");
-    r.managed[0].readiness_wait = None;
+    r.clear_readiness_wait(10);
     out[0] = 0xa5;
     assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Park);
     let wait = r.managed[0].readiness_wait.unwrap();
@@ -898,6 +903,73 @@ fn blocked_unix_reader_subscribes_to_data_and_last_close_state_changes() {
     assert_ne!(r.readiness_changes & READY_UNIX, 0);
     assert_eq!(unix::retry(&mut r, 10, wait.context), Some(Ok(0)));
     assert_eq!(out, [0xa5]);
+}
+
+#[test]
+fn parked_read_owns_the_original_description_after_fd_reuse_and_final_close() {
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, 1);
+    let [next_a, next_b] = pair(&mut r, 1);
+    let mut out = [0xa5];
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Park);
+    let wait = r.managed[0].readiness_wait.unwrap();
+    let original = unix::file(wait.unix_io_resource, 0);
+    assert_eq!(original.resource, r.linux_file(10, b as Word).unwrap().resource);
+    close_linux_fd(&mut r, 10, b as Word).unwrap();
+    assert!(r.unix_sockets.get(original.resource).is_some());
+    r.managed[0].files[b as usize] = r.linux_file(10, next_b as Word).unwrap();
+    assert_eq!(send(&mut r, a, b"O"), EmulationAction::Return(1));
+    assert_eq!(send(&mut r, next_a, b"N"), EmulationAction::Return(1));
+    r.fd_lookups.set(0);
+    assert_eq!(unix::retry_file(&mut r, 10, wait.context, original), Some(Ok(1)));
+    assert_eq!(r.fd_lookups.get(), 0);
+    assert_eq!(&out, b"O");
+    r.readiness_changes = 0;
+    r.clear_readiness_wait(10);
+    assert_eq!(r.readiness_changes, READY_UNIX_COLLECT);
+    unix::collect(&mut r);
+    assert!(r.unix_sockets.get(original.resource).is_none());
+    assert_ne!(unix::readiness(&r, r.linux_file(10, a as Word).unwrap().resource).unwrap()
+        & LINUX_POLLHUP, 0);
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Return(1));
+    assert_eq!(&out, b"N");
+}
+
+#[test]
+fn cancelling_a_retained_wait_avoids_gc_but_replacing_its_last_hold_requests_gc() {
+    let mut r = Runtime::new();
+    let [_, b] = pair(&mut r, 1);
+    let mut out = [0xa5];
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Park);
+    let mut wait = r.managed[0].readiness_wait.unwrap();
+    r.readiness_changes = 0;
+    assert!(r.clear_readiness_wait(10).is_some());
+    assert_eq!(r.readiness_changes, 0);
+    assert!(r.park_readiness_wait(10, wait));
+    close_linux_fd(&mut r, 10, b as Word).unwrap();
+    let original = wait.unix_io_resource;
+    r.readiness_changes = 0;
+    wait.unix_io_resource = 0;
+    assert!(r.park_readiness_wait(10, wait));
+    assert_eq!(r.readiness_changes, READY_UNIX_COLLECT);
+    unix::collect(&mut r);
+    assert!(r.unix_sockets.get(original).is_none());
+    assert!(r.clear_readiness_wait(999).is_none());
+    assert!(r.clear_readiness_wait_at(999).is_none());
+}
+
+#[test]
+fn exited_tasks_do_not_keep_a_stale_unix_wait_root_alive() {
+    let mut r = Runtime::new();
+    let [_, b] = pair(&mut r, 1);
+    let mut out = [0xa5];
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Park);
+    let original = r.managed[0].readiness_wait.unwrap().unix_io_resource;
+    close_linux_fd(&mut r, 10, b as Word).unwrap();
+    assert!(r.unix_sockets.get(original).is_some());
+    r.managed[0].exited = true;
+    unix::collect(&mut r);
+    assert!(r.unix_sockets.get(original).is_none());
 }
 
 #[test]
@@ -1693,6 +1765,61 @@ fn cyclic_unix_rights_and_external_resources_are_collected_without_recursion() {
     }
     assert!(r.unix_sockets.is_empty());
     assert!(r.poll_objects.get(id).is_none());
+}
+
+#[test]
+fn a_parked_description_traces_queued_rights_until_cancellation_breaks_the_cycle() {
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, 1);
+    let [c, d] = pair(&mut r, 1);
+    let mut out = [0xa5];
+    assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Park);
+    let original = r.managed[0].readiness_wait.unwrap().unix_io_resource;
+    let held = r.linux_file(10, d as Word).unwrap().resource;
+    let counter = eventfd::create(&mut r, 10, 7, 0).unwrap();
+    let counter_id = r.linux_file(10, counter).unwrap().resource;
+    assert_eq!(send_rights(&mut r, a, &[d, counter as i32], b"x"), EmulationAction::Return(1));
+    assert_eq!(send_rights(&mut r, c, &[b], b"y"), EmulationAction::Return(1));
+    for fd in [a, b, c, d, counter as i32] {
+        close_linux_fd(&mut r, 10, fd as Word).unwrap();
+    }
+    assert!(r.unix_sockets.get(original).is_some());
+    assert!(r.unix_sockets.get(held).is_some());
+    assert!(r.poll_objects.get(counter_id).is_some());
+    r.clear_readiness_wait(10);
+    unix::collect(&mut r);
+    assert!(r.unix_sockets.is_empty());
+    assert!(r.poll_objects.get(counter_id).is_none());
+}
+
+#[test]
+fn parked_writer_survives_close_then_preserves_eagain_and_sigpipe_semantics() {
+    for flags in [0, MSG_NOSIGNAL] {
+        let mut r = Runtime::new();
+        let [a, b] = pair(&mut r, 1);
+        let receiver = r.linux_file(10, b as Word).unwrap().resource;
+        r.unix_sockets.get_mut(receiver).unwrap().receive_limit = 1;
+        assert_eq!(send(&mut r, a, b"F"), EmulationAction::Return(1));
+        let payload = b"W";
+        assert_eq!(call(&mut r, 10, SYS_SENDTO,
+            [a as Word, payload.as_ptr() as Word, 1, flags, 0, 0]), EmulationAction::Park);
+        let wait = r.managed[0].readiness_wait.unwrap();
+        let original = unix::file(wait.unix_io_resource, 0);
+        close_linux_fd(&mut r, 10, a as Word).unwrap();
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, original), Some(Err(EAGAIN)));
+        let mut out = [0xa5];
+        assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Return(1));
+        assert_eq!(&out, b"F");
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, original), Some(Ok(1)));
+        assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Return(1));
+        assert_eq!(&out, b"W");
+        close_linux_fd(&mut r, 10, b as Word).unwrap();
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, original), Some(Err(EPIPE)));
+        assert_eq!(r.signals.is_empty(), flags == MSG_NOSIGNAL);
+        r.clear_readiness_wait(10);
+        unix::collect(&mut r);
+        assert!(r.unix_sockets.is_empty());
+    }
 }
 
 #[test]

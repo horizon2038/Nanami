@@ -164,6 +164,11 @@ struct Runtime {
     terminal_controls: Vec<TerminalControl>,
 }
 impl Runtime {
+    fn cancel_signal_wait(&mut self, pid: Word) {
+        if let Some(process) = self.managed_process_mut(pid) {
+            process.cancel_signal_wait();
+        }
+    }
     fn thread_group(&self, pid: Word) -> Word {
         self.managed_process(pid)
             .map_or(pid, |process| process.tgid)

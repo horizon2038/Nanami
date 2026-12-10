@@ -262,6 +262,15 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         linux::handle_readiness_changes(&mut runtime);
         linux::signals_runtime::pump(&mut runtime, fault_pid);
         linux::deferred_mmap::advance_health(&mut runtime);
+        // Cancellation/exit after the first drain can drop the last parked
+        // UNIX description. Publish its peer HUP before blocking in receive.
+        for _ in 0..=runtime.managed.len() {
+            if runtime.readiness_changes & state::readiness::READY_UNIX_COLLECT == 0 {
+                break;
+            }
+            linux::handle_readiness_changes(&mut runtime);
+            linux::signals_runtime::pump(&mut runtime, fault_pid);
+        }
         common::syscall_profile::record_other(
             fault_pid, common::syscall_profile::Other::PostDispatch, post_before,
         );

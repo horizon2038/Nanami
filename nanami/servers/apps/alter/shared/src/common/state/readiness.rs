@@ -1,4 +1,4 @@
-use super::{LinuxSyscallContext, Runtime, Word, LINUX_FD_MAX};
+use super::{LinuxFileKind, LinuxSyscallContext, Runtime, Word, LINUX_FD_MAX};
 
 pub const READY_INPUT: Word = 1;
 pub const READY_TERMINAL: Word = 2;
@@ -16,6 +16,8 @@ pub const READY_UNIX_WRITE: Word = 1024;
 // READY_PIPE remains the EOF/EPIPE/description state-change source.
 pub const READY_PIPE_READ: Word = 2048;
 pub const READY_PIPE_WRITE: Word = 4096;
+// Internal deferred cleanup, never a provider subscription or wire notification.
+pub const READY_UNIX_COLLECT: Word = 8192;
 
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
@@ -66,13 +68,39 @@ impl WaiterSlots {
 
 impl Runtime {
     /// All new readiness parks register here before returning control to the
-    /// event loop. Clearing/cancelling a wait needs no index update: stale bits
-    /// only cause an extra checked visit, never a false-negative notification.
+    /// event loop. Replacing a wait also retires its old description hold.
     pub fn park_readiness_wait(&mut self, pid: Word, wait: ReadinessWait) -> bool {
         let Some(slot) = self.managed_slot(pid) else { return false; };
+        self.clear_readiness_wait_at(slot);
         self.managed[slot].readiness_wait = Some(wait);
         self.readiness_waiters.insert(slot);
         true
+    }
+
+    pub fn clear_readiness_wait(&mut self, pid: Word) -> Option<Word> {
+        let slot = self.managed_slot(pid)?;
+        self.clear_readiness_wait_at(slot)
+    }
+
+    /// Return only the retired hold ID, not a copy of the entire poll set.
+    pub fn clear_readiness_wait_at(&mut self, slot: usize) -> Option<Word> {
+        let wait = self.managed.get(slot)?.readiness_wait.as_ref()?;
+        let (resource, descriptor) = (wait.unix_io_resource, wait.context.args[0]);
+        self.managed[slot].readiness_wait = None;
+        self.readiness_waiters.remove(slot);
+        if resource != 0 {
+            // The usual completion still has its FD, so it needs no GC walk.
+            // Only a closed/replaced FD may leave the parked call as last root.
+            let retained = self.linux_files_at(slot).is_some_and(|(files, _)| {
+                files.get(descriptor).is_some_and(|file| {
+                    file.kind == LinuxFileKind::SocketUnix && file.resource == resource
+                })
+            });
+            if !retained {
+                self.readiness_changes |= READY_UNIX_COLLECT;
+            }
+        }
+        Some(resource)
     }
 }
 
@@ -140,6 +168,9 @@ impl PollFd {
 #[derive(Clone, Copy)]
 pub struct ReadinessWait {
     pub context: LinuxSyscallContext,
+    // Nonzero only for an authorized blocked UNIX I/O call. This is a strong
+    // description root, independent of later close/dup2/CLONE_FILES changes.
+    pub unix_io_resource: Word,
     // Snapshot the interest set once: another process can modify shared guest
     // memory while this process is blocked. Never retain the IPC scratch buffer.
     pub entries: [PollFd; LINUX_FD_MAX],

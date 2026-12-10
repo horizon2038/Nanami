@@ -159,6 +159,7 @@ pub(super) fn wait_set(
     };
     Ok(ReadinessWait {
         context,
+        unix_io_resource: 0,
         entries,
         count: 1,
         sources: 0,
@@ -383,10 +384,10 @@ pub(super) fn forget_closed(runtime: &mut Runtime, pid: Word, file: LinuxFile) {
     let referenced = runtime.managed.iter().any(|process| {
         process.pid != 0
             && (file.kind != LinuxFileKind::Terminal || process.terminal_id == terminal)
-            && process
-                .files
-                .iter()
-                .any(|other| super::eventfd::same_file(*other, file))
+            && (process.files.iter().any(|other| super::eventfd::same_file(*other, file))
+                || (file.kind == LinuxFileKind::SocketUnix && !process.exited
+                    && process.readiness_wait.as_ref()
+                        .is_some_and(|wait| wait.unix_io_resource == file.resource)))
     });
     if !referenced && !runtime.unix_sockets.references(file) {
         runtime.poll_objects.forget_file(file, terminal);

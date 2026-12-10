@@ -216,8 +216,8 @@ fn enter_handler(
     signal_frame::put(frame, signal_frame::MASK_OFFSET, mask as Word);
     frame[signal_frame::INFO_OFFSET..signal_frame::INFO_OFFSET + 128].copy_from_slice(&info.bytes);
     write_target_memory(runtime, pid, address, signal_frame::FRAME_BYTES)?;
+    runtime.cancel_signal_wait(pid);
     let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
-    process.cancel_signal_wait();
     let state = process.signals_mut();
     state.suspend_mask = None;
     state.wait_mask = None;
@@ -312,10 +312,7 @@ pub fn deliver(
         if context.number == SYS_RT_SIGTIMEDWAIT {
             if let Some(value) = super::signal_syscalls::consume_wait(runtime, pid, context.args[1])
             {
-                runtime
-                    .managed_process_mut(pid)
-                    .unwrap()
-                    .cancel_signal_wait();
+                runtime.cancel_signal_wait(pid);
                 configure_personality_syscall_reply(
                     registers,
                     context,
@@ -543,8 +540,8 @@ pub(super) fn timed_wait_expired(runtime: &mut Runtime, pid: Word, number: Word)
     if number != SYS_RT_SIGTIMEDWAIT {
         return 0;
     }
+    runtime.cancel_signal_wait(pid);
     if let Some(process) = runtime.managed_process_mut(pid) {
-        process.cancel_signal_wait();
         process.signals_mut().wait_mask = None;
     }
     -(EAGAIN as isize)

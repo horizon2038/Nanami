@@ -12,6 +12,7 @@ pub(super) fn read_poll_set(
     let select = matches!(context.number, SYS_SELECT | SYS_PSELECT6);
     let mut wait = ReadinessWait {
         context,
+        unix_io_resource: 0,
         entries: [PollFd::EMPTY; LINUX_FD_MAX],
         count: 0,
         sources: 0,

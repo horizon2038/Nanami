@@ -162,10 +162,7 @@ pub(super) fn sys_rt_sigtimedwait(
             process.sleep_deadline = deadline;
             process.sleep_context = context;
             if let Err(errno) = arm_clock_timer(runtime) {
-                runtime
-                    .managed_process_mut(pid)
-                    .unwrap()
-                    .cancel_signal_wait();
+                runtime.cancel_signal_wait(pid);
                 return Err(errno);
             }
         }

@@ -29,6 +29,9 @@ impl Runtime {
                 if self.syscall_scope.retire(pid) {
                     nanami_runtime::println!("[syscall.scope.abort] owner={} reason=retire", pid);
                 }
+                if self.clear_readiness_wait_at(i).is_some_and(|resource| resource != 0) {
+                    self.readiness_changes |= readiness::READY_UNIX_COLLECT;
+                }
                 self.release_signals(i);
                 let process = self.managed[i];
                 if !self
@@ -62,6 +65,7 @@ impl Runtime {
     }
 
     pub fn reset_process_runtime_for_exec(&mut self, pid: Word) -> bool {
+        self.clear_readiness_wait(pid);
         #[cfg(feature = "syscall-scope")]
         if self.managed_process(pid).is_some() && self.syscall_scope.retire(pid) {
             nanami_runtime::println!("[syscall.scope.abort] owner={} reason=exec", pid);
@@ -107,7 +111,6 @@ impl Runtime {
         process.sleep_waiting = false;
         process.sleep_deadline = 0;
         process.sleep_context = LinuxSyscallContext::EMPTY;
-        process.readiness_wait = None;
         process.mappings.clear();
         true
     }
@@ -223,6 +226,7 @@ impl Runtime {
     }
 
     pub fn mark_process_exited(&mut self, pid: Word, status: Word) {
+        self.clear_readiness_wait(pid);
         #[cfg(feature = "syscall-scope")]
         if self.syscall_scope.retire(pid) {
             nanami_runtime::println!("[syscall.scope.abort] owner={} reason=exit", pid);
@@ -237,7 +241,6 @@ impl Runtime {
         }
         if let Some(process) = self.managed_process_mut(pid) {
             process.exited = true;
-            process.readiness_wait = None;
             process.exit_status = status;
         }
     }

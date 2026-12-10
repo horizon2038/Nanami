@@ -478,6 +478,7 @@ pub(super) fn park(
     refresh_clock(runtime)?;
     let mut wait = ReadinessWait {
         context,
+        unix_io_resource: 0,
         entries,
         count: 1,
         sources: READY_PTY,

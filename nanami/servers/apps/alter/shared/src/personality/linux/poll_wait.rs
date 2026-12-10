@@ -104,6 +104,22 @@ fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
     selected: Option<Word>,
 ) -> Result<(Word, Option<Word>), i32> {
+    if wait.unix_io_resource != 0 {
+        // A blocked syscall owns its description, not the current FD slot.
+        // Keep the cheap readiness test before any guest-memory marshaling.
+        let file = super::unix::file(wait.unix_io_resource, 0);
+        let ready = super::unix::readiness(runtime, file.resource)?;
+        wait.entries[0].revents = ready & (wait.entries[0].events | super::LINUX_POLLERR
+            | super::LINUX_POLLHUP | super::LINUX_POLLNVAL);
+        if wait.entries[0].revents == 0 {
+            return Ok((0, None));
+        }
+        return match super::unix::retry_file(runtime, pid, wait.context, file) {
+            Some(Err(EAGAIN)) => Ok((0, None)),
+            Some(result) => result.map(|value| (1, Some(value))),
+            None => Err(super::EBADF),
+        };
+    }
     if super::epoll::is_wait(wait.context.number) {
         if let Some(file) = runtime.linux_file(pid, wait.context.args[0])
             .filter(|file| file.kind == super::LinuxFileKind::Epoll)
@@ -190,6 +206,12 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     let relevant = wait.sources & sources;
     if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0
         || wait.count > Word::BITS as usize { return None; }
+    if wait.unix_io_resource != 0 {
+        return if targets.matches(relevant, wait.unix_io_resource,
+            wait.entries[0].events & (super::LINUX_POLLIN | super::LINUX_POLLRDNORM) != 0,
+            wait.entries[0].events & (super::LINUX_POLLOUT | super::LINUX_POLLWRNORM) != 0)
+        { None } else { Some(0) };
+    }
     let (files, generation) = runtime.linux_files_at(index)?;
     let descriptions_unchanged = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0")
         && wait.files_generation != 0
@@ -292,6 +314,11 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         let result = scan_wait(runtime, pid, &mut wait, selected).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
+            if wait.unix_io_resource != 0 {
+                // The current FD may now belong to a completely different
+                // provider. Only the held description can complete this call.
+                return Ok(completion);
+            }
             if let Some(result) = super::pty::retry(runtime, pid, wait.context) {
                 return match result {
                     Err(EAGAIN) => Ok(None),
@@ -363,8 +390,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             Ok(Some(value)) => value as isize,
             Err(errno) => -(errno as isize),
         };
-        runtime.managed[index].readiness_wait = None;
-        runtime.readiness_waiters.remove(index);
+        runtime.clear_readiness_wait_at(index);
         restore_signal_mask(runtime, pid);
         // Ordinary indefinite poll/epoll completion removes no deadline.
         // I/O retries retain their conservative path because completion can
@@ -390,7 +416,12 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
     // Each successful I/O removes one waiter; bound passes by the task count
     // as a safeguard against a provider reporting changes without progress.
     for _ in 0..=runtime.managed.len() {
-        let sources = ::core::mem::take(&mut runtime.readiness_changes);
+        let mut sources = ::core::mem::take(&mut runtime.readiness_changes);
+        if sources & READY_UNIX_COLLECT != 0 {
+            sources &= !READY_UNIX_COLLECT;
+            super::unix::collect(runtime);
+            sources |= ::core::mem::take(&mut runtime.readiness_changes);
+        }
         if sources == 0 {
             break;
         }

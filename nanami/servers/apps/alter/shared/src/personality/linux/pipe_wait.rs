@@ -44,6 +44,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     };
     runtime.park_readiness_wait(pid, ReadinessWait {
         context,
+        unix_io_resource: 0,
         entries,
         count: 1,
         sources: super::readiness::file_sources(file, events),

@@ -40,7 +40,7 @@ impl ManagedProcess {
         self.readiness_wait.as_ref().map(|wait| wait.context)
     }
 
-    pub fn cancel_signal_wait(&mut self) {
+    fn cancel_signal_wait(&mut self) {
         self.signal_waiting = false;
         self.terminal_read_waiting = false;
         self.network_waiting = false;
@@ -52,6 +52,13 @@ impl ManagedProcess {
 }
 
 impl Runtime {
+    pub fn cancel_signal_wait(&mut self, pid: Word) {
+        self.clear_readiness_wait(pid);
+        if let Some(process) = self.managed_process_mut(pid) {
+            process.cancel_signal_wait();
+        }
+    }
+
     pub fn is_signal_stopped(&self, pid: Word) -> bool {
         self.managed_process(pid)
             .is_some_and(ManagedProcess::signal_stopped)

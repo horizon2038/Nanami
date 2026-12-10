@@ -1,5 +1,6 @@
 //! Feature-gated observer control; ledgers live for the event-loop lifetime.
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use super::syscall_scope::{Error, Ledger, Mode, Sample, Summary, Total, SYSCALLS};
 use super::scope_gaps::{Endpoint, GapKind, Gaps};
 
@@ -38,11 +39,21 @@ pub(crate) enum MmapPhase {
     FileStat, FileRemap, FileReserve, FileSource, FileSnapshot, FileCopy,
     FileStream, HardwareProtect, FileBookkeeping, AnonymousConstruct,
     AnonymousReserve, SourceFill, SourceFinish, ViewMaintenance,
+    MemfdReserve, MemfdMetadata, SharedConstruct, MemfdPrivate,
 }
-pub(crate) const MMAP_PHASE_NAMES: [&str; 14] = [
+pub(crate) const MMAP_PHASE_NAMES: [&str; 18] = [
     "file-stat", "file-remap", "file-reserve", "file-source", "file-snapshot", "file-copy",
     "file-stream", "hardware-protect", "file-bookkeeping", "anonymous-construct",
     "anonymous-reserve", "source-fill", "source-finish", "view-maintenance",
+    "memfd-reserve", "memfd-metadata", "shared-construct", "memfd-private",
+];
+
+/// Inner shared-RAM construction leaves. Independent of the enclosing mmap
+/// ledger, so their totals must never be added to SharedConstruct again.
+#[derive(Clone, Copy)]
+pub(crate) enum SharedPhase { SinglePage, BackingPages, AliasPages, PublishRights }
+pub(crate) const SHARED_PHASE_NAMES: [&str; 4] = [
+    "single-page", "backing-pages", "alias-pages", "publish-rights",
 ];
 
 /// Independent, nonoverlapping open/read and DRM transfer leaves. Read bodies
@@ -99,6 +110,10 @@ pub(crate) struct Controller {
     clock: u64,
     gaps: Gaps,
     graphics: GraphicsTotals,
+    // Shared constructors borrow Runtime immutably while peers are stopped.
+    // Only this diagnostic ledger needs interior mutability; no runtime state
+    // or timing authority is made mutable through the shared borrow.
+    shared: RefCell<Vec<Ledger>>,
 }
 
 pub(crate) const REPORT_MAGIC: u64 = 0x0031_5043_534e_414e;
@@ -114,13 +129,13 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 
 impl Controller {
     pub(crate) const fn new() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY }
+        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()) }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY }
+        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()) }
     }
 
     pub(crate) fn command(
@@ -138,6 +153,11 @@ impl Controller {
                 self.ledger.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
                 for _ in 0..4 { self.ledger.push(Ledger::new()); }
             }
+            let shared = self.shared.get_mut();
+            if shared.is_empty() {
+                shared.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+                shared.push(Ledger::new());
+            }
             let now = clock().ok_or(Error::MissingClock)?;
             let epoch = self.ledger[0].start(owner, mode, now)?;
             for index in 1..self.ledger.len() {
@@ -145,6 +165,10 @@ impl Controller {
                     for ledger in &mut self.ledger[..index] { let _ = ledger.cancel(owner); }
                     return Err(error);
                 }
+            }
+            if let Err(error) = self.shared.get_mut()[0].start(owner, mode, now) {
+                for ledger in &mut self.ledger { let _ = ledger.cancel(owner); }
+                return Err(error);
             }
             self.completed = None;
             self.gaps = Gaps::new();
@@ -158,6 +182,8 @@ impl Controller {
                 let other = ledger.stop(owner, now)?;
                 summary.valid &= other.valid && other.epoch == summary.epoch;
             }
+            let shared = self.shared.get_mut()[0].stop(owner, now)?;
+            summary.valid &= shared.valid && shared.epoch == summary.epoch;
             summary.valid &= self.gaps.valid;
             summary.valid &= !self.graphics.overflow;
             self.completed = Some((owner, summary));
@@ -241,6 +267,27 @@ impl Controller {
         Some(&self.ledger.get(2)?.totals()[..MMAP_PHASE_NAMES.len()])
     }
 
+    pub(crate) fn shared_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
+        let ledgers = self.shared.borrow();
+        let ledger = ledgers.first()?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.sample(now)
+    }
+
+    pub(crate) fn record_shared(&self, sample: Option<Sample>, phase: SharedPhase,
+        clock: impl FnOnce() -> Option<u64>) -> Result<(), Error>
+    {
+        let Some(sample) = sample else { return Ok(()); };
+        let mut ledgers = self.shared.borrow_mut();
+        let ledger = ledgers.first_mut().ok_or(Error::StaleSample)?;
+        let now = if ledger.needs_clock() { clock() } else { None };
+        ledger.record(sample, phase as usize, now)
+    }
+
+    pub(crate) fn shared_totals(&self) -> Option<[Total; 4]> {
+        self.shared.borrow().first()?.totals()[..SHARED_PHASE_NAMES.len()].try_into().ok()
+    }
+
     pub(crate) fn io_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledger = self.ledger.get(3)?;
         let now = if ledger.needs_clock() { clock() } else { None };
@@ -301,6 +348,7 @@ impl Controller {
         let cancelled = self.ledger.first_mut().is_some_and(|ledger| ledger.cancel(owner).is_ok());
         if cancelled {
             for ledger in &mut self.ledger[1..] { let _ = ledger.cancel(owner); }
+            if let Some(ledger) = self.shared.get_mut().first_mut() { let _ = ledger.cancel(owner); }
         }
         cancelled
     }

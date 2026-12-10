@@ -22,6 +22,7 @@ MMAP_PHASES = (
     'file-stat', 'file-remap', 'file-reserve', 'file-source', 'file-snapshot', 'file-copy',
     'file-stream', 'hardware-protect', 'file-bookkeeping', 'anonymous-construct',
     'anonymous-reserve', 'source-fill', 'source-finish', 'view-maintenance',
+    'memfd-reserve', 'memfd-metadata', 'shared-construct', 'memfd-private',
 )
 IO_PHASES = (
     'open-path', 'open-resolve', 'open-install', 'open-virtual', 'open-provider',
@@ -29,6 +30,32 @@ IO_PHASES = (
     'read-terminal', 'read-resource',
     'drm-clips', 'drm-surface', 'drm-copy', 'drm-publish',
 )
+SHARED_PHASES = ('single-page', 'backing-pages', 'alias-pages', 'publish-rights')
+
+
+def decode_shared_phases(serial, epoch, span, mmap):
+    if 'alter.scope-shared' not in serial:
+        return None
+    rows = re.findall(
+        r'\[\s*alter.scope-shared\] epoch=(\d+) phase=([a-z-]+) calls=(\d+) ns=(\d+)', serial)
+    if len(rows) != serial.count('alter.scope-shared'):
+        raise ValueError('malformed or interrupted shared phase')
+    phases = {}
+    for row_epoch, name, calls, ns in rows:
+        if row_epoch != str(epoch) or name not in SHARED_PHASES or name in phases:
+            raise ValueError('stale, duplicate or unknown shared phase')
+        calls, ns = int(calls), int(ns)
+        if (calls == 0 and ns != 0) or ns > span:
+            raise ValueError('impossible shared phase total')
+        phases[name] = {'calls': calls, 'elapsed_ns': ns}
+    total = sum(row['elapsed_ns'] for row in phases.values())
+    if (set(phases) != set(SHARED_PHASES) or mmap is None
+            or total > mmap['phases']['shared-construct']['elapsed_ns']):
+        raise ValueError('missing, overlapping or unenclosed shared phases')
+    return {'measured_leaf_ns': total, 'phases': phases,
+            'limits': 'Inner shared-RAM constructor breakdown, not added to mmap or dispatch. '
+                'Fresh monotonic timer RPCs add observer overhead. Remainder includes peer '
+                'quiescence, view invalidation, control flow and observer boundaries; not CPU time.'}
 
 
 def decode_io_phases(serial, epoch, span):
@@ -77,7 +104,7 @@ def decode_mmap_phases(serial, epoch, span):
     return {'measured_leaf_ns': total, 'phases': phases,
             'limits': 'Independent nested breakdown, not added to dispatch/event elapsed. '
                 'Includes continuation work and VM helpers used by other syscalls. Recursive '
-                'shared/device outer maps and unhooked work remain unclassified; not CPU time.'}
+                'device outer maps and unhooked work remain unclassified; not CPU time.'}
 
 
 def decode_graphics(serial, epoch):
@@ -197,6 +224,7 @@ def decode(packet, serial):
     }
     if sum(exclusive.values()) != span:
         raise ValueError('exclusive intervals do not reconstruct the scope')
+    mmap_phases = decode_mmap_phases(serial, epoch, span)
     return {
         'epoch': epoch, 'scope_span_ns': span, 'dispatch_elapsed_ns': dispatch,
         'not_in_dispatch_ns': span - dispatch, 'events_inclusive': events,
@@ -205,7 +233,8 @@ def decode(packet, serial):
             for kind, ns in exclusive.items()], key=lambda row: row['elapsed_ns'], reverse=True),
         'syscalls': syscalls, 'is_cpu_accounting': False,
         'gap_distributions': decode_gaps(serial, epoch, events),
-        'mmap_phases': decode_mmap_phases(serial, epoch, span),
+        'mmap_phases': mmap_phases,
+        'shared_phases': decode_shared_phases(serial, epoch, span, mmap_phases),
         'io_phases': decode_io_phases(serial, epoch, span),
         'graphics': decode_graphics(serial, epoch),
         'limitations': 'Diagnostic elapsed intervals for all clients of one Alter; not exclusive CPU '

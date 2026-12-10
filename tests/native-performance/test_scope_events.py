@@ -17,6 +17,26 @@ def fixture():
 
 
 class EventScopeTest(unittest.TestCase):
+    def test_shared_inner_phases_are_complete_and_enclosed_without_double_counting(self):
+        packet, serial = fixture()
+        for name in scope_events.MMAP_PHASES:
+            ns = 8 if name == 'shared-construct' else 0
+            serial += f'[alter.scope-mmap] epoch=7 phase={name} calls=1 ns={ns}\n'
+        for name in scope_events.SHARED_PHASES:
+            serial += f'[alter.scope-shared] epoch=7 phase={name} calls=1 ns=1\n'
+        result = scope_events.decode(packet, serial)
+        self.assertEqual(result['shared_phases']['measured_leaf_ns'], 4)
+        self.assertEqual(sum(row['elapsed_ns'] for row in result['exclusive_intervals']), 100)
+        for wrong in [serial.replace('phase=backing-pages', 'phase=unknown'),
+                      serial.replace('epoch=7 phase=backing-pages', 'epoch=8 phase=backing-pages'),
+                      serial[:serial.rfind('[alter.scope-shared]')],
+                      serial + serial[serial.rfind('[alter.scope-shared]'):],
+                      serial.replace('phase=backing-pages calls=1 ns=1', 'phase=backing-pages calls=0 ns=1'),
+                      serial.replace('phase=backing-pages calls=1 ns=1', 'phase=backing-pages calls=1 ns=6'),
+                      serial + '[alter.scope-shared] interrupted\n']:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet, wrong)
+
     def test_graphics_quantities_do_not_turn_bytes_into_elapsed_time(self):
         packet, serial = fixture()
         row = ('[alter.scope-graphics] epoch=7 regions=2 full=1 pixels=3073 '

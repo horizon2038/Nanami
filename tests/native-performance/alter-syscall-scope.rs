@@ -8,7 +8,7 @@ use scope as syscall_scope;
 mod scope_gaps;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
 mod controller;
-use controller::{Command, Controller, EventKind, MmapPhase, IoPhase};
+use controller::{Command, Controller, EventKind, MmapPhase, IoPhase, SharedPhase};
 #[path = "../negoto/guest/src/scope_packet.rs"]
 mod scope_packet;
 
@@ -87,6 +87,19 @@ fn drm_leaves_are_nonoverlapping_and_never_added_to_the_enclosing_ioctl() {
 
 #[cfg(feature = "syscall-scope")]
 mod common {
+    pub mod scope_mmap {
+        pub(crate) use crate::controller::MmapPhase;
+        pub(crate) fn sample(runtime: &mut super::scope_io::Runtime) -> Option<crate::scope::Sample> {
+            runtime.tick += 1;
+            runtime.observer.mmap_sample(|| Some(runtime.tick))
+        }
+        pub(crate) fn record(runtime: &mut super::scope_io::Runtime,
+            sample: Option<crate::scope::Sample>, phase: MmapPhase)
+        {
+            runtime.tick += 2;
+            runtime.observer.record_mmap(sample, phase, || Some(runtime.tick)).unwrap();
+        }
+    }
     pub mod scope_io {
         pub(crate) use crate::controller::IoPhase;
         pub(crate) struct Runtime { pub observer: crate::Controller, pub tick: u64 }
@@ -99,6 +112,106 @@ mod common {
             runtime.observer.record_io(sample, phase, || Some(runtime.tick)).unwrap();
         }
     }
+}
+
+#[cfg(feature = "syscall-scope")]
+mod diagnostic_memfd_phase {
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/mmap_scope_macros.rs");
+    #[test]
+    fn selected_memfd_phase_keeps_failed_construction_cleanup_outside_the_leaf() {
+        use crate::common::{scope_io::Runtime, scope_mmap::MmapPhase};
+        let mut runtime = Runtime { observer: crate::Controller::monotonic(), tick: 0 };
+        runtime.observer.command(42, b"nscope.time", || Some(0)).unwrap();
+        let runtime = &mut runtime;
+        let mut selections = 0;
+        let mut work = 0;
+        let mut cleanups = 0;
+        for shared in [true, false] {
+            let result = mmap_stage!(runtime, @phase {
+                selections += 1;
+                if shared { MmapPhase::SharedConstruct } else { MmapPhase::MemfdPrivate }
+            }, (|| {
+                work += 1;
+                if shared { return Err(17); }
+                Ok(23)
+            })());
+            if result.is_err() { cleanups += 1; }
+            assert_eq!(result, if shared { Err(17) } else { Ok(23) });
+        }
+        assert_eq!((selections, work, cleanups), (2, 2, 1));
+        for phase in [MmapPhase::SharedConstruct, MmapPhase::MemfdPrivate] {
+            assert_eq!(runtime.observer.mmap_totals().unwrap()[phase as usize], crate::Total { calls: 1, ticks: 2 });
+        }
+    }
+}
+
+#[cfg(not(feature = "syscall-scope"))]
+mod ordinary_memfd_phase {
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/mmap_scope_macros.rs");
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/shared_scope_macros.rs");
+    #[test]
+    fn uninstrumented_memfd_phase_runs_only_the_original_expression_and_cleanup() {
+        let runtime = ();
+        let mut calls = 0;
+        let result = mmap_stage!(runtime, @phase no_probe_in_a_normal_build(), (|| {
+            calls += 1;
+            Err::<(), _>(17)
+        })());
+        let cleanup = result.is_err();
+        assert_eq!((result, calls, cleanup), (Err(17), 1, true));
+        let result = shared_stage!(runtime, BackingPages, { calls += 1; Err::<(), _>(19) });
+        assert_eq!((result, calls), (Err(19), 2));
+        let _ = runtime;
+    }
+}
+
+#[test]
+fn shared_inner_leaves_preserve_the_outer_constructor_and_busy_scope() {
+    let mut observer = Controller::monotonic();
+    observer.command(42, b"nscope.time", || Some(10)).unwrap();
+    let outer = observer.mmap_sample(|| Some(11));
+    for (index, phase) in [SharedPhase::BackingPages, SharedPhase::AliasPages, SharedPhase::PublishRights]
+        .into_iter().enumerate()
+    {
+        let before = 12 + index as u64 * 3;
+        let sample = observer.shared_sample(|| Some(before));
+        observer.record_shared(sample, phase, || Some(before + 2)).unwrap();
+    }
+    assert_eq!(observer.command(43, b"nscope.time", || Some(22)), Err(Error::Busy));
+    assert_eq!(observer.command(43, b"nscope.stop", || Some(22)), Err(Error::NotOwner));
+    observer.record_mmap(outer, MmapPhase::SharedConstruct, || Some(24)).unwrap();
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(25)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(summary.valid);
+    assert_eq!(observer.shared_totals().unwrap().iter().map(|row| row.ticks).sum::<u64>(), 6);
+    assert_eq!(observer.mmap_totals().unwrap()[MmapPhase::SharedConstruct as usize].ticks, 13);
+    assert_eq!(controller::SHARED_PHASE_NAMES.len(), SharedPhase::PublishRights as usize + 1);
+}
+
+#[test]
+fn shared_leaves_are_clock_lazy_and_reject_stale_or_overlapping_samples() {
+    let mut observer = Controller::monotonic();
+    assert!(observer.shared_sample(|| panic!("inactive clock")).is_none());
+    observer.record_shared(None, SharedPhase::SinglePage, || panic!("unarmed clock")).unwrap();
+    observer.command(42, b"nscope.count", || Some(10)).unwrap();
+    let stale = observer.shared_sample(|| panic!("count start clock"));
+    observer.record_shared(stale, SharedPhase::SinglePage, || panic!("count end clock")).unwrap();
+    assert_eq!(observer.shared_totals().unwrap()[0], Total { calls: 1, ticks: 0 });
+    assert!(!observer.retire(43));
+    assert!(observer.retire(42));
+    assert!(observer.shared_sample(|| panic!("retired clock")).is_none());
+    observer.command(42, b"nscope.time", || Some(100)).unwrap();
+    assert_eq!(observer.record_shared(stale, SharedPhase::SinglePage, || Some(101)), Err(Error::StaleSample));
+    let outer = observer.shared_sample(|| Some(102));
+    let inner = observer.shared_sample(|| Some(103));
+    observer.record_shared(inner, SharedPhase::AliasPages, || Some(105)).unwrap();
+    assert_eq!(observer.record_shared(outer, SharedPhase::BackingPages, || Some(106)), Err(Error::Overlap));
+    assert_eq!(observer.shared_totals().unwrap()[SharedPhase::BackingPages as usize], Total::default());
+    let Command::Stopped(summary) = observer.command(42, b"nscope.stop", || Some(110)).unwrap() else {
+        panic!("expected stopped scope");
+    };
+    assert!(!summary.valid);
 }
 
 #[cfg(feature = "syscall-scope")]
@@ -227,7 +340,7 @@ fn mmap_leaf_phases_do_not_double_count_their_enclosing_dispatch_and_event() {
     assert_eq!(observer.mmap_totals().unwrap().iter().map(|row| row.ticks).sum::<u64>(), 14);
     assert_eq!(observer.totals().unwrap()[9].ticks, 18);
     assert_eq!(observer.event_totals().unwrap()[EventKind::SyscallFault as usize].ticks, 22);
-    assert_eq!(controller::MMAP_PHASE_NAMES.len(), MmapPhase::ViewMaintenance as usize + 1);
+    assert_eq!(controller::MMAP_PHASE_NAMES.len(), MmapPhase::MemfdPrivate as usize + 1);
 }
 
 #[test]

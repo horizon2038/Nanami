@@ -1,4 +1,6 @@
 //! Reclaimable RAM files and real shared page aliases. No guest-data snapshots.
+include!("mmap_scope_macros.rs");
+include!("shared_scope_macros.rs");
 use super::*;
 use crate::state::poll_objects::{FilePageState, MemoryFile, MemoryMapping, Object};
 use alloc::vec::Vec;
@@ -336,7 +338,7 @@ fn alias_anonymous_range(
     if bytes == LINUX_PAGE_SIZE {
         // There is no transaction to amortize. Keep the original one-page
         // protection/cleanup path without an additional peer barrier.
-        return alias_page(runtime, id, mapping, 0);
+        return shared_stage!(runtime, SinglePage, alias_page(runtime, id, mapping, 0));
     }
     let batch = share_pages_supported(runtime)?;
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
@@ -347,19 +349,23 @@ fn alias_anonymous_range(
             let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
             while offset < bytes {
                 let count = if batch { ((bytes - offset) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
-                for (index, source) in sources[..count].iter_mut().enumerate() {
-                    *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE + index)?;
-                }
+                shared_stage!(runtime, BackingPages, (|| {
+                    for (index, source) in sources[..count].iter_mut().enumerate() {
+                        *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE + index)?;
+                    }
+                    Ok::<(), i32>(())
+                })())?;
                 // Include every potentially installed target after a lost or
                 // malformed batch reply. The untouched suffix is still an
                 // empty fresh reservation, safe for existing sparse rollback.
                 attempted = offset + count * LINUX_PAGE_SIZE;
-                share_page_batch(mapping.pid, &sources[..count], mapping.base + offset, batch)?;
+                shared_stage!(runtime, AliasPages,
+                    share_page_batch(mapping.pid, &sources[..count], mapping.base + offset, batch))?;
                 offset += count * LINUX_PAGE_SIZE;
             }
-            nanami_runtime::request_process_mapping_protect(
+            shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
                 mapping.pid, mapping.base, bytes, mapping.prot,
-            ).map_err(map_request_error)?;
+            ).map_err(map_request_error))?;
             Ok(())
         })();
         if result.is_err() {
@@ -523,10 +529,8 @@ pub(super) fn map(
     {
         return Err(EPERM);
     }
-    object_mut(runtime, file.resource)?
-        .maps
-        .try_reserve(1)
-        .map_err(|_| ENOMEM)?;
+    mmap_stage!(runtime, MemfdMetadata, object_mut(runtime, file.resource)?
+        .maps.try_reserve(1).map_err(|_| ENOMEM))?;
     let bytes = bytes.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
     let base = if flags & LINUX_MAP_FIXED != 0 {
         sys_mmap(
@@ -540,7 +544,7 @@ pub(super) fn map(
             0,
         )?
     } else {
-        reserve_none_mapping(runtime, pid, bytes, false)?.0
+        mmap_stage!(runtime, MemfdReserve, reserve_none_mapping(runtime, pid, bytes, false))?.0
     };
     // A fixed memfd reservation was made through anonymous mmap, but remains
     // file/shared backing. Never admit it to anonymous MADV_DONTNEED.
@@ -548,7 +552,7 @@ pub(super) fn map(
         || !runtime.add_mapping(pid, base, bytes, LINUX_PROT_NONE)) {
         return Err(ENOMEM);
     }
-    if !runtime.protect_mapping(pid, base, bytes, prot) {
+    if !mmap_stage!(runtime, MemfdMetadata, runtime.protect_mapping(pid, base, bytes, prot)) {
         let _ = sys_munmap(runtime, pid, base, bytes);
         return Err(ENOMEM);
     }
@@ -573,7 +577,11 @@ pub(super) fn map(
         object(runtime, file.resource)?.size.saturating_sub(offset),
         LINUX_PAGE_SIZE,
     ));
-    let result = (|| {
+    let result = mmap_stage!(runtime, @phase if shared {
+        crate::common::scope_mmap::MmapPhase::SharedConstruct
+    } else {
+        crate::common::scope_mmap::MmapPhase::MemfdPrivate
+    }, (|| {
         if shared {
             return alias_anonymous_range(runtime, file.resource, mapping, valid);
         }
@@ -617,7 +625,7 @@ pub(super) fn map(
             .map_err(map_request_error)?;
         }
         Ok::<(), i32>(())
-    })();
+    })());
     if let Err(errno) = result {
         let _ = sys_munmap(runtime, pid, base, bytes);
         return Err(errno);

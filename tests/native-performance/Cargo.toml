@@ -183,6 +183,10 @@ name = "runtime-memory-fresh"
 path = "runtime-memory-fresh.rs"
 
 [[test]]
+name = "runtime-anonymous-fault"
+path = "runtime-anonymous-fault.rs"
+
+[[test]]
 name = "ext2-file-versions"
 path = "ext2-file-versions.rs"
 

@@ -348,6 +348,9 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<usize, CapabilityError> {
+        if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_POPULATE {
+            return self.handle_anonymous_private_fault(request);
+        }
         use nanami_uapi::os::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE_WRITE_DETACH_DEFERRED, OS_PRIVATE_WRITE_DETACH_POPULATE};
         let pid = request.arg0;
         let target = self
@@ -444,6 +447,44 @@ impl Alpha {
             crate::force_info!("[anon.zero-write] pid={} requested={:#x} repaired={} absent-before={}",
                 pid, request.arg1, repaired, absent);
         }
+        Ok(1)
+    }
+
+    /// Fuse the existing ordered operations, not their memory semantics. The
+    /// native supervisor holds its ordinary acknowledged VM barrier throughout.
+    /// In particular do not PROTECT first: deferred fork COW would then need an
+    /// extra guest protection fault before its first store could complete.
+    fn handle_anonymous_private_fault(&mut self, request: OsRequestEvent)
+        -> Result<usize, CapabilityError>
+    {
+        use nanami_uapi::os::{OS_PRIVATE_WRITE_ANONYMOUS_MAGIC,
+            OS_PRIVATE_WRITE_DETACH_POPULATE, OS_REQUEST_PROCESS_MAPPING_PROTECT};
+        if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
+            self.processes.authorize_memory_inspection(request.identifier, request.identifier, false)?;
+            let caller = self.processes.find_entry_by_pid(request.identifier)
+                .ok_or(CapabilityError::PermissionDenied)?;
+            if caller.capabilities_sealed || caller.exited || caller.resource_quarantined {
+                return Err(CapabilityError::PermissionDenied);
+            }
+            return Ok(OS_PRIVATE_WRITE_ANONYMOUS_MAGIC);
+        }
+        if request.arg0 == 0 || request.arg1 == 0 || request.arg1 & (PAGE_SIZE - 1) != 0
+            || request.arg2 != PAGE_SIZE || request.arg1.checked_add(PAGE_SIZE).is_none()
+        {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        self.processes.authorize_memory_inspection(request.identifier, request.arg0, true)?;
+        let detached = self.handle_process_private_write(OsRequestEvent {
+            identifier: request.identifier, code: request.code, arg0: request.arg0,
+            arg1: request.arg1, arg2: PAGE_SIZE, arg3: OS_PRIVATE_WRITE_DETACH_POPULATE,
+        })?;
+        if detached != 0 {
+            return Ok(1);
+        }
+        self.handle_mapping_protect_request(OsRequestEvent {
+            identifier: request.identifier, code: OS_REQUEST_PROCESS_MAPPING_PROTECT,
+            arg0: request.arg0, arg1: request.arg1, arg2: PAGE_SIZE, arg3: 3,
+        })?;
         Ok(1)
     }
 

@@ -2093,6 +2093,105 @@ fn protecting_an_absent_writable_fork_page_preserves_cow_before_the_present_writ
     assert_eq!(a.processes.physical_reference_count(parent), 1);
 }
 
+fn fused_fault(pid: usize, page: usize) -> OsRequestEvent {
+    OsRequestEvent { identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        arg0: pid, arg1: page, arg2: PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_POPULATE }
+}
+
+#[test]
+fn fused_anonymous_fault_initializes_one_rw_page_without_touching_its_neighbors() {
+    let mut a = fresh_range_fixture();
+    assert_eq!(a.handle_process_private_write(fused_fault(2, 0x400000)), Ok(1));
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, PAGE_SIZE), vec![0; PAGE_SIZE]);
+    let vm = a.processes.vm_space(2).unwrap();
+    assert_eq!(vm.hardware_permissions(0x400000), 3);
+    assert!(vm.find_frame(0x3ff000).is_none());
+    assert!(vm.find_frame(0x401000).is_none());
+}
+
+#[test]
+fn fused_anonymous_fault_detaches_deferred_cow_in_one_request_preserving_parent_bytes() {
+    let (mut a, original) = readonly_private_pair(128, 3);
+    a.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    let va = 0x400000 + 20 * PAGE_SIZE;
+    assert!(a.processes.vm_space(1).unwrap().mapping_deferred(va));
+    assert_eq!(a.handle_process_private_write(fused_fault(1, va)), Ok(1));
+    assert_eq!(a.processes.vm_space(1).unwrap().hardware_permissions(va), 3);
+    assert!(!a.processes.vm_space(1).unwrap().mapping_deferred(va));
+    let parent = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+    let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+    assert_ne!(parent.base_page, child.base_page);
+    assert_eq!(transfer_bytes(&a, 1, 0x400000, 128 * PAGE_SIZE), original);
+    a.memory.pages.get_mut(&child.base_page).unwrap()[0] = 0xa7;
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, 128 * PAGE_SIZE), original);
+    assert_eq!(a.processes.physical_reference_count(parent), 1);
+}
+
+#[test]
+fn fused_fault_support_is_pure_and_rejects_non_native_or_dead_callers() {
+    for kind in 0..5 {
+        let mut a = fresh_range_fixture();
+        let mut query = fused_fault(0, 0);
+        query.arg2 = 0;
+        match kind {
+            1 => query.identifier = 99,
+            2 => { a.processes.seal_capabilities(3).unwrap(); }
+            3 => { a.processes.mark_exited(3, 0, 11).unwrap(); }
+            4 => { a.processes.quarantine_resources(3).unwrap(); }
+            _ => {}
+        }
+        let result = a.handle_process_private_write(query);
+        if kind == 0 {
+            assert_eq!(result, Ok(nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_MAGIC));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(a.initialization_maps, 0);
+        assert!(a.memory.pages.is_empty());
+    }
+}
+
+#[test]
+fn fused_fault_rejects_invalid_ranges_and_authority_before_any_publication() {
+    for kind in 0..10 {
+        let mut a = fresh_range_fixture();
+        let mut request = fused_fault(2, 0x400000);
+        match kind {
+            0 => request.arg1 += 1,
+            1 => request.arg1 = 0,
+            2 => request.arg2 *= 2,
+            3 => request.arg1 = Word::MAX & !(PAGE_SIZE - 1),
+            4 => request.identifier = 2,
+            5 => request.identifier = 99,
+            6 => { a.processes.mark_exited(2, 0, 11).unwrap(); }
+            7 => { a.processes.quarantine_resources(2).unwrap(); }
+            8 => { a.processes.mark_exited(3, 0, 11).unwrap(); }
+            _ => { a.processes.seal_capabilities(3).unwrap(); }
+        }
+        assert!(a.handle_process_private_write(request).is_err());
+        assert_eq!(a.initialization_maps, 0);
+        assert!(a.memory.published.is_empty());
+    }
+}
+
+#[test]
+fn fused_fault_preserves_constructor_failure_and_does_not_report_completion() {
+    for stage in 0..4 {
+        let mut a = fresh_range_fixture();
+        match stage {
+            0 => a.memory.fail_allocate = Some(a.memory.next),
+            1 => a.fail_initialization_map = Some(a.memory.next + 1),
+            _ => {
+                a.memory.fail_map = Some(0);
+                a.memory.fail_after_map = stage == 3;
+            }
+        }
+        assert!(a.handle_process_private_write(fused_fault(2, 0x400000)).is_err());
+    }
+}
+
 #[test]
 fn private_fork_registers_one_alias_batch_with_independently_releasable_pages() {
     for pages in [1, 31, 32, 129, 512] {

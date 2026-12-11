@@ -16,6 +16,8 @@ mod share_pages;
 pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
 mod release_pages;
 mod memory_fresh;
+mod anonymous_fault;
+pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};
 pub use memory_fresh::{request_process_memory_fresh_range, request_process_memory_fresh_supported};
 pub use release_pages::{request_process_mapping_release_pages,
     request_process_mapping_release_pages_supported};

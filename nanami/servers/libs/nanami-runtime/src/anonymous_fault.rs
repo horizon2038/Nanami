@@ -1,0 +1,35 @@
+//! Optional fused userland fault repair; no Kernel ABI extension.
+use super::{call_os_port, RequestError, Word, OS_REQUEST_PROCESS_PRIVATE_WRITE,
+    OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC, OS_RESPONSE_OK};
+
+/// Discover support before any mutating request. Cache only for the current
+/// native supervisor/Alpha lifetime. A malformed success proves no support.
+pub fn request_process_anonymous_fault_supported() -> Result<bool, RequestError> {
+    let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        0, 0, 0, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Ok(false);
+    }
+    if magic != OS_PRIVATE_WRITE_ANONYMOUS_MAGIC || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(true)
+}
+
+/// Requires a sealed supervised task, an admitted anonymous RW missing write
+/// fault, quiescent VM users and invalidated views across the entire possible
+/// DETACH_POPULATE window. A failed reply must not trigger a fallback mutation.
+pub fn request_process_anonymous_fault(pid: Word, page: Word) -> Result<(), RequestError> {
+    if pid == 0 || page == 0 || page & 4095 != 0 || page.checked_add(4096).is_none() {
+        return Err(RequestError::InvalidArgument);
+    }
+    let (status, completed, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        pid, page, 4096, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if completed != 1 || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(())
+}

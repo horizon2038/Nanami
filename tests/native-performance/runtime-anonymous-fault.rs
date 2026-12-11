@@ -1,0 +1,56 @@
+//! Production client, with only its synchronous OS-port transport modeled.
+use std::cell::RefCell;
+pub use nanami_uapi::{os::*, RequestError, Word};
+type Call = (Word, Word, Word, Word, Word, Word);
+type Reply = Result<(Word, Word, Word), RequestError>;
+thread_local! {
+    static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    static REPLY: RefCell<Reply> = const { RefCell::new(Ok((OS_RESPONSE_OK, 1, 0))) };
+}
+fn call_os_port(code: Word, a: Word, b: Word, c: Word, d: Word, words: Word) -> Reply {
+    CALLS.with_borrow_mut(|calls| calls.push((code, a, b, c, d, words)));
+    REPLY.with_borrow(Clone::clone)
+}
+#[path = "../../nanami/servers/libs/nanami-runtime/src/anonymous_fault.rs"]
+mod production;
+
+#[test]
+fn discovery_requires_exact_versioned_support_and_never_targets_a_guest() {
+    for (reply, expected) in [
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC, 0)), Ok(true)),
+        (Ok((3, 0, 0)), Ok(false)),
+        (Err(RequestError::Protocol), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, 0, 0)), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC + 1, 0)), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC, 1)), Err(RequestError::Protocol)),
+    ] {
+        CALLS.with_borrow_mut(Vec::clear);
+        REPLY.with_borrow_mut(|value| *value = reply);
+        assert_eq!(production::request_process_anonymous_fault_supported(), expected);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 0, 0, 0, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)]));
+    }
+}
+
+#[test]
+fn invalid_pages_never_reach_the_transport() {
+    CALLS.with_borrow_mut(Vec::clear);
+    for (pid, page) in [(0, 0x10000), (7, 0), (7, 0x10001), (7, Word::MAX & !4095)] {
+        assert_eq!(production::request_process_anonymous_fault(pid, page), Err(RequestError::InvalidArgument));
+    }
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+}
+
+#[test]
+fn only_an_exact_completion_acknowledgement_succeeds_without_retry() {
+    for reply in [Err(RequestError::Protocol), Ok((3, 1, 0)), Ok((OS_RESPONSE_OK, 0, 0)),
+        Ok((OS_RESPONSE_OK, 2, 0)), Ok((OS_RESPONSE_OK, 1, 1)), Ok((OS_RESPONSE_OK, 1, 0))]
+    {
+        let succeeds = reply == Ok((OS_RESPONSE_OK, 1, 0));
+        CALLS.with_borrow_mut(Vec::clear);
+        REPLY.with_borrow_mut(|value| *value = reply);
+        assert_eq!(production::request_process_anonymous_fault(7, 0x10000).is_ok(), succeeds);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x10000, 4096, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)]));
+    }
+}

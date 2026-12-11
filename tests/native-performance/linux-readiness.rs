@@ -498,6 +498,7 @@ struct Runtime {
     copy_error: bool,
     posix_shm_size: Word,
     poll_objects: poll_objects::Objects,
+    memfd_batch: std::cell::RefCell<(Result<bool, RequestError>, Vec<usize>)>,
     pty_deadline_override: Option<Option<Word>>,
     pty_observed_deadline: std::cell::Cell<Option<Word>>,
     unix_ready: i16,
@@ -507,6 +508,18 @@ struct Runtime {
     unix_collections: usize,
 }
 impl Runtime {
+    fn create_memfd_pages(&self, pages: &mut [Word]) -> Result<bool, RequestError> {
+        let (availability, batches) = &mut *self.memfd_batch.borrow_mut();
+        batches.push(pages.len());
+        if !(*availability)? {
+            return Ok(false);
+        }
+        for page in pages {
+            *page = request_memory_create(LINUX_PAGE_SIZE)?;
+        }
+        Ok(true)
+    }
+
     fn managed_slot(&self, pid: Word) -> Option<usize> {
         self.managed.iter().position(|process| process.pid == pid)
     }
@@ -1292,6 +1305,7 @@ fn runtime() -> Runtime {
         copy_error: false,
         posix_shm_size: 4096,
         poll_objects: poll_objects::Objects::new(),
+        memfd_batch: std::cell::RefCell::new((Ok(false), Vec::new())),
         pty_deadline_override: None,
         pty_observed_deadline: std::cell::Cell::new(None),
         unix_ready: 0,
@@ -6008,6 +6022,45 @@ fn memory_fallocate_reserves_zero_pages_and_honors_size_cursor_and_grow_seals() 
     memfd::seals(&mut r, file, Some(4)).unwrap();
     assert_eq!(memfd::allocate(&mut r, file, 8192, 12288, true), Err(EPERM));
     assert_eq!(memfd::allocate(&mut r, file, 8192, 12288, false), Err(EPERM));
+}
+
+#[test]
+fn memory_fallocate_batches_independent_pages_and_does_not_replace_resident_pages() {
+    let mut r = runtime();
+    let fd = memfd::create(&mut r, 1, c"batched-allocation".as_ptr() as Word, 0).unwrap();
+    let file = r.linux_file(1, fd).unwrap();
+    let existing = memfd::page(&r, file.resource, 3).unwrap();
+    unsafe { *(existing as *mut u8) = 0x39; }
+
+    r.memfd_batch.borrow_mut().0 = Ok(true);
+    let pages = nanami_uapi::os::OS_MEMORY_PAGES_MAX;
+    let bytes = (pages + 5) * LINUX_PAGE_SIZE;
+    assert_eq!(memfd::allocate(&mut r, file, 0, bytes, false), Ok(0));
+    assert_eq!(memfd::size(&r, file), Ok(bytes));
+    assert_eq!(&r.memfd_batch.borrow().1[..], &[pages - 1, 5]);
+    let mut distinct = std::collections::BTreeSet::new();
+    for index in 0..pages + 5 {
+        let address = memfd::page(&r, file.resource, index).unwrap();
+        assert!(distinct.insert(address));
+        if index == 3 {
+            assert_eq!(address, existing);
+            assert_eq!(unsafe { *(address as *const u8) }, 0x39);
+        } else {
+            assert_eq!(unsafe { *(address as *const u8) }, 0);
+        }
+    }
+}
+
+#[test]
+fn uncertain_memory_batch_failure_does_not_retry_scalar_creation() {
+    let mut r = runtime();
+    let fd = memfd::create(&mut r, 1, c"failed-allocation".as_ptr() as Word, 0).unwrap();
+    let file = r.linux_file(1, fd).unwrap();
+    r.memfd_batch.borrow_mut().0 = Err(RequestError::Transport);
+    assert_eq!(memfd::allocate(&mut r, file, 0, 3 * LINUX_PAGE_SIZE, false), Err(EIO));
+    assert_eq!(&r.memfd_batch.borrow().1[..], &[3]);
+    assert_eq!(memfd::size(&r, file), Ok(0));
+    assert!(r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().is_empty());
 }
 
 #[test]

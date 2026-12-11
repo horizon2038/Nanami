@@ -4,6 +4,7 @@ include!("shared_scope_macros.rs");
 use super::*;
 use crate::state::poll_objects::{FilePageState, MemoryFile, MemoryMapping, Object};
 use alloc::vec::Vec;
+use nanami_uapi::os::OS_MEMORY_PAGES_MAX;
 
 #[path = "file_pages.rs"]
 mod file_pages;
@@ -148,6 +149,40 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
     };
     memory.pages.borrow_mut().insert(index, address);
     Ok(address)
+}
+
+fn backing_pages(runtime: &Runtime, id: Word, first: Word, sources: &mut [Word]) -> Result<(), i32> {
+    let memory = object(runtime, id)?;
+    if sources.len() > 1 && sources.len() <= OS_MEMORY_PAGES_MAX && memory.backing.is_none()
+        && (cfg!(test) || option_env!("NANAMI_MEMFD_PAGE_BATCH") == Some("1"))
+    {
+        let mut missing = 0;
+        for (position, source) in sources.iter_mut().enumerate() {
+            *source = memory.pages.borrow().get(&(first + position)).copied().unwrap_or(0);
+            missing += usize::from(*source == 0);
+        }
+        if missing == 0 {
+            return Ok(());
+        }
+        let mut allocated = [0; OS_MEMORY_PAGES_MAX];
+        if missing > 1 && runtime.create_memfd_pages(&mut allocated[..missing]).map_err(map_request_error)? {
+            let mut pages = memory.pages.borrow_mut();
+            let mut allocated = allocated.into_iter();
+            for (position, source) in sources.iter_mut().enumerate() {
+                if *source == 0 {
+                    *source = allocated.next().unwrap();
+                    pages.insert(first + position, *source);
+                }
+            }
+            return Ok(());
+        }
+        // The provider explicitly rejected the read-only support query, or
+        // there is a single page to create. Failed batches return above.
+    }
+    for (position, source) in sources.iter_mut().enumerate() {
+        *source = page(runtime, id, first + position)?;
+    }
+    Ok(())
 }
 
 pub(super) fn io(
@@ -349,12 +384,9 @@ fn alias_anonymous_range(
             let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
             while offset < bytes {
                 let count = if batch { ((bytes - offset) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
-                shared_stage!(runtime, BackingPages, (|| {
-                    for (index, source) in sources[..count].iter_mut().enumerate() {
-                        *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE + index)?;
-                    }
-                    Ok::<(), i32>(())
-                })())?;
+                shared_stage!(runtime, BackingPages, backing_pages(
+                    runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE, &mut sources[..count],
+                ))?;
                 // Include every potentially installed target after a lost or
                 // malformed batch reply. The untouched suffix is still an
                 // empty fresh reservation, safe for existing sparse rollback.
@@ -1115,8 +1147,13 @@ pub(super) fn allocate(runtime: &mut Runtime, file: LinuxFile, offset: Word, end
         return Err(EPERM);
     }
     let old = memory.size;
-    for index in offset / LINUX_PAGE_SIZE..end.div_ceil(LINUX_PAGE_SIZE) {
-        page(runtime, file.resource, index)?;
+    let mut first = offset / LINUX_PAGE_SIZE;
+    let stop = end.div_ceil(LINUX_PAGE_SIZE);
+    let mut pages = [0; OS_MEMORY_PAGES_MAX];
+    while first < stop {
+        let count = (stop - first).min(pages.len());
+        backing_pages(runtime, file.resource, first, &mut pages[..count])?;
+        first += count;
     }
     if !keep_size && end > old {
         truncate(runtime, file, end)?;

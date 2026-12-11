@@ -614,11 +614,16 @@ pub struct Runtime {
     process_index: process_index::ProcessIndex,
     pub pipes: [LinuxPipe; LINUX_PIPE_MAX],
     pub poll_objects: poll_objects::Objects,
+    memfd_page_factory: core::cell::RefCell<nanami_runtime::MemoryPageFactory>,
     pub tasks: task_sync::Tasks,
     pub unix_sockets: unix_sockets::Sockets,
 }
 
 impl Runtime {
+    pub(crate) fn create_memfd_pages(&self, pages: &mut [Word]) -> Result<bool, nanami_runtime::RequestError> {
+        self.memfd_page_factory.borrow_mut().create(pages)
+    }
+
     pub fn new(
         posix_port: Word,
         posix_shm: Word,
@@ -714,6 +719,7 @@ impl Runtime {
             process_index: process_index::ProcessIndex::new(),
             pipes: [LinuxPipe::EMPTY; LINUX_PIPE_MAX],
             poll_objects: poll_objects::Objects::new(),
+            memfd_page_factory: core::cell::RefCell::new(nanami_runtime::MemoryPageFactory::new()),
             tasks: task_sync::Tasks::new(),
             unix_sockets: unix_sockets::Sockets::new(),
         }

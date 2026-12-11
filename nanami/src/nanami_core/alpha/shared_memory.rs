@@ -509,22 +509,33 @@ impl Alpha {
         if source_only {
             caller.reservation = self.processes.mark_immutable_memory_source(pid, caller.reservation)?;
         }
-        let mut mappings = Vec::with_capacity(2);
-        mappings.push(caller);
-        if peer_pid != 0 {
-            match self.reserve_shared_mapping(peer_pid, pages, false) {
-                Ok(peer) => mappings.push(peer),
-                Err(error) => {
-                    self.processes
-                        .recycle_shared_memory(pid, mappings[0].reservation);
-                    return Err(error);
-                }
-            }
+        // Every request has exactly one or two owners. A temporary heap Vec
+        // here adds an allocation/copy/free to every ordinary one-page owner
+        // created by an ABI server; ownership and rollback need only a slice.
+        if peer_pid == 0 {
+            return self.finish_shared_memory_create(
+                core::slice::from_mut(&mut caller), bytes, initializer, pid, peer_pid,
+            );
         }
+        let peer = match self.reserve_shared_mapping(peer_pid, pages, false) {
+            Ok(peer) => peer,
+            Err(error) => {
+                self.processes.recycle_shared_memory(pid, caller.reservation);
+                return Err(error);
+            }
+        };
+        self.finish_shared_memory_create(&mut [caller, peer], bytes, initializer, pid, peer_pid)
+    }
+
+    fn finish_shared_memory_create(
+        &mut self, mappings: &mut [SharedMapping], bytes: usize,
+        initializer: Option<PageSource>, pid: usize, peer_pid: usize,
+    ) -> Result<(usize, usize), CapabilityError> {
+        let pages = bytes / PAGE_SIZE;
         let base_page = match self.memory.allocate_physical_any(bytes) {
             Ok(page) => page,
             Err(error) => {
-                for mapping in &mappings {
+                for mapping in mappings.iter() {
                     self.processes
                         .recycle_shared_memory(mapping.entry.pid, mapping.reservation);
                 }
@@ -533,7 +544,7 @@ impl Alpha {
         };
         // Keep a physical reference for each side until all its copies have
         // been removed, including when installation needs to be rolled back.
-        for mapping in &mappings {
+        for mapping in mappings.iter() {
             let r = mapping.reservation;
             if r.owns_frame_caps() {
                 self.processes.register_physical_allocation(mapping.entry.pid, r.base_va, r.start_slot, base_page, pages)?;
@@ -541,8 +552,8 @@ impl Alpha {
                 self.processes.register_pool_allocation(mapping.entry.pid, r.base_va, r.start_slot, base_page, pages)?;
             }
         }
-        if let Err(error) = self.install_shared_memory(&mut mappings, base_page, initializer) {
-            for mapping in &mut mappings {
+        if let Err(error) = self.install_shared_memory(mappings, base_page, initializer) {
+            for mapping in mappings.iter_mut() {
                 if let Err(cleanup_error) = self.remove_shared_mapping(mapping) {
                     // Fail closed: retain the reference and reservation when
                     // unmapping/removing a cap fails. Never recycle live RAM.

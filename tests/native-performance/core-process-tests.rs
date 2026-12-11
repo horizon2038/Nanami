@@ -5,6 +5,7 @@ extern crate self as nun;
 thread_local! {
     static PROTECT_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FAIL_LOOKUP_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COUNT_LAYOUT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 struct CountedAllocator;
 fn allocation_fails(bytes: usize) -> bool {
@@ -17,21 +18,26 @@ fn allocation_fails(bytes: usize) -> bool {
         }
     }).unwrap_or(false)
 }
-fn count_allocation() {
+fn count_allocation(bytes: usize) {
     let _=PROTECT_ALLOCATIONS.try_with(|count| {
         if let Some(n)=count.get() {count.set(Some(n+1));}
+    });
+    let _ = COUNT_LAYOUT.try_with(|count| {
+        if let Some((wanted, total)) = count.get() {
+            if bytes == wanted { count.set(Some((wanted, total + 1))); }
+        }
     });
 }
 unsafe impl std::alloc::GlobalAlloc for CountedAllocator {
     unsafe fn alloc(&self,layout:std::alloc::Layout)->*mut u8 {
         if allocation_fails(layout.size()) { return core::ptr::null_mut(); }
         let result=std::alloc::GlobalAlloc::alloc(&std::alloc::System,layout);
-        if !result.is_null() {count_allocation();} result
+        if !result.is_null() {count_allocation(layout.size());} result
     }
     unsafe fn realloc(&self,pointer:*mut u8,layout:std::alloc::Layout,bytes:usize)->*mut u8 {
         if allocation_fails(bytes) { return core::ptr::null_mut(); }
         let result=std::alloc::GlobalAlloc::realloc(&std::alloc::System,pointer,layout,bytes);
-        if !result.is_null() {count_allocation();} result
+        if !result.is_null() {count_allocation(bytes);} result
     }
     unsafe fn dealloc(&self,pointer:*mut u8,layout:std::alloc::Layout) {
         std::alloc::GlobalAlloc::dealloc(&std::alloc::System,pointer,layout);

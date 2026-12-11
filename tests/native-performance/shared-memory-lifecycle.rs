@@ -474,6 +474,10 @@ mod checked_memory;
 mod implementation {
     include!("../../nanami/src/nanami_core/alpha/shared_memory.rs");
 
+    pub(super) fn owner_vector_bytes() -> usize {
+        2 * core::mem::size_of::<SharedMapping>()
+    }
+
     // Build the historical cap-backed ownership kind with production setup.
     // Current buffer/view/share APIs all use pool references; legacy cleanup
     // must still retain RAM until child-cap removals have acknowledged.
@@ -491,6 +495,31 @@ mod implementation {
         alpha.install_shared_memory(&mut mappings, first, None)?;
         Ok((mappings[0].reservation.base_va, mappings[1].reservation.base_va))
     }
+}
+
+#[test]
+fn constructor_owner_metadata_has_no_transient_heap_container() {
+    let bytes = implementation::owner_vector_bytes();
+    let mut observations = Vec::new();
+    for peer in [0, 2] {
+        for pages in [1, 3] {
+            let mut alpha = alpha();
+            COUNT_LAYOUT.with(|count| count.set(Some((bytes, 0))));
+            let result = alpha.handle_shared_memory_request(OsRequestEvent {
+                identifier: 1, arg0: peer, arg1: pages * PAGE_SIZE, arg2: 0, arg3: 0,
+            });
+            let allocations = COUNT_LAYOUT.with(|count| count.replace(None)).unwrap().1;
+            let (local, remote) = result.unwrap();
+            assert_ne!(local, 0);
+            assert_eq!(remote == 0, peer == 0);
+            observations.push((peer, pages, allocations));
+            assert_eq!(allocations, 0);
+            release(&mut alpha, 1, local, pages).unwrap();
+            if peer != 0 { release(&mut alpha, peer, remote, pages).unwrap(); }
+            assert!(machine(|state| state.live.is_empty()));
+        }
+    }
+    println!("SHARED-OWNER-METADATA layout-bytes={bytes} observations={observations:?}");
 }
 #[path = "../../nanami/src/nanami_core/alpha/mapping_protection.rs"]
 mod mapping_protection;

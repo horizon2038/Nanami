@@ -1,4 +1,5 @@
 use super::*;
+use core::num::NonZeroU32;
 
 pub(super) fn zero_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {
     validate_run(runtime, block, 1)?;
@@ -252,7 +253,7 @@ pub(super) fn write_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(),
 /// regular-file inode records may use this directly; generic metadata writes
 /// must keep write_block's conservative invalidation.
 pub(super) fn write_inode_table_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {
-    cache_write(runtime, block, 1, block_cache::BlockKind::Metadata)
+    cache_write(runtime, block, 1, block_cache::BlockKind::Metadata, None)
 }
 
 pub(super) fn write_blocks(
@@ -260,7 +261,21 @@ pub(super) fn write_blocks(
     block: usize,
     count: usize,
 ) -> Result<(), RequestError> {
-    cache_write(runtime, block, count, block_cache::BlockKind::Data)
+    cache_write(runtime, block, count, block_cache::BlockKind::Data, None)
+}
+
+pub(super) fn overwrite_file_blocks(
+    runtime: &mut Ext2Runtime,
+    inode: u32,
+    block: usize,
+    count: usize,
+) -> Result<(), RequestError> {
+    let owner = if writeback::file_sync_enabled() {
+        NonZeroU32::new(inode)
+    } else {
+        None
+    };
+    cache_write(runtime, block, count, block_cache::BlockKind::Data, owner)
 }
 
 fn cache_write(
@@ -268,6 +283,7 @@ fn cache_write(
     block: usize,
     count: usize,
     kind: block_cache::BlockKind,
+    owner: Option<NonZeroU32>,
 ) -> Result<(), RequestError> {
     validate_run(runtime, block, count)?;
     runtime.block_cache.check_writable()?;
@@ -283,7 +299,7 @@ fn cache_write(
         };
         runtime
             .block_cache
-            .store(block + offset, source, Some(kind));
+            .store_tagged(block + offset, source, Some(kind), owner);
     }
     Ok(())
 }

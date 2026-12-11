@@ -1,6 +1,7 @@
 //! Bounded, indexed block cache. Dirty entries are never evicted or replayed
 //! after an uncertain device error; successful barriers make them evictable.
 use alloc::{collections::BTreeMap, vec, vec::Vec};
+use core::num::NonZeroU32;
 use nanami_runtime::{RequestError, Word};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub(super) struct WritebackFailure {
 struct Entry {
     block: Option<usize>,
     dirty: Option<BlockKind>,
+    data_owner: Option<NonZeroU32>,
     submitted: bool,
     referenced: bool,
     directory: Option<DirectorySummary>,
@@ -301,6 +303,7 @@ impl BlockCache {
                 Entry {
                     block: None,
                     dirty: None,
+                    data_owner: None,
                     submitted: false,
                     referenced: false,
                     directory: None,
@@ -381,6 +384,7 @@ impl BlockCache {
         assert_eq!((self.hand, self.dirty_count), (other.hand, other.dirty_count));
         assert_eq!(self.error, other.error);
         for (a, b) in self.entries.iter().zip(&other.entries) {
+            assert_eq!(a.data_owner, b.data_owner);
             assert_eq!((a.block, a.dirty.map(|k| k as u8), a.submitted, a.referenced),
                 (b.block, b.dirty.map(|k| k as u8), b.submitted, b.referenced));
         }
@@ -602,9 +606,20 @@ impl BlockCache {
 
     // CLOCK second-chance eviction. Reads can bypass a completely dirty cache;
     // writes reserve room (with writeback if necessary) before calling store.
+    #[cfg(test)]
     pub(super) fn store(&mut self, block: usize, source: &[u8], dirty: Option<BlockKind>) {
+        self.store_tagged(block, source, dirty, None);
+    }
+
+    pub(super) fn store_tagged(
+        &mut self,
+        block: usize,
+        source: &[u8],
+        dirty: Option<BlockKind>,
+        data_owner: Option<NonZeroU32>,
+    ) {
         let resident = self.lookup(block);
-        self.store_resolved(block, source, dirty, resident);
+        self.store_resolved(block, source, dirty, data_owner, resident);
     }
 
     /// Only for the missing run just returned by load_prefix_and_gap. The
@@ -612,7 +627,7 @@ impl BlockCache {
     /// in that run insert distinct blocks. No pending write can exist here.
     pub(super) fn store_read_miss(&mut self, block: usize, source: &[u8]) {
         debug_assert!(!self.index.contains_key(&block));
-        self.store_resolved(block, source, None, None);
+        self.store_resolved(block, source, None, None, None);
     }
 
     /// A just-read missing run in separate device scratch. Reserve each slot
@@ -625,7 +640,7 @@ impl BlockCache {
         for index in 0..source.len() / self.block_size {
             let number = block + index;
             debug_assert!(!self.index.contains_key(&number));
-            let slot = self.claim_store_slot(number, None, None);
+            let slot = self.claim_store_slot(number, None, None, None);
             if let Some((first, start, count)) = pending {
                 if slot == Some(first + count) {
                     pending = Some((first, start, count + 1));
@@ -642,8 +657,15 @@ impl BlockCache {
         }
     }
 
-    fn store_resolved(&mut self, block: usize, source: &[u8], dirty: Option<BlockKind>, resident: Option<usize>) {
-        if let Some(slot) = self.claim_store_slot(block, dirty, resident) {
+    fn store_resolved(
+        &mut self,
+        block: usize,
+        source: &[u8],
+        dirty: Option<BlockKind>,
+        data_owner: Option<NonZeroU32>,
+        resident: Option<usize>,
+    ) {
+        if let Some(slot) = self.claim_store_slot(block, dirty, data_owner, resident) {
             assert_eq!(source.len(), self.block_size);
             self.copy_store_extent(slot, source);
         }
@@ -656,7 +678,14 @@ impl BlockCache {
         self.data[start..start + source.len()].copy_from_slice(source);
     }
 
-    fn claim_store_slot(&mut self, block: usize, dirty: Option<BlockKind>, resident: Option<usize>) -> Option<usize> {
+    fn claim_store_slot(
+        &mut self,
+        block: usize,
+        dirty: Option<BlockKind>,
+        data_owner: Option<NonZeroU32>,
+        resident: Option<usize>,
+    ) -> Option<usize> {
+        debug_assert!(data_owner.is_none() || dirty == Some(BlockKind::Data));
         let slot = if let Some(slot) = resident {
             // An uncached read must never replace a pending write.
             if dirty.is_none() && self.entries[slot].dirty.is_some() {
@@ -697,12 +726,21 @@ impl BlockCache {
             self.hints[block % self.hints.len()] = u16::try_from(slot).unwrap_or(u16::MAX);
             slot
         };
-        if dirty.is_some() && self.entries[slot].dirty.is_none() {
-            self.dirty_count += 1;
+        let previous = self.entries[slot];
+        // Retagging an unpersisted allocation or a reused block cannot prove
+        // that its former dependencies were written back.
+        let data_owner = if previous.dirty.is_some() && previous.data_owner != data_owner {
+            None
+        } else {
+            data_owner
+        };
+        if dirty.is_some() {
+            self.dirty_count += usize::from(previous.dirty.is_none());
         }
         self.entries[slot] = Entry {
             block: Some(block),
             dirty,
+            data_owner,
             submitted: false,
             referenced: true,
             directory: None,
@@ -760,6 +798,16 @@ impl BlockCache {
         Ok(())
     }
 
+    pub(super) fn file_already_durable(&self, inode: NonZeroU32) -> Result<bool, RequestError> {
+        self.check_writable()?;
+        // Filesystem metadata can carry dependencies shared by several
+        // files. Require proof that all pending writes are data overwrites
+        // belonging to other files before skipping writeback.
+        Ok(!self.is_dirty() || !self.entries.iter().any(|entry|
+            entry.dirty.is_some() && entry.data_owner.is_none_or(|owner| owner == inode)
+        ))
+    }
+
     pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
         self.check_writable()?;
         if !self.is_dirty() {
@@ -778,6 +826,7 @@ impl BlockCache {
             Ok(()) => {
                 for entry in &mut self.entries {
                     entry.dirty = None;
+                    entry.data_owner = None;
                     entry.submitted = false;
                 }
                 self.dirty_count = 0;

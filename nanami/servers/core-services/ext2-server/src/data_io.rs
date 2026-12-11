@@ -194,7 +194,7 @@ pub(super) fn write_file(
                 n,
             );
         }
-        write_blocks(runtime, physical_block, run_blocks)
+        overwrite_file_blocks(runtime, inode_no, physical_block, run_blocks)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         unsafe {
             runtime.mapped_pages.update(

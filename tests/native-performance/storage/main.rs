@@ -23,6 +23,8 @@ pub enum RequestError {
     Status(Word),
 }
 
+const EXT2_S_IFMT: u16 = 0xf000;
+const EXT2_S_IFREG: u16 = 0x8000;
 const BLOCK_READ_RETRY_LIMIT: usize = 4;
 const BLOCK_SIZE: usize = 1024;
 const BUFFER_SIZE: usize = 16 * BLOCK_SIZE;
@@ -86,6 +88,8 @@ mod file_io {
 struct FileHandle {
     active: bool,
     owner_pid: Word,
+    inode: u32,
+    mode: u16,
 }
 fn find_session(runtime: &Ext2Runtime, pid: Word) -> Option<ClientSession> {
     if pid == 16 {
@@ -385,10 +389,14 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
             FileHandle {
                 active: true,
                 owner_pid: 16,
+                inode: 42,
+                mode: EXT2_S_IFREG,
             },
             FileHandle {
                 active: false,
                 owner_pid: 16,
+                inode: 43,
+                mode: EXT2_S_IFREG,
             },
         ],
         mapping,

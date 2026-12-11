@@ -1,6 +1,11 @@
 use super::*;
+use core::num::NonZeroU32;
 
 const WRITEBACK_DELAY_MS: Word = 1000;
+
+pub(super) fn file_sync_enabled() -> bool {
+    cfg!(test) || option_env!("NANAMI_EXT2_FILE_FSYNC") == Some("1")
+}
 
 pub(super) fn check_request(
     runtime: &Ext2Runtime, request: ServiceRequest,
@@ -164,17 +169,27 @@ pub(super) fn handle_sync(
     if find_session(runtime, request.identifier).is_none() {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     }
-    if request.code == nanami_client::vfs::VFS_REQUEST_FSYNC {
+    let inode = if request.code == nanami_client::vfs::VFS_REQUEST_FSYNC {
         let Some(handle) = runtime.handles.get(request.arg0) else {
             return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
         };
         if !handle.active || handle.owner_pid != request.identifier {
             return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
         }
-    }
-    // Initially mount-wide: allocation, directories and inodes share blocks.
-    // fdatasync/fsync therefore also persist unrelated dirty files.
-    match flush_blocks(runtime) {
+        if file_sync_enabled() && handle.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+            NonZeroU32::new(handle.inode)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let result = match inode {
+        Some(inode) => runtime.block_cache.file_already_durable(inode)
+            .and_then(|durable| if durable { Ok(()) } else { flush_blocks(runtime) }),
+        None => flush_blocks(runtime),
+    };
+    match result {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(error) => (map_request_error_to_status(error), 0, 0),
     }

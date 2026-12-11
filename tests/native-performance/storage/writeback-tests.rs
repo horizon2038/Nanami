@@ -299,3 +299,82 @@ fn fsync_checks_handle_ownership_and_sync_reports_persistence_errors() {
         OS_RESPONSE_FATAL
     );
 }
+
+fn fsync_first_file(runtime: &mut Ext2Runtime) -> Word {
+    writeback::handle_sync(
+        ServiceRequest {
+            identifier: 16,
+            code: vfs::VFS_REQUEST_FSYNC,
+            arg0: 0,
+            arg2: 0,
+        },
+        runtime,
+    )
+    .0
+}
+
+#[test]
+fn file_fsync_preserves_unrelated_dirty_overwrites() {
+    let mut runtime = runtime(vec![]);
+    let a = runtime.handles[0].inode;
+    let b = runtime.handles[1].inode;
+    overwrite_file_blocks(&mut runtime, b, 101, 1).unwrap();
+
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_OK);
+    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+
+    overwrite_file_blocks(&mut runtime, a, 100, 1).unwrap();
+    overwrite_file_blocks(&mut runtime, a, 102, 1).unwrap();
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_OK);
+    assert!(!runtime.block_cache.is_dirty());
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_OK);
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.events, [('W', 100, 3), ('F', 0, 0)]);
+        assert_eq!(fake.durable[101 * BLOCK_SIZE], 0xcc);
+    });
+}
+
+#[test]
+fn file_fsync_falls_back_to_ordered_writeback_for_dirty_metadata() {
+    let mut runtime = runtime(vec![]);
+    let a = runtime.handles[0].inode;
+    let b = runtime.handles[1].inode;
+    overwrite_file_blocks(&mut runtime, a, 100, 1).unwrap();
+    overwrite_file_blocks(&mut runtime, b, 101, 1).unwrap();
+    write_block(&mut runtime, 5).unwrap();
+
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_OK);
+    assert!(!runtime.block_cache.is_dirty());
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.events, [('W', 100, 2), ('F', 0, 0), ('W', 5, 1), ('F', 0, 0)]);
+    });
+}
+
+#[test]
+fn file_fsync_barrier_failure_preserves_dirty_files_and_latches_the_error() {
+    let mut runtime = runtime(vec![]);
+    let a = runtime.handles[0].inode;
+    let b = runtime.handles[1].inode;
+    overwrite_file_blocks(&mut runtime, a, 100, 1).unwrap();
+    overwrite_file_blocks(&mut runtime, b, 101, 1).unwrap();
+    FAKE.with_borrow_mut(|fake| fake.flush_error = Some(RequestError::Transport));
+
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_FATAL);
+    assert_eq!(runtime.block_cache.dirty_blocks(), 2);
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_FATAL);
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 100, 2), ('F', 0, 0)]));
+}
+
+#[test]
+fn file_fsync_keeps_allocation_dependencies_after_rewriting_the_block() {
+    let mut runtime = runtime(vec![]);
+    let a = runtime.handles[0].inode;
+    let b = runtime.handles[1].inode;
+    write_blocks(&mut runtime, 100, 1).unwrap();
+    overwrite_file_blocks(&mut runtime, a, 100, 1).unwrap();
+    overwrite_file_blocks(&mut runtime, b, 101, 1).unwrap();
+
+    assert_eq!(fsync_first_file(&mut runtime), OS_RESPONSE_OK);
+    assert!(!runtime.block_cache.is_dirty());
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 100, 2), ('F', 0, 0)]));
+}

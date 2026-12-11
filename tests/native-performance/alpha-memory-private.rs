@@ -17,6 +17,7 @@ type Attribute = capability_call::address_space::Attribute;
 #[derive(Clone, Copy)]
 struct OsRequestEvent {
     identifier: usize,
+    code: usize,
     arg0: usize,
     arg1: usize,
     arg2: usize,
@@ -238,6 +239,18 @@ struct Alpha {
     fail_frame_chunks: bool,
 }
 impl Alpha {
+    // This fixture exercises fork/COW backing, not either fused anonymous
+    // fault entry. Do not silently emulate success if a test reaches them.
+    fn try_populate_fresh_anonymous_page(&mut self, _: usize, _: usize, _: usize)
+        -> Result<bool, CapabilityError>
+    {
+        unreachable!("fresh anonymous faults require the anonymous-memory fixture")
+    }
+    fn handle_mapping_protect_request(&mut self, _: OsRequestEvent)
+        -> Result<(), CapabilityError>
+    {
+        unreachable!("fused anonymous protection requires the protection fixture")
+    }
     fn clone_device_view(&mut self, _: usize, _: usize, _: usize, _: usize,
         _: crate::vm_space::DevicePage, _: usize) -> Result<(), CapabilityError> {
         unreachable!("RAM COW fixture cannot supply device provenance")
@@ -450,6 +463,7 @@ impl Alpha {
     ) -> Result<usize, CapabilityError> {
         self.handle_process_private_write(OsRequestEvent {
             identifier: 4,
+            code: 0,
             arg0: pid,
             arg1: va,
             arg2: bytes,
@@ -1905,6 +1919,7 @@ fn only_reaper_can_prepare_and_invalid_ranges_have_no_side_effects() {
         assert_eq!(
             a.handle_process_private_write(OsRequestEvent {
                 identifier: caller,
+                code: 0,
                 arg0: 2,
                 arg1: 0x1000,
                 arg2: PAGE_SIZE,
@@ -2252,7 +2267,7 @@ fn exited_cow_task_can_prepare_robust_and_clear_tid_writes_for_live_vm_peers() {
 }
 
 fn populate(a: &mut Alpha, page: usize, rights: usize) -> Result<usize,CapabilityError> {
-    a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:1,arg1:page,arg2:rights,arg3:0})
+    a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:1,arg1:page,arg2:rights,arg3:0})
 }
 
 #[test]
@@ -2287,7 +2302,7 @@ fn writable_fork_tail_population_keeps_write_revoked_until_private_detach() {
             // An absent write fault populates readonly COW leaves. It cannot
             // grant WRITE to shared RAM; the retry must use private detach.
             assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
-                identifier:4,arg0:2,arg1:va,arg2:2,arg3:0,
+                identifier:4,code:0,arg0:2,arg1:va,arg2:2,arg3:0,
             }), Ok(usize::from(pages >= 128)));
             assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va), rights & !2);
             let old = a.byte(1, va);
@@ -2320,7 +2335,7 @@ fn deferred_writable_fork_detach_before_access_keeps_replacement_faultable() {
     assert!(!vm.private_page_shared(va));
     KERNEL.with_borrow_mut(|k| k.physical.get_mut(&physical).unwrap()[0] = 0xaa);
     assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
-        identifier:4,arg0:2,arg1:va,arg2:2,arg3:0,
+        identifier:4,code:0,arg0:2,arg1:va,arg2:2,arg3:0,
     }), Ok(1));
     assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va), 3);
     assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va + PAGE_SIZE), 1);
@@ -2372,7 +2387,7 @@ fn writable_fork_descendant_retains_unpopulated_backing_when_parent_detaches() {
     let physical = a.physical(2, va);
     KERNEL.with_borrow_mut(|k| k.physical.get_mut(&physical).unwrap()[0] = 0xaa);
     assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
-        identifier:4,arg0:3,arg1:va,arg2:4,arg3:0,
+        identifier:4,code:0,arg0:3,arg1:va,arg2:4,arg3:0,
     }), Ok(1));
     assert_eq!(a.byte(3, va), 0x57);
     assert_eq!(a.byte(1, va), 0x57);
@@ -2391,7 +2406,7 @@ fn failed_writable_fork_population_never_publishes_write_or_releases_backing() {
         KERNEL.with_borrow_mut(|k| { k.fail_map = 1; k.fail_map_after_install = after; });
         let va = base + 16 * PAGE_SIZE;
         assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
-            identifier:4,arg0:2,arg1:va,arg2:2,arg3:0,
+            identifier:4,code:0,arg0:2,arg1:va,arg2:2,arg3:0,
         }), Err(CapabilityError::Fatal));
         let vm = a.processes.vm_space(2).unwrap();
         assert!(vm.mapping_is_uncertain(va));
@@ -2424,9 +2439,9 @@ fn readonly_cow_fork_retains_all_backing_but_maps_only_large_run_prefixes() {
                 assert!(!reference.owns_frame_cap);assert_eq!(a.processes.physical_reference_count(reference),2);
             }
             let page=pages-1;let va=base+page*PAGE_SIZE;let required=if rights&4!=0 {4}else{1};
-            assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:va,arg2:required,arg3:0}),Ok(usize::from(pages>=128)));
+            assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:va,arg2:required,arg3:0}),Ok(usize::from(pages>=128)));
             assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va),rights);
-            assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:va,arg2:2,arg3:0}),Ok(0));
+            assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:va,arg2:2,arg3:0}),Ok(0));
             assert_eq!(a.byte(2,va),page as u8);
             let mapped=KERNEL.with_borrow(|k|k.maps.iter().filter(|&&(space,_,_)|space==502).count());
             assert!(mapped<=eager+512 && mapped<=pages);
@@ -2444,7 +2459,7 @@ fn deferred_fork_child_keeps_old_bytes_when_parent_detaches_before_first_access(
     a.prepare(1,va,PAGE_SIZE,nanami_uapi::os::OS_PRIVATE_WRITE_DETACH).unwrap();
     let physical=a.physical(1,va);KERNEL.with_borrow_mut(|k|k.physical.get_mut(&physical).unwrap()[0]=0xaa);
     assert_eq!(a.byte(1,va),0xaa);assert_eq!(a.byte(2,va),0x58);
-    assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:va,arg2:4,arg3:0}),Ok(1));
+    assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:va,arg2:4,arg3:0}),Ok(1));
     assert_eq!(a.byte(2,va),0x58);assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va),5);
 }
 
@@ -2457,7 +2472,7 @@ fn detached_child_page_does_not_break_population_of_neighboring_fork_backing() {
     a.prepare(2,va,PAGE_SIZE,nanami_uapi::os::OS_PRIVATE_WRITE_DETACH).unwrap();
     let physical=a.physical(2,va);KERNEL.with_borrow_mut(|k|k.physical.get_mut(&physical).unwrap()[0]=0xab);
     let neighbor=base+80*PAGE_SIZE;
-    assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:neighbor,arg2:1,arg3:0}),Ok(1));
+    assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:neighbor,arg2:1,arg3:0}),Ok(1));
     assert_eq!(a.byte(2,va),0xab);assert_eq!(a.byte(1,va),0x59);assert_eq!(a.byte(2,neighbor),0x59);
 }
 
@@ -2469,11 +2484,11 @@ fn failed_deferred_fork_population_keeps_uncertain_child_and_parent_references()
         a.clone_process_vm_private_cow(1,2).unwrap();
         KERNEL.with_borrow_mut(|k|{k.fail_map=1;k.fail_map_after_install=after;});
         let va=base+16*PAGE_SIZE;
-        assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:va,arg2:1,arg3:0}),Err(CapabilityError::Fatal));
+        assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:va,arg2:1,arg3:0}),Err(CapabilityError::Fatal));
         let vm=a.processes.vm_space(2).unwrap();assert!(vm.mapping_is_uncertain(va));assert!(vm.frame_may_be_present(va));
         let reference=a.processes.find_active_physical_allocation_reference(2,va,1).unwrap();
         assert_eq!(a.processes.physical_reference_count(reference),2);assert_eq!(a.byte(1,va),0x63);
-        assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,arg0:2,arg1:va,arg2:1,arg3:0}),Ok(0));
+        assert_eq!(a.handle_populate_snapshot(OsRequestEvent{identifier:4,code:0,arg0:2,arg1:va,arg2:1,arg3:0}),Ok(0));
     }
 }
 
@@ -2606,7 +2621,7 @@ fn deferred_population_owner_alias_keeps_holes_uncertainty_and_fresh_pool_checks
         a.processes.take_physical_page_point_visits();
         let before = KERNEL.with_borrow(|k| (k.maps.len(),k.allocations));
         let result = a.handle_populate_snapshot(OsRequestEvent {
-            identifier:4,arg0:2,arg1:base+20*PAGE_SIZE,arg2:1,arg3:0,
+            identifier:4,code:0,arg0:2,arg1:base+20*PAGE_SIZE,arg2:1,arg3:0,
         });
         assert_eq!(result,if stale_neighbor {Err(CapabilityError::PermissionDenied)} else {Ok(1)});
         assert!(a.processes.take_physical_page_point_visits()<=64);

@@ -6,6 +6,10 @@ pub mod arch;
 pub mod console;
 #[path = "common/continuation_worker.rs"]
 pub mod continuation_worker;
+#[path = "common/native_actor.rs"]
+pub(crate) mod native_actor;
+#[path = "common/read_worker.rs"]
+pub(crate) mod read_worker;
 #[path = "common/context.rs"]
 pub mod context;
 #[path = "common/dynamic.rs"]

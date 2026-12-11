@@ -16,6 +16,10 @@ name = "linux-deferred-mmap"
 path = "linux-deferred-mmap.rs"
 
 [[test]]
+name = "native-actors"
+path = "native-actors.rs"
+
+[[test]]
 name = "linux-scheduler"
 path = "linux-scheduler.rs"
 

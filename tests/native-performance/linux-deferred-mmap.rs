@@ -41,7 +41,7 @@ struct Effects {
     pieces: Vec<(Word, Word, Word, Word, Word)>,
     closed: Vec<Word>, released: Vec<Word>, resumed: Vec<Word>, killed: Vec<Word>,
     returned: Vec<isize>, fail_piece: bool, fail_timer: bool, fail_dup: bool,
-    fail_spawn: bool, fail_notify: bool, worker_dead: bool,
+    fail_spawn: bool, fail_notify: bool, fail_copy: bool, worker_dead: bool,
 }
 thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
@@ -192,7 +192,7 @@ mod guest_views {
 }
 mod state {
     #[derive(Debug, PartialEq)]
-    pub enum ReplyAction { Reply(usize, usize, usize) }
+    pub enum ReplyAction { Reply(usize, usize, usize), DropReply }
     pub enum OsPersonality { Linux }
 }
 mod ipc {
@@ -213,7 +213,10 @@ mod process {
         super::EFFECTS.with_borrow_mut(|e| e.returned.push(v)); Ok(())
     }
 }
-fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), ()> { Ok(()) }
+fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), ()> {
+    if EFFECTS.with_borrow(|e| e.fail_copy) { return Err(()); }
+    Ok(())
+}
 fn request_process_kill(pid: Word, _: Word) -> Result<(), ()> { EFFECTS.with_borrow_mut(|e| e.killed.push(pid)); Ok(()) }
 fn request_process_reap(_: Word) -> Result<(), ()> { Ok(()) }
 fn request_process_status(_: Word) -> Result<(bool, Word), ()> { Ok((EFFECTS.with_borrow(|e| e.worker_dead), 0)) }
@@ -328,6 +331,33 @@ fn helper_failure_finishes_pending_jobs_instead_of_stranding_the_caller() {
     r.monotonic_ticks = 5010; deferred_mmap::watchdog(&mut r);
     EFFECTS.with_borrow(|e| { assert_eq!(e.closed, [11]); assert_eq!(e.resumed, [101]); assert_eq!(e.returned, [-5]); });
     assert_eq!(start(&mut r, 1), None); // synchronous safe fallback after a failed helper
+}
+
+#[test]
+fn failed_hello_drops_the_dead_native_reply_after_draining_guest_jobs() {
+    for copy in [false, true] {
+        let mut runtime = setup();
+        start(&mut runtime, 1).unwrap().unwrap();
+        EFFECTS.with_borrow_mut(|effects| {
+            effects.fail_copy = copy;
+            effects.fail_notify = !copy;
+        });
+        let reply = deferred_mmap::request(&mut runtime, ipc::ServiceRequest {
+            identifier: 500, code: deferred_mmap::HELLO, arg0: 23,
+        });
+        assert_eq!(reply, Some(state::ReplyAction::DropReply));
+        assert!(!runtime.managed[0].mmap_waiting);
+        assert!(runtime.deferred_mmap.deadline.is_none());
+        work(&mut runtime);
+        assert_eq!(start(&mut runtime, 1), None);
+        EFFECTS.with_borrow(|effects| {
+            assert_eq!(effects.killed, [500]);
+            assert_eq!(effects.closed, [11]);
+            assert_eq!(effects.resumed, [101]);
+            assert_eq!(effects.returned, [-5]);
+            assert!(effects.pieces.is_empty());
+        });
+    }
 }
 #[test]
 fn setup_errors_never_leave_a_wait_marker_or_pinned_fd() {

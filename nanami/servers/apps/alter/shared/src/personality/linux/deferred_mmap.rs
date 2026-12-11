@@ -346,7 +346,9 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
             nanami_runtime::ipc::notification_notify(nanami_runtime::ipc::process_slot_descriptor(WAKE_SLOT)));
         if result.is_err() {
             fail_worker(runtime);
-            return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+            // fail_worker killed/reaped this native Call's sender. Replying to
+            // its dead reply capability would terminate Root's receive loop.
+            return Some(ReplyAction::DropReply);
         }
         runtime.deferred_mmap.ready = true;
         return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 0));

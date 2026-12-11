@@ -1351,6 +1351,18 @@ impl ProcessManager {
             .map_or(pid, |entry| entry.memory_owner)
     }
 
+    /// A fresh-page proof can span capability calls without stopping peers
+    /// only when none of those peers can directly change kernel mappings.
+    /// Read current borrowed entries, including exited-but-retained members;
+    /// a sealed owner alone does not prove that every member is sealed.
+    pub fn vm_users_sealed(&self, pid: usize) -> bool {
+        let Some(owner) = self.memory_entry_ref(pid) else {
+            return false;
+        };
+        owner.capabilities_sealed && self.entries.iter().all(|entry|
+            !entry.used || entry.memory_owner != owner.pid || entry.capabilities_sealed)
+    }
+
     pub fn memory_entry(&self, pid: usize) -> Option<ProcessEntry> {
         self.memory_entry_ref(pid).copied()
     }

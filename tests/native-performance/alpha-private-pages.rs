@@ -271,6 +271,7 @@ struct Memory {
     fail_allocate: Option<usize>,
     fail_map: Option<usize>,
     fail_after_map: bool,
+    peer_write_after_map: Option<(usize, u8)>,
     fail_frame_record: bool,
     child_allocations: usize,
     fail_ensure: Option<usize>,
@@ -585,6 +586,11 @@ impl Memory {
             attribute,
         )?;
         self.published.push((va, self.pages[&page].to_vec()));
+        if let Some((target, value)) = self.peer_write_after_map.filter(|(target, _)| *target == va) {
+            assert_eq!(target, va);
+            assert_eq!(attribute.bits(), 3);
+            self.pages.get_mut(&page).unwrap()[0] = value;
+        }
         if fails || self.fail_frame_record {
             return Err(CapabilityError::Fatal);
         }
@@ -2190,6 +2196,254 @@ fn fused_fault_preserves_constructor_failure_and_does_not_report_completion() {
         }
         assert!(a.handle_process_private_write(fused_fault(2, 0x400000)).is_err());
     }
+}
+
+#[test]
+fn retained_fresh_point_publishes_only_zeroed_final_rw_without_changing_neighbor_pages() {
+    let mut a = fresh_range_fixture();
+    for va in [0x3ff000, 0x401000] {
+        a.map_process_initialized_pages_protected(2, Some(va), 1, None, 1).unwrap();
+    }
+    let space = a.processes.memory_context(2).unwrap().address_space;
+    let neighbors = KERNEL.with_borrow(|kernel| kernel.ptes.clone());
+    a.memory.audit_initialization_maps = true;
+    assert_eq!(a.try_populate_fresh_anonymous_page(3, 2, 0x400000), Ok(true));
+    assert_eq!(a.memory.attempted_publications.len(), 1);
+    let (va, _, rights, contents) = &a.memory.attempted_publications[0];
+    assert_eq!((*va, *rights), (0x400000, 3));
+    assert!(contents.iter().all(|byte| *byte == 0));
+    KERNEL.with_borrow(|kernel| {
+        assert_eq!(kernel.unmaps, 0);
+        assert_eq!(kernel.ptes.len(), neighbors.len() + 1);
+        assert_eq!(kernel.ptes[&(space, 0x400000)].1, 3);
+        for (key, leaf) in neighbors {
+            assert_eq!(kernel.ptes[&key], leaf);
+        }
+    });
+}
+
+#[test]
+fn retained_fresh_point_declines_every_existing_backing_kind_without_allocating() {
+    for kind in 0..8 {
+        let mut a = fresh_range_fixture();
+        let base = 0x400000;
+        match kind {
+            0..=2 => {
+                let vm = a.processes.vm_space_mut(2).unwrap();
+                vm.record_frame(base, 999).unwrap();
+                if kind == 1 { vm.mark_mapping_deferred(base); }
+                if kind == 2 { vm.set_permissions(base, 0); }
+            }
+            3 => { a.processes.register_lazy_mapping(2, base, 1, 77, ProcessLazyMappingKind::Zero).unwrap(); }
+            4 => { a.processes.reserve_shared_memory_at(2, 1, PAGE_SIZE, base).unwrap(); }
+            5 => {
+                a.processes.vm_space_mut(2).unwrap().record_device_page(base,
+                    vm_space::DevicePage { frame: 888, canonical: 999, cache: 0, maximum: 3, view: true }).unwrap();
+            }
+            _ => {
+                a.processes.register_physical_allocation(2, base, 77, 999, 1).unwrap();
+                if kind == 7 { a.processes.defer_active_physical_allocation(2, base, 1).unwrap(); }
+            }
+        }
+        assert_eq!(a.try_populate_fresh_anonymous_page(3, 2, base), Ok(false));
+        assert!(a.memory.allocation_requests.is_empty());
+        assert_eq!(a.initialization_maps, 0);
+        assert!(a.memory.published.is_empty());
+    }
+}
+
+#[test]
+fn retained_fresh_point_declines_real_deferred_fork_cow_without_touching_parent_or_child() {
+    let (mut a, original) = readonly_private_pair(128, 3);
+    a.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    let va = 0x400000 + 20 * PAGE_SIZE;
+    let before = KERNEL.with_borrow(|kernel| (kernel.map_attempts, kernel.unmaps));
+    let allocations = a.memory.allocation_requests.len();
+    assert_eq!(a.try_populate_fresh_anonymous_page(3, 1, va), Ok(false));
+    assert_eq!(a.memory.allocation_requests.len(), allocations);
+    KERNEL.with_borrow(|kernel| assert_eq!((kernel.map_attempts, kernel.unmaps), before));
+    assert!(a.processes.vm_space(1).unwrap().mapping_deferred(va));
+    assert!(a.processes.vm_space(1).unwrap().private_page_cow_write(va));
+    assert_eq!(transfer_bytes(&a, 1, 0x400000, 128 * PAGE_SIZE), original);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, 128 * PAGE_SIZE), original);
+}
+
+#[test]
+fn retained_fresh_point_declines_unsealed_vm_peers_even_when_the_owner_is_sealed() {
+    let mut a = fresh_range_fixture();
+    a.processes.share_address_space(1, 2).unwrap();
+    assert!(!a.processes.vm_users_sealed(2));
+    assert!(!a.processes.vm_users_sealed(1));
+    assert_eq!(a.try_populate_fresh_anonymous_page(3, 2, 0x400000), Ok(false));
+    assert!(a.memory.allocation_requests.is_empty());
+    a.processes.seal_capabilities(1).unwrap();
+    assert!(a.processes.vm_users_sealed(2));
+    assert!(a.processes.vm_users_sealed(1));
+    assert_eq!(a.try_populate_fresh_anonymous_page(3, 2, 0x400000), Ok(true));
+}
+
+#[test]
+fn retained_fresh_point_rejects_bad_ranges_authority_and_uncertainty_before_allocation() {
+    for kind in 0..10 {
+        let mut a = fresh_range_fixture();
+        let (mut caller, mut base) = (3, 0x400000);
+        match kind {
+            0 => base = 0,
+            1 => base += 1,
+            2 => base = Word::MAX & !(PAGE_SIZE - 1),
+            3 => caller = 2,
+            4 => caller = 99,
+            5 => { a.processes.mark_exited(2, 0, 11).unwrap(); }
+            6 => { a.processes.quarantine_resources(2).unwrap(); }
+            7 => { a.processes.seal_capabilities(3).unwrap(); }
+            8 => { a.processes.mark_exited(3, 0, 11).unwrap(); }
+            _ => a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(base),
+        }
+        assert!(a.try_populate_fresh_anonymous_page(caller, 2, base).is_err());
+        assert!(a.memory.allocation_requests.is_empty());
+        assert!(a.memory.published.is_empty());
+    }
+}
+
+#[test]
+fn retained_fresh_point_errors_before_publication_never_expose_uninitialized_ram() {
+    for stage in 0..3 {
+        for free_fails in [false, true] {
+            for unmap in [None, Some(UnmapFailure::Before), Some(UnmapFailure::After)] {
+                let mut a = fresh_range_fixture();
+                match stage {
+                    0 => a.memory.fail_allocate = Some(0),
+                    1 => a.memory.fail_ensure = Some(1),
+                    _ => a.fail_initialization_map = Some(1),
+                }
+                a.memory.fail_free = free_fails;
+                KERNEL.with_borrow_mut(|kernel| kernel.fail_unmap = unmap);
+                assert!(a.try_populate_fresh_anonymous_page(3, 2, 0x400000).is_err());
+                assert!(a.memory.published.is_empty());
+                KERNEL.with_borrow(|kernel| assert!(kernel.ptes.is_empty()));
+                a.memory.fail_allocate = None;
+                a.memory.fail_ensure = None;
+                a.fail_initialization_map = None;
+                a.memory.fail_free = false;
+                KERNEL.with_borrow_mut(|kernel| kernel.fail_unmap = None);
+                // Another queued peer fault can only retry the proved-fresh
+                // operation, or its ordinary supervised path after occupancy.
+                let result = a.try_populate_fresh_anonymous_page(3, 2, 0x400000);
+                if result == Ok(false) {
+                    let _ = a.handle_process_private_write(fused_fault(2, 0x400000));
+                }
+                for (_, contents) in &a.memory.published {
+                    assert!(contents.iter().all(|byte| *byte == 0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_fresh_point_keeps_possible_publications_and_peer_stores_after_map_errors() {
+    for stage in 0..5 {
+        let mut a = fresh_range_fixture();
+        let base = 0x400000;
+        a.memory.audit_initialization_maps = true;
+        match stage {
+            0 | 1 => {
+                a.memory.fail_map = Some(0);
+                a.memory.fail_after_map = stage == 1;
+            }
+            2 => a.memory.fail_frame_record = true,
+            _ => KERNEL.with_borrow_mut(|kernel| kernel.fail_map_once = Some((1, stage == 4))),
+        }
+        a.memory.peer_write_after_map = Some((base, 0xa7));
+        assert!(a.try_populate_fresh_anonymous_page(3, 2, base).is_err());
+        let owned = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+        assert!(a.memory.pages.contains_key(&owned.base_page));
+        assert_eq!(a.memory.freed_pages, 0);
+        assert!(a.processes.vm_space(2).unwrap().mapping_is_uncertain(base));
+        // permissions() reports confirmed access, deliberately zero while
+        // the leaf is uncertain; possible hardware leaves remain final RW.
+        assert_eq!(a.processes.vm_space(2).unwrap().permissions(base), 0);
+        assert!(!a.processes.vm_space(2).unwrap().user_range_allowed(base, base + PAGE_SIZE, 2));
+        KERNEL.with_borrow(|kernel| {
+            assert_eq!(kernel.unmaps, 0);
+            assert!(kernel.ptes.values().all(|(_, rights)| *rights == 3));
+        });
+        for (_, _, rights, contents) in &a.memory.attempted_publications {
+            assert_eq!(*rights, 3);
+            assert!(contents.iter().all(|byte| *byte == 0));
+        }
+        let peer_wrote = stage == 1 || stage == 2;
+        assert_eq!(a.memory.pages[&owned.base_page][0], if peer_wrote { 0xa7 } else { 0 });
+        assert!(a.try_populate_fresh_anonymous_page(3, 2, base).is_err());
+        a.memory.fail_map = None;
+        a.memory.fail_frame_record = false;
+        a.memory.peer_write_after_map = None;
+        assert_eq!(a.handle_process_private_write(fused_fault(2, base)), Ok(1));
+        assert_eq!(a.processes.vm_space(2).unwrap().permissions(base), 3);
+        assert_eq!(transfer_bytes(&a, 2, base, 1), [if peer_wrote { 0xa7 } else { 0 }]);
+    }
+}
+
+fn fresh_point_request(pid: Word, page: Word) -> OsRequestEvent {
+    let mut request = fused_fault(pid, page);
+    request.arg3 = nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_ANONYMOUS;
+    request
+}
+
+#[test]
+fn fresh_point_wire_reply_distinguishes_initialization_and_nonmutating_decline() {
+    let mut a = fresh_range_fixture();
+    assert_eq!(a.handle_process_private_write(fresh_point_request(2, 0x400000)), Ok(1));
+    let owned = a.processes.find_active_physical_allocation_reference(2, 0x400000, 1).unwrap();
+    a.memory.pages.get_mut(&owned.base_page).unwrap()[0] = 0xa7;
+    let allocations = a.memory.allocation_requests.len();
+    assert_eq!(a.handle_process_private_write(fresh_point_request(2, 0x400000)), Ok(0));
+    assert_eq!(a.memory.allocation_requests.len(), allocations);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, 1), [0xa7]);
+    for (pid, page, bytes) in [(2, 0x400001, PAGE_SIZE), (2, 0x500000, 0),
+        (2, 0x500000, 2 * PAGE_SIZE), (0, 0x500000, PAGE_SIZE)]
+    {
+        let mut request = fresh_point_request(pid, page);
+        request.arg2 = bytes;
+        assert_eq!(a.handle_process_private_write(request), Err(CapabilityError::InvalidArgument));
+    }
+}
+
+#[test]
+fn fresh_point_support_query_is_pure_and_native_only() {
+    for kind in 0..5 {
+        let mut a = fresh_range_fixture();
+        let mut request = fresh_point_request(0, 0);
+        request.arg2 = 0;
+        match kind {
+            1 => request.identifier = 2,
+            2 => request.identifier = 99,
+            3 => { a.processes.mark_exited(3, 0, 11).unwrap(); }
+            4 => { a.processes.quarantine_resources(3).unwrap(); }
+            _ => {}
+        }
+        let result = a.handle_process_private_write(request);
+        if kind == 0 {
+            assert_eq!(result, Ok(nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC));
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(a.memory.allocation_requests.is_empty());
+        assert_eq!(a.initialization_maps, 0);
+    }
+}
+
+#[test]
+fn fresh_point_wire_error_does_not_rollback_a_possibly_published_peer_store() {
+    let mut a = fresh_range_fixture();
+    a.memory.fail_map = Some(0);
+    a.memory.fail_after_map = true;
+    a.memory.peer_write_after_map = Some((0x400000, 0xa7));
+    assert!(a.handle_process_private_write(fresh_point_request(2, 0x400000)).is_err());
+    let owned = a.processes.find_active_physical_allocation_reference(2, 0x400000, 1).unwrap();
+    assert_eq!(a.memory.pages[&owned.base_page][0], 0xa7);
+    KERNEL.with_borrow(|kernel| assert_eq!(kernel.unmaps, 0));
 }
 
 #[test]

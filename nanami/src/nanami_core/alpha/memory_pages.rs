@@ -593,16 +593,48 @@ impl Alpha {
         preallocated: Option<usize>, preregistered: bool,
         reuse: Option<crate::nanami_core::process::ProcessPhysicalAllocation>,
     ) -> Result<(), CapabilityError> {
-        self.populate_process_small_pages_inner(range, source, source_pages, preallocated, preregistered, reuse, false)
+        self.populate_process_small_pages_inner(range, source, source_pages, preallocated, preregistered, reuse, false, false)
+    }
+
+    /// Point-only fresh construction while other VM users may run. Alpha's
+    /// authoritative absence proof and publication occur in one non-reentrant
+    /// event. Never revoke a possibly published page: a peer may already have
+    /// stored into it. Pre-publication failures retain ordinary cleanup.
+    pub(super) fn try_populate_fresh_anonymous_page(
+        &mut self, caller: Word, pid: Word, base: Word,
+    ) -> Result<bool, CapabilityError> {
+        let (occupied, _) = self.handle_memory_residency_request(OsRequestEvent {
+            identifier: caller, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
+            arg0: pid, arg1: base, arg2: 1,
+            arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE,
+        })?;
+        if occupied != 0 || !self.processes.vm_users_sealed(pid) {
+            return Ok(false);
+        }
+        let (root, space, slot) = self.processes.reserve_process_heap_at(
+            pid, base, 1, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
+        )?;
+        self.populate_process_small_pages_inner(ProcessPageRange {
+            pid, root, space, base, slot, pages: 1, permissions: 3,
+            pool: true, deferred_from: None,
+        }, None, None, None, false, None, false, true)?;
+        Ok(true)
     }
 
     fn populate_process_small_pages_inner(
         &mut self, range: ProcessPageRange, source: Option<PageSource>, source_pages: Option<&InitializationSource>,
         preallocated: Option<usize>, preregistered: bool,
         reuse: Option<crate::nanami_core::process::ProcessPhysicalAllocation>, bounded: bool,
+        retain_published: bool,
     ) -> Result<(), CapabilityError> {
         let ProcessPageRange { pid, root: root_node, space: address_space, base: base_va,
             slot: start_slot, pages: page_count, permissions, pool: pool_backing, deferred_from } = range;
+        if retain_published && (page_count != 1 || !pool_backing || permissions != 3
+            || source.is_some() || source_pages.is_some() || preallocated.is_some()
+            || preregistered || reuse.is_some() || deferred_from.is_some())
+        {
+            return Err(CapabilityError::InvalidArgument);
+        }
         let bytes = page_count * PAGE_SIZE;
         let attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
             .ok_or(CapabilityError::InvalidArgument)?;
@@ -635,7 +667,7 @@ impl Alpha {
                 let result = (|| {
                     if zero_from != 0 {
                         self.populate_process_small_pages_inner(range.part(0, zero_from), source,
-                            source_pages, None, false, None, true)?;
+                            source_pages, None, false, None, true, false)?;
                     }
                     self.populate_shared_zero_pages(range.part(zero_from, page_count - zero_from))
                 })();
@@ -674,6 +706,7 @@ impl Alpha {
         let mut fresh_batch = preallocated;
         let mut fresh_claimed = if preregistered { page_count } else { 0 };
         let mut registered_batch = preregistered;
+        let mut publication_attempted = false;
         let result = (|| {
             if reuse_allocation.is_none() && page_count > 1 && fresh_batch.is_none() {
                 // Lack of contiguous RAM keeps the existing single-page path.
@@ -798,6 +831,12 @@ impl Alpha {
                     if permissions == 0 && !tables_ready { vm.invalidate_page_table_region(va); }
                     continue;
                 }
+                if retain_published {
+                    // Retained failure metadata must never inherit reservation
+                    // RWX rights. Every possible leaf starts with final RW.
+                    vm.set_permissions(va, permissions);
+                    publication_attempted = true;
+                }
                 if let Err(error) = self.memory.map_frame_strict_with_attribute(address_space, frame, va, attributes, vm) {
                     // An error can follow leaf installation or Frame insertion.
                     // Mark unknown presence before fallible metadata recording;
@@ -813,6 +852,13 @@ impl Alpha {
             Ok(())
         })();
         if let Err(error) = result {
+            if retain_published && publication_attempted {
+                // Ownership was registered and every byte initialized before
+                // MAP. Even an error can follow publication and a peer store.
+                // Preserve that RAM/PTE, its current rights and uncertainty;
+                // only later acknowledged VM retirement may reclaim it.
+                return Err(error);
+            }
             if let Some(first) = fresh_batch {
                 if fresh_claimed < page_count {
                     let address = (first + fresh_claimed) * PAGE_SIZE;

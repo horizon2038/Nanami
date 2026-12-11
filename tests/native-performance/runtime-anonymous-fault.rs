@@ -54,3 +54,48 @@ fn only_an_exact_completion_acknowledgement_succeeds_without_retry() {
             [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x10000, 4096, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)]));
     }
 }
+
+#[test]
+fn fresh_discovery_requires_its_own_version_and_never_mutates_a_target() {
+    for (reply, expected) in [
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC, 0)), Ok(true)),
+        (Ok((3, 0, 0)), Ok(false)),
+        (Err(RequestError::Protocol), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC, 0)), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC, 1)), Err(RequestError::Protocol)),
+    ] {
+        CALLS.with_borrow_mut(Vec::clear);
+        REPLY.with_borrow_mut(|value| *value = reply);
+        assert_eq!(production::request_process_fresh_anonymous_fault_supported(), expected);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 0, 0, 0, OS_PRIVATE_WRITE_FRESH_ANONYMOUS, 5)]));
+    }
+}
+
+#[test]
+fn fresh_initialization_and_nonmutating_decline_are_distinct_from_every_failure() {
+    for reply in [Err(RequestError::Protocol), Ok((3, 0, 0)), Ok((OS_RESPONSE_OK, 0, 1)),
+        Ok((OS_RESPONSE_OK, 2, 0)), Ok((OS_RESPONSE_OK, 0, 0)), Ok((OS_RESPONSE_OK, 1, 0))]
+    {
+        let expected = match reply {
+            Ok((OS_RESPONSE_OK, 0, 0)) => Ok(false),
+            Ok((OS_RESPONSE_OK, 1, 0)) => Ok(true),
+            Ok((status, _, _)) if status != OS_RESPONSE_OK => Err(RequestError::Status(status)),
+            _ => Err(RequestError::Protocol),
+        };
+        CALLS.with_borrow_mut(Vec::clear);
+        REPLY.with_borrow_mut(|value| *value = reply);
+        assert_eq!(production::request_process_try_fresh_anonymous_fault(7, 0x10000), expected);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x10000, 4096, OS_PRIVATE_WRITE_FRESH_ANONYMOUS, 5)]));
+    }
+}
+
+#[test]
+fn fresh_invalid_pages_never_issue_requests() {
+    CALLS.with_borrow_mut(Vec::clear);
+    for (pid, page) in [(0, 0x10000), (7, 0), (7, 0x10001), (7, Word::MAX & !4095)] {
+        assert_eq!(production::request_process_try_fresh_anonymous_fault(pid, page), Err(RequestError::InvalidArgument));
+    }
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+}

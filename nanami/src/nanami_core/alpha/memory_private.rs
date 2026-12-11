@@ -348,6 +348,19 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<usize, CapabilityError> {
+        if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_ANONYMOUS {
+            if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
+                self.authorize_private_fault_support_query(request.identifier)?;
+                return Ok(nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC);
+            }
+            if request.arg0 == 0 || request.arg1 == 0 || request.arg1 & (PAGE_SIZE - 1) != 0
+                || request.arg2 != PAGE_SIZE || request.arg1.checked_add(PAGE_SIZE).is_none()
+            {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            return self.try_populate_fresh_anonymous_page(request.identifier, request.arg0, request.arg1)
+                .map(usize::from);
+        }
         if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_POPULATE {
             return self.handle_anonymous_private_fault(request);
         }
@@ -460,12 +473,7 @@ impl Alpha {
         use nanami_uapi::os::{OS_PRIVATE_WRITE_ANONYMOUS_MAGIC,
             OS_PRIVATE_WRITE_DETACH_POPULATE, OS_REQUEST_PROCESS_MAPPING_PROTECT};
         if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
-            self.processes.authorize_memory_inspection(request.identifier, request.identifier, false)?;
-            let caller = self.processes.find_entry_by_pid(request.identifier)
-                .ok_or(CapabilityError::PermissionDenied)?;
-            if caller.capabilities_sealed || caller.exited || caller.resource_quarantined {
-                return Err(CapabilityError::PermissionDenied);
-            }
+            self.authorize_private_fault_support_query(request.identifier)?;
             return Ok(OS_PRIVATE_WRITE_ANONYMOUS_MAGIC);
         }
         if request.arg0 == 0 || request.arg1 == 0 || request.arg1 & (PAGE_SIZE - 1) != 0
@@ -486,6 +494,16 @@ impl Alpha {
             arg0: request.arg0, arg1: request.arg1, arg2: PAGE_SIZE, arg3: 3,
         })?;
         Ok(1)
+    }
+
+    fn authorize_private_fault_support_query(&self, caller: Word) -> Result<(), CapabilityError> {
+        self.processes.authorize_memory_inspection(caller, caller, false)?;
+        let caller = self.processes.find_entry_by_pid(caller)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        if caller.capabilities_sealed || caller.exited || caller.resource_quarantined {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        Ok(())
     }
 
     /// Only the bounded, same-pool-Frame population path uses this plan. Claim

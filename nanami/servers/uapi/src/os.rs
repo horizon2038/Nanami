@@ -282,6 +282,16 @@ pub const OS_PRIVATE_WRITE_DETACH_POPULATE: Word = 3;
 pub const OS_PRIVATE_WRITE_ANONYMOUS_POPULATE: Word = 4;
 /// Includes protocol version 1; legacy Alpha rejects the pure support query.
 pub const OS_PRIVATE_WRITE_ANONYMOUS_MAGIC: Word = 0x4146_0001;
+/// Try one fresh anonymous RW page without stopping sealed VM users. Alpha
+/// proves absence and initializes it within one non-reentrant event. Success
+/// detail0=1 means initialized; 0 declines without any guest/backing mutation.
+/// Existing/uncertain/lazy/shared/device/owned pages are never overwritten.
+/// Every possible publication has final RW rights and initialized owned RAM;
+/// post-publication errors retain it, including concurrent guest stores.
+/// A failed/lost/malformed reply must NOT trigger a fallback constructor.
+/// All-zero range arguments query support: (MAGIC, 0), without a guest target.
+pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS: Word = 5;
+pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC: Word = 0x4650_0001;
 /// A one-page POPULATE may also repair matching COW aliases inside this aligned
 /// window, but must not change any page outside it. Supervisors must invalidate
 /// the whole window, not just the faulting page, before issuing that request.

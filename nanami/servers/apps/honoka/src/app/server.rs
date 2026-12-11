@@ -71,15 +71,26 @@ pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (
             }
         }
         nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_LOGICAL_FRAMEBUFFER_TO_PROCESS => {
-            match compositor.attach_logical_framebuffer_to_process(
+            let polled = match request.arg2 {
+                0 => false,
+                1 => true,
+                _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+            };
+            match compositor.attach_framebuffer_to_process_mode(
                 request.identifier,
                 request.arg0,
                 request.arg1,
+                polled,
             ) {
                 Ok((peer_vaddr, size_bytes)) => (nanami_runtime::OS_RESPONSE_OK, peer_vaddr, size_bytes),
                 Err(e) => (map_request_error_to_status(e), 0, 0),
             }
         }
+        nanami_client::gfx::honoka::HONOKA_REQUEST_FBDEV_POLL_AVAILABLE => (
+            nanami_runtime::OS_RESPONSE_OK,
+            Word::from(compositor.fbdev_poll_available()),
+            0,
+        ),
         nanami_client::gfx::honoka::HONOKA_REQUEST_DETACH_LOGICAL_FRAMEBUFFER => {
             match compositor.detach_logical_framebuffer(request.identifier, request.arg0) {
                 Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),

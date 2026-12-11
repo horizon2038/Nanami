@@ -78,6 +78,7 @@ struct Window {
     local_fb: Word,
     /// Stable captured fbdev pixels; native damage-queue clients need no copy.
     fbdev_capture: Word,
+    polled_fbdev: bool,
     fb_size: Word,
     fb_width: usize,
     fb_height: usize,
@@ -93,6 +94,10 @@ struct Window {
 }
 
 impl Window {
+    fn visible_polled_fbdev(&self) -> bool {
+        self.used && self.visible && self.polled_fbdev && self.local_fb != 0 && self.damage_queue == 0
+    }
+
     const EMPTY: Self = Self {
         used: false,
         owner_pid: 0,
@@ -106,6 +111,7 @@ impl Window {
         damage_queue: 0,
         local_fb: 0,
         fbdev_capture: 0,
+        polled_fbdev: false,
         fb_size: 0,
         fb_width: 0,
         fb_height: 0,
@@ -150,6 +156,7 @@ pub struct Compositor {
     cursor_x: i32,
     cursor_y: i32,
     dragging_window: Option<usize>,
+    fbdev_poll_available: bool,
     drag_origin_x: i32,
     drag_origin_y: i32,
     drag_preview_x: i32,
@@ -210,6 +217,7 @@ impl Compositor {
             cursor_x: (screen.width.saturating_mul(3) / 4) as i32,
             cursor_y: (screen.height / 2) as i32,
             dragging_window: None,
+            fbdev_poll_available: false,
             drag_origin_x: 0,
             drag_origin_y: 0,
             drag_preview_x: 0,
@@ -345,6 +353,10 @@ impl Compositor {
     }
 
     pub fn invalidate_presented_logical_framebuffer(&mut self, identifier: Word) {
+        self.invalidate_presented_framebuffers(identifier, false);
+    }
+
+    pub fn invalidate_presented_framebuffers(&mut self, identifier: Word, already_polled: bool) {
         if self.dragging_window.is_some() {
             return;
         }
@@ -353,8 +365,32 @@ impl Compositor {
         let hints = identifier & present_windows::HINT_MASK;
         for index in 0..MAX_WINDOWS {
             let window = self.windows[index];
-            if window.used && (hints == 0 || window.id & hints != 0) {
+            if window.used && (hints == 0 || window.id & hints != 0)
+                && !(already_polled && window.polled_fbdev)
+            {
                 self.drain_window_damage(index);
+            }
+        }
+    }
+
+    pub fn set_fbdev_poll_available(&mut self) {
+        self.fbdev_poll_available = true;
+    }
+
+    pub fn fbdev_poll_available(&self) -> bool {
+        self.fbdev_poll_available
+    }
+
+    pub fn has_visible_polled_fbdev(&self) -> bool {
+        self.windows.iter().any(Window::visible_polled_fbdev)
+    }
+
+    pub fn poll_legacy_framebuffers(&mut self) {
+        if self.dragging_window.is_none() {
+            for index in 0..MAX_WINDOWS {
+                if self.windows[index].visible_polled_fbdev() {
+                    self.drain_window_damage(index);
+                }
             }
         }
     }
@@ -426,6 +462,7 @@ impl Compositor {
             damage_queue: 0,
             local_fb: 0,
             fbdev_capture: 0,
+            polled_fbdev: false,
             fb_size: 0,
             fb_width: 0,
             fb_height: 0,
@@ -538,8 +575,18 @@ impl Compositor {
         window_id: Word,
         target_pid: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        self.attach_framebuffer_to_process_mode(owner_pid, window_id, target_pid, false)
+    }
+
+    pub fn attach_framebuffer_to_process_mode(
+        &mut self,
+        owner_pid: Word,
+        window_id: Word,
+        target_pid: Word,
+        polled: bool,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if target_pid == 0 || self.windows[index].local_fb != 0 {
+        if target_pid == 0 || self.windows[index].local_fb != 0 || (polled && !self.fbdev_poll_available) {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         // Reattaching a Linux fbdev mapping preserves the display mode even
@@ -571,6 +618,7 @@ impl Compositor {
             self.clear_logical_framebuffer(captured, pixel_bytes);
         }
         self.windows[index].fbdev_capture = captured;
+        self.windows[index].polled_fbdev = polled;
         self.mark_dirty(self.windows[index].rect());
         Ok((peer_vaddr, pixel_bytes))
     }
@@ -585,6 +633,9 @@ impl Compositor {
         if window.damage_queue != 0 || window.local_fb == 0 || window.fb_size == 0 {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
+        // A transport failure while releasing an alias cannot prove that
+        // it is still mapped. Do not poll an attachment being retired.
+        self.windows[index].polled_fbdev = false;
         if window.fbdev_capture != 0 {
             nanami_runtime::request_mapping_release(window.fbdev_capture, window.fb_size)?;
             self.windows[index].fbdev_capture = 0;

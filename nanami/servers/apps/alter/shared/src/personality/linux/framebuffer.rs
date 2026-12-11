@@ -114,13 +114,23 @@ pub(super) fn ensure_framebuffer_mapping(
             Err(EACCES)
         };
     }
-    refresh_clock(runtime)?;
-    let (shared, bytes) = honoka::honoka_attach_logical_framebuffer_to_process(
-        session.honoka_port,
-        session.window_id,
-        pid,
-    )
-    .map_err(map_request_error)?;
+    #[cfg(target_os = "none")]
+    let polled = option_env!("NANAMI_HONOKA_FBDEV_TIMER") == Some("1")
+        && honoka::honoka_fbdev_poll_available(session.honoka_port);
+    #[cfg(not(target_os = "none"))]
+    let polled = false;
+    let (shared, bytes) = match polled {
+        #[cfg(target_os = "none")]
+        true => honoka::honoka_attach_polled_framebuffer_to_process(
+            session.honoka_port, session.window_id, pid,
+        ),
+        _ => {
+            refresh_clock(runtime)?;
+            honoka::honoka_attach_logical_framebuffer_to_process(
+                session.honoka_port, session.window_id, pid,
+            )
+        }
+    }.map_err(map_request_error)?;
     if bytes != session.framebuffer_bytes || shared == 0 {
         if shared != 0 && bytes != 0 {
             let _ = nanami_runtime::request_process_mapping_release(pid, shared, bytes);
@@ -143,7 +153,10 @@ pub(super) fn ensure_framebuffer_mapping(
     runtime.graphics[index].guest_pid = pid;
     runtime.graphics[index].guest_framebuffer = framebuffer;
     runtime.graphics[index].guest_framebuffer_bytes = framebuffer_bytes;
-    arm_clock_timer(runtime)?;
+    runtime.graphics[index].honoka_polls_framebuffer = polled;
+    if !polled {
+        arm_clock_timer(runtime)?;
+    }
     Ok(framebuffer)
 }
 
@@ -178,7 +191,9 @@ pub(super) fn notify_graphics_session(session: crate::state::GraphicsSession) ->
 
 pub(super) fn present_mapped_framebuffers(runtime: &Runtime) {
     for session in runtime.graphics {
-        if session.active && session.guest_pid != 0 && session.guest_framebuffer != 0 {
+        if session.active && session.guest_pid != 0 && session.guest_framebuffer != 0
+            && !session.honoka_polls_framebuffer
+        {
             let _ = notify_graphics_session(session);
         }
     }

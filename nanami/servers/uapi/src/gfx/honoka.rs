@@ -11,6 +11,10 @@ pub const HONOKA_REQUEST_ATTACH_LOGICAL_FRAMEBUFFER: Word = 0x7002;
 
 pub const HONOKA_REQUEST_ATTACH_LOGICAL_FRAMEBUFFER_TO_PROCESS: Word = 0x700b;
 
+/// Query before setting arg2 to one on ATTACH_LOGICAL_FRAMEBUFFER_TO_PROCESS.
+/// A successful reply with detail0=1 means Honoka will schedule legacy polls.
+pub const HONOKA_REQUEST_FBDEV_POLL_AVAILABLE: Word = 0x7012;
+
 pub const HONOKA_REQUEST_DETACH_LOGICAL_FRAMEBUFFER: Word = 0x700c;
 
 pub const HONOKA_REQUEST_RESIZE_LOGICAL_FRAMEBUFFER: Word = 0x700d;

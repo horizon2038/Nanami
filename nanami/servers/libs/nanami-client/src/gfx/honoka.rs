@@ -138,6 +138,30 @@ pub fn honoka_attach_logical_framebuffer_to_process(
     window_id: Word,
     target_pid: Word,
 ) -> Result<(Word, Word), RequestError> {
+    attach_framebuffer_to_process(honoka_port, window_id, target_pid, false)
+}
+
+pub fn honoka_fbdev_poll_available(honoka_port: CapabilityDescriptor) -> bool {
+    matches!(
+        call_port(honoka_port, HONOKA_REQUEST_FBDEV_POLL_AVAILABLE, 0, 0, 0, 0, 1),
+        Ok((OS_RESPONSE_OK, 1, 0))
+    )
+}
+
+pub fn honoka_attach_polled_framebuffer_to_process(
+    honoka_port: CapabilityDescriptor,
+    window_id: Word,
+    target_pid: Word,
+) -> Result<(Word, Word), RequestError> {
+    attach_framebuffer_to_process(honoka_port, window_id, target_pid, true)
+}
+
+fn attach_framebuffer_to_process(
+    honoka_port: CapabilityDescriptor,
+    window_id: Word,
+    target_pid: Word,
+    polled: bool,
+) -> Result<(Word, Word), RequestError> {
     if target_pid == 0 {
         return Err(RequestError::InvalidArgument);
     }
@@ -146,9 +170,9 @@ pub fn honoka_attach_logical_framebuffer_to_process(
         HONOKA_REQUEST_ATTACH_LOGICAL_FRAMEBUFFER_TO_PROCESS,
         window_id,
         target_pid,
+        Word::from(polled),
         0,
-        0,
-        3,
+        3 + u8::from(polled),
     )?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));

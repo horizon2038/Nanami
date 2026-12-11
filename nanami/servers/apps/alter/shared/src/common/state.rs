@@ -492,6 +492,7 @@ pub struct GraphicsSession {
     pub guest_pid: Word,
     pub guest_framebuffer: Word,
     pub guest_framebuffer_bytes: Word,
+    pub honoka_polls_framebuffer: bool,
 }
 
 impl GraphicsSession {
@@ -521,6 +522,7 @@ impl GraphicsSession {
         guest_pid: 0,
         guest_framebuffer: 0,
         guest_framebuffer_bytes: 0,
+        honoka_polls_framebuffer: false,
     };
 }
 

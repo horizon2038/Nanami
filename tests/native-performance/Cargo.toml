@@ -371,6 +371,10 @@ name = "honoka-events"
 path = "honoka-events.rs"
 
 [[test]]
+name = "honoka-fbdev-clock"
+path = "honoka-fbdev-clock.rs"
+
+[[test]]
 name = "graphics-profile"
 path = "graphics-profile.rs"
 

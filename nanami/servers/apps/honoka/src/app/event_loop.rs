@@ -2,6 +2,7 @@ use nanami_client::input::InputEventQueue;
 use nanami_runtime::{ipc, ipc::ServiceEvent, Word};
 
 use crate::compositor::Compositor;
+use crate::fbdev_clock::Clock;
 use crate::constants::{
     MAX_REQUESTS_PER_RENDER, RENDER_NOTIFICATION_IDENTIFIER, SLOT_NOTIFICATION,
     SLOT_RENDER_NOTIFICATION, SLOT_SERVICE_PORT,
@@ -12,6 +13,7 @@ pub fn run(
     rtc_port: Word,
     compositor: &mut Compositor,
     input_queue: &mut InputEventQueue,
+    mut clock: Option<Clock>,
 ) -> nanami_runtime::NanamiResult {
     let service = ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let notification = ipc::process_slot_descriptor(SLOT_NOTIFICATION);
@@ -25,6 +27,9 @@ pub fn run(
             if pump_input(input_queue, compositor) != 0 || compositor.has_pending_render() {
                 render_until_idle(compositor);
             }
+        }
+        if let Some(clock) = clock.as_mut() {
+            let _ = clock.update_visibility(compositor.has_visible_polled_fbdev());
         }
 
         let event = if let Some((status, first, second)) = pending_reply.take() {
@@ -55,7 +60,7 @@ pub fn run(
                         if identifier & RENDER_NOTIFICATION_IDENTIFIER != 0 {
                             render_queued = false;
                         }
-                        render_notification_event(identifier, rtc_port, input_queue, compositor);
+                        render_notification_event(identifier, rtc_port, input_queue, compositor, clock.as_mut());
                         requests = 0;
                     } else if !render_queued {
                         // Coalesce dirty RPCs behind their replies. When no sender is
@@ -70,7 +75,7 @@ pub fn run(
                 if identifier & RENDER_NOTIFICATION_IDENTIFIER != 0 {
                     render_queued = false;
                 }
-                render_notification_event(identifier, rtc_port, input_queue, compositor);
+                render_notification_event(identifier, rtc_port, input_queue, compositor, clock.as_mut());
                 requests = 0;
             }
             ServiceEvent::Fault {
@@ -87,6 +92,7 @@ fn render_notification_event(
     rtc_port: Word,
     input_queue: &mut InputEventQueue,
     compositor: &mut Compositor,
+    clock: Option<&mut Clock>,
 ) {
     #[cfg(feature = "honoka-frame-events")]
     if identifier != 0 {
@@ -96,12 +102,14 @@ fn render_notification_event(
         );
     }
     let received = nanami_runtime::diagnostics::stamp();
-    handle_notification(identifier, rtc_port, input_queue, compositor);
+    let panel_tick = handle_notification(identifier, rtc_port, input_queue, compositor, clock);
     render_until_idle(compositor);
     #[cfg(feature = "honoka-frame-events")]
-    if crate::is_timer_notification(identifier) {
+    if panel_tick {
         compositor.report_frame_events();
     }
+    #[cfg(not(feature = "honoka-frame-events"))]
+    let _ = panel_tick;
     nanami_runtime::diagnostics::wake(
         nanami_runtime::diagnostics::InputStage::Honoka,
         identifier,

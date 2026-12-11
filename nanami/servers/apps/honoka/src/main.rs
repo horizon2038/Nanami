@@ -12,6 +12,8 @@ pub mod compositor;
 pub mod constants;
 #[path = "app/event_loop.rs"]
 mod event_loop;
+#[path = "app/fbdev_clock.rs"]
+mod fbdev_clock;
 #[path = "app/font.rs"]
 pub mod font;
 #[path = "app/framebuffer.rs"]
@@ -129,7 +131,16 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         nanami_runtime::NanamiError::INVALID_ARGUMENT
     })?;
     refresh_clock(ports.rtc, &mut compositor);
-    start_clock_timer(ports.timer);
+    let clock = if option_env!("NANAMI_HONOKA_FBDEV_TIMER") == Some("1") {
+        fbdev_clock::Clock::start(ports.timer).ok()
+    } else {
+        None
+    };
+    if clock.is_some() {
+        compositor.set_fbdev_poll_available();
+    } else {
+        start_clock_timer(ports.timer);
+    }
     nanami_runtime::print!("[honoka] initial render start\n");
     while compositor.render_if_needed() {}
     nanami_runtime::print!("[honoka] initial render done\n");
@@ -137,7 +148,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::print!("[honoka] online\n");
     nanami_runtime::diagnostics::clock_info("honoka");
     let mut input_queue = nanami_client::input::InputEventQueue::new(input_queue_vaddr);
-    event_loop::run(ports.rtc, &mut compositor, &mut input_queue)
+    event_loop::run(ports.rtc, &mut compositor, &mut input_queue, clock)
 }
 
 fn handle_notification(
@@ -145,16 +156,35 @@ fn handle_notification(
     rtc_port: nanami_runtime::Word,
     input_queue: &mut nanami_client::input::InputEventQueue,
     compositor: &mut Compositor,
-) -> usize {
-    if is_present_notification(identifier) {
-        compositor.invalidate_presented_logical_framebuffer(identifier);
-    }
-    if is_timer_notification(identifier) {
+    clock: Option<&mut fbdev_clock::Clock>,
+) -> bool {
+    let (panel, frame) = if is_timer_notification(identifier) {
+        match clock {
+            Some(clock) => clock
+                .timer_event(compositor.has_visible_polled_fbdev())
+                .unwrap_or((false, false)),
+            None => (true, false),
+        }
+    } else {
+        (false, false)
+    };
+    if panel {
         compositor.reap_dead_windows();
         compositor.drain_presented_logical_framebuffers();
         refresh_clock(rtc_port, compositor);
     }
-    pump_input(input_queue, compositor)
+    if frame {
+        compositor.poll_legacy_framebuffers();
+    }
+    if is_present_notification(identifier) {
+        if frame {
+            compositor.invalidate_presented_framebuffers(identifier, true);
+        } else {
+            compositor.invalidate_presented_logical_framebuffer(identifier);
+        }
+    }
+    pump_input(input_queue, compositor);
+    panel
 }
 
 fn start_clock_timer(timer_port: nanami_runtime::Word) {

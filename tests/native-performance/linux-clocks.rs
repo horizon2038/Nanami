@@ -112,6 +112,7 @@ struct Graphics {
     active: bool,
     guest_pid: Word,
     guest_framebuffer: Word,
+    honoka_polls_framebuffer: bool,
 }
 #[derive(Default)]
 struct Runtime {
@@ -805,6 +806,7 @@ fn framebuffer_only_arms_when_mapped_and_stops_after_unmapping() {
         active: true,
         guest_pid: 1,
         guest_framebuffer: 0x1000,
+        honoka_polls_framebuffer: false,
     };
     arm_clock_timer(&mut runtime).unwrap();
     assert_eq!(runtime.clock_deadline, Some(16_666_667));

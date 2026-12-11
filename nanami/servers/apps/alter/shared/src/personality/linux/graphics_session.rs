@@ -143,6 +143,7 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         guest_pid: 0,
         guest_framebuffer: 0,
         guest_framebuffer_bytes: 0,
+        honoka_polls_framebuffer: false,
     };
     let id = index as Word + 1;
     let _ = runtime.set_graphics_session(pid, id);

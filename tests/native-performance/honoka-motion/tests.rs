@@ -104,6 +104,24 @@ fn setup() -> (Compositor, Vec<u32>) {
 }
 
 #[test]
+fn periodic_fbdev_poll_tracks_only_the_visible_opted_in_attachment() {
+    let (mut compositor, _) = setup();
+    assert!(compositor.attach_framebuffer_to_process_mode(18, 1, 19, true).is_err());
+    compositor.set_fbdev_poll_available();
+    compositor.attach_logical_framebuffer_to_process(18, 1, 19).unwrap();
+    assert!(!compositor.has_visible_polled_fbdev());
+    compositor.detach_logical_framebuffer(18, 1).unwrap();
+    compositor.attach_framebuffer_to_process_mode(18, 1, 19, true).unwrap();
+    assert!(compositor.has_visible_polled_fbdev());
+    compositor.set_window_visible(18, 1, false).unwrap();
+    assert!(!compositor.has_visible_polled_fbdev());
+    compositor.set_window_visible(18, 1, true).unwrap();
+    assert!(compositor.has_visible_polled_fbdev());
+    compositor.destroy_window(18, 1).unwrap();
+    assert!(!compositor.has_visible_polled_fbdev());
+}
+
+#[test]
 fn f11_fullscreen_covers_screen_restores_geometry_and_ignores_key_repeat() {
     let (mut compositor, mut pixels) = setup();
     let original = compositor.window_content_size(18, 1).unwrap();

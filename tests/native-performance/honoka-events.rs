@@ -15,6 +15,14 @@ pub enum RequestError {
 mod constants;
 #[path = "../../nanami/servers/apps/honoka/src/app/event_loop.rs"]
 mod event_loop;
+mod fbdev_clock {
+    pub struct Clock;
+    impl Clock {
+        pub fn update_visibility(&mut self, _: bool) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+}
 use constants::*;
 use nanami_uapi::ipc::{ServiceEvent, ServiceRequest};
 
@@ -52,6 +60,9 @@ pub mod compositor {
     impl Compositor {
         pub fn has_pending_render(&self) -> bool {
             self.dirty
+        }
+        pub fn has_visible_polled_fbdev(&self) -> bool {
+            false
         }
         pub fn note_graphics_notification(&mut self, _: bool, _: bool) {}
         pub fn report_frame_events(&mut self) {}
@@ -207,12 +218,14 @@ fn handle_notification(
     _: Word,
     input: &mut input::InputEventQueue,
     compositor: &mut compositor::Compositor,
-) {
+    _: Option<&mut fbdev_clock::Clock>,
+) -> bool {
     if identifier != 0 {
         STATE.with_borrow_mut(|s| s.notifications.push(identifier));
     }
     compositor.dirty |= is_present_notification(identifier);
     pump_input(input, compositor);
+    is_timer_notification(identifier)
 }
 fn render_until_idle(compositor: &mut compositor::Compositor) {
     if compositor.dirty {
@@ -252,6 +265,7 @@ fn run() -> NanamiResult {
         25,
         &mut compositor::Compositor::default(),
         &mut input::InputEventQueue,
+        None,
     )
 }
 

@@ -7,7 +7,8 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime
         .graphics
         .iter()
-        .any(|session| session.active && session.guest_pid != 0 && session.guest_framebuffer != 0)
+        .any(|session| session.active && session.guest_pid != 0 && session.guest_framebuffer != 0
+            && !session.honoka_polls_framebuffer)
     {
         if runtime.framebuffer_deadline.is_none() {
             runtime.framebuffer_deadline = Some(next_frame(runtime));

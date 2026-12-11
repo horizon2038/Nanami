@@ -13,6 +13,8 @@ pub use device_views::{readonly_device_views_supported, request_readonly_device_
 mod platform;
 mod page_views;
 mod share_pages;
+mod memory_pages;
+pub use memory_pages::MemoryPageFactory;
 pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
 mod release_pages;
 mod memory_fresh;

@@ -231,6 +231,18 @@ pub const OS_REQUEST_READONLY_DEVICE_VIEW: Word = 0x103d;
 /// through the ordinary confirmed-hole/uncertain-release checks.
 /// All-zero args query support without releasing anything: (magic, version).
 pub const OS_REQUEST_PROCESS_MAPPING_RELEASE_PAGES: Word = 0x103e;
+/// Create independently owned, zeroed RAM pages in one bounded request.
+/// All-zero args query (magic, version). Otherwise arguments are
+/// (caller-owned writable one-page result VA, count, nonzero cookie, zero).
+/// Success writes `count` native page VAs and replies (count, cookie). Each VA
+/// retains ordinary one-page SHARE/release semantics; this is not an extent.
+/// Failure publishes no usable result and rolls back known created owners.
+/// Unacknowledged cleanup stays pinned by Alpha. Never replay a failed create;
+/// keep the result window alive and quarantine it after an uncertain reply.
+pub const OS_REQUEST_MEMORY_PAGES_CREATE: Word = 0x103f;
+pub const OS_MEMORY_PAGES_MAX: usize = 17;
+pub const OS_MEMORY_PAGES_MAGIC: Word = 0x4d50_4743;
+pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_RELEASE_PAGES_MAGIC: Word = 0x524c_5350;
 pub const OS_MAPPING_RELEASE_PAGES_VERSION: Word = 1;

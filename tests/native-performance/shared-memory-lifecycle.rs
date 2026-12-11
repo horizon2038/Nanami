@@ -302,6 +302,8 @@ struct Alpha {
     copy_window: memory_copy::CopyWindow,
     descriptor: Vec<u8>,
     descriptor_reads: usize,
+    page_output: [Word; nanami_uapi::os::OS_MEMORY_PAGES_MAX],
+    fail_page_output: bool,
 }
 fn response_from_status_result(result: Result<(), CapabilityError>) -> (Word, Word, Word) {
     use nanami_uapi::os::*;
@@ -314,6 +316,19 @@ fn response_from_status_result(result: Result<(), CapabilityError>) -> (Word, Wo
     }, 0, 0)
 }
 impl Alpha {
+    fn publish_owned_page_descriptors(&mut self, pid: Word, output: Word, pages: &[Word])
+        -> Result<(), CapabilityError> {
+        self.process_frame_for_write(pid, output)?;
+        if self.fail_page_output {
+            return Err(CapabilityError::IllegalOperation);
+        }
+        self.page_output[..pages.len()].copy_from_slice(pages);
+        Ok(())
+    }
+    fn process_frame_for_write(&mut self, pid: Word, va: Word)
+        -> Result<CapabilityDescriptor, CapabilityError> {
+        self.process_frame_for_page(pid, va)
+    }
     fn release_device_view(&mut self, _: crate::nanami_core::process::ProcessEntry,
         _: crate::nanami_core::process::SharedMemoryReservation) -> Result<(), CapabilityError> {
         unreachable!("RAM sharing fixture cannot supply a device reservation")
@@ -529,6 +544,90 @@ mod memory_snapshot;
 mod mapping_release;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release_pages.rs"]
 mod mapping_release_pages;
+#[path = "../../nanami/src/nanami_core/alpha/owned_memory_pages.rs"]
+mod owned_memory_pages;
+
+fn page_batch_request(output: Word, count: Word) -> OsRequestEvent {
+    OsRequestEvent { identifier: 1, arg0: output, arg1: count, arg2: 37, arg3: 0 }
+}
+
+#[test]
+fn page_factory_preserves_zeroing_and_independent_owner_release() {
+    use nanami_uapi::os::*;
+    for count in [1, OS_MEMORY_PAGES_MAX] {
+        let mut a = alpha();
+        let before = machine(|m| m.operation);
+        assert_eq!(a.handle_memory_pages_request(owned_request(0, 0, 0)),
+            Ok((OS_MEMORY_PAGES_MAGIC, OS_MEMORY_PAGES_VERSION)));
+        assert_eq!(machine(|m| m.operation), before);
+        let (window, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+        assert_eq!(a.handle_memory_pages_request(page_batch_request(window, count)), Ok((count, 37)));
+        let pages = a.page_output[..count].to_vec();
+        for (index, &local) in pages.iter().enumerate().rev() {
+            assert_ne!(local, window);
+            assert!(!pages[..index].contains(&local));
+            let reservation = a.processes.shared_memory_reservation(1, local, 1).unwrap();
+            let allocation = a.processes.find_active_physical_allocation_reference(1, local, 1).unwrap();
+            assert!(machine(|m| m.zeroed.contains(&allocation.base_page)));
+            let entry = a.processes.memory_entry(1).unwrap();
+            a.release_shared_memory(entry, reservation).unwrap();
+            assert!(a.processes.shared_memory_reservation(1, window, 1).is_some());
+        }
+        assert_eq!(machine(|m| m.live.values().sum::<usize>()), 1);
+    }
+}
+
+#[test]
+fn page_factory_rejects_invalid_headers_and_readonly_windows_before_allocation() {
+    for invalid in 0..9 {
+        let mut a = alpha();
+        let (window, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+        let mut request = page_batch_request(window, 3);
+        match invalid {
+            0 => request.arg0 += 1,
+            1 => request.arg0 = 0,
+            2 => request.arg0 = Word::MAX & !(PAGE_SIZE - 1),
+            3 => request.arg1 = 0,
+            4 => request.arg1 = nanami_uapi::os::OS_MEMORY_PAGES_MAX + 1,
+            5 => request.arg2 = 0,
+            6 => request.arg3 = 1,
+            7 => request.identifier = 0,
+            _ => a.processes.vm_space_mut(1).unwrap().set_permissions(window, 1),
+        }
+        let before = machine(|m| m.operation);
+        assert!(a.handle_memory_pages_request(request).is_err());
+        assert_eq!(machine(|m| m.operation), before);
+        assert_eq!(machine(|m| m.live.values().sum::<usize>()), 1);
+    }
+}
+
+#[test]
+fn page_factory_rolls_back_every_known_owner_before_an_error_reply() {
+    let mut failures = 0;
+    for failing_operation in 1..=180 {
+        let mut a = alpha();
+        let (window, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+        a.page_output.fill(0xdead_beef);
+        machine(|m| m.fail_at = Some(m.operation + failing_operation));
+        if a.handle_memory_pages_request(page_batch_request(window, 17)).is_err() {
+            failures += 1;
+            assert_eq!(a.page_output, [0xdead_beef; nanami_uapi::os::OS_MEMORY_PAGES_MAX]);
+            assert_eq!(machine(|m| m.live.values().sum::<usize>()), 1);
+        }
+    }
+    assert!(failures >= 50);
+    for uncertain in [false, true] {
+        let mut a = alpha();
+        let (window, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+        a.fail_page_output = true;
+        machine(|m| m.fail_unmap = uncertain);
+        assert!(a.handle_memory_pages_request(page_batch_request(window, 3)).is_err());
+        assert_eq!(machine(|m| m.live.values().sum::<usize>()), if uncertain { 4 } else { 1 });
+        if uncertain {
+            assert_eq!(machine(|m| m.freed), 0);
+        }
+    }
+}
 
 fn release_vector_request(alpha: &mut Alpha, locals: &[Word]) -> OsRequestEvent {
     alpha.descriptor = locals.iter().flat_map(|local| local.to_ne_bytes()).collect();
@@ -622,6 +721,8 @@ fn alpha() -> Alpha {
         copy_window: memory_copy::CopyWindow::new(),
         descriptor: Vec::new(),
         descriptor_reads: 0,
+        page_output: [0; nanami_uapi::os::OS_MEMORY_PAGES_MAX],
+        fail_page_output: false,
     }
 }
 

@@ -40,6 +40,7 @@ mod service_buffers;
 mod service_events;
 mod service_requests;
 mod shared_memory;
+mod owned_memory_pages;
 mod support;
 mod page_fill;
 mod threads;
@@ -719,6 +720,9 @@ impl Alpha {
             }
             OS_REQUEST_SHARED_MEMORY_CREATE => {
                 response_from_details_result(self.handle_shared_memory_request(request))
+            }
+            nanami_uapi::os::OS_REQUEST_MEMORY_PAGES_CREATE => {
+                response_from_details_result(self.handle_memory_pages_request(request))
             }
             nanami_uapi::os::OS_REQUEST_MEMORY_SOURCE_CREATE => {
                 response_from_details_result(self.handle_memory_source_request(request))

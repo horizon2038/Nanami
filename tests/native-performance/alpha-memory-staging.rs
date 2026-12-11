@@ -88,6 +88,13 @@ struct Alpha {
     ready_initialization_frames: std::collections::BTreeSet<usize>,
 }
 impl Alpha {
+    fn process_frame_for_write(&mut self, pid: usize, va: usize) -> Result<usize, CapabilityError> {
+        self.process_frame_for_page(pid, va)
+    }
+    fn map_process_transfer_frame(&mut self, pid: usize, frame: usize, pinned: Option<usize>)
+        -> Result<usize, CapabilityError> {
+        self.map_process_copy_frame(pid, frame, pinned)
+    }
     fn new() -> Self {
         // A deliberately failing baseline assertion must not hide the other
         // independent regressions behind a poisoned test-only buffer lock.
@@ -189,6 +196,21 @@ impl Alpha {
 #[allow(unused_variables)]
 #[path = "../../nanami/src/nanami_core/alpha/memory_staging.rs"]
 mod production;
+
+#[test]
+fn owned_page_publication_writes_only_descriptors_and_preserves_the_page_tail() {
+    let mut a = Alpha::new();
+    a.page(0x8000, 0, 77, 0xa5);
+    let pages: Vec<_> = (1..=17).map(|index| index * PAGE_SIZE).collect();
+    a.publish_owned_page_descriptors(1, 0x8000, &pages).unwrap();
+    let expected: Vec<_> = pages.iter().flat_map(|page| page.to_ne_bytes()).collect();
+    assert_eq!(&a.memory.pages[&77][..expected.len()], expected);
+    assert!(a.memory.pages[&77][expected.len()..].iter().all(|&byte| byte == 0xa5));
+    a.fail_cached_map = true;
+    assert_eq!(a.publish_owned_page_descriptors(1, 0x8000, &[0]), Err(CapabilityError::Fatal));
+    assert_eq!(&a.memory.pages[&77][..expected.len()], expected);
+    assert_eq!(a.publish_owned_page_descriptors(1, 0x8001, &[0]), Err(CapabilityError::InvalidArgument));
+}
 
 #[test]
 fn bulk_copy_uses_current_frame_aliases_without_any_ownership_walk() {

@@ -2,6 +2,21 @@
 use super::*;
 
 impl Alpha {
+    pub(super) fn publish_owned_page_descriptors(
+        &mut self, pid: Word, output: Word, pages: &[Word],
+    ) -> Result<(), CapabilityError> {
+        if output & (PAGE_SIZE - 1) != 0 || pages.len() > PAGE_SIZE / core::mem::size_of::<Word>() {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let frame = self.process_frame_for_write(pid, output)?;
+        let mapped = self.map_process_transfer_frame(pid, frame, None)?;
+        unsafe {
+            ptr::copy_nonoverlapping(pages.as_ptr(), mapped as *mut Word, pages.len());
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     pub(super) fn read_process_memory_into_static_buffer(
         &mut self,
         source_pid: usize,

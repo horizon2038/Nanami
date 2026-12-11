@@ -71,6 +71,32 @@ pub const VFS_REQUEST_FALLOCATE: Word = 0x9128;
 /// Owned handle, byte offset, byte length (zero = EOF), SYNC_RANGE_* flags.
 /// Data writeback only; does not promise metadata persistence or a disk barrier.
 pub const VFS_REQUEST_SYNC_RANGE: Word = 0x9129;
+/// Worker: controller PID, page-aligned window bytes, zero, zero.
+/// Creates a private provider-owned read window; reply is channel token/bytes.
+/// The worker receives no data mapping and cannot read controller grants until
+/// that controller explicitly accepts this exact channel.
+pub const VFS_REQUEST_READ_CHANNEL_OPEN: Word = 0x912a;
+/// Controller: channel token, expected window bytes, zero, zero.
+/// Binds its existing readonly grants to this worker. Reply is data view/bytes.
+/// The view is shared memory, not a copied reply; consume only after completion.
+pub const VFS_REQUEST_READ_CHANNEL_ACCEPT: Word = 0x912b;
+/// Worker: channel token, controller-bound read grant, signed file offset,
+/// packed (window output offset << 32 | byte count). Positioned reads only:
+/// never changes an open-description cursor or grants write/seek authority.
+/// Reply is byte count/current versioned identity. Controller pins the open
+/// description until the request completes or a reset/close fence is received.
+pub const VFS_REQUEST_READ_CHANNEL_READ: Word = 0x912c;
+/// Controller: channel token, zero, zero, zero. Acknowledges all earlier reads
+/// and invalidates queued reads with the old token. Reply is new token/same view.
+/// On an uncertain reply the window must be quarantined, not reused.
+pub const VFS_REQUEST_READ_CHANNEL_RESET: Word = 0x912d;
+/// Controller or worker: token, zero, zero, zero. Revokes before releasing the
+/// provider's window reference. Peers retire their own aliases separately;
+/// native shared-memory reference counting keeps outstanding views alive.
+pub const VFS_REQUEST_READ_CHANNEL_CLOSE: Word = 0x912e;
+/// Transport window bounds, not a guest file-size or memory-allocation limit.
+pub const VFS_READ_CHANNEL_MIN_BYTES: Word = 4096;
+pub const VFS_READ_CHANNEL_MAX_BYTES: Word = 2 * 1024 * 1024;
 pub const SYNC_RANGE_WAIT_BEFORE: Word = 1;
 pub const SYNC_RANGE_WRITE: Word = 2;
 pub const SYNC_RANGE_WAIT_AFTER: Word = 4;

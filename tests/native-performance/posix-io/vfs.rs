@@ -2,6 +2,11 @@ use super::*;
 #[path = "../../../nanami/servers/uapi/src/vfs.rs"]
 mod constants;
 pub use constants::*;
+#[path = "../../../nanami/servers/libs/nanami-client/src/vfs/read_channels.rs"]
+mod read_channels;
+pub use read_channels::*;
+#[path = "channel_clients.rs"]
+mod channel_tests;
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/truncate.rs"]
 mod truncate;
 pub use truncate::*;

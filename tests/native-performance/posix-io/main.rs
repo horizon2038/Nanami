@@ -46,6 +46,8 @@ pub mod ipc {
         pub arg3: Word,
     }
 }
+mod channel_effects;
+pub use channel_effects::{request_memory_create, request_mapping_share, request_mapping_release, request_process_alive};
 pub fn request_notification_port_copy(
     _: Word,
     _: Word,
@@ -162,6 +164,12 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if matches!(code, vfs::VFS_REQUEST_READ_CHANNEL_OPEN | vfs::VFS_REQUEST_READ_CHANNEL_ACCEPT
+        | vfs::VFS_REQUEST_READ_CHANNEL_READ | vfs::VFS_REQUEST_READ_CHANNEL_RESET
+        | vfs::VFS_REQUEST_READ_CHANNEL_CLOSE)
+    {
+        return channel_effects::wire(_port, code, [fd, buffer, len, offset], words);
+    }
     let positioned = matches!(
         code,
         posix::POSIX_REQUEST_PREAD

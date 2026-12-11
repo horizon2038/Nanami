@@ -32,6 +32,7 @@ use bitmap_alloc::alloc_bitmap_bit;
 mod file_io;
 use file_io::*;
 mod read_grants;
+mod read_channels;
 mod directory;
 use directory::{parse_directory_entry, read_directory};
 mod directory_lookup;
@@ -229,6 +230,7 @@ impl CachedInode {
 }
 
 struct Ext2Runtime {
+    read_channels: read_channels::Channels,
     watches: watch::State,
     block_port: Word,
     block_shm: Word,
@@ -280,6 +282,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     }
 
     let mut runtime = Ext2Runtime {
+        read_channels: read_channels::Channels::new(),
         block_port,
         block_shm,
         block_shm_size,
@@ -452,6 +455,9 @@ fn handle_sync_range(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
 }
 
 fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
+    if read_channels::handles(request.code) {
+        return read_channels::handle(request, runtime);
+    }
     if matches!(request.code, nanami_client::vfs::watch::ATTACH
         | nanami_client::vfs::watch::ADD | nanami_client::vfs::watch::REMOVE)
     {

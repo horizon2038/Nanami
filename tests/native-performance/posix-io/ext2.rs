@@ -62,6 +62,7 @@ impl MappedPages {
     fn pins(&self, _: u32) -> bool { self.0 }
 }
 struct Ext2Runtime {
+    read_channels: read_channels::Channels,
     next_read_grant: Word,
     handles: [FileHandle; MAX_HANDLES],
     delegated_sessions: [DelegatedSession; 1],
@@ -76,6 +77,7 @@ struct Ext2Runtime {
     mapped_pages: MappedPages,
     snapshot_bytes: Option<Vec<u8>>,
     snapshot_reads: usize,
+    snapshot_result: Option<Result<usize, Word>>,
 }
 
 #[path = "../../../nanami/servers/core-services/ext2-server/src/file_versions.rs"]
@@ -84,6 +86,10 @@ mod file_versions;
 mod file_io;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/read_grants.rs"]
 mod read_grants;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/read_channels.rs"]
+mod read_channels;
+#[path = "ext2_read_channels.rs"]
+mod read_channel_tests;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/file_cursor.rs"]
 mod file_cursor;
 #[path = "ext2_cursor.rs"]
@@ -195,6 +201,9 @@ fn read_file(
 ) -> Result<usize, Word> {
     let bytes = runtime.snapshot_bytes.as_ref().expect("snapshot read");
     runtime.snapshot_reads += 1;
+    if let Some(result) = runtime.snapshot_result {
+        return result;
+    }
     assert_eq!(inode.size as usize, bytes.len());
     let len = len.min(bytes.len().saturating_sub(offset));
     if out.checked_add(len).is_none_or(|end| end > session.shm_size) { return Err(OS_RESPONSE_INVALID_ARGUMENT); }
@@ -222,6 +231,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None,
     };
     Ext2Runtime {
+        read_channels: read_channels::Channels::new(),
         next_read_grant: 1,
         handles,
         delegated_sessions: [DelegatedSession {
@@ -243,6 +253,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         mapped_pages: MappedPages(false),
         snapshot_bytes: None,
         snapshot_reads: 0,
+        snapshot_result: None,
     }
 }
 

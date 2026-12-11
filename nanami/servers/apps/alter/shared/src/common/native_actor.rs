@@ -101,7 +101,7 @@ impl Image {
     }
 
     #[cfg(target_os = "none")]
-    pub(super) fn spawn(&self) -> Result<Word, RequestError> {
-        nanami_runtime::request_process_spawn_memory(self.bytes.as_ptr() as Word, self.length, 4)
+    pub(super) fn spawn(&self, priority: Word) -> Result<Word, RequestError> {
+        nanami_runtime::request_process_spawn_memory(self.bytes.as_ptr() as Word, self.length, priority)
     }
 }

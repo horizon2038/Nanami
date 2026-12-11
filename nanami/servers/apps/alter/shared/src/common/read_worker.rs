@@ -8,7 +8,7 @@ use nanami_runtime::{RequestError, Word};
 pub(crate) const HELLO: Word = 0xb1f2;
 pub(crate) const DONE: Word = 0xb1f3;
 pub(crate) const WAKE_SLOT: Word = 23;
-pub(crate) const WINDOW_BYTES: Word = 2 * 1024 * 1024;
+pub(crate) const WINDOW_BYTES: Word = nanami_uapi::vfs::VFS_READ_CHANNEL_MAX_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadJob {
@@ -16,6 +16,7 @@ pub(crate) struct ReadJob {
     pub offset: Word,
     pub bytes: Word,
     pub identity: Word,
+    pub window_offset: Word,
 }
 
 impl ReadJob {
@@ -23,7 +24,8 @@ impl ReadJob {
         self.grant != 0
             && self.grant <= Word::MAX >> 8
             && self.bytes != 0
-            && self.bytes <= window
+            && self.window_offset & 4095 == 0
+            && self.window_offset.checked_add(self.bytes).is_some_and(|end| end <= window)
             && (4096..=WINDOW_BYTES).contains(&window)
             && window & 4095 == 0
             && self.identity >> 32 != 0
@@ -108,9 +110,10 @@ pub(crate) struct Mailbox {
     offset: Word,
     bytes: Word,
     identity: Word,
+    window_offset: Word,
 }
 
-const _: () = assert!(core::mem::size_of::<Mailbox>() == 5 * core::mem::size_of::<Word>());
+const _: () = assert!(core::mem::size_of::<Mailbox>() == 6 * core::mem::size_of::<Word>());
 const _: () = assert!(core::mem::offset_of!(Mailbox, grant) == core::mem::size_of::<Word>());
 
 impl Mailbox {
@@ -121,6 +124,7 @@ impl Mailbox {
             offset: 0,
             bytes: 0,
             identity: 0,
+            window_offset: 0,
         }
     }
 
@@ -144,6 +148,7 @@ impl Mailbox {
         self.offset = job.offset;
         self.bytes = job.bytes;
         self.identity = job.identity;
+        self.window_offset = job.window_offset;
         self.sequence.store(sequence, Ordering::Release);
         Ok(())
     }
@@ -170,11 +175,20 @@ mod native {
         read = const nanami_client::vfs::VFS_REQUEST_READ_CHANNEL_READ,
         hello = const HELLO,
         done = const DONE,
+        async_notify_slot = const 25,
+        async_notify_port = const ipc::process_slot_descriptor(25),
+        attach_notify = const nanami_client::vfs::VFS_REQUEST_READ_CHANNEL_ATTACH_NOTIFY,
+        submit = const nanami_client::vfs::VFS_REQUEST_READ_CHANNEL_SUBMIT,
+        collect = const nanami_client::vfs::VFS_REQUEST_READ_CHANNEL_COLLECT,
+        pending = const nanami_client::vfs::VFS_RESPONSE_READ_CHANNEL_PENDING,
+        unsupported = const OS_RESPONSE_ILLEGAL_OPERATION,
+        unknown_request = const OS_RESPONSE_INVALID_ARGUMENT,
         fatal = const OS_RESPONSE_FATAL,
         grant_offset = const core::mem::offset_of!(Mailbox, grant),
         source_offset = const core::mem::offset_of!(Mailbox, offset),
         bytes_offset = const core::mem::offset_of!(Mailbox, bytes),
         identity_offset = const core::mem::offset_of!(Mailbox, identity),
+        window_offset = const core::mem::offset_of!(Mailbox, window_offset),
     );
     unsafe extern "C" {
         static nanami_read_worker_start: u8;
@@ -200,7 +214,10 @@ mod native {
         parameters[56..64].copy_from_slice(&provider.to_le_bytes());
         parameters[64..72].copy_from_slice(&WINDOW_BYTES.to_le_bytes());
         let code = unsafe { core::slice::from_raw_parts(start as *const u8, size) };
-        super::super::native_actor::Image::new(code, config, &parameters)?.spawn()
+        // The worker briefly submits native provider calls on behalf of
+        // Alter. Let it run before ordinary Linux guests at priority 4.
+        let priority = if option_env!("NANAMI_READ_ACTOR_PRIORITY_8") == Some("1") { 8 } else { 4 };
+        super::super::native_actor::Image::new(code, config, &parameters)?.spawn(priority)
     }
 }
 

@@ -6,6 +6,7 @@ fn job() -> ReadJob {
         offset: 4096,
         bytes: 8193,
         identity: (11 << 32) | 7,
+        window_offset: 0,
     }
 }
 
@@ -154,12 +155,13 @@ fn exhausted_sequence_never_wraps_or_prevents_draining_the_final_job() {
 
 #[test]
 fn mailbox_layout_and_monotonic_publication_match_the_native_actor() {
-    assert_eq!(core::mem::size_of::<Mailbox>(), 40);
+    assert_eq!(core::mem::size_of::<Mailbox>(), 48);
     assert_eq!(core::mem::offset_of!(Mailbox, sequence), 0);
     assert_eq!(core::mem::offset_of!(Mailbox, grant), 8);
     assert_eq!(core::mem::offset_of!(Mailbox, offset), 16);
     assert_eq!(core::mem::offset_of!(Mailbox, bytes), 24);
     assert_eq!(core::mem::offset_of!(Mailbox, identity), 32);
+    assert_eq!(core::mem::offset_of!(Mailbox, window_offset), 40);
     let mut mailbox = Mailbox::new();
     assert_eq!(mailbox.sequence.load(Ordering::Acquire), 0);
     assert!(unsafe { mailbox.publish(0, job()) }.is_err());
@@ -179,12 +181,14 @@ fn mailbox_layout_and_monotonic_publication_match_the_native_actor() {
     let next = ReadJob {
         offset: 8192,
         bytes: 17,
+        window_offset: WINDOW_BYTES / 2,
         ..job()
     };
     assert!(unsafe { mailbox.publish(1, next) }.is_err());
     assert_eq!(mailbox.offset, job().offset);
     unsafe { mailbox.publish(2, next) }.unwrap();
     assert_eq!(mailbox.sequence.load(Ordering::Acquire), 2);
+    assert_eq!(mailbox.window_offset, WINDOW_BYTES / 2);
     assert_eq!(
         [
             mailbox.grant,
@@ -194,4 +198,13 @@ fn mailbox_layout_and_monotonic_publication_match_the_native_actor() {
         ],
         [next.grant, next.offset, next.bytes, next.identity]
     );
+}
+
+#[test]
+fn a_descriptor_cannot_cross_the_end_of_its_provider_window() {
+    let mut queue = Queue::new();
+    for window_offset in [1, WINDOW_BYTES - 4096, WINDOW_BYTES, Word::MAX & !4095] {
+        assert!(queue.begin(ReadJob { window_offset, ..job() }, WINDOW_BYTES).is_err());
+    }
+    assert!(queue.begin(ReadJob { window_offset: WINDOW_BYTES / 2, ..job() }, WINDOW_BYTES).is_ok());
 }

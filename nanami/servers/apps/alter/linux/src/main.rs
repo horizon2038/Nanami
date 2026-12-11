@@ -72,7 +72,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         nanami_client::posix::posix_attach_direct_io(posix_port, ALTER_LINUX_FILE_IO_BYTES)
             .unwrap_or((0, 0));
 
-    nanami_client::registry::register_service(SERVICE_NAME)
+    let service_pid = nanami_client::registry::register_service_with_pid(SERVICE_NAME)
         .map_err(|e| log_error("[alter] service register failed: ", e))?;
     nanami_runtime::print!("[alter] service registered: alter-linux\n");
     nanami_runtime::println!("[alter] file-window-bytes={} io-quantum={}",
@@ -90,6 +90,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         0,
     );
     runtime.timer_port = timer_port;
+    #[cfg(target_arch = "x86_64")]
+    linux::deferred_mmap::set_read_actor_owner(&mut runtime, service_pid, service_port);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = service_pid;
     let (scratch, scratch_bytes) = nanami_runtime::request_heap(ALTER_DEFAULT_SHM_BYTES)?;
     runtime.internal_shm = scratch;
     runtime.internal_shm_size = scratch_bytes;

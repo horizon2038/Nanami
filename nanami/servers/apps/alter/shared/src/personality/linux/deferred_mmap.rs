@@ -4,6 +4,10 @@ use alloc::collections::VecDeque;
 use super::*;
 include!("mmap_scope_macros.rs");
 
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+#[path = "deferred_mmap/source_actor.rs"]
+mod source_actor;
+
 pub const HELLO: Word = 0xb1f0;
 pub const WORK: Word = 0xb1f1;
 const WAKE_SLOT: Word = 34; // 20..33 are services; managed PCB slots start at 40.
@@ -25,11 +29,29 @@ pub struct Controller {
     disabled: bool,
     health_skip: u8,
     pub(super) deadline: Option<Word>,
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    source_reader: source_actor::State,
 }
 impl Controller {
     pub fn new() -> Self {
-        Self { jobs: VecDeque::new(), sources: alloc::vec::Vec::new(), uncertain_sources: alloc::vec::Vec::new(), worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None }
+        Self {
+            jobs: VecDeque::new(), sources: alloc::vec::Vec::new(), uncertain_sources: alloc::vec::Vec::new(),
+            worker: 0, ready: false, disabled: false, health_skip: 0, deadline: None,
+            #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+            source_reader: source_actor::State::new(),
+        }
     }
+
+    fn has_work(&self) -> bool {
+        #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+        if self.source_reader.has_pending() { return true; }
+        !self.jobs.is_empty()
+    }
+}
+
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub fn set_read_actor_owner(runtime: &mut Runtime, pid: Word, service_port: Word) {
+    runtime.deferred_mmap.source_reader.set_owner(pid, service_port);
 }
 struct Job {
     source: Option<usize>,
@@ -71,16 +93,18 @@ enum SourcePlan {
 }
 
 impl SourceFill {
-    fn advance(&mut self, runtime: &mut Runtime, file: LinuxFile) -> Result<bool, i32> {
+    fn advance_with(
+        &mut self,
+        runtime: &mut Runtime,
+        fill: impl FnOnce(&mut crate::loader::SourceBuilder, &mut Runtime) -> Result<bool, i32>,
+    ) -> Result<bool, i32> {
         let builder = match &mut self.state {
             SourceState::Filling(builder) => builder,
             SourceState::Ready(_) => return Ok(true),
             SourceState::Failed { errno, .. } => return Err(*errno),
             SourceState::Retained => unreachable!("retained source has no pending users"),
         };
-        let result = mmap_stage!(runtime, SourceFill,
-            runtime.with_file_reader(file, |r| builder.advance(r, file.posix_fd, PIECE)))
-            .map_err(super::map_load_error);
+        let result = fill(builder, runtime);
         match result {
             Ok(false) => Ok(false),
             Ok(true) => match mmap_stage!(runtime, SourceFinish, builder.completed()).map_err(super::map_load_error) {
@@ -208,6 +232,10 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         // merely because this optional path pins a descriptor across dispatch.
         Err(_) => return None,
     };
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    if source.is_some() && file.posix_read_grant() != 0 {
+        source_actor::start(runtime);
+    }
     let result = (|| {
         let (pcb, group) = runtime.managed_process(pid).map(|p| (p.pcb, p.vm_group)).ok_or(ESRCH)?;
         let (views, base) = if source.is_some() { (None, 0) } else {
@@ -259,7 +287,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     })();
     if result.is_err() {
         descriptors::release_file_description(runtime, file);
-        if runtime.deferred_mmap.jobs.is_empty() {
+        if !runtime.deferred_mmap.has_work() {
             runtime.deferred_mmap.deadline = None;
             let _ = arm_clock_timer(runtime);
         }
@@ -297,7 +325,11 @@ fn release_source(runtime: &mut Runtime, job: &Job) {
     }
 }
 
-fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
+fn finish(runtime: &mut Runtime, job: Job, result: Result<Word, i32>) {
+    finish_with_pin(runtime, job, result, true);
+}
+
+fn finish_with_pin(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>, release_pin: bool) {
     mmap_stage!(runtime, SourceFinish, {
     // Never dereference a reaped task's MappingTable or resume a reused slot.
     if alive(runtime, &job) {
@@ -323,14 +355,53 @@ fn finish(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32>) {
         }
     }
     release_source(runtime, &job);
-    descriptors::release_file_description(runtime, job.file);
+    if release_pin {
+        descriptors::release_file_description(runtime, job.file);
+    }
     });
+}
+
+// Both the synchronous and provider-window paths publish through the same
+// source state machine, final identity check, and guest mapping transaction.
+fn advance_source_job(
+    runtime: &mut Runtime,
+    job: Job,
+    advance: impl FnOnce(&mut crate::loader::SourceBuilder, &mut Runtime) -> Result<bool, i32>,
+) {
+    let index = job.source.unwrap();
+    let mut sources = core::mem::take(&mut runtime.deferred_mmap.sources);
+    let fill = sources[index].as_mut().unwrap();
+    let result = (|| {
+        if !fill.advance_with(runtime, advance)? { return Ok(None); }
+        let current = mmap_stage!(runtime, FileStat, runtime.with_file_reader(job.file, |r|
+            r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)))
+            .map_err(map_request_error)?;
+        if current.0 != job.identity || current.1 != job.size
+            || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
+        let SourceState::Ready(source) = &fill.state else { unreachable!(); };
+        let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, source)?;
+        if fill.users == 1 && mmap_stage!(runtime, FileBookkeeping,
+            crate::loader::retain_completed_source(runtime, job.identity, source)) {
+            fill.state = SourceState::Retained;
+        }
+        Ok(Some(base))
+    })();
+    runtime.deferred_mmap.sources = sources;
+    match result {
+        Err(errno) => finish(runtime, job, Err(errno)),
+        Ok(None) => runtime.deferred_mmap.jobs.push_back(job),
+        Ok(Some(base)) => finish(runtime, job, Ok(base)),
+    }
 }
 
 pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceRequest)
     -> Option<crate::state::ReplyAction>
 {
     use crate::state::ReplyAction;
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    if let Some(reply) = source_actor::request(runtime, request) {
+        return Some(reply);
+    }
     if !matches!(request.code, HELLO | WORK) {
         return None;
     }
@@ -356,39 +427,28 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
     if !runtime.deferred_mmap.ready || runtime.deferred_mmap.disabled {
         return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 1));
     }
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    if runtime.deferred_mmap.source_reader.has_pending() {
+        return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 0));
+    }
     if let Some(mut job) = runtime.deferred_mmap.jobs.pop_front() {
         if !alive(runtime, &job) {
             release_source(runtime, &job);
             descriptors::release_file_description(runtime, job.file);
-        } else if let Some(index) = job.source {
-            // Dispatch does not reenter across native IPC. Move only the Vec
-            // HEADER while borrowing its row through I/O: never copy the cold
-            // ELF tables on every piece. Restore before completion drops users.
-            let mut sources = core::mem::take(&mut runtime.deferred_mmap.sources);
-            let fill = sources[index].as_mut().unwrap();
-            let result = (|| {
-                if !fill.advance(runtime, job.file)? { return Ok(None); }
-                let current = mmap_stage!(runtime, FileStat, runtime.with_file_reader(job.file, |r|
-                    r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)))
-                    .map_err(map_request_error)?;
-                if current.0 != job.identity || current.1 != job.size
-                    || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }
-                let SourceState::Ready(source) = &fill.state else { unreachable!(); };
-                let base = vm::map_completed_source(runtime, job.pid, job.mapped, job.prot, job.identity, source)?;
-                // Pending users pin the source OUTSIDE the evictable cache.
-                // Transfer only after its last consumer has installed aliases.
-                if fill.users == 1 && mmap_stage!(runtime, FileBookkeeping,
-                    crate::loader::retain_completed_source(runtime, job.identity, source)) {
-                    fill.state = SourceState::Retained;
-                }
-                Ok(Some(base))
-            })();
-            runtime.deferred_mmap.sources = sources;
-            match result {
-                Err(errno) => finish(runtime, job, Err(errno)),
-                Ok(None) => runtime.deferred_mmap.jobs.push_back(job),
-                Ok(Some(base)) => finish(runtime, job, Ok(base)),
+        } else if job.source.is_some() {
+            #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+            {
+                job = match source_actor::submit(runtime, job, true) {
+                    Ok(()) => return Some(ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 0, 0)),
+                    Err(job) => job,
+                };
             }
+            let file = job.file;
+            advance_source_job(runtime, job, |builder, runtime| {
+                mmap_stage!(runtime, SourceFill,
+                    runtime.with_file_reader(file, |r| builder.advance(r, file.posix_fd, PIECE)))
+                    .map_err(super::map_load_error)
+            });
         } else {
             let piece = (job.mapped - job.done).min(PIECE);
             let result = mmap_stage!(runtime, FileStream, runtime.with_file_reader(job.file, |r|
@@ -414,7 +474,7 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
             }
         }
     }
-    if runtime.deferred_mmap.jobs.is_empty() {
+    if !runtime.deferred_mmap.has_work() {
         runtime.deferred_mmap.deadline = None;
         let _ = arm_clock_timer(runtime);
     }
@@ -425,6 +485,8 @@ pub fn request(runtime: &mut Runtime, request: nanami_runtime::ipc::ServiceReque
 fn fail_worker(runtime: &mut Runtime) {
     runtime.deferred_mmap.disabled = true;
     runtime.deferred_mmap.deadline = None;
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    source_actor::disable(runtime);
     while let Some(job) = runtime.deferred_mmap.jobs.pop_front() {
         finish(runtime, job, Err(EIO));
     }
@@ -439,6 +501,12 @@ fn fail_worker(runtime: &mut Runtime) {
 /// helper must never leave an accepted guest syscall parked indefinitely.
 pub(super) fn watchdog(runtime: &mut Runtime) {
     if runtime.deferred_mmap.deadline.is_none_or(|d| d > runtime.monotonic_ticks) {
+        return;
+    }
+    #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+    source_actor::check_health(runtime);
+    if !runtime.deferred_mmap.has_work() {
+        runtime.deferred_mmap.deadline = None;
         return;
     }
     match nanami_runtime::request_process_status(runtime.deferred_mmap.worker) {

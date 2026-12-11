@@ -54,7 +54,7 @@ mod native {
         parameters[24..32].copy_from_slice(&(hello as u64).to_le_bytes());
         parameters[32..40].copy_from_slice(&(work as u64).to_le_bytes());
         let code = unsafe { core::slice::from_raw_parts(start as *const u8, size) };
-        super::super::native_actor::Image::new(code, config, &parameters)?.spawn()
+        super::super::native_actor::Image::new(code, config, &parameters)?.spawn(4)
     }
 }
 

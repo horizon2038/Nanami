@@ -6,18 +6,24 @@ use nanami_runtime::Word;
 pub struct Channel {
     attempted: bool,
     port: Word,
+    provider: Word,
     shm: Word,
     bytes: Word,
 }
 
 impl Channel {
     pub const fn new() -> Self {
-        Self { attempted: false, port: 0, shm: 0, bytes: 0 }
+        Self { attempted: false, port: 0, provider: 0, shm: 0, bytes: 0 }
     }
 
     pub(crate) fn port(&mut self, posix: Word) -> Option<Word> {
         if !self.attempted { self.connect(posix); }
         (self.port != 0).then_some(self.port)
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn endpoint(&mut self, posix: Word) -> Option<(Word, Word)> {
+        self.port(posix).map(|port| (port, self.provider))
     }
 
     pub(crate) fn watch_path(&mut self, posix: Word, path: &[u8], cookie: Word, mask: u32)
@@ -48,6 +54,7 @@ impl Channel {
         self.bytes = bytes;
         if shm != 0 && bytes >= 0x10000 && shm.checked_add(bytes).is_some() {
             self.port = port;
+            self.provider = provider;
         }
     }
 

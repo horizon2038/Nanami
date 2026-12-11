@@ -2,14 +2,18 @@
 #![allow(dead_code)]
 extern crate alloc;
 extern crate self as nanami_runtime;
+extern crate self as nanami_client;
 extern crate self as a9n_abi;
 use std::cell::RefCell;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/elf.rs"]
 mod elf;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/read_worker.rs"]
+mod actor_protocol;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/image_cache.rs"]
 pub mod image_cache;
 type Word = usize;
-type RequestError = ();
+#[derive(Debug, PartialEq, Eq)]
+enum RequestError { InvalidArgument, Protocol, Unsupported }
 const LINUX_MAP_ANONYMOUS: Word = 32;
 const LINUX_MAP_FIXED: Word = 16;
 const LINUX_PROT_READ: Word = 1;
@@ -22,11 +26,18 @@ const ESRCH: i32 = 3;
 const OS_RESPONSE_OK: Word = 0;
 const OS_RESPONSE_PERMISSION_DENIED: Word = 1;
 const OS_RESPONSE_INVALID_ARGUMENT: Word = 4;
+const OS_RESPONSE_FATAL: Word = 5;
+const ACTOR_PID: Word = 501;
+const CHANNEL_TOKEN: Word = 1 << 32;
+const DATA_VIEW: Word = 0x22000;
 const SIZE: Word = 96 * 1024 * 1024 + 17;
 #[derive(Clone, Copy, PartialEq)]
 enum LinuxFileKind { Posix, Other }
 #[derive(Clone, Copy)]
 struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
+impl LinuxFile {
+    fn posix_read_grant(self) -> Word { 7 }
+}
 #[derive(Clone, Copy)]
 struct LinuxSyscallContext { args: [Word; 6], number: Word }
 #[derive(Default)]
@@ -42,7 +53,13 @@ struct Effects {
     closed: Vec<Word>, released: Vec<Word>, resumed: Vec<Word>, killed: Vec<Word>,
     returned: Vec<isize>, fail_piece: bool, fail_timer: bool, fail_dup: bool,
     fail_spawn: bool, fail_notify: bool, fail_copy: bool, worker_dead: bool,
+    actor_dead: bool, accepted_pieces: Vec<(Word, Word)>,
+    accepted_views: Vec<Word>,
+    early_replies: Vec<usize>, fail_reply: bool,
+    mailbox: Option<Box<ControlPage>>,
 }
+#[repr(align(4096))]
+struct ControlPage([u8; 4096]);
 thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default()); }
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
 struct Reader { size: Word, identity: Word }
@@ -61,6 +78,11 @@ struct Runtime {
     managed: Vec<Process>, file_reader: Reader, posix_port: Word,
     monotonic_ticks: Word, monotonic_tick_hz: Word, protected: bool,
     image_cache: image_cache::ImageCache,
+    rooted_channel: RootedChannel,
+}
+struct RootedChannel;
+impl RootedChannel {
+    fn endpoint(&mut self, _: Word) -> Option<(Word, Word)> { Some((32, 503)) }
 }
 impl Runtime {
     fn posix_image_read_buffer_size(&self) -> Word { 64 * 1024 }
@@ -79,13 +101,36 @@ impl Runtime {
 }
 mod common {
 pub use crate::image_cache;
+pub mod read_worker {
+    pub(crate) use crate::actor_protocol::{Mailbox, Queue, ReadJob, DONE, HELLO, WAKE_SLOT, WINDOW_BYTES};
+    pub fn spawn(owner: usize, provider: usize) -> Result<usize, crate::RequestError> {
+        assert_eq!((owner, provider), (502, 503));
+        Ok(crate::ACTOR_PID)
+    }
+}
 pub mod continuation_worker {
     pub const WAKE_SLOT: usize = 23;
     pub fn spawn(_: &str, _: usize, _: usize) -> Result<usize, ()> {
         if super::super::EFFECTS.with_borrow(|e| e.fail_spawn) { Err(()) } else { Ok(500) }
     }
 } }
-mod posix { pub const POSIX_STAT_INCLUDE_VERSION: usize = 1; pub const POSIX_FILE_TYPE_REGULAR: usize = 1; }
+mod posix {
+    pub const POSIX_STAT_INCLUDE_VERSION: usize = 1;
+    pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
+}
+mod vfs {
+    use super::*;
+    pub struct ReadChannel;
+    impl ReadChannel {
+        pub fn from_wire(token: Word, bytes: Word) -> Option<Self> {
+            (token == CHANNEL_TOKEN && bytes == actor_protocol::WINDOW_BYTES).then_some(Self)
+        }
+    }
+    pub fn vfs_read_channel_accept(port: Word, _: ReadChannel) -> Result<Word, RequestError> {
+        assert_eq!(port, 32);
+        Ok(DATA_VIEW)
+    }
+}
 mod descriptors {
     use super::*;
     pub fn duplicate_linux_file(r: &mut Runtime, mut f: LinuxFile) -> Result<LinuxFile, i32> {
@@ -127,6 +172,11 @@ mod loader {
     use super::*;
     pub struct SourceBuilder { owner: Word, size: Word, capacity: Word, copied: Word }
     pub struct CompletedSource { pub size: Word, pub copied: Word, owner: Word }
+    pub struct ReadPiece { offset: Word, bytes: Word }
+    impl ReadPiece {
+        pub fn offset(&self) -> Word { self.offset }
+        pub fn bytes(&self) -> Word { self.bytes }
+    }
     impl CompletedSource {
         pub fn owner(&self) -> (Word, Word) { (self.owner, self.size.next_multiple_of(4096)) }
     }
@@ -136,6 +186,24 @@ mod loader {
             Ok(Self { owner: 0, size, capacity, copied: 0 })
         }
         pub fn owner(&self) -> Option<(Word, Word)> { (self.owner != 0).then_some((self.owner, self.capacity)) }
+        pub fn plan(&self, budget: Word) -> Result<Option<ReadPiece>, ()> {
+            let bytes = budget.min(self.size - self.copied);
+            Ok((bytes != 0).then_some(ReadPiece { offset: self.copied, bytes }))
+        }
+        pub unsafe fn accept_window(&mut self, _: &mut Runtime, piece: ReadPiece, view: Word, bytes: Word)
+            -> Result<bool, ()>
+        {
+            assert_eq!((piece.offset, piece.bytes), (self.copied, bytes));
+            assert!(view == DATA_VIEW || view == DATA_VIEW + actor_protocol::WINDOW_BYTES / 2);
+            if EFFECTS.with_borrow(|e| e.fail_source) { return Err(()); }
+            self.owner = 0x500000000000;
+            self.copied += bytes;
+            EFFECTS.with_borrow_mut(|e| {
+                e.accepted_pieces.push((piece.offset, bytes));
+                e.accepted_views.push(view);
+            });
+            Ok(self.copied == self.size)
+        }
         pub fn advance(&mut self, _: &mut Runtime, fd: Word, budget: Word) -> Result<bool, ()> {
             assert!(fd >= 11);
             EFFECTS.with_borrow_mut(|e| {
@@ -196,11 +264,24 @@ mod state {
     pub enum OsPersonality { Linux }
 }
 mod ipc {
-    #[derive(Clone, Copy)]
-    pub struct ServiceRequest { pub identifier: usize, pub code: usize, pub arg0: usize }
+    #[derive(Clone, Copy, Default)]
+    pub struct ServiceRequest {
+        pub identifier: usize, pub code: usize, pub arg0: usize,
+        pub arg1: usize, pub arg2: usize, pub arg3: usize,
+    }
     pub fn process_slot_descriptor(s: usize) -> usize { s }
-    pub fn notification_notify(_: usize) -> Result<(), ()> {
-        if super::EFFECTS.with_borrow(|e| e.fail_notify) { Err(()) } else { Ok(()) }
+    pub fn service_reply(port: usize, status: usize, next: usize, reserved: usize)
+        -> Result<(), super::RequestError> {
+        assert_eq!((port, status, next, reserved), (32, super::OS_RESPONSE_OK, 1, 0));
+        super::EFFECTS.with_borrow_mut(|e| {
+            e.early_replies.push(e.accepted_pieces.len());
+            if e.fail_reply { Err(super::RequestError::Protocol) } else { Ok(()) }
+        })
+    }
+    pub fn notification_notify(_: usize) -> Result<(), super::RequestError> {
+        if super::EFFECTS.with_borrow(|e| e.fail_notify) {
+            Err(super::RequestError::Protocol)
+        } else { Ok(()) }
     }
 }
 mod arch {
@@ -213,20 +294,29 @@ mod process {
         super::EFFECTS.with_borrow_mut(|e| e.returned.push(v)); Ok(())
     }
 }
-fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), ()> {
-    if EFFECTS.with_borrow(|e| e.fail_copy) { return Err(()); }
+fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), RequestError> {
+    if EFFECTS.with_borrow(|e| e.fail_copy) { return Err(RequestError::Protocol); }
     Ok(())
 }
 fn request_process_kill(pid: Word, _: Word) -> Result<(), ()> { EFFECTS.with_borrow_mut(|e| e.killed.push(pid)); Ok(()) }
 fn request_process_reap(_: Word) -> Result<(), ()> { Ok(()) }
-fn request_process_status(_: Word) -> Result<(bool, Word), ()> { Ok((EFFECTS.with_borrow(|e| e.worker_dead), 0)) }
+fn request_process_status(pid: Word) -> Result<(bool, Word), ()> {
+    Ok((EFFECTS.with_borrow(|e| if pid == ACTOR_PID { e.actor_dead } else { e.worker_dead }), 0))
+}
+fn request_shared_memory(pid: Word, size: Word) -> Result<(Word, Word), RequestError> {
+    assert_eq!((pid, size), (ACTOR_PID, 4096));
+    Ok(EFFECTS.with_borrow_mut(|e| {
+        let page = e.mailbox.insert(Box::new(ControlPage([0; 4096])));
+        (page.0.as_mut_ptr() as Word, 0x17000)
+    }))
+}
 fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
     EFFECTS.with_borrow_mut(|e| e.clock_requests += 1); Ok(())
 }
 fn arm_clock_timer(_: &mut Runtime) -> Result<(), i32> {
     if EFFECTS.with_borrow(|e| e.fail_timer) { Err(EIO) } else { Ok(()) }
 }
-fn map_request_error(_: ()) -> i32 { EIO }
+fn map_request_error<T>(_: T) -> i32 { EIO }
 fn result_to_linux_return(r: Result<Word, i32>) -> isize { match r { Ok(v) => v as isize, Err(e) => -(e as isize) } }
 fn record_syscall_result(_: &mut Runtime, _: Word, _: Word, _: isize) {}
 enum EmulationAction { Return(isize) }
@@ -238,15 +328,15 @@ fn setup() -> Runtime {
     Runtime { deferred_mmap: deferred_mmap::Controller::new(),
         managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
         file_reader: Reader { size: SIZE, identity: 72 }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000,
-        protected: false, image_cache: image_cache::ImageCache::new() }
+        protected: false, image_cache: image_cache::ImageCache::new(), rooted_channel: RootedChannel }
 }
 fn start(r: &mut Runtime, pid: Word) -> Option<Result<(), i32>> {
     deferred_mmap::start(r, pid, LinuxSyscallContext { number: 9, args: [0, SIZE, 1, 2, 10, 0] })
 }
 fn hello(r: &mut Runtime) { assert_eq!(deferred_mmap::request(r, ipc::ServiceRequest {
-    identifier: 500, code: deferred_mmap::HELLO, arg0: 23 }), Some(state::ReplyAction::Reply(0, 0, 0))); }
+    identifier: 500, code: deferred_mmap::HELLO, arg0: 23, ..Default::default() }), Some(state::ReplyAction::Reply(0, 0, 0))); }
 fn work(r: &mut Runtime) -> Option<state::ReplyAction> {
-    deferred_mmap::request(r, ipc::ServiceRequest { identifier: 500, code: deferred_mmap::WORK, arg0: 0 })
+    deferred_mmap::request(r, ipc::ServiceRequest { identifier: 500, code: deferred_mmap::WORK, arg0: 0, ..Default::default() })
 }
 #[test]
 fn mmap_admission_uses_the_single_fill_limit_not_cache_retention() {
@@ -343,8 +433,7 @@ fn failed_hello_drops_the_dead_native_reply_after_draining_guest_jobs() {
             effects.fail_notify = !copy;
         });
         let reply = deferred_mmap::request(&mut runtime, ipc::ServiceRequest {
-            identifier: 500, code: deferred_mmap::HELLO, arg0: 23,
-        });
+            identifier: 500, code: deferred_mmap::HELLO, arg0: 23, ..Default::default() });
         assert_eq!(reply, Some(state::ReplyAction::DropReply));
         assert!(!runtime.managed[0].mmap_waiting);
         assert!(runtime.deferred_mmap.deadline.is_none());
@@ -393,7 +482,7 @@ fn multiple_jobs_make_round_robin_progress_and_vm_peers_use_the_original_path() 
 fn foreign_requests_cannot_run_or_replace_the_worker() {
     let mut r = setup(); start(&mut r, 1).unwrap().unwrap();
     assert_eq!(deferred_mmap::request(&mut r, ipc::ServiceRequest { identifier: 22,
-        code: deferred_mmap::WORK, arg0: 0 }), Some(state::ReplyAction::Reply(1, 0, 0)));
+        code: deferred_mmap::WORK, arg0: 0, ..Default::default() }), Some(state::ReplyAction::Reply(1, 0, 0)));
     EFFECTS.with_borrow(|e| assert!(e.pieces.is_empty()));
 }
 
@@ -454,6 +543,132 @@ fn source_setup() -> Runtime {
     runtime.file_reader.identity = 1 << 32 | 72;
     EFFECTS.with_borrow_mut(|e| e.source_enabled = true);
     runtime
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_setup() -> Runtime {
+    let mut runtime = source_setup();
+    deferred_mmap::set_read_actor_owner(&mut runtime, 502, 32);
+    assert_eq!(start(&mut runtime, 1), Some(Ok(())));
+    hello(&mut runtime);
+    assert_eq!(work(&mut runtime), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+    EFFECTS.with_borrow(|e| assert!(e.source_steps.is_empty()));
+    assert_eq!(deferred_mmap::request(&mut runtime, ipc::ServiceRequest {
+        identifier: ACTOR_PID, code: actor_protocol::HELLO, arg0: CHANNEL_TOKEN,
+        arg1: actor_protocol::WINDOW_BYTES, arg2: actor_protocol::WAKE_SLOT, arg3: 0,
+    }), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0x17000, 2)));
+    runtime
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_done(runtime: &mut Runtime, sender: Word, sequence: Word, bytes: Word) -> Option<state::ReplyAction> {
+    deferred_mmap::request(runtime, ipc::ServiceRequest {
+        identifier: sender, code: actor_protocol::DONE, arg0: sequence,
+        arg1: OS_RESPONSE_OK, arg2: bytes, arg3: runtime.file_reader.identity,
+    })
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_fills_only_on_authenticated_completion_and_maps_once() {
+    let mut runtime = actor_setup();
+    let mut offset = 0;
+    let mut sequence = 1;
+    while offset < SIZE {
+        let bytes = (SIZE - offset).min(actor_protocol::WINDOW_BYTES / 2);
+        assert_eq!(work(&mut runtime), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+        assert_eq!(work(&mut runtime), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+        assert_eq!(actor_done(&mut runtime, ACTOR_PID + 1, sequence, bytes),
+            Some(state::ReplyAction::Reply(OS_RESPONSE_PERMISSION_DENIED, 0, 0)));
+        EFFECTS.with_borrow(|e| {
+            assert!(e.source_steps.is_empty());
+            assert!(e.resumed.is_empty());
+            assert_eq!(e.accepted_pieces.len(), sequence - 1);
+        });
+        let reply = if offset + bytes < SIZE {
+            state::ReplyAction::DropReply
+        } else {
+            state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)
+        };
+        assert_eq!(actor_done(&mut runtime, ACTOR_PID, sequence, bytes), Some(reply));
+        offset += bytes;
+        sequence += 1;
+    }
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.accepted_pieces.last(), Some(&(SIZE - 17, 17)));
+        assert_eq!(e.source_maps, [1]);
+        assert_eq!(e.early_replies.len() + 1, e.accepted_pieces.len());
+        assert!(e.early_replies.iter().copied().eq(0..e.accepted_pieces.len() - 1));
+        assert!(e.accepted_views.iter().copied().enumerate().all(|(index, view)|
+            view == DATA_VIEW + (index % 2) * (actor_protocol::WINDOW_BYTES / 2)));
+        assert_eq!(e.resumed, [101]);
+        assert_eq!(e.closed, [11]);
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_completion_retires_an_exited_guests_pin_without_copying_into_its_source() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    runtime.managed[0].exited = true;
+    work(&mut runtime);
+    EFFECTS.with_borrow(|e| assert!(e.closed.is_empty()));
+    actor_done(&mut runtime, ACTOR_PID, 1, actor_protocol::WINDOW_BYTES / 2);
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.closed, [11]);
+        assert!(e.accepted_pieces.is_empty() && e.resumed.is_empty());
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_completion_leaves_the_fifo_head_ready_to_run() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    runtime.managed.push(Process {
+        pid: 2, pcb: 102, vm_group: 2, mmap_waiting: false, exited: false,
+    });
+    assert_eq!(deferred_mmap::start(&mut runtime, 2, LinuxSyscallContext {
+        number: 9, args: [0, SIZE, 1, 2, 10, 4096],
+    }), Some(Ok(())));
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, actor_protocol::WINDOW_BYTES / 2),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+    work(&mut runtime);
+    EFFECTS.with_borrow(|e| assert_eq!(e.pieces[0].0, 2));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_exit_completes_guest_error_and_keeps_the_unfenced_provider_pin() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    EFFECTS.with_borrow_mut(|e| e.actor_dead = true);
+    runtime.monotonic_ticks = 10_000;
+    deferred_mmap::watchdog(&mut runtime);
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, actor_protocol::WINDOW_BYTES / 2),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_FATAL, 0, 0)));
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.returned, [-(EIO as isize)]);
+        assert_eq!(e.resumed, [101]);
+        assert!(e.closed.is_empty());
+        assert!(e.accepted_pieces.is_empty());
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn invalid_actor_completion_cannot_publish_or_reuse_a_provider_window() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, actor_protocol::WINDOW_BYTES / 2 - 1),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_FATAL, 0, 0)));
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, actor_protocol::WINDOW_BYTES / 2),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_FATAL, 0, 0)));
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.returned, [-(EIO as isize)]);
+        assert!(e.accepted_pieces.is_empty() && e.closed.is_empty());
+    });
 }
 
 #[test]
@@ -849,4 +1064,38 @@ fn arena_growth_preserves_indices_and_live_builder_progress_without_raw_pointers
         assert!(e.returned.iter().all(|&value| value > 0));
     });
     assert!(r.managed.iter().all(|p| !p.mmap_waiting));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn uncertain_early_reply_quarantines_the_next_extent_and_keeps_the_file_pin() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    EFFECTS.with_borrow_mut(|e| e.fail_reply = true);
+    let piece = actor_protocol::WINDOW_BYTES / 2;
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, piece), Some(state::ReplyAction::DropReply));
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 2, piece),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_FATAL, 0, 0)));
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.returned, [-(EIO as isize)]);
+        assert!(e.closed.is_empty() && e.accepted_pieces.is_empty());
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn failed_publication_waits_for_the_read_ahead_fence_before_closing() {
+    let mut runtime = actor_setup();
+    work(&mut runtime);
+    EFFECTS.with_borrow_mut(|e| e.fail_source = true);
+    let piece = actor_protocol::WINDOW_BYTES / 2;
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 1, piece), Some(state::ReplyAction::DropReply));
+    EFFECTS.with_borrow(|e| assert!(e.closed.is_empty() && e.resumed.is_empty()));
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 2, piece),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.returned, [-(EIO as isize)]);
+        assert_eq!(e.closed, [11]);
+        assert!(e.source_maps.is_empty());
+    });
 }

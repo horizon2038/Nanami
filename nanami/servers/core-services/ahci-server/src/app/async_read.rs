@@ -1,0 +1,380 @@
+//! One outstanding DMA read, with an independent client window.
+use super::*;
+use nanami_client::{block::*, timer};
+
+const SLOT_TIMER: Word = 22;
+const SLOT_CLIENT_NOTIFY: Word = 23;
+const SLOT_IRQ: Word = 24;
+const PORT_IE: usize = 0x14;
+const PORT_IS_DHRS: u32 = 1;
+const HBA_GHC_IE: u32 = 1 << 1;
+const PCI_INTX_DISABLE: u32 = 1 << 10;
+const IRQ_WATCHDOG_MS: Word = 8;
+const POLL_MS: Word = 1;
+const MAX_WAKEUPS: usize = 5_000;
+
+struct Job {
+    ticket: Word,
+    bytes: usize,
+    result: Option<Result<(), RequestError>>,
+    wakeups: usize,
+}
+
+pub(super) struct Reads {
+    pci: PciAddress,
+    irq: Option<Word>,
+    irq_usable: bool,
+    window: ClientSession,
+    notification_slot: Word,
+    requested_bytes: Word,
+    enabled: bool,
+    job: Option<Job>,
+    next_ticket: Word,
+    timer_armed: bool,
+}
+
+impl Reads {
+    pub(super) const fn new(pci: PciAddress) -> Self {
+        Self {
+            pci,
+            irq: None,
+            irq_usable: false,
+            window: ClientSession::EMPTY,
+            notification_slot: 0,
+            requested_bytes: 0,
+            enabled: false,
+            job: None,
+            next_ticket: 1,
+            timer_armed: false,
+        }
+    }
+
+    fn open(
+        &mut self,
+        request: ServiceRequest,
+        legacy: &ClientSession,
+        runtime: &AhciRuntime,
+    ) -> (Word, Word, Word) {
+        if option_env!("NANAMI_AHCI_ASYNC_READ") != Some("1") && !cfg!(test) {
+            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        }
+        if !legacy.owned_by(request.identifier)
+            || request.arg1 == 0
+            || request.arg3 != 0
+            || request.arg2 == 0
+        {
+            return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        }
+        let (window, bytes, _) = self.window.dma_window();
+        if window != 0 {
+            if !self.window.owned_by(request.identifier)
+                || request.arg1 != self.requested_bytes
+                || request.arg2 != self.notification_slot
+            {
+                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+            }
+            return if self.enabled {
+                (nanami_runtime::OS_RESPONSE_OK, window, bytes)
+            } else {
+                (nanami_runtime::OS_RESPONSE_FATAL, 0, 0)
+            };
+        }
+        if nanami_client::registry::connect_timer_service(SLOT_TIMER).is_err() {
+            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        }
+        let (window, bytes) = match session::attach_dma_memory(request, &mut self.window, runtime) {
+            Ok(mapping) => mapping,
+            Err(error) => return (status(error), 0, 0),
+        };
+        self.notification_slot = request.arg2;
+        self.requested_bytes = request.arg1;
+        if let Err(error) = nanami_runtime::request_notification_port_copy(
+            request.identifier,
+            request.arg2,
+            SLOT_CLIENT_NOTIFY,
+            BLOCK_DEVICE_READ_NOTIFICATION,
+        ) {
+            // A capability copy with an uncertain result cannot be retried.
+            // Keep the window and leave this asynchronous session disabled.
+            return (status(error), 0, 0);
+        }
+        self.enabled = true;
+        if option_env!("NANAMI_AHCI_ASYNC_IRQ") == Some("1") {
+            match enable_irq(runtime, self.pci) {
+                Ok(badge) => {
+                    self.irq = Some(badge);
+                    nanami_runtime::println!(
+                        "[ahci-server] async read interrupt badge={:#x}",
+                        badge
+                    );
+                }
+                Err(error) => nanami_runtime::println!(
+                    "[ahci-server] async read interrupt unavailable: {}",
+                    error
+                ),
+            }
+            self.irq_usable = self.irq.is_some();
+        }
+        (nanami_runtime::OS_RESPONSE_OK, window, bytes)
+    }
+
+    pub(super) fn request(
+        &mut self,
+        request: ServiceRequest,
+        legacy: &ClientSession,
+        runtime: &AhciRuntime,
+    ) -> Result<Option<(Word, Word, Word)>, RequestError> {
+        if request.code == BLOCK_DEVICE_REQUEST_CONTROL
+            && request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ
+        {
+            return Ok(Some(self.open(request, legacy, runtime)));
+        }
+        if !matches!(
+            request.code,
+            BLOCK_DEVICE_REQUEST_SUBMIT_READ | BLOCK_DEVICE_REQUEST_COLLECT_READ
+        ) {
+            return Ok(None);
+        }
+        if !self.enabled || !self.window.owned_by(request.identifier) || request.arg3 != 0 {
+            return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+        }
+        if request.code == BLOCK_DEVICE_REQUEST_COLLECT_READ {
+            return self.collect(request, runtime).map(Some);
+        }
+        if self.job.is_some() {
+            return Ok(Some((BLOCK_DEVICE_RESPONSE_PENDING, 0, 0)));
+        }
+        let (_, capacity, physical) = self.window.dma_window();
+        let Some(bytes) =
+            transfer_bytes(request.arg1, request.arg2, capacity, runtime.dma_data_bytes)
+        else {
+            return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+        };
+        let Some(next_ticket) = self.next_ticket.checked_add(1) else {
+            return Ok(Some((nanami_runtime::OS_RESPONSE_FATAL, 0, 0)));
+        };
+        if request.arg2 & 1 != 0 {
+            return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+        }
+        if let Err(error) =
+            prepare_transfer(runtime, request.arg0, bytes, false, physical + request.arg2).and_then(
+                |()| {
+                    runtime
+                        .commands
+                        .begin(|| wait_ready(runtime), || self.issue(runtime))
+                },
+            )
+        {
+            if matches!(error, RequestError::Transport | RequestError::Protocol) {
+                configure_port(runtime)?;
+            }
+            return Ok(Some((status(error), 0, 0)));
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = next_ticket;
+        self.job = Some(Job {
+            ticket,
+            bytes,
+            result: None,
+            wakeups: 0,
+        });
+        self.advance(runtime, false)?;
+        let ready = self.job.as_ref().is_some_and(|job| job.result.is_some());
+        Ok(Some((
+            nanami_runtime::OS_RESPONSE_OK,
+            ticket,
+            Word::from(ready),
+        )))
+    }
+
+    fn collect(
+        &mut self,
+        request: ServiceRequest,
+        runtime: &AhciRuntime,
+    ) -> Result<(Word, Word, Word), RequestError> {
+        if request.arg1 != 0
+            || request.arg2 != 0
+            || !self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.ticket == request.arg0)
+        {
+            return Ok((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+        }
+        self.advance(runtime, false)?;
+        let Some(result) = self.job.as_ref().and_then(|job| job.result) else {
+            return Ok((BLOCK_DEVICE_RESPONSE_PENDING, 0, 0));
+        };
+        let job = self.job.take().unwrap();
+        Ok(match result {
+            Ok(()) => (nanami_runtime::OS_RESPONSE_OK, job.bytes, 0),
+            Err(error) => (status(error), 0, 0),
+        })
+    }
+
+    fn issue(&self, runtime: &AhciRuntime) {
+        if self.irq_usable {
+            unsafe {
+                mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IS), u32::MAX);
+                mmio_write32(runtime.abar, HBA_IS, 1 << runtime.port);
+                mmio_write32(
+                    runtime.abar,
+                    port_offset(runtime.port, PORT_IE),
+                    PORT_IS_DHRS | PORT_IS_TFES,
+                );
+            }
+        }
+        issue(runtime);
+    }
+
+    pub(super) fn woke(&mut self, runtime: &AhciRuntime, badges: Word) -> Result<(), RequestError> {
+        if self.irq.is_some_and(|irq| badges & irq != 0) {
+            self.advance(runtime, true)?;
+            // Check CI and TFES before clearing a level-triggered source.
+            // A transient completion FIS may precede CI-clear.
+            unsafe {
+                mmio_write32(
+                    runtime.abar,
+                    port_offset(runtime.port, PORT_IS),
+                    PORT_IS_DHRS,
+                );
+                mmio_write32(runtime.abar, HBA_IS, 1 << runtime.port);
+            }
+            let irq = nanami_runtime::ipc::process_slot_descriptor(SLOT_IRQ);
+            if nanami_runtime::ipc::interrupt_ack(irq).is_err() {
+                self.disable_completion_irq(runtime);
+                self.irq_usable = false;
+            }
+        }
+        if badges & timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+            self.timer_woke(runtime)?;
+        }
+        Ok(())
+    }
+
+    fn disable_completion_irq(&self, runtime: &AhciRuntime) {
+        if self.irq.is_some() {
+            unsafe {
+                mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IE), 0);
+                mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IS), u32::MAX);
+                mmio_write32(runtime.abar, HBA_IS, 1 << runtime.port);
+            }
+        }
+    }
+
+    fn poll_ms(&self) -> Word {
+        if self.irq_usable {
+            IRQ_WATCHDOG_MS
+        } else {
+            POLL_MS
+        }
+    }
+
+    fn timer_woke(&mut self, runtime: &AhciRuntime) -> Result<(), RequestError> {
+        if !core::mem::take(&mut self.timer_armed) {
+            return Ok(());
+        }
+        let interval = self.poll_ms();
+        if let Some(job) = self.job.as_mut().filter(|job| job.result.is_none()) {
+            job.wakeups += interval;
+            if self.irq_usable && command_register(runtime, completion::Register::Issued) & 1 == 0 {
+                // The device completed but the interrupt was unavailable.
+                self.irq_usable = false;
+            }
+        }
+        self.advance(runtime, true)
+    }
+
+    fn advance(&mut self, runtime: &AhciRuntime, notify: bool) -> Result<(), RequestError> {
+        let Some(job) = self.job.as_ref().filter(|job| job.result.is_none()) else {
+            return Ok(());
+        };
+        let complete = command_register(runtime, completion::Register::Issued) & 1 == 0;
+        let failed = command_register(runtime, completion::Register::Status) & PORT_IS_TFES != 0;
+        if failed || !complete && job.wakeups >= MAX_WAKEUPS {
+            return self.finish(runtime, Err(RequestError::Transport), notify);
+        }
+        if complete {
+            return self.finish(runtime, Ok(()), notify);
+        }
+        if !self.timer_armed {
+            let timer_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER);
+            if let Err(error) = timer::timer_service_sleep_async_on_notification_milliseconds(
+                timer_port,
+                self.poll_ms(),
+                nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+            ) {
+                return self.finish(runtime, Err(error), notify);
+            }
+            self.timer_armed = true;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        runtime: &AhciRuntime,
+        result: Result<(), RequestError>,
+        notify: bool,
+    ) -> Result<(), RequestError> {
+        self.disable_completion_irq(runtime);
+        runtime.commands.complete(result.is_ok());
+        if result.is_err() {
+            // Even a timer failure may race DMA. Failed recovery stops the
+            // service with the DMA mapping retained.
+            configure_port(runtime)?;
+        }
+        fence(Ordering::Acquire);
+        self.job.as_mut().unwrap().result = Some(result);
+        if notify {
+            let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_CLIENT_NOTIFY);
+            if let Err(error) = nanami_runtime::ipc::notification_notify(port) {
+                nanami_runtime::println!("[ahci-server] async read notification failed: {}", error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle(&mut self, runtime: &AhciRuntime) -> Result<(), RequestError> {
+        if let Some(job) = self.job.as_ref().filter(|job| job.result.is_none()) {
+            self.finish(runtime, wait_command(runtime, job.bytes), true)?;
+        }
+        Ok(())
+    }
+}
+
+fn enable_irq(runtime: &AhciRuntime, pci: PciAddress) -> Result<Word, RequestError> {
+    use nanami_client::{
+        device::IrqRoute,
+        pci::{self, Address},
+    };
+    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_PCI_CONFIG);
+    let address = Address::new(pci.bus, pci.device, pci.function);
+    let route = pci::read(port, address, 0x3c, 2)?;
+    let line = (route & 0xff) as Word;
+    let pin = route >> 8;
+    if !(1..=4).contains(&pin) || line < 3 || line == 255 {
+        return Err(RequestError::Unsupported);
+    }
+    pci::disable_message_interrupts(port, address)?;
+    let badge = nanami_runtime::request_irq_route(
+        IrqRoute::pci(line),
+        None,
+        nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+        SLOT_IRQ,
+    )?;
+    let interrupt = nanami_runtime::ipc::process_slot_descriptor(SLOT_IRQ);
+    nanami_runtime::ipc::interrupt_ack(interrupt)?;
+    let command = pci::read(port, address, 4, 2)?;
+    pci::write(port, address, 4, 2, command & !PCI_INTX_DISABLE)?;
+    unsafe {
+        mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IE), 0);
+        mmio_write32(runtime.abar, HBA_IS, 1 << runtime.port);
+        mmio_write32(
+            runtime.abar,
+            HBA_GHC,
+            mmio_read32(runtime.abar, HBA_GHC) | HBA_GHC_IE,
+        );
+    }
+    Ok(badge)
+}

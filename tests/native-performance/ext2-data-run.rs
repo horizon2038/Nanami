@@ -466,3 +466,22 @@ fn resolved_cold_leaf_keeps_dirty_parent_choice_initial_errors_and_staging() {
     assert_eq!(get_data_run(&mut r, &inode,16,3),Ok((1016,3)));
     assert_eq!(r.reads,[101,200]); // An uncached parent retains the original path.
 }
+
+#[test]
+fn async_read_planning_waits_for_each_missing_metadata_block() {
+    let (mut runtime, inode) = fixture(16, false);
+    let first_double = 12 + 16;
+    let original_scratch = runtime.scratch.clone();
+
+    assert_eq!(data_run::plan_read_data_run(&mut runtime, &inode, first_double, 4), Ok(Err(101)));
+    for (block, next) in [(101, Ok(Err(200))), (200, Ok(Ok((1028, 4))))] {
+        let table = &runtime.tables[&block];
+        let bytes: Vec<_> = table.iter().flat_map(|entry| entry.to_le_bytes()).collect();
+        runtime.block_cache.store(block, &bytes, None);
+        assert_eq!(data_run::plan_read_data_run(&mut runtime, &inode, first_double, 4), next);
+    }
+
+    assert!(runtime.reads.is_empty());
+    assert_eq!(runtime.scratch, original_scratch);
+    assert_eq!(data_run::plan_read_data_run(&mut runtime, &inode, first_double + 15, 4), Ok(Ok((1043, 1))));
+}

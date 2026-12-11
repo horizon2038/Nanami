@@ -82,6 +82,9 @@ pub(super) fn handles(code: Word) -> bool {
             | VFS_REQUEST_READ_CHANNEL_READ
             | VFS_REQUEST_READ_CHANNEL_RESET
             | VFS_REQUEST_READ_CHANNEL_CLOSE
+            | VFS_REQUEST_READ_CHANNEL_ATTACH_NOTIFY
+            | VFS_REQUEST_READ_CHANNEL_SUBMIT
+            | VFS_REQUEST_READ_CHANNEL_COLLECT
     )
 }
 
@@ -90,6 +93,10 @@ fn failed(status: Word) -> (Word, Word, Word) {
 }
 
 fn retire(runtime: &mut Ext2Runtime, index: usize, channel: Channel) -> (Word, Word, Word) {
+    #[cfg(target_os = "none")]
+    if !runtime.async_read.release_channel(channel.token) {
+        return failed(VFS_RESPONSE_READ_CHANNEL_PENDING);
+    }
     if matches!(channel.phase, Phase::ReleaseUncertain) {
         return failed(nanami_runtime::OS_RESPONSE_FATAL);
     }
@@ -237,13 +244,51 @@ pub(super) fn handle(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 }
             }
         }
-        VFS_REQUEST_READ_CHANNEL_READ => read(request, runtime, channel),
+        VFS_REQUEST_READ_CHANNEL_READ => {
+            #[cfg(target_os = "none")]
+            if runtime.async_read.owns_channel(channel.token) {
+                return failed(VFS_RESPONSE_READ_CHANNEL_PENDING);
+            }
+            read(request, runtime, channel)
+        }
+        #[cfg(target_os = "none")]
+        VFS_REQUEST_READ_CHANNEL_ATTACH_NOTIFY => {
+            if channel.worker != request.identifier || !matches!(channel.phase, Phase::Ready(_))
+                || request.arg1 == 0 || request.arg2 != 0 || request.arg3 != 0
+            {
+                return failed(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
+            }
+            super::async_read::attach(runtime, request.identifier, request.arg1)
+        }
+        #[cfg(target_os = "none")]
+        VFS_REQUEST_READ_CHANNEL_SUBMIT => {
+            let (file, output, bytes) = match authorize(request, runtime, channel) {
+                Ok(plan) => plan,
+                Err(status) => return failed(status),
+            };
+            super::async_read::submit(runtime, request.identifier, super::async_read::Input {
+                channel: channel.token,
+                controller: channel.controller,
+                grant: request.arg1,
+                output: channel.local + output,
+                offset: request.arg2,
+                bytes,
+            }, file)
+        }
+        #[cfg(target_os = "none")]
+        VFS_REQUEST_READ_CHANNEL_COLLECT if request.arg2 == 0 && request.arg3 == 0 => {
+            super::async_read::collect(runtime, request.identifier, channel.token, request.arg1)
+        }
         VFS_REQUEST_READ_CHANNEL_RESET => {
             if request.identifier != channel.controller || request.identifier == 0 {
                 return failed(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED);
             }
             if request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0 {
                 return failed(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
+            }
+            #[cfg(target_os = "none")]
+            if !runtime.async_read.release_channel(channel.token) {
+                return failed(VFS_RESPONSE_READ_CHANNEL_PENDING);
             }
             let Phase::Ready(view) = channel.phase else {
                 return failed(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR);
@@ -253,8 +298,9 @@ pub(super) fn handle(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 return failed(nanami_runtime::OS_RESPONSE_FATAL);
             };
             runtime.read_channels.slots[index].as_mut().unwrap().token = token;
-            // This server cannot dispatch a RESET during a read. Earlier reads
-            // have finished; queued reads with the old generation now fail.
+            // A synchronous read returns before dispatching RESET. An
+            // asynchronous read must likewise stop writing before reuse.
+            // Queued reads with the old generation fail.
             (nanami_runtime::OS_RESPONSE_OK, token, view)
         }
         VFS_REQUEST_READ_CHANNEL_CLOSE => {
@@ -280,36 +326,10 @@ fn read(
     runtime: &mut Ext2Runtime,
     channel: Channel,
 ) -> (Word, Word, Word) {
-    if request.identifier != channel.worker || request.identifier == 0 {
-        return failed(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED);
-    }
-    if !matches!(channel.phase, Phase::Ready(_)) {
-        return failed(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR);
-    }
-    let bytes = request.arg3 & VFS_DELEGATE_VALUE_MASK;
-    let output = request.arg3 >> VFS_DELEGATE_ID_SHIFT;
-    if output
-        .checked_add(bytes)
-        .is_none_or(|end| end > channel.bytes)
-        || request.arg2 > isize::MAX as Word
-        || request
-            .arg2
-            .checked_add(bytes)
-            .is_none_or(|end| end > isize::MAX as Word)
-    {
-        return failed(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
-    }
-    // A consented actor must not retain authority after its controller exits.
-    match nanami_runtime::request_process_alive(channel.controller) {
-        Ok(true) => {}
-        Ok(false) => return failed(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR),
-        Err(error) => return failed(map_request_error_to_status(error)),
-    }
-    let Some((handle, _)) = super::read_grants::resolve(runtime, channel.controller, request.arg1)
-    else {
-        return failed(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR);
+    let (file, output, bytes) = match authorize(request, runtime, channel) {
+        Ok(authorized) => authorized,
+        Err(status) => return failed(status),
     };
-    let file = runtime.handles[handle];
     let session = ClientSession {
         active: true,
         pid: channel.worker,
@@ -317,7 +337,6 @@ fn read(
         shm_size: channel.bytes,
     };
     let positioned = ServiceRequest {
-        arg0: handle,
         arg1: request.arg2,
         arg2: bytes,
         arg3: output,
@@ -336,4 +355,41 @@ fn read(
         read,
         super::file_io::versioned_file_identity(runtime, file),
     )
+}
+
+
+fn authorize(request: ServiceRequest, runtime: &Ext2Runtime, channel: Channel)
+    -> Result<(FileHandle, Word, Word), Word>
+{
+    if request.identifier != channel.worker || request.identifier == 0 {
+        return Err(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED);
+    }
+    if !matches!(channel.phase, Phase::Ready(_)) {
+        return Err(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR);
+    }
+    let bytes = request.arg3 & VFS_DELEGATE_VALUE_MASK;
+    let output = request.arg3 >> VFS_DELEGATE_ID_SHIFT;
+    if output
+        .checked_add(bytes)
+        .is_none_or(|end| end > channel.bytes)
+        || request.arg2 > isize::MAX as Word
+        || request
+            .arg2
+            .checked_add(bytes)
+            .is_none_or(|end| end > isize::MAX as Word)
+    {
+        return Err(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
+    }
+    // A consented actor must not retain authority after its controller exits.
+    match nanami_runtime::request_process_alive(channel.controller) {
+        Ok(true) => {}
+        Ok(false) => return Err(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR),
+        Err(error) => return Err(map_request_error_to_status(error)),
+    }
+    let Some((handle, _)) = super::read_grants::resolve(runtime, channel.controller, request.arg1)
+    else {
+        return Err(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR);
+    };
+    let file = runtime.handles[handle];
+    Ok((file, output, bytes))
 }

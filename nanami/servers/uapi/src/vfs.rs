@@ -94,9 +94,19 @@ pub const VFS_REQUEST_READ_CHANNEL_RESET: Word = 0x912d;
 /// provider's window reference. Peers retire their own aliases separately;
 /// native shared-memory reference counting keeps outstanding views alive.
 pub const VFS_REQUEST_READ_CHANNEL_CLOSE: Word = 0x912e;
+
+/// Enable asynchronous reads on a ready channel. Only its worker may supply
+/// a completion notification slot.
+pub const VFS_REQUEST_READ_CHANNEL_ATTACH_NOTIFY: Word = 0x912f;
+/// Same input as READ. Return a ticket and a ready flag.
+pub const VFS_REQUEST_READ_CHANNEL_SUBMIT: Word = 0x9130;
+/// Channel token and ticket. A pending reply does not consume the request.
+pub const VFS_REQUEST_READ_CHANNEL_COLLECT: Word = 0x9131;
+pub const VFS_RESPONSE_READ_CHANNEL_PENDING: Word = 0x9130_0001;
+pub const VFS_READ_CHANNEL_NOTIFICATION: Word = 1 << 16;
 /// Transport window bounds, not a guest file-size or memory-allocation limit.
 pub const VFS_READ_CHANNEL_MIN_BYTES: Word = 4096;
-pub const VFS_READ_CHANNEL_MAX_BYTES: Word = 2 * 1024 * 1024;
+pub const VFS_READ_CHANNEL_MAX_BYTES: Word = 4 * 1024 * 1024;
 pub const SYNC_RANGE_WAIT_BEFORE: Word = 1;
 pub const SYNC_RANGE_WRITE: Word = 2;
 pub const SYNC_RANGE_WAIT_AFTER: Word = 4;

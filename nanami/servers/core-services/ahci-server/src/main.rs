@@ -17,6 +17,9 @@ use dma::*;
 #[path = "app/completion.rs"]
 mod completion;
 
+#[path = "app/async_read.rs"]
+mod async_read;
+
 #[path = "app/command_state.rs"]
 mod command_state;
 
@@ -255,25 +258,30 @@ fn configure_port(runtime: &AhciRuntime) -> Result<(), RequestError> {
     Ok(())
 }
 
-fn submit(runtime: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
-    let base = runtime.abar;
-    let port = runtime.port;
-    runtime.commands.submit(|| wait_clear(
-        base,
-        port_offset(port, PORT_TFD),
-        PORT_TFD_BSY | PORT_TFD_DRQ,
-    ), || unsafe {
-        mmio_write32(base, port_offset(port, PORT_IS), u32::MAX);
-        mmio_write32(base, port_offset(port, PORT_CI), 1);
-    }, || completion::wait(
-        |register| unsafe { mmio_read32(base, port_offset(port, match register {
-            completion::Register::Issued => PORT_CI,
-            completion::Register::Status => PORT_IS,
-        })) },
+fn wait_ready(runtime: &AhciRuntime) -> Result<(), RequestError> {
+    wait_clear(runtime.abar, port_offset(runtime.port, PORT_TFD), PORT_TFD_BSY | PORT_TFD_DRQ)
+}
+
+fn issue(runtime: &AhciRuntime) {
+    unsafe {
+        mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IS), u32::MAX);
+        mmio_write32(runtime.abar, port_offset(runtime.port, PORT_CI), 1);
+    }
+}
+
+fn command_register(runtime: &AhciRuntime, register: completion::Register) -> u32 {
+    let register = match register {
+        completion::Register::Issued => PORT_CI,
+        completion::Register::Status => PORT_IS,
+    };
+    unsafe { mmio_read32(runtime.abar, port_offset(runtime.port, register)) }
+}
+
+fn wait_command(runtime: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
+    completion::wait(
+        |register| command_register(runtime, register),
         || {
-            // PRDBC is coherent, private DMA RAM, reset before every command.
-            // Reaching the byte count never proves completion: wait() still
-            // requires fresh CI-clear and TFES checks. Flush has no data hint.
+            // PRDBC is a polling hint. CI-clear and TFES establish completion.
             bytes == 0 || unsafe {
                 ptr::read_volatile((runtime.dma_virtual + DMA_COMMAND_LIST_OFFSET + 4) as *const u32)
                     as usize == bytes
@@ -281,7 +289,11 @@ fn submit(runtime: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
         },
         nanami_runtime::yield_now,
         POLL_LIMIT,
-    ))
+    )
+}
+
+fn submit(runtime: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
+    runtime.commands.submit(|| wait_ready(runtime), || issue(runtime), || wait_command(runtime, bytes))
 }
 
 fn identify(runtime: &mut AhciRuntime) -> Result<u64, RequestError> {
@@ -332,6 +344,17 @@ fn transfer_absolute_to(
     write: bool,
     data_physical: Word,
 ) -> Result<(), RequestError> {
+    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical)?;
+    submit(runtime, bytes)
+}
+
+fn prepare_absolute_transfer(
+    runtime: &AhciRuntime,
+    lba: u64,
+    bytes: usize,
+    write: bool,
+    data_physical: Word,
+) -> Result<(), RequestError> {
     if bytes == 0 || bytes > runtime.dma_data_bytes || bytes % SECTOR_BYTES != 0 {
         return Err(RequestError::InvalidArgument);
     }
@@ -355,8 +378,7 @@ fn transfer_absolute_to(
         bytes,
         write,
         data_physical,
-    )?;
-    submit(runtime, bytes)
+    )
 }
 
 fn find_root_partition(runtime: &AhciRuntime) -> Result<nanami_gpt::Partition, RequestError> {
@@ -394,6 +416,17 @@ fn transfer(
     write: bool,
     data_physical: Word,
 ) -> Result<(), RequestError> {
+    prepare_transfer(runtime, block_index, bytes, write, data_physical)?;
+    submit(runtime, bytes)
+}
+
+fn prepare_transfer(
+    runtime: &AhciRuntime,
+    block_index: usize,
+    bytes: usize,
+    write: bool,
+    data_physical: Word,
+) -> Result<(), RequestError> {
     if bytes == 0 || bytes > runtime.dma_data_bytes || bytes % SECTOR_BYTES != 0 {
         return Err(RequestError::InvalidArgument);
     }
@@ -412,7 +445,7 @@ fn transfer(
         .partition_start_sector
         .checked_add(partition_lba)
         .ok_or(RequestError::InvalidArgument)?;
-    transfer_absolute_to(runtime, lba, bytes, write, data_physical)
+    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical)
 }
 
 fn status(error: RequestError) -> Word {
@@ -424,7 +457,7 @@ fn status(error: RequestError) -> Word {
     }
 }
 
-fn initialize() -> Result<AhciRuntime, RequestError> {
+fn initialize() -> Result<(AhciRuntime, PciAddress), RequestError> {
     nanami_client::pci::connect(SLOT_PCI_CONFIG)?;
     let pci = nanami_runtime::ipc::process_slot_descriptor(SLOT_PCI_CONFIG);
     let (controllers, controller_count) = find_controllers(pci)?;
@@ -499,7 +532,7 @@ fn initialize() -> Result<AhciRuntime, RequestError> {
         runtime.partition_start_sector,
         runtime.partition_sectors
     );
-    Ok(runtime)
+    Ok((runtime, address))
 }
 
 fn nanami_main() -> nanami_runtime::NanamiResult {
@@ -515,7 +548,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 }
 
 fn serve() -> nanami_runtime::NanamiResult {
-    let runtime = match initialize() {
+    let (runtime, address) = match initialize() {
         Ok(runtime) => runtime,
         Err(error) => {
             nanami_runtime::println!("[ahci-server] root probe: {}", error);
@@ -537,6 +570,7 @@ fn serve() -> nanami_runtime::NanamiResult {
 
     let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut session = ClientSession::EMPTY;
+    let mut async_reads = async_read::Reads::new(address);
     let mut reply = (nanami_runtime::OS_RESPONSE_OK, 0, 0);
     let mut has_reply = false;
     loop {
@@ -548,10 +582,28 @@ fn serve() -> nanami_runtime::NanamiResult {
         };
         match event {
             ServiceEvent::Request(request) => {
-                reply = handle_request(request, &mut session, &runtime)?;
+                reply = match async_reads.request(request, &session, &runtime)? {
+                    Some(reply) => reply,
+                    None => {
+                        if session.owned_by(request.identifier)
+                            && matches!(request.code,
+                            nanami_client::block::BLOCK_DEVICE_REQUEST_READ
+                             | nanami_client::block::BLOCK_DEVICE_REQUEST_WRITE
+                             | nanami_client::block::BLOCK_DEVICE_REQUEST_FLUSH)
+                        {
+                            // These legacy clients still require a synchronous
+                            // reply. Preserve device order with an active read.
+                            async_reads.settle(&runtime)?;
+                        }
+                        handle_request(request, &mut session, &runtime)?
+                    }
+                };
                 has_reply = true;
             }
-            ServiceEvent::Notification { .. } | ServiceEvent::Fault { .. } => {}
+            ServiceEvent::Notification { identifier, .. } => {
+                async_reads.woke(&runtime, identifier)?;
+            }
+            ServiceEvent::Fault { .. } => {}
         }
     }
 }

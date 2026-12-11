@@ -4,6 +4,42 @@ use super::*;
 const RECORD_BYTES: usize = 40 + EXT2_INODE_BLOCK_POINTERS * 4;
 
 pub(super) fn read_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<Ext2Inode, RequestError> {
+    let index = inode_index(runtime, inode_no)?;
+    if let Some(inode) = load_cached_inode(runtime, inode_no) {
+        return Ok(inode);
+    }
+    let (group_index, table_index, block, in_block) = inode_location(runtime, index)?;
+    let inode = if let Some(record) = runtime.block_cache.load_record::<RECORD_BYTES>(block, in_block) {
+        decode(record)
+    } else {
+        read_table_block(runtime, group_index, table_index, block)?;
+        // The checked record fits entirely in the successfully read block.
+        // Decode cold scratch in place; do not add a second small copy there.
+        decode(unsafe { &*((runtime.block_shm as usize + in_block) as *const [u8; RECORD_BYTES]) })
+    };
+    store_cached_inode(runtime, inode_no, inode);
+    Ok(inode)
+}
+
+/// Resolve a record without touching device scratch. Missing records identify
+/// the block the asynchronous reader must fetch before resuming.
+pub(super) fn read_inode_cached(runtime: &mut Ext2Runtime, inode_no: u32)
+    -> Result<Result<Ext2Inode, usize>, RequestError>
+{
+    let index = inode_index(runtime, inode_no)?;
+    if let Some(inode) = load_cached_inode(runtime, inode_no) {
+        return Ok(Ok(inode));
+    }
+    let (_, _, block, in_block) = inode_location(runtime, index)?;
+    let Some(record) = runtime.block_cache.load_record::<RECORD_BYTES>(block, in_block) else {
+        return Ok(Err(block));
+    };
+    let inode = decode(record);
+    store_cached_inode(runtime, inode_no, inode);
+    Ok(Ok(inode))
+}
+
+fn inode_index(runtime: &Ext2Runtime, inode_no: u32) -> Result<usize, RequestError> {
     if inode_no == 0 || runtime.superblock.inodes_per_group == 0 {
         return Err(RequestError::InvalidArgument);
     }
@@ -11,9 +47,12 @@ pub(super) fn read_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<Ext
     if index >= runtime.superblock.inodes_count as usize {
         return Err(RequestError::InvalidArgument);
     }
-    if let Some(inode) = load_cached_inode(runtime, inode_no) {
-        return Ok(inode);
-    }
+    Ok(index)
+}
+
+fn inode_location(runtime: &Ext2Runtime, index: usize)
+    -> Result<(usize, usize, usize, usize), RequestError>
+{
     let group_index = index / runtime.superblock.inodes_per_group as usize;
     if group_index >= runtime.group_count || runtime.block_size == 0 {
         return Err(RequestError::InvalidArgument);
@@ -30,16 +69,7 @@ pub(super) fn read_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<Ext
     }
     // Keep the original block/transfer bounds even on a cache hit.
     validate_run(runtime, block, 1)?;
-    let inode = if let Some(record) = runtime.block_cache.load_record::<RECORD_BYTES>(block, in_block) {
-        decode(record)
-    } else {
-        read_table_block(runtime, group_index, table_index, block)?;
-        // The checked record fits entirely in the successfully read block.
-        // Decode cold scratch in place; do not add a second small copy there.
-        decode(unsafe { &*((runtime.block_shm as usize + in_block) as *const [u8; RECORD_BYTES]) })
-    };
-    store_cached_inode(runtime, inode_no, inode);
-    Ok(inode)
+    Ok((group_index, table_index, block, in_block))
 }
 
 fn read_table_block(

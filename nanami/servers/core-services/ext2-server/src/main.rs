@@ -21,6 +21,7 @@ use inode_read::read_inode;
 mod block_io;
 use block_io::*;
 
+mod async_read;
 mod block_allocation;
 mod fallocate;
 use block_allocation::*;
@@ -231,6 +232,7 @@ impl CachedInode {
 
 struct Ext2Runtime {
     read_channels: read_channels::Channels,
+    async_read: async_read::Reads,
     watches: watch::State,
     block_port: Word,
     block_shm: Word,
@@ -283,6 +285,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let mut runtime = Ext2Runtime {
         read_channels: read_channels::Channels::new(),
+        async_read: async_read::Reads::new(),
         block_port,
         block_shm,
         block_shm_size,
@@ -322,6 +325,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     writeback::initialize(&mut runtime)
         .map_err(|e| log_error("[ext2-server] writeback init failed: ", e))?;
 
+    async_read::configure(&mut runtime);
     nanami_client::registry::register_vfs_service()
         .map_err(|e| log_error("[ext2-server] register failed: ", e))?;
     nanami_runtime::print!("[ext2-server] service registered: vfs-service\n");
@@ -416,10 +420,15 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
                 has_reply = true;
             }
-            ServiceEvent::Notification { .. } => {
-                runtime.writeback.armed = false;
-                if let Err(error) = flush_blocks(&mut runtime) {
-                    log_request_error("[ext2-server] writeback failed (writes disabled): ", error);
+            ServiceEvent::Notification { identifier, .. } => {
+                if identifier & nanami_client::block::BLOCK_DEVICE_READ_NOTIFICATION != 0 {
+                    async_read::completed(&mut runtime);
+                }
+                if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+                    runtime.writeback.armed = false;
+                    if let Err(error) = flush_blocks(&mut runtime) {
+                        log_request_error("[ext2-server] writeback failed (writes disabled): ", error);
+                    }
                 }
             }
             ServiceEvent::Fault {

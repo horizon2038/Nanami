@@ -16,23 +16,35 @@ impl State {
     }
 
     #[inline]
+    pub(super) fn begin(
+        &self,
+        wait_ready: impl FnOnce() -> Result<(), RequestError>,
+        issue: impl FnOnce(),
+    ) -> Result<bool, RequestError> {
+        // Consume the previous completion proof before any fallible work.
+        let warm = self.completed.replace(false);
+        if !warm {
+            wait_ready()?;
+        }
+        issue();
+        Ok(warm)
+    }
+
+    #[inline]
+    pub(super) fn complete(&self, success: bool) {
+        self.completed.set(success);
+    }
+
+    #[inline]
     pub(super) fn submit(
         &self,
         wait_ready: impl FnOnce() -> Result<(), RequestError>,
         issue: impl FnOnce(),
         complete: impl FnOnce() -> Result<(), RequestError>,
     ) -> Result<(), RequestError> {
-        // Non-NCQ completion clears CI after BSY/DRQ clear; the caller also
-        // verifies latched TFES. Only this owner issues to this one slot.
-        // Consume that proof before any callback: failures stay cold. Port
-        // stop/reconfiguration also invalidates it before touching hardware.
-        let warm = self.completed.replace(false);
-        if !warm {
-            wait_ready()?;
-        }
-        issue();
+        let warm = self.begin(wait_ready, issue)?;
         let result = complete();
-        self.completed.set(result.is_ok());
+        self.complete(result.is_ok());
         #[cfg(not(test))]
         if result.is_ok() && option_env!("NANAMI_AHCI_SUBMIT_DIAG") == Some("1") {
             use core::sync::atomic::{AtomicUsize, Ordering};

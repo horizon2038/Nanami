@@ -12,6 +12,14 @@ pub(super) struct ClientSession {
 }
 
 impl ClientSession {
+    pub(super) fn owned_by(&self, pid: Word) -> bool {
+        self.active && self.pid == pid
+    }
+
+    pub(super) fn dma_window(&self) -> (Word, Word, Word) {
+        (self.peer_memory, self.shared_size, self.dma_physical)
+    }
+
     pub(super) const EMPTY: Self = Self {
         active: false,
         pid: 0,
@@ -22,7 +30,7 @@ impl ClientSession {
     };
 }
 
-fn attach_dma_memory(request: ServiceRequest, session: &mut ClientSession, runtime: &AhciRuntime) -> Result<(Word, Word), RequestError> {
+pub(super) fn attach_dma_memory(request: ServiceRequest, session: &mut ClientSession, runtime: &AhciRuntime) -> Result<(Word, Word), RequestError> {
     let size = shared_window_bytes(request.arg1, runtime.dma_data_bytes);
     if request.identifier == 0 || size == 0 || size > runtime.dma_data_bytes {
         return Err(RequestError::InvalidArgument);

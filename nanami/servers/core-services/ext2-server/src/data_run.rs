@@ -72,7 +72,12 @@ fn data_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,
     coalesce_holes: bool,
 ) -> Result<(u32, usize), RequestError> {
-    let (first, mut count) = match cached_leaf_run(runtime, inode, logical, maximum, coalesce_holes)? {
+    let cached = if maximum > 1 {
+        cached_leaf_run(runtime, inode, logical, maximum, coalesce_holes)?
+    } else {
+        None
+    };
+    let (first, mut count) = match cached {
         Some(LeafRun::Complete(first, count)) => return Ok((first, count)),
         Some(LeafRun::Cold { leaf, offset }) => {
             // No I/O/cache mutation followed resolution. A missing child does
@@ -85,7 +90,7 @@ fn data_run(
             read_block(runtime, leaf as usize)?;
             (first, count)
         }
-        None => (lookup_block(runtime, inode, logical, maximum > 1)?, 1),
+        None | Some(LeafRun::ParentCold(_)) => (lookup_block(runtime, inode, logical, maximum > 1)?, 1),
     };
     if first == 0 {
         if coalesce_holes && logical < EXT2_MAX_DIRECT_BLOCKS {
@@ -128,7 +133,37 @@ fn data_run(
     Ok((first, count))
 }
 
+/// Plan within a direct run or a single indirect leaf using resident metadata.
+pub(super) fn plan_read_data_run(
+    runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,
+) -> Result<Result<(u32, usize), usize>, RequestError> {
+    if maximum == 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    if logical < EXT2_MAX_DIRECT_BLOCKS {
+        let first = inode.block[logical];
+        let limit = maximum.min(EXT2_MAX_DIRECT_BLOCKS - logical);
+        let mut count = 1;
+        while count < limit {
+            let next = inode.block[logical + count];
+            if (first == 0 && next != 0)
+                || (first != 0 && (next == 0 || next as usize != first as usize + count))
+            {
+                break;
+            }
+            count += 1;
+        }
+        return Ok(Ok((first, count)));
+    }
+    match cached_leaf_run(runtime, inode, logical, maximum, true)? {
+        Some(LeafRun::Complete(first, count) | LeafRun::Prefix { first, count, .. }) => Ok(Ok((first, count))),
+        Some(LeafRun::ParentCold(block) | LeafRun::Cold { leaf: block, .. }) => Ok(Err(block as usize)),
+        None => Err(RequestError::Protocol),
+    }
+}
+
 enum LeafRun {
+    ParentCold(u32),
     Complete(u32, usize),
     Cold { leaf: u32, offset: usize },
     Prefix { first: u32, count: usize, leaf: u32 },
@@ -138,7 +173,7 @@ fn cached_leaf_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,
     coalesce_holes: bool,
 ) -> Result<Option<LeafRun>, RequestError> {
-    if maximum <= 1 || logical < EXT2_MAX_DIRECT_BLOCKS { return Ok(None); }
+    if logical < EXT2_MAX_DIRECT_BLOCKS { return Ok(None); }
     let entries = indirect_entries_per_block(runtime);
     let indirect = logical - EXT2_MAX_DIRECT_BLOCKS;
     let (leaf, offset) = if indirect < entries {
@@ -153,7 +188,7 @@ fn cached_leaf_run(
         }
         validate_run(runtime, parent as usize, 1)?;
         let Some(word) = runtime.block_cache.load_record::<4>(parent as usize, (double / entries) * 4) else {
-            return Ok(None);
+            return Ok(Some(LeafRun::ParentCold(parent)));
         };
         (u32::from_le_bytes(*word), double % entries)
     };

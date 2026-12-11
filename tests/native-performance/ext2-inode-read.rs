@@ -232,3 +232,17 @@ fn malformed_table_ranges_and_invalid_inode_numbers_fail_before_copy_or_publicat
         assert!(r.reads.is_empty());assert!(r.inodes.is_empty());assert!(r.scratch.iter().all(|b|*b==0xcc));
     }
 }
+
+#[test]
+fn async_inode_lookup_observes_filled_cache_without_reading_legacy_scratch() {
+    let mut runtime = fixture(1024, 128);
+    let original_scratch = runtime.scratch.clone();
+    let Err(block) = production::read_inode_cached(&mut runtime, 1).unwrap() else {
+        panic!("cold inode lookup must identify a missing block");
+    };
+    let source = &runtime.disk[block * 1024..(block + 1) * 1024];
+    runtime.block_cache.store(block, source, None);
+    assert_eq!(production::read_inode_cached(&mut runtime, 1), Ok(Ok(expected(1))));
+    assert!(runtime.commands.is_empty());
+    assert_eq!(runtime.scratch, original_scratch);
+}

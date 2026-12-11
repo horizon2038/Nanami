@@ -19,6 +19,8 @@ mod common {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/aarch64.rs"]
 mod arm;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/signal_timers.rs"]
+mod interval_timers;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/posix_timers.rs"]
 mod posix_timers;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
@@ -49,6 +51,7 @@ struct Runtime {
     alarm_error: bool,
     copy_error: bool,
     alarms: Vec<Option<Word>>,
+    clock_deadline: Option<Word>,
 }
 impl Runtime {
     fn new() -> Self {
@@ -85,6 +88,7 @@ impl Runtime {
             alarm_error: false,
             copy_error: false,
             alarms: vec![],
+            clock_deadline: None,
         }
     }
     fn managed_process(&self, pid: Word) -> Option<&Process> {
@@ -116,7 +120,12 @@ fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime.alarm_error {
         return Err(EIO);
     }
-    runtime.alarms.push(posix_timers::next_deadline(runtime));
+    let deadline = posix_timers::next_deadline(runtime)
+        .into_iter()
+        .chain(interval_timers::next_deadline(runtime))
+        .min();
+    runtime.alarms.push(deadline);
+    runtime.clock_deadline = deadline;
     Ok(())
 }
 fn split_ticks(ticks: Word, hz: Word) -> (Word, Word) {
@@ -142,6 +151,19 @@ fn copyout_owned(runtime: &Runtime, _: Word, pointer: Word, bytes: &[u8]) -> Res
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
     }
     Ok(())
+}
+fn write_target_memory(
+    runtime: &Runtime,
+    pid: Word,
+    pointer: Word,
+    bytes: Word,
+) -> Result<(), i32> {
+    copyout_owned(runtime, pid, pointer, &runtime.scratch[..bytes])
+}
+mod signal_frame {
+    pub fn put(bytes: &mut [u8], offset: usize, value: usize) {
+        bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
+    }
 }
 fn read_shm_u64(runtime: &Runtime, offset: usize) -> Word {
     u64::from_le_bytes(runtime.scratch[offset..offset + 8].try_into().unwrap()) as Word
@@ -502,5 +524,119 @@ fn discarding_a_pending_timer_signal_keeps_periodic_timers_rearmable() {
     assert_eq!(posix_timers::next_deadline(&runtime), None);
     runtime.managed[0].signals.discard_stops();
     assert_eq!(posix_timers::next_deadline(&runtime), Some(120));
+    assert!(!runtime.managed[0].signals.has_pending());
+}
+
+fn itimer_set(runtime: &mut Runtime, pid: Word, input: &[u64; 4]) -> Result<Word, i32> {
+    interval_timers::set(runtime, pid, 0, input.as_ptr() as Word, 0)
+}
+
+#[test]
+fn interval_timer_replacement_keeps_an_earlier_unrelated_alarm() {
+    let mut runtime = Runtime::new();
+    let id = create(&mut runtime, 1, None);
+    set(&mut runtime, id, 0, &[0, 0, 0, 5_000_000]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(105));
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 10_000]).unwrap();
+    assert_eq!(runtime.managed[0].signals.timer.get().deadline, Some(110));
+    assert_eq!(runtime.clock_deadline, Some(105));
+    itimer_set(&mut runtime, 11, &[0, 1_000, 0, 20_000]).unwrap();
+    assert_eq!(runtime.managed[0].signals.timer.get().deadline, Some(120));
+    assert_eq!(runtime.managed[0].signals.timer.get().interval, 1);
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 0]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(105));
+}
+
+#[test]
+fn interval_timer_earliest_replacement_and_ties_preserve_the_global_minimum() {
+    let mut runtime = Runtime::new();
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 10_000]).unwrap();
+    let id = create(&mut runtime, 1, None);
+    set(&mut runtime, id, 0, &[0, 0, 0, 10_000_000]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(110));
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 20_000]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(110));
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 1_000]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(101));
+    itimer_set(&mut runtime, 10, &[0, 0, 0, 0]).unwrap();
+    assert_eq!(runtime.clock_deadline, Some(110));
+}
+
+#[test]
+fn interval_timer_scheduling_failure_preserves_the_old_timer_and_alarm() {
+    let mut runtime = Runtime::new();
+    itimer_set(&mut runtime, 10, &[0, 5_000, 0, 10_000]).unwrap();
+    let previous = runtime.managed[0].signals.timer.get();
+    runtime.alarm_error = true;
+    assert_eq!(
+        itimer_set(&mut runtime, 10, &[0, 8_000, 0, 20_000]),
+        Err(EIO)
+    );
+    let actual = runtime.managed[0].signals.timer.get();
+    assert_eq!(
+        (actual.deadline, actual.interval),
+        (previous.deadline, previous.interval)
+    );
+    assert_eq!(runtime.clock_deadline, Some(110));
+}
+
+#[test]
+fn interval_timer_old_value_is_copied_before_mutation_even_for_overlapping_buffers() {
+    let mut runtime = Runtime::new();
+    itimer_set(&mut runtime, 10, &[0, 5_000, 0, 20_000]).unwrap();
+    runtime.monotonic_ticks = 107;
+    let mut buffer = [0u64, 9_000, 0, 40_000];
+    let pointer = buffer.as_mut_ptr() as Word;
+    interval_timers::set(&mut runtime, 11, 0, pointer, pointer).unwrap();
+    assert_eq!(buffer, [0, 5_000, 0, 13_000]);
+    let actual = runtime.managed[0].signals.timer.get();
+    assert_eq!((actual.interval, actual.deadline), (9, Some(147)));
+    runtime.copy_error = true;
+    assert_eq!(
+        interval_timers::set(&mut runtime, 10, 0, pointer, pointer),
+        Err(EFAULT)
+    );
+    let after = runtime.managed[0].signals.timer.get();
+    assert_eq!(
+        (after.interval, after.deadline),
+        (actual.interval, actual.deadline)
+    );
+}
+
+#[test]
+fn interval_timer_invalid_timevals_and_output_never_change_state() {
+    for input in [
+        [u64::MAX, 0, 0, 0],
+        [0, 1_000_000, 0, 0],
+        [0, 0, u64::MAX, 0],
+        [0, 0, 0, 1_000_000],
+        [0, 0, u64::MAX / 2, 0],
+    ] {
+        let mut runtime = Runtime::new();
+        assert_eq!(itimer_set(&mut runtime, 10, &input), Err(EINVAL));
+        assert_eq!(runtime.managed[0].signals.timer.get().deadline, None);
+        assert!(runtime.alarms.is_empty());
+    }
+    let mut runtime = Runtime::new();
+    assert_eq!(interval_timers::set(&mut runtime, 10, 0, 1, 0), Err(EFAULT));
+    assert_eq!(interval_timers::set(&mut runtime, 10, 3, 0, 0), Err(EINVAL));
+    assert_eq!(
+        interval_timers::set(&mut runtime, 10, 1, 0, 0),
+        Err(EOPNOTSUPP)
+    );
+    assert!(runtime.alarms.is_empty());
+}
+
+#[test]
+fn interval_timer_expiration_skips_missed_periods_and_queues_one_group_signal() {
+    let mut runtime = Runtime::new();
+    itimer_set(&mut runtime, 10, &[0, 5_000, 0, 10_000]).unwrap();
+    runtime.monotonic_ticks = 127;
+    interval_timers::expire(&mut runtime);
+    assert_eq!(runtime.managed[0].signals.timer.get().deadline, Some(130));
+    let info = runtime.managed[1].signals.next().unwrap();
+    assert_eq!(info.signal(), 14);
+    assert!(runtime.managed[0].signals.next().is_none());
+    interval_timers::expire(&mut runtime);
     assert!(!runtime.managed[0].signals.has_pending());
 }

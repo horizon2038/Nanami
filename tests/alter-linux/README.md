@@ -622,6 +622,10 @@ Debian image and physical USB were not modified during these checks.
 
 ## POSIX timers and Vim timeouts
 
+`timer-postpone.c` is an optional freestanding x86-64 fixture using
+`signals-x86_64.S`. It checks repeated one-shot postponements, no early
+readiness, earlier replacement, cancellation and stale notifications.
+
 `posix-timers.c` links against the guest's unmodified glibc. It repeatedly
 arms/disarms a `SIGEV_THREAD` timer and checks real callback threads, then
 checks `SIGEV_SIGNAL`, full-width `sigval`, `SI_TIMER`, periodic overruns,

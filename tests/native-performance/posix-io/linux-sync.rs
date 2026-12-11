@@ -153,6 +153,24 @@ fn regular_file_uses_the_posix_fd_and_bad_fds_never_issue_ipc() {
 }
 
 #[test]
+fn syncfs_checks_the_fd_and_synchronizes_the_mount() {
+    let mut runtime = runtime(LinuxFileKind::Posix, 0);
+    assert_eq!(production::sys_syncfs(&runtime, 42, 99), Err(EBADF));
+    runtime.file.kind = LinuxFileKind::MemoryFile;
+    assert_eq!(production::sys_syncfs(&runtime, 42, 7), Err(EINVAL));
+    BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
+
+    runtime.file.kind = LinuxFileKind::Posix;
+    assert_eq!(production::sys_syncfs(&runtime, 42, 7), Ok(0));
+    BACKEND.with(|backend| {
+        assert_eq!(backend.borrow().calls.len(), 1);
+        assert_eq!(backend.borrow().calls[0].code, posix::POSIX_REQUEST_SYNC);
+        backend.borrow_mut().result = Some(Err(RequestError::Transport));
+    });
+    assert_eq!(production::sys_syncfs(&runtime, 42, 7), Err(5));
+}
+
+#[test]
 fn overlay_root_synchronizes_real_directory_entries_but_not_arbitrary_virtual_nodes() {
     let mut runtime = runtime(LinuxFileKind::VirtualDirectory, VirtualNode::Root.id());
     assert_eq!(production::sys_fsync(&mut runtime, 42, 7), Ok(0));

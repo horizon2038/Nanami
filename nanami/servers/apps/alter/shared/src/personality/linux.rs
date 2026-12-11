@@ -495,7 +495,8 @@ pub fn dispatch_syscall(
             context.args[2],
             context.args[3],
         ),
-        SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => sys_fsync(runtime, native_pid, context.args[0]),
+        SYS_FSYNC | SYS_FDATASYNC => sys_fsync(runtime, native_pid, context.args[0]),
+        SYS_SYNCFS => sys_syncfs(runtime, native_pid, context.args[0]),
         SYS_SYNC => sys_sync(runtime),
         SYS_FTRUNCATE => {
             truncate::sys_ftruncate(runtime, native_pid, context.args[0], context.args[1])

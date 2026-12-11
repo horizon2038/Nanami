@@ -50,6 +50,8 @@ command; it is an optional functional fixture, not a default-image package.
 records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
 per-version byte patterns, independent R/RX aliases and private writes.
 Build it with `signals-x86_64.S`; it is an opt-in native fixture.
+Adding `-DSOURCE_COHORT_READONLY` reopens the prepared file readonly before
+forking, exercising positioned-read grants as well as descriptor reuse.
 Adding `-DSOURCE_COHORT_EVICTION` also checks reading/COW after cache pressure
 retires and recycles the original source owner while all four aliases remain.
 

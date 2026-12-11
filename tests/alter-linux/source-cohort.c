@@ -108,6 +108,13 @@ static int trial(int cancelled) {
         unsigned char value = marker(piece, seed);
         if (linux_call(18, fd, (word)&value, 1, piece * 2UL * 1024 * 1024 + 37, 0, 0) != 1) { return 25; }
     }
+#ifdef SOURCE_COHORT_READONLY
+    // A new readonly description obtains a positioned-read grant. Keep the
+    // original writable-description trial available as an independent path.
+    if (call(3, fd, 0, 0, 0) != 0) { return 30; }
+    fd = call(2, (word)path, 0, 0, 0);
+    if (fd < 0) { return 31; }
+#endif
     volatile word *stages = (void *)shared;
     long children[MAPPERS];
     word writer = cancelled == 0 ? 1 : 0;

@@ -30,6 +30,9 @@ mod image_cache;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/loader.rs"]
 mod loader;
 
+#[path = "alter-source-window.rs"]
+mod source_window;
+
 #[derive(Default)]
 struct Backend {
     bytes: Vec<u8>,

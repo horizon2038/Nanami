@@ -38,6 +38,24 @@ pub(crate) struct Builder {
     failed: bool,
 }
 
+/// A descriptor, not a borrow of an IPC window. Completion must still match
+/// the builder's current offset, even if a delayed descriptor is replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadPiece {
+    offset: Word,
+    bytes: Word,
+}
+
+impl ReadPiece {
+    pub(crate) fn offset(self) -> Word {
+        self.offset
+    }
+
+    pub(crate) fn bytes(self) -> Word {
+        self.bytes
+    }
+}
+
 impl Builder {
     pub(crate) fn new(size: Word, capacity: Word, cache_slot: Option<usize>)
         -> Result<Self, LoadError>
@@ -61,6 +79,59 @@ impl Builder {
             size: self.size, metadata: snapshot.metadata })
     }
 
+    /// Prepare a bounded positioned read without doing I/O, allocating source
+    /// RAM, or borrowing any read window across a dispatch boundary.
+    pub(crate) fn plan(&self, budget: Word) -> Result<Option<ReadPiece>, LoadError> {
+        if self.failed {
+            return Err(LoadError::Io);
+        }
+        if self.copied == self.size {
+            return Ok(None);
+        }
+        let bytes = (self.size - self.copied).min(budget);
+        let end = self.copied + bytes;
+        if bytes == 0 || (end != self.size && bytes & (PAGE_BYTES - 1) != 0) {
+            return Err(LoadError::InvalidArgument);
+        }
+        Ok(Some(ReadPiece { offset: self.copied, bytes }))
+    }
+
+    /// Consume a complete, independently accumulated read piece. Exactly one
+    /// source copy is made; no payload or partial-page tail is retained here.
+    ///
+    /// # Safety
+    /// `source..source + bytes` must remain mapped and readable until this call
+    /// returns. The caller must have authenticated the completion and fenced
+    /// further provider writes to this window. A raw guest pointer is not a
+    /// valid source. The piece must contain the requested file bytes in order.
+    pub(crate) unsafe fn accept_window(
+        &mut self, runtime: &mut Runtime, piece: ReadPiece, source: Word, bytes: Word,
+    ) -> Result<bool, LoadError> {
+        if self.failed {
+            return Err(LoadError::Io);
+        }
+        let result = (|| {
+            if piece.offset != self.copied || piece.bytes != bytes || bytes == 0
+                || source == 0 || source.checked_add(bytes).is_none()
+                || self.plan(bytes)? != Some(piece)
+            {
+                return Err(LoadError::InvalidArgument);
+            }
+            if piece.offset == 0 {
+                let prefix = unsafe { core::slice::from_raw_parts(source as *const u8, bytes) };
+                self.metadata = crate::elf::parse_elf64_image_prefix(prefix, self.size).ok();
+            }
+            self.publish(runtime, source, bytes)?;
+            Ok(self.copied == self.size)
+        })();
+        if result.is_err() {
+            // An uncertain append can already have advanced the provider.
+            // Never replay it, release its owner here, or publish a cache hit.
+            self.failed = true;
+        }
+        result
+    }
+
     pub(crate) fn advance(&mut self, runtime: &mut Runtime, fd: Word, budget: Word)
         -> Result<bool, LoadError>
     {
@@ -73,11 +144,10 @@ impl Builder {
     fn advance_inner(&mut self, runtime: &mut Runtime, fd: Word, budget: Word)
         -> Result<bool, LoadError>
     {
-        if self.copied == self.size { return Ok(true); }
-        let bytes = (self.size - self.copied).min(budget);
+        let Some(piece) = self.plan(budget)? else { return Ok(true); };
+        let bytes = piece.bytes;
         let end = self.copied + bytes;
-        if bytes == 0 || (end != self.size && bytes & (PAGE_BYTES - 1) != 0)
-            || runtime.posix_image_read_buffer_size() == 0
+        if runtime.posix_image_read_buffer_size() == 0
         { return Err(LoadError::InvalidArgument); }
         let mut tail = [core::mem::MaybeUninit::<u8>::uninit(); PAGE_BYTES];
         let mut buffered = 0;

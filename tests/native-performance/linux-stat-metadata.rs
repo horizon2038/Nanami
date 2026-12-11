@@ -3,7 +3,6 @@
 extern crate self as nanami_runtime;
 pub type Word = usize;
 const LINUX_STATX_SIZE: usize = 256;
-const LINUX_STATX_BASIC_STATS: Word = 0x7ff;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/arch/aarch64.rs"]
 mod arm;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/stat.rs"]
@@ -69,6 +68,7 @@ fn every_stat_layout_preserves_live_link_counts_including_unlinked_open_files() 
                 assert_eq!(u64_at(&x86_bytes, 48), 513);
                 assert_eq!(u64_at(&arm_bytes, 48), 513);
                 assert_eq!(u64_at(&statx, 40), 513);
+                assert_eq!(u32_at(&statx, 0), 0x307);
                 assert_eq!(
                     u64_at(&statx, 56),
                     0,

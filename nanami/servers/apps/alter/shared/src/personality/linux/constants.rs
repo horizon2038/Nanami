@@ -432,7 +432,6 @@ pub(super) const LINUX_S_IFCHR: Word = 0o020000;
 
 pub(super) const LINUX_S_IFBLK: Word = 0o060000;
 
-pub(super) const LINUX_STATX_BASIC_STATS: u32 = 0x07ff;
 
 pub(super) const POSIX_FILE_TYPE_PIPE: Word = 0xffff_fffe;
 

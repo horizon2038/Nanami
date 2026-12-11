@@ -197,6 +197,12 @@ pub(super) fn sys_fcntl(
     command: Word,
     argument: Word,
 ) -> Result<Word, i32> {
+    const F_GETLK: Word = 5;
+    const F_SETLK: Word = 6;
+    const F_SETLKW: Word = 7;
+    const F_OFD_GETLK: Word = 36;
+    const F_OFD_SETLK: Word = 37;
+    const F_OFD_SETLKW: Word = 38;
     const F_ADD_SEALS: Word = 1033;
     const F_GET_SEALS: Word = 1034;
     if command == F_ADD_SEALS || command == F_GET_SEALS {
@@ -353,7 +359,16 @@ pub(super) fn sys_fcntl(
                 Err(EBADF)
             }
         }
-        _ => Ok(0),
+        command => {
+            runtime.linux_file(pid, fd).ok_or(EBADF)?;
+            // Without a record-lock table, success would incorrectly tell
+            // callers they hold a lock (or that a range is unlocked).
+            if matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
+                Err(super::EOPNOTSUPP)
+            } else {
+                Err(EINVAL)
+            }
+        }
     }
 }
 

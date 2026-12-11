@@ -80,7 +80,7 @@ fn response(status: Word) -> (Word, Word, Word) {
 }
 
 pub(super) fn configure(runtime: &mut Ext2Runtime) {
-    if option_env!("NANAMI_EXT2_ASYNC_CHANNEL") != Some("1") {
+    if !cfg!(test) && option_env!("NANAMI_EXT2_ASYNC_CHANNEL") != Some("1") {
         return;
     }
     let reads = &mut runtime.async_read;

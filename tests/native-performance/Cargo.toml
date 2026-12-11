@@ -761,3 +761,7 @@ incremental = false
 
 [profile.test]
 incremental = false
+
+[[test]]
+name = "ext2-async-read"
+path = "ext2-async-read.rs"

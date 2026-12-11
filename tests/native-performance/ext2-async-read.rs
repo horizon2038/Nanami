@@ -1,0 +1,312 @@
+//! Run the real ext2 completion loop with a device that can hold DMA pending.
+#![allow(dead_code)]
+extern crate alloc;
+extern crate self as nanami_client;
+extern crate self as nanami_runtime;
+
+use std::cell::RefCell;
+type Word = usize;
+use nanami_uapi::os::{
+    OS_RESPONSE_FATAL, OS_RESPONSE_ILLEGAL_OPERATION, OS_RESPONSE_INVALID_ARGUMENT,
+    OS_RESPONSE_INVALID_DESCRIPTOR, OS_RESPONSE_OK, OS_RESPONSE_PERMISSION_DENIED,
+};
+
+pub const PROCESS_SLOT_NOTIFICATION: Word = 21;
+const WORKER: Word = 10;
+const CONTROLLER: Word = 11;
+const CHANNEL: Word = 101;
+const GRANT: Word = 201;
+const BLOCK: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    InvalidArgument,
+    Protocol,
+    Transport,
+    Unsupported,
+    Status(Word),
+}
+
+#[derive(Clone, Copy)]
+struct FileHandle {
+    version: Word,
+}
+
+struct Ext2Runtime {
+    async_read: async_read::Reads,
+    block_port: Word,
+    block_shm_size: usize,
+    block_size: usize,
+    block_count: usize,
+    device_blocks_per_block: usize,
+    handles: [FileHandle; 1],
+    block_cache: block_cache::BlockCache,
+    valid_grant: bool,
+}
+
+#[path = "../../nanami/servers/core-services/ext2-server/src/async_read.rs"]
+mod async_read;
+#[path = "../../nanami/servers/core-services/ext2-server/src/block_cache.rs"]
+mod block_cache;
+
+pub mod vfs {
+    pub use nanami_uapi::vfs::*;
+}
+
+#[derive(Default)]
+struct Device {
+    window: Word,
+    pending: Option<Word>,
+    tickets: Word,
+    notifications: usize,
+    ready: bool,
+    failed: bool,
+}
+
+thread_local! {
+    static DEVICE: RefCell<Device> = RefCell::new(Device::default());
+}
+
+pub mod block {
+    use super::*;
+    pub use nanami_uapi::block::BLOCK_DEVICE_READ_NOTIFICATION;
+
+    pub fn block_device_open_async_read(
+        _: Word,
+        bytes: Word,
+        _: Word,
+    ) -> Result<(Word, Word), RequestError> {
+        DEVICE.with_borrow(|device| Ok((device.window, bytes)))
+    }
+
+    pub fn block_device_submit_read(
+        _: Word,
+        block: Word,
+        count: Word,
+        offset: Word,
+    ) -> Result<(Word, bool), RequestError> {
+        assert_eq!((block, count, offset), (40, 1, 0));
+        DEVICE.with_borrow_mut(|device| {
+            assert!(device.pending.is_none());
+            device.tickets += 1;
+            device.pending = Some(device.tickets);
+            Ok((device.tickets, false))
+        })
+    }
+
+    pub fn block_device_collect_read(_: Word, ticket: Word) -> Result<Option<Word>, RequestError> {
+        DEVICE.with_borrow_mut(|device| {
+            assert_eq!(device.pending, Some(ticket));
+            if device.failed {
+                return Err(RequestError::Transport);
+            }
+            if !device.ready {
+                return Ok(None);
+            }
+            device.pending = None;
+            unsafe { std::ptr::write_bytes(device.window as *mut u8, 0x5a, BLOCK) };
+            Ok(Some(BLOCK))
+        })
+    }
+
+    pub fn block_device_flush(_: Word) -> Result<(), RequestError> {
+        panic!("read completion must not flush")
+    }
+
+    pub fn block_device_write(_: Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
+        panic!("read completion must not issue writeback")
+    }
+}
+
+pub mod ipc {
+    use super::*;
+
+    pub fn process_slot_descriptor(slot: Word) -> Word {
+        slot
+    }
+
+    pub fn notification_notify(_: Word) -> Result<(), RequestError> {
+        DEVICE.with_borrow_mut(|device| device.notifications += 1);
+        Ok(())
+    }
+
+    pub fn preserve_interrupted_notification(_: Word) {}
+}
+
+mod read_grants {
+    use super::*;
+
+    pub fn resolve(runtime: &Ext2Runtime, controller: Word, grant: Word) -> Option<(usize, ())> {
+        (controller == CONTROLLER && grant == GRANT && runtime.valid_grant).then_some((0, ()))
+    }
+}
+
+mod file_io {
+    use super::*;
+
+    pub fn versioned_file_identity(_: &mut Ext2Runtime, handle: FileHandle) -> Word {
+        handle.version << 32 | 7
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Inode {
+    size: usize,
+}
+
+mod inode_read {
+    use super::*;
+
+    pub fn read_inode_cached(
+        _: &mut Ext2Runtime,
+        inode: u32,
+    ) -> Result<Result<Inode, usize>, RequestError> {
+        assert_eq!(inode, 7);
+        Ok(Ok(Inode { size: BLOCK }))
+    }
+}
+
+mod data_run {
+    use super::*;
+
+    pub fn plan_read_data_run(
+        _: &mut Ext2Runtime,
+        _: &Inode,
+        logical: usize,
+        count: usize,
+    ) -> Result<Result<(u32, usize), usize>, RequestError> {
+        assert_eq!((logical, count), (0, 1));
+        Ok(Ok((40, 1)))
+    }
+}
+
+fn map_request_error_to_status(error: RequestError) -> Word {
+    match error {
+        RequestError::Status(status) => status,
+        _ => OS_RESPONSE_FATAL,
+    }
+}
+
+fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), RequestError> {
+    Ok(())
+}
+
+fn request_process_alive(_: Word) -> Result<bool, RequestError> {
+    Ok(true)
+}
+
+fn log_request_error(_: &str, _: RequestError) {}
+
+fn validate_run(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<(), RequestError> {
+    assert!(count > 0 && block + count <= runtime.block_count);
+    Ok(())
+}
+
+struct Fixture {
+    runtime: Ext2Runtime,
+    _dma: Box<[u8]>,
+    output: Box<[u8]>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut dma = vec![0; BLOCK].into_boxed_slice();
+        DEVICE.with_borrow_mut(|device| {
+            *device = Device {
+                window: dma.as_mut_ptr() as Word,
+                ..Device::default()
+            };
+        });
+        let mut runtime = Ext2Runtime {
+            async_read: async_read::Reads::new(),
+            block_port: 3,
+            block_shm_size: BLOCK,
+            block_size: BLOCK,
+            block_count: 256,
+            device_blocks_per_block: 1,
+            handles: [FileHandle { version: 1 }],
+            block_cache: block_cache::BlockCache::new(BLOCK, BLOCK * 4, BLOCK),
+            valid_grant: true,
+        };
+        async_read::configure(&mut runtime);
+        assert_eq!(
+            async_read::attach(&mut runtime, WORKER, 25).0,
+            OS_RESPONSE_OK
+        );
+        Self {
+            runtime,
+            _dma: dma,
+            output: vec![0xa5; BLOCK].into_boxed_slice(),
+        }
+    }
+
+    fn submit(&mut self, channel: Word) -> (Word, Word, Word) {
+        let input = async_read::Input {
+            channel,
+            controller: CONTROLLER,
+            grant: GRANT,
+            output: self.output.as_mut_ptr() as Word,
+            offset: 0,
+            bytes: BLOCK,
+        };
+        let file = self.runtime.handles[0];
+        async_read::submit(&mut self.runtime, WORKER, input, file)
+    }
+}
+
+#[test]
+fn retirement_waits_for_a_fenced_completion_and_rejects_old_tokens() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    assert!(!fixture.runtime.async_read.release_channel(CHANNEL));
+    async_read::completed(&mut fixture.runtime);
+    assert!(fixture.output.iter().all(|&byte| byte == 0xa5));
+
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    assert!(fixture.output.iter().all(|&byte| byte == 0x5a));
+    DEVICE.with_borrow(|device| assert_eq!(device.notifications, 1));
+    assert!(fixture.runtime.async_read.release_channel(CHANNEL));
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1).0,
+        OS_RESPONSE_INVALID_DESCRIPTOR,
+    );
+    assert_eq!(fixture.submit(CHANNEL + 1), (OS_RESPONSE_OK, 2, 1));
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL + 1, 1).0,
+        OS_RESPONSE_INVALID_DESCRIPTOR,
+    );
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL + 1, 2).1,
+        BLOCK
+    );
+}
+
+#[test]
+fn mutation_during_dma_cannot_publish_the_old_file_bytes() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    fixture.runtime.handles[0].version += 1;
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    assert!(fixture.output.iter().all(|&byte| byte == 0xa5));
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1).0,
+        OS_RESPONSE_INVALID_DESCRIPTOR,
+    );
+}
+
+#[test]
+fn ambiguous_driver_failure_keeps_the_dma_window_out_of_further_submissions() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    DEVICE.with_borrow_mut(|device| device.failed = true);
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1).0,
+        OS_RESPONSE_FATAL
+    );
+    assert!(fixture.output.iter().all(|&byte| byte == 0xa5));
+    assert_eq!(fixture.submit(CHANNEL + 1).0, OS_RESPONSE_FATAL);
+    DEVICE.with_borrow(|device| assert_eq!(device.tickets, 1));
+}

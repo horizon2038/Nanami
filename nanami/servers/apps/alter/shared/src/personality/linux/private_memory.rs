@@ -4,6 +4,23 @@ use super::{map_request_error, Runtime, Word, EIO};
 mod peers;
 use nanami_runtime::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE_WRITE_DETACH_DEFERRED, OS_PRIVATE_WRITE_DETACH_POPULATE};
 
+// Discover once per native supervisor runtime, not once per guest task. A pure
+// query rejection/lost/malformed reply safely retains the legacy operations.
+fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
+    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return false;
+    }
+    match runtime.anonymous_fault_support.get() {
+        1 => false,
+        2 => true,
+        _ => {
+            let supported = nanami_runtime::request_process_anonymous_fault_supported() == Ok(true);
+            runtime.anonymous_fault_support.set(if supported { 2 } else { 1 });
+            supported
+        }
+    }
+}
+
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
     runtime.managed_process(pid).is_some_and(|process| process.vm_writable_private_shared)
 }
@@ -103,8 +120,14 @@ pub(crate) fn materialize_private_write_fault(
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
+    let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate(runtime, pid);
+        if fused {
+            runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
+            nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
+            return Ok(true);
+        }
         // Both the sole-owner repair and a copied replacement already install
         // the final logical rights. A second PROTECT only repeats validation
         // and copy-window invalidation after that authoritative commit.

@@ -601,6 +601,8 @@ pub struct Runtime {
     // Parsed metadata for all cache slots must not occupy the native stack.
     pub image_cache: alloc::boxed::Box<super::image_cache::ImageCache>,
     pub readonly_mapping: ReadonlyOrigins,
+    // Optional Alpha protocol support belongs to this supervisor's lifetime.
+    pub anonymous_fault_support: core::cell::Cell<u8>,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
@@ -702,6 +704,7 @@ impl Runtime {
             exec_stack_buffer_size: 0,
             image_cache: alloc::boxed::Box::new(super::image_cache::ImageCache::new()),
             readonly_mapping: ReadonlyOrigins::new(),
+            anonymous_fault_support: core::cell::Cell::new(0),
             trapped_faults: 0,
             trace_ever_enabled: false,
             signals_pending: false,

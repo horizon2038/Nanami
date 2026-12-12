@@ -1,5 +1,6 @@
 //! Device completions return to the filesystem's single metadata owner.
 use super::*;
+use core::sync::atomic::Ordering::{Relaxed, Release};
 use nanami_client::{block, vfs};
 use nanami_runtime::{
     OS_RESPONSE_FATAL, OS_RESPONSE_ILLEGAL_OPERATION, OS_RESPONSE_INVALID_ARGUMENT,
@@ -10,17 +11,41 @@ use nanami_runtime::{
 mod background;
 pub(super) use background::{periodic_writeback, settle_background};
 
-const SLOT_READ_NOTIFY: Word = 30;
+const SLOT_SOURCE_NOTIFY: Word = 30;
+const SLOT_FILE_NOTIFY: Word = 31;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Source,
+    File,
+}
+
+impl Lane {
+    const fn other(self) -> Self {
+        match self {
+            Self::Source => Self::File,
+            Self::File => Self::Source,
+        }
+    }
+
+    const fn notify(self) -> (Word, Word) {
+        match self {
+            Self::Source => (SLOT_SOURCE_NOTIFY, vfs::VFS_READ_CHANNEL_NOTIFICATION),
+            Self::File => (SLOT_FILE_NOTIFY, vfs::VFS_FILE_READ_NOTIFICATION),
+        }
+    }
+}
 
 pub(super) struct Reads {
-    worker: Word,
-    slot: Word,
+    peers: [(Word, Word); 2],
+    file_completion: Option<(Word, Word)>,
     window: Word,
     capacity: usize,
     next_ticket: Word,
     failed: bool,
-    job: Option<Job>,
     background: background::Writeback,
+    jobs: [Option<Job>; 2],
+    active: Option<Lane>,
 }
 
 pub(super) struct Input {
@@ -32,8 +57,28 @@ pub(super) struct Input {
     pub bytes: usize,
 }
 
+enum Authority {
+    Source {
+        channel: Word,
+        controller: Word,
+        grant: Word,
+    },
+    File {
+        owner: Word,
+        handle: usize,
+        generation: Word,
+    },
+}
+
+struct Range {
+    output: Word,
+    offset: usize,
+    bytes: usize,
+}
+
 struct Job {
-    input: Input,
+    authority: Authority,
+    range: Range,
     identity: Word,
     ticket: Word,
     copied: usize,
@@ -46,36 +91,40 @@ struct Transfer {
     count: usize,
     copy_offset: usize,
     copy_bytes: usize,
+    cache: bool,
+    write_generation: usize,
 }
 
 impl Reads {
     pub(super) const fn new() -> Self {
         Self {
-            worker: 0,
-            slot: 0,
+            peers: [(0, 0); 2],
+            file_completion: None,
             window: 0,
             capacity: 0,
             next_ticket: 1,
             failed: false,
-            job: None,
             background: background::Writeback::new(),
+            jobs: [None, None],
+            active: None,
         }
     }
 
     pub(super) fn owns_channel(&self, token: Word) -> bool {
-        self.job
-            .as_ref()
-            .is_some_and(|job| job.input.channel == token)
+        self.jobs[Lane::Source as usize].as_ref().is_some_and(
+            |job| matches!(job.authority, Authority::Source {channel, ..} if channel == token),
+        )
     }
 
     pub(super) fn release_channel(&mut self, token: Word) -> bool {
-        if let Some(job) = self.job.as_ref().filter(|job| job.input.channel == token) {
-            if job.result.is_none() {
+        if self.owns_channel(token) {
+            let slot = &mut self.jobs[Lane::Source as usize];
+            if slot.as_ref().is_some_and(|job| job.result.is_none()) {
                 return false;
             }
             // A terminal job cannot make another store to the channel window.
             // A failed block RPC can still DMA into the separate block window.
-            self.job = None;
+            *slot = None;
         }
         true
     }
@@ -89,12 +138,25 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
     if !cfg!(test) && option_env!("NANAMI_EXT2_ASYNC_CHANNEL") != Some("1") {
         return;
     }
+    let open = |bytes| {
+        block::block_device_open_async_read(
+            runtime.block_port,
+            bytes,
+            nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+        )
+    };
+    let size = runtime.block_shm_size;
+    let result = if option_env!("NANAMI_EXT2_BULK_ASYNC_READ") == Some("1") {
+        match open(4 * 1024 * 1024) {
+            // Older providers check the size before creating a DMA window.
+            Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)) => open(size),
+            result => result,
+        }
+    } else {
+        open(size)
+    };
     let reads = &mut runtime.async_read;
-    match block::block_device_open_async_read(
-        runtime.block_port,
-        runtime.block_shm_size,
-        nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-    ) {
+    match result {
         Ok((window, bytes)) if bytes >= runtime.block_size => {
             reads.window = window;
             reads.capacity = bytes;
@@ -114,7 +176,7 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
     }
 }
 
-pub(super) fn attach(runtime: &mut Ext2Runtime, worker: Word, slot: Word) -> (Word, Word, Word) {
+fn attach_peer(runtime: &mut Ext2Runtime, lane: Lane, pid: Word, slot: Word) -> (Word, Word, Word) {
     let reads = &mut runtime.async_read;
     if reads.failed {
         return response(OS_RESPONSE_FATAL);
@@ -122,26 +184,29 @@ pub(super) fn attach(runtime: &mut Ext2Runtime, worker: Word, slot: Word) -> (Wo
     if reads.window == 0 {
         return response(OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    if reads.worker == worker && reads.slot == slot {
+    let (worker, current_slot) = reads.peers[lane as usize];
+    if worker == pid && current_slot == slot {
         return response(OS_RESPONSE_OK);
     }
-    if reads.worker != 0
-        && (reads.job.is_some() || nanami_runtime::request_process_alive(reads.worker) != Ok(false))
+    if worker != 0
+        && (reads.jobs[lane as usize].is_some()
+            || nanami_runtime::request_process_alive(worker) != Ok(false))
     {
         return response(OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    if let Err(error) = nanami_runtime::request_notification_port_copy(
-        worker,
-        slot,
-        SLOT_READ_NOTIFY,
-        vfs::VFS_READ_CHANNEL_NOTIFICATION,
-    ) {
+    let (destination, badge) = lane.notify();
+    if let Err(error) =
+        nanami_runtime::request_notification_port_copy(pid, slot, destination, badge)
+    {
         reads.failed = true;
         return response(map_request_error_to_status(error));
     }
-    reads.worker = worker;
-    reads.slot = slot;
+    reads.peers[lane as usize] = (pid, slot);
     response(OS_RESPONSE_OK)
+}
+
+pub(super) fn attach(runtime: &mut Ext2Runtime, worker: Word, slot: Word) -> (Word, Word, Word) {
+    attach_peer(runtime, Lane::Source, worker, slot)
 }
 
 pub(super) fn submit(
@@ -150,42 +215,24 @@ pub(super) fn submit(
     input: Input,
     file: FileHandle,
 ) -> (Word, Word, Word) {
-    if runtime.async_read.failed {
-        return response(OS_RESPONSE_FATAL);
-    }
-    if runtime.async_read.worker != worker || worker == 0 {
+    if worker == 0 || runtime.async_read.peers[Lane::Source as usize].0 != worker {
         return response(OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    if runtime.async_read.job.is_some() {
-        return response(vfs::VFS_RESPONSE_READ_CHANNEL_PENDING);
-    }
+    let authority = Authority::Source {
+        channel: input.channel,
+        controller: input.controller,
+        grant: input.grant,
+    };
+    let range = Range {
+        output: input.output,
+        offset: input.offset,
+        bytes: input.bytes,
+    };
     let identity = file_io::versioned_file_identity(runtime, file);
     if identity >> 32 == 0 {
         return response(OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
-    let ticket = reads.next_ticket;
-    let reply = if let Some(next_ticket) = ticket.checked_add(1) {
-        reads.next_ticket = next_ticket;
-        let mut job = Job {
-            input,
-            identity,
-            ticket,
-            copied: 0,
-            pending: None,
-            result: None,
-        };
-        if !reads.has_background_write() {
-            reads.advance(runtime, &mut job);
-        }
-        let ready = Word::from(job.result.is_some());
-        reads.job = Some(job);
-        (OS_RESPONSE_OK, ticket, ready)
-    } else {
-        response(OS_RESPONSE_FATAL)
-    };
-    runtime.async_read = reads;
-    reply
+    enqueue(runtime, Lane::Source, authority, range, identity)
 }
 
 pub(super) fn collect(
@@ -194,30 +241,232 @@ pub(super) fn collect(
     channel: Word,
     ticket: Word,
 ) -> (Word, Word, Word) {
-    let reads = &mut runtime.async_read;
-    if worker != reads.worker || worker == 0 {
+    if worker == 0 || runtime.async_read.peers[Lane::Source as usize].0 != worker {
         return response(OS_RESPONSE_PERMISSION_DENIED);
     }
-    let Some(job) = reads
-        .job
-        .as_ref()
-        .filter(|job| job.ticket == ticket && job.input.channel == channel)
-    else {
+    let slot = &mut runtime.async_read.jobs[Lane::Source as usize];
+    let Some(job) = slot.as_ref().filter(|job| {
+        job.ticket == ticket
+            && matches!(job.authority, Authority::Source{channel:c, ..} if c == channel)
+    }) else {
         return response(OS_RESPONSE_INVALID_DESCRIPTOR);
     };
     let Some(result) = job.result else {
         return response(vfs::VFS_RESPONSE_READ_CHANNEL_PENDING);
     };
-    // A mutation can occur even after the complete notification was sent.
-    // Verify the file and grant once more before authorizing source publication.
-    let job = reads.job.take().unwrap();
+    let job = slot.take().unwrap();
+    let Authority::Source { controller, .. } = job.authority else {
+        unreachable!()
+    };
+    // A mutation after notification can invalidate an immutable source.
     if result.0 == OS_RESPONSE_OK
-        && (nanami_runtime::request_process_alive(job.input.controller) != Ok(true)
-            || !job.current(runtime))
+        && (nanami_runtime::request_process_alive(controller) != Ok(true) || !job.current(runtime))
     {
         return response(OS_RESPONSE_INVALID_DESCRIPTOR);
     }
     result
+}
+
+pub(super) fn handles(code: Word) -> bool {
+    matches!(
+        code,
+        vfs::VFS_REQUEST_FILE_READ_NOTIFY
+            | vfs::VFS_REQUEST_FILE_READ_SUBMIT
+            | vfs::VFS_REQUEST_FILE_READ_COLLECT
+    )
+}
+
+pub(super) fn file_request(
+    runtime: &mut Ext2Runtime,
+    request: ServiceRequest,
+) -> Option<(Word, Word, Word)> {
+    match request.code {
+        vfs::VFS_REQUEST_FILE_READ_NOTIFY => {
+            if request.arg0 == 0
+                || request.arg1 != 0
+                || request.arg2 != 0
+                || request.arg3 != 0
+                || find_session(runtime, request.identifier).is_none()
+            {
+                return Some(response(OS_RESPONSE_INVALID_ARGUMENT));
+            }
+            Some(attach_file(runtime, request.identifier, request.arg0))
+        }
+        vfs::VFS_REQUEST_FILE_READ_SUBMIT => Some(submit_file(runtime, request)),
+        vfs::VFS_REQUEST_FILE_READ_COLLECT => Some(collect_file(runtime, request)),
+        _ => None,
+    }
+}
+
+fn attach_file(runtime: &mut Ext2Runtime, owner: Word, slot: Word) -> (Word, Word, Word) {
+    let peer = runtime.async_read.peers[Lane::File as usize];
+    if peer != (0, 0) && peer != (owner, slot) {
+        return response(OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    let reply = attach_peer(runtime, Lane::File, owner, slot);
+    if reply.0 != OS_RESPONSE_OK {
+        return reply;
+    }
+    let reads = &mut runtime.async_read;
+    let bytes = vfs::VFS_FILE_READ_COMPLETION_BYTES;
+    if let Some((_, view)) = reads.file_completion {
+        return (OS_RESPONSE_OK, view, bytes);
+    }
+    match nanami_runtime::request_shared_memory(owner, bytes) {
+        Ok((local, view)) if local != 0 && local % bytes == 0 => {
+            reads.file_completion = Some((local, view));
+            (OS_RESPONSE_OK, view, bytes)
+        }
+        result => {
+            // Sharing may already have published an alias. No later attach
+            // may replace this endpoint on an uncertain allocation history.
+            reads.failed = true;
+            let error = result.err().unwrap_or(RequestError::Protocol);
+            response(map_request_error_to_status(error))
+        }
+    }
+}
+
+fn submit_file(runtime: &mut Ext2Runtime, request: ServiceRequest) -> (Word, Word, Word) {
+    if request.identifier == 0
+        || runtime.async_read.peers[Lane::File as usize].0 != request.identifier
+        || runtime.async_read.file_completion.is_none()
+    {
+        return response(vfs::VFS_RESPONSE_FILE_READ_DECLINED);
+    }
+    let Some(file) = runtime
+        .handles
+        .get(request.arg0)
+        .copied()
+        .filter(|file| file.active && file.owner_pid == request.identifier)
+    else {
+        return response(OS_RESPONSE_INVALID_DESCRIPTOR);
+    };
+    if file.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+        return response(OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    let Some((session, start)) = file_io::delegated_buffer(request, runtime) else {
+        return response(OS_RESPONSE_INVALID_ARGUMENT);
+    };
+    if start
+        .checked_add(request.arg2)
+        .is_none_or(|end| end > session.shm_size)
+        || request
+            .arg1
+            .checked_add(request.arg2)
+            .is_none_or(|end| end > isize::MAX as Word)
+    {
+        return response(OS_RESPONSE_INVALID_ARGUMENT);
+    }
+    let identity = file_io::versioned_file_identity(runtime, file);
+    if identity >> 32 == 0 || file.open_generation == 0 {
+        return response(vfs::VFS_RESPONSE_FILE_READ_DECLINED);
+    }
+    let Some(output) = session.shm_local.checked_add(start) else {
+        return response(OS_RESPONSE_INVALID_ARGUMENT);
+    };
+    let authority = Authority::File {
+        owner: request.identifier,
+        handle: request.arg0,
+        generation: file.open_generation,
+    };
+    let range = Range {
+        output,
+        offset: request.arg1,
+        bytes: request.arg2,
+    };
+    enqueue(runtime, Lane::File, authority, range, identity)
+}
+
+fn collect_file(runtime: &mut Ext2Runtime, request: ServiceRequest) -> (Word, Word, Word) {
+    if request.identifier == 0
+        || runtime.async_read.peers[Lane::File as usize].0 != request.identifier
+    {
+        return response(OS_RESPONSE_PERMISSION_DENIED);
+    }
+    if request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0 {
+        return response(OS_RESPONSE_INVALID_ARGUMENT);
+    }
+    let file = &runtime.async_read.jobs[Lane::File as usize];
+    if file
+        .as_ref()
+        .is_some_and(|job| job.ticket == request.arg0 && job.result.is_none())
+    {
+        // A watchdog may ask after a device notification failed to arrive.
+        // Inspect the active block ticket through the same completion path.
+        completed(runtime);
+    }
+    let slot = &mut runtime.async_read.jobs[Lane::File as usize];
+    let Some(job) = slot.as_ref().filter(|job| job.ticket == request.arg0) else {
+        return response(OS_RESPONSE_INVALID_DESCRIPTOR);
+    };
+    let Some(result) = job.result else {
+        return response(vfs::VFS_RESPONSE_READ_CHANNEL_PENDING);
+    };
+    let job = slot.take().unwrap();
+    // Ordinary reads linearize as the bytes enter the output window. A
+    // subsequent file write need not invalidate a successful prefix.
+    if job.file(runtime).is_none() {
+        return response(OS_RESPONSE_INVALID_DESCRIPTOR);
+    }
+    result
+}
+
+fn enqueue(
+    runtime: &mut Ext2Runtime,
+    lane: Lane,
+    authority: Authority,
+    range: Range,
+    identity: Word,
+) -> (Word, Word, Word) {
+    let reads = &mut runtime.async_read;
+    if reads.failed {
+        return response(OS_RESPONSE_FATAL);
+    }
+    if runtime.block_cache.write_generation() == 0 {
+        return response(match lane {
+            Lane::Source => OS_RESPONSE_ILLEGAL_OPERATION,
+            Lane::File => vfs::VFS_RESPONSE_FILE_READ_DECLINED,
+        });
+    }
+    if reads.jobs[lane as usize]
+        .as_ref()
+        .is_some_and(|job| lane == Lane::Source || job.result.is_none())
+    {
+        return response(vfs::VFS_RESPONSE_READ_CHANNEL_PENDING);
+    }
+    let ticket = reads.next_ticket;
+    let Some(next) = ticket.checked_add(1) else {
+        return response(OS_RESPONSE_FATAL);
+    };
+    reads.next_ticket = next;
+    reads.jobs[lane as usize] = Some(Job {
+        authority,
+        range,
+        identity,
+        ticket,
+        copied: 0,
+        pending: None,
+        result: None,
+    });
+    let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
+    reads.drive(runtime, lane, Some(lane));
+    let ready = reads.jobs[lane as usize]
+        .as_ref()
+        .is_some_and(|job| job.result.is_some());
+    runtime.async_read = reads;
+    (OS_RESPONSE_OK, ticket, Word::from(ready))
+}
+
+fn notify(lane: Lane) {
+    let (slot, _) = lane.notify();
+    let port = nanami_runtime::ipc::process_slot_descriptor(slot);
+    if let Err(error) = nanami_runtime::ipc::notification_notify(port) {
+        log_request_error(
+            "[ext2-server] async read completion notification failed: ",
+            error,
+        );
+    }
 }
 
 pub(super) fn completed(runtime: &mut Ext2Runtime) {
@@ -226,27 +475,19 @@ pub(super) fn completed(runtime: &mut Ext2Runtime) {
     if background {
         reads.finish_background_io(runtime, false);
     }
-    if let Some(mut job) = reads.job.take() {
-        if !reads.has_background_write() && job.result.is_none()
-            && (job.pending.is_none() || reads.take_completion(runtime, &mut job))
-        {
-            if reads.failed {
-                job.result = Some(response(OS_RESPONSE_FATAL));
-            } else {
-                reads.advance(runtime, &mut job);
-            }
+    let mut preferred = Lane::Source;
+    if let Some(lane) = reads.active {
+        preferred = lane.other();
+        let mut job = reads.jobs[lane as usize].take().unwrap();
+        if reads.take_completion(runtime, &mut job) {
+            reads.active = None;
             if job.result.is_some() {
-                let notify = nanami_runtime::ipc::process_slot_descriptor(SLOT_READ_NOTIFY);
-                if let Err(error) = nanami_runtime::ipc::notification_notify(notify) {
-                    log_request_error(
-                        "[ext2-server] async read completion notification failed: ",
-                        error,
-                    );
-                }
+                reads.announce(lane, &job, true);
             }
         }
-        reads.job = Some(job);
+        reads.jobs[lane as usize] = Some(job);
     }
+    reads.drive(runtime, preferred, None);
     runtime.async_read = reads;
     if background && !runtime.async_read.has_background_write() {
         if let Err(error) = super::writeback::after_request(runtime) {
@@ -258,6 +499,46 @@ pub(super) fn completed(runtime: &mut Ext2Runtime) {
 impl Reads {
     pub(super) fn has_background_write(&self) -> bool {
         self.background.active()
+    }
+    fn announce(&self, lane: Lane, job: &Job, wake: bool) {
+        if lane == Lane::File {
+            let (local, _) = self.file_completion.unwrap();
+            let (status, bytes, _) = job.result.unwrap();
+            let completion = unsafe { &*(local as *const vfs::FileReadCompletion) };
+            completion.status.store(status, Relaxed);
+            completion.bytes.store(bytes, Relaxed);
+            completion.ticket.store(job.ticket, Release);
+        }
+        if wake {
+            notify(lane);
+        }
+    }
+
+    fn drive(&mut self, runtime: &mut Ext2Runtime, preferred: Lane, quiet: Option<Lane>) {
+        if self.has_background_write() {
+            return;
+        }
+        for lane in [preferred, preferred.other()] {
+            if self.active.is_some() {
+                break;
+            }
+            let Some(mut job) = self.jobs[lane as usize].take() else {
+                continue;
+            };
+            if job.result.is_none() {
+                if self.failed {
+                    job.result = Some(job.failure(OS_RESPONSE_FATAL));
+                } else {
+                    self.advance(runtime, &mut job);
+                }
+                if job.pending.is_some() {
+                    self.active = Some(lane);
+                } else if job.result.is_some() {
+                    self.announce(lane, &job, quiet != Some(lane));
+                }
+            }
+            self.jobs[lane as usize] = Some(job);
+        }
     }
     /// Returns true after a matching fenced completion, including an error.
     fn take_completion(&mut self, runtime: &mut Ext2Runtime, job: &mut Job) -> bool {
@@ -271,15 +552,22 @@ impl Reads {
                     unsafe { core::slice::from_raw_parts(self.window as *const u8, bytes) };
                 if job.current(runtime) {
                     let transfer = job.pending.take().unwrap().1;
-                    cache_transfer(runtime, transfer.block, transfer.count, source);
-                    if transfer.copy_bytes != 0 {
-                        let end = transfer.copy_offset + transfer.copy_bytes;
-                        job.output(transfer.copy_bytes)
-                            .copy_from_slice(&source[transfer.copy_offset..end]);
-                        job.copied += transfer.copy_bytes;
+                    // A concurrent dispatch may have changed and evicted
+                    // these blocks after DMA began, including shared inode
+                    // table data. Use the current cache or submit again.
+                    if transfer.write_generation == runtime.block_cache.write_generation() {
+                        if transfer.cache {
+                            cache_transfer(runtime, transfer.block, transfer.count, source);
+                        }
+                        if transfer.copy_bytes != 0 {
+                            let end = transfer.copy_offset + transfer.copy_bytes;
+                            job.output(transfer.copy_bytes)
+                                .copy_from_slice(&source[transfer.copy_offset..end]);
+                            job.copied += transfer.copy_bytes;
+                        }
                     }
                 } else {
-                    job.result = Some(response(OS_RESPONSE_INVALID_DESCRIPTOR));
+                    job.result = Some(job.invalidated(runtime));
                 }
             }
             result => {
@@ -287,7 +575,7 @@ impl Reads {
                 // may overwrite it even if the initial operation took effect.
                 self.failed = true;
                 let error = result.err().unwrap_or(RequestError::Protocol);
-                job.result = Some(response(map_request_error_to_status(error)));
+                job.result = Some(job.failure(map_request_error_to_status(error)));
             }
         }
         job.pending = None;
@@ -298,7 +586,15 @@ impl Reads {
         if job.result.is_some() {
             return;
         }
-        match job.step(runtime, self.capacity) {
+        if !job.current(runtime) {
+            job.result = Some(job.invalidated(runtime));
+            return;
+        }
+        let capacity = match job.authority {
+            Authority::Source { .. } => self.capacity.min(runtime.block_shm_size),
+            Authority::File { .. } => self.capacity,
+        };
+        match job.step(runtime, capacity) {
             Ok(Some(transfer)) => {
                 let sectors = runtime.device_blocks_per_block;
                 match block::block_device_submit_read(
@@ -319,31 +615,66 @@ impl Reads {
                     }
                     Err(error) => {
                         self.failed = true;
-                        job.result = Some(response(map_request_error_to_status(error)));
+                        job.result = Some(job.failure(map_request_error_to_status(error)));
                     }
                 }
             }
-            Ok(None) => job.result = Some((OS_RESPONSE_OK, job.copied, job.identity)),
-            Err(error) => job.result = Some(response(map_request_error_to_status(error))),
+            Ok(None) => {
+                let identity = if matches!(job.authority, Authority::Source { .. }) {
+                    job.identity
+                } else {
+                    0
+                };
+                job.result = Some((OS_RESPONSE_OK, job.copied, identity));
+            }
+            Err(error) => job.result = Some(job.failure(map_request_error_to_status(error))),
         }
     }
 }
 
 impl Job {
+    fn file(&self, runtime: &Ext2Runtime) -> Option<FileHandle> {
+        match self.authority {
+            Authority::Source {
+                controller, grant, ..
+            } => {
+                let (handle, _) = read_grants::resolve(runtime, controller, grant)?;
+                Some(runtime.handles[handle])
+            }
+            Authority::File {
+                owner,
+                handle,
+                generation,
+            } => runtime.handles.get(handle).copied().filter(|file| {
+                file.active && file.owner_pid == owner && file.open_generation == generation
+            }),
+        }
+    }
+
     fn current(&self, runtime: &mut Ext2Runtime) -> bool {
-        let Some((index, _)) =
-            read_grants::resolve(runtime, self.input.controller, self.input.grant)
-        else {
-            return false;
-        };
-        let file = runtime.handles[index];
-        file_io::versioned_file_identity(runtime, file) == self.identity
+        self.file(runtime)
+            .is_some_and(|file| file_io::versioned_file_identity(runtime, file) == self.identity)
+    }
+
+    fn failure(&self, status: Word) -> (Word, Word, Word) {
+        if matches!(self.authority, Authority::File { .. }) && self.copied != 0 {
+            return (OS_RESPONSE_OK, self.copied, 0);
+        }
+        response(status)
+    }
+
+    fn invalidated(&self, runtime: &Ext2Runtime) -> (Word, Word, Word) {
+        if matches!(self.authority, Authority::File { .. }) && self.file(runtime).is_some() {
+            // A positioned read that has exposed no bytes can be retried.
+            return self.failure(vfs::VFS_RESPONSE_FILE_READ_DECLINED);
+        }
+        response(OS_RESPONSE_INVALID_DESCRIPTOR)
     }
 
     fn output(&mut self, bytes: usize) -> &mut [u8] {
         // The channel owns this validated region until the ticket is collected.
         unsafe {
-            core::slice::from_raw_parts_mut((self.input.output + self.copied) as *mut u8, bytes)
+            core::slice::from_raw_parts_mut((self.range.output + self.copied) as *mut u8, bytes)
         }
     }
 
@@ -352,21 +683,24 @@ impl Job {
         runtime: &mut Ext2Runtime,
         capacity: usize,
     ) -> Result<Option<Transfer>, RequestError> {
-        if !self.current(runtime) {
-            return Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR));
+        let generation = runtime.block_cache.write_generation();
+        if generation == 0 {
+            return Err(RequestError::Unsupported);
         }
         let inode_no = self.identity as u32;
         let inode = match inode_read::read_inode_cached(runtime, inode_no)? {
             Ok(inode) => inode,
-            Err(block) => return Ok(Some(Transfer::metadata(block))),
+            Err(block) => return Ok(Some(Transfer::metadata(block, generation))),
         };
         let end = self
-            .input
+            .range
             .bytes
-            .min((inode.size as usize).saturating_sub(self.input.offset));
+            .min((inode.size as usize).saturating_sub(self.range.offset));
         let block_bytes = runtime.block_size;
+        let stream = matches!(self.authority, Authority::File { .. })
+            && end > runtime.block_cache.capacity_bytes();
         while self.copied < end {
-            let offset = self.input.offset + self.copied;
+            let offset = self.range.offset + self.copied;
             let in_block = offset % block_bytes;
             let remaining = end - self.copied;
             let maximum = (in_block + remaining)
@@ -376,7 +710,7 @@ impl Job {
                 match data_run::plan_read_data_run(runtime, &inode, offset / block_bytes, maximum)?
                 {
                     Ok(run) => run,
-                    Err(block) => return Ok(Some(Transfer::metadata(block))),
+                    Err(block) => return Ok(Some(Transfer::metadata(block, generation))),
                 };
             if block == 0 {
                 let bytes = remaining.min(count * block_bytes - in_block);
@@ -385,7 +719,7 @@ impl Job {
                 continue;
             }
             let block = block as usize;
-            validate_run(runtime, block, count)?;
+            validate_run_in_window(runtime, block, count, capacity)?;
             let gap = runtime.block_cache.read_gaps(block..block + count).next();
             if let Some(gap) = &gap {
                 if gap.start == block {
@@ -395,6 +729,8 @@ impl Job {
                         count,
                         copy_offset: in_block,
                         copy_bytes: remaining.min(count * block_bytes - in_block),
+                        cache: !stream,
+                        write_generation: generation,
                     }));
                 }
             }
@@ -413,12 +749,14 @@ impl Job {
 }
 
 impl Transfer {
-    fn metadata(block: usize) -> Self {
+    fn metadata(block: usize, write_generation: usize) -> Self {
         Self {
             block,
             count: 1,
             copy_offset: 0,
             copy_bytes: 0,
+            cache: true,
+            write_generation,
         }
     }
 }

@@ -44,9 +44,10 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
     if runtime
         .async_read
-        .job
-        .as_ref()
-        .is_some_and(|job| job.result.is_none())
+        .jobs
+        .iter()
+        .flatten()
+        .any(|job| job.result.is_none())
     {
         return crate::writeback::after_request(runtime);
     }
@@ -84,6 +85,9 @@ pub(crate) fn settle_background(runtime: &mut Ext2Runtime) -> Result<(), Request
         let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
         reads.finish_background_io(runtime, true);
         runtime.async_read = reads;
+        // A source or ordinary read may have queued behind the write. Drive
+        // it from dispatch, after this caller releases its synchronous scratch.
+        nanami_runtime::ipc::preserve_interrupted_notification(block::BLOCK_DEVICE_READ_NOTIFICATION);
         wake();
     }
     runtime.block_cache.check_writable()

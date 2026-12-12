@@ -468,3 +468,26 @@ fn shared_dma_target_encodes_the_provider_address_and_rejects_invalid_spans() {
         assert_eq!(backing, before);
     }
 }
+
+#[test]
+fn independent_read_window_can_fill_one_prd_without_enlarging_command_scratch() {
+    let mut backing = vec![0u64; DMA_DATA_OFFSET / 8];
+    let runtime = AhciRuntime {
+        dma_physical: 0x4000_0000,
+        dma_virtual: backing.as_mut_ptr() as Word,
+        dma_data_bytes: DMA_DATA_BYTES,
+    };
+    let target = 0x5000_0000;
+    let sectors = (DMA_PRD_BYTES / 512) as u16;
+    assert_eq!(
+        prepare_command(&runtime, 0x25, 7, sectors, DMA_PRD_BYTES, false),
+        Err(RequestError::InvalidArgument),
+    );
+    let blocks = DMA_PRD_BYTES / BLOCK_BYTES;
+    assert_eq!(transfer_bytes(blocks, 0, DMA_PRD_BYTES, DMA_PRD_BYTES), Some(DMA_PRD_BYTES));
+    assert_eq!(transfer_bytes(blocks + 1, 0, 2 * DMA_PRD_BYTES, 2 * DMA_PRD_BYTES), None);
+    prepare_command_to(&runtime, 0x25, 7, sectors, DMA_PRD_BYTES, false, target).unwrap();
+    let bytes = unsafe { core::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), DMA_DATA_OFFSET) };
+    let prdt = DMA_COMMAND_TABLE_OFFSET + COMMAND_TABLE_PRDT_OFFSET;
+    assert_eq!(word(bytes, prdt + 12), (1 << 31) | (DMA_PRD_BYTES as u32 - 1));
+}

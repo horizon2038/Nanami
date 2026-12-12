@@ -30,9 +30,9 @@ impl ClientSession {
     };
 }
 
-pub(super) fn attach_dma_memory(request: ServiceRequest, session: &mut ClientSession, runtime: &AhciRuntime) -> Result<(Word, Word), RequestError> {
-    let size = shared_window_bytes(request.arg1, runtime.dma_data_bytes);
-    if request.identifier == 0 || size == 0 || size > runtime.dma_data_bytes {
+pub(super) fn attach_dma_memory(request: ServiceRequest, session: &mut ClientSession, available: Word) -> Result<(Word, Word), RequestError> {
+    let size = shared_window_bytes(request.arg1, available);
+    if request.identifier == 0 || size == 0 || size > available {
         return Err(RequestError::InvalidArgument);
     }
     if session.active && session.pid == request.identifier && session.dma_physical != 0 {
@@ -96,7 +96,7 @@ fn handle_control(
             }
         }
         nanami_client::block::BLOCK_DEVICE_CONTROL_ATTACH_DMA_READ_MEMORY => {
-            match attach_dma_memory(request, session, runtime) {
+            match attach_dma_memory(request, session, runtime.dma_data_bytes) {
                 Ok((peer, size)) => (nanami_runtime::OS_RESPONSE_OK, peer, size),
                 Err(error) => (status(error), 0, 0),
             }

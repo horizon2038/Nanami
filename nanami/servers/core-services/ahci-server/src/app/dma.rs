@@ -7,6 +7,7 @@ pub(super) const DMA_COMMAND_TABLE_OFFSET: usize = 0x0500;
 pub(super) const DMA_DATA_OFFSET: usize = 0x1000;
 pub(super) const DMA_DATA_BYTES: usize = 16 * nanami_client::block::BLOCK_DEVICE_DEFAULT_SHM_BYTES;
 pub(super) const DMA_FALLBACK_DATA_BYTES: usize = 4 * nanami_client::block::BLOCK_DEVICE_DEFAULT_SHM_BYTES;
+pub(super) const DMA_PRD_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const DMA_TOTAL_BYTES: usize = DMA_DATA_OFFSET + DMA_DATA_BYTES;
 pub(super) const COMMAND_TABLE_PRDT_OFFSET: usize = 0x80;
 const COMMAND_HEADER_BYTES: usize = 32;
@@ -34,7 +35,7 @@ pub(super) fn allocate_command_memory(
 
 pub(super) fn transfer_bytes(count: Word, offset: Word, capacity: Word, available: Word) -> Option<usize> {
     let bytes = count.checked_mul(BLOCK_BYTES)?;
-    (count != 0 && bytes <= DMA_DATA_BYTES.min(available) && offset.checked_add(bytes)? <= capacity)
+    (count != 0 && bytes <= DMA_PRD_BYTES.min(available) && offset.checked_add(bytes)? <= capacity)
         .then_some(bytes)
 }
 
@@ -46,6 +47,9 @@ pub(super) fn prepare_command(
     bytes: usize,
     write: bool,
 ) -> Result<(), RequestError> {
+    if bytes > runtime.dma_data_bytes {
+        return Err(RequestError::InvalidArgument);
+    }
     prepare_command_to(runtime, command, lba, sectors, bytes, write,
         runtime.dma_physical + DMA_DATA_OFFSET)
 }
@@ -59,8 +63,7 @@ pub(super) fn prepare_command_to(
     write: bool,
     data_physical: Word,
 ) -> Result<(), RequestError> {
-    if bytes > DMA_DATA_BYTES || bytes > runtime.dma_data_bytes
-        || bytes > 0x0040_0000
+    if bytes > DMA_PRD_BYTES
         || (bytes != 0 && sectors == 0 && command != ATA_IDENTIFY_DEVICE)
         || (bytes != 0 && (data_physical & 1 != 0
             || data_physical.checked_add(bytes).is_none()))

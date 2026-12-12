@@ -88,6 +88,7 @@ pub(super) struct BlockCache {
     block_size: usize,
     hand: usize,
     dirty_count: usize,
+    write_generation: usize,
     error: Option<WritebackFailure>,
 }
 
@@ -133,6 +134,10 @@ impl ReadPlan {
 
 impl BlockCache {
     pub(super) fn capacity_bytes(&self) -> usize { self.data.len() }
+
+    pub(super) fn write_generation(&self) -> usize {
+        self.write_generation
+    }
 
     /// Device I/O borrows the cache immutably. Every resident block stays
     /// available for the final copy, including unflushed dirty data.
@@ -317,6 +322,7 @@ impl BlockCache {
             block_size,
             hand: 0,
             dirty_count: 0,
+            write_generation: 1,
             error: None,
         }
     }
@@ -755,6 +761,11 @@ impl BlockCache {
         };
         if dirty.is_some() {
             self.dirty_count += usize::from(previous.dirty.is_none());
+            if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1"))
+                && self.write_generation != 0
+            {
+                self.write_generation = self.write_generation.checked_add(1).unwrap_or(0);
+            }
         }
         self.entries[slot] = Entry {
             block: Some(block),

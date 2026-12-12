@@ -83,7 +83,14 @@ impl Reads {
         if nanami_client::registry::connect_timer_service(SLOT_TIMER).is_err() {
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
         }
-        let (window, bytes) = match session::attach_dma_memory(request, &mut self.window, runtime) {
+        // The exported read window is a separate DMA allocation. Its bound
+        // can use the full PRD even with a smaller private command buffer.
+        let available = if option_env!("NANAMI_AHCI_BULK_ASYNC_READ") == Some("1") {
+            DMA_PRD_BYTES
+        } else {
+            runtime.dma_data_bytes
+        };
+        let (window, bytes) = match session::attach_dma_memory(request, &mut self.window, available) {
             Ok(mapping) => mapping,
             Err(error) => return (status(error), 0, 0),
         };
@@ -174,13 +181,13 @@ impl Reads {
             (0, prepare_command(runtime, runtime.flush_command, 0, 0, 0, false))
         } else {
             let (_, capacity, physical) = self.window.dma_window();
-            let Some(bytes) = transfer_bytes(request.arg1, request.arg2, capacity, runtime.dma_data_bytes) else {
+            let Some(bytes) = transfer_bytes(request.arg1, request.arg2, capacity, capacity) else {
                 return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
             };
             if request.arg2 & 1 != 0 || writeback && request.arg2 != 0 {
                 return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
             }
-            (bytes, prepare_transfer(runtime, request.arg0, bytes, writeback, physical + request.arg2))
+            (bytes, prepare_transfer(runtime, request.arg0, bytes, writeback, physical + request.arg2, capacity))
         };
         if let Err(error) = prepared.and_then(|()| {
             runtime.commands.begin(|| wait_ready(runtime), || self.issue(runtime))

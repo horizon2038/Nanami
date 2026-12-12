@@ -102,6 +102,27 @@ pub const VFS_REQUEST_READ_CHANNEL_ATTACH_NOTIFY: Word = 0x912f;
 pub const VFS_REQUEST_READ_CHANNEL_SUBMIT: Word = 0x9130;
 /// Channel token and ticket. A pending reply does not consume the request.
 pub const VFS_REQUEST_READ_CHANNEL_COLLECT: Word = 0x9131;
+/// A file owner supplies its bound notification slot. The reply grants a
+/// shared completion page at the returned address.
+pub const VFS_REQUEST_FILE_READ_NOTIFY: Word = 0x9132;
+/// Same request as READ_DELEGATED. The result is a ticket and a ready flag.
+pub const VFS_REQUEST_FILE_READ_SUBMIT: Word = 0x9133;
+/// Consume a completed positioned read. Only the submitting owner may collect.
+pub const VFS_REQUEST_FILE_READ_COLLECT: Word = 0x9134;
+/// The request has committed no read or cursor update. The caller can use READ.
+pub const VFS_RESPONSE_FILE_READ_DECLINED: Word = 0x9133_0001;
+pub const VFS_FILE_READ_NOTIFICATION: Word = 1 << 19;
+pub const VFS_FILE_READ_COMPLETION_BYTES: Word = 4096;
+
+/// The provider stores result words before releasing the matching ticket.
+/// The owner may reuse its output window only after acquiring that ticket.
+#[repr(C)]
+pub struct FileReadCompletion {
+    pub status: core::sync::atomic::AtomicUsize,
+    pub bytes: core::sync::atomic::AtomicUsize,
+    pub ticket: core::sync::atomic::AtomicUsize,
+}
+
 pub const VFS_RESPONSE_READ_CHANNEL_PENDING: Word = 0x9130_0001;
 pub const VFS_READ_CHANNEL_NOTIFICATION: Word = 1 << 16;
 /// Transport window bounds, not a guest file-size or memory-allocation limit.

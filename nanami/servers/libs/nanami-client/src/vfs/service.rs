@@ -16,6 +16,50 @@ use super::constants::{
     VFS_STAT_SIZE_MASK, VFS_STAT_TYPE_SHIFT,
 };
 
+pub fn vfs_file_read_notify(port: CapabilityDescriptor, slot: Word) -> Result<Word, RequestError> {
+    let (status, completion, bytes) = call_port(
+        port, super::VFS_REQUEST_FILE_READ_NOTIFY, slot, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if bytes != super::VFS_FILE_READ_COMPLETION_BYTES
+        || completion == 0
+        || completion % bytes != 0
+        || completion.checked_add(bytes).is_none()
+    {
+        return Err(RequestError::Protocol);
+    }
+    Ok(completion)
+}
+
+pub fn vfs_file_read_submit(
+    port: CapabilityDescriptor, handle: Word, file_offset: Word,
+    size: Word, delegate: Word, output: Word,
+) -> Result<(Word, bool), RequestError> {
+    if delegate == 0 || delegate > VFS_DELEGATE_VALUE_MASK || output > VFS_DELEGATE_VALUE_MASK {
+        return Err(RequestError::InvalidArgument);
+    }
+    let window = (delegate << VFS_DELEGATE_ID_SHIFT) | output;
+    let (status, ticket, ready) = call_port(
+        port, super::VFS_REQUEST_FILE_READ_SUBMIT, handle, file_offset, size, window, 5,
+    )?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if ticket == 0 || ready > 1 { return Err(RequestError::Protocol); }
+    Ok((ticket, ready != 0))
+}
+
+pub fn vfs_file_read_collect(
+    port: CapabilityDescriptor, ticket: Word,
+) -> Result<Option<Word>, RequestError> {
+    let (status, bytes, _) = call_port(
+        port, super::VFS_REQUEST_FILE_READ_COLLECT, ticket, 0, 0, 0, 2,
+    )?;
+    match status {
+        super::VFS_RESPONSE_READ_CHANNEL_PENDING => Ok(None),
+        OS_RESPONSE_OK => Ok(Some(bytes)),
+        other => Err(RequestError::Status(other)),
+    }
+}
+
 pub fn vfs_attach_shared_memory(
     service_port: CapabilityDescriptor,
     size_bytes: Word,

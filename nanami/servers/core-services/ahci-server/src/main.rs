@@ -344,7 +344,7 @@ fn transfer_absolute_to(
     write: bool,
     data_physical: Word,
 ) -> Result<(), RequestError> {
-    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical)?;
+    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical, runtime.dma_data_bytes)?;
     submit(runtime, bytes)
 }
 
@@ -354,8 +354,9 @@ fn prepare_absolute_transfer(
     bytes: usize,
     write: bool,
     data_physical: Word,
+    data_capacity: usize,
 ) -> Result<(), RequestError> {
-    if bytes == 0 || bytes > runtime.dma_data_bytes || bytes % SECTOR_BYTES != 0 {
+    if bytes == 0 || bytes > data_capacity || bytes % SECTOR_BYTES != 0 {
         return Err(RequestError::InvalidArgument);
     }
     let sectors = bytes / SECTOR_BYTES;
@@ -416,7 +417,7 @@ fn transfer(
     write: bool,
     data_physical: Word,
 ) -> Result<(), RequestError> {
-    prepare_transfer(runtime, block_index, bytes, write, data_physical)?;
+    prepare_transfer(runtime, block_index, bytes, write, data_physical, runtime.dma_data_bytes)?;
     submit(runtime, bytes)
 }
 
@@ -426,10 +427,8 @@ fn prepare_transfer(
     bytes: usize,
     write: bool,
     data_physical: Word,
+    data_capacity: usize,
 ) -> Result<(), RequestError> {
-    if bytes == 0 || bytes > runtime.dma_data_bytes || bytes % SECTOR_BYTES != 0 {
-        return Err(RequestError::InvalidArgument);
-    }
     let sectors = bytes / SECTOR_BYTES;
     let partition_lba = block_index
         .checked_mul(BLOCK_BYTES / SECTOR_BYTES)
@@ -445,7 +444,7 @@ fn prepare_transfer(
         .partition_start_sector
         .checked_add(partition_lba)
         .ok_or(RequestError::InvalidArgument)?;
-    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical)
+    prepare_absolute_transfer(runtime, lba, bytes, write, data_physical, data_capacity)
 }
 
 fn status(error: RequestError) -> Word {

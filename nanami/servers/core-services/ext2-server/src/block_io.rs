@@ -162,13 +162,19 @@ pub(super) fn read_blocks_reference(runtime: &mut Ext2Runtime, block: usize, cou
 }
 
 pub(super) fn validate_run(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<(), RequestError> {
+    validate_run_in_window(runtime, block, count, runtime.block_shm_size)
+}
+
+pub(super) fn validate_run_in_window(
+    runtime: &Ext2Runtime, block: usize, count: usize, capacity: usize,
+) -> Result<(), RequestError> {
     if count == 0
         || block
             .checked_add(count)
             .is_none_or(|end| end > runtime.block_count)
         || count
             .checked_mul(runtime.block_size)
-            .is_none_or(|bytes| bytes > runtime.block_shm_size)
+            .is_none_or(|bytes| bytes > capacity)
     {
         return Err(RequestError::InvalidArgument);
     }

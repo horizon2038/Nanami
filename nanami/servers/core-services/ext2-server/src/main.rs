@@ -145,6 +145,7 @@ struct FileHandle {
     // A frozen filesystem must not reclaim an unlinked inode on close.
     close_pending: bool,
     owner_pid: Word,
+    open_generation: Word,
     inode: u32,
     size: u32,
     mode: u16,
@@ -158,6 +159,7 @@ impl FileHandle {
         active: false,
         close_pending: false,
         owner_pid: 0,
+        open_generation: 0,
         inode: 0,
         size: 0,
         mode: 0,
@@ -247,6 +249,7 @@ struct Ext2Runtime {
     delegated_sessions: [DelegatedSession; MAX_DELEGATED_SESSIONS],
     handles: [FileHandle; MAX_HANDLES],
     next_read_grant: Word,
+    next_open_generation: Word,
     block_cache: block_cache::BlockCache,
     writeback: writeback::Writeback,
     frozen_by: Option<Word>,
@@ -305,6 +308,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         delegated_sessions: [DelegatedSession::EMPTY; MAX_DELEGATED_SESSIONS],
         handles: [FileHandle::EMPTY; MAX_HANDLES],
         next_read_grant: 1,
+        next_open_generation: 1,
         block_cache: block_cache::BlockCache::new(
             block_size,
             EXT2_BLOCK_CACHE_BUDGET,
@@ -399,7 +403,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                     );
                 }
                 if let Err(error) = writeback::after_request(&mut runtime) {
-                    pending = (map_request_error_to_status(error), 0, 0);
+                    // The read protocol reply establishes window ownership.
+                    // A separate writeback failure must preserve that reply.
+                    if read_channels::handles(request.code) || async_read::handles(request.code) {
+                        log_request_error("[ext2-server] writeback after read request: ", error);
+                    } else {
+                        pending = (map_request_error_to_status(error), 0, 0);
+                    }
                 }
                 if nanami_runtime::diagnostics::ENABLED {
                     trace_reply = Some((
@@ -469,6 +479,9 @@ fn handle_sync_range(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
 }
 
 fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
+    if let Some(reply) = async_read::file_request(runtime, request) {
+        return reply;
+    }
     if read_channels::handles(request.code) {
         return read_channels::handle(request, runtime);
     }
@@ -1846,10 +1859,14 @@ fn alloc_handle(
     let mut i = 1usize;
     while i < runtime.handles.len() {
         if !runtime.handles[i].active && !runtime.handles[i].close_pending {
+            let open_generation = runtime.next_open_generation;
+            // Exhausted generations disable the optional owned async reads.
+            runtime.next_open_generation = open_generation.checked_add(1).filter(|_| open_generation != 0).unwrap_or(0);
             runtime.handles[i] = FileHandle {
                 active: true,
                 close_pending: false,
                 owner_pid,
+                open_generation,
                 inode: inode_no,
                 size: inode.size,
                 mode: inode.mode,

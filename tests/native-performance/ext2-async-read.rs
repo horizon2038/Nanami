@@ -7,6 +7,7 @@ extern crate self as nanami_runtime;
 use std::cell::RefCell;
 pub use std::println;
 type Word = usize;
+use nanami_uapi::ipc::ServiceRequest;
 use nanami_uapi::os::{
     OS_RESPONSE_FATAL, OS_RESPONSE_ILLEGAL_OPERATION, OS_RESPONSE_INVALID_ARGUMENT,
     OS_RESPONSE_INVALID_DESCRIPTOR, OS_RESPONSE_OK, OS_RESPONSE_PERMISSION_DENIED,
@@ -18,6 +19,9 @@ const CONTROLLER: Word = 11;
 const CHANNEL: Word = 101;
 const GRANT: Word = 201;
 const BLOCK: usize = 4096;
+const POSIX: Word = 12;
+const EXT2_S_IFMT: u16 = 0xf000;
+const EXT2_S_IFREG: u16 = 0x8000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
@@ -30,7 +34,17 @@ pub enum RequestError {
 
 #[derive(Clone, Copy)]
 struct FileHandle {
+    active: bool,
+    owner_pid: Word,
+    mode: u16,
+    open_generation: Word,
     version: Word,
+}
+
+#[derive(Clone, Copy)]
+struct ClientSession {
+    shm_local: Word,
+    shm_size: usize,
 }
 
 struct Ext2Runtime {
@@ -43,6 +57,12 @@ struct Ext2Runtime {
     handles: [FileHandle; 1],
     block_cache: block_cache::BlockCache,
     valid_grant: bool,
+    file_window: ClientSession,
+    inode_bytes: usize,
+}
+
+fn find_session(_: &Ext2Runtime, pid: Word) -> Option<usize> {
+    (pid == POSIX).then_some(0)
 }
 
 #[path = "../../nanami/servers/core-services/ext2-server/src/async_read.rs"]
@@ -57,6 +77,7 @@ pub mod vfs {
 #[derive(Default)]
 struct Device {
     window: Word,
+    completion: Word,
     pending: Option<Word>,
     tickets: Word,
     notifications: usize,
@@ -199,6 +220,18 @@ mod file_io {
     pub fn versioned_file_identity(_: &mut Ext2Runtime, handle: FileHandle) -> Word {
         handle.version << 32 | 7
     }
+
+    pub fn delegated_buffer(
+        request: ServiceRequest,
+        runtime: &Ext2Runtime,
+    ) -> Option<(ClientSession, usize)> {
+        (request.identifier == POSIX && request.arg3 >> vfs::VFS_DELEGATE_ID_SHIFT == 1).then_some(
+            (
+                runtime.file_window,
+                request.arg3 & vfs::VFS_DELEGATE_VALUE_MASK,
+            ),
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -210,11 +243,13 @@ mod inode_read {
     use super::*;
 
     pub fn read_inode_cached(
-        _: &mut Ext2Runtime,
+        runtime: &mut Ext2Runtime,
         inode: u32,
     ) -> Result<Result<Inode, usize>, RequestError> {
         assert_eq!(inode, 7);
-        Ok(Ok(Inode { size: BLOCK }))
+        Ok(Ok(Inode {
+            size: runtime.inode_bytes,
+        }))
     }
 }
 
@@ -223,12 +258,13 @@ mod data_run {
 
     pub fn plan_read_data_run(
         _: &mut Ext2Runtime,
-        _: &Inode,
+        inode: &Inode,
         logical: usize,
         count: usize,
     ) -> Result<Result<(u32, usize), usize>, RequestError> {
-        assert_eq!((logical, count), (0, 1));
-        Ok(Ok((40, 1)))
+        assert!(logical < inode.size.div_ceil(BLOCK) && count > 0);
+        let first = if inode.size > BLOCK { 39 } else { 40 };
+        Ok(Ok((first + logical as u32, 1)))
     }
 }
 
@@ -241,6 +277,11 @@ fn map_request_error_to_status(error: RequestError) -> Word {
 
 fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<(), RequestError> {
     Ok(())
+}
+
+fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
+    assert_eq!((pid, bytes), (POSIX, vfs::VFS_FILE_READ_COMPLETION_BYTES));
+    DEVICE.with_borrow(|device| Ok((device.completion, device.completion)))
 }
 
 fn request_process_alive(_: Word) -> Result<bool, RequestError> {
@@ -260,8 +301,14 @@ fn flush_blocks(_: &mut Ext2Runtime) -> Result<(), RequestError> {
     panic!("background test must not fall back to synchronous writeback")
 }
 
-fn validate_run(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<(), RequestError> {
+fn validate_run_in_window(
+    runtime: &Ext2Runtime,
+    block: usize,
+    count: usize,
+    capacity: usize,
+) -> Result<(), RequestError> {
     assert!(count > 0 && block + count <= runtime.block_count);
+    assert!(count * runtime.block_size <= capacity);
     Ok(())
 }
 
@@ -269,14 +316,26 @@ struct Fixture {
     runtime: Ext2Runtime,
     _dma: Box<[u8]>,
     output: Box<[u8]>,
+    file_output: Box<[u8]>,
+    completion: Box<CompletionPage>,
 }
+
+#[repr(align(4096))]
+struct CompletionPage(vfs::FileReadCompletion);
 
 impl Fixture {
     fn new() -> Self {
         let mut dma = vec![0; BLOCK].into_boxed_slice();
+        let mut file_output = vec![0xa5; 2 * BLOCK].into_boxed_slice();
+        let completion = Box::new(CompletionPage(vfs::FileReadCompletion {
+            ticket: 0.into(),
+            status: 0.into(),
+            bytes: 0.into(),
+        }));
         DEVICE.with_borrow_mut(|device| {
             *device = Device {
                 window: dma.as_mut_ptr() as Word,
+                completion: (&completion.0 as *const vfs::FileReadCompletion) as Word,
                 ..Device::default()
             };
         });
@@ -287,20 +346,38 @@ impl Fixture {
             block_size: BLOCK,
             block_count: 256,
             device_blocks_per_block: 1,
-            handles: [FileHandle { version: 1 }],
+            handles: [FileHandle {
+                active: true,
+                owner_pid: POSIX,
+                mode: EXT2_S_IFREG,
+                open_generation: 1,
+                version: 1,
+            }],
             block_cache: block_cache::BlockCache::new(BLOCK, BLOCK * 4, BLOCK),
             valid_grant: true,
+            file_window: ClientSession {
+                shm_local: file_output.as_mut_ptr() as Word,
+                shm_size: file_output.len(),
+            },
+            inode_bytes: BLOCK,
         };
         async_read::configure(&mut runtime);
         assert_eq!(
             async_read::attach(&mut runtime, WORKER, 25).0,
             OS_RESPONSE_OK
         );
-        Self {
+        let mut fixture = Self {
             runtime,
             _dma: dma,
             output: vec![0xa5; BLOCK].into_boxed_slice(),
-        }
+            file_output,
+            completion,
+        };
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_NOTIFY, 26, 0, 0).0,
+            OS_RESPONSE_OK
+        );
+        fixture
     }
 
     fn submit(&mut self, channel: Word) -> (Word, Word, Word) {
@@ -314,6 +391,25 @@ impl Fixture {
         };
         let file = self.runtime.handles[0];
         async_read::submit(&mut self.runtime, WORKER, input, file)
+    }
+
+    fn file(&mut self, code: Word, first: Word, offset: Word, bytes: Word) -> (Word, Word, Word) {
+        async_read::file_request(
+            &mut self.runtime,
+            ServiceRequest {
+                identifier: POSIX,
+                code,
+                arg0: first,
+                arg1: offset,
+                arg2: bytes,
+                arg3: if code == vfs::VFS_REQUEST_FILE_READ_SUBMIT {
+                    1 << vfs::VFS_DELEGATE_ID_SHIFT
+                } else {
+                    0
+                },
+            },
+        )
+        .unwrap()
     }
 }
 
@@ -434,4 +530,139 @@ fn synchronous_fences_keep_unpersisted_background_bytes_and_propagate_failure() 
     assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
     assert_eq!(fixture.submit(CHANNEL).0, OS_RESPONSE_FATAL);
     DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.barriers), (2, 0)));
+}
+
+#[test]
+fn a_queued_file_read_resumes_after_a_synchronous_background_fence() {
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure(&mut fixture.runtime);
+    stage_overwrite(&mut fixture, 0x66);
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK),
+        (OS_RESPONSE_OK, 1, 0)
+    );
+    DEVICE.with_borrow(|device| assert_eq!(device.tickets, 1));
+    assert!(fixture.file_output.iter().all(|&byte| byte == 0xa5));
+
+    async_read::settle_background(&mut fixture.runtime).unwrap();
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.pending), (1, None)));
+    async_read::completed(&mut fixture.runtime);
+    DEVICE.with_borrow_mut(|device| {
+        assert_eq!((device.tickets, device.pending), (2, Some(2)));
+        device.ready = true;
+    });
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0),
+        (OS_RESPONSE_OK, BLOCK, 0)
+    );
+    assert_eq!(&fixture.file_output[..BLOCK], &[0x5a; BLOCK]);
+}
+
+#[test]
+fn ordinary_read_shares_device_with_source_and_returns_short_eof() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK - 17, 32),
+        (OS_RESPONSE_OK, 2, 0)
+    );
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let completion = &fixture.completion.0;
+    assert_eq!(completion.ticket.load(Acquire), 2);
+    assert_eq!(completion.status.load(Relaxed), OS_RESPONSE_OK);
+    assert_eq!(completion.bytes.load(Relaxed), 17);
+    assert_eq!(&fixture.file_output[..17], &[0x5a; 17]);
+    assert_eq!(fixture.file_output[17], 0xa5);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK, 32),
+        (OS_RESPONSE_OK, 3, 1)
+    );
+    assert_eq!(fixture.completion.0.ticket.load(Acquire), 3);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 3, 0, 0),
+        (OS_RESPONSE_OK, 0, 0)
+    );
+    DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.notifications), (1, 2)));
+}
+
+#[test]
+fn ordinary_read_does_not_write_after_handle_reuse() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK),
+        (OS_RESPONSE_OK, 1, 0)
+    );
+    fixture.runtime.handles[0].open_generation += 1;
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0).0,
+        OS_RESPONSE_INVALID_DESCRIPTOR
+    );
+    assert!(fixture.file_output.iter().all(|&byte| byte == 0xa5));
+}
+
+#[test]
+fn a_concurrent_cache_write_invalidates_an_older_dma_snapshot() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK),
+        (OS_RESPONSE_OK, 1, 0)
+    );
+    // This write dirties an unrelated cache block while the device is reading.
+    // Revalidate the snapshot before allowing its bytes back into the cache.
+    fixture
+        .runtime
+        .block_cache
+        .store(29, &[0x33; BLOCK], Some(block_cache::BlockKind::Metadata));
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    DEVICE.with_borrow_mut(|device| device.ready = false);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0).0,
+        vfs::VFS_RESPONSE_READ_CHANNEL_PENDING
+    );
+    assert!(fixture.file_output.iter().all(|&byte| byte == 0xa5));
+    DEVICE.with_borrow(|device| assert_eq!(device.tickets, 2));
+    // The device finished the retry but its doorbell was lost. A watchdog
+    // query can still consume the matching completion without resubmitting.
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0),
+        (OS_RESPONSE_OK, BLOCK, 0)
+    );
+    DEVICE.with_borrow(|device| assert_eq!(device.tickets, 2));
+    assert_eq!(&fixture.file_output[..BLOCK], &[0x5a; BLOCK]);
+}
+
+#[test]
+fn ordinary_read_keeps_copied_prefix_after_device_error() {
+    let mut fixture = Fixture::new();
+    fixture.runtime.inode_bytes = 2 * BLOCK;
+    fixture
+        .runtime
+        .block_cache
+        .store_read_misses(39, &[0x37; BLOCK]);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, 2 * BLOCK),
+        (OS_RESPONSE_OK, 1, 0)
+    );
+    DEVICE.with_borrow_mut(|device| device.failed = true);
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0),
+        (OS_RESPONSE_OK, BLOCK, 0)
+    );
+    assert!(fixture.file_output[..BLOCK]
+        .iter()
+        .all(|&byte| byte == 0x37));
+    assert!(fixture.file_output[BLOCK..]
+        .iter()
+        .all(|&byte| byte == 0xa5));
 }

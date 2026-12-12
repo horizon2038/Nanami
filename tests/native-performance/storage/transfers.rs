@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn separate_read_window_validates_against_its_own_capacity() {
+    let runtime = runtime(Vec::new());
+    let bytes = 2 * runtime.block_shm_size;
+    let blocks = bytes / runtime.block_size;
+    assert!(validate_run(&runtime, 0, blocks).is_err());
+    assert!(validate_run_in_window(&runtime, 0, blocks, bytes).is_ok());
+    assert!(validate_run_in_window(&runtime, 0, blocks, bytes - 1).is_err());
+    assert!(validate_run_in_window(&runtime, runtime.block_count - 1, blocks, bytes).is_err());
+}
+
+#[test]
 fn filesystem_blocks_are_translated_for_both_device_reads_and_ordered_writeback() {
     let mut runtime = runtime(Vec::new());
     runtime.block_size = 4096;

@@ -436,6 +436,26 @@ fn large_directory_reads_compact_forward_without_clobbering_unread_records() {
 }
 
 #[test]
+fn short_directory_batches_avoid_rewinding_records_that_cannot_fit() {
+    let names = ["f0000", "f0001", "f0002", "f0003", "f0004", "f0005"];
+    let mut runtime = fixture(true, names.to_vec());
+    runtime.file.kind = LinuxFileKind::Posix;
+    for (index, pair) in names.chunks_exact(2).enumerate() {
+        let entries = read(&mut runtime, index % 2, 64);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, pair[0]);
+        assert_eq!(entries[1].0, pair[1]);
+        assert_eq!(entries[1].2, (index + 1) * 2);
+    }
+    assert!(read(&mut runtime, 1, 0).is_empty());
+    BACKEND.with(|backend| {
+        let backend = backend.borrow();
+        assert_eq!(backend.reads, 4);
+        assert_eq!(backend.seeks, 0);
+    });
+}
+
+#[test]
 fn maximum_length_directory_names_and_short_buffers_preserve_every_cookie() {
     let names: Vec<_> = (0..240)
         .map(|index| format!("{index:03}{}", "x".repeat(252)))

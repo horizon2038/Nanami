@@ -9,6 +9,7 @@ use nanami_runtime::RequestError;
 
 const MAX_RECORD_BYTES: Word =
     (LINUX_DIRENT64_NAME_OFFSET + vfs::VFS_DIRECTORY_ENTRY_NAME_BYTES).next_multiple_of(8);
+const MIN_RECORD_BYTES: Word = (LINUX_DIRENT64_NAME_OFFSET + 2).next_multiple_of(8);
 const SMALL_BUFFER_BATCH_ENTRIES: Word = 16;
 // Forward compaction must never overwrite the current or unread VFS record.
 const _: () = assert!(ALTER_IO_OFFSET >= MAX_RECORD_BYTES);
@@ -123,11 +124,15 @@ fn read_backing_inner(
 ) -> Result<Option<Word>, i32> {
     let source_offset = ALTER_IO_OFFSET as Word;
     let capacity = count.min(runtime.posix_shm_size);
-    // Retain the small-buffer batch, but let large requests carry more entries.
-    // Every worst-case record in the enlarged batch fits the output buffer.
-    let max_records = (runtime.posix_shm_size.saturating_sub(source_offset)
+    // Reserve worst-case space for larger batches.
+    let mut max_records = (runtime.posix_shm_size.saturating_sub(source_offset)
         / vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES)
         .min((capacity / MAX_RECORD_BYTES).max(SMALL_BUFFER_BATCH_ENTRIES));
+    if capacity < SMALL_BUFFER_BATCH_ENTRIES * MIN_RECORD_BYTES && mounts.is_empty() {
+        // Every backing entry uses guest space in this stream. Request at
+        // least one entry to distinguish EOF from a short buffer.
+        max_records = max_records.min((capacity / MIN_RECORD_BYTES).max(1));
+    }
     if max_records == 0 {
         return Err(EIO);
     }

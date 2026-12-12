@@ -697,8 +697,11 @@ impl Job {
             .bytes
             .min((inode.size as usize).saturating_sub(self.range.offset));
         let block_bytes = runtime.block_size;
-        let stream = matches!(self.authority, Authority::File { .. })
-            && end > runtime.block_cache.capacity_bytes();
+        // Large source reads build a separate snapshot in the caller. Keep
+        // the inode and indirect-block cache useful while streaming data.
+        let stream = end > runtime.block_cache.capacity_bytes()
+            && (matches!(self.authority, Authority::File { .. })
+                || option_env!("NANAMI_EXT2_STREAM_SOURCE_READ") == Some("1"));
         while self.copied < end {
             let offset = self.range.offset + self.copied;
             let in_block = offset % block_bytes;

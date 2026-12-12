@@ -1,5 +1,6 @@
 //! Checked sparse/extent mapping release with a single ownership snapshot.
 use super::*;
+use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 impl Alpha {
     pub(super) fn handle_mapping_release_request(
@@ -111,7 +112,23 @@ impl Alpha {
         } else {
             allocations.as_slice()
         };
-        if !spans.is_empty() {
+        // A complete contiguous run of pool aliases has no child Frame caps
+        // to retain. With a separate reference to every distinct RAM page,
+        // retiring this run cannot free its backing or require a RAM release.
+        let recycle_slots = allow_holes
+            && exact_allocation.is_none()
+            && spans.len() == page_count
+            && spans.windows(2).all(|pair| {
+                pair[0].base_va.checked_add(PAGE_SIZE) == Some(pair[1].base_va)
+                    && pair[0].base_page.checked_add(1) == Some(pair[1].base_page)
+                    && pair[0].start_slot.checked_add(1) == Some(pair[1].start_slot)
+            })
+            && spans.iter().all(|allocation| {
+                allocation.page_count == 1
+                    && !allocation.owns_frame_cap
+                    && self.processes.physical_reference_count(*allocation) > 1
+            });
+        if !spans.is_empty() && !recycle_slots {
             // UNMAPs below cannot dispatch another process event or consume
             // this owner-index capacity. Commit must not allocate after them.
             self.processes.prepare_physical_deferral(target_pid)?;
@@ -124,7 +141,18 @@ impl Alpha {
         } else {
             self.processes.vm_space_mut(target_pid)
         };
-        for allocation in spans {
+        let mut remaining = spans.iter();
+        while let Some(allocation) = remaining.next() {
+            // A provably absent, aligned word of file aliases needs no
+            // individual PTE operations. Its ownership stays live until the
+            // entire request has completed the same UNMAP fence.
+            if recycle_slots && allocation.base_va & (FRAME_WORD_BYTES - 1) == 0
+                && end_va - allocation.base_va >= FRAME_WORD_BYTES
+                && vm.as_mut().is_some_and(|vm| vm.try_forget_absent_frame_word(allocation.base_va))
+            {
+                let _ = remaining.nth(FRAME_WORD_PAGES - 2);
+                continue;
+            }
             for page in 0..allocation.page_count {
                 let va = allocation.base_va + page * PAGE_SIZE;
                 let slot = allocation.start_slot + page;
@@ -157,7 +185,19 @@ impl Alpha {
             }
         }
 
-        if exact_allocation.is_some() {
+        if recycle_slots {
+            // The synchronous UNMAPs and copy-window invalidation have all
+            // acknowledged. Drop the references before recycling their slots.
+            let retained = |_: _, last: bool| {
+                if last { Err(CapabilityError::Fatal) } else { Ok(()) }
+            };
+            if !self.processes.try_retire_physical_pages(target_pid, base_va, end_va, spans, retained)? {
+                for page in spans.iter().rev() {
+                    self.processes.retire_active_physical_allocation(target_pid, page.base_va, 1, retained)?;
+                }
+            }
+            self.processes.recycle_private_frame_slots(target_pid, spans[0].start_slot, page_count);
+        } else if exact_allocation.is_some() {
             self.processes
                 .defer_active_physical_allocation(target_pid, base_va, page_count)?;
         } else if !self.processes.try_defer_physical_pages(target_pid, base_va, end_va, &allocations) {

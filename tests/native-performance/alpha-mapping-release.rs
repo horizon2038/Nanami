@@ -534,9 +534,11 @@ fn snapshot_batch_release_keeps_unmapped_tail_owned_until_prefix_unmap_ack() {
             a.release(base, pages * PAGE_SIZE, true).unwrap();
         }
         assert!(a.processes.physical_pages_in_range(1, base, base + pages * PAGE_SIZE).is_empty());
-        let deferred: Vec<_> = a.processes.deferred_physical_allocations_for_pid(1).collect();
-        assert_eq!(deferred.len(), pages);
-        assert!(deferred.iter().all(|allocation| !allocation.owns_frame_cap));
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(1).count(), 0);
+        for page in 0..pages {
+            let allocation = a.processes.find_active_physical_allocation_reference(2, 0x2000000 + page * PAGE_SIZE, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(allocation), 1);
+        }
         CALLS.with_borrow(|c| assert!(c.unmaps.iter().all(|&(_, _, va)| va < base + 5 * PAGE_SIZE)));
     }
 }

@@ -1651,29 +1651,28 @@ impl ProcessManager {
             .checked_add(bytes)
             .ok_or(CapabilityError::InvalidArgument)?;
 
-        if let Some(entry) = self.entry_mut_by_pid(pid) {
-            if entry.next_frame_slot + page_count > max_frame_slots {
-                return Err(CapabilityError::InvalidArgument);
-            }
-            let covers_cursor = base_va <= entry.user_heap_next_va && entry.user_heap_next_va < end_va;
-            if covers_cursor && end_va > entry.user_heap_limit_va {
-                return Err(CapabilityError::InvalidArgument);
-            }
-            let start_slot = entry.next_frame_slot;
-            entry.next_frame_slot += page_count;
-            // A fixed allocation covering the automatic cursor consumes that
-            // range too. Never hand the next automatic allocation a VA inside
-            // the newly reserved brk/private mapping. Disjoint fixed ranges
-            // leave the cursor unchanged.
-            if covers_cursor {
-                entry.user_heap_next_va = end_va;
-            }
-            let result = (entry.root_node, entry.address_space, start_slot);
-            self.exclude_shared_virtual_range(pid, base_va, page_count);
-            return Ok(result);
+        let entry = self.entry_mut_by_pid(pid).ok_or(CapabilityError::InvalidArgument)?;
+        let covers_cursor = base_va <= entry.user_heap_next_va && entry.user_heap_next_va < end_va;
+        if covers_cursor && end_va > entry.user_heap_limit_va {
+            return Err(CapabilityError::InvalidArgument);
         }
-
-        Err(CapabilityError::InvalidArgument)
+        let (root, address_space) = (entry.root_node, entry.address_space);
+        let start_slot = if let Some(next_slot) = entry.next_frame_slot.checked_add(page_count)
+            .filter(|&end| end <= max_frame_slots)
+        {
+            let start_slot = entry.next_frame_slot;
+            entry.next_frame_slot = next_slot;
+            start_slot
+        } else {
+            self.reserve_private_replacement_slots(pid, page_count, max_frame_slots)?.2
+        };
+        // A fixed allocation covering the automatic cursor consumes that
+        // range too. Disjoint fixed ranges leave the cursor unchanged.
+        if covers_cursor {
+            self.entry_mut_by_pid(pid).unwrap().user_heap_next_va = end_va;
+        }
+        self.exclude_shared_virtual_range(pid, base_va, page_count);
+        Ok((root, address_space, start_slot))
     }
 
     /// Exec's image slots were reserved before population. Reuse only slots

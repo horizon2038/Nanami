@@ -152,7 +152,9 @@ impl ProcessManager {
             .memory_entry(pid)
             .ok_or(CapabilityError::InvalidArgument)?;
         if let Some(space) = self.shared_memory.get_mut(&pid) {
-            if let Some(slot) = space.slots.find(pages) {
+            if let Some(slot) = space.slots.find(pages)
+                .filter(|&slot| slot.checked_add(pages).is_some_and(|end| end <= max_frame_slots))
+            {
                 space.slots.take(slot, pages);
                 return Ok((entry.root_node, entry.address_space, slot));
             }

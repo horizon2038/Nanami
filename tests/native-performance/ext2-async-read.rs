@@ -387,7 +387,7 @@ impl Fixture {
             grant: GRANT,
             output: self.output.as_mut_ptr() as Word,
             offset: 0,
-            bytes: BLOCK,
+            bytes: self.output.len(),
         };
         let file = self.runtime.handles[0];
         async_read::submit(&mut self.runtime, WORKER, input, file)
@@ -411,6 +411,30 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn streaming_source_uses_cached_bytes_without_admitting_large_read_misses() {
+    let mut fixture = Fixture::new();
+    fixture.runtime.inode_bytes = 2 * BLOCK;
+    fixture.runtime.block_cache = block_cache::BlockCache::new(BLOCK, BLOCK, BLOCK);
+    fixture.runtime.block_cache.store_read_misses(39, &[0x27; BLOCK]);
+    fixture.output = vec![0xa5; 2 * BLOCK].into_boxed_slice();
+
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1),
+        (OS_RESPONSE_OK, 2 * BLOCK, 1 << 32 | 7)
+    );
+    assert!(fixture.output[..BLOCK].iter().all(|&byte| byte == 0x27));
+    assert!(fixture.output[BLOCK..].iter().all(|&byte| byte == 0x5a));
+
+    let stream = option_env!("NANAMI_EXT2_STREAM_SOURCE_READ") == Some("1");
+    let mut byte = [0];
+    assert_eq!(fixture.runtime.block_cache.load_range(39, 0, &mut byte), stream);
+    assert_eq!(fixture.runtime.block_cache.load_range(40, 0, &mut byte), !stream);
 }
 
 #[test]

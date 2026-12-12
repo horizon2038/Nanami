@@ -990,6 +990,60 @@ fn private_snapshot_from_unmapped_source_survives_source_retirement_in_both_orde
 }
 
 #[test]
+fn private_snapshot_reuses_slots_only_after_the_unmap_completes() {
+    const PAGES: usize = 128;
+    const DESTINATION: usize = 0x500000;
+    const BYTES: usize = PAGES * PAGE_SIZE;
+    let mut a = alpha();
+    let (input, _) = a.handle_shared_memory_request(owned_request(BYTES, 0, 0)).unwrap();
+    let (source, _) = a.handle_memory_source_request(owned_request(BYTES, input, BYTES)).unwrap();
+    let target = a.processes.find_entry_by_pid(2).unwrap();
+    let first = PROCESS_FRAME_TOTAL_PAGES - PAGES;
+    a.processes.install_process(2, 1, target.root_slot, target.root_node, target.pcb,
+        target.address_space, target.os_port, target.os_port_identifier, target.affinity,
+        first, target.user_heap_next_va, target.user_heap_limit_va).unwrap();
+    a.processes.seal_capabilities(2).unwrap();
+    let request = OsRequestEvent {
+        identifier: 1,
+        arg0: DESTINATION,
+        arg1: BYTES,
+        arg2: 2,
+        arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+    };
+
+    a.map_process_private_snapshot(1, 2, source, DESTINATION, BYTES, 1).unwrap();
+    machine(|m| m.fail_unmap_at = Some(m.unmap_calls + 2));
+    assert!(a.handle_mapping_release_request(request).is_err());
+    for allocation in a.processes.physical_pages_in_range(2, DESTINATION, DESTINATION + BYTES) {
+        assert_eq!(a.processes.physical_reference_count(allocation), 2);
+    }
+    assert!(a.map_process_private_snapshot(1, 2, source, DESTINATION + BYTES, BYTES, 1).is_err());
+
+    machine(|m| m.fail_unmap_at = None);
+    a.handle_mapping_release_request(request).unwrap();
+    for _ in 0..16 {
+        assert!(a.processes.physical_pages_in_range(2, DESTINATION, DESTINATION + BYTES).is_empty());
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 0);
+        a.map_private_snapshot_with_prefix(1, 2, source, DESTINATION, BYTES, 1, None, Some(PAGE_SIZE)).unwrap();
+        let pages = a.processes.physical_pages_in_range(2, DESTINATION, DESTINATION + BYTES);
+        assert_eq!(pages.len(), PAGES);
+        for (offset, page) in pages.into_iter().enumerate() {
+            assert_eq!(page.start_slot, first + offset);
+            assert_eq!(a.processes.physical_reference_count(page), 2);
+        }
+        let unmaps = machine(|m| m.unmap_calls);
+        a.handle_mapping_release_request(request).unwrap();
+        assert_eq!(machine(|m| m.unmap_calls), unmaps + 1);
+        assert!(a.processes.vm_space_mut(2).unwrap().backed_pages(DESTINATION, DESTINATION + BYTES).is_empty());
+    }
+    assert_eq!(a.processes.memory_entry(2).unwrap().next_frame_slot, PROCESS_FRAME_TOTAL_PAGES);
+    assert_eq!(machine(|m| m.freed), 0);
+    release(&mut a, 1, source, PAGES).unwrap();
+    release(&mut a, 1, input, PAGES).unwrap();
+    assert_empty();
+}
+
+#[test]
 fn readonly_owned_snapshot_is_initialized_before_mapping_and_reclaims_normally() {
     let mut a=alpha();let(source,_)=a.handle_shared_memory_request(owned_request(2*PAGE_SIZE,0,0)).unwrap();
     let zero_calls=machine(|m|m.zero_calls);

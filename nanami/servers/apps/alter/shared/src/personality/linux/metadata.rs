@@ -102,12 +102,7 @@ pub(super) fn sys_statx(
     if raw_len == 0 && (flags & LINUX_AT_EMPTY_PATH) != 0 {
         let file = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
         let stat = match file.kind {
-            _ if file.is_root_directory() => posix::posix_fstat_flags(
-                runtime.posix_port,
-                file.posix_fd,
-                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
-            )
-            .map_err(map_request_error)?,
+            _ if file.is_root_directory() => posix_fd_stat(runtime, file)?,
             LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
             LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::stat(
                 runtime,
@@ -117,12 +112,7 @@ pub(super) fn sys_statx(
             LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
                 (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
             }
-            LinuxFileKind::Posix => posix::posix_fstat_flags(
-                runtime.posix_port,
-                file.posix_fd,
-                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
-            )
-            .map_err(map_request_error)?,
+            LinuxFileKind::Posix => posix_fd_stat(runtime, file)?,
             LinuxFileKind::MemoryFile => (
                 file.resource,
                 super::memfd::size(runtime, file)?,
@@ -291,17 +281,19 @@ pub(super) fn sys_fstat(
     if !file.has_posix_backend() {
         return Err(EBADF);
     }
-    let stat = runtime
-        .with_file_reader(file, |runtime| {
-            runtime.file_reader.fstat(
-                runtime.posix_port,
-                file.posix_fd,
-                posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
-            )
-        })
-        .map_err(map_request_error)?;
+    let stat = posix_fd_stat(runtime, file)?;
     write_linux_stat(runtime, pid, stat_ptr, stat)?;
     Ok(0)
+}
+
+fn posix_fd_stat(runtime: &mut Runtime, file: LinuxFile) -> Result<(Word, Word, Word, Word, Word), i32> {
+    runtime.with_file_reader(file, |runtime| {
+        runtime.file_reader.fstat(
+            runtime.posix_port,
+            file.posix_fd,
+            posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
+        )
+    }).map_err(map_request_error)
 }
 
 pub(super) fn virtual_node_stat(

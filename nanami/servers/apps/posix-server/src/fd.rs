@@ -245,7 +245,7 @@ fn lowest_free_fd(session: &Session) -> Option<usize> {
     None
 }
 
-fn release_open_file(runtime: &mut Runtime, open_index: usize) {
+pub(super) fn release_open_file(runtime: &mut Runtime, open_index: usize) {
     if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
         return;
     }

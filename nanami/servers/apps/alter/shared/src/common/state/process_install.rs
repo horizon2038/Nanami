@@ -153,6 +153,8 @@ impl Runtime {
                     device_read_context: LinuxSyscallContext::EMPTY,
                     sleep_waiting: false,
                     mmap_waiting: false,
+                    #[cfg(target_os = "none")]
+                    file_io_waiting: false,
                     sleep_deadline: 0,
                     sleep_context: LinuxSyscallContext::EMPTY,
                     readiness_wait: None,

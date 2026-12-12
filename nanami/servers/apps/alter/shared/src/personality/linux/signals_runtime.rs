@@ -252,6 +252,8 @@ fn restartable(context: LinuxSyscallContext) -> bool {
     matches!(
         context.number,
         SYS_READ
+            | SYS_PREAD64
+            | SYS_PWRITE64
             | SYS_FLOCK
             | SYS_READV
             | SYS_WRITE
@@ -471,6 +473,10 @@ pub fn pump(runtime: &mut Runtime, excluded: Word) {
         let kill = pending_mask & signals::bit(signals::SIGKILL) != 0;
         if kill {
             terminate(runtime, pid, 9);
+            continue;
+        }
+        #[cfg(target_os = "none")]
+        if runtime.managed[index].file_io_waiting {
             continue;
         }
         // A created OCI process must not start merely because it has a signal.

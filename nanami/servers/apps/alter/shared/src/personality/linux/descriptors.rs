@@ -462,7 +462,13 @@ pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Resu
     if let Some(file) = runtime.linux_file(pid, fd) {
         if file.has_posix_backend() {
             // Retain ownership if backend close fails, allowing a later retry.
-            posix::posix_close(runtime.posix_port, file.posix_fd).map_err(map_request_error)?;
+            #[cfg(target_os = "none")]
+            let postponed = runtime.queued_file_io.delay_close(file.posix_fd);
+            #[cfg(not(target_os = "none"))]
+            let postponed = false;
+            if !postponed {
+                posix::posix_close(runtime.posix_port, file.posix_fd).map_err(map_request_error)?;
+            }
         }
         // Socket last-reference checks must not count the FD being closed.
         runtime.clear_linux_file(pid, fd);
@@ -477,6 +483,10 @@ pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Resu
 // Also used for descriptions held in ancillary queues, without an FD slot.
 pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
     if file.has_posix_backend() {
+        #[cfg(target_os = "none")]
+        if runtime.queued_file_io.delay_close(file.posix_fd) {
+            return;
+        }
         let _ = posix::posix_close(runtime.posix_port, file.posix_fd);
         return;
     }

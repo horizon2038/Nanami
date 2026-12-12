@@ -32,6 +32,10 @@ impl Runtime {
                 if self.clear_readiness_wait_at(i).is_some_and(|resource| resource != 0) {
                     self.readiness_changes |= readiness::READY_UNIX_COLLECT;
                 }
+                #[cfg(target_os = "none")]
+                if self.managed[i].file_io_waiting {
+                    crate::personality::linux::queued_io::cancel_waiting(self, pid);
+                }
                 self.release_signals(i);
                 let process = self.managed[i];
                 if !self
@@ -242,6 +246,10 @@ impl Runtime {
         if let Some(process) = self.managed_process_mut(pid) {
             process.exited = true;
             process.exit_status = status;
+        }
+        #[cfg(target_os = "none")]
+        if self.managed_process(pid).is_some_and(|process| process.file_io_waiting) {
+            crate::personality::linux::queued_io::cancel_waiting(self, pid);
         }
     }
 

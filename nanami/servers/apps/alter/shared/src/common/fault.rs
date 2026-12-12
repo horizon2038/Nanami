@@ -215,6 +215,10 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             deliver_reply(runtime, pid, &mut registers)
         }
         EmulationAction::Park => {
+            #[cfg(target_os = "none")]
+            if runtime.managed_process(pid).is_some_and(|task| task.file_io_waiting) {
+                return FaultAction::Park;
+            }
             if process.personality == crate::state::OsPersonality::Linux && runtime.signals_pending
             {
                 return signal_return(

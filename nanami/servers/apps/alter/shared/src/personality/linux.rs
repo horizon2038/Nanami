@@ -359,6 +359,9 @@ mod priority;
 mod drm_surface;
 #[path = "linux/deferred_mmap.rs"]
 pub mod deferred_mmap;
+#[cfg(target_os = "none")]
+#[path = "linux/queued_io.rs"]
+pub mod queued_io;
 
 #[derive(Clone, Copy)]
 pub enum EmulationAction {
@@ -378,6 +381,12 @@ pub fn dispatch_syscall(
     #[cfg(feature = "wait-shape")]
     runtime.wait_shape.syscall(native_pid, context.number);
     if let Some(action) = unix::dispatch(runtime, native_pid, context) {
+        record_action_result(runtime, native_pid, context.number, action);
+        trace_syscall_action(runtime, native_pid, context, action);
+        return action;
+    }
+    #[cfg(target_os = "none")]
+    if let Some(action) = queued_io::start(runtime, native_pid, context) {
         record_action_result(runtime, native_pid, context.number, action);
         trace_syscall_action(runtime, native_pid, context, action);
         return action;

@@ -42,6 +42,7 @@ impl AccessProof {
 struct Storage {
     addresses: AddressIndex,
     generation: Cell<Word>,
+    layout_generation: Word,
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
     reservation_cursor: Cell<Word>,
@@ -58,6 +59,14 @@ struct Storage {
     access_proofs: [[Cell<AccessProof>; ACCESS_PROOF_SLOTS]; 3],
     access_next: [Cell<usize>; 3],
     entries: Vec<ProcessMapping>,
+}
+
+impl Storage {
+    fn changed_layout(&mut self) {
+        let generation = next_generation();
+        self.layout_generation = generation;
+        self.generation.set(generation);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -341,6 +350,15 @@ impl MappingTable {
         unsafe { (*(self.address as *const Storage)).generation.get() }
     }
 
+    /// Tracks VMA identities and permissions shared by CLONE_VM peers.
+    /// Ordinary COW and temporary guest-view invalidation keep this value.
+    pub fn layout_generation(&self) -> Word {
+        if self.address == 0 {
+            return 0;
+        }
+        unsafe { (*(self.address as *const Storage)).layout_generation }
+    }
+
     /// Also used when private backing changes without changing the VMA list.
     pub fn invalidate_views(&self) {
         if self.address != 0 {
@@ -360,10 +378,12 @@ impl MappingTable {
             }
             // The shared header never moves when its buffers grow, so every
             // CLONE_VM alias observes the same entries, indices and length.
+            let generation = next_generation();
             unsafe {
                 storage.write(Storage {
                     addresses: AddressIndex::new(),
-                    generation: Cell::new(next_generation()),
+                    generation: Cell::new(generation),
+                    layout_generation: generation,
                     reservation_cursor: Cell::new(0),
                     denied: Vec::new(),
                     denied_counts: [0; 3],
@@ -468,7 +488,7 @@ impl MappingTable {
                 storage.denied_counts[bit] += 1;
             }
         }
-        storage.generation.set(next_generation());
+        storage.changed_layout();
         true
     }
 
@@ -493,7 +513,7 @@ impl MappingTable {
                 *mask = (*mask & keep) | ((*mask >> 1) & !keep) | carry;
             }
         }
-        storage.generation.set(next_generation());
+        storage.changed_layout();
     }
 
     #[cfg(test)]
@@ -551,7 +571,7 @@ impl MappingTable {
                 }
             }
         }
-        storage.generation.set(next_generation());
+        storage.changed_layout();
     }
 
     pub(super) fn clear(&mut self) {
@@ -564,8 +584,8 @@ impl MappingTable {
                 storage.denied_counts = [0; 3];
                 // Clearing logical VMAs need not retire Alpha's leaf tables.
                 // Only releasing this Storage discards its placement history.
+                storage.changed_layout();
             }
-            self.invalidate_views();
         }
     }
 }

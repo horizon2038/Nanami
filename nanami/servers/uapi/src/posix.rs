@@ -173,3 +173,44 @@ pub const POSIX_STAT_SIZE_MASK: Word = 0x0000_0000_ffff_ffff;
 pub const POSIX_STAT_MINOR_SHIFT: Word = 32;
 pub const POSIX_STAT_TYPE_SHIFT: Word = 48;
 pub const POSIX_STAT_MAJOR_SHIFT: Word = 56;
+
+/// Attach one mailbox to an existing POSIX session. arg0 is the caller's
+/// completion notification slot. arg1 starts a reserved suffix of the
+/// delegated VFS window. Success returns the control page and its I/O capacity.
+pub const POSIX_REQUEST_ATTACH_FILE_IO: Word = 0xa149;
+pub const POSIX_NOTIFICATION_FILE_WORK: Word = 1 << 17;
+pub const POSIX_NOTIFICATION_FILE_COMPLETE: Word = 1 << 18;
+/// The provider may still own this delegated window. Do not publish another job.
+pub const POSIX_RESPONSE_FILE_IO_UNFENCED: Word = 0xa149_0001;
+pub const POSIX_FILE_IO_CONTROL_BYTES: Word = 4096;
+// Keep one cursor reservation while ext2 advances through two bounded, 4 MiB
+// DMA extents. The device window and the controller-owned window are separate.
+pub const POSIX_FILE_IO_CAPACITY: Word = 8 * 1024 * 1024;
+/// The reserved queue can run asynchronous sequential reads on POSIX cursors.
+pub const POSIX_FILE_IO_HAS_ASYNC_CURSOR: Word = 1 << (Word::BITS - 1);
+/// Sequential reads may require the controller's consumed-byte acknowledgement.
+pub const POSIX_FILE_IO_CONSUMPTION_PROTOCOL: Word = 2;
+/// The provider may sleep in a legacy cursor request while waiting for an acknowledgement.
+pub const POSIX_FILE_IO_CONSUMPTION_WAIT: Word = 1 << (Word::BITS - 1);
+/// Mailbox operation for a vectored read backed by a cursor reservation.
+pub const POSIX_FILE_IO_BATCH_READ: Word = 0xa149_0002;
+/// The provider did not perform I/O and cannot reserve the cursor for this batch.
+pub const POSIX_RESPONSE_FILE_IO_BATCH_DECLINED: Word = 0xa149_0003;
+
+/// One producer owns the descriptor and input window until the service
+/// publishes completion for the same ticket. Notifications are doorbells.
+#[repr(C)]
+pub struct FileIoMailbox {
+    pub ticket: core::sync::atomic::AtomicUsize,
+    pub operation: core::sync::atomic::AtomicUsize,
+    pub fd: core::sync::atomic::AtomicUsize,
+    pub offset: core::sync::atomic::AtomicUsize,
+    pub length: core::sync::atomic::AtomicUsize,
+    pub status: core::sync::atomic::AtomicUsize,
+    pub bytes: core::sync::atomic::AtomicUsize,
+    pub completed: core::sync::atomic::AtomicUsize,
+    pub consumed_bytes: core::sync::atomic::AtomicUsize,
+    /// Low bits contain the acknowledged ticket. The high bit is an armed
+    /// waiter. Atomic updates make publication and waiter registration exclusive.
+    pub consumed: core::sync::atomic::AtomicUsize,
+}

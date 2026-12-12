@@ -759,3 +759,24 @@ pub fn posix_rename(
     }
     Ok(())
 }
+
+pub fn posix_attach_file_io(
+    port: CapabilityDescriptor,
+    notification_slot: Word,
+    suffix: Word,
+) -> Result<(Word, Word, bool), RequestError> {
+    let (status, view, size) =
+        call_port(port, POSIX_REQUEST_ATTACH_FILE_IO, notification_slot, suffix,
+            POSIX_FILE_IO_CONSUMPTION_PROTOCOL, 0, 4)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    let async_cursor = size & POSIX_FILE_IO_HAS_ASYNC_CURSOR != 0;
+    let capacity = size & !POSIX_FILE_IO_HAS_ASYNC_CURSOR;
+    if capacity == 0 || capacity > POSIX_FILE_IO_CAPACITY || view == 0 || view & 4095 != 0
+        || view.checked_add(POSIX_FILE_IO_CONTROL_BYTES).is_none()
+    {
+        return Err(RequestError::Protocol);
+    }
+    Ok((view, capacity, async_cursor))
+}

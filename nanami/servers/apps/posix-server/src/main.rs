@@ -21,6 +21,7 @@ mod flock;
 mod namespace;
 mod path;
 pub(crate) mod process;
+mod queued_io;
 mod state;
 mod sync;
 mod truncate;
@@ -65,6 +66,11 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut pending = ReplyAction::DropReply;
+    let mut queued_io = queued_io::Endpoint::new();
+    if option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1") {
+        let notification = nanami_runtime::ipc::process_slot_descriptor(nanami_runtime::PROCESS_SLOT_NOTIFICATION);
+        nanami_runtime::ipc::bind_current_thread_notification(notification)?;
+    }
 
     loop {
         let event = match pending {
@@ -89,10 +95,24 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         };
 
         match event {
-            ServiceEvent::Request(request) => {
-                pending = handle_request(&mut runtime, request);
+            ServiceEvent::Request(request) if request.code == POSIX_REQUEST_ATTACH_FILE_IO => {
+                pending = queued_io.attach(&mut runtime, request);
             }
-            ServiceEvent::Notification { .. } => {}
+            ServiceEvent::Request(request) => {
+                pending = if queued_io.wait_cursor(&mut runtime, request) {
+                    handle_request(&mut runtime, request)
+                } else {
+                    ReplyAction::error(nanami_runtime::OS_RESPONSE_FATAL)
+                };
+            }
+            ServiceEvent::Notification { identifier, .. } => {
+                if identifier & nanami_client::vfs::VFS_FILE_READ_NOTIFICATION != 0 {
+                    queued_io.complete(&mut runtime, false);
+                }
+                if identifier & POSIX_NOTIFICATION_FILE_WORK != 0 {
+                    queued_io.work(&mut runtime);
+                }
+            }
             ServiceEvent::Fault {
                 identifier, reason, ..
             } => {

@@ -16,6 +16,10 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     } else {
         runtime.framebuffer_deadline = None;
     }
+    #[cfg(target_os = "none")]
+    let file_io_deadline = runtime.queued_file_io.deadline;
+    #[cfg(not(target_os = "none"))]
+    let file_io_deadline = None;
     let deadline = runtime
         .managed
         .iter()
@@ -36,6 +40,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         })
         .chain(runtime.framebuffer_deadline)
         .chain(runtime.deferred_mmap.deadline)
+        .chain(file_io_deadline)
         .chain(super::signal_timers::next_deadline(runtime))
         .chain(super::posix_timers::next_deadline(runtime))
         .chain(runtime.poll_objects.timer_deadline())
@@ -88,6 +93,8 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
 
     super::signal_timers::expire(runtime);
     super::deferred_mmap::watchdog(runtime);
+    #[cfg(target_os = "none")]
+    super::queued_io::watchdog(runtime);
     super::posix_timers::expire(runtime);
     runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump(runtime);

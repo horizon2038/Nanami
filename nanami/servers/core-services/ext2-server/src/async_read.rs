@@ -6,6 +6,10 @@ use nanami_runtime::{
     OS_RESPONSE_INVALID_DESCRIPTOR, OS_RESPONSE_OK, OS_RESPONSE_PERMISSION_DENIED,
 };
 
+#[path = "async_read/background.rs"]
+mod background;
+pub(super) use background::{periodic_writeback, settle_background};
+
 const SLOT_READ_NOTIFY: Word = 30;
 
 pub(super) struct Reads {
@@ -16,6 +20,7 @@ pub(super) struct Reads {
     next_ticket: Word,
     failed: bool,
     job: Option<Job>,
+    background: background::Writeback,
 }
 
 pub(super) struct Input {
@@ -53,6 +58,7 @@ impl Reads {
             next_ticket: 1,
             failed: false,
             job: None,
+            background: background::Writeback::new(),
         }
     }
 
@@ -92,6 +98,11 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
         Ok((window, bytes)) if bytes >= runtime.block_size => {
             reads.window = window;
             reads.capacity = bytes;
+            if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1"))
+                && super::writeback::file_sync_enabled()
+            {
+                reads.background.enable(runtime.block_port);
+            }
         }
         Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION | OS_RESPONSE_INVALID_ARGUMENT))
         | Err(RequestError::Unsupported) => {}
@@ -164,7 +175,9 @@ pub(super) fn submit(
             pending: None,
             result: None,
         };
-        reads.advance(runtime, &mut job);
+        if !reads.has_background_write() {
+            reads.advance(runtime, &mut job);
+        }
         let ready = Word::from(job.result.is_some());
         reads.job = Some(job);
         (OS_RESPONSE_OK, ticket, ready)
@@ -209,9 +222,19 @@ pub(super) fn collect(
 
 pub(super) fn completed(runtime: &mut Ext2Runtime) {
     let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
+    let background = reads.has_background_write();
+    if background {
+        reads.finish_background_io(runtime, false);
+    }
     if let Some(mut job) = reads.job.take() {
-        if job.result.is_none() && reads.take_completion(runtime, &mut job) {
-            reads.advance(runtime, &mut job);
+        if !reads.has_background_write() && job.result.is_none()
+            && (job.pending.is_none() || reads.take_completion(runtime, &mut job))
+        {
+            if reads.failed {
+                job.result = Some(response(OS_RESPONSE_FATAL));
+            } else {
+                reads.advance(runtime, &mut job);
+            }
             if job.result.is_some() {
                 let notify = nanami_runtime::ipc::process_slot_descriptor(SLOT_READ_NOTIFY);
                 if let Err(error) = nanami_runtime::ipc::notification_notify(notify) {
@@ -225,9 +248,17 @@ pub(super) fn completed(runtime: &mut Ext2Runtime) {
         reads.job = Some(job);
     }
     runtime.async_read = reads;
+    if background && !runtime.async_read.has_background_write() {
+        if let Err(error) = super::writeback::after_request(runtime) {
+            log_request_error("[ext2-server] writeback scheduling failed: ", error);
+        }
+    }
 }
 
 impl Reads {
+    pub(super) fn has_background_write(&self) -> bool {
+        self.background.active()
+    }
     /// Returns true after a matching fenced completion, including an error.
     fn take_completion(&mut self, runtime: &mut Ext2Runtime, job: &mut Job) -> bool {
         let Some((ticket, transfer)) = job.pending.as_ref() else {

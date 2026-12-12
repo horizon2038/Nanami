@@ -22,6 +22,87 @@ fn range_writeback_skips_metadata_duplicate_data_and_preserves_ordered_fsync() {
 }
 
 #[test]
+fn background_writeback_retires_only_the_generation_covered_by_the_barrier() {
+    use block_cache::BlockKind;
+    let mut runtime = runtime(vec![]);
+    let cache = &mut runtime.block_cache;
+    let first = core::num::NonZeroU32::new(6);
+    let second = core::num::NonZeroU32::new(7);
+    let mut window = vec![0; 2 * BLOCK_SIZE];
+    for (block, inode) in [(1, first), (2, first), (4, second)] {
+        cache.store_tagged(block, &vec![block as u8; BLOCK_SIZE], Some(BlockKind::Data), inode);
+    }
+
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((1, 2))));
+    assert_eq!(&window[..BLOCK_SIZE], &vec![1; BLOCK_SIZE]);
+    assert_eq!(&window[BLOCK_SIZE..], &vec![2; BLOCK_SIZE]);
+    cache.store_tagged(1, &vec![9; BLOCK_SIZE], Some(BlockKind::Data), first);
+    assert_eq!(&window[..BLOCK_SIZE], &vec![1; BLOCK_SIZE]);
+    cache.complete_background_write(1, 2);
+    assert_eq!(cache.dirty_blocks(), 3);
+
+    cache.finish_background_write(true);
+    assert_eq!(cache.dirty_blocks(), 2);
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((1, 1))));
+    assert_eq!(&window[..BLOCK_SIZE], &vec![9; BLOCK_SIZE]);
+    cache.complete_background_write(1, 1);
+    cache.finish_background_write(false);
+
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((4, 1))));
+    cache.complete_background_write(4, 1);
+    cache.finish_background_write(false);
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((0, 0))));
+    cache.finish_background_write(true);
+    assert_eq!(cache.dirty_blocks(), 0);
+
+    cache.store_tagged(1, &vec![8; BLOCK_SIZE], Some(BlockKind::Data), first);
+    cache.store(5, &vec![7; BLOCK_SIZE], Some(BlockKind::Metadata));
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(None));
+}
+
+#[test]
+fn background_writeback_can_stage_fragmented_runs_before_one_barrier() {
+    use block_cache::BlockKind;
+    let mut runtime = runtime(vec![]);
+    let cache = &mut runtime.block_cache;
+    let inode = core::num::NonZeroU32::new(6);
+    let mut window = vec![0; 2 * BLOCK_SIZE];
+    for block in [1, 6, 8] {
+        cache.store_tagged(block, &vec![block as u8; BLOCK_SIZE], Some(BlockKind::Data), inode);
+    }
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((1, 1))));
+    cache.complete_background_write(1, 1);
+    assert_eq!(cache.stage_background_run(&mut window, 2), (6, 1));
+    assert_eq!(&window[..BLOCK_SIZE], &vec![6; BLOCK_SIZE]);
+    cache.complete_background_write(6, 1);
+    assert_eq!(cache.stage_background_run(&mut window, 7), (0, 0));
+    cache.finish_background_write(true);
+    assert_eq!(cache.dirty_blocks(), 1);
+    assert_eq!(cache.prepare_background_write(&mut window), Ok(Some((8, 1))));
+}
+
+#[test]
+fn existing_file_overwrite_combines_contiguous_cache_copies() {
+    use block_cache::{BlockCache, BlockKind};
+    let inode = core::num::NonZeroU32::new(7).unwrap();
+    let bytes = (0..128 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let mut scalar = BlockCache::new(BLOCK_SIZE, bytes.len(), bytes.len());
+    let mut bulk = BlockCache::new(BLOCK_SIZE, bytes.len(), bytes.len());
+    for cache in [&mut scalar, &mut bulk] {
+        cache.store_read_misses(10, &vec![0x31; bytes.len()]);
+        cache.take_store_copies();
+    }
+
+    for (index, block) in bytes.chunks_exact(BLOCK_SIZE).enumerate() {
+        scalar.store_tagged(10 + index, block, Some(BlockKind::Data), Some(inode));
+    }
+    bulk.store_overwrites(10, &bytes, inode);
+    bulk.assert_same_cache_for_test(&scalar);
+    assert_eq!(scalar.take_store_copies(), 128);
+    assert_eq!(bulk.take_store_copies(), 1);
+}
+
+#[test]
 fn submitted_range_is_rewritten_after_mutation_and_errors_remain_latched() {
     use block_cache::BlockKind;
     let mut runtime = runtime(vec![]);

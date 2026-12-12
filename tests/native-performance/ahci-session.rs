@@ -147,10 +147,13 @@ fn transfer(_: &AhciRuntime, block: Word, bytes: usize, write: bool, physical: W
 }
 fn call_port(_: Word, code: Word, a: Word, b: Word, c: Word, d: Word, words: u8) -> Result<(Word, Word, Word), RequestError> {
     assert_eq!(words, match code {
-        block::BLOCK_DEVICE_REQUEST_CONTROL if a == block::BLOCK_DEVICE_CONTROL_GET_INFO => 2,
+        block::BLOCK_DEVICE_REQUEST_CONTROL if matches!(a, block::BLOCK_DEVICE_CONTROL_GET_INFO
+            | block::BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK) => 2,
         block::BLOCK_DEVICE_REQUEST_CONTROL => 3,
         block::BLOCK_DEVICE_REQUEST_READ | block::BLOCK_DEVICE_REQUEST_WRITE => 4,
         block::BLOCK_DEVICE_REQUEST_FLUSH => 1,
+        block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE | block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => 4,
+        block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK => if b == 0 { 2 } else { 3 },
         _ => panic!("unexpected block command"),
     });
     MACHINE.with_borrow_mut(|machine| machine.calls.push((code, a)));
@@ -158,11 +161,35 @@ fn call_port(_: Word, code: Word, a: Word, b: Word, c: Word, d: Word, words: u8)
         && code == block::BLOCK_DEVICE_REQUEST_CONTROL
         && MACHINE.with_borrow(|machine| machine.unsupported)
     { return Ok((OS_RESPONSE_INVALID_ARGUMENT, 0, 0)); }
+    match (code, a, b, c, d) {
+        (block::BLOCK_DEVICE_REQUEST_CONTROL, block::BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK, 0, 0, 0) => {
+            return Ok((OS_RESPONSE_OK, 0, 0));
+        }
+        (block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 9, 3, 0, 0) => return Ok((OS_RESPONSE_OK, 2, 0)),
+        (block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, 0, 0, 0, 0) => return Ok((OS_RESPONSE_OK, 3, 1)),
+        (block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK, 2, 0, 0, 0) => {
+            return Ok((block::BLOCK_DEVICE_RESPONSE_PENDING, 0, 0));
+        }
+        (block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK, 2, 1, 0, 0) => return Ok((OS_RESPONSE_OK, 3 * BLOCK_BYTES, 0)),
+        (block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK, 3, 0, 0, 0) => return Ok((OS_RESPONSE_OK, 0, 0)),
+        _ => {}
+    }
     STATE.with_borrow_mut(|state| {
         let (runtime, session) = state.as_mut().unwrap();
         session::handle_request(ServiceRequest { identifier: 42, code, arg0: a, arg1: b, arg2: c, arg3: d },
             session, runtime)
     })
+}
+
+#[test]
+fn writeback_query_tickets_and_blocking_fence_match_the_wire_arguments() {
+    reset();
+    assert_eq!(block::block_device_async_writeback_supported(20), Ok(true));
+    assert_eq!(block::block_device_submit_write(20, 9, 3), Ok((2, false)));
+    assert_eq!(block::block_device_collect_writeback(20, 2, false), Ok(None));
+    assert_eq!(block::block_device_collect_writeback(20, 2, true), Ok(Some(3 * BLOCK_BYTES)));
+    assert_eq!(block::block_device_submit_flush(20), Ok((3, true)));
+    assert_eq!(block::block_device_collect_writeback(20, 3, false), Ok(Some(0)));
 }
 fn reset() {
     reset_with_capacity(DMA_DATA_BYTES);

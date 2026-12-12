@@ -2,13 +2,7 @@ use a9n_abi::CapabilityDescriptor;
 
 use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 
-use super::constants::{
-    BLOCK_DEVICE_CONTROL_ATTACH_DMA_READ_MEMORY, BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
-    BLOCK_DEVICE_CONTROL_GET_INFO, BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ,
-    BLOCK_DEVICE_REQUEST_CONTROL, BLOCK_DEVICE_REQUEST_FLUSH, BLOCK_DEVICE_REQUEST_READ,
-    BLOCK_DEVICE_REQUEST_WRITE, BLOCK_DEVICE_REQUEST_SUBMIT_READ, BLOCK_DEVICE_REQUEST_COLLECT_READ,
-    BLOCK_DEVICE_RESPONSE_PENDING,
-};
+use super::constants::*;
 
 pub fn block_device_attach_shared_memory(
     service_port: CapabilityDescriptor,
@@ -142,10 +136,41 @@ pub fn block_device_submit_read(
     block_count: Word,
     offset: Word,
 ) -> Result<(Word, bool), RequestError> {
-    let (status, ticket, ready) = call_port(
-        service_port, BLOCK_DEVICE_REQUEST_SUBMIT_READ, block_index, block_count,
-        offset, 0, 4,
-    )?;
+    submit(service_port, BLOCK_DEVICE_REQUEST_SUBMIT_READ, block_index, block_count, offset)
+}
+
+pub fn block_device_async_writeback_supported(
+    service_port: CapabilityDescriptor,
+) -> Result<bool, RequestError> {
+    let (status, _, _) = call_port(service_port, BLOCK_DEVICE_REQUEST_CONTROL,
+        BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK, 0, 0, 0, 2)?;
+    match status {
+        OS_RESPONSE_OK => Ok(true),
+        nanami_uapi::os::OS_RESPONSE_ILLEGAL_OPERATION
+        | nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT => Ok(false),
+        _ => Err(RequestError::Status(status)),
+    }
+}
+
+pub fn block_device_submit_write(
+    service_port: CapabilityDescriptor,
+    block_index: Word,
+    block_count: Word,
+) -> Result<(Word, bool), RequestError> {
+    submit(service_port, BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, block_index, block_count, 0)
+}
+
+pub fn block_device_submit_flush(
+    service_port: CapabilityDescriptor,
+) -> Result<(Word, bool), RequestError> {
+    submit(service_port, BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, 0, 0, 0)
+}
+
+fn submit(
+    service_port: CapabilityDescriptor, operation: Word, block_index: Word,
+    block_count: Word, offset: Word,
+) -> Result<(Word, bool), RequestError> {
+    let (status, ticket, ready) = call_port(service_port, operation, block_index, block_count, offset, 0, 4)?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
@@ -161,9 +186,20 @@ pub fn block_device_collect_read(
     service_port: CapabilityDescriptor,
     ticket: Word,
 ) -> Result<Option<Word>, RequestError> {
-    let (status, bytes, _) = call_port(
-        service_port, BLOCK_DEVICE_REQUEST_COLLECT_READ, ticket, 0, 0, 0, 2,
-    )?;
+    collect(service_port, BLOCK_DEVICE_REQUEST_COLLECT_READ, ticket, false)
+}
+
+pub fn block_device_collect_writeback(
+    service_port: CapabilityDescriptor, ticket: Word, wait: bool,
+) -> Result<Option<Word>, RequestError> {
+    collect(service_port, BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK, ticket, wait)
+}
+
+fn collect(
+    service_port: CapabilityDescriptor, operation: Word, ticket: Word, wait: bool,
+) -> Result<Option<Word>, RequestError> {
+    let words = if wait { 3 } else { 2 };
+    let (status, bytes, _) = call_port(service_port, operation, ticket, Word::from(wait), 0, 0, words)?;
     match status {
         BLOCK_DEVICE_RESPONSE_PENDING => Ok(None),
         OS_RESPONSE_OK => Ok(Some(bytes)),

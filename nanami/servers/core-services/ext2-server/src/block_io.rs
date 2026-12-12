@@ -290,6 +290,16 @@ fn cache_write(
     if !runtime.block_cache.has_room_for(block, count) {
         flush_blocks(runtime)?;
     }
+    if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1")) && count > 1 {
+        if let Some(inode) = owner {
+            debug_assert_eq!(kind, block_cache::BlockKind::Data);
+            let source = unsafe {
+                core::slice::from_raw_parts(runtime.block_shm as *const u8, count * runtime.block_size)
+            };
+            runtime.block_cache.store_overwrites(block, source, inode);
+            return Ok(());
+        }
+    }
     for offset in 0..count {
         let source = unsafe {
             core::slice::from_raw_parts(
@@ -305,6 +315,10 @@ fn cache_write(
 }
 
 pub(super) fn flush_blocks(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
+    #[cfg(target_os = "none")]
+    if option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1") {
+        async_read::settle_background(runtime)?;
+    }
     let scratch = unsafe {
         core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
     };

@@ -25,6 +25,7 @@ struct Entry {
     dirty: Option<BlockKind>,
     data_owner: Option<NonZeroU32>,
     submitted: bool,
+    background: bool,
     referenced: bool,
     directory: Option<DirectorySummary>,
 }
@@ -305,6 +306,7 @@ impl BlockCache {
                     dirty: None,
                     data_owner: None,
                     submitted: false,
+                    background: false,
                     referenced: false,
                     directory: None,
                 };
@@ -635,12 +637,29 @@ impl BlockCache {
     /// source/slot extents together. Slot selection reads only metadata: no
     /// cache payload is consumed until the synchronous fill has returned.
     pub(super) fn store_read_misses(&mut self, block: usize, source: &[u8]) {
+        self.store_run(block, source, None);
+    }
+
+    /// The caller has reserved room for these existing file blocks. Use the
+    /// same cache metadata updates as scalar writes, including cancellation
+    /// of an older writeback selection for each overwritten entry.
+    pub(super) fn store_overwrites(&mut self, block: usize, source: &[u8], inode: NonZeroU32) {
+        self.store_run(block, source, Some(inode));
+    }
+
+    #[inline]
+    fn store_run(&mut self, block: usize, source: &[u8], inode: Option<NonZeroU32>) {
         debug_assert_eq!(source.len() % self.block_size, 0);
         let mut pending: Option<(usize, usize, usize)> = None;
         for index in 0..source.len() / self.block_size {
             let number = block + index;
-            debug_assert!(!self.index.contains_key(&number));
-            let slot = self.claim_store_slot(number, None, None, None);
+            let (dirty, resident) = if inode.is_some() {
+                (Some(BlockKind::Data), self.lookup(number))
+            } else {
+                debug_assert!(!self.index.contains_key(&number));
+                (None, None)
+            };
+            let slot = self.claim_store_slot(number, dirty, inode, resident);
             if let Some((first, start, count)) = pending {
                 if slot == Some(first + count) {
                     pending = Some((first, start, count + 1));
@@ -742,6 +761,7 @@ impl BlockCache {
             dirty,
             data_owner,
             submitted: false,
+            background: false,
             referenced: true,
             directory: None,
         };
@@ -808,6 +828,83 @@ impl BlockCache {
         ))
     }
 
+    /// Select up to one window of existing, already allocated blocks. Each
+    /// new store clears the selection, even for the same block and owner.
+    pub(super) fn prepare_background_write(
+        &mut self, window: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, RequestError> {
+        self.check_writable()?;
+        if !self.is_dirty() || self.entries.iter().any(|entry| {
+            entry.dirty.is_some() && entry.data_owner.is_none()
+        }) {
+            return Ok(None);
+        }
+        let capacity = window.len() / self.block_size;
+        if capacity == 0 {
+            return Err(RequestError::InvalidArgument);
+        }
+        let mut selected = 0;
+        for &slot in self.index.values() {
+            let entry = &mut self.entries[slot];
+            if entry.dirty.is_none() {
+                continue;
+            }
+            entry.background = true;
+            selected += 1;
+            if selected == capacity {
+                break;
+            }
+        }
+        Ok(Some(self.stage_background_run(window, 0)))
+    }
+
+    pub(super) fn stage_background_run(&self, window: &mut [u8], cursor: usize) -> (usize, usize) {
+        let capacity = window.len() / self.block_size;
+        let mut first = 0;
+        let mut count = 0;
+        for (&block, &slot) in self.index.range(cursor..) {
+            let entry = self.entries[slot];
+            if !entry.background || entry.submitted {
+                continue;
+            }
+            if count != 0 && (block != first + count || count == capacity) {
+                break;
+            }
+            if count == 0 {
+                first = block;
+            }
+            let start = slot * self.block_size;
+            window[count * self.block_size..(count + 1) * self.block_size]
+                .copy_from_slice(&self.data[start..start + self.block_size]);
+            count += 1;
+        }
+        (first, count)
+    }
+
+    pub(super) fn complete_background_write(&mut self, first: usize, count: usize) {
+        for (_, &slot) in self.index.range(first..first + count) {
+            let entry = &mut self.entries[slot];
+            if entry.background {
+                entry.submitted = true;
+            }
+        }
+    }
+
+    pub(super) fn finish_background_write(&mut self, durable: bool) {
+        for entry in &mut self.entries {
+            if core::mem::take(&mut entry.background) && durable && entry.submitted {
+                entry.dirty = None;
+                entry.data_owner = None;
+                entry.submitted = false;
+                self.dirty_count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn fail_background_write(&mut self, failure: WritebackFailure) {
+        self.error = Some(failure);
+    }
+
     pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
         self.check_writable()?;
         if !self.is_dirty() {
@@ -828,6 +925,7 @@ impl BlockCache {
                     entry.dirty = None;
                     entry.data_owner = None;
                     entry.submitted = false;
+                    entry.background = false;
                 }
                 self.dirty_count = 0;
             }

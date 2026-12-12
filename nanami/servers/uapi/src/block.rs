@@ -12,6 +12,14 @@ pub const BLOCK_DEVICE_REQUEST_FLUSH: Word = 0x9004;
 pub const BLOCK_DEVICE_REQUEST_SUBMIT_READ: Word = 0x9005;
 /// Collect the matching ticket exactly once. PENDING leaves it outstanding.
 pub const BLOCK_DEVICE_REQUEST_COLLECT_READ: Word = 0x9006;
+/// Submit data from the asynchronous window. The caller must hold the bytes
+/// unchanged until it collects the matching ticket.
+pub const BLOCK_DEVICE_REQUEST_SUBMIT_WRITE: Word = 0x9007;
+/// Submit a durability barrier, ordered after preceding device writes.
+pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: Word = 0x9008;
+/// Collect a write or barrier ticket. Argument 1 can request a blocking
+/// fence for callers that need to drain an outstanding command immediately.
+pub const BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK: Word = 0x9009;
 pub const BLOCK_DEVICE_RESPONSE_PENDING: Word = 0x9005_0001;
 /// Wakeup hint for the owner of the asynchronous window.
 pub const BLOCK_DEVICE_READ_NOTIFICATION: Word = 1 << 15;
@@ -24,6 +32,8 @@ pub const BLOCK_DEVICE_CONTROL_GET_INFO: Word = 2;
 pub const BLOCK_DEVICE_CONTROL_ATTACH_DMA_READ_MEMORY: Word = 3;
 /// Open an independent DMA window and register the caller's notification slot.
 pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ: Word = 4;
+/// Check whether an opened asynchronous window also allows writeback.
+pub const BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK: Word = 5;
 
 pub const BLOCK_DEVICE_DEFAULT_SHM_BYTES: Word = 0x10000;
 pub const BLOCK_DEVICE_BLOCK_SIZE: Word = 1024;

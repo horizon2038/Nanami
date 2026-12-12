@@ -1,4 +1,4 @@
-//! One outstanding DMA read, with an independent client window.
+//! One outstanding asynchronous device command with an independent client window.
 use super::*;
 use nanami_client::{block::*, timer};
 
@@ -16,6 +16,7 @@ const MAX_WAKEUPS: usize = 5_000;
 struct Job {
     ticket: Word,
     bytes: usize,
+    writeback: bool,
     result: Option<Result<(), RequestError>>,
     wakeups: usize,
 }
@@ -129,42 +130,61 @@ impl Reads {
         {
             return Ok(Some(self.open(request, legacy, runtime)));
         }
+        let writeback_enabled = option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1")
+            && self.enabled && runtime.flush_command != 0;
+        if request.code == BLOCK_DEVICE_REQUEST_CONTROL
+            && request.arg0 == BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK
+        {
+            let supported = writeback_enabled && self.window.owned_by(request.identifier)
+                && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0;
+            let status = if supported {
+                nanami_runtime::OS_RESPONSE_OK
+            } else {
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION
+            };
+            return Ok(Some((status, 0, 0)));
+        }
+        let writeback = matches!(request.code,
+            BLOCK_DEVICE_REQUEST_SUBMIT_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH
+            | BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK);
         if !matches!(
             request.code,
             BLOCK_DEVICE_REQUEST_SUBMIT_READ | BLOCK_DEVICE_REQUEST_COLLECT_READ
-        ) {
+        ) && !writeback {
             return Ok(None);
         }
-        if !self.enabled || !self.window.owned_by(request.identifier) || request.arg3 != 0 {
+        if !self.enabled || !self.window.owned_by(request.identifier) || request.arg3 != 0
+            || writeback && !writeback_enabled
+        {
             return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
         }
-        if request.code == BLOCK_DEVICE_REQUEST_COLLECT_READ {
-            return self.collect(request, runtime).map(Some);
+        if matches!(request.code, BLOCK_DEVICE_REQUEST_COLLECT_READ | BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK) {
+            return self.collect(request, runtime, writeback).map(Some);
         }
         if self.job.is_some() {
             return Ok(Some((BLOCK_DEVICE_RESPONSE_PENDING, 0, 0)));
         }
-        let (_, capacity, physical) = self.window.dma_window();
-        let Some(bytes) =
-            transfer_bytes(request.arg1, request.arg2, capacity, runtime.dma_data_bytes)
-        else {
-            return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
-        };
         let Some(next_ticket) = self.next_ticket.checked_add(1) else {
             return Ok(Some((nanami_runtime::OS_RESPONSE_FATAL, 0, 0)));
         };
-        if request.arg2 & 1 != 0 {
-            return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
-        }
-        if let Err(error) =
-            prepare_transfer(runtime, request.arg0, bytes, false, physical + request.arg2).and_then(
-                |()| {
-                    runtime
-                        .commands
-                        .begin(|| wait_ready(runtime), || self.issue(runtime))
-                },
-            )
-        {
+        let (bytes, prepared) = if request.code == BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH {
+            if request.arg0 != 0 || request.arg1 != 0 || request.arg2 != 0 {
+                return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+            }
+            (0, prepare_command(runtime, runtime.flush_command, 0, 0, 0, false))
+        } else {
+            let (_, capacity, physical) = self.window.dma_window();
+            let Some(bytes) = transfer_bytes(request.arg1, request.arg2, capacity, runtime.dma_data_bytes) else {
+                return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+            };
+            if request.arg2 & 1 != 0 || writeback && request.arg2 != 0 {
+                return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+            }
+            (bytes, prepare_transfer(runtime, request.arg0, bytes, writeback, physical + request.arg2))
+        };
+        if let Err(error) = prepared.and_then(|()| {
+            runtime.commands.begin(|| wait_ready(runtime), || self.issue(runtime))
+        }) {
             if matches!(error, RequestError::Transport | RequestError::Protocol) {
                 configure_port(runtime)?;
             }
@@ -175,6 +195,7 @@ impl Reads {
         self.job = Some(Job {
             ticket,
             bytes,
+            writeback,
             result: None,
             wakeups: 0,
         });
@@ -191,17 +212,22 @@ impl Reads {
         &mut self,
         request: ServiceRequest,
         runtime: &AhciRuntime,
+        writeback: bool,
     ) -> Result<(Word, Word, Word), RequestError> {
-        if request.arg1 != 0
+        if request.arg1 > Word::from(writeback)
             || request.arg2 != 0
             || !self
                 .job
                 .as_ref()
-                .is_some_and(|job| job.ticket == request.arg0)
+                .is_some_and(|job| job.ticket == request.arg0 && job.writeback == writeback)
         {
             return Ok((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
         }
-        self.advance(runtime, false)?;
+        if request.arg1 == 0 {
+            self.advance(runtime, false)?;
+        } else {
+            self.settle(runtime)?;
+        }
         let Some(result) = self.job.as_ref().and_then(|job| job.result) else {
             return Ok((BLOCK_DEVICE_RESPONSE_PENDING, 0, 0));
         };

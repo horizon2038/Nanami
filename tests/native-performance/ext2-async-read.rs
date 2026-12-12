@@ -5,6 +5,7 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 
 use std::cell::RefCell;
+pub use std::println;
 type Word = usize;
 use nanami_uapi::os::{
     OS_RESPONSE_FATAL, OS_RESPONSE_ILLEGAL_OPERATION, OS_RESPONSE_INVALID_ARGUMENT,
@@ -61,6 +62,10 @@ struct Device {
     notifications: usize,
     ready: bool,
     failed: bool,
+    writeback: bool,
+    write_bytes: usize,
+    wrote: Vec<u8>,
+    barriers: usize,
 }
 
 thread_local! {
@@ -115,6 +120,53 @@ pub mod block {
 
     pub fn block_device_write(_: Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
         panic!("read completion must not issue writeback")
+    }
+
+    pub fn block_device_async_writeback_supported(_: Word) -> Result<bool, RequestError> {
+        DEVICE.with_borrow(|device| Ok(device.writeback))
+    }
+
+    pub fn block_device_submit_write(_: Word, block: Word, count: Word) -> Result<(Word, bool), RequestError> {
+        assert_eq!((block, count), (30, 1));
+        DEVICE.with_borrow_mut(|device| {
+            assert!(device.pending.is_none());
+            device.tickets += 1;
+            device.pending = Some(device.tickets);
+            device.write_bytes = count * BLOCK;
+            Ok((device.tickets, false))
+        })
+    }
+
+    pub fn block_device_submit_flush(_: Word) -> Result<(Word, bool), RequestError> {
+        DEVICE.with_borrow_mut(|device| {
+            assert!(device.pending.is_none());
+            device.tickets += 1;
+            device.pending = Some(device.tickets);
+            device.write_bytes = 0;
+            Ok((device.tickets, false))
+        })
+    }
+
+    pub fn block_device_collect_writeback(_: Word, ticket: Word, wait: bool) -> Result<Option<Word>, RequestError> {
+        DEVICE.with_borrow_mut(|device| {
+            assert_eq!(device.pending, Some(ticket));
+            if device.failed {
+                return Err(RequestError::Transport);
+            }
+            if !(device.ready || wait) {
+                return Ok(None);
+            }
+            device.pending = None;
+            device.ready = false;
+            let count = device.write_bytes;
+            if count == 0 {
+                device.barriers += 1;
+            } else {
+                let snapshot = unsafe { std::slice::from_raw_parts(device.window as *const u8, count) };
+                device.wrote.extend_from_slice(snapshot);
+            }
+            Ok(Some(count))
+        })
     }
 }
 
@@ -196,6 +248,17 @@ fn request_process_alive(_: Word) -> Result<bool, RequestError> {
 }
 
 fn log_request_error(_: &str, _: RequestError) {}
+
+mod writeback {
+    use super::*;
+
+    pub(super) fn file_sync_enabled() -> bool { true }
+    pub(super) fn after_request(_: &mut Ext2Runtime) -> Result<(), RequestError> { Ok(()) }
+}
+
+fn flush_blocks(_: &mut Ext2Runtime) -> Result<(), RequestError> {
+    panic!("background test must not fall back to synchronous writeback")
+}
 
 fn validate_run(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<(), RequestError> {
     assert!(count > 0 && block + count <= runtime.block_count);
@@ -309,4 +372,66 @@ fn ambiguous_driver_failure_keeps_the_dma_window_out_of_further_submissions() {
     assert!(fixture.output.iter().all(|&byte| byte == 0xa5));
     assert_eq!(fixture.submit(CHANNEL + 1).0, OS_RESPONSE_FATAL);
     DEVICE.with_borrow(|device| assert_eq!(device.tickets, 1));
+}
+
+fn stage_overwrite(fixture: &mut Fixture, value: u8) {
+    fixture.runtime.block_cache.store_tagged(
+        30, &vec![value; BLOCK], Some(block_cache::BlockKind::Data),
+        core::num::NonZeroU32::new(7),
+    );
+}
+
+#[test]
+fn a_read_waits_for_background_dma_without_publishing_a_stale_writeback_generation() {
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure(&mut fixture.runtime);
+    stage_overwrite(&mut fixture, 0x49);
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    stage_overwrite(&mut fixture, 0x99);
+
+    async_read::completed(&mut fixture.runtime);
+    DEVICE.with_borrow_mut(|device| {
+        assert_eq!(device.tickets, 1);
+        device.ready = true;
+    });
+    async_read::completed(&mut fixture.runtime);
+    DEVICE.with_borrow_mut(|device| {
+        assert_eq!(device.tickets, 2);
+        assert!(device.wrote.iter().all(|&byte| byte == 0x49));
+        assert_eq!(device.wrote.len(), BLOCK);
+        assert_eq!(device.barriers, 0);
+        device.ready = true;
+    });
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    assert!(fixture.output.iter().all(|&byte| byte == 0xa5));
+    DEVICE.with_borrow_mut(|device| {
+        assert_eq!(device.tickets, 3);
+        assert_eq!(device.barriers, 1);
+        device.ready = true;
+    });
+    async_read::completed(&mut fixture.runtime);
+    assert!(fixture.output.iter().all(|&byte| byte == 0x5a));
+    assert_eq!(async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1).1, BLOCK);
+}
+
+#[test]
+fn synchronous_fences_keep_unpersisted_background_bytes_and_propagate_failure() {
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure(&mut fixture.runtime);
+    stage_overwrite(&mut fixture, 0x66);
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    async_read::settle_background(&mut fixture.runtime).unwrap();
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.barriers), (1, 0)));
+
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    DEVICE.with_borrow_mut(|device| device.failed = true);
+    assert_eq!(async_read::settle_background(&mut fixture.runtime), Err(RequestError::Transport));
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    assert_eq!(fixture.submit(CHANNEL).0, OS_RESPONSE_FATAL);
+    DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.barriers), (2, 0)));
 }

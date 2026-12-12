@@ -426,7 +426,12 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     runtime.writeback.armed = false;
-                    if let Err(error) = flush_blocks(&mut runtime) {
+                    let result = if option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1") {
+                        async_read::periodic_writeback(&mut runtime)
+                    } else {
+                        flush_blocks(&mut runtime)
+                    };
+                    if let Err(error) = result {
                         log_request_error("[ext2-server] writeback failed (writes disabled): ", error);
                     }
                 }

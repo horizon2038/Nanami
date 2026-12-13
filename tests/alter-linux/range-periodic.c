@@ -1,0 +1,82 @@
+/* Use only on a disposable snapshot. RANGE_DATA names an allocated 4 MiB
+ * plus 17 byte fixture. No output is written to the report during timing. */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { FIRST = 128 * 1024, LENGTH = 512 * 1024, ROUNDS = 6 };
+#ifdef RANGE_LEAD
+enum { OFFSET = 1024 * 1024 };
+#else
+enum { OFFSET = FIRST };
+#endif
+static unsigned char payload[LENGTH], actual[LENGTH];
+static struct sample { uint64_t delay, submit, wait, sync; } samples[ROUNDS];
+
+static uint64_t tick(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) _exit(90);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void delay(void) {
+    struct timespec t = { .tv_sec = 1, .tv_nsec = 100000000 };
+    if (nanosleep(&t, NULL)) _exit(91);
+}
+
+static long range(int fd, unsigned flags) {
+    return syscall(SYS_sync_file_range, fd, (off_t)OFFSET, (off_t)LENGTH, flags);
+}
+
+int main(void) {
+    int fd = open(RANGE_DATA, O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 4194321) return 1;
+    int alias = dup(fd);
+    if (alias < 0 || syncfs(fd)) return 2;
+    for (unsigned i = 0; i < ROUNDS; ++i) {
+        // Leave at least one whole timer interval for any prior arm to expire.
+        delay();
+        memset(payload, 0x51 + i, LENGTH);
+#ifdef RANGE_LEAD
+        // Two disjoint runs force a second device command even on an idle disk.
+        if (pwrite(fd, payload, LENGTH, FIRST) != LENGTH) return 3;
+#endif
+        if (pwrite(fd, payload, LENGTH, OFFSET) != LENGTH) return 3;
+        uint64_t written = tick();
+        // On the throttled drive the periodic write should still be pending.
+        delay();
+        uint64_t start = tick();
+        unsigned waits = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER;
+        unsigned flags = SYNC_FILE_RANGE_WRITE | ((i & 1) ? waits : 0);
+        if (range(alias, flags)) return 4;
+        uint64_t submitted = tick();
+        if (!(i & 1) && range(fd, waits)) return 5;
+        uint64_t waited = tick();
+        if (fsync(alias)) return 6;
+        samples[i] = (struct sample){ start - written, submitted - start,
+                                     waited - submitted, tick() - waited };
+        if (pread(fd, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
+#ifdef RANGE_LEAD
+        if (pread(fd, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
+#endif
+    }
+    if (lseek(fd, 0, SEEK_CUR) || close(fd) || close(alias)) return 8;
+    FILE *report = fopen(RANGE_REPORT, "wx");
+    if (!report) return 9;
+    for (unsigned i = 0; i < ROUNDS; ++i) {
+        struct sample s = samples[i];
+        fprintf(report, "PERIODIC round=%u joined=%u delay=%" PRIu64 " submit=%" PRIu64
+                " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64 "\n",
+                i, i & 1, s.delay, s.submit, s.wait, s.sync, s.submit + s.wait + s.sync);
+    }
+    fprintf(report, "PERIODIC-RANGE-PASS\n");
+    return ferror(report) || fflush(report) || fsync(fileno(report)) || fclose(report);
+}

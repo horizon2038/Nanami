@@ -404,3 +404,34 @@ read `/tmp/nanami-range-data` from the snapshot. It must contain the 128 KiB
 prefix with byte `(i ^ (i >> 8)) & 255`, 4 KiB of `0x5b` and 508 KiB of
 `0xc7`. This check covers the final durable image. A range submission or
 wait alone does not request a durability barrier.
+
+### Range requests during periodic writeback
+
+[range-periodic.c](../alter-linux/range-periodic.c) **overwrites part of the
+test file**. Use a separate disposable snapshot for every boot. Check the
+file size (4 MiB plus 17 bytes). On 4 KiB ext2, blocks 32–159 and 256–383
+must each form one contiguous extent, in that physical order, with a gap
+between them.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror \
+    -DRANGE_LEAD '-DRANGE_DATA="/usr/share/nanami-bulk-pattern"' \
+    '-DRANGE_REPORT="/tmp/range-periodic-report"' \
+    tests/alter-linux/range-periodic.c -o range-periodic
+```
+
+Enable periodic asynchronous writeback in ext2 and AHCI. Limit guest disk
+writes to 1 MiB/s after boot and also run without a limit. The guest idles
+for 1.1 seconds, overwrites 512 KiB at each of 128 KiB and 1 MiB, then
+waits 1.1 seconds for the one-second timer to start writeback. The first
+extent consumes the initial burst. The guest requests the second extent.
+Omit `-DRANGE_LEAD` to calibrate with just the first extent. Even rounds submit
+`SYNC_FILE_RANGE_WRITE` and wait separately. Odd rounds combine both waits
+with the write. All rounds end with `fsync` and a byte comparison. The
+`cycle` field is elapsed nanoseconds from the range request through fsync.
+Check for six records, `PERIODIC-RANGE-PASS` and exit zero.
+
+Use device write counts and a separate diagnostic run to confirm overlap.
+Timer delays alone cannot establish that the command was still in flight.
+Check the stopped snapshot against the input file with exactly the
+overwritten intervals replaced by bytes of value `0x56`.

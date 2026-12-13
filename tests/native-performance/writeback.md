@@ -376,3 +376,31 @@ Validation on 2026-09-16:
   input/writes, cursor movement and the desktop clock continued working.
 - No kernel or loader source changes were made for writeback. AArch64 runtime,
   physical USB save latency and physical power-loss recovery remain untested.
+
+### Range submission and completion
+
+Build [range-write.c](../alter-linux/range-write.c) for a fresh, disposable
+Debian snapshot with 4 KiB ext2 blocks. Both files must be absent before the run.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror \
+    '-DRANGE_DIR="/tmp"' '-DRANGE_REPORT="/tmp/range-results"' \
+    tests/alter-linux/range-write.c -o range-write
+```
+
+Run once per snapshot. Check for exit status zero and `RANGE-WRITE-PASS` at
+the end of the report. The guest writes 512 KiB starting at 128 KiB and
+requests `SYNC_FILE_RANGE_WRITE` through a duplicate descriptor. It then waits
+through the original descriptor with both wait flags. Even rounds wait
+immediately. Odd rounds first read and check 32 separate 4 KiB pages outside
+the submitted range. The 48 records give the overwrite, submission, intervening
+work, wait and total times in nanoseconds. Compare the total and the submission
+time separately. A faster submission can leave more work for the wait.
+
+The final write extends to EOF. The guest overwrites the first page again,
+syncs a single byte inside it with all three flags, waits for the range, then
+calls `fsync` and checks the shared file offset and all bytes. After shutdown,
+read `/tmp/nanami-range-data` from the snapshot. It must contain the 128 KiB
+prefix with byte `(i ^ (i >> 8)) & 255`, 4 KiB of `0x5b` and 508 KiB of
+`0xc7`. This check covers the final durable image. A range submission or
+wait alone does not request a durability barrier.

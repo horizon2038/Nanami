@@ -11,14 +11,29 @@ const HBA_GHC_IE: u32 = 1 << 1;
 const PCI_INTX_DISABLE: u32 = 1 << 10;
 const IRQ_WATCHDOG_MS: Word = 8;
 const POLL_MS: Word = 1;
-const MAX_WAKEUPS: usize = 5_000;
+const TIMEOUT_MS: Word = 5_000;
 
 struct Job {
     ticket: Word,
     bytes: usize,
     writeback: bool,
     result: Option<Result<(), RequestError>>,
-    wakeups: usize,
+    waited_ms: Word,
+}
+
+impl Job {
+    fn probe_delay(&self, irq: bool) -> Word {
+        let delay = if irq {
+            IRQ_WATCHDOG_MS
+        } else if self.writeback {
+            // Keep the first checks short. For a slow background WRITE or
+            // FLUSH, double the interval up to the normal IRQ watchdog.
+            self.waited_ms.clamp(POLL_MS, IRQ_WATCHDOG_MS)
+        } else {
+            POLL_MS
+        };
+        delay.min(TIMEOUT_MS - self.waited_ms)
+    }
 }
 
 pub(super) struct Reads {
@@ -31,7 +46,7 @@ pub(super) struct Reads {
     enabled: bool,
     job: Option<Job>,
     next_ticket: Word,
-    timer_armed: bool,
+    alarm: Option<(Word, Word)>,
 }
 
 impl Reads {
@@ -46,7 +61,7 @@ impl Reads {
             enabled: false,
             job: None,
             next_ticket: 1,
-            timer_armed: false,
+            alarm: None,
         }
     }
 
@@ -137,7 +152,7 @@ impl Reads {
         {
             return Ok(Some(self.open(request, legacy, runtime)));
         }
-        let writeback_enabled = option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1")
+        let writeback_enabled = (cfg!(test) || option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1"))
             && self.enabled && runtime.flush_command != 0;
         if request.code == BLOCK_DEVICE_REQUEST_CONTROL
             && request.arg0 == BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK
@@ -204,7 +219,7 @@ impl Reads {
             bytes,
             writeback,
             result: None,
-            wakeups: 0,
+            waited_ms: 0,
         });
         self.advance(runtime, false)?;
         let ready = self.job.as_ref().is_some_and(|job| job.result.is_some());
@@ -295,21 +310,15 @@ impl Reads {
         }
     }
 
-    fn poll_ms(&self) -> Word {
-        if self.irq_usable {
-            IRQ_WATCHDOG_MS
-        } else {
-            POLL_MS
-        }
-    }
-
     fn timer_woke(&mut self, runtime: &AhciRuntime) -> Result<(), RequestError> {
-        if !core::mem::take(&mut self.timer_armed) {
+        let Some((ticket, delay)) = self.alarm.take() else {
             return Ok(());
-        }
-        let interval = self.poll_ms();
-        if let Some(job) = self.job.as_mut().filter(|job| job.result.is_none()) {
-            job.wakeups += interval;
+        };
+        // An IRQ or a synchronous fence can finish a job before its alarm.
+        // The remaining wakeup may probe a newer ticket, but must not spend
+        // its timeout budget or disqualify its interrupt.
+        if let Some(job) = self.job.as_mut().filter(|job| job.ticket == ticket && job.result.is_none()) {
+            job.waited_ms += delay;
             if self.irq_usable && command_register(runtime, completion::Register::Issued) & 1 == 0 {
                 // The device completed but the interrupt was unavailable.
                 self.irq_usable = false;
@@ -324,22 +333,23 @@ impl Reads {
         };
         let complete = command_register(runtime, completion::Register::Issued) & 1 == 0;
         let failed = command_register(runtime, completion::Register::Status) & PORT_IS_TFES != 0;
-        if failed || !complete && job.wakeups >= MAX_WAKEUPS {
+        if failed || !complete && job.waited_ms >= TIMEOUT_MS {
             return self.finish(runtime, Err(RequestError::Transport), notify);
         }
         if complete {
             return self.finish(runtime, Ok(()), notify);
         }
-        if !self.timer_armed {
+        if self.alarm.is_none() {
+            let delay = job.probe_delay(self.irq_usable);
             let timer_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER);
             if let Err(error) = timer::timer_service_sleep_async_on_notification_milliseconds(
                 timer_port,
-                self.poll_ms(),
+                delay,
                 nanami_runtime::PROCESS_SLOT_NOTIFICATION,
             ) {
                 return self.finish(runtime, Err(error), notify);
             }
-            self.timer_armed = true;
+            self.alarm = Some((job.ticket, delay));
         }
         Ok(())
     }

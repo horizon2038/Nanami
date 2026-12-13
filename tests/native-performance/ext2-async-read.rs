@@ -827,3 +827,116 @@ fn an_eof_read_after_a_synchronous_fence_also_drives_the_waiting_source() {
     );
     assert_eq!(&fixture.output[..], &[0x5a; BLOCK]);
 }
+
+#[test]
+fn cached_read_finishes_during_both_writeback_and_its_barrier() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure(&mut fixture.runtime);
+    fixture
+        .runtime
+        .block_cache
+        .store_read_misses(40, &[0x37; BLOCK]);
+    stage_overwrite(&mut fixture, 0x66);
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    for ticket in 1..=2 {
+        fixture.file_output.fill(0xa5);
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK - 11, 32),
+            (OS_RESPONSE_OK, ticket, 1)
+        );
+        let page = &fixture.completion.0;
+        assert_eq!(page.ticket.load(Acquire), ticket);
+        assert_eq!(page.status.load(Relaxed), OS_RESPONSE_OK);
+        assert_eq!(page.bytes.load(Relaxed), 11);
+        assert_eq!(&fixture.file_output[..11], &[0x37; 11]);
+        assert_eq!(fixture.file_output[11], 0xa5);
+        DEVICE.with_borrow_mut(|device| {
+            assert_eq!((device.tickets, device.pending), (ticket, Some(ticket)));
+            assert_eq!(device.notifications, 0);
+            device.ready = true;
+        });
+        async_read::completed(&mut fixture.runtime);
+    }
+    DEVICE.with_borrow(|device| {
+        assert_eq!(device.wrote, vec![0x66; BLOCK]);
+        assert_eq!((device.pending, device.barriers), (None, 1));
+    });
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 0);
+}
+
+#[test]
+fn cached_read_can_finish_before_source_dma_without_consuming_its_ticket() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.submit(CHANNEL), (OS_RESPONSE_OK, 1, 0));
+    // A synchronous lookup has populated the same block while DMA is pending.
+    fixture
+        .runtime
+        .block_cache
+        .store_read_misses(40, &[0x5a; BLOCK]);
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK),
+        (OS_RESPONSE_OK, 2, 1)
+    );
+    assert_eq!(
+        fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 2, 0, 0),
+        (OS_RESPONSE_OK, BLOCK, 0)
+    );
+    assert_eq!(&fixture.file_output[..BLOCK], &[0x5a; BLOCK]);
+    assert_eq!(&fixture.output[..], &[0xa5; BLOCK]);
+    DEVICE.with_borrow_mut(|device| {
+        assert_eq!((device.tickets, device.pending), (1, Some(1)));
+        device.ready = true;
+    });
+    async_read::completed(&mut fixture.runtime);
+    assert_eq!(
+        async_read::collect(&mut fixture.runtime, WORKER, CHANNEL, 1).1,
+        BLOCK
+    );
+    assert_eq!(&fixture.output[..], &[0x5a; BLOCK]);
+}
+
+#[test]
+fn cached_prefix_waits_for_the_device_and_rechecks_file_identity_before_resuming() {
+    for reuse in [false, true] {
+        let mut fixture = Fixture::new();
+        DEVICE.with_borrow_mut(|device| device.writeback = true);
+        async_read::configure(&mut fixture.runtime);
+        fixture.runtime.inode_bytes = 2 * BLOCK;
+        fixture
+            .runtime
+            .block_cache
+            .store_read_misses(39, &[0x37; BLOCK]);
+        stage_overwrite(&mut fixture, 0x66);
+        async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, 2 * BLOCK),
+            (OS_RESPONSE_OK, 1, 0)
+        );
+        assert_eq!(&fixture.file_output[..BLOCK], &[0x37; BLOCK]);
+        assert_eq!(
+            fixture
+                .completion
+                .0
+                .ticket
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        if reuse {
+            fixture.runtime.handles[0].open_generation += 1;
+        } else {
+            fixture.runtime.handles[0].version += 1;
+        }
+        async_read::settle_background(&mut fixture.runtime).unwrap();
+        async_read::completed(&mut fixture.runtime);
+        let result = fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0);
+        if reuse {
+            assert_eq!(result.0, OS_RESPONSE_INVALID_DESCRIPTOR);
+        } else {
+            assert_eq!(result, (OS_RESPONSE_OK, BLOCK, 0));
+        }
+        assert_eq!(&fixture.file_output[BLOCK..], &[0xa5; BLOCK]);
+        DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.pending), (1, None)));
+    }
+}

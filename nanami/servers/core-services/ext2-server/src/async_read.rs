@@ -515,11 +515,12 @@ impl Reads {
     }
 
     fn drive(&mut self, runtime: &mut Ext2Runtime, preferred: Lane, quiet: Option<Lane>) {
-        if self.has_background_write() {
-            return;
-        }
         for lane in [preferred, preferred.other()] {
-            if self.active.is_some() {
+            // Only a newly submitted ordinary read can use its own output
+            // window while the shared DMA window belongs to another job.
+            // Never retry a queued miss on an unrelated wakeup.
+            let new_file = lane == Lane::File && quiet == Some(Lane::File);
+            if !new_file && (self.active.is_some() || self.has_background_write()) {
                 break;
             }
             let Some(mut job) = self.jobs[lane as usize].take() else {
@@ -595,6 +596,9 @@ impl Reads {
             Authority::File { .. } => self.capacity,
         };
         match job.step(runtime, capacity) {
+            // A cached prefix has already been copied. Resume at job.copied
+            // and revalidate the handle after the current device fence.
+            Ok(Some(_)) if self.active.is_some() || self.has_background_write() => return,
             Ok(Some(transfer)) => {
                 let sectors = runtime.device_blocks_per_block;
                 match block::block_device_submit_read(

@@ -34,7 +34,9 @@ struct Slot {
     active: bool,
     error: bool,
     issued: Vec<(Word, Word, Word)>,
+    expect_write: bool,
     alarms: usize,
+    delays: Vec<Word>,
     notifications: usize,
     waits: Vec<usize>,
     fail_alarm: bool,
@@ -63,9 +65,10 @@ fn prepare_transfer(
     physical: Word,
     capacity: usize,
 ) -> Result<(), RequestError> {
-    assert!(!write && bytes <= capacity);
+    assert!(bytes <= capacity);
     SLOT.with_borrow_mut(|s| {
         assert!(!s.active);
+        assert_eq!(write, std::mem::take(&mut s.expect_write));
         s.issued.push((first, bytes, physical));
     });
     Ok(())
@@ -141,11 +144,12 @@ pub mod timer {
     pub const TIMER_NOTIFICATION_IDENTIFIER_BIT: Word = 1 << 30;
     pub fn timer_service_sleep_async_on_notification_milliseconds(
         _: Word,
-        _: Word,
+        delay: Word,
         _: Word,
     ) -> Result<(), RequestError> {
         SLOT.with_borrow_mut(|s| {
             s.alarms += 1;
+            s.delays.push(delay);
             if s.fail_alarm {
                 Err(RequestError::Transport)
             } else {
@@ -261,6 +265,16 @@ impl Fixture {
     }
     fn submit(&mut self) -> Reply {
         self.request(BLOCK_DEVICE_REQUEST_SUBMIT_READ, [4, 2, 0, 0])
+    }
+    fn write(&mut self) -> Reply {
+        SLOT.with_borrow_mut(|s| s.expect_write = true);
+        self.request(block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, [4, 2, 0, 0])
+    }
+    fn collect_write(&mut self, ticket: Word, wait: bool) -> Reply {
+        self.request(
+            block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK,
+            [ticket, Word::from(wait), 0, 0],
+        )
     }
     fn collect(&mut self, ticket: Word) -> Reply {
         self.request(BLOCK_DEVICE_REQUEST_COLLECT_READ, [ticket, 0, 0, 0])
@@ -383,4 +397,153 @@ fn lost_notification_does_not_discard_a_fenced_result_or_repeat_the_read() {
     assert_eq!(f.collect(1), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
     assert_eq!(f.collect(1).0, OS_RESPONSE_INVALID_ARGUMENT);
     SLOT.with_borrow(|s| assert_eq!((s.issued.len(), s.notifications), (1, 1)));
+}
+
+#[test]
+fn a_slow_write_spaces_out_probes_without_reissuing_or_waking_the_client_early() {
+    let mut f = Fixture::new();
+    assert_eq!(f.write(), (OS_RESPONSE_OK, 1, 0));
+    for _ in 0..5 {
+        f.alarm().unwrap();
+        assert_eq!(f.collect_write(1, false).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    }
+    SLOT.with_borrow_mut(|s| {
+        assert_eq!(s.delays, [1, 1, 2, 4, 8, 8]);
+        assert_eq!((s.notifications, s.issued.len()), (0, 1));
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    assert_eq!(
+        f.collect_write(1, false),
+        (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0)
+    );
+    SLOT.with_borrow(|s| assert_eq!((s.notifications, s.alarms), (1, 6)));
+}
+
+#[test]
+fn a_slow_flush_retains_the_slot_and_reports_its_own_fenced_result() {
+    for error in [false, true] {
+        let mut f = Fixture::new();
+        let flush = block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+        assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+        for _ in 0..4 {
+            f.alarm().unwrap();
+            assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+            assert_eq!(f.collect_write(1, false).0, BLOCK_DEVICE_RESPONSE_PENDING);
+        }
+        SLOT.with_borrow_mut(|s| {
+            assert_eq!(s.delays, [1, 1, 2, 4, 8]);
+            assert_eq!(s.notifications, 0);
+            s.active = false;
+            s.error = error;
+        });
+        f.alarm().unwrap();
+        assert_eq!(f.collect(1).0, OS_RESPONSE_INVALID_ARGUMENT);
+        let status = if error {
+            OS_RESPONSE_FATAL
+        } else {
+            OS_RESPONSE_OK
+        };
+        assert_eq!(f.collect_write(1, false), (status, 0, 0));
+        assert_eq!(f.collect_write(1, false).0, OS_RESPONSE_INVALID_ARGUMENT);
+        MACHINE.with_borrow(|m| assert_eq!(m.recoveries, usize::from(error)));
+        SLOT.with_borrow(|s| assert_eq!(s.notifications, 1));
+    }
+}
+
+#[test]
+fn a_read_keeps_short_probes_after_inheriting_a_write_alarm() {
+    let mut f = Fixture::new();
+    assert_eq!(f.write(), (OS_RESPONSE_OK, 1, 0));
+    for _ in 0..4 {
+        f.alarm().unwrap();
+    }
+    assert_eq!(
+        f.collect_write(1, true),
+        (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0)
+    );
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 2, 0));
+    f.alarm().unwrap();
+    for _ in 0..4 {
+        f.alarm().unwrap();
+    }
+    SLOT.with_borrow_mut(|s| {
+        assert_eq!(s.delays, [1, 1, 2, 4, 8, 1, 1, 1, 1, 1]);
+        assert_eq!(s.notifications, 1);
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    assert_eq!(f.collect(2), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
+}
+
+#[test]
+fn write_timeout_uses_the_requested_milliseconds_and_recovers_before_publication() {
+    let mut f = Fixture::new();
+    assert_eq!(f.write(), (OS_RESPONSE_OK, 1, 0));
+    let mut elapsed = 0;
+    while elapsed < 5000 {
+        elapsed += SLOT.with_borrow(|s| *s.delays.last().unwrap());
+        assert!(elapsed <= 5000);
+        f.alarm().unwrap();
+        if elapsed < 5000 {
+            SLOT.with_borrow(|s| assert_eq!(s.notifications, 0));
+        }
+    }
+    MACHINE.with_borrow(|m| assert_eq!(m.recoveries, 1));
+    SLOT.with_borrow(|s| assert_eq!((s.notifications, s.alarms), (1, 628)));
+    assert_eq!(f.collect_write(1, false), (OS_RESPONSE_FATAL, 0, 0));
+}
+
+#[test]
+fn the_next_write_starts_with_a_fresh_budget_after_a_synchronous_fence() {
+    let mut f = Fixture::new();
+    assert_eq!(f.write(), (OS_RESPONSE_OK, 1, 0));
+    for _ in 0..4 {
+        f.alarm().unwrap();
+    }
+    assert_eq!(
+        f.collect_write(1, true),
+        (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0)
+    );
+    assert_eq!(f.write(), (OS_RESPONSE_OK, 2, 0));
+    // Consume the old 8 ms alarm. The new job must not inherit its backoff.
+    f.alarm().unwrap();
+    f.alarm().unwrap();
+    f.alarm().unwrap();
+    SLOT.with_borrow_mut(|s| {
+        assert_eq!(s.delays, [1, 1, 2, 4, 8, 1, 1, 2]);
+        assert_eq!(s.issued.len(), 2);
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    assert_eq!(
+        f.collect_write(2, false),
+        (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0)
+    );
+}
+
+#[test]
+fn losing_a_backed_off_alarm_does_not_release_the_write_before_recovery() {
+    for fatal in [false, true] {
+        let mut f = Fixture::new();
+        assert_eq!(f.write(), (OS_RESPONSE_OK, 1, 0));
+        for _ in 0..3 {
+            f.alarm().unwrap();
+        }
+        MACHINE.with_borrow_mut(|m| m.fail_recovery = fatal);
+        SLOT.with_borrow_mut(|s| s.fail_alarm = true);
+        if fatal {
+            assert_eq!(f.alarm(), Err(RequestError::Transport));
+            assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+        } else {
+            f.alarm().unwrap();
+            assert_eq!(f.collect_write(1, false), (OS_RESPONSE_FATAL, 0, 0));
+        }
+        MACHINE.with_borrow(|m| assert_eq!(m.recoveries, 1));
+        SLOT.with_borrow(|s| {
+            assert_eq!(s.delays, [1, 1, 2, 4, 8]);
+            assert_eq!(s.notifications, usize::from(!fatal));
+            assert_eq!(s.issued.len(), 1);
+        });
+    }
 }

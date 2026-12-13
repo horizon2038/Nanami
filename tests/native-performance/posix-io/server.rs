@@ -7,6 +7,13 @@ use process::find_session;
 use state::*;
 #[path = "server_cursor.rs"]
 mod cursor_tests;
+#[path = "../../../nanami/servers/apps/posix-server/src/queued_io.rs"]
+mod queued_io;
+#[path = "queue_tests.rs"]
+pub(crate) mod queue_tests;
+use fd::release_open_file;
+use io::{handle_read_direct, handle_seek, handle_write_direct};
+fn log_request_error(_: &str, _: RequestError) {}
 fn map_request_error_to_status(error: RequestError) -> Word {
     if let RequestError::Status(status) = error {
         status

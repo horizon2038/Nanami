@@ -50,7 +50,7 @@ impl Endpoint {
     }
 
     pub(super) fn attach(&mut self, runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
-        if option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1") {
+        if !cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1") {
             return ReplyAction::error(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
         }
         let Some(session) = find_session(runtime, request.identifier) else {

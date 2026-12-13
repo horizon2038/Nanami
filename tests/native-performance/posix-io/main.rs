@@ -26,7 +26,11 @@ pub enum RequestError {
     Protocol,
 }
 
+pub const PROCESS_SLOT_NOTIFICATION: Word = 3;
+pub use server::queue_tests::request_shared_memory;
+
 pub mod ipc {
+    pub use super::server::queue_tests::{notification_wait, preserve_interrupted_notification};
     use super::Word;
     pub fn process_slot_descriptor(slot: Word) -> Word {
         slot
@@ -164,6 +168,11 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if matches!(code, vfs::VFS_REQUEST_FILE_READ_NOTIFY | vfs::VFS_REQUEST_FILE_READ_SUBMIT
+        | vfs::VFS_REQUEST_FILE_READ_COLLECT)
+    {
+        return server::queue_tests::wire(_port, code, [fd, buffer, len, offset], words);
+    }
     if matches!(code, vfs::VFS_REQUEST_READ_CHANNEL_OPEN | vfs::VFS_REQUEST_READ_CHANNEL_ACCEPT
         | vfs::VFS_REQUEST_READ_CHANNEL_READ | vfs::VFS_REQUEST_READ_CHANNEL_RESET
         | vfs::VFS_REQUEST_READ_CHANNEL_CLOSE)

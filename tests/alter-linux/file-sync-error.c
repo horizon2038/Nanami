@@ -46,6 +46,11 @@ int main(void) {
     if (pwrite(peer, peer_update, BLOCK, 0) != BLOCK) return 14;
 #endif
     if (pwrite(writer, update, BLOCK, 0) != BLOCK) return 6;
+#ifdef SYNC_PERIODIC
+    /* Give the ext2 timer a chance to issue the WRITE before any
+     * explicit fence. Check the writeback failure log outside the VM. */
+    if (sleep(3)) return 18;
+#endif
     if (fdatasync(reader) != -1 || errno != EIO) return 7;
     if (fsync(alias) != -1 || errno != EIO) return 8;
     if (fsync(writer) != -1 || errno != EIO) return 9;

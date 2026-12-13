@@ -287,6 +287,15 @@ The legacy flush can also leave that file unchanged if the fault stops
 the first write. Distinguish these cases using a trace of submitted blocks
 and check for intervening periodic writeback.
 
+Add `-DSYNC_PERIODIC` to exercise the timer instead of issuing
+`fdatasync` immediately after the overwrite. Enable asynchronous ext2
+and AHCI writeback and queued file I/O. The guest waits three seconds
+before the first explicit sync. Require the ext2 diagnostic
+`asynchronous writeback failed` as well as the QMP event. A synchronous
+failure at the later fence would otherwise pass the same error checks.
+Use `SYNC_PEER` with this mode to check both cached blocks. The failed
+device window must remain quarantined even when these reads succeed.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same

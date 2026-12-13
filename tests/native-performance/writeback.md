@@ -276,6 +276,17 @@ and the original first block on the stopped disk. The report contains
 `SYNC-ERROR-ARMED` before injection. It cannot report the final result
 because the mount rejects further writes.
 
+To leave a second file dirty, add
+`'-DSYNC_PEER="/tmp/nanami-error-peer"'` to the compile command. Use an
+unused path on the same ext2 mount. The initial syncfs makes both files'
+original blocks durable. The guest then overwrites both through positioned
+writes and checks that the mount reports the error through the peer too.
+Both cached blocks must retain their new bytes and the peer offset must
+remain zero. Compare the stopped peer file with the original first block.
+The legacy flush can also leave that file unchanged if the fault stops
+the first write. Distinguish these cases using a trace of submitted blocks
+and check for intervening periodic writeback.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same

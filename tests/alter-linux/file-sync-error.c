@@ -26,6 +26,12 @@ int main(void) {
         update[i] = original[i] ^ 0x75;
     }
     int alias = dup(reader);
+#ifdef SYNC_PEER
+    uint8_t peer_update[BLOCK];
+    for (unsigned i = 0; i < BLOCK; ++i) peer_update[i] = original[i] ^ 0x39;
+    int peer = open(SYNC_PEER, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (peer < 0 || pwrite(peer, original, BLOCK, 0) != BLOCK) return 13;
+#endif
     int report = open(SYNC_REPORT, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (alias < 0 || report < 0 ||
         write(report, marker, sizeof(marker) - 1) != sizeof(marker) - 1 ||
@@ -34,6 +40,11 @@ int main(void) {
     /* Repeated clean syncs use the original open description. Then
      * mutate through a different open description of the same inode. */
     if (fsync(reader) || fdatasync(alias) || fsync(reader)) return 5;
+#ifdef SYNC_PEER
+    /* The same syncfs fenced both allocations. Leave the second file
+     * dirty while the first file's data WRITE fails. */
+    if (pwrite(peer, peer_update, BLOCK, 0) != BLOCK) return 14;
+#endif
     if (pwrite(writer, update, BLOCK, 0) != BLOCK) return 6;
     if (fdatasync(reader) != -1 || errno != EIO) return 7;
     if (fsync(alias) != -1 || errno != EIO) return 8;
@@ -41,5 +52,11 @@ int main(void) {
     if (syncfs(report) != -1 || errno != EIO) return 10;
     if (pread(reader, actual, BLOCK, 0) != BLOCK || memcmp(actual, update, BLOCK)) return 11;
     if (lseek(alias, 0, SEEK_CUR) || lseek(writer, 0, SEEK_CUR)) return 12;
+#ifdef SYNC_PEER
+    if (fsync(peer) != -1 || errno != EIO) return 15;
+    memset(actual, 0, sizeof(actual));
+    if (pread(peer, actual, BLOCK, 0) != BLOCK || memcmp(actual, peer_update, BLOCK)) return 16;
+    if (lseek(peer, 0, SEEK_CUR)) return 17;
+#endif
     return 0;
 }

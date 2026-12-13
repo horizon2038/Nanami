@@ -7,6 +7,9 @@ use nanami_runtime::{
     OS_RESPONSE_INVALID_DESCRIPTOR, OS_RESPONSE_OK, OS_RESPONSE_PERMISSION_DENIED,
 };
 
+#[path = "async_read/cached.rs"]
+pub(crate) mod cached;
+
 #[path = "async_read/background.rs"]
 mod background;
 pub(super) use background::{periodic_writeback, settle_background};
@@ -44,6 +47,7 @@ pub(super) struct Reads {
     next_ticket: Word,
     failed: bool,
     background: background::Writeback,
+    cached: cached::Endpoint,
     jobs: [Option<Job>; 2],
     active: Option<Lane>,
 }
@@ -105,6 +109,7 @@ impl Reads {
             next_ticket: 1,
             failed: false,
             background: background::Writeback::new(),
+            cached: cached::Endpoint::new(),
             jobs: [None, None],
             active: None,
         }
@@ -271,6 +276,7 @@ pub(super) fn handles(code: Word) -> bool {
     matches!(
         code,
         vfs::VFS_REQUEST_FILE_READ_NOTIFY
+            | vfs::VFS_REQUEST_ATTACH_CACHED_READ
             | vfs::VFS_REQUEST_FILE_READ_SUBMIT
             | vfs::VFS_REQUEST_FILE_READ_COLLECT
     )
@@ -281,6 +287,7 @@ pub(super) fn file_request(
     request: ServiceRequest,
 ) -> Option<(Word, Word, Word)> {
     match request.code {
+        vfs::VFS_REQUEST_ATTACH_CACHED_READ => Some(cached::attach(runtime, request)),
         vfs::VFS_REQUEST_FILE_READ_NOTIFY => {
             if request.arg0 == 0
                 || request.arg1 != 0
@@ -420,10 +427,10 @@ fn enqueue(
     identity: Word,
 ) -> (Word, Word, Word) {
     let reads = &mut runtime.async_read;
-    if reads.failed {
-        return response(OS_RESPONSE_FATAL);
-    }
     if runtime.block_cache.write_generation() == 0 {
+        if reads.failed {
+            return response(OS_RESPONSE_FATAL);
+        }
         return response(match lane {
             Lane::Source => OS_RESPONSE_ILLEGAL_OPERATION,
             Lane::File => vfs::VFS_RESPONSE_FILE_READ_DECLINED,
@@ -439,8 +446,7 @@ fn enqueue(
     let Some(next) = ticket.checked_add(1) else {
         return response(OS_RESPONSE_FATAL);
     };
-    reads.next_ticket = next;
-    reads.jobs[lane as usize] = Some(Job {
+    let job = Job {
         authority,
         range,
         identity,
@@ -448,7 +454,12 @@ fn enqueue(
         copied: 0,
         pending: None,
         result: None,
-    });
+    };
+    if reads.failed {
+        return read_after_failure(runtime, job, next);
+    }
+    reads.next_ticket = next;
+    reads.jobs[lane as usize] = Some(job);
     let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
     reads.drive(runtime, lane, Some(lane));
     let ready = reads.jobs[lane as usize]
@@ -456,6 +467,36 @@ fn enqueue(
         .is_some_and(|job| job.result.is_some());
     runtime.async_read = reads;
     (OS_RESPONSE_OK, ticket, Word::from(ready))
+}
+
+#[cold]
+fn read_after_failure(runtime: &mut Ext2Runtime, mut job: Job, next: Word) -> (Word, Word, Word) {
+    // A writeback error leaves the cache authoritative and the device
+    // window quarantined. Only the ordinary reader has its own delegated
+    // output and permits a short result at the first nonresident block.
+    if !matches!(job.authority, Authority::File { .. })
+        || runtime.block_cache.failure().is_none()
+        || !job.current(runtime)
+    {
+        return response(OS_RESPONSE_FATAL);
+    }
+    // step only plans missing transfers. Never issue one or call drive
+    // here, even after a late notification from the failed device.
+    let result = match job.step(runtime, runtime.async_read.capacity) {
+        Ok(None) => (OS_RESPONSE_OK, job.copied, 0),
+        Ok(Some(_)) => job.failure(OS_RESPONSE_FATAL),
+        Err(error) => job.failure(map_request_error_to_status(error)),
+    };
+    if result.0 != OS_RESPONSE_OK {
+        return result;
+    }
+    job.result = Some(result);
+    let ticket = job.ticket;
+    let reads = &mut runtime.async_read;
+    reads.next_ticket = next;
+    reads.announce(Lane::File, &job, false);
+    reads.jobs[Lane::File as usize] = Some(job);
+    (OS_RESPONSE_OK, ticket, 1)
 }
 
 fn notify(lane: Lane) {

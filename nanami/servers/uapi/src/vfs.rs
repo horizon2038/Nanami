@@ -109,6 +109,21 @@ pub const VFS_REQUEST_FILE_READ_NOTIFY: Word = 0x9132;
 pub const VFS_REQUEST_FILE_READ_SUBMIT: Word = 0x9133;
 /// Consume a completed positioned read. Only the submitting owner may collect.
 pub const VFS_REQUEST_FILE_READ_COLLECT: Word = 0x9134;
+/// A single positioned read from the resident cache. Only an attached
+/// delegate can supply a live readonly grant. The second page holds data.
+pub const VFS_REQUEST_ATTACH_CACHED_READ: Word = 0x9136;
+pub const VFS_CACHED_READ_WORK: Word = 1 << 21;
+pub const VFS_CACHED_READ_COMPLETE: Word = 1 << 18;
+pub const VFS_CACHED_READ_PAGE: Word = 4096;
+
+#[repr(C)]
+pub struct CachedRead {
+    pub grant: core::sync::atomic::AtomicUsize,
+    pub offset: core::sync::atomic::AtomicUsize,
+    pub length: core::sync::atomic::AtomicUsize,
+    pub submitted: core::sync::atomic::AtomicUsize,
+    pub result: FileReadCompletion,
+}
 /// The request has committed no read or cursor update. The caller can use READ.
 pub const VFS_RESPONSE_FILE_READ_DECLINED: Word = 0x9133_0001;
 pub const VFS_FILE_READ_NOTIFICATION: Word = 1 << 19;

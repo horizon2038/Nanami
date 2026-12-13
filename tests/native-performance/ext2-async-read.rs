@@ -47,7 +47,14 @@ struct ClientSession {
     shm_size: usize,
 }
 
+struct Delegate {
+    active: bool,
+    owner_pid: Word,
+    peer_pid: Word,
+}
+
 struct Ext2Runtime {
+    delegated_sessions: [Delegate; 1],
     async_read: async_read::Reads,
     block_port: Word,
     block_shm_size: usize,
@@ -62,7 +69,7 @@ struct Ext2Runtime {
 }
 
 fn find_session(_: &Ext2Runtime, pid: Word) -> Option<usize> {
-    (pid == POSIX).then_some(0)
+    matches!(pid, POSIX | CONTROLLER).then_some(0)
 }
 
 #[path = "../../nanami/servers/core-services/ext2-server/src/async_read.rs"]
@@ -78,6 +85,7 @@ pub mod vfs {
 struct Device {
     window: Word,
     completion: Word,
+    cache: Word,
     pending: Option<Word>,
     tickets: Word,
     notifications: usize,
@@ -280,6 +288,10 @@ fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<
 }
 
 fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
+    if pid == CONTROLLER {
+        assert_eq!(bytes, 8192);
+        return DEVICE.with_borrow(|device| Ok((device.cache, device.cache)));
+    }
     assert_eq!((pid, bytes), (POSIX, vfs::VFS_FILE_READ_COMPLETION_BYTES));
     DEVICE.with_borrow(|device| Ok((device.completion, device.completion)))
 }
@@ -340,6 +352,7 @@ impl Fixture {
             };
         });
         let mut runtime = Ext2Runtime {
+            delegated_sessions: [Delegate { active: true, owner_pid: POSIX, peer_pid: CONTROLLER }],
             async_read: async_read::Reads::new(),
             block_port: 3,
             block_shm_size: BLOCK,
@@ -803,6 +816,66 @@ fn failed_background_dma_rejects_a_queued_read_without_reusing_the_device_window
 }
 
 #[test]
+fn writeback_failure_preserves_resident_bytes_without_reopening_the_dma_window() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    for barrier in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.runtime.inode_bytes = 2 * BLOCK;
+        fixture.runtime.block_cache.store_read_misses(39, &[0x37; BLOCK]);
+        DEVICE.with_borrow_mut(|device| device.writeback = true);
+        async_read::configure(&mut fixture.runtime);
+        stage_overwrite(&mut fixture, 0x66);
+        async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+        if barrier {
+            DEVICE.with_borrow_mut(|device| device.ready = true);
+            async_read::completed(&mut fixture.runtime);
+        }
+        DEVICE.with_borrow_mut(|device| device.failed = true);
+        async_read::completed(&mut fixture.runtime);
+        let failure = fixture.runtime.block_cache.failure().unwrap();
+        assert_eq!(failure.flush, barrier);
+        let snapshot = fixture._dma.to_vec();
+        DEVICE.with_borrow_mut(|device| {
+            device.failed = false;
+            device.ready = true;
+        });
+        async_read::completed(&mut fixture.runtime);
+        assert_eq!(fixture.submit(CHANNEL).0, OS_RESPONSE_FATAL);
+
+        // A full hit, a cached prefix before a miss, then EOF.
+        for (ticket, offset, bytes) in [(1, 0, 32), (2, BLOCK - 13, 13), (3, 2 * BLOCK, 0)] {
+            fixture.file_output.fill(0xa5);
+            assert_eq!(
+                fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, offset, 32),
+                (OS_RESPONSE_OK, ticket, 1)
+            );
+            let page = &fixture.completion.0;
+            assert_eq!(page.ticket.load(Acquire), ticket);
+            assert_eq!(page.status.load(Relaxed), OS_RESPONSE_OK);
+            assert_eq!(page.bytes.load(Relaxed), bytes);
+            assert_eq!(
+                fixture.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, ticket, 0, 0),
+                (OS_RESPONSE_OK, bytes, 0)
+            );
+            assert!(fixture.file_output[..bytes].iter().all(|&b| b == 0x37));
+            assert!(fixture.file_output[bytes..].iter().all(|&b| b == 0xa5));
+        }
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK, 32).0,
+            OS_RESPONSE_FATAL
+        );
+        assert_eq!(fixture.runtime.block_cache.check_writable(), Err(RequestError::Transport));
+        assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+        assert_eq!(&*fixture._dma, snapshot.as_slice());
+        DEVICE.with_borrow(|device| {
+            let last = 1 + usize::from(barrier);
+            assert_eq!((device.tickets, device.pending), (last, Some(last)));
+            assert_eq!(device.notifications, 0);
+        });
+    }
+}
+
+#[test]
 fn an_eof_read_after_a_synchronous_fence_also_drives_the_waiting_source() {
     let mut fixture = Fixture::new();
     DEVICE.with_borrow_mut(|device| device.writeback = true);
@@ -938,5 +1011,80 @@ fn cached_prefix_waits_for_the_device_and_rechecks_file_identity_before_resuming
         }
         assert_eq!(&fixture.file_output[BLOCK..], &[0xa5; BLOCK]);
         DEVICE.with_borrow(|device| assert_eq!((device.tickets, device.pending), (1, None)));
+    }
+}
+
+#[test]
+fn cache_grant_is_checked_on_each_ticket_without_disturbing_background_dma() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    #[repr(C, align(4096))]
+    struct Pages {
+        header: vfs::CachedRead,
+        padding: [u8; 4096 - std::mem::size_of::<vfs::CachedRead>()],
+        data: [u8; 4096],
+    }
+    let mut pages = Box::new(Pages {
+        header: vfs::CachedRead {
+            submitted: 0.into(),
+            grant: GRANT.into(),
+            length: 32.into(),
+            offset: 0.into(),
+            result: vfs::FileReadCompletion { ticket: 0.into(), status: 0.into(), bytes: 0.into() },
+        },
+        padding: [0; 4096 - std::mem::size_of::<vfs::CachedRead>()],
+        data: [0xa5; 4096],
+    });
+    let mut fixture = Fixture::new();
+    let address = pages.as_mut() as *mut Pages as Word;
+    DEVICE.with_borrow_mut(|d| {
+        d.cache = address;
+        d.writeback = true;
+    });
+    let runtime = &mut fixture.runtime;
+    async_read::configure(runtime);
+    let request = |identifier| ServiceRequest {
+        code: vfs::VFS_REQUEST_ATTACH_CACHED_READ, identifier,
+        arg0: 9, arg1: 0, arg2: 0, arg3: 0,
+    };
+    assert_eq!(async_read::file_request(runtime, request(POSIX)).unwrap().0,
+        OS_RESPONSE_PERMISSION_DENIED);
+    assert_eq!(async_read::file_request(runtime, request(CONTROLLER)),
+        Some((OS_RESPONSE_OK, address, 8192)));
+    assert_eq!(async_read::file_request(runtime, request(CONTROLLER)).unwrap().0,
+        OS_RESPONSE_ILLEGAL_OPERATION);
+    runtime.inode_bytes = 2 * BLOCK;
+    runtime.block_cache.store_read_misses(39, &[0x57; BLOCK]);
+    stage_overwrite(&mut fixture, 0x18);
+    let runtime = &mut fixture.runtime;
+    async_read::periodic_writeback(runtime).unwrap();
+    for (ticket, valid, offset, length, status, bytes) in [
+        (1, true, 0, 32, OS_RESPONSE_OK, 32),
+        (2, false, 0, 32, vfs::VFS_RESPONSE_FILE_READ_DECLINED, 0),
+        (3, true, BLOCK - 8, 32, vfs::VFS_RESPONSE_FILE_READ_DECLINED, 0),
+        (4, true, 2 * BLOCK, 32, OS_RESPONSE_OK, 0),
+        (5, true, 0, 4097, OS_RESPONSE_INVALID_ARGUMENT, 0),
+        (6, true, Word::MAX, 1, OS_RESPONSE_INVALID_ARGUMENT, 0),
+    ] {
+        runtime.valid_grant = valid;
+        pages.data.fill(0xa5);
+        pages.header.offset.store(offset, Relaxed);
+        pages.header.length.store(length, Relaxed);
+        pages.header.submitted.store(ticket, Release);
+        async_read::cached::process(runtime);
+        assert_eq!(pages.header.result.ticket.load(Acquire), ticket);
+        assert_eq!(pages.header.result.status.load(Relaxed), status);
+        assert_eq!(pages.header.result.bytes.load(Relaxed), bytes);
+        if bytes > 0 {
+            assert_eq!(&pages.data[..bytes], &[0x57; 32]);
+        } else if ticket != 3 {
+            assert!(pages.data.iter().all(|&b| b == 0xa5));
+        }
+        pages.data.fill(0x44);
+        async_read::cached::process(runtime);
+        assert!(pages.data.iter().all(|&b| b == 0x44));
+        DEVICE.with_borrow(|device| {
+            assert_eq!((device.tickets, device.pending), (1, Some(1)));
+            assert_eq!(device.notifications, ticket);
+        });
     }
 }

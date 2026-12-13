@@ -16,6 +16,21 @@ use super::constants::{
     VFS_STAT_SIZE_MASK, VFS_STAT_TYPE_SHIFT,
 };
 
+pub fn vfs_attach_cached_read(port: CapabilityDescriptor, slot: Word) -> Result<Word, RequestError> {
+    let (status, view, bytes) = call_port(
+        port, super::VFS_REQUEST_ATTACH_CACHED_READ, slot, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if view == 0 || view % super::VFS_CACHED_READ_PAGE != 0
+        || bytes != 2 * super::VFS_CACHED_READ_PAGE || view.checked_add(bytes).is_none()
+    {
+        return Err(RequestError::Protocol);
+    }
+    Ok(view)
+}
+
 pub fn vfs_file_read_notify(port: CapabilityDescriptor, slot: Word) -> Result<Word, RequestError> {
     let (status, completion, bytes) = call_port(
         port, super::VFS_REQUEST_FILE_READ_NOTIFY, slot, 0, 0, 0, 2,

@@ -115,6 +115,16 @@ Alter log to confirm queue setup. The mmap actor handles eligible large
 private mappings. A cached mapping may need no device reads. Ordinary writes
 can still block POSIX during a filesystem call.
 
+With these settings, build ext2 and Alter together and set
+`NANAMI_GRANT_CACHED_PREAD=1` when building Alter to enable the optional
+x86_64 path for readonly `pread` requests of up to 4096 bytes. Look for
+`granted cached pread enabled` in the Alter boot log. Alter parks the
+caller and sends the read grant and offset to ext2 through a dedicated
+mailbox. A cache miss returns to the POSIX queue before any data reaches
+the guest. Ordinary reads that advance a shared cursor always use POSIX.
+The [positioned read test](../../tests/native-performance/writeback.md#positioned-reads-through-a-readonly-descriptor)
+checks EOF, mutation and descriptor reuse.
+
 The settings below control separate parts of the build.
 
 | Build setting | Scope |

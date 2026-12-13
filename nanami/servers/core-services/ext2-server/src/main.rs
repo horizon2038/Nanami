@@ -431,6 +431,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 has_reply = true;
             }
             ServiceEvent::Notification { identifier, .. } => {
+                if identifier & nanami_client::vfs::VFS_CACHED_READ_WORK != 0 {
+                    async_read::cached::process(&mut runtime);
+                }
                 if identifier & nanami_client::block::BLOCK_DEVICE_READ_NOTIFICATION != 0 {
                     async_read::completed(&mut runtime);
                 }

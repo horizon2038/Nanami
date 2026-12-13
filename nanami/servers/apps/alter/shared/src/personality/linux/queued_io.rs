@@ -8,7 +8,9 @@ use nanami_client::posix::{
 };
 use nanami_runtime::ipc;
 
+use nanami_client::vfs as cache_vfs;
 const SLOT_WORK: Word = 36;
+const SLOT_CACHED_READ: Word = 37;
 
 pub struct Controller {
     mailbox: Word,
@@ -18,6 +20,8 @@ pub struct Controller {
     enabled: bool,
     async_cursor: bool,
     provider: Word,
+    cache: Word,
+    cache_provider: Word,
     pub(super) deadline: Option<Word>,
     idle_acknowledgement: bool,
     notify_uncertain: bool,
@@ -32,11 +36,13 @@ struct InFlight {
     bytes: Word,
     stop: bool,
     batched: bool,
+    cached: bool,
 }
 
 enum Completion {
     Transfer(Result<(Word, bool), i32>),
     BatchDeclined,
+    CacheMiss,
 }
 
 struct Job {
@@ -51,6 +57,7 @@ struct Job {
     offset: Word,
     progress: Word,
     batched_read: bool,
+    try_cache: bool,
     iovecs: Vec<(Word, Word)>,
     close: bool,
 }
@@ -65,6 +72,8 @@ impl Controller {
             enabled: false,
             async_cursor: false,
             provider: 0,
+            cache: 0,
+            cache_provider: 0,
             deadline: None,
             idle_acknowledgement: false,
             notify_uncertain: false,
@@ -129,11 +138,33 @@ pub fn connect(runtime: &mut Runtime, provider: Word) {
         runtime.queued_file_io.provider = provider;
         runtime.queued_file_io.async_cursor = async_cursor;
         runtime.queued_file_io.enabled = true;
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        if async_cursor && option_env!("NANAMI_GRANT_CACHED_PREAD") == Some("1") {
+            attach_cache(runtime);
+        }
         nanami_runtime::println!(
             "[alter] queued file I/O capacity={} async_cursor={}",
             capacity,
             async_cursor
         );
+    }
+}
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+fn attach_cache(runtime: &mut Runtime) {
+    let Some((port, provider)) = runtime.rooted_channel.endpoint(runtime.posix_port) else {
+        return;
+    };
+    let slot = nanami_runtime::PROCESS_SLOT_NOTIFICATION;
+    let Ok(control) = cache_vfs::vfs_attach_cached_read(port, slot) else {
+        return;
+    };
+    if nanami_runtime::request_notification_port_copy(
+        provider, slot, SLOT_CACHED_READ, cache_vfs::VFS_CACHED_READ_WORK,
+    ).is_ok() {
+        runtime.queued_file_io.cache = control;
+        runtime.queued_file_io.cache_provider = provider;
+        nanami_runtime::println!("[alter] granted cached pread enabled");
     }
 }
 
@@ -237,6 +268,10 @@ pub(super) fn start(
             0
         },
         progress: 0,
+        try_cache: operation == posix::POSIX_REQUEST_PREAD
+            && length <= cache_vfs::VFS_CACHED_READ_PAGE
+            && runtime.queued_file_io.cache != 0
+            && file.posix_read_grant() != 0,
         batched_read: context.number == SYS_READV && iovecs.len() > 1
             && runtime.queued_file_io.async_cursor && !file.posix_read_cursor(),
         iovecs,
@@ -290,18 +325,30 @@ pub fn drive(runtime: &mut Runtime) {
         return;
     }
     let header = unsafe { &*(mailbox as *const FileIoMailbox) };
-    let data = runtime.queued_file_io.data;
+    let mut data = runtime.queued_file_io.data;
     let io = &mut runtime.queued_file_io;
     let mut completion = if let Some(inflight) = &io.inflight {
-        if header.completed.load(Acquire) != inflight.ticket {
+        let (completed, status, bytes) = if inflight.cached {
+            data = io.cache + cache_vfs::VFS_CACHED_READ_PAGE;
+            let page = unsafe { &*(io.cache as *const cache_vfs::CachedRead) };
+            (&page.result.ticket, &page.result.status, &page.result.bytes)
+        } else {
+            (&header.completed, &header.status, &header.bytes)
+        };
+        let published = completed.load(Acquire);
+        if published > inflight.ticket {
+            fail_provider(runtime);
             return;
         }
-        let status = header.status.load(Relaxed);
+        if published != inflight.ticket {
+            return;
+        }
+        let status = status.load(Relaxed);
         if status == posix::POSIX_RESPONSE_FILE_IO_UNFENCED {
             fail_provider(runtime);
             return;
         }
-        let bytes = header.bytes.load(Relaxed);
+        let bytes = bytes.load(Relaxed);
         if status == nanami_runtime::OS_RESPONSE_OK && inflight.bytes != 0 && bytes > inflight.bytes {
             fail_provider(runtime);
             return;
@@ -309,6 +356,9 @@ pub fn drive(runtime: &mut Runtime) {
         let inflight = io.inflight.take().unwrap();
         io.notify_uncertain = false;
         let result = match status {
+            cache_vfs::VFS_RESPONSE_FILE_READ_DECLINED if inflight.cached && bytes == 0 => {
+                Completion::CacheMiss
+            }
             posix::POSIX_RESPONSE_FILE_IO_BATCH_DECLINED if inflight.batched && bytes == 0 => {
                 Completion::BatchDeclined
             }
@@ -334,6 +384,8 @@ pub fn drive(runtime: &mut Runtime) {
         }
         if matches!(&result, Some((_, Completion::BatchDeclined))) {
             job.batched_read = false;
+        } else if matches!(&result, Some((_, Completion::CacheMiss))) {
+            job.try_cache = false;
         }
         if let Some((ticket, Completion::Transfer(result))) = result {
             if job.metadata() {
@@ -380,7 +432,7 @@ pub fn drive(runtime: &mut Runtime) {
             job.release(runtime);
             continue;
         }
-        let (bytes, stop) = match job.prepare(runtime, data, runtime.queued_file_io.capacity) {
+        let (bytes, stop) = match job.prepare(runtime, runtime.queued_file_io.data, runtime.queued_file_io.capacity) {
             Ok(value) => value,
             Err(error) => {
                 let result = job.partial(error);
@@ -395,24 +447,40 @@ pub fn drive(runtime: &mut Runtime) {
             job.finish(runtime, result);
             continue;
         };
-        let operation = if job.batched_read { posix::POSIX_FILE_IO_BATCH_READ } else { job.operation };
-        header.operation.store(operation, Relaxed);
-        header.fd.store(job.file.posix_fd, Relaxed);
-        header.offset.store(job.offset + job.progress, Relaxed);
-        header
-            .length
-            .store(if job.metadata() { job.length } else { bytes }, Relaxed);
-        header.ticket.store(ticket, Release);
+        let cached = job.try_cache;
+        let slot = if cached {
+            // The preceding POSIX cursor read may have left a pinned
+            // description. This submission will not visit POSIX to release it.
+            if acknowledgement.is_some() || io.idle_acknowledgement {
+                io.idle_acknowledgement =
+                    ipc::notification_notify(ipc::process_slot_descriptor(SLOT_WORK)).is_err();
+            }
+            let page = unsafe { &*(io.cache as *const cache_vfs::CachedRead) };
+            page.grant.store(job.file.posix_read_grant(), Relaxed);
+            page.offset.store(job.offset + job.progress, Relaxed);
+            page.length.store(bytes, Relaxed);
+            page.submitted.store(ticket, Release);
+            SLOT_CACHED_READ
+        } else {
+            let operation = if job.batched_read { posix::POSIX_FILE_IO_BATCH_READ } else { job.operation };
+            header.operation.store(operation, Relaxed);
+            header.fd.store(job.file.posix_fd, Relaxed);
+            header.offset.store(job.offset + job.progress, Relaxed);
+            header.length.store(if job.metadata() { job.length } else { bytes }, Relaxed);
+            header.ticket.store(ticket, Release);
+            io.idle_acknowledgement = false;
+            SLOT_WORK
+        };
         io.ticket = ticket;
         io.inflight = Some(InFlight {
             ticket,
             bytes,
             stop,
             batched: job.batched_read,
+            cached,
         });
         io.jobs.push_front(job);
-        io.idle_acknowledgement = false;
-        if ipc::notification_notify(ipc::process_slot_descriptor(SLOT_WORK)).is_err() {
+        if ipc::notification_notify(ipc::process_slot_descriptor(slot)).is_err() {
             // The peer can already be using the published descriptor. Keep
             // the file and window until completion and disable new admission.
             io.notify_uncertain = true;
@@ -455,15 +523,25 @@ pub(super) fn watchdog(runtime: &mut Runtime) {
     }
     // Completion may have been published even if its notification failed.
     // Consume it before attributing a lost wakeup to a stuck provider.
+    let mut slot = SLOT_WORK;
+    let mut provider = io.provider;
     if let Some(request) = &io.inflight {
-        let header = unsafe { &*(io.mailbox as *const FileIoMailbox) };
-        if header.completed.load(Acquire) == request.ticket {
+        let completed = if request.cached {
+            slot = SLOT_CACHED_READ;
+            provider = io.cache_provider;
+            let page = unsafe { &*(io.cache as *const cache_vfs::CachedRead) };
+            page.result.ticket.load(Acquire)
+        } else {
+            let header = unsafe { &*(io.mailbox as *const FileIoMailbox) };
+            header.completed.load(Acquire)
+        };
+        if completed == request.ticket {
             schedule_check(runtime);
             return;
         }
     }
-    if nanami_runtime::request_process_alive(io.provider) == Ok(true) {
-        let delivered = ipc::notification_notify(ipc::process_slot_descriptor(SLOT_WORK)).is_ok();
+    if nanami_runtime::request_process_alive(provider) == Ok(true) {
+        let delivered = ipc::notification_notify(ipc::process_slot_descriptor(slot)).is_ok();
         if delivered || !io.notify_uncertain {
             schedule_check(runtime);
             return;

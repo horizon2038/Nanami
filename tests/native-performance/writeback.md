@@ -202,6 +202,39 @@ complete bytes independently of the guest's cache. Each byte at offset
 of `nanami-scoped-sync-a` must be zero and its last 16 KiB must match
 the first 16 KiB of B.
 
+### A failed overwrite after a successful file sync
+
+Use [file-sync-error.c](../alter-linux/file-sync-error.c) only in a
+disposable guest. This test deliberately triggers the mount's persistent
+writeback error. Reboot on a fresh snapshot for every run.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror \
+  '-DSYNC_TARGET="/usr/share/nanami-bulk-pattern"' \
+  '-DSYNC_REPORT="/tmp/nanami-mmap-result"' \
+  tests/alter-linux/file-sync-error.c -o file-sync-error
+```
+
+Prepare a regular file of 4 MiB plus 17 bytes on the guest ext2 volume.
+Byte `i` of the first 4 KiB must equal `(i + (i >> 8)) & 255`. Place
+the report on the same mount and leave its pathname unused. With the VM
+stopped, use `debugfs bmap` on the extracted volume to locate logical
+block zero of the target. For a 4 KiB ext2 block and 512-byte disk
+sector, its sector number is the partition start plus eight times that
+physical block number.
+
+Configure QEMU blkdebug on the private overlay to fail one write to
+that sector. Set the disk's write error action to `report`. The guest
+syncs a read-only descriptor and its duplicate, overwrites the first
+block through a separate open description and checks for `EIO` on
+subsequent file and mount syncs. It also checks that the modified bytes
+are still readable from the cache and both file offsets remain zero.
+
+Require guest exit status zero, one QMP `BLOCK_IO_ERROR` for a write,
+and the original first block on the stopped disk. The report contains
+`SYNC-ERROR-ARMED` before injection. It cannot report the final result
+because the mount rejects further writes.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same

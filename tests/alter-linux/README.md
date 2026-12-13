@@ -571,6 +571,17 @@ character previously required a native debug call and synchronous UART output;
 use `NANAMI_PROCESS_TRACE=1` at build time to restore success traces. Failures
 remain unconditional, and startup diagnostics are unchanged.
 
+Build Alter/Linux with `NANAMI_LINUX_UNSUPPORTED_TRACE=0` to suppress
+the synchronous serial message for each unsupported Linux syscall. The
+default build keeps these messages. This setting leaves the syscall result,
+signal delivery, fault diagnostics and FreeBSD tracing unchanged.
+
+Build `unsupported-syscall.c` with `signals-x86_64.S` as a static x86-64
+guest fixture. Run it once with each Alter build. Both runs must exit with
+status zero. The default build should log syscall 2147483646 eight times
+and the quiet build should log it zero times. The guest checks raw
+`-ENOSYS` and a successful `getpid` immediately after each rejection.
+
 On 2026-12-07, the baseline/candidate/candidate/baseline comparison completes
 all process checks on four-CPU QEMU, with the same Kernel/rootfs and no GUI or
 host build running during measurement (six observations per variant):

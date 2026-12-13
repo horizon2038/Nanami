@@ -240,11 +240,18 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                 crate::state::OsPersonality::Linux => 38,
                 crate::state::OsPersonality::FreeBsd => 78,
             };
-            nanami_runtime::println!(
-                "[alter/{}] unsupported syscall {}, returning -ENOSYS",
-                personality::name(process.personality),
-                number
-            );
+            // Libraries can probe the same optional syscall for every entry
+            // in a directory. Allow Linux builds to skip synchronous UART
+            // output while keeping the normal ENOSYS and signal reply path.
+            if process.personality != crate::state::OsPersonality::Linux
+                || option_env!("NANAMI_LINUX_UNSUPPORTED_TRACE") != Some("0")
+            {
+                nanami_runtime::println!(
+                    "[alter/{}] unsupported syscall {}, returning -ENOSYS",
+                    personality::name(process.personality),
+                    number
+                );
+            }
             let mut hardware_context = fault.hardware_context;
             if process.personality == crate::state::OsPersonality::Linux && runtime.signals_pending
             {

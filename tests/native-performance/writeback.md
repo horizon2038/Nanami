@@ -444,6 +444,10 @@ with the write. All rounds end with `fsync` and a byte comparison. The
 `cycle` field is elapsed nanoseconds from the range request through fsync.
 Sum `write`, `delay` and `cycle` to include the time spent in both overwrites
 and the measured sleep. This catches a shift of work into the write calls.
+`verify` measures the subsequent reads and byte comparisons. `elapsed` is
+cumulative from the first timed write through verification of this round.
+It includes time between rounds, including any pre-write sleeps after the
+first round. Use the last value once for the elapsed time of the full run.
 Check for six records, `PERIODIC-RANGE-PASS` and exit zero.
 
 Use device write counts and a separate diagnostic run to confirm overlap.
@@ -459,6 +463,8 @@ last pair of overwrites in each round. Each `write` sample covers 16
 calls for a total of 8 MiB. Sum `write`, `delay` and `cycle` for the
 elapsed time through fsync. Compare the 48 MiB written by the application
 with device write counts and bytes, using no limit and a 4 MiB/s limit
-after boot. Redirtied blocks can produce extra device writes even when
+after boot. Report both the sum through fsync and the last `elapsed`.
+Readback between writes can use part of the time needed for a rate-limited
+device to accept more data. Redirtied blocks can produce extra device writes even when
 the final file bytes are correct. Verify the same exit status, records
 and stopped snapshot as in the timed test above.

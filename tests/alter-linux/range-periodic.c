@@ -24,7 +24,9 @@ static unsigned char payload[LENGTH], actual[LENGTH];
 #endif
 static unsigned char earlier[7][LENGTH];
 #endif
-static struct sample { uint64_t write, delay, submit, wait, sync; } samples[ROUNDS];
+static struct sample {
+    uint64_t write, delay, submit, wait, sync, verify, elapsed;
+} samples[ROUNDS];
 
 static uint64_t tick(void) {
     struct timespec t;
@@ -52,6 +54,7 @@ int main(void) {
 #ifdef RANGE_BURST
     for (unsigned j = 0; j < 7; ++j) memset(earlier[j], 0x71 + j, LENGTH);
 #endif
+    uint64_t first_write = 0;
     for (unsigned i = 0; i < ROUNDS; ++i) {
 #ifndef RANGE_BURST
         // Leave at least one whole timer interval for any prior arm to expire.
@@ -59,6 +62,7 @@ int main(void) {
 #endif
         memset(payload, 0x51 + i, LENGTH);
         uint64_t start_write = tick();
+        if (i == 0) first_write = start_write;
 #ifdef RANGE_BURST
         // Give writeback a chance to observe several generations of each
         // cache entry. Only the final generation must survive the fence.
@@ -85,12 +89,15 @@ int main(void) {
         if (!(i & 1) && range(fd, waits)) return 5;
         uint64_t waited = tick();
         if (fsync(alias)) return 6;
-        samples[i] = (struct sample){ written - start_write, start - written, submitted - start,
-                                     waited - submitted, tick() - waited };
+        uint64_t synced = tick();
         if (pread(fd, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
 #ifdef RANGE_LEAD
         if (pread(fd, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
 #endif
+        uint64_t checked = tick();
+        samples[i] = (struct sample){ written - start_write, start - written, submitted - start,
+                                      waited - submitted, synced - waited, checked - synced,
+                                      checked - first_write };
     }
     if (lseek(fd, 0, SEEK_CUR) || close(fd) || close(alias)) return 8;
     FILE *report = fopen(RANGE_REPORT, "wx");
@@ -98,8 +105,10 @@ int main(void) {
     for (unsigned i = 0; i < ROUNDS; ++i) {
         struct sample s = samples[i];
         fprintf(report, "PERIODIC round=%u joined=%u write=%" PRIu64 " delay=%" PRIu64 " submit=%" PRIu64
-                " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64 "\n",
-                i, i & 1, s.write, s.delay, s.submit, s.wait, s.sync, s.submit + s.wait + s.sync);
+                " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64
+                " verify=%" PRIu64 " elapsed=%" PRIu64 "\n",
+                i, i & 1, s.write, s.delay, s.submit, s.wait, s.sync, s.submit + s.wait + s.sync,
+                s.verify, s.elapsed);
     }
     fprintf(report, "PERIODIC-RANGE-PASS\n");
     return ferror(report) || fflush(report) || fsync(fileno(report)) || fclose(report);

@@ -765,3 +765,7 @@ incremental = false
 [[test]]
 name = "ext2-async-read"
 path = "ext2-async-read.rs"
+
+[[test]]
+name = "linux-queued-io"
+path = "linux-queued-io.rs"

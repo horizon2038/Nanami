@@ -1,4 +1,4 @@
-//! Park regular-file callers while POSIX executes one bounded I/O transfer.
+// Park regular-file callers while POSIX executes one bounded I/O transfer.
 use super::*;
 use alloc::{collections::VecDeque, vec::Vec};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};

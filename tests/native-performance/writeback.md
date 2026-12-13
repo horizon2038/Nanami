@@ -141,6 +141,47 @@ The timing alone cannot establish that a read overlapped device I/O.
 For a persistence check, inspect the stopped snapshot independently. The
 first 512 KiB should contain only `0x45`, with any suffix unchanged.
 
+### Descriptor metadata during synchronous writes
+
+Use [granted-stat.c](../alter-linux/granted-stat.c) and
+[stat-during-sync.c](../alter-linux/stat-during-sync.c) in separate fresh,
+private snapshots on the guest's ext2 mount. Both programs take an optional
+directory and a results filename relative to that directory. The defaults
+are `/tmp` and `nanami-mmap-result`. The test files must not already exist.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror tests/alter-linux/granted-stat.c -o granted-stat
+gcc -O2 -static -Wall -Wextra -Werror tests/alter-linux/stat-during-sync.c -o stat-during-sync
+```
+
+Enable the [AHCI and queued file I/O settings](../../thirdparty/debian/README.md#optional-io-and-display-settings).
+Use identical disk contents, placement and guest executables for each pair
+of KVM or TCG runs. Swap the run order between pairs. Keep the drive's
+flush support enabled. Require exit status zero. All times are nanoseconds.
+
+* `granted-stat` tests a second open description, a child changing size,
+  mode and link count, unlink with live handles, a duplicated descriptor
+  and reuse of the original FD for a different inode. It measures 32
+  batches of 256 warm `statx(AT_EMPTY_PATH)` calls on one FD (`single`)
+  and on two alternating FDs (`pair`). Check for `GRANTED-STAT-PASS`.
+* `stat-during-sync` overwrites an allocated 64 KiB file 32 times with
+  `pwrite(O_SYNC)` while a child repeatedly checks a different open file
+  with `statx`. It checks the data after each write, both file offsets
+  and the child's exit status. Run with unrestricted writes and with a
+  256 KiB/s cap applied after boot. Check for `SYNC-STAT-PASS`. The
+  stopped snapshot should contain 65536 bytes of 0x3f in `synchronous`
+  and one byte of 0x78 in `observed`.
+
+For each write, `calls` counts only complete calls inside the writer's
+syscall interval. The longest completion gap (`gap`) includes both
+interval boundaries and the 1 ms sleep between samples. The longest
+individual call (`longest`) also includes calls crossing a boundary.
+A zero value means no call overlapped the interval. Compare these with
+the writer duration (`write`) and total time for the same 2 MiB. These
+guest intervals alone cannot identify device command boundaries.
+A separate diagnostic build can identify provider calls in progress.
+Keep synchronous traces out of the timing runs.
+
 ### Syncing one file while another has dirty data
 
 Build [file-sync.c](../alter-linux/file-sync.c) for a **disposable Debian

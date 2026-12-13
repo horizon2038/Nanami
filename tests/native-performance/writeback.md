@@ -164,9 +164,14 @@ a successful exit and both `SCOPED-SYNC-NAMESPACE-PASS` and
 Each trial rewrites B in eight 64 KiB chunks, then synchronizes A using
 `fsync` on even rounds and `fdatasync` on odd rounds. By default it
 also alternates B's mode between 0640 and 0600 before the writes.
-Rebuild with `-DSYNC_CHMOD=0` to test plain overwrites. The final
-namespace checks always exercise chmod, hard links, rename over an
-existing destination and directory fsync.
+Rebuild with `-DSYNC_CHMOD=0` to test plain overwrites. Use
+`-DSYNC_CHMOD=2` to run both phases during one boot. Rounds 0–31 use
+plain overwrites. The program then writes zeros to both files and calls
+`syncfs` outside the timed cycles. Rounds 32–63 repeat the table with
+mode changes. The files retain the same inodes and block allocations.
+Compare phases separately. Device counters for a full run include the
+reset and the final namespace checks, which exercise chmod, hard links,
+rename over an existing destination and directory fsync.
 
 | Rounds | A before the sync | B synchronization |
 | --- | --- | --- |

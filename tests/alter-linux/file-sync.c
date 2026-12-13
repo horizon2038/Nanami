@@ -21,7 +21,12 @@
 #define SYNC_CHMOD 1
 #endif
 
-enum { SMALL = 16 * 1024, LARGE = 512 * 1024, PEER_WRITE = 64 * 1024, ROUNDS = 32, SAMPLES = 8192 };
+_Static_assert(SYNC_CHMOD >= 0 && SYNC_CHMOD <= 2, "SYNC_CHMOD must be 0, 1 or 2");
+enum {
+    SMALL = 16 * 1024, LARGE = 512 * 1024, PEER_WRITE = 64 * 1024,
+    GROUP = 8, PHASE = 4 * GROUP, ROUNDS = SYNC_CHMOD == 2 ? 2 * PHASE : PHASE,
+    SAMPLES = ROUNDS * 256
+};
 static unsigned char data[LARGE], actual[LARGE];
 static const char peer_path[] = SYNC_DIR "/nanami-scoped-sync-b";
 
@@ -96,11 +101,19 @@ static int namespace_fixture(void) {
 static int measure(struct shared *shared, int a, int b, struct measurement *rounds) {
     /* The last trial of every group includes the cost of making B durable. */
     for (unsigned round = 0; round < ROUNDS; round++) {
+        const unsigned phase = round % PHASE;
+        const int change_mode = SYNC_CHMOD == 1 || round >= PHASE;
+        if (round == PHASE) {
+            /* Reuse the same allocated blocks, starting with durable zeros. */
+            memset(data, 0, sizeof(data));
+            if (pwrite(a, data, SMALL * 2, 0) != SMALL * 2 ||
+                pwrite(b, data, LARGE, 0) != LARGE || syncfs(a)) return 41;
+        }
         uint64_t cycle_start = tick();
-        const int dirty = round >= ROUNDS / 2;
-        const int both = round >= ROUNDS / 4 && round < 3 * ROUNDS / 4;
-        const mode_t mode = !SYNC_CHMOD || (round & 1) ? 0600 : 0640;
-        if (SYNC_CHMOD && fchmod(b, mode)) return 12;
+        const int dirty = phase >= PHASE / 2;
+        const int both = phase >= GROUP && phase < 3 * GROUP;
+        const mode_t mode = !change_mode || (round & 1) ? 0600 : 0640;
+        if (change_mode && fchmod(b, mode)) return 12;
 
         uint64_t reset_end = tick();
         for (size_t i = 0; i < LARGE; i++) data[i] = (unsigned char)(i % 239 + ((round & 15) ^ 8));
@@ -115,7 +128,7 @@ static int measure(struct shared *shared, int a, int b, struct measurement *roun
         uint64_t start = tick();
         if (round & 1 ? fdatasync(a) : fsync(a)) return 6;
         uint64_t end = tick();
-        if ((both || (round + 1) % (ROUNDS / 4) == 0) && fsync(b)) return 7;
+        if ((both || (phase + 1) % GROUP == 0) && fsync(b)) return 7;
         uint64_t other = tick() - end;
         struct stat peer;
         if (!dirty) {

@@ -18,6 +18,12 @@ enum { OFFSET = 1024 * 1024 };
 enum { OFFSET = FIRST };
 #endif
 static unsigned char payload[LENGTH], actual[LENGTH];
+#ifdef RANGE_BURST
+#ifndef RANGE_LEAD
+#error "RANGE_BURST needs both disjoint extents (-DRANGE_LEAD)"
+#endif
+static unsigned char earlier[7][LENGTH];
+#endif
 static struct sample { uint64_t write, delay, submit, wait, sync; } samples[ROUNDS];
 
 static uint64_t tick(void) {
@@ -26,10 +32,12 @@ static uint64_t tick(void) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+#ifndef RANGE_BURST
 static void delay(void) {
     struct timespec t = { .tv_sec = 1, .tv_nsec = 100000000 };
     if (nanosleep(&t, NULL)) _exit(91);
 }
+#endif
 
 static long range(int fd, unsigned flags) {
     return syscall(SYS_sync_file_range, fd, (off_t)OFFSET, (off_t)LENGTH, flags);
@@ -41,19 +49,34 @@ int main(void) {
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 4194321) return 1;
     int alias = dup(fd);
     if (alias < 0 || syncfs(fd)) return 2;
+#ifdef RANGE_BURST
+    for (unsigned j = 0; j < 7; ++j) memset(earlier[j], 0x71 + j, LENGTH);
+#endif
     for (unsigned i = 0; i < ROUNDS; ++i) {
+#ifndef RANGE_BURST
         // Leave at least one whole timer interval for any prior arm to expire.
         delay();
+#endif
         memset(payload, 0x51 + i, LENGTH);
         uint64_t start_write = tick();
+#ifdef RANGE_BURST
+        // Give writeback a chance to observe several generations of each
+        // cache entry. Only the final generation must survive the fence.
+        for (unsigned j = 0; j < 7; ++j) {
+            if (pwrite(fd, earlier[j], LENGTH, FIRST) != LENGTH ||
+                pwrite(fd, earlier[j], LENGTH, OFFSET) != LENGTH) return 3;
+        }
+#endif
 #ifdef RANGE_LEAD
         // Two disjoint runs force a second device command even on an idle disk.
         if (pwrite(fd, payload, LENGTH, FIRST) != LENGTH) return 3;
 #endif
         if (pwrite(fd, payload, LENGTH, OFFSET) != LENGTH) return 3;
         uint64_t written = tick();
+#ifndef RANGE_BURST
         // Check the actual ticket state in a separate diagnostic run.
         delay();
+#endif
         uint64_t start = tick();
         unsigned waits = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER;
         unsigned flags = SYNC_FILE_RANGE_WRITE | ((i & 1) ? waits : 0);

@@ -319,10 +319,13 @@ failure at the later fence would otherwise pass the same error checks.
 Use `SYNC_PEER` with this mode to check both cached blocks. The failed
 device window must remain quarantined even when these reads succeed.
 
-Use `-DSYNC_FULL_CACHE` alone with asynchronous writeback on cache
-saturation. The guest overwrites the first 1 MiB of the preallocated
-file, filling the dirty cache. Fail a single write at the same sector
-as above. Both a range wait before and a range wait after must report
+Use `-DSYNC_FULL_CACHE -DSYNC_PERIODIC` to fill the dirty budget and
+let the timer submit the write before the guest asks for completion.
+Omit `-DSYNC_PERIODIC` only when testing a server that submits immediately
+on saturation. A range wait by itself does not submit dirty data.
+The guest overwrites the first 1 MiB of the preallocated file. Fail a
+single write at the same sector as above. Both a range wait before and
+a range wait after must report
 `EIO` without another WRITE or an explicit fsync first. Check the
 asynchronous failure message, QMP event and original first block on
 disk. Exit 19 or 20 indicates a missed range error. Exit 11 indicates
@@ -447,3 +450,15 @@ Use device write counts and a separate diagnostic run to confirm overlap.
 Timer delays alone cannot establish that the command was still in flight.
 Check the stopped snapshot against the input file with exactly the
 overwritten intervals replaced by bytes of value `0x56`.
+
+### Repeated overwrites without idle time
+
+Add `-DRANGE_BURST` to the `-DRANGE_LEAD` build above. This removes both
+sleeps and writes seven different patterns to both extents before the
+last pair of overwrites in each round. Each `write` sample covers 16
+calls for a total of 8 MiB. Sum `write`, `delay` and `cycle` for the
+elapsed time through fsync. Compare the 48 MiB written by the application
+with device write counts and bytes, using no limit and a 4 MiB/s limit
+after boot. Redirtied blocks can produce extra device writes even when
+the final file bytes are correct. Verify the same exit status, records
+and stopped snapshot as in the timed test above.

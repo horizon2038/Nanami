@@ -290,3 +290,55 @@ fn future_or_oversized_consumption_cannot_advance_a_shared_cursor() {
         PEER.with_borrow(|p| assert_eq!(p.reads.len(), 1));
     }
 }
+
+#[test]
+fn queued_fsync_waits_for_consumption_and_uses_the_requested_description() {
+    let mut f = Fixture::new();
+    f.submit(1, POSIX_REQUEST_READ, 3);
+    f.reuse_fd();
+    f.finish(TICKET, OS_RESPONSE_OK, 13);
+
+    // FD 4 still names the open description that supplied the bytes. The
+    // next notification may arrive before the consumption acknowledgement.
+    f.submit(2, POSIX_REQUEST_FSYNC, 4);
+    assert_eq!(f.result(), (1, OS_RESPONSE_OK, 13));
+    assert_eq!(f.runtime.open_files[0].offset, 123);
+    BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
+    f.consume(1, 5);
+    assert_eq!(f.result(), (2, OS_RESPONSE_OK, 0));
+    assert_eq!(f.runtime.open_files[0].offset, 128);
+
+    // A new request for the reused FD must sync the replacement. Neither
+    // notification replay nor synchronization itself advances either offset.
+    f.consume(1, 5);
+    f.submit(3, POSIX_REQUEST_FSYNC, 3);
+    f.endpoint.work(&mut f.runtime);
+    assert_eq!(f.result(), (3, OS_RESPONSE_OK, 0));
+    assert_eq!(f.runtime.open_files[0].offset, 128);
+    assert_eq!(f.runtime.open_files[1].offset, 123);
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.calls.len(), 2);
+        assert_eq!((b.calls[0].code, b.calls[0].handle), (vfs::VFS_REQUEST_FSYNC, HANDLE));
+        assert_eq!((b.calls[1].code, b.calls[1].handle), (vfs::VFS_REQUEST_FSYNC, OTHER));
+    });
+}
+
+#[test]
+fn queued_fsync_reports_a_failed_barrier_once_without_replaying_on_wakeup() {
+    let mut f = Fixture::new();
+    BACKEND.with_borrow_mut(|b| b.sync_error = Some(RequestError::Transport));
+    f.submit(1, POSIX_REQUEST_FSYNC, 3);
+    assert_eq!(f.result(), (1, OS_RESPONSE_FATAL, 0));
+    BACKEND.with_borrow_mut(|b| b.sync_error = None);
+    f.endpoint.work(&mut f.runtime);
+    assert_eq!(f.result(), (1, OS_RESPONSE_FATAL, 0));
+    f.submit(2, POSIX_REQUEST_FSYNC, usize::MAX);
+    assert_eq!(f.result(), (2, OS_RESPONSE_INVALID_DESCRIPTOR, 0));
+    f.submit(3, POSIX_REQUEST_FSYNC, 5);
+    assert_eq!(f.result(), (3, OS_RESPONSE_OK, 0));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.calls.len(), 2);
+        assert_eq!(b.calls[0].handle, HANDLE);
+        assert_eq!(b.calls[1].handle, OTHER);
+    });
+}

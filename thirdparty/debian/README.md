@@ -88,6 +88,44 @@ database, and the import manifest records its SHA-256. A live trixie mirror is
 not a fixed package snapshot; use `--mirror` with a Debian snapshot mirror when
 exact package versions must be reproducible.
 
+## Optional I/O and display settings
+
+These are compile-time options. Set them in the build shell before running
+the image recipe below. Rebuild the participating services together. Use a
+fresh output directory for experiments and keep the original disk intact.
+
+For x86_64 guests using the AHCI driver, the following options let Alter
+park a caller while POSIX and ext2 handle eligible reads. The driver reports
+DMA completion to ext2. An interrupt can wake the driver, with a timer as
+a fallback.
+
+```sh
+export NANAMI_POSIX_QUEUED_IO=1 NANAMI_POSIX_QUEUED_VECTORS=1
+export NANAMI_EXT2_ASYNC_CHANNEL=1 NANAMI_AHCI_ASYNC_READ=1
+export NANAMI_AHCI_ASYNC_IRQ=1
+export NANAMI_EXT2_BULK_ASYNC_READ=1 NANAMI_AHCI_BULK_ASYNC_READ=1
+export NANAMI_MMAP_READ_ACTOR=1 NANAMI_EXT2_STREAM_SOURCE_READ=1
+```
+
+Use `--storage ahci` with `cargo xtask run` for this driver. The default
+QEMU storage device is USB. For a comparison on Linux, choose
+`--accel kvm` or `--accel tcg` explicitly and boot a fresh copy of the
+same test image each time. Look for `queued file I/O capacity=` in the
+Alter log to confirm queue setup. The mmap actor handles eligible large
+private mappings. A cached mapping may need no device reads. Ordinary writes
+can still block POSIX during a filesystem call.
+
+The settings below control separate parts of the build.
+
+| Build setting | Scope |
+| --- | --- |
+| `NANAMI_READ_ACTOR_PRIORITY_8=1` | Use priority 8 for the mmap read actor. Its default priority is 4. |
+| `NANAMI_EXT2_FILE_FSYNC=1` | Skip writeback when ext2 can prove the requested file is already durable. Dirty dependencies can still cause a full flush. |
+| `NANAMI_EXT2_ASYNC_WRITEBACK=1` and `NANAMI_AHCI_ASYNC_WRITEBACK=1` | With file fsync and the asynchronous device window enabled, submit eligible periodic data writeback separately from completion. |
+| `NANAMI_MEMFD_PAGE_BATCH=1` | Request independent pages in batches for eligible memfd allocations. |
+| `NANAMI_HONOKA_FBDEV_TIMER=1` | Let Honoka schedule checks of visible legacy framebuffer windows. Enable it for both Alter and Honoka. |
+| `NANAMI_LINUX_UNSUPPORTED_TRACE=0` | Suppress the default synchronous trace for unsupported Linux syscalls. Keep it enabled when diagnosing compatibility. |
+
 ## Assemble and build the disk
 
 On either Linux or macOS with the usual Nanami build tools:

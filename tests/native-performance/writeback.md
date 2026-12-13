@@ -141,6 +141,62 @@ The timing alone cannot establish that a read overlapped device I/O.
 For a persistence check, inspect the stopped snapshot independently. The
 first 512 KiB should contain only `0x45`, with any suffix unchanged.
 
+### Syncing one file while another has dirty data
+
+Build [file-sync.c](../alter-linux/file-sync.c) for a **disposable Debian
+guest snapshot**. Use a fresh snapshot on every run. Choose an existing,
+writable guest directory on the ext2 mount under test. The program creates
+two files, a directory tree and a report. It uses exclusive creation and
+leaves them in place for offline inspection. It calls `syncfs` during setup.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror \
+  '-DSYNC_DIR="/tmp"' '-DSYNC_REPORT="/tmp/file-sync-report"' \
+  tests/alter-linux/file-sync.c -o file-sync
+```
+
+Use the same AHCI settings as for the cached read test. Compare KVM and
+TCG separately, with unrestricted writes and with a 4 MiB/s write limit
+applied after boot. Keep the guest disk's flush support enabled. Require
+a successful exit and both `SCOPED-SYNC-NAMESPACE-PASS` and
+`SCOPED-SYNC-PASS` at the end of the report.
+
+Each trial rewrites B in eight 64 KiB chunks, then synchronizes A using
+`fsync` on even rounds and `fdatasync` on odd rounds. By default it
+also alternates B's mode between 0640 and 0600 before the writes.
+Rebuild with `-DSYNC_CHMOD=0` to test plain overwrites. The final
+namespace checks always exercise chmod, hard links, rename over an
+existing destination and directory fsync.
+
+| Rounds | A before the sync | B synchronization |
+| --- | --- | --- |
+| 0–7 | Unchanged | Last round |
+| 8–15 | Unchanged | Every round |
+| 16–23 | Upper 16 KiB rewritten | Every round |
+| 24–31 | Upper 16 KiB rewritten | Last round |
+
+Times are in nanoseconds. Compare A's `target` latency, the sum of
+`target` and `other` for each pair of syncs, and the sum of all eight
+`cycle` durations per group. This includes the last sync of B even when
+the median misses that cost. `cycle` includes setup, writes, syncs, byte
+and mode checks and 16 additional syncs of unchanged A (`idle16`).
+`reset` covers the optional mode change. `write_a` and `write_b` cover
+the writes, with timer overhead even when a step is skipped.
+
+A child sleeps 1 ms between getpid calls on even rounds and read-only
+descriptor statx calls on odd rounds. `calls` and `max_call` cover calls
+that started and ended inside A's sync. `gap` measures the longest
+interval between completions including the endpoints and sleeps. If no
+call fits, it equals `target`. The timing alone cannot prove that device
+requests overlapped.
+
+On the stopped snapshot, check the inode table locations with
+`debugfs imap` if comparing files that share a metadata block. Check the
+complete bytes independently of the guest's cache. Each byte at offset
+`i` of `nanami-scoped-sync-b` must equal `i % 239 + 7`. The first 16 KiB
+of `nanami-scoped-sync-a` must be zero and its last 16 KiB must match
+the first 16 KiB of B.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same

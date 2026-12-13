@@ -18,7 +18,7 @@ enum { OFFSET = 1024 * 1024 };
 enum { OFFSET = FIRST };
 #endif
 static unsigned char payload[LENGTH], actual[LENGTH];
-static struct sample { uint64_t delay, submit, wait, sync; } samples[ROUNDS];
+static struct sample { uint64_t write, delay, submit, wait, sync; } samples[ROUNDS];
 
 static uint64_t tick(void) {
     struct timespec t;
@@ -45,13 +45,14 @@ int main(void) {
         // Leave at least one whole timer interval for any prior arm to expire.
         delay();
         memset(payload, 0x51 + i, LENGTH);
+        uint64_t start_write = tick();
 #ifdef RANGE_LEAD
         // Two disjoint runs force a second device command even on an idle disk.
         if (pwrite(fd, payload, LENGTH, FIRST) != LENGTH) return 3;
 #endif
         if (pwrite(fd, payload, LENGTH, OFFSET) != LENGTH) return 3;
         uint64_t written = tick();
-        // On the throttled drive the periodic write should still be pending.
+        // Check the actual ticket state in a separate diagnostic run.
         delay();
         uint64_t start = tick();
         unsigned waits = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER;
@@ -61,7 +62,7 @@ int main(void) {
         if (!(i & 1) && range(fd, waits)) return 5;
         uint64_t waited = tick();
         if (fsync(alias)) return 6;
-        samples[i] = (struct sample){ start - written, submitted - start,
+        samples[i] = (struct sample){ written - start_write, start - written, submitted - start,
                                      waited - submitted, tick() - waited };
         if (pread(fd, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
 #ifdef RANGE_LEAD
@@ -73,9 +74,9 @@ int main(void) {
     if (!report) return 9;
     for (unsigned i = 0; i < ROUNDS; ++i) {
         struct sample s = samples[i];
-        fprintf(report, "PERIODIC round=%u joined=%u delay=%" PRIu64 " submit=%" PRIu64
+        fprintf(report, "PERIODIC round=%u joined=%u write=%" PRIu64 " delay=%" PRIu64 " submit=%" PRIu64
                 " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64 "\n",
-                i, i & 1, s.delay, s.submit, s.wait, s.sync, s.submit + s.wait + s.sync);
+                i, i & 1, s.write, s.delay, s.submit, s.wait, s.sync, s.submit + s.wait + s.sync);
     }
     fprintf(report, "PERIODIC-RANGE-PASS\n");
     return ferror(report) || fflush(report) || fsync(fileno(report)) || fclose(report);

@@ -7,13 +7,20 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 enum { BLOCK = 4096, FILE_BYTES = 4 * 1024 * 1024 + 17 };
+#ifdef SYNC_FULL_CACHE
+enum { OVERWRITE = 1024 * 1024 };
+#else
+enum { OVERWRITE = BLOCK };
+#endif
 
 int main(void) {
     static const char marker[] = "SYNC-ERROR-ARMED\n";
-    uint8_t original[BLOCK], update[BLOCK], actual[BLOCK];
+    static uint8_t update[OVERWRITE], actual[OVERWRITE];
+    uint8_t original[BLOCK];
     int writer = open(SYNC_TARGET, O_RDWR | O_NOFOLLOW);
     int reader = open(SYNC_TARGET, O_RDONLY | O_NOFOLLOW);
     struct stat a, b;
@@ -23,8 +30,9 @@ int main(void) {
     if (pread(reader, original, BLOCK, 0) != BLOCK) return 2;
     for (unsigned i = 0; i < BLOCK; i++) {
         if (original[i] != (uint8_t)(i + (i >> 8))) return 3;
-        update[i] = original[i] ^ 0x75;
     }
+    for (unsigned i = 0; i < OVERWRITE; ++i)
+        update[i] = original[i % BLOCK] ^ (uint8_t)(0x75 + i / BLOCK);
     int alias = dup(reader);
 #ifdef SYNC_PEER
     uint8_t peer_update[BLOCK];
@@ -45,17 +53,26 @@ int main(void) {
      * dirty while the first file's data WRITE fails. */
     if (pwrite(peer, peer_update, BLOCK, 0) != BLOCK) return 14;
 #endif
-    if (pwrite(writer, update, BLOCK, 0) != BLOCK) return 6;
+    if (pwrite(writer, update, OVERWRITE, 0) != OVERWRITE) return 6;
 #ifdef SYNC_PERIODIC
     /* Give the ext2 timer a chance to issue the WRITE before any
      * explicit fence. Check the writeback failure log outside the VM. */
     if (sleep(3)) return 18;
 #endif
+#ifdef SYNC_FULL_CACHE
+    /* The accepted overwrite started writeback. A wait alone must
+     * observe the failed ticket before any explicit durability fence. */
+    if (syscall(SYS_sync_file_range, writer, (off_t)0, (off_t)BLOCK,
+                SYNC_FILE_RANGE_WAIT_BEFORE) != -1 || errno != EIO) return 19;
+    if (syscall(SYS_sync_file_range, writer, (off_t)0, (off_t)BLOCK,
+                SYNC_FILE_RANGE_WAIT_AFTER) != -1 || errno != EIO) return 20;
+#endif
     if (fdatasync(reader) != -1 || errno != EIO) return 7;
     if (fsync(alias) != -1 || errno != EIO) return 8;
     if (fsync(writer) != -1 || errno != EIO) return 9;
     if (syncfs(report) != -1 || errno != EIO) return 10;
-    if (pread(reader, actual, BLOCK, 0) != BLOCK || memcmp(actual, update, BLOCK)) return 11;
+    if (pread(reader, actual, OVERWRITE, 0) != OVERWRITE ||
+        memcmp(actual, update, OVERWRITE)) return 11;
     if (lseek(alias, 0, SEEK_CUR) || lseek(writer, 0, SEEK_CUR)) return 12;
 #ifdef SYNC_PEER
     if (fsync(peer) != -1 || errno != EIO) return 15;

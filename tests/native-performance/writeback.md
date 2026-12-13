@@ -319,6 +319,16 @@ failure at the later fence would otherwise pass the same error checks.
 Use `SYNC_PEER` with this mode to check both cached blocks. The failed
 device window must remain quarantined even when these reads succeed.
 
+Use `-DSYNC_FULL_CACHE` alone with asynchronous writeback on cache
+saturation. The guest overwrites the first 1 MiB of the preallocated
+file, filling the dirty cache. Fail a single write at the same sector
+as above. Both a range wait before and a range wait after must report
+`EIO` without another WRITE or an explicit fsync first. Check the
+asynchronous failure message, QMP event and original first block on
+disk. Exit 19 or 20 indicates a missed range error. Exit 11 indicates
+a short read, a read error or a mismatch in the cached 1 MiB, including
+the portion that requires an indirect block for lookup.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same
@@ -423,12 +433,14 @@ gcc -O2 -static -Wall -Wextra -Werror \
 Enable periodic asynchronous writeback in ext2 and AHCI. Limit guest disk
 writes to 1 MiB/s after boot and also run without a limit. The guest idles
 for 1.1 seconds, overwrites 512 KiB at each of 128 KiB and 1 MiB, then
-waits 1.1 seconds for the one-second timer to start writeback. The first
-extent consumes the initial burst. The guest requests the second extent.
+waits 1.1 seconds to include the one-second timer deadline. Writeback
+may start earlier if the dirty cache fills. The guest requests the second extent.
 Omit `-DRANGE_LEAD` to calibrate with just the first extent. Even rounds submit
 `SYNC_FILE_RANGE_WRITE` and wait separately. Odd rounds combine both waits
 with the write. All rounds end with `fsync` and a byte comparison. The
 `cycle` field is elapsed nanoseconds from the range request through fsync.
+Sum `write`, `delay` and `cycle` to include the time spent in both overwrites
+and the measured sleep. This catches a shift of work into the write calls.
 Check for six records, `PERIODIC-RANGE-PASS` and exit zero.
 
 Use device write counts and a separate diagnostic run to confirm overlap.

@@ -1,0 +1,386 @@
+//! Drive the actual async AHCI state machine with a manually clocked command slot.
+//! Session ownership, DMA windows and allocation use the same fixture as the legacy requests.
+use super::*;
+use block::{
+    BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, BLOCK_DEVICE_READ_NOTIFICATION,
+    BLOCK_DEVICE_REQUEST_COLLECT_READ, BLOCK_DEVICE_REQUEST_CONTROL,
+    BLOCK_DEVICE_REQUEST_SUBMIT_READ, BLOCK_DEVICE_RESPONSE_PENDING,
+    block_device_attach_dma_read_memory,
+};
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, out)
+    }
+}
+
+use session::ClientSession;
+
+#[path = "../../nanami/servers/core-services/ahci-server/src/app/async_read.rs"]
+mod async_read;
+#[path = "../../nanami/servers/core-services/ahci-server/src/app/command_state.rs"]
+mod command_state;
+#[path = "../../nanami/servers/core-services/ahci-server/src/app/completion.rs"]
+mod completion;
+
+const PORT_IS_TFES: u32 = 1 << 30;
+const PORT_IS: usize = 16;
+const HBA_GHC: usize = 4;
+const HBA_IS: usize = 8;
+const SLOT_PCI_CONFIG: Word = 16;
+pub const PROCESS_SLOT_NOTIFICATION: Word = 17;
+
+#[derive(Default)]
+struct Slot {
+    active: bool,
+    error: bool,
+    issued: Vec<(Word, Word, Word)>,
+    alarms: usize,
+    notifications: usize,
+    waits: Vec<usize>,
+    fail_alarm: bool,
+    drop_notification: bool,
+}
+
+thread_local! { static SLOT: RefCell<Slot> = RefCell::new(Slot::default()); }
+
+struct AhciRuntime {
+    base: super::AhciRuntime,
+    commands: command_state::State,
+    port: usize,
+    abar: Word,
+}
+impl core::ops::Deref for AhciRuntime {
+    type Target = super::AhciRuntime;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+fn prepare_transfer(
+    _: &AhciRuntime,
+    first: Word,
+    bytes: usize,
+    write: bool,
+    physical: Word,
+    capacity: usize,
+) -> Result<(), RequestError> {
+    assert!(!write && bytes <= capacity);
+    SLOT.with_borrow_mut(|s| {
+        assert!(!s.active);
+        s.issued.push((first, bytes, physical));
+    });
+    Ok(())
+}
+fn issue(_: &AhciRuntime) {
+    SLOT.with_borrow_mut(|s| {
+        assert!(!s.active);
+        s.active = true;
+    });
+}
+fn command_register(_: &AhciRuntime, register: completion::Register) -> u32 {
+    SLOT.with_borrow(|s| match register {
+        completion::Register::Issued => u32::from(s.active),
+        completion::Register::Status => {
+            if s.error {
+                PORT_IS_TFES
+            } else {
+                0
+            }
+        }
+    })
+}
+fn wait_ready(_: &AhciRuntime) -> Result<(), RequestError> {
+    Ok(())
+}
+fn wait_command(_: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
+    SLOT.with_borrow_mut(|s| {
+        assert!(s.active);
+        s.waits.push(bytes);
+        s.active = false;
+    });
+    Ok(())
+}
+fn port_offset(_: usize, _: usize) -> usize {
+    unreachable!()
+}
+unsafe fn mmio_write32(_: Word, _: usize, _: u32) {
+    unreachable!()
+}
+unsafe fn mmio_read32(_: Word, _: usize) -> u32 {
+    unreachable!()
+}
+pub fn request_notification_port_copy(
+    pid: Word,
+    _: Word,
+    _: Word,
+    badge: Word,
+) -> Result<(), RequestError> {
+    assert_eq!((pid, badge), (42, BLOCK_DEVICE_READ_NOTIFICATION));
+    Ok(())
+}
+pub mod ipc {
+    use super::*;
+    pub fn process_slot_descriptor(slot: Word) -> Word {
+        slot
+    }
+    pub fn notification_notify(_: Word) -> Result<(), RequestError> {
+        SLOT.with_borrow_mut(|s| {
+            s.notifications += 1;
+            if s.drop_notification {
+                Err(RequestError::Transport)
+            } else {
+                Ok(())
+            }
+        })
+    }
+    pub fn interrupt_ack(_: Word) -> Result<(), RequestError> {
+        unreachable!()
+    }
+}
+pub mod timer {
+    use super::*;
+    pub const TIMER_NOTIFICATION_IDENTIFIER_BIT: Word = 1 << 30;
+    pub fn timer_service_sleep_async_on_notification_milliseconds(
+        _: Word,
+        _: Word,
+        _: Word,
+    ) -> Result<(), RequestError> {
+        SLOT.with_borrow_mut(|s| {
+            s.alarms += 1;
+            if s.fail_alarm {
+                Err(RequestError::Transport)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+pub mod registry {
+    use super::*;
+    pub fn connect_timer_service(_: Word) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+
+// No physical interrupt controller is present in this fixture.
+#[derive(Clone, Copy)]
+struct PciAddress {
+    bus: u8,
+    device: u8,
+    function: u8,
+}
+pub mod pci {
+    use super::*;
+    #[derive(Clone, Copy)]
+    pub struct Address;
+    impl Address {
+        pub fn new(_: u8, _: u8, _: u8) -> Self {
+            Self
+        }
+    }
+    pub fn read(_: Word, _: Address, _: u16, _: u8) -> Result<u32, RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    pub fn write(_: Word, _: Address, _: u16, _: u8, _: u32) -> Result<(), RequestError> {
+        unreachable!()
+    }
+    pub fn disable_message_interrupts(_: Word, _: Address) -> Result<(), RequestError> {
+        unreachable!()
+    }
+}
+pub mod device {
+    pub struct IrqRoute;
+    impl IrqRoute {
+        pub fn pci(_: usize) -> Self {
+            Self
+        }
+    }
+}
+pub fn request_irq_route(
+    _: device::IrqRoute,
+    _: Option<Word>,
+    _: Word,
+    _: Word,
+) -> Result<Word, RequestError> {
+    unreachable!()
+}
+
+type Reply = (Word, Word, Word);
+struct Fixture {
+    runtime: AhciRuntime,
+    legacy: ClientSession,
+    reads: async_read::Reads,
+}
+impl Fixture {
+    fn new() -> Self {
+        reset();
+        SLOT.with_borrow_mut(|s| *s = Slot::default());
+        block_device_attach_dma_read_memory(20, 0).unwrap();
+        let (base, legacy) = STATE.with_borrow(|s| s.unwrap());
+        let mut fixture = Self {
+            runtime: AhciRuntime {
+                base,
+                commands: command_state::State::new(),
+                port: 0,
+                abar: 0,
+            },
+            legacy,
+            reads: async_read::Reads::new(PciAddress {
+                bus: 0,
+                device: 0,
+                function: 0,
+            }),
+        };
+        let reply = fixture.request(
+            BLOCK_DEVICE_REQUEST_CONTROL,
+            [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 8192, 30, 0],
+        );
+        assert_eq!((reply.0, reply.2), (OS_RESPONSE_OK, 8192));
+        assert_ne!(reply.1, fixture.legacy.dma_window().0);
+        fixture
+    }
+    fn request(&mut self, code: Word, args: [Word; 4]) -> Reply {
+        self.request_from(42, code, args)
+    }
+    fn request_from(&mut self, identifier: Word, code: Word, args: [Word; 4]) -> Reply {
+        let [arg0, arg1, arg2, arg3] = args;
+        self.reads
+            .request(
+                ServiceRequest {
+                    identifier,
+                    code,
+                    arg0,
+                    arg1,
+                    arg2,
+                    arg3,
+                },
+                &self.legacy,
+                &self.runtime,
+            )
+            .unwrap()
+            .unwrap()
+    }
+    fn submit(&mut self) -> Reply {
+        self.request(BLOCK_DEVICE_REQUEST_SUBMIT_READ, [4, 2, 0, 0])
+    }
+    fn collect(&mut self, ticket: Word) -> Reply {
+        self.request(BLOCK_DEVICE_REQUEST_COLLECT_READ, [ticket, 0, 0, 0])
+    }
+    fn alarm(&mut self) -> Result<(), RequestError> {
+        self.reads
+            .woke(&self.runtime, timer::TIMER_NOTIFICATION_IDENTIFIER_BIT)
+    }
+}
+
+#[test]
+fn early_and_duplicate_wakeups_cannot_release_or_complete_a_new_ticket() {
+    let mut f = Fixture::new();
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 1, 0));
+    f.alarm().unwrap();
+    assert_eq!(f.collect(1).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+    SLOT.with_borrow_mut(|s| {
+        assert_eq!(s.notifications, 0);
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    f.alarm().unwrap();
+    assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+    assert_eq!(f.collect(1), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 2, 0));
+    assert_eq!(f.collect(1).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.collect(2).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    f.reads.settle(&f.runtime).unwrap();
+    f.alarm().unwrap();
+    assert_eq!(f.collect(2), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
+    SLOT.with_borrow(|s| {
+        assert_eq!(s.waits, [2 * BLOCK_BYTES]);
+        assert_eq!(s.notifications, 2);
+        assert_eq!(s.issued.len(), 2);
+    });
+}
+
+#[test]
+fn error_recovery_precedes_publication_and_failed_recovery_keeps_the_window() {
+    for fatal in [false, true] {
+        let mut f = Fixture::new();
+        assert_eq!(f.submit(), (OS_RESPONSE_OK, 1, 0));
+        MACHINE.with_borrow_mut(|m| m.fail_recovery = fatal);
+        SLOT.with_borrow_mut(|s| s.error = true);
+        if fatal {
+            assert_eq!(f.alarm(), Err(RequestError::Transport));
+            assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+        } else {
+            f.alarm().unwrap();
+            assert_eq!(f.collect(1), (OS_RESPONSE_FATAL, 0, 0));
+        }
+        MACHINE.with_borrow(|m| assert_eq!(m.recoveries, 1));
+        SLOT.with_borrow(|s| {
+            assert_eq!(s.notifications, usize::from(!fatal));
+            assert_eq!(s.issued.len(), 1);
+        });
+    }
+}
+
+#[test]
+fn unavailable_watchdog_requires_recovery_before_any_retry() {
+    let mut f = Fixture::new();
+    SLOT.with_borrow_mut(|s| s.fail_alarm = true);
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 1, 1));
+    assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+    assert_eq!(f.collect(1), (OS_RESPONSE_FATAL, 0, 0));
+    MACHINE.with_borrow(|m| assert_eq!(m.recoveries, 1));
+    SLOT.with_borrow(|s| assert_eq!((s.issued.len(), s.alarms, s.notifications), (1, 1, 0)));
+}
+
+#[test]
+fn session_owner_alone_can_submit_or_collect_the_async_dma_window() {
+    let mut f = Fixture::new();
+    for (code, args) in [
+        (
+            BLOCK_DEVICE_REQUEST_CONTROL,
+            [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 8192, 30, 0],
+        ),
+        (BLOCK_DEVICE_REQUEST_SUBMIT_READ, [4, 2, 0, 0]),
+    ] {
+        assert_eq!(
+            f.request_from(99, code, args).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    for args in [
+        [4, 9, 0, 0],
+        [4, 2, 1, 0],
+        [4, 2, usize::MAX, 0],
+        [4, 2, 0, 1],
+    ] {
+        assert_eq!(
+            f.request(BLOCK_DEVICE_REQUEST_SUBMIT_READ, args).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 1, 0));
+    SLOT.with_borrow_mut(|s| s.active = false);
+    f.alarm().unwrap();
+    assert_eq!(
+        f.request_from(99, BLOCK_DEVICE_REQUEST_COLLECT_READ, [1, 0, 0, 0])
+            .0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert_eq!(f.collect(1), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
+    SLOT.with_borrow(|s| assert_eq!(s.issued.len(), 1));
+}
+
+#[test]
+fn lost_notification_does_not_discard_a_fenced_result_or_repeat_the_read() {
+    let mut f = Fixture::new();
+    assert_eq!(f.submit(), (OS_RESPONSE_OK, 1, 0));
+    SLOT.with_borrow_mut(|s| {
+        s.active = false;
+        s.drop_notification = true;
+    });
+    f.alarm().unwrap();
+    assert_eq!(f.submit().0, BLOCK_DEVICE_RESPONSE_PENDING);
+    assert_eq!(f.collect(1), (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0));
+    assert_eq!(f.collect(1).0, OS_RESPONSE_INVALID_ARGUMENT);
+    SLOT.with_borrow(|s| assert_eq!((s.issued.len(), s.notifications), (1, 1)));
+}

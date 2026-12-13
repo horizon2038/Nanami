@@ -393,3 +393,8 @@ fn full_window_read_matches_legacy_bytes_with_no_post_dma_staging_copy() {
     }
     println!("AHCI-DIRECT-READ bytes={} staging_copy_before={} staging_copy_after=0", DMA_DATA_BYTES, DMA_DATA_BYTES);
 }
+
+#[path = "ahci-async.rs"]
+mod async_tests;
+use async_tests::{device, ipc, pci, registry, request_irq_route, request_notification_port_copy,
+    timer, PROCESS_SLOT_NOTIFICATION};

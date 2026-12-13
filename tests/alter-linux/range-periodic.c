@@ -12,6 +12,9 @@
 #include <unistd.h>
 
 enum { FIRST = 128 * 1024, LENGTH = 512 * 1024, ROUNDS = 6 };
+#if defined(RANGE_VERIFY_LAST) && !defined(RANGE_BURST)
+#error "RANGE_VERIFY_LAST requires RANGE_BURST"
+#endif
 #ifdef RANGE_LEAD
 enum { OFFSET = 1024 * 1024 };
 #else
@@ -90,11 +93,17 @@ int main(void) {
         uint64_t waited = tick();
         if (fsync(alias)) return 6;
         uint64_t synced = tick();
-        if (pread(fd, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
-#ifdef RANGE_LEAD
-        if (pread(fd, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
+        uint64_t checked = synced;
+#ifdef RANGE_VERIFY_LAST
+        if (i == ROUNDS - 1)
 #endif
-        uint64_t checked = tick();
+        {
+            if (pread(fd, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
+#ifdef RANGE_LEAD
+            if (pread(fd, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH)) return 7;
+#endif
+            checked = tick();
+        }
         samples[i] = (struct sample){ written - start_write, start - written, submitted - start,
                                       waited - submitted, synced - waited, checked - synced,
                                       checked - first_write };

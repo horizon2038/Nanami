@@ -468,3 +468,9 @@ Readback between writes can use part of the time needed for a rate-limited
 device to accept more data. Redirtied blocks can produce extra device writes even when
 the final file bytes are correct. Verify the same exit status, records
 and stopped snapshot as in the timed test above.
+
+For a separate write-only timing comparison add `-DRANGE_VERIFY_LAST`
+to the burst build. The same six rounds submit and fence their writes.
+Only the final round reads back the two extents. Its `elapsed` minus
+its `verify` measures the entire interval through the sixth fsync with
+no intervening reads. Use the ordinary burst test to check each generation.

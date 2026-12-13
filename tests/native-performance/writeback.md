@@ -98,6 +98,49 @@ Alter's virtual root overlay), and 2-MiB pressure across indirect blocks. Offlin
 This does not simulate a physical USB controller's volatile cache or power loss.
 Actual hardware latency and power-loss behavior still require hardware tests.
 
+### Cached reads during periodic writeback
+
+Use [resident.c](../alter-linux/resident.c) on a **disposable Debian guest
+snapshot**. It overwrites the first 512 KiB of `RESIDENT_DATA` and replaces
+`RESIDENT_REPORT`. Choose three distinct paths inside the guest. Prepare
+the image with an allocated, synchronized regular file of at least 512 KiB
+and a readable ELF of at least 4 KiB on the same ext2 mount. The executable
+itself can serve as the ELF.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror \
+  '-DRESIDENT_DATA="/var/tmp/resident-data"' \
+  '-DRESIDENT_ELF="/usr/bin/resident"' \
+  '-DRESIDENT_REPORT="/tmp/resident-report"' \
+  tests/alter-linux/resident.c -o resident
+```
+
+Install the binary at `/usr/bin/resident` in the test image. Use the
+[Debian AHCI settings](../../thirdparty/debian/README.md#optional-io-and-display-settings)
+including file fsync and both asynchronous writeback settings. Confirm
+`asynchronous data writeback enabled` at boot. To reproduce slow writeback,
+cap only writes to the guest disk at 1 MiB/s after boot. Run the probe once
+per fresh snapshot, with and without the cap, under both KVM and TCG.
+
+The probe checks each read, verifies the writer after each fsync and checks
+that positioned I/O preserved both file offsets. It saves results after
+timing ends. Require exit status zero and a final `RESIDENT-PASS` line.
+All times in the report are nanoseconds.
+
+* The first line holds 256 warm read durations before any writes.
+* Each of six rounds starts with the round number, sample count, pwrite
+  duration, fsync duration and observation duration, in that order.
+  The probe calls fsync after the observation window closes.
+* Each sample gives the start time relative to the observation window and
+  the duration of one cached 4 KiB pread. The window spans at least 1.65 s
+  and includes a 5 ms sleep before each sample.
+
+Compare the maximum pread time per round, per-call percentiles and completed
+reads per second of observation. Sleep time affects the completion rate.
+The timing alone cannot establish that a read overlapped device I/O.
+For a persistence check, inspect the stopped snapshot independently. The
+first 512 KiB should contain only `0x45`, with any suffix unchanged.
+
 ### Startup after a storage error
 
 `tests/storage-startup/guest` is a native x86-64 fixture. Build it with the same

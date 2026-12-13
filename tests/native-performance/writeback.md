@@ -141,6 +141,29 @@ The timing alone cannot establish that a read overlapped device I/O.
 For a persistence check, inspect the stopped snapshot independently. The
 first 512 KiB should contain only `0x45`, with any suffix unchanged.
 
+### Positioned reads through a readonly descriptor
+
+Build [granted-pread.c](../alter-linux/granted-pread.c) with the same
+static compiler as the resident probe.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror tests/alter-linux/granted-pread.c -o granted-pread
+```
+
+Run on a private snapshot. Arguments select the existing input, working
+directory and new report file. The defaults are
+`/usr/share/nanami-bulk-pattern`, `/tmp` and `nanami-mmap-result`.
+The input must contain 8192 bytes starting at offset 524288 with byte
+`i` equal to `(i + (i >> 8) + (i >> 12) * 17) & 255` for absolute offset
+`i`. Leave `pread-original` and the report path unused.
+
+The first read accesses one page. The next crosses into the following
+page and repeats the same range. The guest also checks ordinary reads
+through a duplicate, a child overwriting and shrinking the file, short
+reads, EOF, unlink and descriptor reuse. Require exit status zero and
+the single line `GRANTED-PREAD-PASS`. Use a separate diagnostic build to
+count actual cache misses. The file contents alone cannot prove a miss.
+
 ### Descriptor metadata during synchronous writes
 
 Use [granted-stat.c](../alter-linux/granted-stat.c) and

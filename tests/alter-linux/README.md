@@ -7,6 +7,19 @@
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
 
+`queued-io-peers.c` checks regular-file reads into a private mapping after
+fork. A sibling thread maps, protects and unmaps a separate page. The child
+checks the bytes and file position for read, pread and readv. The parent
+checks that its own pages retain their original contents.
+
+Build with `cc -O2 -pthread queued-io-peers.c -o queued-io-peers`. Run in a
+writable ext2 directory in the Debian guest. For the queued path, enable
+`NANAMI_POSIX_QUEUED_IO=1` on Alter and POSIX, and
+`NANAMI_POSIX_QUEUED_VECTORS=1` on Alter. Check the Alter queue registration
+in the boot log, process exit zero and `QUEUED-IO-PEERS-PASS`. The guest
+workload exercises scheduling races. The native tests in `linux-queued-io`
+control the exact order of mapping changes and provider completions.
+
 Deferred protection journal trial
 records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
 The proposed journal was rejected after slower stock-Surf results.

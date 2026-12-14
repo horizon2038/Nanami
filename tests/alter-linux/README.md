@@ -761,6 +761,28 @@ nanami-long-paths`. Host `posix-path` tests use the exact Debian backing path
 (129 bytes, or 138 with `.dpkg-new`) and also cover 4096-byte paths, deep
 directories and the non-overlapping VFS forwarding buffers.
 
+## Desktop file information
+
+`statx-desktop.c` exercises GIO's file information query on an existing
+directory. It also compares the basic fields of pathname and descriptor
+`statx` with `stat` and `fstat` for the directory and a regular file. Build
+against the guest's GIO version. For example, in a Debian build environment
+with libglib2.0-dev and pkg-config installed, run the following commands.
+
+```sh
+cc -O2 -Wall -Wextra -Werror tests/alter-linux/statx-desktop.c \
+  -o statx-desktop $(pkg-config --libs gio-2.0)
+./statx-desktop /usr/bin/dash
+```
+
+The guest needs a writable `/tmp`. Use an existing regular file as the argument
+or launch the program by its pathname to check its executable. Expect
+`folder=1 file=1 gio=1` and `DESKTOP-STAT-PASS`. Defining `STAT_REPORT` as a
+quoted absolute filename writes and synchronizes the report there. A test
+file with distinct timestamps and IDs above 65535 also exercises the high
+owner bits and timestamp order. Compare its output with `debugfs stat` on
+the test partition. The query checks GIO compatibility independently of X11.
+
 ## Hard links and shadow-utils locks
 
 `hard-links.c` checks `link`/`linkat`, inode identity, shared contents, `EEXIST`,

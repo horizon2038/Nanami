@@ -357,10 +357,12 @@ fn first_covering_mapping(mappings: &MappingTable, address: Word) -> Option<(usi
 }
 
 #[cfg(test)]
-static COVERAGE_VISITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static COVERAGE_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn take_coverage_visits() -> usize {
-    COVERAGE_VISITS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    COVERAGE_VISITS.replace(0)
 }
 
 /// Request-local elimination only: never reorder overlapping legacy entries.
@@ -384,7 +386,7 @@ impl<'a> CoverageCursor<'a> {
         if let CoverageState::Indexed(position) = self.state {
             if let Some(found) = self.mappings.indexed_after(position, self.cursor) {
                 #[cfg(test)]
-                COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                COVERAGE_VISITS.set(COVERAGE_VISITS.get() + 1);
                 let (index, mapping) = found.ok_or(())?;
                 self.cursor = self.end.min(mapping.base + mapping.size);
                 self.state = CoverageState::Indexed(position + 1);
@@ -394,7 +396,7 @@ impl<'a> CoverageCursor<'a> {
         }
         if let Some(found) = self.mappings.indexed_start(self.cursor) {
             #[cfg(test)]
-            COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            COVERAGE_VISITS.set(COVERAGE_VISITS.get() + 1);
             let (next, index, mapping) = found.ok_or(())?;
             self.cursor = self.end.min(mapping.base + mapping.size);
             self.state = CoverageState::Indexed(next);
@@ -406,7 +408,7 @@ impl<'a> CoverageCursor<'a> {
             // needs request-local elimination state.
             for (index, &mapping) in self.mappings.iter().enumerate() {
                 #[cfg(test)]
-                COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                COVERAGE_VISITS.set(COVERAGE_VISITS.get() + 1);
                 if mapping.base == 0 { continue; }
                 let end = mapping.base.checked_add(mapping.size).ok_or(())?;
                 if mapping.base <= self.cursor && self.cursor < end {
@@ -432,7 +434,7 @@ impl<'a> CoverageCursor<'a> {
                 let index = word * Word::BITS as usize + bit;
                 let Some(&mapping) = self.mappings.get(index) else { break; };
                 #[cfg(test)]
-                COVERAGE_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                COVERAGE_VISITS.set(COVERAGE_VISITS.get() + 1);
                 if mapping.base == 0 {
                     *candidates.word_mut(word) &= !mask;
                     continue;

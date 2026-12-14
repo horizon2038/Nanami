@@ -16,11 +16,11 @@ use address_index::AddressIndex;
 // after exec. Exhaustion returns zero, which disables cached views safely.
 static NEXT_GENERATION: AtomicUsize = AtomicUsize::new(1);
 #[cfg(test)]
-static ENTRY_MOVES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static ACCESS_ENTRY_VISITS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static RETAIN_ENTRY_VISITS: AtomicUsize = AtomicUsize::new(0);
+std::thread_local! {
+    static ENTRY_MOVES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static ACCESS_ENTRY_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static RETAIN_ENTRY_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 fn next_generation() -> Word {
     NEXT_GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
@@ -268,7 +268,7 @@ impl MappingTable {
             storage.addresses.access_interval(&storage.entries, base, end, permission, &mut inspected)
         };
         #[cfg(test)]
-        if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.fetch_add(inspected, Ordering::Relaxed); }
+        if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.set(ACCESS_ENTRY_VISITS.get() + inspected); }
         if let Some(proof) = indexed {
             match proof {
                 Ok((lower, upper)) => { allowed_base = lower; allowed_end = upper; }
@@ -292,7 +292,7 @@ impl MappingTable {
                     // Denied bits refer only to entries in the initialized prefix.
                     let mapping = storage.entries[index];
                     #[cfg(test)]
-                    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed); }
+                    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { ACCESS_ENTRY_VISITS.set(ACCESS_ENTRY_VISITS.get() + 1); }
                     #[cfg(not(test))]
                     if option_env!("NANAMI_ACCESS_CACHE_DIAG") == Some("1") { inspected += 1; }
                     let stop = mapping.base.saturating_add(mapping.size);
@@ -322,7 +322,7 @@ impl MappingTable {
     }
 
     #[cfg(test)]
-    pub fn take_access_entry_visits() -> usize { ACCESS_ENTRY_VISITS.swap(0, Ordering::Relaxed) }
+    pub fn take_access_entry_visits() -> usize { ACCESS_ENTRY_VISITS.replace(0) }
 
     #[cfg(not(test))]
     fn record_access(hit: bool, inspected: usize) {
@@ -498,7 +498,7 @@ impl MappingTable {
         assert!(index < len);
         storage.addresses.removed(&storage.entries, index);
         #[cfg(test)]
-        ENTRY_MOVES.fetch_add(len - index - 1, Ordering::Relaxed);
+        ENTRY_MOVES.set(ENTRY_MOVES.get() + len - index - 1);
         // Preserve the relative order of overlapping legacy metadata. Only the
         // active prefix moves; empty capacity is never scanned or copied.
         let removed = storage.entries.remove(index);
@@ -518,12 +518,12 @@ impl MappingTable {
 
     #[cfg(test)]
     pub fn take_entry_moves() -> usize {
-        ENTRY_MOVES.swap(0, Ordering::Relaxed)
+        ENTRY_MOVES.replace(0)
     }
 
     #[cfg(test)]
     pub fn take_retain_entry_visits() -> usize {
-        RETAIN_ENTRY_VISITS.swap(0, Ordering::Relaxed)
+        RETAIN_ENTRY_VISITS.replace(0)
     }
 
     // Stable bulk removal for coalescing. The predicate does not dispatch or
@@ -532,7 +532,7 @@ impl MappingTable {
         let mut keep = |mapping| {
             #[cfg(test)]
             if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") {
-                RETAIN_ENTRY_VISITS.fetch_add(1, Ordering::Relaxed);
+                RETAIN_ENTRY_VISITS.set(RETAIN_ENTRY_VISITS.get() + 1);
             }
             predicate(mapping)
         };
@@ -550,7 +550,7 @@ impl MappingTable {
                     if indexed { storage.addresses.compact_slot(mapping.base, read, write); }
                     storage.entries[write] = mapping;
                     #[cfg(test)]
-                    ENTRY_MOVES.fetch_add(1, Ordering::Relaxed);
+                    ENTRY_MOVES.set(ENTRY_MOVES.get() + 1);
                 }
                 write += 1;
             } else if indexed {

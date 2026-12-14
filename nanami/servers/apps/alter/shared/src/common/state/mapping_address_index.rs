@@ -4,14 +4,16 @@ use alloc::vec::Vec;
 
 const MIN_ENTRIES: usize = 128;
 #[cfg(test)]
-static PROBES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn record_probes(count: usize) {
-    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { PROBES.fetch_add(count, core::sync::atomic::Ordering::Relaxed); }
+    if option_env!("NANAMI_VMA_BENCH_NO_COUNTS") != Some("1") { PROBES.set(PROBES.get() + count); }
 }
 #[cfg(test)]
 pub(super) fn take_probes() -> usize {
-    PROBES.swap(0, core::sync::atomic::Ordering::Relaxed)
+    PROBES.replace(0)
 }
 #[derive(Clone, Copy)]
 struct Key {

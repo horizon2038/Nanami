@@ -18,8 +18,11 @@ if [ "${1:-}" = "--desktop" ]; then
     # Ordinary file MAP_SHARED writes are not provided by Alter. Keep GSettings
     # persistent without starting a dconf writer that requires that contract.
     export GSETTINGS_BACKEND=keyfile
+    # Reduce the number of database files opened during GL initialization.
+    # Keep Mesa's size-limited disk cache and respect explicit overrides.
+    export MESA_DISK_CACHE_DATABASE_NUM_PARTS="${MESA_DISK_CACHE_DATABASE_NUM_PARTS:-1}"
     exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
-        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty \
+        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
         -config /etc/X11/xorg-nanami.conf -logfile /tmp/Xorg.0.log
 fi
 printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'

@@ -209,6 +209,25 @@ missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional
 `startxfce4`/GCC preprocessing wrapper.
 
+When the archive includes `/usr/share/xfwm4/defaults`, the importer copies
+the settings that trigger a full window manager reload into the system
+Xfconf profile. This avoids repeated theme and shortcut setup at first
+login. The values come from the installed package. The profile still
+disables compositing and leaves per-user settings to Xfconf. For a fresh
+root home the importer also seeds the editable panel layout from
+`/etc/xdg/xfce4/panel/default.xml`, avoiding a synchronous first-login
+migration. It skips this if there is existing Xfce configuration in the
+home or an existing system panel channel. Rebuilding a separate image
+does not update an existing guest home.
+
+Xorg runs with `-dumbSched` to check time between requests and avoid a
+periodic scheduling signal. This also moves input processing onto Xorg's
+main thread. A long request can delay input until it finishes.
+
+The desktop defaults to one Mesa shader cache database partition. The
+disk cache remains enabled. Set `MESA_DISK_CACHE_DATABASE_NUM_PARTS`
+before starting the desktop to use another partition count.
+
 The test image also supports a desktop check:
 
 ```sh

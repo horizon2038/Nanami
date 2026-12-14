@@ -5,6 +5,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 import subprocess
 
@@ -176,6 +177,66 @@ class DebianBuild(unittest.TestCase):
         self.assertNotIn("openssh-server", included)
         self.assertNotIn("inetutils-telnetd", included)
 
+    def test_xfwm_first_login_defaults_come_from_the_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "debian.tar"
+            defaults = (b'theme=Light & Dark\ntitle_font=Sans Bold 11\neasy_click=Super\n'
+                        b'frame_opacity=92\nshow_frame_shadow=false\n'
+                        b'use_compositing=true\nworkspace_count=7\n'
+                        b'button_layout=bad\xff\ntitle_alignment=a\0b\ninactive_opacity=101\n'
+                        b'popup_opacity=invalid\nshow_popup_shadow=invalid\n')
+            archive(source, [("usr/share/xfwm4/defaults", defaults, None)])
+            result = build.assemble(source, root / "image")
+            path = "debian/rootfs/" + build.XFWM_PROFILE
+            with tarfile.open(result / "overlay.tar") as image:
+                data = image.extractfile(path).read()
+                self.assertEqual(data, (result / "overlay" / path).read_bytes())
+                self.assertEqual(image.extractfile("debian/rootfs/usr/share/xfwm4/defaults").read(),
+                                 defaults)
+            entries = ET.fromstring(data).find("property[@name='general']")
+            settings = {e.get("name"): (e.get("type"), e.get("value")) for e in entries}
+            self.assertEqual(len(entries), len(settings))
+            self.assertEqual(settings, {
+                "use_compositing": ("bool", "false"),
+                "theme": ("string", "Light & Dark"),
+                "title_font": ("string", "Sans Bold 11"),
+                "easy_click": ("string", "Super"),
+                "frame_opacity": ("int", "92"),
+                "show_frame_shadow": ("bool", "false"),
+            })
+
+    def test_fresh_panel_uses_vendor_layout_once_in_a_private_directory(self):
+        vendor = "etc/xdg/xfce4/panel/default.xml"
+        channel = "xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
+        personal = "root/.config/" + channel
+        defaults = (b'<channel name="xfce4-panel"><property name="configver" type="int" value="2"/>'
+                    b'<property name="panels" type="array"/></channel>')
+        home = ("root", b"", (tarfile.DIRTYPE, ""))
+        for label, extra, layout in [
+            ("fresh", [], defaults),
+            ("custom", [(personal, b"previous", None)], defaults),
+            ("system", [("etc/xdg/" + channel, b"custom", None)], defaults),
+            ("symlink", [("root/.config", b"", (tarfile.SYMTYPE, "../etc"))], defaults),
+            ("invalid", [], b"not xml"),
+        ]:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "debian.tar"
+                archive(source, [home, (vendor, layout, None), *extra])
+                result = build.assemble(source, root / "image")
+                with tarfile.open(result / "overlay.tar") as image:
+                    path = "debian/rootfs/" + personal
+                    self.assertEqual(image.extractfile("debian/rootfs/" + vendor).read(), layout)
+                    if label == "fresh":
+                        self.assertEqual(image.extractfile(path).read(), defaults)
+                        self.assertEqual(image.getmember(path).mode, 0o600)
+                        self.assertEqual(image.getmember("debian/rootfs/root/.config").mode, 0o700)
+                    elif label == "custom":
+                        self.assertEqual(image.extractfile(path).read(), b"previous")
+                    else:
+                        self.assertNotIn(path, image.getnames())
+
     def test_merged_usr_profiles_dns_and_shared_payload(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
@@ -207,6 +268,18 @@ class DebianBuild(unittest.TestCase):
             self.assertIn('/usr/bin/dbus-uuidgen > /etc/machine-id', init)
             self.assertIn('/usr/bin/dbus-run-session /usr/bin/xfce4-session', init)
             self.assertIn('export GSETTINGS_BACKEND=keyfile', init)
+            # Evaluate only the packaged export. Leave /init's filesystem
+            # setup and Xorg startup to the guest.
+            desktop = init.split('if [ "${1:-}" = "--desktop" ]', 1)[1]
+            settings, launch = desktop.split('exec /usr/bin/xinit ', 1)
+            self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched', launch)
+            variable = 'MESA_DISK_CACHE_DATABASE_NUM_PARTS'
+            setting, = [line for line in settings.splitlines()
+                        if line.strip().startswith('export ' + variable + '=')]
+            for env, expected in [({}, '1'), ({variable: '50'}, '50')]:
+                exported = subprocess.check_output(
+                    ['/bin/sh', '-eu', '-c', setting + '\n/usr/bin/env'], env=env, text=True)
+                self.assertIn(f'{variable}={expected}', exported.splitlines())
             self.assertIn('APT::Sandbox::User "root";',
                           (guest / "etc/apt/apt.conf.d/99nanami").read_text())
             xfwm = (guest / "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml").read_text()

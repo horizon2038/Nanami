@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -170,6 +171,89 @@ def configuration(desktop=False):
     }
 
 
+XFWM_PROFILE = "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+
+
+def seed_window_manager(profile, defaults):
+    # xfwm4 4.20 loads the theme and grabs the shortcuts again on each
+    # change to these properties, including its own first-login writes.
+    # Take the values from the installed package, preserving profile policy.
+    types = {
+        "string": ("button_layout", "double_click_action", "easy_click", "theme",
+                   "title_alignment", "title_font"),
+        "int": ("frame_opacity", "inactive_opacity", "popup_opacity"),
+        "bool": ("borderless_maximize", "titleless_maximize", "show_dock_shadow",
+                 "show_frame_shadow", "show_popup_shadow"),
+    }
+    values = {}
+    for line in defaults.splitlines():
+        key, sep, value = line.partition("=")
+        # Leave malformed entries for xfwm4 to handle. In particular, do
+        # not introduce invalid XML into the system Xfconf profile.
+        value = value.strip()
+        if sep and value and value.isprintable():
+            values[key.strip()] = value
+    tree = ET.parse(profile)
+    general = tree.find("property[@name='general']")
+    existing = {entry.get("name") for entry in general}
+    for kind, keys in types.items():
+        for key in keys:
+            if key in existing or key not in values:
+                continue
+            value = values[key]
+            if kind == "bool" and value not in ("true", "false"):
+                continue
+            if kind == "int" and not (value.isascii() and value.isdigit() and len(value) <= 3
+                                      and int(value) <= 100):
+                continue
+            ET.SubElement(general, "property", name=key, type=kind, value=value)
+    ET.indent(tree)
+    tree.write(profile, encoding="utf-8", xml_declaration=True)
+
+
+def seed_panel(source, entries):
+    # On a fresh desktop xfce4-panel would synchronously run migrate to
+    # import this same layout. Seed the user's channel once, leaving panel
+    # launchers editable and avoiding any system-wide overrides.
+    layout = "etc/xdg/xfce4/panel/default.xml"
+    channel = "xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
+    target = PurePosixPath("root/.config") / channel
+    if (layout not in entries or not entries[layout].isfile()
+            or entries[layout].size > 64 * 1024
+            or "etc/xdg/" + channel in entries
+            or "root" not in entries or not entries["root"].isdir()
+            or any(path == "root/.config/xfce4" or path.startswith("root/.config/xfce4/")
+                   for path in entries)):
+        return
+    if "root/.config" in entries and not entries["root/.config"].isdir():
+        return
+    try:
+        with source.extractfile(entries[layout]) as stream:
+            channel_xml = ET.parse(stream).getroot()
+    except (ET.ParseError, ValueError, LookupError):
+        return
+    if (channel_xml.tag != "channel" or channel_xml.get("name") != "xfce4-panel"
+            or channel_xml.find("property[@name='configver'][@type='int']") is None
+            or channel_xml.find("property[@name='panels'][@type='array']") is None):
+        return
+    # The importer streams the archive into a second tar. Refer back to
+    # the regular vendor member without extracting a guest home on the host.
+    for parent in target.parents:
+        if str(parent) != "." and str(parent) not in entries:
+            directory = tarfile.TarInfo(str(parent))
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            entries[str(parent)] = directory
+    config = copy.copy(entries[layout])
+    config.name = str(target)
+    # The new file must not inherit e.g. a pax path or owner override.
+    config.pax_headers = {}
+    config.uname = config.gname = "root"
+    config.mode = 0o600
+    config.uid = config.gid = 0
+    entries[config.name] = config
+
+
 def assemble(archive, output, shared_linux=None):
     if output.exists() or output.is_symlink():
         raise ValueError("output already exists; choose a new build directory to preserve guest data")
@@ -203,6 +287,11 @@ def assemble(archive, output, shared_linux=None):
             shutil.copyfile(entry, destination)
             destination.chmod(0o755 if entry.read_bytes().startswith(b"#!") else 0o644)
             profile_paths.add(relative.as_posix())
+        defaults = entries.get("usr/share/xfwm4/defaults")
+        if defaults is not None and defaults.isfile() and defaults.size <= 64 * 1024:
+            with source.extractfile(defaults) as stream:
+                seed_window_manager(root / XFWM_PROFILE, stream.read().decode("utf-8", errors="surrogateescape"))
+        seed_panel(source, entries)
         payload = None
         if shared_linux is not None:
             specification = importlib.util.spec_from_file_location("nanami_tinycore_build", HERE.parent / "tinycore/build.py")

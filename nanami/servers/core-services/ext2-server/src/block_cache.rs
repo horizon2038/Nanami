@@ -90,6 +90,9 @@ pub(super) struct BlockCache {
     dirty_count: usize,
     write_generation: usize,
     error: Option<WritebackFailure>,
+    background_owner: Option<NonZeroU32>,
+    failed_owner: Option<NonZeroU32>,
+    sync_error_reported: bool,
 }
 
 const INLINE_READ_BLOCKS: usize = 64;
@@ -324,6 +327,9 @@ impl BlockCache {
             dirty_count: 0,
             write_generation: 1,
             error: None,
+            background_owner: None,
+            failed_owner: None,
+            sync_error_reported: false,
         }
     }
 
@@ -818,7 +824,7 @@ impl BlockCache {
         })();
         scratch[..saved].copy_from_slice(&self.scratch_backup[..saved]);
         if let Err(failure) = result {
-            self.error = Some(failure);
+            self.latch_write_error(failure);
             return Err(failure.error);
         }
         for (_, &slot) in self.index.range(first..end) {
@@ -869,10 +875,11 @@ impl BlockCache {
         Ok(Some(self.stage_background_run(window, 0)))
     }
 
-    pub(super) fn stage_background_run(&self, window: &mut [u8], cursor: usize) -> (usize, usize) {
+    pub(super) fn stage_background_run(&mut self, window: &mut [u8], cursor: usize) -> (usize, usize) {
         let capacity = window.len() / self.block_size;
         let mut first = 0;
         let mut count = 0;
+        let mut owner = None;
         for (&block, &slot) in self.index.range(cursor..) {
             let entry = self.entries[slot];
             if !entry.background || entry.submitted {
@@ -883,12 +890,18 @@ impl BlockCache {
             }
             if count == 0 {
                 first = block;
+                owner = entry.data_owner;
+            } else if owner != entry.data_owner {
+                owner = None;
             }
             let start = slot * self.block_size;
             window[count * self.block_size..(count + 1) * self.block_size]
                 .copy_from_slice(&self.data[start..start + self.block_size]);
             count += 1;
         }
+        // The cache may be overwritten or the block reused before DMA
+        // completes. Attribute a failure to the submitted version only.
+        self.background_owner = owner;
         (first, count)
     }
 
@@ -912,8 +925,41 @@ impl BlockCache {
         }
     }
 
+    // Only an existing data overwrite with one proven owner throughout
+    // the run can identify a single inode. Shared metadata, unclassified
+    // writes, mixed runs and device barriers keep mount-wide attribution.
+    fn run_owner(&self, first: usize, count: usize) -> Option<NonZeroU32> {
+        if count == 0 {
+            return None;
+        }
+        let owner = self.entries[*self.index.get(&first)?].data_owner?;
+        (1..count).all(|i| {
+            self.index.get(&(first + i)).is_some_and(|&slot| self.entries[slot].data_owner == Some(owner))
+        }).then_some(owner)
+    }
+
+    fn latch_write_error(&mut self, failure: WritebackFailure) {
+        if self.error.is_none() {
+            self.failed_owner = self.run_owner(failure.block, failure.blocks);
+            self.error = Some(failure);
+        }
+    }
+
     pub(super) fn fail_background_write(&mut self, failure: WritebackFailure) {
-        self.error = Some(failure);
+        if self.error.is_none() {
+            if !failure.flush {
+                self.failed_owner = self.background_owner;
+            }
+            self.error = Some(failure);
+        }
+    }
+
+    pub(super) fn sync_failed(&mut self) {
+        self.sync_error_reported |= self.error.is_some();
+    }
+
+    pub(super) fn error_report(&self) -> (Word, bool) {
+        (self.failed_owner.map_or(0, |inode| inode.get() as Word), self.sync_error_reported)
     }
 
     pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
@@ -940,7 +986,7 @@ impl BlockCache {
                 }
                 self.dirty_count = 0;
             }
-            Err(failure) => self.error = Some(failure),
+            Err(failure) => self.latch_write_error(failure),
         }
         result.map_err(|failure| failure.error)
     }

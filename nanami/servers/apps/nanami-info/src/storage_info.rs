@@ -12,7 +12,7 @@ pub fn write(text: &mut impl Write) -> Result<(), RequestError> {
     if address == 0 || bytes < core::mem::size_of::<vfs::StorageStatus>() {
         return Err(RequestError::Protocol);
     }
-    vfs::vfs_storage_status(port)?;
+    let owner = vfs::vfs_storage_status_with_owner(port)?;
     let status = unsafe { core::ptr::read_unaligned(address as *const vfs::StorageStatus) };
     let frozen = status.flags & vfs::VFS_STORAGE_FROZEN != 0;
     let failed = status.flags & vfs::VFS_STORAGE_WRITEBACK_FAILED != 0;
@@ -37,6 +37,11 @@ pub fn write(text: &mut impl Write) -> Result<(), RequestError> {
                 status.block, status.blocks
             );
         }
+        if owner != 0 {
+            let _ = writeln!(text, "  failed overwrite inode: {}", owner);
+        }
+        let reported = status.flags & vfs::VFS_STORAGE_SYNC_ERROR_REPORTED != 0;
+        let _ = writeln!(text, "  sync error reply prepared: {}", reported);
         let _ = writeln!(text, "  failed writes have NOT been retried");
     } else {
         let _ = writeln!(text, "  writeback failure: none");

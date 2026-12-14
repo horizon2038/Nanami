@@ -45,8 +45,12 @@ Durability requires a device that correctly implements its flush command.
 
 `nanami-info storage` reports whether writes are enabled, shutdown freeze state,
 retained dirty blocks, and the first failed data/metadata WRITE or FLUSH. WRITE
-failures include the filesystem block range. This query does not issue disk I/O,
-clear the error or retry uncertain writes. It is usable without a serial port.
+failures include the filesystem block range. For a run of in-place writes
+with a single known owner, the server reports the inode captured at
+submission. It also records whether a file or mount sync error reply has
+been prepared. Delivery to an application cannot be inferred from this
+flag. Reading status leaves the first failure intact and performs no disk
+I/O. The command works without a serial port.
 
 Directory creation/removal and cross-parent rename maintain parent link counts
 and the block group's allocated-directory count. Final inode release clears its

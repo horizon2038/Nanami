@@ -378,3 +378,51 @@ fn file_fsync_keeps_allocation_dependencies_after_rewriting_the_block() {
     assert!(!runtime.block_cache.is_dirty());
     FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 100, 2), ('F', 0, 0)]));
 }
+
+#[test]
+fn writeback_failure_reports_only_a_proven_owner_and_sync_does_not_consume_it() {
+    for shared in [false, true] {
+        let mut r = runtime(vec![]);
+        let a = r.handles[0].inode;
+        let b = r.handles[1].inode;
+        overwrite_file_blocks(&mut r, a, 100, 1).unwrap();
+        overwrite_file_blocks(&mut r, if shared { b } else { a }, 101, 1).unwrap();
+        FAKE.with_borrow_mut(|f| f.write_result = Some(Err(RequestError::Transport)));
+        assert_eq!(flush_blocks(&mut r), Err(RequestError::Transport));
+        let expected = if shared { 0 } else { a as Word };
+        let request = ServiceRequest {
+            identifier: 16,
+            code: vfs::VFS_REQUEST_CONTROL,
+            arg0: vfs::VFS_CONTROL_STORAGE_STATUS,
+            arg2: 0,
+        };
+        for reported in [false, true, true] {
+            assert_eq!(writeback::handle_status(request, &r).2, expected);
+            let info = unsafe { (r.scratch.as_ptr() as *const vfs::StorageStatus).read_unaligned() };
+            assert_eq!(info.flags & vfs::VFS_STORAGE_SYNC_ERROR_REPORTED != 0, reported);
+            assert_eq!(fsync_first_file(&mut r), OS_RESPONSE_FATAL);
+        }
+        FAKE.with_borrow(|f| assert_eq!(f.events, [('W', 100, 2)]));
+    }
+}
+
+#[test]
+fn failed_dma_keeps_the_submitted_inode_after_cache_reuse() {
+    let mut r = runtime(vec![]);
+    let a = r.handles[0].inode;
+    let b = r.handles[1].inode;
+    let mut window = vec![0; BLOCK_SIZE];
+    overwrite_file_blocks(&mut r, a, 100, 1).unwrap();
+    assert_eq!(r.block_cache.prepare_background_write(&mut window), Ok(Some((100, 1))));
+    overwrite_file_blocks(&mut r, b, 100, 1).unwrap();
+    r.block_cache.fail_background_write(block_cache::WritebackFailure {
+        error: RequestError::Transport,
+        kind: block_cache::BlockKind::Data,
+        flush: false,
+        block: 100,
+        blocks: 1,
+    });
+    assert_eq!(r.block_cache.error_report(), (a as Word, false));
+    assert_eq!(fsync_first_file(&mut r), OS_RESPONSE_FATAL);
+    assert_eq!(r.block_cache.error_report(), (a as Word, true));
+}

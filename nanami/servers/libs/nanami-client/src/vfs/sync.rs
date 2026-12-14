@@ -4,7 +4,12 @@ use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 /// Write StorageStatus at offset zero of this client's attached shared memory.
 /// This is a read-only query and never clears or retries a recorded failure.
 pub fn vfs_storage_status(port: Word) -> Result<(), RequestError> {
-    let (status, bytes, _) = call_port(
+    vfs_storage_status_with_owner(port).map(|_| ())
+}
+
+/// Return the failed overwrite's inode, or zero if attribution is ambiguous.
+pub fn vfs_storage_status_with_owner(port: Word) -> Result<Word, RequestError> {
+    let (status, bytes, owner) = call_port(
         port, super::VFS_REQUEST_CONTROL, super::VFS_CONTROL_STORAGE_STATUS, 0, 0, 0, 2,
     )?;
     if status != OS_RESPONSE_OK {
@@ -13,7 +18,7 @@ pub fn vfs_storage_status(port: Word) -> Result<(), RequestError> {
     if bytes != core::mem::size_of::<super::StorageStatus>() {
         return Err(RequestError::Protocol);
     }
-    Ok(())
+    Ok(owner)
 }
 
 pub fn vfs_fsync(port: Word, handle: Word) -> Result<(), RequestError> {

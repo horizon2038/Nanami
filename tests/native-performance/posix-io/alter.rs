@@ -131,7 +131,13 @@ fn file_reader_fstat_is_fresh_and_bad_grant_or_type_keeps_the_posix_route() {
         BACKEND.with(|b| b.borrow_mut().stat_reply = Some((42, size | (vfs::VFS_FILE_TYPE_REGULAR << vfs::VFS_STAT_TYPE_SHIFT))));
         assert_eq!(reader.fstat(7, 3, 2), Ok((42, size, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
     }
+    let flags = posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS
+        | posix::POSIX_STAT_INCLUDE_ATTRIBUTES;
+    assert_eq!(reader.fstat_with_source(7, 3, flags),
+        Ok(((42, 99, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), true)));
     BACKEND.with(|b| b.borrow_mut().stat_reply = Some((42, 0)));
+    assert_eq!(reader.fstat_with_source(7, 3, flags),
+        Ok(((91, 13, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), false)));
     assert_eq!(reader.fstat(7, 3, 2), Ok((91, 13, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
     BACKEND.with(|b| assert_eq!(b.borrow().calls.last().unwrap().code, posix::POSIX_REQUEST_FSTAT));
 }

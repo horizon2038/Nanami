@@ -9,6 +9,7 @@ pub const PROC_VERSION: &[u8] = b"Linux version 6.1.0-alter (Nanami/A9N) x86_64\
 mod cpu_info;
 #[cfg(target_arch = "x86_64")]
 pub use cpu_info::write as write_cpu_info;
+pub const STAT_UID_OFFSET: usize = 28;
 pub const STAT_SIZE: usize = 144;
 
 pub const fn clone_child_tid(args: [Word; 6]) -> Word {

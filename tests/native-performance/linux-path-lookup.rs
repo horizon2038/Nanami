@@ -214,7 +214,7 @@ mod vfs {
             let metadata_bytes = if request.operation == VFS_PATH_OPEN_READONLY {
                 std::mem::size_of::<PathOpenResult>()
             } else if request.flags & VFS_PATH_WITH_METADATA != 0 {
-                std::mem::size_of::<PathMetadata>()
+                std::mem::size_of::<PathStat>()
             } else {
                 0
             };
@@ -226,8 +226,13 @@ mod vfs {
                     ((base + request.output_offset) as *mut PathOpenResult)
                         .write_unaligned(PathOpenResult { descriptor: p.opened });
                 } else if metadata_bytes != 0 {
-                    ((base + request.output_offset) as *mut PathMetadata)
-                        .write_unaligned(p.metadata);
+                    assert_ne!(request.flags & VFS_PATH_WITH_ATTRIBUTES, 0);
+                    let attributes = if p.metadata.inode == 0 { StatAttributes::default() } else {
+                        StatAttributes { inode: p.metadata.inode as u32, block_size: 4096,
+                            uid: 123456, gid: 654321, atime: -11, ctime: 23, mtime: 56, blocks: 8 }
+                    };
+                    ((base + request.output_offset) as *mut PathStat)
+                        .write_unaligned(PathStat { metadata: p.metadata, attributes });
                 }
                 std::ptr::copy_nonoverlapping(
                     payload.as_ptr(),
@@ -624,6 +629,9 @@ fn direct_reply_decode_preserves_prefix_tail_and_public_readlink_staging() {
             for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR, 1] {
                 reply.extend_from_slice(&word.to_ne_bytes());
             }
+            for field in [42i32, 4096, 123456, 654321, -11, 56, 23, 8] {
+                reply.extend_from_slice(&field.to_ne_bytes());
+            }
         } else if mode == 1 {
             reply.extend_from_slice(&7usize.to_ne_bytes());
         }
@@ -635,7 +643,15 @@ fn direct_reply_decode_preserves_prefix_tail_and_public_readlink_staging() {
         }
         namespace::take_reply_staging_bytes();
         match mode {
-            0 => { namespace::stat_at(&mut r, 1, LINUX_AT_FDCWD, input, true).unwrap(); }
+            0 => {
+                let (stat, attributes) =
+                    namespace::stat_with_attributes(&mut r, 1, LINUX_AT_FDCWD, input, true).unwrap();
+                let attributes = attributes.unwrap();
+                assert_eq!(stat.0 as u32, attributes.inode);
+                assert_eq!((attributes.uid, attributes.gid), (123456, 654321));
+                assert_eq!((attributes.atime, attributes.mtime, attributes.ctime), (-11, 56, 23));
+                assert_eq!(attributes.blocks, 8);
+            }
             1 => assert_eq!(namespace::resolve_for_open(&mut r, 1, LINUX_AT_FDCWD, input, true, 0).unwrap().opened, Some(7)),
             2 => assert_eq!(namespace::resolve_at(&mut r, 1, LINUX_AT_FDCWD, input, true).unwrap(), canonical.len()),
             _ => { namespace::request_path(&mut r, 1, VFS_PATH_READLINK, VFS_PATH_DIRECTORY_ROOT,
@@ -656,7 +672,7 @@ fn direct_reply_errors_keep_old_staged_prefix_and_owned_fd_cleanup() {
             r.buffer.fill(0xa5);
             let input = r.path(b"value");
             let mut expected = r.buffer[..256].to_vec();
-            let prefix = if open { std::mem::size_of::<PathOpenResult>() } else { std::mem::size_of::<PathMetadata>() };
+            let prefix = if open { std::mem::size_of::<PathOpenResult>() } else { std::mem::size_of::<PathStat>() };
             let path = if fault == 0 { b"relative".as_slice() } else { b"/lib/value".as_slice() };
             let mut wire = Vec::new();
             if open {
@@ -664,6 +680,9 @@ fn direct_reply_errors_keep_old_staged_prefix_and_owned_fd_cleanup() {
             } else {
                 for word in [42usize, 123, 0o100640, VFS_FILE_TYPE_REGULAR, 1] {
                     wire.extend_from_slice(&word.to_ne_bytes());
+                }
+                for field in [42i32, 4096, 123456, 654321, -11, 56, 23, 8] {
+                    wire.extend_from_slice(&field.to_ne_bytes());
                 }
             }
             wire.extend_from_slice(path);
@@ -1317,7 +1336,7 @@ fn virtual_mounts_never_issue_a_disk_lookup() {
 }
 #[test]
 fn short_oversized_and_inconsistent_metadata_fail_without_reading_stale_bytes() {
-    let metadata_bytes = core::mem::size_of::<PathMetadata>();
+    let metadata_bytes = core::mem::size_of::<PathStat>();
     for count in [0, metadata_bytes - 1, metadata_bytes, metadata_bytes + LINUX_CWD_MAX] {
         let mut runtime = Runtime::new();
         PROVIDER.with(|p| p.borrow_mut().reply_bytes = Some(count));
@@ -1607,7 +1626,7 @@ fn request_limits_precede_writes_and_nonoutput_replies_preserve_existing_bytes()
 fn maximum_canonical_reply_and_mismatched_metadata_type_are_validated() {
     let mut r = Runtime::new();
     let path = format!("/{}", "x".repeat(LINUX_CWD_MAX - 2));
-    let reply_bytes = std::mem::size_of::<PathMetadata>() + path.len();
+    let reply_bytes = std::mem::size_of::<PathStat>() + path.len();
     r.buffer[reply_bytes + 1] = 0xa5;
     PROVIDER.with(|p| p.borrow_mut().path = path.as_bytes().to_vec());
     let bytes = r.path(b"value");

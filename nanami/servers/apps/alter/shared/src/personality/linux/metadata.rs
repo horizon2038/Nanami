@@ -1,3 +1,4 @@
+use nanami_client::vfs::StatAttributes;
 use super::{
     arch, ensure_graphics_session, graphics_enabled, graphics_session, is_at_fdcwd,
     is_linux_virtual_path, map_path_request_error, map_request_error, posix, read_c_string,
@@ -14,8 +15,8 @@ pub(super) fn sys_stat(
     stat_ptr: Word,
 ) -> Result<Word, i32> {
     let bytes = read_c_string(runtime, pid, path_ptr)?;
-    let stat = super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes, true)?;
-    write_linux_stat(runtime, pid, stat_ptr, stat)?;
+    let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, super::LINUX_AT_FDCWD, bytes, true)?;
+    write_linux_stat(runtime, pid, stat_ptr, stat, attributes)?;
     Ok(0)
 }
 
@@ -26,8 +27,8 @@ pub(super) fn sys_lstat(
     stat_ptr: Word,
 ) -> Result<Word, i32> {
     let bytes = read_c_string(runtime, pid, path_ptr)?;
-    let stat = super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes, false)?;
-    write_linux_stat(runtime, pid, stat_ptr, stat)?;
+    let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, super::LINUX_AT_FDCWD, bytes, false)?;
+    write_linux_stat(runtime, pid, stat_ptr, stat, attributes)?;
     Ok(0)
 }
 
@@ -56,8 +57,8 @@ pub(super) fn sys_newfstatat(
             *(runtime.posix_shm as *mut u8) = b'.';
         }
     }
-    let stat = super::namespace::stat_at(runtime, pid, dirfd, raw_len.max(1), flags & 0x100 == 0)?;
-    write_linux_stat(runtime, pid, stat_ptr, stat)?;
+    let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len.max(1), flags & 0x100 == 0)?;
+    write_linux_stat(runtime, pid, stat_ptr, stat, attributes)?;
     Ok(0)
 }
 
@@ -98,11 +99,22 @@ pub(super) fn sys_statx(
     if statx_ptr == 0 {
         return Err(EFAULT);
     }
-    let raw_len = read_c_string(runtime, pid, path_ptr)?;
-    if raw_len == 0 && (flags & LINUX_AT_EMPTY_PATH) != 0 {
+    let raw_len = if path_ptr == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
+        0
+    } else {
+        read_c_string(runtime, pid, path_ptr)?
+    };
+    if raw_len == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
+        if is_at_fdcwd(dirfd) {
+            unsafe { *(runtime.posix_shm as *mut u8) = b'.' };
+            let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, 1, true)?;
+            write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
+            return Ok(0);
+        }
         let file = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
-        let stat = match file.kind {
-            _ if file.is_root_directory() => posix_fd_stat(runtime, file)?,
+        // The guest root is a virtual directory backed by a POSIX handle.
+        let kind = if file.is_root_directory() { LinuxFileKind::Posix } else { file.kind };
+        let stat = match kind {
             LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
             LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::stat(
                 runtime,
@@ -112,7 +124,11 @@ pub(super) fn sys_statx(
             LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
                 (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
             }
-            LinuxFileKind::Posix => posix_fd_stat(runtime, file)?,
+            LinuxFileKind::Posix => {
+                let (stat, attributes) = posix_fd_stat(runtime, file)?;
+                write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
+                return Ok(0);
+            }
             LinuxFileKind::MemoryFile => (
                 file.resource,
                 super::memfd::size(runtime, file)?,
@@ -141,11 +157,11 @@ pub(super) fn sys_statx(
             | LinuxFileKind::Epoll => return Err(EOPNOTSUPP),
             LinuxFileKind::IoUring => return Err(EOPNOTSUPP),
         };
-        write_linux_statx(runtime, pid, statx_ptr, stat)?;
+        write_linux_statx(runtime, pid, statx_ptr, stat, None)?;
         return Ok(0);
     }
-    let stat = super::namespace::stat_at(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)?;
-    write_linux_statx(runtime, pid, statx_ptr, stat)?;
+    let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)?;
+    write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
     Ok(0)
 }
 
@@ -227,7 +243,7 @@ pub(super) fn sys_fstat(
             file.resource,
             file.kind == LinuxFileKind::PtyMaster,
         )?;
-        write_linux_stat(runtime, pid, stat_ptr, stat)?;
+        write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
     if file.kind == LinuxFileKind::MemoryFile {
@@ -238,7 +254,7 @@ pub(super) fn sys_fstat(
             0,
             0,
         );
-        write_linux_stat(runtime, pid, stat_ptr, stat)?;
+        write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
     if file.kind == LinuxFileKind::SocketUnix {
@@ -247,6 +263,7 @@ pub(super) fn sys_fstat(
             pid,
             stat_ptr,
             (file.resource, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
+            None,
         )?;
         return Ok(0);
     }
@@ -256,6 +273,7 @@ pub(super) fn sys_fstat(
             pid,
             stat_ptr,
             (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
+            None,
         )?;
         return Ok(0);
     }
@@ -275,25 +293,49 @@ pub(super) fn sys_fstat(
         )
     {
         let stat = virtual_node_stat(runtime, pid, file)?;
-        write_linux_stat(runtime, pid, stat_ptr, stat)?;
+        write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
     if !file.has_posix_backend() {
         return Err(EBADF);
     }
-    let stat = posix_fd_stat(runtime, file)?;
-    write_linux_stat(runtime, pid, stat_ptr, stat)?;
+    let (stat, attributes) = posix_fd_stat(runtime, file)?;
+    write_linux_stat(runtime, pid, stat_ptr, stat, attributes)?;
     Ok(0)
 }
 
-fn posix_fd_stat(runtime: &mut Runtime, file: LinuxFile) -> Result<(Word, Word, Word, Word, Word), i32> {
+fn posix_fd_stat(
+    runtime: &mut Runtime, file: LinuxFile,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     runtime.with_file_reader(file, |runtime| {
-        runtime.file_reader.fstat(
-            runtime.posix_port,
-            file.posix_fd,
-            posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
-        )
-    }).map_err(map_request_error)
+        let bytes = core::mem::size_of::<StatAttributes>();
+        if runtime.posix_shm_size < bytes
+            || (runtime.posix_direct_shm != 0 && runtime.posix_direct_shm_size < bytes)
+        {
+            return Err(super::EIO);
+        }
+        // Only the synchronous prefix is used. Pending I/O owns the suffix.
+        unsafe {
+            core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes);
+            if file.posix_read_grant() != 0 && runtime.posix_direct_shm != 0 {
+                core::ptr::write_bytes(runtime.posix_direct_shm as *mut u8, 0, bytes);
+            }
+        }
+        let (stat, direct) = runtime.file_reader.fstat_with_source(
+            runtime.posix_port, file.posix_fd,
+            posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS
+                | posix::POSIX_STAT_INCLUDE_ATTRIBUTES,
+        ).map_err(map_request_error)?;
+        let source = if direct { runtime.posix_direct_shm } else { runtime.posix_shm };
+        let a = unsafe { core::ptr::read_unaligned(source as *const StatAttributes) };
+        if a == StatAttributes::default() {
+            return Ok((stat, None));
+        }
+        if a.inode == 0 || a.inode != stat.0 as u32 || !a.block_size.is_power_of_two() {
+            return Err(super::EIO);
+        }
+        Ok((stat, Some(a)))
+    })
 }
 
 pub(super) fn virtual_node_stat(
@@ -390,6 +432,7 @@ pub(super) fn write_linux_stat(
     pid: Word,
     user_ptr: Word,
     stat: (Word, Word, Word, Word, Word),
+    attributes: Option<StatAttributes>,
 ) -> Result<(), i32> {
     if user_ptr == 0 {
         return Err(EFAULT);
@@ -399,6 +442,9 @@ pub(super) fn write_linux_stat(
     let rdev = ((major & 0xfff) << 8) | (minor & 0xff);
     unsafe {
         arch::write_stat_buffer(runtime.posix_shm, inode, size, mode, rdev, links_count);
+        if let Some(a) = attributes {
+            super::stat::write_stat_attributes(runtime.posix_shm, arch::STAT_UID_OFFSET, a);
+        }
     }
     write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
 }
@@ -408,11 +454,12 @@ pub(super) fn write_linux_statx(
     pid: Word,
     user_ptr: Word,
     stat: (Word, Word, Word, Word, Word),
+    attributes: Option<StatAttributes>,
 ) -> Result<(), i32> {
     let (inode, size, kind, _major, _minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     unsafe {
-        super::stat::write_statx_buffer(runtime.posix_shm, inode, size, mode, links_count);
+        super::stat::write_statx_buffer(runtime.posix_shm, inode, size, mode, links_count, attributes);
     }
     write_target_memory(runtime, pid, user_ptr, LINUX_STATX_SIZE as Word)
 }

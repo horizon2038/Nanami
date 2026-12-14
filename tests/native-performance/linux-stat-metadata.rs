@@ -51,6 +51,7 @@ fn every_stat_layout_preserves_live_link_counts_including_unlinked_open_files() 
                         513,
                         permissions,
                         count,
+                        None,
                     );
                 }
                 assert_eq!(u64_at(&x86_bytes, 8), inode as u64);
@@ -92,4 +93,42 @@ fn synthetic_nodes_keep_their_default_without_fabricating_disk_link_counts() {
         nanami_uapi::posix::POSIX_STAT_INCLUDE_LINKS,
         nanami_uapi::vfs::VFS_STAT_INCLUDE_LINKS
     );
+}
+
+#[test]
+fn disk_attributes_match_stat_and_statx_without_claiming_a_birth_time() {
+    let a = nanami_uapi::vfs::StatAttributes {
+        inode: 42, block_size: 1024, uid: 0x12345678, gid: 0x98765432,
+        atime: -9, mtime: 1234, ctime: 5678, blocks: 2,
+    };
+    let mut sx = [0xcc; LINUX_STATX_SIZE + 1];
+    let mut amd = [0xcc; x86::STAT_SIZE + 1];
+    let mut arm = [0xcc; arm::STAT_SIZE + 1];
+    let mode = 0o100644;
+    unsafe {
+        production::write_statx_buffer(sx.as_mut_ptr() as Word, 42, 8193, mode, 1, Some(a));
+        x86::write_stat_buffer(amd.as_mut_ptr() as Word, 42, 8193, mode, 0, 1);
+        arm::write_stat_buffer(arm.as_mut_ptr() as Word, 42, 8193, mode, 0, 1);
+        production::write_stat_attributes(amd.as_mut_ptr() as Word, x86::STAT_UID_OFFSET, a);
+        production::write_stat_attributes(arm.as_mut_ptr() as Word, arm::STAT_UID_OFFSET, a);
+    }
+    assert_eq!(u32_at(&sx, 0), 0x7ff);
+    assert_eq!(u32_at(&sx, 4), 1024);
+    assert_eq!(u32_at(&sx, 20), a.uid);
+    assert_eq!(u32_at(&sx, 24), a.gid);
+    assert_eq!(u64_at(&sx, 48), 2);
+    assert_eq!(&sx[80..96], &[0; 16]);
+    assert_eq!(sx[LINUX_STATX_SIZE], 0xcc);
+    for (buf, owner) in [(&amd[..], 28), (&arm[..], 24)] {
+        assert_eq!(u32_at(buf, owner), a.uid);
+        assert_eq!(u32_at(buf, owner + 4), a.gid);
+        assert_eq!(u64_at(buf, 56), 1024);
+        assert_eq!(u64_at(buf, 64), 2);
+        for (st, statx, seconds) in [(72,64,-9i64),(88,112,1234),(104,96,5678)] {
+            assert_eq!(u64_at(&sx, statx) as i64, seconds);
+            assert_eq!(u64_at(&sx, statx + 8), 0);
+            assert_eq!(&buf[st..st+16], &sx[statx..statx+16]);
+        }
+        assert_eq!(buf[buf.len()-1], 0xcc);
+    }
 }

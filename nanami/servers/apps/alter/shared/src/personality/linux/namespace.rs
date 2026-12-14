@@ -94,6 +94,8 @@ fn request_path_reply(
     output_bytes: Word,
 ) -> Result<(Word, Word), i32> {
     let reply_prefix = match operation {
+        VFS_PATH_RESOLVE if flags & VFS_PATH_WITH_ATTRIBUTES != 0 =>
+            core::mem::size_of::<PathStat>(),
         VFS_PATH_RESOLVE if flags & VFS_PATH_WITH_METADATA != 0 =>
             core::mem::size_of::<PathMetadata>(),
         VFS_PATH_OPEN_READONLY => core::mem::size_of::<PathOpenResult>(),
@@ -226,6 +228,7 @@ pub(super) fn resolve_at(
 pub(super) struct ResolvedPath {
     pub bytes: Word,
     pub metadata: Option<PathMetadata>,
+    pub attributes: Option<StatAttributes>,
     pub file_type: Word,
     pub opened: Option<Word>,
     pub read_grant: Word,
@@ -288,8 +291,16 @@ pub(super) fn stat_at(
     input_bytes: Word,
     follow: bool,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
+    stat_with_attributes(runtime, pid, dirfd, input_bytes, follow).map(|(stat, _)| stat)
+}
+
+pub(super) fn stat_with_attributes(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, follow: bool,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     let resolved = resolve_at_with_metadata(runtime, pid, dirfd, input_bytes, follow, true)?;
-    super::metadata::stat_resolved_path(runtime, pid, resolved)
+    let attributes = resolved.attributes;
+    let stat = super::metadata::stat_resolved_path(runtime, pid, resolved)?;
+    Ok((stat, attributes))
 }
 
 fn resolve_at_with_metadata(
@@ -368,6 +379,7 @@ fn resolve_inner(
             return Ok(ResolvedPath {
                 bytes,
                 metadata: None,
+                attributes: None,
                 file_type: VFS_FILE_TYPE_UNKNOWN,
                 opened: None,
                 read_grant: 0,
@@ -392,12 +404,12 @@ fn resolve_inner(
     let mut metadata_bytes = if open.is_some() {
         core::mem::size_of::<PathOpenResult>()
     } else if with_metadata {
-        core::mem::size_of::<PathMetadata>()
+        core::mem::size_of::<PathStat>()
     } else {
         0
     };
     if with_metadata {
-        flags |= VFS_PATH_WITH_METADATA;
+        flags |= VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES;
     }
     let target = open.unwrap_or(0).to_le_bytes();
     let operation = if open.is_some() { VFS_PATH_OPEN_READONLY } else { VFS_PATH_RESOLVE };
@@ -450,15 +462,19 @@ fn resolve_inner(
         if let Some(fd) = opened { let _ = posix::posix_close(runtime.posix_port, fd); }
         return Err(EIO);
     }
-    let metadata = if with_metadata {
-        let value = unsafe { core::ptr::read_unaligned((runtime.posix_shm + OUTPUT) as *const PathMetadata) };
-        if value.file_type != file_type {
+    let (metadata, attributes) = if with_metadata {
+        let reply = unsafe { core::ptr::read_unaligned((runtime.posix_shm + OUTPUT) as *const PathStat) };
+        if reply.metadata.file_type != file_type
+            || reply.attributes.inode as Word != reply.metadata.inode
+            || (reply.metadata.inode != 0 && !reply.attributes.block_size.is_power_of_two())
+            || (reply.metadata.inode == 0 && reply.attributes != StatAttributes::default())
+        {
             copy_reply_to_shm(runtime, output_bytes);
             return Err(EIO);
         }
-        Some(value)
+        (Some(reply.metadata), (reply.metadata.inode != 0).then_some(reply.attributes))
     } else {
-        None
+        (None, None)
     };
     let bytes = output_bytes - metadata_bytes;
     unsafe {
@@ -475,7 +491,7 @@ fn resolve_inner(
         );
         *((runtime.posix_shm + bytes) as *mut u8) = 0;
     }
-    Ok(ResolvedPath { bytes, metadata, file_type, opened, read_grant: if opened.is_some() { read_grant } else { 0 }, read_cursor })
+    Ok(ResolvedPath { bytes, metadata, attributes, file_type, opened, read_grant: if opened.is_some() { read_grant } else { 0 }, read_cursor })
 }
 
 pub(super) fn fchdir(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word, i32> {

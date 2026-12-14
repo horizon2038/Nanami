@@ -11,6 +11,7 @@ pub fn write_cpu_info(out: &mut impl core::fmt::Write, cores: usize) -> core::fm
     }
     Ok(())
 }
+pub const STAT_UID_OFFSET: usize = 24;
 pub const STAT_SIZE: usize = 128;
 
 pub const fn clone_child_tid(args: [Word; 6]) -> Word {

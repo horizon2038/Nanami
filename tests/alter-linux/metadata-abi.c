@@ -7,7 +7,7 @@ enum {
     SYS_UNLINK = 87, SYS_OPENAT = 257, SYS_STATX = 332,
     F_GETFD = 1, F_SETLK = 6, F_OFD_GETLK = 36, UNKNOWN_FCNTL = 0x7fff,
     AT_EMPTY_PATH = 0x1000, STATX_BASIC_STATS = 0x7ff,
-    STATX_PROVIDED = 0x307, AT_FDCWD = -100,
+    AT_FDCWD = -100,
     O_RDWR = 2, O_CREAT = 64, O_TRUNC = 512,
     EBADF = 9, EINVAL = 22, EOPNOTSUPP = 95
 };
@@ -36,7 +36,7 @@ static int check(long fd) {
                    (word)stat, 0) != 0) {
         return 3;
     }
-    if (field(stat, 4) != STATX_PROVIDED || field(stat + 16, 4) != 1
+    if (field(stat, 4) != STATX_BASIC_STATS || field(stat + 16, 4) != 1
         || (field(stat + 28, 2) & 0170000) != 0100000
         || field(stat + 32, 8) == 0 || field(stat + 40, 8) != 8193) {
         return 4;

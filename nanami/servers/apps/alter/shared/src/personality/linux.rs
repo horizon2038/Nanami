@@ -111,6 +111,8 @@ mod eventfd;
 mod fd_events;
 #[path = "linux/flock.rs"]
 mod flock;
+#[path = "linux/record_lock.rs"]
+mod record_lock;
 #[path = "linux/futex.rs"]
 mod futex;
 #[path = "linux/io_uring.rs"]
@@ -834,6 +836,14 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
+        SYS_FCNTL if matches!(context.args[1] as u32 as Word,
+            LINUX_F_GETLK | LINUX_F_SETLK | LINUX_F_SETLKW) => {
+            match record_lock::fcntl(runtime, native_pid, context) {
+                Ok(None) => return EmulationAction::Park,
+                Ok(Some(value)) => Ok(value),
+                Err(errno) => Err(errno),
+            }
+        }
         SYS_FCNTL => sys_fcntl(
             runtime,
             native_pid,

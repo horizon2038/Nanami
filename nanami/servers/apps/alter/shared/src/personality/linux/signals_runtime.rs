@@ -244,6 +244,9 @@ fn enter_handler(
 }
 
 fn restartable(context: LinuxSyscallContext) -> bool {
+    if context.number == SYS_FCNTL {
+        return context.args[1] as u32 as Word == LINUX_F_SETLKW;
+    }
     if context.number == SYS_FUTEX {
         // An absolute WAIT_BITSET can be replayed without extending its timeout.
         // Relative timed WAIT would require a restart-block deadline instead.

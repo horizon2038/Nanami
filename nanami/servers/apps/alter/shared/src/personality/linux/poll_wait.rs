@@ -104,6 +104,14 @@ fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
     selected: Option<Word>,
 ) -> Result<(Word, Option<Word>), i32> {
+    if wait.sources == READY_RECORD_LOCK {
+        // A close in a CLONE_FILES peer invalidates the saved request even
+        // if the same descriptor number has already been allocated again.
+        let request = runtime.record_locks.pending(pid).ok_or(super::EBADF)?;
+        if !runtime.record_locks.apply(request)? { return Ok((0, None)); }
+        runtime.readiness_changes |= READY_RECORD_LOCK;
+        return Ok((1, Some(0)));
+    }
     if wait.unix_io_resource != 0 {
         // A blocked syscall owns its description, not the current FD slot.
         // Keep the cheap readiness test before any guest-memory marshaling.
@@ -314,7 +322,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         let result = scan_wait(runtime, pid, &mut wait, selected).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
-            if wait.unix_io_resource != 0 {
+            if wait.unix_io_resource != 0 || wait.sources == READY_RECORD_LOCK {
                 // The current FD may now belong to a completely different
                 // provider. Only the held description can complete this call.
                 return Ok(completion);

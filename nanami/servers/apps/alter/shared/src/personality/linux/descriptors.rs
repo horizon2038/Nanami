@@ -197,9 +197,6 @@ pub(super) fn sys_fcntl(
     command: Word,
     argument: Word,
 ) -> Result<Word, i32> {
-    const F_GETLK: Word = 5;
-    const F_SETLK: Word = 6;
-    const F_SETLKW: Word = 7;
     const F_OFD_GETLK: Word = 36;
     const F_OFD_SETLK: Word = 37;
     const F_OFD_SETLKW: Word = 38;
@@ -361,9 +358,8 @@ pub(super) fn sys_fcntl(
         }
         command => {
             runtime.linux_file(pid, fd).ok_or(EBADF)?;
-            // Without a record-lock table, success would incorrectly tell
-            // callers they hold a lock (or that a range is unlocked).
-            if matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
+            // OFD locks have different ownership from traditional fcntl locks.
+            if matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
                 Err(super::EOPNOTSUPP)
             } else {
                 Err(EINVAL)
@@ -461,6 +457,7 @@ pub(super) use backend_dup::duplicate_posix_backend_fd;
 pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
     if let Some(file) = runtime.linux_file(pid, fd) {
         if file.has_posix_backend() {
+            let identity = super::record_lock::closing(runtime, pid, file)?;
             // Retain ownership if backend close fails, allowing a later retry.
             #[cfg(target_os = "none")]
             let postponed = runtime.queued_file_io.delay_close(file.posix_fd);
@@ -469,6 +466,7 @@ pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Resu
             if !postponed {
                 posix::posix_close(runtime.posix_port, file.posix_fd).map_err(map_request_error)?;
             }
+            super::record_lock::closed(runtime, fd, identity);
         }
         // Socket last-reference checks must not count the FD being closed.
         runtime.clear_linux_file(pid, fd);
@@ -530,6 +528,14 @@ pub fn close_process_files_checked(runtime: &mut Runtime, pid: Word) -> Result<(
     let mut first_error = None;
     let mut fd = 0usize;
     let shared_files = runtime.files_shared_with_live_task(pid);
+    if !shared_files {
+        // Drop the owner's locks even if a backend close below fails.
+        if let Some(owner) = runtime.managed_process(pid).map(|p| p.files.lock_owner()) {
+            if runtime.record_locks.release(owner) {
+                runtime.readiness_changes |= crate::state::readiness::READY_RECORD_LOCK;
+            }
+        }
+    }
     while !shared_files && fd < LINUX_FD_MAX {
         if let Err(error) = close_linux_fd(runtime, pid, fd as Word) {
             first_error.get_or_insert(error);

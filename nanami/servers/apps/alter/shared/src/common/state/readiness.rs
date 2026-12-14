@@ -8,6 +8,7 @@ pub const READY_TIMER: Word = 16;
 pub const READY_OBJECT: Word = 32;
 pub const READY_UNIX: Word = 64;
 pub const READY_FLOCK: Word = 128;
+pub const READY_RECORD_LOCK: Word = 16384;
 pub const READY_PTY: Word = 256;
 // READY_UNIX remains the general state-change source (close, shutdown, etc.).
 // Data arrival and capacity release need only wake matching I/O interests.
@@ -86,6 +87,9 @@ impl Runtime {
     pub fn clear_readiness_wait_at(&mut self, slot: usize) -> Option<Word> {
         let wait = self.managed.get(slot)?.readiness_wait.as_ref()?;
         let (resource, descriptor) = (wait.unix_io_resource, wait.context.args[0]);
+        if wait.sources == READY_RECORD_LOCK {
+            self.record_locks.cancel(self.managed[slot].pid);
+        }
         self.managed[slot].readiness_wait = None;
         self.readiness_waiters.remove(slot);
         if resource != 0 {

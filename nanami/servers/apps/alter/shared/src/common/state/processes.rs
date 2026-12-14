@@ -43,6 +43,9 @@ impl Runtime {
                     .iter()
                     .any(|other| other.pid != pid && other.files.same_storage(process.files))
                 {
+                    if self.record_locks.release(process.files.lock_owner()) {
+                        self.readiness_changes |= readiness::READY_RECORD_LOCK;
+                    }
                     self.managed[i].files.release();
                 }
                 if !self

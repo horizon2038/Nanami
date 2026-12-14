@@ -10,6 +10,8 @@ mod pipe_limits;
 pub use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 #[path = "state/tcp_receive.rs"]
 pub mod tcp_receive;
+#[path = "state/record_locks.rs"]
+pub mod record_locks;
 #[path = "state/file_table.rs"]
 mod file_table;
 pub use file_table::FileTable;
@@ -570,6 +572,7 @@ pub struct Runtime {
     pub mapping_release_pages_supported: core::cell::Cell<Option<bool>>,
     pub clock_deadline: Option<Word>,
     pub readiness_changes: Word,
+    pub record_locks: record_locks::Table,
     pub readiness_waiters: readiness::WaiterSlots,
     pub unix_wake_targets: readiness::UnixWakeTargets,
     pub framebuffer_deadline: Option<Word>,
@@ -681,6 +684,7 @@ impl Runtime {
             mapping_release_pages_supported: core::cell::Cell::new(None),
             clock_deadline: None,
             readiness_changes: 0,
+            record_locks: record_locks::Table::default(),
             readiness_waiters: readiness::WaiterSlots::new(),
             unix_wake_targets: readiness::UnixWakeTargets::EMPTY,
             framebuffer_deadline: None,

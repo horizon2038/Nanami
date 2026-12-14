@@ -1,5 +1,9 @@
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/record_locks.rs"]
+mod record_locks;
+#[path = "linux-record-locks.rs"]
+mod record_lock_tests;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
@@ -490,6 +494,7 @@ struct Runtime {
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
     readiness_changes: Word,
+    record_locks: record_locks::Table,
     readiness_waiters: readiness_state::WaiterSlots,
     unix_wake_targets: UnixWakeTargets,
     clock_error: bool,
@@ -1350,6 +1355,7 @@ fn runtime() -> Runtime {
         network_ready: 0,
         network_queries: 0,
         install_wait_on_pump: None,
+        record_locks: record_locks::Table::default(),
         readiness_waiters: readiness_state::WaiterSlots::new(),
         managed: vec![
             Process {

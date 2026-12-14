@@ -1,6 +1,8 @@
 //! Production AF_UNIX handlers, with native IPC and guest memory mocked.
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/record_locks.rs"]
+mod record_locks;
 extern crate self as nanami_runtime;
 pub type Word = usize;
 pub use nanami_uapi::os::ProcessMemoryTransfer;
@@ -155,6 +157,7 @@ struct Runtime {
     posix_shm_size: Word,
     posix_port: Word,
     readiness_changes: Word,
+    record_locks: record_locks::Table,
     readiness_waiters: WaiterSlots,
     unix_wake_targets: UnixWakeTargets,
     bad_read: Word,
@@ -196,6 +199,7 @@ impl Runtime {
             posix_shm_size: 65536,
             posix_port: address,
             readiness_changes: 0,
+            record_locks: record_locks::Table::default(),
             readiness_waiters: WaiterSlots::new(),
             unix_wake_targets: UnixWakeTargets::default(),
             bad_read: Word::MAX,

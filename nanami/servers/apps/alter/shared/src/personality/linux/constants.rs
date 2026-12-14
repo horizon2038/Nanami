@@ -421,6 +421,9 @@ pub(super) const LINUX_F_SETFD: Word = 2;
 pub(super) const LINUX_F_GETFL: Word = 3;
 
 pub(super) const LINUX_F_SETFL: Word = 4;
+pub(super) const LINUX_F_GETLK: Word = 5;
+pub(super) const LINUX_F_SETLK: Word = 6;
+pub(super) const LINUX_F_SETLKW: Word = 7;
 
 pub(super) const LINUX_FD_CLOEXEC: Word = 1;
 

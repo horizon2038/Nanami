@@ -35,6 +35,10 @@ impl FileTable {
         }
     }
 
+    // Internal identity valid only while this allocation exists. The last
+    // owner retires its record locks before returning the storage.
+    pub(crate) fn lock_owner(self) -> Word { self.address }
+
     pub fn same_storage(self, other: Self) -> bool {
         self.address != 0 && self.address == other.address
     }

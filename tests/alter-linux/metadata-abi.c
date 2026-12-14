@@ -1,4 +1,4 @@
-/* x86-64 guest fixture for statx's result mask and unsupported fcntl locks. */
+/* x86-64 guest fixture for statx's result mask and traditional vs OFD locks. */
 typedef unsigned long word;
 extern long linux_call(long, word, word, word, word, word, word);
 
@@ -41,7 +41,7 @@ static int check(long fd) {
         || field(stat + 32, 8) == 0 || field(stat + 40, 8) != 8193) {
         return 4;
     }
-    if (linux_call(SYS_FCNTL, fd, F_SETLK, (word)flock, 0, 0, 0) != -EOPNOTSUPP
+    if (linux_call(SYS_FCNTL, fd, F_SETLK, (word)flock, 0, 0, 0) != 0
         || linux_call(SYS_FCNTL, fd, F_OFD_GETLK, (word)flock, 0, 0, 0) != -EOPNOTSUPP
         || linux_call(SYS_FCNTL, fd, UNKNOWN_FCNTL, 0, 0, 0, 0) != -EINVAL
         || linux_call(SYS_FCNTL, 0x100000, UNKNOWN_FCNTL, 0, 0, 0, 0) != -EBADF

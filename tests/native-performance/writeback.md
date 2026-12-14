@@ -481,6 +481,22 @@ Timer delays alone cannot establish that the command was still in flight.
 Check the stopped snapshot against the input file with exactly the
 overwritten intervals replaced by bytes of value `0x56`.
 
+### Readback before explicit synchronization
+
+Add `-DRANGE_READ_DIRTY` to the `-DRANGE_LEAD` build. The probe replaces
+the delay after writing with two reads through a duplicate of the same
+descriptor. It compares both extents before any explicit range request
+or fsync, then repeats the checks after the barrier. Require six
+`DIRTY-READ` records, six `PERIODIC` records, `PERIODIC-RANGE-PASS` and
+exit zero. The `read` value includes both reads and comparisons. Add it
+to `write`, `delay`, `cycle` and `verify` to account for the whole round.
+
+With 4 KiB blocks the two overwrites together fill the entire dirty
+budget. If the program stalls, check QMP read and write counts before
+stopping the guest. Repeated reads without a single write can indicate
+that an indirect table cannot enter the cache while a pending request
+keeps the background flusher from using the shared device window.
+
 ### Repeated overwrites without idle time
 
 Add `-DRANGE_BURST` to the `-DRANGE_LEAD` build above. This removes both

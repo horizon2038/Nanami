@@ -21,6 +21,12 @@ enum { OFFSET = 1024 * 1024 };
 enum { OFFSET = FIRST };
 #endif
 static unsigned char payload[LENGTH], actual[LENGTH];
+#ifdef RANGE_READ_DIRTY
+#ifndef RANGE_LEAD
+#error "RANGE_READ_DIRTY needs two disjoint writes (-DRANGE_LEAD)"
+#endif
+static uint64_t dirty_read[ROUNDS];
+#endif
 #ifdef RANGE_BURST
 #ifndef RANGE_LEAD
 #error "RANGE_BURST needs both disjoint extents (-DRANGE_LEAD)"
@@ -80,7 +86,13 @@ int main(void) {
 #endif
         if (pwrite(fd, payload, LENGTH, OFFSET) != LENGTH) return 3;
         uint64_t written = tick();
-#ifndef RANGE_BURST
+#ifdef RANGE_READ_DIRTY
+        // Reading through a duplicate must see both overwrites without
+        // first forcing them to disk to make room for the indirect table.
+        if (pread(alias, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH) ||
+            pread(alias, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 10;
+        dirty_read[i] = tick() - written;
+#elif !defined(RANGE_BURST)
         // Check the actual ticket state in a separate diagnostic run.
         delay();
 #endif
@@ -113,6 +125,10 @@ int main(void) {
     if (!report) return 9;
     for (unsigned i = 0; i < ROUNDS; ++i) {
         struct sample s = samples[i];
+#ifdef RANGE_READ_DIRTY
+        fprintf(report, "DIRTY-READ round=%u read=%" PRIu64 "\n", i, dirty_read[i]);
+        s.delay -= dirty_read[i];
+#endif
         fprintf(report, "PERIODIC round=%u joined=%u write=%" PRIu64 " delay=%" PRIu64 " submit=%" PRIu64
                 " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64
                 " verify=%" PRIu64 " elapsed=%" PRIu64 "\n",

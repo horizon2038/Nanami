@@ -164,6 +164,32 @@ reads, EOF, unlink and descriptor reuse. Require exit status zero and
 the single line `GRANTED-PREAD-PASS`. Use a separate diagnostic build to
 count actual cache misses. The file contents alone cannot prove a miss.
 
+### A missing page before cached data
+
+Build [mixed-pread.c](../alter-linux/mixed-pread.c) and run each version
+on its own fresh snapshot with a 1 MiB ext2 cache and 4 KiB blocks.
+
+```sh
+gcc -O2 -static -Wall -Wextra -Werror tests/alter-linux/mixed-pread.c -o mixed-pread
+```
+
+The two optional arguments are the input file and a new report file,
+defaulting to `/usr/share/nanami-bulk-pattern` and `/tmp/nanami-mmap-result`.
+Use a 4 MiB plus 17 byte file with the pattern above throughout the first
+4 MiB. Check the input hash again on the stopped snapshot.
+
+Each round selects one of three offsets spaced 1 MiB apart, starting at
+128 KiB. Two adjacent 512 KiB reads start one page past that offset.
+The next 512 KiB read starts at the original offset and the last read
+repeats it. Check for 12 records, `MIXED-PREAD-PASS` and exit zero.
+The guest compares all returned data and verifies the file offset.
+
+The `fill`, `revisit` and `repeat` fields measure the initial pair of reads,
+the shifted read and its immediate repeat in nanoseconds. The last
+`elapsed` measures all 24 MiB including byte comparisons. No writes or
+sync calls occur in this interval. Also compare device reads across the
+whole command. A fast shifted read could otherwise hide a costly repeat.
+
 ### Descriptor metadata during synchronous writes
 
 Use [granted-stat.c](../alter-linux/granted-stat.c) and

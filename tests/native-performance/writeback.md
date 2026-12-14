@@ -292,6 +292,28 @@ complete bytes independently of the guest's cache. Each byte at offset
 of `nanami-scoped-sync-a` must be zero and its last 16 KiB must match
 the first 16 KiB of B.
 
+### Isolating overwrite latency
+
+Run [file-write-latency.c](../alter-linux/file-write-latency.c) once per
+fresh private snapshot with the same two directory and report definitions
+as `file-sync.c`. The fixture creates `nanami-write-small` and
+`nanami-write-large` with exclusive creation. It initializes and syncs
+both files before measuring. No concurrent observer is required.
+
+Each of 12 groups measures 32 positioned writes per size. The two sizes
+alternate in order. The smaller loop overwrites the same 16 KiB, while the
+larger loop cycles through eight 64 KiB regions. Every iteration changes
+the first byte of its source. The fixture checks bytes, EOF and offset
+before and after syncing each group, outside the timing interval. Require
+exit status zero, 12 `WRITE` records and a final `OVERWRITE-PASS`. Divide
+each group time in nanoseconds by 32. Percentiles across those values
+describe group averages. They cannot estimate individual syscall tails.
+
+For offline verification the final small file contains byte `i % 227 + 11`
+at offset `i`, except that byte zero is 42. The large file contains
+`i % 227 + 12`, except that the first byte of stripe `s` is `35 + s`
+for stripes 0 through 7.
+
 ### A failed overwrite after a successful file sync
 
 Use [file-sync-error.c](../alter-linux/file-sync-error.c) only in a

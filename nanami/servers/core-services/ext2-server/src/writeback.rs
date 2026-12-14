@@ -41,10 +41,6 @@ pub(super) fn handle_status(request: ServiceRequest, runtime: &Ext2Runtime) -> (
     if runtime.frozen_by.is_some() {
         status.flags |= VFS_STORAGE_FROZEN;
     }
-    let (owner, reported) = runtime.block_cache.error_report();
-    if reported {
-        status.flags |= VFS_STORAGE_SYNC_ERROR_REPORTED;
-    }
     if let Some(failure) = runtime.block_cache.failure() {
         status.flags |= VFS_STORAGE_WRITEBACK_FAILED;
         status.operation = match (failure.kind, failure.flush) {
@@ -60,7 +56,7 @@ pub(super) fn handle_status(request: ServiceRequest, runtime: &Ext2Runtime) -> (
     unsafe {
         core::ptr::write_unaligned(session.shm_local as *mut StorageStatus, status);
     }
-    (nanami_runtime::OS_RESPONSE_OK, bytes, owner)
+    (nanami_runtime::OS_RESPONSE_OK, bytes, 0)
 }
 
 pub(super) fn check_writable(runtime: &Ext2Runtime) -> Result<(), RequestError> {
@@ -195,9 +191,6 @@ pub(super) fn handle_sync(
     };
     match result {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(error) => {
-            runtime.block_cache.sync_failed();
-            (map_request_error_to_status(error), 0, 0)
-        }
+        Err(error) => (map_request_error_to_status(error), 0, 0),
     }
 }

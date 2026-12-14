@@ -273,15 +273,11 @@ pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;
 /// Read-only snapshot in the caller's attached shared memory, at offset zero.
-/// Reply detail0 is the StorageStatus size. Detail1 is the inode of a
-/// single-owner failed overwrite, or zero if unknown. No writes are retried.
+/// Reply detail0 is the StorageStatus size. Does not retry failed writes.
 pub const VFS_CONTROL_STORAGE_STATUS: Word = 3;
 
 pub const VFS_STORAGE_FROZEN: Word = 1 << 0;
 pub const VFS_STORAGE_WRITEBACK_FAILED: Word = 1 << 1;
-/// The server has prepared an error reply to a file or mount sync. This
-/// flag neither acknowledges delivery to a client nor clears the error.
-pub const VFS_STORAGE_SYNC_ERROR_REPORTED: Word = 1 << 2;
 pub const VFS_STORAGE_WRITE_DATA: Word = 1;
 pub const VFS_STORAGE_FLUSH_DATA: Word = 2;
 pub const VFS_STORAGE_WRITE_METADATA: Word = 3;

@@ -49,7 +49,7 @@ pub mod registry {
 #[path = "../../nanami/servers/libs/nanami-client/src/vfs/sync.rs"]
 mod sdk;
 pub mod vfs {
-    pub use super::sdk::{vfs_storage_status, vfs_storage_status_with_owner};
+    pub use super::sdk::vfs_storage_status;
     pub use nanami_uapi::vfs::*;
     pub fn vfs_attach_shared_memory(
         port: usize,
@@ -132,17 +132,4 @@ fn sdk_rejects_bad_layout_and_preserves_server_and_transport_errors() {
         STATE.with_borrow_mut(|state| state.reply = reply);
         assert_eq!(sdk::vfs_storage_status(23), Err(expected));
     }
-}
-
-#[test]
-fn print_the_inode_of_the_failed_write_and_the_sync_report_state() {
-    STATE.with_borrow_mut(|state| {
-        state.report.flags = VFS_STORAGE_WRITEBACK_FAILED | VFS_STORAGE_SYNC_ERROR_REPORTED;
-        state.report.operation = VFS_STORAGE_WRITE_DATA;
-        state.reply = Ok((0, std::mem::size_of::<StorageStatus>(), 42));
-    });
-    let mut text = String::new();
-    output::write(&mut text).unwrap();
-    assert!(text.contains("failed overwrite inode: 42"));
-    assert!(text.contains("sync error reply prepared: true"));
 }

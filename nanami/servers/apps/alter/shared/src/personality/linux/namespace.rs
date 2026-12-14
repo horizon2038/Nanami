@@ -9,11 +9,13 @@ const TARGET: Word = PATH + LINUX_CWD_MAX;
 const OUTPUT: Word = TARGET + 4096;
 
 #[cfg(test)]
-static REPLY_STAGING_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static REPLY_STAGING_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(super) fn take_reply_staging_bytes() -> usize {
-    REPLY_STAGING_BYTES.swap(0, core::sync::atomic::Ordering::Relaxed)
+    REPLY_STAGING_BYTES.replace(0)
 }
 
 pub(super) fn path_error(error: PathError) -> i32 {
@@ -74,7 +76,7 @@ pub(super) fn readlink_current_path(
 fn copy_reply_to_shm(runtime: &Runtime, bytes: Word) {
     // Only called after request_path_reply has validated the reply extent.
     #[cfg(test)]
-    REPLY_STAGING_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+    REPLY_STAGING_BYTES.set(REPLY_STAGING_BYTES.get() + bytes);
     unsafe {
         core::ptr::copy((runtime.posix_shm + OUTPUT) as *const u8,
             runtime.posix_shm as *mut u8, bytes);

@@ -7,6 +7,7 @@ pub const UNAME_MACHINE: &[u8] = b"x86_64";
 pub const PROC_VERSION: &[u8] = b"Linux version 6.1.0-alter (Nanami/A9N) x86_64\n";
 #[path = "x86_cpu_info.rs"]
 mod cpu_info;
+#[cfg(target_arch = "x86_64")]
 pub use cpu_info::write as write_cpu_info;
 pub const STAT_SIZE: usize = 144;
 

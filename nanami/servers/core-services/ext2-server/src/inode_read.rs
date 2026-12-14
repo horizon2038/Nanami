@@ -1,7 +1,8 @@
 //! Decode only the inode fields in use, without staging a cached whole block.
 use super::*;
 
-const RECORD_BYTES: usize = 40 + EXT2_INODE_BLOCK_POINTERS * 4;
+// The last Linux ext2 field consumed here is l_i_gid_high at offset 122.
+const RECORD_BYTES: usize = 124;
 
 pub(super) fn read_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<Ext2Inode, RequestError> {
     let index = inode_index(runtime, inode_no)?;
@@ -54,7 +55,7 @@ fn inode_location(runtime: &Ext2Runtime, index: usize)
     -> Result<(usize, usize, usize, usize), RequestError>
 {
     let group_index = index / runtime.superblock.inodes_per_group as usize;
-    if group_index >= runtime.group_count || runtime.block_size == 0 {
+    if group_index >= runtime.group_count || runtime.block_size == 0 || runtime.superblock.inode_size < 128 {
         return Err(RequestError::InvalidArgument);
     }
     let index_in_group = index % runtime.superblock.inodes_per_group as usize;
@@ -122,5 +123,10 @@ fn decode(record: &[u8; RECORD_BYTES]) -> Ext2Inode {
     let half = |offset| u16::from_le_bytes(record[offset..offset + 2].try_into().unwrap());
     let mut blocks = [0; EXT2_INODE_BLOCK_POINTERS];
     for (i, block) in blocks.iter_mut().enumerate() { *block = word(40 + i * 4); }
-    Ext2Inode { mode: half(0), size: word(4), links_count: half(26), sectors: word(28), block: blocks }
+    Ext2Inode {
+        mode: half(0), size: word(4), links_count: half(26), sectors: word(28), block: blocks,
+        uid: u32::from(half(2)) | (u32::from(half(120)) << 16),
+        gid: u32::from(half(24)) | (u32::from(half(122)) << 16),
+        atime: word(8) as i32, ctime: word(12) as i32, mtime: word(16) as i32,
+    }
 }

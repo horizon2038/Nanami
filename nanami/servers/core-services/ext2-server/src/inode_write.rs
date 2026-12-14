@@ -39,9 +39,20 @@ fn write(
     let block =
         runtime.groups[group_index].inode_table_block as usize + inode_offset / runtime.block_size;
     let in_block = inode_offset % runtime.block_size;
+    if runtime.superblock.inode_size < 128 || in_block + 128 > runtime.block_size {
+        return Err(RequestError::InvalidArgument);
+    }
     read_block(runtime, block)?;
     let p = runtime.block_shm as usize + in_block;
+    // New/recycled records must not inherit an old file's owner or times.
     w16_mem(p, inode.mode);
+    w16_mem(p + 2, inode.uid as u16);
+    w16_mem(p + 24, inode.gid as u16);
+    w16_mem(p + 120, (inode.uid >> 16) as u16);
+    w16_mem(p + 122, (inode.gid >> 16) as u16);
+    w32_mem(p + 8, inode.atime as u32);
+    w32_mem(p + 12, inode.ctime as u32);
+    w32_mem(p + 16, inode.mtime as u32);
     w32_mem(p + 4, inode.size);
     w32_mem(p + 28, inode.sectors);
     w16_mem(p + 26, inode.links_count);

@@ -95,7 +95,7 @@ mod file_cursor;
 #[path = "ext2_cursor.rs"]
 mod cursor_tests;
 
-fn file_stat(runtime: &mut Ext2Runtime, file: FileHandle, flags: Word) -> (Word, Word, Word) {
+fn file_stat(runtime: &mut Ext2Runtime, file: FileHandle, flags: Word, _: Option<ClientSession>) -> (Word, Word, Word) {
     let identity = if flags == vfs::VFS_STAT_INCLUDE_VERSION {
         file_io::versioned_file_identity(runtime, file)
     } else { file.inode as Word };

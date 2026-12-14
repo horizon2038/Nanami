@@ -354,16 +354,29 @@ pub(crate) fn handle_fstat(runtime: &mut Runtime, request: ServiceRequest) -> (W
             ),
         ),
         FdKind::Regular | FdKind::Directory => {
+            let extended = request.arg1 & POSIX_STAT_INCLUDE_ATTRIBUTES != 0;
+            let bytes = core::mem::size_of::<nanami_client::vfs::StatAttributes>();
+            if extended {
+                if runtime.sessions[index].shm_size < bytes || runtime.vfs_shm_size < bytes {
+                    return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                }
+                // An older VFS may ignore the flag. Never forward a stale reply.
+                unsafe { ptr::write_bytes(runtime.vfs_shm as *mut u8, 0, bytes) };
+            }
             match nanami_client::vfs::vfs_fstat_flags(
                 runtime.vfs_port,
                 entry.vfs_handle,
                 request.arg1,
             ) {
-                Ok((inode, size, kind)) => (
-                    nanami_runtime::OS_RESPONSE_OK,
-                    inode,
-                    pack_stat(size, vfs_kind_to_posix(kind), 0, 0),
-                ),
+                Ok((inode, size, kind)) => {
+                    if extended {
+                        unsafe {
+                            ptr::copy_nonoverlapping(runtime.vfs_shm as *const u8,
+                                runtime.sessions[index].shm_local as *mut u8, bytes);
+                        }
+                    }
+                    (nanami_runtime::OS_RESPONSE_OK, inode, pack_stat(size, vfs_kind_to_posix(kind), 0, 0))
+                }
                 Err(e) => (map_request_error_to_status(e), 0, 0),
             }
         }

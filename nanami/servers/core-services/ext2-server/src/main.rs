@@ -187,11 +187,27 @@ struct Ext2GroupDescriptor {
 
 #[derive(Clone, Copy)]
 struct Ext2Inode {
+    uid: u32,
+    gid: u32,
+    atime: i32,
+    mtime: i32,
+    ctime: i32,
     mode: u16,
     size: u32,
     links_count: u16,
     sectors: u32,
     block: [u32; EXT2_INODE_BLOCK_POINTERS],
+}
+
+impl Ext2Inode {
+    fn attributes(self, inode: u32, block_size: usize) -> nanami_client::vfs::StatAttributes {
+        nanami_client::vfs::StatAttributes {
+            inode, block_size: block_size as u32,
+            uid: self.uid, gid: self.gid,
+            atime: self.atime, mtime: self.mtime, ctime: self.ctime,
+            blocks: self.sectors,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -223,6 +239,7 @@ impl CachedInode {
         next_in_bucket: 0,
         inode_no: 0,
         inode: Ext2Inode {
+            uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0,
             mode: 0,
             size: 0,
             links_count: 0,
@@ -753,10 +770,19 @@ fn handle_fstat(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Wo
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let file = runtime.handles[handle];
-    file_stat(runtime, file, request.arg1)
+    let session = if request.arg1 & nanami_client::vfs::VFS_STAT_INCLUDE_ATTRIBUTES != 0 {
+        find_session(runtime, request.identifier)
+    } else {
+        None
+    };
+    file_stat(runtime, file, request.arg1, session)
 }
 
-fn file_stat(runtime: &mut Ext2Runtime, file: FileHandle, flags: Word) -> (Word, Word, Word) {
+fn file_stat(
+    runtime: &mut Ext2Runtime, file: FileHandle, flags: Word, session: Option<ClientSession>,
+) -> (Word, Word, Word) {
+    use nanami_client::vfs::{StatAttributes, VFS_STAT_INCLUDE_ATTRIBUTES, VFS_STAT_INCLUDE_LINKS};
+
     if flags & nanami_client::vfs::VFS_STAT_INCLUDE_VERSION != 0 {
         if flags != nanami_client::vfs::VFS_STAT_INCLUDE_VERSION {
             return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
@@ -767,11 +793,21 @@ fn file_stat(runtime: &mut Ext2Runtime, file: FileHandle, flags: Word) -> (Word,
             pack_stat(file.size as Word, file_kind(file.mode)),
         );
     }
-    let links_count = if flags & nanami_client::vfs::VFS_STAT_INCLUDE_LINKS != 0 {
-        match read_inode(runtime, file.inode) {
-            Ok(inode) => inode.links_count,
+    let links_count = if flags & (VFS_STAT_INCLUDE_LINKS | VFS_STAT_INCLUDE_ATTRIBUTES) != 0 {
+        let inode = match read_inode(runtime, file.inode) {
+            Ok(inode) => inode,
             Err(error) => return (map_request_error_to_status(error), 0, 0),
+        };
+        if flags & VFS_STAT_INCLUDE_ATTRIBUTES != 0 {
+            let Some(session) = session.filter(|s| s.shm_size >= core::mem::size_of::<StatAttributes>()) else {
+                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+            };
+            unsafe {
+                ptr::write_unaligned(session.shm_local as *mut StatAttributes,
+                    inode.attributes(file.inode, runtime.block_size));
+            }
         }
+        inode.links_count
     } else {
         0
     };
@@ -1160,6 +1196,7 @@ fn create_node(
     };
     let inode_no = alloc_inode(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)? as u32;
     let mut inode = Ext2Inode {
+        uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0,
         mode: file_type | permissions,
         size: if is_directory {
             runtime.block_size as u32
@@ -1754,6 +1791,7 @@ fn free_inode(runtime: &mut Ext2Runtime, inode: usize) -> Result<(), RequestErro
     // Retire the on-disk inode before releasing its allocation bit. Leaving a
     // live mode/link count here makes fsck resurrect an already freed inode.
     write_inode(runtime, inode as u32, Ext2Inode {
+        uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0,
         mode: 0,
         size: 0,
         links_count: 0,

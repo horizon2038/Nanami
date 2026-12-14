@@ -160,11 +160,11 @@ pub(super) fn read_file_handle(
 }
 
 pub(crate) fn handle_fstat_granted(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
-    let Some((handle, _)) = super::read_grants::resolve(runtime, request.identifier, request.arg0) else {
+    let Some((handle, session)) = super::read_grants::resolve(runtime, request.identifier, request.arg0) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
     let file = runtime.handles[handle];
-    super::file_stat(runtime, file, request.arg1)
+    super::file_stat(runtime, file, request.arg1, Some(session))
 }
 
 pub(crate) fn handle_read_granted(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {

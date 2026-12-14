@@ -64,8 +64,10 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             request.flags &= VFS_DELEGATE_VALUE_MASK;
         }
         if request.flags
-            & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_METADATA)
+            & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES)
             != 0
+            || (request.flags & VFS_PATH_WITH_ATTRIBUTES != 0
+                && request.flags & VFS_PATH_WITH_METADATA == 0)
             || (request.flags & VFS_PATH_WITH_METADATA != 0
                 && request.operation != VFS_PATH_RESOLVE)
         {
@@ -144,7 +146,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     | if cursor && grant != 0 { VFS_OPEN_CURSOR_TYPE_FLAG } else { 0 }))
             }
             VFS_PATH_RESOLVE => {
-                let metadata_bytes = if request.flags & VFS_PATH_WITH_METADATA != 0 {
+                let metadata_bytes = if request.flags & VFS_PATH_WITH_ATTRIBUTES != 0 {
+                    core::mem::size_of::<PathStat>()
+                } else if request.flags & VFS_PATH_WITH_METADATA != 0 {
                     core::mem::size_of::<PathMetadata>()
                 } else {
                     0
@@ -162,19 +166,22 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     let metadata = match resolved.node {
                         Some(node) => {
                             let inode = load_inode(runtime, node.inode)?;
-                            PathMetadata {
-                                inode: node.inode as Word,
-                                size: inode.size as Word,
-                                mode: inode.mode as Word,
-                                file_type,
-                                links_count: inode.links_count as Word,
+                            PathStat {
+                                metadata: PathMetadata {
+                                    inode: node.inode as Word,
+                                    size: inode.size as Word,
+                                    mode: inode.mode as Word,
+                                    file_type,
+                                    links_count: inode.links_count as Word,
+                                },
+                                attributes: inode.attributes(node.inode, runtime.block_size),
                             }
                         }
-                        None => PathMetadata::default(),
+                        None => PathStat::default(),
                     };
                     let bytes = unsafe {
                         core::slice::from_raw_parts(
-                            &metadata as *const PathMetadata as *const u8,
+                            &metadata as *const PathStat as *const u8,
                             metadata_bytes,
                         )
                     };

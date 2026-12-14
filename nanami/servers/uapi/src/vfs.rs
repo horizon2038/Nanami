@@ -202,6 +202,8 @@ pub const VFS_PATH_ALLOW_MISSING: Word = 2;
 /// An allowed missing final component has zeroed metadata (inode == 0).
 /// Without this flag RESOLVE retains its original path-only reply format.
 pub const VFS_PATH_WITH_METADATA: Word = 4;
+/// With WITH_METADATA, return PathStat instead of the legacy PathMetadata.
+pub const VFS_PATH_WITH_ATTRIBUTES: Word = 8;
 pub const VFS_PATH_DIRECTORY_ROOT: Word = Word::MAX;
 
 #[repr(C)]
@@ -213,6 +215,31 @@ pub struct PathMetadata {
     pub file_type: Word,
     pub links_count: Word,
 }
+
+/// Extra inode fields, in the same snapshot as the packed stat reply.
+/// Times are signed seconds since the Unix epoch. Blocks count 512-byte
+/// sectors, including allocation metadata, independently of the logical size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatAttributes {
+    pub inode: u32,
+    pub block_size: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: i32,
+    pub mtime: i32,
+    pub ctime: i32,
+    pub blocks: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathStat {
+    pub metadata: PathMetadata,
+    pub attributes: StatAttributes,
+}
+
+const _: () = assert!(core::mem::size_of::<PathStat>() == 5 * core::mem::size_of::<Word>() + 32);
 
 /// Word-aligned shared-buffer descriptor for namespace-rooted path operations.
 /// POSIX uses a directory FD; VFS uses an owned directory handle in the same field.
@@ -304,4 +331,7 @@ pub const VFS_STAT_INCLUDE_VERSION: Word = 2;
 /// STAT/FSTAT: detail0 bits 48..64 contain the persisted hard-link count.
 /// May be combined with INCLUDE_MODE (mode remains in bits 32..48).
 pub const VFS_STAT_INCLUDE_LINKS: Word = 4;
+/// FSTAT also writes StatAttributes at offset zero of the caller's session
+/// (FSTAT_GRANTED uses its delegated window). Other requests keep their layout.
+pub const VFS_STAT_INCLUDE_ATTRIBUTES: Word = 8;
 pub const VFS_STAT_SIZE_MASK: Word = 0x00ff_ffff_ffff_ffff;

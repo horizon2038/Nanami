@@ -3,7 +3,7 @@ const EXT2_INODE_BLOCK_POINTERS: usize = 15;
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFREG: u16 = 0x8000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ext2Inode { mode: u16, size: u32, sectors: u32, links_count: u16, block: [u32; 15] }
+struct Ext2Inode { uid: u32, gid: u32, atime: i32, ctime: i32, mtime: i32, mode: u16, size: u32, sectors: u32, links_count: u16, block: [u32; 15] }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestError { InvalidArgument, Io }
 struct Versions { invalidations: Vec<u32> }
@@ -56,7 +56,8 @@ fn fixture() -> (Ext2Runtime, Ext2Inode) {
         block_size: 1024, block_shm: scratch.as_mut_ptr() as usize, scratch, saved: Vec::new(),
         recounts: 0, reads: Vec::new(), writes: Vec::new(), fail_count: false, fail_read: false,
         fail_write: false, directory_invalidations: 0, cache_invalidations: Vec::new(), cached: Vec::new(), handles: Vec::new() };
-    (r, Ext2Inode { mode: 0x81a4, size: 65539, sectors: 76, links_count: 2,
+    (r, Ext2Inode { uid: 0x12345678, gid: 0x98765432, atime: -99, mtime: 42, ctime: 18,
+        mode: 0x81a4, size: 65539, sectors: 76, links_count: 2,
         block: std::array::from_fn(|i| 0xff00_0000 + i as u32) })
 }
 #[test]
@@ -70,6 +71,13 @@ fn existing_allocation_preserves_sectors_and_publishes_every_inode_field() {
     let mut expected = vec![0xaa; 1024];
     expected[start..start+2].copy_from_slice(&inode.mode.to_le_bytes());
     expected[start+4..start+8].copy_from_slice(&inode.size.to_le_bytes());
+    expected[start+2..start+4].copy_from_slice(&0x5678u16.to_le_bytes());
+    expected[start+24..start+26].copy_from_slice(&0x5432u16.to_le_bytes());
+    expected[start+120..start+122].copy_from_slice(&0x1234u16.to_le_bytes());
+    expected[start+122..start+124].copy_from_slice(&0x9876u16.to_le_bytes());
+    expected[start+8..start+12].copy_from_slice(&(-99i32).to_le_bytes());
+    expected[start+12..start+16].copy_from_slice(&18i32.to_le_bytes());
+    expected[start+16..start+20].copy_from_slice(&42i32.to_le_bytes());
     expected[start+20..start+24].fill(0);
     expected[start+26..start+28].copy_from_slice(&inode.links_count.to_le_bytes());
     expected[start+28..start+32].copy_from_slice(&inode.sectors.to_le_bytes());
@@ -142,5 +150,19 @@ fn existing_allocation_path_keeps_inode_and_group_bounds_checks() {
         assert_eq!(inode_write::write_inode_accounted(&mut r, number, inode), Err(RequestError::InvalidArgument));
         assert_eq!(r.file_versions.invalidations, [number]);
         assert!(r.reads.is_empty() && r.writes.is_empty() && r.cached.is_empty());
+    }
+}
+
+#[test]
+fn recycling_an_inode_clears_the_previous_owners_and_times() {
+    let (mut r, mut inode) = fixture();
+    inode.uid = 0;
+    inode.gid = 0;
+    inode.atime = 0;
+    inode.mtime = 0;
+    inode.ctime = 0;
+    inode_write::write_inode(&mut r, 1, inode).unwrap();
+    for range in [2..4, 8..20, 24..26, 120..124] {
+        assert!(r.saved[range].iter().all(|&byte| byte == 0));
     }
 }

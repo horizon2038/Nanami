@@ -111,6 +111,8 @@ pub const POSIX_STAT_INCLUDE_MODE: Word = 1;
 pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
 /// STAT/FSTAT: forwards VFS hard-link counts in detail0 bits 48..64.
 pub const POSIX_STAT_INCLUDE_LINKS: Word = 4;
+/// FSTAT on a regular file or directory writes vfs::StatAttributes at offset zero.
+pub const POSIX_STAT_INCLUDE_ATTRIBUTES: Word = crate::vfs::VFS_STAT_INCLUDE_ATTRIBUTES;
 
 pub const POSIX_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const POSIX_CONTROL_ATTACH_DIRECT_IO: Word = 2;

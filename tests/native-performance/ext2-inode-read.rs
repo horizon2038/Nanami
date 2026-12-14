@@ -14,7 +14,7 @@ pub mod block {
 }
 const EXT2_INODE_BLOCK_POINTERS: usize = 15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ext2Inode { mode:u16, size:u32, links_count:u16, sectors:u32, block:[u32;15] }
+struct Ext2Inode { uid:u32, gid:u32, atime:i32, mtime:i32, ctime:i32, mode:u16, size:u32, links_count:u16, sectors:u32, block:[u32;15] }
 struct Superblock { inodes_count:u32, inodes_per_group:u32, inode_size:usize }
 struct Group { inode_table_block:u32 }
 struct Ext2Runtime {
@@ -53,10 +53,19 @@ fn read_blocks(r:&mut Ext2Runtime,b:usize,n:usize)->Result<(),RequestError> {
     Ok(())
 }
 fn expected(n:u32)->Ext2Inode {
-    Ext2Inode {mode:[0x81a4,0x41ed,0xa1ff,0xc1a4][n as usize%4],size:n*12345,
+    Ext2Inode {uid:0x12340000+n,gid:0x43210000+n,atime:-(n as i32),mtime:55+n as i32,ctime:77+n as i32,
+        mode:[0x81a4,0x41ed,0xa1ff,0xc1a4][n as usize%4],size:n*12345,
         links_count:n as u16+2,sectors:n*987,block:std::array::from_fn(|i|0xf000_0000+n*32+i as u32)}
 }
 fn encode(out:&mut[u8],inode:Ext2Inode) {
+    for (at, value) in [(2,inode.uid),(24,inode.gid)] {
+        out[at..at+2].copy_from_slice(&(value as u16).to_le_bytes());
+    }
+    out[120..122].copy_from_slice(&((inode.uid>>16) as u16).to_le_bytes());
+    out[122..124].copy_from_slice(&((inode.gid>>16) as u16).to_le_bytes());
+    for (at, value) in [(8,inode.atime),(12,inode.ctime),(16,inode.mtime)] {
+        out[at..at+4].copy_from_slice(&value.to_le_bytes());
+    }
     out[..2].copy_from_slice(&inode.mode.to_le_bytes());out[4..8].copy_from_slice(&inode.size.to_le_bytes());
     out[26..28].copy_from_slice(&inode.links_count.to_le_bytes());out[28..32].copy_from_slice(&inode.sectors.to_le_bytes());
     for (i,b) in inode.block.iter().enumerate() {out[40+i*4..44+i*4].copy_from_slice(&b.to_le_bytes());}
@@ -68,7 +77,7 @@ fn fixture(block_size:usize,inode_size:usize)->Ext2Runtime {
         block_cache:block_cache::BlockCache::new(block_size,8*block_size,block_size),scratch,disk:vec![0x5a;64*block_size],inodes:vec![],reads:vec![],commands:vec![],fail:false,fail_bulk:false,fail_after_block:None};
     for n in 1..=32_u32 {
         let index=n as usize-1;let base=r.groups[index/16].inode_table_block as usize*block_size+(index%16)*inode_size;
-        encode(&mut r.disk[base..base+100],expected(n));
+        encode(&mut r.disk[base..base+124],expected(n));
     }
     r
 }
@@ -81,7 +90,7 @@ fn large_table(block_size:usize,inode_size:usize,inodes:u32,window:usize,cache_b
     r.block_count=r.disk.len()/block_size;
     for n in 1..=inodes {
         let base=4*block_size+(n as usize-1)*inode_size;
-        encode(&mut r.disk[base..base+100],expected(n));
+        encode(&mut r.disk[base..base+124],expected(n));
     }
     r.scratch=vec![0xcc;window*block_size].into_boxed_slice();
     r.block_shm=r.scratch.as_mut_ptr() as usize;r.block_shm_size=r.scratch.len();
@@ -144,7 +153,7 @@ fn requested_read_failure_still_publishes_no_inode_or_partial_scratch() {
 fn failed_suffix_reuses_completed_prefix_and_keeps_dirty_neighbor_current() {
     let mut r=large_table(1024,128,128,16,64);prime_previous(&mut r,4);
     let mut bytes=r.disk[6*1024..7*1024].to_vec();let mut dirty=expected(17);dirty.links_count=47;
-    encode(&mut bytes[..100],dirty);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
+    encode(&mut bytes[..124],dirty);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
     r.fail_after_block=Some(7);
     assert_eq!(production::read_inode(&mut r,9),Ok(expected(9)));
     assert_eq!(r.commands,[(5,15),(5,1)]);assert_eq!(r.reads,[5]);
@@ -156,11 +165,11 @@ fn failed_suffix_reuses_completed_prefix_and_keeps_dirty_neighbor_current() {
 fn prefetched_neighbors_keep_current_dirty_records_and_future_updates() {
     let mut r=large_table(1024,128,128,16,64);prime_previous(&mut r,4);
     let mut bytes=r.disk[6*1024..7*1024].to_vec();let mut changed=expected(17);changed.size=0xabcd1234;
-    encode(&mut bytes[..100],changed);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
+    encode(&mut bytes[..124],changed);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
     assert_eq!(production::read_inode(&mut r,9),Ok(expected(9)));
     assert_eq!(production::read_inode(&mut r,17),Ok(changed));assert!(r.block_cache.is_dirty());
     assert!(!r.reads.contains(&6));
-    changed.links_count=113;encode(&mut bytes[..100],changed);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
+    changed.links_count=113;encode(&mut bytes[..124],changed);r.block_cache.store(6,&bytes,Some(block_cache::BlockKind::Metadata));
     r.inodes.clear();r.fail=true;
     assert_eq!(production::read_inode(&mut r,17),Ok(changed));assert_eq!(r.commands,[(5,15)]);
 }
@@ -202,10 +211,10 @@ fn cold_and_warm_records_match_all_fields_across_blocks_groups_and_inode_sizes()
 fn dirty_cached_inode_fields_are_current_after_decoded_cache_invalidation() {
     let mut r=fixture(1024,128);let mut bytes=r.disk[4*1024..5*1024].to_vec();
     let mut inode=expected(3);inode.size=0xfedcba98;inode.block[14]=0x12345678;
-    encode(&mut bytes[256..356],inode);r.block_cache.store(4,&bytes,Some(block_cache::BlockKind::Metadata));r.fail=true;
+    encode(&mut bytes[256..380],inode);r.block_cache.store(4,&bytes,Some(block_cache::BlockKind::Metadata));r.fail=true;
     assert_eq!(production::read_inode(&mut r,3),Ok(inode));assert!(r.reads.is_empty());
     assert!(r.scratch.iter().all(|b|*b==0xcc));assert!(r.block_cache.is_dirty());
-    inode.links_count=19;inode.sectors=0x98765432;encode(&mut bytes[256..356],inode);
+    inode.links_count=19;inode.sectors=0x98765432;encode(&mut bytes[256..380],inode);
     r.block_cache.store(4,&bytes,Some(block_cache::BlockKind::Metadata));r.inodes.clear();
     assert_eq!(production::read_inode(&mut r,3),Ok(inode));assert!(r.reads.is_empty());
 }

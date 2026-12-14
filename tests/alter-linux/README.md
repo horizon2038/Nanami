@@ -1712,6 +1712,33 @@ limited to the separately approved `x_save_mask` declaration and the IPC fastpat
 follow-up described above. The only register-writeback change in that follow-up
 is skipping redundant FS/GS base programming after a process switch.
 
+## POSIX record locks
+
+Build the x86-64 fixtures from the repository root and run each binary in a
+disposable Alter/Linux guest with writable ext2 storage at `/tmp`.
+
+```sh
+for test in record-locks metadata-abi; do
+  clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+    -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
+    -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
+    "tests/alter-linux/$test.c" tests/alter-linux/signals-x86_64.S -o "$test"
+done
+```
+
+Require status 0 and the markers `RECORD-LOCKS-PASS` and `METADATA-ABI-PASS`.
+The first fixture forks contenders, checks the conflicting PID and byte range
+through a hard link, and exercises release on close and exit, blocking waits,
+signal interruption and restart. The second checks the statx mask and that
+unsupported open-file-description lock commands still report an error.
+
+For the APT regression, use the Debian profile including its existing
+`99nanami` configuration and a signed repository. Verify that `apt update`
+reads its index successfully. Have another process hold a whole-file
+`F_SETLK` write lock on `/var/lib/apt/lists/lock`. A competing update must
+fail and identify that process. Close the holder's descriptor and repeat
+the update successfully without removing the lock file.
+
 ## Readiness regression fixture
 
 `readiness.c` is a freestanding x86-64 fixture for poll/ppoll/select timeouts,

@@ -8,6 +8,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/page":
             body = pathlib.Path(__file__).with_name("surf-performance.html").read_bytes()
+        elif self.path in ("/latency", "/latency/second"):
+            body = pathlib.Path(__file__).with_name("surf-latency.html").read_bytes()
         elif self.path == "/rendered":
             body = b"ok"
         else:

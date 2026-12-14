@@ -67,3 +67,50 @@ confirmed paused/acknowledged boundaries. These are TCG execution diagnostics,
 not elapsed CPU-time shares. Alpha/Booter/Alter match the accepted `cfebd50`
 checkpoint; Kernel and archive were not replaced. The existing local
 HTTP/JavaScript/title/HTTPS/EWMH fixture also passed.
+
+## Debian startup and page latency
+
+Use an owned Debian desktop snapshot with Surf, Fastfetch and libXtst installed.
+Build both observers for the guest's amd64 libc and Xlib. From the repository
+root, the following commands use the development libraries on a Debian builder.
+
+```sh
+cc -O2 -Wall -Wextra -Werror tests/alter-linux/surf-interactive.c -lX11 -ldl -o surf-interactive
+cc -O2 -Wall -Wextra -Werror tests/alter-linux/fastfetch-latency.c -o fastfetch-latency
+```
+
+Start `python3 tests/alter-linux/serve-surf-performance.py` on the QEMU host.
+With user networking, launch the observers from a visible Xfce terminal on
+display :0 in the guest. Keep the browser unobscured.
+
+```sh
+./fastfetch-latency /tmp/ff
+./surf-interactive http://10.0.2.2:18086/latency --latency > /tmp/browser
+```
+
+Fastfetch must have a tty. The output directory must be new. Check for
+`FF-PASS` in `ff.log`. Trial 0 measures first use in the current session.
+Trials 1–5 repeat the same command in the same terminal. Each measures guest
+monotonic time from just before fork through waitpid, including exec and writes
+to the terminal. A terminal may still have pending drawing after process exit.
+Trial 6 saves redirected output in `redirect`. Trial 7 separately saves the
+module timings from `--stat --format json` in `json`. Module times do not cover
+all process startup and shutdown work. Keep diagnostics separate from the tty
+samples. Dynamic values such as uptime and free memory vary between runs.
+
+The Surf latency mode uses a fresh browser and the same event and pixel
+observer as the interactive test. It records three intervals from before fork.
+
+- `mapped-ns` ends on discovery of a mapped Surf client window.
+- `responsive-ns` ends on the first matching EWMH ping reply. The ping
+  round trip is included in this time.
+- `first-paint` ends when the first document title matches and the observer
+  detects text and the blue SVG in the client window.
+
+The observer then clicks the link. `navigation` measures from click injection
+through the second title, text and purple SVG. The local HTTP fixture keeps
+external DNS and site latency out of the measurement. Check both HTTP requests,
+`SURF-INTERACTIVE-STATUS=0`, the process status, and the final screenshot.
+The stages are observed sequentially. Paint times include observation overhead
+and are upper bounds on X11 readiness. Test with a 24-bit TrueColor X display
+at scale 1. Repeat boots on fresh snapshots to measure launch variation.

@@ -30,7 +30,7 @@ static int (*fake_button)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_motion)(AppDisplay *, int, int, int, unsigned long);
 static unsigned long title_queries, pixel_queries, discovery_visits;
 static int host_pixels, native_only_pixels;
-static int timing_split;
+static int timing_split, latency;
 static int timing_valid = 1;
 static unsigned long action_injected, action_synced, pixel_query_ns;
 
@@ -117,6 +117,22 @@ static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
             && channel(colors[i].green, (rgb >> 8) & 255) && channel(colors[i].blue, rgb & 255);
     }
     XDestroyImage(image);
+    if (latency && result) {
+        // The latency fixture has black text on a white background alongside
+        // the SVG. A page title or an empty image placeholder cannot pass.
+        image = XGetImage(display, candidate, 176, 32, 160, 36, ~0UL, 2);
+        if (image == 0) { return 0; }
+        unsigned int dark = 0, light = 0;
+        for (int y = 0; y < 36; ++y) {
+            for (int x = 0; x < 160; ++x) {
+                unsigned long pixel = XGetPixel(image, x, y) & 0xffffff;
+                dark += pixel == 0;
+                light += pixel == 0xffffff;
+            }
+        }
+        result = dark >= 32 && light >= 512;
+        XDestroyImage(image);
+    }
     return result;
 }
 
@@ -278,9 +294,10 @@ static int click(AppDisplay *display, int x, int y) {
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { return 2; }
     native_only_pixels = argc == 3 && equal(argv[2], "--native-pixels-only");
+    latency = argc == 3 && equal(argv[2], "--latency");
     timing_split = argc == 3 && equal(argv[2], "--timing-split");
     host_pixels = native_only_pixels || (argc == 3 && equal(argv[2], "--host-pixels"));
-    if (argc == 3 && !host_pixels && !timing_split) { return 2; }
+    if (argc == 3 && !host_pixels && !timing_split && !latency) { return 2; }
     void *extension = dlopen("libXtst.so.6", 2);
     if (extension == 0) { printf("SURF-INTERACTIVE-FAIL missing-XTest-library\n"); return 3; }
     fake_key = (int (*)(AppDisplay *, unsigned int, int, unsigned long))dlsym(extension, "XTestFakeKeyEvent");
@@ -334,14 +351,27 @@ int main(int argc, char **argv) {
         if (ready == 0) { candidate = find_surf(display, observer_root, 5); }
     }
     int passed = candidate != 0;
+    unsigned long mapped = stamp(), responsive = 0, roundtrip = 0;
+    if (passed && latency) {
+        int status = measure_ping(display, &roundtrip);
+        responsive = stamp();
+        passed = status == 0 && begin != 0 && mapped >= begin && responsive >= mapped;
+        if (!passed) { printf("SURF-PING-FAIL status=%d\n", status); }
+    }
     printf("SURF-OBSERVATION discovery-visits=%lu window=%lx\n", discovery_visits, candidate);
     if (passed) {
         XSelectInput(display, candidate, (1L << 17) | (1L << 22));
         passed = await_stage(display, "Nanami-Interactive-Ready", 0x1256a1, "first-paint", begin);
     }
+    if (passed && latency) {
+        printf("SURF-STARTUP mapped-ns=%lu responsive-ns=%lu ping-roundtrip-ns=%lu\n",
+            mapped - begin, responsive - begin, roundtrip);
+    }
     if (passed) {
         XRaiseWindow(display, candidate);
         XSetInputFocus(display, candidate, 2, 0);
+    }
+    if (passed && !latency) {
         begin = stamp();
         passed = click(display, 320, 48);
         sync_action(display);
@@ -352,15 +382,15 @@ int main(int argc, char **argv) {
         sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Input-nanami", 0x3a9c57, "input", begin); }
     }
-    if (passed) {
+    if (passed && !latency) {
         begin = stamp(); passed = click(display, 320, 110); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Click", 0xb53f6a, "click", begin); }
     }
-    if (passed) {
+    if (passed && !latency) {
         begin = stamp(); passed = click(display, 550, 240) && key(display, 0xff56); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Scroll", 0xbe8c19, "scroll", begin); }
     }
-    if (passed) {
+    if (passed && !latency) {
         begin = stamp();
         passed = key(display, 0xff55);
         sync_action(display);

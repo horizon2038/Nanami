@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading</title>
+<style>
+body { margin:0; background:white; color:black; font:16px sans-serif }
+img { position:absolute; left:16px; top:16px; width:128px; height:128px }
+p { position:absolute; margin:0; top:32px; left:176px; font:bold 24px/36px sans-serif }
+a { position:absolute; left:200px; top:150px; width:240px; height:32px }
+</style>
+<img alt="" id="image">
+<p id="text"></p>
+<a href="/latency/second">Read the next page</a>
+<script>
+const second = location.pathname === '/latency/second';
+const image = document.getElementById('image');
+const color = second ? '#6d46a5' : '#1256a1';
+document.getElementById('text').textContent = second ? 'Second page' : 'First page';
+image.onload = () => {
+    document.title = second ? 'Nanami-Navigation' : 'Nanami-Interactive-Ready';
+};
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128">' +
+    '<rect width="128" height="128" fill="' + color + '"/></svg>';
+image.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+</script>

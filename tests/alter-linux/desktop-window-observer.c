@@ -256,7 +256,7 @@ static int report_ping(int output, const char *label, unsigned long nanos) {
 #ifdef APP_OBSERVER_SYSCALL_SCOPE
 #include "desktop-syscall-scope.h"
 #endif
-static int await_ping(AppDisplay *display, int output, const char *label) {
+static int measure_ping(AppDisplay *display, unsigned long *roundtrip) {
     unsigned long protocols = XInternAtom(display, "WM_PROTOCOLS", 1);
     unsigned long ping = XInternAtom(display, "_NET_WM_PING", 1);
     unsigned long *advertised = 0;
@@ -306,11 +306,11 @@ static int await_ping(AppDisplay *display, int output, const char *label) {
                     + now.nanoseconds - begin.nanoseconds;
 #ifdef APP_OBSERVER_SYSCALL_SCOPE
                 if (!app_scope_stop()) {
-                    report(output, "APP-SCOPE-FAIL ", label);
                     return 16;
                 }
 #endif
-                return report_ping(output, label, nanos) ? 0 : 14;
+                *roundtrip = nanos;
+                return 0;
             }
         }
         if (clock_gettime(1, &now) != 0 || now.seconds - begin.seconds >= 90) {
@@ -318,6 +318,14 @@ static int await_ping(AppDisplay *display, int output, const char *label) {
         }
     }
 }
+static int await_ping(AppDisplay *display, int output, const char *label) {
+    unsigned long nanos;
+    int result = measure_ping(display, &nanos);
+    if (result == 16) { report(output, "APP-SCOPE-FAIL ", label); }
+    if (result != 0) { return result; }
+    return report_ping(output, label, nanos) ? 0 : 14;
+}
+
 int main(int argc, char **argv) {
 #ifdef APP_OBSERVER_SYSCALL_SCOPE
     if (argc != 4 || !equal(argv[2], "ping")) {

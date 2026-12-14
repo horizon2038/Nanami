@@ -359,6 +359,9 @@ fn active_vm_user(runtime: &Runtime, index: usize, group: Word) -> bool {
             || process.pid == runtime.current_fault_pid
             || process.rootfs.prepared
             || process.mmap_waiting
+            // A queued job owns the saved syscall, outside parked_context().
+            // Even the copyout target can be here on a completion notification.
+            || process.file_io_waiting
             || process.parked_context().is_some()
             || process
                 .signals()

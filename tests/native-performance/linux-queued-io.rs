@@ -295,6 +295,9 @@ mod signals_runtime {
         _: &mut process::HardwareContext,
         ctx: Option<LinuxSyscallContext>,
     ) -> Delivery {
+        // Building a signal frame can trigger COW and a VM barrier. The job
+        // still owns the stopped PCB until the reply registers are ready.
+        assert!(r.tasks[pid - 1].file_io_waiting);
         if let Some(ctx) = ctx {
             EFFECTS.with_borrow_mut(|e| e.interrupted.push(ctx.number));
             r.tasks[pid - 1].signals.pending = 0;

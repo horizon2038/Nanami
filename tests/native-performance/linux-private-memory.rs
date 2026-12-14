@@ -82,6 +82,7 @@ struct Process {
     exited: bool,
     parked: bool,
     mmap_waiting: bool,
+    file_io_waiting: bool,
     rootfs: Rootfs,
     signals: Signals,
 }
@@ -296,6 +297,7 @@ fn setup() -> Runtime {
                 exited: false,
                 parked: false,
                 mmap_waiting: false,
+                file_io_waiting: false,
                 rootfs: Rootfs::default(),
                 signals: Signals::default(),
             })
@@ -310,7 +312,7 @@ fn barrier_fixture(count: usize) -> Runtime {
         runtime.managed.push(Process {
             mappings: Mappings(1, Vec::new()), pid, pcb: pid + 100, vm_group: 1,
             vm_members: VmMembers::EMPTY, vm_private_shared: true,
-            vm_writable_private_shared: true, exited: false, parked: false, mmap_waiting: false,
+            vm_writable_private_shared: true, exited: false, parked: false, mmap_waiting: false, file_io_waiting: false,
             rootfs: Rootfs::default(), signals: Signals::default(),
         });
     }
@@ -465,6 +467,30 @@ fn protect_with_quiescent_peers_and_no_views_detaches_without_query() {
         assert_eq!(production::with_private_protect(&runtime, 1, 4096, 4096, write), Ok(91));
         calls(&[Call::Detach, Call::Write]);
     }
+}
+
+#[test]
+fn queued_io_copyout_never_resumes_the_parked_caller_or_another_pending_reader() {
+    // A notification can complete a COW read when there is no current fault.
+    // Only the completion handler may set the result registers and resume.
+    let mut runtime = barrier_fixture(3);
+    runtime.current_fault_pid = 0;
+    runtime.managed[0].file_io_waiting = true;
+    runtime.managed[1].file_io_waiting = true;
+    assert_eq!(production::with_vm_quiescence(&runtime, 1, write), Ok(91));
+    calls(&[Call::Suspend(103), Call::Write, Call::Resume(103)]);
+}
+
+#[test]
+fn a_peer_mapping_change_leaves_pending_file_io_parked_until_completion() {
+    let mut runtime = barrier_fixture(2);
+    runtime.managed[1].file_io_waiting = true;
+    assert_eq!(production::with_vm_quiescence(&runtime, 1, write), Ok(91));
+    calls(&[Call::Write]);
+    BACKEND.with_borrow_mut(|backend| backend.calls.clear());
+    runtime.managed[1].file_io_waiting = false;
+    assert_eq!(production::with_vm_quiescence(&runtime, 1, write), Ok(91));
+    calls(&[Call::Suspend(102), Call::Write, Call::Resume(102)]);
 }
 
 #[test]
@@ -1005,7 +1031,7 @@ fn readonly_aliases_cannot_require_detachment_of_a_logically_writable_fault() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn parked_stopped_foreign_or_unaccepted_mapper_peers_keep_one_detach_request() {
-    for state in 0..6 {
+    for state in 0..7 {
         let mut r = setup();
         r.managed.truncate(2);
         match state {
@@ -1014,6 +1040,7 @@ fn parked_stopped_foreign_or_unaccepted_mapper_peers_keep_one_detach_request() {
             2 => r.managed[1].vm_group = 2,
             3 => r.managed[1].mmap_waiting = true,
             4 => r.managed[1].rootfs.prepared = true,
+            5 => r.managed[1].file_io_waiting = true,
             _ => r.managed[1].exited = true,
         }
         assert!(private_repaired(&r, 1, 0x12345, 7));

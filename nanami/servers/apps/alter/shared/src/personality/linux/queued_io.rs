@@ -738,10 +738,6 @@ impl Job {
     }
 
     fn finish(self, runtime: &mut Runtime, result: Result<Word, i32>) {
-        runtime
-            .managed_process_mut(self.pid)
-            .unwrap()
-            .file_io_waiting = false;
         let value = result_to_linux_return(result);
         record_syscall_result(runtime, self.pid, self.context.number, value);
         trace_syscall_action(
@@ -762,7 +758,11 @@ impl Job {
             crate::state::OsPersonality::Linux,
         );
         use super::signals_runtime::{deliver, Delivery};
-        match deliver(runtime, self.pid, &mut registers, None) {
+        // The signal frame itself may need a private write. Keep this task
+        // parked across its VM barrier, just like an interrupted submission.
+        let delivery = deliver(runtime, self.pid, &mut registers, None);
+        runtime.managed_process_mut(self.pid).unwrap().file_io_waiting = false;
+        match delivery {
             Delivery::Handler | Delivery::Unchanged => self.resume_registers(&registers),
             Delivery::Stopped => {
                 if let Some(task) = runtime.managed_process_mut(self.pid) {

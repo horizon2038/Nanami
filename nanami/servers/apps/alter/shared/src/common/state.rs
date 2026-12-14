@@ -380,7 +380,7 @@ pub struct ManagedProcess {
     pub sleep_waiting: bool,
     /// Accepted private mmap; saved registers and pinned FD live in its job.
     pub mmap_waiting: bool,
-    #[cfg(target_os = "none")]
+    /// Only the queued I/O controller may complete and resume this task.
     pub file_io_waiting: bool,
     pub sleep_deadline: Word,
     pub sleep_context: LinuxSyscallContext,
@@ -462,7 +462,6 @@ impl ManagedProcess {
         device_read_context: LinuxSyscallContext::EMPTY,
         sleep_waiting: false,
         mmap_waiting: false,
-        #[cfg(target_os = "none")]
         file_io_waiting: false,
         sleep_deadline: 0,
         sleep_context: LinuxSyscallContext::EMPTY,

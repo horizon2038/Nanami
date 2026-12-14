@@ -3,6 +3,9 @@
 #define main desktop_observer_main
 #include "desktop-window-observer.c"
 #undef main
+#ifdef NANAMI_LATENCY_SCOPE
+#include "latency-scope.h"
+#endif
 
 extern int printf(const char *, ...);
 extern int fork(void);
@@ -314,6 +317,9 @@ int main(int argc, char **argv) {
     // Subscribe before launching, and reject an already-running visible Surf.
     if (find_surf(display, observer_root, 5) != 0) { return 6; }
     XSync(display, 0);
+#ifdef NANAMI_LATENCY_SCOPE
+    if (latency && !latency_scope_start()) { return 7; }
+#endif
     unsigned long begin = stamp();
     int child = fork();
     if (child < 0) { return 5; }
@@ -402,6 +408,13 @@ int main(int argc, char **argv) {
         begin = stamp(); passed = click(display, 320, 165); sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Navigation", 0x6d46a5, "navigation", begin); }
     }
+#ifdef NANAMI_LATENCY_SCOPE
+    if (latency) {
+        unsigned long epoch = latency_scope_stop();
+        printf("SURF-SCOPE epoch=%lu\n", epoch);
+        if (!epoch) { passed = 0; }
+    }
+#endif
     /* The owned VM controller captures the still-live browser on failure too,
      * then terminates/reaps its QEMU. No child is left on the host system. */
     XCloseDisplay(display);

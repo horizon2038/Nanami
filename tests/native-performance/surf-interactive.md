@@ -114,3 +114,12 @@ external DNS and site latency out of the measurement. Check both HTTP requests,
 The stages are observed sequentially. Paint times include observation overhead
 and are upper bounds on X11 readiness. Test with a 24-bit TrueColor X display
 at scale 1. Repeat boots on fresh snapshots to measure launch variation.
+
+For a separate diagnostic boot, build Alter/Linux with `--features syscall-scope`
+and compile both observers with `-DNANAMI_LATENCY_SCOPE`. The Fastfetch
+observer scopes the first warm tty run (trial 1). Surf's `--latency` mode
+scopes launch through the second page. Each launcher checks the completed
+timing packet and prints its epoch as `FF-SCOPE` or `SURF-SCOPE`. Match that
+epoch to the serial `alter.scope-caller` rows. Filter by image and PID for
+application counts. The scope also includes the observer, Xorg and other
+clients. Keep the whole diagnostic boot out of elapsed-time comparisons.

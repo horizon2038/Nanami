@@ -9,6 +9,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef NANAMI_LATENCY_SCOPE
+#include "latency-scope.h"
+#endif
 
 static long long now_ns(void) {
     struct timespec ts;
@@ -26,6 +29,9 @@ static int launch(int log_fd, int trial, const char *output, int diagnostic) {
         fd = create(output);
         if (fd < 0) return 1;
     }
+#ifdef NANAMI_LATENCY_SCOPE
+    if (trial == 1 && !latency_scope_start()) return 1;
+#endif
     long long begin = now_ns();
     if (begin < 0) return 1;
     pid_t child = fork();
@@ -45,6 +51,12 @@ static int launch(int log_fd, int trial, const char *output, int diagnostic) {
         result = waitpid(child, &status, 0);
     } while (result < 0 && errno == EINTR);
     long long end = now_ns();
+#ifdef NANAMI_LATENCY_SCOPE
+    if (trial == 1) {
+        unsigned long epoch = latency_scope_stop();
+        if (!epoch || dprintf(log_fd, "FF-SCOPE epoch=%lu\n", epoch) < 0) return 1;
+    }
+#endif
     if (result != child || end < begin) return 1;
     if (dprintf(log_fd, "trial=%d target=%s elapsed_ns=%lld status=%d\n",
                 trial, output ? output : "tty", end - begin, status) < 0) return 1;

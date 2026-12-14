@@ -513,6 +513,8 @@ struct Runtime {
     unix_collections: usize,
 }
 impl Runtime {
+    fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
+
     fn create_memfd_pages(&self, pages: &mut [Word]) -> Result<bool, RequestError> {
         let (availability, batches) = &mut *self.memfd_batch.borrow_mut();
         batches.push(pages.len());

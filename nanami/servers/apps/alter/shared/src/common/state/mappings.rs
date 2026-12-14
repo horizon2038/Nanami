@@ -85,11 +85,18 @@ impl Runtime {
         let Some(mut new_end) = base.checked_add(size) else {
             return false;
         };
+        let old_layout = process.mappings.layout_generation();
+        let edit_end = new_end;
         if process.mappings.indexed_merge_needed(base, new_end, prot, anonymous) == Some(false) {
             // No original same-kind range can start a merge, so retain would
             // remove nothing and cannot expand this extent. Preserve push's
             // ordinary capacity, index and generation publication behavior.
-            return process.mappings.push(ProcessMapping { base, size, prot, anonymous });
+            if !process.mappings.push(ProcessMapping { base, size, prot, anonymous }) {
+                return false;
+            }
+            let new_layout = process.mappings.layout_generation();
+            self.file_io_mapping_changed(old_layout, new_layout, base, edit_end);
+            return true;
         }
         if process.mappings.len() == process.mappings.capacity() {
             let merges = process.mappings.iter().any(|mapping| {
@@ -119,12 +126,18 @@ impl Runtime {
             true
         });
         if invalid { return false; }
-        process.mappings.push(ProcessMapping {
+        if !process.mappings.push(ProcessMapping {
             base: new_base,
             size: new_end - new_base,
             prot,
             anonymous,
-        })
+        }) {
+            return false;
+        }
+        // Coalescing an adjacent VMA does not replace its backing.
+        let new_layout = process.mappings.layout_generation();
+        self.file_io_mapping_changed(old_layout, new_layout, base, edit_end);
+        true
     }
 
     pub fn remove_mapping(&mut self, pid: Word, base: Word, size: Word) -> bool {
@@ -148,6 +161,7 @@ impl Runtime {
             return false;
         };
 
+        let old_layout = process.mappings.layout_generation();
         let mut cursor = base;
         while cursor < end {
             let Some((i, mapping, mapping_end)) = first_covering_mapping(&process.mappings, cursor) else {
@@ -156,7 +170,7 @@ impl Runtime {
             if cursor == base && mapping.base == base && mapping_end < end
                 && remove_whole_entries(process, base, end)
             {
-                return true;
+                break;
             }
             let chunk_end = ::core::cmp::min(mapping_end, end);
             if !remove_mapping_fragment(process, i, cursor, chunk_end) {
@@ -164,6 +178,8 @@ impl Runtime {
             }
             cursor = chunk_end;
         }
+        let new_layout = process.mappings.layout_generation();
+        self.file_io_mapping_changed(old_layout, new_layout, base, end);
         true
     }
 

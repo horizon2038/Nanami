@@ -164,16 +164,40 @@ impl Signals {
         self.pending
     }
 }
-struct Maps(Word);
-impl Maps {
-    fn layout_generation(&self) -> Word {
-        self.0
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessMapping {
+    base: Word,
+    size: Word,
+    prot: Word,
+    anonymous: bool,
+}
+impl ProcessMapping {
+    const EMPTY: Self = Self {
+        base: 0,
+        size: 0,
+        prot: 0,
+        anonymous: false,
+    };
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
+mod mapping_table;
+use mapping_table::MappingTable;
+type ManagedProcess = Task;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/mappings.rs"]
+mod mappings;
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if !self.tasks[0].mappings.same_storage(self.tasks[1].mappings) {
+            self.tasks[1].mappings.release();
+        }
+        self.tasks[0].mappings.release();
     }
 }
 struct Task {
     pcb: Word,
     vm_group: Word,
-    mappings: Maps,
+    mappings: MappingTable,
     exited: bool,
     file_io_waiting: bool,
     signals: Signals,
@@ -251,11 +275,14 @@ fn read_linux_iovecs(
     _: &Runtime,
     _: Word,
     _: Word,
-    _: Word,
-    _: &mut [Word],
-    _: &mut [Word],
+    count: Word,
+    bases: &mut [Word],
+    lengths: &mut [Word],
 ) -> Result<(), i32> {
-    unreachable!()
+    assert_eq!(count, 2);
+    bases[..2].copy_from_slice(&[ADDRESS, ADDRESS + 8192]);
+    lengths[..2].copy_from_slice(&[4, 4]);
+    Ok(())
 }
 mod descriptors {
     use super::*;
@@ -362,13 +389,13 @@ fn setup() -> (Runtime, Rc<Provider>) {
             data: [0x55; 4096],
         },
     });
-    let r = Runtime {
+    let mut r = Runtime {
         queued_file_io: queued_io::attached(&p),
         _windows: p.clone(),
         tasks: [101, 102].map(|pcb| Task {
             pcb,
             vm_group: pcb + 10,
-            mappings: Maps(1),
+            mappings: MappingTable::EMPTY,
             exited: false,
             file_io_waiting: false,
             signals: Signals::default(),
@@ -384,6 +411,8 @@ fn setup() -> (Runtime, Rc<Provider>) {
         monotonic_tick_hz: 1000,
         timer_port: 1,
     };
+    assert!(r.add_anonymous_mapping(1, ADDRESS, 4096, 3));
+    assert!(r.add_anonymous_mapping(2, ADDRESS, 4096, 3));
     (r, p)
 }
 
@@ -445,12 +474,105 @@ fn declined_cache_lookup_retries_only_the_pinned_description() {
     });
 }
 
+fn share_vm(r: &mut Runtime) {
+    r.tasks[1].mappings.release();
+    r.tasks[1].mappings = r.tasks[0].mappings;
+    r.tasks[1].vm_group = r.tasks[0].vm_group;
+}
+
+#[test]
+fn peer_edits_outside_the_buffer_preserve_both_cached_and_queued_copyout() {
+    for syscall in [SYS_PREAD64, SYS_READ] {
+        let (mut r, p) = setup();
+        share_vm(&mut r);
+        r.park(1, syscall, 8);
+        let old = r.tasks[0].mappings.layout_generation();
+        // Includes adjacent merges, permission splits, removals and COW.
+        for _ in 0..64 {
+            assert!(r.add_anonymous_mapping(2, ADDRESS + 4096, 4096, 3));
+            assert!(r.protect_mapping(2, ADDRESS + 4096, 4096, 1));
+            assert!(r.remove_mapping(2, ADDRESS + 4096, 4096));
+        }
+        r.tasks[1].mappings.invalidate_views();
+        assert_ne!(old, r.tasks[0].mappings.layout_generation());
+        if syscall == SYS_PREAD64 {
+            p.cached(1, OS_RESPONSE_OK, 8);
+        } else {
+            p.posix(1, OS_RESPONSE_OK, 8);
+        }
+        queued_io::drive(&mut r);
+        assert_eq!(r.results, [(1, 8)]);
+        EFFECTS.with_borrow(|e| assert_eq!(e.writes.len(), 1));
+    }
+}
+
+#[test]
+fn later_unrelated_changes_cannot_revalidate_a_revoked_buffer() {
+    for reset in [false, true] {
+        let (mut r, p) = setup();
+        share_vm(&mut r);
+        r.park(1, SYS_READ, 8);
+        if reset {
+            r.tasks[1].mappings.clear();
+            assert!(r.add_anonymous_mapping(2, ADDRESS, 4096, 3));
+        } else {
+            assert!(r.protect_mapping(2, ADDRESS, 4096, 1));
+            assert!(r.protect_mapping(2, ADDRESS, 4096, 3));
+        }
+        assert!(r.add_mapping(2, ADDRESS + 8192, 4096, 1));
+        p.posix(1, OS_RESPONSE_OK, 8);
+        queued_io::drive(&mut r);
+        assert_eq!(r.results, [(1, -(EFAULT as isize))]);
+        assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 0);
+        EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
+    }
+}
+
+#[test]
+fn disjoint_edits_advance_queued_waiters_as_well_as_the_active_read() {
+    let (mut r, p) = setup();
+    r.park(1, SYS_READ, 8);
+    r.park(2, SYS_READ, 8);
+    assert!(r.add_mapping(2, ADDRESS + 8192, 4096, 1));
+    assert!(r.remove_mapping(1, ADDRESS, 4096));
+    p.posix(1, OS_RESPONSE_OK, 8);
+    queued_io::drive(&mut r);
+    p.posix(2, OS_RESPONSE_OK, 8);
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, -(EFAULT as isize)), (2, 8)]);
+    EFFECTS.with_borrow(|e| assert_eq!(e.writes, [(2, ADDRESS, vec![0x77; 8])]));
+}
+
+#[test]
+fn readv_checks_each_destination_and_not_the_hole_between_them() {
+    for overlap in [false, true] {
+        let (mut r, p) = setup();
+        share_vm(&mut r);
+        assert!(r.add_anonymous_mapping(1, ADDRESS + 4096, 8192, 3));
+        r.park(1, SYS_READV, 2);
+        let base = if overlap { ADDRESS + 8192 } else { ADDRESS + 4096 };
+        assert!(r.remove_mapping(2, base, 4096));
+        p.posix(1, OS_RESPONSE_OK, 8);
+        queued_io::drive(&mut r);
+        if overlap {
+            assert_eq!(r.results, [(1, -(EFAULT as isize))]);
+            EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
+        } else {
+            assert_eq!(r.results, [(1, 8)]);
+            EFFECTS.with_borrow(|e| assert_eq!(e.writes, [
+                (1, ADDRESS, vec![0x77; 4]), (1, ADDRESS + 8192, vec![0x77; 4]),
+            ]));
+        }
+    }
+}
+
 #[test]
 fn replaced_mapping_is_never_a_target_for_a_delayed_read() {
     for syscall in [SYS_PREAD64, SYS_READ] {
         let (mut r, p) = setup();
         r.park(1, syscall, 8);
-        r.tasks[0].mappings.0 += 1;
+        assert!(r.remove_mapping(1, ADDRESS, 4096));
+        assert!(r.add_anonymous_mapping(1, ADDRESS, 4096, 3));
         if syscall == SYS_PREAD64 {
             p.cached(1, OS_RESPONSE_OK, 8);
         } else {

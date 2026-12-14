@@ -628,6 +628,9 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(not(target_os = "none"))]
+    fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
+
     pub(crate) fn create_memfd_pages(&self, pages: &mut [Word]) -> Result<bool, nanami_runtime::RequestError> {
         self.memfd_page_factory.borrow_mut().create(pages)
     }

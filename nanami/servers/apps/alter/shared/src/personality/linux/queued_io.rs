@@ -62,6 +62,25 @@ struct Job {
     close: bool,
 }
 
+impl Runtime {
+    // Each layout generation is globally unique. Only a complete chain of
+    // disjoint edits may move a parked request to a later generation. An
+    // overlapping edit, exec, reset or incomplete edit breaks that chain,
+    // even if an identical VMA is subsequently recreated at the same VA.
+    pub(crate) fn file_io_mapping_changed(&mut self, old: Word, new: Word, base: Word, end: Word) {
+        if (!cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1"))
+            || old == 0 || new == 0 || base >= end
+        {
+            return;
+        }
+        for job in &mut self.queued_file_io.jobs {
+            if job.layout_generation == old && !job.metadata() && !job.overlaps(base, end) {
+                job.layout_generation = new;
+            }
+        }
+    }
+}
+
 impl Controller {
     pub const fn new() -> Self {
         Self {
@@ -194,7 +213,7 @@ pub(super) fn start(
         return None;
     }
     let vectored = matches!(context.number, SYS_READV | SYS_WRITEV);
-    if vectored && option_env!("NANAMI_POSIX_QUEUED_VECTORS") != Some("1") {
+    if vectored && !cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_VECTORS") != Some("1") {
         return None;
     }
     let operation = match context.number {
@@ -682,6 +701,17 @@ impl Job {
         runtime.managed_process(self.pid).is_some_and(|task| {
             !task.exited && task.pcb == self.pcb && task.vm_group == self.vm && task.file_io_waiting
         })
+    }
+
+    fn overlaps(&self, base: Word, end: Word) -> bool {
+        let touches = |address: Word, bytes: Word| {
+            address.checked_add(bytes).is_none_or(|limit| address < end && base < limit)
+        };
+        if self.iovecs.is_empty() {
+            touches(self.context.args[1], self.length)
+        } else {
+            self.iovecs.iter().any(|&(address, bytes)| touches(address, bytes))
+        }
     }
 
     fn check_mapping(&self, runtime: &Runtime) -> Result<(), i32> {

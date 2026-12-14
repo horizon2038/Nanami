@@ -541,6 +541,8 @@ struct Runtime {
     read_window: read_window::ReadWindow,
 }
 impl Runtime {
+    fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
+
     fn new() -> Self {
         Self {
             process: ManagedProcess {

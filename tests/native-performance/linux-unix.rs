@@ -597,6 +597,7 @@ fn socket_lookup_keeps_mark_sweep_and_accept_rights_roots_consistent() {
     let held = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: ids[125], ..LinuxFile::EMPTY };
     sockets.get_mut(ids[0]).unwrap().pending.push_back(ids[127]);
     sockets.get_mut(ids[127]).unwrap().packets.push_back(Packet {
+        sender: Default::default(),
         data: vec![1], offset: 0, rights: vec![held], source: Address::UNNAMED,
     });
     sockets.get_mut(ids[127]).unwrap().queued_rights = 1;
@@ -629,6 +630,7 @@ fn empty_rights_queues_skip_payload_walks_and_keep_live_rights_visible() {
     for id in &ids {
         let socket = sockets.get_mut(*id).unwrap();
         for _ in 0..64 { socket.packets.push_back(Packet {
+            sender: Default::default(),
             data: vec![1], offset: 0, rights: Vec::new(), source: Address::UNNAMED,
         }); }
         socket.queued_bytes = 64;
@@ -645,7 +647,7 @@ fn empty_rights_queues_skip_payload_walks_and_keep_live_rights_visible() {
     println!("ordinary packet visits references/flags/trace: {:?}", [references, flags, trace]);
     assert_eq!([references, flags, trace], [0, 0, 0]);
     let first = sockets.get_mut(ids[0]).unwrap();
-    first.packets.push_back(Packet { data: vec![2], offset: 0, rights: vec![file], source: Address::UNNAMED });
+    first.packets.push_back(Packet { sender: Default::default(), data: vec![2], offset: 0, rights: vec![file], source: Address::UNNAMED });
     first.queued_bytes += 1; first.queued_rights = 1;
     assert!(sockets.references(file));
     sockets.update_flags(file, 0x80, 0x80);
@@ -669,6 +671,7 @@ fn mark_worklist_traces_a_full_reverse_chain_without_allocating_and_accepts_all_
             sockets.get_mut(ids[i]).unwrap().pending.push_back(ids[i-1]);
         } else {
             sockets.get_mut(ids[i]).unwrap().packets.push_back(Packet {
+                sender: Default::default(),
                 data: vec![], offset: 0, source: Address::UNNAMED,
                 rights: vec![LinuxFile { kind: LinuxFileKind::SocketUnix, resource: ids[i-1], ..LinuxFile::EMPTY }],
             });
@@ -723,7 +726,7 @@ fn mark_worklist_matches_independent_reachability_after_slot_and_id_churn() {
             rights.push(LinuxFile { kind: LinuxFileKind::SocketUnix, resource: Word::MAX, ..LinuxFile::EMPTY });
             sockets.get_mut(ids[i]).unwrap().peer = Some(ids[(i+1)%ids.len()]);
             sockets.get_mut(ids[i]).unwrap().queued_rights = rights.len();
-            sockets.get_mut(ids[i]).unwrap().packets.push_back(Packet { data: vec![], offset: 0, rights, source: Address::UNNAMED });
+            sockets.get_mut(ids[i]).unwrap().packets.push_back(Packet { sender: Default::default(), data: vec![], offset: 0, rights, source: Address::UNNAMED });
         }
         let roots = [round, (round+53)%ids.len()];
         let mut reachable = vec![false; ids.len()];
@@ -752,7 +755,7 @@ fn mark_worklist_ignores_weak_peers_non_socket_rights_and_unrooted_cycles() {
     let mut sockets = Sockets::new();
     let ids: Vec<_> = (0..6).map(|_| sockets.create(Kind::Stream, Credentials::default(), false).unwrap()).collect();
     sockets.get_mut(ids[0]).unwrap().peer = Some(ids[1]);
-    sockets.get_mut(ids[0]).unwrap().packets.push_back(Packet { data: vec![], offset: 0, source: Address::UNNAMED,
+    sockets.get_mut(ids[0]).unwrap().packets.push_back(Packet { sender: Default::default(), data: vec![], offset: 0, source: Address::UNNAMED,
         rights: vec![LinuxFile { kind: LinuxFileKind::Posix, resource: ids[2], ..LinuxFile::EMPTY }] });
     sockets.get_mut(ids[0]).unwrap().queued_rights = 1;
     sockets.get_mut(ids[3]).unwrap().pending.push_back(ids[4]);
@@ -1212,6 +1215,7 @@ fn stream_receive_wakes_writers_at_either_byte_limit_and_packet_limit() {
     let socket = r.unix_sockets.get_mut(receiver).unwrap();
     for _ in 0..unix_sockets::QUEUE_MESSAGES {
         socket.packets.push_back(unix_sockets::Packet {
+            sender: Default::default(),
             data: vec![1], offset: 0, rights: Vec::new(), source: unix_sockets::Address::UNNAMED,
         });
     }
@@ -2134,7 +2138,7 @@ fn bounded_coalesced_recvmsg_reuses_owned_scratch_without_payload_allocation() {
             let second = first.data.split_off(split);
             let source = first.source;
             queue.packets.push_back(first);
-            queue.packets.push_back(unix_sockets::Packet { data: second, offset: 0, rights: Vec::new(), source });
+            queue.packets.push_back(unix_sockets::Packet { sender: Default::default(), data: second, offset: 0, rights: Vec::new(), source });
         }
         let mut prefix = [255u8];
         assert_eq!(call(&mut r, 10, SYS_READ,
@@ -2169,7 +2173,7 @@ fn scratch_gather_preserves_large_payload_fault_prefix_peek_and_queue_commit() {
         let second = first.data.split_off(2048);
         let source = first.source;
         queue.packets.push_back(first);
-        queue.packets.push_back(unix_sockets::Packet { data: second, offset: 0, rights: Vec::new(), source });
+        queue.packets.push_back(unix_sockets::Packet { sender: Default::default(), data: second, offset: 0, rights: Vec::new(), source });
         let mut bytes = vec![0; 4096];
         let mut control = [0; 24];
         let mut iov = [Iov { pointer: bytes.as_mut_ptr() as Word, len: bytes.len() }];
@@ -3131,5 +3135,69 @@ fn malformed_or_unsupported_control_headers_never_enqueue_data() {
             receive(&mut r, b, &mut [0]),
             EmulationAction::Return(-(EAGAIN as isize))
         );
+    }
+}
+
+fn enable_passcred(r: &mut Runtime, receiver: i32) {
+    let on = 1u32;
+    assert_eq!(call(r, 10, SYS_SETSOCKOPT, [
+        receiver as Word, 1, 16, &on as *const _ as Word, 4, 0,
+    ]), EmulationAction::Return(0));
+}
+
+#[test]
+fn stream_passcred_stops_at_a_change_of_sender_and_preserves_peek() {
+    let mut r = Runtime::new();
+    let [a,b] = pair(&mut r, 1);
+    enable_passcred(&mut r, b);
+    let file = r.linux_file(10, a as Word).unwrap();
+    let other = r.allocate_linux_file(20, file, 0).unwrap();
+    assert_eq!(send(&mut r, a, b"ab"), EmulationAction::Return(2));
+    assert_eq!(call(&mut r, 20, SYS_WRITE, [other, b"cd".as_ptr() as Word, 2, 0, 0, 0]),
+        EmulationAction::Return(2));
+    for (flags, expected, pid) in [(MSG_PEEK, b"ab", 10u32), (0, b"ab", 10), (0, b"cd", 20)] {
+        let mut out = [0u8; 4];
+        let mut control = [0u8; 32];
+        let mut iov = [Iov { pointer: out.as_mut_ptr() as Word, len: out.len() }];
+        let mut msg = header(&mut iov, &mut control);
+        assert_eq!(call(&mut r, 10, SYS_RECVMSG,
+            [b as Word, &mut msg as *mut _ as Word, flags, 0, 0, 0]), EmulationAction::Return(2));
+        assert_eq!(&out[..2], expected);
+        assert_eq!(msg.control_len, 32);
+        assert_eq!(msg.flags, 0);
+        assert_eq!(&control[16..20], &pid.to_ne_bytes());
+    }
+}
+
+#[test]
+fn passcred_budgets_aligned_control_space_before_installing_rights() {
+    for size in [0, 15, 16, 19, 27, 28, 31, 32, 51, 52, 56] {
+        let mut r = Runtime::new();
+        let [a, b] = pair(&mut r, 5);
+        enable_passcred(&mut r, b);
+        let [other, _] = pair(&mut r, 1);
+        assert_eq!(send_rights(&mut r, a, &[other], b"z"), EmulationAction::Return(1));
+        let mut out = [0u8; 1];
+        let mut control = [0xffu8; 60];
+        let mut iov = [Iov { pointer: out.as_mut_ptr() as Word, len: out.len() }];
+        let mut msg = header(&mut iov, &mut control[..size]);
+        assert_eq!(call(&mut r, 10, SYS_RECVMSG,
+            [b as Word, &mut msg as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+            EmulationAction::Return(1));
+        assert_eq!(out, *b"z");
+        assert_eq!(msg.flags & 8 != 0, size < 52);
+        assert_eq!(msg.control_len, if size < 16 { 0 } else if size < 52 { size.min(32) } else { size });
+        assert!(control[size..].iter().all(|&byte| byte == 0xff));
+        if size >= 16 {
+            assert_eq!(&control[..8], &(size.min(28) as u64).to_ne_bytes());
+            assert_eq!(&control[12..16], &2u32.to_ne_bytes());
+        }
+        if size >= 52 {
+            assert_eq!(&control[44..48], &1u32.to_ne_bytes());
+            let fd = u32::from_ne_bytes(control[48..52].try_into().unwrap()) as Word;
+            let got = r.linux_file(10, fd).unwrap();
+            assert_eq!(got.resource, r.linux_file(10, other as Word).unwrap().resource);
+            assert_ne!(got.flags & LINUX_FD_CLOEXEC, 0);
+        }
     }
 }

@@ -57,6 +57,8 @@ pub enum Name {
 }
 
 pub struct Packet {
+    // Capture at send time. The sending task may exit before recvmsg.
+    pub sender: Credentials,
     pub data: Vec<u8>,
     pub offset: usize,
     pub rights: Vec<LinuxFile>,
@@ -73,6 +75,7 @@ pub struct Socket {
     pub peer_address: Address,
     pub credentials: Credentials,
     pub peer_credentials: Option<Credentials>,
+    pub passcred: bool,
     pub nonblocking: bool,
     pub listening: bool,
     pub backlog: usize,
@@ -101,6 +104,7 @@ impl Socket {
             peer_address: Address::UNNAMED,
             credentials,
             peer_credentials: None,
+            passcred: false,
             nonblocking,
             listening: false,
             backlog: 1,

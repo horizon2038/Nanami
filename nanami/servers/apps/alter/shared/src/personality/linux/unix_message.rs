@@ -3,7 +3,7 @@ use super::unix::*;
 use super::*;
 use crate::state::readiness::{READY_UNIX_READ, READY_UNIX_WRITE};
 use crate::state::unix_sockets::{
-    Address, Kind, Packet, Socket, QUEUE_BYTES, QUEUE_MESSAGES, RIGHTS_LIMIT,
+    Address, Credentials, Kind, Packet, Socket, QUEUE_BYTES, QUEUE_MESSAGES, RIGHTS_LIMIT,
 };
 use alloc::vec::Vec;
 
@@ -127,13 +127,13 @@ fn copy_in_append(
 // A stream has no record boundaries without ancillary data. Reuse the last
 // packet's owned storage, restoring it on every failure before returning.
 fn append_stream(
-    runtime: &mut Runtime, pid: Word, destination: Word, source: Address,
+    runtime: &mut Runtime, pid: Word, destination: Word, source: Address, sender: Credentials,
     message: &Message, count: usize,
 ) -> Option<Result<Word, i32>> {
     let (mut data, offset) = {
         let target = runtime.unix_sockets.get_mut(destination)?;
         let tail = target.packets.back_mut()?;
-        if !tail.rights.is_empty() || tail.source != source {
+        if !tail.rights.is_empty() || tail.source != source || tail.sender != sender {
             return None;
         }
         (core::mem::take(&mut tail.data), tail.offset)
@@ -323,7 +323,7 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
             return Err(EOPNOTSUPP);
         }
         if kind == 2 {
-            // SCM_CREDENTIALS; no receiver has SO_PASSCRED enabled.
+            // SCM_CREDENTIALS must match the current sender, even if the peer ignores it.
             if len != 28 {
                 return Err(EINVAL);
             }
@@ -447,10 +447,11 @@ fn send(
         return Err(EAGAIN);
     }
     let count = total.min(available);
+    let sender = credentials(runtime.thread_group(pid));
     if option_env!("NANAMI_UNIX_STREAM_APPEND") != Some("0")
         && kind == Kind::Stream && files.is_empty()
     {
-        if let Some(result) = append_stream(runtime, pid, destination, source, message, count) {
+        if let Some(result) = append_stream(runtime, pid, destination, source, sender, message, count) {
             if result.is_ok() && notify_edge(runtime, destination, LINUX_POLLIN) {
                 runtime.unix_wake_targets.note_read(destination);
                 runtime.readiness_changes |= READY_UNIX_READ;
@@ -518,6 +519,7 @@ fn send(
     target.queued_bytes += count;
     target.queued_rights += held.len();
     target.packets.push_back(Packet {
+        sender,
         data,
         offset: 0,
         rights: held,
@@ -590,7 +592,10 @@ fn receive(
     let mut files = Vec::new();
     let mut source = Address::UNNAMED;
     let mut packet_length = 0;
+    let sender = this.passcred.then(|| this.packets.front().unwrap().sender);
     for packet in &this.packets {
+        // A single control record cannot describe two stream writers.
+        if sender.is_some_and(|id| id != packet.sender) { break; }
         let count = (packet.data.len() - packet.offset).min(capacity - queued);
         if queued == 0 {
             source = packet.source;
@@ -611,12 +616,16 @@ fn receive(
     } else {
         0
     };
-    let available = if message.header.is_some() && message.control != 0 && message.control_len >= 20
-    {
-        ((message.control_len - 16) / 4).min(RIGHTS_LIMIT)
-    } else {
-        0
-    };
+    // Linux delivers SCM_CREDENTIALS before SCM_RIGHTS. Budget for the
+    // aligned header and payload before installing any new descriptors.
+    let space = if message.header.is_some() && message.control != 0 {
+        message.control_len
+    } else { 0 };
+    let cred_space = if sender.is_some() {
+        if space < 28 { output_flags |= MSG_CTRUNC; }
+        if space >= 16 { space.min(32) } else { 0 }
+    } else { 0 };
+    let available = ((space - cred_space).saturating_sub(16) / 4).min(RIGHTS_LIMIT);
     let mut descriptors = Vec::new();
     descriptors
         .try_reserve(files.len().min(available))
@@ -680,6 +689,7 @@ fn receive(
         // behavior; larger/scattered/ancillary messages retain the old path.
         if let Some(header) = message.header {
             if message.name == 0
+                && cred_space == 0
                 && files.is_empty()
                 && message.vectors.parts().0.len() == 1
                 && queued != 0
@@ -764,17 +774,28 @@ fn receive(
                 write_target_memory(runtime, pid, message.name, source.len.min(message.name_len))
                     .map_err(|_| EFAULT)?;
             }
-            let mut control_len = 0;
-            if !descriptors.is_empty() {
-                let len = 16 + descriptors.len() * 4;
-                control_len = ((len + 7) & !7).min(message.control_len);
-                let mut control = [0u8; 16 + RIGHTS_LIMIT * 4];
-                control[..8].copy_from_slice(&(len as u64).to_ne_bytes());
-                control[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
-                control[12..16].copy_from_slice(&1u32.to_ne_bytes());
-                for (index, fd) in descriptors.iter().enumerate() {
-                    control[16 + index * 4..20 + index * 4]
-                        .copy_from_slice(&(*fd as u32).to_ne_bytes());
+            let mut control_len = cred_space;
+            if cred_space != 0 || !descriptors.is_empty() {
+                let mut control = [0u8; 32 + 16 + RIGHTS_LIMIT * 4];
+                if let Some(id) = sender {
+                    control[..8].copy_from_slice(&(cred_space.min(28) as u64).to_ne_bytes());
+                    control[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
+                    control[12..16].copy_from_slice(&2u32.to_ne_bytes());
+                    control[16..20].copy_from_slice(&id.pid.to_ne_bytes());
+                    control[20..24].copy_from_slice(&id.uid.to_ne_bytes());
+                    control[24..28].copy_from_slice(&id.gid.to_ne_bytes());
+                }
+                if !descriptors.is_empty() {
+                    let len = 16 + descriptors.len() * 4;
+                    control_len = (cred_space + ((len + 7) & !7)).min(space);
+                    let rights = &mut control[cred_space..];
+                    rights[..8].copy_from_slice(&(len as u64).to_ne_bytes());
+                    rights[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
+                    rights[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                    for (index, fd) in descriptors.iter().enumerate() {
+                        rights[16 + index * 4..20 + index * 4]
+                            .copy_from_slice(&(*fd as u32).to_ne_bytes());
+                    }
                 }
                 unsafe {
                     core::ptr::copy_nonoverlapping(

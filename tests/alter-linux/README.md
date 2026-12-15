@@ -1740,7 +1740,7 @@ Build the x86-64 fixtures from the repository root and run each binary in a
 disposable Alter/Linux guest with writable ext2 storage at `/tmp`.
 
 ```sh
-for test in record-locks metadata-abi proc-fd-link wide-fds shared-temporary; do
+for test in record-locks metadata-abi proc-fd-link wide-fds shared-temporary unix-passcred; do
   clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
     -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
     -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
@@ -1760,10 +1760,13 @@ Require `WIDE-FDS-PASS` from the fourth fixture. It checks select and pselect6
 across four words, poll beyond entry 64, forked aliases, exhaustion and reuse
 of high descriptors for a pipe. It also passes an mmap FD with nonzero
 upper register bits and verifies that close invalidates it.
-On the default ext2 build require `SHARED-TEMPORARY-PASS` from the last
-fixture. It uses two independent opens, unlink, a partial last page, fork,
+On the default ext2 build require `SHARED-TEMPORARY-PASS` from the
+temporary-file fixture. It uses two independent opens, unlink, a partial last page, fork,
 read/write, msync and final unmap. The fixture checks that named files,
 read-only descriptions and resizing a pinned file remain restricted.
+The last fixture sets and reads `SO_PASSCRED` on a seqpacket socket pair.
+It requires `UNIX-PASSCRED-PASS` after the parent receives the sending
+child's PID, UID and GID following exit and wait4.
 
 For the APT regression, use the Debian profile including its existing
 `99nanami` configuration and a signed repository. Verify that `apt update`

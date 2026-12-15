@@ -23,6 +23,7 @@ const SO_TYPE: Word = 3;
 const SO_ERROR: Word = 4;
 const SO_SNDBUF: Word = 7;
 const SO_RCVBUF: Word = 8;
+const SO_PASSCRED: Word = 16;
 const SO_PEERCRED: Word = 17;
 const SO_ACCEPTCONN: Word = 30;
 const SO_PROTOCOL: Word = 38;
@@ -314,6 +315,7 @@ fn connect(
         return Err(EAGAIN);
     }
     let peer_cred = target.credentials;
+    let passcred = target.passcred;
     let local_address = target.address;
     runtime
         .unix_sockets
@@ -326,7 +328,9 @@ fn connect(
         .unix_sockets
         .create(kind, peer_cred, false)
         .ok_or(ENOMEM)?;
-    runtime.unix_sockets.get_mut(child).unwrap().address = local_address;
+    let endpoint = runtime.unix_sockets.get_mut(child).unwrap();
+    endpoint.address = local_address;
+    endpoint.passcred = passcred;
     let owner = credentials(runtime.thread_group(pid));
     join(runtime, id, child, owner, peer_cred);
     runtime
@@ -531,6 +535,10 @@ fn option(
         match args[2] {
             SO_SNDBUF => socket.send_limit = size,
             SO_RCVBUF => socket.receive_limit = size,
+            SO_PASSCRED => {
+                socket.passcred = value != 0;
+                return Ok(0);
+            }
             SO_REUSEADDR => {} // This does not change UNIX name uniqueness.
             _ => return Err(ENOPROTOOPT),
         }
@@ -562,6 +570,7 @@ fn option(
             SO_ERROR => 0, // Connect completion is synchronous locally.
             SO_SNDBUF => socket.send_limit as u32,
             SO_RCVBUF => socket.receive_limit as u32,
+            SO_PASSCRED => u32::from(socket.passcred),
             SO_ACCEPTCONN => socket.listening as u32,
             SO_PROTOCOL => 0,
             SO_DOMAIN => AF_UNIX as u32,

@@ -266,9 +266,12 @@ descriptions and legacy Internet/netlink socket descriptions return
 `EOPNOTSUPP` rather than transferring a copy of mutable per-FD state.
 Outgoing `SCM_CREDENTIALS` is accepted only for the caller's actual thread-group
 PID and uid/gid-zero identity; forged credentials fail before enqueueing data.
-Receivers use `SO_PEERCRED`; no receiver has `SO_PASSCRED` enabled.
-`SO_PASSCRED`, `MSG_WAITALL`, and unsupported options/flags are rejected, not
-silently treated as successful operations.
+`SO_PASSCRED` enables per-message `SCM_CREDENTIALS` for local sockets. The
+sender is the task group that sent the data, even across fork and sender
+exit. A stream receive stops at a change of sender when this option is
+enabled. Credentials precede any `SCM_RIGHTS` records. Short control buffers
+report `MSG_CTRUNC`. This does not implement implicit abstract autobind.
+`MSG_WAITALL` and unsupported options/flags still return errors.
 
 This supplies the stream and FD-passing transport used by the
 [Wayland wire protocol](https://wayland.freedesktop.org/docs/book/Protocol.html).

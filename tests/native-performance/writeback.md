@@ -518,6 +518,21 @@ the dirty read checks below, the unchanged peer and the final on-disk
 contents. The peer read time is excluded from `delay` and included in
 `elapsed`. Use a separate diagnostic run to count actual device submissions.
 
+### Repeated reads with two clean slots
+
+Add `-DRANGE_REPEAT_PEER` to the independent read test. Each overwrite
+shrinks to 508 KiB, leaving two of the 256 cache slots available for
+the other file's two data blocks. Its indirect table also needs space.
+This case measures competition between the table and cached data even
+when a lookup can still complete in the original cache.
+
+Each `PEER-READ` interval covers 16 positioned reads of the same 8 KiB
+and all 16 byte comparisons. Keep the six intervals separate from
+the subsequent dirty read, range wait, fsync and final verification.
+Check device read counts alongside elapsed time. On the stopped disk,
+only the two 508 KiB intervals starting at 128 KiB and 1 MiB should
+have changed to `0x56`. Check the other file against its original bytes.
+
 ### Readback before explicit synchronization
 
 Add `-DRANGE_READ_DIRTY` to the `-DRANGE_LEAD` build. The probe replaces

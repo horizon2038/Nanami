@@ -11,7 +11,17 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { FIRST = 128 * 1024, LENGTH = 512 * 1024, ROUNDS = 6 };
+enum { FIRST = 128 * 1024, ROUNDS = 6 };
+#ifdef RANGE_REPEAT_PEER
+#ifndef RANGE_READ_PEER
+#error "RANGE_REPEAT_PEER needs RANGE_READ_PEER"
+#endif
+// Leave exactly two 4 KiB slots for the other file's data. Its indirect
+// table competes with that data when the reader restarts a lookup.
+enum { LENGTH = 508 * 1024, PEER_READS = 16 };
+#else
+enum { LENGTH = 512 * 1024 };
+#endif
 #if defined(RANGE_VERIFY_LAST) && !defined(RANGE_BURST)
 #error "RANGE_VERIFY_LAST requires RANGE_BURST"
 #endif
@@ -105,10 +115,13 @@ int main(void) {
 #ifdef RANGE_READ_DIRTY
         uint64_t read_start = written;
 #ifdef RANGE_READ_PEER
-        // The two overwrites span the entire regular cache budget.
-        // The other file needs both its own indirect table and its data.
-        if (pread(peer, actual, sizeof(peer_bytes), FIRST) != sizeof(peer_bytes) ||
-            memcmp(actual, peer_bytes, sizeof(peer_bytes))) return 12;
+#ifdef RANGE_REPEAT_PEER
+        for (unsigned j = 0; j < PEER_READS; ++j)
+#endif
+        {
+            if (pread(peer, actual, sizeof(peer_bytes), FIRST) != sizeof(peer_bytes) ||
+                memcmp(actual, peer_bytes, sizeof(peer_bytes))) return 12;
+        }
         read_start = tick();
         peer_read[i] = read_start - written;
 #endif

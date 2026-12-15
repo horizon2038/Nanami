@@ -28,7 +28,14 @@ pub(super) fn sys_dup(runtime: &mut Runtime, pid: Word, old_fd: Word) -> Result<
     let file = runtime.linux_file(pid, old_fd).ok_or(EBADF)?;
     let mut new_file = duplicate_linux_file(runtime, file)?;
     new_file.flags &= !LINUX_FD_CLOEXEC;
-    runtime.allocate_linux_file(pid, new_file, 0).ok_or(EMFILE)
+    install_duplicate(runtime, pid, new_file, 0)
+}
+
+fn install_duplicate(runtime: &mut Runtime, pid: Word, file: LinuxFile, minimum: Word) -> Result<Word, i32> {
+    runtime.allocate_linux_file(pid, file, minimum).ok_or_else(|| {
+        release_file_description(runtime, file);
+        EMFILE
+    })
 }
 
 pub(super) fn sys_dup2(
@@ -60,7 +67,7 @@ pub(super) fn sys_dup2(
         Ok(new_fd)
     } else {
         if new_file.has_posix_backend() {
-            let _ = posix::posix_close(runtime.posix_port, new_file.posix_fd);
+            let _ = close_posix_reference(runtime, new_file.posix_fd);
         }
         Err(EBADF)
     }
@@ -197,9 +204,6 @@ pub(super) fn sys_fcntl(
     command: Word,
     argument: Word,
 ) -> Result<Word, i32> {
-    const F_OFD_GETLK: Word = 36;
-    const F_OFD_SETLK: Word = 37;
-    const F_OFD_SETLKW: Word = 38;
     const F_ADD_SEALS: Word = 1033;
     const F_GET_SEALS: Word = 1034;
     if command == F_ADD_SEALS || command == F_GET_SEALS {
@@ -226,9 +230,7 @@ pub(super) fn sys_fcntl(
             } else {
                 new_file.flags & !LINUX_FD_CLOEXEC
             };
-            runtime
-                .allocate_linux_file(pid, new_file, argument)
-                .ok_or(EMFILE)
+            install_duplicate(runtime, pid, new_file, argument)
         }
         LINUX_F_GETFD => runtime
             .linux_file(pid, fd)
@@ -356,14 +358,9 @@ pub(super) fn sys_fcntl(
                 Err(EBADF)
             }
         }
-        command => {
+        _ => {
             runtime.linux_file(pid, fd).ok_or(EBADF)?;
-            // OFD locks have different ownership from traditional fcntl locks.
-            if matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
-                Err(super::EOPNOTSUPP)
-            } else {
-                Err(EINVAL)
-            }
+            Err(EINVAL)
         }
     }
 }
@@ -452,7 +449,7 @@ pub(super) fn duplicate_linux_file(
 
 #[path = "backend_dup.rs"]
 mod backend_dup;
-pub(super) use backend_dup::duplicate_posix_backend_fd;
+pub(super) use backend_dup::{close_posix_reference, duplicate_posix_backend_fd};
 
 pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
     if let Some(file) = runtime.linux_file(pid, fd) {
@@ -464,7 +461,7 @@ pub(super) fn close_linux_fd(runtime: &mut Runtime, pid: Word, fd: Word) -> Resu
             #[cfg(not(target_os = "none"))]
             let postponed = false;
             if !postponed {
-                posix::posix_close(runtime.posix_port, file.posix_fd).map_err(map_request_error)?;
+                close_posix_reference(runtime, file.posix_fd)?;
             }
             super::record_lock::closed(runtime, fd, identity);
         }
@@ -485,7 +482,7 @@ pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
         if runtime.queued_file_io.delay_close(file.posix_fd) {
             return;
         }
-        let _ = posix::posix_close(runtime.posix_port, file.posix_fd);
+        let _ = close_posix_reference(runtime, file.posix_fd);
         return;
     }
     match file.kind {
@@ -590,7 +587,7 @@ pub(super) fn inherit_linux_files(
             };
             if !runtime.set_linux_file(child_pid, fd as Word, child_file) {
                 if child_file.has_posix_backend() {
-                    let _ = posix::posix_close(runtime.posix_port, child_file.posix_fd);
+                    let _ = close_posix_reference(runtime, child_file.posix_fd);
                 }
                 close_process_files(runtime, child_pid);
                 return Err(EMFILE);

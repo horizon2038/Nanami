@@ -684,7 +684,7 @@ pub(super) fn map_read_file(
     if offset >= size || bytes > size - offset {
         return Err(EOPNOTSUPP);
     }
-    let fd = posix::posix_dup(runtime.posix_port, file.posix_fd).map_err(map_request_error)?;
+    let fd = super::descriptors::duplicate_posix_backend_fd(runtime, file.posix_fd)?;
     let Some(id) = runtime.poll_objects.insert(Object::Memory(MemoryFile {
         sysv: None,
         anonymous: false,
@@ -698,7 +698,7 @@ pub(super) fn map_read_file(
         seals: SEALS,
         maps: Vec::new(),
     })) else {
-        let _ = posix::posix_close(runtime.posix_port, fd);
+        let _ = super::descriptors::close_posix_reference(runtime, fd);
         return Err(ENOMEM);
     };
     let result = map(
@@ -1395,7 +1395,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
         }
     }
     if let Some(fd) = object(runtime, id).ok().and_then(|memory| memory.backing) {
-        if posix::posix_close(runtime.posix_port, fd).is_err() {
+        if super::descriptors::close_posix_reference(runtime, fd).is_err() {
             return;
         }
     }

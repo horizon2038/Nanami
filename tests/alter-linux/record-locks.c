@@ -8,6 +8,7 @@ enum {
     PIPE = 22, DUP = 32, NANOSLEEP = 35, GETPID = 39, FORK = 57, WAIT4 = 61,
     KILL = 62, FCNTL = 72, LINK = 86, UNLINK = 87,
     F_GETLK = 5, F_SETLK = 6, F_SETLKW = 7, F_RDLCK = 0, F_WRLCK = 1, F_UNLCK = 2,
+    F_OFD_GETLK = 36, F_OFD_SETLK = 37, F_OFD_SETLKW = 38,
     EINTR = 4, EBADF = 9, EAGAIN = 11, EFAULT = 14, EINVAL = 22
 };
 struct lock {
@@ -125,7 +126,44 @@ int test_main(void) {
         int result = wait_case(fd, mode);
         if (result || call(GETPID, 0, 0, 0) != parent) return result;
     }
-    CHECK(call(CLOSE, fd, 0, 0) == 0 && call(CLOSE, same, 0, 0) == 0);
+    /* Duplicate before acquisition. A POSIX owner conflicts even in this
+     * process, and independent opens conflict through either hard link. */
+    duplicate = call(DUP, fd, 0, 0);
+    CHECK(duplicate >= 0);
+    struct lock ofd = {F_WRLCK, 0, 0, 0, 1};
+    CHECK(call(FCNTL, fd, F_OFD_SETLK, (word)&ofd) == -EINVAL);
+    ofd.pid = 0;
+    CHECK(call(FCNTL, fd, F_OFD_SETLKW, (word)&ofd) == 0);
+    CHECK(set(fd, F_WRLCK, 1, 2) == -EAGAIN);
+    CHECK(call(FCNTL, same, F_OFD_SETLK, (word)&ofd) == -EAGAIN);
+    struct lock query = ofd;
+    CHECK(call(FCNTL, same, F_GETLK, (word)&query) == 0 && query.pid == -1);
+    query = ofd;
+    CHECK(call(FCNTL, duplicate, F_OFD_GETLK, (word)&query) == 0 && query.type == F_UNLCK);
+    CHECK(call(CLOSE, fd, 0, 0) == 0);
+    fd = call(OPEN, (word)path, 2, 0);
+    CHECK(fd >= 0 && call(FCNTL, fd, F_OFD_SETLK, (word)&ofd) == -EAGAIN);
+    child = call(FORK, 0, 0, 0);
+    if (child == 0) {
+        struct lock hole = {F_UNLCK, 0, 1, 2, 0};
+        CHECK(call(FCNTL, duplicate, F_OFD_SETLK, (word)&hole) == 0);
+        return 0;
+    }
+    CHECK(reaped(child));
+    CHECK(set(same, F_WRLCK, 1, 2) == 0 && set(same, F_WRLCK, 3, 1) == -EAGAIN);
+    CHECK(set(same, F_UNLCK, 1, 2) == 0);
+    child = call(FORK, 0, 0, 0);
+    if (child == 0) {
+        CHECK(call(CLOSE, duplicate, 0, 0) == 0);
+        CHECK(call(FCNTL, same, F_OFD_SETLKW, (word)&ofd) == 0);
+        return 0;
+    }
+    CHECK(child > 0);
+    delay();
+    CHECK(call(CLOSE, duplicate, 0, 0) == 0 && reaped(child));
+    CHECK(call(FCNTL, fd, F_OFD_SETLK, (word)&ofd) == -EAGAIN);
+    CHECK(call(CLOSE, same, 0, 0) == 0);
+    CHECK(set(fd, F_WRLCK, 0, 0) == 0 && call(CLOSE, fd, 0, 0) == 0);
     CHECK(call(UNLINK, (word)alias, 0, 0) == 0 && call(UNLINK, (word)path, 0, 0) == 0);
     CHECK(call(WRITE, 1, (word)marker, sizeof(marker) - 1) == sizeof(marker) - 1);
     return 0;

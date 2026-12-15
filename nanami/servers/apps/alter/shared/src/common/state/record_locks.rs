@@ -1,5 +1,6 @@
 //! Traditional fcntl locks belong to a files_struct. A fork receives a
 //! different owner even when both FDs reference the same open description.
+//! OFD locks use a separate owner domain and follow duplicated descriptions.
 //! Only the Linux controller mutates this table, including on wakeup.
 use super::Word;
 use alloc::vec::Vec;
@@ -19,8 +20,14 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Files(Word),
+    Description(Word),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub owner: Word,
+    owner: Owner,
     pub pid: Word,
     pub inode: Word,
     pub kind: Kind,
@@ -48,13 +55,19 @@ impl Record {
             return Err(EOVERFLOW);
         }
         Ok(Self {
-            owner,
+            owner: Owner::Files(owner),
             pid,
             inode,
             kind,
             first: at.min(to) as u64,
             end: if len == 0 { EOF } else { at.max(to) as u64 },
         })
+    }
+
+    pub fn for_description(mut self, description: Word) -> Self {
+        self.owner = Owner::Description(description);
+        self.pid = Word::MAX; // GETLK reports -1 for an OFD conflict.
+        self
     }
 
     pub fn linux_len(self) -> u64 {
@@ -87,9 +100,48 @@ struct Pending {
 pub struct Table {
     held: Vec<Record>,
     waiting: Vec<Pending>,
+    // Index by the controller's POSIX session FD, not a guest FD. Zero means
+    // untracked. Ordinary opens need no allocation. Track from the first dup
+    // (possibly before the first lock), including queued rights and mmap pins.
+    descriptions: Vec<Word>,
+    next_description: Word,
 }
 
 impl Table {
+    fn slot(&mut self, fd: Word) -> Result<(), i32> {
+        if fd >= LIMIT { return Err(ENOLCK); }
+        if fd >= self.descriptions.len() {
+            self.descriptions.try_reserve(fd + 1 - self.descriptions.len()).map_err(|_| ENOLCK)?;
+            self.descriptions.resize(fd + 1, 0);
+        }
+        Ok(())
+    }
+
+    pub fn description(&mut self, fd: Word) -> Result<Word, i32> {
+        self.slot(fd)?;
+        if self.descriptions[fd] == 0 {
+            self.next_description = self.next_description.checked_add(1).ok_or(ENOLCK)?;
+            self.descriptions[fd] = self.next_description;
+        }
+        Ok(self.descriptions[fd])
+    }
+
+    pub fn duplicate(&mut self, old: Word, new: Word) -> Result<(), i32> {
+        self.slot(new)?;
+        let id = self.description(old)?;
+        self.descriptions[new] = id;
+        Ok(())
+    }
+
+    /// Called only after POSIX has actually released a reference. Closing a
+    /// different open on the same inode never releases an OFD lock.
+    pub fn dropped(&mut self, fd: Word) -> bool {
+        let Some(slot) = self.descriptions.get_mut(fd) else { return false };
+        let id = core::mem::take(slot);
+        if id == 0 || self.descriptions.contains(&id) { return false; }
+        self.release_owner(Owner::Description(id))
+    }
+
     pub fn conflict(&self, request: Record) -> Option<Record> {
         self.held
             .iter()
@@ -99,7 +151,7 @@ impl Table {
     }
 
     pub fn has_locks(&self, owner: Word) -> bool {
-        self.held.iter().any(|lock| lock.owner == owner)
+        self.held.iter().any(|lock| lock.owner == Owner::Files(owner))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -170,6 +222,12 @@ impl Table {
         if self.waiting.len() >= LIMIT {
             return Err(ENOLCK);
         }
+        // Linux does not perform deadlock detection for OFD locks.
+        if let Owner::Description(_) = request.owner {
+            self.waiting.try_reserve(1).map_err(|_| ENOLCK)?;
+            self.waiting.push(Pending { tid, fd, request });
+            return Ok(());
+        }
         let mut owners = Vec::new();
         owners
             .try_reserve(self.waiting.len() + 1)
@@ -187,6 +245,7 @@ impl Table {
                 .chain((owner == request.owner).then_some(request))
             {
                 for lock in self.held.iter().filter(|lock| pending.conflicts(**lock)) {
+                    if let Owner::Description(_) = lock.owner { continue; }
                     if lock.owner == request.owner {
                         return Err(EDEADLK);
                     }
@@ -219,16 +278,20 @@ impl Table {
     pub fn close(&mut self, owner: Word, fd: Word, inode: Word) -> bool {
         let before = self.held.len() + self.waiting.len();
         self.waiting
-            .retain(|w| w.request.owner != owner || w.fd != fd);
+            .retain(|w| w.request.owner != Owner::Files(owner) || w.fd != fd);
         self.held
-            .retain(|lock| lock.owner != owner || lock.inode != inode);
+            .retain(|lock| lock.owner != Owner::Files(owner) || lock.inode != inode);
         self.held.len() + self.waiting.len() != before
     }
 
     pub fn release(&mut self, owner: Word) -> bool {
-        let before = self.held.len();
+        self.release_owner(Owner::Files(owner))
+    }
+
+    fn release_owner(&mut self, owner: Owner) -> bool {
+        let before = self.held.len() + self.waiting.len();
         self.held.retain(|lock| lock.owner != owner);
         self.waiting.retain(|w| w.request.owner != owner);
-        before != self.held.len()
+        before != self.held.len() + self.waiting.len()
     }
 }

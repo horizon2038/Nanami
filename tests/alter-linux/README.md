@@ -1742,8 +1742,9 @@ done
 Require status 0 and the markers `RECORD-LOCKS-PASS` and `METADATA-ABI-PASS`.
 The first fixture forks contenders, checks the conflicting PID and byte range
 through a hard link, and exercises release on close and exit, blocking waits,
-signal interruption and restart. The second checks the statx mask and that
-unsupported open-file-description lock commands still report an error.
+signal interruption and restart. It also exercises OFD locks across duplicate
+descriptors, fork, partial unlock, descriptor reuse, and final close. The
+second checks the statx mask and queries a traditional lock through OFD_GETLK.
 
 For the APT regression, use the Debian profile including its existing
 `99nanami` configuration and a signed repository. Verify that `apt update`

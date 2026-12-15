@@ -818,6 +818,8 @@ fn injected_copyout_failure() -> bool {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/futex.rs"]
 mod futex;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/backend_dup.rs"]
+mod descriptors;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memfd.rs"]
 mod memfd;
 #[path = "linux-file-page-ranges.rs"]

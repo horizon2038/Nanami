@@ -1,4 +1,4 @@
-//! Linux process-associated byte range locks. The Linux supervisor owns the
+//! Linux traditional and open-file-description byte range locks. The Linux supervisor owns the
 //! guest file tables. Its POSIX session currently exposes one ext2 mount.
 use super::*;
 use crate::state::readiness::{PollFd, ReadinessWait, READY_RECORD_LOCK};
@@ -63,13 +63,18 @@ pub(super) fn fcntl(
         &mut user as *mut Flock as Word,
         BYTES,
     )?;
+    let ofd = matches!(command, LINUX_F_OFD_GETLK | LINUX_F_OFD_SETLK | LINUX_F_OFD_SETLKW);
+    let query = matches!(command, LINUX_F_GETLK | LINUX_F_OFD_GETLK);
+    if ofd && user.pid != 0 {
+        return Err(EINVAL);
+    }
     let kind = match user.kind {
         F_RDLCK => Kind::Read,
         F_WRLCK => Kind::Write,
-        F_UNLCK if command != LINUX_F_GETLK => Kind::Unlock,
+        F_UNLCK if !query => Kind::Unlock,
         _ => return Err(EINVAL),
     };
-    if command != LINUX_F_GETLK {
+    if !query {
         let access = file.resource & LINUX_O_ACCMODE;
         if (kind == Kind::Read && !matches!(access, LINUX_O_RDONLY | LINUX_O_RDWR))
             || (kind == Kind::Write && !matches!(access, LINUX_O_WRONLY | LINUX_O_RDWR))
@@ -101,7 +106,12 @@ pub(super) fn fcntl(
         user.start,
         user.len,
     )?;
-    if command == LINUX_F_GETLK {
+    let request = if ofd {
+        request.for_description(runtime.record_locks.description(file.posix_fd)?)
+    } else {
+        request
+    };
+    if query {
         if let Some(lock) = runtime.record_locks.conflict(request) {
             user.kind = if lock.kind == Kind::Read {
                 F_RDLCK
@@ -123,7 +133,7 @@ pub(super) fn fcntl(
         runtime.readiness_changes |= READY_RECORD_LOCK;
         return Ok(Some(0));
     }
-    if command == LINUX_F_SETLK {
+    if matches!(command, LINUX_F_SETLK | LINUX_F_OFD_SETLK) {
         return Err(EAGAIN);
     }
     runtime.record_locks.wait(pid, fd, request)?;

@@ -144,3 +144,41 @@ fn release_wakes_once_and_close_or_signal_cannot_retarget_a_waiter() {
         });
     }
 }
+
+#[test]
+fn description_locks_share_ranges_across_aliases_but_not_reused_slots() {
+    let mut table = Table::default();
+    table.duplicate(3, 0).unwrap();
+    let id = table.description(0).unwrap();
+    let held = lock(1, Write, 2, 5).for_description(id);
+    assert!(table.apply(held).unwrap());
+    assert_eq!(table.conflict(lock(id, Read, 1, 2)).unwrap().pid as i32, -1);
+    assert!(!table.release(id));
+    assert!(!table.close(id, 0, 9));
+    assert!(!table.dropped(3));
+    let reopened = table.description(3).unwrap();
+    assert_ne!(id, reopened);
+    assert_eq!(table.conflict(held.for_description(reopened)), Some(held));
+    assert_eq!(table.conflict(held), None);
+    table.duplicate(0, 4).unwrap();
+    assert!(!table.dropped(0));
+    assert!(table.dropped(4));
+    assert!(table.is_empty());
+}
+
+#[test]
+fn blocked_ofd_lock_is_not_a_traditional_deadlock_edge_and_cancels_on_final_drop() {
+    let mut table = Table::default();
+    let a = table.description(9).unwrap();
+    let b = table.description(10).unwrap();
+    for (tid, id, first) in [(11, a, 1), (12, b, 2)] {
+        assert!(table.apply(lock(tid, Write, first, 1).for_description(id)).unwrap());
+        table.wait(tid, 7, lock(tid, Write, 3 - first, 1).for_description(id)).unwrap();
+    }
+    assert!(!table.close(11, 7, 9));
+    assert!(table.dropped(9));
+    assert!(table.pending(11).is_none());
+    assert!(table.apply(table.pending(12).unwrap()).unwrap());
+    assert!(table.dropped(10));
+    assert!(table.is_empty());
+}

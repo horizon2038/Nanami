@@ -9,7 +9,7 @@ enum {
     AT_EMPTY_PATH = 0x1000, STATX_BASIC_STATS = 0x7ff,
     AT_FDCWD = -100,
     O_RDWR = 2, O_CREAT = 64, O_TRUNC = 512,
-    EBADF = 9, EINVAL = 22, EOPNOTSUPP = 95
+    EBADF = 9, EINVAL = 22
 };
 
 static const char object[] = "/tmp/nanami-metadata-abi.data";
@@ -42,7 +42,8 @@ static int check(long fd) {
         return 4;
     }
     if (linux_call(SYS_FCNTL, fd, F_SETLK, (word)flock, 0, 0, 0) != 0
-        || linux_call(SYS_FCNTL, fd, F_OFD_GETLK, (word)flock, 0, 0, 0) != -EOPNOTSUPP
+        || linux_call(SYS_FCNTL, fd, F_OFD_GETLK, (word)flock, 0, 0, 0) != 0
+        || field(flock, 2) != 1 || field(flock + 24, 4) == 0
         || linux_call(SYS_FCNTL, fd, UNKNOWN_FCNTL, 0, 0, 0, 0) != -EINVAL
         || linux_call(SYS_FCNTL, 0x100000, UNKNOWN_FCNTL, 0, 0, 0, 0) != -EBADF
         || linux_call(SYS_FCNTL, fd, F_GETFD, 0, 0, 0, 0) != 0) {

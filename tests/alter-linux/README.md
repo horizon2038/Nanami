@@ -94,6 +94,15 @@ VM resources identical, and vary only the components under test. A separate
 HTTP server can observe the page's JavaScript
 callback. Source images and physical USB media must remain unchanged.
 
+To exercise the WebKit worker FD regression, run
+`python3 tests/alter-linux/serve-surf-performance.py` on the host and
+`surf http://10.0.2.2:18086/workers` inside the disposable desktop.
+The form posts only a fixed test value and follows a local 303. Require
+the title `Workers complete`, visible sample images, and a successful
+`GET /workers/done` after all 36 workers reply and the page scrolls.
+A failed callback, a crashed web process or missing completion fails this
+test. This standalone regression does not contribute latency samples.
+
 For separate document/JS and real HTTPS endpoints, start
 `python3 tests/alter-linux/serve-surf-performance.py` on the host, then run in
 the disposable QEMU user-network guest:

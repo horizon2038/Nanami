@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Starting workers</title>
+<style>
+  body { max-width: 680px; margin: auto; font: 16px sans-serif; background: #eff4fa }
+  article { background: white; padding: 14px; margin: 8px }
+  img { width: 260px; height: 130px; display: block }
+</style>
+<h2 id="status">Starting workers</h2>
+<section id="posts"></section>
+<script>
+async function run() {
+    const status = document.getElementById("status");
+    const posts = document.getElementById("posts");
+    // Create the entire group in one turn. Keep each context live until
+    // all 36 workers have replied, even on a fast host.
+    const workers = [];
+    try {
+        await Promise.all(Array.from({length: 36}, (_, index) => new Promise((resolve, reject) => {
+            const w = new Worker("/workers/job.js");
+            workers.push(w);
+            w.onerror = reject;
+            w.onmessage = ({data}) => {
+                if (data.byteLength !== 1048576 || new Uint8Array(data)[42] !== index) {
+                    reject(new Error("wrong response"));
+                } else {
+                    resolve();
+                }
+            };
+            w.postMessage(index);
+        })));
+    } finally {
+        workers.forEach(w => w.terminate());
+    }
+    status.textContent = "36 workers finished";
+    const canvas = document.createElement("canvas");
+    canvas.width = 520;
+    canvas.height = 260;
+    const ctx = canvas.getContext("2d");
+    for (let i = 0; i < 32; i++) {
+        ctx.fillStyle = "hsl(" + i * 23 + " 65% 64%)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#222";
+        ctx.font = "36px sans-serif";
+        ctx.fillText("Sample " + i, 32, 94);
+        const img = new Image();
+        img.src = canvas.toDataURL();
+        const post = document.createElement("article");
+        post.append("Post " + i, img);
+        posts.append(post);
+    }
+    await Promise.all(Array.from(document.images, img => img.decode()));
+    for (let i = 0; i < 4; i++) {
+        window.scrollTo(0, 200 * i);
+        await new Promise(resolve => setTimeout(resolve, 180));
+    }
+    document.title = "Workers complete";
+    await fetch("/workers/done");
+}
+run().catch(() => {
+    document.title = "Workers failed";
+    fetch("/workers/failed");
+});
+</script>

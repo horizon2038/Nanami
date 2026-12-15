@@ -1,7 +1,7 @@
 //! Fault only the coherent VFS pages a read-only MAP_SHARED actually accesses.
 use super::*;
 
-fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
+pub(super) fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
     address: Word, required: Word) -> Result<bool, i32>
 {
     let page = address & !(LINUX_PAGE_SIZE - 1);

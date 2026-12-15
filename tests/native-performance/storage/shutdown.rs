@@ -69,3 +69,14 @@ fn only_power_service_can_freeze_or_thaw() {
     assert_eq!(r.frozen_by, None);
     assert!(writeback::check_writable(&r).is_ok());
 }
+
+#[test]
+fn freeze_refuses_unfenced_writable_mappings() {
+    let mut r = runtime(vec![1]);
+    r.mapped_pages.pinned = true;
+    let freeze = request(vfs::VFS_REQUEST_FREEZE, 8);
+    assert_eq!(writeback::handle_freeze(freeze, &mut r).0, vfs::VFS_RESPONSE_MAPPING_BUSY);
+    assert!(r.frozen_by.is_none());
+    r.mapped_pages.pinned = false;
+    assert_eq!(writeback::handle_freeze(freeze, &mut r).0, OS_RESPONSE_OK);
+}

@@ -147,6 +147,9 @@ pub mod posix {
             super::request_memory_create(super::LINUX_PAGE_SIZE)
         })
     }
+    pub fn posix_map_scratch_page(port: usize, fd: usize, offset: usize) -> Result<usize, super::RequestError> {
+        posix_map_read_page(port, fd, offset)
+    }
     pub fn posix_unmap_read_page(_: usize, fd: usize, offset: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
             let mut trace = trace.borrow_mut();
@@ -5933,7 +5936,7 @@ fn shared_file_fixture() -> (Runtime, Word, Word) {
     let mut r = runtime();
     FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
     let size = 128 * 1024 * 1024;
-    let base = memfd::map_read_file(&mut r, 1, 0, size, 1, 1,
+    let base = memfd::map_shared_file(&mut r, 1, 0, size, 1, 1,
         LinuxFile { kind: LinuxFileKind::Posix, posix_fd: 3, ..LinuxFile::EMPTY },
         size, 0).unwrap();
     let id = memfd::mapping_at(&r, 1, base).unwrap().0;
@@ -6367,4 +6370,22 @@ fn robust_mutex_owner_death_is_atomic_and_does_not_overwrite_other_owners() {
     futex::set_robust(&mut r, 1, head.as_mut_ptr() as Word, 24).unwrap();
     futex::exit(&mut r, 1);
     assert_eq!(node[1], 2);
+}
+
+#[test]
+fn writable_file_mapping_requires_read_write_and_installs_all_copyout_aliases() {
+    ALIASES.with_borrow_mut(|aliases| aliases.clear());
+    let mut r = runtime();
+    FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
+    let mut file = LinuxFile { kind: LinuxFileKind::Posix, posix_fd: 3, ..LinuxFile::EMPTY };
+    let size = 4096 + 17;
+    assert_eq!(memfd::map_shared_file(&mut r, 1, 0, size, 3, 1, file, size, 0), Err(EACCES));
+    file.resource = LINUX_O_RDWR;
+    assert_eq!(memfd::map_shared_file(&mut r, 1, 0, size + 1, 3, 1, file, size, 0), Err(EOPNOTSUPP));
+    assert_eq!(memfd::map_shared_file(&mut r, 1, 0, 65*4096, 3, 1, file, 65*4096, 0), Err(EOPNOTSUPP));
+    let base = memfd::map_shared_file(&mut r, 1, 0, size, 3, 1, file, size, 0).unwrap();
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0, 4096]));
+    assert!(alias_pointer(1, base, 1).is_some());
+    assert!(alias_pointer(1, base+4096, 1).is_some());
+    sys_munmap(&mut r, 1, base, 8192).unwrap();
 }

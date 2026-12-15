@@ -72,10 +72,16 @@ pub(crate) fn handle(runtime: &mut Runtime, request: ServiceRequest) -> (Word, W
     else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    let code = if request.code == POSIX_REQUEST_MAP_READ_PAGE {
-        nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE
-    } else {
-        nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE
+    let code = match request.code {
+        POSIX_REQUEST_MAP_READ_PAGE => nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE,
+        POSIX_REQUEST_UNMAP_READ_PAGE => nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE,
+        POSIX_REQUEST_MAP_SCRATCH_PAGE => {
+            if file.vfs_cursor || file.status_flags & POSIX_O_WRITABLE == 0 {
+                return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
+            }
+            nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE
+        }
+        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };
     // The peer is authenticated by the IPC badge, never chosen by the client.
     match nanami_runtime::call_service_port(

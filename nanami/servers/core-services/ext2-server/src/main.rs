@@ -490,6 +490,14 @@ fn handle_sync_range(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
             return Err(RequestError::InvalidArgument);
         }
+        use nanami_client::vfs::{SYNC_RANGE_FLAGS, SYNC_RANGE_WRITE};
+        if request.arg3 & !SYNC_RANGE_FLAGS != 0 { return Err(RequestError::InvalidArgument); }
+        if request.arg3 & SYNC_RANGE_WRITE != 0 && request.arg1 < inode.size as Word {
+            let end = if request.arg2 == 0 { inode.size as Word } else {
+                request.arg1.checked_add(request.arg2).ok_or(RequestError::InvalidArgument)?
+            };
+            mapped_pages::submit(runtime, Some(inode_no), request.arg1, end)?;
+        }
         data_io::sync_range(runtime, &inode, request.arg1, request.arg2, request.arg3)
     });
     match result {
@@ -526,7 +534,9 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_FSTAT_GRANTED => handle_fstat_granted(request, runtime),
         nanami_client::vfs::VFS_REQUEST_READ_GRANTED => handle_read_granted(request, runtime),
         nanami_client::vfs::VFS_REQUEST_READ_VERSIONED_GRANTED => handle_read_versioned_granted(request, runtime),
-        nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE | nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE => mapped_pages::handle(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE
+        | nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE
+        | nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE => mapped_pages::handle(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FREEZE | nanami_client::vfs::VFS_REQUEST_THAW => {
             writeback::handle_freeze(request, runtime)
         }

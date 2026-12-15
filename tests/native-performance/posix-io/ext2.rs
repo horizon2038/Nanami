@@ -59,6 +59,7 @@ struct Inode {
 }
 struct MappedPages(bool);
 impl MappedPages {
+    unsafe fn overlay(&self, _: u32, _: usize, _: Word, _: usize) {}
     fn pins(&self, _: u32) -> bool { self.0 }
 }
 struct Ext2Runtime {

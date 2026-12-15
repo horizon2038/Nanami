@@ -306,8 +306,16 @@ same coherent pages. Fork retains resident aliases without loading untouched
 pages, and protection changes and unmap operate on resident pages only.
 `msync` forwards file synchronization to POSIX/VFS, including persistence errors.
 The final partial page is zero-filled and `mprotect(PROT_WRITE)` is denied.
-Writable shared file mappings and initial ranges extending beyond EOF return
-`EOPNOTSUPP`. Size changes while read-page leases exist return `EBUSY`, before
+
+A writable shared mapping is supported for an **unlinked temporary file**
+opened with `O_RDWR`. The range must be inside the file, non-fixed and at
+most 64 pages. The default ext2 service checks the live link count and pins
+the pages before publication. Positional and ordinary reads see shared
+stores, including through other descriptions. MS_SYNC, fsync and last-lease
+release stage the valid bytes through ext2. Freeze reports busy until the
+last alias has gone. The optional async ext2 block reader does not support
+writable leases. Named writable mappings and ranges past EOF remain
+unsupported. Size changes while page leases exist return `EBUSY`, before
 any mutation; unmap and retry. File-backed `MAP_PRIVATE|PROT_NONE` remains
 unsupported. Ordinary-file truncate/SIGBUS invalidation is not claimed.
 

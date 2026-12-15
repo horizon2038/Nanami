@@ -36,6 +36,9 @@ pub const VFS_REQUEST_FCHMOD: Word = 0x9117;
 /// The trusted mapper must restrict downstream aliases to read-only access.
 pub const VFS_REQUEST_MAP_READ_PAGE: Word = 0x9118;
 pub const VFS_REQUEST_UNMAP_READ_PAGE: Word = 0x9119;
+/// Same lease and release protocol as MAP_READ_PAGE, but allows a writable
+/// alias of an unlinked regular file. The provider checks the live inode.
+pub const VFS_REQUEST_MAP_SCRATCH_PAGE: Word = 0x9137;
 /// arg0: owned handle. Writes FilesystemStats at offset zero of client SHM.
 pub const VFS_REQUEST_FSTATFS: Word = 0x911a;
 /// Read a whole regular file into an authorized delegated buffer.

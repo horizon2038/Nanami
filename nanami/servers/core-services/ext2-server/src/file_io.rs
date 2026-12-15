@@ -154,7 +154,14 @@ pub(super) fn read_file_handle(
         request.arg2 as usize,
         out_offset,
     ) {
-        Ok(bytes) => (nanami_runtime::OS_RESPONSE_OK, bytes as Word, 0),
+        Ok(bytes) => {
+            // read_file already checked the session window and clipped to EOF.
+            unsafe {
+                runtime.mapped_pages.overlay(file.inode, request.arg1,
+                    session.shm_local + out_offset, bytes);
+            }
+            (nanami_runtime::OS_RESPONSE_OK, bytes as Word, 0)
+        }
         Err(status) => (status, 0, 0),
     }
 }

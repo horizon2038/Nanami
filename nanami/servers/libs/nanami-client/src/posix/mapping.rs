@@ -14,7 +14,15 @@ pub fn posix_fstatfs(
 }
 
 pub fn posix_map_read_page(port: Word, fd: Word, offset: Word) -> Result<Word, RequestError> {
-    let (status, address, _) = call_port(port, POSIX_REQUEST_MAP_READ_PAGE, fd, offset, 0, 0, 3)?;
+    map_page(port, POSIX_REQUEST_MAP_READ_PAGE, fd, offset)
+}
+
+pub fn posix_map_scratch_page(port: Word, fd: Word, offset: Word) -> Result<Word, RequestError> {
+    map_page(port, POSIX_REQUEST_MAP_SCRATCH_PAGE, fd, offset)
+}
+
+fn map_page(port: Word, code: Word, fd: Word, offset: Word) -> Result<Word, RequestError> {
+    let (status, address, _) = call_port(port, code, fd, offset, 0, 0, 3)?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }

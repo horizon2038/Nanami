@@ -64,7 +64,14 @@ struct MappedPages {
     pinned: bool,
     updates: RefCell<Vec<(u32, usize, Vec<u8>)>>,
 }
+mod mapped_pages {
+    use super::*;
+    pub(super) fn submit(_: &mut Ext2Runtime, _: Option<u32>, _: usize, _: usize) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
 impl MappedPages {
+    fn has_writers(&self) -> bool { self.pinned }
     fn pins(&self, _: u32) -> bool { self.pinned }
     unsafe fn update(&self, inode: u32, offset: usize, source: Word, bytes: usize) {
         self.updates.borrow_mut().push((inode, offset,

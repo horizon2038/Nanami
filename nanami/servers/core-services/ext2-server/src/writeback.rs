@@ -91,7 +91,11 @@ pub(super) fn handle_freeze(
         }
         return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
     }
-    // The server is single-threaded: no write can slip between flush and freeze.
+    // Writable aliases can mutate outside dispatch. A flush alone is not
+    // a fence. Do not acknowledge a freeze while such a lease is live.
+    if runtime.mapped_pages.has_writers() {
+        return (nanami_client::vfs::VFS_RESPONSE_MAPPING_BUSY, 0, 0);
+    }
     match flush_blocks(runtime) {
         Ok(()) => {
             runtime.frozen_by = Some(request.identifier);
@@ -184,6 +188,9 @@ pub(super) fn handle_sync(
     } else {
         None
     };
+    if let Err(error) = mapped_pages::submit(runtime, inode.map(NonZeroU32::get), 0, usize::MAX) {
+        return (map_request_error_to_status(error), 0, 0);
+    }
     let result = match inode {
         Some(inode) => runtime.block_cache.file_already_durable(inode)
             .and_then(|durable| if durable { Ok(()) } else { flush_blocks(runtime) }),

@@ -46,6 +46,7 @@ struct FileHandle {
 }
 #[derive(Clone, Copy)]
 struct Ext2Inode {
+    links_count: u16,
     size: u32,
 }
 struct ClientSession {
@@ -60,6 +61,8 @@ struct Ext2Runtime {
     frozen_by: Option<Word>,
     data: Vec<u8>,
     fail_read: bool,
+    fail_write: bool,
+    links: u16,
 }
 #[path = "../../nanami/servers/core-services/ext2-server/src/mapped_pages.rs"]
 mod mapped_pages;
@@ -106,6 +109,7 @@ fn request_mapping_release(address: Word, bytes: Word) -> Result<(), RequestErro
 fn read_inode(runtime: &mut Ext2Runtime, inode: u32) -> Result<Ext2Inode, RequestError> {
     assert_eq!(inode, 7);
     Ok(Ext2Inode {
+        links_count: runtime.links,
         size: runtime.data.len() as u32,
     })
 }
@@ -143,6 +147,8 @@ fn runtime() -> Ext2Runtime {
         frozen_by: None,
         data: vec![0x35; 5000],
         fail_read: false,
+        fail_write: false,
+        links: 1,
     }
 }
 
@@ -462,4 +468,73 @@ fn failures_do_not_publish_leases_or_discard_live_storage_and_release_is_retryab
     assert!(!runtime.mapped_pages.pins(7));
     runtime.mapped_pages.assert_consistent();
     ALPHA.with(|alpha| assert!(alpha.borrow().pages.is_empty()));
+}
+
+mod writeback {
+    use super::*;
+    pub(super) fn check_writable(r: &Ext2Runtime) -> Result<(), RequestError> {
+        if r.frozen_by.is_some() { Err(RequestError::Unsupported) } else { Ok(()) }
+    }
+}
+
+fn write_file(r: &mut Ext2Runtime, session: ClientSession, _: &mut Ext2Inode, id: u32,
+    offset: usize, bytes: usize, input: usize) -> Result<usize, Word>
+{
+    if r.fail_write { return Err(OS_RESPONSE_FATAL); }
+    assert_eq!(id, 7);
+    unsafe {
+        let source = session.shm_local + input;
+        r.data[offset..offset + bytes].copy_from_slice(std::slice::from_raw_parts(source as *const u8, bytes));
+        r.mapped_pages.update(id, offset, source, bytes);
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn scratch_uses_live_inode_and_overlay_persists_until_the_last_reader() {
+    let mut r = runtime();
+    let mut req = request(0, 20, 4096, false);
+    req.code = vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    r.links = 0;
+    r.frozen_by = Some(10);
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    r.frozen_by = None;
+    ALPHA.with_borrow_mut(|a| a.fail_share = true);
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    assert!(!r.mapped_pages.has_writers());
+    ALPHA.with_borrow_mut(|a| a.fail_share = false);
+    let (status, address, _) = mapped_pages::handle(req, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    let peer = request(1, 21, 4096, false);
+    assert_eq!(mapped_pages::handle(peer, &mut r).1, address);
+    assert!(r.mapped_pages.has_writers());
+    let mut data = [0u8; 6];
+    unsafe {
+        *(address as *mut u8) = 99;
+        *((address + 903) as *mut u8) = 77;
+        *((address + 904) as *mut u8) = 55;
+        r.mapped_pages.overlay(7, 4094, data.as_mut_ptr() as Word, 5);
+    }
+    assert_eq!(data, [0, 0, 99, 0x35, 0x35, 0]);
+    mapped_pages::submit(&mut r, Some(8), 0, usize::MAX).unwrap();
+    mapped_pages::submit(&mut r, Some(7), 0, 4096).unwrap();
+    assert_eq!(r.data[4096], 0x35);
+    mapped_pages::submit(&mut r, Some(7), 4096, 4097).unwrap();
+    assert_eq!(r.data[4096], 99);
+    assert_eq!(r.data[4999], 77);
+    assert_eq!(r.data.len(), 5000);
+    assert_eq!(mapped_pages::handle(request(0, 20, 4096, true), &mut r).0, OS_RESPONSE_OK);
+    unsafe { *(address as *mut u8) = 88; }
+    r.fail_write = true;
+    let release = request(1, 21, 4096, true);
+    assert_eq!(mapped_pages::handle(release, &mut r).0, OS_RESPONSE_FATAL);
+    r.mapped_pages.assert_consistent();
+    assert!(r.mapped_pages.pins(7));
+    assert!(r.mapped_pages.has_writers());
+    r.fail_write = false;
+    assert_eq!(mapped_pages::handle(release, &mut r).0, OS_RESPONSE_OK);
+    assert_eq!(r.data[4096], 88);
+    assert!(!r.mapped_pages.has_writers());
+    assert!(!r.mapped_pages.pins(7));
 }

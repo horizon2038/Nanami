@@ -142,8 +142,12 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
         return Ok(address);
     }
     let address = if let Some(fd) = memory.backing {
-        posix::posix_map_read_page(runtime.posix_port, fd, index * LINUX_PAGE_SIZE)
-            .map_err(map_request_error)?
+        let acquire = if memory.seals & SEAL_WRITE == 0 {
+            posix::posix_map_scratch_page
+        } else {
+            posix::posix_map_read_page
+        };
+        acquire(runtime.posix_port, fd, index * LINUX_PAGE_SIZE).map_err(map_request_error)?
     } else {
         nanami_runtime::request_memory_create(LINUX_PAGE_SIZE).map_err(map_request_error)?
     };
@@ -600,9 +604,20 @@ pub(super) fn map(
             && file.flags & LINUX_O_ACCMODE == LINUX_O_RDONLY,
     };
     object_mut(runtime, file.resource)?.maps.push(mapping);
-    // File pages are faulted from VFS only when read. Eagerly pinning an
-    // entire DSO makes mmap fail at the provider's resident-page budget.
     if shared && object(runtime, file.resource)?.backing.is_some() {
+        // Keep large read-only DSOs lazy. Writable temporary pages were
+        // pinned before reservation. Publish them now, including pages
+        // first touched by a kernel copyout instead of a CPU read fault.
+        if prot & LINUX_PROT_WRITE != 0 {
+            for delta in (0..bytes).step_by(LINUX_PAGE_SIZE) {
+                if let Err(error) = file_pages::materialize(
+                    runtime, file.resource, mapping, base + delta, LINUX_PROT_WRITE,
+                ) {
+                    let _ = sys_munmap(runtime, pid, base, bytes);
+                    return Err(error);
+                }
+            }
+        }
         return Ok(base);
     }
     let valid = bytes.min(align_up_word(
@@ -667,7 +682,7 @@ pub(super) fn map(
 
 /// Ordinary files use the same alias/fork/unmap machinery as memfd, but their
 /// pages belong to VFS and remain coherent with native and Linux file writes.
-pub(super) fn map_read_file(
+pub(super) fn map_shared_file(
     runtime: &mut Runtime,
     pid: Word,
     address: Word,
@@ -678,8 +693,14 @@ pub(super) fn map_read_file(
     size: Word,
     offset: Word,
 ) -> Result<Word, i32> {
-    if prot & LINUX_PROT_WRITE != 0 {
-        return Err(EOPNOTSUPP);
+    let writable = prot & LINUX_PROT_WRITE != 0;
+    if writable {
+        if file.resource & LINUX_O_ACCMODE != LINUX_O_RDWR { return Err(EACCES); }
+        // Bound the eager lease set and avoid destructive MAP_FIXED
+        // replacement for unsupported providers.
+        if bytes > 64 * LINUX_PAGE_SIZE || flags & LINUX_MAP_FIXED != 0 {
+            return Err(EOPNOTSUPP);
+        }
     }
     if offset >= size || bytes > size - offset {
         return Err(EOPNOTSUPP);
@@ -695,12 +716,22 @@ pub(super) fn map_read_file(
         size,
         offset: 0,
         status_flags: 0,
-        seals: SEALS,
+        seals: if writable { SEALS & !SEAL_WRITE } else { SEALS },
         maps: Vec::new(),
     })) else {
         let _ = super::descriptors::close_posix_reference(runtime, fd);
         return Err(ENOMEM);
     };
+    if writable {
+        // No VM peer is suspended across provider I/O. The first lease
+        // pins the inode size. Do not downgrade failed writes to snapshots.
+        for delta in (0..bytes).step_by(LINUX_PAGE_SIZE) {
+            if let Err(error) = page(runtime, id, (offset + delta) / LINUX_PAGE_SIZE) {
+                collect(runtime, id);
+                return Err(error);
+            }
+        }
+    }
     let result = map(
         runtime,
         pid,

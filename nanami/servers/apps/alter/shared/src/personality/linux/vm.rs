@@ -228,17 +228,28 @@ fn sys_file_mmap_inner(
     file: LinuxFile,
     offset: Word,
 ) -> Result<Word, i32> {
+    let writable_alias = flags & 3 == 1 && prot & LINUX_PROT_WRITE != 0;
+    let metadata = if writable_alias {
+        posix::POSIX_STAT_INCLUDE_LINKS
+    } else {
+        posix::POSIX_STAT_INCLUDE_VERSION
+    };
     let (identity, file_size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.file_reader.fstat(
         runtime.posix_port,
         file.posix_fd,
-        posix::POSIX_STAT_INCLUDE_VERSION,
+        metadata,
     ))
     .map_err(map_request_error)?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR {
         return Err(ENODEV);
     }
     if flags & 3 == 1 {
-        return super::memfd::map_read_file(
+        // This is only an early rejection. The page provider must verify
+        // the live link count before it grants any writable lease.
+        if writable_alias && identity >> 48 != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        return super::memfd::map_shared_file(
             runtime, pid, addr, len, prot, flags, file, file_size, offset,
         );
     }

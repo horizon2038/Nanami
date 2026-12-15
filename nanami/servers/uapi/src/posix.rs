@@ -75,6 +75,9 @@ pub const POSIX_REQUEST_FCHMOD: Word = 0xa13e;
 /// UNMAP releases the corresponding lease after those aliases are removed.
 pub const POSIX_REQUEST_MAP_READ_PAGE: Word = 0xa13f;
 pub const POSIX_REQUEST_UNMAP_READ_PAGE: Word = 0xa140;
+/// Like MAP_READ_PAGE for an unlinked writable file. Release with
+/// UNMAP_READ_PAGE after all application aliases have gone away.
+pub const POSIX_REQUEST_MAP_SCRATCH_PAGE: Word = 0xa14a;
 /// arg0: FD. Writes vfs::FilesystemStats at offset zero of client SHM.
 pub const POSIX_REQUEST_FSTATFS: Word = 0xa141;
 /// READ_DIR with arg3 subtracted from the shared open-file cursor for VFS I/O.

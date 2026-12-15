@@ -1,4 +1,4 @@
-//! VFS-owned, coherent read-only file pages. MAP_SHARED never becomes a private
+//! VFS-owned file pages, writable only for unlinked temporary files. MAP_SHARED never becomes a private
 //! snapshot. The same inode/offset shares one physical page across all clients.
 use super::*;
 use alloc::vec::Vec;
@@ -62,6 +62,9 @@ const _: () = assert!(core::mem::size_of::<Lease>()
 
 pub(super) struct Pages {
     pages: Vec<Page>,
+    // At most one entry per resident page. An unmap carries no access
+    // flags, so retain writeback responsibility until the last alias dies.
+    scratch: Vec<(u32, usize)>,
     leases: Vec<Lease>,
     heads: [u16; PAGE_BUCKETS],
     lease_heads: [u16; LEASE_BUCKETS],
@@ -141,6 +144,7 @@ impl Pages {
         assert!(MAX_PAGES <= u16::MAX as usize);
         Self {
             pages: Vec::new(),
+            scratch: Vec::new(),
             leases: Vec::new(),
             heads: [0; PAGE_BUCKETS],
             lease_heads: [0; LEASE_BUCKETS],
@@ -267,6 +271,27 @@ impl Pages {
         self.pages.iter().any(|page| page.inode == inode)
     }
 
+    pub(super) fn has_writers(&self) -> bool {
+        !self.scratch.is_empty()
+    }
+
+    /// Overlay only the part of a successful, bounds-checked read that can
+    /// have been changed through shared RAM. Never expose the EOF padding.
+    pub(super) unsafe fn overlay(&self, inode: u32, offset: usize, target: Word, bytes: usize) {
+        for &(id, base) in &self.scratch {
+            if id != inode { continue; }
+            let first = base.max(offset);
+            let stop = (base + PAGE_BYTES).min(offset + bytes);
+            if first >= stop { continue; }
+            let page = &self.pages[self.find_page(id, base).unwrap()];
+            ptr::copy(
+                (page.address + (first - base)) as *const u8,
+                (target + (first - offset)) as *mut u8,
+                stop - first,
+            );
+        }
+    }
+
     /// Called after each successful data write, including writes from native
     /// clients. Readers of existing aliases observe the new bytes directly.
     pub(super) unsafe fn update(&self, inode: u32, offset: usize, source: Word, bytes: usize) {
@@ -313,7 +338,9 @@ impl Pages {
     unsafe fn update_page(page: &Page, offset: usize, end: usize, source: Word) {
         let start = offset.max(page.offset);
         let stop = end.min(page.offset + PAGE_BYTES);
-        if start < stop {
+        // A flush is sourced directly from this page. Never copy a
+        // snapshot back over newer stores, or copy a range onto itself.
+        if start < stop && source + (start - offset) != page.address + (start - page.offset) {
             ptr::copy_nonoverlapping(
                 (source + start - offset) as *const u8,
                 (page.address + start - page.offset) as *mut u8,
@@ -321,6 +348,38 @@ impl Pages {
             );
         }
     }
+}
+
+/// Stage one bounded pass into the ordinary block cache. The caller owns
+/// the subsequent device barrier. Live aliases can dirty these pages again.
+pub(super) fn submit(
+    runtime: &mut Ext2Runtime, inode: Option<u32>, start: usize, end: usize,
+) -> Result<(), RequestError> {
+    for i in 0..runtime.mapped_pages.scratch.len() {
+        let (id, offset) = runtime.mapped_pages.scratch[i];
+        if inode.is_some_and(|number| number != id) || offset >= end || offset + PAGE_BYTES <= start {
+            continue;
+        }
+        let page = runtime.mapped_pages.find_page(id, offset).ok_or(RequestError::Protocol)?;
+        submit_page(runtime, page)?;
+    }
+    Ok(())
+}
+
+fn submit_page(runtime: &mut Ext2Runtime, index: usize) -> Result<(), RequestError> {
+    writeback::check_writable(runtime)?;
+    let page = &runtime.mapped_pages.pages[index];
+    let (id, offset, address) = (page.inode, page.offset, page.address);
+    let mut inode = read_inode(runtime, id)?;
+    if inode.links_count != 0 || offset >= inode.size as usize {
+        return Err(RequestError::Protocol);
+    }
+    let bytes = PAGE_BYTES.min(inode.size as usize - offset);
+    let source = ClientSession { active: true, pid: 0, shm_local: address, shm_size: PAGE_BYTES };
+    let done = write_file(runtime, source, &mut inode, id, offset, bytes, 0)
+        .map_err(RequestError::Status)?;
+    if done != bytes { return Err(RequestError::Protocol); }
+    Ok(())
 }
 
 pub(super) fn handle(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
@@ -359,10 +418,17 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
         let count = runtime.mapped_pages.pages[page].lease_count;
         if count == 0 { return Err(RequestError::Protocol); }
         if count == 1 {
+            let scratch = runtime.mapped_pages.scratch.iter()
+                .position(|&key| key == (file.inode, offset));
+            if scratch.is_some() {
+                // Keep the lease, page and inode pin on either failure.
+                submit_page(runtime, page)?;
+            }
             nanami_runtime::request_mapping_release(
                 runtime.mapped_pages.pages[page].address,
                 PAGE_BYTES,
             )?;
+            if let Some(index) = scratch { runtime.mapped_pages.scratch.swap_remove(index); }
             runtime.mapped_pages.remove_page(page);
         } else {
             runtime.mapped_pages.pages[page].lease_count -= 1;
@@ -373,6 +439,19 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     let inode = read_inode(runtime, file.inode)?;
     if offset >= inode.size as usize || runtime.frozen_by.is_some() {
         return Err(RequestError::InvalidArgument);
+    }
+    let writable = request.code == nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
+    if writable {
+        // The optional direct block reader cannot overlay writable RAM.
+        // Refuse this lease before sharing any capability on that build.
+        if inode.links_count != 0 || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1") {
+            return Err(RequestError::Unsupported);
+        }
+        writeback::check_writable(runtime)?;
+    }
+    let add_writer = writable && !runtime.mapped_pages.scratch.contains(&(file.inode, offset));
+    if add_writer {
+        runtime.mapped_pages.scratch.try_reserve(1).map_err(|_| RequestError::Unsupported)?;
     }
     if runtime.mapped_pages.leases.len() >= MAX_LEASES {
         return Err(RequestError::Unsupported);
@@ -447,6 +526,7 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     });
     // Lease capacity was reserved before sharing. Publish the count only after
     // success; a failed final release leaves both the lease and count intact.
+    if add_writer { runtime.mapped_pages.scratch.push((file.inode, offset)); }
     runtime.mapped_pages.pages[page].lease_count += 1;
     Ok(peer_address)
 }

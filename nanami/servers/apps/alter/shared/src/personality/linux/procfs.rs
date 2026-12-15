@@ -74,6 +74,11 @@ pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
 }
 
 pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Word> {
+    // Directory handles never carry authority to inspect another task.
+    if matches!(path, b"/proc/self/fd" | b"/proc/thread-self/fd") {
+        runtime.managed_process(caller)?;
+        return Some(VirtualNode::ProcFd.id());
+    }
     let rest = path.strip_prefix(b"/proc/")?;
     let split = rest
         .iter()
@@ -113,6 +118,9 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
         b"exe" => VirtualNode::ProcSelfExe,
+        b"fd" if subject == caller || subject == runtime.thread_group(caller) => {
+            return Some(VirtualNode::ProcFd.id());
+        }
         b"net" => return Some(VirtualNode::ProcNet.id()),
         b"net/arp" => return Some(VirtualNode::ProcNetArp.id()),
         _ => return None,
@@ -132,6 +140,7 @@ pub(super) fn directory_path(value: Word, out: &mut [u8]) -> Option<usize> {
     let mut text = Text::new(out);
     match node(value)? {
         VirtualNode::ProcProcess => write!(text, "/proc/{}", value >> 32).ok()?,
+        VirtualNode::ProcFd => text.write_str("/proc/self/fd").ok()?,
         VirtualNode::ProcTask => write!(text, "/proc/{}/task", value >> 32).ok()?,
         _ => return None,
     }
@@ -154,6 +163,21 @@ pub(super) fn directory_entry<'a>(
     validate(runtime, caller, value)?;
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
+    if directory == VirtualNode::ProcFd {
+        // Resume at the next descriptor number, independent of holes and
+        // closes. No table snapshot, file pin or capability is exported.
+        let Some(fd) = (cookie..LINUX_FD_MAX).find(|&fd| runtime.linux_file(caller, fd).is_some()) else {
+            return Ok(None);
+        };
+        let mut text = Text::new(name);
+        write!(text, "{fd}").map_err(|_| EIO)?;
+        let used = text.used;
+        return Ok(Some(Entry {
+            name: &name[..used],
+            resource: resource(VirtualNode::ProcFdEntry, fd + 1),
+            next: fd + 1,
+        }));
+    }
     if directory == VirtualNode::ProcProcess {
         let entries: &[(&[u8], VirtualNode)] = &[
             (b"stat", VirtualNode::ProcStat),
@@ -168,6 +192,11 @@ pub(super) fn directory_entry<'a>(
             (b"mountinfo", VirtualNode::ProcMountInfo),
             (b"mounts", VirtualNode::ProcMounts),
         ];
+        if cookie == entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
+            return Ok(Some(Entry {
+                name: b"fd", resource: VirtualNode::ProcFd.id(), next: cookie + 1,
+            }));
+        }
         return Ok(entries.get(cookie).map(|(name, node)| Entry {
             name,
             resource: if *node == VirtualNode::ProcNet {

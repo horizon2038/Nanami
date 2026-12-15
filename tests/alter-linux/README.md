@@ -1755,7 +1755,9 @@ signal interruption and restart. It also exercises OFD locks across duplicate
 descriptors, fork, partial unlock, descriptor reuse, and final close. The
 second checks the statx mask and queries a traditional lock through OFD_GETLK.
 Require `PROC-FD-LINK-PASS` from the third fixture. It checks bounded readlinkat
-on a duplicate, tracking a renamed file, and the error after close.
+on a duplicate, tracking a renamed file, and the error after close. It
+also enumerates both FD directories with short getdents64 buffers and
+checks the link type and relative readlinkat.
 Require `WIDE-FDS-PASS` from the fourth fixture. It checks select and pselect6
 across four words, poll beyond entry 64, forked aliases, exhaustion and reuse
 of high descriptors for a pipe. It also passes an mmap FD with nonzero

@@ -139,6 +139,7 @@ pub struct Process {
     job: Job,
     started_at: usize,
     exit_status: usize,
+    open_fds: Vec<Word>,
     argument_count: usize,
     argument_vector: usize,
 }
@@ -213,6 +214,9 @@ impl Runtime {
             _shm: shm,
             memory_maps: Vec::new(),
         }
+    }
+    fn linux_file(&self, pid: Word, fd: Word) -> Option<()> {
+        self.managed_process(pid)?.open_fds.contains(&fd).then_some(())
     }
     fn managed_process(&self, pid: usize) -> Option<&Process> {
         PROCESS_QUERIES.with(|count| count.set(count.get() + 1));
@@ -803,4 +807,27 @@ fn own_descriptor_link_parser_rejects_other_tasks_and_traversal() {
         b"/proc/self/fd/01", b"/proc/self/fd/", b"/proc/self/fd/4294967296"] {
         assert_eq!(procfs::self_fd(path), None);
     }
+}
+
+#[test]
+fn fd_directory_resumes_after_holes_and_never_enumerates_a_peer_table() {
+    let mut r = Runtime::new();
+    r.managed[0].open_fds = vec![0, 2, 14];
+    r.managed[1].open_fds = vec![8];
+    let directory = entry(&r, 9, b"/proc/self/fd");
+    assert_eq!(entry(&r, 9, b"/proc/thread-self/fd"), directory);
+    assert_eq!(entry(&r, 9, b"/proc/9/fd"), directory);
+    assert!(procfs::lookup(&r, 9, b"/proc/3/fd").is_none());
+    let mut name = [0; 32];
+    let first = procfs::directory_entry(&r, 9, directory, 0, &mut name).unwrap().unwrap();
+    assert_eq!(first.name, b"0");
+    let next = first.next;
+    r.managed[0].open_fds.remove(1);
+    let second = procfs::directory_entry(&r, 9, directory, next, &mut name).unwrap().unwrap();
+    assert_eq!(second.name, b"14");
+    assert!(matches!(procfs::node(second.resource), Some(VirtualNode::ProcFdEntry)));
+    assert_eq!(second.next, 15);
+    assert!(procfs::directory_entry(&r, 9, directory, 15, &mut name).unwrap().is_none());
+    let own = procfs::directory_entry(&r, 3, directory, 0, &mut name).unwrap().unwrap();
+    assert_eq!(own.name, b"8");
 }

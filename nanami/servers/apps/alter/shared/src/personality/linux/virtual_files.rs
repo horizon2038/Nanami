@@ -29,7 +29,7 @@ pub(super) fn sys_virtual_getdents(
         let mut name = [0u8; 20];
         let entry = if matches!(
             directory,
-            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask
+            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
@@ -55,7 +55,9 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if node.is_directory() {
+        let dtype = if node == VirtualNode::ProcFdEntry {
+            super::LINUX_DT_LNK
+        } else if node.is_directory() {
             LINUX_DT_DIR
         } else if node.is_regular_file() {
             LINUX_DT_REG

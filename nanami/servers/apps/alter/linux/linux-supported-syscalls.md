@@ -435,6 +435,9 @@ caller's bounded native stack frame.
 
 ### Process inspection
 
+Opening `/proc/self/fd` or `/proc/thread-self/fd` and using `getdents64`
+lists the current caller's open descriptor numbers as links. Enumeration
+resumes at the next descriptor number even across holes and closes.
 `readlink` and `readlinkat` on `/proc/self/fd/N` and `/proc/thread-self/fd/N`
 resolve the caller's live POSIX-backed files and directories within the guest
 root. Rename follows the linked directory entry. A closed or unlinked entry

@@ -59,6 +59,8 @@ pub enum VirtualNode {
     ProcMaps = 52,
     ProcMountInfo,
     DevShm,
+    ProcFd,
+    ProcFdEntry,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -124,6 +126,8 @@ impl VirtualNode {
             52 => Some(Self::ProcMaps),
             53 => Some(Self::ProcMountInfo),
             54 => Some(Self::DevShm),
+            55 => Some(Self::ProcFd),
+            56 => Some(Self::ProcFdEntry),
             _ => None,
         }
     }
@@ -147,6 +151,7 @@ impl VirtualNode {
                 | Self::ProcSelf
                 | Self::ProcProcess
                 | Self::ProcTask
+                | Self::ProcFd
                 | Self::Sys
                 | Self::SysClass
                 | Self::SysClassInput

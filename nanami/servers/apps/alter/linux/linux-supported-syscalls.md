@@ -30,7 +30,9 @@ including procfs, sysfs, devpts, RAM files, pipes, sockets and anonymous-inode
 descriptors. Real ext2 files/directories query live cached superblock counters
 through POSIX/VFS in one request per service, including pending writeback changes.
 The 64-bit Linux statfs layout is 120 bytes. Synthetic filesystems report zero
-capacity counters rather than inventing available memory or disk space.
+capacity counters. The empty directory at `/dev/shm` reports zero available
+bytes. It does not provide writable named shared memory. `/proc/self/mountinfo`
+describes the guest root, procfs, devtmpfs, sysfs and devpts.
 
 Positioned regular-file I/O does not change the open-file description's offset,
 including descriptors shared through `dup`/`fork`. `newfstatat` supports
@@ -151,6 +153,13 @@ where the architecture has them.
 `close_range` closes an inclusive range in one request, or marks it CLOEXEC.
 UNSHARE makes a private table for a caller sharing CLONE_FILES; failure leaves
 the original table and its references intact.
+
+For regular files, `fcntl` supports `F_GETLK`, `F_SETLK`, `F_SETLKW` and their
+`F_OFD_*` variants. Traditional locks belong to the file table and are released
+when the owner closes any descriptor for the file. OFD locks follow the open
+description across dup and fork until the last reference closes. An independent
+open can conflict even in the same process. OFD commands require an input
+`l_pid` of zero. A conflicting OFD lock reports `l_pid` of -1.
 
 Event counters support semaphore mode, nonblocking I/O, shared dup/fork state,
 and blocking read/write through the existing readiness waiters. Epoll supports
@@ -414,6 +423,11 @@ does not retain the cache's metadata table both in its return value and in its
 caller's bounded native stack frame.
 
 ### Process inspection
+
+`readlink` and `readlinkat` on `/proc/self/fd/N` and `/proc/thread-self/fd/N`
+resolve the caller's live POSIX-backed files and directories within the guest
+root. Rename follows the linked directory entry. A closed or unlinked entry
+returns `ENOENT`. This does not implement opening paths through FD links.
 
 The personality-owned `/proc` enumerates numeric thread-group directories from
 Alter's managed process table, limited to the caller's execution context. It

@@ -206,6 +206,7 @@ fn virtual_directory(node: VirtualNode) -> Option<&'static [u8]> {
         VirtualNode::Dev => Some(b"/dev"),
         VirtualNode::DevInput => Some(b"/dev/input"),
         VirtualNode::DevPts => Some(b"/dev/pts"),
+        VirtualNode::DevShm => Some(b"/dev/shm"),
         VirtualNode::Proc => Some(b"/proc"),
         VirtualNode::ProcSelf => Some(b"/proc/self"),
         VirtualNode::ProcNet => Some(b"/proc/net"),

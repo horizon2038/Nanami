@@ -102,6 +102,8 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"comm" => VirtualNode::ProcComm,
         b"statm" => VirtualNode::ProcStatm,
         b"maps" => VirtualNode::ProcMaps,
+        b"mountinfo" => VirtualNode::ProcMountInfo,
+        b"mounts" => VirtualNode::ProcMounts,
         b"exe" => VirtualNode::ProcSelfExe,
         b"net" => return Some(VirtualNode::ProcNet.id()),
         b"net/arp" => return Some(VirtualNode::ProcNetArp.id()),
@@ -155,6 +157,8 @@ pub(super) fn directory_entry<'a>(
             (b"exe", VirtualNode::ProcSelfExe),
             (b"net", VirtualNode::ProcNet),
             (b"maps", VirtualNode::ProcMaps),
+            (b"mountinfo", VirtualNode::ProcMountInfo),
+            (b"mounts", VirtualNode::ProcMounts),
         ];
         return Ok(entries.get(cookie).map(|(name, node)| Entry {
             name,

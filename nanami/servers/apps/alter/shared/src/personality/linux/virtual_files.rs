@@ -94,7 +94,7 @@ pub(super) fn sys_virtual_read(
             runtime, pid, user_buffer, len, file.flags & LINUX_O_NONBLOCK != 0,
         );
     }
-    if file.resource >> 32 != 0 && node != VirtualNode::ProcSelfExe
+    if file.resource >> 32 != 0 && !matches!(node, VirtualNode::ProcSelfExe | VirtualNode::ProcMounts | VirtualNode::ProcMountInfo)
         || node == VirtualNode::ProcUptime
         || node == VirtualNode::ProcSystemStat
         || node == VirtualNode::ProcCpuInfo
@@ -147,6 +147,13 @@ pub(super) fn sys_virtual_read(
         resolver_text = [0u8; 64];
         let len = super::resolver::read_resolv_conf(runtime, &mut resolver_text)?;
         &resolver_text[..len]
+    } else if matches!(node, VirtualNode::ProcMountInfo | VirtualNode::ProcMounts) {
+        super::procfs::validate(runtime, pid, file.resource)?;
+        if node == VirtualNode::ProcMountInfo {
+            virtual_fs::mount_info(runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly)
+        } else {
+            virtual_fs::static_file(node).ok_or(EINVAL)?
+        }
     } else if node == VirtualNode::ProcSelfExe {
         super::procfs::validate(runtime, pid, file.resource)?;
         let subject = if file.resource >> 32 == 0 {

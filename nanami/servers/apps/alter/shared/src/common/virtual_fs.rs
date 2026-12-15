@@ -57,6 +57,8 @@ pub enum VirtualNode {
     DevRandom,
     DevUrandom,
     ProcMaps = 52,
+    ProcMountInfo,
+    DevShm,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -120,6 +122,8 @@ impl VirtualNode {
             50 => Some(Self::DevRandom),
             51 => Some(Self::DevUrandom),
             52 => Some(Self::ProcMaps),
+            53 => Some(Self::ProcMountInfo),
+            54 => Some(Self::DevShm),
             _ => None,
         }
     }
@@ -135,6 +139,7 @@ impl VirtualNode {
                 | Self::Dev
                 | Self::DevInput
                 | Self::DevPts
+                | Self::DevShm
                 | Self::DevDri
                 | Self::SysClassDrm
                 | Self::SysDrmCard
@@ -164,6 +169,7 @@ impl VirtualNode {
                 | Self::ProcCpuInfo
                 | Self::ProcMemInfo
                 | Self::ProcMounts
+                | Self::ProcMountInfo
                 | Self::ProcSystemStat
                 | Self::ProcNetArp
                 | Self::ProcStat
@@ -233,6 +239,9 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/sys/class/drm/card0/uevent" if graphics_enabled => Some(VirtualNode::SysDrmUevent),
         b"/" => Some(VirtualNode::Root),
         b"/dev" => Some(VirtualNode::Dev),
+        // An empty directory on the virtual device filesystem. statfs on
+        // this mount reports no capacity for named shared-memory files.
+        b"/dev/shm" => Some(VirtualNode::DevShm),
         b"/dev/ptmx" | b"/dev/pts/ptmx" => Some(VirtualNode::DevPtmx),
         b"/dev/pts" => Some(VirtualNode::DevPts),
         b"/dev/input" => Some(VirtualNode::DevInput),
@@ -257,6 +266,7 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/cpuinfo" => Some(VirtualNode::ProcCpuInfo),
         b"/proc/stat" => Some(VirtualNode::ProcSystemStat),
         b"/proc/meminfo" => Some(VirtualNode::ProcMemInfo),
+        b"/proc/self/mountinfo" => Some(VirtualNode::ProcMountInfo),
         b"/proc/mounts" | b"/proc/self/mounts" => Some(VirtualNode::ProcMounts),
         b"/proc/uptime" => Some(VirtualNode::ProcUptime),
         b"/proc/net" | b"/proc/self/net" => Some(VirtualNode::ProcNet),
@@ -315,6 +325,8 @@ pub fn directory_entry(
                 node: VirtualNode::DevConsole,
             },
             11 if graphics_enabled => DirectoryEntry { name: b"dri", node: VirtualNode::DevDri },
+            i if i == if graphics_enabled { 12 } else { 8 } =>
+                DirectoryEntry { name: b"shm", node: VirtualNode::DevShm },
             _ => return None,
         },
         VirtualNode::DevInput => match index {
@@ -362,6 +374,8 @@ pub fn directory_entry(
             _ => return None,
         },
         VirtualNode::ProcSelf => match index {
+            2 => DirectoryEntry { name: b"mounts", node: VirtualNode::ProcMounts },
+            3 => DirectoryEntry { name: b"mountinfo", node: VirtualNode::ProcMountInfo },
             0 => DirectoryEntry {
                 name: b"exe",
                 node: VirtualNode::ProcSelfExe,
@@ -434,9 +448,24 @@ pub fn directory_entry(
     Some(entry)
 }
 
+pub fn mount_info(readonly: bool) -> &'static [u8] {
+    // Stable mount IDs in the guest namespace. Never expose the host tree.
+    macro_rules! mounts {
+        ($root:literal) => { concat!(
+            "1 1 0:1 / / ", $root, " - ext2 nanami ", $root, "\n",
+            "2 1 0:2 / /proc ro - proc proc ro\n",
+            "3 1 0:3 / /dev rw - devtmpfs dev rw\n",
+            "4 1 0:4 / /sys ro - sysfs sys ro\n",
+            "5 3 0:5 / /dev/pts rw - devpts devpts rw\n",
+        ).as_bytes() };
+    }
+    if readonly { mounts!("ro") } else { mounts!("rw") }
+}
+
 pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
     match node {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
+        VirtualNode::ProcMountInfo => Some(mount_info(false)),
         VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
         VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n"),
         VirtualNode::SysDrmDev => Some(b"226:0\n"),

@@ -24,6 +24,8 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcVersion
         | VirtualNode::ProcCpuInfo
         | VirtualNode::ProcMemInfo
+        | VirtualNode::ProcMountInfo
+        | VirtualNode::ProcMounts
         | VirtualNode::ProcNet
         | VirtualNode::ProcNetArp
         | VirtualNode::ProcProcess

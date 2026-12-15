@@ -775,3 +775,22 @@ fn proc_dirfd_paths_and_uptime_have_linux_formats() {
         "12.45 0.00\n"
     );
 }
+
+#[test]
+fn mount_info_is_scoped_and_dev_shm_is_enumerated_with_or_without_graphics() {
+    let runtime = Runtime::new();
+    assert_eq!(entry(&runtime, 8, b"/proc/self/mountinfo"), entry(&runtime, 9, b"/proc/3/mountinfo"));
+    assert!(procfs::lookup(&runtime, 9, b"/proc/7/mountinfo").is_none());
+    for readonly in [true, false] {
+        let text = std::str::from_utf8(virtual_fs::mount_info(readonly)).unwrap();
+        let mode = if readonly { "ro" } else { "rw" };
+        assert!(text.starts_with(&format!("1 1 0:1 / / {mode} - ext2 nanami {mode}\n")));
+        assert!(text.contains("3 1 0:3 / /dev rw - devtmpfs dev rw\n"));
+    }
+    for gui in [false, true] {
+        let node = virtual_fs::lookup(b"/dev/shm", gui).unwrap();
+        assert!(node.is_directory());
+        assert!((0..).map_while(|i| virtual_fs::directory_entry(VirtualNode::Dev, i, gui))
+            .any(|e| e.name == b"shm" && e.node == node));
+    }
+}

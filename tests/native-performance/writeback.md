@@ -503,6 +503,21 @@ Timer delays alone cannot establish that the command was still in flight.
 Check the stopped snapshot against the input file with exactly the
 overwritten intervals replaced by bytes of value `0x56`.
 
+### Independent read while the block cache is full
+
+Add `-DRANGE_READ_DIRTY` and `'-DRANGE_READ_PEER="/bin/other"'` to the
+`-DRANGE_LEAD` build above. Use a different, allocated regular file at
+least 136 KiB long on the same ext2 filesystem. Use 4 KiB blocks, a
+1 MiB cache, queued POSIX I/O and the asynchronous ext2 and AHCI read
+channels. The guest saves 8 KiB from offset 128 KiB before the first
+overwrite. Each round reads those bytes again while the two dirty
+extents occupy all 256 slots, then checks both extents through the
+duplicate. A read requiring a missing indirect table must make progress
+without forcing a writeback to free a slot. Check six `PEER-READ` records,
+the dirty read checks below, the unchanged peer and the final on-disk
+contents. The peer read time is excluded from `delay` and included in
+`elapsed`. Use a separate diagnostic run to count actual device submissions.
+
 ### Readback before explicit synchronization
 
 Add `-DRANGE_READ_DIRTY` to the `-DRANGE_LEAD` build. The probe replaces

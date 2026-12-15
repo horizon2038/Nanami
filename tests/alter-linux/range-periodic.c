@@ -27,6 +27,15 @@ static unsigned char payload[LENGTH], actual[LENGTH];
 #endif
 static uint64_t dirty_read[ROUNDS];
 #endif
+#ifdef RANGE_READ_PEER
+#ifndef RANGE_READ_DIRTY
+#error "RANGE_READ_PEER needs RANGE_READ_DIRTY"
+#endif
+// Read two blocks from the indirect region, above the one-page fast
+// path, through a different open file.
+static unsigned char peer_bytes[8192];
+static uint64_t peer_read[ROUNDS];
+#endif
 #ifdef RANGE_BURST
 #ifndef RANGE_LEAD
 #error "RANGE_BURST needs both disjoint extents (-DRANGE_LEAD)"
@@ -60,6 +69,13 @@ int main(void) {
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 4194321) return 1;
     int alias = dup(fd);
     if (alias < 0 || syncfs(fd)) return 2;
+#ifdef RANGE_READ_PEER
+    int peer = open(RANGE_READ_PEER, O_RDONLY);
+    struct stat other;
+    if (peer < 0 || fstat(peer, &other) || !S_ISREG(other.st_mode) ||
+        other.st_dev != st.st_dev || other.st_ino == st.st_ino ||
+        pread(peer, peer_bytes, sizeof(peer_bytes), FIRST) != sizeof(peer_bytes)) return 11;
+#endif
 #ifdef RANGE_BURST
     for (unsigned j = 0; j < 7; ++j) memset(earlier[j], 0x71 + j, LENGTH);
 #endif
@@ -87,11 +103,20 @@ int main(void) {
         if (pwrite(fd, payload, LENGTH, OFFSET) != LENGTH) return 3;
         uint64_t written = tick();
 #ifdef RANGE_READ_DIRTY
+        uint64_t read_start = written;
+#ifdef RANGE_READ_PEER
+        // The two overwrites span the entire regular cache budget.
+        // The other file needs both its own indirect table and its data.
+        if (pread(peer, actual, sizeof(peer_bytes), FIRST) != sizeof(peer_bytes) ||
+            memcmp(actual, peer_bytes, sizeof(peer_bytes))) return 12;
+        read_start = tick();
+        peer_read[i] = read_start - written;
+#endif
         // Reading through a duplicate must see both overwrites without
         // first forcing them to disk to make room for the indirect table.
         if (pread(alias, actual, LENGTH, FIRST) != LENGTH || memcmp(payload, actual, LENGTH) ||
             pread(alias, actual, LENGTH, OFFSET) != LENGTH || memcmp(payload, actual, LENGTH)) return 10;
-        dirty_read[i] = tick() - written;
+        dirty_read[i] = tick() - read_start;
 #elif !defined(RANGE_BURST)
         // Check the actual ticket state in a separate diagnostic run.
         delay();
@@ -120,6 +145,9 @@ int main(void) {
                                       waited - submitted, synced - waited, checked - synced,
                                       checked - first_write };
     }
+#ifdef RANGE_READ_PEER
+    if (lseek(peer, 0, SEEK_CUR) || close(peer)) return 13;
+#endif
     if (lseek(fd, 0, SEEK_CUR) || close(fd) || close(alias)) return 8;
     FILE *report = fopen(RANGE_REPORT, "wx");
     if (!report) return 9;
@@ -128,6 +156,10 @@ int main(void) {
 #ifdef RANGE_READ_DIRTY
         fprintf(report, "DIRTY-READ round=%u read=%" PRIu64 "\n", i, dirty_read[i]);
         s.delay -= dirty_read[i];
+#ifdef RANGE_READ_PEER
+        fprintf(report, "PEER-READ round=%u read=%" PRIu64 "\n", i, peer_read[i]);
+        s.delay -= peer_read[i];
+#endif
 #endif
         fprintf(report, "PERIODIC round=%u joined=%u write=%" PRIu64 " delay=%" PRIu64 " submit=%" PRIu64
                 " wait=%" PRIu64 " sync=%" PRIu64 " cycle=%" PRIu64

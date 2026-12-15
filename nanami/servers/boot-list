@@ -6,8 +6,8 @@
 # Exact @process affinity wins; absent CPUs retain ordinary round-robin.
 # Keep compatibility, namespace and VFS brokers local without pinning Linux
 # workers, rendering or device drivers. Preferences grant no authority.
-@placement 21 2
-@placement 22 2
+@placement 21 0
+@placement 22 0
 #
 # Keep this list minimal. It must not depend on vfs/rootfs because Alpha reads
 # it from embedded initramfs before any filesystem service exists.

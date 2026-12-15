@@ -154,15 +154,23 @@ fn all_priority_classes_remain_bounded_and_legacy_defaults_stay_automatic() {
         assert_eq!(legacy.select_affinity(priority, None, || 1), 1);
     }
     assert_eq!(policies.select_affinity(32, None, || 3), 3);
-    let single_core =
-        ProcessPolicies::parse(include_str!("../../nanami/servers/boot-list"), 1).unwrap();
-    assert_eq!(single_core.select_affinity(21, None, || 0), 0);
-    assert_eq!(single_core.select_affinity(22, None, || 0), 0);
-    let shipped =
-        ProcessPolicies::parse(include_str!("../../nanami/servers/boot-list"), 4).unwrap();
-    assert_eq!(shipped.select_affinity(21, None, || 3), 2);
-    // Warm VFS requests stay local to the compatibility/namespace brokers.
-    assert_eq!(shipped.select_affinity(22, None, || 3), 2);
+}
+
+#[test]
+fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
+    let config = include_str!("../../nanami/servers/boot-list");
+    for cores in [1, 2, 4] {
+        let shipped = ProcessPolicies::parse(config, cores).unwrap();
+        for priority in [21, 22] {
+            let automatic = cores - 1;
+            assert_eq!(shipped.select_affinity(priority, None, || automatic), 0);
+            assert_eq!(
+                shipped.select_affinity(priority, Some(automatic), || unreachable!()),
+                automatic
+            );
+        }
+    }
+    let shipped = ProcessPolicies::parse(config, 4).unwrap();
     // Device drivers, rendering and guest workers keep their automatic CPU.
     assert_eq!(shipped.select_affinity(23, None, || 3), 3);
     assert_eq!(shipped.select_affinity(24, None, || 1), 1);

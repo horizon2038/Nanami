@@ -417,33 +417,28 @@ duplicate image rules, unknown options, and out-of-topology affinity fail closed
 Malformed startup entries are reported, not silently ignored. Alpha's component
 entries do not accept argv; rootfs system/session manifests retain argv support.
 
-Optional priority-class placement preferences are independent of image grants:
+The x86_64 boot list sets two priority-class placement preferences.
 
 ```text
-@placement 21 2
-@placement 22 2
+@placement 21 0
+@placement 22 0
 ```
 
-This example prefers CPU 2 for newly created priority-21/22 processes, including
-rootfs buffer spawns and raw fork/thread creation. It does not change their priority,
-grant platform/Service authority, or identify an application by its name.
-An explicit `@process ... affinity=N` wins. Otherwise the normal automatic slot
-is consumed first, preserving other processes' round-robin sequence; an absent
-preferred CPU falls back to that slot. CPU IDs are 0..63 and priorities 0..31;
-malformed or duplicate priority rules are rejected even if the CPU is absent.
-Without these declarations the existing placement behavior is retained.
+CPU 0 hosts Alpha, which services mapping and guest memory requests.
+Keeping the compatibility, namespace and VFS brokers there shortens IPC
+between them and Alpha during shared library loading. This preference
+applies to **all** new processes at priority 21 or 22, including rootfs
+buffer spawns and raw fork or thread creation at those priorities.
+Linux guests at priority 4, rendering and disk drivers keep their existing
+placement rules. Requests from a guest running on another CPU still cross
+cores, and competing for CPU 0 may cost more on other workloads.
 
-The checked-in x86_64 preferences group the priority-21 compatibility/session
-brokers and priority-22 VFS broker on CPU 2 when available. Guest priority-4
-tasks, rendering and device-driver placement remain automatic or explicitly
-configured. This favors Tiny Core metadata traffic; a native client on another
-CPU can instead pay more for direct bulk VFS reads. The
-paired measurements
-preserve both outcomes. These are editable
-user-level scheduling defaults, not built-in meanings of priorities or names.
-Tune/remove the declarations for a different topology or workload; this is not a
-guarantee that one placement is fastest on every machine. No Kernel/IPC ABI,
-new RPC or CPU-time isolation is introduced.
+An explicit `@process ... affinity=N` wins. Otherwise Alpha consumes the
+normal automatic slot first to preserve the round-robin sequence for other
+processes. An unavailable preferred CPU falls back to that slot. CPU IDs are
+0..63 and priorities 0..31. Malformed or duplicate priority rules are
+rejected even if the CPU is absent. These boot preferences grant no authority
+and leave priorities unchanged. Remove them to use automatic placement.
 
 `cargo xtask build --boot-list <configuration> --boot-module <file>` selects an
 external boot configuration and packages a module as `./modules/<basename>`.

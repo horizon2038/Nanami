@@ -123,3 +123,30 @@ timing packet and prints its epoch as `FF-SCOPE` or `SURF-SCOPE`. Match that
 epoch to the serial `alter.scope-caller` rows. Filter by image and PID for
 application counts. The scope also includes the observer, Xorg and other
 clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
+
+### Comparing desktop boots
+
+Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the
+`browser` file from the same boot. Keep each boot in a separate directory.
+Run the comparison once per accelerator with the same image settings,
+commands and observation conditions in each group.
+
+```sh
+python3 tests/native-performance/desktop_latency.py --accel kvm \
+    --before captures/base-kvm-* --after captures/candidate-kvm-*
+python3 tests/native-performance/desktop_latency.py --accel tcg \
+    --before captures/base-tcg-* --after captures/candidate-tcg-*
+```
+
+The table gives counts, medians and observed maxima in seconds. The
+percentage compares medians. Negative values mean shorter intervals.
+The repeat row pools the five repeats per boot. The first-paint row
+already includes startup. Navigation has its own time origin.
+
+The script checks trial order, exit records, the Fastfetch module list
+and both X11 pixel confirmations. Inspect the module results for changes
+and verify HTTP requests and screenshots separately. If all boot
+directories include `mode.json` with the QMP `query-kvm` result in
+`accel` and the disk's `inserted.cache` object in `cache`, the script
+also checks the KVM flag, matching cache settings and enabled flushes.
+Without those files the accelerator label comes from the command line.

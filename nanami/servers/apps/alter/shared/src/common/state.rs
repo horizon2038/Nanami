@@ -48,6 +48,9 @@ pub mod vm_member_set;
 pub use vm_member_set::VmMembers;
 #[path = "state/vm_members.rs"]
 mod vm_members;
+#[path = "state/task_slots.rs"]
+mod task_slots;
+const _: () = assert!(crate::abi::ALTER_MANAGED_PROCESS_MAX <= VmMembers::CAPACITY);
 #[path = "state/processes.rs"]
 mod processes;
 #[path = "state/image_name.rs"]
@@ -76,7 +79,7 @@ mod waiters;
 use nanami_runtime::{RequestError, Word};
 
 use super::framebuffer_size::FramebufferSize;
-use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_MANAGED_PROCESS_MAX};
+use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_CONTROL_CLIENT_MAX};
 use crate::process::LinuxSyscallContext;
 
 // Shared by allocation, RLIMIT_NOFILE, poll, select and epoll. Each
@@ -547,8 +550,8 @@ pub struct Runtime {
     /// Accepted fault whose reply has not yet been sent. Not a runnable task.
     pub current_fault_pid: Word,
     pub ptys: pty::Ptys,
-    pub terminal_controls: [TerminalControl; ALTER_MANAGED_PROCESS_MAX],
-    pub clients: [clients::ClientMemory; ALTER_MANAGED_PROCESS_MAX],
+    pub terminal_controls: [TerminalControl; ALTER_CONTROL_CLIENT_MAX],
+    pub clients: [clients::ClientMemory; ALTER_CONTROL_CLIENT_MAX],
     pub internal_shm: Word,
     pub internal_shm_size: Word,
     pub posix_port: Word,
@@ -659,9 +662,9 @@ impl Runtime {
             wait_shape: super::wait_shape::Trace::new(),
             write_window: page_window::WriteWindow::new(),
             current_fault_pid: 0,
-            terminal_controls: [TerminalControl::EMPTY; ALTER_MANAGED_PROCESS_MAX],
+            terminal_controls: [TerminalControl::EMPTY; ALTER_CONTROL_CLIENT_MAX],
             ptys: pty::Ptys::new(),
-            clients: [clients::ClientMemory::EMPTY; ALTER_MANAGED_PROCESS_MAX],
+            clients: [clients::ClientMemory::EMPTY; ALTER_CONTROL_CLIENT_MAX],
             internal_shm: 0,
             internal_shm_size: 0,
             posix_port,
@@ -731,7 +734,7 @@ impl Runtime {
             trapped_faults: 0,
             trace_ever_enabled: false,
             signals_pending: false,
-            managed: alloc::vec![ManagedProcess::EMPTY; ALTER_MANAGED_PROCESS_MAX],
+            managed: task_slots::new(ManagedProcess::EMPTY),
             process_index: process_index::ProcessIndex::new(),
             pipes: [LinuxPipe::EMPTY; LINUX_PIPE_MAX],
             poll_objects: poll_objects::Objects::new(),

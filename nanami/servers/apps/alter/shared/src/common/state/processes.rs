@@ -207,15 +207,9 @@ impl Runtime {
         }
     }
 
-    pub fn next_pcb_slot(&self) -> Option<Word> {
-        let mut i = 0usize;
-        while i < self.managed.len() {
-            if self.managed[i].pid == 0 {
-                return Some(crate::abi::ALTER_MANAGED_PCB_SLOT_BASE + i as Word);
-            }
-            i += 1;
-        }
-        None
+    pub fn next_pcb_slot(&mut self) -> Option<Word> {
+        task_slots::available(&mut self.managed, ManagedProcess::EMPTY, |p| p.pid == 0)
+            .map(|index| crate::abi::ALTER_MANAGED_PCB_SLOT_BASE + index)
     }
 
     pub(super) fn managed_slot(&self, pid: Word) -> Option<usize> {

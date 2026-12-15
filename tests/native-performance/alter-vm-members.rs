@@ -1,6 +1,12 @@
 //! Production membership transitions against a full-table independent oracle.
 #![allow(dead_code)]
+extern crate alloc;
 type Word = usize;
+extern crate self as nanami_runtime;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/abi.rs"]
+mod abi;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/task_slots.rs"]
+mod task_slots;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_member_set.rs"]
 mod vm_member_set;
 use vm_member_set::VmMembers;
@@ -83,11 +89,11 @@ fn check(runtime: &Runtime) {
 
 #[test]
 fn set_boundaries_sorted_order_and_unknown_leader_fallback_never_alias_pid_bits() {
-    for len in 0..=130 {
-        let set = (0..128).rev().fold(VmMembers::EMPTY, VmMembers::with);
+    for len in 0..=VmMembers::CAPACITY + 2 {
+        let set = (0..VmMembers::CAPACITY).rev().fold(VmMembers::EMPTY, VmMembers::with);
         assert_eq!(
             set.bounded(len).indices().collect::<Vec<_>>(),
-            (0..len.min(128)).collect::<Vec<_>>()
+            (0..len.min(VmMembers::CAPACITY)).collect::<Vec<_>>()
         );
     }
     assert!(VmMembers::singleton(usize::MAX).is_empty());
@@ -117,7 +123,7 @@ fn set_boundaries_sorted_order_and_unknown_leader_fallback_never_alias_pid_bits(
 #[test]
 fn every_live_group_matches_linear_oracle_through_install_join_exec_remove_and_slot_reuse() {
     let mut seed = 0x7a50b17u64;
-    for size in [1, 8, 64, 65, 128, 129, 257] {
+    for size in [1, 8, 64, 65, 128, 129, 192, 193, 257] {
         let mut runtime = Runtime::new(size);
         let mut pid = 65537;
         for step in 0..1500 {
@@ -199,5 +205,35 @@ fn hot_group_enumeration_visits_only_members_without_allocating_or_scanning_othe
         visited += 3;
     }
     assert_eq!(visited, 30000); // Previous candidate traversal:1,280,000.
-    assert_eq!(core::mem::size_of::<VmMembers>(), 16);
+    assert_eq!(core::mem::size_of::<VmMembers>(), VmMembers::CAPACITY / 8);
+}
+
+#[test]
+fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
+    let mut runtime = Runtime::new(0);
+    runtime.managed = task_slots::new(Process::EMPTY);
+    assert_eq!(runtime.managed.len(), 128);
+    let first = runtime.managed.as_ptr();
+    let next = |r: &mut Runtime| {
+        task_slots::available(&mut r.managed, Process::EMPTY, |row| row.pid == 0)
+    };
+    for slot in 0..192 {
+        assert_eq!(next(&mut runtime), Some(slot));
+        assert_eq!(next(&mut runtime), Some(slot)); // failed create before installation
+        assert_eq!(runtime.managed.len(), 128.max(slot + 1));
+        runtime.install(slot, slot + 1);
+        if slot > 0 { runtime.share_vm_members(0, slot); }
+    }
+    assert_eq!(next(&mut runtime), None);
+    assert_eq!(runtime.managed.as_ptr(), first);
+    check(&runtime);
+    runtime.remove(127);
+    runtime.remove(191);
+    assert_eq!(next(&mut runtime), Some(127));
+    runtime.install(127, 400);
+    assert_eq!(next(&mut runtime), Some(191));
+    runtime.install(191, 401);
+    runtime.share_vm_members(127, 191);
+    runtime.detach_vm_member(128);
+    check(&runtime);
 }

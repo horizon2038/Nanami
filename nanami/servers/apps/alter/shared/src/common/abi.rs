@@ -34,9 +34,12 @@ pub const ALTER_FILE_IO_BYTES: Word = 2 * 1024 * 1024;
 pub const ALTER_LINUX_FILE_IO_BYTES: Word = 4 * 1024 * 1024;
 pub const ALTER_PATH_MAX: usize = 256;
 pub const ALTER_IO_OFFSET: usize = 512;
-// Shared by processes and pthreads, including desktop helpers and terminals.
-pub const ALTER_MANAGED_PROCESS_MAX: usize = 128;
+// Control clients are distinct from guest processes and pthreads.
+pub const ALTER_CONTROL_CLIENT_MAX: usize = 128;
+// Reserve 40..232 for managed PCBs inside the 8-bit process root.
 pub const ALTER_MANAGED_PCB_SLOT_BASE: Word = 40;
+pub const ALTER_MANAGED_PROCESS_MAX: usize = 192;
+const _: () = assert!(ALTER_MANAGED_PCB_SLOT_BASE + ALTER_MANAGED_PROCESS_MAX <= 256);
 pub const ALTER_IMAGE_NAME_MAX: usize = 24;
 pub const ALTER_LAUNCH_MAX_ARGS: usize = 64;
 pub const ALTER_LAUNCH_MAX_ENVS: usize = 64;

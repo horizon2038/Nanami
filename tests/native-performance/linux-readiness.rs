@@ -266,7 +266,7 @@ const LINUX_O_RDWR: usize = 2;
 const LINUX_O_ACCMODE: usize = 3;
 const LINUX_O_RDONLY: usize = 0;
 const EOPNOTSUPP: i32 = 95;
-const LINUX_FD_MAX: usize = 64;
+const LINUX_FD_MAX: usize = 256;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/pipe_limits.rs"]
 mod pipe_limits;
 use pipe_limits::LINUX_PIPE_BYTES;
@@ -2613,7 +2613,7 @@ fn select_results_batch_present_sets_in_order_and_preserve_aliases() {
 #[test]
 fn select_outputs_boundary_fds_without_touching_the_tail() {
     for number in [SYS_SELECT, SYS_PSELECT6] {
-        for nfds in [1, 31, 63, LINUX_FD_MAX] {
+        for nfds in [1, 31, 63, 64, 65, 127, 128, 129, 193, LINUX_FD_MAX] {
             let mut r = runtime();
             let mut sets = [[usize::MAX; 5]; 3];
             let context = LinuxSyscallContext { number,
@@ -2631,8 +2631,10 @@ fn select_outputs_boundary_fds_without_touching_the_tail() {
                 for (index, value) in set.iter().copied().enumerate() {
                     let expected = if index >= words {
                         usize::MAX
-                    } else {
+                    } else if index == words - 1 {
                         1 << ((nfds - 1) % 64)
+                    } else {
+                        0
                     };
                     assert_eq!(value, expected, "nfds={nfds} index={index}");
                 }

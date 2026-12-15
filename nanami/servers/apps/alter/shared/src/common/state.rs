@@ -79,7 +79,9 @@ use super::framebuffer_size::FramebufferSize;
 use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_MANAGED_PROCESS_MAX};
 use crate::process::LinuxSyscallContext;
 
-pub const LINUX_FD_MAX: usize = 64;
+// Shared by allocation, RLIMIT_NOFILE, poll, select and epoll. Each
+// WebKit worker can hold its own eventfd and timers alongside the page's FDs.
+pub const LINUX_FD_MAX: usize = 256;
 pub const LINUX_CWD_MAX: usize = 4096;
 pub const LINUX_TERMINAL_LINE_MAX: usize = 256;
 pub const LINUX_PIPE_MAX: usize = 16;

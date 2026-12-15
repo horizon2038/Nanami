@@ -1731,7 +1731,7 @@ Build the x86-64 fixtures from the repository root and run each binary in a
 disposable Alter/Linux guest with writable ext2 storage at `/tmp`.
 
 ```sh
-for test in record-locks metadata-abi proc-fd-link; do
+for test in record-locks metadata-abi proc-fd-link wide-fds; do
   clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
     -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
     -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
@@ -1747,6 +1747,9 @@ descriptors, fork, partial unlock, descriptor reuse, and final close. The
 second checks the statx mask and queries a traditional lock through OFD_GETLK.
 Require `PROC-FD-LINK-PASS` from the third fixture. It checks bounded readlinkat
 on a duplicate, tracking a renamed file, and the error after close.
+Require `WIDE-FDS-PASS` from the fourth fixture. It checks select and pselect6
+across four words, poll beyond entry 64, forked aliases, exhaustion and reuse
+of high descriptors for a pipe.
 
 For the APT regression, use the Debian profile including its existing
 `99nanami` configuration and a signed repository. Verify that `apt update`

@@ -785,6 +785,11 @@ pub fn dispatch_syscall(
             context.args[2],
         ),
         SYS_MMAP => {
+            // File lookup uses an unsigned int. The syscall register may
+            // contain nonzero upper bits, including Chromium's shared buffers.
+            // Both the deferred plan and immediate lookup need the same FD.
+            let mut context = context;
+            context.args[4] = context.args[4] as u32 as Word;
             if let Some(started) = deferred_mmap::start(runtime, native_pid, context) {
                 match started {
                     Ok(()) => return EmulationAction::Park,

@@ -3,9 +3,9 @@ typedef unsigned long word;
 extern long linux_call(long, word, word, word, word, word, word);
 #define CALL(n,a,b,c) linux_call(n,(word)(a),(word)(b),(word)(c),0,0,0)
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
-enum { READ = 0, WRITE = 1, CLOSE = 3, POLL = 7, SELECT = 23, DUP2 = 33,
-       FORK = 57, WAIT4 = 61, FCNTL = 72, EXIT_GROUP = 231, PSELECT6 = 270,
-       EVENTFD2 = 290, PIPE2 = 293, PRLIMIT64 = 302 };
+enum { READ = 0, WRITE = 1, CLOSE = 3, POLL = 7, MMAP = 9, MUNMAP = 11, SELECT = 23, DUP2 = 33,
+       FORK = 57, WAIT4 = 61, FCNTL = 72, FTRUNCATE = 77, EXIT_GROUP = 231, PSELECT6 = 270,
+       EVENTFD2 = 290, PIPE2 = 293, PRLIMIT64 = 302, MEMFD_CREATE = 319 };
 static const char pass[] = "WIDE-FDS-PASS\n";
 static struct pollfd { int fd; short events, revents; } entries[129];
 
@@ -13,6 +13,18 @@ int test_main(void) {
     word limit[2], value = 0, timeout[2] = {0, 0};
     CHECK(linux_call(PRLIMIT64, 0, 7, 0, (word)limit, 0, 0) == 0);
     CHECK(limit[0] == 256 && limit[1] == 256);
+    /* The fd argument can arrive in the low half of a wider register. */
+    long mem = CALL(MEMFD_CREATE, "shared-buffer", 2, 0);
+    CHECK(mem >= 0 && CALL(FTRUNCATE, mem, 0x10020, 0) == 0);
+    word packed = (5UL << 32) | (word)mem;
+    long base = linux_call(MMAP, 0, 0x10020, 3, 1, packed, 0);
+    CHECK(base > 0);
+    ((volatile unsigned char *)base)[0] = 0xa5;
+    unsigned char first = 0;
+    CHECK(CALL(READ, mem, &first, 1) == 1 && first == 0xa5);
+    CHECK(CALL(MUNMAP, base, 0x10020, 0) == 0 && CALL(CLOSE, mem, 0, 0) == 0);
+    CHECK(linux_call(MMAP, 0, 4096, 3, 1, packed, 0) == -9);
+
     long fd = CALL(EVENTFD2, 1, 04000, 0);
     CHECK(fd >= 0 && fd < 63);
     CHECK(CALL(DUP2, fd, 63, 0) == 63);

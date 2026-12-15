@@ -65,6 +65,14 @@ fn decimal(bytes: &[u8]) -> Option<Word> {
     })
 }
 
+/// Only references to this task's own file table. Do not permit traversal
+/// of a descriptor as a directory or grant access to another task's table.
+pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
+    let digits = path.strip_prefix(b"/proc/self/fd/")
+        .or_else(|| path.strip_prefix(b"/proc/thread-self/fd/"))?;
+    if digits == b"0" { Some(0) } else { decimal(digits) }
+}
+
 pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Word> {
     let rest = path.strip_prefix(b"/proc/")?;
     let split = rest

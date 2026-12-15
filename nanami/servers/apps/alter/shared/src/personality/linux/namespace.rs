@@ -47,7 +47,7 @@ pub(super) fn request_path(
     output_bytes: Word,
 ) -> Result<(Word, Word), i32> {
     let details = request_path_reply(runtime, pid, operation, directory, path, target, flags, output_bytes)?;
-    if matches!(operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
+    if matches!(operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY | VFS_PATH_HANDLE_NAME) {
         copy_reply_to_shm(runtime, details.0);
     }
     Ok(details)
@@ -184,7 +184,7 @@ fn request_path_reply(
             runtime.posix_shm_size, DESCRIPTOR, request)
             .unwrap_or_else(|| posix_path_request(runtime.posix_port, DESCRIPTOR))
     }.map_err(path_error)?;
-    if matches!(operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
+    if matches!(operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY | VFS_PATH_HANDLE_NAME) {
         if details.0 > output_bytes
             || (operation == VFS_PATH_OPEN_READONLY && details.0 <= core::mem::size_of::<PathOpenResult>())
         {

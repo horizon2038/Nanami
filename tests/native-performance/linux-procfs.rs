@@ -794,3 +794,13 @@ fn mount_info_is_scoped_and_dev_shm_is_enumerated_with_or_without_graphics() {
             .any(|e| e.name == b"shm" && e.node == node));
     }
 }
+
+#[test]
+fn own_descriptor_link_parser_rejects_other_tasks_and_traversal() {
+    assert_eq!(procfs::self_fd(b"/proc/self/fd/0"), Some(0));
+    assert_eq!(procfs::self_fd(b"/proc/thread-self/fd/19"), Some(19));
+    for path in [b"/proc/2/fd/1".as_slice(), b"/proc/self/fd/1/..", b"/proc/self/fd/-1",
+        b"/proc/self/fd/01", b"/proc/self/fd/", b"/proc/self/fd/4294967296"] {
+        assert_eq!(procfs::self_fd(path), None);
+    }
+}

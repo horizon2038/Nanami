@@ -1038,7 +1038,12 @@ VFS側ではsessionが所有するdirectory handleであり、`Word::MAX`はroot
 絶対pathはdirectoryを使わない。POSIXは入力を自分のVFS共有領域にコピーし、FDを
 VFS handleへ変換して転送する。返却byte列も呼出元のoutput bufferへコピーする。
 
-OperationはRESOLVE=1、SYMLINK=2、READLINK=3、STAT=4、CHMOD=5。
+OperationはRESOLVE=1、SYMLINK=2、READLINK=3、STAT=4、CHMOD=5、OPEN_READONLY=6、HANDLE_NAME=7。
+HANDLE_NAMEではdirectoryに自分のsessionの通常ファイルまたはディレクトリのFDを渡す。
+pathは `.`、flagsとtarget_bytesは0。ext2はhandleの所有者、現在の親と名前、
+指定rootまでの祖先とinodeの一致を検証する。outputにはゲスト内の絶対pathを
+最大output_bytesまでNUL終端なしで返し、detail0に転送バイト数を返す。
+削除済みの通常ファイルは対象外。新たなhandleやgrantは発行しない。
 flagsのbit 0はfinal symlinkを辿る、bit 1は最後のcomponentの未存在を許容する。
 bit 2（`VFS_PATH_WITH_METADATA=4`）はRESOLVE専用で、outputを4 Wordの
 `PathMetadata { inode, size, mode, file_type }`と、それに続くcanonical pathにする。

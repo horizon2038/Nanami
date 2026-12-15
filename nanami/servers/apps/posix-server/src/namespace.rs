@@ -83,6 +83,13 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     }
     let absolute = original.path_bytes != 0
         && unsafe { *((runtime.vfs_shm + PATH_OFFSET) as *const u8) == b'/' };
+    let handle_name = original.operation == VFS_PATH_HANDLE_NAME;
+    if handle_name && (absolute || original.directory == VFS_PATH_DIRECTORY_ROOT
+        || original.path_bytes != 1 || unsafe { *((runtime.vfs_shm + PATH_OFFSET) as *const u8) } != b'.'
+        || original.flags != 0 || original.target_bytes != 0)
+    {
+        return invalid;
+    }
     let directory = if absolute || original.directory == VFS_PATH_DIRECTORY_ROOT {
         VFS_PATH_DIRECTORY_ROOT
     } else {
@@ -96,7 +103,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         else {
             return invalid;
         };
-        if file.kind != FdKind::Directory {
+        if file.kind != FdKind::Directory && !(handle_name && file.kind == FdKind::Regular) {
             return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_NOT_DIRECTORY, 0);
         }
         file.vfs_handle
@@ -223,7 +230,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
                         PathOpenResult { descriptor },
                     );
                 }
-            } else if matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK) {
+            } else if matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_HANDLE_NAME) {
                 if detail0 > request.output_bytes {
                     return invalid;
                 }

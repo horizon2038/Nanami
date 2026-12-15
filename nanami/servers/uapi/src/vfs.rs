@@ -188,6 +188,9 @@ pub const VFS_PATH_CHMOD: Word = 5;
 /// handle was acquired and the caller may use its original open path instead.
 /// VFS returns an owned handle; POSIX translates it to an owned directory/file FD.
 pub const VFS_PATH_OPEN_READONLY: Word = 6;
+/// Resolve the caller-owned handle in directory, confined to the supplied
+/// root. Input path must be ".". Output is a path, never a handle or grant.
+pub const VFS_PATH_HANDLE_NAME: Word = 7;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
 #[repr(C)]

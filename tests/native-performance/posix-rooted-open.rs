@@ -373,3 +373,34 @@ fn invalid_open_options_are_rejected_even_when_only_resolution_would_be_possible
         }
     }
 }
+
+#[test]
+fn handle_name_only_translates_an_owned_fd_and_copies_a_bounded_path() {
+    let mut f = Fixture::new();
+    let mut req = f.request();
+    req.operation = VFS_PATH_HANDLE_NAME;
+    req.directory = 3;
+    req.path_bytes = 1;
+    req.target_bytes = 0;
+    req.flags = 0;
+    f.client[req.path_offset] = b'.';
+    f.set_request(req);
+    let call = |f: &mut Fixture| namespace::handle(&mut f.runtime, ServiceRequest {
+        identifier: 16, code: POSIX_REQUEST_PATH, ..ServiceRequest::default()
+    });
+    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+    f.runtime.sessions[0].fds[3] = FileDescriptor { active: true, open_file: 0, flags: 0 };
+    f.runtime.open_files[0] = OpenFile { active: true, kind: FdKind::Regular, vfs_handle: 23, ..OpenFile::EMPTY };
+    f.client[req.path_offset] = b'/';
+    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+    f.client[req.path_offset] = b'.';
+    assert_eq!(call(&mut f).0, OS_RESPONSE_OK);
+    assert_eq!(&f.client[req.output_offset..req.output_offset+9], b"/lib/file");
+    BACKEND.with_borrow_mut(|b| {
+        assert_eq!(b.requests.len(), 1);
+        assert_eq!(b.requests[0].directory, 23);
+        assert_eq!(b.requests[0].operation, VFS_PATH_HANDLE_NAME);
+        b.reply_bytes = Some(req.output_bytes + 1);
+    });
+    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+}

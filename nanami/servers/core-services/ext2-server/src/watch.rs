@@ -30,6 +30,16 @@ pub(super) struct State {
     serial: u32,
 }
 impl State {
+    /// The specific directory entry used to open this handle follows
+    /// rename. Never switch a deleted entry to an unrelated hard link.
+    pub(super) fn linked_name(&self, handle: usize) -> Option<(u32, Vec<u8>)> {
+        let entry = self.locations.iter().find(|entry| entry.handle == handle)?;
+        if entry.unlinked || entry.parent == 0 || entry.name.is_empty() {
+            return None;
+        }
+        Some((entry.parent, entry.name.clone()))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             streams: Vec::new(),

@@ -77,6 +77,28 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         let mut path_storage = [0u8; 256];
         let path = super::path_input::path(session.shm_local, session.shm_size,
             request.path_offset, request.path_bytes, &mut path_storage)?;
+        if request.operation == VFS_PATH_HANDLE_NAME {
+            if &path[..] != b"." || request.flags != 0 || request.target_bytes != 0 {
+                return Err(Error::Invalid);
+            }
+            let handle = runtime.handles.get(request.directory)
+                .filter(|file| file.active && file.owner_pid == message.identifier)
+                .ok_or(Error::Invalid)?;
+            let inode = handle.inode;
+            let (parent, name) = if handle.mode & EXT2_S_IFMT == EXT2_S_IFDIR {
+                (inode, b".".to_vec())
+            } else {
+                runtime.watches.linked_name(request.directory).ok_or(Error::Missing)?
+            };
+            // Rebuild the ancestry in this dispatch. The walk rejects a
+            // subtree moved outside root. Verify the leaf without following
+            // symlinks and without accepting an old cache entry.
+            let (resolved, _) = disk::resolve(runtime, root, parent, &name, false, false, false, false)?;
+            if !resolved.node.is_some_and(|node| node.inode == inode) {
+                return Err(Error::Missing);
+            }
+            return Ok((output(session, request, &resolved.path)?, 0));
+        }
         let start = if path.first() == Some(&b'/') || request.directory == VFS_PATH_DIRECTORY_ROOT {
             root
         } else {

@@ -283,6 +283,17 @@ pub(super) fn readlink_from_current_path(
         return Err(EFAULT);
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, path_len) };
+    if let Some(fd) = super::procfs::self_fd(path) {
+        if len == 0 { return Err(EINVAL); }
+        let file = runtime.linux_file(pid, fd).filter(|file| file.has_posix_backend())
+            .ok_or(super::ENOENT)?;
+        let (size, _) = super::namespace::request_path(
+            runtime, pid, nanami_client::vfs::VFS_PATH_HANDLE_NAME,
+            file.posix_fd, b".", &[], 0, len.min(4096),
+        )?;
+        write_target_memory(runtime, pid, user_buffer, size)?;
+        return Ok(size);
+    }
     if path == b"/proc/self" {
         if len == 0 {
             return Err(EINVAL);

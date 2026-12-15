@@ -84,3 +84,38 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
         Ok(&self.buffer[offset..end])
     }
 }
+
+/// A parser view of a validated, immutable source. Only ELF metadata passes
+/// through this window. LOAD contents remain owned by the supervisor.
+pub struct Window<'a, F> {
+    storage: &'a mut [u8],
+    bytes: usize,
+    start: usize,
+    valid: usize,
+    copy: F,
+}
+
+impl<'a, F> Window<'a, F> {
+    pub fn new(storage: &'a mut [u8], bytes: usize, copy: F) -> Self {
+        Self { storage, bytes, start: 0, valid: 0, copy }
+    }
+}
+
+impl<F> ElfReader for Window<'_, F>
+where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
+    fn len(&self) -> usize { self.bytes }
+
+    fn read(&mut self, offset: usize, length: usize) -> Result<&[u8], CapabilityError> {
+        let end = offset.checked_add(length).filter(|&end| end <= self.bytes)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        if length > self.storage.len() { return Err(CapabilityError::InvalidArgument); }
+        if offset < self.start || end > self.start + self.valid {
+            self.valid = 0;
+            let count = (self.bytes - offset).min(self.storage.len());
+            (self.copy)(offset, &mut self.storage[..count])?;
+            self.start = offset;
+            self.valid = count;
+        }
+        Ok(&self.storage[offset - self.start..end - self.start])
+    }
+}

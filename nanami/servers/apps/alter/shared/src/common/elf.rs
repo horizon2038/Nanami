@@ -206,6 +206,16 @@ pub fn ranges_cover(ranges: &[(Word, Word)], base: Word, size: Word) -> bool {
     true
 }
 
+impl ElfMetadata {
+    pub fn load_bias(&self) -> Word {
+        if self.elf_type != 3 { return 0; }
+        let end = self.segments.iter().take(self.load_segment_count)
+            .filter(|s| s.memory_size != 0)
+            .map(|s| s.virtual_address.saturating_add(s.memory_size)).max().unwrap_or(0);
+        nanami_uapi::alter::pie_load_bias(end)
+    }
+}
+
 pub fn parse_elf64_image(image: &[u8]) -> Result<ElfMetadata, ElfError> {
     parse_elf64_image_prefix(image, image.len())
 }

@@ -89,7 +89,7 @@ pub(super) fn preferred_exec_image_base(
         return if personality == OsPersonality::FreeBsd {
             FREEBSD_IMAGE_BASE
         } else {
-            LINUX_IMAGE_BASE
+            metadata.load_bias()
         };
     }
     align_down_word(metadata.first_load.virtual_address, LINUX_PAGE_SIZE)

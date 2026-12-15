@@ -109,7 +109,7 @@ pub fn prepare_in_root(
         .checked_sub(low)
         .filter(|&size| size != 0 && size <= MAX_INTERPRETER_BYTES)
         .ok_or(LoadError::UnsupportedElf)?;
-    let main_bias = if meta.elf_type == 3 { 0x400000 } else { 0 };
+    let main_bias = meta.load_bias();
     for segment in meta.segments.iter().take(meta.load_segment_count) {
         let start = segment
             .virtual_address
@@ -367,7 +367,7 @@ pub fn track(
     // Alpha alone certifies the raw, disjoint, nonzero LOAD layout. Callers
     // consume that acknowledgement before the stopped main image is changed.
     // Keep the ordinary protocol with older Alpha and all exceptional images.
-    let bias = if main.elf_type == 3 { 0x400000 } else { 0 };
+    let bias = main.load_bias();
     for segment in main.segments.iter().take(main.load_segment_count) {
         if segment.memory_size == 0 {
             continue;

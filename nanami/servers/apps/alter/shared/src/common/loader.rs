@@ -172,9 +172,19 @@ fn mapping_source(
 fn mapping_cache_slot(
     runtime: &mut Runtime, size: Word, readonly_alias: bool, identity: Word,
 ) -> Result<Option<usize>, LoadError> {
-    let Some(plan) = runtime.image_cache.mapping_replacement(size, readonly_alias, identity) else {
+    let plan = runtime.image_cache.mapping_replacement(size, readonly_alias, identity);
+    admit_snapshot(runtime, size, identity, plan)
+}
+
+fn admit_snapshot(
+    runtime: &mut Runtime, size: Word, identity: Word,
+    plan: Option<super::image_cache::MappingReplacement>,
+) -> Result<Option<usize>, LoadError> {
+    let Some(plan) = plan else {
         return Ok(None);
     };
+    #[cfg(not(target_os = "none"))]
+    let _ = (size, identity);
     #[cfg(target_os = "none")]
     if (size >= 2 * 1024 * 1024 && option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1"))
         || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
@@ -355,6 +365,12 @@ fn load_file_snapshot(
     let cache_slot = if identity >> 32 != 0 {
         if let ImageBuffer::Mapping { readonly_alias } = buffer {
             mapping_cache_slot(runtime, size, readonly_alias, identity)?
+        } else if matches!(buffer, ImageBuffer::Reusable) && size > 16 * 1024 * 1024 {
+            // Exec already reads this entire file. Keep the versioned source
+            // immutable so Alpha can install it without an image-sized copy.
+            // Use the existing total budget and retire victims before filling.
+            let plan = runtime.image_cache.completed_mapping_replacement(size, identity);
+            admit_snapshot(runtime, size, identity, plan)?
         } else {
             runtime.image_cache.replacement(size, protected_address, identity)
         }

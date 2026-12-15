@@ -2246,3 +2246,27 @@ fn exact_dso_prefix_covers_headers_and_small_files_without_an_arbitrary_eager_su
         assert_eq!(image_cache::deferred_elf_prefix(&metadata, size), None);
     }
 }
+
+#[test]
+fn oversized_main_exec_seals_a_checked_snapshot_and_reuses_only_matching_versions() {
+    if !image_cache::IMMUTABLE_STORAGE { return; }
+    let mut shm = vec![0; 64 * 1024];
+    let mut runtime = fixture(&mut shm);
+    let size = 16 * 1024 * 1024 + 1;
+    BACKEND.with_borrow_mut(|backend| backend.bytes = elf_bytes(size));
+    let first = load(&mut runtime);
+    assert_eq!(runtime.exec_image_buffer, 0);
+    assert!(runtime.image_cache.immutable_range(first.address, size));
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    assert_eq!(load(&mut runtime).address, first.address);
+    assert_eq!(BACKEND.with_borrow(|b| b.reads), reads);
+    BACKEND.with_borrow_mut(|b| {
+        b.identity += 1 << 32;
+        b.bytes[size - 1] = 42;
+    });
+    let second = load(&mut runtime);
+    assert!(runtime.image_cache.immutable_range(second.address, size));
+    assert_eq!(unsafe { *((second.address + size - 1) as *const u8) }, 42);
+    assert!(BACKEND.with_borrow(|b| b.reads) > reads);
+    assert!(runtime.image_cache.retained_bytes() <= image_cache::MAX_RETAINED_BYTES);
+}

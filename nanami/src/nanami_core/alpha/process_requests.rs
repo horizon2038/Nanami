@@ -970,6 +970,28 @@ impl Alpha {
                     self.check_private_snapshot_source(*caller, *source, bytes & !(PAGE_SIZE - 1)).is_ok()
                 })
             });
+        if size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES && snapshot_source.is_some() {
+            use crate::nanami_core::elf_loader::{parse_elf64_reader, staging::Window};
+            // The caller is a different, live owner with a validated read-only
+            // reservation. It stays pinned throughout this serialized request.
+            let mut scratch = [0u8; PAGE_SIZE];
+            let mut image = Window::new(&mut scratch, size_bytes, |offset, bytes: &mut [u8]| {
+                let source = image_vaddr.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
+                self.copy_process_memory_into(caller_pid, source, bytes)
+            });
+            let elf = parse_elf64_reader(&mut image)?;
+            if elf.ipc_buffer_start.is_none() {
+                let source = PageSource { pid: caller_pid, address: image_vaddr, bytes: size_bytes };
+                let (base, pages) = stack_population::layout(true, USER_STACK_BASE, USER_STACK_PAGES);
+                let final_permissions = elf.initial_permissions_complete(
+                    PAGE_SIZE, base..base + pages * PAGE_SIZE);
+                return self.replace_process_image_from_memory(
+                    target_pid, target, &[], elf, priority, snapshot_source, Some(source),
+                ).map(|entry| (entry, if final_permissions {
+                    nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS
+                } else { 0 }));
+            }
+        }
         // Small execs reuse the fixed scratch allocation. Larger inputs own
         // request-local storage: that scratch size is not an ELF size limit.
         // Exec materializes/aliases every image page before returning; unlike
@@ -1009,7 +1031,7 @@ impl Alpha {
                 USER_STACK_BASE..USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE);
         self.replace_process_image_from_memory(
             target_pid, target, image_bytes, elf, priority,
-            snapshot_source.filter(|_| elf.ipc_buffer_start.is_none()),
+            snapshot_source.filter(|_| elf.ipc_buffer_start.is_none()), None,
         ).map(|entry| (entry, if final_permissions { nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS } else { 0 }))
     }
 
@@ -1021,6 +1043,7 @@ impl Alpha {
         elf: crate::nanami_core::elf_loader::ElfImage,
         _priority: Word,
         image_source: Option<(usize, usize)>,
+        private_source: Option<PageSource>,
     ) -> Result<usize, CapabilityError> {
         if self.managed_buffers.has_mapping(pid)
             || self.communication.bindings.has_provider_authority(pid)
@@ -1055,6 +1078,7 @@ impl Alpha {
         // Request-local admission selected the staging path. Every alias
         // commit below still revalidates the source after replacing the VM.
         let snapshot_source = image_source;
+        let source_pages = self.prepare_image_initialization_source(private_source);
 
         let installation = (|| -> Result<usize, CapabilityError> {
             let begin = exec_profile::stamp();
@@ -1120,9 +1144,9 @@ impl Alpha {
                     image_va,
                     image_page,
                     elf.exec_page_permissions(target.capabilities_sealed, image_va, PAGE_SIZE),
-                    None,
+                    private_source,
                     false,
-                    None,
+                    source_pages.as_ref(),
                     None,
                 )?;
                 image_page += 1;

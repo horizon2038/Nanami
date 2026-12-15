@@ -577,3 +577,59 @@ fn real_spawn_streamed_payload_work() {
     }
     std::println!("SPAWN-STREAM-MODEL file-bytes={} metadata-bytes={} metadata-pages={} staging-avoided={} target-payload-bytes={} source-spans={} target-pages={} bytes-match=true",data.len(),metadata_bytes,metadata_pages,data.len()-metadata_bytes,copied,source_spans,(high-low)/PAGE_SIZE);
 }
+
+#[test]
+fn large_pie_metadata_uses_a_bounded_window_and_avoids_the_guest_stack() {
+    use elf_loader::{parse_elf64_reader, staging::Window};
+    use nanami_uapi::alter::{LINUX_STACK_BYTES, LINUX_STACK_TOP};
+    let size = 331_234_136usize;
+    let mut header = [0u8; 128];
+    header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    header[16..18].copy_from_slice(&3_u16.to_le_bytes());
+    header[18..20].copy_from_slice(&ELF_MACHINE.to_le_bytes());
+    header[24..32].copy_from_slice(&0x180_u64.to_le_bytes());
+    header[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    header[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    header[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    header[64..68].copy_from_slice(&1_u32.to_le_bytes());
+    header[68..72].copy_from_slice(&5_u32.to_le_bytes());
+    header[96..104].copy_from_slice(&(size as u64).to_le_bytes());
+    header[104..112].copy_from_slice(&(size as u64 + 4096).to_le_bytes());
+    let mut bytes = [0; 31]; // Split header fields across refills.
+    let mut copied = 0;
+    let elf = parse_elf64_reader(&mut Window::new(&mut bytes, size, |offset: usize, out: &mut [u8]| {
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = header.get(offset + i).copied().unwrap_or(0);
+        }
+        copied += out.len();
+        Ok(())
+    })).unwrap();
+    let bias = elf.segments[0].virtual_address;
+    assert!(bias >= LINUX_STACK_TOP);
+    assert_eq!(elf.entry_point, bias + 0x180);
+    assert_eq!(elf.snapshot_page(bias, PAGE_SIZE), Some((0, 5)));
+    assert!(copied <= 256);
+    let boundary = LINUX_STACK_TOP - LINUX_STACK_BYTES - 0x3000 - 0x400000;
+    assert_eq!(nanami_uapi::alter::pie_load_bias(boundary), 0x400000);
+    assert_eq!(nanami_uapi::alter::pie_load_bias(boundary + 1), bias);
+}
+
+#[test]
+fn failed_window_fill_never_returns_stale_metadata() {
+    use elf_loader::{ElfReader, staging::Window};
+    let mut storage = [0; 32];
+    let mut reads = 0;
+    let mut source = Window::new(&mut storage, 100, |start: usize, out: &mut [u8]| {
+        reads += 1;
+        out.fill(reads);
+        if start == 32 { return Err(CapabilityError::InvalidArgument); }
+        Ok(())
+    });
+    assert_eq!(source.read(0, 8).unwrap(), &[1; 8]);
+    assert!(source.read(32, 1).is_err());
+    assert_eq!(source.read(0, 8).unwrap(), &[3; 8]);
+    assert!(source.read(99, 2).is_err());
+    assert!(source.read(usize::MAX, 2).is_err());
+    assert!(source.read(0, 33).is_err());
+    assert_eq!(source.read(99, 1).unwrap(), &[4; 1]);
+}

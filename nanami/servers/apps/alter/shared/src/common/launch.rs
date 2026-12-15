@@ -679,12 +679,7 @@ struct TargetElfMetadata {
 }
 
 fn target_elf_metadata_from_loaded(metadata: &ElfMetadata) -> TargetElfMetadata {
-    // Alpha uses the same 4 MiB load bias for ET_DYN images on both architectures.
-    let load_bias = if metadata.elf_type == 3 {
-        LINUX_DEFAULT_IMAGE_BASE
-    } else {
-        0
-    };
+    let load_bias = metadata.load_bias();
     TargetElfMetadata {
         entry_point: metadata.entry_point.saturating_add(load_bias),
         program_header_vaddr: if metadata.program_header_vaddr == 0 {

@@ -4,6 +4,17 @@ use crate::Word;
 // 8-MiB stack below it. Native Nanami processes retain their own stack layout.
 pub const LINUX_STACK_TOP: Word = 0x0404_0000;
 pub const LINUX_STACK_BYTES: Word = 8 * 1024 * 1024;
+/// Keep the usual 4 MiB PIE bias unless a LOAD would reach the raw
+/// guest's stack (including its guard). The interpreter has its own bias.
+pub const fn pie_load_bias(relative_end: Word) -> Word {
+    const LOW: Word = 0x0040_0000;
+    if relative_end > LINUX_STACK_TOP - LINUX_STACK_BYTES - 0x3000 - LOW {
+        0x0800_0000
+    } else {
+        LOW
+    }
+}
+
 mod framebuffer_size;
 pub use framebuffer_size::FramebufferSize;
 pub const ALTER_REQUEST_CONTROL: Word = 0xb101;

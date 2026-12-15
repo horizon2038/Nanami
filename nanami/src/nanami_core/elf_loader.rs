@@ -33,7 +33,7 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
 const MAX_LOAD_SEGMENTS: usize = 16;
 const IPC_BUFFER_SYMBOL: &[u8] = b"__ipc_buffer_start";
-const DYNAMIC_IMAGE_LOAD_BIAS: usize = 0x400000;
+const DYNAMIC_IMAGE_LOAD_BIAS: usize = nanami_uapi::alter::pie_load_bias(0);
 
 #[derive(Clone, Copy)]
 pub struct LoadSegment {
@@ -183,7 +183,10 @@ fn symbol_value_reader(image: &mut impl ElfReader, name: &[u8]) -> Result<Option
         return Err(CapabilityError::InvalidArgument);
     }
     let bias = if read_u16(image, 16)? == ET_DYN {
-        DYNAMIC_IMAGE_LOAD_BIAS
+        let entry = read_u64(image, 24)? as usize;
+        if read_u16(image, 56)? == 0 { DYNAMIC_IMAGE_LOAD_BIAS } else {
+            parse_elf64_impl(image, false)?.entry_point - entry
+        }
     } else {
         0
     };
@@ -222,7 +225,7 @@ fn parse_elf64_impl(image: &mut impl ElfReader, require_full_image: bool) -> Res
     }
 
     let elf_type = read_u16(image, 16)?;
-    let load_bias = if elf_type == ET_DYN {
+    let mut load_bias = if elf_type == ET_DYN {
         DYNAMIC_IMAGE_LOAD_BIAS
     } else {
         0
@@ -296,6 +299,25 @@ fn parse_elf64_impl(image: &mut impl ElfReader, require_full_image: bool) -> Res
 
     if out.segment_count == 0 {
         return Err(CapabilityError::InvalidArgument);
+    }
+
+    if elf_type == ET_DYN {
+        let loads = &mut out.segments[..out.segment_count];
+        let end = loads.iter().filter(|s| s.memory_size != 0)
+            .map(|s| s.virtual_address - load_bias + s.memory_size).max().unwrap_or(0);
+        let bias = nanami_uapi::alter::pie_load_bias(end);
+        if bias != load_bias {
+            let shift = |address: usize| {
+                (address - load_bias).checked_add(bias).ok_or(CapabilityError::InvalidArgument)
+            };
+            out.entry_point = shift(entry)?;
+            for segment in loads {
+                segment.virtual_address = shift(segment.virtual_address)?;
+                segment.virtual_address.checked_add(segment.memory_size)
+                    .ok_or(CapabilityError::InvalidArgument)?;
+            }
+            load_bias = bias;
+        }
     }
 
     if require_full_image && shoff < image.len() && shentsize >= ELF64_SHDR_SIZE && shnum > 0 {

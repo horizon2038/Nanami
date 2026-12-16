@@ -689,13 +689,18 @@ fn contiguous_immutable_sources_skip_the_reference_vector_and_keep_private_bytes
             assert_eq!(snapshots::take_backing_plans(), (1, 0));
             let mapped = eager.map_or(pages, |bytes| bytes / PAGE_SIZE);
             KERNEL.with_borrow(|k| assert_eq!((k.maps.len() - before.0, k.allocations, k.copies), (mapped, before.1, before.2)));
-            let deferred_start = if snapshots::EAGER_SNAPSHOT_WORDS && eager.is_none() { 0 } else { mapped };
-            let first_word = (base + deferred_start * PAGE_SIZE).div_ceil(vm_space::FRAME_WORD_BYTES)
-                * vm_space::FRAME_WORD_BYTES;
-            let words = (base + pages * PAGE_SIZE).saturating_sub(first_word) / vm_space::FRAME_WORD_BYTES;
+            // Base is one page past a word boundary. For R snapshots the
+            // 17-page prefix leaves 46 pages before the next word. For all
+            // these sizes the trailing partial word has at most two pages.
+            let full = pages.saturating_sub(63) / 64;
+            let (runs, batched) = if eager.is_some() && pages >= 63 {
+                (1 + full, 46 + full * 64)
+            } else if eager.is_none() && snapshots::EAGER_SNAPSHOT_WORDS {
+                (full, full * 64)
+            } else { (0, 0) };
             KERNEL.with_borrow(|k| {
-                assert_eq!(k.pool_word_reads - reads_before.1, words);
-                assert_eq!(k.frame_reads - reads_before.0, 2 * pages - words * vm_space::FRAME_WORD_PAGES);
+                assert_eq!(k.pool_word_reads - reads_before.1, runs);
+                assert_eq!(k.frame_reads - reads_before.0, 2 * pages - batched);
             });
             for page in 0..pages {
                 let va = base + page * PAGE_SIZE;
@@ -835,10 +840,11 @@ fn deferred_contiguous_snapshot_word_fallback_replaces_partial_results_and_keeps
             a.map_private_snapshot_with_prefix(4, 1, input, base, pages * PAGE_SIZE, 1,
                 None, eager).unwrap();
             KERNEL.with_borrow(|k| {
-                // The unaligned first63 pages and the final19 pages are scalar.
-                let words = usize::from(snapshots::EAGER_SNAPSHOT_WORDS || eager.is_some());
-                assert_eq!(k.pool_word_reads - before.1, words);
-                let scalar = 2 * pages - if reject { 0 } else { words * vm_space::FRAME_WORD_PAGES };
+                // The deferred suffix has three runs of 47, 64 and 19 pages.
+                let (runs, batched) = if eager.is_some() { (3, 130) }
+                    else if snapshots::EAGER_SNAPSHOT_WORDS { (1, 64) } else { (0, 0) };
+                assert_eq!(k.pool_word_reads - before.1, runs);
+                let scalar = 2 * pages - if reject { 0 } else { batched };
                 assert_eq!(k.frame_reads - before.0, scalar);
                 assert_eq!(k.maps.len() - before.2, eager.map_or(pages, |bytes| bytes / PAGE_SIZE));
                 assert_eq!(k.allocations, before.3);

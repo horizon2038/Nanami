@@ -474,13 +474,15 @@ impl FrameIndex {
         }
     }
 
-    fn insert_full_word(
-        &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
+    fn insert_word_slice(
+        &mut self, base: usize, frames: &[CapabilityDescriptor],
     ) -> Result<(), ()> {
+        let first = (base >> 12) & 63;
+        if frames.is_empty() || frames.len() > FRAME_WORD_PAGES - first { return Err(()); }
         self.pack_word(base);
         if let Some(backing) = self.dense.get_mut(&(base >> 18)) {
-            backing.descriptors.copy_from_slice(frames);
-            backing.present = u64::MAX;
+            backing.descriptors[first..first + frames.len()].copy_from_slice(frames);
+            backing.present |= PagePermissions::mask(base >> 18, base, base + frames.len() * 4096);
         } else {
             for (index, &frame) in frames.iter().enumerate() {
                 self.insert(base + index * 4096, frame)?;
@@ -754,19 +756,39 @@ impl VmSpace {
     pub fn record_deferred_frame_word(
         &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES], shared: bool,
     ) -> Result<(), ()> {
-        let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
-        if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_pages(base, end)
+        self.record_deferred_frame_run(base, frames, shared)
+    }
+
+    /// One part of a 64-page word. Neighbours may already belong to an
+    /// unrelated mapping, including pages whose deferred PTE is now live.
+    pub fn record_deferred_frame_run(
+        &mut self, base: usize, frames: &[CapabilityDescriptor], shared: bool,
+    ) -> Result<(), ()> {
+        if base & 4095 != 0 || frames.is_empty() || frames.len() > FRAME_WORD_PAGES {
+            return Err(());
+        }
+        let end = base.checked_add(frames.len() * 4096).ok_or(())?;
+        let word = base >> 18;
+        // Preserve any uncertainty independently, just like record_frame.
+        // It still excludes these pages from deferred_readonly_range.
+        if word != (end - 1) >> 18 || self.has_backed_pages(base, end)
             || self.has_device_pages(base, end) {
             return Err(());
         }
-        let word = base >> 18;
-        self.frame_by_va.insert_full_word(base, frames)?;
-        self.deferred_snapshots.insert(word, [u64::MAX; 2]);
+        self.frame_by_va.insert_word_slice(base, frames)?;
+        let mask = PagePermissions::mask(word, base, end);
+        let bits = self.deferred_snapshots.entry(word).or_default();
+        bits[0] |= mask;
+        bits[1] |= mask;
         if shared {
-            self.shared_private.insert(word, u64::MAX);
+            *self.shared_private.entry(word).or_default() |= mask;
         }
         self.invalidate_page_table_region(base);
-        self.set_permission_words(base, end, 1);
+        if frames.len() == FRAME_WORD_PAGES {
+            self.set_permission_words(base, end, 1);
+        } else {
+            for va in (base..end).step_by(4096) { self.set_permissions(va, 1); }
+        }
         Ok(())
     }
 
@@ -797,7 +819,7 @@ impl VmSpace {
         if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_aligned_pages(base, end)
             || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
         { return Err(()); }
-        self.frame_by_va.insert_full_word(base, frames)?;
+        self.frame_by_va.insert_word_slice(base, frames)?;
         if !preserve_tables { self.invalidate_page_table_region(base); }
         self.set_permission_words(base, end, 0);
         Ok(())
@@ -813,7 +835,7 @@ impl VmSpace {
         {
             return Err(());
         }
-        self.frame_by_va.insert_full_word(base, frames)?;
+        self.frame_by_va.insert_word_slice(base, frames)?;
         self.shared_private.insert(base >> 18, u64::MAX);
         self.invalidate_page_table_region(base);
         self.set_permission_words(base, end, 0);

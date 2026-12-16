@@ -22,6 +22,8 @@ mod path_checks;
 mod private_memory;
 #[path = "linux/memory_advice.rs"]
 mod memory_advice;
+#[path = "linux/memory_lock.rs"]
+mod memory_lock;
 #[path = "linux/random.rs"]
 mod random;
 pub(crate) use private_memory::materialize_private_write_fault;
@@ -771,6 +773,9 @@ pub fn dispatch_syscall(
             context.args[2],
             context.args[3],
         ),
+        SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => metadata::getxattr(
+            runtime, native_pid, context.number, context.args[0], context.args[1],
+        ),
         SYS_STATX => sys_statx(
             runtime,
             native_pid,
@@ -819,6 +824,9 @@ pub fn dispatch_syscall(
         SYS_MSYNC => sys_msync(runtime, native_pid, context.args[0], context.args[1]),
         SYS_MINCORE => memory_advice::mincore(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
         SYS_SYNC_FILE_RANGE => sync::sync_file_range(runtime, native_pid, context.args),
+        SYS_MLOCK | SYS_MUNLOCK => memory_lock::change(
+            runtime, native_pid, context.args[0], context.args[1], context.number == SYS_MLOCK,
+        ),
         SYS_MADVISE => sys_madvise(
             runtime,
             native_pid,

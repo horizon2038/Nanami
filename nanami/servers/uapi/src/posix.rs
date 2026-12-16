@@ -78,6 +78,9 @@ pub const POSIX_REQUEST_UNMAP_READ_PAGE: Word = 0xa140;
 /// Like MAP_READ_PAGE for an unlinked writable file. Release with
 /// UNMAP_READ_PAGE after all application aliases have gone away.
 pub const POSIX_REQUEST_MAP_SCRATCH_PAGE: Word = 0xa14a;
+/// Writable shared page for a regular file. Supply FD, offset and expected file size.
+/// Keep the same lease and last-release protocol as MAP_READ_PAGE.
+pub const POSIX_REQUEST_MAP_WRITE_PAGE: Word = 0xa14b;
 /// arg0: FD. Writes vfs::FilesystemStats at offset zero of client SHM.
 pub const POSIX_REQUEST_FSTATFS: Word = 0xa141;
 /// READ_DIR with arg3 subtracted from the shared open-file cursor for VFS I/O.

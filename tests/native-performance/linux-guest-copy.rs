@@ -44,6 +44,12 @@ fn map_request_error(_: ()) -> i32 {
     EFAULT
 }
 mod memfd {
+    pub fn prepare_write(runtime: &super::Runtime, pid: usize, address: usize, bytes: usize)
+        -> Result<bool, i32>
+    {
+        assert!(!super::private_memory::GUARD_HELD.with(std::cell::Cell::get));
+        prepare_read(runtime, pid, address, bytes)
+    }
     thread_local! {
         pub static REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1322,4 +1328,17 @@ fn same_page_cow_preparation_failure_and_denied_field_preserve_store_prefix() {
         private_memory::PREPARED.with(|p| assert_eq!(*p.borrow(),[(base+4,if denied {4} else {12})]));
         TRANSPORT.with(|t| assert_eq!(t.borrow().batches,0));
     }
+}
+
+#[test]
+fn missing_file_alias_can_be_installed_for_copyout_after_releasing_private_guard() {
+    let mut scratch = [0; 32];
+    let mut destination = [0u8; 16];
+    let mut r = runtime(&mut scratch);
+    r.private_shared = true;
+    memfd::REPAIR.with(|repair| repair.set(true));
+    TRANSPORT.with_borrow_mut(|transport| transport.fail = true);
+    copyout_owned(&r, 7, destination.as_mut_ptr() as Word, &[0x57; 16]).unwrap();
+    assert_eq!(destination, [0x57; 16]);
+    TRANSPORT.with_borrow(|transport| assert_eq!(transport.calls.len(), 2));
 }

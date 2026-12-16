@@ -75,11 +75,15 @@ pub(crate) fn handle(runtime: &mut Runtime, request: ServiceRequest) -> (Word, W
     let code = match request.code {
         POSIX_REQUEST_MAP_READ_PAGE => nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE,
         POSIX_REQUEST_UNMAP_READ_PAGE => nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE,
-        POSIX_REQUEST_MAP_SCRATCH_PAGE => {
+        POSIX_REQUEST_MAP_SCRATCH_PAGE | POSIX_REQUEST_MAP_WRITE_PAGE => {
             if file.vfs_cursor || file.status_flags & POSIX_O_WRITABLE == 0 {
                 return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
             }
-            nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE
+            if request.code == POSIX_REQUEST_MAP_WRITE_PAGE {
+                nanami_client::vfs::VFS_REQUEST_MAP_WRITE_PAGE
+            } else {
+                nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE
+            }
         }
         _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };
@@ -90,8 +94,8 @@ pub(crate) fn handle(runtime: &mut Runtime, request: ServiceRequest) -> (Word, W
         file.vfs_handle,
         request.arg1,
         request.identifier,
-        0,
-        4,
+        if request.code == POSIX_REQUEST_MAP_WRITE_PAGE { request.arg2 } else { 0 },
+        if request.code == POSIX_REQUEST_MAP_WRITE_PAGE { 5 } else { 4 },
     ) {
         Ok(reply) => reply,
         Err(error) => (map_request_error_to_status(error), 0, 0),

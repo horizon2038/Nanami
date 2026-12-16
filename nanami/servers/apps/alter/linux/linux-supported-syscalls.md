@@ -25,6 +25,11 @@ chmod, rename and inode-based dirfd semantics remain live.
 `futimesat`, `utimensat`, `symlink`, `symlinkat`, `fchdir`, `chmod`, `fchmod`,
 `fchmodat`, and `fchmodat2`.
 
+`getxattr`, `lgetxattr` and `fgetxattr` validate the name and the path or FD.
+Path resolution follows the final symlink only for `getxattr`. Current file
+providers expose no extended attributes through VFS, so a valid lookup returns
+`EOPNOTSUPP`. The value buffer stays untouched, including for size probes.
+
 `statfs` and `fstatfs` report the filesystem behind the pathname/open description,
 including procfs, sysfs, devpts, RAM files, pipes, sockets and anonymous-inode
 descriptors. Real ext2 files/directories query live cached superblock counters
@@ -284,6 +289,13 @@ A9N and its IPC fastpath are unchanged.
 
 `mmap`, `mprotect`, `munmap`, `mremap`, `madvise`, `brk`, and `memfd_create`.
 
+`mlock` verifies that the requested VMAs have RAM backing and populates
+missing pages before recording a lock. Alpha has no swap. Locked pages reject
+`MADV_DONTNEED` and `MADV_FREE`. VM peers share the locks. A fork with an
+independent VM starts without locks. `munlock` and unmap release covered pages.
+Moving or extending a locked range with `mremap` returns `EAGAIN`.
+The personality still reports an unlimited `RLIMIT_MEMLOCK`.
+
 Private anonymous `MAP_NORESERVE` records a virtual interval and permissions
 without allocating RAM, Frame slots or per-page reservation metadata. CPU
 faults and checked syscall copies populate missing zero pages after permission
@@ -310,16 +322,20 @@ pages, and protection changes and unmap operate on resident pages only.
 `msync` forwards file synchronization to POSIX/VFS, including persistence errors.
 The final partial page is zero-filled and `mprotect(PROT_WRITE)` is denied.
 
-A writable shared mapping is supported for an **unlinked temporary file**
-opened with `O_RDWR`. The range must be inside the file, non-fixed and at
-most 64 pages. The default ext2 service checks the live link count and pins
-the pages before publication. Positional and ordinary reads see shared
-stores, including through other descriptions. MS_SYNC, fsync and last-lease
-release stage the valid bytes through ext2. Freeze reports busy until the
-last alias has gone. The optional async ext2 block reader does not support
-writable leases. Named writable mappings and ranges past EOF remain
-unsupported. Size changes while page leases exist return `EBUSY`, before
-any mutation; unmap and retry. File-backed `MAP_PRIVATE|PROT_NONE` remains
+The default ext2 service supports writable shared mappings of regular files
+opened with `O_RDWR`, both named and unlinked. The range must be inside the
+file and non-fixed. On x86-64, mappings above 64 pages pin the first
+page and acquire the rest through CPU faults or checked
+copies. Other mappings acquire pages up front. The first lease checks the
+live inode size and pins it before publication. Page and lease records grow
+on demand. The 64-page threshold only selects the population strategy.
+
+Positional and ordinary reads see shared stores through other descriptions.
+`msync`, `fsync` and final lease release stage valid bytes through ext2.
+Device synchronization also requires a successful barrier. Freeze reports busy
+while writable pages remain. Size changes on a pinned inode return `EBUSY`.
+The optional asynchronous ext2 block reader still rejects writable leases.
+File-backed `MAP_PRIVATE|PROT_NONE` remains
 unsupported. Ordinary-file truncate/SIGBUS invalidation is not claimed.
 
 Memfd supports sparse read/write, positioned I/O, seek, truncate, basic sealing,

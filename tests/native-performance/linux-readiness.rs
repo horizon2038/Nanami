@@ -147,7 +147,7 @@ pub mod posix {
             super::request_memory_create(super::LINUX_PAGE_SIZE)
         })
     }
-    pub fn posix_map_scratch_page(port: usize, fd: usize, offset: usize) -> Result<usize, super::RequestError> {
+    pub fn posix_map_write_page(port: usize, fd: usize, offset: usize, _size: usize) -> Result<usize, super::RequestError> {
         posix_map_read_page(port, fd, offset)
     }
     pub fn posix_unmap_read_page(_: usize, fd: usize, offset: usize) -> Result<(), super::RequestError> {
@@ -6561,10 +6561,39 @@ fn writable_file_mapping_requires_read_write_and_installs_all_copyout_aliases() 
     assert_eq!(memfd::map_shared_file(&mut r, 1, 0, size, 3, 1, file, size, 0), Err(EACCES));
     file.resource = LINUX_O_RDWR;
     assert_eq!(memfd::map_shared_file(&mut r, 1, 0, size + 1, 3, 1, file, size, 0), Err(EOPNOTSUPP));
-    assert_eq!(memfd::map_shared_file(&mut r, 1, 0, 65*4096, 3, 1, file, 65*4096, 0), Err(EOPNOTSUPP));
     let base = memfd::map_shared_file(&mut r, 1, 0, size, 3, 1, file, size, 0).unwrap();
     FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0, 4096]));
     assert!(alias_pointer(1, base, 1).is_some());
     assert!(alias_pointer(1, base+4096, 1).is_some());
     sys_munmap(&mut r, 1, base, 8192).unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn writable_file_pins_size_first_and_installs_only_touched_aliases() {
+    ALIASES.with_borrow_mut(|aliases| aliases.clear());
+    let mut r = runtime();
+    FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
+    let file = LinuxFile { kind: LinuxFileKind::Posix, resource: LINUX_O_RDWR,
+        posix_fd: 3, ..LinuxFile::EMPTY };
+    let size = 0x1400008;
+    let base = memfd::map_shared_file(&mut r, 1, 0, size, 3, 1, file, size, 0).unwrap();
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0]));
+    assert!(alias_pointer(1, base, 1).is_none());
+    assert!(!memfd::materialize_file_fault(&r, 1, base, 7));
+    assert!(memfd::materialize_file_fault(&r, 1, base + size - 1, 6));
+    assert_eq!(memfd::prepare_write(&r, 1, base + 4095, 2), Ok(true));
+    assert_eq!(memfd::prepare_read(&r, 1, base + 4095, 2), Ok(false));
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[0, 0x1400000, 4096]));
+    sys_munmap(&mut r, 1, base, 0x1401000).unwrap();
+    ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+}
+
+#[test]
+fn missing_write_fault_does_not_upgrade_read_only_file_grant() {
+    let (mut r, _, base) = shared_file_fixture();
+    assert!(!memfd::materialize_file_fault(&r, 1, base, 6));
+    assert!(memfd::prepare_write(&r, 1, base, 1).is_err());
+    FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
+    memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
 }

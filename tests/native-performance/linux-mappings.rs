@@ -1765,3 +1765,26 @@ fn permission_publication_preserves_mixed_origins_and_ignores_touching_neighbors
         }
     }
 }
+
+#[test]
+fn lock_lifetime_tracks_vm_and_real_unmaps_only() {
+    const PAGE: usize = 4096;
+    let mut r = Runtime::new();
+    assert!(r.add_anonymous_mapping(1, PAGE, 10 * PAGE, 3));
+    let peer = r.process.mappings;
+    for (a, b) in [(7, 10), (1, 3), (5, 8), (2, 6), (3, 6)] {
+        assert!(r.process.mappings.set_page_lock(a * PAGE, b * PAGE, true));
+    }
+    assert!(!peer.has_page_lock(10 * PAGE, 11 * PAGE));
+    assert!(r.inherit_mappings(1, 2));
+    assert!(!r.child.mappings.has_page_lock(PAGE, 11 * PAGE));
+    assert!(r.protect_mapping(1, 2 * PAGE, 4 * PAGE, 1));
+    assert!(r.process.mappings.set_page_lock(3 * PAGE, 5 * PAGE, false));
+    assert!(r.remove_mapping(1, 7 * PAGE, PAGE));
+    assert!(r.add_anonymous_mapping(1, 7 * PAGE, PAGE, 3));
+    for i in 1..=10 {
+        assert_eq!(peer.has_page_lock(i * PAGE + 7, i * PAGE + 8), !matches!(i, 3|4|7|10));
+    }
+    r.process.mappings.clear();
+    assert!(!peer.has_page_lock(PAGE, 11 * PAGE));
+}

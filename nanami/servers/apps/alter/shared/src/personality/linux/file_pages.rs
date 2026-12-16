@@ -1,4 +1,4 @@
-//! Fault only the coherent VFS pages a read-only MAP_SHARED actually accesses.
+//! Materialize coherent VFS pages only on demand for large MAP_SHARED ranges.
 use super::*;
 
 pub(super) fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
@@ -8,6 +8,7 @@ pub(super) fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
     let memory = object(runtime, id)?;
     let offset = mapping.offset.checked_add(page - mapping.base).ok_or(EFAULT)?;
     if !mapping.shared || memory.backing.is_none()
+        || (required == LINUX_PROT_WRITE && memory.seals & SEAL_WRITE != 0)
         || offset >= align_up_word(memory.size, LINUX_PAGE_SIZE)
         || !runtime.memory_access_allowed(mapping.pid, page, LINUX_PAGE_SIZE, required)
     {
@@ -19,6 +20,9 @@ pub(super) fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
         Some(FilePageState::Pending) => return Err(EIO),
         None => {}
     }
+    // Resolve the provider lease before stopping peers. No guest PTE
+    // exists yet, and the controller owns this object for the whole call.
+    super::page(runtime, id, offset / LINUX_PAGE_SIZE)?;
     super::super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::super::guest_views::invalidate_range(runtime, mapping.pid, page, LINUX_PAGE_SIZE);
         if let Err(error) = alias_page(runtime, id, mapping, page - mapping.base) {
@@ -42,10 +46,12 @@ pub(crate) fn try_materialize_file_fault(runtime: &Runtime, pid: Word,
 {
     let (id, mapping) = mapping_at(runtime, pid, address)?;
     if !mapping.shared || object(runtime, id).ok()?.backing.is_none() { return None; }
-    if !cfg!(target_arch = "x86_64") || code & !0x14 != 0 {
+    // Only non-present faults. Never repair a protection violation by
+    // making the mapping writable or accept write + instruction fetch.
+    if !cfg!(target_arch = "x86_64") || code & !0x16 != 0 || code & 0x12 == 0x12 {
         return Some(false);
     }
-    let required = if code & 16 != 0 { 4 } else { 1 };
+    let required = if code & 16 != 0 { 4 } else if code & 2 != 0 { 2 } else { 1 };
     Some(materialize(runtime, id, mapping, address, required).unwrap_or(false))
 }
 
@@ -59,6 +65,18 @@ pub(crate) fn materialize_file_fault(runtime: &Runtime, pid: Word, address: Word
 pub(crate) fn prepare_read(runtime: &Runtime, pid: Word,
     address: Word, bytes: Word) -> Result<bool, i32>
 {
+    prepare(runtime, pid, address, bytes, LINUX_PROT_READ)
+}
+
+pub(crate) fn prepare_write(runtime: &Runtime, pid: Word,
+    address: Word, bytes: Word) -> Result<bool, i32>
+{
+    prepare(runtime, pid, address, bytes, LINUX_PROT_WRITE)
+}
+
+fn prepare(runtime: &Runtime, pid: Word, address: Word, bytes: Word, required: Word)
+    -> Result<bool, i32>
+{
     let end = address.checked_add(bytes).ok_or(EFAULT)?;
     let mut changed = false;
     for (id, mapping) in mappings(runtime, pid) {
@@ -71,7 +89,7 @@ pub(crate) fn prepare_read(runtime: &Runtime, pid: Word,
             continue;
         }
         for page in ((start & !(LINUX_PAGE_SIZE - 1))..stop).step_by(LINUX_PAGE_SIZE) {
-            changed |= materialize(runtime, id, mapping, page, LINUX_PROT_READ)?;
+            changed |= materialize(runtime, id, mapping, page, required)?;
         }
     }
     Ok(changed)

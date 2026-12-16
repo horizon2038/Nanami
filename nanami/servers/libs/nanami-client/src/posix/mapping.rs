@@ -23,6 +23,17 @@ pub fn posix_map_scratch_page(port: Word, fd: Word, offset: Word) -> Result<Word
 
 fn map_page(port: Word, code: Word, fd: Word, offset: Word) -> Result<Word, RequestError> {
     let (status, address, _) = call_port(port, code, fd, offset, 0, 0, 3)?;
+    mapped_address(status, address)
+}
+
+pub fn posix_map_write_page(port: Word, fd: Word, offset: Word, size: Word)
+    -> Result<Word, RequestError>
+{
+    let (status, address, _) = call_port(port, POSIX_REQUEST_MAP_WRITE_PAGE, fd, offset, size, 0, 4)?;
+    mapped_address(status, address)
+}
+
+fn mapped_address(status: Word, address: Word) -> Result<Word, RequestError> {
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }

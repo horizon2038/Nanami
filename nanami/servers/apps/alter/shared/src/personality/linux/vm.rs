@@ -1,7 +1,7 @@
 use super::{
     align_up_word, copy_same_process_range, honoka, map_request_error, posix,
     present_graphics_session, sys_framebuffer_mmap, LinuxFile, LinuxFileKind, Runtime, Word,
-    EACCES, EBADF, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, ESRCH, LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED,
+    LINUX_MADV_DONTNEED, LINUX_MADV_FREE, EAGAIN, EACCES, EBADF, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, ESRCH, LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED,
     LINUX_MREMAP_FIXED, LINUX_MREMAP_MAYMOVE, LINUX_MREMAP_SUPPORTED_FLAGS, LINUX_O_ACCMODE,
     LINUX_O_WRONLY, LINUX_PAGE_SIZE, LINUX_PROT_ALL, LINUX_PROT_EXEC, LINUX_PROT_NONE, LINUX_PROT_READ,
     LINUX_PROT_WRITE, LINUX_STACK_BYTES, LINUX_STACK_GUARD_BYTES, LINUX_STACK_TOP,
@@ -228,12 +228,7 @@ fn sys_file_mmap_inner(
     file: LinuxFile,
     offset: Word,
 ) -> Result<Word, i32> {
-    let writable_alias = flags & 3 == 1 && prot & LINUX_PROT_WRITE != 0;
-    let metadata = if writable_alias {
-        posix::POSIX_STAT_INCLUDE_LINKS
-    } else {
-        posix::POSIX_STAT_INCLUDE_VERSION
-    };
+    let metadata = if flags & 3 == 1 { 0 } else { posix::POSIX_STAT_INCLUDE_VERSION };
     let (identity, file_size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.file_reader.fstat(
         runtime.posix_port,
         file.posix_fd,
@@ -244,11 +239,6 @@ fn sys_file_mmap_inner(
         return Err(ENODEV);
     }
     if flags & 3 == 1 {
-        // This is only an early rejection. The page provider must verify
-        // the live link count before it grants any writable lease.
-        if writable_alias && identity >> 48 != 0 {
-            return Err(EOPNOTSUPP);
-        }
         return super::memfd::map_shared_file(
             runtime, pid, addr, len, prot, flags, file, file_size, offset,
         );
@@ -472,6 +462,12 @@ pub(super) fn sys_madvise(
     len: Word,
     advice: Word,
 ) -> Result<Word, i32> {
+    if matches!(advice, LINUX_MADV_DONTNEED | LINUX_MADV_FREE) && len != 0
+        && runtime.managed_process(pid).is_some_and(|p|
+            p.mappings.has_page_lock(addr, addr.saturating_add(len)))
+    {
+        return Err(EINVAL);
+    }
     super::memory_advice::advise(runtime, pid, addr, len, advice)
 }
 
@@ -578,6 +574,11 @@ pub(super) fn sys_mremap(
         return Ok(old_addr);
     }
 
+    // A move or expansion would need to populate and transfer the lock.
+    // Leave the old mapping intact until such a transaction is available.
+    if runtime.managed_process(pid).ok_or(ESRCH)?.mappings.has_page_lock(old_addr, old_end) {
+        return Err(EAGAIN);
+    }
     if let Some(target) = super::memfd::remap(
         runtime, pid, old_addr, old_mapped, new_mapped, flags, new_addr, prot,
     )? {

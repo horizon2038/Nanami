@@ -11,7 +11,14 @@ mod file_pages;
 #[cfg(test)]
 pub(crate) use file_pages::materialize_file_fault;
 pub(crate) use file_pages::try_materialize_file_fault;
-pub(super) use file_pages::prepare_read;
+pub(super) use file_pages::{prepare_read, prepare_write};
+
+// Pin the first page before publishing a larger range. This establishes
+// an inode-size fence without issuing hundreds of provider calls at mmap.
+const EAGER_FILE_BYTES: Word = 64 * LINUX_PAGE_SIZE;
+fn eager_file_pages(bytes: Word) -> bool {
+    !cfg!(target_arch = "x86_64") || bytes <= EAGER_FILE_BYTES
+}
 
 const MFD_CLOEXEC: Word = 1;
 const MFD_ALLOW_SEALING: Word = 2;
@@ -142,12 +149,12 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
         return Ok(address);
     }
     let address = if let Some(fd) = memory.backing {
-        let acquire = if memory.seals & SEAL_WRITE == 0 {
-            posix::posix_map_scratch_page
+        let offset = index * LINUX_PAGE_SIZE;
+        if memory.seals & SEAL_WRITE == 0 {
+            posix::posix_map_write_page(runtime.posix_port, fd, offset, memory.size)
         } else {
-            posix::posix_map_read_page
-        };
-        acquire(runtime.posix_port, fd, index * LINUX_PAGE_SIZE).map_err(map_request_error)?
+            posix::posix_map_read_page(runtime.posix_port, fd, offset)
+        }.map_err(map_request_error)?
     } else {
         nanami_runtime::request_memory_create(LINUX_PAGE_SIZE).map_err(map_request_error)?
     };
@@ -605,10 +612,9 @@ pub(super) fn map(
     };
     object_mut(runtime, file.resource)?.maps.push(mapping);
     if shared && object(runtime, file.resource)?.backing.is_some() {
-        // Keep large read-only DSOs lazy. Writable temporary pages were
-        // pinned before reservation. Publish them now, including pages
-        // first touched by a kernel copyout instead of a CPU read fault.
-        if prot & LINUX_PROT_WRITE != 0 {
+        // Small writable ranges retain their eager aliases. Larger
+        // ranges populate through CPU faults or checked user copies.
+        if prot & LINUX_PROT_WRITE != 0 && eager_file_pages(bytes) {
             for delta in (0..bytes).step_by(LINUX_PAGE_SIZE) {
                 if let Err(error) = file_pages::materialize(
                     runtime, file.resource, mapping, base + delta, LINUX_PROT_WRITE,
@@ -696,9 +702,9 @@ pub(super) fn map_shared_file(
     let writable = prot & LINUX_PROT_WRITE != 0;
     if writable {
         if file.resource & LINUX_O_ACCMODE != LINUX_O_RDWR { return Err(EACCES); }
-        // Bound the eager lease set and avoid destructive MAP_FIXED
-        // replacement for unsupported providers.
-        if bytes > 64 * LINUX_PAGE_SIZE || flags & LINUX_MAP_FIXED != 0 {
+        // Never destroy a MAP_FIXED destination before admitting a
+        // writable provider. Only x86_64 has the deferred file fault path.
+        if flags & LINUX_MAP_FIXED != 0 {
             return Err(EOPNOTSUPP);
         }
     }
@@ -725,7 +731,8 @@ pub(super) fn map_shared_file(
     if writable {
         // No VM peer is suspended across provider I/O. The first lease
         // pins the inode size. Do not downgrade failed writes to snapshots.
-        for delta in (0..bytes).step_by(LINUX_PAGE_SIZE) {
+        let initial = if eager_file_pages(bytes) { bytes } else { LINUX_PAGE_SIZE };
+        for delta in (0..initial).step_by(LINUX_PAGE_SIZE) {
             if let Err(error) = page(runtime, id, (offset + delta) / LINUX_PAGE_SIZE) {
                 collect(runtime, id);
                 return Err(error);

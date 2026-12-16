@@ -8,6 +8,28 @@ use super::{
     LINUX_S_IFIFO, LINUX_S_IFSOCK, POSIX_FILE_TYPE_PIPE, POSIX_FILE_TYPE_SOCKET, STAT_SIZE,
 };
 
+/// No current VFS provider exports xattrs. Resolve the real target first
+/// so that a failed lookup is never mistaken for an unsupported attribute.
+/// Even a size probe must validate the name. Never touch the value buffer.
+pub(super) fn getxattr(runtime: &mut Runtime, pid: Word, syscall: Word, target: Word, name: Word)
+    -> Result<Word, i32>
+{
+    match super::path_string::read_bounded(runtime, pid, name, 256) {
+        Ok(0) | Err(super::ENAMETOOLONG) => return Err(super::ERANGE),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    if syscall == super::SYS_FGETXATTR {
+        runtime.linux_file(pid, target).ok_or(EBADF)?;
+    } else {
+        let bytes = read_c_string(runtime, pid, target)?;
+        if bytes == 0 { return Err(ENOENT); }
+        super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes,
+            syscall == super::SYS_GETXATTR)?;
+    }
+    Err(EOPNOTSUPP)
+}
+
 pub(super) fn sys_stat(
     runtime: &mut Runtime,
     pid: Word,

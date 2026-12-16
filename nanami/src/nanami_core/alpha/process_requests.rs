@@ -6,6 +6,7 @@ impl Alpha {
         pcb: CapabilityDescriptor,
         requested: Option<Word>,
         priority: Word,
+        reserved: Option<Word>,
     ) -> Result<Word, CapabilityError> {
         // The available cores come from the environment. A newly created, suspended
         // PCB starts on core 0; no affinity probing is needed.
@@ -13,7 +14,9 @@ impl Alpha {
             0
         } else {
             self.process_policies
-                .select_affinity(priority, requested, || self.processes.allocate_affinity())
+                .select_affinity(priority, requested, || {
+                    reserved.unwrap_or_else(|| self.processes.allocate_affinity())
+                })
         };
         if affinity >= self.processes.online_core_count() {
             return Err(CapabilityError::InvalidArgument);
@@ -493,7 +496,7 @@ impl Alpha {
         ));
         spawn_stage = "affinity";
         let affinity =
-            spawn_try!(self.configure_process_affinity(child_pcb, policy.affinity, priority));
+            spawn_try!(self.configure_process_affinity(child_pcb, policy.affinity, priority, None));
 
         spawn_stage = "process-install";
         spawn_try!(self.processes.install_process(

@@ -1076,7 +1076,9 @@ fn sealed_fork_moves_once_only_after_a_successful_pcb_update() {
     m.seal_capabilities(3).unwrap();
     m.remember_fork_home(3, 4);
     m.finish_fork_placement(3, |_, _| unreachable!());
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), None);
     m.remember_fork_home(3, 2);
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), Some(2));
     m.finish_fork_placement(3, |pcb, home| {
         assert_eq!((pcb, home), (205, 2));
         Err(CapabilityError::InvalidArgument)
@@ -1085,6 +1087,7 @@ fn sealed_fork_moves_once_only_after_a_successful_pcb_update() {
     m.finish_fork_placement(3, |_, _| Ok(()));
     assert_eq!(m.active_core_mask(), 5);
     assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), None);
     m.finish_fork_placement(3, |_, _| unreachable!());
 }
 

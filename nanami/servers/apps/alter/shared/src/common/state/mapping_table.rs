@@ -58,6 +58,9 @@ struct Storage {
     // skips only VMA preflight: backing/lease/Alpha checks still run normally.
     access_proofs: [[Cell<AccessProof>; ACCESS_PROOF_SLOTS]; 3],
     access_next: [Cell<usize>; 3],
+    // Sorted, unique page addresses belong to the VM, never inherited by
+    // a private fork. Removing any subrange requires no allocation.
+    locked: Vec<Word>,
     entries: Vec<ProcessMapping>,
 }
 
@@ -76,6 +79,36 @@ pub struct MappingTable {
 
 impl MappingTable {
     pub const EMPTY: Self = Self { address: 0 };
+
+    pub fn has_page_lock(&self, base: Word, end: Word) -> bool {
+        if self.address == 0 || base >= end { return false; }
+        let pages = unsafe { &(*(self.address as *const Storage)).locked };
+        pages.get(pages.partition_point(|&p| p < (base & !4095))).is_some_and(|&p| p < end)
+    }
+
+    /// Called by the VM owner after coverage and backing validation.
+    /// mprotect can split VMAs without changing the locked page set.
+    pub fn set_page_lock(&mut self, base: Word, end: Word, lock: bool) -> bool {
+        if self.address == 0 || base >= end || (base | end) & 4095 != 0 { return false; }
+        let pages = unsafe { &mut (*(self.address as *mut Storage)).locked };
+        if !lock && pages.is_empty() { return true; }
+        let first = pages.partition_point(|&p| p < base);
+        let last = pages.partition_point(|&p| p < end);
+        if lock {
+            let additional = (end - base) / 4096 - (last - first);
+            if additional != 0 {
+                if pages.try_reserve(additional).is_err() { return false; }
+                let old = pages.len();
+                pages.resize(old + additional, 0);
+                pages.copy_within(last..old, last + additional);
+                for (slot, page) in pages[first..last + additional].iter_mut()
+                    .zip((base..end).step_by(4096)) { *slot = page; }
+            }
+        } else {
+            pages.drain(first..last);
+        }
+        true
+    }
 
     /// Some(None) is an indexed hole; None retains legacy first-match/error
     /// semantics for overlapping, malformed, small or low-memory tables.
@@ -387,6 +420,7 @@ impl MappingTable {
                     reservation_cursor: Cell::new(0),
                     denied: Vec::new(),
                     denied_counts: [0; 3],
+                    locked: Vec::new(),
                     entries: Vec::new(),
                     access_proofs: [const { [const { Cell::new(AccessProof::EMPTY) }; ACCESS_PROOF_SLOTS] }; 3],
                     access_next: [const { Cell::new(0) }; 3],
@@ -578,6 +612,7 @@ impl MappingTable {
         if self.address != 0 {
             unsafe {
                 let storage = &mut *(self.address as *mut Storage);
+                storage.locked.clear();
                 storage.entries.clear();
                 storage.addresses.clear();
                 storage.denied.fill([0; 3]);

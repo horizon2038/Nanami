@@ -39,6 +39,9 @@ pub const VFS_REQUEST_UNMAP_READ_PAGE: Word = 0x9119;
 /// Same lease and release protocol as MAP_READ_PAGE, but allows a writable
 /// alias of an unlinked regular file. The provider checks the live inode.
 pub const VFS_REQUEST_MAP_SCRATCH_PAGE: Word = 0x9137;
+/// Writable shared page for a regular file. Supply handle, offset, authenticated peer and expected inode size.
+/// Keep the same lease and last-release protocol as MAP_READ_PAGE.
+pub const VFS_REQUEST_MAP_WRITE_PAGE: Word = 0x9138;
 /// arg0: owned handle. Writes FilesystemStats at offset zero of client SHM.
 pub const VFS_REQUEST_FSTATFS: Word = 0x911a;
 /// Read a whole regular file into an authorized delegated buffer.
@@ -177,6 +180,8 @@ pub struct FilesystemStats {
 /// Resizing a file with read-page leases requires VMA invalidation and is
 /// currently refused before any on-disk mutation; callers may unmap and retry.
 pub const VFS_RESPONSE_MAPPING_BUSY: Word = 0x9118_0001;
+/// File page or lease metadata could not be reserved.
+pub const VFS_RESPONSE_NO_MEMORY: Word = 0x9118_0002;
 pub const VFS_PATH_RESPONSE_ERROR: Word = 0x9116_0001;
 pub const VFS_PATH_RESOLVE: Word = 1;
 pub const VFS_PATH_SYMLINK: Word = 2;

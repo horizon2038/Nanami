@@ -1743,3 +1743,25 @@ fn fork_table_copy_versus_repeated_mapping_registration() {
         }
     }
 }
+
+#[test]
+fn permission_publication_preserves_mixed_origins_and_ignores_touching_neighbors() {
+    for count in [0, 256] {
+        let mut r = Runtime::new();
+        for i in 0..count {
+            assert!(r.add_mapping(1, 0x100000 + i * 8192, 4096, 1));
+        }
+        assert!(r.add_mapping(1, 0x1000, 0x2000, 1));
+        assert!(r.add_anonymous_mapping(1, 0x3000, 0x2000, 1));
+        assert!(r.add_mapping(1, 0x5000, 0x2000, 1));
+        assert!(r.protect_mapping(1, 0x2000, 0x3000, 3));
+        assert!(r.protect_mapping(1, 0x3000, 0x2000, 5));
+        for (page, prot, anonymous) in [
+            (1, 1, false), (2, 3, false), (3, 5, true),
+            (4, 5, true), (5, 1, false), (6, 1, false),
+        ] {
+            let mapping = r.mapping_at(1, page * 4096).unwrap();
+            assert_eq!((mapping.prot, mapping.anonymous), (prot, anonymous));
+        }
+    }
+}

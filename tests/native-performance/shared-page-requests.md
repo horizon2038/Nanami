@@ -1,24 +1,16 @@
 # Bounded requests for independent shared RAM pages
 
-Both Linux execution modes use the same constructor for fresh anonymous,
-memfd and System V shared mappings. Each request carries at most 17 source
-addresses. The client reuses one stack array and only copies addresses.
-Each source keeps its own reference, reservation and release lifetime.
+Fresh multi-page anonymous/memfd/System V mappings now send at most 17 source
+addresses in each `OS_REQUEST_MAPPING_SHARE_PAGES` request. This is a Nanami
+userland Alpha service and SDK change, not a Kernel or Kernel ABI change.
+The client reuses one stack array. Only addresses are copied; guest payload is
+never serialized or copied by this path. Ordinary per-page source creation,
+mapping operations, reference accounting and exact reservation sizes remain.
 
-For a readable range with uniform permissions, Alter negotiates
-`OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED` once per provider. Bits 0 through 2
-of the aligned target encode R, RW, RX or RWX. Alpha installs the final
-hardware attributes and records matching logical permissions before the
-acknowledgement. This takes ceil(N/17) share requests and removes the
-subsequent protection pass. The same path uses the existing page factory
-for batches with multiple missing pages. `NANAMI_MEMFD_PAGE_BATCH=0` disables
-that part in production.
-
-Older providers and other rights keep the existing share and protect steps.
-Fork inheritance can contain multiple permissions and uses the existing
-per-range publication. A single page still takes the scalar path. Empty
-ranges have no work. These rules only affect explicitly shared RAM. They
-add no access to any other process or to Alter's internal state.
+For N pages, SHARE IPC round trips fall from N to ceil(N/17), plus one read-only
+support query per Alter lifetime. The existing final range protection remains
+one transaction. One-page mappings keep their original scalar path without a
+query or additional peer barrier. Empty/EOF-only ranges still do no work.
 
 ## Authority, publication and failure
 

@@ -33,7 +33,6 @@ thread_local! {
     static SHARED_CONSTRUCTOR: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
     static PROTECT_PARTIAL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>, bool)>> = const { std::cell::RefCell::new(None) };
-    static PROTECTED_SHARE_SUPPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
     static SHARE_PAGES_SUPPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
     static SHARE_PAGES_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHARE_SCALAR_RPCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -472,7 +471,6 @@ impl Process {
 struct Runtime {
     install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
-    protected_share_pages_supported: std::cell::Cell<Option<bool>>,
     mapping_release_pages_supported: std::cell::Cell<Option<bool>>,
     tcp_receive: tcp_receive::TcpReceive,
     posix_port: Word,
@@ -952,7 +950,6 @@ fn install_shared_alias(
     source: Word,
     _: Word,
     target: Word,
-    rights: Word,
 ) -> Result<Word, RequestError> {
     let (fail, after) = SHARE_TRACE.with(|trace| {
         let mut trace = trace.borrow_mut();
@@ -966,7 +963,7 @@ fn install_shared_alias(
     ALIASES.with(|aliases| {
         assert!(aliases
             .borrow_mut()
-            .insert((pid, target), (ram, rights))
+            .insert((pid, target), (ram, 7))
             .is_none())
     });
     if fail { Err(RequestError::Transport) } else { Ok(target) }
@@ -974,7 +971,7 @@ fn install_shared_alias(
 pub fn request_mapping_share_at(pid: Word, source: Word, bytes: Word, target: Word)
     -> Result<Word, RequestError> {
     SHARE_SCALAR_RPCS.with(|calls| calls.set(calls.get() + 1));
-    install_shared_alias(pid, source, bytes, target, 7)
+    install_shared_alias(pid, source, bytes, target)
 }
 pub fn request_mapping_share_pages_supported() -> Result<bool, RequestError> {
     SHARE_PAGES_QUERIES.with(|queries| queries.set(queries.get() + 1));
@@ -982,24 +979,12 @@ pub fn request_mapping_share_pages_supported() -> Result<bool, RequestError> {
 }
 pub fn request_mapping_share_pages(pid: Word, sources: &[Word], target: Word)
     -> Result<(Word, Word), RequestError> {
-    share_pages(pid, sources, target, 7)
-}
-pub fn request_protected_share_pages_supported() -> Result<bool, RequestError> {
-    PROTECTED_SHARE_SUPPORT.with(|state| state.get().ok_or(RequestError::Transport))
-}
-pub fn request_protected_share_pages(pid: Word, sources: &[Word], target: Word, rights: Word)
-    -> Result<(Word, Word), RequestError> {
-    assert_eq!(PROTECTED_SHARE_SUPPORT.with(|state| state.get()), Some(true));
-    share_pages(pid, sources, target, rights)
-}
-fn share_pages(pid: Word, sources: &[Word], target: Word, rights: Word)
-    -> Result<(Word, Word), RequestError> {
     SHARE_PAGES_CALLS.with_borrow_mut(|calls| calls.push(sources.len()));
     for (index, &source) in sources.iter().enumerate() {
         if SHARE_PAGES_LOST_AFTER.with(|after| after.get() == Some(index)) {
             return Err(RequestError::Transport);
         }
-        if install_shared_alias(pid, source, LINUX_PAGE_SIZE, target + index * LINUX_PAGE_SIZE, rights).is_err() {
+        if install_shared_alias(pid, source, LINUX_PAGE_SIZE, target + index * LINUX_PAGE_SIZE).is_err() {
             return Ok((index, nanami_uapi::os::OS_RESPONSE_FATAL));
         }
     }
@@ -1301,7 +1286,6 @@ fn runtime() -> Runtime {
     FILES_GENERATION.with(|generation| generation.set(0));
     MEMORY_CREATE_FAIL_AFTER.with(|after| after.set(None));
     SHARE_PAGES_SUPPORT.with(|supported| supported.set(Some(true)));
-    PROTECTED_SHARE_SUPPORT.with(|supported| supported.set(Some(false)));
     SHARE_PAGES_QUERIES.with(|queries| queries.set(0));
     SHARE_SCALAR_RPCS.with(|calls| calls.set(0));
     SHARE_PAGES_CALLS.with_borrow_mut(|calls| calls.clear());
@@ -1331,7 +1315,6 @@ fn runtime() -> Runtime {
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
         mapping_share_pages_supported: std::cell::Cell::new(None),
-        protected_share_pages_supported: std::cell::Cell::new(None),
         mapping_release_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
         posix_port: 0,
@@ -5018,41 +5001,6 @@ fn shared_anonymous_constructor_batches_uniform_rights_without_copying_backing()
                 assert!(!aliases.contains_key(&(1, base + 8 * LINUX_PAGE_SIZE)));
             });
         }
-    }
-}
-
-#[test]
-fn protected_shared_constructor_installs_uniform_readable_aliases_once() {
-    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return; }
-    for prot in [0, 1, 2, 3, 5, 7] {
-        let (mut r, file, expected) = final_memfd_fixture(LINUX_PAGE_SIZE, 37, 2);
-        PROTECTED_SHARE_SUPPORT.with(|state| state.set(Some(true)));
-        PROTECT_TRACE.with(|trace| *trace.borrow_mut() = (Some(Vec::new()), false));
-        let base = memfd::map(&mut r, 1, 0, 38 * LINUX_PAGE_SIZE, prot, 1, file, LINUX_PAGE_SIZE).unwrap();
-        PROTECT_TRACE.with_borrow(|trace| assert_eq!(trace.0.as_ref().unwrap().len(), usize::from(prot & 1 == 0)));
-        SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls, &[17, 17, 3]));
-        ALIASES.with_borrow(|aliases| {
-            for (i, bytes) in expected.iter().enumerate() {
-                let alias = &aliases[&(1, base + i * LINUX_PAGE_SIZE)];
-                assert_eq!(alias.1, prot);
-                assert_eq!(&alias.0[..], bytes);
-            }
-            assert!(!aliases.contains_key(&(1, base + 37 * LINUX_PAGE_SIZE)));
-        });
-    }
-}
-
-#[test]
-fn protected_share_never_retries_after_query_or_installation_transport_errors() {
-    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return; }
-    for support in [None, Some(true)] {
-        let (mut r, file, _) = final_memfd_fixture(0, 37, 2);
-        PROTECTED_SHARE_SUPPORT.with(|state| state.set(support));
-        SHARE_PAGES_LOST_AFTER.with(|after| after.set(Some(12)));
-        assert_eq!(memfd::map(&mut r, 1, 0, 37 * LINUX_PAGE_SIZE, 3, 1, file, 0), Err(EIO));
-        ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
-        SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), usize::from(support.is_some())));
-        assert_eq!(SHARE_SCALAR_RPCS.with(|calls| calls.get()), 0);
     }
 }
 

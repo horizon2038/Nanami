@@ -13,7 +13,7 @@ thread_local! { static FAKE: RefCell<Fake> = RefCell::new(Fake::default()); }
 fn call_os_port(code: Word, pid: Word, pointer: Word, count: Word, target: Word, length: u8)
     -> Result<(Word, Word, Word), RequestError> {
     assert_eq!(length, 5);
-    assert!(matches!(code, OS_REQUEST_MAPPING_SHARE_PAGES | OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED));
+    assert_eq!(code, OS_REQUEST_MAPPING_SHARE_PAGES);
     FAKE.with_borrow_mut(|fake| {
         fake.calls.push([code, pid, pointer, count, target]);
         if pid == 0 {
@@ -95,36 +95,5 @@ fn vector_preserves_failure_prefix_without_replaying_and_rejects_bad_replies() {
             Err(error)
         } else { Ok((OS_RESPONSE_FATAL, 0, 0)) }));
         assert_eq!(production::request_mapping_share_pages(7, &[0x8000; 3], 0x400000), Err(error));
-    }
-}
-
-#[test]
-fn protected_share_requires_its_own_negotiation_and_keeps_the_prefix_contract() {
-    reset();
-    assert_eq!(production::request_protected_share_pages_supported(), Err(RequestError::Protocol));
-    FAKE.with_borrow_mut(|f| f.reply = Some(Ok((0, OS_MAPPING_SHARE_PAGES_PROTECTED_MAGIC, 1))));
-    assert_eq!(production::request_protected_share_pages_supported(), Ok(true));
-    FAKE.with_borrow_mut(|f| f.reply = Some(Ok((OS_RESPONSE_INVALID_ARGUMENT, 0, 0))));
-    assert_eq!(production::request_protected_share_pages_supported(), Ok(false));
-    let pages = [0x1000, 0x3000];
-    reset();
-    for rights in [0, 2, 4, 6, 9, 0x1001] {
-        assert_eq!(production::request_protected_share_pages(8, &pages, 0x4000, rights),
-            Err(RequestError::InvalidArgument));
-    }
-    assert_eq!(production::request_protected_share_pages(8, &pages, 0x4001, 3),
-        Err(RequestError::InvalidArgument));
-    FAKE.with_borrow(|f| assert!(f.calls.is_empty()));
-    for reply in [Ok((0, 1, OS_RESPONSE_FATAL)), Err(RequestError::Transport), Ok((0, 1, 0))] {
-        reset();
-        FAKE.with_borrow_mut(|f| f.reply = Some(reply));
-        let expected = match reply {
-            Err(e) => Err(e),
-            Ok((_, _, 0)) => Err(RequestError::Protocol),
-            _ => Ok((1, OS_RESPONSE_FATAL)),
-        };
-        assert_eq!(production::request_protected_share_pages(8, &pages, 0x4000, 3), expected);
-        FAKE.with_borrow(|f| assert_eq!(f.calls, [[OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED,
-            8, pages.as_ptr() as Word, 2, 0x4003]]));
     }
 }

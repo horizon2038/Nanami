@@ -142,36 +142,3 @@ fn share_pages_failed_rollback_retains_the_failing_owner_but_never_touches_suffi
     machine(|m| { m.fail_at = None; m.fail_unmap = false; });
     finish(&mut alpha, &sources, 2);
 }
-
-#[test]
-fn protected_page_aliases_have_final_rights_on_first_install_and_keep_source_rights() {
-    for rights in [1, 3, 5, 7] {
-        let (mut alpha, sources) = setup(3);
-        let space = alpha.processes.find_entry_by_pid(2).unwrap().address_space;
-        let mut req = request(&mut alpha, &sources);
-        req.arg3 |= rights;
-        assert_eq!(alpha.handle_protected_share_pages_request(req), Ok((3, 0)));
-        for (i, source) in sources.iter().enumerate() {
-            let va = DEST + i * PAGE_SIZE;
-            assert_eq!(alpha.processes.vm_space(1).unwrap().permissions(*source), 7);
-            assert_eq!(alpha.processes.vm_space(2).unwrap().permissions(va), rights);
-            machine(|m| assert_eq!(m.permissions.get(&(space, va)).copied().unwrap_or(7), rights));
-        }
-        finish(&mut alpha, &sources, 3);
-    }
-}
-
-#[test]
-fn protected_page_query_and_bad_flags_do_not_read_or_install() {
-    let (mut alpha, sources) = setup(1);
-    let query = OsRequestEvent { identifier: 1, arg0: 0, arg1: 0, arg2: 0, arg3: 0 };
-    assert_eq!(alpha.handle_protected_share_pages_request(query),
-        Ok((OS_MAPPING_SHARE_PAGES_PROTECTED_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION)));
-    for target in [1, 3, 5, 7, DEST, DEST + 2, DEST + 6, DEST + 9] {
-        let mut req = request(&mut alpha, &sources);
-        req.arg3 = target;
-        assert_eq!(alpha.handle_protected_share_pages_request(req), Err(CapabilityError::InvalidArgument));
-    }
-    assert_eq!(alpha.descriptor_reads, 0);
-    finish(&mut alpha, &sources, 0);
-}

@@ -1,6 +1,6 @@
 //! A supervised task may temporarily route faults to a second PCB in its
-//! address space. The peer has no management capabilities, no userspace IPC
-//! buffer mapping, and no dependency on the supervisor's address space.
+//! address space. Its IPC frame is read-only in userspace. Neither thread
+//! gets the supervisor's stack, heap or management capabilities.
 use super::*;
 use crate::nanami_core::process::ProcessEntry;
 use nun::capability_call::process_control_block::ConfigurationInfo;
@@ -11,6 +11,10 @@ const BUFFER: usize = 25;
 const CODE: usize = 26;
 const PORT: usize = 27;
 const IDLE_SPACE: usize = 28;
+const STACK: usize = 29;
+const LAYOUT: [(usize, Word); 3] = [(CODE, 5), (BUFFER, 1), (STACK, 3)];
+const WINDOW: Word = nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES;
+const _: () = assert!(WINDOW == LAYOUT.len() * PAGE_SIZE);
 
 fn slot(task: &ProcessEntry, index: usize) -> Word {
     make_child_slot_descriptor(task.root_node, PROCESS_ROOT_RADIX, index)
@@ -56,6 +60,7 @@ impl Alpha {
             (ROOT, CapabilityType::Node, PROCESS_ROOT_RADIX),
             (BUFFER, CapabilityType::Frame, 12),
             (CODE, CapabilityType::Frame, 12),
+            (STACK, CapabilityType::Frame, 12),
             (PORT, CapabilityType::IpcPort, 0),
             (IDLE_SPACE, CapabilityType::AddressSpace, 0),
         ] {
@@ -95,10 +100,10 @@ impl Alpha {
             return Ok(0);
         }
         if base == 0
-            || base >= 1usize << 47
+            || base > (1usize << 47) - WINDOW
             || base % PAGE_SIZE != 0
             || source == 0
-            || !(1..=512).contains(&len)
+            || !(1..=PAGE_SIZE).contains(&len)
             || source.checked_add(len).is_none()
         {
             return Err(CapabilityError::InvalidArgument);
@@ -112,14 +117,14 @@ impl Alpha {
             .processes
             .vm_space(pid)
             .ok_or(CapabilityError::InvalidArgument)?;
-        let end = base + PAGE_SIZE;
-        if vm.find_frame(base).is_some()
-            || vm.mapping_is_uncertain(base)
+        let end = base + WINDOW;
+        if (base..end).step_by(PAGE_SIZE).any(|va|
+            vm.find_frame(va).is_some() || vm.mapping_is_uncertain(va))
             || vm.has_device_pages(base, end)
             || self.processes.lazy_mapping_overlaps(pid, base, end)
             || self
                 .processes
-                .shared_memory_overlapping_range(pid, base, PAGE_SIZE)
+                .shared_memory_overlapping_range(pid, base, WINDOW)
                 .is_some()
         {
             // No changes have been attempted. Only this response permits
@@ -143,23 +148,34 @@ impl Alpha {
                 self.receivers.len() - 1
             }
         };
-        let mut payload = [0u8; 512];
+        let mut payload = [0u8; PAGE_SIZE];
         self.copy_process_memory_into(task.reaper_pid, source, &mut payload[..len])?;
-        let frame = slot(&task, CODE);
-        let target = self.map_process_copy_frame(pid, frame, None)? as *mut u8;
-        unsafe {
-            ptr::write_bytes(target, 0, PAGE_SIZE);
-            ptr::copy_nonoverlapping(payload.as_ptr(), target, len);
+        // Reinitialise all three frames before publication. No stale stack or
+        // IPC contents cross a handback, even when the PCB itself is reused.
+        for (cap, _) in LAYOUT {
+            let target = self.map_process_copy_frame(pid, slot(&task, cap), None)? as *mut u8;
+            unsafe {
+                if cap == CODE {
+                    ptr::copy_nonoverlapping(payload.as_ptr(), target, PAGE_SIZE);
+                } else {
+                    ptr::write_bytes(target, 0, PAGE_SIZE);
+                }
+            }
         }
-        let vm = self
-            .processes
-            .vm_space_mut(pid)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        self.memory
-            .ensure_page_tables(task.address_space, base, vm)?;
-        let rx = nun::capability_call::address_space::Attribute::from_bits(5)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        arch::address_space::map(task.address_space, frame, base, rx)?;
+        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+        for va in (base..end).step_by(PAGE_SIZE) {
+            if !vm.page_tables_ready(va) {
+                self.memory.ensure_page_tables(task.address_space, va, vm)?;
+            }
+        }
+        // A transport failure may leave a PTE installed. Never reuse the
+        // reservation or run either thread on an incomplete installation.
+        self.receivers[index].1 = Receiver::Unavailable;
+        for (offset, (cap, rights)) in LAYOUT.into_iter().enumerate() {
+            let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            arch::address_space::map(task.address_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
+        }
         // From here on failure requires a stop or tear-down, never a retry.
         self.receivers[index].1 = Receiver::Running(base);
         let config = ConfigurationInfo::new(
@@ -174,7 +190,7 @@ impl Alpha {
             0,
             0,
             base,
-            base + PAGE_SIZE,
+            end,
             0,
             4,
             task.affinity,
@@ -213,7 +229,9 @@ impl Alpha {
             0,
             0,
         )?;
-        arch::address_space::unmap(task.address_space, slot(task, CODE), base)?;
+        for (offset, (cap, _)) in LAYOUT.into_iter().enumerate().rev() {
+            arch::address_space::unmap(task.address_space, slot(task, cap), base + offset * PAGE_SIZE)?;
+        }
         *state = Receiver::Idle;
         Ok(())
     }

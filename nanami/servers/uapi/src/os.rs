@@ -244,7 +244,11 @@ pub const OS_MEMORY_PAGES_MAX: usize = 17;
 pub const OS_MEMORY_PAGES_MAGIC: Word = 0x4d50_4743;
 pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 
-/// Run a restricted fault receiver on a private supervisor-supplied RX page.
+/// Contiguous supervised receiver reservation. The guest and the receiver
+/// use the same translations for the image (RX), fault context (R) and stack (RW).
+pub const FAULT_RECEIVER_IMAGE_BYTES: Word = 4096;
+pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
+/// Run a restricted fault receiver in the supervised task's address space.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;

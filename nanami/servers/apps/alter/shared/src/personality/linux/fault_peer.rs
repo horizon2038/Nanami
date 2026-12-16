@@ -124,6 +124,7 @@ pub fn observe(
 fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
+    use nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES as WINDOW;
     let mappings = &runtime.managed_process(pid).ok_or(())?.mappings;
     for (mut start, limit) in [
         (PREFERRED, END),
@@ -137,10 +138,10 @@ fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
             let Some(base) = address_gap::private_first_fit_with(
                 mappings.iter().map(|m| (m.base, m.size)),
                 start,
-                PAGE,
+                WINDOW,
                 limit,
                 start,
-                |hint, align| mappings.indexed_gap(hint, PAGE, limit, align),
+                |hint, align| mappings.indexed_gap(hint, WINDOW, limit, align),
             ) else {
                 break;
             };

@@ -61,6 +61,8 @@ struct Alpha {
     receivers: Vec<(Word, production::Receiver)>,
     memory: Memory,
     frame: Box<[u8; PAGE_SIZE]>,
+    ipc: Box<[u8; PAGE_SIZE]>,
+    stack: Box<[u8; PAGE_SIZE]>,
 }
 struct Memory;
 impl Memory {
@@ -83,8 +85,14 @@ impl Alpha {
         frame: Word,
         _: Option<Word>,
     ) -> Result<Word, CapabilityError> {
-        assert_eq!((pid, frame), (1, slot(26)));
-        Ok(self.frame.as_mut_ptr() as Word)
+        assert_eq!(pid, 1);
+        let page = match frame {
+            f if f == slot(26) => &mut self.frame,
+            f if f == slot(25) => &mut self.ipc,
+            f if f == slot(29) => &mut self.stack,
+            _ => panic!("unexpected frame"),
+        };
+        Ok(page.as_mut_ptr() as Word)
     }
 }
 
@@ -154,7 +162,8 @@ mod arch {
     pub mod address_space {
         use super::*;
         pub fn map(space: Word, frame: Word, base: Word, access: Attribute) -> ResultCode {
-            assert_eq!(access.bits(), 5);
+            let rights = if frame == slot(25) { 1 } else if frame == slot(29) { 3 } else { 5 };
+            assert_eq!(access.bits(), rights);
             call(Call::Map(space, frame, base))
         }
         pub fn unmap(space: Word, _: Word, base: Word) -> ResultCode {
@@ -178,6 +187,8 @@ fn setup() -> (Alpha, OsRequestEvent) {
             processes,
             receivers: Vec::new(),
             memory: Memory,
+            ipc: Box::new([0xaa; PAGE_SIZE]),
+            stack: Box::new([0xbb; PAGE_SIZE]),
             frame: Box::new([0xff; PAGE_SIZE]),
         },
         OsRequestEvent {
@@ -199,9 +210,10 @@ fn stop(req: OsRequestEvent) -> OsRequestEvent {
 }
 
 #[test]
-fn exact_guest_space_private_ipc_and_detach_before_reuse() {
+fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
     let (mut a, req) = setup();
     assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    assert!(a.ipc.iter().chain(a.stack.iter()).all(|b| *b == 0));
     assert_eq!(&a.frame[..16], &[0x55; 16]);
     assert!(a.frame[16..].iter().all(|b| *b == 0));
     let sequence = calls();
@@ -215,6 +227,8 @@ fn exact_guest_space_private_ipc_and_detach_before_reuse() {
     assert!(sequence.contains(&Call::Copy(slot(24), 1, slot(27))));
     assert!(sequence.ends_with(&[
         Call::Map(102, slot(26), 0x8000),
+        Call::Map(102, slot(25), 0x9000),
+        Call::Map(102, slot(29), 0xa000),
         Call::Configure(slot(23), 102, slot(24), slot(25), 0),
         Call::Configure(101, 0, 0, 0, slot(27)),
         Call::Start(slot(23))
@@ -231,6 +245,8 @@ fn exact_guest_space_private_ipc_and_detach_before_reuse() {
             Call::Stop(slot(23)),
             Call::Configure(101, 0, 0, 0, slot(22)),
             Call::Configure(slot(23), slot(28), 0, 0, 0),
+            Call::Unmap(102, 0xa000),
+            Call::Unmap(102, 0x9000),
             Call::Unmap(102, 0x8000)
         ]
     );
@@ -266,7 +282,7 @@ fn wrong_supervisor_bad_geometry_or_shared_vm_cannot_arm() {
         Err(CapabilityError::PermissionDenied)
     );
     assert_eq!(
-        a.handle_fault_receiver(OsRequestEvent { arg3: 513, ..req }),
+        a.handle_fault_receiver(OsRequestEvent { arg3: PAGE_SIZE + 1, ..req }),
         Err(CapabilityError::InvalidArgument)
     );
     install(&mut a.processes, 2, 202);
@@ -302,4 +318,27 @@ fn occupied_or_uncertain_page_is_skipped_without_allocating_or_touching_it() {
         a.processes.vm_space(1).unwrap().find_frame(req.arg1),
         Some(17)
     );
+}
+
+#[test]
+fn reservation_checks_tail_before_mapping_and_bounds_the_entire_window() {
+    let (mut a, req) = setup();
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.record_frame(req.arg1 + 2 * PAGE_SIZE, 19).unwrap();
+    assert_eq!(a.handle_fault_receiver(req), Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED));
+    for pages in [1, 2] {
+        let top = OsRequestEvent { arg1: (1 << 47) - pages * PAGE_SIZE, ..req };
+        assert_eq!(a.handle_fault_receiver(top), Err(CapabilityError::InvalidArgument));
+    }
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn failed_stack_install_does_not_start_or_reuse_a_partial_receiver() {
+    let (mut a, req) = setup();
+    FAIL.with(|f| *f.borrow_mut() = Some(Call::Map(102, slot(29), req.arg1 + 2 * PAGE_SIZE)));
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::Fatal));
+    assert!(!calls().iter().any(|c| matches!(c, Call::Start(_) | Call::Configure(..))));
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
 }

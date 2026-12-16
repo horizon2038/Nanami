@@ -941,7 +941,7 @@ impl Alpha {
         let target_pid = request.arg0;
         let image_vaddr = request.arg1;
         let size_bytes = request.arg2;
-        let priority = request.arg3;
+        let deferred = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_EXEC_MEMORY_DEFERRED;
         if caller_pid == 0
             || target_pid == 0
             || image_vaddr == 0
@@ -989,7 +989,7 @@ impl Alpha {
                 let final_permissions = elf.initial_permissions_complete(
                     PAGE_SIZE, base..base + pages * PAGE_SIZE);
                 return self.replace_process_image_from_memory(
-                    target_pid, target, &[], elf, priority, snapshot_source, Some(source),
+                    target_pid, target, &[], elf, deferred, snapshot_source, Some(source),
                 ).map(|entry| (entry, if final_permissions {
                     nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS
                 } else { 0 }));
@@ -1033,7 +1033,7 @@ impl Alpha {
             && elf.initial_permissions_complete(PAGE_SIZE,
                 USER_STACK_BASE..USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE);
         self.replace_process_image_from_memory(
-            target_pid, target, image_bytes, elf, priority,
+            target_pid, target, image_bytes, elf, deferred,
             snapshot_source.filter(|_| elf.ipc_buffer_start.is_none()), None,
         ).map(|entry| (entry, if final_permissions { nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS } else { 0 }))
     }
@@ -1044,7 +1044,7 @@ impl Alpha {
         target: crate::nanami_core::process::ProcessEntry,
         image_bytes: &[u8],
         elf: crate::nanami_core::elf_loader::ElfImage,
-        _priority: Word,
+        deferred: bool,
         image_source: Option<(usize, usize)>,
         private_source: Option<PageSource>,
     ) -> Result<usize, CapabilityError> {
@@ -1132,8 +1132,13 @@ impl Alpha {
                         // Source eligibility was checked before replacing the
                         // image. Commit revalidates ownership; any error is fatal
                         // to this exec, never a copy fallback after aliases exist.
-                        self.map_process_private_snapshot_in_slots(
-                            caller, pid, source + offset, image_va, pages * PAGE_SIZE, permissions, Some(image_page),
+                        let bytes = pages * PAGE_SIZE;
+                        let prefix = memory_snapshot::exec_prefix(
+                            deferred && omit_image_holes, permissions, bytes,
+                        );
+                        self.map_private_snapshot_with_prefix(
+                            caller, pid, source + offset, image_va, bytes, permissions,
+                            Some(image_page), prefix,
                         )?;
                         image_page += pages;
                         continue;

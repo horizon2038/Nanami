@@ -92,6 +92,10 @@ pub const OS_REQUEST_PROCESS_SPAWN_MEMORY_FAULT_HANDLER_SUSPENDED: Word = 0x101d
 pub const OS_REQUEST_PROCESS_SPAWN_MEMORY_SUSPENDED: Word = 0x101e;
 
 pub const OS_REQUEST_PROCESS_EXEC_MEMORY: Word = 0x101f;
+/// Same arguments and replies as EXEC_MEMORY. The supervisor opts into
+/// resolving absent executable snapshot pages through POPULATE_SNAPSHOT.
+/// All backing is initialized, referenced and protected before exec returns.
+pub const OS_REQUEST_PROCESS_EXEC_MEMORY_DEFERRED: Word = 0x1042;
 /// Optional successful EXEC_MEMORY / SPAWN_MEMORY_FAULT_HANDLER_SUSPENDED
 /// response arg1. All nonempty raw LOADs have disjoint page ranges and final
 /// nonzero rights, with no stack overlap. Valid only for this stopped initial

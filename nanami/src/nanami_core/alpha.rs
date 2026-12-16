@@ -803,7 +803,7 @@ impl Alpha {
             OS_REQUEST_PROCESS_SPAWN_MEMORY_SUSPENDED => response_from_detail_result(
                 self.handle_process_spawn_memory_suspended_request(request),
             ),
-            OS_REQUEST_PROCESS_EXEC_MEMORY => {
+            OS_REQUEST_PROCESS_EXEC_MEMORY | nanami_uapi::os::OS_REQUEST_PROCESS_EXEC_MEMORY_DEFERRED => {
                 response_from_details_result(self.handle_process_exec_memory_request(request))
             }
             OS_REQUEST_PROCESS_SPAWN_FAULT_HANDLER => response_from_detail_result(

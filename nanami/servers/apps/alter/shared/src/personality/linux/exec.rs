@@ -134,9 +134,14 @@ pub(super) fn sys_execve(
     let main_may_share = personality == OsPersonality::Linux
         && runtime.image_cache.immutable_range(loaded.address, loaded.size);
     super::guest_views::invalidate(runtime, pid);
-    let initial_permissions = match
-        nanami_runtime::request_process_exec_memory_with_permissions(pid, loaded.address, loaded.size, 4)
-    {
+    // Only the x86_64 Linux supervisor handles deferred snapshot faults.
+    // Choose once, before the old image can be retired.
+    let exec = if cfg!(target_arch = "x86_64") && main_may_share && loaded.size > 16 * 1024 * 1024 {
+        nanami_runtime::request_process_exec_memory_deferred
+    } else {
+        nanami_runtime::request_process_exec_memory_with_permissions
+    };
+    let initial_permissions = match exec(pid, loaded.address, loaded.size, 4) {
         Ok((_, installed)) => installed,
         Err(error) => {
             let error = ExecError::from(error);

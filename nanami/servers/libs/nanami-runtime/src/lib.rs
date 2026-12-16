@@ -987,11 +987,25 @@ pub fn request_process_exec_memory(
 pub fn request_process_exec_memory_with_permissions(
     target_pid: Word, image_vaddr: Word, size_bytes: Word, priority: Word,
 ) -> Result<(Word, bool), RequestError> {
+    exec_memory(OS_REQUEST_PROCESS_EXEC_MEMORY, target_pid, image_vaddr, size_bytes, priority)
+}
+
+/// The supervisor must handle instruction and data faults on initialized
+/// snapshot pages. As with ordinary exec, never replay an uncertain request.
+pub fn request_process_exec_memory_deferred(
+    target_pid: Word, image_vaddr: Word, size_bytes: Word, priority: Word,
+) -> Result<(Word, bool), RequestError> {
+    exec_memory(OS_REQUEST_PROCESS_EXEC_MEMORY_DEFERRED, target_pid, image_vaddr, size_bytes, priority)
+}
+
+fn exec_memory(
+    request: Word, target_pid: Word, image_vaddr: Word, size_bytes: Word, priority: Word,
+) -> Result<(Word, bool), RequestError> {
     if target_pid == 0 || image_vaddr == 0 || size_bytes == 0 {
         return Err(RequestError::InvalidArgument);
     }
     let (status, entry_point, permissions) = call_os_port(
-        OS_REQUEST_PROCESS_EXEC_MEMORY,
+        request,
         target_pid,
         image_vaddr,
         size_bytes,

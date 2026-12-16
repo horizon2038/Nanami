@@ -415,8 +415,9 @@ impl Alpha {
                 && (start.checked_add(PAGE_SIZE).is_some_and(|va| vm.find_frame(va) == Some(frame))
                     || start.checked_sub(PAGE_SIZE).is_some_and(|va| vm.find_frame(va) == Some(frame))));
         let (start, end, pages) = if let Some(frame) = cluster_frame {
-            let base = start & !(64 * PAGE_SIZE - 1);
-            let end = base.checked_add(64 * PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+            let bytes = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE_SIZE;
+            let base = start & !(bytes - 1);
+            let end = base.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
             let mut selected = vm.shared_private_pages(base, end);
             selected.retain(|&va| vm.find_frame(va) == Some(frame) && vm.private_page_cow_write(va)
                 && vm.permissions(va) & 3 == 3 && !vm.mapping_is_uncertain(va));

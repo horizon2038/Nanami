@@ -268,14 +268,15 @@ pub(super) fn copy_into_owned(
     else {
         return false;
     };
-    runtime.read_window.copy_into(
-        process.vm_group,
-        process.mappings.generation(),
-        pid,
-        source,
-        destination,
-        &mut NativeEffects::<false>,
-    )
+    let owner = process.vm_group;
+    let generation = process.mappings.generation();
+    let mut reader = NativeEffects::<false>;
+    if WRITE_ENABLED && runtime.write_window.read_cached(
+        owner, generation, source, destination, &mut reader,
+    ) {
+        return true;
+    }
+    runtime.read_window.copy_into(owner, generation, pid, source, destination, &mut reader)
 }
 
 pub(super) fn copy_from_scratch(
@@ -447,6 +448,10 @@ impl BeforeMmap {
 
     pub(super) fn completed_protection(self, runtime: &Runtime, pid: Word, base: Word, bytes: Word) {
         self.completed_inner(runtime, pid, base, bytes, "protect");
+    }
+
+    pub(super) fn completed_fault(self, runtime: &Runtime, pid: Word, base: Word, bytes: Word) {
+        self.completed_inner(runtime, pid, base, bytes, "fault");
     }
 
     fn completed_inner(self, runtime: &Runtime, pid: Word, base: Word, bytes: Word, operation: &str) {

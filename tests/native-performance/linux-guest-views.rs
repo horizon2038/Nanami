@@ -102,11 +102,14 @@ mod guest_views {
 }
 mod file_remap {
     use super::*;
-    pub(super) fn snapshot_write(_: &Runtime, _: Word, _: Word, _: Word, _: Word) -> bool { false }
+    pub(super) fn snapshot_write(_: &Runtime, _: Word, _: Word, _: Word, prot: Word) -> bool {
+        prot & LINUX_PROT_WRITE != 0 && SNAPSHOT.with(Cell::get)
+    }
     pub(super) fn before_protect(_: &Runtime, _: Word, _: Word) {}
     pub(super) fn after_protect(_: &Runtime, _: Word, _: ()) {}
 }
 thread_local! {
+    static SNAPSHOT: Cell<bool> = const { Cell::new(false) };
     static PROTECT_FAIL: Cell<bool> = const { Cell::new(false) };
     static PROTECT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
@@ -133,7 +136,8 @@ mod private_memory {
     }
     pub(super) fn with_snapshot_write<T>(r: &Runtime, pid: Word, base: Word, bytes: Word,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
-        with_private_protect(r, pid, base, bytes, operation)
+        production::invalidate_range(r, pid, base, bytes);
+        operation()
     }
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_protection.rs"]
@@ -523,6 +527,83 @@ fn readonly_protection_commits_keep_disjoint_native_aliases_and_withdraw_touched
     VIEWS.with(|v| assert_eq!(v.borrow().len(), usize::from(READ_VIEWS) + usize::from(WRITE_VIEWS)));
     production::invalidate(&r, 7);
     INSTALL_READ_VIEWS.with(|n| n.set(false));
+    INSTALL_VIEWS.with(|n| n.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn owned_header_read_can_borrow_the_current_output_page_without_another_mapping() {
+    if !READ_VIEWS || !WRITE_VIEWS { return; }
+    let r = runtime(&[0; 32], OsPersonality::Linux);
+    INSTALL_VIEWS.with(|n| n.set(true));
+    let mut header = [core::mem::MaybeUninit::uninit(); 56];
+    for value in [1, 7, 11] {
+        assert!(production::copy_from_owned(&r, 7, 0x4013, &[value; 56]));
+        assert!(production::copy_into_owned(&r, 7, 0x4013, &mut header));
+        assert!(header.iter().all(|b| unsafe { b.assume_init() } == value));
+        assert_eq!(REQUESTS.with(Cell::get), 1);
+    }
+    production::invalidate_range(&r, 7, 0x4000, 4096);
+    assert!(!production::copy_into_owned(&r, 7, 0x4013, &mut header));
+    assert_eq!(REQUESTS.with(Cell::get), 2);
+    INSTALL_VIEWS.with(|n| n.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn snapshot_write_keeps_only_disjoint_views_after_both_commits() {
+    SNAPSHOT.with(|enabled| enabled.set(true));
+    for failure in [None, Some(5), Some(ENOMEM)] {
+        let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
+        INSTALL_READ_VIEWS.with(|n| n.set(true));
+        INSTALL_VIEWS.with(|n| n.set(true));
+        let mut output = [core::mem::MaybeUninit::uninit(); 8];
+        assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+        assert_eq!(production::copy_from_owned(&r, 7, 8192, &[19; 8]), WRITE_VIEWS);
+        assert_eq!(production::copy_into_owned(&r, 7, 0x401000, &mut output), READ_VIEWS);
+        PROTECT_FAIL.with(|fail| fail.set(failure == Some(5)));
+        r.fail_metadata = failure == Some(ENOMEM);
+        assert_eq!(protection::protect(&mut r, 7, 0x401000, 4096, 3), failure.map_or(Ok(0), Err));
+        assert_eq!(production::copy_from_owned_cached(&r, 7, 8192, &[41; 8]),
+            WRITE_VIEWS && failure.is_none());
+        let grants = REQUESTS.with(Cell::get);
+        assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+        assert_eq!(REQUESTS.with(Cell::get), grants + usize::from(READ_VIEWS && failure.is_some()));
+        assert_eq!(production::copy_into_owned(&r, 7, 0x401000, &mut output), READ_VIEWS);
+        assert_eq!(REQUESTS.with(Cell::get),
+            grants + usize::from(READ_VIEWS) * (1 + usize::from(failure.is_some())));
+        production::invalidate(&r, 7);
+        INSTALL_READ_VIEWS.with(|n| n.set(false));
+        INSTALL_VIEWS.with(|n| n.set(false));
+    }
+    SNAPSHOT.with(|enabled| enabled.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn populated_fault_drops_the_whole_cow_cluster_but_keeps_adjacent_pages() {
+    let r = runtime(&[0u8; 32], OsPersonality::Linux);
+    INSTALL_VIEWS.with(|n| n.set(true));
+    let bytes = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+    let base = 4 * bytes;
+    let pages = [base - 4096, base, base + bytes - 4096, base + bytes];
+    for page in pages {
+        assert_eq!(production::copy_from_owned(&r, 7, page, &[11; 8]), WRITE_VIEWS);
+    }
+    let before = capture_views(&r);
+    production::invalidate_range(&r, 7, base, bytes);
+    for page in pages {
+        assert!(!production::copy_from_owned_cached(&r, 7, page, &[12; 8]));
+    }
+    if let Some(before) = before {
+        before.completed_fault(&r, 7, base, bytes);
+    }
+    for page in pages {
+        assert_eq!(production::copy_from_owned_cached(&r, 7, page, &[13; 8]),
+            WRITE_VIEWS && !(base..base + bytes).contains(&page));
+    }
+    assert_eq!(REQUESTS.with(Cell::get), pages.len() * usize::from(WRITE_VIEWS));
+    production::invalidate(&r, 7);
     INSTALL_VIEWS.with(|n| n.set(false));
 }
 

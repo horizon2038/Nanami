@@ -295,6 +295,11 @@ pub const OS_PRIVATE_WRITE_DETACH_DEFERRED: Word = 2;
 /// rights even when the old initialized pool leaf was absent. Repeated COW
 /// aliases of one Frame may be detached in a bounded neighboring cluster.
 pub const OS_PRIVATE_WRITE_DETACH_POPULATE: Word = 3;
+/// A single aligned DETACH_POPULATE, including the anonymous fault variant,
+/// may change backing only within the aligned block containing the fault.
+/// Supervisors can retain page views outside this block after success.
+pub const OS_PRIVATE_WRITE_CLUSTER_PAGES: Word = 64;
+const _: () = assert!(OS_PRIVATE_WRITE_CLUSTER_PAGES.is_power_of_two());
 /// One aligned anonymous RW page under the supervisor's existing VM barrier.
 /// Perform DETACH_POPULATE first; only an empty result proceeds to PROTECT RW.
 /// This preserves COW population and its bounded mutation footprint, without

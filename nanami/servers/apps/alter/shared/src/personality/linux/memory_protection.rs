@@ -23,11 +23,11 @@ pub(super) fn protect(
         Some(true) => {},
         None => return Err(ENOMEM),
     }
-    // A successful nonwritable protection edit changes only this target
-    // interval. WRITE upgrades retain the complete COW invalidation policy.
-    let before = (prot & LINUX_PROT_WRITE == 0)
-        .then(|| super::guest_views::BeforeMmap::capture(runtime, pid)).flatten();
     let snapshot_write = super::file_remap::snapshot_write(runtime, pid, addr, mapped, prot);
+    // Only these two paths confine both backing and permission changes to
+    // this interval. Generic writable upgrades keep full COW invalidation.
+    let before = (prot & LINUX_PROT_WRITE == 0 || snapshot_write)
+        .then(|| super::guest_views::BeforeMmap::capture(runtime, pid)).flatten();
     let origin = super::file_remap::before_protect(runtime, pid, prot);
     // Invalidate before touching PTEs, including partial updates whose rollback
     // fails. A subsequent cached read must revalidate current Alpha permissions.

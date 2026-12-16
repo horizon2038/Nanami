@@ -467,6 +467,31 @@ impl WriteWindow {
         Self(Cache::new(WRITE_BASE), Cell::new([0; 4]))
     }
 
+    /// Alpha grants writable private views only for readable, writable RAM.
+    /// Sample a single resident page without installing another alias. The
+    /// caller must still check the guest's current logical read permission.
+    pub fn read_cached(
+        &self,
+        owner: Word,
+        generation: Word,
+        source: Word,
+        destination: &mut [MaybeUninit<u8>],
+        effects: &mut impl Effects,
+    ) -> bool {
+        let offset = source & (PAGE - 1);
+        if owner == 0 || generation == 0 || destination.is_empty()
+            || destination.len() > PAGE - offset || source.checked_add(destination.len()).is_none()
+        {
+            return false;
+        }
+        let state = self.0.state.borrow();
+        let Some(local) = self.0.cached(&state, owner, generation, source - offset) else {
+            return false;
+        };
+        effects.read(local, offset, destination);
+        true
+    }
+
     /// Prepare every page before storing a byte. On failure the caller can
     /// use the original checked request without repeating a partial write.
     /// Up to SETS pages occupy distinct sets. A longer unaligned range can

@@ -49,6 +49,13 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_MAP_FIXED: Word = 16;
 mod guest_views {
+    pub(super) struct BeforeMmap;
+    impl BeforeMmap {
+        pub(super) fn capture(_: &super::Runtime, _: usize) -> Option<Self> { Some(Self) }
+        pub(super) fn completed_fault(self, _: &super::Runtime, _: usize, base: usize, bytes: usize) {
+            super::REBASED.with_borrow_mut(|rows| rows.push((base, bytes)));
+        }
+    }
     pub(super) fn invalidate(_: &super::Runtime, _: usize) {}
     pub(super) fn has_cached_owner(runtime: &super::Runtime, _: usize) -> bool { runtime.cached_owner }
     pub(super) fn invalidate_range(_: &super::Runtime, _: usize, base: usize, bytes: usize) {
@@ -57,6 +64,7 @@ mod guest_views {
     }
 }
 thread_local! { static RANGE_INVALIDATIONS: RefCell<Vec<(Word, Word, Vec<Call>)>> = const { RefCell::new(Vec::new()) }; }
+thread_local! { static REBASED: RefCell<Vec<(Word, Word)>> = const { RefCell::new(Vec::new()) }; }
 pub use nanami_uapi::os::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE_WRITE_DETACH_DEFERRED, OS_PRIVATE_WRITE_DETACH_POPULATE};
 #[macro_export]
 macro_rules! println {
@@ -264,6 +272,7 @@ fn private_repaired(runtime: &Runtime, pid: Word, address: Word, code: Word) -> 
 
 fn setup() -> Runtime {
     RANGE_INVALIDATIONS.with_borrow_mut(Vec::clear);
+    REBASED.with_borrow_mut(Vec::clear);
     BACKEND.with(|backend| {
         *backend.borrow_mut() = Backend {
             fused_supported: false,
@@ -627,6 +636,9 @@ fn known_snapshot_skips_query_but_still_detaches_under_vm_quiescence() {
         runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| b.borrow_mut().shared = false);
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, write), Ok(91));
+        RANGE_INVALIDATIONS.with_borrow(|rows| {
+            assert_eq!(rows.as_slice(), &[(4096, 4096, vec![Call::Suspend(102)])]);
+        });
         calls(&[Call::Suspend(102), Call::Detach, Call::Write, Call::Resume(102)]);
         assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
     }
@@ -644,6 +656,13 @@ fn known_snapshot_stop_detach_and_operation_failures_keep_barrier_order() {
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, || {
             write()?; Err::<Word, _>(EIO)
         }), Err(EIO));
+        RANGE_INVALIDATIONS.with_borrow(|rows| {
+            if stage == 0 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.as_slice(), &[(4096, 4096, vec![Call::Suspend(102)])]);
+            }
+        });
         assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
         match stage {
             0 => calls(&[Call::Suspend(102)]),
@@ -989,8 +1008,22 @@ fn cow_fault_detaches_and_restores_rights_inside_acknowledged_vm_barrier() {
             b.fail_stop = if failure == 1 { 103 } else { 0 };
             b.fail_detach = failure == 2;
         });
-        assert_eq!(private_repaired(&r, 1, 0x12345, 7), failure == 0);
+        assert_eq!(private_repaired(&r, 1, 0x47ffff, 7), failure == 0);
         let mut expected = vec![Call::Suspend(102), Call::Suspend(103)];
+        RANGE_INVALIDATIONS.with_borrow(|rows| {
+            if failure == 1 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.as_slice(), &[(0x440000, 0x40000, expected.clone())]);
+            }
+        });
+        REBASED.with_borrow(|rows| {
+            if failure == 0 {
+                assert_eq!(rows.as_slice(), &[(0x440000, 0x40000)]);
+            } else {
+                assert!(rows.is_empty());
+            }
+        });
         if failure != 1 {
             expected.push(Call::Detach);
             expected.push(Call::Resume(103));

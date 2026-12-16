@@ -1,4 +1,4 @@
-# Direct guest monotonic clocks
+# Direct guest clocks
 
 Alter/Linux can now supply a real, versioned x86_64 vDSO, instead of trapping
 every glibc monotonic-clock call into the supervisor. The hot path has no PID,
@@ -38,8 +38,9 @@ Both initial-launch and exec stacks publish `AT_SYSINFO_EHDR` only after a
 successful installation. FreeBSD and AArch64 retain their previous paths.
 The image is one initialized RX RAM page, containing ELF64 ET_DYN headers,
 PT_LOAD/PT_DYNAMIC, section headers, dynamic strings/symbols, SysV hash,
-version definition/symbol version and `linux-vdso.so.1` soname. The exported
-`__vdso_clock_gettime` has version `LINUX_2.6`; there are no relocations or TLS.
+version definition/symbol version and `linux-vdso.so.1` soname. The exports
+`__vdso_clock_gettime`, `__vdso_time` and `__vdso_gettimeofday` have version
+`LINUX_2.6`. The image needs no relocations or TLS.
 The source page is separately mapped with the typed **readonly UC device**
 API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
@@ -49,9 +50,13 @@ The machine code uses caller-saved integer registers only. It samples fresh
 high/low/high words, retries incoherent reads at most eight times, checks the
 wide-counter flag, current period and enable state, and computes nanoseconds
 with a full-width integer multiply/divide. It supports the existing syscall's
-monotonic-family IDs 1/4/6/7/9. Unsupported clocks, disabled/mismatched sources,
-incoherence and quotient overflow execute the real syscall228 with the original
-arguments. There is no raw TSC conversion, cached NOW value, periodic clock
+monotonic-family IDs 1/4/6/7/9. At exec, Alter also copies its existing RTC
+anchor when the counter uses nanoseconds. Clock IDs 0/5/8, time and gettimeofday
+use the elapsed nanoseconds since that anchor in both execution modes. A guest
+started without an anchor keeps using the wall-clock syscalls until a fresh
+exec can publish one. A timezone argument, counter regression, unsupported
+clock, disabled or mismatched source, incoherence or arithmetic overflow
+runs the corresponding syscall with the original arguments. There is no raw TSC conversion, cached NOW value, periodic clock
 update, fixed1ms wait or Kernel CPU accounting.
 
 The fallback must be inside the vDSO: glibc propagates a found vDSO function's

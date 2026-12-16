@@ -7,23 +7,6 @@ use super::{
     LINUX_SECOND_PATH_OFFSET, LINUX_S_IFBLK, LINUX_S_IFCHR, LINUX_S_IFMT,
 };
 
-pub(super) fn sys_access(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
-    let bytes = read_c_string(runtime, pid, path_ptr)?;
-    super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes, true).map(|_| 0)
-}
-
-pub(super) fn sys_faccessat(
-    runtime: &mut Runtime,
-    pid: Word,
-    dirfd: Word,
-    path_ptr: Word,
-    _mode: Word,
-    _flags: Word,
-) -> Result<Word, i32> {
-    let raw_len = read_c_string(runtime, pid, path_ptr)?;
-    super::namespace::stat_at(runtime, pid, dirfd, raw_len, _flags & 0x100 == 0).map(|_| 0)
-}
-
 pub(super) fn sys_chdir(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
     let bytes = read_c_string(runtime, pid, path_ptr)?;
     super::path_checks::chdir(runtime, pid, bytes)

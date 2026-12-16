@@ -132,3 +132,19 @@ fn disk_attributes_match_stat_and_statx_without_claiming_a_birth_time() {
         assert_eq!(buf[buf.len()-1], 0xcc);
     }
 }
+
+#[test]
+fn query_selects_one_permission_class_and_honors_the_regular_execute_bit() {
+    use production::allows_access as allows;
+    for bits in 0..=0o777 {
+        for mode in 0..=7 {
+            let file = 0o100000 | bits;
+            assert_eq!(allows(file, mode, 0, 8, false), mode & 1 == 0 || bits & 0o111 != 0);
+            assert!(allows(0o040000 | bits, mode, 0, 8, false));
+            for (user, member, shift) in [(8, true, 6), (8, false, 6), (9, true, 3), (9, false, 0)] {
+                let mask = mode << shift;
+                assert_eq!(allows(file, mode, user, 8, member), bits & mask == mask);
+            }
+        }
+    }
+}

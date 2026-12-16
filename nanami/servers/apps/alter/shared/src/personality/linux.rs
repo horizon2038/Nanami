@@ -1043,7 +1043,9 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
-        SYS_ACCESS => sys_access(runtime, native_pid, context.args[0]),
+        SYS_ACCESS => sys_faccessat(
+            runtime, native_pid, LINUX_AT_FDCWD, context.args[0], context.args[1], 0,
+        ),
         SYS_FACCESSAT2 => sys_faccessat(
             runtime,
             native_pid,

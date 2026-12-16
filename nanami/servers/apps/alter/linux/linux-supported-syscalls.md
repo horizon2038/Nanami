@@ -80,6 +80,12 @@ UNIX socket creation; symlinks retain mode `0777`. POSIX/VFS forward explicit
 creation permissions to ext2, including mode zero, and stat/fstat/statx report
 the actual persisted mode. Existing files are not chmodded by `O_CREAT`.
 
+`access`, `faccessat` and `faccessat2` query the final inode mode with
+the POSIX session identity. A regular file with no execute bit fails
+`X_OK` even for root. `faccessat2` accepts `AT_EACCESS`, `AT_EMPTY_PATH`
+and `AT_SYMLINK_NOFOLLOW`. These queries do not grant access to a later
+operation. Per-process credentials and supplementary groups remain unsupported.
+
 `chown`, `lchown`, `fchown` and `fchownat` update the ext2 inode owner.
 The UID and GID are independent 32-bit fields. A value of -1 preserves
 that field. The *at operation accepts `AT_EMPTY_PATH` and

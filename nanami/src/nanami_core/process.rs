@@ -96,7 +96,7 @@ pub struct ProcessStatistics {
 }
 
 impl ProcessEntry {
-    /// The first VM peer can share the CPU reserved for the returning
+    /// The first VM peer can take over the CPU being vacated by its
     /// parent. Later peers follow the regular allocation sequence.
     pub fn pending_fork_home(&self) -> Option<Word> {
         self.fork_home.map(Word::from)

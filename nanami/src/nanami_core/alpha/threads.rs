@@ -176,7 +176,7 @@ impl Alpha {
             .then(|| self.processes.allocate_affinity());
         let affinity = self.configure_process_affinity(
             pcb, fork_home.map(|_| caller.affinity), priority,
-            if shared_vm { source.pending_fork_home() } else { None },
+            if shared_vm { source.pending_fork_home().map(|_| source.affinity) } else { None },
         )?;
         *stage = "process-record";
         let memory = self

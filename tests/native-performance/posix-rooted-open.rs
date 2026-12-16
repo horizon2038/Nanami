@@ -65,6 +65,7 @@ mod vfs {
         Ok((bytes, kind | (grant << VFS_OPEN_GRANT_TYPE_BITS) | if flag { VFS_OPEN_CURSOR_TYPE_FLAG } else { 0 }))
     }
     pub fn vfs_fchmod(_: Word, _: Word, _: Word) -> Result<(), PathError> { Ok(()) }
+    pub fn vfs_fchown(_: Word, _: Word, _: Word) -> Result<(), PathError> { unreachable!() }
     pub fn vfs_attach_delegated_shared_memory(_: Word, _: Word, _: Word) -> Result<(Word, Word, Word), RequestError> {
         panic!("provider lookup must not attach shared memory")
     }

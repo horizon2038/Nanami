@@ -20,9 +20,21 @@ in the boot log, process exit zero and `QUEUED-IO-PEERS-PASS`. The guest
 workload exercises scheduling races. The native tests in `linux-queued-io`
 control the exact order of mapping changes and provider completions.
 
-Deferred protection journal trial
-records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
+`deferred-protection.c` checks RX/R transitions, EOF padding and fork/COW.
 The proposed journal was rejected after slower stock-Surf results.
+
+The optional large-file case maps a private RX file of 65 MiB plus 17 bytes.
+The first access to its last page must execute a function that returns 42.
+The test then checks EOF padding and the parent's bytes after the child
+changes its private copy. Build in this directory and run in a disposable
+x86_64 guest with writable `/tmp`. Expect `DEFERRED-PROTECTION-PASS` and
+exit status zero. Omit the define to run just the original timing cases.
+
+```sh
+cc -O2 -fno-stack-protector -ffreestanding -nostdlib -static -no-pie \
+    -DNANAMI_LARGE_EXECUTABLE deferred-protection.c signals-x86_64.S \
+    -o deferred-protection
+```
 
 [Pipe request/reply bursts](../native-performance/pipe-capacity.md) records
 `pipe-duplex-burst.c`: forked two-pipe traffic, payload integrity and wait/reap,

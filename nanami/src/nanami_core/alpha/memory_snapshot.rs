@@ -69,7 +69,7 @@ impl Alpha {
         let [source, permissions] =
             unsafe { ptr::read_unaligned(descriptor.as_ptr() as *const [Word; 2]) };
         let eager = if permissions & nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER != 0 {
-            if permissions & !nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER != 1 {
+            if !matches!(permissions & !nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER, 1 | 5) {
                 return Err(CapabilityError::InvalidArgument);
             }
             let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
@@ -125,7 +125,7 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if eager.is_some_and(|prefix| permissions != 1 || prefix == 0
+        if eager.is_some_and(|prefix| prefix == 0
             || prefix > bytes || prefix & (PAGE_SIZE - 1) != 0) {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -215,13 +215,18 @@ impl Alpha {
         let mut eager_words = 0usize;
         while offset < page_count {
             let va = base + offset * PAGE_SIZE;
-            let deferred = eager.is_some_and(|prefix| offset * PAGE_SIZE >= prefix);
-            let eager_word = EAGER_SNAPSHOT_WORDS && !deferred && eager.is_none_or(|prefix|
-                (offset + FRAME_WORD_PAGES) <= prefix / PAGE_SIZE);
-            // Never cross a bitmap word or the eager/deferred boundary.
-            // Keep small sparse runs scalar. A deferred run can be published
-            // as a unit because there are no hardware MAPs to roll back.
             let run = (page_count - offset).min(FRAME_WORD_PAGES - (va % FRAME_WORD_BYTES) / PAGE_SIZE);
+            let in_tail = eager.is_some_and(|prefix| offset * PAGE_SIZE >= prefix);
+            // Reuse fault locality only for complete executable words of
+            // verified contiguous RAM. The next process may use a different
+            // VA. Remap from the live backing with this request's rights.
+            let warm = in_tail && permissions == 5 && run == FRAME_WORD_PAGES
+                && EAGER_SNAPSHOT_WORDS && matches!(&backing,
+                    SnapshotBacking::Contiguous { first, .. }
+                        if self.processes.snapshot_word_touched(first + offset));
+            let deferred = in_tail && !warm;
+            let eager_word = warm || (EAGER_SNAPSHOT_WORDS && eager.is_none_or(|prefix|
+                (offset + FRAME_WORD_PAGES) <= prefix / PAGE_SIZE));
             if (deferred && run >= 16) || (eager_word && run == FRAME_WORD_PAGES) {
                 let mut storage = [0; FRAME_WORD_PAGES];
                 let frames = &mut storage[..run];
@@ -242,7 +247,7 @@ impl Alpha {
                 }
                 let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
                 if deferred {
-                    vm.record_deferred_frame_run(va, frames, true)
+                    vm.record_deferred_frame_run(va, frames, true, permissions)
                         .map_err(|_| CapabilityError::Fatal)?;
                 } else {
                     // One aligned word cannot cross a 512-page leaf table.
@@ -394,6 +399,11 @@ impl Alpha {
             vm.complete_deferred_mapping(va);
             #[cfg(not(test))]
             { populated += 1; }
+        }
+        // Record only the triggering page, after successful population.
+        // Neighbouring pages may never be accessed.
+        if !allocation.owns_frame_cap && required != 2 {
+            self.processes.note_snapshot_fault(allocation.base_page);
         }
         #[cfg(not(test))]
         if option_env!("NANAMI_SNAPSHOT_POPULATE_DIAG") == Some("1") {

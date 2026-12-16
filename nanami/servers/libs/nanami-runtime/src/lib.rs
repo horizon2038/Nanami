@@ -774,7 +774,15 @@ pub fn request_process_map_private_snapshot(
 pub fn request_process_map_private_snapshot_prefix(
     pid: Word, base: Word, bytes: Word, source: Word, eager_bytes: Word,
 ) -> Result<(), RequestError> {
-    map_private_snapshot(pid, base, bytes, source, 1, Some(eager_bytes))
+    request_process_map_private_snapshot_with_prefix(pid, base, bytes, source, 1, eager_bytes)
+}
+
+/// Install the leading bytes immediately and retain R or RX on absent pages.
+/// The sealed task's supervisor must resolve missing snapshot pages on fault.
+pub fn request_process_map_private_snapshot_with_prefix(
+    pid: Word, base: Word, bytes: Word, source: Word, permissions: Word, eager_bytes: Word,
+) -> Result<(), RequestError> {
+    map_private_snapshot(pid, base, bytes, source, permissions, Some(eager_bytes))
 }
 
 fn map_private_snapshot(pid: Word, base: Word, bytes: Word, source: Word,
@@ -790,7 +798,7 @@ fn map_private_snapshot(pid: Word, base: Word, bytes: Word, source: Word,
     {
         return Err(RequestError::InvalidArgument);
     }
-    if eager.is_some_and(|prefix| permissions != 1 || prefix == 0
+    if eager.is_some_and(|prefix| prefix == 0
         || prefix > bytes || prefix & 4095 != 0) { return Err(RequestError::InvalidArgument); }
     let descriptor = [source, permissions | if eager.is_some() { OS_PRIVATE_SNAPSHOT_DEFER } else { 0 }, eager.unwrap_or(0)];
     let (status, _, _) = call_os_port(

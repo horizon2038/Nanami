@@ -6,8 +6,19 @@ const DEFERRED: bool = match option_env!("NANAMI_DEFER_ELF_SNAPSHOTS") {
         None => cfg!(target_arch = "x86_64"),
 };
 pub(super) fn deferred_prefix(runtime: &Runtime, source: Word, bytes: Word, prot: Word) -> Option<Word> {
-    if !DEFERRED || prot != 1 { return None; }
-    runtime.image_cache.elf_snapshot_prefix(source, bytes)
+    elf_prefix(bytes, prot, || runtime.image_cache.elf_snapshot_prefix(source, bytes))
+}
+
+// Only a validated ELF reservation can opt in. Keep the loader metadata
+// and at least the first 2 MiB of a large executable mapping resident.
+// The remaining pages already have immutable, initialized backing.
+fn elf_prefix(bytes: Word, prot: Word, metadata: impl FnOnce() -> Option<Word>) -> Option<Word> {
+    if !DEFERRED { return None; }
+    match prot {
+        1 => metadata(),
+        5 if bytes > 64 * 1024 * 1024 => Some(metadata()?.max(2 * 1024 * 1024)),
+        _ => None,
+    }
 }
 
 /// The complete stable pread window belongs to this call. An uncached DSO
@@ -75,8 +86,7 @@ pub(super) fn map_completed_readonly(runtime: &mut Runtime, pid: Word, base: Wor
 }
 
 pub(super) fn completed_prefix(source: &crate::loader::CompletedSource, bytes: Word, prot: Word) -> Option<Word> {
-    if !DEFERRED || prot != 1 { return None; }
-    source.prefix(bytes)
+    elf_prefix(bytes, prot, || source.prefix(bytes))
 }
 
 fn map_validated_readonly(runtime: &mut Runtime, pid: Word, base: Word, mapped: Word,
@@ -89,7 +99,7 @@ fn map_validated_readonly(runtime: &mut Runtime, pid: Word, base: Word, mapped: 
     // From here, errors may leave published aliases. The mmap caller owns
     // whole-range cleanup; never retry with a copy constructor.
     if let Some(prefix) = prefix {
-        nanami_runtime::request_process_map_private_snapshot_prefix(pid, base, backed, source, prefix)
+        nanami_runtime::request_process_map_private_snapshot_with_prefix(pid, base, backed, source, prot, prefix)
             .map_err(map_request_error)?;
         #[cfg(target_os = "none")]
         if option_env!("NANAMI_DEFER_ELF_DIAG") == Some("1")

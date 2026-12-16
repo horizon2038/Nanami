@@ -827,6 +827,70 @@ fn eager_snapshot_words_stop_at_the_original_deferred_prefix_boundary() {
 }
 
 #[test]
+fn executable_snapshot_faults_keep_exact_rights_across_partial_words() {
+    let mut a = Alpha::new();
+    let pages = 146;
+    let source = immutable_snapshot(&mut a, pages);
+    let base = 0x1001000;
+    let space = a.processes.memory_context(1).unwrap().address_space;
+    for rights in [0, 2, 3, 4, 6, 7] {
+        assert_eq!(a.map_private_snapshot_with_prefix(4, 1, source, base,
+            pages * PAGE_SIZE, rights, None, Some(16 * PAGE_SIZE)), Err(CapabilityError::InvalidArgument));
+    }
+    a.map_private_snapshot_with_prefix(4, 1, source, base, pages * PAGE_SIZE,
+        5, None, Some(16 * PAGE_SIZE)).unwrap();
+    for page in 0..pages {
+        let va = base + page * PAGE_SIZE;
+        assert_eq!(a.processes.vm_space(1).unwrap().permissions(va), 5);
+        let mapped = KERNEL.with_borrow(|k| k.ptes.get(&(space, va)).map(|pte| pte.1));
+        assert_eq!(mapped, (page < 16).then_some(5));
+    }
+    for page in [16, 65, 145] {
+        let va = base + page * PAGE_SIZE;
+        assert_eq!(populate(&mut a, va, 2), Ok(0));
+        assert_eq!(populate(&mut a, va, 4), Ok(1));
+        assert_eq!(KERNEL.with_borrow(|k| k.ptes[&(space, va)].1), 5);
+        assert_eq!(a.byte(1, va), 0x30u8.wrapping_add(page as u8));
+    }
+}
+
+#[test]
+fn executable_word_reuse_tracks_faulting_physical_pages_and_preserves_requested_rights() {
+    if !snapshots::EAGER_SNAPSHOT_WORDS || option_env!("NANAMI_PFN_WORD_COUNTS") == Some("0") {
+        return;
+    }
+    let mut a = Alpha::new();
+    let pages = 256;
+    let source = immutable_snapshot(&mut a, pages);
+    let base = 0x1000000;
+    let bytes = pages * PAGE_SIZE;
+    let prefix = Some(16 * PAGE_SIZE);
+    a.map_private_snapshot_with_prefix(4, 1, source, base, bytes, 5, None, prefix).unwrap();
+    let trigger = base + 135 * PAGE_SIZE;
+    assert_eq!(populate(&mut a, trigger, 2), Ok(0));
+    assert_eq!(populate(&mut a, trigger, 4), Ok(1));
+
+    // Change the virtual alignment. Pages faulted only by association with
+    // the previous cluster must not activate an adjacent word.
+    for (pid, rights) in [(2, 5), (3, 1)] {
+        let start = base + 48 * PAGE_SIZE;
+        a.map_private_snapshot_with_prefix(4, pid, source, start, bytes, rights, None, prefix).unwrap();
+        let space = a.processes.memory_context(pid).unwrap().address_space;
+        for index in 0..pages {
+            let va = start + index * PAGE_SIZE;
+            let warm = rights == 5 && (80..144).contains(&index);
+            let resident = index < 16 || warm;
+            let vm = a.processes.vm_space(pid).unwrap();
+            assert_eq!(vm.permissions(va), rights);
+            assert_eq!(vm.mapping_deferred(va), !resident, "pid={pid} index={index}");
+            let mapped = KERNEL.with_borrow(|k| k.ptes.get(&(space, va)).map(|pte| pte.1));
+            assert_eq!(mapped, resident.then_some(rights));
+            assert_eq!(a.physical(pid, va), a.physical(1, base + index * PAGE_SIZE));
+        }
+    }
+}
+
+#[test]
 fn deferred_contiguous_snapshot_word_fallback_replaces_partial_results_and_keeps_ownership() {
     for reject in [false, true] {
         for eager in [None, Some(16 * PAGE_SIZE)] {

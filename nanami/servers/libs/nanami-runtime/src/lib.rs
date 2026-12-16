@@ -1159,6 +1159,27 @@ pub fn request_process_write_view(
     request_process_page_view(OS_REQUEST_PROCESS_WRITE_VIEW, pid, target, local)
 }
 
+/// Install a fault peer while the supervised task is blocked in its resolver.
+/// None stops the task and its peer, leaving the task suspended.
+pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>)
+    -> Result<bool, RequestError>
+{
+    let (base, source, len) = match receiver {
+        Some((base, bytes)) if base != 0 && !bytes.is_empty() && bytes.len() <= 512 =>
+            (base, bytes.as_ptr() as Word, bytes.len()),
+        Some(_) => return Err(RequestError::InvalidArgument),
+        None => (0, 0, 0),
+    };
+    let (status, active, _) = call_os_port(
+        nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len, 5)?;
+    match (status, active) {
+        (OS_RESPONSE_OK, 0) => Ok(false),
+        (OS_RESPONSE_OK, 1) if receiver.is_some() => Ok(true),
+        (OS_RESPONSE_OK, _) => Err(RequestError::Protocol),
+        _ => Err(RequestError::Status(status)),
+    }
+}
+
 /// Attach or validate a synchronous supervisor access. Do not keep addresses
 /// across changes to the target's mappings, exec or process retirement.
 pub fn request_process_supervisor_view(pid: Word, page: Word, pages: Word, rights: Word)

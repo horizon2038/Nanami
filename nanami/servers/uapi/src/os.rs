@@ -249,6 +249,10 @@ pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 /// Zero address/count/permission attaches without authorizing any dereference.
 /// The supervisor serializes VM changes and invalidates proofs before edits.
 pub const OS_REQUEST_PROCESS_SUPERVISOR_VIEW: Word = 0x1040;
+/// Run a restricted fault receiver on a private supervisor-supplied RX page.
+/// Passing zero for all three payload words stops both PCBs and restores routing.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
+pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);
 pub const SUPERVISOR_VIEW_BYTES: Word = 1 << 39;
 pub const SUPERVISOR_VIEW_FIRST: Word = 128 * SUPERVISOR_VIEW_BYTES;
 pub const SUPERVISOR_VIEW_END: Word = 224 * SUPERVISOR_VIEW_BYTES;

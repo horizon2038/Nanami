@@ -1483,6 +1483,8 @@ impl Alpha {
         self.memory.reset_process_arena(entry.root_slot)?;
         let arena = exec_profile::stamp();
         self.processes.reap_process(pid, true)?;
+        #[cfg(target_arch = "x86_64")]
+        self.receivers.retain(|(id, _)| *id != pid);
         let reaped = exec_profile::stamp();
         exec_profile::report_reap(
             pid,
@@ -1537,6 +1539,8 @@ impl Alpha {
             return Ok(());
         }
         arch::process_control_block::suspend(entry.pcb)?;
+        #[cfg(target_arch = "x86_64")]
+        self.stop_receiver(&entry)?;
         self.processes.mark_exited(pid, 0, request.arg1)?;
         info!(
             "[proc] killed pid={:>3} pcb={:#018x} signal={:#018x}",

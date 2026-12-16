@@ -192,25 +192,6 @@ pub(super) fn delete(runtime: &mut Runtime, pid: Word, timer_id: Word) -> Result
     Ok(0)
 }
 
-pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
-    runtime
-        .managed
-        .iter()
-        .filter(|process| process.pid != 0 && !process.exited)
-        .filter_map(|process| {
-            process.signals().and_then(|state| {
-                state
-                    .posix_timers
-                    .borrow()
-                    .entries
-                    .iter()
-                    .filter_map(|timer| timer.next_deadline())
-                    .min()
-            })
-        })
-        .min()
-}
-
 pub(super) fn expire(runtime: &mut Runtime) {
     let now = runtime.monotonic_ticks;
     for index in 0..runtime.managed.len() {

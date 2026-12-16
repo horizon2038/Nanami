@@ -20,6 +20,21 @@ pub const READY_PIPE_WRITE: Word = 4096;
 // Internal deferred cleanup, never a provider subscription or wire notification.
 pub const READY_UNIX_COLLECT: Word = 8192;
 
+// Reserve the low 16 bits for general sources. A counter update can only
+// wake readers or free space for writers of that open description. Aliases
+// share its object ID. A bucket collision merely causes an extra live scan.
+const COUNTER_BASE: u32 = 16;
+const COUNTER_BUCKETS: u32 = (Word::BITS - COUNTER_BASE) / 2;
+pub const READY_COUNTERS: Word = Word::MAX << COUNTER_BASE;
+
+pub fn counter_readable(id: Word) -> Word {
+    1 << (COUNTER_BASE + (id % COUNTER_BUCKETS as Word) as u32)
+}
+
+pub fn counter_writable(id: Word) -> Word {
+    counter_readable(id) << COUNTER_BUCKETS
+}
+
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
@@ -118,6 +133,7 @@ pub struct UnixWakeTargets {
 
 impl UnixWakeTargets {
     pub const EMPTY: Self = Self { read: 0, write: 0 };
+    pub const ALL: Self = Self { read: Word::MAX, write: Word::MAX };
 
     fn bit(id: Word) -> Word { 1 << (id % Word::BITS as Word) }
 
@@ -183,6 +199,9 @@ pub struct ReadinessWait {
     // Only a successful full scan certifies the descriptions used to compute
     // sources. A shared FD mutation/replacement makes this optional proof stale.
     pub files_generation: Word,
+    // A negative filter for direct UNIX sockets in a stable poll/select set.
+    // Sets with an epoll FD must consult its live registrations on every wake.
+    pub unix_interests: UnixWakeTargets,
     pub deadline: Option<Word>,
     pub select: bool,
 }

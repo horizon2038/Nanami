@@ -224,6 +224,15 @@ pub struct Timer {
 }
 
 impl Signals {
+    /// The process timers keep advancing while ordinary task waits are stopped.
+    /// Pending POSIX notifications suppress further alarms until delivery.
+    pub fn timer_deadline(&self) -> Option<usize> {
+        self.posix_timers.borrow().entries.iter()
+            .filter_map(|timer| timer.next_deadline())
+            .chain(self.timer.get().deadline)
+            .min()
+    }
+
     pub fn new() -> Self {
         Self {
             actions: Rc::new(RefCell::new([Action::default(); NSIG])),

@@ -743,6 +743,7 @@ pub(super) fn dispatch(
                 count: 1,
                 sources,
                 files_generation: 0,
+                unix_interests: Default::default(),
                 deadline: None,
                 select: false,
             }) { return None; }

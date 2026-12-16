@@ -26,6 +26,13 @@ mod posix_timers;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
 mod x86;
 
+fn timers_deadline(runtime: &Runtime) -> Option<Word> {
+    runtime.managed.iter()
+        .filter(|p| p.pid != 0 && !p.exited)
+        .filter_map(|p| p.signals().and_then(|s| s.timer_deadline()))
+        .min()
+}
+
 struct Process {
     pid: Word,
     tgid: Word,
@@ -120,10 +127,7 @@ fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime.alarm_error {
         return Err(EIO);
     }
-    let deadline = posix_timers::next_deadline(runtime)
-        .into_iter()
-        .chain(interval_timers::next_deadline(runtime))
-        .min();
+    let deadline = timers_deadline(runtime);
     runtime.alarms.push(deadline);
     runtime.clock_deadline = deadline;
     Ok(())
@@ -257,7 +261,7 @@ fn syscall_numbers_and_creation_have_the_linux_wire_widths() {
             tid: None
         }
     );
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
     assert_eq!(posix_timers::delete(&mut runtime, 10, id as Word), Ok(0));
     let next = create(&mut runtime, 1, None);
     assert_ne!(next, id); // stale IDs are not immediately reused.
@@ -273,7 +277,7 @@ fn sigev_thread_id_delivers_si_timer_and_the_original_callback_pointer_only_to_h
     let value = 0x1234567887654321;
     let id = create(&mut runtime, 1, Some(&event(4, 32, value, 11)));
     assert_eq!(set(&mut runtime, id, 0, &[0, 0, 0, 1]), Ok(0));
-    assert_eq!(posix_timers::next_deadline(&runtime), Some(101)); // round up, never early.
+    assert_eq!(timers_deadline(&runtime), Some(101)); // round up, never early.
     posix_timers::expire(&mut runtime);
     assert!(!runtime.managed[1].signals.has_pending());
     runtime.monotonic_ticks = 101;
@@ -289,7 +293,7 @@ fn sigev_thread_id_delivers_si_timer_and_the_original_callback_pointer_only_to_h
         u64::from_le_bytes(info.bytes[24..32].try_into().unwrap()),
         value
     );
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
 }
 
 #[test]
@@ -302,7 +306,7 @@ fn pending_periodic_timer_has_no_wake_storm_and_counts_lazy_overruns() {
     );
     runtime.monotonic_ticks = 120;
     posix_timers::expire(&mut runtime);
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
     runtime.monotonic_ticks = 159;
     posix_timers::refresh_pending(&mut runtime, 11);
     assert_eq!(runtime.managed[0].signals.pending.len(), 0); // process-directed queue
@@ -316,15 +320,15 @@ fn pending_periodic_timer_has_no_wake_storm_and_counts_lazy_overruns() {
         3
     );
     assert_eq!(posix_timers::overrun(&runtime, 10, id as Word), Ok(3));
-    assert_eq!(posix_timers::next_deadline(&runtime), Some(160));
+    assert_eq!(timers_deadline(&runtime), Some(160));
     runtime.managed[0].signals.restore_pending(info, true);
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
     assert_eq!(posix_timers::overrun(&runtime, 10, id as Word), Ok(0));
     runtime.managed[0]
         .signals
         .take_matching(signals::bit(14))
         .unwrap();
-    assert_eq!(posix_timers::next_deadline(&runtime), Some(160));
+    assert_eq!(timers_deadline(&runtime), Some(160));
 }
 
 #[test]
@@ -357,7 +361,7 @@ fn query_disarm_replace_alias_and_absolute_realtime_preserve_timer_semantics() {
     let mut runtime = Runtime::new();
     let id = create(&mut runtime, 0, None);
     set(&mut runtime, id, 1, &[0, 200_000_000, 1001, 50_000_000]).unwrap();
-    assert_eq!(posix_timers::next_deadline(&runtime), Some(1150));
+    assert_eq!(timers_deadline(&runtime), Some(1150));
     let mut output = [0u64; 4];
     assert_eq!(
         posix_timers::get(&mut runtime, 11, id as Word, output.as_mut_ptr() as Word),
@@ -385,7 +389,7 @@ fn none_timers_are_queryable_without_scheduling_spurious_alarms() {
     let mut runtime = Runtime::new();
     let id = create(&mut runtime, 7, Some(&event(1, 999, 0, -1)));
     set(&mut runtime, id, 0, &[0, 100_000_000, 0, 100_000_000]).unwrap();
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
     runtime.monotonic_ticks = 350;
     let mut output = [0u64; 4];
     posix_timers::get(&mut runtime, 10, id as Word, output.as_mut_ptr() as Word).unwrap();
@@ -521,9 +525,9 @@ fn discarding_a_pending_timer_signal_keeps_periodic_timers_rearmable() {
     set(&mut runtime, id, 0, &[0, 10_000_000, 0, 10_000_000]).unwrap();
     runtime.monotonic_ticks = 110;
     posix_timers::expire(&mut runtime);
-    assert_eq!(posix_timers::next_deadline(&runtime), None);
+    assert_eq!(timers_deadline(&runtime), None);
     runtime.managed[0].signals.discard_stops();
-    assert_eq!(posix_timers::next_deadline(&runtime), Some(120));
+    assert_eq!(timers_deadline(&runtime), Some(120));
     assert!(!runtime.managed[0].signals.has_pending());
 }
 

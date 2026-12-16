@@ -16,7 +16,18 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         LinuxFileKind::PipeWrite => READY_PIPE | if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
             READY_PIPE_WRITE
         } else { 0 },
-        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::EventFd | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::EventFd => {
+            // Registration changes and final close still broadcast READY_OBJECT.
+            let mut sources = READY_OBJECT;
+            if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
+                sources |= counter_readable(file.resource);
+            }
+            if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
+                sources |= counter_writable(file.resource);
+            }
+            sources
+        }
         LinuxFileKind::IoUring => READY_OBJECT,
         LinuxFileKind::TimerFd => READY_OBJECT | READY_TIMER,
         LinuxFileKind::SignalFd => READY_OBJECT,
@@ -55,7 +66,10 @@ pub(super) fn scan_selected(runtime: &mut Runtime, pid: Word, wait: &mut Readine
 {
     let mut ready = 0;
     let mut input_pumped = false;
-    if selected.is_none() { wait.sources = 0; }
+    if selected.is_none() {
+        wait.sources = 0;
+        wait.unix_interests = UnixWakeTargets::EMPTY;
+    }
     for (index, entry) in wait.entries[..wait.count].iter_mut().enumerate() {
         if selected.is_some_and(|mask| index < Word::BITS as usize && mask & (1 << index) == 0) {
             // Zero was proved by the preceding scan. Preserve its source
@@ -66,8 +80,18 @@ pub(super) fn scan_selected(runtime: &mut Runtime, pid: Word, wait: &mut Readine
         entry.revents = if entry.fd < 0 {
             0
         } else if let Some(file) = runtime.linux_file(pid, entry.fd as Word) {
-            wait.sources |= file_sources(file, entry.events);
-            if file.kind == LinuxFileKind::Epoll {
+            let sources = file_sources(file, entry.events);
+            wait.sources |= sources;
+            if file.kind == LinuxFileKind::SocketUnix {
+                if sources & READY_UNIX_READ != 0 {
+                    wait.unix_interests.note_read(file.resource);
+                }
+                if sources & READY_UNIX_WRITE != 0 {
+                    wait.unix_interests.note_write(Some(file.resource));
+                }
+            } else if file.kind == LinuxFileKind::Epoll {
+                // A peer can rearm or replace a watch without modifying our FD table.
+                wait.unix_interests = UnixWakeTargets::ALL;
                 wait.sources |= super::epoll::sources(runtime, file.resource);
             }
             // Read-only select exposes a boolean, not native ERR/HUP flags.

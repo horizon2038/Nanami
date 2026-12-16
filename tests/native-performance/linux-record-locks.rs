@@ -118,6 +118,7 @@ fn release_wakes_once_and_close_or_signal_cannot_retarget_a_waiter() {
                 count: 0,
                 sources: READY_RECORD_LOCK,
                 files_generation: 0,
+                unix_interests: Default::default(),
                 deadline: None,
                 select: false,
             }

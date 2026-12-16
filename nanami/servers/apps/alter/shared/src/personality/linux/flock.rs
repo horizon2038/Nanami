@@ -43,6 +43,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
         count: 0,
         sources: READY_FLOCK,
         files_generation: 0,
+        unix_interests: Default::default(),
         deadline: None,
         select: false,
     })

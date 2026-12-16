@@ -550,6 +550,7 @@ pub(super) fn enter(
             count: 0,
             sources: READY_OBJECT,
             files_generation: 0,
+            unix_interests: Default::default(),
             deadline: None,
             select: false,
         }) { return Err(ESRCH); }

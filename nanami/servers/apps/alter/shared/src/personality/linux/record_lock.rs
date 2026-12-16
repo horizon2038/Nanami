@@ -146,6 +146,7 @@ pub(super) fn fcntl(
             count: 0,
             sources: READY_RECORD_LOCK,
             files_generation: 0,
+            unix_interests: Default::default(),
             deadline: None,
             select: false,
         },

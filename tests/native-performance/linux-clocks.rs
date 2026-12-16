@@ -56,8 +56,11 @@ struct Process {
     exited: bool,
     readiness_wait: Option<ReadinessWait>,
     stopped: bool,
+    timer: Option<Word>,
 }
 impl Process {
+    fn signals(&self) -> Option<&Self> { self.timer.map(|_| self) }
+    fn timer_deadline(&self) -> Option<Word> { self.timer }
     fn signal_stopped(&self) -> bool {
         self.stopped
     }
@@ -73,9 +76,6 @@ mod state {
 }
 fn wake_readiness_waiters(_: &mut Runtime, _: Word) {}
 mod signal_timers {
-    pub fn next_deadline(_: &super::Runtime) -> Option<usize> {
-        None
-    }
     pub fn expire(_: &mut super::Runtime) {}
 }
 mod deferred_mmap {
@@ -84,7 +84,6 @@ mod deferred_mmap {
     pub fn watchdog(_: &mut super::Runtime) {}
 }
 mod posix_timers {
-    pub fn next_deadline(_: &super::Runtime) -> Option<usize> { None }
     pub fn expire(_: &mut super::Runtime) {}
 }
 mod futex {
@@ -693,6 +692,7 @@ fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
             process.sleep_waiting = shape & 2 != 0;
             process.exited = shape & 4 != 0;
             process.stopped = shape & 8 != 0;
+            process.timer = (shape & 64 != 0).then_some((shape as usize >> 16) % 101);
             process.sleep_deadline = ((random >> 8) % 101) as usize;
             process.readiness_wait = match (shape >> 4) & 3 {
                 0 => None,
@@ -705,7 +705,9 @@ fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
             p.pid != 0 && p.sleep_waiting && !r.is_signal_stopped(p.pid))
             .map(|p| p.sleep_deadline).chain(r.managed.iter().filter(|p|
                 p.pid != 0 && !p.exited && !r.is_signal_stopped(p.pid))
-                .filter_map(|p| p.readiness_wait.as_ref().and_then(|wait| wait.deadline))).min();
+                .filter_map(|p| p.readiness_wait.as_ref().and_then(|wait| wait.deadline)))
+            .chain(r.managed.iter().filter(|p| p.pid != 0 && !p.exited).filter_map(|p| p.timer))
+            .min();
         r.clock_deadline = Some(Word::MAX);
         arm_clock_timer(&mut r).unwrap();
         assert_eq!(r.clock_deadline, expected);

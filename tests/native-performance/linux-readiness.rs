@@ -488,6 +488,7 @@ struct Runtime {
     writes: usize,
     clocks: usize,
     arms: Vec<Option<Word>>,
+    clock_deadline: Option<Word>,
     key_ready: bool,
     mouse_ready: bool,
     terminal_ready: bool,
@@ -708,6 +709,7 @@ fn arm_clock_timer(r: &mut Runtime) -> Result<(), i32> {
     if r.alarm_error {
         Err(EIO)
     } else {
+        r.clock_deadline = *r.arms.last().unwrap();
         Ok(())
     }
 }
@@ -1251,7 +1253,7 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
         context: LinuxSyscallContext::default(),
         unix_io_resource: 0,
         entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 1,
-        sources: 0, files_generation: 0, deadline: None, select: true,
+        sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: true,
     };
     wait.entries[0] = PollFd { fd: 6, events: LINUX_POLLIN, revents: 0 };
     assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(1));
@@ -1356,6 +1358,7 @@ fn runtime() -> Runtime {
         writes: 0,
         clocks: 0,
         arms: Vec::new(),
+        clock_deadline: None,
         key_ready: true,
         mouse_ready: false,
         terminal_ready: false,
@@ -1582,6 +1585,47 @@ fn indefinite_poll_apis_and_epoll_do_not_rearm_unchanged_alarms_on_park_or_compl
         assert!(r.arms.is_empty(), "syscall={number}");
         RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 1)]));
     }
+}
+
+#[test]
+fn later_poll_park_and_wake_leave_an_earlier_live_alarm_alone() {
+    let mut r = runtime();
+    r.managed[1].pid = 2;
+    r.managed[1].pcb = 102;
+    let other = LinuxSyscallContext { number: SYS_POLL, args: [0, 0, 25, 0, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 2, other), EmulationAction::Park);
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, 150), EmulationAction::Park);
+    assert_eq!(r.managed[0].readiness_wait.unwrap().deadline, Some(250));
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE_READ);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert_eq!(r.arms, [Some(125)]);
+    assert_eq!(r.managed[1].readiness_wait.unwrap().deadline, Some(125));
+}
+
+#[test]
+fn later_poll_is_rearmed_after_the_earlier_deadline_expires() {
+    let mut r = runtime();
+    r.managed[1].pid = 2;
+    r.managed[1].pcb = 102;
+    let other = LinuxSyscallContext { number: SYS_POLL, args: [0, 0, 25, 0, 0, 0] };
+    assert_eq!(sys_poll_action(&mut r, 2, other), EmulationAction::Park);
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, 150), EmulationAction::Park);
+    r.monotonic_ticks = 125;
+    r.clock_deadline = None;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    // The timer notification handler owns the rearm on this path.
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.arms, [Some(125), Some(250)]);
+    assert!(r.managed[1].readiness_wait.is_none());
+    assert!(r.managed[0].readiness_wait.is_some());
+    r.monotonic_ticks = 250;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    assert!(r.managed[0].readiness_wait.is_none());
+    RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(102, 0), (101, 0)]));
 }
 
 #[test]
@@ -1905,6 +1949,37 @@ fn a_changed_description_epoch_rescans_and_a_pending_wait_retains_the_new_proof(
 }
 
 #[test]
+fn unix_interest_snapshot_preserves_both_directions_and_refreshes_on_fd_replacement() {
+    let mut r = runtime();
+    let mut fds = [(7, LINUX_POLLIN), (11, LINUX_POLLOUT)].map(|(id, events)| {
+        let descriptor = r.allocate_linux_file(1, LinuxFile {
+            kind: LinuxFileKind::SocketUnix, resource: id, ..LinuxFile::EMPTY
+        }, 0).unwrap();
+        fd(descriptor as i32, events)
+    });
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    let masks = |r: &Runtime| r.managed[0].readiness_wait.as_ref().unwrap().unix_interests.masks();
+    assert_eq!(masks(&r), (1 << 7, 1 << 11));
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(7 + Word::BITS as Word);
+    handle_readiness_changes(&mut r);
+    assert_eq!(masks(&r), (1 << 7, 1 << 11));
+    r.files[fds[0].fd as usize].resource = 13;
+    FILES_GENERATION.with(|epoch| epoch.set(42));
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(13);
+    handle_readiness_changes(&mut r);
+    assert_eq!(masks(&r), (1 << 13, 1 << 11));
+    r.unix_ready = LINUX_POLLIN;
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(13);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!((fds[0].revents, fds[1].revents), (LINUX_POLLIN, 0));
+}
+
+#[test]
 fn stable_mixed_32_waiters_query_and_retain_only_the_matching_endpoint() {
     let mut r = runtime();
     r.managed.truncate(1);
@@ -1931,7 +2006,8 @@ fn stable_mixed_32_waiters_query_and_retain_only_the_matching_endpoint() {
     assert_eq!(r.unix_queries.get(), scans);
     let wait = r.managed[0].readiness_wait.unwrap();
     let bytes = core::mem::size_of_val(&wait.sources) + core::mem::size_of_val(&wait.deadline)
-        + core::mem::size_of_val(&wait.files_generation) + 2 * core::mem::size_of::<i16>();
+        + core::mem::size_of_val(&wait.files_generation)
+        + core::mem::size_of_val(&wait.unix_interests) + 2 * core::mem::size_of::<i16>();
     assert_eq!(poll_wait::take_pending_wait_bytes(), scans * bytes);
     assert!(r.managed.iter().all(|p| p.readiness_wait.is_some()));
 }
@@ -2307,7 +2383,7 @@ fn pending_poll_scans_preserve_interest_tail_and_nonzero_select_error_results() 
                 else { [output.as_mut_ptr() as Word, count, Word::MAX, 0, 0, 0] },
         };
         assert!(r.park_readiness_wait(1, ReadinessWait {
-            context, unix_io_resource: 0, entries, count, sources: READY_PIPE, files_generation: 0, deadline: None, select,
+            context, unix_io_resource: 0, entries, count, sources: READY_PIPE, files_generation: 0, unix_interests: Default::default(), deadline: None, select,
         }));
         poll_wait::take_pending_wait_bytes();
         for _ in 0..32 {
@@ -2363,6 +2439,7 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         count: 1,
         sources: READY_PTY,
         files_generation: 0,
+        unix_interests: Default::default(),
         deadline: Some(110),
         select: false,
     }));
@@ -3708,7 +3785,7 @@ fn epoll_input_pump_is_shared_by_watches_and_outer_poll_scan() {
     let complete_pumps = core::mem::take(&mut r.pumps);
     let mut wait = ReadinessWait {
         context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 3,
-        sources: 0, files_generation: 0, deadline: None, select: false,
+        sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: false,
     };
     for (entry, fd) in wait.entries.iter_mut().zip([ep, 0, 1]) {
         *entry = PollFd { fd: fd as i32, events: LINUX_POLLIN, revents: 0 };
@@ -3776,7 +3853,7 @@ fn epoll_input_pump_resets_between_batches_and_skips_disarmed_or_write_only() {
     r.pumps = 0;
     let mut wait = ReadinessWait {
         context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 4,
-        sources: 0, files_generation: 0, deadline: None, select: false,
+        sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: false,
     };
     for (entry, fd) in wait.entries.iter_mut().zip([0, ep, second, 1]) {
         *entry = PollFd { fd: fd as i32, events: LINUX_POLLIN, revents: 0 };
@@ -3931,6 +4008,78 @@ fn epoll_one_shot_rearms_and_fault_does_not_consume_the_event() {
     watch(&mut r, ep, fd, 3, 1 | (1 << 30), 8).unwrap();
     assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(1));
     assert_eq!(&output[TEST_EVENT_BYTES - 8..], &8u64.to_le_bytes());
+}
+
+#[test]
+fn counter_wakes_only_rescan_matching_stable_waits_and_preserve_mixed_notifications() {
+    let mut r = runtime();
+    let counters = [0; 3].map(|_| eventfd::create(&mut r, 1, 0, 0).unwrap());
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut fds = [fd(counters[0] as i32, LINUX_POLLIN), fd(6, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    r.network_queries = 0;
+    for &other in &counters[1..] {
+        counter_write(&mut r, other, 1).unwrap();
+    }
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.network_queries, 0);
+    assert!(r.managed[0].readiness_wait.is_some());
+    assert_eq!(counter_read(&mut r, counters[1]), Ok(1));
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.network_queries, 0);
+    // Replace a shared descriptor while parked. The new counter and a
+    // disjoint socket notification arrive together before the next pass.
+    r.files[counters[0]] = r.files[counters[1]];
+    FILES_GENERATION.with(|epoch| epoch.set(42));
+    counter_write(&mut r, counters[1], 2).unwrap();
+    r.readiness_changes |= READY_UNIX_READ;
+    r.unix_wake_targets.note_read(17);
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.network_queries, 1);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[test]
+fn counter_alias_releases_writers_and_coalesces_with_readable_peers() {
+    let mut r = runtime();
+    let full = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let alias = r.allocate_linux_file(1, counter_file(&r, full), 0).unwrap();
+    let other = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    counter_write(&mut r, full, u64::MAX - 1).unwrap();
+    handle_readiness_changes(&mut r);
+    FILES_GENERATION.with(|epoch| epoch.set(5));
+    let mut fds = [fd(full as i32, LINUX_POLLOUT), fd(other as i32, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    assert_eq!(counter_read(&mut r, alias), Ok(u64::MAX - 1));
+    counter_write(&mut r, other, 2).unwrap();
+    handle_readiness_changes(&mut r);
+    assert_eq!((fds[0].revents, fds[1].revents), (LINUX_POLLOUT, LINUX_POLLIN));
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[test]
+fn counter_notification_rechecks_new_epoll_registrations_and_bucket_collisions() {
+    let mut r = runtime();
+    FILES_GENERATION.with(|epoch| epoch.set(7));
+    let counter = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let mut output = [0u8; TEST_EVENT_BYTES];
+    let ctx = epoll_context(ep, &mut output, -1);
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Park);
+    watch(&mut r, ep, counter, 1, 1, 9).unwrap();
+    handle_readiness_changes(&mut r);
+    let id = counter_file(&r, counter).resource;
+    let collision = (id + 1..=id + Word::BITS as Word)
+        .find(|&other| counter_readable(other) == counter_readable(id)).unwrap();
+    assert_ne!(counter_writable(collision), counter_readable(id));
+    r.readiness_changes = counter_readable(collision);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_some());
+    counter_write(&mut r, counter, 1).unwrap();
+    handle_readiness_changes(&mut r);
+    assert_eq!(&output[TEST_EVENT_BYTES - 8..], &9u64.to_le_bytes());
+    assert!(r.managed[0].readiness_wait.is_none());
 }
 
 #[test]
@@ -4415,7 +4564,7 @@ fn parked_unix_read(resource: Word, descriptor: Word) -> ReadinessWait {
         context: LinuxSyscallContext { number: SYS_READ, args: [descriptor, 0, 1, 0, 0, 0] },
         unix_io_resource: resource,
         entries, count: 1, sources: READY_UNIX | READY_UNIX_READ,
-        files_generation: 0, deadline: None, select: false,
+        files_generation: 0, unix_interests: Default::default(), deadline: None, select: false,
     }
 }
 

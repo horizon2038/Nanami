@@ -164,6 +164,7 @@ pub(super) fn wait_set(
         count: 1,
         sources: 0,
         files_generation: 0,
+        unix_interests: Default::default(),
         deadline: None,
         select: false,
     })

@@ -1,19 +1,6 @@
 use super::*;
 use crate::common::signals::Info;
 
-pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
-    runtime
-        .managed
-        .iter()
-        .filter(|process| process.pid != 0 && !process.exited)
-        .filter_map(|process| {
-            process
-                .signals()
-                .and_then(|state| state.timer.get().deadline)
-        })
-        .min()
-}
-
 pub(super) fn expire(runtime: &mut Runtime) {
     let now = runtime.monotonic_ticks;
     for index in 0..runtime.managed.len() {

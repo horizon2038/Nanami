@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::poll_objects::{EventCounter, Object};
-use crate::state::readiness::READY_OBJECT;
+use crate::state::readiness::{counter_readable, counter_writable, READY_OBJECT};
 
 pub(super) fn allocate(
     runtime: &mut Runtime,
@@ -79,7 +79,8 @@ pub(super) fn read(
         return Err(EBADF);
     };
     counter.value -= value;
-    runtime.readiness_changes |= READY_OBJECT;
+    // Even a non-full counter may have a blocked multi-unit write.
+    runtime.readiness_changes |= counter_writable(file.resource);
     Ok(8)
 }
 
@@ -106,7 +107,7 @@ pub(super) fn write(
         .checked_add(value)
         .filter(|value| *value != u64::MAX)
         .ok_or(EAGAIN)?;
-    runtime.readiness_changes |= READY_OBJECT;
+    runtime.readiness_changes |= counter_readable(file.resource);
     Ok(8)
 }
 

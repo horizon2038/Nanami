@@ -25,6 +25,7 @@ fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait
         if let Some(stored) = runtime.managed[index].readiness_wait.as_mut() {
             stored.sources = wait.sources;
             stored.files_generation = wait.files_generation;
+            stored.unix_interests = wait.unix_interests;
             stored.deadline = wait.deadline;
             for (target, scanned) in stored.entries[..wait.count].iter_mut()
                 .zip(&wait.entries[..wait.count])
@@ -35,6 +36,7 @@ fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait
             PENDING_WAIT_BYTES.fetch_add(
                 core::mem::size_of_val(&wait.sources) + core::mem::size_of_val(&wait.deadline)
                     + core::mem::size_of_val(&wait.files_generation)
+                    + core::mem::size_of_val(&wait.unix_interests)
                     + wait.count * core::mem::size_of::<i16>(),
                 core::sync::atomic::Ordering::Relaxed,
             );
@@ -136,6 +138,7 @@ fn scan_wait(
             // an empty collection has no output or commit. The full empty
             // scan also attaches the same input interests before parking.
             wait.sources = READY_OBJECT | super::epoll::sources(runtime, file.resource);
+            wait.unix_interests = UnixWakeTargets::ALL;
             let value = super::epoll::complete(runtime, pid, wait.context)?;
             wait.files_generation = runtime.files_generation(pid);
             let ready = Word::from(value != 0);
@@ -145,6 +148,17 @@ fn scan_wait(
     }
     // A closed or recycled descriptor keeps the ordinary scan/error path.
     super::readiness::scan_selected(runtime, pid, wait, selected).map(|ready| (ready, None))
+}
+
+// A strictly earlier alarm already covers this wait. Its handler will
+// reconsider every deadline, even if the later waiter is still parked.
+// Do not rely on an expired alarm, or one whose installation failed.
+fn can_change_alarm(runtime: &Runtime, deadline: Option<Word>) -> bool {
+    deadline.is_some_and(|end| {
+        !runtime.clock_deadline.is_some_and(|armed| {
+            runtime.monotonic_ticks < armed && armed < end
+        })
+    })
 }
 
 fn start_wait(
@@ -181,7 +195,9 @@ fn start_wait(
     if !runtime.park_readiness_wait(pid, wait) { return Err(ESRCH); }
     // An indefinite wait adds no alarm. TimerFD queries can expire/advance
     // provider deadlines, and replacing an old finite wait must cancel it.
-    if wait.deadline.is_some() || previous_deadline.is_some() || wait.sources & READY_TIMER != 0 {
+    if previous_deadline.is_some() || wait.sources & READY_TIMER != 0
+        || can_change_alarm(runtime, wait.deadline)
+    {
         if let Err(errno) = arm_clock_timer(runtime) {
             runtime.managed_process_mut(pid).unwrap().readiness_wait = None;
             return Err(errno);
@@ -224,6 +240,11 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     let descriptions_unchanged = option_env!("NANAMI_STABLE_FD_WAKE_FILTER") != Some("0")
         && wait.files_generation != 0
         && wait.files_generation == generation;
+    // Bypass the per-entry walk only for a certified miss. Hash collisions
+    // and broadcasts still use the live descriptions and provider checks.
+    if descriptions_unchanged && !targets.intersects(relevant, wait.unix_interests.masks()) {
+        return Some(0);
+    }
     let mut selected = 0;
     let mut previously_empty = true;
     // Consult current descriptions rather than caching descriptor identities:
@@ -285,6 +306,19 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             && wait
                 .deadline
                 .is_some_and(|deadline| deadline <= runtime.monotonic_ticks);
+        // Only stable descriptions can exclude a counter notification.
+        // A CLONE_FILES peer might now refer to a different counter. Promote
+        // a stale miss to the ordinary object scan, even on a mixed wake.
+        let sources = if sources & READY_COUNTERS != 0
+            && wait.sources & READY_OBJECT != 0
+            && wait.sources & sources & READY_COUNTERS == 0
+            && (wait.files_generation == 0 || !runtime.linux_files_at(index)
+                .is_some_and(|(_, generation)| generation == wait.files_generation))
+        {
+            sources | READY_OBJECT
+        } else {
+            sources
+        };
         if !expired && wait.sources & sources == 0 {
             continue;
         }
@@ -403,7 +437,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         // Ordinary indefinite poll/epoll completion removes no deadline.
         // I/O retries retain their conservative path because completion can
         // change provider state beyond the wait snapshot itself.
-        deadline_changed |= wait.deadline.is_some() || !ordinary_wait(wait.context);
+        deadline_changed |= !ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline);
         record_syscall_result(runtime, pid, wait.context.number, value);
         if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
             .is_ok()

@@ -36,13 +36,17 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
             };
             // The current row already owns the stopped state; do not resolve
             // its PID again while walking the task array.
-            deadline.filter(|_| !process.signal_stopped())
+            let wait = deadline.filter(|_| !process.signal_stopped());
+            // Visit each task once for all its alarms. A stopped task's
+            // interval and POSIX timers can still generate signals.
+            let timer = if process.exited { None } else {
+                process.signals().and_then(|state| state.timer_deadline())
+            };
+            wait.into_iter().chain(timer).min()
         })
         .chain(runtime.framebuffer_deadline)
         .chain(runtime.deferred_mmap.deadline)
         .chain(file_io_deadline)
-        .chain(super::signal_timers::next_deadline(runtime))
-        .chain(super::posix_timers::next_deadline(runtime))
         .chain(runtime.poll_objects.timer_deadline())
         .chain(super::futex::next_deadline(runtime))
         .min();

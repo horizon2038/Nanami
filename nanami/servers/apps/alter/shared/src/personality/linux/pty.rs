@@ -483,6 +483,7 @@ pub(super) fn park(
         count: 1,
         sources: READY_PTY,
         files_generation: 0,
+        unix_interests: Default::default(),
         deadline: None,
         select: false,
     };

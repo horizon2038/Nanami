@@ -22,6 +22,7 @@ pub(super) fn read_poll_set(
         count: 0,
         sources: 0,
         files_generation: 0,
+        unix_interests: Default::default(),
         deadline: None,
         select,
     };

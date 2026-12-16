@@ -518,8 +518,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     {
         return watch::handle(runtime, request);
     }
-    if request.code == nanami_client::vfs::VFS_REQUEST_FCHMOD {
-        return namespace::handle_fchmod(request, runtime);
+    if matches!(request.code, nanami_client::vfs::VFS_REQUEST_FCHMOD | nanami_client::vfs::VFS_REQUEST_FCHOWN) {
+        return namespace::handle_setattr(request, runtime);
     }
     if let Err(error) = writeback::check_request(runtime, request) {
         return (map_request_error_to_status(error), 0, 0);

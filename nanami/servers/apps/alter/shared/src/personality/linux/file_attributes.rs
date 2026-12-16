@@ -1,13 +1,27 @@
 //! Persistent permission changes, using the same rooted namespace as open/stat.
 use super::*;
 use nanami_client::vfs::{
-    posix_fchmod, VFS_PATH_CHMOD, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
+    posix_fchmod, posix_fchown, VFS_PATH_CHMOD, VFS_PATH_CHOWN, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
 };
 
-const AT_SYMLINK_NOFOLLOW: Word = 0x100;
+pub(super) const AT_SYMLINK_NOFOLLOW: Word = 0x100;
 const MODE_BITS: Word = 0o7777;
 
-pub(super) fn fchmod(runtime: &mut Runtime, pid: Word, fd: Word, mode: Word) -> Result<Word, i32> {
+pub(super) enum Update {
+    Mode(Word),
+    Owner { uid: Word, gid: Word },
+}
+
+impl Update {
+    fn wire(&self) -> (Word, Word) {
+        match *self {
+            Self::Mode(mode) => (VFS_PATH_CHMOD, mode & MODE_BITS),
+            Self::Owner { uid, gid } => (VFS_PATH_CHOWN, uid as u32 as Word | (gid << 32)),
+        }
+    }
+}
+
+pub(super) fn descriptor(runtime: &mut Runtime, pid: Word, fd: Word, update: Update) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly {
         return Err(EROFS);
@@ -15,17 +29,21 @@ pub(super) fn fchmod(runtime: &mut Runtime, pid: Word, fd: Word, mode: Word) -> 
     if !file.has_posix_backend() {
         return Err(EOPNOTSUPP);
     }
-    posix_fchmod(runtime.posix_port, file.posix_fd, mode & MODE_BITS)
-        .map_err(namespace::path_error)?;
+    let (_, value) = update.wire();
+    let send = match update {
+        Update::Mode(_) => posix_fchmod,
+        Update::Owner { .. } => posix_fchown,
+    };
+    send(runtime.posix_port, file.posix_fd, value).map_err(namespace::path_error)?;
     Ok(0)
 }
 
-pub(super) fn fchmodat(
+pub(super) fn at(
     runtime: &mut Runtime,
     pid: Word,
     directory: Word,
     path_ptr: Word,
-    mode: Word,
+    update: Update,
     flags: Word,
 ) -> Result<Word, i32> {
     if flags & !(AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH) != 0 {
@@ -34,7 +52,7 @@ pub(super) fn fchmodat(
     let mut bytes = read_c_string(runtime, pid, path_ptr)?;
     if bytes == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
         if !is_at_fdcwd(directory) {
-            return fchmod(runtime, pid, directory, mode);
+            return descriptor(runtime, pid, directory, update);
         }
         unsafe { *(runtime.posix_shm as *mut u8) = b'.' };
         bytes = 1;
@@ -50,13 +68,14 @@ pub(super) fn fchmodat(
     unsafe {
         core::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, path.as_mut_ptr(), bytes);
     }
+    let (operation, value) = update.wire();
     namespace::request_path(
         runtime,
         pid,
-        VFS_PATH_CHMOD,
+        operation,
         VFS_PATH_DIRECTORY_ROOT,
         &path[..bytes],
-        &(mode & MODE_BITS).to_le_bytes(),
+        &value.to_le_bytes(),
         if follow { VFS_PATH_FOLLOW_FINAL } else { 0 },
         0,
     )?;

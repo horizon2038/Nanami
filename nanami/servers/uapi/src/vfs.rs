@@ -29,6 +29,7 @@ pub const VFS_REQUEST_THAW: Word = 0x9115;
 pub const VFS_REQUEST_PATH: Word = 0x9116;
 /// arg0: owned open handle, arg1: permission/special mode bits (0000..7777).
 /// Returns the same precise filesystem errors as VFS_REQUEST_PATH.
+pub const VFS_REQUEST_FCHOWN: Word = 0x9150;
 pub const VFS_REQUEST_FCHMOD: Word = 0x9117;
 /// Read-only shared file page: arg0 owned handle, arg1 aligned file offset,
 /// arg2 peer PID. Returns a page-aligned alias in that peer. UNMAP releases
@@ -189,6 +190,9 @@ pub const VFS_PATH_READLINK: Word = 3;
 pub const VFS_PATH_STAT: Word = 4;
 /// target contains one little-endian Word of permission/special mode bits.
 /// FOLLOW_FINAL selects whether the final symlink is dereferenced.
+/// For both owner operations the low 32 bits contain uid and the high
+/// 32 bits contain gid. Each all-ones field preserves the existing ID.
+pub const VFS_PATH_CHOWN: Word = 8;
 pub const VFS_PATH_CHMOD: Word = 5;
 /// Best-effort read-only open during rooted resolution. target is one Word of
 /// VFS_OPEN_DIRECTORY (or zero); other open flags are not accepted. Output is

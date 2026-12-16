@@ -80,6 +80,14 @@ UNIX socket creation; symlinks retain mode `0777`. POSIX/VFS forward explicit
 creation permissions to ext2, including mode zero, and stat/fstat/statx report
 the actual persisted mode. Existing files are not chmodded by `O_CREAT`.
 
+`chown`, `lchown`, `fchown` and `fchownat` update the ext2 inode owner.
+The UID and GID are independent 32-bit fields. A value of -1 preserves
+that field. The *at operation accepts `AT_EMPTY_PATH` and
+`AT_SYMLINK_NOFOLLOW`. Open descriptors continue to refer to the same
+inode after unlink. Ordinary files lose set-user-ID on an ownership update,
+and lose set-group-ID if the group execute bit is set. This metadata change
+does not change the identity of the calling task.
+
 `chmod` follows symlinks; `fchmod` updates the actual open inode, including
 read-only descriptors, dup/hard-link aliases and unlinked-but-open files.
 `fchmodat` uses the Linux **three-argument syscall** ABI; only `fchmodat2`

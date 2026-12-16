@@ -182,8 +182,9 @@ mod fadvise;
 #[path = "linux/sync.rs"]
 mod sync;
 use sync::*;
-#[path = "linux/chmod.rs"]
-mod chmod;
+#[path = "linux/file_attributes.rs"]
+mod file_attributes;
+use file_attributes::Update::{Mode, Owner};
 #[path = "linux/truncate.rs"]
 mod truncate;
 
@@ -734,36 +735,25 @@ pub fn dispatch_syscall(
             context.args[2],
         ),
         SYS_FSTAT => sys_fstat(runtime, native_pid, context.args[0], context.args[1]),
-        SYS_CHMOD => chmod::fchmodat(
-            runtime,
-            native_pid,
-            LINUX_AT_FDCWD,
-            context.args[0],
-            context.args[1],
-            0,
+        SYS_CHMOD => file_attributes::at(
+            runtime, native_pid, LINUX_AT_FDCWD, context.args[0], Mode(context.args[1]), 0,
         ),
-        SYS_FCHMOD => chmod::fchmod(runtime, native_pid, context.args[0], context.args[1]),
-        SYS_FCHMODAT | SYS_FCHMODAT2 => chmod::fchmodat(
-            runtime,
-            native_pid,
-            context.args[0],
-            context.args[1],
-            context.args[2],
-            if context.number == SYS_FCHMODAT2 {
-                context.args[3]
-            } else {
-                0
-            },
+        SYS_FCHMOD => file_attributes::descriptor(runtime, native_pid, context.args[0], Mode(context.args[1])),
+        SYS_FCHMODAT | SYS_FCHMODAT2 => file_attributes::at(
+            runtime, native_pid, context.args[0], context.args[1], Mode(context.args[2]),
+            if context.number == SYS_FCHMODAT2 { context.args[3] } else { 0 },
         ),
-        SYS_CHOWN => sys_chown(runtime, native_pid, context.args[0]),
-        SYS_LCHOWN => sys_fchownat(runtime, native_pid, LINUX_AT_FDCWD, context.args[0], 0x100),
-        SYS_FCHOWN => sys_fchown(runtime, native_pid, context.args[0]),
-        SYS_FCHOWNAT => sys_fchownat(
-            runtime,
-            native_pid,
-            context.args[0],
-            context.args[1],
-            context.args[4],
+        SYS_CHOWN | SYS_LCHOWN => file_attributes::at(
+            runtime, native_pid, LINUX_AT_FDCWD, context.args[0],
+            Owner { uid: context.args[1], gid: context.args[2] },
+            if context.number == SYS_LCHOWN { file_attributes::AT_SYMLINK_NOFOLLOW } else { 0 },
+        ),
+        SYS_FCHOWN => file_attributes::descriptor(
+            runtime, native_pid, context.args[0], Owner { uid: context.args[1], gid: context.args[2] },
+        ),
+        SYS_FCHOWNAT => file_attributes::at(
+            runtime, native_pid, context.args[0], context.args[1],
+            Owner { uid: context.args[2], gid: context.args[3] }, context.args[4],
         ),
         SYS_NEWFSTATAT => sys_newfstatat(
             runtime,

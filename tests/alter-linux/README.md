@@ -1088,6 +1088,17 @@ Host tests `alpha-private-pages` execute the production page-construction code
 with poisoned backing and allocation/map failures; `linux-file-initialization`
 executes the production streaming path with arbitrary short reads and errors.
 
+Run `file-owner.c` on a disposable writable ext2 root as the initial
+Linux user. It checks the high UID/GID bits, unchanged fields, symlink
+ownership, *at flags, descriptor aliases and unlinked inode lifetime.
+The test also checks that a regular executable loses its set-ID bits.
+It prints `FILE-OWNER-PASS` on success.
+
+```sh
+cc -O2 -ffreestanding -fno-stack-protector -nostdlib -static -no-pie \
+    file-owner.c signals-x86_64.S -o file-owner
+```
+
 `chmod.c` checks persistent permission and special bits, umask independence,
 file type preservation, already-open/duplicate/hard-link aliases, read-only FDs,
 dirfds after rename, symlink follow/nofollow, fchmodat's three-argument ABI,

@@ -100,12 +100,65 @@ pub(super) fn sys_statx(
     } else {
         read_c_string(runtime, pid, path_ptr)?
     };
+    let (stat, attributes) = lookup_metadata(runtime, pid, dirfd, raw_len, flags)?;
+    write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
+    Ok(0)
+}
+
+pub(super) fn sys_faccessat(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, path_ptr: Word, mode: Word, flags: Word,
+) -> Result<Word, i32> {
+    use super::IdentityField::{EffectiveGroup, EffectiveUser, RealGroup, RealUser};
+    const AT_EACCESS: Word = 0x200;
+    const AT_SYMLINK_NOFOLLOW: Word = 0x100;
+    // Both arguments are int in the Linux ABI.
+    let mode = mode as u32 as Word;
+    let flags = flags as u32 as Word;
+    if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
+    let len = read_c_string(runtime, pid, path_ptr)?;
+    if len == 0 {
+        if flags & LINUX_AT_EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        if mode == 0 && !is_at_fdcwd(dirfd) {
+            return runtime.linux_file(pid, dirfd).map(|_| 0).ok_or(EBADF);
+        }
+    }
+    let ((inode, _, kind, _, _), attributes) = lookup_metadata(runtime, pid, dirfd, len, flags)?;
+    if mode == 0 {
+        return Ok(0);
+    }
+    let (_, bits, _) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
+    let (user, group) = if flags & AT_EACCESS != 0 {
+        (EffectiveUser, EffectiveGroup)
+    } else {
+        (RealUser, RealGroup)
+    };
+    let uid = super::identity::read(runtime, user).map_err(map_request_error)?;
+    let (owner, group_id) = attributes.map_or((0, 0), |a| (a.uid as Word, a.gid as Word));
+    let member = uid != 0 && uid != owner
+        && super::identity::read(runtime, group).map_err(map_request_error)? == group_id;
+    if !super::stat::allows_access(bits, mode, uid, owner, member) {
+        return Err(super::EACCES);
+    }
+    if mode & 2 != 0 && attributes.is_some()
+        && matches!(kind, posix::POSIX_FILE_TYPE_REGULAR | posix::POSIX_FILE_TYPE_DIRECTORY)
+        && runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly
+    {
+        return Err(super::EROFS);
+    }
+    Ok(0)
+}
+
+fn lookup_metadata(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, raw_len: Word, flags: Word,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     if raw_len == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
         if is_at_fdcwd(dirfd) {
             unsafe { *(runtime.posix_shm as *mut u8) = b'.' };
-            let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, 1, true)?;
-            write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
-            return Ok(0);
+            return super::namespace::stat_with_attributes(runtime, pid, dirfd, 1, true);
         }
         let file = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
         // The guest root is a virtual directory backed by a POSIX handle.
@@ -120,11 +173,7 @@ pub(super) fn sys_statx(
             LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
                 (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
             }
-            LinuxFileKind::Posix => {
-                let (stat, attributes) = posix_fd_stat(runtime, file)?;
-                write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
-                return Ok(0);
-            }
+            LinuxFileKind::Posix => return posix_fd_stat(runtime, file),
             LinuxFileKind::MemoryFile => (
                 file.resource,
                 super::memfd::size(runtime, file)?,
@@ -153,12 +202,9 @@ pub(super) fn sys_statx(
             | LinuxFileKind::Epoll => return Err(EOPNOTSUPP),
             LinuxFileKind::IoUring => return Err(EOPNOTSUPP),
         };
-        write_linux_statx(runtime, pid, statx_ptr, stat, None)?;
-        return Ok(0);
+        return Ok((stat, None));
     }
-    let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)?;
-    write_linux_statx(runtime, pid, statx_ptr, stat, attributes)?;
-    Ok(0)
+    super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)
 }
 
 pub(super) fn stat_resolved_path(

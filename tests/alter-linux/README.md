@@ -1099,6 +1099,12 @@ cc -O2 -ffreestanding -fno-stack-protector -nostdlib -static -no-pie \
     file-owner.c signals-x86_64.S -o file-owner
 ```
 
+Build `file-access.c` with the same options and `signals-x86_64.S`.
+Run as root on a disposable writable ext2 root. Expect exit 0 and
+`FILE-ACCESS-PASS`. This checks all three access entry points, including
+directory-relative paths, invalid modes and flags, symlink traversal and
+an unlinked FD that outlives replacement of its pathname.
+
 `chmod.c` checks persistent permission and special bits, umask independence,
 file type preservation, already-open/duplicate/hard-link aliases, read-only FDs,
 dirfds after rename, symlink follow/nofollow, fchmodat's three-argument ABI,

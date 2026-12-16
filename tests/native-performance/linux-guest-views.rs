@@ -933,18 +933,26 @@ fn utd_uses_shared_pages_without_leases_and_forgets_proofs_on_vm_change() {
     SHARED_BASE.with(|base| base.set(memory.as_mut_ptr() as Word - 4096));
     CHECKS.with(|calls| calls.set(0));
     let mut out = [core::mem::MaybeUninit::uninit(); 4];
-    assert!(production::copy_into_owned(&r, 7, addr, &mut out));
-    assert_eq!(out.map(|b| unsafe { b.assume_init() }), [42; 4]);
+    let reads = option_env!("NANAMI_GUEST_READ_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    let writes = option_env!("NANAMI_GUEST_WRITE_VIEWS")
+        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
+    assert_eq!(production::copy_into_owned(&r, 7, addr, &mut out), reads);
+    if reads {
+        assert_eq!(out.map(|b| unsafe { b.assume_init() }), [42; 4]);
+    }
     assert!(!production::copy_from_owned_cached(&r, 7, addr, &[1; 4]));
-    assert_eq!(CHECKS.with(Cell::get), 1);
-    assert!(production::copy_from_owned(&r, 7, addr, &[2; 4]));
-    assert!(production::copy_from_owned_cached(&r, 7, addr, &[3; 4]));
-    assert_eq!(&memory[4094..4098], &[3; 4]);
-    assert_eq!(CHECKS.with(Cell::get), 2);
+    assert_eq!(CHECKS.with(Cell::get), usize::from(reads));
+    assert_eq!(production::copy_from_owned(&r, 7, addr, &[2; 4]), writes);
+    assert_eq!(production::copy_from_owned_cached(&r, 7, addr, &[3; 4]), writes);
+    let expected = if writes { 3 } else { 42 };
+    assert_eq!(&memory[4094..4098], &[expected; 4]);
+    let allowed = usize::from(reads) + usize::from(writes);
+    assert_eq!(CHECKS.with(Cell::get), allowed);
     // Denying a later store must leave the entire vector untouched.
     assert!(!production::copy_from_owned_many(&r, 7, &[(addr, &[55]), (12288, &[66])]));
-    assert_eq!(memory[4094], 3);
-    assert!(production::has_cached_owner(&r, 7));
+    assert_eq!(memory[4094], expected);
+    assert_eq!(production::has_cached_owner(&r, 7), reads || writes);
     production::invalidate_range(&r, 7, 8192, 4096);
     SHARED_BASE.with(|base| base.set(0));
     assert!(!production::has_cached_owner(&r, 7));
@@ -952,7 +960,9 @@ fn utd_uses_shared_pages_without_leases_and_forgets_proofs_on_vm_change() {
     assert!(!production::copy_into_owned(&r, 7, addr, &mut out));
     assert!(!production::copy_into_owned(&r, 7, Word::MAX - 1, &mut out));
     assert!(!production::copy_from_owned(&r, 7, 1 << 39, &[1]));
-    assert_eq!(CHECKS.with(Cell::get), 4);
+    // One success and one denied request per enabled direction. Disabled
+    // directions fall through without consulting Alpha or touching memory.
+    assert_eq!(CHECKS.with(Cell::get), 2 * allowed);
     assert_eq!(REQUESTS.with(Cell::get), 0);
     assert_eq!(BATCH_REQUESTS.with(Cell::get), 0);
 }

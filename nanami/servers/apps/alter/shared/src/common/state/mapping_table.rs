@@ -570,28 +570,29 @@ impl MappingTable {
             }
             predicate(mapping)
         };
-        // Keep the common zero/one removal case on the existing fast path.
-        // After the first tail move, compact all further removals together.
+        // Decide whether this is a single removal before shifting the tail.
+        // The predicate can be stateful, so never replay the prefix.
         let Some(first) = (0..self.len()).find(|&index| !keep(self[index])) else { return; };
-        self.remove(first);
+        let Some(second) = (first + 1..self.len()).find(|&index| !keep(self[index])) else {
+            self.remove(first);
+            return;
+        };
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         let indexed = storage.addresses.disjoint(&storage.entries);
         let mut write = first;
         for read in first..storage.entries.len() {
             let mapping = storage.entries[read];
-            if keep(mapping) {
-                if write != read {
-                    if indexed { storage.addresses.compact_slot(mapping.base, read, write); }
-                    storage.entries[write] = mapping;
-                    #[cfg(test)]
-                    ENTRY_MOVES.set(ENTRY_MOVES.get() + 1);
-                }
+            let survives = if read <= second { read != first && read != second } else { keep(mapping) };
+            if survives {
+                if indexed { storage.addresses.compact_slot(mapping.base, read, write); }
+                storage.entries[write] = mapping;
+                #[cfg(test)]
+                ENTRY_MOVES.set(ENTRY_MOVES.get() + 1);
                 write += 1;
             } else if indexed {
                 storage.addresses.compact_slot(mapping.base, read, usize::MAX);
             }
         }
-        if write == storage.entries.len() { return; }
         storage.entries.truncate(write);
         storage.addresses.compacted(&storage.entries, indexed);
         storage.denied.fill([0; 3]);

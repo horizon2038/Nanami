@@ -1229,7 +1229,7 @@ fn indexed_fragment_removal_preserves_scalar_order_origin_aliases_and_fork() {
 
 #[test]
 fn whole_vma_removal_compacts_once_and_keeps_shared_length_without_allocating() {
-    for count in [3,8,64,128,ALTER_PROCESS_MAPPING_MAX] {
+    for count in [3,8,64,128,ALTER_PROCESS_MAPPING_MAX,1025] {
         let mut r=Runtime::new();
         for index in 0..count {
             assert!(r.process.mappings.push(ProcessMapping { anonymous: false,base:4096*(index+1),size:4096,prot:index%8}));
@@ -1240,10 +1240,38 @@ fn whole_vma_removal_compacts_once_and_keeps_shared_length_without_allocating() 
         let allocations=ALLOCATION_CALLS.with(Cell::get);
         assert!(r.remove_mapping(1,4096,count*4096));
         assert_eq!(ALLOCATION_CALLS.with(Cell::get),allocations);
-        assert_eq!(MappingTable::take_entry_moves(),count-1);
+        assert_eq!(MappingTable::take_entry_moves(),0);
         assert!(alias.is_empty());
         assert_ne!(alias.generation(),generation);
         assert!(!r.has_mapping(1,4096,4));
+    }
+}
+
+#[test]
+fn indexed_bulk_remove_moves_only_survivors_and_keeps_their_original_order() {
+    let mut r = Runtime::new();
+    // Alternate the two halves in insertion order. Removing the lower half
+    // selects every other slot across more than the inline bitmap capacity.
+    let half = 513;
+    let mut expected = Vec::new();
+    for i in 0..half {
+        for index in [i, half + i] {
+            let mapping = ProcessMapping {
+                base: (index + 1) * 4096, size: 4096, prot: index % 8, anonymous: false,
+            };
+            assert!(r.process.mappings.push(mapping));
+            if index >= half { expected.push(mapping); }
+        }
+    }
+    MappingTable::take_entry_moves();
+    let allocations = ALLOCATION_CALLS.with(Cell::get);
+    assert!(r.remove_mapping(1, 4096, half * 4096));
+    assert_eq!(ALLOCATION_CALLS.with(Cell::get), allocations);
+    assert_eq!(MappingTable::take_entry_moves(), half);
+    assert_eq!(&*r.process.mappings, expected.as_slice());
+    for (slot, mapping) in expected.into_iter().enumerate() {
+        assert_eq!(r.process.mappings.indexed_at(mapping.base), Some(Some((slot, mapping))));
+        assert_eq!(r.memory_access_allowed(1, mapping.base, 1, 2), mapping.prot & 2 != 0);
     }
 }
 

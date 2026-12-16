@@ -402,8 +402,8 @@ fn io(runtime: &mut Runtime, pid: Word, sqe: Submission) -> Result<Word, i32> {
         owned_vectors.try_reserve(sqe.len).map_err(|_| ENOMEM)?;
         for index in 0..sqe.len {
             let ptr = sqe.addr.checked_add(index * 16).ok_or(EFAULT)?;
-            read_target_memory(runtime, pid, ptr, 16)?;
-            owned_vectors.push((read_shm_u64(runtime, 0), read_shm_u64(runtime, 8)));
+            let [base, length] = read_guest_words(runtime, pid, ptr)?;
+            owned_vectors.push((base, length));
         }
         owned_vectors.as_slice()
     } else {

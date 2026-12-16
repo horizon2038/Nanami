@@ -2,7 +2,7 @@ use nanami_client::vfs::StatAttributes;
 use super::{
     arch, ensure_graphics_session, graphics_enabled, graphics_session, is_at_fdcwd,
     is_linux_virtual_path, map_path_request_error, map_request_error, posix, read_c_string,
-    translate_guest_path_for_vfs, virtual_fs, write_target_memory,
+    translate_guest_path_for_vfs, virtual_fs, copyout_owned,
     LinuxFile, LinuxFileKind, Runtime, VirtualNode, Word, EBADF, EFAULT, EINVAL, ENOENT,
     EOPNOTSUPP, ESRCH, LINUX_AT_EMPTY_PATH, LINUX_STATX_SIZE,
     LINUX_S_IFIFO, LINUX_S_IFSOCK, POSIX_FILE_TYPE_PIPE, POSIX_FILE_TYPE_SOCKET, STAT_SIZE,
@@ -299,28 +299,11 @@ pub(super) fn sys_fstat(
         write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
-    if file.kind == LinuxFileKind::SocketUnix {
-        write_linux_stat(
-            runtime,
-            pid,
-            stat_ptr,
-            (file.resource, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
-            None,
-        )?;
-        return Ok(0);
-    }
-    if file.kind == LinuxFileKind::Terminal {
-        write_linux_stat(
-            runtime,
-            pid,
-            stat_ptr,
-            (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
-            None,
-        )?;
-        return Ok(0);
-    }
-    if file.kind == LinuxFileKind::PipeRead || file.kind == LinuxFileKind::PipeWrite {
-        write_linux_pipe_stat(runtime, pid, stat_ptr)?;
+    if let Some(stat) = fixed_descriptor_stat(file) {
+        if stat_ptr == 0 { return Err(EFAULT); }
+        let mut bytes = [0; STAT_SIZE];
+        unsafe { stat.write(bytes.as_mut_ptr() as Word); }
+        copyout_owned(runtime, pid, stat_ptr, &bytes)?;
         return Ok(0);
     }
     if !file.is_root_directory()
@@ -408,17 +391,6 @@ pub(super) fn virtual_node_stat_from_node(
     node: VirtualNode,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     let (size, major, minor) = match node {
-        VirtualNode::DevNull => (0, 1, 3),
-        VirtualNode::DevZero => (0, 1, 5),
-        VirtualNode::DevRandom => (0, 1, 8),
-        VirtualNode::DevUrandom => (0, 1, 9),
-        VirtualNode::DevTty => (0, 5, 0),
-        VirtualNode::DevConsole => (0, 4, 1),
-        VirtualNode::DevPs2Mouse => (0, 13, 63),
-        VirtualNode::DevPtmx => (0, 5, 2),
-        VirtualNode::DevKeyboard => (0, 13, 64),
-        VirtualNode::DevMouse => (0, 13, 65),
-        VirtualNode::DevDrm => (0, 226, 0),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
             (graphics_session(runtime, session)?.framebuffer_bytes, 29, 0)
@@ -432,13 +404,9 @@ pub(super) fn virtual_node_stat_from_node(
             0,
             0,
         ),
-        _ => (
-            virtual_fs::static_file(node)
-                .map(|bytes| bytes.len() as Word)
-                .unwrap_or(0),
-            0,
-            0,
-        ),
+        _ => fixed_device(node).unwrap_or_else(|| (
+            virtual_fs::static_file(node).map_or(0, |bytes| bytes.len() as Word), 0, 0,
+        )),
     };
     Ok((
         node.id(),
@@ -455,18 +423,50 @@ pub(super) fn virtual_node_stat_from_node(
     ))
 }
 
-pub(super) fn write_linux_pipe_stat(
-    runtime: &mut Runtime,
-    pid: Word,
-    user_ptr: Word,
-) -> Result<(), i32> {
-    if user_ptr == 0 {
-        return Err(EFAULT);
+fn fixed_device(node: VirtualNode) -> Option<(Word, Word, Word)> {
+    Some(match node {
+        VirtualNode::DevNull => (0, 1, 3),
+        VirtualNode::DevZero => (0, 1, 5),
+        VirtualNode::DevRandom => (0, 1, 8),
+        VirtualNode::DevUrandom => (0, 1, 9),
+        VirtualNode::DevTty => (0, 5, 0),
+        VirtualNode::DevConsole => (0, 4, 1),
+        VirtualNode::DevPs2Mouse => (0, 13, 63),
+        VirtualNode::DevPtmx => (0, 5, 2),
+        VirtualNode::DevKeyboard => (0, 13, 64),
+        VirtualNode::DevMouse => (0, 13, 65),
+        VirtualNode::DevDrm => (0, 226, 0),
+        _ => return None,
+    })
+}
+
+/// Values remain valid until the private descriptor table can change.
+/// Never snapshot mutable provider metadata, sizes or ownership.
+pub(super) struct FixedStat {
+    inode: Word, size: Word, mode: Word, device: Word, links: Word,
+}
+
+impl FixedStat {
+    /// The caller provides STAT_SIZE bytes of native, writable storage.
+    pub(super) unsafe fn write(self, base: Word) {
+        unsafe { arch::write_stat_buffer(base, self.inode, self.size, self.mode, self.device, self.links); }
     }
-    unsafe {
-        arch::write_stat_buffer(runtime.posix_shm, 0, 4096, LINUX_S_IFIFO | 0o600, 0, 1);
-    }
-    write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
+}
+
+pub(super) fn fixed_descriptor_stat(file: LinuxFile) -> Option<FixedStat> {
+    let (number, size, kind, major, minor) = match file.kind {
+        LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => (0, 4096, POSIX_FILE_TYPE_PIPE, 0, 0),
+        LinuxFileKind::SocketUnix => (file.resource, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
+        LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
+        LinuxFileKind::VirtualFile => {
+            let node = VirtualNode::from_id(file.resource)?;
+            let (size, major, minor) = fixed_device(node)?;
+            (node.id(), size, posix::POSIX_FILE_TYPE_CHAR_DEVICE, major, minor)
+        }
+        _ => return None,
+    };
+    let (inode, mode, links) = super::stat::unpack_inode_metadata(number, linux_mode_for_kind(kind));
+    Some(FixedStat { inode, size, mode, device: (major << 8) | minor, links })
 }
 
 pub(super) fn write_linux_stat(
@@ -482,13 +482,15 @@ pub(super) fn write_linux_stat(
     let (inode, size, kind, major, minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     let rdev = ((major & 0xfff) << 8) | (minor & 0xff);
+    let mut bytes = [0; STAT_SIZE];
+    let base = bytes.as_mut_ptr() as Word;
     unsafe {
-        arch::write_stat_buffer(runtime.posix_shm, inode, size, mode, rdev, links_count);
+        arch::write_stat_buffer(base, inode, size, mode, rdev, links_count);
         if let Some(a) = attributes {
-            super::stat::write_stat_attributes(runtime.posix_shm, arch::STAT_UID_OFFSET, a);
+            super::stat::write_stat_attributes(base, arch::STAT_UID_OFFSET, a);
         }
     }
-    write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
+    copyout_owned(runtime, pid, user_ptr, &bytes)
 }
 
 pub(super) fn write_linux_statx(
@@ -500,10 +502,13 @@ pub(super) fn write_linux_statx(
 ) -> Result<(), i32> {
     let (inode, size, kind, _major, _minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
+    let mut bytes = [0; LINUX_STATX_SIZE];
     unsafe {
-        super::stat::write_statx_buffer(runtime.posix_shm, inode, size, mode, links_count, attributes);
+        super::stat::write_statx_buffer(
+            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, attributes,
+        );
     }
-    write_target_memory(runtime, pid, user_ptr, LINUX_STATX_SIZE as Word)
+    copyout_owned(runtime, pid, user_ptr, &bytes)
 }
 
 pub(super) fn linux_mode_for_kind(kind: Word) -> Word {

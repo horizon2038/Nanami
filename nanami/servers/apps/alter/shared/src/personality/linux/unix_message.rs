@@ -933,13 +933,14 @@ pub(super) fn io(
     let a = context.args;
     let vector = match context.number {
         SYS_SENDMSG | SYS_RECVMSG => {
-            read_target_memory(runtime, pid, a[1], 56).map_err(|_| EFAULT)?;
-            message.name = read_shm_u64(runtime, 0);
-            message.name_len = read_shm_u32(runtime, 8) as Word;
-            message.control = read_shm_u64(runtime, 32);
-            message.control_len = read_shm_u64(runtime, 40);
+            let [name, len, iov, count, control, control_len] =
+                read_message_words(runtime, pid, a[1]).map_err(|_| EFAULT)?;
+            message.name = name;
+            message.name_len = len as u32 as Word;
+            message.control = control;
+            message.control_len = control_len;
             message.header = Some(a[1]);
-            Some((read_shm_u64(runtime, 16), read_shm_u64(runtime, 24)))
+            Some((iov, count))
         }
         SYS_READV | SYS_WRITEV => Some((a[1], a[2])),
         _ => None,

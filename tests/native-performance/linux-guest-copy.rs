@@ -86,6 +86,15 @@ mod guest_views {
         pub(super) static BATCH_WRITE_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static COW_PAGE: Cell<Option<usize>> = const { Cell::new(None) };
     }
+    thread_local! {
+        pub(super) static SAMPLE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+    pub(super) fn inspect_cached<R>(_: &super::Runtime, _: usize, address: usize, bytes: usize,
+        mut sample: impl FnMut(usize) -> R) -> Option<R> {
+        let (base, size) = SAMPLE.get()?;
+        (bytes > 0 && address >= base && address.checked_add(bytes)? <= base + size
+            && address % 4096 + bytes <= 4096).then(|| sample(address))
+    }
     fn writable(destination:usize,bytes:usize)->bool {
         WRITE_HIT.with(Cell::get) && !COW_PAGE.with(Cell::get).is_some_and(|page|
             destination < page+4096 && destination.checked_add(bytes).is_none_or(|end|end>page))
@@ -1341,4 +1350,47 @@ fn missing_file_alias_can_be_installed_for_copyout_after_releasing_private_guard
     copyout_owned(&r, 7, destination.as_mut_ptr() as Word, &[0x57; 16]).unwrap();
     assert_eq!(destination, [0x57; 16]);
     TRANSPORT.with_borrow(|transport| assert_eq!(transport.calls.len(), 2));
+}
+
+#[test]
+fn cached_header_and_vector_sample_fresh_words_without_staging() {
+    #[repr(align(4096))]
+    struct Page([Word; 512]);
+    let mut page = Page([0; 512]);
+    let ptr = page.0.as_ptr() as usize;
+    let mut scratch = [0xa5; 256];
+    let mut r = runtime(&mut scratch);
+    guest_views::SAMPLE.set(Some((ptr, 4096)));
+    page.0[..11].copy_from_slice(&[1, Word::MAX, ptr + 56, 2, 44, 77, 0, 81, 5, 91, 7]);
+    assert_eq!(read_linux_msghdr(&mut r, 9, ptr), Ok((1, u32::MAX as Word, ptr + 56, 2)));
+    let (mut bases, mut lens) = ([0; 2], [0; 2]);
+    for n in [9, 31, 64] {
+        page.0[8] = n;
+        read_linux_iovecs(&mut r, 9, ptr + 56, 2, &mut bases, &mut lens).unwrap();
+        assert_eq!((bases, lens), ([81, 91], [n, 7]));
+    }
+    page.0[7] = 0;
+    assert_eq!(read_linux_iovecs(&mut r, 9, ptr + 56, 2, &mut bases, &mut lens), Err(EFAULT));
+    r.denied = Some(ptr + 55);
+    assert_eq!(read_message_words(&r, 9, ptr), Err(EFAULT));
+    assert_eq!(scratch, [0xa5; 256]);
+    guest_views::SAMPLE.set(None);
+}
+
+#[test]
+fn fixed_records_bypass_service_scratch_and_check_the_complete_guest_range() {
+    let mut scratch = [0xa5; 128];
+    let mut r = runtime(&mut scratch);
+    let mut data = [1usize, 2, 3, 4];
+    let target = data.as_mut_ptr() as Word;
+    assert_eq!(read_guest_words::<4>(&mut r, 1, target), Ok(data));
+    assert_eq!(read_guest_bytes::<8>(&mut r, 1, target), Ok(data[0].to_ne_bytes()));
+    assert_eq!(read_guest_u32(&mut r, 1, target), Ok(1));
+    write_guest_words(&mut r, 1, target, [0, 1, 2, Word::MAX]).unwrap();
+    assert_eq!(data, [0, 1, 2, Word::MAX]);
+    r.denied = Some(target + 31);
+    assert_eq!(read_guest_words::<4>(&mut r, 1, target), Err(EFAULT));
+    assert_eq!(write_guest_words(&mut r, 1, target, [9; 4]), Err(EFAULT));
+    assert_eq!(data, [0, 1, 2, Word::MAX]);
+    assert_eq!(scratch, [0xa5; 128]);
 }

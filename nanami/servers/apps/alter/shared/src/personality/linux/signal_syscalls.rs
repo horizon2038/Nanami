@@ -16,13 +16,8 @@ pub(super) fn sys_rt_sigaction(
         if signal == signals::SIGKILL || signal == signals::SIGSTOP {
             return Err(EINVAL);
         }
-        read_target_memory(runtime, pid, act, 32)?;
-        Some(Action {
-            handler: read_shm_u64(runtime, 0),
-            flags: read_shm_u64(runtime, 8),
-            restorer: read_shm_u64(runtime, 16),
-            mask: signals::blockable(read_shm_u64(runtime, 24) as u64),
-        })
+        let [handler, flags, restorer, mask] = read_guest_words(runtime, pid, act)?;
+        Some(Action { handler, flags, restorer, mask: signals::blockable(mask as u64) })
     } else {
         None
     };
@@ -31,14 +26,7 @@ pub(super) fn sys_rt_sigaction(
         .signals()
         .map_or(Action::default(), |state| state.action(signal));
     if oldact != 0 {
-        let bytes = unsafe { ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, 32) };
-        for (index, value) in [old.handler, old.flags, old.restorer, old.mask as usize]
-            .iter()
-            .enumerate()
-        {
-            signal_frame::put(bytes, index * 8, *value);
-        }
-        write_target_memory(runtime, pid, oldact, 32)?;
+        write_guest_words(runtime, pid, oldact, [old.handler, old.flags, old.restorer, old.mask as Word])?;
     }
     if let Some(action) = new {
         let state = runtime.managed_process_mut(pid).ok_or(ESRCH)?.signals_mut();
@@ -67,8 +55,8 @@ pub(super) fn sys_rt_sigprocmask(
         return Err(EINVAL);
     }
     let new = if set != 0 {
-        read_target_memory(runtime, pid, set, 8)?;
-        Some(signals::blockable(read_shm_u64(runtime, 0) as u64))
+        let [bits] = read_guest_words(runtime, pid, set)?;
+        Some(signals::blockable(bits as u64))
     } else {
         None
     };
@@ -142,8 +130,8 @@ pub(super) fn sys_rt_sigtimedwait(
         if context.args[3] != 8 {
             return Err(EINVAL);
         }
-        read_target_memory(runtime, pid, context.args[0], 8)?;
-        let mask = signals::blockable(read_shm_u64(runtime, 0) as u64);
+        let [bits] = read_guest_words(runtime, pid, context.args[0])?;
+        let mask = signals::blockable(bits as u64);
         runtime
             .managed_process_mut(pid)
             .ok_or(ESRCH)?
@@ -194,9 +182,8 @@ pub(super) fn sys_sigaltstack(
     let sp = crate::process::read_register_value(pcb, crate::process::REG_RSP).map_err(|_| EIO)?;
     let onstack = stack.contains(sp);
     let proposed = if new != 0 {
-        read_target_memory(runtime, pid, new, 24)?;
-        let bytes = unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, 24) };
-        let mut proposed = signal_frame::get_stack(bytes, 0);
+        let bytes = read_guest_bytes::<24>(runtime, pid, new)?;
+        let mut proposed = signal_frame::get_stack(&bytes, 0);
         if onstack {
             return Err(EPERM);
         }
@@ -226,9 +213,9 @@ pub(super) fn sys_sigaltstack(
         if onstack {
             reported.flags |= SS_ONSTACK;
         }
-        let bytes = unsafe { ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, 24) };
-        signal_frame::put_stack(bytes, 0, reported);
-        write_target_memory(runtime, pid, old, 24)?;
+        let mut bytes = [0u8; 24];
+        signal_frame::put_stack(&mut bytes, 0, reported);
+        copyout_owned(runtime, pid, old, &bytes)?;
     }
     if let Some(stack) = proposed {
         runtime
@@ -249,8 +236,8 @@ pub(super) fn sys_rt_sigsuspend(
         if context.args[1] != 8 {
             return Err(EINVAL);
         }
-        read_target_memory(runtime, pid, context.args[0], 8)?;
-        let mask = signals::blockable(read_shm_u64(runtime, 0) as u64);
+        let [bits] = read_guest_words(runtime, pid, context.args[0])?;
+        let mask = signals::blockable(bits as u64);
         let state = runtime.managed_process_mut(pid).ok_or(ESRCH)?.signals_mut();
         state.suspend_mask = Some(state.blocked);
         state.blocked = mask;
@@ -294,15 +281,7 @@ pub(super) fn sys_sigqueue(
         return Err(EINVAL);
     }
     sys_kill(runtime, caller, target, 0)?;
-    read_target_memory(runtime, caller, info, 128)?;
-    let mut info = Info { bytes: [0; 128] };
-    unsafe {
-        ::core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
-            info.bytes.as_mut_ptr(),
-            128,
-        );
-    }
+    let mut info = Info { bytes: read_guest_bytes(runtime, caller, info)? };
     let code = i32::from_le_bytes(info.bytes[8..12].try_into().unwrap());
     // Do not allow forging kernel-generated siginfo or SI_TKILL for another task.
     if code >= 0 || (code == -6 && caller != target) {

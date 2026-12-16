@@ -243,6 +243,10 @@ impl Runtime {
         ))
     }
 }
+fn read_message_words(r: &Runtime, pid: Word, address: Word) -> Result<[Word; 6], i32> {
+    read_target_memory(r, pid, address, 56)?;
+    Ok(core::array::from_fn(|i| read_shm_u64(r, i * 8)))
+}
 fn read_target_memory(r: &Runtime, _: Word, pointer: Word, len: Word) -> Result<(), i32> {
     copyin_into(r, 0, pointer, r.posix_shm, len)
 }
@@ -1232,6 +1236,7 @@ fn stream_receive_wakes_writers_at_either_byte_limit_and_packet_limit() {
 fn small_payload_large_receive_buffer_avoids_full_capacity_allocation_and_staging() {
     let mut r = Runtime::new();
     let [a, b] = pair(&mut r, 1);
+    assert_eq!(r.direct_output.replace(0), 1, "socketpair should copy the two FDs directly");
     assert_eq!(send(&mut r, a, b"eight123"), EmulationAction::Return(8));
     assert_eq!(r.direct_input.get(), 1);
     let socket = r.linux_file(10, b as Word).unwrap().resource;
@@ -3201,3 +3206,7 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
         }
     }
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

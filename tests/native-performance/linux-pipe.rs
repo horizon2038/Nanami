@@ -156,9 +156,6 @@ fn write_target_memory(
     }
     Ok(())
 }
-unsafe fn write_u32(address: Word, value: u32) {
-    (address as *mut u32).write_unaligned(value);
-}
 mod guest_memory {
     use super::*;
     pub(super) fn copyout_owned(runtime: &Runtime, _: Word, address: Word, source: &[u8]) -> Result<(), i32> {

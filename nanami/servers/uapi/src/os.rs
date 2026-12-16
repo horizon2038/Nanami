@@ -251,6 +251,12 @@ pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
 /// Run a restricted fault receiver in the supervised task's address space.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
+/// Install a full-page receiver image only if one page in the target VM can
+/// already be accessed without a fault. The final argument is a page VA
+/// with FAULT_RECEIVER_WRITABLE set for output, clear for input.
+/// No demand population or change of access rights is permitted.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE: Word = 0x1042;
+pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;
 pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);

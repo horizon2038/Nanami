@@ -27,9 +27,9 @@ pub(super) fn expire(runtime: &mut Runtime) {
     }
 }
 
-fn timeval(runtime: &Runtime, offset: usize) -> Result<Word, i32> {
-    let seconds = read_shm_u64(runtime, offset) as isize;
-    let micros = read_shm_u64(runtime, offset + 8) as isize;
+fn timeval(runtime: &Runtime, [seconds, micros]: [Word; 2]) -> Result<Word, i32> {
+    let seconds = seconds as isize;
+    let micros = micros as isize;
     if seconds < 0 || !(0..1_000_000).contains(&micros) {
         return Err(EINVAL);
     }
@@ -64,13 +64,11 @@ pub(super) fn get(
                     }),
                 )
             });
-    let bytes = unsafe { ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, 32) };
-    for (index, ticks) in [interval, remaining].iter().enumerate() {
-        let (seconds, nanos) = split_ticks(*ticks, runtime.monotonic_tick_hz);
-        signal_frame::put(bytes, index * 16, seconds);
-        signal_frame::put(bytes, index * 16 + 8, nanos / 1000);
-    }
-    write_target_memory(runtime, pid, output, 32)?;
+    let (interval_sec, interval_ns) = split_ticks(interval, runtime.monotonic_tick_hz);
+    let (value_sec, value_ns) = split_ticks(remaining, runtime.monotonic_tick_hz);
+    write_guest_words(runtime, pid, output, [
+        interval_sec, interval_ns / 1000, value_sec, value_ns / 1000,
+    ])?;
     Ok(0)
 }
 
@@ -91,8 +89,9 @@ pub(super) fn set(
     let (interval, value) = if new == 0 {
         (0, 0)
     } else {
-        read_target_memory(runtime, pid, new, 32)?;
-        (timeval(runtime, 0)?, timeval(runtime, 16)?)
+        let [interval_sec, interval_subsec, value_sec, value_subsec] =
+            read_guest_words(runtime, pid, new)?;
+        (timeval(runtime, [interval_sec, interval_subsec])?, timeval(runtime, [value_sec, value_subsec])?)
     };
     let deadline = if value == 0 {
         None

@@ -86,3 +86,7 @@ fn invalid_inputs_and_unsupported_changes_do_not_mutate_policy() {
     assert_eq!(run(SYS_SCHED_SETSCHEDULER, [0, 0x40000000, 1], &mut 0), Err(EINVAL));
     assert_eq!(run(SYS_SCHED_GET_PRIORITY_MAX, [9, 0, 0], &mut 0), Err(EINVAL));
 }
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
+mod fixed_abi;

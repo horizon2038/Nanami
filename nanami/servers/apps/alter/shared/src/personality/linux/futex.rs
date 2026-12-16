@@ -83,13 +83,10 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
     else {
         return;
     };
-    if read_target_memory(runtime, pid, address, 4).is_err() {
-        return;
-    }
+    let Ok(mut observed) = read_guest_u32(runtime, pid, address) else { return; };
     if !runtime.memory_access_allowed(pid, address, 4, LINUX_PROT_WRITE) {
         return;
     }
-    let mut observed = read_shm_u32(runtime, 0);
     for _ in 0..8 {
         if observed & TID_MASK != pid as u32 {
             return;
@@ -114,21 +111,15 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
 }
 
 fn abandon_robust_list(runtime: &mut Runtime, pid: Word, head: Word) {
-    if head == 0 || read_target_memory(runtime, pid, head, 24).is_err() {
-        return;
-    }
-    let mut node = read_shm_u64(runtime, 0);
-    let offset = read_shm_u64(runtime, 8) as isize;
-    let pending = read_shm_u64(runtime, 16);
+    if head == 0 { return; }
+    let Ok([mut node, offset, pending]) = read_guest_words(runtime, pid, head) else { return; };
+    let offset = offset as isize;
     // Linux bounds malicious/cyclic lists too. Save next before overwriting a lock.
     for _ in 0..2048 {
         if node & !1 == head || node & !1 == 0 {
             break;
         }
-        if read_target_memory(runtime, pid, node & !1, 8).is_err() {
-            break;
-        }
-        let next = read_shm_u64(runtime, 0);
+        let Ok([next]) = read_guest_words(runtime, pid, node & !1) else { break; };
         if node != pending {
             abandon_lock(runtime, pid, node, offset);
         }
@@ -276,8 +267,7 @@ pub(super) fn dispatch(
             let deadline = clocks::sleep_deadline(runtime, pid, timeout, clock, absolute)?;
             Some(deadline.unwrap_or(runtime.monotonic_ticks))
         };
-        read_target_memory(runtime, pid, address, 4)?;
-        if read_shm_u32(runtime, 0) != value as u32 {
+        if read_guest_u32(runtime, pid, address)? != value as u32 {
             return Err(EAGAIN);
         }
         if deadline.is_some_and(|deadline| deadline <= runtime.monotonic_ticks) {

@@ -251,6 +251,16 @@ pub(super) fn copy_into_scratch(
     copy_into_owned(runtime, pid, source, buffer)
 }
 
+/// The caller checks current Linux access before sampling the address.
+/// A writable RAM lease can also serve a read if the VMA permits it.
+pub(super) fn inspect_cached<R>(runtime: &Runtime, pid: Word, source: Word, bytes: usize,
+    sample: impl FnMut(Word) -> R) -> Option<R> {
+    if !ENABLED { return None; }
+    let task = runtime.managed_process(pid).filter(|p| !p.exited)?;
+    runtime.read_window.inspect(WRITE_ENABLED.then_some(&runtime.write_window),
+        task.vm_group, task.mappings.generation(), source, bytes, sample)
+}
+
 /// The caller has checked current personality permissions. The typed borrow
 /// proves ownership of the output; a guest address cannot designate this buffer.
 pub(super) fn copy_into_owned(

@@ -36,6 +36,7 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
+        #[cfg(target_arch = "x86_64")]
         if shared_vm {
             self.require_receiver_detached(source.pid)?;
         }

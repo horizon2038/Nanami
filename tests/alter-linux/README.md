@@ -715,6 +715,32 @@ inside the disposable Xorg session with `DISPLAY` set. Require exit status
 zero, `XSHM-TRANSFER-PASS` and `XSHM-STATUS=0 errors=0`; require
 `XSHM-PIXMAP-PASS` only if shared ZPixmap pixmaps are advertised.
 
+## Mesa rendering in the Debian desktop
+
+Build `mesa-render.c` for the guest ABI with development headers for EGL, GL,
+GLX and X11. Run the three commands separately inside an Xfce terminal with
+the session's normal environment.
+
+```sh
+cc -O2 -Wall -Wextra -Werror mesa-render.c -lEGL -lGL -lX11 -o mesa-render
+./mesa-render surfaceless
+./mesa-render egl
+./mesa-render glx
+```
+
+The first two modes use an EGL pixel buffer. The first requests the Mesa
+surfaceless platform and the second uses the default display. GLX uses an
+X11 window and swaps buffers after the readback. Each mode compiles and
+links shaders, draws a green triangle on red and checks both pixels before
+releasing the context. Require exit 0, `inside=0,255,0 outside=255,0,0`
+and `error=0` for each supported mode. Exit 21 means the X server did not
+advertise GLX. Record it as unavailable.
+
+The initialization time starts in main and the draw time includes shader
+compilation and readback. These diagnostics establish the rendering path.
+Measure actual page presentation with Surf's separate title and pixel checks.
+The renderer string identifies the implementation. Mesa llvmpipe uses the CPU.
+
 ## Interactive browser paint markers
 
 Run `node tests/alter-linux/surf-input-paint.cjs` on the host to check that

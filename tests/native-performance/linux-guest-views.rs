@@ -562,6 +562,34 @@ fn snapshot_write_keeps_only_disjoint_views_after_both_commits() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn populated_fault_drops_the_whole_cow_cluster_but_keeps_adjacent_pages() {
+    let r = runtime(&[0u8; 32], OsPersonality::Linux);
+    INSTALL_VIEWS.with(|n| n.set(true));
+    let bytes = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+    let base = 4 * bytes;
+    let pages = [base - 4096, base, base + bytes - 4096, base + bytes];
+    for page in pages {
+        assert_eq!(production::copy_from_owned(&r, 7, page, &[11; 8]), WRITE_VIEWS);
+    }
+    let before = capture_views(&r);
+    production::invalidate_range(&r, 7, base, bytes);
+    for page in pages {
+        assert!(!production::copy_from_owned_cached(&r, 7, page, &[12; 8]));
+    }
+    if let Some(before) = before {
+        before.completed_fault(&r, 7, base, bytes);
+    }
+    for page in pages {
+        assert_eq!(production::copy_from_owned_cached(&r, 7, page, &[13; 8]),
+            WRITE_VIEWS && !(base..base + bytes).contains(&page));
+    }
+    assert_eq!(REQUESTS.with(Cell::get), pages.len() * usize::from(WRITE_VIEWS));
+    production::invalidate(&r, 7);
+    INSTALL_VIEWS.with(|n| n.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn failed_protection_and_write_upgrades_never_reactivate_retained_aliases() {
     for failure in 0..3 {
         let mut r = runtime(&[0u8; 32], OsPersonality::Linux);

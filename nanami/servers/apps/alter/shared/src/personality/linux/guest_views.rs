@@ -449,6 +449,10 @@ impl BeforeMmap {
         self.completed_inner(runtime, pid, base, bytes, "protect");
     }
 
+    pub(super) fn completed_fault(self, runtime: &Runtime, pid: Word, base: Word, bytes: Word) {
+        self.completed_inner(runtime, pid, base, bytes, "fault");
+    }
+
     fn completed_inner(self, runtime: &Runtime, pid: Word, base: Word, bytes: Word, operation: &str) {
         let Some(process) = runtime.managed_process(pid).filter(|process|
             !process.exited && process.personality == crate::state::OsPersonality::Linux

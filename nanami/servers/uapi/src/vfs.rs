@@ -39,6 +39,9 @@ pub const VFS_REQUEST_UNMAP_READ_PAGE: Word = 0x9119;
 /// Same lease and release protocol as MAP_READ_PAGE, but allows a writable
 /// alias of an unlinked regular file. The provider checks the live inode.
 pub const VFS_REQUEST_MAP_SCRATCH_PAGE: Word = 0x9137;
+/// Writable shared page for a regular file. Supply handle, offset, authenticated peer and expected inode size.
+/// Keep the same lease and last-release protocol as MAP_READ_PAGE.
+pub const VFS_REQUEST_MAP_WRITE_PAGE: Word = 0x9138;
 /// arg0: owned handle. Writes FilesystemStats at offset zero of client SHM.
 pub const VFS_REQUEST_FSTATFS: Word = 0x911a;
 /// Read a whole regular file into an authorized delegated buffer.

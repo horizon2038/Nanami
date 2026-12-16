@@ -36,6 +36,7 @@ struct ServiceRequest {
     arg0: Word,
     arg1: Word,
     arg2: Word,
+    arg3: Word,
 }
 #[derive(Clone, Copy)]
 struct FileHandle {
@@ -307,6 +308,7 @@ fn request(handle: Word, peer: Word, offset: Word, unmap: bool) -> ServiceReques
         arg0: handle,
         arg1: offset,
         arg2: peer,
+        arg3: 0,
     }
 }
 
@@ -537,4 +539,40 @@ fn scratch_uses_live_inode_and_overlay_persists_until_the_last_reader() {
     assert_eq!(r.data[4096], 88);
     assert!(!r.mapped_pages.has_writers());
     assert!(!r.mapped_pages.pins(7));
+}
+
+#[test]
+fn named_writer_validates_current_size_and_keeps_the_inode_across_unlink() {
+    let mut r = runtime();
+    assert_ne!(r.links, 0);
+    let mut req = request(0, 20, 4096, false);
+    req.code = vfs::VFS_REQUEST_MAP_WRITE_PAGE;
+    req.arg3 = 5001;
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    req.arg3 = 5000;
+    r.frozen_by = Some(10);
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    r.frozen_by = None;
+    assert!(!r.mapped_pages.pins(7));
+    let (status, address, _) = mapped_pages::handle(req, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.has_writers());
+    unsafe {
+        *((address + 903) as *mut u8) = 88;
+        *((address + 904) as *mut u8) = 77;
+    }
+    mapped_pages::submit(&mut r, Some(7), 0, usize::MAX).unwrap();
+    assert_eq!(r.data.len(), 5000);
+    assert_eq!(r.data[4999], 88);
+    r.links = 0;
+    unsafe { *(address as *mut u8) = 17; }
+    let release = request(0, 20, 4096, true);
+    r.fail_write = true;
+    assert_ne!(mapped_pages::handle(release, &mut r).0, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.pins(7));
+    r.fail_write = false;
+    assert_eq!(mapped_pages::handle(release, &mut r).0, OS_RESPONSE_OK);
+    assert_eq!(r.data[4096], 17);
+    assert!(!r.mapped_pages.pins(7));
+    r.mapped_pages.assert_consistent();
 }

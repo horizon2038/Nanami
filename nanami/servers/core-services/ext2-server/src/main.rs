@@ -536,7 +536,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_READ_VERSIONED_GRANTED => handle_read_versioned_granted(request, runtime),
         nanami_client::vfs::VFS_REQUEST_MAP_READ_PAGE
         | nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE
-        | nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE => mapped_pages::handle(request, runtime),
+        | nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE
+        | nanami_client::vfs::VFS_REQUEST_MAP_WRITE_PAGE => mapped_pages::handle(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FREEZE | nanami_client::vfs::VFS_REQUEST_THAW => {
             writeback::handle_freeze(request, runtime)
         }

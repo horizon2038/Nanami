@@ -1,5 +1,5 @@
-//! VFS-owned file pages, writable only for unlinked temporary files. MAP_SHARED never becomes a private
-//! snapshot. The same inode/offset shares one physical page across all clients.
+//! VFS-owned file pages. The same inode/offset shares one physical page
+//! across aliases, independent of directory entries or changes to their names.
 use super::*;
 use alloc::vec::Vec;
 
@@ -371,7 +371,9 @@ fn submit_page(runtime: &mut Ext2Runtime, index: usize) -> Result<(), RequestErr
     let page = &runtime.mapped_pages.pages[index];
     let (id, offset, address) = (page.inode, page.offset, page.address);
     let mut inode = read_inode(runtime, id)?;
-    if inode.links_count != 0 || offset >= inode.size as usize {
+    // The live lease pins this inode and its size even across unlink or
+    // replacement by rename. Only file bytes may reach the block cache.
+    if offset >= inode.size as usize {
         return Err(RequestError::Protocol);
     }
     let bytes = PAGE_BYTES.min(inode.size as usize - offset);
@@ -440,11 +442,16 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     if offset >= inode.size as usize || runtime.frozen_by.is_some() {
         return Err(RequestError::InvalidArgument);
     }
-    let writable = request.code == nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
+    let scratch = request.code == nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
+    let writable = scratch || request.code == nanami_client::vfs::VFS_REQUEST_MAP_WRITE_PAGE;
     if writable {
         // The optional direct block reader cannot overlay writable RAM.
         // Refuse this lease before sharing any capability on that build.
-        if inode.links_count != 0 || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1") {
+        // A legacy scratch grant cannot authorize named files. For the
+        // new request, close the fstat-to-first-lease size race here.
+        if (scratch && inode.links_count != 0) || (!scratch && request.arg3 != inode.size as Word)
+            || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1")
+        {
             return Err(RequestError::Unsupported);
         }
         writeback::check_writable(runtime)?;

@@ -164,7 +164,7 @@ fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction
         POSIX_REQUEST_FTRUNCATE => truncate::handle_ftruncate(runtime, request),
         POSIX_REQUEST_FALLOCATE => truncate::handle_fallocate(runtime, request),
         POSIX_REQUEST_MAP_READ_PAGE | POSIX_REQUEST_UNMAP_READ_PAGE
-        | POSIX_REQUEST_MAP_SCRATCH_PAGE => mapping::handle(runtime, request),
+        | POSIX_REQUEST_MAP_SCRATCH_PAGE | POSIX_REQUEST_MAP_WRITE_PAGE => mapping::handle(runtime, request),
         POSIX_REQUEST_DUP => handle_dup(runtime, request),
         POSIX_REQUEST_DUP2 => handle_dup2(runtime, request),
         POSIX_REQUEST_FCNTL => handle_fcntl(runtime, request),

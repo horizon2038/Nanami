@@ -850,7 +850,8 @@ impl Alpha {
                 response_from_details_result(self.handle_process_map_anonymous_request(request))
             }
             #[cfg(target_arch = "x86_64")]
-            nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER => {
+            nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER
+            | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE => {
                 response_from_detail_result(self.handle_fault_receiver(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_READ_VIEW => {

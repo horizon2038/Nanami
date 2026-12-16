@@ -1213,12 +1213,36 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
         Some(_) => return Err(RequestError::InvalidArgument),
         None => (0, 0, 0),
     };
-    let (status, active, _) = call_os_port(
-        nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len, 5)?;
+    fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
+}
+
+/// Validate a resident target page in the same transaction as installation.
+/// The supervisor must keep this VM exclusive until the receiver is detached.
+pub fn request_process_fault_receiver_with_page(
+    pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
+    page: Word, writable: bool,
+) -> Result<FaultReceiverState, RequestError> {
+    if pid == 0 || base == 0 || page == 0 || page % 4096 != 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE,
+        pid, base, image.as_ptr() as Word,
+        page | if writable { nanami_uapi::os::FAULT_RECEIVER_WRITABLE } else { 0 })
+}
+
+fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3: Word)
+    -> Result<FaultReceiverState, RequestError>
+{
+    let (status, active, _) = call_os_port(code, pid, base, source, arg3, 5)?;
     match (status, active) {
+        // Older Alpha rejects an unknown request before installing a peer.
+        // Never retry the installation without the page check.
+        (nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT, 0)
+            if code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE =>
+            Ok(FaultReceiverState::Inactive),
         (OS_RESPONSE_OK, 0) => Ok(FaultReceiverState::Inactive),
-        (OS_RESPONSE_OK, 1) if receiver.is_some() => Ok(FaultReceiverState::Active),
-        (OS_RESPONSE_OK, nanami_uapi::os::FAULT_RECEIVER_OCCUPIED) if receiver.is_some() =>
+        (OS_RESPONSE_OK, 1) if base != 0 => Ok(FaultReceiverState::Active),
+        (OS_RESPONSE_OK, nanami_uapi::os::FAULT_RECEIVER_OCCUPIED) if base != 0 =>
             Ok(FaultReceiverState::Occupied),
         (OS_RESPONSE_OK, _) => Err(RequestError::Protocol),
         _ => Err(RequestError::Status(status)),

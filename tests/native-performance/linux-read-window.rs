@@ -1160,3 +1160,22 @@ fn sampling_checks_the_page_owner_generation_and_full_span_without_new_leases() 
     assert_eq!(reader.inspect(None, 7, 3, PAGE, 1, |_| true), Some(true));
     assert_eq!(machine.grants, 2);
 }
+
+#[test]
+fn receiver_residency_proof_ignores_unconfirmed_and_invalidated_views() {
+    let read_window = ReadWindow::new();
+    let writer = WriteWindow::new();
+    let mut machine = Machine::default();
+    machine.page(7, PAGE, 0x5a);
+    assert!(!read_window.resident(7, 1, PAGE));
+    assert!(read(&read_window, &mut machine, 7, 1, 7, PAGE).is_some());
+    assert!(read_window.resident(7, 1, PAGE));
+    assert!(!read_window.resident(7, 2, PAGE));
+    assert!(!read_window.resident(8, 1, PAGE));
+    machine.fail_release = true;
+    read_window.clear_range(7, PAGE, PAGE, &mut machine);
+    assert!(!read_window.resident(7, 1, PAGE));
+    machine.uncertain = true;
+    assert!(!writer.copy_from(7, 1, 7, PAGE, &[1], &mut machine));
+    assert!(!writer.resident(7, 1, PAGE));
+}

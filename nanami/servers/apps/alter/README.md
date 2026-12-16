@@ -22,13 +22,27 @@ guest. A later `start` uses that choice. Fork, thread creation and exec keep
 the launch mode. No guest argument, environment variable or runtime syscall
 changes it. The option is Linux-only.
 
-UtD joins the guest's low 512 GiB of user page tables to the address space
-where Alter runs its Linux handlers. A fixed offset per VM keeps guest code,
-stack and heap separate from native mappings at overlapping addresses.
-The guest continues on its own restricted root. A9N still delivers syscalls
-to the controller by fault IPC, so even an operation such as getpid still
-pays for delivery and reply. The dispatcher, descriptor tables, signal
-handling, VM policy and I/O actors are shared with isolated mode.
+UtD uses two mechanisms with different address-space boundaries.
+
+* For repeated identity queries A9N delivers faults to a **second thread in
+  the exact guest address space**. After eight eligible calls by a single
+  thread group leader with an exclusive VM, the next calls go to this peer.
+  It handles getpid, gettid and already cached POSIX getuid, geteuid, getgid
+  and getegid values. Each still incurs a fault IPC and reply. The peer uses
+  register arguments and one temporary RX page, with a separate capability
+  root and an IPC buffer that is never mapped into guest memory.
+* Other operations use the common controller. It joins the guest's low
+  512 GiB of user page tables into its own address space. A fixed offset
+  per VM avoids collisions with native mappings. The controller owns the
+  dispatcher, descriptor tables, signals, VM policy and I/O actors.
+
+The peer cannot issue filesystem or memory management operations. On the
+first other fault it calls the controller **before** emulation. Alpha stops
+both PCBs, restores the controller as resolver, detaches the peer and removes
+the RX page. A9N rewinds an unresolved syscall when suspended. The original
+instruction then runs under the controller. Signal delivery uses the same
+stop path. Failed stops retain the mapping. The inactive PCB belongs to the
+process arena until reap. Syscall tracing and profiling suppress activation.
 
 **Trust boundary.** The controller can see the entire joined subtree for
 the life of the VM. A bug in the controller could access other guest data
@@ -43,7 +57,9 @@ The supervisor has 96 concurrent slots. If a new VM cannot attach, its
 copies use the checked path. See [table retirement](../../../src/nanami_core/memory/README.md#optional-supervisor-view-on-x86-64).
 Build with `NANAMI_UTD_DIAG=1` for cumulative controller counters at
 process exit. These include checked and cached resolutions, and requests
-denied by Alpha. Keep this setting unset for timing.
+denied by Alpha. A separate `[alter.utd.peer]` record counts local replies
+at a normal handback. Asynchronous interruption can end a run without that
+record. Keep this setting unset for timing.
 
 ## Tracing and graphics
 

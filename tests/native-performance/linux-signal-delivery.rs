@@ -72,6 +72,11 @@ mod orphans;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/signal_frame.rs"]
 mod signal_frame;
 use delivery as signals_runtime;
+mod fault_peer {
+    pub(super) fn suspend(_: &mut super::Runtime, _: usize, pcb: usize) -> Result<(), ()> {
+        super::arch::process_control_block::suspend(pcb)
+    }
+}
 mod futex {
     pub(super) fn pump(_: &mut super::Runtime) {}
 }

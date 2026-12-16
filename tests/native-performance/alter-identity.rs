@@ -3,6 +3,15 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 
 pub type Word = usize;
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
+#[allow(dead_code)]
+mod syscalls;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/aarch64.rs"]
+#[allow(dead_code)]
+mod syscalls;
+use syscalls::{SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
     Io,
@@ -167,4 +176,17 @@ fn zero_identity_is_a_value_not_an_empty_cache_sentinel() {
         Ok(0)
     );
     assert!(std::mem::size_of::<IdentityCache>() <= 6 * std::mem::size_of::<Word>());
+}
+
+#[test]
+fn peer_only_snapshots_resolved_fields_of_the_current_session() {
+    let mut cache = state::IdentityCache::new();
+    for (number, field) in identity::GETTERS {
+        assert_eq!(cache.cached(5, field), None);
+        cache.get_or_query(5, field, || Ok::<_, ()>(number)).unwrap();
+        assert_eq!(cache.cached(5, field), Some(number));
+        assert_eq!(cache.cached(9, field), None);
+    }
+    cache.clear();
+    assert!(identity::GETTERS.iter().all(|(_, field)| cache.cached(5, *field).is_none()));
 }

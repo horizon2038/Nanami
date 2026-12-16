@@ -418,6 +418,9 @@ fn connect_timer_service() -> Word {
 }
 
 fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
+    if let Some(action) = linux::fault_peer::request(runtime, request) {
+        return action;
+    }
     let work_before = common::syscall_profile::stamp();
     if let Some(reply) = linux::deferred_mmap::request(runtime, request) {
         common::syscall_profile::record_other(

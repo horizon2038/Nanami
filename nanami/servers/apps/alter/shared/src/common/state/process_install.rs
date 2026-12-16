@@ -99,6 +99,7 @@ impl Runtime {
                     umask,
                     nofile,
                     mode,
+                    fault_route: FaultRoute::Central,
                     parent_pid,
                     child_subreaper: false,
                     orphaned: false,

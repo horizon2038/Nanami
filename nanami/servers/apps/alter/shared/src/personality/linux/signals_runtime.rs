@@ -491,7 +491,7 @@ pub fn pump(runtime: &mut Runtime, excluded: Word) {
             continue;
         }
         let suspended = saved.is_none() && waiting.is_none();
-        if suspended && a9n_abi::arch::process_control_block::suspend(pcb).is_err() {
+        if suspended && super::fault_peer::suspend(runtime, pid, pcb).is_err() {
             // Do not inspect a context without the remote CPU's stop ACK.
             // Leave its pending signals intact so a later pump can retry.
             continue;

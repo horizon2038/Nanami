@@ -30,6 +30,11 @@ impl IdentityCache {
         self.known = 0;
     }
 
+    pub fn cached(&self, port: Word, field: IdentityField) -> Option<Word> {
+        let index = field as usize;
+        (self.port == port && self.known & (1 << index) != 0).then_some(self.values[index])
+    }
+
     pub fn get_or_query<E>(
         &mut self,
         port: Word,

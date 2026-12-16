@@ -361,6 +361,8 @@ mod priority;
 mod drm_surface;
 #[path = "linux/deferred_mmap.rs"]
 pub mod deferred_mmap;
+#[path = "linux/fault_peer.rs"]
+pub mod fault_peer;
 #[cfg(target_os = "none")]
 #[path = "linux/queued_io.rs"]
 pub mod queued_io;
@@ -1149,10 +1151,14 @@ pub fn dispatch_syscall(
         SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),
         SYS_SETFSUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
         SYS_SETFSGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
-        SYS_GETUID => map_word(identity::read(runtime, IdentityField::RealUser)),
-        SYS_GETEUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
-        SYS_GETGID => map_word(identity::read(runtime, IdentityField::RealGroup)),
-        SYS_GETEGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
+            let field = identity::GETTERS.iter().find(|(nr, _)| *nr == context.number)
+                .map(|(_, field)| *field);
+            match field {
+                Some(field) => map_word(identity::read(runtime, field)),
+                None => Err(ENOSYS),
+            }
+        }
         SYS_SETUID | SYS_SETGID => prctl::setid(context.args[0]),
         SYS_GETRESUID => sys_getresid(
             runtime,

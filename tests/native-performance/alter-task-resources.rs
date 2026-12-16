@@ -11,6 +11,9 @@ mod image_name;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_member_set.rs"]
 mod vm_member_set;
 use vm_member_set::VmMembers;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/fault_route.rs"]
+mod fault_route;
+use fault_route::FaultRoute;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_members.rs"]
 mod vm_members;
 
@@ -135,6 +138,7 @@ pub struct ManagedProcess {
     pub umask: Word,
     pub nofile: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
+    pub fault_route: FaultRoute,
     pub parent_pid: Word,
     pub child_subreaper: bool,
     pub orphaned: bool,
@@ -215,6 +219,7 @@ impl ManagedProcess {
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
+        fault_route: FaultRoute::Central,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -582,4 +587,21 @@ fn shared_table_grows_at_the_requested_limit_and_reuses_the_lowest_hole() {
     assert_eq!(table.allocate(file, 0, 1), Some(0));
     assert!(!table.ensure_len(65537));
     table.release();
+}
+
+#[test]
+fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
+    let mut route = FaultRoute::Central;
+    for _ in 0..7 { assert!(!route.observe(true)); }
+    assert!(!route.observe(false));
+    for _ in 0..7 { assert!(!route.observe(true)); }
+    assert!(route.observe(true));
+    for mut fixed in [FaultRoute::Disabled, FaultRoute::Local] {
+        let original = fixed;
+        for _ in 0..32 {
+            assert!(!fixed.observe(true));
+            assert!(!fixed.observe(false));
+        }
+        assert!(original == fixed);
+    }
 }

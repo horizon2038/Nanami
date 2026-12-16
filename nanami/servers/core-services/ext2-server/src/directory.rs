@@ -29,13 +29,21 @@ impl Cursor {
 
 pub(super) struct Cursors {
     generation: u64,
-    entries: [Cursor; MAX_HANDLES],
+    entries: alloc::vec::Vec<Cursor>,
 }
 impl Cursors {
-    pub(super) const fn new() -> Self {
+    pub(super) fn ensure_slot(&mut self, index: usize) -> Option<()> {
+        if self.entries.len() <= index {
+            self.entries.try_reserve(index + 1 - self.entries.len()).ok()?;
+            self.entries.resize(index + 1, Cursor::EMPTY);
+        }
+        Some(())
+    }
+
+    pub(super) fn new() -> Self {
         Self {
             generation: 1,
-            entries: [Cursor::EMPTY; MAX_HANDLES],
+            entries: alloc::vec![Cursor::EMPTY; 2],
         }
     }
 }

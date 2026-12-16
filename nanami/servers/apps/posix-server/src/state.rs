@@ -7,8 +7,8 @@ pub(crate) const VFS_SHM_BYTES: Word = 0x10000;
 pub(crate) const MAX_SESSIONS: usize = 16;
 // A personality server multiplexes many guest processes over one session.
 // These are provider-wide backing resources, not a guest's RLIMIT_NOFILE.
-pub(crate) const MAX_FDS: usize = 512;
-pub(crate) const MAX_OPEN_FILES: usize = 512;
+pub(crate) const MAX_FDS: usize = 131_072;
+pub(crate) const MAX_OPEN_FILES: usize = 131_072;
 pub(crate) const MAX_ENV_VARS: usize = 16;
 pub(crate) const IMAGE_NAME_MAX: usize = 24;
 pub(crate) const PATH_MAX: usize = POSIX_PATH_MAX;
@@ -19,7 +19,7 @@ pub(crate) const VFS_PATH_OFFSET: usize = 0;
 pub(crate) const VFS_PATH2_OFFSET: usize = VFS_PATH_OFFSET + PATH_MAX;
 pub(crate) const VFS_IO_OFFSET: usize = VFS_PATH2_OFFSET + PATH_MAX;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) active: bool,
     pub(crate) owner_pid: Word,
@@ -41,10 +41,20 @@ pub(crate) struct Session {
     pub(crate) image_name: [u8; IMAGE_NAME_MAX],
     pub(crate) image_name_len: usize,
     pub(crate) env: [EnvironmentVariable; MAX_ENV_VARS],
-    pub(crate) fds: [FileDescriptor; MAX_FDS],
+    pub(crate) fds: alloc::vec::Vec<FileDescriptor>,
 }
 
 impl Session {
+    // Descriptor numbers and open-file references are indices. Reserving
+    // before the VFS request keeps allocation failures ahead of side effects.
+    pub(crate) fn ensure_fds(&mut self, len: usize) -> bool {
+        if len > MAX_FDS { return false; }
+        if len <= self.fds.len() { return true; }
+        if self.fds.try_reserve(len - self.fds.len()).is_err() { return false; }
+        self.fds.resize(len, FileDescriptor::EMPTY);
+        true
+    }
+
     pub(crate) const EMPTY: Self = Self {
         active: false,
         owner_pid: 0,
@@ -66,7 +76,7 @@ impl Session {
         image_name: [0; IMAGE_NAME_MAX],
         image_name_len: 0,
         env: [EnvironmentVariable::EMPTY; MAX_ENV_VARS],
-        fds: [FileDescriptor::EMPTY; MAX_FDS],
+        fds: alloc::vec::Vec::new(),
     };
 }
 
@@ -148,7 +158,7 @@ pub(crate) struct Runtime {
     pub(crate) vfs_shm_size: Word,
     // Keep the larger backing FD tables off the native service's stack.
     pub(crate) sessions: alloc::vec::Vec<Session>,
-    pub(crate) open_files: [OpenFile; MAX_OPEN_FILES],
+    pub(crate) open_files: alloc::vec::Vec<OpenFile>,
     pub(crate) next_posix_pid: Word,
     pub(crate) cached_owner_pid: Word,
     pub(crate) cached_session_index: usize,

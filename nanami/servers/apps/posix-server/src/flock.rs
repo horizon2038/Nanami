@@ -18,7 +18,7 @@ pub(crate) fn handle(runtime: &mut Runtime, request: ServiceRequest) -> (Word, W
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
     let fd = request.arg0 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[session].fds[fd].active {
+    if !runtime.sessions[session].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let op = request.arg1;

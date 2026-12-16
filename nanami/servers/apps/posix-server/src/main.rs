@@ -58,7 +58,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         vfs_shm,
         vfs_shm_size,
         sessions: alloc::vec![Session::EMPTY; MAX_SESSIONS],
-        open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
+        open_files: alloc::vec::Vec::new(),
         next_posix_pid: 100,
         cached_owner_pid: 0,
         cached_session_index: INVALID_SESSION_INDEX,

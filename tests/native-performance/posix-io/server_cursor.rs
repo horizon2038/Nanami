@@ -46,7 +46,7 @@ fn cloned_sessions_and_dup_descriptors_share_the_cursor_without_sharing_output_b
     let mut other = vec![0xa5; 65536];
     r.sessions[1] = Session { active: true, owner_pid: 17,
         shm_local: other.as_mut_ptr() as Word, shm_size: other.len(), ..Session::EMPTY };
-    fd::inherit_fds(&mut r, 0, 1);
+    fd::inherit_fds(&mut r, 0, 1).unwrap();
     assert_eq!(io::handle_read_direct(&mut r, request(POSIX_REQUEST_READ_DIRECT, 3, 0, 5)).1, 5);
     let mut read = request(POSIX_REQUEST_READ, 4, 1, 3); read.identifier = 17;
     assert_eq!(io::handle_read(&mut r, read), (OS_RESPONSE_OK, 3, 0));

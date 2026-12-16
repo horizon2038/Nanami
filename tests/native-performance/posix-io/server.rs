@@ -329,7 +329,7 @@ fn runtime() -> Runtime {
         vfs_shm: 0,
         vfs_shm_size: 0,
         sessions: vec![Session::EMPTY; MAX_SESSIONS],
-        open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
+        open_files: vec![OpenFile::EMPTY; 4],
         next_posix_pid: 100,
         cached_owner_pid: 0,
         cached_session_index: INVALID_SESSION_INDEX,
@@ -339,6 +339,7 @@ fn runtime() -> Runtime {
     session.owner_pid = 16;
     session.direct_vfs_delegate = 5;
     session.direct_io_size = 65536;
+    assert!(session.ensure_fds(8));
     session.fds[3] = FileDescriptor {
         active: true,
         open_file: 0,

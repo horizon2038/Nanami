@@ -30,7 +30,7 @@ pub(crate) fn handle_read_with_mode(
     // Only unallocated standard descriptors are legacy console placeholders.
     // dup/dup2 may bind 0..2 to ordinary open-file descriptions.
     match fd {
-        0..=2 if runtime.sessions[index].fds[fd].active => {},
+        0..=2 if runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) => {},
         0 => {
             nanami_runtime::println!("[posix-server] read from stdin not supported");
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
@@ -42,7 +42,7 @@ pub(crate) fn handle_read_with_mode(
         _ => {}
     }
 
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let output_size = if direct {
@@ -201,7 +201,7 @@ fn handle_write_with_mode(
     }
 
     match fd {
-        0..=2 if runtime.sessions[index].fds[fd].active => {},
+        0..=2 if runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) => {},
         0 => {
             nanami_runtime::println!("[posix-server] write to stdin not supported");
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
@@ -225,7 +225,7 @@ fn handle_write_with_mode(
         _ => {}
     }
 
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[index].fds[fd].open_file;
@@ -337,7 +337,7 @@ fn handle_read_dir_with_bias(
     let fd = request.arg0 as usize;
     let max_entries = request.arg1;
     let out_offset = request.arg2 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[index].fds[fd].open_file;
@@ -405,7 +405,7 @@ pub(crate) fn handle_seek(runtime: &mut Runtime, request: ServiceRequest) -> (Wo
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
     let fd = request.arg0 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[index].fds[fd].open_file;

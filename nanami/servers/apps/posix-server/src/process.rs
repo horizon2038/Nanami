@@ -111,7 +111,7 @@ pub(crate) fn handle_getpgid(runtime: &mut Runtime, request: ServiceRequest) -> 
     let Some(index) = session_for_pid(runtime, request.identifier) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
-    let session = runtime.sessions[index];
+    let session = &runtime.sessions[index];
     let current_pid = session.posix_pid;
     if request.arg0 != 0 && request.arg0 != current_pid {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
@@ -123,7 +123,7 @@ pub(crate) fn handle_getsid(runtime: &mut Runtime, request: ServiceRequest) -> (
     let Some(index) = session_for_pid(runtime, request.identifier) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
-    let session = runtime.sessions[index];
+    let session = &runtime.sessions[index];
     let current_pid = session.posix_pid;
     if request.arg0 != 0 && request.arg0 != current_pid {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
@@ -207,7 +207,7 @@ pub(crate) fn handle_fork(runtime: &mut Runtime, request: ServiceRequest) -> (Wo
     let Some(parent_index) = session_for_pid(runtime, request.identifier) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
-    let parent = runtime.sessions[parent_index];
+    let parent = &runtime.sessions[parent_index];
     if parent.image_name_len == 0 {
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
@@ -230,8 +230,6 @@ pub(crate) fn handle_fork(runtime: &mut Runtime, request: ServiceRequest) -> (Wo
         cleanup_native_process(native_pid);
         return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
     };
-    runtime.sessions[child_index].image_name = parent.image_name;
-    runtime.sessions[child_index].image_name_len = parent.image_name_len;
     (
         nanami_runtime::OS_RESPONSE_OK,
         runtime.sessions[child_index].posix_pid,
@@ -300,8 +298,8 @@ pub(crate) fn handle_kill(runtime: &mut Runtime, request: ServiceRequest) -> Rep
         return ReplyAction::error(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
     };
 
-    let caller = runtime.sessions[caller_index];
-    let target = runtime.sessions[target_index];
+    let caller = &runtime.sessions[caller_index];
+    let target = &runtime.sessions[target_index];
     let same_user =
         caller.euid == POSIX_ROOT_UID || caller.euid == target.uid || caller.euid == target.euid;
     if !same_user {
@@ -330,7 +328,7 @@ pub(crate) fn handle_waitpid(runtime: &mut Runtime, request: ServiceRequest) -> 
     let mut matched = false;
     let mut i = 0usize;
     while i < runtime.sessions.len() {
-        let child = runtime.sessions[i];
+        let child = &runtime.sessions[i];
         let any_child = target_pid == 0 || target_pid == usize::MAX as Word;
         if child.active
             && child.posix_ppid == parent_pid
@@ -372,7 +370,7 @@ fn create_child_session(
     let mut i = 0usize;
     while i < runtime.sessions.len() {
         if runtime.sessions[i].active && runtime.sessions[i].owner_pid == native_pid {
-            inherit_child_session(runtime, i, parent_index);
+            inherit_child_session(runtime, i, parent_index)?;
             return Some(i);
         }
         i += 1;
@@ -394,26 +392,29 @@ fn create_child_session(
     runtime.sessions[index].owner_pid = native_pid;
     runtime.sessions[index].posix_pid = runtime.next_posix_pid;
     runtime.next_posix_pid = runtime.next_posix_pid.saturating_add(1);
-    inherit_child_session(runtime, index, parent_index);
+    if inherit_child_session(runtime, index, parent_index).is_none() {
+        runtime.sessions[index] = Session::EMPTY;
+        return None;
+    }
     Some(index)
 }
 
-fn inherit_child_session(runtime: &mut Runtime, child_index: usize, parent_index: usize) {
-    let parent = runtime.sessions[parent_index];
-    release_session_fds(runtime, child_index);
-    runtime.sessions[child_index].posix_ppid = parent.posix_pid;
-    runtime.sessions[child_index].posix_pgid = parent.posix_pgid;
-    runtime.sessions[child_index].posix_sid = parent.posix_sid;
-    runtime.sessions[child_index].uid = parent.uid;
-    runtime.sessions[child_index].euid = parent.euid;
-    runtime.sessions[child_index].gid = parent.gid;
-    runtime.sessions[child_index].egid = parent.egid;
-    runtime.sessions[child_index].cwd = parent.cwd;
-    runtime.sessions[child_index].cwd_len = parent.cwd_len;
-    runtime.sessions[child_index].image_name = parent.image_name;
-    runtime.sessions[child_index].image_name_len = parent.image_name_len;
-    runtime.sessions[child_index].env = parent.env;
-    inherit_fds(runtime, parent_index, child_index);
+fn inherit_child_session(runtime: &mut Runtime, child_index: usize, parent_index: usize) -> Option<()> {
+    inherit_fds(runtime, parent_index, child_index)?;
+    let [parent, child] = runtime.sessions.get_disjoint_mut([parent_index, child_index]).ok()?;
+    child.posix_ppid = parent.posix_pid;
+    child.posix_pgid = parent.posix_pgid;
+    child.posix_sid = parent.posix_sid;
+    child.uid = parent.uid;
+    child.euid = parent.euid;
+    child.gid = parent.gid;
+    child.egid = parent.egid;
+    child.cwd = parent.cwd;
+    child.cwd_len = parent.cwd_len;
+    child.image_name = parent.image_name;
+    child.image_name_len = parent.image_name_len;
+    child.env = parent.env;
+    Some(())
 }
 
 fn set_session_image_name(session: &mut Session, image_name: &[u8]) -> bool {

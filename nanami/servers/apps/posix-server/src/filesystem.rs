@@ -324,7 +324,7 @@ pub(crate) fn handle_fstat(runtime: &mut Runtime, request: ServiceRequest) -> (W
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
     let fd = request.arg0 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[index].fds[fd].open_file;

@@ -4,10 +4,20 @@ use nanami_runtime::Word;
 
 use super::state::*;
 
-pub(crate) fn can_allocate_open_file_and_fd(runtime: &Runtime, session_index: usize) -> bool {
-    runtime.open_files.iter().any(|file| !file.active)
-        && runtime.sessions.get(session_index)
-            .is_some_and(|session| lowest_open_fd(session).is_some())
+fn vacant_open_file(runtime: &mut Runtime) -> Option<usize> {
+    if let Some(index) = runtime.open_files.iter().position(|file| !file.active) {
+        return Some(index);
+    }
+    let index = runtime.open_files.len();
+    if index == MAX_OPEN_FILES { return None; }
+    runtime.open_files.try_reserve(1).ok()?;
+    runtime.open_files.push(OpenFile::EMPTY);
+    Some(index)
+}
+
+pub(crate) fn can_allocate_open_file_and_fd(runtime: &mut Runtime, session_index: usize) -> bool {
+    vacant_open_file(runtime).is_some()
+        && runtime.sessions.get_mut(session_index).and_then(|session| lowest_free_fd(session, 3)).is_some()
 }
 
 pub(crate) fn alloc_open_file_and_fd(
@@ -36,9 +46,15 @@ pub(crate) fn alloc_open_file_and_fd(
     }
 }
 
-pub(crate) fn inherit_fds(runtime: &mut Runtime, parent_index: usize, child_index: usize) {
+pub(crate) fn inherit_fds(runtime: &mut Runtime, parent_index: usize, child_index: usize) -> Option<()> {
+    // Allocate before retiring a previous session or taking any references.
+    let len = runtime.sessions[parent_index].fds.len();
+    if child_index == parent_index || !runtime.sessions[child_index].ensure_fds(len) {
+        return None;
+    }
+    release_session_fds(runtime, child_index);
     let mut fd = 0usize;
-    while fd < MAX_FDS {
+    while fd < len {
         let parent_fd = runtime.sessions[parent_index].fds[fd];
         if parent_fd.active && (parent_fd.flags & POSIX_FD_CLOEXEC) == 0 {
             let open_index = parent_fd.open_file;
@@ -50,11 +66,12 @@ pub(crate) fn inherit_fds(runtime: &mut Runtime, parent_index: usize, child_inde
         }
         fd += 1;
     }
+    Some(())
 }
 
 pub(crate) fn release_session_fds(runtime: &mut Runtime, session_index: usize) {
     let mut fd = 0usize;
-    while fd < MAX_FDS {
+    while fd < runtime.sessions[session_index].fds.len() {
         if runtime.sessions[session_index].fds[fd].active {
             let open_index = runtime.sessions[session_index].fds[fd].open_file;
             runtime.sessions[session_index].fds[fd] = FileDescriptor::EMPTY;
@@ -66,7 +83,7 @@ pub(crate) fn release_session_fds(runtime: &mut Runtime, session_index: usize) {
 
 pub(crate) fn release_cloexec_session_fds(runtime: &mut Runtime, session_index: usize) {
     let mut fd = 0usize;
-    while fd < MAX_FDS {
+    while fd < runtime.sessions[session_index].fds.len() {
         if runtime.sessions[session_index].fds[fd].active
             && (runtime.sessions[session_index].fds[fd].flags & POSIX_FD_CLOEXEC) != 0
         {
@@ -83,7 +100,7 @@ pub(crate) fn handle_close(runtime: &mut Runtime, request: ServiceRequest) -> (W
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
     let fd = request.arg0 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[index].fds[fd].open_file;
@@ -116,7 +133,7 @@ pub(crate) fn handle_fcntl(runtime: &mut Runtime, request: ServiceRequest) -> (W
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
     let fd = request.arg0 as usize;
-    if fd >= MAX_FDS || !runtime.sessions[index].fds[fd].active {
+    if !runtime.sessions[index].fds.get(fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     match request.arg1 {
@@ -155,37 +172,35 @@ pub(crate) fn handle_fcntl(runtime: &mut Runtime, request: ServiceRequest) -> (W
 }
 
 fn alloc_open_file(runtime: &mut Runtime, kind: FdKind, vfs_handle: Word) -> Option<usize> {
-    let mut i = 0usize;
-    while i < runtime.open_files.len() {
-        if !runtime.open_files[i].active {
-            runtime.open_files[i] = OpenFile {
-                active: true,
-                vfs_cursor: false,
-                kind,
-                offset: 0,
-                status_flags: 0,
-                vfs_handle,
-                ref_count: 1,
-                lock_inode: 0,
-                lock: 0,
-            };
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    let i = vacant_open_file(runtime)?;
+    runtime.open_files[i] = OpenFile {
+        active: true,
+        vfs_cursor: false,
+        kind,
+        offset: 0,
+        status_flags: 0,
+        vfs_handle,
+        ref_count: 1,
+        lock_inode: 0,
+        lock: 0,
+    };
+    Some(i)
 }
 
 fn alloc_fd(session: &mut Session, open_file: usize) -> (Word, Word, Word) {
-    let Some(fd) = lowest_open_fd(session) else {
+    let Some(fd) = lowest_free_fd(session, 3) else {
         return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
     };
     session.fds[fd] = FileDescriptor { active: true, open_file, flags: 0 };
     (nanami_runtime::OS_RESPONSE_OK, fd as Word, 0)
 }
 
-fn lowest_open_fd(session: &Session) -> Option<usize> {
-    (3..session.fds.len()).find(|&fd| !session.fds[fd].active)
+fn lowest_free_fd(session: &mut Session, first: usize) -> Option<usize> {
+    if let Some(fd) = (first..session.fds.len()).find(|&fd| !session.fds[fd].active) {
+        return Some(fd);
+    }
+    let fd = first.max(session.fds.len());
+    session.ensure_fds(fd + 1).then_some(fd)
 }
 
 fn duplicate_fd(
@@ -194,7 +209,7 @@ fn duplicate_fd(
     old_fd: usize,
     new_fd: Option<usize>,
 ) -> (Word, Word, Word) {
-    if old_fd >= MAX_FDS || !runtime.sessions[session_index].fds[old_fd].active {
+    if !runtime.sessions[session_index].fds.get(old_fd).is_some_and(|entry| entry.active) {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     }
     let open_index = runtime.sessions[session_index].fds[old_fd].open_file;
@@ -207,9 +222,12 @@ fn duplicate_fd(
             if fd >= MAX_FDS {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             }
+            if !runtime.sessions[session_index].ensure_fds(fd + 1) {
+                return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
+            }
             fd
         }
-        None => match lowest_free_fd(&runtime.sessions[session_index]) {
+        None => match lowest_free_fd(&mut runtime.sessions[session_index], 0) {
             Some(fd) => fd,
             None => return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0),
         },
@@ -232,17 +250,6 @@ fn duplicate_fd(
         flags: 0,
     };
     (nanami_runtime::OS_RESPONSE_OK, target_fd as Word, 0)
-}
-
-fn lowest_free_fd(session: &Session) -> Option<usize> {
-    let mut fd = 0usize;
-    while fd < MAX_FDS {
-        if !session.fds[fd].active {
-            return Some(fd);
-        }
-        fd += 1;
-    }
-    None
 }
 
 pub(super) fn release_open_file(runtime: &mut Runtime, open_index: usize) {

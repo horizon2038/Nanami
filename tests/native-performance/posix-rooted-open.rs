@@ -146,9 +146,10 @@ impl Fixture {
         });
         let mut runtime = Box::new(Runtime {
             vfs_port: 1, vfs_provider_pid: 42, vfs_shm: backend.as_mut_ptr() as Word, vfs_shm_size: backend.len(),
-            sessions: vec![Session::EMPTY; MAX_SESSIONS], open_files: [OpenFile::EMPTY; MAX_OPEN_FILES],
+            sessions: vec![Session::EMPTY; MAX_SESSIONS], open_files: vec![OpenFile::EMPTY; 4],
             next_posix_pid: 100, cached_owner_pid: 0, cached_session_index: INVALID_SESSION_INDEX,
         });
+        assert!(runtime.sessions[0].ensure_fds(4));
         runtime.sessions[0].active = true;
         runtime.sessions[0].owner_pid = 16;
         runtime.sessions[0].shm_local = client.as_mut_ptr() as Word;
@@ -297,8 +298,10 @@ fn descriptor_exhaustion_resolves_without_acquiring_so_virtual_fallback_remains_
     for full_open_files in [false, true] {
         let mut fixture = Fixture::new();
         if full_open_files {
+            fixture.runtime.open_files.resize(MAX_OPEN_FILES, OpenFile::EMPTY);
             for file in &mut fixture.runtime.open_files { file.active = true; }
         } else {
+            assert!(fixture.runtime.sessions[0].ensure_fds(MAX_FDS));
             // Ordinary opens reserve0..2 even when those slots are inactive.
             for descriptor in fixture.runtime.sessions[0].fds.iter_mut().skip(3) { descriptor.active = true; }
         }
@@ -360,7 +363,7 @@ fn invalid_open_options_are_rejected_even_when_only_resolution_would_be_possible
     for full in [false, true] {
         for case in 0..3 {
             let mut fixture = Fixture::new();
-            if full { for fd in &mut fixture.runtime.sessions[0].fds { fd.active = true; } }
+            if full { assert!(fixture.runtime.sessions[0].ensure_fds(MAX_FDS)); for fd in &mut fixture.runtime.sessions[0].fds { fd.active = true; } }
             let mut request = fixture.request();
             match case {
                 0 => request.target_bytes = 0,
@@ -403,4 +406,34 @@ fn handle_name_only_translates_an_owned_fd_and_copies_a_bounded_path() {
         b.reply_bytes = Some(req.output_bytes + 1);
     });
     assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+}
+
+#[test]
+fn descriptor_and_open_file_growth_preserves_aliases_and_reuses_freed_slots() {
+    let mut f = Fixture::new();
+    let runtime = &mut f.runtime;
+    for i in 0..1100 {
+        assert_eq!(
+            fd::alloc_open_file_and_fd(runtime, 0, FdKind::DevNull, 0, 0),
+            (OS_RESPONSE_OK, i + 3, 0)
+        );
+    }
+    let original = runtime.sessions[0].fds[1102].open_file;
+    let dup = |target| ServiceRequest {
+        identifier: 16, arg0: 1102, arg1: target, ..ServiceRequest::default()
+    };
+    assert_eq!(fd::handle_dup2(runtime, dup(65535)), (OS_RESPONSE_OK, 65535, 0));
+    assert_eq!(runtime.sessions[0].fds[65535].open_file, original);
+    assert_eq!(runtime.open_files[original].ref_count, 2);
+    assert_eq!(fd::handle_dup2(runtime, dup(MAX_FDS)).0, OS_RESPONSE_INVALID_ARGUMENT);
+    fd::inherit_fds(runtime, 0, 1).unwrap();
+    assert_eq!(runtime.sessions[1].fds[65535].open_file, original);
+    assert_eq!(runtime.open_files[original].ref_count, 4);
+    fd::release_session_fds(runtime, 1);
+    assert_eq!(runtime.open_files[original].ref_count, 2);
+    let close = ServiceRequest { identifier: 16, arg0: 17, ..ServiceRequest::default() };
+    assert_eq!(fd::handle_close(runtime, close).0, OS_RESPONSE_OK);
+    assert_eq!(fd::alloc_open_file_and_fd(runtime, 0, FdKind::DevNull, 0, 0).1, 17);
+    fd::release_session_fds(runtime, 0);
+    assert!(runtime.open_files.iter().all(|file| !file.active));
 }

@@ -75,7 +75,7 @@ const BLOCK_SHM_BYTES: Word = 0;
 const BLOCK_READ_RETRY_LIMIT: usize = 4;
 const MAX_SESSIONS: usize = 16;
 const MAX_DELEGATED_SESSIONS: usize = 16;
-const MAX_HANDLES: usize = 512;
+const MAX_HANDLES: usize = 131_072;
 const EXT2_MAGIC: u16 = 0xef53;
 const EXT2_SUPERBLOCK_OFFSET: usize = 1024;
 const EXT2_ROOT_INODE: u32 = 2;
@@ -264,7 +264,7 @@ struct Ext2Runtime {
     group_count: usize,
     sessions: [ClientSession; MAX_SESSIONS],
     delegated_sessions: [DelegatedSession; MAX_DELEGATED_SESSIONS],
-    handles: [FileHandle; MAX_HANDLES],
+    handles: alloc::vec::Vec<FileHandle>,
     next_read_grant: Word,
     next_open_generation: Word,
     block_cache: block_cache::BlockCache,
@@ -323,7 +323,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         group_count: 0,
         sessions: [ClientSession::EMPTY; MAX_SESSIONS],
         delegated_sessions: [DelegatedSession::EMPTY; MAX_DELEGATED_SESSIONS],
-        handles: [FileHandle::EMPTY; MAX_HANDLES],
+        handles: alloc::vec![FileHandle::EMPTY],
         next_read_grant: 1,
         next_open_generation: 1,
         block_cache: block_cache::BlockCache::new(
@@ -671,7 +671,7 @@ fn handle_open_compound(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (
         | nanami_client::vfs::VFS_OPEN_WRITABLE
         | nanami_client::vfs::VFS_OPEN_TRUNCATE
         | nanami_client::vfs::VFS_OPEN_DIRECTORY;
-    if (flags & !supported_flags) != 0 || !has_available_handle(runtime) {
+    if (flags & !supported_flags) != 0 || vacant_handle(runtime).is_none() {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     }
     let Some(session) = find_session(runtime, request.identifier) else {
@@ -1907,39 +1907,38 @@ fn alloc_handle(
     inode_no: u32,
     inode: Ext2Inode,
 ) -> Option<usize> {
-    let mut i = 1usize;
-    while i < runtime.handles.len() {
-        if !runtime.handles[i].active && !runtime.handles[i].close_pending {
-            let open_generation = runtime.next_open_generation;
-            // Exhausted generations disable the optional owned async reads.
-            runtime.next_open_generation = open_generation.checked_add(1).filter(|_| open_generation != 0).unwrap_or(0);
-            runtime.handles[i] = FileHandle {
-                active: true,
-                close_pending: false,
-                owner_pid,
-                open_generation,
-                inode: inode_no,
-                size: inode.size,
-                mode: inode.mode,
-                read_grant: read_grants::Grant::EMPTY,
-                cursor: None,
-            };
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    let i = vacant_handle(runtime)?;
+    let open_generation = runtime.next_open_generation;
+    // Exhausted generations disable the optional owned async reads.
+    runtime.next_open_generation = open_generation.checked_add(1).filter(|_| open_generation != 0).unwrap_or(0);
+    runtime.handles[i] = FileHandle {
+        active: true,
+        close_pending: false,
+        owner_pid,
+        open_generation,
+        inode: inode_no,
+        size: inode.size,
+        mode: inode.mode,
+        read_grant: read_grants::Grant::EMPTY,
+        cursor: None,
+    };
+    Some(i)
 }
 
-fn has_available_handle(runtime: &Ext2Runtime) -> bool {
-    let mut i = 1usize;
-    while i < runtime.handles.len() {
-        if !runtime.handles[i].active && !runtime.handles[i].close_pending {
-            return true;
-        }
-        i += 1;
+// Handles, cursor cache entries and read grants all use stable slot numbers.
+// Reserve both vectors before a create/truncate operation can take effect.
+fn vacant_handle(runtime: &mut Ext2Runtime) -> Option<usize> {
+    if let Some(index) = (1..runtime.handles.len()).find(|&i| {
+        !runtime.handles[i].active && !runtime.handles[i].close_pending
+    }) {
+        return Some(index);
     }
-    false
+    let index = runtime.handles.len();
+    if index == MAX_HANDLES { return None; }
+    runtime.handles.try_reserve(1).ok()?;
+    runtime.directory_cursors.ensure_slot(index)?;
+    runtime.handles.push(FileHandle::EMPTY);
+    Some(index)
 }
 
 fn file_kind(mode: u16) -> Word {

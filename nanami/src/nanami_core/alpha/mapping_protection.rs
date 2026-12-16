@@ -1,4 +1,5 @@
 use super::*;
+use crate::nanami_core::vm_space::FRAME_WORD_BYTES;
 
 /// Request-local rollback data, not a capability or persistent mapping key.
 /// Page VAs have twelve zero low bits. Store only the two boolean flags there;
@@ -158,11 +159,27 @@ impl Alpha {
             return Ok(());
         }
         let large = self.prepare_large_protection(pid, base, end, permissions)?;
+        // A loader changes an initial R reservation to R/RX in segments.
+        // Keep the eager prefix and partial words in the rollback log. Fully
+        // deferred words need no PTE operation: their logical rights can be
+        // committed together after the last fallible operation. No other
+        // Alpha request can change this backing during the transaction.
+        let mut bulk = end..end;
+        if keep_deferred && !sparse && large.is_empty() && matches!(permissions, 1 | 4 | 5) {
+            let start = (base + FRAME_WORD_BYTES).next_multiple_of(FRAME_WORD_BYTES);
+            let limit = end & !(FRAME_WORD_BYTES - 1);
+            if start < limit && self.processes.vm_space(pid)
+                .is_some_and(|vm| vm.deferred_readonly_range(start, limit))
+            {
+                bulk = start..limit;
+            }
+        }
         let ordinary = || {
             core::iter::once(base)
                 .chain(large.iter().map(|leaf| leaf.range.end))
-                .zip(large.iter().map(|leaf| leaf.range.start).chain(core::iter::once(end)))
+                .zip(large.iter().map(|leaf| leaf.range.start).chain(core::iter::once(bulk.start)))
                 .filter_map(|(start, end)| (start < end).then_some(start..end))
+                .chain((bulk.end < end).then_some(bulk.end..end))
         };
         let ordinary_pages = ordinary().map(|range| (range.end - range.start) / PAGE_SIZE).sum();
         let mut pages = ProtectionSnapshot::new(ordinary_pages);
@@ -282,7 +299,7 @@ impl Alpha {
             // No Alpha event can intervene. Table creation leaves those facts
             // unchanged; map directly without repeating the point queries.
             let confirmed_deferred = deferred && old != 0 && permissions != 0 && permissions & 2 == 0;
-            if confirmed_deferred && keep_deferred && va - base >= 64 * PAGE_SIZE {
+            if confirmed_deferred && keep_deferred && va - base >= FRAME_WORD_BYTES {
                 vm.set_permissions(va, permissions);
                 #[cfg(not(test))]
                 { kept_deferred_pages += 1; }
@@ -307,7 +324,13 @@ impl Alpha {
                 return Err(error);
             }
         }
-        if !large.is_empty() {
+        if !bulk.is_empty() {
+            if permissions != 1 {
+                vm.set_permission_words(bulk.start, bulk.end, permissions);
+            }
+            #[cfg(not(test))]
+            { kept_deferred_pages += (bulk.end - bulk.start) / PAGE_SIZE; }
+        } else if !large.is_empty() {
             if let Err(error) = self.apply_large_protection(pid, entry.address_space, &large, base..end, permissions) {
                 let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
                 Self::restore_protection_pages(vm, entry.address_space, &pages)?;

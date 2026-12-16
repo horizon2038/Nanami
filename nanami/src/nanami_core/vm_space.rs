@@ -954,6 +954,19 @@ impl VmSpace {
             .any(|(&word, bits)| bits[0] & PagePermissions::mask(word, start, end) != 0)
     }
 
+    /// Every aligned page must still have an initialized Frame, exact R
+    /// rights and a confirmed absent PTE. A missing bitmap word is a hole.
+    pub fn deferred_readonly_range(&self, start: usize, end: usize) -> bool {
+        if start >= end || (start | end) & 4095 != 0 { return false; }
+        let first = start >> 18;
+        let last = (end - 1) >> 18;
+        let mut words = self.deferred_snapshots.range(first..=last);
+        (first..=last).all(|word| {
+            let mask = PagePermissions::mask(word, start, end);
+            words.next().is_some_and(|(&key, bits)| key == word && bits[0] & mask == mask)
+        }) && self.readonly_backed_range(start, end)
+    }
+
     /// Only for initialized, referenced RAM whose PTE is confirmed absent.
     pub fn mark_mapping_deferred(&mut self, va: usize) {
         assert_eq!(va & 4095, 0);

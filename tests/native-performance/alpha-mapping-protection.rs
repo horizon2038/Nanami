@@ -303,6 +303,70 @@ fn confirmed_deferred_protection_maps_all_pages_without_rechecking_logical_permi
 }
 
 #[test]
+fn deferred_segment_commits_only_after_all_eager_maps_succeed() {
+    // Both edges split a bitmap word. Leave a mapped page after the bulk
+    // interval to force a fallible permission change after the eager prefix.
+    const PAGES: usize = 291;
+    for failure in [None, Some(63), Some(64)] {
+        let mut alpha = Alpha::new(1);
+        supervise(&mut alpha, true);
+        let space = alpha.processes.memory_entry(1).unwrap().address_space;
+        let end = VA + PAGES * PAGE_SIZE;
+        for page in 1..=PAGES { alpha.page(1, VA + page * PAGE_SIZE, 1); }
+        for va in (VA..end - PAGE_SIZE).step_by(PAGE_SIZE) {
+            alpha.processes.vm_space_mut(1).unwrap().mark_mapping_deferred(va);
+            KERNEL.with_borrow_mut(|k| { k.ptes.remove(&(space, va)); });
+        }
+        let vm = alpha.processes.vm_space(1).unwrap();
+        assert!(vm.deferred_readonly_range(VA, end - PAGE_SIZE));
+        assert!(!vm.deferred_readonly_range(VA, end));
+        if let Some(index) = failure {
+            KERNEL.with_borrow_mut(|k| {
+                k.map_failure_at = Some(index);
+                k.map_failure = Some(Failure::After);
+            });
+        }
+        let result = alpha.handle_mapping_protect_request(OsRequestEvent {
+            identifier: 2, arg0: 1, arg1: VA, arg2: end - VA, arg3: 5,
+        });
+        assert_eq!(result.is_err(), failure.is_some());
+        let vm = alpha.processes.vm_space(1).unwrap();
+        for page in 0..=PAGES {
+            let va = VA + page * PAGE_SIZE;
+            let deferred = page < PAGES - 1 && (failure.is_some() || page >= 64);
+            let rights = if failure.is_some() || page == PAGES { 1 } else { 5 };
+            assert_eq!(vm.permissions(va), rights);
+            assert_eq!(vm.mapping_deferred(va), deferred);
+            assert!(!vm.mapping_is_uncertain(va));
+            KERNEL.with_borrow(|k| assert_eq!(
+                k.ptes.get(&(space, va)).map(|&(_, rights)| rights), (!deferred).then_some(rights)
+            ));
+        }
+    }
+}
+
+#[test]
+fn deferred_word_requires_exact_backing_presence_and_rights() {
+    let mut alpha = Alpha::new(1);
+    let vm = alpha.processes.vm_space_mut(1).unwrap();
+    let end = VA + 257 * PAGE_SIZE;
+    let hole = VA + 153 * PAGE_SIZE;
+    for va in (VA..end).step_by(PAGE_SIZE) {
+        if va != VA && va != hole { vm.record_frame(va, va).unwrap(); }
+        vm.set_permissions(va, 1);
+        vm.mark_mapping_deferred(va);
+    }
+    assert!(!vm.deferred_readonly_range(VA, end));
+    vm.record_frame(hole, hole).unwrap();
+    assert!(vm.deferred_readonly_range(VA, end));
+    vm.set_permissions(hole, 5);
+    assert!(!vm.deferred_readonly_range(VA, end));
+    vm.set_permissions(hole, 1);
+    vm.mark_mapping_uncertain(hole);
+    assert!(!vm.deferred_readonly_range(VA, end));
+}
+
+#[test]
 fn deferred_protection_failures_restore_original_absence_and_keep_ownership() {
     for after in [false,true] {
         let mut a=Alpha::new(1);

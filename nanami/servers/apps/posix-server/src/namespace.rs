@@ -50,6 +50,19 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     let original = unsafe {
         core::ptr::read_unaligned((session.shm_local + message.arg0) as *const PathRequest)
     };
+    // A root supervisor may narrow individual lookups. A non-root
+    // session always uses its own IDs, including for legacy requests.
+    let credentials = if session.euid != 0 {
+        let (Ok(uid), Ok(gid)) = (u32::try_from(session.euid), u32::try_from(session.egid)) else {
+            return invalid;
+        };
+        Some(PathCredentials { uid, gid })
+    } else if original.flags & VFS_PATH_WITH_CREDENTIALS != 0 {
+        let Some(offset) = PathCredentials::offset(message.arg0, session.shm_size) else {
+            return invalid;
+        };
+        Some(unsafe { core::ptr::read_unaligned((session.shm_local + offset) as *const PathCredentials) })
+    } else { None };
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
     if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted) != (original.operation == VFS_PATH_OPEN_READONLY) {
@@ -126,7 +139,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     let resolve_only = requested_open && !can_allocate_open_file_and_fd(runtime, index);
     if requested_open {
         if request.output_bytes < open_prefix || request.target_bytes != core::mem::size_of::<Word>()
-            || request.flags & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING) != 0
+            || request.flags & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_CREDENTIALS) != 0
         {
             return invalid;
         }
@@ -150,6 +163,13 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
             request.output_offset += open_prefix;
             request.output_bytes -= open_prefix;
         }
+    }
+    if let Some(ids) = credentials {
+        let Some(offset) = PathCredentials::offset(0, runtime.vfs_shm_size.min(ROOT_OFFSET)) else {
+            return invalid;
+        };
+        unsafe { core::ptr::write_unaligned((runtime.vfs_shm + offset) as *mut PathCredentials, ids); }
+        request.flags |= VFS_PATH_WITH_CREDENTIALS;
     }
     unsafe {
         core::ptr::write_unaligned(runtime.vfs_shm as *mut PathRequest, request);

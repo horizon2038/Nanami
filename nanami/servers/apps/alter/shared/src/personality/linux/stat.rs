@@ -22,18 +22,7 @@ pub(super) fn unpack_inode_metadata(value: Word, fallback_mode: Word) -> (Word, 
     (value, fallback_mode, 1)
 }
 
-/// Query the final inode only. A successful access query grants no authority
-/// for a later open, and the owner class takes precedence over group/other.
-pub(super) fn allows_access(
-    bits: Word, requested: Word, uid: Word, owner: Word, in_group: bool,
-) -> bool {
-    if uid == 0 {
-        // A regular file still needs at least one execute bit.
-        return requested & 1 == 0 || bits & 0o170000 != 0o100000 || bits & 0o111 != 0;
-    }
-    let shift = if uid == owner { 6 } else if in_group { 3 } else { 0 };
-    ((bits >> shift) & requested) == requested
-}
+pub(super) use nanami_uapi::vfs::allows_access;
 
 pub(super) unsafe fn write_statx_buffer(
     base: Word,

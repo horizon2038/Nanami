@@ -59,6 +59,8 @@ struct ClientSession {
 }
 #[derive(Clone, Copy)]
 struct Ext2Inode {
+    uid: u32,
+    gid: u32,
     size: u32,
     mode: u16,
 }
@@ -248,7 +250,7 @@ fn fixture(entries: usize) -> (Ext2Runtime, Ext2Inode) {
         }
         disk.push(data);
     }
-    let inode = Ext2Inode {
+    let inode = Ext2Inode { uid: 0, gid: 0,
         size: ((disk.len() - 1) * BLOCK_SIZE) as u32,
         mode:EXT2_S_IFDIR,
     };
@@ -322,7 +324,7 @@ fn prefix_subtree() -> Ext2Runtime {
         (50,b"cycle",54,EXT2_S_IFLNK), (50,b"empty",55,EXT2_S_IFLNK),
     ] {
         r.dentry_cache.store(parent,name,Some(inode));
-        r.metadata.insert(inode,Ext2Inode { mode,size:73 });
+        r.metadata.insert(inode,Ext2Inode { uid: 0, gid: 0, mode,size:73 });
     }
     r.links.insert(53,b"/a/b".to_vec());
     r.links.insert(54,b"cycle".to_vec());
@@ -376,12 +378,12 @@ fn failed_prefixes_keep_fresh_leaf_metadata_and_are_invalidated_before_creation_
     directory::invalidate(&mut r);
     assert!(r.resolved_paths.parent(2, 2, b"/a/b/sub/deep/missing", true).is_none());
     r.dentry_cache.store(51, b"missing", Some(56));
-    r.metadata.insert(56, Ext2Inode { mode: 0x8000, size: 73 });
+    r.metadata.insert(56, Ext2Inode { uid: 0, gid: 0, mode: 0x8000, size: 73 });
     assert_eq!(namespace_disk::resolve(&mut r, 2, 2,
         b"/a/b/sub/deep/missing", true, false, false, true).unwrap().0.node.unwrap().inode, 56);
     directory::invalidate(&mut r);
     r.dentry_cache.store(50, b"deep", Some(57));
-    r.metadata.insert(57, Ext2Inode { mode: 0x8000, size: 73 });
+    r.metadata.insert(57, Ext2Inode { uid: 0, gid: 0, mode: 0x8000, size: 73 });
     assert!(matches!(namespace_disk::resolve(&mut r, 2, 2,
         b"/a/b/sub/deep/missing", true, false, false, true), Err(Error::NotDirectory)));
 }
@@ -476,7 +478,7 @@ fn canonical_prefix_reads_new_component_metadata_and_invalidates_before_namespac
     assert!(matches!(namespace_disk::resolve(&mut r,2,2,b"/a/b/sub/deep/error",true,false,false,true),Err(Error::Io)));
     r.fail_inode_number=None;
     directory::invalidate(&mut r);
-    r.dentry_cache.store(10,b"b",Some(60));r.metadata.insert(60,Ext2Inode { mode:EXT2_S_IFDIR,size:73 });
+    r.dentry_cache.store(10,b"b",Some(60));r.metadata.insert(60,Ext2Inode { uid: 0, gid: 0, mode:EXT2_S_IFDIR,size:73 });
     r.dentry_cache.store(60,b"sub",Some(50));
     let result=namespace_disk::resolve(&mut r,2,2,b"/a/b/sub/deep/value",true,false,false,true).unwrap().0;
     assert_eq!(result.node.unwrap().inode,52);
@@ -495,7 +497,7 @@ fn canonical_parent_reuse_skips_shared_components_for_distinct_sibling_files() {
         for index in 0..96 {
             let name = format!("leaf{index:03}");
             runtime.dentry_cache.store(14, name.as_bytes(), Some(100 + index));
-            runtime.metadata.insert(100 + index, Ext2Inode { size: index, mode: 0x8000 });
+            runtime.metadata.insert(100 + index, Ext2Inode { uid: 0, gid: 0, size: index, mode: 0x8000 });
         }
         for index in 0..96 {
             let mut path = prefix.clone(); path.extend_from_slice(format!("leaf{index:03}").as_bytes());
@@ -572,7 +574,7 @@ fn parent_reuse_reads_current_leaf_and_discards_old_parent_after_namespace_mutat
     r.dentry_cache.store(2, b"a", Some(20));
     r.dentry_cache.store(20, b"b", Some(21));
     r.dentry_cache.store(21, b"value", Some(22));
-    r.metadata.insert(22, Ext2Inode { size: 37, mode: 0x8000 });
+    r.metadata.insert(22, Ext2Inode { uid: 0, gid: 0, size: 37, mode: 0x8000 });
     let (resolved, _) = namespace_disk::resolve(&mut r, 2, 2, b"/a/b/value", true, false, false, true).unwrap();
     assert_eq!(resolved.node.unwrap().inode, 22);
     // Another leaf in the newly proven parent still performs its inode I/O.
@@ -586,7 +588,7 @@ fn resolved_path_reuse_skips_component_walks_but_reads_current_leaf_metadata() {
     let mut counts = [0; 2];
     for (optimized, count) in [false, true].into_iter().zip(&mut counts) {
         let (mut runtime, path, leaf) = namespace_chain(true);
-        runtime.metadata.insert(leaf, Ext2Inode { size: 0, mode: 0x8000 });
+        runtime.metadata.insert(leaf, Ext2Inode { uid: 0, gid: 0, size: 0, mode: 0x8000 });
         for size in 0..128 {
             runtime.metadata.get_mut(&leaf).unwrap().size = size;
             let (resolved, known) = namespace_disk::resolve(
@@ -751,7 +753,7 @@ fn repeated_container_roots_reuse_the_walk_until_metadata_changes() {
     assert_eq!(root(&mut runtime, b"alter/linux/tinycore/rootfs"), Err(Error::Invalid));
 
     directory::invalidate(&mut runtime);
-    runtime.metadata.insert(4, Ext2Inode { mode: EXT2_S_IFLNK, size: 4 });
+    runtime.metadata.insert(4, Ext2Inode { uid: 0, gid: 0, mode: EXT2_S_IFLNK, size: 4 });
     assert_eq!(root(&mut runtime, path), Err(Error::Missing));
     assert_eq!(root(&mut runtime, b"/alter/linux"), Err(Error::NotDirectory));
 }
@@ -796,8 +798,8 @@ fn namespace_tree(warm: bool) -> Ext2Runtime {
     if warm {
         for parent in [2,10,11] { r.dentry_cache.store(parent, b"missing", None); }
     }
-    r.metadata.insert(12, Ext2Inode { size: 37, mode: 0x8000 });
-    for inode in 14..=17 { r.metadata.insert(inode, Ext2Inode { size: 0, mode: EXT2_S_IFLNK }); }
+    r.metadata.insert(12, Ext2Inode { uid: 0, gid: 0, size: 37, mode: 0x8000 });
+    for inode in 14..=17 { r.metadata.insert(inode, Ext2Inode { uid: 0, gid: 0, size: 0, mode: EXT2_S_IFLNK }); }
     r.links.insert(14, b"a/b".to_vec());
     r.links.insert(15, b"/a/b/value".to_vec());
     r.links.insert(16, b"/loop".to_vec());
@@ -861,7 +863,7 @@ fn namespace_kind_hint_rechecks_child_errors_and_does_not_survive_requests() {
     assert_eq!(namespace_disk::Disk::new(&mut r,known).lookup(2,b"a"), Err(Error::Io));
     r.fail_inode_number = None;
     assert_eq!(namespace_disk::Disk::new(&mut r,known).lookup(2,b"a").unwrap().kind, Kind::Directory);
-    r.metadata.insert(10, Ext2Inode { size: 37, mode: 0x8000 });
+    r.metadata.insert(10, Ext2Inode { uid: 0, gid: 0, size: 37, mode: 0x8000 });
     let mut disk = namespace_disk::Disk::new(&mut r,known);
     assert_eq!(disk.lookup(2,b"a").unwrap().kind, Kind::File);
     assert_eq!(disk.lookup(10,&[b'x';256]), Err(Error::NotDirectory));
@@ -1473,4 +1475,50 @@ fn mixed_seeks_rollbacks_deleted_entries_and_generations_match_the_full_scan_ora
         }
         compare(&mut actual, &mut expected, inode, handle, start, limit);
     }
+}
+
+#[test]
+fn restricted_walk_checks_each_component_after_a_cached_root_walk() {
+    use vfs::PathCredentials;
+    let mut r = namespace_tree(true);
+    r.parent_inode.mode = EXT2_S_IFDIR | 0o755;
+    let user = PathCredentials { uid: 70_002, gid: 70_003 };
+    let restricted = |r: &mut Ext2Runtime, path: &[u8]| {
+        namespace_disk::resolve_for(r, 2, 2, path, true, true, false, true, user)
+            .map(|(result, _)| result.node.map(|node| node.inode))
+    };
+    for path in [b"/a/b/value".as_slice(), b"/link/value", b"/absolute"] {
+        assert_eq!(restricted(&mut r, path), Ok(Some(12)));
+        namespace_disk::resolve(&mut r, 2, 2, path, true, false, false, true).unwrap();
+    }
+    let mut directory = r.parent_inode;
+    directory.mode = EXT2_S_IFDIR | 0o700;
+    directory.uid = 70_001;
+    directory.gid = user.gid;
+    r.metadata.insert(10, directory);
+    for path in [b"/a/b/value".as_slice(), b"/link/value", b"/absolute",
+                 b"/a/.", b"/a/../value", b"/a/missing"] {
+        assert_eq!(restricted(&mut r, path), Err(Error::Access), "{path:?}");
+    }
+    assert_eq!(restricted(&mut r, b"/a"), Ok(Some(10)));
+    r.metadata.get_mut(&10).unwrap().mode |= 0o010;
+    assert_eq!(restricted(&mut r, b"/a/b/value"), Ok(Some(12)));
+    r.metadata.get_mut(&10).unwrap().mode = EXT2_S_IFDIR | 0o011;
+    r.metadata.get_mut(&10).unwrap().uid = user.uid;
+    assert_eq!(restricted(&mut r, b"/a/b/value"), Err(Error::Access));
+    assert!(namespace_disk::resolve(&mut r, 2, 2, b"/a/b/value", true, false, false, true).is_ok());
+}
+
+#[test]
+fn checked_ids_reject_truncated_extensions_and_use_full_owner_and_group() {
+    use vfs::{PathCredentials, PathRequest};
+    let size = core::mem::size_of::<PathRequest>();
+    assert_eq!(PathCredentials::offset(3, size + 10), None);
+    assert_eq!(PathCredentials::offset(3, size + 11), Some(3 + size));
+    assert_eq!(PathCredentials::offset(usize::MAX - size, usize::MAX), None);
+    let user = PathCredentials { uid: 65537, gid: 65538 };
+    assert!(!user.allows(0o100640, 1, 2, 4));
+    assert!(user.allows(0o100640, 65537, 2, 6));
+    assert!(user.allows(0o100640, 1, 65538, 4));
+    assert!(!user.allows(0o100640, 1, 65538, 6));
 }

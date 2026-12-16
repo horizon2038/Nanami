@@ -66,6 +66,8 @@ impl Channel {
         descriptor: Word, mut request: PathRequest,
     ) -> Option<Result<(Word, Word), PathError>> {
         if !matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_STAT | VFS_PATH_READLINK)
+            // The POSIX proxy binds the credential extension to its session.
+            || request.flags & VFS_PATH_WITH_CREDENTIALS != 0
             || source == 0 || source.checked_add(bytes).is_none()
         { return None; }
         let extents = [

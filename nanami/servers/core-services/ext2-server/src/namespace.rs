@@ -63,6 +63,18 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             if request.operation != VFS_PATH_OPEN_READONLY { return Err(Error::Invalid); }
             request.flags &= VFS_DELEGATE_VALUE_MASK;
         }
+        let credentials = if request.flags & VFS_PATH_WITH_CREDENTIALS != 0 {
+            request.flags &= !VFS_PATH_WITH_CREDENTIALS;
+            let offset = PathCredentials::offset(message.arg0, session.shm_size).ok_or(Error::Invalid)?;
+            unsafe { ptr::read_unaligned((session.shm_local + offset) as *const PathCredentials) }
+        } else { PathCredentials::default() };
+        // Mutations and reconstructing a handle's name require additional
+        // checks. Do not service these with unrestricted provider authority.
+        if credentials.uid != 0 && !matches!(request.operation,
+            VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT)
+        {
+            return Err(Error::Access);
+        }
         if request.flags
             & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES)
             != 0
@@ -122,8 +134,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         // Keep the same complete walk and canonical path for other requests.
         let cacheable = matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT);
-        let (resolved, inode) = disk::resolve(runtime, root, start, &path, follow,
-            allow_missing, request.operation == VFS_PATH_SYMLINK, cacheable)?;
+        let (resolved, inode) = disk::resolve_for(runtime, root, start, &path, follow,
+            allow_missing, request.operation == VFS_PATH_SYMLINK, cacheable, credentials)?;
         let load_inode = |runtime: &mut Ext2Runtime, number| {
             inode.map_or_else(|| read_inode(runtime, number).map_err(|_| Error::Io), Ok)
         };
@@ -149,6 +161,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     flags, output, || {
                         let node = resolved.node.ok_or(Error::Missing)?;
                         let inode = load_inode(runtime, node.inode)?;
+                        if !credentials.allows(inode.mode, inode.uid, inode.gid, 4) {
+                            return Err(Error::Access);
+                        }
                         let handle = alloc_handle(runtime, message.identifier, node.inode, inode);
                         if let Some(handle) = handle {
                             let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
@@ -362,5 +377,6 @@ pub(super) fn error_code(error: Error) -> Word {
         Error::NoSpace => VFS_PATH_ERROR_NO_SPACE,
         Error::ReadOnly => VFS_PATH_ERROR_READ_ONLY,
         Error::Unsupported => VFS_PATH_ERROR_UNSUPPORTED,
+        Error::Access => VFS_PATH_ERROR_ACCESS,
     }
 }

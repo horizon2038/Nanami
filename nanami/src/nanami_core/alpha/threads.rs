@@ -36,6 +36,9 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
+        if shared_vm {
+            self.require_receiver_detached(source.pid)?;
+        }
         self.validate_legacy_destination(caller.pid, slot)?;
         let (pid, root_slot) = self.processes.alloc_process_slot()?;
         let mut stage = "process-arena";

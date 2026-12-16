@@ -49,6 +49,17 @@ fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
 }
 
 impl Alpha {
+    // A new VM peer can move the source PCB back to its fork home. Require
+    // handback first, including when a previous detach failed partway.
+    pub(super) fn require_receiver_detached(&self, pid: Word) -> Result<(), CapabilityError> {
+        if self.receivers.iter().any(|(owner, state)| {
+            *owner == pid && matches!(state, Receiver::Running(_) | Receiver::Quarantined)
+        }) {
+            return Err(CapabilityError::IllegalOperation);
+        }
+        Ok(())
+    }
+
     fn create_receiver(&mut self, task: &ProcessEntry) -> Result<(), CapabilityError> {
         let caller = self
             .processes
@@ -181,6 +192,8 @@ impl Alpha {
         }
         // From here on failure requires a stop or tear-down, never a retry.
         self.receivers[index].1 = Receiver::Running(base);
+        // Reapply affinity on every arm. The guest may have moved while
+        // detached. A failed configure must not route faults or start the PCB.
         let config = ConfigurationInfo::new(
             true, first, first, false, false, true, true, false, true, true,
         );

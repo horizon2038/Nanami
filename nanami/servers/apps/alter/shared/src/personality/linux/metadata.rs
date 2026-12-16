@@ -2,7 +2,7 @@ use nanami_client::vfs::StatAttributes;
 use super::{
     arch, ensure_graphics_session, graphics_enabled, graphics_session, is_at_fdcwd,
     is_linux_virtual_path, map_path_request_error, map_request_error, posix, read_c_string,
-    translate_guest_path_for_vfs, virtual_fs, write_target_memory,
+    translate_guest_path_for_vfs, virtual_fs, copyout_owned,
     LinuxFile, LinuxFileKind, Runtime, VirtualNode, Word, EBADF, EFAULT, EINVAL, ENOENT,
     EOPNOTSUPP, ESRCH, LINUX_AT_EMPTY_PATH, LINUX_STATX_SIZE,
     LINUX_S_IFIFO, LINUX_S_IFSOCK, POSIX_FILE_TYPE_PIPE, POSIX_FILE_TYPE_SOCKET, STAT_SIZE,
@@ -301,8 +301,9 @@ pub(super) fn sys_fstat(
     }
     if let Some(stat) = fixed_descriptor_stat(file) {
         if stat_ptr == 0 { return Err(EFAULT); }
-        unsafe { stat.write(runtime.posix_shm); }
-        write_target_memory(runtime, pid, stat_ptr, STAT_SIZE as Word)?;
+        let mut bytes = [0; STAT_SIZE];
+        unsafe { stat.write(bytes.as_mut_ptr() as Word); }
+        copyout_owned(runtime, pid, stat_ptr, &bytes)?;
         return Ok(0);
     }
     if !file.is_root_directory()
@@ -481,13 +482,15 @@ pub(super) fn write_linux_stat(
     let (inode, size, kind, major, minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     let rdev = ((major & 0xfff) << 8) | (minor & 0xff);
+    let mut bytes = [0; STAT_SIZE];
+    let base = bytes.as_mut_ptr() as Word;
     unsafe {
-        arch::write_stat_buffer(runtime.posix_shm, inode, size, mode, rdev, links_count);
+        arch::write_stat_buffer(base, inode, size, mode, rdev, links_count);
         if let Some(a) = attributes {
-            super::stat::write_stat_attributes(runtime.posix_shm, arch::STAT_UID_OFFSET, a);
+            super::stat::write_stat_attributes(base, arch::STAT_UID_OFFSET, a);
         }
     }
-    write_target_memory(runtime, pid, user_ptr, STAT_SIZE as Word)
+    copyout_owned(runtime, pid, user_ptr, &bytes)
 }
 
 pub(super) fn write_linux_statx(
@@ -499,10 +502,13 @@ pub(super) fn write_linux_statx(
 ) -> Result<(), i32> {
     let (inode, size, kind, _major, _minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
+    let mut bytes = [0; LINUX_STATX_SIZE];
     unsafe {
-        super::stat::write_statx_buffer(runtime.posix_shm, inode, size, mode, links_count, attributes);
+        super::stat::write_statx_buffer(
+            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, attributes,
+        );
     }
-    write_target_memory(runtime, pid, user_ptr, LINUX_STATX_SIZE as Word)
+    copyout_owned(runtime, pid, user_ptr, &bytes)
 }
 
 pub(super) fn linux_mode_for_kind(kind: Word) -> Word {

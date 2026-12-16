@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
+receiver-image = []
+embedded-receiver = []
 default = ["large-readonly-cache"]
 large-readonly-cache = []
 wait-shape = []
@@ -24,3 +26,12 @@ panic = "abort"
 panic = "abort"
 
 [workspace]
+
+# Built separately by xtask and embedded in alter-linux, never installed as
+# a server. The image runs in the guest page table at an arbitrary address.
+[[bin]]
+name = "utd-receiver"
+path = "src/receiver.rs"
+required-features = ["receiver-image"]
+test = false
+bench = false

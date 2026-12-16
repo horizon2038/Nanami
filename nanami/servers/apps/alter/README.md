@@ -22,37 +22,45 @@ guest. A later `start` uses that choice. Fork, thread creation and exec keep
 the launch mode. No guest argument, environment variable or runtime syscall
 changes it. The option is Linux-only.
 
-For repeated identity queries A9N delivers faults to a **second thread in
-the exact guest address space**. After eight eligible calls by a single
-thread group leader with an exclusive VM, the next calls go to this peer.
-It handles getpid, gettid and already cached POSIX getuid, geteuid, getgid
-and getegid values. Each still incurs a fault IPC and reply. The peer uses
-register arguments and one temporary RX page with a separate capability
-root and an IPC buffer that is never mapped into guest memory.
+In UtD, A9N can route a fault to a **second thread in the same guest
+address space**. Both threads use the same top-level page table. After
+eight consecutive eligible calls by the sole thread of a VM, the receiver
+can answer further calls with a fault IPC and reply. Tracing, profiling,
+pending signals and VM sharing suppress activation.
 
-Alter looks for a free page below the vDSO, then in the normal private
-mapping range. It uses the current VMAs, including PROT_NONE reservations.
-Alpha rejects occupied or uncertain pages before mapping. Only an explicit
-occupancy result permits retry at another address. The guest and peer use
-the same top-level page table. No guest subtree is attached to Alter.
+Alter finds three adjacent free pages below the vDSO or in the private
+mapping range. It respects PROT_NONE reservations. Alpha checks all three
+pages against resident, lazy, device and shared mappings. Only an explicit
+occupancy response permits trying a different address.
 
-All other operations use the common controller. It owns the dispatcher,
-descriptor tables, signal handling, VM policy and I/O actors. Both modes
-use the same checked memory access paths.
+| Offset | Access | Contents visible to both threads |
+| --- | --- | --- |
+| 0 | RX | Position-independent Rust code and an immutable snapshot of task values |
+| 4096 | R | The receiver's fault IPC frame with the guest's register arguments |
+| 8192 | RW | A non-executable stack. Each invocation resets the stack pointer. |
 
-The peer cannot issue filesystem or memory management operations. On the
-first other fault it calls the controller **before** emulation. Alpha stops
-both PCBs, restores the controller as resolver, detaches the peer and removes
-the RX page. A9N rewinds an unresolved syscall when suspended. The original
-instruction then runs under the controller. Signal delivery uses the same
-stop path. Failed stops retain the mapping. The inactive PCB belongs to the
-process arena until reap. Syscall tracing and profiling suppress activation.
+The receiver uses a separate capability root with a private fault port and
+an identified callback to Alter. The guest retains its sealed root. Alter's
+management stack, heap and capabilities stay in the controller. The guest
+can read the entire reservation and write the stack. No guest pointer is
+taken as a trusted Rust reference. The guest is blocked during a local call.
 
-**Trust boundary.** The guest can see the temporary executable page.
-The receiver cannot access the controller's stack or heap. Its only two
-ports are a private fault endpoint and an identified controller callback.
-The guest retains its sealed root. If another thread shares the VM or
-no suitable RX page is available, the controller keeps the request path.
+A [shared Rust dispatcher](linux/utd.md) handles stable queries and selected
+virtual-device operations. The controller checks eligibility against its
+live state and the projected snapshot. A shared file table contributes no
+descriptor entries. The snapshot covers up to 512 low descriptors. Higher
+descriptors use the normal Linux path and retain the same limits.
+
+On a miss, the receiver hands back the pending fault before applying any
+effect. Alpha stops both threads, restores the original resolver, detaches
+the receiver and unmaps the reservation. A9N rewinds an unresolved syscall
+when suspended. The original instruction then runs under the controller.
+Signal delivery uses the same stop path. A partial installation cannot be
+rearmed. The inactive PCB belongs to the process arena until reap.
+
+Use `cargo xtask build` for a complete x86-64 build. It builds a small
+release receiver even for debug supervisors and embeds it in Alter/Linux.
+A standalone build without the embedded receiver uses the controller.
 
 Build with `NANAMI_UTD_DIAG=1` to count local replies at normal handback
 in the serial log under `[alter.utd.peer]`. Asynchronous interruption can

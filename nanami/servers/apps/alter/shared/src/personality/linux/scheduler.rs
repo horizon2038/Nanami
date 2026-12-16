@@ -2,6 +2,10 @@
 //! the guest UID, and unsupported policies must not report successful changes.
 use super::*;
 
+#[path = "priority_bound.rs"]
+mod bounds;
+pub(super) use bounds::priority_bound;
+
 fn target(runtime: &Runtime, caller: Word, requested: Word) -> Result<Word, i32> {
     let requested = requested as i32;
     if requested < 0 {
@@ -30,15 +34,7 @@ pub(super) fn dispatch(
         context.number,
         SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN
     ) {
-        return match args[0] as i32 {
-            0 | 3 | 5 | 6 => Ok(0), // OTHER, BATCH, IDLE, DEADLINE
-            1 | 2 => Ok(if context.number == SYS_SCHED_GET_PRIORITY_MAX {
-                99
-            } else {
-                1
-            }),
-            _ => Err(EINVAL),
-        };
+        return priority_bound(args[0] as i32, context.number == SYS_SCHED_GET_PRIORITY_MAX).ok_or(EINVAL);
     }
     target(runtime, caller, args[0])?;
     match context.number {

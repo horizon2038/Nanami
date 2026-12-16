@@ -1172,7 +1172,7 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     -> Result<FaultReceiverState, RequestError>
 {
     let (base, source, len) = match receiver {
-        Some((base, bytes)) if base != 0 && !bytes.is_empty() && bytes.len() <= 512 =>
+        Some((base, bytes)) if base != 0 && !bytes.is_empty() && bytes.len() <= nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES =>
             (base, bytes.as_ptr() as Word, bytes.len()),
         Some(_) => return Err(RequestError::InvalidArgument),
         None => (0, 0, 0),

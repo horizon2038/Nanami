@@ -123,7 +123,7 @@ pub(super) fn sys_virtual_read(
         }
         return Ok(amount);
     }
-    if node == VirtualNode::DevNull {
+    if node.reads_as_eof() {
         return Ok(0);
     }
     if node == VirtualNode::DevZero {
@@ -204,10 +204,7 @@ pub(super) fn sys_virtual_write(
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let node = VirtualNode::from_id(file.resource).ok_or(EBADF)?;
-    match node {
-        VirtualNode::DevNull | VirtualNode::DevZero => Ok(len),
-        _ => Err(EBADF),
-    }
+    node.discards_writes().then_some(len).ok_or(EBADF)
 }
 
 pub(super) fn append_bytes_to_array(out: &mut [u8], mut pos: usize, value: &[u8]) -> usize {

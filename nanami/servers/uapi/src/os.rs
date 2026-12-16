@@ -244,10 +244,15 @@ pub const OS_MEMORY_PAGES_MAX: usize = 17;
 pub const OS_MEMORY_PAGES_MAGIC: Word = 0x4d50_4743;
 pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 
-/// Run a restricted fault receiver on a private supervisor-supplied RX page.
+/// Contiguous supervised receiver reservation. The guest and the receiver
+/// use the same translations for the image (RX), fault context (R) and stack (RW).
+pub const FAULT_RECEIVER_IMAGE_BYTES: Word = 4096;
+pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
+/// Run a restricted fault receiver in the supervised task's address space.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
+pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;
 pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_RELEASE_PAGES_MAGIC: Word = 0x524c_5350;
@@ -290,6 +295,11 @@ pub const OS_PRIVATE_WRITE_DETACH_DEFERRED: Word = 2;
 /// rights even when the old initialized pool leaf was absent. Repeated COW
 /// aliases of one Frame may be detached in a bounded neighboring cluster.
 pub const OS_PRIVATE_WRITE_DETACH_POPULATE: Word = 3;
+/// A single aligned DETACH_POPULATE, including the anonymous fault variant,
+/// may change backing only within the aligned block containing the fault.
+/// Supervisors can retain page views outside this block after success.
+pub const OS_PRIVATE_WRITE_CLUSTER_PAGES: Word = 64;
+const _: () = assert!(OS_PRIVATE_WRITE_CLUSTER_PAGES.is_power_of_two());
 /// One aligned anonymous RW page under the supervisor's existing VM barrier.
 /// Perform DETACH_POPULATE first; only an empty result proceeds to PROTECT RW.
 /// This preserves COW population and its bounded mutation footprint, without

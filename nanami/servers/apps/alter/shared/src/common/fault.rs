@@ -162,7 +162,7 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             if fast_context && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
                 && process.personality == crate::state::OsPersonality::Linux
-                && crate::linux::fault_peer::observe(runtime, pid, process.fault_route, context.number, value).is_err()
+                && crate::linux::fault_peer::observe(runtime, pid, process.fault_route, context.number, context.args, value).is_err()
             {
                 return FaultAction::Terminate { pid, status: 1 };
             }

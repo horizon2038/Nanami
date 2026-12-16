@@ -11,7 +11,7 @@ mod syscalls;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/aarch64.rs"]
 #[allow(dead_code)]
 mod syscalls;
-use syscalls::{SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID};
+use syscalls::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
     Io,
@@ -189,4 +189,87 @@ fn peer_only_snapshots_resolved_fields_of_the_current_session() {
     }
     cache.clear();
     assert!(identity::GETTERS.iter().all(|(_, field)| cache.cached(5, *field).is_none()));
+}
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/priority_bound.rs"]
+mod bounds;
+use bounds::priority_bound;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/local_calls.rs"]
+mod local;
+
+struct Guest {
+    shared_files: bool,
+}
+
+impl local::View for Guest {
+    fn pid(&self) -> Word { 42 }
+    fn program_break(&self) -> Word { 0x40000 }
+    fn credential(&self, number: Word) -> Option<Word> {
+        match number {
+            SYS_GETUID => Some(0),
+            SYS_GETEGID => Some(1337),
+            _ => None,
+        }
+    }
+    fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
+        if self.shared_files { return None; }
+        match fd {
+            5 => Some(local::Descriptor::new(true, true, true)),
+            6 => Some(local::Descriptor::new(false, false, true)),
+            7 => Some(local::Descriptor::new(false, false, false)),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
+    let live = Guest { shared_files: false };
+    let snapshot = local::Snapshot::capture(&live);
+    assert!(local::IMAGE_OFFSET + core::mem::size_of_val(&snapshot) <= 4096);
+    for (nr, args, expected) in [
+        (SYS_GETPID, [0; 3], Some(42)),
+        (SYS_GETTID, [0; 3], Some(42)),
+        (SYS_GETUID, [0; 3], Some(0)),
+        (SYS_GETEGID, [0; 3], Some(1337)),
+        (SYS_GETGID, [0; 3], None),
+        (SYS_GETGROUPS, [Word::MAX, 0, 0], None),
+        (SYS_GETGROUPS, [0; 3], Some(0)),
+        (SYS_GETPPID, [0; 3], None),
+        (SYS_BRK, [0; 3], Some(0x40000)),
+        (SYS_BRK, [0x40001, 0, 0], None),
+        (SYS_SCHED_GETSCHEDULER, [0; 3], Some(0)),
+        (SYS_SCHED_GETSCHEDULER, [2, 0, 0], None),
+        (SYS_SCHED_GET_PRIORITY_MIN, [1, 0, 0], Some(1)),
+        (SYS_SCHED_GET_PRIORITY_MAX, [2, 0, 0], Some(99)),
+        (SYS_SCHED_GET_PRIORITY_MIN, [10, 0, 0], None),
+        (SYS_FCNTL, [5, 1, 0], Some(1)),
+        (SYS_FCNTL, [7, 1, 0], Some(0)),
+        (SYS_FCNTL, [5, 2, 0], None),
+        (SYS_FCNTL, [5, 3, 0], None),
+        (SYS_READ, [5, 0, 0], Some(0)),
+        (SYS_READ, [5, 1, 256], Some(0)),
+        (SYS_READ, [6, 1, 256], None),
+        (SYS_WRITE, [6, 1, 256], Some(256)),
+        (SYS_WRITE, [5, 0, 1], None),
+        (SYS_WRITE, [5, 1, Word::MAX], None),
+        (SYS_WRITE, [7, 1, 256], None),
+        (SYS_READ, [Word::MAX, 1, 1], None),
+        (SYS_DUP2, [5, 6, 0], None),
+        (SYS_MUNMAP, [0; 3], None),
+        (Word::MAX, [0; 3], None),
+    ] {
+        let call = local::Call::decode(nr, args);
+        assert_eq!(call.and_then(|c| c.resolve(&live)), expected);
+        assert_eq!(call.and_then(|c| c.resolve(&snapshot)), expected);
+    }
+}
+
+#[test]
+fn shared_descriptor_tables_never_contribute_local_results() {
+    let snapshot = local::Snapshot::capture(&Guest { shared_files: true });
+    for nr in [SYS_FCNTL, SYS_READ, SYS_WRITE] {
+        let call = local::Call::decode(nr, [5, 1, 64]).unwrap();
+        assert_eq!(call.resolve(&snapshot), None);
+    }
 }

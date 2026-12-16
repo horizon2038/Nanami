@@ -75,10 +75,7 @@ pub(crate) fn continuation_sources_supported() -> Result<bool, LoadError> {
 pub(crate) fn retain_completed_source(runtime: &mut Runtime, identity: Word, source: &CompletedSource) -> bool {
     if identity >> 32 == 0 || runtime.image_cache.contains(identity, source.size) { return false; }
     let Some(plan) = runtime.image_cache.completed_mapping_replacement(source.size, identity) else { return false; };
-    let mut victims = plan.victims;
-    while victims != 0 {
-        let index = victims.trailing_zeros() as usize;
-        victims &= victims - 1;
+    for index in plan.victims.indices() {
         if retire_cached_image(runtime, index).is_err() { return false; }
     }
     runtime.image_cache.insert(plan.slot, identity, source.address, source.size, source.capacity, source.metadata);
@@ -188,12 +185,9 @@ fn admit_snapshot(
     #[cfg(target_os = "none")]
     if (size >= 2 * 1024 * 1024 && option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("1"))
         || option_env!("NANAMI_MAPPING_CACHE_DIAG") == Some("all") {
-        nanami_runtime::println!("[loader.cache] reason=admit identity={:#x} size={} victims={} retained={}", identity, size, plan.victims.count_ones(), runtime.image_cache.retained_bytes());
+        nanami_runtime::println!("[loader.cache] reason=admit identity={:#x} size={} victims={} retained={}", identity, size, plan.victims.indices().count(), runtime.image_cache.retained_bytes());
     }
-    let mut victims = plan.victims;
-    while victims != 0 {
-        let index = victims.trailing_zeros() as usize;
-        victims &= victims - 1;
+    for index in plan.victims.indices() {
         retire_cached_image(runtime, index)?;
     }
     Ok(Some(plan.slot))

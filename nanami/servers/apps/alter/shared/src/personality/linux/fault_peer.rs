@@ -1,129 +1,167 @@
-//! Under the Desk local fault delivery. Only immutable register results are
-//! delegated. The first other fault is still uncommitted when we switch back.
+//! Under the Desk routes faults into the task's own page table. The
+//! receiver may only finish calls whose result is stable until handback.
 use crate::state::{FaultRoute as Route, ReplyAction, Runtime};
 use nanami_runtime::{ipc::ServiceRequest, Word};
 
-const HAND_BACK: Word = 0x555444;
+#[cfg(target_arch = "x86_64")]
+use super::{arch_syscalls::*, scheduler::priority_bound};
+#[cfg(target_arch = "x86_64")]
+#[path = "local_calls.rs"]
+mod local;
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod native {
+    use super::super::{
+        identity, LinuxFile, LinuxFileKind, VirtualNode, LINUX_FD_CLOEXEC, LINUX_F_GETFD,
+    };
+    use super::*;
+    use core::mem::size_of;
+    use nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES;
+
+    use crate::UTD_IMAGE as CODE;
+    const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
+    const _: () =
+        assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_IMAGE_BYTES);
+    const _: () = assert!(local::GETFD == LINUX_F_GETFD && LINUX_FD_CLOEXEC == 1);
+
+    struct Current<'a> {
+        runtime: &'a Runtime,
+        pid: Word,
+        brk: Word,
+        files: &'a [LinuxFile],
+    }
+
+    impl local::View for Current<'_> {
+        fn pid(&self) -> Word {
+            self.pid
+        }
+        fn program_break(&self) -> Word {
+            self.brk
+        }
+        fn credential(&self, number: Word) -> Option<Word> {
+            let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
+            self.runtime
+                .identity_cache
+                .cached(self.runtime.posix_port, field)
+        }
+        fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
+            let file = *self.files.get(fd).filter(|file| file.is_open())?;
+            let node = if file.kind == LinuxFileKind::VirtualFile {
+                VirtualNode::from_id(file.resource)
+            } else {
+                None
+            };
+            Some(local::Descriptor::new(
+                file.flags & LINUX_FD_CLOEXEC != 0,
+                node.is_some_and(VirtualNode::reads_as_eof),
+                node.is_some_and(VirtualNode::discards_writes),
+            ))
+        }
+    }
+
+    pub fn observe(
+        runtime: &mut Runtime,
+        pid: Word,
+        route: Route,
+        number: Word,
+        args: [Word; 6],
+        result: isize,
+    ) -> Result<(), ()> {
+        if CODE.is_empty()
+            || crate::common::syscall_profile::ENABLED
+            || cfg!(feature = "syscall-scope")
+            || runtime.signals_pending
+            || runtime.trace_ever_enabled
+            || route == Route::Disabled
+        {
+            return Ok(());
+        }
+        let Some(call) =
+            local::Call::decode(number, [args[0], args[1], args[2]]).filter(|_| result >= 0)
+        else {
+            // The original lookup already supplied the route. Only a broken
+            // run of eligible calls needs an update to the task record.
+            if matches!(route, Route::Counting(_)) {
+                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+            }
+            return Ok(());
+        };
+        let Some(task) = runtime.managed_process(pid) else {
+            return Ok(());
+        };
+        if task.tgid != pid
+            || task.vm_group != pid
+            || task.trace_enabled
+            || task.diagnostics_enabled
+            || task.exited
+        {
+            return Ok(());
+        }
+        let current = Current {
+            runtime,
+            pid,
+            brk: task.program_break,
+            files: &task.files,
+        };
+        let matches = call.resolve(&current) == Some(result as Word);
+        let mut next = route;
+        if !next.observe(matches) || runtime.vm_member_indices(pid).count() != 1 {
+            if next != route {
+                runtime.managed_process_mut(pid).ok_or(())?.fault_route = next;
+            }
+            return Ok(());
+        }
+        // CLONE_FILES is independent of CLONE_VM. An external sharer can
+        // replace an FD even while this VM has only one thread.
+        let files = if runtime.files_shared_with_live_task(pid) {
+            &[][..]
+        } else {
+            current.files
+        };
+        let state = local::Snapshot::capture(&Current { files, ..current });
+        if call.resolve(&state) != Some(result as Word) {
+            runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+            return Ok(());
+        }
+        let installed = install_snapshot(runtime, pid, state)?;
+        runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {
+            Route::Local
+        } else {
+            Route::Disabled
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
+        let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
+        image[..CODE.len()].copy_from_slice(CODE);
+        // Snapshot is repr(C), fully initialized and has no padding.
+        unsafe {
+            image
+                .as_mut_ptr()
+                .add(local::IMAGE_OFFSET)
+                .cast::<local::Snapshot>()
+                .write_unaligned(state);
+        }
+        install(runtime, pid, &image)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use native::observe;
+
 // Placement hints only. Keep the normal mmap reservation cursor intact.
 const PREFERRED: Word = 0x0000_7fff_fe80_0000;
 const END: Word = 0x0000_7fff_ff00_0000;
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-mod native {
-    use super::*;
-    use a9n_abi::capability_call::ipc_port::OperationType;
-    use nanami_runtime::ipc::process_slot_descriptor;
-    core::arch::global_asm!(include_str!("fault_peer_x86_64.S"),
-        kernel_call = const a9n_abi::KernelCallType::CapabilityCall as isize,
-        receive = const OperationType::Receive as Word,
-        reply_receive = const OperationType::ReplyReceive as Word,
-        call = const OperationType::Call as Word,
-        port = const process_slot_descriptor(1),
-        callback = const process_slot_descriptor(2),
-        invalid_call = const crate::abi::A9N_FAULT_INVALID_KERNEL_CALL,
-        hand_back = const HAND_BACK,
-    );
-    unsafe extern "C" {
-        static nanami_fault_peer_start: u8;
-        static nanami_fault_peer_end: u8;
-    }
-
-    pub fn code() -> &'static [u8] {
-        let start = core::ptr::addr_of!(nanami_fault_peer_start);
-        let end = core::ptr::addr_of!(nanami_fault_peer_end);
-        // Both symbols delimit immutable, relocation-free text in one section.
-        unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn append(cursor: &mut &mut [u8], data: &[u8]) -> Option<()> {
-    let (target, rest) = core::mem::take(cursor).split_at_mut_checked(data.len())?;
-    target.copy_from_slice(data);
-    *cursor = rest;
-    Some(())
-}
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn observe(
-    runtime: &mut Runtime,
-    pid: Word,
-    route: Route,
-    number: Word,
-    result: isize,
-) -> Result<(), ()> {
-    if crate::common::syscall_profile::ENABLED
-        || cfg!(feature = "syscall-scope")
-        || runtime.signals_pending
-        || runtime.trace_ever_enabled
-    {
-        return Ok(());
-    }
-    let local = if matches!(number, super::SYS_GETPID | super::SYS_GETTID) {
-        result == pid as isize
-    } else {
-        result >= 0 && super::identity::GETTERS.iter().any(|(nr, _)| *nr == number)
-    };
-    // The fault lookup already captured the route. Most mixed workloads
-    // need neither another process lookup nor a controller state write.
-    if !local && route == Route::Central || route == Route::Disabled {
-        return Ok(());
-    }
-    let Some(task) = runtime.managed_process_mut(pid) else {
-        return Ok(());
-    };
-    if task.tgid != pid
-        || task.vm_group != pid
-        || task.trace_enabled
-        || task.diagnostics_enabled
-        || task.exited
-    {
-        return Ok(());
-    }
-    if !task.fault_route.observe(local) || runtime.vm_member_indices(pid).count() != 1 {
-        return Ok(());
-    }
-    // The original fault is still waiting for our reply. Only future faults
-    // will be routed through the peer. Never resume on an ambiguous failure.
-    let mut page = [0u8; 512];
-    let mut bytes = page.as_mut_slice();
-    append(&mut bytes, native::code()).ok_or(())?;
-    // Store only values already confirmed by the common POSIX path. A cold
-    // query hands back to the controller instead of issuing RPCs at install.
-    for (nr, value) in [(super::SYS_GETPID, pid), (super::SYS_GETTID, pid)]
-        .into_iter()
-        .chain(
-            super::identity::GETTERS
-                .into_iter()
-                .filter_map(|(nr, field)| {
-                    runtime
-                        .identity_cache
-                        .cached(runtime.posix_port, field)
-                        .map(|value| (nr, value))
-                }),
-        )
-        .chain([(0, 0)])
-    {
-        append(&mut bytes, &nr.to_ne_bytes()).ok_or(())?;
-        append(&mut bytes, &value.to_ne_bytes()).ok_or(())?;
-    }
-    let used = 512 - bytes.len();
-    let installed = install(runtime, pid, &page[..used])?;
-    runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {
-        Route::Local
-    } else {
-        Route::Disabled
-    };
-    Ok(())
-}
-
-/// The faulting thread is blocked, there are no VM peers, and the only
-/// locally accepted operations are register reads. Unmap before allowing any
-/// mmap, fork, exec, signal frame or other operation to observe this range.
+/// The sole guest thread is blocked at installation. Every VM edit, fork,
+/// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
+    use nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES as WINDOW;
     let mappings = &runtime.managed_process(pid).ok_or(())?.mappings;
     for (mut start, limit) in [
         (PREFERRED, END),
@@ -137,10 +175,10 @@ fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
             let Some(base) = address_gap::private_first_fit_with(
                 mappings.iter().map(|m| (m.base, m.size)),
                 start,
-                PAGE,
+                WINDOW,
                 limit,
                 start,
-                |hint, align| mappings.indexed_gap(hint, PAGE, limit, align),
+                |hint, align| mappings.indexed_gap(hint, WINDOW, limit, align),
             ) else {
                 break;
             };
@@ -169,7 +207,9 @@ pub fn suspend(runtime: &mut Runtime, pid: Word, pcb: Word) -> Result<(), ()> {
 
 pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAction> {
     use nanami_uapi::os::FAULT_RECEIVER_BADGE;
-    if request.code != HAND_BACK || request.identifier & FAULT_RECEIVER_BADGE == 0 {
+    if request.code != nanami_uapi::os::FAULT_RECEIVER_HAND_BACK
+        || request.identifier & FAULT_RECEIVER_BADGE == 0
+    {
         return None;
     }
     let pid = request.identifier ^ FAULT_RECEIVER_BADGE;

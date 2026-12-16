@@ -121,8 +121,13 @@ pub(crate) fn materialize_private_write_fault(
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
     let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
+    // DETACH_POPULATE can repair adjacent aliases of the same zero frame.
+    // Invalidate the entire possible cluster, even for a one-byte write.
+    const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
+    let base = page & !(CLUSTER - 1);
+    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let result = with_vm_quiescence(runtime, pid, || {
-        super::guest_views::invalidate(runtime, pid);
+        super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
             nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
@@ -144,7 +149,12 @@ pub(crate) fn materialize_private_write_fault(
         Ok(false)
     });
     match result {
-        Ok(true) => Some(true),
+        Ok(true) => {
+            if let Some(before) = views {
+                before.completed_fault(runtime, pid, base, CLUSTER);
+            }
+            Some(true)
+        }
         Ok(false) => None,
         // An attempted COW/backing transaction is not an unrelated fault.
         // Do not retry it as file/snapshot/anonymous initialization after a
@@ -291,7 +301,15 @@ fn with_private_write_inner<T>(
         return operation();
     }
     with_vm_quiescence(runtime, pid, || {
-        super::guest_views::invalidate(runtime, pid);
+        // An immutable file extent uses DETACH_DEFERRED and a bounded
+        // protection change. Neither operation can populate a COW cluster
+        // outside the requested pages. Only the successful outer commit
+        // can make disjoint leases visible under the new generation.
+        if matches!(preparation, Preparation::Snapshot) {
+            super::guest_views::invalidate_range(runtime, pid, address, bytes);
+        } else {
+            super::guest_views::invalidate(runtime, pid);
+        }
         if detach {
             if matches!(preparation, Preparation::Checked) {
                 report_checked_preparation(pid, address, bytes, false);

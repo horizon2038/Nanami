@@ -1,0 +1,55 @@
+# Under the Desk Linux dispatch
+
+The guest and its receiver run with the same page-table root. During a
+local run the supervisor reserves three adjacent pages in a hole in that
+guest's VM. The first page contains a position-independent Rust image and a
+read-only value snapshot. The second page exposes this receiver's own A9N
+fault context read-only. The third is a non-executable stack. These addresses
+are temporary, per VM, and visible to the guest. The receiver starts every
+call with a fresh stack pointer and uses no guest-supplied pointer as a Rust
+reference. No writable state survives a reply as an input to the next call.
+
+The receiver owns no descriptor table, scheduler, signals or memory manager.
+`Call::decode` rejects ineligible register arguments before looking up
+a task again. `Call::resolve` runs on a live view during admission and an
+immutable snapshot on the receiver. A return value completes the fault
+directly. A miss hands the unresolved fault back before changing any guest
+state. The controller detaches the receiver and resumes the original
+instruction. No completed I/O can be restarted this way.
+
+## Dispatch inventory
+
+The rows partition the syscall names in the Linux dispatchers. This is a
+placement decision for each entry point, including existing partial
+implementations and explicit errors. The local receiver is x86-64 only.
+The AArch64 table includes placeholders for calls absent from its ABI.
+
+| Placement | Calls | Constraint or next useful split |
+|---|---|---|
+| Local | `getpid` `gettid` | The only VM user must be its thread-group leader. |
+| Local | `getuid` `getgid` `geteuid` `getegid` | Snapshot only values already confirmed by the same immutable POSIX session. Cold fields return to Alter. |
+| Local | `getgroups` | Valid counts return zero supplementary groups. Invalid counts take the normal error path. |
+| Local | `sched_get_priority_min` `sched_get_priority_max` `sched_getscheduler` | Use common policy limits and the current task's normal scheduler. Queries for other tasks require lookup. |
+| Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
+| Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
+| Local | `read` `write` | EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
+| Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
+| Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
+| Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
+| Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
+| Controller | `pread64` `pwrite64` `readv` `writev` `sendfile` `lseek` `getdents64` | Decode vectors locally only with validated memory. Keep I/O submission, partial transfers, shared file positions and append ordering together. |
+| Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
+| Controller | `stat` `lstat` `statx` `fstat` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
+| Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |
+| Controller | `chown` `lchown` `fchown` `fchownat` `chmod` `fchmod` `fchmodat` `fchmodat2` `utimes` `utimensat` `futimesat` | Authorize and update inode metadata once. |
+| Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |
+| Controller | `socket` `socketpair` `bind` `connect` `accept` `accept4` `listen` `shutdown` `setsockopt` `getsockopt` `getpeername` `getsockname` | The UNIX socket registry and network providers own endpoints and peer state. |
+| Controller | `recvfrom` `recvmsg` `sendto` `sendmsg` `sendmmsg` | Even EAGAIN needs current queues. Payload copies, credentials and descriptor transfers require coordinated commit. |
+| Controller | `select` `pselect6` `poll` `ppoll` `epoll_create` `epoll_create1` `epoll_ctl` `epoll_wait` `epoll_pwait` | Couple the readiness check with waiter registration, masks and timeout handling to avoid lost wakeups. |
+| Controller | `eventfd` `eventfd2` `inotify_init` `inotify_init1` `inotify_add_watch` `inotify_rm_watch` `io_uring_setup` `io_uring_register` `io_uring_enter` `ioctl` | Live device state, notifications, rings or descriptor registration require shared ownership. |
+| Controller | `mmap` `mprotect` `munmap` `mremap` `madvise` `mincore` `msync` `shmget` `shmctl` `shmat` `shmdt` | Detach before any VM observation or mutation. Alpha owns backing, page-table edits and publication. |
+| Controller | `clone` `clone3` `fork` `vfork` `execve` `exit` `exit_group` `wait4` `waitid` | Process identity, peer lifetimes, image replacement and reaping must remain serialized. |
+| Controller | `setuid` `setgid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
+| Controller | `sched_setparam` `sched_setscheduler` `sched_yield` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
+| Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigprocmask` `rt_sigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
+| Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

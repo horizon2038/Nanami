@@ -21,11 +21,16 @@ static void number(word value) {
 }
 int test_main(void) {
     const char *path = "/tmp/nanami-deferred-protection.bin";
-    const word sizes[] = {8UL * 1024 * 1024 + 17, 24UL * 1024 * 1024 + 17};
-    for (word trial = 0; trial < 2; ++trial) {
+    const word sizes[] = {8UL * 1024 * 1024 + 17, 24UL * 1024 * 1024 + 17,
+#ifdef NANAMI_LARGE_EXECUTABLE
+        65UL * 1024 * 1024 + 17,
+#endif
+    };
+    for (word trial = 0; trial < sizeof(sizes) / sizeof(sizes[0]); ++trial) {
         const word size = sizes[trial];
         const word mapped = (size + 4095) & ~4095UL;
-        const word base = 0x68000000;
+        word base = 0x68000000;
+        const int executable = size > 64UL * 1024 * 1024;
         unsigned char mark = 0x59 + trial;
         const unsigned char code[] = {0xb8, 42, 0, 0, 0, 0xc3};
         header[0] = 0x7f; header[1] = 'E'; header[2] = 'L'; header[3] = 'F';
@@ -39,10 +44,19 @@ int test_main(void) {
         if (fd < 0 || call(77, fd, size, 0, 0) != 0
             || call(18, fd, (word)header, sizeof(header), 0) != sizeof(header)
             || call(18, fd, (word)code, sizeof(code), 4096) != sizeof(code)
+            || (executable && call(18, fd, (word)code, sizeof(code), size - 17) != sizeof(code))
             || call(18, fd, (word)&mark, 1, size - 1) != 1
             || call(3, fd, 0, 0, 0) != 0) { return 1; }
         fd = call(2, (word)path, 0, 0, 0);
-        if (fd < 0 || linux_call(9, base, size, 1, 2 | 16, fd, 0) != base) { return 2; }
+        if (fd < 0) { return 2; }
+        if (executable) {
+            long address = linux_call(9, 0, size, 5, 2, fd, 0);
+            if (address <= 0) { return 2; }
+            base = (word)address;
+            // Fetch an instruction on the last page before any data read
+            // or mprotect can populate that part of the executable.
+            if (((int (*)(void))(base + size - 17))() != 42) { return 14; }
+        } else if (linux_call(9, base, size, 1, 2 | 16, fd, 0) != (long)base) { return 2; }
         volatile unsigned char *data = (void *)base;
         if (data[0] != 0x7f || data[56] != 2) { return 3; }
         // Setup, file I/O, fork, faults and data checks are outside this loop.

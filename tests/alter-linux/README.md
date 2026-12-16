@@ -1947,6 +1947,24 @@ python3 tests/negoto/qemu-smoke.py \
 Use a new output directory; rebuilding a disk replaces its guest data. The
 QEMU smoke runner uses a private snapshot and does not modify the input image.
 
+## Debian desktop memory and socket timings
+
+Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.
+Run it inside the x86-64 Linux guest after the desktop has settled. It opens
+`/usr/lib/x86_64-linux-gnu/libc.so.6` read-only by default. You can pass another
+regular DSO of at least two pages as the first argument. Keep the same DSO,
+guest image, execution mode and CPU placement across comparisons.
+
+The probe warms the file, checks fault handling across a revoked page and
+prints five samples after all timed loops. Each sample measures 16 private
+map/fixed-write-remap/unmap cycles and 512 calls per socket operation. Empty
+nonblocking recvmsg, zero-timeout poll, two-vector writev and successful
+recvmsg have separate totals in nanoseconds. The sender and receiver alternate
+in groups of 64. The probe checks the byte stream, poll results and private
+write isolation. Require exit status zero and `DESKTOP-IPC-PASS` before using
+any timings. Measure application latency separately with the real desktop
+workloads.
+
 ## Process creation and ELF snapshot cache
 
 The file-mapping fixture also keeps a readonly mapping with a partial EOF page

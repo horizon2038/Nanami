@@ -1077,3 +1077,32 @@ fn successful_eviction_is_bounded_and_drops_old_pins() {
     window.clear_owner(7, &mut machine);
     assert!(machine.maps.is_empty());
 }
+
+#[test]
+fn single_page_transfers_keep_cached_only_and_failed_release_rules() {
+    for batch in [false, true] {
+        let mut machine = Machine { batch, ..Default::default() };
+        machine.page(1, PAGE, 0x5a);
+        let reads = ReadWindow::new();
+        let writes = WriteWindow::new();
+        let tail = 2 * PAGE - 16;
+        let mut bytes = [MaybeUninit::new(0u8); 16];
+        assert!(!writes.copy_from_cached(1, 7, 1, tail, &[1; 16], &mut machine));
+        assert_eq!(machine.grants, 0);
+        assert!(writes.copy_from(1, 7, 1, tail, &[2; 16], &mut machine));
+        assert!(reads.copy_into(1, 7, 1, tail, &mut bytes, &mut machine));
+        assert!(bytes.iter().all(|b| unsafe { b.assume_init() } == 2));
+        assert!(writes.copy_from_cached(1, 7, 1, tail, &[3; 16], &mut machine));
+        assert!(reads.copy_into(1, 7, 1, tail, &mut bytes, &mut machine));
+        assert!(bytes.iter().all(|b| unsafe { b.assume_init() } == 3));
+        assert!(!writes.copy_from_cached(1, 8, 1, tail, &[4; 16], &mut machine));
+        machine.fail_release = true;
+        writes.clear_range(1, PAGE, PAGE, &mut machine);
+        assert!(!writes.copy_from_cached(1, 7, 1, tail, &[5; 16], &mut machine));
+        assert_eq!(machine.grants, 2);
+        assert_eq!(machine.batches, 0);
+        let page = machine.pages[&(1, PAGE)].borrow();
+        assert_eq!(page[PAGE - 17], 0x5a);
+        assert_eq!(&page[PAGE - 16..], &[3; 16]);
+    }
+}

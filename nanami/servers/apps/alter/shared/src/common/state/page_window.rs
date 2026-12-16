@@ -401,7 +401,17 @@ impl ReadWindow {
         let mut state = self.0.state.borrow_mut();
         if destination.is_empty() { return true; }
         let first = source & !(PAGE - 1);
-        let count = (source - first + destination.len()).div_ceil(PAGE);
+        let offset = source - first;
+        // Most msghdrs, iovec arrays and small payloads occupy one page.
+        // No other lease can evict this one before the synchronous sample.
+        if destination.len() <= PAGE - offset {
+            let Some(local) = self.0.acquire(&mut state, owner, generation, pid, first, effects) else {
+                return false;
+            };
+            effects.read(local, offset, destination);
+            return true;
+        }
+        let count = (offset + destination.len()).div_ceil(PAGE);
         let mut pages = [0; MAX_BATCH_PAGES];
         for (index, page) in pages[..count].iter_mut().enumerate() { *page = first + index * PAGE; }
         let locals = if effects.batch_supported() && count > 1 {
@@ -504,9 +514,22 @@ impl WriteWindow {
         }
         let mut state = self.0.state.borrow_mut();
         if source.is_empty() { return true; }
+        let first = destination & !(PAGE - 1);
+        let offset = destination - first;
+        // A one-page poll result needs neither a page vector nor a second
+        // walk. Cached-only copyout must still miss without a grant.
+        if source.len() <= PAGE - offset {
+            let local = if CACHED {
+                self.0.cached(&state, owner, generation, first)
+            } else {
+                self.0.acquire(&mut state, owner, generation, pid, first, effects)
+            };
+            let Some(local) = local else { return false; };
+            effects.write(local, offset, source);
+            return true;
+        }
         if !CACHED && !effects.batch_supported() && source.len() > 4 * PAGE {
             let hint = [owner, generation, destination, source.len()];
-            let first = destination & !(PAGE - 1);
             let pages = ((destination - first) + source.len()).div_ceil(PAGE);
             let ready = (0..pages).all(|index|
                 self.0.cached(&state, owner, generation, first + index * PAGE).is_some());
@@ -518,8 +541,7 @@ impl WriteWindow {
             }
         }
         let mut fragments = [(0, 0, 0); CONTIGUOUS_WRITE_PAGES];
-        let first = destination & !(PAGE - 1);
-        let page_count = (destination - first + source.len()).div_ceil(PAGE);
+        let page_count = (offset + source.len()).div_ceil(PAGE);
         let mut pages = [0; MAX_BATCH_PAGES];
         for (index, page) in pages[..page_count].iter_mut().enumerate() { *page = first + index * PAGE; }
         let locals = if CACHED { None } else {

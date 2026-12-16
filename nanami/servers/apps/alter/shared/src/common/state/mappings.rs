@@ -224,8 +224,10 @@ impl Runtime {
         let Some(process) = self.managed_process(pid) else {
             return false;
         };
-        let uniform = process.mappings.iter().all(|mapping| {
-            mapping.base >= end || mapping.base + mapping.size <= base || mapping.anonymous == first
+        // The capacity check above rejected overflowing extents. Inspect
+        // only intersecting VMAs when the disjoint address index is valid.
+        let uniform = !process.mappings.any_checked_overlap(base, end, |mapping| {
+            mapping.anonymous != first
         });
         if uniform {
             return self.remove_mapping_validated(pid, base, end)

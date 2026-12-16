@@ -666,9 +666,9 @@ fn copyout_owned(r: &mut Runtime, _: Word, ptr: Word, source: &[u8]) -> Result<(
 }
 mod guest_memory {
     use super::*;
-    pub(super) fn copyin_into(r: &mut Runtime, pid: Word, ptr: Word, dst: Word, bytes: Word) -> Result<(), i32> {
-        let saved = core::mem::replace(&mut r.posix_shm, dst);
-        let result = read_target_memory(r, pid, ptr, bytes);
+    pub(super) fn copyin_owned(r: &mut Runtime, pid: Word, ptr: Word, dst: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), i32> {
+        let saved = core::mem::replace(&mut r.posix_shm, dst.as_mut_ptr() as Word);
+        let result = read_target_memory(r, pid, ptr, dst.len());
         r.posix_shm = saved;
         result
     }

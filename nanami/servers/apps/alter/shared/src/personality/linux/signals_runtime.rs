@@ -656,7 +656,9 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
                 }
                 let action = match context.number {
                     SYS_WAIT4 => super::sys_wait4(runtime, waiter.pid, context),
-                    SYS_WAITID => super::wait_signals::sys_waitid(runtime, waiter.pid, context),
+                    SYS_WAITID => super::wait_signals::sys_waitid(
+                        runtime, waiter.pid, context, Some(waiter.signal_wait_target),
+                    ),
                     _ => continue,
                 };
                 if let EmulationAction::Return(value) = action {

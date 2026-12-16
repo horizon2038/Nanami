@@ -57,6 +57,7 @@ pub(super) fn sys_waitid(
     runtime: &mut Runtime,
     pid: Word,
     context: LinuxSyscallContext,
+    parked_target: Option<Word>,
 ) -> EmulationAction {
     const EXITED: Word = 4;
     const NOWAIT: Word = 0x0100_0000;
@@ -68,10 +69,15 @@ pub(super) fn sys_waitid(
             return Err(EINVAL);
         }
         let mut nonblocking = false;
-        let target = match context.args[0] as u32 {
-            0 => Word::MAX,
-            1 if context.args[1] as i32 > 0 => context.args[1] as u32 as Word,
-            2 => {
+        // Alpha PIDs are never recycled. Once parked, keep the resolved
+        // child even if a CLONE_FILES peer closes or replaces the pidfd.
+        // P_PGID with id zero likewise binds the caller's group at entry.
+        // Nonblocking misses have already returned before a wait can park.
+        let target = match (parked_target, context.args[0] as u32) {
+            (Some(target), _) => target,
+            (None, 0) => Word::MAX,
+            (None, 1) if context.args[1] as i32 > 0 => context.args[1] as u32 as Word,
+            (None, 2) => {
                 let group = if context.args[1] == 0 {
                     runtime.process_group(pid, 0).map_err(job_control::errno)?
                 } else {
@@ -82,7 +88,7 @@ pub(super) fn sys_waitid(
                 }
                 (-(group as isize)) as Word
             }
-            3 => {
+            (None, 3) => {
                 let file = runtime.linux_file(pid, context.args[1]).ok_or(EBADF)?;
                 let reference = super::pidfd::get(runtime, file)?;
                 if reference.reaped {
@@ -194,7 +200,7 @@ fn wake_child(runtime: &mut Runtime, child_pid: Word, vfork_only: bool) {
                 let action = if context.number == SYS_WAIT4 {
                     sys_wait4(runtime, pid, context)
                 } else {
-                    sys_waitid(runtime, pid, context)
+                    sys_waitid(runtime, pid, context, Some(parent.signal_wait_target))
                 };
                 match action {
                     EmulationAction::Return(value) => value,

@@ -121,6 +121,7 @@ struct ManagedProcess {
     exited: bool,
     signal_state: Word,
     signal_waiting: bool,
+    signal_wait_target: Word,
     signal_context: LinuxSyscallContext,
     sleep_deadline: Word,
     rootfs: Rootfs,
@@ -214,6 +215,7 @@ impl Runtime {
             exited: false,
             signal_state: Box::into_raw(Box::new(Signals::new())) as Word,
             signal_waiting: false,
+            signal_wait_target: 0,
             signal_context: LinuxSyscallContext::EMPTY,
             sleep_deadline: 0,
             rootfs: Rootfs::default(),
@@ -490,7 +492,10 @@ mod pidfd {
 }
 mod wait_signals {
     pub(super) fn wake_vfork_waiter(_: &mut super::Runtime, _: super::Word) {}
-    pub(super) fn sys_waitid(_: &mut super::Runtime, _: super::Word, _: super::LinuxSyscallContext) -> super::EmulationAction {
+    pub(super) fn sys_waitid(
+        _: &mut super::Runtime, _: super::Word, _: super::LinuxSyscallContext,
+        _: Option<super::Word>,
+    ) -> super::EmulationAction {
         super::EmulationAction::Return(-(super::ECHILD as isize))
     }
 }

@@ -193,6 +193,14 @@ Ordinary leaf exits skip the adoption table walk; the mark may overestimate
 after children leave and is never a child-count limit. Notification also borrows
 the needed task fields instead of copying complete rootfs/cwd/terminal buffers.
 
+`waitid-reuse.c` checks the lifetime of a blocking `waitid(P_PIDFD)`.
+Build with `cc -O2 -Wall -Wextra -pthread waitid-reuse.c -o waitid-reuse`
+and run the binary in a disposable guest. A peer thread replaces the pidfd
+with a reference to a different live child, then releases both children.
+The parked WNOWAIT call must still report the original child. A new call
+observes the replacement, and only one waiter can reap each child.
+The expected output is `WAITID-REUSE-PASS`.
+
 `orphans.c` uses real Debian glibc, pipes and pidfds to order parent/child exits.
 Run it as `nanami-orphans`, then `nanami-orphans --subreaper` in a disposable
 guest. The latter execs `/usr/bin/nanami-orphans` and verifies that the setting

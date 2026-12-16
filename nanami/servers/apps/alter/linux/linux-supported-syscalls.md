@@ -508,7 +508,9 @@ accepted for libc thread creation; there is no System V semaphore backend.
 
 `pidfd_open` creates a CLOEXEC process reference within the caller's execution
 context; poll/epoll report exit and retain hangup after reaping. `waitid` supports
-P_ALL/P_PID/P_PGID/P_PIDFD, WNOWAIT and nonblocking waits. `pidfd_send_signal`
+P_ALL/P_PID/P_PGID/P_PIDFD, WNOWAIT and nonblocking waits. A parked wait keeps
+the target resolved at entry across pidfd replacement or a change of the
+caller's process group. A new call resolves its arguments again. `pidfd_send_signal`
 supports flags zero and a null siginfo pointer; other siginfo forms are rejected.
 `getpriority`/`setpriority` retain nice values across fork/exec and apply them
 to existing native task priorities. Raising priority requires unavailable

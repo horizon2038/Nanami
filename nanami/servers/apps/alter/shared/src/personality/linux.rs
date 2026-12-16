@@ -1143,7 +1143,7 @@ pub fn dispatch_syscall(
             }
         }
         SYS_OPEN_BY_HANDLE_AT => Err(EPERM), // No CAP_DAC_READ_SEARCH is granted.
-        SYS_WAITID => return wait_signals::sys_waitid(runtime, native_pid, context),
+        SYS_WAITID => return wait_signals::sys_waitid(runtime, native_pid, context, None),
         SYS_GETGROUPS => credentials::getgroups(context.args[0]),
         SYS_SETGROUPS => credentials::setgroups(context.args[0]),
         SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),

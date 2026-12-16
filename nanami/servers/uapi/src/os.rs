@@ -244,27 +244,10 @@ pub const OS_MEMORY_PAGES_MAX: usize = 17;
 pub const OS_MEMORY_PAGES_MAGIC: Word = 0x4d50_4743;
 pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 
-/// x86-64: share the sealed child's first user subtree with its supervisor.
-/// (pid, page VA, pages, permission) -> (supervisor base, echoed pages).
-/// Zero address/count/permission attaches without authorizing any dereference.
-/// The supervisor serializes VM changes and invalidates proofs before edits.
-pub const OS_REQUEST_PROCESS_SUPERVISOR_VIEW: Word = 0x1040;
 /// Run a restricted fault receiver on a private supervisor-supplied RX page.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
 pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);
-pub const SUPERVISOR_VIEW_BYTES: Word = 1 << 39;
-pub const SUPERVISOR_VIEW_FIRST: Word = 128 * SUPERVISOR_VIEW_BYTES;
-pub const SUPERVISOR_VIEW_END: Word = 224 * SUPERVISOR_VIEW_BYTES;
-
-pub fn valid_supervisor_range(page: Word, pages: Word, permissions: Word) -> bool {
-    if pages == 0 {
-        return page == 0 && permissions == 0;
-    }
-    matches!(permissions, 1 | 3) && pages <= OS_PAGE_VIEW_VECTOR_MAX
-        && page != 0 && page & 4095 == 0 && page <= SUPERVISOR_VIEW_BYTES - pages * 4096
-}
-
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_RELEASE_PAGES_MAGIC: Word = 0x524c_5350;
 pub const OS_MAPPING_RELEASE_PAGES_VERSION: Word = 1;

@@ -230,14 +230,6 @@ impl Runtime {
     }
 
     pub fn mark_process_exited(&mut self, pid: Word, status: Word) {
-        #[cfg(target_os = "none")]
-        if option_env!("NANAMI_UTD_DIAG") == Some("1")
-            && self.managed_process(pid).is_some_and(|task| {
-                task.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk && task.tgid == pid
-            })
-        {
-            super::utd::diagnostics::report(pid);
-        }
         self.clear_readiness_wait(pid);
         #[cfg(feature = "syscall-scope")]
         if self.syscall_scope.retire(pid) {

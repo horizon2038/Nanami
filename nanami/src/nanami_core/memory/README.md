@@ -107,28 +107,6 @@ alias. Failed revocation retains ownership and never publishes that page as free
 CLONE_VM peers keep the owner's address space alive until the last peer is reaped.
 Pre-heap Alpha tables remain permanent and do not allocate ownership metadata.
 
-### Optional supervisor view on x86-64
-
-A trusted reaper of a sealed task can attach its primary user PDPT once with
-`OS_REQUEST_PROCESS_SUPERVISOR_VIEW`. Alpha maps the table into an unused
-supervisor PML4 entry in slots 128 through 223, with execute disabled. The
-child receives no mapping or capability. These VA ranges are reserved for
-the controller. The controller must keep native mappings out of them.
-
-The entire 512 GiB subtree becomes visible to the trusted controller. The
-range checks are a software contract for the controller. They do not limit
-the hardware visibility to the checked interval. Only the controller may
-access this view, while serializing backing and permission changes. It must
-discard any cached authorization before changing the VM. The current x86-64
-backend flushes non-global translations on a CR3 switch. Workers running in
-parallel must never access this view or retain addresses into it.
-
-Alpha keys an attachment by the memory owner's address space, including for
-shared-VM threads. Before recycling any table it disconnects the supervisor
-entry. On an ambiguous MAP the slot remains reserved and inaccessible to
-the adapter. Failure to detach blocks table retirement and RAM release.
-Destroying the supervisor first drops its own root references.
-
 Alpha's serialized ELF loading/zeroing operations map and unmap one fixed scratch
 page. Scratch VAs no longer advance with PID, frame slot or image size: those VAs
 used to leave Alpha's intermediate tables behind even after process teardown.

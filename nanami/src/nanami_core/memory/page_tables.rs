@@ -10,18 +10,7 @@ pub(super) struct PageTables {
     table_nodes: usize,
     generic_nodes: usize,
     free: Vec<usize>,
-    // Only the primary user subtree can be joined. Keep its capability in
-    // Alpha, including after a failed MAP/UNMAP, until retirement succeeds.
-    primary: BTreeMap<CapabilityDescriptor, CapabilityDescriptor>,
-    joins: BTreeMap<CapabilityDescriptor, Join>,
     by_address_space: BTreeMap<CapabilityDescriptor, Vec<usize>>,
-}
-
-#[derive(Clone, Copy)]
-struct Join {
-    supervisor: CapabilityDescriptor,
-    base: usize,
-    ready: bool,
 }
 
 impl PageTables {
@@ -42,8 +31,6 @@ impl PageTables {
             table_nodes: 0,
             generic_nodes: 0,
             free: Vec::new(),
-            primary: BTreeMap::new(),
-            joins: BTreeMap::new(),
             by_address_space: BTreeMap::new(),
         }
     }
@@ -117,53 +104,7 @@ impl PageTables {
         ))
     }
 
-    pub(super) fn record_primary(&mut self, space: CapabilityDescriptor,
-        table: CapabilityDescriptor, depth: usize, address: usize) {
-        if depth == 3 && address < nanami_uapi::os::SUPERVISOR_VIEW_BYTES {
-            self.primary.insert(space, table);
-        }
-    }
-
-    pub(super) fn join(&mut self, space: CapabilityDescriptor, supervisor: CapabilityDescriptor,
-        vacant: impl FnOnce(usize) -> Result<bool, CapabilityError>,
-        install: impl FnOnce(CapabilityDescriptor, usize) -> CapabilityResult,
-    ) -> Result<usize, CapabilityError> {
-        use nanami_uapi::os::{SUPERVISOR_VIEW_FIRST, SUPERVISOR_VIEW_END, SUPERVISOR_VIEW_BYTES};
-        if space == supervisor {
-            return Err(CapabilityError::InvalidArgument);
-        }
-        if let Some(join) = self.joins.get(&space) {
-            return if join.ready && join.supervisor == supervisor {
-                Ok(join.base)
-            } else {
-                Err(CapabilityError::IllegalOperation)
-            };
-        }
-        let table = *self.primary.get(&space).ok_or(CapabilityError::InvalidArgument)?;
-        let base = (SUPERVISOR_VIEW_FIRST..SUPERVISOR_VIEW_END).step_by(SUPERVISOR_VIEW_BYTES)
-            .find(|base| !self.joins.values().any(|j| j.supervisor == supervisor && j.base == *base))
-            .ok_or(CapabilityError::IllegalOperation)?;
-        if !vacant(base)? {
-            return Err(CapabilityError::IllegalOperation);
-        }
-        // Reserve before MAP. An ambiguous outcome must not allow reuse or
-        // a second MAP. Only release() may retire this root reference.
-        self.joins.insert(space, Join { supervisor, base, ready: false });
-        install(table, base)?;
-        self.joins.get_mut(&space).unwrap().ready = true;
-        Ok(base)
-    }
-
     pub(super) fn release(&mut self, address_space: CapabilityDescriptor) -> CapabilityResult {
-        // The retiring root is unreachable. First detach its primary subtree
-        // from any live supervisor. A failed UNMAP retains all table owners.
-        if let Some(join) = self.joins.get(&address_space) {
-            let table = *self.primary.get(&address_space).ok_or(CapabilityError::Fatal)?;
-            arch::address_space::unmap(join.supervisor, table, join.base)?;
-            self.joins.remove(&address_space);
-        }
-        self.joins.retain(|_, join| join.supervisor != address_space);
-        self.primary.remove(&address_space);
         let Some(slots) = self.by_address_space.get_mut(&address_space) else {
             return Ok(());
         };

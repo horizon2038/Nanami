@@ -184,7 +184,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            if let Err(status) = configure_guest(pid, personality, info.mode) {
+            if let Err(status) = seal_linux_capabilities(pid, personality) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -318,7 +318,7 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            if let Err(status) = configure_guest(pid, personality, info.mode) {
+            if let Err(status) = seal_linux_capabilities(pid, personality) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -470,14 +470,10 @@ fn discard_spawned_process(pid: Word) {
     let _ = nanami_runtime::request_process_reap(pid);
 }
 
-fn configure_guest(pid: Word, personality: OsPersonality, mode: ExecutionMode) -> Result<(), Word> {
+fn seal_linux_capabilities(pid: Word, personality: OsPersonality) -> Result<(), Word> {
     if personality == OsPersonality::Linux {
         nanami_runtime::request_process_seal_capabilities(pid)
             .map_err(map_request_error_to_status)?;
-        if mode == ExecutionMode::UnderTheDesk {
-            nanami_runtime::request_process_supervisor_view(pid, 0, 0, 0)
-                .map_err(map_request_error_to_status)?;
-        }
     }
     Ok(())
 }

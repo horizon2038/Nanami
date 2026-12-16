@@ -35,8 +35,6 @@ mod mapping_table;
 mod mappings;
 #[path = "state/page_window.rs"]
 pub mod page_window;
-#[path = "state/utd.rs"]
-mod utd;
 pub use mapping_table::MappingTable;
 #[path = "state/readonly_mapping.rs"]
 mod readonly_mapping;
@@ -557,7 +555,6 @@ pub struct Runtime {
     pub(crate) syscall_scope: super::scope_controller::Controller,
     #[cfg(feature = "wait-shape")]
     pub(crate) wait_shape: super::wait_shape::Trace,
-    pub utd: utd::SupervisorView,
     pub read_window: page_window::ReadWindow,
     pub write_window: page_window::WriteWindow,
     /// Accepted fault whose reply has not yet been sent. Not a runnable task.
@@ -667,7 +664,6 @@ impl Runtime {
             #[cfg(target_os = "none")]
             queued_file_io: crate::personality::linux::queued_io::Controller::new(),
             deferred_mmap: crate::personality::linux::deferred_mmap::Controller::new(),
-            utd: utd::SupervisorView::new(),
             read_window: page_window::ReadWindow::new(),
             random: super::random::Generator::new(),
             #[cfg(feature = "syscall-scope")]

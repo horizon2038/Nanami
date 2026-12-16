@@ -219,7 +219,6 @@ impl MemoryManager {
             // readiness hint is published by a successful large-leaf setup.
             let (table, _) = self.page_tables.allocate(self.kernel_object_generic, space, depth, true)?;
             arch::address_space::map(space, table, address, Attribute::ALL)?;
-            self.page_tables.record_primary(space, table, depth, address);
         }
     }
 

@@ -1,7 +1,6 @@
 //! Supervisor-local RAM leases for typed owned buffers and owned scratch.
 //! Arbitrary raw local addresses retain Alpha's checked-copy path.
 use super::{Runtime, Word};
-use nanami_uapi::alter::ExecutionMode;
 use crate::state::page_window::{
     BatchGrant, Effects, GrantError, LeaseEffects, PageGrant, WriteEffects,
     MAX_BATCH_PAGES, MAX_CONTIGUOUS_WRITE_BYTES, PAGE,
@@ -269,13 +268,6 @@ pub(super) fn copy_into_owned(
     else {
         return false;
     };
-    if process.mode == ExecutionMode::UnderTheDesk {
-        let Some(local) = runtime.utd.resolve::<false, false>(
-            process.vm_group, process.mappings.generation(), pid, source, destination.len(),
-        ) else { return false; };
-        NativeEffects::<false>.read(local, 0, destination);
-        return true;
-    }
     runtime.read_window.copy_into(
         process.vm_group,
         process.mappings.generation(),
@@ -353,13 +345,6 @@ fn copy_from_owned_inner<const CACHED: bool>(
     }) else {
         return false;
     };
-    if process.mode == ExecutionMode::UnderTheDesk {
-        let Some(local) = runtime.utd.resolve::<true, CACHED>(
-            process.vm_group, process.mappings.generation(), pid, destination, source.len(),
-        ) else { return false; };
-        NativeEffects::<true>.write(local, 0, source);
-        return true;
-    }
     #[cfg(target_os = "none")]
     let grants_before = if option_env!("NANAMI_LARGE_COPYOUT_DIAG") == Some("1") {
         DIAGNOSTIC_WRITE_GRANTS.load(core::sync::atomic::Ordering::Relaxed)
@@ -418,19 +403,6 @@ fn copy_from_owned_many_inner<const CACHED: bool>(
     }) else {
         return false;
     };
-    if process.mode == ExecutionMode::UnderTheDesk {
-        let mut addresses = [0; MAX_WRITE_BUFFERS];
-        for (index, &(destination, source)) in buffers.iter().enumerate() {
-            let Some(local) = runtime.utd.resolve::<true, CACHED>(
-                process.vm_group, process.mappings.generation(), pid, destination, source.len(),
-            ) else { return false; };
-            addresses[index] = local;
-        }
-        for (local, &(_, source)) in addresses.into_iter().zip(buffers) {
-            NativeEffects::<true>.write(local, 0, source);
-        }
-        return true;
-    }
     if CACHED {
         return runtime.write_window.copy_from_many_cached(
             process.vm_group, process.mappings.generation(), pid,
@@ -448,9 +420,6 @@ fn copy_from_owned_many_inner<const CACHED: bool>(
 
 pub(super) fn has_cached_owner(runtime: &Runtime, pid: Word) -> bool {
     runtime.managed_process(pid).is_some_and(|process| {
-        if process.mode == ExecutionMode::UnderTheDesk {
-            return runtime.utd.has_owner(process.vm_group, process.mappings.generation());
-        }
         runtime.read_window.has_owner(process.vm_group)
             || runtime.write_window.has_owner(process.vm_group)
     })
@@ -485,10 +454,6 @@ impl BeforeMmap {
             !process.exited && process.personality == crate::state::OsPersonality::Linux
                 && process.vm_group == self.owner) else { return; };
         let after = process.mappings.generation();
-        if process.mode == ExecutionMode::UnderTheDesk {
-            runtime.utd.preserve_disjoint(self.owner, self.generation, after, base, bytes);
-            return;
-        }
         let read = if ENABLED { runtime.read_window.preserve_disjoint(self.owner, self.generation, after, base, bytes) } else { 0 };
         let write = if WRITE_ENABLED { runtime.write_window.preserve_disjoint(self.owner, self.generation, after, base, bytes) } else { 0 };
         #[cfg(target_os = "none")]
@@ -516,11 +481,6 @@ pub(super) fn invalidate_range(runtime: &Runtime, pid: Word, base: Word, bytes: 
     if !ENABLED && !WRITE_ENABLED { return; }
     if let Some(process) = runtime.managed_process(pid) {
         process.mappings.invalidate_views();
-        // A shared subtree follows the guest PTEs. Only the proof expires.
-        if process.mode == ExecutionMode::UnderTheDesk {
-            runtime.utd.invalidate(process.vm_group);
-            return;
-        }
         if ENABLED {
             runtime.read_window.clear_range(process.vm_group, base, bytes, &mut NativeEffects::<false>);
         }
@@ -536,11 +496,6 @@ pub(super) fn invalidate(runtime: &Runtime, pid: Word) {
     }
     if let Some(process) = runtime.managed_process(pid) {
         process.mappings.invalidate_views();
-        // A shared subtree follows the guest PTEs. Only the proof expires.
-        if process.mode == ExecutionMode::UnderTheDesk {
-            runtime.utd.invalidate(process.vm_group);
-            return;
-        }
         if ENABLED {
             runtime
                 .read_window

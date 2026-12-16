@@ -27,8 +27,6 @@ mod memory_private;
 mod memory_requests;
 mod memory_residency;
 #[cfg(target_arch = "x86_64")]
-mod supervisor_view;
-#[cfg(target_arch = "x86_64")]
 mod fault_receiver;
 mod memory_retirement;
 mod memory_snapshot;
@@ -854,10 +852,6 @@ impl Alpha {
             #[cfg(target_arch = "x86_64")]
             nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER => {
                 response_from_detail_result(self.handle_fault_receiver(request))
-            }
-            #[cfg(target_arch = "x86_64")]
-            nanami_uapi::os::OS_REQUEST_PROCESS_SUPERVISOR_VIEW => {
-                response_from_details_result(self.handle_supervisor_view(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_READ_VIEW => {
                 response_from_status_result(self.handle_process_read_view_request(request))

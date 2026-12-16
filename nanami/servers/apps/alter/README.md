@@ -22,19 +22,17 @@ guest. A later `start` uses that choice. Fork, thread creation and exec keep
 the launch mode. No guest argument, environment variable or runtime syscall
 changes it. The option is Linux-only.
 
-UtD uses two mechanisms with different address-space boundaries.
+For repeated identity queries A9N delivers faults to a **second thread in
+the exact guest address space**. After eight eligible calls by a single
+thread group leader with an exclusive VM, the next calls go to this peer.
+It handles getpid, gettid and already cached POSIX getuid, geteuid, getgid
+and getegid values. Each still incurs a fault IPC and reply. The peer uses
+register arguments and one temporary RX page with a separate capability
+root and an IPC buffer that is never mapped into guest memory.
 
-* For repeated identity queries A9N delivers faults to a **second thread in
-  the exact guest address space**. After eight eligible calls by a single
-  thread group leader with an exclusive VM, the next calls go to this peer.
-  It handles getpid, gettid and already cached POSIX getuid, geteuid, getgid
-  and getegid values. Each still incurs a fault IPC and reply. The peer uses
-  register arguments and one temporary RX page, with a separate capability
-  root and an IPC buffer that is never mapped into guest memory.
-* Other operations use the common controller. It joins the guest's low
-  512 GiB of user page tables into its own address space. A fixed offset
-  per VM avoids collisions with native mappings. The controller owns the
-  dispatcher, descriptor tables, signals, VM policy and I/O actors.
+All other operations use the common controller. It owns the dispatcher,
+descriptor tables, signal handling, VM policy and I/O actors. Both modes
+use the same checked memory access paths.
 
 The peer cannot issue filesystem or memory management operations. On the
 first other fault it calls the controller **before** emulation. Alpha stops
@@ -44,22 +42,15 @@ instruction then runs under the controller. Signal delivery uses the same
 stop path. Failed stops retain the mapping. The inactive PCB belongs to the
 process arena until reap. Syscall tracing and profiling suppress activation.
 
-**Trust boundary.** The controller can see the entire joined subtree for
-the life of the VM. A bug in the controller could access other guest data
-through this mapping. Guest page permissions still apply. Alter checks the
-Linux range and Alpha checks actual resident RAM and write permissions.
-Only the controller uses validated addresses, synchronously. Deferred or
-shared pages and ranges outside the subtree use the existing checked path.
-No supervisor capability, stack or heap is mapped into the guest.
+**Trust boundary.** The guest can see the temporary executable page.
+The receiver cannot access the controller's stack or heap. Its only two
+ports are a private fault endpoint and an identified controller callback.
+The guest retains its sealed root. If another thread shares the VM or
+the RX address is already occupied, the controller keeps the request path.
 
-Initial attachment failure fails the launch. Other VMs attach on demand.
-The supervisor has 96 concurrent slots. If a new VM cannot attach, its
-copies use the checked path. See [table retirement](../../../src/nanami_core/memory/README.md#optional-supervisor-view-on-x86-64).
-Build with `NANAMI_UTD_DIAG=1` for cumulative controller counters at
-process exit. These include checked and cached resolutions, and requests
-denied by Alpha. A separate `[alter.utd.peer]` record counts local replies
-at a normal handback. Asynchronous interruption can end a run without that
-record. Keep this setting unset for timing.
+Build with `NANAMI_UTD_DIAG=1` to count local replies at normal handback
+in the serial log under `[alter.utd.peer]`. Asynchronous interruption can
+end a run without that record. Keep this setting unset for timing.
 
 ## Tracing and graphics
 

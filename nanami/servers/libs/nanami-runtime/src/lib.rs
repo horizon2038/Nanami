@@ -1180,29 +1180,6 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     }
 }
 
-/// Attach or validate a synchronous supervisor access. Do not keep addresses
-/// across changes to the target's mappings, exec or process retirement.
-pub fn request_process_supervisor_view(pid: Word, page: Word, pages: Word, rights: Word)
-    -> Result<Word, RequestError>
-{
-    use nanami_uapi::os::{valid_supervisor_range, OS_REQUEST_PROCESS_SUPERVISOR_VIEW,
-        SUPERVISOR_VIEW_BYTES, SUPERVISOR_VIEW_FIRST, SUPERVISOR_VIEW_END};
-    if pid == 0 || !valid_supervisor_range(page, pages, rights) {
-        return Err(RequestError::InvalidArgument);
-    }
-    let (status, base, count) =
-        call_os_port(OS_REQUEST_PROCESS_SUPERVISOR_VIEW, pid, page, pages, rights, 5)?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    if count != pages || !(SUPERVISOR_VIEW_FIRST..SUPERVISOR_VIEW_END).contains(&base)
-        || base % SUPERVISOR_VIEW_BYTES != 0
-    {
-        return Err(RequestError::Protocol);
-    }
-    Ok(base)
-}
-
 fn request_process_page_view(
     code: Word,
     pid: Word,

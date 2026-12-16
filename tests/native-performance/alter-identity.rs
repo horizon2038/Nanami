@@ -197,11 +197,6 @@ use bounds::priority_bound;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/local_calls.rs"]
 mod local;
 
-impl<F: FnMut(Word) -> Word> local::UserMemory for F {
-    fn load(&mut self, address: Word) -> Word { self(address) }
-    fn store(&mut self, _: Word, _: Word) { panic!("input wrote guest memory") }
-}
-
 struct Guest {
     shared_files: bool,
 }
@@ -220,7 +215,7 @@ impl local::View for Guest {
         if self.shared_files { return None; }
         match fd {
             5 => Some(local::Descriptor::new(true, true, true)),
-            6 => Some(local::Descriptor::new(false, false, true).with_zero_reads()),
+            6 => Some(local::Descriptor::new(false, false, true)),
             7 => Some(local::Descriptor::new(false, false, false)),
             _ => None,
         }
@@ -267,7 +262,6 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         let call = local::Call::decode(nr, args);
         assert_eq!(call.and_then(|c| c.resolve(&live)), expected);
         assert_eq!(call.and_then(|c| c.resolve(&snapshot)), expected);
-        assert_eq!(snapshot.execute(nr, args, |_| panic!("register call read guest memory")), expected);
     }
 }
 
@@ -278,75 +272,4 @@ fn shared_descriptor_tables_never_contribute_local_results() {
         let call = local::Call::decode(nr, [5, 1, 64]).unwrap();
         assert_eq!(call.resolve(&snapshot), None);
     }
-}
-
-#[test]
-fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page() {
-    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
-    let page = 0x20_000;
-    let address = page + local::PAGE - 32;
-    let args = [5, address, 2];
-    let read = local::Call::decode(SYS_READV, args).unwrap();
-    assert_eq!(read.input_page(), Some(page));
-    assert!(read.admits(&state, 0));
-    assert!(!read.admits(&state, 1));
-    assert!(local::Call::decode(SYS_WRITEV, args).unwrap().admits(&state, 7));
-    let reject = |_| panic!("unexpected guest read");
-    assert_eq!(state.execute(SYS_WRITEV, args, reject), None);
-    state.authorize_input(page);
-    for (fd, pointer, count) in [
-        (7, address, 2), (5, address + 8, 2), (5, address - 1, 2),
-        (5, page - 16, 1), (5, page, 9), (5, 0, 1), (5, page, Word::MAX),
-        (5, Word::MAX - 15, 1), (5, page + local::PAGE, 1),
-    ] {
-        assert_eq!(state.execute(SYS_WRITEV, [fd, pointer, count], reject), None);
-    }
-    for len in [1, 19, 0, 70] {
-        let words = [0x101, len, 0x202, 3];
-        let sample = |p: Word| words[(p - address) / 8];
-        assert_eq!(state.execute(SYS_WRITEV, args, sample), Some(len + 3));
-        assert_eq!(state.execute(SYS_READV, args, sample), Some(0));
-        assert_eq!(state.execute(SYS_READV, [6, address, 2], reject), None);
-    }
-    for words in [[0, 1, 2, 3], [1, isize::MAX as Word, 2, 1], [1, Word::MAX, 2, 1]] {
-        assert_eq!(state.execute(SYS_WRITEV, args, |p| words[(p - address) / 8]), None);
-    }
-    let mut shared = local::Snapshot::capture(&Guest { shared_files: true });
-    shared.authorize_input(page);
-    assert_eq!(shared.execute(SYS_WRITEV, args, reject), None);
-}
-
-#[test]
-fn local_output_checks_the_current_span_before_storing_any_words() {
-    use local::STAT_WORDS;
-    struct Output<'a>(&'a mut Vec<(Word, Word)>);
-    impl local::UserMemory for Output<'_> {
-        fn load(&mut self, _: Word) -> Word { panic!("copyout read guest memory") }
-        fn store(&mut self, p: Word, value: Word) { self.0.push((p, value)); }
-    }
-
-    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
-    let mut writes = vec![];
-    let page = 0x30000;
-    let addr = page + local::PAGE - 8 * STAT_WORDS;
-    state.set_stat(5, |words| *words = core::array::from_fn(|i| 100 + i));
-    state.authorize_input(page);
-    assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), None);
-    assert_eq!(state.authorize_output(addr, 8 * STAT_WORDS), Some(page));
-    assert_eq!(state.required_page(), Some((page, true)));
-    for (nr, args) in [
-        (SYS_FSTAT, [6, addr, 0]), (SYS_FSTAT, [5, addr + 8, 0]),
-        (SYS_FSTAT, [5, addr - 1, 0]), (SYS_FSTAT, [5, page - 8, 0]),
-        (SYS_READ, [7, page, 16]), (SYS_READ, [6, page + 8, local::PAGE]),
-        (SYS_READ, [6, page, Word::MAX]), (SYS_READ, [6, Word::MAX - 7, 8]),
-        (SYS_READ, [6, page + 1, 8]), (SYS_READ, [6, page, 7]),
-    ] {
-        assert_eq!(state.execute(nr, args, Output(&mut writes)), None);
-    }
-    assert!(writes.is_empty());
-    assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), Some(0));
-    assert_eq!(writes, (0..STAT_WORDS).map(|i| (addr + i * 8, 100 + i)).collect::<Vec<_>>());
-    writes.clear();
-    assert_eq!(state.execute(SYS_READ, [6, page + 8, 16], Output(&mut writes)), Some(16));
-    assert_eq!(writes, vec![(page + 8, 0), (page + 16, 0)]);
 }

@@ -12,7 +12,6 @@ const IDENTIFIED_IPC_RIGHTS: Word = 3;
 
 #[derive(Clone, Copy)]
 struct OsRequestEvent {
-    code: Word,
     identifier: Word,
     arg0: Word,
     arg1: Word,
@@ -197,7 +196,6 @@ fn setup() -> (Alpha, OsRequestEvent) {
             frame: Box::new([0xff; PAGE_SIZE]),
         },
         OsRequestEvent {
-            code: nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER,
             identifier: 9,
             arg0: 1,
             arg1: 0x8000,
@@ -344,40 +342,6 @@ fn wrong_supervisor_bad_geometry_or_shared_vm_cannot_arm() {
 }
 
 #[test]
-fn input_needs_a_confirmed_readable_translation_before_publication() {
-    for case in 0..5 {
-        let (mut a, mut req) = setup();
-        req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
-        req.arg3 = 0x18000;
-        let vm = a.processes.vm_space_mut(1).unwrap();
-        if case != 0 { vm.record_frame(req.arg3, 17).unwrap(); }
-        vm.set_permissions(req.arg3, if case == 1 { 0 } else { 1 });
-        if case == 2 { vm.mark_mapping_deferred(req.arg3); }
-        if case == 3 { vm.mark_mapping_uncertain(req.arg3); }
-        if case == 4 {
-            assert_eq!(a.handle_fault_receiver(req), Ok(1));
-            assert!(!calls().is_empty());
-        } else {
-            assert_eq!(a.handle_fault_receiver(req), Ok(0));
-            assert!(calls().is_empty());
-            assert!(a.receivers.is_empty());
-        }
-    }
-}
-
-#[test]
-fn invalid_receiver_input_cannot_select_the_stop_operation() {
-    let (mut a, mut req) = setup();
-    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
-    for addr in [0, 1, 4097, 1 << 47, Word::MAX] {
-        assert_eq!(a.handle_fault_receiver(OsRequestEvent { arg3: addr, ..req }),
-            Err(CapabilityError::InvalidArgument));
-    }
-    assert_eq!(a.handle_fault_receiver(stop(req)), Err(CapabilityError::InvalidArgument));
-    assert!(calls().is_empty());
-}
-
-#[test]
 fn occupied_or_uncertain_page_is_skipped_without_allocating_or_touching_it() {
     let (mut a, req) = setup();
     let vm = a.processes.vm_space_mut(1).unwrap();
@@ -427,28 +391,4 @@ fn failed_stack_install_does_not_start_or_reuse_a_partial_receiver() {
     assert!(!calls().iter().any(|c| matches!(c, Call::Start(_) | Call::Configure(..))));
     assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::IllegalOperation));
     assert!(calls().is_empty());
-}
-
-#[test]
-fn receiver_output_requires_an_exclusive_writable_translation() {
-    use nanami_uapi::os::{FAULT_RECEIVER_WRITABLE, OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE};
-    for case in 0..7 {
-        let (mut a, mut req) = setup();
-        let page = 0x18000;
-        req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
-        req.arg3 = page | FAULT_RECEIVER_WRITABLE;
-        let vm = a.processes.vm_space_mut(1).unwrap();
-        if case != 0 { vm.record_frame(page, 17).unwrap(); }
-        vm.set_permissions(page, if case == 1 { 1 } else { 3 });
-        match case {
-            2 => vm.mark_mapping_deferred(page),
-            3 => vm.mark_mapping_uncertain(page),
-            4 => vm.mark_private_page_shared(page, true),
-            5 => vm.mark_private_page_cow_write(page, true),
-            _ => {}
-        }
-        let allowed = case == 6;
-        assert_eq!(a.handle_fault_receiver(req), Ok(usize::from(allowed)));
-        assert_eq!(calls().is_empty(), !allowed);
-    }
 }

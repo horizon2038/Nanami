@@ -17,8 +17,12 @@ struct Message {
 }
 
 fn message(runtime: &mut Runtime, pid: Word, address: Word) -> Result<Message, i32> {
-    let [name, name_len, iov, count, _, control_len] = read_message_words(runtime, pid, address)?;
-    let name_len = name_len as u32 as Word;
+    read_target_memory(runtime, pid, address, LINUX_MSGHDR_LEN)?;
+    let name = read_shm_u64(runtime, 0);
+    let name_len = read_shm_u32(runtime, 8) as Word;
+    let iov = read_shm_u64(runtime, 16);
+    let count = read_shm_u64(runtime, 24);
+    let control_len = read_shm_u64(runtime, 40);
     if count > LINUX_IOV_MAX {
         return Err(EMSGSIZE);
     }

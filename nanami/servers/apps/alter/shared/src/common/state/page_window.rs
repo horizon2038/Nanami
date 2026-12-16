@@ -138,19 +138,6 @@ impl Cache {
                 && lease.generation == generation && lease.page == page
         }).map(|way| self.base + (first + way) * PAGE)
     }
-    fn inspect<R>(&self, owner: Word, generation: Word, source: Word, bytes: usize,
-        sample: impl FnOnce(Word) -> R) -> Option<R> {
-        let offset = source & (PAGE - 1);
-        if owner == 0 || generation == 0 || bytes == 0
-            || bytes > PAGE - offset || source.checked_add(bytes).is_none()
-        {
-            return None;
-        }
-        let state = self.state.borrow();
-        let local = self.cached(&state, owner, generation, source - offset)?;
-        Some(sample(local + offset))
-    }
-
     fn has_owner(&self, owner: Word) -> bool {
         // Include stale and unacknowledged leases: they still need release.
         self.state.borrow().leases.iter().any(|lease| lease.occupied && lease.owner == owner)
@@ -380,22 +367,6 @@ impl Cache {
 
 pub struct ReadWindow(Cache);
 impl ReadWindow {
-    /// Run a synchronous sampler while the lease is borrowed. Do not retain
-    /// the address or dispatch other work. No acquire or release on a miss.
-    pub(crate) fn inspect<R>(&self, writes: Option<&WriteWindow>, owner: Word, generation: Word,
-        source: Word, bytes: usize, mut sample: impl FnMut(Word) -> R) -> Option<R> {
-        if let Some(writes) = writes {
-            if let Some(result) = writes.0.inspect(owner, generation, source, bytes, &mut sample) {
-                return Some(result);
-            }
-        }
-        self.0.inspect(owner, generation, source, bytes, sample)
-    }
-
-    pub fn resident(&self, owner: Word, generation: Word, page: Word) -> bool {
-        self.0.cached(&self.0.state.borrow(), owner, generation, page).is_some()
-    }
-
     pub fn clear_range(&self, owner: Word, base: Word, bytes: Word, effects: &mut impl LeaseEffects) {
         self.0.clear_range(owner, base, bytes, effects);
     }
@@ -483,10 +454,6 @@ struct WriteFragment {
     bytes: Word,
 }
 impl WriteWindow {
-    pub fn resident(&self, owner: Word, generation: Word, page: Word) -> bool {
-        self.0.cached(&self.0.state.borrow(), owner, generation, page).is_some()
-    }
-
     pub fn clear_range(&self, owner: Word, base: Word, bytes: Word, effects: &mut impl LeaseEffects) {
         self.0.clear_range(owner, base, bytes, effects);
     }
@@ -511,10 +478,18 @@ impl WriteWindow {
         destination: &mut [MaybeUninit<u8>],
         effects: &mut impl Effects,
     ) -> bool {
-        self.0.inspect(owner, generation, source, destination.len(), |address| {
-            let offset = source & (PAGE - 1);
-            effects.read(address - offset, offset, destination);
-        }).is_some()
+        let offset = source & (PAGE - 1);
+        if owner == 0 || generation == 0 || destination.is_empty()
+            || destination.len() > PAGE - offset || source.checked_add(destination.len()).is_none()
+        {
+            return false;
+        }
+        let state = self.0.state.borrow();
+        let Some(local) = self.0.cached(&state, owner, generation, source - offset) else {
+            return false;
+        };
+        effects.read(local, offset, destination);
+        true
     }
 
     /// Prepare every page before storing a byte. On failure the caller can

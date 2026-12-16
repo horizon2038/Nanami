@@ -12,14 +12,13 @@ mod local;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod native {
     use super::super::{
-        identity, metadata, private_memory, LinuxFile, LinuxFileKind, VirtualNode, STAT_SIZE, LINUX_FD_CLOEXEC, LINUX_F_GETFD,
+        identity, LinuxFile, LinuxFileKind, VirtualNode, LINUX_FD_CLOEXEC, LINUX_F_GETFD,
     };
     use super::*;
     use core::mem::size_of;
     use nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES;
 
     use crate::UTD_IMAGE as CODE;
-    const _: () = assert!(STAT_SIZE == local::STAT_WORDS * size_of::<Word>());
     const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
     const _: () =
         assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_IMAGE_BYTES);
@@ -52,16 +51,11 @@ mod native {
             } else {
                 None
             };
-            let descriptor = local::Descriptor::new(
+            Some(local::Descriptor::new(
                 file.flags & LINUX_FD_CLOEXEC != 0,
                 node.is_some_and(VirtualNode::reads_as_eof),
                 node.is_some_and(VirtualNode::discards_writes),
-            );
-            Some(if node == Some(VirtualNode::DevZero) && self.runtime.posix_shm_size >= local::PAGE {
-                descriptor.with_zero_reads()
-            } else {
-                descriptor
-            })
+            ))
         }
     }
 
@@ -110,7 +104,7 @@ mod native {
             brk: task.program_break,
             files: &task.files,
         };
-        let matches = call.admits(&current, result as Word);
+        let matches = call.resolve(&current) == Some(result as Word);
         let mut next = route;
         if !next.observe(matches) || runtime.vm_member_indices(pid).count() != 1 {
             if next != route {
@@ -125,45 +119,10 @@ mod native {
         } else {
             current.files
         };
-        let mut state = local::Snapshot::capture(&Current { files, ..current });
-        if !call.admits(&state, result as Word) {
+        let state = local::Snapshot::capture(&Current { files, ..current });
+        if call.resolve(&state) != Some(result as Word) {
             runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
             return Ok(());
-        }
-        if let Some(bytes) = call.output_bytes(result as Word) {
-            if let local::Call::Stat(fd) = call {
-                let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
-                    runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
-                    return Ok(());
-                };
-                state.set_stat(fd, |words| {
-                    // STAT_SIZE is checked above. Encode user ABI fields only.
-                    unsafe { stat.write(words.as_mut_ptr() as Word); }
-                });
-            }
-            let output = state.authorize_output(args[1], bytes);
-            if !output.is_some_and(|page| {
-                runtime.memory_access_allowed(pid, page, local::PAGE, 2)
-                    && runtime.write_window.resident(pid, task.mappings.generation(), page)
-            }) {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
-                return Ok(());
-            }
-            // Future local writes can target any aligned span of this page.
-            private_memory::invalidate_write_origin(runtime, pid);
-        } else if let Some(page) = call.input_page() {
-            // Only this task can change its VM, and every VM mutation first
-            // detaches this receiver. A private RAM alias proves the backing.
-            // Alpha checks the actual hardware mapping during installation.
-            let generation = task.mappings.generation();
-            if !runtime.memory_access_allowed(pid, page, local::PAGE, 1)
-                || !(runtime.read_window.resident(pid, generation, page)
-                    || runtime.write_window.resident(pid, generation, page))
-            {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
-                return Ok(());
-            }
-            state.authorize_input(page);
         }
         let installed = install_snapshot(runtime, pid, state)?;
         runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {
@@ -177,7 +136,6 @@ mod native {
     #[inline(never)]
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
-        let page = state.required_page();
         image[..CODE.len()].copy_from_slice(CODE);
         // Snapshot is repr(C), fully initialized and has no padding.
         unsafe {
@@ -187,7 +145,7 @@ mod native {
                 .cast::<local::Snapshot>()
                 .write_unaligned(state);
         }
-        install(runtime, pid, &image, page)
+        install(runtime, pid, &image)
     }
 }
 
@@ -201,9 +159,7 @@ const END: Word = 0x0000_7fff_ff00_0000;
 /// The sole guest thread is blocked at installation. Every VM edit, fork,
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn install(runtime: &Runtime, pid: Word,
-    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES], access: Option<(Word, bool)>,
-) -> Result<bool, ()> {
+fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
     use nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES as WINDOW;
@@ -227,13 +183,9 @@ fn install(runtime: &Runtime, pid: Word,
             ) else {
                 break;
             };
-            let installed = match access {
-                Some((page, writable)) => nanami_runtime::request_process_fault_receiver_with_page(
-                    pid, base, code, page, writable,
-                ),
-                None => nanami_runtime::request_process_fault_receiver(pid, Some((base, code))),
-            };
-            match installed.map_err(|_| ())? {
+            match nanami_runtime::request_process_fault_receiver(pid, Some((base, code)))
+                .map_err(|_| ())?
+            {
                 FaultReceiverState::Active => return Ok(true),
                 FaultReceiverState::Inactive => return Ok(false),
                 FaultReceiverState::Occupied => start = base + PAGE,

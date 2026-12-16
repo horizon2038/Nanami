@@ -243,10 +243,6 @@ impl Runtime {
         ))
     }
 }
-fn read_message_words(r: &Runtime, pid: Word, address: Word) -> Result<[Word; 6], i32> {
-    read_target_memory(r, pid, address, 56)?;
-    Ok(core::array::from_fn(|i| read_shm_u64(r, i * 8)))
-}
 fn read_target_memory(r: &Runtime, _: Word, pointer: Word, len: Word) -> Result<(), i32> {
     copyin_into(r, 0, pointer, r.posix_shm, len)
 }

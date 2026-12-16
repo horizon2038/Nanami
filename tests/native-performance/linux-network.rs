@@ -195,10 +195,6 @@ mod socket_io {
 fn ensure_network(_: &mut Runtime) -> Result<(), i32> {
     Ok(())
 }
-fn read_message_words(r: &Runtime, pid: Word, address: Word) -> Result<[Word; 6], i32> {
-    read_target_memory(r, pid, address, 56)?;
-    Ok(core::array::from_fn(|i| read_shm_u64(r, i * 8)))
-}
 fn read_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> Result<(), i32> {
     if address == 0 || address.checked_add(len).is_none() {
         return Err(EFAULT);

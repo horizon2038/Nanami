@@ -721,34 +721,6 @@ fn request_process_fork_options(
     Ok(pid)
 }
 
-/// Probe before submitting any mutation. Older Alpha versions reject this mode.
-pub fn request_process_private_protect_supported() -> Result<bool, RequestError> {
-    let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
-        0, 0, 0, OS_PRIVATE_WRITE_PROTECT, 5)?;
-    Ok(status == OS_RESPONSE_OK && magic == OS_PRIVATE_WRITE_PROTECT_MAGIC && reserved == 0)
-}
-
-/// The reaper keeps the VM quiescent and overlapping aliases revoked until
-/// completion. An error may follow a committed detach. Do not replay it.
-pub fn request_process_private_protect(
-    pid: Word, address: Word, bytes: Word, permissions: Word,
-) -> Result<(), RequestError> {
-    if pid == 0 || address == 0 || bytes == 0 || address.checked_add(bytes).is_none()
-        || permissions & !7 != 0 || permissions & 2 == 0
-    {
-        return Err(RequestError::InvalidArgument);
-    }
-    let (status, done, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
-        pid, address, bytes, OS_PRIVATE_WRITE_PROTECT | permissions, 5)?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    if done != 1 || reserved != 0 {
-        return Err(RequestError::Protocol);
-    }
-    Ok(())
-}
-
 /// Query is side-effect free. DETACH requires all tasks sharing the target VM
 /// to be inactive through the current fault or a completed synchronous stop.
 /// QUERY returns whether shared private pages exist; DETACH returns whether
@@ -1213,36 +1185,12 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
         Some(_) => return Err(RequestError::InvalidArgument),
         None => (0, 0, 0),
     };
-    fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
-}
-
-/// Validate a resident target page in the same transaction as installation.
-/// The supervisor must keep this VM exclusive until the receiver is detached.
-pub fn request_process_fault_receiver_with_page(
-    pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
-    page: Word, writable: bool,
-) -> Result<FaultReceiverState, RequestError> {
-    if pid == 0 || base == 0 || page == 0 || page % 4096 != 0 {
-        return Err(RequestError::InvalidArgument);
-    }
-    fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE,
-        pid, base, image.as_ptr() as Word,
-        page | if writable { nanami_uapi::os::FAULT_RECEIVER_WRITABLE } else { 0 })
-}
-
-fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3: Word)
-    -> Result<FaultReceiverState, RequestError>
-{
-    let (status, active, _) = call_os_port(code, pid, base, source, arg3, 5)?;
+    let (status, active, _) = call_os_port(
+        nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len, 5)?;
     match (status, active) {
-        // Older Alpha rejects an unknown request before installing a peer.
-        // Never retry the installation without the page check.
-        (nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT, 0)
-            if code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE =>
-            Ok(FaultReceiverState::Inactive),
         (OS_RESPONSE_OK, 0) => Ok(FaultReceiverState::Inactive),
-        (OS_RESPONSE_OK, 1) if base != 0 => Ok(FaultReceiverState::Active),
-        (OS_RESPONSE_OK, nanami_uapi::os::FAULT_RECEIVER_OCCUPIED) if base != 0 =>
+        (OS_RESPONSE_OK, 1) if receiver.is_some() => Ok(FaultReceiverState::Active),
+        (OS_RESPONSE_OK, nanami_uapi::os::FAULT_RECEIVER_OCCUPIED) if receiver.is_some() =>
             Ok(FaultReceiverState::Occupied),
         (OS_RESPONSE_OK, _) => Err(RequestError::Protocol),
         _ => Err(RequestError::Status(status)),

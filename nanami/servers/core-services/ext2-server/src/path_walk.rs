@@ -87,6 +87,7 @@ pub enum Error {
     NoSpace,
     ReadOnly,
     Unsupported,
+    Access,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -102,6 +103,9 @@ pub struct Node {
 }
 
 pub trait Filesystem {
+    /// Check traversal, including dot and dot-dot, after following links.
+    /// Reconstructing the ancestry of a dirfd is not an application lookup.
+    fn search(&mut self, _directory: u32) -> Result<(), Error> { Ok(()) }
     fn lookup(&mut self, directory: u32, name: &[u8]) -> Result<Node, Error>;
     fn read_link(&mut self, inode: u32) -> Result<Vec<u8>, Error>;
     /// Resolve a directory's actual parent/name, including after rename.
@@ -201,9 +205,8 @@ pub fn resolve_with_leaf_name(
         if cursor == remaining.len() {
             break;
         }
-        if node.is_none_or(|node| node.kind != Kind::Directory) {
-            return Err(Error::NotDirectory);
-        }
+        let directory = node.filter(|n| n.kind == Kind::Directory).ok_or(Error::NotDirectory)?;
+        fs.search(directory.inode)?;
         let start = cursor;
         while cursor < remaining.len() && remaining[cursor] != b'/' {
             cursor += 1;

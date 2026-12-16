@@ -274,6 +274,42 @@ pub struct PathRequest {
     pub flags: Word,
 }
 
+/// The caller can restrict a rooted request to these filesystem IDs.
+/// The extension immediately follows PathRequest in the same input window.
+/// Legacy requests retain the original size and their existing authority.
+pub const VFS_PATH_WITH_CREDENTIALS: Word = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathCredentials {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl PathCredentials {
+    pub fn offset(descriptor: Word, bytes: Word) -> Option<Word> {
+        let offset = descriptor.checked_add(core::mem::size_of::<PathRequest>())?;
+        (offset.checked_add(core::mem::size_of::<Self>())? <= bytes).then_some(offset)
+    }
+
+    pub fn allows(self, mode: u16, owner: u32, group: u32, requested: u16) -> bool {
+        allows_access(mode.into(), requested.into(), self.uid as Word, owner as Word, self.gid == group)
+    }
+}
+
+/// A query is not an open grant. The owner class takes precedence over
+/// group and other bits, even when the latter would permit the operation.
+pub fn allows_access(
+    bits: Word, requested: Word, uid: Word, owner: Word, in_group: bool,
+) -> bool {
+    if uid == 0 {
+        // A regular file still needs at least one execute bit.
+        return requested & 1 == 0 || bits & 0o170000 != 0o100000 || bits & 0o111 != 0;
+    }
+    let shift = if uid == owner { 6 } else if in_group { 3 } else { 0 };
+    ((bits >> shift) & requested) == requested
+}
+
 pub const VFS_PATH_ERROR_INVALID: Word = 1;
 pub const VFS_PATH_ERROR_MISSING: Word = 2;
 pub const VFS_PATH_ERROR_NOT_DIRECTORY: Word = 3;
@@ -284,6 +320,7 @@ pub const VFS_PATH_ERROR_IO: Word = 7;
 pub const VFS_PATH_ERROR_NO_SPACE: Word = 8;
 pub const VFS_PATH_ERROR_READ_ONLY: Word = 9;
 pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
+pub const VFS_PATH_ERROR_ACCESS: Word = 11;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

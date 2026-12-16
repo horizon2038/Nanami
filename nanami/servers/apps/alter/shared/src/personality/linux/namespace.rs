@@ -31,6 +31,7 @@ pub(super) fn path_error(error: PathError) -> i32 {
             VFS_PATH_ERROR_NO_SPACE => ENOSPC,
             VFS_PATH_ERROR_READ_ONLY => EROFS,
             VFS_PATH_ERROR_UNSUPPORTED => EOPNOTSUPP,
+            VFS_PATH_ERROR_ACCESS => EACCES,
             _ => EINVAL,
         },
     }

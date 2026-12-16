@@ -56,6 +56,17 @@ contain up to 4096 bytes. Traversal from disk symlinks into personality-owned
 virtual mounts is not yet supported. `O_APPEND` is applied on each POSIX write (also on `pwrite64`, matching
 Linux), and `F_GETFL`/`F_SETFL` share append/nonblocking state across duplicates.
 
+Rooted VFS lookups and read-only opens accept an optional filesystem UID and
+primary GID after the path descriptor. The POSIX proxy supplies the session's
+own effective IDs for a non-root session. A root supervisor can restrict a
+request to another identity. The ext2 walker checks search permission on
+each directory visited through the supplied path and any symlink expansions.
+It bypasses cached canonical paths for non-root callers. Read permission is
+checked on the final inode before allocating the handle or issuing a grant.
+Restricted requests for mutations or handle-name reconstruction fail with
+`EACCES`. This does not enable guest UID transitions. The current Linux session
+still runs as root, and supplemental groups and ACLs are not represented here.
+
 The guest root merges its real VFS directory with virtual mountpoints, suppressing
 duplicate mount names. Directory reads preserve entries that do not fit the
 caller's buffer; root directory cookies and positions are shared across

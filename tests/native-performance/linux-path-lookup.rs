@@ -39,6 +39,7 @@ const ENOTDIR: i32 = 20;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
+const EACCES: i32 = 13;
 const ELOOP: i32 = 40;
 const ENAMETOOLONG: i32 = 36;
 const EEXIST: i32 = 17;

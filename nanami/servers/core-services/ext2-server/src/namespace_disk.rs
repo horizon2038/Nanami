@@ -1,6 +1,26 @@
 //! The synchronous, read-only filesystem adapter used by namespace resolution.
 use super::*;
 
+/// A cached canonical name omits the intermediate directories and link
+/// expansions needed for search permission checks. Only the root path may
+/// use that cache. Both paths still share the dentry and inode caches.
+pub(super) fn resolve_for(
+    runtime: &mut Ext2Runtime, root: u32, start: u32, path: &[u8],
+    follow: bool, allow_missing: bool, retain_leaf: bool, cacheable: bool,
+    credentials: nanami_client::vfs::PathCredentials,
+) -> Result<(path_walk::Resolved, Option<Ext2Inode>), Error> {
+    if credentials.uid == 0 {
+        return resolve(runtime, root, start, path, follow, allow_missing, retain_leaf, cacheable);
+    }
+    let mut disk = Disk::new(runtime, Node { inode: root, kind: Kind::Directory });
+    disk.credentials = credentials;
+    let resolved = path_walk::resolve_with_leaf_name(
+        &mut disk, root, start, path, follow, allow_missing, retain_leaf,
+    )?;
+    let inode = resolved.node.and_then(|node| disk.last_inode(node.inode));
+    Ok((resolved, inode))
+}
+
 pub(super) fn resolve(
     runtime: &mut Ext2Runtime, root: u32, start: u32, path: &[u8],
     follow: bool, allow_missing: bool, retain_leaf: bool, cacheable: bool,
@@ -115,6 +135,7 @@ pub(super) fn resolve(
 
 pub(super) struct Disk<'a> {
     runtime: &'a mut Ext2Runtime,
+    credentials: nanami_client::vfs::PathCredentials,
     // An owned value from the current walk, valid until it returns to dispatch.
     previous: Option<(Node, Option<Ext2Inode>)>,
     prefix_context: Option<(u32, bool)>,
@@ -157,7 +178,7 @@ pub(super) fn kind(inode: Ext2Inode) -> Kind {
 impl<'a> Disk<'a> {
     /// Seed only from an inode already validated in this synchronous request.
     pub(super) fn new(runtime: &'a mut Ext2Runtime, known: Node) -> Self {
-        Self { runtime, previous: Some((known, None)), prefix_context: None, prefix: None, prefix_reuse: None }
+        Self { runtime, credentials: Default::default(), previous: Some((known, None)), prefix_context: None, prefix: None, prefix_reuse: None }
     }
 
     fn retain_error_prefixes(&mut self, root: u32, follow: bool) {
@@ -182,6 +203,19 @@ impl<'a> Disk<'a> {
 }
 
 impl Filesystem for Disk<'_> {
+    fn search(&mut self, directory: u32) -> Result<(), Error> {
+        if self.credentials.uid == 0 { return Ok(()); }
+        let inode = match self.last_inode(directory) {
+            Some(inode) => inode,
+            None => Self::directory_inode(self.runtime, directory)?,
+        };
+        if !self.credentials.allows(inode.mode, inode.uid, inode.gid, 1) {
+            return Err(Error::Access);
+        }
+        self.previous = Some((Node { inode: directory, kind: Kind::Directory }, Some(inode)));
+        Ok(())
+    }
+
     fn directory_resolved(&mut self, parent: u32, directory: Node, path: &[u8]) {
         if self.prefix_context.is_none() || directory.kind != Kind::Directory
             || path.len() > super::resolved_path::INPUT_BYTES

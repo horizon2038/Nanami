@@ -438,3 +438,26 @@ fn descriptor_and_open_file_growth_preserves_aliases_and_reuses_freed_slots() {
     fd::release_session_fds(runtime, 0);
     assert!(runtime.open_files.iter().all(|file| !file.active));
 }
+
+#[test]
+fn rooted_open_never_delegates_more_than_the_session_can_use() {
+    for uid in [0, 70_004] {
+        let mut f = Fixture::new();
+        f.runtime.sessions[0].euid = uid;
+        f.runtime.sessions[0].egid = 70_005;
+        let mut req = f.request();
+        req.flags |= VFS_PATH_WITH_CREDENTIALS;
+        f.set_request(req);
+        let requested = PathCredentials { uid: 70_002, gid: 70_003 };
+        let offset = PathCredentials::offset(0, f.client.len()).unwrap();
+        unsafe { (f.client.as_mut_ptr().add(offset) as *mut PathCredentials).write_unaligned(requested); }
+        assert_eq!(f.handle(16).0, OS_RESPONSE_OK);
+        BACKEND.with(|b| {
+            let state = b.borrow();
+            assert_ne!(state.requests[0].flags & VFS_PATH_WITH_CREDENTIALS, 0);
+            let ids = unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() };
+            let expected = if uid == 0 { requested } else { PathCredentials { uid: 70_004, gid: 70_005 } };
+            assert_eq!(ids, expected);
+        });
+    }
+}

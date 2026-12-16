@@ -166,6 +166,10 @@ impl Snapshot {
         self.input_page = page;
     }
 
+    pub fn required_input(&self) -> Option<Word> {
+        (self.input_page != 0).then_some(self.input_page)
+    }
+
     /// Only decoded, register-bounded vectors on the admitted page reach the
     /// reader. Neither the payload nor any pointer from a vector is followed.
     #[inline]

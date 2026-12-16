@@ -19,7 +19,9 @@ instruction. No completed I/O can be restarted this way.
 
 For short vectors the controller may also identify a single readable guest
 page. Admission requires a current, acknowledged private RAM view for this
-VM and mapping generation. The receiver reads aligned words at the original
+VM and mapping generation. Alpha verifies a present readable translation in
+the installation request. A deferred or uncertain mapping leaves routing
+with the controller. The receiver reads aligned words at the original
 guest VA only while the sole VM user is stopped. It samples fresh iovec
 lengths on every fault and never follows a payload pointer. A mapping change
 requires handback first. No controller alias, heap address or capability

@@ -12,6 +12,7 @@ const IDENTIFIED_IPC_RIGHTS: Word = 3;
 
 #[derive(Clone, Copy)]
 struct OsRequestEvent {
+    code: Word,
     identifier: Word,
     arg0: Word,
     arg1: Word,
@@ -196,6 +197,7 @@ fn setup() -> (Alpha, OsRequestEvent) {
             frame: Box::new([0xff; PAGE_SIZE]),
         },
         OsRequestEvent {
+            code: nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER,
             identifier: 9,
             arg0: 1,
             arg1: 0x8000,
@@ -338,6 +340,40 @@ fn wrong_supervisor_bad_geometry_or_shared_vm_cannot_arm() {
     install(&mut a.processes, 2, 202);
     a.processes.share_address_space(2, 1).unwrap();
     assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn input_needs_a_confirmed_readable_translation_before_publication() {
+    for case in 0..5 {
+        let (mut a, mut req) = setup();
+        req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_INPUT;
+        req.arg3 = 0x18000;
+        let vm = a.processes.vm_space_mut(1).unwrap();
+        if case != 0 { vm.record_frame(req.arg3, 17).unwrap(); }
+        vm.set_permissions(req.arg3, if case == 1 { 0 } else { 1 });
+        if case == 2 { vm.mark_mapping_deferred(req.arg3); }
+        if case == 3 { vm.mark_mapping_uncertain(req.arg3); }
+        if case == 4 {
+            assert_eq!(a.handle_fault_receiver(req), Ok(1));
+            assert!(!calls().is_empty());
+        } else {
+            assert_eq!(a.handle_fault_receiver(req), Ok(0));
+            assert!(calls().is_empty());
+            assert!(a.receivers.is_empty());
+        }
+    }
+}
+
+#[test]
+fn invalid_receiver_input_cannot_select_the_stop_operation() {
+    let (mut a, mut req) = setup();
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_INPUT;
+    for addr in [0, 1, 4097, 1 << 47, Word::MAX] {
+        assert_eq!(a.handle_fault_receiver(OsRequestEvent { arg3: addr, ..req }),
+            Err(CapabilityError::InvalidArgument));
+    }
+    assert_eq!(a.handle_fault_receiver(stop(req)), Err(CapabilityError::InvalidArgument));
     assert!(calls().is_empty());
 }
 

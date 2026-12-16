@@ -126,9 +126,8 @@ mod native {
         }
         if let Some(page) = call.input_page() {
             // Only this task can change its VM, and every VM mutation first
-            // detaches this receiver. Alpha granted an alias only for a live
-            // private RAM frame. Eviction releases the supervisor alias, not
-            // the original guest mapping. Never fault in a page for admission.
+            // detaches this receiver. A private RAM alias proves the backing.
+            // Alpha checks the actual hardware mapping during installation.
             let generation = task.mappings.generation();
             if !runtime.memory_access_allowed(pid, page, local::PAGE, 1)
                 || !(runtime.read_window.resident(pid, generation, page)
@@ -151,6 +150,7 @@ mod native {
     #[inline(never)]
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
+        let input = state.required_input();
         image[..CODE.len()].copy_from_slice(CODE);
         // Snapshot is repr(C), fully initialized and has no padding.
         unsafe {
@@ -160,7 +160,7 @@ mod native {
                 .cast::<local::Snapshot>()
                 .write_unaligned(state);
         }
-        install(runtime, pid, &image)
+        install(runtime, pid, &image, input)
     }
 }
 
@@ -174,7 +174,9 @@ const END: Word = 0x0000_7fff_ff00_0000;
 /// The sole guest thread is blocked at installation. Every VM edit, fork,
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
+fn install(runtime: &Runtime, pid: Word,
+    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES], input: Option<Word>,
+) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
     use nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES as WINDOW;
@@ -198,9 +200,11 @@ fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
             ) else {
                 break;
             };
-            match nanami_runtime::request_process_fault_receiver(pid, Some((base, code)))
-                .map_err(|_| ())?
-            {
+            let installed = match input {
+                Some(page) => nanami_runtime::request_process_fault_receiver_with_input(pid, base, code, page),
+                None => nanami_runtime::request_process_fault_receiver(pid, Some((base, code))),
+            };
+            match installed.map_err(|_| ())? {
                 FaultReceiverState::Active => return Ok(true),
                 FaultReceiverState::Inactive => return Ok(false),
                 FaultReceiverState::Occupied => start = base + PAGE,

@@ -105,7 +105,9 @@ impl Alpha {
                     && p.pid != p.reaper_pid
             })
             .ok_or(CapabilityError::PermissionDenied)?;
-        let (base, source, len) = (request.arg1, request.arg2, request.arg3);
+        let input = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_INPUT;
+        let (base, source) = (request.arg1, request.arg2);
+        let len = if input { PAGE_SIZE } else { request.arg3 };
         if (base, source, len) == (0, 0, 0) {
             arch::process_control_block::suspend(task.pcb)?;
             self.stop_receiver(&task)?;
@@ -129,6 +131,22 @@ impl Alpha {
             .processes
             .vm_space(pid)
             .ok_or(CapabilityError::InvalidArgument)?;
+        if input {
+            let page = request.arg3;
+            if page == 0 || page >= 1usize << 47 || page % PAGE_SIZE != 0 {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            // A retained frame can still have no PTE. The receiver cannot
+            // service a nested demand fault. Check the current translation
+            // before acquiring slots, publishing code or changing routing.
+            if vm.mapping_is_uncertain(page)
+                || vm.hardware_permissions(page) & 1 == 0
+                || vm.find_frame(page).is_none()
+                || vm.has_device_pages(page, page + PAGE_SIZE)
+            {
+                return Ok(0);
+            }
+        }
         let end = base + WINDOW;
         if (base..end).step_by(PAGE_SIZE).any(|va|
             vm.find_frame(va).is_some() || vm.mapping_is_uncertain(va))

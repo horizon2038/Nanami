@@ -429,12 +429,21 @@ impl ProcessManager {
         }
     }
 
-    /// The first successfully published VM peer consumes the CPU reserved
-    /// at fork. Keep the leader and any existing fault receiver on their CPU.
-    /// A policy override or fallback applies only to that newly created PCB.
-    pub fn finish_fork_placement(&mut self, pid: usize) {
+    /// A new VM peer ends temporary placement. Only the PCB affinity changes.
+    /// A9N rejects a ready or running target. Keep the original assignment on
+    /// failure and never cancel an outstanding fault or resume a parked task.
+    pub fn finish_fork_placement(
+        &mut self,
+        pid: usize,
+        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
+    ) {
         let Some(entry) = self.entry_mut_by_pid(pid) else { return };
-        if entry.capabilities_sealed && !entry.exited && !entry.resource_quarantined {
+        if entry.exited || entry.resource_quarantined || !entry.capabilities_sealed {
+            return;
+        }
+        let Some(home) = entry.fork_home else { return };
+        if configure(entry.pcb, home as Word).is_ok() {
+            entry.affinity = home as Word;
             entry.fork_home = None;
         }
     }

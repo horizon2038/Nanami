@@ -176,7 +176,7 @@ impl Alpha {
             .then(|| self.processes.allocate_affinity());
         let affinity = self.configure_process_affinity(
             pcb, fork_home.map(|_| caller.affinity), priority,
-            if shared_vm { source.pending_fork_home() } else { None },
+            if shared_vm { source.pending_fork_home().map(|_| source.affinity) } else { None },
         )?;
         *stage = "process-record";
         let memory = self
@@ -241,7 +241,9 @@ impl Alpha {
             self.processes.remember_fork_home(pid, home);
         }
         if shared_vm {
-            self.processes.finish_fork_placement(source.pid);
+            self.processes.finish_fork_placement(
+                source.pid, super::process_requests::configure_pcb_affinity,
+            );
         }
         // Success traces are opt-in: each formatted character is a native
         // debug call and synchronous UART output. Keep failures unconditional

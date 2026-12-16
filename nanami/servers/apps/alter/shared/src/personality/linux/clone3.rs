@@ -34,7 +34,7 @@ pub(super) fn finish(
 }
 
 fn arguments(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     pid: Word,
     mut context: LinuxSyscallContext,
 ) -> Result<LinuxSyscallContext, i32> {
@@ -45,20 +45,23 @@ fn arguments(
     if size > LINUX_PAGE_SIZE {
         return Err(E2BIG); // Linux bounds extensible structures to one page.
     }
-    read_target_memory(runtime, pid, context.args[0], size)?;
-    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, size) };
-    if bytes
-        .get(88..)
-        .is_some_and(|tail| tail.iter().any(|byte| *byte != 0))
-    {
-        return Err(E2BIG);
-    }
-    let word = |offset: usize| -> Word {
-        let mut value = [0; 8];
-        if let Some(source) = bytes.get(offset..size.min(offset + 8)) {
-            value[..source.len()].copy_from_slice(source);
+    // Known versions fit in one local record. Future extensions must be
+    // checked in the same snapshot as the prefix, including partial fields.
+    const KNOWN: usize = 88;
+    let record;
+    let bytes = if size <= KNOWN {
+        record = read_guest_prefix::<KNOWN>(runtime, pid, context.args[0], size)?;
+        &record[..]
+    } else {
+        read_target_memory(runtime, pid, context.args[0], size)?;
+        let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, size) };
+        if input[KNOWN..].iter().any(|byte| *byte != 0) {
+            return Err(E2BIG);
         }
-        u64::from_le_bytes(value) as Word
+        &input[..KNOWN]
+    };
+    let word = |offset: usize| -> Word {
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as Word
     };
     let flags = word(0);
     let signal = word(32);

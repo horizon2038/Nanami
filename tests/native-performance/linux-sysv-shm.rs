@@ -461,3 +461,11 @@ fn stat_reports_actual_size_attachments_and_removed_state_without_overwrite() {
     assert_eq!(out[0] as u32, 0);
     assert_eq!((out[2] >> 32) as u32 & 0o1000, 0o1000);
 }
+
+fn write_target_memory(runtime: &Runtime, pid: Word, address: Word, bytes: Word) -> Result<(), i32> {
+    copyout_from(runtime, pid, address, runtime.posix_shm, bytes)
+}
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

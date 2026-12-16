@@ -413,3 +413,11 @@ fn multithreaded_vfork_shares_the_vm_and_parks_only_the_original_caller() {
     assert_eq!(resumed.args, original.args);
     assert_eq!(resumed.program_counter, original.program_counter);
 }
+
+fn write_target_memory(runtime: &Runtime, pid: Word, address: Word, bytes: Word) -> Result<(), i32> {
+    copyout_from(runtime, pid, address, runtime.posix_shm, bytes)
+}
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

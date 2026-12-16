@@ -256,11 +256,11 @@ pub(super) fn control(
         }
         1 => {
             // IPC_SET: root-only credentials, but permission bits persist.
-            read_target_memory(runtime, pid, output, 48)?;
-            if read_shm_u32(runtime, 4) != 0 || read_shm_u32(runtime, 8) != 0 {
+            let permissions = read_guest_bytes::<48>(runtime, pid, output)?;
+            if permissions[4..12] != [0; 8] {
                 return Err(EOPNOTSUPP);
             }
-            let mode = read_shm_u32(runtime, 20) as u16 & 0o777;
+            let mode = u16::from_le_bytes([permissions[20], permissions[21]]) & 0o777;
             let time = now(runtime);
             let info = metadata(runtime, id)?;
             info.mode = mode;

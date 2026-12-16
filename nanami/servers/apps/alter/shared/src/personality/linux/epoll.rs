@@ -85,8 +85,8 @@ pub(super) fn control(
         if event == 0 {
             return Err(EFAULT);
         }
-        read_target_memory(runtime, pid, event, EVENT_BYTES).map_err(|_| EFAULT)?;
-        let events = unsafe { (runtime.posix_shm as *const u32).read_unaligned() };
+        let record = read_guest_bytes::<EVENT_BYTES>(runtime, pid, event).map_err(|_| EFAULT)?;
+        let events = u32::from_ne_bytes(record[..4].try_into().unwrap());
         // Other providers remain level-triggered until they publish real
         // edge events. Exclusive wakeups are not implemented.
         if events & (1 << 28) != 0
@@ -94,7 +94,7 @@ pub(super) fn control(
             return Err(EOPNOTSUPP);
         }
         let offset = EVENT_BYTES - 8;
-        let data = unsafe { ((runtime.posix_shm + offset) as *const u64).read_unaligned() };
+        let data = u64::from_ne_bytes(record[offset..].try_into().unwrap());
         (events, data)
     };
     let terminal = runtime.terminal_id(pid).unwrap_or(0);

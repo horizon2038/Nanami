@@ -500,3 +500,7 @@ fn append_and_bad_offset_fail_before_any_output() {
     );
     BACKEND.with(|b| assert!(b.borrow().sent.is_empty()));
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

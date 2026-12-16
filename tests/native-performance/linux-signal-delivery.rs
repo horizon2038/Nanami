@@ -1014,3 +1014,7 @@ fn consumed_signal_wait_restores_arguments_without_entering_a_handler() {
     });
     assert!(!runtime.managed[0].signal_waiting);
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

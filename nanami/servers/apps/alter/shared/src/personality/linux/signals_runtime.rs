@@ -295,11 +295,7 @@ fn sleep_remainder(
         deadline.saturating_sub(runtime.monotonic_ticks),
         runtime.monotonic_tick_hz,
     );
-    unsafe {
-        write_u64(runtime.posix_shm, seconds);
-        write_u64(runtime.posix_shm + 8, nanos);
-    }
-    write_target_memory(runtime, pid, pointer, 16)
+    write_guest_words(runtime, pid, pointer, [seconds, nanos])
 }
 
 pub fn deliver(

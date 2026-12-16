@@ -98,8 +98,7 @@ fn transfer(
         runtime.seek_posix(input.posix_fd, 0, posix::POSIX_SEEK_CUR)
             .map_err(map_request_error)?
     } else {
-        read_target_memory(runtime, pid, offset_ptr, 8).map_err(|_| EFAULT)?;
-        unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const u64) as Word }
+        read_guest_words::<1>(runtime, pid, offset_ptr).map_err(|_| EFAULT)?[0]
     };
     if offset > isize::MAX as Word {
         return Err(EINVAL);
@@ -174,10 +173,7 @@ fn transfer(
         )
         .map_err(map_request_error)?;
     } else {
-        unsafe {
-            write_u64(runtime.posix_shm, offset + written);
-        }
-        write_target_memory(runtime, pid, offset_ptr, 8).map_err(|_| EFAULT)?;
+        write_guest_words(runtime, pid, offset_ptr, [offset + written]).map_err(|_| EFAULT)?;
     }
     Ok(written)
 }

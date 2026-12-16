@@ -215,6 +215,12 @@ pub const OS_REQUEST_PROCESS_MEMORY_RESIDENCY: Word = 0x103b;
 /// VM peers quiescent until final permissions or rollback are acknowledged.
 /// All-zero args query support without mapping: (magic, version).
 pub const OS_REQUEST_MAPPING_SHARE_PAGES: Word = 0x103c;
+/// Same one-page ownership and prefix acknowledgement as SHARE_PAGES.
+/// In an aligned, nonzero target VA, bits 0..2 encode the final access
+/// rights (R, RW, RX or RWX). Reject all other low bits. Query with four
+/// zeros before first use. Never retry an uncertain submission.
+pub const OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED: Word = 0x1042;
+pub const OS_MAPPING_SHARE_PAGES_PROTECTED_MAGIC: Word = 0x5348_5052;
 /// A native caller's existing device page -> readonly device alias. Arguments:
 /// (target PID, source page VA in caller, requested target VA, zero flags).
 /// Target0 means caller; target VA0 requests ordinary shared-VA placement.

@@ -15,12 +15,31 @@ impl Alpha {
     pub(super) fn handle_mapping_share_pages_request(
         &mut self, request: OsRequestEvent,
     ) -> Result<(Word, Word), CapabilityError> {
+        self.share_pages(request, false)
+    }
+
+    pub(super) fn handle_protected_share_pages_request(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<(Word, Word), CapabilityError> {
+        self.share_pages(request, true)
+    }
+
+    fn share_pages(&mut self, mut request: OsRequestEvent, protected: bool)
+        -> Result<(Word, Word), CapabilityError>
+    {
         use nanami_uapi::os::{OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_MAX,
-            OS_MAPPING_SHARE_PAGES_VERSION};
+            OS_MAPPING_SHARE_PAGES_PROTECTED_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION};
         if request.identifier == 0 { return Err(CapabilityError::PermissionDenied); }
-        if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0 {
-            return Ok((OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION));
+        if (request.arg0, request.arg1, request.arg2, request.arg3) == (0, 0, 0, 0) {
+            let magic = if protected { OS_MAPPING_SHARE_PAGES_PROTECTED_MAGIC } else { OS_MAPPING_SHARE_PAGES_MAGIC };
+            return Ok((magic, OS_MAPPING_SHARE_PAGES_VERSION));
         }
+        let rights = if protected {
+            let rights = request.arg3 & (PAGE_SIZE - 1);
+            if !matches!(rights, 1 | 3 | 5 | 7) { return Err(CapabilityError::InvalidArgument); }
+            request.arg3 -= rights;
+            rights
+        } else { 7 };
         if request.arg0 == 0 || request.arg0 == request.identifier || request.arg1 == 0
             || request.arg2 == 0 || request.arg2 > OS_MAPPING_SHARE_PAGES_MAX
             || request.arg3 == 0 || request.arg3 & (PAGE_SIZE - 1) != 0
@@ -45,7 +64,7 @@ impl Alpha {
         for (index, &source) in sources.iter().enumerate() {
             let single = OsRequestEvent { arg1: source, arg2: PAGE_SIZE,
                 arg3: request.arg3 + index * PAGE_SIZE, ..request };
-            if let Err(error) = self.handle_mapping_share_request(single) {
+            if let Err(error) = self.share_mapping(single, rights) {
                 return Ok((index, response_from_status_result(Err(error)).0));
             }
         }
@@ -274,6 +293,14 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<(usize, usize), CapabilityError> {
+        self.share_mapping(request, 7)
+    }
+
+    fn share_mapping(&mut self, request: OsRequestEvent, rights: Word)
+        -> Result<(Word, Word), CapabilityError>
+    {
+        let attributes = nun::capability_call::address_space::Attribute::from_bits(rights)
+            .ok_or(CapabilityError::InvalidArgument)?;
         let pid = request.identifier;
         let peer_pid = request.arg0;
         let source_va = request.arg1;
@@ -415,17 +442,21 @@ impl Alpha {
                 // Bulk sharing has the same known span as fresh shared RAM.
                 // Prepare optional index storage without publishing a Frame.
                 if page == 0 || (va >> 12) & 63 == 0 { vm.prepare_frame_word(va, pages - page); }
-                if let Err(error) = self.memory.map_frame_strict(
+                if let Err(error) = self.memory.map_frame_strict_with_attribute(
                     peer.entry.address_space,
                     self.memory
                         .physical_frame_descriptor_from_index(allocation.base_page + page)
                         .ok_or(CapabilityError::InvalidArgument)?,
                     va,
+                    attributes,
                     vm,
                 ) {
                     vm.mark_mapping_uncertain(va);
                     return Err(error);
                 }
+                // Match the hardware leaf before acknowledging this entry.
+                // The legacy constructor uses the existing default (all).
+                if rights != 7 { vm.set_permissions(va, rights); }
             }
             Ok(())
         })();

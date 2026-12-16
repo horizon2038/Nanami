@@ -739,6 +739,9 @@ impl Alpha {
             nanami_uapi::os::OS_REQUEST_MAPPING_SHARE => {
                 response_from_details_result(self.handle_mapping_share_request(request))
             }
+            nanami_uapi::os::OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED => {
+                response_from_details_result(self.handle_protected_share_pages_request(request))
+            }
             nanami_uapi::os::OS_REQUEST_MAPPING_SHARE_PAGES => {
                 response_from_details_result(self.handle_mapping_share_pages_request(request))
             }

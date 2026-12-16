@@ -53,7 +53,10 @@ pub enum Call {
     DescriptorFlags(Word),
     ReadEof(Word),
     Discard(Word, Word),
-    Vector { fd: Word, address: Word, count: Word, write: bool },
+    // Keep the decoded call as small as the scalar discard case. The
+    // original argument registers already hold the address and count.
+    ReadVector { fd: Word, page: Word },
+    DiscardVector { fd: Word, page: Word },
 }
 
 impl Call {
@@ -74,7 +77,12 @@ impl Call {
                     && b % core::mem::size_of::<Word>() == 0
                     && b % PAGE + c * IOV_BYTES <= PAGE && b.checked_add(c * IOV_BYTES).is_some() =>
             {
-                Some(Self::Vector { fd: a, address: b, count: c, write: number == SYS_WRITEV })
+                let page = b & !(PAGE - 1);
+                Some(if number == SYS_READV {
+                    Self::ReadVector { fd: a, page }
+                } else {
+                    Self::DiscardVector { fd: a, page }
+                })
             }
             SYS_READ | SYS_WRITE
                 if a < FD_COUNT && (b != 0 || c == 0) && c <= isize::MAX as Word =>
@@ -92,7 +100,7 @@ impl Call {
     #[inline]
     pub fn resolve(self, view: &impl View) -> Option<Word> {
         match self {
-            Self::Vector { .. } => None,
+            Self::ReadVector { .. } | Self::DiscardVector { .. } => None,
             Self::TaskId => Some(view.pid()),
             Self::Credential(nr) => view.credential(nr),
             Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
@@ -111,16 +119,17 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
-            Self::Vector { fd, write, .. } => {
-                (write || result == 0) && view.descriptor(fd).is_some_and(|d| d.handles_vector(write))
-            }
+            Self::ReadVector { fd, .. } =>
+                result == 0 && view.descriptor(fd).is_some_and(|d| d.handles_vector(false)),
+            Self::DiscardVector { fd, .. } =>
+                view.descriptor(fd).is_some_and(|d| d.handles_vector(true)),
             _ => self.resolve(view) == Some(result),
         }
     }
 
     pub fn input_page(self) -> Option<Word> {
         match self {
-            Self::Vector { address, .. } => Some(address & !(PAGE - 1)),
+            Self::ReadVector { page, .. } | Self::DiscardVector { page, .. } => Some(page),
             _ => None,
         }
     }
@@ -159,14 +168,24 @@ impl Snapshot {
 
     /// Only decoded, register-bounded vectors on the admitted page reach the
     /// reader. Neither the payload nor any pointer from a vector is followed.
-    pub fn execute(&self, number: Word, args: [Word; 3], mut load: impl FnMut(Word) -> Word) -> Option<Word> {
+    #[inline]
+    pub fn execute(&self, number: Word, args: [Word; 3], load: impl FnMut(Word) -> Word) -> Option<Word> {
         let call = Call::decode(number, args)?;
-        let Call::Vector { fd, address, count, write } = call else {
-            return call.resolve(self);
+        let (fd, page, write) = match call {
+            Call::ReadVector { fd, page } => (fd, page, false),
+            Call::DiscardVector { fd, page } => (fd, page, true),
+            _ => return call.resolve(self),
         };
-        if call.input_page() != Some(self.input_page) || !self.descriptor(fd)?.handles_vector(write) {
+        if page != self.input_page || !self.descriptor(fd)?.handles_vector(write) {
             return None;
         }
+        let total = Self::vector_length(args[1], args[2], load)?;
+        Some(if write { total } else { 0 })
+    }
+
+    // Keep the guest loads and loop temporaries out of register-only calls.
+    #[inline(never)]
+    fn vector_length(address: Word, count: Word, mut load: impl FnMut(Word) -> Word) -> Option<Word> {
         let mut total: Word = 0;
         for i in 0..count {
             let base = address + i * IOV_BYTES;
@@ -175,8 +194,7 @@ impl Snapshot {
             if pointer == 0 && length != 0 { return None; }
             total = total.checked_add(length)?;
         }
-        if total > isize::MAX as Word { return None; }
-        Some(if write { total } else { 0 })
+        (total <= isize::MAX as Word).then_some(total)
     }
 }
 

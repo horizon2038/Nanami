@@ -262,6 +262,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         let call = local::Call::decode(nr, args);
         assert_eq!(call.and_then(|c| c.resolve(&live)), expected);
         assert_eq!(call.and_then(|c| c.resolve(&snapshot)), expected);
+        assert_eq!(snapshot.execute(nr, args, |_| panic!("register call read guest memory")), expected);
     }
 }
 
@@ -280,6 +281,11 @@ fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page
     let page = 0x20_000;
     let address = page + local::PAGE - 32;
     let args = [5, address, 2];
+    let read = local::Call::decode(SYS_READV, args).unwrap();
+    assert_eq!(read.input_page(), Some(page));
+    assert!(read.admits(&state, 0));
+    assert!(!read.admits(&state, 1));
+    assert!(local::Call::decode(SYS_WRITEV, args).unwrap().admits(&state, 7));
     let reject = |_| panic!("unexpected guest read");
     assert_eq!(state.execute(SYS_WRITEV, args, reject), None);
     state.authorize_input(page);

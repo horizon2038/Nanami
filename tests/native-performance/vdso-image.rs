@@ -10,7 +10,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at+8].t
 #[test]
 fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocations() {
     let mut page = [0xa5; image::PAGE];
-    assert!(image::build(&mut page, 0x8000, 10_000_000, None));
+    assert!(image::build(&mut page, 0x8000, 10_000_000));
     assert_eq!(&page[..7], b"\x7fELF\x02\x01\x01");
     assert_eq!((u16_at(&page,16),u16_at(&page,18)),(3,62));
     assert_eq!((u16_at(&page,52),u16_at(&page,54),u16_at(&page,56)),(64,56,2));
@@ -50,19 +50,11 @@ fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocation
     assert_eq!((u16_at(&page,version),u16_at(&page,version+4),u16_at(&page,version+6)),(1,2,1));
     assert_eq!(string(u32_at(&page,version+u32_at(&page,version+12) as usize) as usize),b"LINUX_2.6");
     let hash=tags[&4];
-    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,4,1));
-    for (i, name) in [(2,b"__vdso_gettimeofday".as_slice()),(3,b"__vdso_time".as_slice())] {
-        let entry = tags[&6] + i*24;
-        assert_eq!(string(u32_at(&page,entry) as usize),name);
-        assert_eq!(u16_at(&page,tags[&0x6ffffff0]+i*2),2);
-        assert_eq!(u32_at(&page,hash+12+(i-1)*4),i as u32);
-    }
-    assert_eq!(u32_at(&page,hash+24),0);
+    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,2,1));
     assert!(page[image::CODE..].windows(8).any(|b|b==[0xb8,228,0,0,0,0x0f,0x05,0xc3]));
-    assert_eq!((image::CODE + u64_at(&page,symbol+16) as usize) % 8, 0);
     let sections = u64_at(&page,40) as usize;
     assert_eq!((u16_at(&page,58),u16_at(&page,60),u16_at(&page,62)),(64,9,8));
-    assert!(image::CODE + u64_at(&page,symbol+16) as usize + 32 <= sections);
+    assert!(image::CODE + u64_at(&page,symbol+16) as usize + 16 <= sections);
     for section in 1..9 {
         let at=sections+section*64;
         let offset=u64_at(&page,at+24) as usize;
@@ -86,7 +78,7 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
     let mut page=[0u8;4096];
     for period in [1, 9_999_999, 10_000_000, 100_000_000] {
         registers[0]=(period<<32)|0x2000;registers[2]=1;
-        assert!(image::build(&mut page,registers.as_ptr() as u64,period,Some((1_700_000_000, 123))));
+        assert!(image::build(&mut page,registers.as_ptr() as u64,period));
         let flags=if cfg!(target_os="macos") {0x1002} else {0x22};
         let memory=unsafe {mmap(core::ptr::null_mut(),4096,3,flags,-1,0)};
         assert_ne!(memory as usize,usize::MAX);
@@ -102,26 +94,6 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
                 let nanos=u128::from(raw)*u128::from(period)/1_000_000;
                 assert_eq!(result,[(nanos/1_000_000_000) as u64,(nanos%1_000_000_000) as u64]);
             }
-            let symbol = |i: usize| u64_at(&page, u64_at(&page, 216) as usize + 24*i + 8) as usize;
-            let timeval:unsafe extern "C" fn(*mut u64,usize)->i32=unsafe {core::mem::transmute(memory.add(symbol(2)))};
-            let seconds:unsafe extern "C" fn(*mut u64)->u64=unsafe {core::mem::transmute(memory.add(symbol(3)))};
-            let ns=(u128::from(raw)*u128::from(period)/1_000_000) as u64;
-            // Synthetic samples before the anchor use the guest syscall,
-            // which is exercised in vdso-clock.c, never on a non-Linux host.
-            assert_eq!(registers,before);
-            let Some(ns) = ns.checked_sub(123) else { continue; };
-            let epoch=1_700_000_000+ns/1_000_000_000;
-            let mut result=[u64::MAX;2];
-            for id in [0,5,8] {
-                assert_eq!(unsafe {call(id,result.as_mut_ptr())},0);
-                assert_eq!(result,[epoch,ns%1_000_000_000]);
-            }
-            assert_eq!(unsafe {timeval(result.as_mut_ptr(),0)},0);
-            assert_eq!(result,[epoch,ns%1_000_000_000/1000]);
-            assert_eq!(unsafe {seconds(core::ptr::null_mut())},epoch);
-            result[0]=0;
-            assert_eq!(unsafe {seconds(result.as_mut_ptr())},epoch);
-            assert_eq!(result[0],epoch);
             assert_eq!(registers,before);
         }
         assert_eq!(unsafe {munmap(memory,4096)},0);
@@ -132,6 +104,6 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
 #[test]
 fn unsupported_architecture_does_not_publish_an_x86_image_or_modify_the_buffer() {
     let mut page=[0xa5;image::PAGE];
-    assert!(!image::build(&mut page,0x8000,10_000_000,None));
+    assert!(!image::build(&mut page,0x8000,10_000_000));
     assert_eq!(page,[0xa5;image::PAGE]);
 }

@@ -2,7 +2,6 @@
  * Declared ABI keeps this optional fixture independent of host libc headers. */
 typedef unsigned long word;
 struct timespec { long sec, nsec; };
-struct timeval { long sec, usec; };
 static word nanos(struct timespec value);
 static word stamp(void);
 extern int printf(const char *, ...);
@@ -31,7 +30,7 @@ static word *clock_info(unsigned char *elf, void *function) {
         if (dynamic[0] == 6) {
             struct symbol *symbols = (void *)(elf + dynamic[1]);
             if (elf + symbols[1].value != (unsigned char *)function
-                || symbols[1].value + symbols[1].size + 32 > 4096) { return 0; }
+                || symbols[1].value + symbols[1].size + 16 > 4096) { return 0; }
             return (void *)(elf + symbols[1].value + symbols[1].size);
         }
     }
@@ -57,7 +56,7 @@ static int scope_clocks(void) {
     }
     return 0;
 }
-static int fallback_cases(unsigned char *elf, void *function, word *original_info, void *get_tv, void *get_sec) {
+static int fallback_cases(unsigned char *elf, void *function, word *original_info) {
     word memory = (word)syscall(9, 0UL, 8192UL, 3UL, 0x22UL, -1L, 0UL);
     if (memory == (word)-1) { return 30; }
     for (word i = 0; i < 4096; ++i) { ((unsigned char *)memory)[i] = elf[i]; }
@@ -88,25 +87,6 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
         if (variant == 0) {
             if (nanos(value) != 12340) { return 34; }
         } else if (nanos(value) < before || nanos(value) > after) { return 35; }
-    }
-    // A missing anchor or counter regression still has a healthy HPET.
-    // None of the wall-clock entry points may publish that uptime as UTC.
-    int (*tv)(struct timeval *, void *) = (void *)(memory + (word)get_tv - (word)elf);
-    long (*sec)(long *) = (void *)(memory + (word)get_sec - (word)elf);
-    for (int variant = 0; variant < 2; ++variant) {
-        if (syscall(10, memory, 4096UL, 3UL)) { return 45; }
-        info[0] = (word)registers;
-        info[2] = 1;
-        info[3] = variant ? 12341 : (word)-1;
-        if (syscall(10, memory, 4096UL, 5UL)) { return 46; }
-        struct timespec a, b, c;
-        struct timeval d;
-        long stored = -1;
-        if (syscall(228, 0, &a) || copy(0, &b) || tv(&d, 0)) { return 47; }
-        long seconds = sec(&stored);
-        if (seconds != stored || syscall(228, 0, &c)
-            || nanos(a) > nanos(b) || nanos(b) > nanos(c)
-            || b.sec > d.sec || d.sec > stored || stored > c.sec) { return 47; }
     }
     if (syscall(11, memory, 8192UL)) { return 36; }
     printf("VDSO-FALLBACK-PASS disabled/narrow/period/overflow/null-source\n");
@@ -143,28 +123,7 @@ int test_main(int argc, char **argv) {
     word *info = clock_info(elf, (void *)direct);
     if (!info || !info[0] || !info[1]) { return 17; }
     if (argc > 1 && argv[1][0] == 's') { return scope_clocks(); }
-    int (*tv)(struct timeval *, void *) = dlvsym(handle, "__vdso_gettimeofday", "LINUX_2.6");
-    long (*sec)(long *) = dlvsym(handle, "__vdso_time", "LINUX_2.6");
-    if (!tv || !sec) { return 40; }
-    for (int i = 0; i < 32; ++i) {
-        struct timeval a, b, c;
-        long stored = -1;
-        if (syscall(96, &a, 0) || tv(&b, 0) || syscall(96, &c, 0)) { return 41; }
-        if (b.usec < 0 || b.usec >= 1000000
-            || a.sec * 1000000 + a.usec > b.sec * 1000000 + b.usec
-            || b.sec * 1000000 + b.usec > c.sec * 1000000 + c.usec) { return 42; }
-        long seconds = sec(&stored);
-        long next = sec(0);
-        if (seconds != stored || seconds < c.sec || seconds > next
-            || next > syscall(201, 0)) { return 43; }
-    }
-    for (int i = 0; i < 32; ++i) {
-        struct timespec a, b, c;
-        if (syscall(228, 0, &a) || direct(0, &b) || syscall(228, 0, &c)
-            || nanos(a) > nanos(b) || nanos(b) > nanos(c)) { return 44; }
-    }
-    printf("VDSO-WALL-PASS clock_gettime/gettimeofday/time\n");
-    int fallback = fallback_cases(elf, (void *)direct, info, (void *)tv, (void *)sec);
+    int fallback = fallback_cases(elf, (void *)direct, info);
     if (fallback) { return fallback; }
     for (int i = 0; i < 64; ++i) {
         struct timespec a, b, c;

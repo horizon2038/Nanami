@@ -35,7 +35,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `read` `write` | EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
 | Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
-| Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Both modes can read monotonic and RTC-based time in the guest vDSO. Explicit syscalls and fallback use the controller and its timer state. |
+| Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
 | Controller | `pread64` `pwrite64` `readv` `writev` `sendfile` `lseek` `getdents64` | Decode vectors locally only with validated memory. Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |

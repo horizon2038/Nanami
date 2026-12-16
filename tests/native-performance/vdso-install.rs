@@ -21,7 +21,6 @@ mod state {
     #[derive(Clone, Copy, PartialEq)]
     pub enum OsPersonality { Linux, FreeBsd }
     pub struct Runtime {
-        pub realtime_anchor: Option<(usize, usize)>, pub monotonic_tick_hz: usize,
         pub timer_port: usize, pub clock_reader: super::Clock,
         pub vdso_supported: Option<bool>, pub mappings: Vec<(usize,usize,usize,usize)>,
     }
@@ -61,7 +60,7 @@ mod production;
 fn runtime() -> state::Runtime {
     FAKE.with_borrow_mut(|f| *f=Fake::default());
     state::Runtime { timer_port:0,clock_reader:Clock {source:Some(Source {page:0x500000,offset:0x100,period_fs:10_000_000})},
-        realtime_anchor:None,monotonic_tick_hz:1_000_000_000,vdso_supported:None,mappings:vec![] }
+        vdso_supported:None,mappings:vec![] }
 }
 
 #[cfg(target_arch="x86_64")]

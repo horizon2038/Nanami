@@ -19,7 +19,7 @@ pub fn install(runtime: &mut Runtime, pid: Word, personality: OsPersonality) -> 
         }
         runtime.timer_port = nanami_runtime::ipc::process_slot_descriptor(crate::abi::SLOT_TIMER_SERVICE);
     }
-    let Ok((_, rate)) = runtime.clock_reader.sample(runtime.timer_port) else { return Ok(0); };
+    if runtime.clock_reader.sample(runtime.timer_port).is_err() { return Ok(0); }
     let Some(source) = runtime.clock_reader.continuous_hpet_source() else { return Ok(0); };
     let supported = match runtime.vdso_supported {
         Some(supported) => supported,
@@ -37,11 +37,7 @@ pub fn install(runtime: &mut Runtime, pid: Word, personality: OsPersonality) -> 
     };
     if !supported { return Ok(0); }
     let mut page = [0; image::PAGE];
-    // Only publish an existing RTC anchor in the same units as the continuous
-    // counter. The first wall-clock query can still establish it via Alter.
-    let anchor = runtime.realtime_anchor.filter(|_| rate == 1_000_000_000
-        && runtime.monotonic_tick_hz == rate);
-    if !image::build(&mut page, (DEVICE + source.offset) as u64, source.period_fs, anchor) {
+    if !image::build(&mut page, (DEVICE + source.offset) as u64, source.period_fs) {
         return Err(RequestError::Protocol);
     }
     // Any failure after starting installation belongs to spawn/exec rollback.

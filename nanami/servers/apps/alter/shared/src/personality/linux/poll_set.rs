@@ -59,10 +59,13 @@ pub(super) fn read_poll_set(
         let mut large = Vec::new();
         let mut sets = bitmaps(words, &mut local, &mut large)?;
         if words != 0 {
-            let bytes = words * core::mem::size_of::<Word>();
             for (set, &ptr) in sets.iter_mut().zip(&context.args[1..4]) {
                 if ptr != 0 {
-                    super::guest_memory::copyin_into(runtime, pid, ptr, set.as_mut_ptr() as Word, bytes)?;
+                    // Owned native words accept every bit pattern.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts_mut(set.as_mut_ptr().cast(), core::mem::size_of_val(*set))
+                    };
+                    super::guest_memory::copyin_owned(runtime, pid, ptr, bytes)?;
                 }
             }
         }
@@ -112,8 +115,10 @@ pub(super) fn read_poll_set(
             };
             // A full set can exceed the POSIX scratch window. PollFd is a
             // repr(C) pair of shorts following an int; all bit patterns are valid.
-            super::guest_memory::copyin_into(runtime, pid, ptr, entries.as_mut_ptr() as Word,
-                core::mem::size_of_val(entries))?;
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(entries.as_mut_ptr().cast(), core::mem::size_of_val(entries))
+            };
+            super::guest_memory::copyin_owned(runtime, pid, ptr, bytes)?;
         }
         wait.count = count;
     }

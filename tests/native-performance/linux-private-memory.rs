@@ -48,6 +48,8 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
 }
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_MAP_FIXED: Word = 16;
+const LINUX_MAP_LOCKED: Word = 0x2000;
+const LINUX_MAP_POPULATE: Word = 0x8000;
 mod guest_views {
     pub(super) struct BeforeMmap;
     impl BeforeMmap {

@@ -24,6 +24,7 @@ enum Call {
     Create(Word),
     Copy(Word, Word, Word),
     Map(Word, Word, Word),
+    Affinity(Word, Word),
     Configure(Word, Word, Word, Word, Word),
     Start(Word),
     Stop(Word),
@@ -144,7 +145,7 @@ mod arch {
         }
         pub fn configure(
             pcb: Word,
-            _: capability_call::process_control_block::ConfigurationInfo,
+            config: capability_call::process_control_block::ConfigurationInfo,
             space: Word,
             root: Word,
             ipc: Word,
@@ -154,8 +155,11 @@ mod arch {
             _: Word,
             _: Word,
             _: Word,
-            _: Word,
+            affinity: Word,
         ) -> ResultCode {
+            if config.is_affinity() {
+                call(Call::Affinity(pcb, affinity))?;
+            }
             call(Call::Configure(pcb, space, root, ipc, port))
         }
     }
@@ -229,6 +233,7 @@ fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
         Call::Map(102, slot(26), 0x8000),
         Call::Map(102, slot(25), 0x9000),
         Call::Map(102, slot(29), 0xa000),
+        Call::Affinity(slot(23), 2),
         Call::Configure(slot(23), 102, slot(24), slot(25), 0),
         Call::Configure(101, 0, 0, 0, slot(27)),
         Call::Start(slot(23))
@@ -255,6 +260,47 @@ fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
 }
 
 #[test]
+fn reused_receiver_follows_the_guests_committed_cpu_including_cpu_zero() {
+    let (mut a, req) = setup();
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    a.processes.remember_fork_home(1, 0);
+    for (placement, expected) in [(Err(CapabilityError::Fatal), 2), (Ok(()), 0)] {
+        assert_eq!(
+            a.require_receiver_detached(1),
+            Err(CapabilityError::IllegalOperation)
+        );
+        assert_eq!(a.require_receiver_detached(9), Ok(()));
+        assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+        assert_eq!(a.require_receiver_detached(1), Ok(()));
+        calls();
+        a.processes.finish_fork_placement(1, |pcb, cpu| {
+            assert_eq!((pcb, cpu), (101, 0));
+            placement
+        });
+        assert_eq!(a.handle_fault_receiver(req), Ok(1));
+        assert!(calls().ends_with(&[
+            Call::Affinity(slot(23), expected),
+            Call::Configure(slot(23), 102, slot(24), slot(25), 0),
+            Call::Configure(101, 0, 0, 0, slot(27)),
+            Call::Start(slot(23)),
+        ]));
+    }
+}
+
+#[test]
+fn rejected_receiver_affinity_never_routes_or_starts() {
+    let (mut a, req) = setup();
+    FAIL.with(|f| *f.borrow_mut() = Some(Call::Affinity(slot(23), 2)));
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::Fatal));
+    FAIL.with(|f| *f.borrow_mut() = None);
+    let sequence = calls();
+    assert_eq!(sequence.last(), Some(&Call::Affinity(slot(23), 2)));
+    assert!(!sequence
+        .iter()
+        .any(|c| matches!(c, Call::Configure(..) | Call::Start(_))));
+}
+
+#[test]
 fn stop_failure_keeps_mapping_and_never_rearms() {
     let (mut a, req) = setup();
     assert_eq!(a.handle_fault_receiver(req), Ok(1));
@@ -269,6 +315,10 @@ fn stop_failure_keeps_mapping_and_never_rearms() {
         Err(CapabilityError::IllegalOperation)
     );
     assert_eq!(calls(), [Call::Stop(101), Call::Stop(slot(23))]);
+    assert_eq!(
+        a.require_receiver_detached(1),
+        Err(CapabilityError::IllegalOperation)
+    );
 }
 
 #[test]

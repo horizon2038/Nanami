@@ -3,6 +3,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/utsname.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -20,6 +25,63 @@ static int64_t now(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return -1;
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* No typed dereferences of unaligned guest records. Exercise both pages
+ * after the receiver has handed the task back to the controller. */
+static int records(unsigned char *pages) {
+    unsigned char *p = pages + 4093;
+    struct utsname uts;
+    memset(p - 1, 0xa5, sizeof uts + 2);
+    CHECK(!syscall(SYS_uname, p));
+    memcpy(&uts, p, sizeof uts);
+    CHECK(uts.machine[0] && memchr(uts.machine, 0, sizeof uts.machine));
+    CHECK(p[-1] == 0xa5 && p[sizeof uts] == 0xa5);
+
+    struct timespec ts;
+    CHECK(!syscall(SYS_clock_gettime, CLOCK_MONOTONIC, p));
+    memcpy(&ts, p, sizeof ts);
+    CHECK(ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000);
+    struct rlimit limits;
+    CHECK(!syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, p));
+    memcpy(&limits, p, sizeof limits);
+    CHECK(limits.rlim_cur && limits.rlim_cur <= limits.rlim_max);
+
+    uint64_t old, mask;
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &old, sizeof old));
+    mask = UINT64_C(1) << (SIGUSR1 - 1);
+    memcpy(p, &mask, sizeof mask);
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_BLOCK, p, p, sizeof mask));
+    CHECK(!memcmp(p, &old, sizeof old));
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, p, sizeof mask));
+    memcpy(&mask, p, sizeof mask);
+    CHECK(mask & (UINT64_C(1) << (SIGUSR1 - 1)));
+
+    int fd = eventfd(0, EFD_NONBLOCK);
+    CHECK(fd >= 0);
+    uint64_t counter = 37;
+    memcpy(p, &counter, sizeof counter);
+    CHECK(write(fd, p, sizeof counter) == sizeof counter);
+    memset(p, 0, sizeof counter);
+    CHECK(read(fd, p, sizeof counter) == sizeof counter);
+    CHECK(!memcmp(p, &counter, sizeof counter));
+    CHECK(write(fd, p, sizeof counter) == sizeof counter);
+    CHECK(!mprotect(pages + 4096, 4096, PROT_READ));
+    CHECK(read(fd, p, sizeof counter) == -1 && errno == EFAULT);
+    CHECK(!mprotect(pages + 4096, 4096, PROT_READ | PROT_WRITE));
+    CHECK(!close(fd));
+
+    CHECK(!syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, p));
+    int pair[2];
+    memcpy(pair, p, sizeof pair);
+    int type = 0;
+    socklen_t len = sizeof type;
+    memcpy(p, &len, sizeof len);
+    CHECK(!syscall(SYS_getsockopt, pair[0], SOL_SOCKET, SO_TYPE, &type, p));
+    CHECK(type == SOCK_STREAM && !memcmp(p, &len, sizeof len));
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    puts("GUEST-RECORDS-PASS");
+    return 0;
 }
 
 int main(void) {
@@ -68,6 +130,7 @@ int main(void) {
     CHECK(write(pipes[1], "changed!", 8) == 8 && read(fd, p, 8) == 8);
     CHECK(!memcmp(p, "changed!", 8));
     CHECK(!close(fd) && !close(pipes[0]) && !close(pipes[1]));
+    CHECK(!records(p));
     CHECK(!munmap(p, 8192));
     for (int s = 0; s < 5; ++s) printf("MEMORY-NS %lld\n", (long long)samples[s]);
     puts("UTD-MEMORY-PASS");

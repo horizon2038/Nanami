@@ -617,7 +617,11 @@ Build the direct output test with
 /dev/zero reads, varying the destination and length. The program compares
 the entire ABI object to the controller result, checks adjacent bytes,
 crosses a page boundary, revokes WRITE, replaces the mapping and reuses
-the FD for a pipe. Use the handback count in a separate diagnostic run
+the FD for a pipe. Also require `GUEST-RECORDS-PASS` for unaligned
+cross-page uname, clock, prlimit, signal mask, eventfd and socket records.
+The eventfd read must report a protected tail page, and aliased signal mask
+arguments must capture the input before returning the old mask.
+Use the handback count in a separate diagnostic run
 to distinguish local execution from the controller fallback.
 
 For x86-64, build the fault routing check with

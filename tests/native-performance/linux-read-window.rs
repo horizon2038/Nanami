@@ -1138,3 +1138,25 @@ fn single_page_transfers_keep_cached_only_and_failed_release_rules() {
         assert_eq!(&page[PAGE - 16..], &[3; 16]);
     }
 }
+
+#[test]
+fn sampling_checks_the_page_owner_generation_and_full_span_without_new_leases() {
+    let reader = ReadWindow::new();
+    let writer = WriteWindow::new();
+    let mut machine = Machine::default();
+    machine.page(7, PAGE, 11);
+    assert!(writer.copy_from(7, 3, 7, PAGE, &[17], &mut machine));
+    let sample = |owner, generation, base, bytes| {
+        reader.inspect(Some(&writer), owner, generation, base, bytes, |p| p % PAGE)
+    };
+    assert_eq!(sample(7, 3, PAGE + 9, 44), Some(9));
+    assert_eq!(sample(8, 3, PAGE + 9, 44), None);
+    assert_eq!(sample(7, 4, PAGE + 9, 44), None);
+    assert_eq!(sample(7, 3, 2 * PAGE - 3, 4), None);
+    assert_eq!(sample(7, 3, 2 * PAGE - 3, 3), Some(PAGE - 3));
+    assert_eq!(reader.inspect(None, 7, 3, PAGE, 1, |_| true), None);
+    assert_eq!(machine.grants, 1);
+    assert!(reader.copy_into(7, 3, 7, PAGE, &mut [MaybeUninit::uninit()], &mut machine));
+    assert_eq!(reader.inspect(None, 7, 3, PAGE, 1, |_| true), Some(true));
+    assert_eq!(machine.grants, 2);
+}

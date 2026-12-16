@@ -102,11 +102,14 @@ mod guest_views {
 }
 mod file_remap {
     use super::*;
-    pub(super) fn snapshot_write(_: &Runtime, _: Word, _: Word, _: Word, _: Word) -> bool { false }
+    pub(super) fn snapshot_write(_: &Runtime, _: Word, _: Word, _: Word, prot: Word) -> bool {
+        prot & LINUX_PROT_WRITE != 0 && SNAPSHOT.with(Cell::get)
+    }
     pub(super) fn before_protect(_: &Runtime, _: Word, _: Word) {}
     pub(super) fn after_protect(_: &Runtime, _: Word, _: ()) {}
 }
 thread_local! {
+    static SNAPSHOT: Cell<bool> = const { Cell::new(false) };
     static PROTECT_FAIL: Cell<bool> = const { Cell::new(false) };
     static PROTECT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
@@ -133,7 +136,8 @@ mod private_memory {
     }
     pub(super) fn with_snapshot_write<T>(r: &Runtime, pid: Word, base: Word, bytes: Word,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
-        with_private_protect(r, pid, base, bytes, operation)
+        production::invalidate_range(r, pid, base, bytes);
+        operation()
     }
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_protection.rs"]
@@ -524,6 +528,36 @@ fn readonly_protection_commits_keep_disjoint_native_aliases_and_withdraw_touched
     production::invalidate(&r, 7);
     INSTALL_READ_VIEWS.with(|n| n.set(false));
     INSTALL_VIEWS.with(|n| n.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn snapshot_write_keeps_only_disjoint_views_after_both_commits() {
+    SNAPSHOT.with(|enabled| enabled.set(true));
+    for failure in [None, Some(5), Some(ENOMEM)] {
+        let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
+        INSTALL_READ_VIEWS.with(|n| n.set(true));
+        INSTALL_VIEWS.with(|n| n.set(true));
+        let mut output = [core::mem::MaybeUninit::uninit(); 8];
+        assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+        assert_eq!(production::copy_from_owned(&r, 7, 8192, &[19; 8]), WRITE_VIEWS);
+        assert_eq!(production::copy_into_owned(&r, 7, 0x401000, &mut output), READ_VIEWS);
+        PROTECT_FAIL.with(|fail| fail.set(failure == Some(5)));
+        r.fail_metadata = failure == Some(ENOMEM);
+        assert_eq!(protection::protect(&mut r, 7, 0x401000, 4096, 3), failure.map_or(Ok(0), Err));
+        assert_eq!(production::copy_from_owned_cached(&r, 7, 8192, &[41; 8]),
+            WRITE_VIEWS && failure.is_none());
+        let grants = REQUESTS.with(Cell::get);
+        assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+        assert_eq!(REQUESTS.with(Cell::get), grants + usize::from(READ_VIEWS && failure.is_some()));
+        assert_eq!(production::copy_into_owned(&r, 7, 0x401000, &mut output), READ_VIEWS);
+        assert_eq!(REQUESTS.with(Cell::get),
+            grants + usize::from(READ_VIEWS) * (1 + usize::from(failure.is_some())));
+        production::invalidate(&r, 7);
+        INSTALL_READ_VIEWS.with(|n| n.set(false));
+        INSTALL_VIEWS.with(|n| n.set(false));
+    }
+    SNAPSHOT.with(|enabled| enabled.set(false));
 }
 
 #[test]

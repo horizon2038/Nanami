@@ -291,7 +291,15 @@ fn with_private_write_inner<T>(
         return operation();
     }
     with_vm_quiescence(runtime, pid, || {
-        super::guest_views::invalidate(runtime, pid);
+        // An immutable file extent uses DETACH_DEFERRED and a bounded
+        // protection change. Neither operation can populate a COW cluster
+        // outside the requested pages. Only the successful outer commit
+        // can make disjoint leases visible under the new generation.
+        if matches!(preparation, Preparation::Snapshot) {
+            super::guest_views::invalidate_range(runtime, pid, address, bytes);
+        } else {
+            super::guest_views::invalidate(runtime, pid);
+        }
         if detach {
             if matches!(preparation, Preparation::Checked) {
                 report_checked_preparation(pid, address, bytes, false);

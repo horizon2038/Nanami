@@ -627,6 +627,9 @@ fn known_snapshot_skips_query_but_still_detaches_under_vm_quiescence() {
         runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| b.borrow_mut().shared = false);
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, write), Ok(91));
+        RANGE_INVALIDATIONS.with_borrow(|rows| {
+            assert_eq!(rows.as_slice(), &[(4096, 4096, vec![Call::Suspend(102)])]);
+        });
         calls(&[Call::Suspend(102), Call::Detach, Call::Write, Call::Resume(102)]);
         assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
     }
@@ -644,6 +647,13 @@ fn known_snapshot_stop_detach_and_operation_failures_keep_barrier_order() {
         assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, || {
             write()?; Err::<Word, _>(EIO)
         }), Err(EIO));
+        RANGE_INVALIDATIONS.with_borrow(|rows| {
+            if stage == 0 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.as_slice(), &[(4096, 4096, vec![Call::Suspend(102)])]);
+            }
+        });
         assert_eq!(runtime.readonly_mapping.get(1).generation, 0);
         match stage {
             0 => calls(&[Call::Suspend(102)]),

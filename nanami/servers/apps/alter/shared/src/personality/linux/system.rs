@@ -2,32 +2,14 @@ use super::{
     map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
     write_register_value, IdentityField, LinuxSyscallContext,
     Runtime, Word, ARCH_GET_FS, ARCH_SET_FS, EFAULT, EINVAL, EIO, ESRCH, REG_FS_BASE,
-    SYS_PRLIMIT64, UNAME_MACHINE,
+    SYS_PRLIMIT64,
 };
 
 pub(super) fn sys_uname(runtime: &mut Runtime, pid: Word, user_buffer: Word) -> Result<Word, i32> {
     if user_buffer == 0 {
         return Err(EFAULT);
     }
-    // Constant fields are shared across calls. Leave one byte for the
-    // terminating NUL even when the architecture name fills the field.
-    static UTS: [u8; 65 * 6] = {
-        let fields: [&[u8]; 6] = [
-            b"Nanami Alter/Linux", b"nanami", b"0.1.0", b"#1 Nanami/A9N", UNAME_MACHINE, b"(none)",
-        ];
-        let mut output = [0; 65 * 6];
-        let mut field = 0;
-        while field < fields.len() {
-            let mut byte = 0;
-            while byte < fields[field].len() && byte < 64 {
-                output[field * 65 + byte] = fields[field][byte];
-                byte += 1;
-            }
-            field += 1;
-        }
-        output
-    };
-    super::copyout_owned(runtime, pid, user_buffer, &UTS)?;
+    super::copyout_owned(runtime, pid, user_buffer, &super::fixed_abi::UTS)?;
     Ok(0)
 }
 

@@ -856,3 +856,7 @@ fn clock_getres_reports_backend_tick_and_accepts_null_destination() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
+mod fixed_abi;

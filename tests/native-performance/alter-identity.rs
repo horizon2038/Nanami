@@ -194,11 +194,14 @@ fn peer_only_snapshots_resolved_fields_of_the_current_session() {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/priority_bound.rs"]
 mod bounds;
 use bounds::priority_bound;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
+mod fixed_abi;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/local_calls.rs"]
 mod local;
 
 impl<F: FnMut(Word) -> Word> local::UserMemory for F {
     fn load(&mut self, address: Word) -> Word { self(address) }
+    fn store_byte(&mut self, _: Word, _: u8) { panic!("input wrote guest memory") }
     fn store(&mut self, _: Word, _: Word) { panic!("input wrote guest memory") }
 }
 
@@ -294,9 +297,10 @@ fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page
     let reject = |_| panic!("unexpected guest read");
     assert_eq!(state.execute(SYS_WRITEV, args, reject), None);
     state.authorize_input(page);
+    assert_eq!(state.execute(SYS_WRITEV, [5, page, local::IOV_MAX], |_| 1), Some(local::IOV_MAX));
     for (fd, pointer, count) in [
         (7, address, 2), (5, address + 8, 2), (5, address - 1, 2),
-        (5, page - 16, 1), (5, page, 9), (5, 0, 1), (5, page, Word::MAX),
+        (5, page - 16, 1), (5, page, local::IOV_MAX + 1), (5, 0, 1), (5, page, Word::MAX),
         (5, Word::MAX - 15, 1), (5, page + local::PAGE, 1),
     ] {
         assert_eq!(state.execute(SYS_WRITEV, [fd, pointer, count], reject), None);
@@ -322,6 +326,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     struct Output<'a>(&'a mut Vec<(Word, Word)>);
     impl local::UserMemory for Output<'_> {
         fn load(&mut self, _: Word) -> Word { panic!("copyout read guest memory") }
+        fn store_byte(&mut self, _: Word, _: u8) { panic!("unexpected byte store") }
         fn store(&mut self, p: Word, value: Word) { self.0.push((p, value)); }
     }
 
@@ -332,7 +337,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     state.set_stat(5, |words| *words = core::array::from_fn(|i| 100 + i));
     state.authorize_input(page);
     assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), None);
-    assert_eq!(state.authorize_output(addr, 8 * STAT_WORDS), Some(page));
+    assert_eq!(state.authorize_call(local::Call::Stat(5), [5, addr, 0], 0), Some(page));
     assert_eq!(state.required_page(), Some((page, true)));
     for (nr, args) in [
         (SYS_FSTAT, [6, addr, 0]), (SYS_FSTAT, [5, addr + 8, 0]),
@@ -349,4 +354,51 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     writes.clear();
     assert_eq!(state.execute(SYS_READ, [6, page + 8, 16], Output(&mut writes)), Some(16));
     assert_eq!(writes, vec![(page + 8, 0), (page + 16, 0)]);
+}
+
+#[test]
+fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
+    const PAGE: Word = 0x90000;
+    struct Output([u8; local::PAGE]);
+    impl local::UserMemory for &mut Output {
+        fn load(&mut self, _: Word) -> Word { panic!("unexpected guest load") }
+        fn store(&mut self, p: Word, value: Word) {
+            self.0[p - PAGE..p - PAGE + 8].copy_from_slice(&value.to_ne_bytes());
+        }
+        fn store_byte(&mut self, p: Word, value: u8) { self.0[p - PAGE] = value; }
+    }
+    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
+    let mut out = Output([0xa5; local::PAGE]);
+    let start = PAGE + 1;
+    let end = PAGE + local::PAGE;
+    let ids = local::Call::decode(SYS_GETRESUID, [start, start + 1, end - 4]).unwrap();
+    assert_eq!(state.authorize_call(ids, [start, start + 1, end - 3], 0), None);
+    assert_eq!(state.required_page(), None);
+    assert_eq!(state.authorize_call(ids, [start, start + 1, end - 4], 0), Some(PAGE));
+    for (nr, args) in [
+        (SYS_GETRESUID, [start, start + 1, end - 3]),
+        (SYS_GETRESUID, [start, end, start]),
+        (SYS_GETRESUID, [Word::MAX, start, start]),
+        (SYS_GETRESGID, [start; 3]), // No real GID in this snapshot.
+        (SYS_UNAME, [end - fixed_abi::UTS.len() + 1, 0, 0]),
+        (SYS_SCHED_GETPARAM, [0, end - 3, 0]),
+        (SYS_SCHED_GETPARAM, [88, start, 0]),
+        (SYS_SCHED_GETAFFINITY, [0, 16, end - 8]),
+        (SYS_SCHED_GETAFFINITY, [0, 7, PAGE]),
+        (SYS_SCHED_GETAFFINITY, [1, 8, PAGE]),
+    ] {
+        assert_eq!(state.execute(nr, args, &mut out), None);
+    }
+    assert!(out.0.iter().all(|&byte| byte == 0xa5));
+    assert_eq!(state.execute(SYS_GETRESUID, [start, start + 1, end - 4], &mut out), Some(0));
+    assert_eq!(&out.0[..7], &[0xa5, 0, 0, 0, 0, 0, 0xa5]);
+    assert_eq!(&out.0[local::PAGE - 4..], &[0; 4]);
+    assert_eq!(state.execute(SYS_UNAME, [start, 0, 0], &mut out), Some(0));
+    assert_eq!(&out.0[1..1 + fixed_abi::UTS.len()], &fixed_abi::UTS);
+    assert_eq!(out.0[1 + fixed_abi::UTS.len()], 0xa5);
+    assert_eq!(state.execute(SYS_SCHED_GETPARAM, [0, start, 0], &mut out), Some(0));
+    assert_eq!(&out.0[1..5], &[0; 4]);
+    assert_eq!(state.execute(SYS_SCHED_GETAFFINITY, [0, 16, PAGE], &mut out), Some(8));
+    assert_eq!(out.0[0], 1);
+    assert_eq!(&out.0[1..16], &[0; 15]);
 }

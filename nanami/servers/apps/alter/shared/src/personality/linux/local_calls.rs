@@ -10,15 +10,27 @@ pub const PAGE: Word = 4096;
 pub const STAT_WORDS: usize = 18;
 const WORD: usize = core::mem::size_of::<Word>();
 
-/// Native implementations access aligned words only after validation.
+/// Native implementations access bytes or aligned words only after validation.
 /// User pointers are integers and never become Rust references.
 pub trait UserMemory {
     fn load(&mut self, address: Word) -> Word;
     fn store(&mut self, address: Word, value: Word);
+    fn store_byte(&mut self, address: Word, value: u8);
+
+    fn store_bytes(&mut self, address: Word, bytes: &[u8]) {
+        for (offset, &byte) in bytes.iter().enumerate() {
+            self.store_byte(address + offset, byte);
+        }
+    }
 }
 
 fn word_page(address: Word, bytes: Word) -> Option<Word> {
-    if address < PAGE || bytes == 0 || bytes > PAGE || (address | bytes) % WORD != 0
+    if (address | bytes) % WORD != 0 { return None; }
+    byte_page(address, bytes)
+}
+
+fn byte_page(address: Word, bytes: Word) -> Option<Word> {
+    if address < PAGE || bytes == 0 || bytes > PAGE
         || address % PAGE + bytes > PAGE || address.checked_add(bytes).is_none()
     {
         return None;
@@ -26,6 +38,7 @@ fn word_page(address: Word, bytes: Word) -> Option<Word> {
     Some(address & !(PAGE - 1))
 }
 
+pub const IOV_MAX: Word = 16;
 const IOV_BYTES: Word = 2 * core::mem::size_of::<Word>();
 
 /// Only fields private to the task's descriptor table are stable. Never cache
@@ -78,6 +91,10 @@ pub enum Call {
     DescriptorFlags(Word),
     Read(Word),
     Stat(Word),
+    Uname,
+    ResIds(Word),
+    Priority,
+    Affinity,
     Discard(Word, Word),
     // Keep the decoded call as small as the scalar discard case. The
     // original argument registers already hold the address and count.
@@ -98,8 +115,13 @@ impl Call {
                 priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
             }
             SYS_FCNTL if a < FD_COUNT && b == GETFD => Some(Self::DescriptorFlags(a)),
+            SYS_UNAME => Some(Self::Uname),
+            SYS_GETRESUID => Some(Self::ResIds(SYS_GETUID)),
+            SYS_GETRESGID => Some(Self::ResIds(SYS_GETGID)),
+            SYS_SCHED_GETPARAM if a == 0 => Some(Self::Priority),
+            SYS_SCHED_GETAFFINITY if a == 0 && (WORD..=PAGE).contains(&b) => Some(Self::Affinity),
             SYS_FSTAT if a < FD_COUNT => Some(Self::Stat(a)),
-            SYS_READV | SYS_WRITEV if a < FD_COUNT && (1..=8).contains(&c) => {
+            SYS_READV | SYS_WRITEV if a < FD_COUNT && (1..=IOV_MAX).contains(&c) => {
                 let page = word_page(b, c * IOV_BYTES)?;
                 Some(if number == SYS_READV {
                     Self::ReadVector { fd: a, page }
@@ -123,7 +145,8 @@ impl Call {
     #[inline]
     pub fn resolve(self, view: &impl View) -> Option<Word> {
         match self {
-            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_) => None,
+            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_)
+            | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
             Self::TaskId => Some(view.pid()),
             Self::Credential(nr) => view.credential(nr),
             Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
@@ -142,6 +165,9 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
+            Self::Uname | Self::Priority => result == 0,
+            Self::Affinity => result == WORD,
+            Self::ResIds(number) => result == 0 && view.credential(number).is_some(),
             Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
             Self::Read(fd) if result != 0 =>
                 view.descriptor(fd).is_some_and(|d| d.0 & Descriptor::ZERO != 0),
@@ -153,10 +179,27 @@ impl Call {
         }
     }
 
-    pub fn output_bytes(self, result: Word) -> Option<Word> {
+    pub fn writes_memory(self, result: Word) -> bool {
         match self {
-            Self::Stat(_) => Some(STAT_WORDS * WORD),
-            Self::Read(_) if result != 0 => Some(result),
+            Self::Read(_) => result != 0,
+            Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => true,
+            _ => false,
+        }
+    }
+
+    // Installation and every subsequent fault use the same proof. Check
+    // every output (including aliases) before the first observable store.
+    fn output_page(self, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
+        match self {
+            Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
+            Self::Read(_) => word_page(b, result),
+            Self::Uname => byte_page(a, fixed_abi::UTS.len()),
+            Self::Priority => byte_page(b, 4),
+            Self::Affinity => word_page(c, b),
+            Self::ResIds(_) => {
+                let page = byte_page(a, 4)?;
+                (byte_page(b, 4)? == page && byte_page(c, 4)? == page).then_some(page)
+            }
             _ => None,
         }
     }
@@ -207,8 +250,8 @@ impl Snapshot {
         self.input_page = page;
     }
 
-    pub fn authorize_output(&mut self, address: Word, bytes: Word) -> Option<Word> {
-        let page = word_page(address, bytes)?;
+    pub fn authorize_call(&mut self, call: Call, args: [Word; 3], result: Word) -> Option<Word> {
+        let page = call.output_page(args, result)?;
         self.input_page = 0;
         self.output_page = page;
         Some(page)
@@ -228,7 +271,7 @@ impl Snapshot {
     #[inline]
     pub fn execute(&self, number: Word, args: [Word; 3], mut memory: impl UserMemory) -> Option<Word> {
         let call = Call::decode(number, args)?;
-        if self.output_page != 0 && matches!(call, Call::Read(_) | Call::Stat(_)) {
+        if self.output_page != 0 && call.writes_memory(args[2]) {
             return self.copyout(call, args, &mut memory);
         }
         let (fd, page, write) = match call {
@@ -247,25 +290,35 @@ impl Snapshot {
     // next syscall may supply a different FD, address and length.
     #[inline(never)]
     fn copyout(&self, call: Call, args: [Word; 3], memory: &mut impl UserMemory) -> Option<Word> {
-        let address = args[1];
-        let (bytes, result) = match call {
-            Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() =>
-                (STAT_WORDS * WORD, 0),
-            Call::Read(fd) if self.descriptor(fd)?.0 & Descriptor::ZERO != 0 =>
-                (args[2], args[2]),
+        if call.output_page(args, args[2])? != self.output_page { return None; }
+        match call {
+            Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
+                for (index, value) in self.stat.iter().enumerate() {
+                    memory.store(args[1] + index * WORD, *value);
+                }
+            }
+            Call::Read(fd) if self.descriptor(fd)?.0 & Descriptor::ZERO != 0 => {
+                for index in 0..args[2] / WORD {
+                    memory.store(args[1] + index * WORD, 0);
+                }
+                return Some(args[2]);
+            }
+            Call::Uname => memory.store_bytes(args[0], &fixed_abi::UTS),
+            Call::Priority => memory.store_bytes(args[1], &fixed_abi::NORMAL_PRIORITY.to_ne_bytes()),
+            Call::Affinity => {
+                memory.store(args[2], fixed_abi::AFFINITY);
+                for index in 1..args[1] / WORD {
+                    memory.store(args[2] + index * WORD, 0);
+                }
+                return Some(WORD);
+            }
+            Call::ResIds(number) => {
+                let value = (self.credential(number)? as u32).to_ne_bytes();
+                for address in args { memory.store_bytes(address, &value); }
+            }
             _ => return call.resolve(self),
-        };
-        if word_page(address, bytes)? != self.output_page { return None; }
-        if result == 0 {
-            for (index, value) in self.stat.iter().enumerate() {
-                memory.store(address + index * WORD, *value);
-            }
-        } else {
-            for index in 0..bytes / WORD {
-                memory.store(address + index * WORD, 0);
-            }
         }
-        Some(result)
+        Some(0)
     }
 
     // Keep the guest loads and loop temporaries out of register-only calls.

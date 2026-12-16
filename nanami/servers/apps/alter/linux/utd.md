@@ -29,8 +29,10 @@ is passed to the receiver.
 
 For output, the receiver needs a current writable private RAM view.
 Alpha checks the hardware translation and excludes shared and COW pages.
-The receiver validates the entire aligned destination before storing the
-first word. A miss has no side effects. The output page belongs to the guest and cannot overlap the receiver.
+The receiver validates all destinations before its first store. It uses
+aligned words for bulk output and byte stores for potentially unaligned
+records. A miss has no side effects. The output page belongs to the guest
+and cannot overlap the receiver.
 The controller uses the same native stat encoder for ordinary delivery
 and for the one immutable descriptor in the image. Regular file metadata
 and file positions remain with their owners.
@@ -53,10 +55,11 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
-| Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
+| Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs must be cached. Scheduling queries are for self only, with an aligned word-sized mask for affinity. |
+| Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
-| Local | `readv` `writev` | Only EOF and discard devices with 1–8 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
+| Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
 | Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
 | Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |

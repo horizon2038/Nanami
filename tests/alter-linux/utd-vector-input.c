@@ -28,7 +28,7 @@ int main(void) {
     struct iovec *v = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                            MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     CHECK(v != MAP_FAILED);
-    for (int j = 0; j < 9; j++) v[j] = (struct iovec){ bytes, 1 };
+    for (int j = 0; j < 16; j++) v[j] = (struct iovec){ bytes, 1 };
     int64_t samples[5];
     for (int s = 0; s < 5; s++) {
         int64_t begin = now();
@@ -42,6 +42,7 @@ int main(void) {
         CHECK(begin > 0 && samples[s] > 0);
     }
     CHECK(syscall(SYS_writev, fd, v, 9) == 72);
+    CHECK(syscall(SYS_writev, fd, v, 16) == 79);
     for (int j = 0; j < 32; j++) CHECK(syscall(SYS_writev, fd, v, 2) == 65);
     CHECK(!mprotect(v, 4096, PROT_NONE));
     CHECK(syscall(SYS_writev, fd, v, 2) == -1 && errno == EFAULT);

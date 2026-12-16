@@ -621,7 +621,10 @@ the FD for a pipe. Also require `GUEST-RECORDS-PASS` for unaligned
 cross-page uname, clock, prlimit, signal mask, eventfd and socket records.
 The eventfd read must report a protected tail page, and aliased signal mask
 arguments must capture the input before returning the old mask.
-Use the handback count in a separate diagnostic run
+Require `FIXED-OUTPUT-PASS` for the five-query loop covering uname, real,
+effective and saved user and group IDs, scheduling parameters and affinity.
+Each `FIXED-NS` sample includes 256 iterations. Check the handback count in
+a separate diagnostic run
 to distinguish local execution from the controller fallback.
 
 For x86-64, build the fault routing check with

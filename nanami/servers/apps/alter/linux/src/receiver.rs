@@ -14,6 +14,8 @@ use numbers::*;
 mod bounds;
 use bounds::priority_bound;
 #[allow(dead_code)]
+#[path = "../../shared/src/personality/linux/fixed_abi.rs"]
+mod fixed_abi;
 #[path = "../../shared/src/personality/linux/local_calls.rs"]
 mod local;
 
@@ -47,6 +49,10 @@ struct Guest;
 impl local::UserMemory for Guest {
     fn load(&mut self, address: Word) -> Word {
         unsafe { (address as *const Word).read_volatile() }
+    }
+
+    fn store_byte(&mut self, address: Word, value: u8) {
+        unsafe { (address as *mut u8).write_volatile(value); }
     }
 
     fn store(&mut self, address: Word, value: Word) {

@@ -88,6 +88,8 @@ mod message_io;
 mod netlink;
 use netlink::*;
 
+#[path = "linux/fixed_abi.rs"]
+mod fixed_abi;
 #[path = "linux/guest_memory.rs"]
 mod guest_memory;
 #[path = "linux/guest_views.rs"]
@@ -328,7 +330,7 @@ use crate::abi::{
     SLOT_HONOKA_PRESENT_NOTIFICATION_BASE, SLOT_HONOKA_SERVICE, SLOT_INPUT_SERVICE,
     SLOT_NETWORK_SERVICE,
 };
-use crate::arch::{self, PLATFORM, STAT_SIZE, UNAME_MACHINE};
+use crate::arch::{self, PLATFORM, STAT_SIZE};
 use crate::common::virtual_fs::{self, VirtualNode};
 use crate::elf::ElfMetadata;
 use crate::loader::{load_linux_elf_image, LoadError};

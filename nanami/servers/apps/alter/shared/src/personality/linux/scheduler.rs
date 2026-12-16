@@ -40,7 +40,7 @@ pub(super) fn dispatch(
     match context.number {
         SYS_SCHED_GETSCHEDULER => Ok(0), // All supported tasks use SCHED_OTHER.
         SYS_SCHED_GETPARAM => {
-            copyout_owned(runtime, caller, args[1], &0i32.to_le_bytes())?;
+            copyout_owned(runtime, caller, args[1], &fixed_abi::NORMAL_PRIORITY.to_ne_bytes())?;
             Ok(0)
         }
         SYS_SCHED_SETPARAM | SYS_SCHED_SETSCHEDULER => {

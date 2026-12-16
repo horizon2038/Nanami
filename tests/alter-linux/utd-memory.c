@@ -84,6 +84,42 @@ static int records(unsigned char *pages) {
     return 0;
 }
 
+/* Compare the controller and receiver on the same single writable page.
+ * All comparisons are outside the timed loop. */
+static int fixed_outputs(unsigned char *p) {
+    struct utsname reference;
+    uid_t user[3];
+    gid_t group[3];
+    unsigned char mask[128] = {0};
+    CHECK(!syscall(SYS_uname, &reference));
+    CHECK(!getresuid(&user[0], &user[1], &user[2]));
+    CHECK(!getresgid(&group[0], &group[1], &group[2]));
+    long size = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
+    CHECK(size > 0 && size <= (long)sizeof mask);
+    memset(p, 0xa5, 1024);
+    int64_t samples[5];
+    for (int s = 0; s < 5; ++s) {
+        int64_t start = now();
+        for (int i = 0; i < 256; ++i) {
+            CHECK(!syscall(SYS_uname, p + 1));
+            CHECK(!syscall(SYS_getresuid, p + 401, p + 405, p + 409));
+            CHECK(!syscall(SYS_getresgid, p + 421, p + 425, p + 429));
+            CHECK(!syscall(SYS_sched_getparam, 0, p + 441));
+            CHECK(syscall(SYS_sched_getaffinity, 0, sizeof mask, p + 448) == size);
+        }
+        samples[s] = now() - start;
+        CHECK(!memcmp(p + 1, &reference, sizeof reference));
+        CHECK(!memcmp(p + 401, user, sizeof user));
+        CHECK(!memcmp(p + 421, group, sizeof group));
+        CHECK(!memcmp(p + 441, &(int){0}, sizeof(int)));
+        CHECK(!memcmp(p + 448, mask, (size_t)size));
+        CHECK(p[0] == 0xa5 && p[400] == 0xa5 && p[420] == 0xa5 && p[440] == 0xa5 && p[576] == 0xa5);
+    }
+    for (int s = 0; s < 5; ++s) printf("FIXED-NS %lld\n", (long long)samples[s]);
+    puts("FIXED-OUTPUT-PASS");
+    return 0;
+}
+
 int main(void) {
     const int rw = PROT_READ | PROT_WRITE;
     const int anon = MAP_ANONYMOUS | MAP_PRIVATE;
@@ -131,6 +167,7 @@ int main(void) {
     CHECK(!memcmp(p, "changed!", 8));
     CHECK(!close(fd) && !close(pipes[0]) && !close(pipes[1]));
     CHECK(!records(p));
+    CHECK(!fixed_outputs(p));
     CHECK(!munmap(p, 8192));
     for (int s = 0; s < 5; ++s) printf("MEMORY-NS %lld\n", (long long)samples[s]);
     puts("UTD-MEMORY-PASS");

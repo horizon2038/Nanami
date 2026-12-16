@@ -4,7 +4,7 @@ use crate::state::{FaultRoute as Route, ReplyAction, Runtime};
 use nanami_runtime::{ipc::ServiceRequest, Word};
 
 #[cfg(target_arch = "x86_64")]
-use super::{arch_syscalls::*, scheduler::priority_bound};
+use super::{arch_syscalls::*, fixed_abi, scheduler::priority_bound};
 #[cfg(target_arch = "x86_64")]
 #[path = "local_calls.rs"]
 mod local;
@@ -19,6 +19,7 @@ mod native {
     use nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES;
 
     use crate::UTD_IMAGE as CODE;
+    const _: () = assert!(super::super::LINUX_IOV_MAX == local::IOV_MAX);
     const _: () = assert!(STAT_SIZE == local::STAT_WORDS * size_of::<Word>());
     const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
     const _: () =
@@ -130,7 +131,7 @@ mod native {
             runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
             return Ok(());
         }
-        if let Some(bytes) = call.output_bytes(result as Word) {
+        if call.writes_memory(result as Word) {
             if let local::Call::Stat(fd) = call {
                 let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
                     runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
@@ -141,7 +142,7 @@ mod native {
                     unsafe { stat.write(words.as_mut_ptr() as Word); }
                 });
             }
-            let output = state.authorize_output(args[1], bytes);
+            let output = state.authorize_call(call, [args[0], args[1], args[2]], result as Word);
             if !output.is_some_and(|page| {
                 runtime.memory_access_allowed(pid, page, local::PAGE, 2)
                     && runtime.write_window.resident(pid, task.mappings.generation(), page)

@@ -40,7 +40,7 @@ pub(super) fn sys_sched_getaffinity(
     }
     unsafe {
         ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, cpuset_size as usize);
-        ::core::ptr::write_unaligned(runtime.posix_shm as *mut u64, 1);
+        ::core::ptr::write_unaligned(runtime.posix_shm as *mut u64, super::fixed_abi::AFFINITY as u64);
     }
     write_target_memory(runtime, current_pid, mask, cpuset_size)?;
     Ok(LINUX_CPU_MASK_BYTES)

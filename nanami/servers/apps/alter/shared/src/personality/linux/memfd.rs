@@ -155,10 +155,15 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
     Ok(address)
 }
 
-fn backing_pages(runtime: &Runtime, id: Word, first: Word, sources: &mut [Word]) -> Result<(), i32> {
+fn backing_pages(runtime: &Runtime, id: Word, first: Word, sources: &mut [Word],
+    batch_default: bool,
+) -> Result<(), i32> {
     let memory = object(runtime, id)?;
+    // On a fresh protected range, batch both sides of the transaction.
+    // Reservation and legacy aliases retain their previous default.
+    let batch = option_env!("NANAMI_MEMFD_PAGE_BATCH").map_or(batch_default, |v| v == "1");
     if sources.len() > 1 && sources.len() <= OS_MEMORY_PAGES_MAX && memory.backing.is_none()
-        && (cfg!(test) || option_env!("NANAMI_MEMFD_PAGE_BATCH") == Some("1"))
+        && (cfg!(test) || batch)
     {
         let mut missing = 0;
         for (position, source) in sources.iter_mut().enumerate() {
@@ -365,8 +370,9 @@ fn alias_page(
     Ok(())
 }
 
-/// Fresh anonymous shared mappings have uniform rights. Install their aliases
-/// while VM peers are stopped, then publish those rights in one transaction.
+/// Fresh anonymous shared mappings have uniform rights. Install the aliases
+/// with those rights while VM peers are stopped. On older Alpha versions
+/// publish rights in a subsequent operation before releasing the peers.
 /// Keep the one-page owners: partial unmap/truncate still retire exact objects.
 fn alias_anonymous_range(
     runtime: &Runtime, id: Word, mapping: MemoryMapping, bytes: Word,
@@ -379,7 +385,7 @@ fn alias_anonymous_range(
         // protection/cleanup path without an additional peer barrier.
         return shared_stage!(runtime, SinglePage, alias_page(runtime, id, mapping, 0));
     }
-    let batch = share_pages_supported(runtime)?;
+    let share = PageShare::negotiate(runtime, Some(mapping.prot))?;
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
         let mut attempted = 0;
@@ -387,21 +393,24 @@ fn alias_anonymous_range(
             let mut offset = 0;
             let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
             while offset < bytes {
-                let count = if batch { ((bytes - offset) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+                let count = share.count(bytes - offset);
                 shared_stage!(runtime, BackingPages, backing_pages(
                     runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE, &mut sources[..count],
+                    matches!(share, PageShare::Protected(_)),
                 ))?;
                 // Include every potentially installed target after a lost or
                 // malformed batch reply. The untouched suffix is still an
                 // empty fresh reservation, safe for existing sparse rollback.
                 attempted = offset + count * LINUX_PAGE_SIZE;
                 shared_stage!(runtime, AliasPages,
-                    share_page_batch(mapping.pid, &sources[..count], mapping.base + offset, batch))?;
+                    share.install(mapping.pid, &sources[..count], mapping.base + offset))?;
                 offset += count * LINUX_PAGE_SIZE;
             }
-            shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
-                mapping.pid, mapping.base, bytes, mapping.prot,
-            ).map_err(map_request_error))?;
+            if !matches!(share, PageShare::Protected(_)) {
+                shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
+                    mapping.pid, mapping.base, bytes, mapping.prot,
+                ).map_err(map_request_error))?;
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -440,19 +449,51 @@ fn share_pages_supported(runtime: &Runtime) -> Result<bool, i32> {
     Ok(supported)
 }
 
-fn share_page_batch(pid: Word, sources: &[Word], target: Word, batch: bool) -> Result<(), i32> {
-    if batch {
-        let (completed, failure) = nanami_runtime::request_mapping_share_pages(pid, sources, target)
-            .map_err(map_request_error)?;
+#[derive(Clone, Copy)]
+enum PageShare {
+    Scalar,
+    Batch,
+    Protected(Word),
+}
+
+impl PageShare {
+    fn negotiate(runtime: &Runtime, uniform_rights: Option<Word>) -> Result<Self, i32> {
+        if !share_pages_supported(runtime)? { return Ok(Self::Scalar); }
+        let Some(rights @ (1 | 3 | 5 | 7)) = uniform_rights else { return Ok(Self::Batch); };
+        let supported = match runtime.protected_share_pages_supported.get() {
+            Some(value) => value,
+            None => {
+                let value = nanami_runtime::request_protected_share_pages_supported()
+                    .map_err(map_request_error)?;
+                runtime.protected_share_pages_supported.set(Some(value));
+                value
+            }
+        };
+        Ok(if supported { Self::Protected(rights) } else { Self::Batch })
+    }
+
+    fn count(self, remaining: Word) -> usize {
+        match self {
+            Self::Scalar => 1,
+            _ => (remaining / LINUX_PAGE_SIZE).min(nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX),
+        }
+    }
+
+    fn install(self, pid: Word, sources: &[Word], target: Word) -> Result<(), i32> {
+        let (completed, failure) = match self {
+            Self::Scalar => return nanami_runtime::request_mapping_share_at(
+                pid, sources[0], LINUX_PAGE_SIZE, target,
+            ).map(|_| ()).map_err(map_request_error),
+            Self::Batch => nanami_runtime::request_mapping_share_pages(pid, sources, target),
+            Self::Protected(rights) =>
+                nanami_runtime::request_protected_share_pages(pid, sources, target, rights),
+        }.map_err(map_request_error)?;
         if failure != 0 {
             return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
         }
         if completed != sources.len() { return Err(EIO); }
-    } else {
-        nanami_runtime::request_mapping_share_at(pid, sources[0], LINUX_PAGE_SIZE, target)
-            .map_err(map_request_error)?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Fresh anonymous/shared RAM retains distinct native page objects. Batch the
@@ -500,19 +541,19 @@ fn release_anonymous_range(runtime: &Runtime, pid: Word, start: Word, end: Word)
 /// discards it on any error. No child or live VM peer may observe these
 /// temporary aliases. Preserve one-page owners; never replay a failed SHARE.
 fn inherit_shared_ram(runtime: &Runtime, id: Word, mapping: MemoryMapping, valid: Word) -> Result<(), i32> {
-    let batch = share_pages_supported(runtime)?;
+    let share = PageShare::negotiate(runtime, None)?;
     let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
     let mut first = 0;
     let mut protection: Option<(Word, Word)> = None;
     while first < valid {
-        let count = if batch { ((valid - first) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+        let count = share.count(valid - first);
         for (index, source) in sources[..count].iter_mut().enumerate() {
             let offset = first + index * LINUX_PAGE_SIZE;
             nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
                 mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
             *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
         }
-        share_page_batch(mapping.pid, &sources[..count], mapping.base + first, batch)?;
+        share.install(mapping.pid, &sources[..count], mapping.base + first)?;
         for index in 0..count {
             let target = mapping.base + first + index * LINUX_PAGE_SIZE;
             // Sample exactly the same child page starts as alias_page. Do not
@@ -1183,7 +1224,7 @@ pub(super) fn allocate(runtime: &mut Runtime, file: LinuxFile, offset: Word, end
     let mut pages = [0; OS_MEMORY_PAGES_MAX];
     while first < stop {
         let count = (stop - first).min(pages.len());
-        backing_pages(runtime, file.resource, first, &mut pages[..count])?;
+        backing_pages(runtime, file.resource, first, &mut pages[..count], false)?;
         first += count;
     }
     if !keep_size && end > old {

@@ -1799,7 +1799,7 @@ Build the x86-64 fixtures from the repository root and run each binary in a
 disposable Alter/Linux guest with writable ext2 storage at `/tmp`.
 
 ```sh
-for test in record-locks metadata-abi proc-fd-link wide-fds shared-temporary unix-passcred; do
+for test in record-locks metadata-abi proc-fd-link wide-fds shared-temporary shared-named browser-memory unix-passcred; do
   clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
     -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-sse2 \
     -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_start,--image-base=0x400000 \
@@ -1834,8 +1834,18 @@ live, and uses a high FD after its peer lowers the shared soft limit.
 
 On the default ext2 build require `SHARED-TEMPORARY-PASS` from the
 temporary-file fixture. It uses two independent opens, unlink, a partial last page, fork,
-read/write, msync and final unmap. The fixture checks that named files,
-read-only descriptions and resizing a pinned file remain restricted.
+read/write, msync and final unmap. A mapping made before unlink shares
+the same page with a mapping made after unlink. Read-only descriptions
+still reject write requests and pinned files reject resizing.
+
+`shared-named` expects `SHARED-NAMED-PASS` after exercising five file sizes
+up to 8 MiB plus 17 bytes and keeping over 1024 pages resident,
+including a partial final page and a first access through pread copyout.
+It checks independent descriptors, shared stores after fork, synchronization
+and contents after unmap and reopen. `browser-memory` expects
+`BROWSER-MEMORY-PASS` after xattr error checks, sparse page population,
+overlapping locks, fork, partial unlock and reuse of the unmapped address.
+
 The last fixture sets and reads `SO_PASSCRED` on a seqpacket socket pair.
 It requires `UNIX-PASSCRED-PASS` after the parent receives the sending
 child's PID, UID and GID following exit and wait4.

@@ -209,16 +209,25 @@ pub(super) fn copyout_from(
     source: Word,
     len: Word,
 ) -> Result<(), i32> {
-    retry_anonymous_copy(runtime, pid, user_ptr, len, ||
+    retry_copyout(runtime, pid, user_ptr, len, ||
         copyout_from_inner(runtime, pid, user_ptr, source, len))
 }
 
-fn retry_anonymous_copy(
+// Prepare only after a checked copy failed and the private-write guard
+// has been released. Reissue the memory copy, never the guest's I/O.
+fn prepare_copyout(runtime: &Runtime, pid: Word, address: Word, bytes: Word) -> Result<bool, i32> {
+    if bytes == 0 || !runtime.memory_access_allowed(pid, address, bytes, 2) { return Ok(false); }
+    let file = super::memfd::prepare_write(runtime, pid, address, bytes)?;
+    let anonymous = super::anonymous_fault::prepare(runtime, pid, address, bytes, 2)?;
+    Ok(file || anonymous)
+}
+
+fn retry_copyout(
     runtime: &Runtime, pid: Word, address: Word, bytes: Word,
     operation: impl Fn() -> Result<(), i32>,
 ) -> Result<(), i32> {
     let result = operation();
-    if result.is_err() && super::anonymous_fault::prepare(runtime, pid, address, bytes, 2)? {
+    if result.is_err() && prepare_copyout(runtime, pid, address, bytes)? {
         return operation();
     }
     result
@@ -262,7 +271,7 @@ pub(super) fn copyout_owned(
     user_ptr: Word,
     source: &[u8],
 ) -> Result<(), i32> {
-    retry_anonymous_copy(runtime, pid, user_ptr, source.len(), ||
+    retry_copyout(runtime, pid, user_ptr, source.len(), ||
         copyout_owned_inner(runtime, pid, user_ptr, source))
 }
 
@@ -436,7 +445,7 @@ pub(super) fn copyout_many(
     if result.is_err() {
         let mut changed = false;
         for transfer in transfers {
-            changed |= super::anonymous_fault::prepare(runtime, pid, transfer.target, transfer.bytes, 2)?;
+            changed |= prepare_copyout(runtime, pid, transfer.target, transfer.bytes)?;
         }
         if changed { return copyout_many_inner(runtime, pid, transfers); }
     }

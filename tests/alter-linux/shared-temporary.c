@@ -14,7 +14,9 @@ int test_main(void) {
     CHECK(fd >= 0 && CALL(FTRUNCATE, fd, SIZE, 0) == 0);
     long rd = CALL(OPEN, path, 0, 0);
     CHECK(rd >= 0);
-    CHECK(linux_call(MMAP, 0, SIZE, 3, 1, fd, 0) == -95);
+    long named = linux_call(MMAP, 0, SIZE, 3, 1, fd, 0);
+    CHECK(named > 0);
+    *((volatile unsigned char *)named) = 21;
     CHECK(CALL(UNLINK, path, 0, 0) == 0);
     CHECK(linux_call(MMAP, 0, SIZE, 3, 1, rd, 0) == -13);
     long base = linux_call(MMAP, 0, SIZE, 3, 1, (5UL << 32) | (word)fd, 0);
@@ -23,7 +25,8 @@ int test_main(void) {
     CHECK(other > 0);
     volatile unsigned char *rw = (void *)base, *ro = (void *)other;
     unsigned char v = 0;
-    CHECK(ro[0] == 0 && ro[SIZE - 1] == 0);
+    CHECK(ro[0] == 21 && rw[0] == 21 && ro[SIZE - 1] == 0);
+    CHECK(CALL(MUNMAP, named, SIZE, 0) == 0);
     rw[0] = 99;
     rw[SIZE - 1] = 17;
     CHECK(ro[0] == 99 && ro[SIZE - 1] == 17);

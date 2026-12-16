@@ -1068,27 +1068,26 @@ fn affinity_allocation_preserves_topology_and_normal_round_robin() {
 }
 
 #[test]
-fn sealed_fork_moves_once_only_after_a_successful_pcb_update() {
+fn only_the_first_shared_worker_uses_the_reserved_fork_cpu() {
     let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 4).unwrap();
     m.install_process(3, 0, 203, 204, 205, 206, 207, 3, 0, 0, 0x200000, 0x400000).unwrap();
     m.remember_fork_home(3, 1);
-    m.finish_fork_placement(3, |_, _| unreachable!());
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), None);
     m.seal_capabilities(3).unwrap();
     m.remember_fork_home(3, 4);
-    m.finish_fork_placement(3, |_, _| unreachable!());
     assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), None);
     m.remember_fork_home(3, 2);
-    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), Some(2));
-    m.finish_fork_placement(3, |pcb, home| {
-        assert_eq!((pcb, home), (205, 2));
-        Err(CapabilityError::InvalidArgument)
-    });
+    let cpu = m.find_entry_by_pid(3).unwrap().pending_fork_home().unwrap();
+    assert_eq!(cpu, 2);
+    // An unpublished worker cannot consume the reservation.
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), Some(cpu));
     assert_eq!(m.active_core_mask(), 1);
-    m.finish_fork_placement(3, |_, _| Ok(()));
+    m.install_process(4, 0, 213, 214, 215, 216, 217, 3, cpu, 0, 0x200000, 0x400000).unwrap();
+    m.finish_fork_placement(3);
     assert_eq!(m.active_core_mask(), 5);
-    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 0);
+    assert_eq!(m.find_entry_by_pid(4).unwrap().affinity, 2);
     assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), None);
-    m.finish_fork_placement(3, |_, _| unreachable!());
 }
 
 #[test]

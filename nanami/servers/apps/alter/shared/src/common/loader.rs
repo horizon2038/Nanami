@@ -19,6 +19,7 @@ pub(crate) use profile::stage as profile_stage;
 pub enum LoadError {
     InvalidArgument,
     NotFound,
+    PermissionDenied,
     Io,
     InvalidElf,
     UnsupportedElf,
@@ -269,6 +270,22 @@ pub fn validate_linux_elf(
     parse_elf64_header(header).map_err(map_elf_error)
 }
 
+/// The current POSIX session is root. The execution check is part of the
+/// same FSTAT that supplies the cache key. Plain mmap needs no execute bit.
+pub(crate) fn executable_identity(runtime: &Runtime, fd: Word) -> Result<(Word, Word), LoadError> {
+    let (identity, size, kind, _, _) = posix::posix_fstat_flags(
+        runtime.posix_port, fd,
+        posix::POSIX_STAT_INCLUDE_VERSION | posix::POSIX_STAT_REQUIRE_EXECUTABLE,
+    ).map_err(|error| match error {
+        RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED) => LoadError::PermissionDenied,
+        _ => LoadError::Io,
+    })?;
+    if kind != posix::POSIX_FILE_TYPE_REGULAR {
+        return Err(LoadError::PermissionDenied);
+    }
+    Ok((identity, size))
+}
+
 fn load_elf_image(
     runtime: &mut Runtime,
     path: &[u8],
@@ -286,12 +303,7 @@ fn load_elf_image(
     let fd = posix::posix_open(runtime.posix_port, 0, path.len() as Word, 0)
         .map_err(map_load_request_error)?;
     let result = (|| {
-        let (identity, size, kind, _, _) =
-            posix::posix_fstat_flags(runtime.posix_port, fd, posix::POSIX_STAT_INCLUDE_VERSION)
-                .map_err(|_| LoadError::Io)?;
-        if kind != posix::POSIX_FILE_TYPE_REGULAR {
-            return Err(LoadError::InvalidElf);
-        }
+        let (identity, size) = executable_identity(runtime, fd)?;
         load_opened_image(runtime, fd, identity, size, buffer)
     })();
     let closed = posix::posix_close(runtime.posix_port, fd);
@@ -675,6 +687,7 @@ pub fn map_load_error_to_status(error: LoadError) -> Word {
     match error {
         LoadError::InvalidArgument => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
         LoadError::NotFound => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        LoadError::PermissionDenied => nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
         LoadError::Io => nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
         LoadError::InvalidElf => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
         LoadError::UnsupportedElf => nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,

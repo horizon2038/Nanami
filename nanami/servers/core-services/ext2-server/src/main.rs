@@ -795,8 +795,16 @@ fn file_stat(
     use nanami_client::vfs::{StatAttributes, VFS_STAT_INCLUDE_ATTRIBUTES, VFS_STAT_INCLUDE_LINKS};
 
     if flags & nanami_client::vfs::VFS_STAT_INCLUDE_VERSION != 0 {
-        if flags != nanami_client::vfs::VFS_STAT_INCLUDE_VERSION {
+        use nanami_client::vfs::{VFS_STAT_INCLUDE_VERSION, VFS_STAT_REQUIRE_EXECUTABLE};
+        if flags & !VFS_STAT_REQUIRE_EXECUTABLE != VFS_STAT_INCLUDE_VERSION {
             return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        }
+        // Inode updates refresh every live handle, including chmod through
+        // another name. Check on every exec, even for cached image bytes.
+        if flags & VFS_STAT_REQUIRE_EXECUTABLE != 0
+            && (file.mode & EXT2_S_IFMT != EXT2_S_IFREG || file.mode & 0o111 == 0)
+        {
+            return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
         }
         return (
             nanami_runtime::OS_RESPONSE_OK,

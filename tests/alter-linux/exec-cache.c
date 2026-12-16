@@ -12,7 +12,7 @@ static int exec_status(const char *path, int expected) {
         const char *args[] = { path, 0 };
         const char *env[] = { 0 };
         long result = call(59, (word)path, (word)args, (word)env, 0);
-        call(60, result == -8 ? 200 : 201, 0, 0, 0);
+        call(60, result == -8 ? 200 : result == -13 ? 202 : 201, 0, 0, 0);
         return 1;
     }
     int status = -1;
@@ -42,6 +42,10 @@ int test_main(void) {
     image[126] = 17;
     if (call(18, fd, (word)&image[126], 1, 126) != 1 || exec_status(path, 17)) { return 22; }
     if (call(86, (word)path, (word)alias, 0, 0) != 0 || exec_status(alias, 17)) { return 23; }
+    /* Neither the content version nor the name used for the original exec
+       can certify permission for a second exec through a hard link. */
+    if (call(91, fd, 0600, 0, 0) || exec_status(alias, 202)) { return 32; }
+    if (call(90, (word)alias, 0700, 0, 0) || exec_status(path, 17)) { return 33; }
     if (call(82, (word)path, (word)old, 0, 0) != 0) { return 24; }
     long replacement = call(2, (word)path, 2 | 64 | 512, 0700, 0);
     image[126] = 31;

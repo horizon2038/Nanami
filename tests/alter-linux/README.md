@@ -2041,6 +2041,8 @@ validation work in both timing variants; they do not replace the ordinary
 fork/exec or copyout controls.
 `exec-cache.c` executes small integer-only Linux ELFs, then changes their bytes,
 hardlinks, replaces their pathname and truncates them to check cache freshness.
+It also revokes and restores execution through different names for the same
+inode. A warm image must fail with EACCES while no execute bit is set.
 Both are included by the Tiny Core builder's `--with-tests` option. Run them
 together with `qemu-smoke.py --tinycore-process-perf` (also reports Alpha-only
 construction and Negoto create timings). See

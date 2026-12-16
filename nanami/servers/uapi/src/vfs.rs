@@ -343,6 +343,9 @@ pub const VFS_STAT_INCLUDE_MODE: Word = 1;
 /// of mode/link count. Exclusive with MODE and LINKS; zero means uncacheable.
 /// Tokens are scoped to this VFS instance.
 pub const VFS_STAT_INCLUDE_VERSION: Word = 2;
+/// With INCLUDE_VERSION, check that the same open inode is a regular file
+/// with an execute bit before returning its cache identity to the loader.
+pub const VFS_STAT_REQUIRE_EXECUTABLE: Word = 16;
 /// STAT/FSTAT: detail0 bits 48..64 contain the persisted hard-link count.
 /// May be combined with INCLUDE_MODE (mode remains in bits 32..48).
 pub const VFS_STAT_INCLUDE_LINKS: Word = 4;

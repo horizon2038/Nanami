@@ -86,6 +86,12 @@ the POSIX session identity. A regular file with no execute bit fails
 and `AT_SYMLINK_NOFOLLOW`. These queries do not grant access to a later
 operation. Per-process credentials and supplementary groups remain unsupported.
 
+The ext2 loader checks execution on the open description when fetching
+the content identity of the executable or ELF interpreter. This includes
+cache hits and reopened script headers. Removing all execute bits makes
+a later exec fail with `EACCES`. It does not invalidate ordinary data reads
+or private file mappings. This check does not enable set-ID transitions.
+
 `chown`, `lchown`, `fchown` and `fchownat` update the ext2 inode owner.
 The UID and GID are independent 32-bit fields. A value of -1 preserves
 that field. The *at operation accepts `AT_EMPTY_PATH` and

@@ -7,6 +7,7 @@ pub type Word = usize;
 pub const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 pub const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 2;
 pub const OS_RESPONSE_FATAL: Word = 3;
+pub const OS_RESPONSE_PERMISSION_DENIED: Word = 5;
 pub const OS_RESPONSE_ILLEGAL_OPERATION: Word = 4;
 #[derive(Clone, Copy, Debug)]
 pub enum RequestError {
@@ -46,6 +47,7 @@ struct Backend {
     change_during_read: bool,
     fail_read: bool,
     fail_stat: bool,
+    deny_exec: bool,
     fail_recheck: bool,
     stat_calls: usize,
     versioned_read: bool,
@@ -315,6 +317,7 @@ pub fn request_mapping_release(address: Word, size: Word) -> Result<(), RequestE
 pub mod posix {
     use super::*;
     pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
+    pub const POSIX_STAT_REQUIRE_EXECUTABLE: Word = 16;
     pub const POSIX_FILE_TYPE_REGULAR: Word = 1;
     pub fn posix_open(_: Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
         BACKEND.with(|b| b.borrow_mut().opens += 1);
@@ -331,10 +334,13 @@ pub mod posix {
         flags: Word,
     ) -> Result<(Word, Word, Word, Word, Word), RequestError> {
         assert_eq!(fd, 7);
-        assert_eq!(flags, POSIX_STAT_INCLUDE_VERSION);
+        assert_eq!(flags & !POSIX_STAT_REQUIRE_EXECUTABLE, POSIX_STAT_INCLUDE_VERSION);
         BACKEND.with(|b| {
             let mut b = b.borrow_mut();
             b.stat_calls += 1;
+            if flags & POSIX_STAT_REQUIRE_EXECUTABLE != 0 && b.deny_exec {
+                return Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED));
+            }
             if b.fail_stat || (b.fail_recheck && b.reads != 0) {
                 return Err(RequestError::Transport);
             }
@@ -1468,6 +1474,23 @@ fn repeated_cache_eviction_does_not_accumulate_released_alpha_allocations() {
         assert!(b.peak_live_bytes <= image_cache::MAX_RETAINED_BYTES);
     });
 }
+#[test]
+fn cached_interpreter_requires_current_execute_permission_without_reloading_bytes() {
+    let mut shm = [0; 4096];
+    let mut r = fixture(&mut shm);
+    assert!(loader::load_interpreter_elf_image(&mut r, b"/elf", 0).is_ok());
+    let reads = BACKEND.with_borrow_mut(|b| { b.deny_exec = true; b.reads });
+    assert!(matches!(loader::load_interpreter_elf_image(&mut r, b"/elf", 0),
+        Err(loader::LoadError::PermissionDenied)));
+    BACKEND.with_borrow_mut(|b| {
+        assert_eq!(b.opens, b.closes);
+        assert_eq!(b.reads, reads);
+        b.deny_exec = false;
+    });
+    assert!(loader::load_interpreter_elf_image(&mut r, b"/elf", 0).is_ok());
+    BACKEND.with_borrow(|b| assert_eq!(b.reads, reads));
+}
+
 #[test]
 fn fstat_failure_closes_before_allocating() {
     let mut shm = [0; 4096];

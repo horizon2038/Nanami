@@ -93,16 +93,23 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     if unchanged && flags & (super::LINUX_MAP_POPULATE | super::LINUX_MAP_LOCKED) == 0 {
         return Ok(true);
     }
-    // Clear before any partial PTE mutation. On failure MAP_FIXED's caller
-    // owns whole-range cleanup, just as with a failed new snapshot mapping.
+    // Keep a current snapshot proof until mprotect selects its barrier.
+    // before_protect consumes it before any PTE change. Also clear on an
+    // early return (including failed validation or already matching rights).
     #[cfg(target_os = "none")]
     let previous_generation = origin.generation;
-    runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
+    let snapshot = writable && origin.covers_file_page(generation(runtime, pid), base, mapped);
+    if !snapshot {
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
+    }
     let protection = if unchanged {
         super::private_memory::with_mapping_mutation(runtime, pid, base, mapped, false, ||
             nanami_runtime::request_process_mapping_protect(pid, base, mapped, prot)
                 .map_err(super::map_request_error))
     } else { super::sys_mprotect(runtime, pid, base, mapped, prot).map(|_| ()) };
+    if snapshot {
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
+    }
     if let Err(error) = protection {
         let _ = super::sys_munmap(runtime, pid, base, mapped);
         return Err(error);

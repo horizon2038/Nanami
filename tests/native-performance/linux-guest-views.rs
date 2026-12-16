@@ -134,7 +134,7 @@ mod private_memory {
         production::invalidate(r, pid);
         operation()
     }
-    pub(super) fn with_snapshot_write<T>(r: &Runtime, pid: Word, base: Word, bytes: Word,
+    pub(super) fn protect_snapshot<T>(r: &Runtime, pid: Word, base: Word, bytes: Word, _: Word,
         operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
         production::invalidate_range(r, pid, base, bytes);
         operation()

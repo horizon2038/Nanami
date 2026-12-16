@@ -36,7 +36,7 @@ pub(super) fn protect(
     }
     if prot & LINUX_PROT_WRITE != 0 {
         if snapshot_write {
-            super::private_memory::with_snapshot_write(runtime, pid, addr, mapped, || {
+            super::private_memory::protect_snapshot(runtime, pid, addr, mapped, prot, || {
                 super::memfd::protect(runtime, pid, addr, mapped, prot)
             })?;
         } else {

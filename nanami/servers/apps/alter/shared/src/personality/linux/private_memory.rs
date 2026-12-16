@@ -194,7 +194,7 @@ pub(super) fn with_private_protect<T>(
     with_private_write_inner(runtime, pid, address, bytes, Preparation::Protect, operation)
 }
 
-enum Preparation { Snapshot, Guarded, Protect, Checked }
+enum Preparation { Guarded, Protect, Checked }
 
 /// Fresh zero-COW construction internally replaces its hot prefix and grants
 /// logical WRITE. Keep every VM peer stopped and revoke views until completion.
@@ -242,16 +242,34 @@ pub(super) fn with_mapping_mutation<T>(runtime: &Runtime, pid: Word,
     })
 }
 
-/// The caller already validated a live immutable-snapshot extent. Its pages
-/// can be detached directly; never omit quiescence, view invalidation or DETACH.
-pub(super) fn with_snapshot_write<T>(
-    runtime: &Runtime,
-    pid: Word,
-    address: Word,
-    bytes: Word,
-    operation: impl FnOnce() -> Result<T, i32>,
-) -> Result<T, i32> {
-    with_private_write_inner(runtime, pid, address, bytes, Preparation::Snapshot, operation)
+/// Only a current immutable private file extent reaches this point. It
+/// cannot contain shared file holes, seals or anonymous reservations.
+/// Keep the same acknowledged barrier even with the combined Alpha request.
+pub(super) fn protect_snapshot(
+    runtime: &Runtime, pid: Word, address: Word, bytes: Word, prot: Word,
+    protect: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), i32> {
+    invalidate_write_origin(runtime, pid);
+    let combined = match runtime.private_protect_support.get() {
+        1 => false,
+        2 => true,
+        _ => {
+            let supported = nanami_runtime::request_process_private_protect_supported() == Ok(true);
+            runtime.private_protect_support.set(if supported { 2 } else { 1 });
+            supported
+        }
+    };
+    with_vm_quiescence(runtime, pid, || {
+        super::guest_views::invalidate_range(runtime, pid, address, bytes);
+        if combined {
+            // The operation may have detached pages even on failure.
+            return nanami_runtime::request_process_private_protect(pid, address, bytes, prot)
+                .map_err(map_request_error);
+        }
+        nanami_runtime::request_process_private_write(pid, address, bytes, OS_PRIVATE_WRITE_DETACH_DEFERRED)
+            .map_err(map_request_error)?;
+        protect()
+    })
 }
 
 fn with_private_write_inner<T>(
@@ -271,7 +289,6 @@ fn with_private_write_inner<T>(
         }
     }
     let shared = match preparation {
-        Preparation::Snapshot => true,
         Preparation::Guarded | Preparation::Protect => runtime.managed_process(pid).is_some_and(|p| p.vm_private_shared)
             || may_have_readonly_backing(runtime, pid, address, bytes),
         Preparation::Checked => needs_checked_write_preparation(runtime, pid),
@@ -281,16 +298,12 @@ fn with_private_write_inner<T>(
     if bytes == 0 || (!shared && !large) {
         return operation();
     }
-    let query = shared && match preparation {
-        Preparation::Snapshot => false,
-        Preparation::Guarded | Preparation::Protect | Preparation::Checked => {
-            // Also applies to ordinary copyout: without a runnable peer or
-            // cached view, DETACH itself can answer an empty preparation.
-            // Never skip the authoritative operation or its VM barrier.
-            let group = runtime.vm_group(pid);
-            runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
-                || super::guest_views::has_cached_owner(runtime, pid)
-        }
+    // With neither a runnable peer nor cached aliases, DETACH can answer
+    // an empty preparation without a separate query.
+    let query = shared && {
+        let group = runtime.vm_group(pid);
+        runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
+            || super::guest_views::has_cached_owner(runtime, pid)
     };
     if shared && query && matches!(preparation, Preparation::Checked) {
         report_checked_preparation(pid, address, bytes, true);
@@ -301,15 +314,7 @@ fn with_private_write_inner<T>(
         return operation();
     }
     with_vm_quiescence(runtime, pid, || {
-        // An immutable file extent uses DETACH_DEFERRED and a bounded
-        // protection change. Neither operation can populate a COW cluster
-        // outside the requested pages. Only the successful outer commit
-        // can make disjoint leases visible under the new generation.
-        if matches!(preparation, Preparation::Snapshot) {
-            super::guest_views::invalidate_range(runtime, pid, address, bytes);
-        } else {
-            super::guest_views::invalidate(runtime, pid);
-        }
+        super::guest_views::invalidate(runtime, pid);
         if detach {
             if matches!(preparation, Preparation::Checked) {
                 report_checked_preparation(pid, address, bytes, false);
@@ -317,7 +322,7 @@ fn with_private_write_inner<T>(
             // This caller follows with protection while every peer remains
             // stopped. Avoid an intermediate old-rights PTE; failed protection
             // leaves initialized old-rights backing handled by snapshot faults.
-            let mode = if matches!(preparation, Preparation::Snapshot | Preparation::Protect) {
+            let mode = if matches!(preparation, Preparation::Protect) {
                 OS_PRIVATE_WRITE_DETACH_DEFERRED
             } else { OS_PRIVATE_WRITE_DETACH };
             nanami_runtime::request_process_private_write(pid, address, bytes, mode)

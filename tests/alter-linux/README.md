@@ -1099,6 +1099,12 @@ cc -O2 -ffreestanding -fno-stack-protector -nostdlib -static -no-pie \
     file-owner.c signals-x86_64.S -o file-owner
 ```
 
+Build `syscall-filters.c` with the same options and `signals-x86_64.S`.
+Install the static binary as `/usr/local/bin/syscall-filters` in the
+disposable guest. It re-executes this path to verify inheritance. Expect
+exit 0 and `SYSCALL-FILTERS-PASS` after filter validation, repeated
+gettid/getpid, synchronous SIGSYS handling and fork/exec checks.
+
 Build `file-access.c` with the same options and `signals-x86_64.S`.
 Run as root on a disposable writable ext2 root. Expect exit 0 and
 `FILE-ACCESS-PASS`. This checks all three access entry points, including

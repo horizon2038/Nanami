@@ -570,8 +570,16 @@ across fork/clone/exec; the current exec path never grants setuid/file capabilit
 PR_SET_KEEPCAPS/PR_GET_KEEPCAPS store a flag inherited at fork and cleared at
 exec. This does not grant Linux capabilities or native authority; capset still
 rejects nonzero capability sets. It permits iputils' empty-capability setup.
-PR_GET_SECCOMP reports zero; installing filters and other prctl options return
-errors rather than accepting unenforced security settings.
+After `PR_SET_NO_NEW_PRIVS`, `seccomp(SECCOMP_SET_MODE_FILTER)` or
+`PR_SET_SECCOMP` can install a verified classic BPF program. Filters run
+before dispatch, including for locally eligible UtD calls. Fork and clone
+inherit the chain, exec keeps it, and TSYNC checks for divergent peers
+before changing any thread. `PR_GET_SECCOMP` reports the active mode.
+`SECCOMP_GET_ACTION_AVAIL` reports support for ALLOW, ERRNO, TRAP and
+KILL_PROCESS. The verifier accepts constant returns for these actions.
+Strict mode, thread-only kill, trace, logging and user notification are
+unsupported. Installing filters does not create a user namespace or
+change the POSIX session identity.
 
 ### System V shared memory
 

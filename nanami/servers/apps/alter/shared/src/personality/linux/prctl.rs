@@ -164,7 +164,6 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
             process.no_new_privs = true;
             Ok(0)
         }
-        21 => Ok(0), // PR_GET_SECCOMP: no filter installed; SET is not accepted.
         #[cfg(feature = "syscall-scope")]
         0x4e53_0001 => {
             // Private diagnostic readout; not an A9N Kernel ABI. Scope must be

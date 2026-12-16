@@ -70,6 +70,7 @@ mod native {
         if CODE.is_empty()
             || crate::common::syscall_profile::ENABLED
             || cfg!(feature = "syscall-scope")
+            || runtime.syscall_filters.active(pid)
             || runtime.signals_pending
             || runtime.trace_ever_enabled
             || route == Route::Disabled

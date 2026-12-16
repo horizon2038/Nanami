@@ -8,7 +8,7 @@ fn page_count_preflight_allocation_failures_keep_the_original_extent_and_allow_r
     if option_env!("NANAMI_PFN_WORD_COUNTS") == Some("0") { return; }
     // Index buckets, chunk-directory growth, and the first count-word chunk.
     // The production word-size test verifies the LP64 layout used here.
-    let word_bytes = (64 + 3) * core::mem::size_of::<usize>();
+    let word_bytes = (64 + 4) * core::mem::size_of::<usize>();
     for bytes in [16 * core::mem::size_of::<Option<(usize, usize)>>(),
         4 * core::mem::size_of::<Vec<usize>>(), 32 * word_bytes]
     {

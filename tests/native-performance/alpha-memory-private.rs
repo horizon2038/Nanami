@@ -855,6 +855,42 @@ fn executable_snapshot_faults_keep_exact_rights_across_partial_words() {
 }
 
 #[test]
+fn executable_word_reuse_tracks_faulting_physical_pages_and_preserves_requested_rights() {
+    if !snapshots::EAGER_SNAPSHOT_WORDS || option_env!("NANAMI_PFN_WORD_COUNTS") == Some("0") {
+        return;
+    }
+    let mut a = Alpha::new();
+    let pages = 256;
+    let source = immutable_snapshot(&mut a, pages);
+    let base = 0x1000000;
+    let bytes = pages * PAGE_SIZE;
+    let prefix = Some(16 * PAGE_SIZE);
+    a.map_private_snapshot_with_prefix(4, 1, source, base, bytes, 5, None, prefix).unwrap();
+    let trigger = base + 135 * PAGE_SIZE;
+    assert_eq!(populate(&mut a, trigger, 2), Ok(0));
+    assert_eq!(populate(&mut a, trigger, 4), Ok(1));
+
+    // Change the virtual alignment. Pages faulted only by association with
+    // the previous cluster must not activate an adjacent word.
+    for (pid, rights) in [(2, 5), (3, 1)] {
+        let start = base + 48 * PAGE_SIZE;
+        a.map_private_snapshot_with_prefix(4, pid, source, start, bytes, rights, None, prefix).unwrap();
+        let space = a.processes.memory_context(pid).unwrap().address_space;
+        for index in 0..pages {
+            let va = start + index * PAGE_SIZE;
+            let warm = rights == 5 && (80..144).contains(&index);
+            let resident = index < 16 || warm;
+            let vm = a.processes.vm_space(pid).unwrap();
+            assert_eq!(vm.permissions(va), rights);
+            assert_eq!(vm.mapping_deferred(va), !resident, "pid={pid} index={index}");
+            let mapped = KERNEL.with_borrow(|k| k.ptes.get(&(space, va)).map(|pte| pte.1));
+            assert_eq!(mapped, resident.then_some(rights));
+            assert_eq!(a.physical(pid, va), a.physical(1, base + index * PAGE_SIZE));
+        }
+    }
+}
+
+#[test]
 fn deferred_contiguous_snapshot_word_fallback_replaces_partial_results_and_keeps_ownership() {
     for reject in [false, true] {
         for eager in [None, Some(16 * PAGE_SIZE)] {

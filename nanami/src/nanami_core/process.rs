@@ -1168,6 +1168,14 @@ impl ProcessManager {
         )
     }
 
+    pub fn note_snapshot_fault(&mut self, page: usize) {
+        self.physical_allocations.note_snapshot_fault(page);
+    }
+
+    pub fn snapshot_word_touched(&self, first: usize) -> bool {
+        self.physical_allocations.snapshot_word_touched(first)
+    }
+
     pub fn physical_reference_count(&self, allocation: ProcessPhysicalAllocation) -> usize {
         self.physical_allocations.count(allocation)
     }

@@ -10,6 +10,9 @@ const CHUNK_WORDS: usize = 32;
 struct Word {
     key: usize,
     present: u64,
+    // Faulted pages of live snapshots. A hint for choosing when to install
+    // already approved mappings, never an ownership or permissions check.
+    touched: u64,
     next_free: Link,
     counts: [usize; PAGES],
 }
@@ -18,6 +21,31 @@ struct Word {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn fault_hints_cover_exact_words_and_retire_with_the_last_reference() {
+        let mut counts = PageCounts::default();
+        for page in 0..192 { counts.increment(page); }
+        for page in [0, 63, 64, 65, 127, 191] {
+            counts.increment(page);
+            counts.note_fault(page);
+            let (slot, offset, n) = counts.entry(page);
+            counts.retire(slot, offset, n);
+            for start in 0..=128 {
+                assert_eq!(counts.touched_word(start), (start..start + PAGES).contains(&page));
+            }
+            counts.remove(page);
+            counts.increment(page);
+            for start in 0..=128 { assert!(!counts.touched_word(start)); }
+        }
+        counts.note_fault(256);
+        counts.increment(256);
+        assert!(!counts.touched_word(256));
+        counts.note_fault(256);
+        counts.remove(256);
+        counts.increment(320);
+        assert!(!counts.touched_word(320));
+    }
 
     fn check(counts: &PageCounts, model: &BTreeMap<usize, usize>) {
         let actual: BTreeMap<_, _> = counts.entries().collect();
@@ -148,7 +176,7 @@ mod tests {
     #[test]
     fn range_reservation_publishes_nothing_and_dense_counts_use_sub_mib_metadata() {
         // The real allocator-failure harness targets this LP64 chunk size.
-        assert_eq!(core::mem::size_of::<Word>(), (PAGES + 3) * core::mem::size_of::<usize>());
+        assert_eq!(core::mem::size_of::<Word>(), (PAGES + 4) * core::mem::size_of::<usize>());
         let mut counts = PageCounts::default();
         assert!(counts.reserve_range(0, 0).is_err());
         assert!(counts.reserve_range(usize::MAX, 2).is_err());
@@ -270,7 +298,7 @@ impl PageCounts {
         } else {
             let slot = self.len;
             self.chunks[slot / CHUNK_WORDS].push(Word {
-                key, present: 0, next_free: Link::new(None), counts: [0; PAGES],
+                key, present: 0, touched: 0, next_free: Link::new(None), counts: [0; PAGES],
             });
             self.len += 1;
             slot
@@ -285,6 +313,21 @@ impl PageCounts {
         let word = self.word(self.find(page / PAGES)?);
         let offset = page % PAGES;
         (word.present & (1u64 << offset) != 0).then_some(word.counts[offset])
+    }
+
+    pub(super) fn note_fault(&mut self, page: usize) {
+        if let Some(slot) = self.find(page / PAGES) {
+            let word = self.word_mut(slot);
+            word.touched |= word.present & (1u64 << (page % PAGES));
+        }
+    }
+
+    /// A virtual word need not start on a physical word boundary.
+    pub(super) fn touched_word(&self, first: usize) -> bool {
+        let key = first / PAGES;
+        let shift = first % PAGES;
+        let bits = |key| self.find(key).map_or(0, |slot| self.word(slot).touched);
+        bits(key) >> shift != 0 || (shift != 0 && bits(key + 1) << (PAGES - shift) != 0)
     }
 
     pub(super) fn increment(&mut self, page: usize) {
@@ -318,6 +361,7 @@ impl PageCounts {
         let count = word.counts[offset];
         word.counts[offset] = 0;
         word.present &= !(1u64 << offset);
+        word.touched &= !(1u64 << offset);
         if word.present == 0 {
             let key = word.key;
             assert_eq!(self.indices[Self::partition(key)].remove(key), Some(slot));

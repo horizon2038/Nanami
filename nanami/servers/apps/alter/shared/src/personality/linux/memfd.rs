@@ -16,6 +16,13 @@ pub(super) use file_pages::{prepare_read, prepare_write};
 // Pin the first page before publishing a larger range. This establishes
 // an inode-size fence without issuing hundreds of provider calls at mmap.
 const EAGER_FILE_BYTES: Word = 64 * LINUX_PAGE_SIZE;
+// The factory negotiates support once. Its descriptors still describe
+// individually owned pages, so sparse holes and truncate work as before.
+const BATCH_ANONYMOUS_PAGES: bool = match option_env!("NANAMI_MEMFD_PAGE_BATCH") {
+    Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
+    None => cfg!(target_arch = "x86_64"),
+};
+
 fn eager_file_pages(bytes: Word) -> bool {
     !cfg!(target_arch = "x86_64") || bytes <= EAGER_FILE_BYTES
 }
@@ -165,12 +172,15 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
 fn backing_pages(runtime: &Runtime, id: Word, first: Word, sources: &mut [Word]) -> Result<(), i32> {
     let memory = object(runtime, id)?;
     if sources.len() > 1 && sources.len() <= OS_MEMORY_PAGES_MAX && memory.backing.is_none()
-        && (cfg!(test) || option_env!("NANAMI_MEMFD_PAGE_BATCH") == Some("1"))
+        && (cfg!(test) || BATCH_ANONYMOUS_PAGES)
     {
         let mut missing = 0;
-        for (position, source) in sources.iter_mut().enumerate() {
-            *source = memory.pages.borrow().get(&(first + position)).copied().unwrap_or(0);
-            missing += usize::from(*source == 0);
+        {
+            let pages = memory.pages.borrow();
+            for (position, source) in sources.iter_mut().enumerate() {
+                *source = pages.get(&(first + position)).copied().unwrap_or(0);
+                missing += usize::from(*source == 0);
+            }
         }
         if missing == 0 {
             return Ok(());

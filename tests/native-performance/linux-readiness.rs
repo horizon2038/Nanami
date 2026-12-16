@@ -5005,6 +5005,29 @@ fn shared_anonymous_constructor_batches_uniform_rights_without_copying_backing()
 }
 
 #[test]
+fn sparse_shared_mappings_create_only_missing_pages_and_reuse_them_on_reattach() {
+    let offset = LINUX_PAGE_SIZE;
+    let (mut r, file, expected) = final_memfd_fixture(offset, 70, 1);
+    r.memfd_batch.borrow_mut().0 = Ok(true);
+    SHARE_PAGES_SUPPORT.with(|supported| supported.set(Some(true)));
+    for _ in 0..2 {
+        let base = memfd::map(&mut r, 1, 0, 70 * LINUX_PAGE_SIZE, 3, 1, file, offset).unwrap();
+        if option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0") {
+            // Four 17-page runs. The last two pages have just one hole.
+            assert_eq!(r.memfd_batch.borrow().1, [8, 9, 8, 9]);
+        }
+        ALIASES.with_borrow(|aliases| {
+            for (index, data) in expected.iter().enumerate() {
+                let page = &aliases[&(1, base + index * LINUX_PAGE_SIZE)];
+                assert_eq!(&page.0[..], data);
+                assert_eq!(page.1, 3);
+                assert_eq!(page.0.as_ptr() as Word, memfd::page(&r, file.resource, index + 1).unwrap());
+            }
+        });
+    }
+}
+
+#[test]
 fn shared_constructor_negotiates_once_and_preserves_scalar_fallback_and_permissions() {
     for support in [Some(true), Some(false), None] {
         let (mut r, file, expected) = final_memfd_fixture(0, 37, 2);

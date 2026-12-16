@@ -320,6 +320,39 @@ fn unmapped_frame_words_keep_slice_identity_and_flags_without_claiming_a_leaf_ta
 }
 
 #[test]
+fn deferred_snapshot_slices_preserve_their_live_neighbours() {
+    let mut vm = VmSpace::new();
+    let base = 0x400000;
+    let at = |page: usize| base + page * 4096;
+    vm.record_frame(at(0), 15).unwrap();
+    vm.set_permissions(at(0), 3);
+    vm.record_deferred_frame_run(at(48), &[401; 16], false).unwrap();
+    vm.complete_deferred_mapping(at(48));
+    vm.set_permissions(at(48), 5);
+    assert!(vm.record_deferred_frame_run(at(49), &[55; 16], true).is_err());
+    assert!(vm.record_deferred_frame_run(at(33), &[55; 16], true).is_err());
+    assert!(vm.record_deferred_frame_run(at(1), &[], true).is_err());
+    assert!(vm.record_deferred_frame_run(at(1) + 1, &[55; 16], true).is_err());
+    assert!(vm.record_deferred_frame_run(usize::MAX & !4095, &[55], true).is_err());
+    assert_eq!(vm.find_frame(at(33)), None);
+    vm.record_deferred_frame_run(at(1), &[201; 47], true).unwrap();
+    for page in 0..64 {
+        let va = at(page);
+        let (frame, rights) = match page {
+            0 => (15, 3),
+            1..=47 => (201, 1),
+            48 => (401, 5),
+            _ => (401, 1),
+        };
+        assert_eq!(vm.permissions(va), rights);
+        assert_eq!(vm.find_frame(va), Some(frame));
+        assert_eq!(vm.mapping_deferred(va), page != 0 && page != 48);
+        assert_eq!(vm.snapshot_page_managed(va), page != 0);
+        assert_eq!(vm.private_page_shared(va), (1..48).contains(&page));
+    }
+}
+
+#[test]
 fn pending_small_frame_words_keep_all_existing_table_hints_without_creating_readiness() {
     use vm_space::{VmSpace, VmTracker, FRAME_WORD_BYTES, FRAME_WORD_PAGES};
     let mut vm = VmSpace::new();

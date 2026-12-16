@@ -218,16 +218,20 @@ impl Alpha {
             let deferred = eager.is_some_and(|prefix| offset * PAGE_SIZE >= prefix);
             let eager_word = EAGER_SNAPSHOT_WORDS && !deferred && eager.is_none_or(|prefix|
                 (offset + FRAME_WORD_PAGES) <= prefix / PAGE_SIZE);
-            if (deferred || eager_word) && va & (FRAME_WORD_BYTES - 1) == 0
-                && page_count - offset >= FRAME_WORD_PAGES {
-                let mut frames = [0; FRAME_WORD_PAGES];
+            // Never cross a bitmap word or the eager/deferred boundary.
+            // Keep small sparse runs scalar. A deferred run can be published
+            // as a unit because there are no hardware MAPs to roll back.
+            let run = (page_count - offset).min(FRAME_WORD_PAGES - (va % FRAME_WORD_BYTES) / PAGE_SIZE);
+            if (deferred && run >= 16) || (eager_word && run == FRAME_WORD_PAGES) {
+                let mut storage = [0; FRAME_WORD_PAGES];
+                let frames = &mut storage[..run];
                 // The contiguous plan already checked every source reference.
                 // Resolve Ready conversion ranges once per word, retaining the
                 // scalar path for fragmented backing or an unavailable range.
                 // Nothing is published until the complete word is collected.
                 let collected = match &backing {
                     SnapshotBacking::Contiguous { first, .. } => self.memory
-                        .read_ready_pool_frames(first + offset, &mut frames).is_ok(),
+                        .read_ready_pool_frames(first + offset, frames).is_ok(),
                     SnapshotBacking::Pages(_) => false,
                 };
                 if !collected {
@@ -238,7 +242,7 @@ impl Alpha {
                 }
                 let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
                 if deferred {
-                    vm.record_deferred_frame_word(va, &frames, true)
+                    vm.record_deferred_frame_run(va, frames, true)
                         .map_err(|_| CapabilityError::Fatal)?;
                 } else {
                     // One aligned word cannot cross a 512-page leaf table.
@@ -247,13 +251,13 @@ impl Alpha {
                     if !vm.page_tables_ready(va) {
                         self.memory.ensure_page_tables(space, va, vm)?;
                     }
-                    vm.record_pending_small_frame_word(va, &frames)
+                    vm.record_pending_small_frame_word(va, &storage)
                         .map_err(|_| CapabilityError::Fatal)?;
                     vm.mark_private_range_shared(va, va + FRAME_WORD_BYTES);
                     // Record the already-ensured table through the ordinary
                     // tracker once, without evicting/reinserting a warm hint.
-                    vm.record_frame(va, frames[0]).map_err(|_| CapabilityError::Fatal)?;
-                    for (index, &frame) in frames.iter().enumerate() {
+                    vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
+                    for (index, &frame) in storage.iter().enumerate() {
                         let address = va + index * PAGE_SIZE;
                         if let Err(error) = arch::address_space::map(space, frame, address, attributes) {
                             // Ownership of the complete source-alias batch was
@@ -275,7 +279,7 @@ impl Alpha {
                         eager_words += 1;
                     }
                 }
-                offset += FRAME_WORD_PAGES;
+                offset += run;
                 continue;
             }
             let frame = self.memory.physical_frame_descriptor_from_index(backing.physical_page(offset))

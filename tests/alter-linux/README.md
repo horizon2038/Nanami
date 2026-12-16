@@ -3,6 +3,12 @@
 [CPU feature reporting](../native-performance/linux-cpu-info.md) records
 `cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
 
+`munmap-views.c` checks a two-page hole with an unaligned end, repeated
+address reuse and adjacent socket copy buffers. Build with
+`cc -O2 munmap-views.c -o munmap-views` and run in the guest. Expect
+`MUNMAP-VIEWS-PASS` and exit zero. The native `linux-guest-views` test
+also checks the number of grants and an interrupted release.
+
 `anonymous-hole.c` checks write-first anonymous pages, zero padding, fork/COW,
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.

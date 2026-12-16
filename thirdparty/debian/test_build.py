@@ -177,6 +177,46 @@ class DebianBuild(unittest.TestCase):
         self.assertNotIn("openssh-server", included)
         self.assertNotIn("inetutils-telnetd", included)
 
+    def test_desktop_uses_the_packaged_wallpaper_on_the_virtual_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "debian.tar"
+            archive(source, [(build.XFCE_WALLPAPER, b"jpeg", None)])
+            result = build.assemble(source, root / "image")
+            path = "debian/rootfs/" + build.XFDESKTOP_PROFILE
+            with tarfile.open(result / "overlay.tar") as image:
+                channel = ET.fromstring(image.extractfile(path).read())
+                self.assertEqual(channel.get("name"), "xfce4-desktop")
+                setting = channel
+                for key in ("backdrop", "screen0", "monitorVirtual-1", "workspace0", "last-image"):
+                    setting = setting.find(f"property[@name='{key}']")
+                    self.assertIsNotNone(setting, key)
+                self.assertEqual(setting.get("type"), "string")
+                self.assertEqual(setting.get("value"), "/" + build.XFCE_WALLPAPER)
+                self.assertEqual(image.extractfile("debian/rootfs" + setting.get("value")).read(), b"jpeg")
+                self.assertNotIn("debian/rootfs/" + build.XFDESKTOP_USER, image.getnames())
+
+    def test_wallpaper_preserves_existing_settings_and_requires_a_regular_file(self):
+        photo = (build.XFCE_WALLPAPER, b"jpeg", None)
+        svg = "usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-svg.so"
+        for entries in ([], [(build.XFCE_WALLPAPER, b"", None)],
+                        [(build.XFCE_WALLPAPER, b"", (tarfile.SYMTYPE, "missing.jpg"))],
+                        [photo, (svg, b"loader", None)],
+                        [photo, (build.XFDESKTOP_PROFILE, b"system", None)],
+                        [photo, (build.XFDESKTOP_USER, b"user", None)]):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "debian.tar"
+                archive(source, entries)
+                result = build.assemble(source, root / "image")
+                with tarfile.open(result / "overlay.tar") as image:
+                    for channel in (build.XFDESKTOP_PROFILE, build.XFDESKTOP_USER):
+                        path = "debian/rootfs/" + channel
+                        expected = [data for name, data, _ in entries if name == channel]
+                        self.assertEqual(image.getnames().count(path), len(expected))
+                        if expected:
+                            self.assertEqual(image.extractfile(path).read(), expected[0])
+
     def test_xfwm_first_login_defaults_come_from_the_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

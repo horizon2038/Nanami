@@ -171,6 +171,9 @@ def configuration(desktop=False):
     }
 
 
+XFDESKTOP_PROFILE = "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+XFDESKTOP_USER = "root/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+XFCE_WALLPAPER = "usr/share/backgrounds/xfce/xfce-blue.jpg"
 XFWM_PROFILE = "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
 
 
@@ -209,6 +212,18 @@ def seed_window_manager(profile, defaults):
             ET.SubElement(general, "property", name=key, type=kind, value=value)
     ET.indent(tree)
     tree.write(profile, encoding="utf-8", xml_declaration=True)
+
+
+def needs_wallpaper_default(entries):
+    # The minimal image ships xfce-x.svg without the GdkPixbuf SVG loader.
+    # Let existing channels and SVG-capable images choose their own backdrop.
+    if XFDESKTOP_PROFILE in entries or XFDESKTOP_USER in entries:
+        return False
+    wallpaper = entries.get(XFCE_WALLPAPER)
+    if wallpaper is None or not wallpaper.isfile() or not wallpaper.size:
+        return False
+    return not any(path.endswith("/loaders/libpixbufloader-svg.so")
+                   and "/gdk-pixbuf-2.0/" in path for path in entries)
 
 
 def seed_panel(source, entries):
@@ -282,6 +297,8 @@ def assemble(archive, output, shared_linux=None):
             if not entry.is_file():
                 continue
             relative = entry.relative_to(HERE / "profile")
+            if relative.as_posix() == XFDESKTOP_PROFILE and not needs_wallpaper_default(entries):
+                continue
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(entry, destination)

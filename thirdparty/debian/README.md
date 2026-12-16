@@ -220,6 +220,21 @@ migration. It skips this if there is existing Xfce configuration in the
 home or an existing system panel channel. Rebuilding a separate image
 does not update an existing guest home.
 
+The minimal image includes Xfce's SVG wallpaper but lacks the GdkPixbuf
+SVG loader. When the packaged `xfce-blue.jpg` is available, the importer
+sets it as the system default for the Nanami KMS output `Virtual-1`.
+It preserves existing system and root desktop channels and skips this
+default when the SVG loader is installed. The user can still change the
+wallpaper in Desktop Settings. On an existing image with a black background,
+select `/usr/share/backgrounds/xfce/xfce-blue.jpg` there. To set that
+image on an existing default session, run this in the Xfce terminal.
+
+```sh
+xfconf-query -c xfce4-desktop \
+    -p /backdrop/screen0/monitorVirtual-1/workspace0/last-image \
+    -n -t string -s /usr/share/backgrounds/xfce/xfce-blue.jpg
+```
+
 Xorg runs with `-dumbSched` to check time between requests and avoid a
 periodic scheduling signal. This also moves input processing onto Xorg's
 main thread. A long request can delay input until it finishes.

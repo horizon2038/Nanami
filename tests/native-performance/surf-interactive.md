@@ -150,3 +150,18 @@ directories include `mode.json` with the QMP `query-kvm` result in
 `accel` and the disk's `inserted.cache` object in `cache`, the script
 also checks the KVM flag, matching cache settings and enabled flushes.
 Without those files the accelerator label comes from the command line.
+
+To compare both accelerators together, include `mode.json` in every boot
+directory and collect at least two independent boots per accelerator on
+each side. The script groups boots by the QMP result.
+
+```sh
+python3 tests/native-performance/desktop_latency.py --accel both \
+    --before before/kvm-* before/tcg-* --after after/kvm-* after/tcg-*
+```
+
+The final table pairs the changes in elapsed time for each metric. When
+the KVM median falls by at least 5% and TCG stays flat or gets slower,
+the table flags that row for review using the unrounded medians. Check
+the size of the TCG change, other intervals, maxima and application
+output before accepting a change.

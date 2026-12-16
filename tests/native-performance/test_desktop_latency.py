@@ -21,6 +21,39 @@ SURF-INTERACTIVE-STATUS=0
 
 
 class DesktopLatency(unittest.TestCase):
+    def test_joint_review_uses_unrounded_elapsed_medians(self):
+        self.assertEqual(latency.assessment(100, 99, 100, 99), "both faster")
+        self.assertEqual(latency.assessment(10000, 9500, 100, 101), "KVM >=5% shorter, review TCG")
+        self.assertEqual(latency.assessment(100000, 95001, 100, 101), "no joint gain")
+        self.assertEqual(latency.assessment(100, 101, 100, 90), "no joint gain")
+        self.assertEqual(latency.assessment(100, 95, 100, 200), "KVM >=5% shorter, review TCG")
+
+    def test_joint_groups_require_independent_boots_and_qmp_data(self):
+        with tempfile.TemporaryDirectory() as root:
+            boots = []
+            for index in range(8):
+                path = Path(root) / str(index)
+                path.mkdir()
+                boots.append(path)
+                kvm = index % 2 == 0
+                device = {"accel": {"enabled": kvm}, "cache": {"no-flush": False}}
+                (path / "mode.json").write_text(json.dumps(device))
+                (path / "redirect").write_text("GPU\n")
+                (path / "json").write_text('[{"type":"GPU"}]')
+                (path / "ff.log").write_text(trials())
+                (path / "browser").write_text(BROWSER.replace("=22", f"={30 + index}"))
+            before, after = boots[:4], boots[4:]
+            groups = latency.comparisons(before, after, "both")
+            self.assertEqual(groups["kvm"][0]["Surf navigation"], [30, 32])
+            self.assertEqual(groups["tcg"][1]["Surf navigation"], [35, 37])
+            with self.assertRaisesRegex(ValueError, "two tcg boots"):
+                latency.comparisons(before, after[:-1], "both")
+            with self.assertRaisesRegex(ValueError, "used twice"):
+                latency.comparisons(before, after + [before[0]], "both")
+            (after[0] / "mode.json").unlink()
+            with self.assertRaisesRegex(ValueError, "mode.json"):
+                latency.comparisons(before, after, "both")
+
     def test_first_repeat_redirect_and_profile_are_separate(self):
         self.assertEqual(latency.fastfetch(trials()), {
             "Fastfetch first": [1], "Fastfetch repeat": [2, 3, 4, 5, 6], "Fastfetch file": [7],

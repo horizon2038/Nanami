@@ -25,6 +25,10 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
             continue;
         }
         let mut cmd = util::cargo();
+        if app.binary == "alter-linux" && args.arch == Arch::X86_64 {
+            let image = build_receiver(root, app, &target, args)?;
+            cmd.env("NANAMI_UTD_IMAGE", image);
+        }
         cmd.current_dir(root.join("nanami/servers"))
             .args(["build", "--manifest-path"])
             .arg(&app.manifest)
@@ -45,6 +49,9 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
                 "CARGO_ENCODED_RUSTFLAGS",
                 format!("-C\x1flink-arg=-T{}", util::path_text(&linker)?),
             );
+        if app.binary == "alter-linux" && args.arch == Arch::X86_64 {
+            cmd.args(["--features", "embedded-receiver"]);
+        }
         if args.profile == Profile::Release {
             cmd.arg("--release");
         }
@@ -55,6 +62,55 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
     }
     package_boot_archive(root, args, &apps, false)?;
     Ok(())
+}
+
+// Build a self-contained Rust entry point, independent of the supervisor's
+// link address. Even a debug supervisor must fit the receiver in one RX page.
+fn build_receiver(
+    root: &Path,
+    app: &payload::App,
+    target: &Path,
+    args: &Common,
+) -> Result<PathBuf> {
+    let linker = app.manifest.with_file_name("src").join("receiver.ld");
+    let dir = payload::target_dir(root);
+    let mut cmd = util::cargo();
+    cmd.current_dir(root.join("nanami/servers"))
+        .args(["rustc", "--manifest-path"])
+        .arg(&app.manifest)
+        .args([
+            "--release",
+            "--bin",
+            "utd-receiver",
+            "--features",
+            "receiver-image",
+        ])
+        .arg("--target")
+        .arg(target)
+        .args([
+            "-Z",
+            "json-target-spec",
+            "-Z",
+            "build-std=core,alloc,compiler_builtins",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+        ])
+        .env("CARGO_TARGET_DIR", &dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args([
+            "--",
+            "-C",
+            "relocation-model=pic",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "link-arg=--oformat=binary",
+            "-C",
+        ])
+        .arg(format!("link-arg=-T{}", util::path_text(&linker)?));
+    util::command(cmd, args.dry_run)?;
+    Ok(dir.join("x86_64-unknown-a9n/release/utd-receiver"))
 }
 
 fn package_boot_archive(

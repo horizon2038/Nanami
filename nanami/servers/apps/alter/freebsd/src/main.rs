@@ -4,6 +4,9 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
+const UTD_IMAGE: &[u8] = &[];
+
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
 use nanami_runtime::{RequestError, Word};
 

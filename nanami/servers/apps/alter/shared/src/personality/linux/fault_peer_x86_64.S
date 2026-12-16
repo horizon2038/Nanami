@@ -1,10 +1,8 @@
-// Runs in the guest's address space with its own capability root. No stack,
-// heap, TLS, or user pointers. The kernel writes the remainder of the fault
-// context into an IPC frame with no guest mapping.
-.section .text.nanami_fault_peer,"ax",@progbits
-.balign 16
-.global nanami_fault_peer_start
-nanami_fault_peer_start:
+// Only the A9N transport lives here. No return address or stack state
+// survives a guest resume. The supervisor snapshot is in the RX page.
+.section .utd.entry,"ax",@progbits
+.global _start
+_start:
 .Lpeer_start:
     xor ebp, ebp
     mov esi, {receive}
@@ -15,28 +13,25 @@ nanami_fault_peer_start:
     syscall
     test rdi, rdi
     jz .Lpeer_return
-    cmp r9, {invalid_call}
+    cmp r9, 5
     jne .Lpeer_return
-    // Rust supplies (syscall number, result) pairs in the RX page.
-    // Zero ends the table. Never dereference a guest-controlled pointer.
-    lea rbx, [rip + .Lpeer_values]
-.Lpeer_next:
-    mov rax, [rbx]
-    test rax, rax
-    jz .Lpeer_return
-    cmp r12, rax
-    je .Lpeer_value
-    add rbx, 16
-    jmp .Lpeer_next
-.Lpeer_value:
-    mov r9, [rbx + 8]
+    and edx, 0x1fe
+    cmp edx, 26
+    jb .Lpeer_return
+    lea rsp, [rip + .Lpeer_start + {stack}]
+    lea rdi, [rip + .Lpeer_start + {state}]
+    mov rsi, r12
+    lea rdx, [rip + .Lpeer_start + {buffer}]
+    call {dispatch}
+    cmp rax, -1
+    je .Lpeer_return
+    mov r9, rax
     inc rbp
     mov esi, {reply_receive}
     mov edx, 3
     jmp .Lpeer_wait
 .Lpeer_return:
-    // Hand back before touching the guest context or executing any effects.
-    // The controller stops this PCB and cancels the call without replying.
+    // The original guest fault is still pending. No effect has been applied.
     mov rax, {kernel_call}
     mov rdi, {callback}
     mov esi, {call}
@@ -46,8 +41,4 @@ nanami_fault_peer_start:
     lea r12, [rip + .Lpeer_start]
     syscall
     ud2
-.balign 8
-.Lpeer_values:
-.global nanami_fault_peer_end
-nanami_fault_peer_end:
 .previous

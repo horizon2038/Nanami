@@ -132,6 +132,16 @@ impl VirtualNode {
         }
     }
 
+    // These virtual devices never consult a queue or modify a file offset.
+    // A zero-producing read still needs a checked guest write.
+    pub const fn reads_as_eof(self) -> bool {
+        matches!(self, Self::DevNull)
+    }
+
+    pub const fn discards_writes(self) -> bool {
+        matches!(self, Self::DevNull | Self::DevZero)
+    }
+
     pub const fn is_random_device(self) -> bool {
         matches!(self, Self::DevRandom | Self::DevUrandom)
     }

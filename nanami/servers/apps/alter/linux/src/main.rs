@@ -3,6 +3,11 @@
 #![feature(alloc_error_handler)]
 
 extern crate alloc;
+
+#[cfg(all(target_arch = "x86_64", feature = "embedded-receiver"))]
+const UTD_IMAGE: &[u8] = include_bytes!(env!("NANAMI_UTD_IMAGE"));
+#[cfg(all(target_arch = "x86_64", not(feature = "embedded-receiver")))]
+const UTD_IMAGE: &[u8] = &[];
 mod context_api;
 
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};

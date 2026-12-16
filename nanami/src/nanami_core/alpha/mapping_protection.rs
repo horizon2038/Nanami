@@ -165,13 +165,15 @@ impl Alpha {
         // committed together after the last fallible operation. No other
         // Alpha request can change this backing during the transaction.
         let mut bulk = end..end;
+        let mut old_bulk_rights = 0;
         if keep_deferred && !sparse && large.is_empty() && matches!(permissions, 1 | 4 | 5) {
             let start = (base + FRAME_WORD_BYTES).next_multiple_of(FRAME_WORD_BYTES);
             let limit = end & !(FRAME_WORD_BYTES - 1);
-            if start < limit && self.processes.vm_space(pid)
-                .is_some_and(|vm| vm.deferred_readonly_range(start, limit))
+            if let Some(old) = self.processes.vm_space(pid)
+                .and_then(|vm| vm.deferred_snapshot_permissions(start, limit))
             {
                 bulk = start..limit;
+                old_bulk_rights = old;
             }
         }
         let ordinary = || {
@@ -325,7 +327,7 @@ impl Alpha {
             }
         }
         if !bulk.is_empty() {
-            if permissions != 1 {
+            if permissions != old_bulk_rights {
                 vm.set_permission_words(bulk.start, bulk.end, permissions);
             }
             #[cfg(not(test))]

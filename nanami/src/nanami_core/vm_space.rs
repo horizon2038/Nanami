@@ -770,7 +770,7 @@ impl VmSpace {
         let end = base.checked_add(frames.len() * 4096).ok_or(())?;
         let word = base >> 18;
         // Preserve any uncertainty independently, just like record_frame.
-        // It still excludes these pages from deferred_readonly_range.
+        // It still excludes these pages from deferred_snapshot_permissions.
         if word != (end - 1) >> 18 || self.has_backed_pages(base, end)
             || self.has_device_pages(base, end) {
             return Err(());
@@ -976,17 +976,19 @@ impl VmSpace {
             .any(|(&word, bits)| bits[0] & PagePermissions::mask(word, start, end) != 0)
     }
 
-    /// Every aligned page must still have an initialized Frame, exact R
-    /// rights and a confirmed absent PTE. A missing bitmap word is a hole.
-    pub fn deferred_readonly_range(&self, start: usize, end: usize) -> bool {
-        if start >= end || (start | end) & 4095 != 0 { return false; }
+    /// Uniform R or RX on initialized Frames with confirmed absent PTEs.
+    /// A missing bitmap word is a hole. Never infer rights from a neighbour.
+    pub fn deferred_snapshot_permissions(&self, start: usize, end: usize) -> Option<usize> {
+        if start >= end || (start | end) & 4095 != 0 { return None; }
         let first = start >> 18;
         let last = (end - 1) >> 18;
         let mut words = self.deferred_snapshots.range(first..=last);
-        (first..=last).all(|word| {
+        let deferred = (first..=last).all(|word| {
             let mask = PagePermissions::mask(word, start, end);
             words.next().is_some_and(|(&key, bits)| key == word && bits[0] & mask == mask)
-        }) && self.readonly_backed_range(start, end)
+        });
+        if !deferred { return None; }
+        [1, 5].into_iter().find(|&rights| self.backed_range_with_permissions(start, end, rights))
     }
 
     /// Only for initialized, referenced RAM whose PTE is confirmed absent.

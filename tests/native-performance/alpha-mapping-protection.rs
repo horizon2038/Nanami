@@ -318,8 +318,8 @@ fn deferred_segment_commits_only_after_all_eager_maps_succeed() {
             KERNEL.with_borrow_mut(|k| { k.ptes.remove(&(space, va)); });
         }
         let vm = alpha.processes.vm_space(1).unwrap();
-        assert!(vm.deferred_readonly_range(VA, end - PAGE_SIZE));
-        assert!(!vm.deferred_readonly_range(VA, end));
+        assert_eq!(vm.deferred_snapshot_permissions(VA, end - PAGE_SIZE), Some(1));
+        assert_eq!(vm.deferred_snapshot_permissions(VA, end), None);
         if let Some(index) = failure {
             KERNEL.with_borrow_mut(|k| {
                 k.map_failure_at = Some(index);
@@ -356,14 +356,15 @@ fn deferred_word_requires_exact_backing_presence_and_rights() {
         vm.set_permissions(va, 1);
         vm.mark_mapping_deferred(va);
     }
-    assert!(!vm.deferred_readonly_range(VA, end));
+    assert_eq!(vm.deferred_snapshot_permissions(VA, end), None);
     vm.record_frame(hole, hole).unwrap();
-    assert!(vm.deferred_readonly_range(VA, end));
+    assert_eq!(vm.deferred_snapshot_permissions(VA, end), Some(1));
     vm.set_permissions(hole, 5);
-    assert!(!vm.deferred_readonly_range(VA, end));
-    vm.set_permissions(hole, 1);
+    assert_eq!(vm.deferred_snapshot_permissions(VA, end), None);
+    for va in (VA..end).step_by(PAGE_SIZE) { vm.set_permissions(va, 5); }
+    assert_eq!(vm.deferred_snapshot_permissions(VA, end), Some(5));
     vm.mark_mapping_uncertain(hole);
-    assert!(!vm.deferred_readonly_range(VA, end));
+    assert_eq!(vm.deferred_snapshot_permissions(VA, end), None);
 }
 
 #[test]

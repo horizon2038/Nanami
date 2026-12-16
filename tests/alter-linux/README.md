@@ -580,6 +580,16 @@ is slightly slower, 21.148 -> 21.543 s. First-ping elapsed medians are
 two observations per variant and visible boot variance, no browser speedup is
 established. Raw reports and hashes are in `out/private-free-LDm2ck/`.
 
+Build the mixed syscall check with
+`cc -O2 -Wall -Wextra -Werror -o utd-syscalls utd-syscalls.c`. Run the same
+binary in both Linux modes and require exit 0 and `UTD-MIX-PASS`. Each
+of five samples times 512 iterations of nine calls using /dev/null,
+/dev/zero, F_GETFD, a program break query, the scheduler priority bounds
+and getpid. The test then checks a real copyout, close-on-exec flags, FD
+reuse, one pipe byte and EOF after a handback. Compare identical launches
+with diagnostics disabled. This test measures syscall overhead. Measure
+storage transfer and desktop startup independently.
+
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.

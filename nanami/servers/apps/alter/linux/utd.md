@@ -37,6 +37,22 @@ The controller uses the same native stat encoder for ordinary delivery
 and for the one immutable descriptor in the image. Regular file metadata
 and file positions remain with their owners.
 
+## Shared transfer code
+
+The controller uses the same checked guest memory functions in both
+modes. A current RAM view lets it copy between the guest backing and the
+final buffer. A missing view can require an Alpha request. The controller
+never dereferences an address from the receiver's page table directly.
+
+Fixed terminal records, epoll events, sendfile offsets, and known clone3
+records use stack storage sized by the ABI. Short Unix addresses read
+only the supplied bytes. Larger clone3 extensions are checked together
+with their prefix in the existing bounded input area. Socket address and
+option results use an ordered pair of data and length writes. A zero
+capacity touches only the length. If the pages are missing, the controller
+can prepare lazy backing and retry the copy without consuming more input
+or repeating any descriptor operation.
+
 ## Dispatch inventory
 
 The rows partition the syscall names in the Linux dispatchers. This is a

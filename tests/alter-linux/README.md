@@ -1855,6 +1855,18 @@ limited to the separately approved `x_save_mask` declaration and the IPC fastpat
 follow-up described above. The only register-writeback change in that follow-up
 is skipping redundant FS/GS base programming after a process switch.
 
+## Guest socket records and terminal updates
+
+Build the libc fixture with
+`cc -O2 -Wall -Wextra -Werror tests/alter-linux/guest-socket-records.c -o guest-socket-records`.
+Run it in both UtD and isolated mode. Require exit status 0 and
+`GUEST-SOCKET-RECORDS-PASS`. The fixture checks an abstract Unix name at
+a page boundary, short and zero-length output, and a two-page socket
+address write into untouched shared memory. It also verifies that a
+fault partway through a window size input leaves the previous PTY size
+intact. Run alongside `epoll-unix-description`, `unix-passcred`, and
+`sendfile` on a disposable guest disk.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

@@ -297,6 +297,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_LCHOWN
         | SYS_SETITIMER
         | SYS_SCHED_GETAFFINITY => 3,
+        super::SYS_GETXATTR | super::SYS_LGETXATTR | super::SYS_FGETXATTR => 4,
         SYS_MMAP
         | SYS_SENDMMSG
         | SYS_SELECT
@@ -422,6 +423,9 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_SYNCFS => b"syncfs",
         SYS_STAT => b"stat",
         SYS_LSTAT => b"lstat",
+        super::SYS_GETXATTR => b"getxattr",
+        super::SYS_LGETXATTR => b"lgetxattr",
+        super::SYS_FGETXATTR => b"fgetxattr",
         SYS_STATX => b"statx",
         SYS_FSTAT => b"fstat",
         SYS_CHOWN => b"chown",

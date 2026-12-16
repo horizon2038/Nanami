@@ -771,6 +771,9 @@ pub fn dispatch_syscall(
             context.args[2],
             context.args[3],
         ),
+        SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => metadata::getxattr(
+            runtime, native_pid, context.number, context.args[0], context.args[1],
+        ),
         SYS_STATX => sys_statx(
             runtime,
             native_pid,

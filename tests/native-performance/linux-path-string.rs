@@ -92,3 +92,16 @@ fn actual_path_reader_keeps_copy_boundaries_fault_prefix_and_errno() {
     let mut scratch=[0xa5;32];let mut runtime=Runtime {posix_shm:scratch.as_mut_ptr() as Word,posix_shm_size:scratch.len()};
     assert_eq!(production::read_c_string(&mut runtime,7,0),Err(EFAULT));
 }
+
+#[test]
+fn attribute_name_does_not_probe_past_linux_limit() {
+    let mut out = [0; 512];
+    let mut runtime = Runtime { posix_shm: out.as_mut_ptr() as Word, posix_shm_size: out.len() };
+    for (last, expected) in [(0, Err(ENAMETOOLONG)), (1, Ok(255))] {
+        let mut data = vec![b'x'; 4096];
+        data[4095] = if last == 1 { 0 } else { b'x' };
+        MEMORY.with(|m| *m.borrow_mut() = Memory { data, fail: None, calls: Vec::new() });
+        assert_eq!(production::read_bounded(&mut runtime, 7, 0x10f00, 256), expected);
+        MEMORY.with(|m| assert_eq!(m.borrow().calls.len(), 2));
+    }
+}

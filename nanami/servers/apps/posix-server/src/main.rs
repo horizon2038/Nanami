@@ -187,7 +187,7 @@ fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction
         POSIX_REQUEST_CREATE_SOCKET_NODE => handle_create_socket_node(runtime, request),
         POSIX_REQUEST_PATH | POSIX_REQUEST_OPEN_ROOTED | POSIX_REQUEST_OPEN_ROOTED_GRANTED
             | POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED => namespace::handle(runtime, request),
-        POSIX_REQUEST_FCHMOD => namespace::handle_fchmod(runtime, request),
+        POSIX_REQUEST_FCHMOD | POSIX_REQUEST_FCHOWN => namespace::handle_setattr(runtime, request),
         POSIX_REQUEST_UNLINK => handle_unlink(runtime, request),
         POSIX_REQUEST_LINK => handle_link(runtime, request),
         POSIX_REQUEST_RENAME => handle_rename(runtime, request),

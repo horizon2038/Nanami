@@ -84,32 +84,6 @@ pub(super) fn sys_newfstatat(
     Ok(0)
 }
 
-pub(super) fn sys_chown(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
-    let bytes = read_c_string(runtime, pid, path_ptr)?;
-    let _ = super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes, true)?;
-    Ok(0)
-}
-
-pub(super) fn sys_fchown(runtime: &Runtime, pid: Word, fd: Word) -> Result<Word, i32> {
-    runtime.linux_file(pid, fd).ok_or(EBADF)?;
-    Ok(0)
-}
-
-pub(super) fn sys_fchownat(
-    runtime: &mut Runtime,
-    pid: Word,
-    dirfd: Word,
-    path_ptr: Word,
-    flags: Word,
-) -> Result<Word, i32> {
-    let raw_len = read_c_string(runtime, pid, path_ptr)?;
-    if raw_len == 0 && (flags & LINUX_AT_EMPTY_PATH) != 0 {
-        return sys_fchown(runtime, pid, dirfd);
-    }
-    let _ = super::namespace::stat_at(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)?;
-    Ok(0)
-}
-
 pub(super) fn sys_statx(
     runtime: &mut Runtime,
     pid: Word,

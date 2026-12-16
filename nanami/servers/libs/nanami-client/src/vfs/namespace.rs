@@ -73,15 +73,23 @@ fn granted_open(port: CapabilityDescriptor, code: Word, offset: Word) -> Result<
 }
 
 pub fn vfs_fchmod(port: CapabilityDescriptor, handle: Word, mode: Word) -> Result<(), PathError> {
-    fchmod(port, VFS_REQUEST_FCHMOD, handle, mode)
+    set_attributes(port, VFS_REQUEST_FCHMOD, handle, mode)
 }
 
 pub fn posix_fchmod(port: CapabilityDescriptor, fd: Word, mode: Word) -> Result<(), PathError> {
-    fchmod(port, crate::uapi::posix::POSIX_REQUEST_FCHMOD, fd, mode)
+    set_attributes(port, crate::uapi::posix::POSIX_REQUEST_FCHMOD, fd, mode)
 }
 
-fn fchmod(port: CapabilityDescriptor, code: Word, fd: Word, mode: Word) -> Result<(), PathError> {
-    let reply = call_port(port, code, fd, mode, 0, 0, 3).map_err(PathError::Transport)?;
+pub fn vfs_fchown(port: CapabilityDescriptor, handle: Word, owner: Word) -> Result<(), PathError> {
+    set_attributes(port, VFS_REQUEST_FCHOWN, handle, owner)
+}
+
+pub fn posix_fchown(port: CapabilityDescriptor, fd: Word, owner: Word) -> Result<(), PathError> {
+    set_attributes(port, crate::uapi::posix::POSIX_REQUEST_FCHOWN, fd, owner)
+}
+
+fn set_attributes(port: CapabilityDescriptor, code: Word, fd: Word, value: Word) -> Result<(), PathError> {
+    let reply = call_port(port, code, fd, value, 0, 0, 3).map_err(PathError::Transport)?;
     decode_reply(reply).map(|_| ())
 }
 

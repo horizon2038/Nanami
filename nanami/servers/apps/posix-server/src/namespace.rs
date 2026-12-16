@@ -249,7 +249,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     }
 }
 
-pub(crate) fn handle_fchmod(runtime: &mut Runtime, request: ServiceRequest) -> (Word, Word, Word) {
+pub(crate) fn handle_setattr(runtime: &mut Runtime, request: ServiceRequest) -> (Word, Word, Word) {
     let Some(session) = find_session(runtime, request.identifier) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
@@ -265,7 +265,12 @@ pub(crate) fn handle_fchmod(runtime: &mut Runtime, request: ServiceRequest) -> (
     if !matches!(file.kind, FdKind::Regular | FdKind::Directory) {
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
     }
-    match vfs_fchmod(runtime.vfs_port, file.vfs_handle, request.arg1) {
+    let update = match request.code {
+        POSIX_REQUEST_FCHMOD => vfs_fchmod,
+        POSIX_REQUEST_FCHOWN => vfs_fchown,
+        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+    };
+    match update(runtime.vfs_port, file.vfs_handle, request.arg1) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(PathError::Filesystem(error)) => (VFS_PATH_RESPONSE_ERROR, error, 0),
         Err(PathError::Transport(error)) => (map_request_error_to_status(error), 0, 0),

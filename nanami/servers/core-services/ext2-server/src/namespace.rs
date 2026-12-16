@@ -231,11 +231,11 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     (inode.size as Word) | (file_kind(inode.mode) << VFS_STAT_TYPE_SHIFT),
                 ))
             }
-            VFS_PATH_CHMOD => {
-                let mode = super::path_input::word(session.shm_local, session.shm_size,
+            VFS_PATH_CHMOD | VFS_PATH_CHOWN => {
+                let value = super::path_input::word(session.shm_local, session.shm_size,
                     request.target_offset, request.target_bytes)?;
                 let number = resolved.node.ok_or(Error::Missing)?.inode;
-                chmod_inode(runtime, number, mode)?;
+                set_attributes(runtime, number, request.operation, value)?;
                 let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
                 runtime.watches.emit(resolved.parent, nanami_client::vfs::watch::ATTRIB, 0, name);
                 Ok((0, 0))
@@ -301,24 +301,33 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
     }
 }
 
-fn chmod_inode(runtime: &mut Ext2Runtime, number: u32, mode: Word) -> Result<(), Error> {
-    if mode & !0o7777 != 0 {
-        return Err(Error::Invalid);
-    }
+fn set_attributes(runtime: &mut Ext2Runtime, number: u32, operation: Word, value: Word) -> Result<(), Error> {
     writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
     let mut inode = read_inode(runtime, number).map_err(|_| Error::Io)?;
-    if kind(inode) == Kind::Symlink {
-        return Err(Error::Unsupported);
+    match operation {
+        VFS_PATH_CHMOD if value & !0o7777 == 0 => {
+            if kind(inode) == Kind::Symlink { return Err(Error::Unsupported); }
+            inode.mode = (inode.mode & EXT2_S_IFMT) | value as u16;
+        }
+        VFS_PATH_CHOWN => {
+            let (uid, gid) = (value as u32, (value >> 32) as u32);
+            if uid != u32::MAX { inode.uid = uid; }
+            if gid != u32::MAX { inode.gid = gid; }
+            if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+                inode.mode &= !0o4000;
+                if inode.mode & 0o010 != 0 { inode.mode &= !0o2000; }
+            }
+        }
+        _ => return Err(Error::Invalid),
     }
-    inode.mode = (inode.mode & EXT2_S_IFMT) | mode as u16;
-    // write_inode updates inode and open-handle caches and dirties the existing
-    // writeback cache. Existing fsync/sync/periodic flush persists the metadata.
-    write_inode(runtime, number, inode).map_err(|_| Error::Io)?;
+    // Metadata-only updates leave i_blocks and inline symlink bytes intact.
+    // Publish through the usual inode and open-handle cache update.
+    write_inode_accounted(runtime, number, inode).map_err(|_| Error::Io)?;
     runtime.watches.emit(number, nanami_client::vfs::watch::ATTRIB, 0, &[]);
     Ok(())
 }
 
-pub(super) fn handle_fchmod(
+pub(super) fn handle_setattr(
     request: ServiceRequest,
     runtime: &mut Ext2Runtime,
 ) -> (Word, Word, Word) {
@@ -330,7 +339,12 @@ pub(super) fn handle_fchmod(
     else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    match chmod_inode(runtime, handle.inode, request.arg1) {
+    let operation = match request.code {
+        VFS_REQUEST_FCHMOD => VFS_PATH_CHMOD,
+        VFS_REQUEST_FCHOWN => VFS_PATH_CHOWN,
+        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+    };
+    match set_attributes(runtime, handle.inode, operation, request.arg1) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(error) => (VFS_PATH_RESPONSE_ERROR, error_code(error), 0),
     }

@@ -211,6 +211,9 @@ impl Alpha {
             .mark_private_range_shared(source, source + bytes);
         self.processes.register_pool_aliases(target, base, first,
             (0..page_count).map(|page| backing.physical_page(page)))?;
+        // Ownership is final for this request. Both scalar edges and whole
+        // words install into the same target until the constructor returns.
+        let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
         let mut offset = 0;
         let mut eager_words = 0usize;
         while offset < page_count {
@@ -240,7 +243,6 @@ impl Alpha {
                             .ok_or(CapabilityError::PermissionDenied)?;
                     }
                 }
-                let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
                 if deferred {
                     vm.record_deferred_frame_run(va, frames, true)
                         .map_err(|_| CapabilityError::Fatal)?;
@@ -284,10 +286,6 @@ impl Alpha {
             }
             let frame = self.memory.physical_frame_descriptor_from_index(backing.physical_page(offset))
                 .ok_or(CapabilityError::PermissionDenied)?;
-            let vm = self
-                .processes
-                .vm_space_mut(target)
-                .ok_or(CapabilityError::Fatal)?;
             vm.mark_private_page_shared(va, true);
             if deferred { vm.mark_mapping_deferred(va); }
             if !deferred && !vm.page_tables_ready(va) {
@@ -358,31 +356,30 @@ impl Alpha {
         // retain point lookup's original newest-record semantics below.
         // Refcounts, pool Frames and VM rights are still checked at each MAP.
         let allocations = self.processes.try_physical_pages_in_range(pid, base, end, SNAPSHOT_POPULATE_PAGES);
+        let (vm, active) = self.processes.vm_space_with_active_pages(pid)
+            .ok_or(CapabilityError::InvalidArgument)?;
         let mut allocation_index = 0;
         #[cfg(not(test))]
         let mut populated = 0;
         for va in (base..end).step_by(PAGE_SIZE) {
-            let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
-            if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) || vm.permissions(va) == 0 {
-                continue;
-            }
-            let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
+            if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) { continue; }
             let permissions = vm.permissions(va);
+            if permissions == 0 { continue; }
+            let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
             let allocation = if let Some(rows) = &allocations {
                 while allocation_index < rows.len() && rows[allocation_index].base_va < va {
                     allocation_index += 1;
                 }
                 rows.get(allocation_index).filter(|row| row.base_va == va).copied()
             } else {
-                self.processes.find_active_physical_allocation_reference(pid, va, 1)
+                active.at(va)
             }
                 .filter(|allocation| !allocation.owns_frame_cap)
                 .ok_or(CapabilityError::PermissionDenied)?;
-            if self.processes.physical_reference_count(allocation) == 0
+            if active.count(allocation) == 0
                 || self.memory.physical_frame_descriptor_from_index(allocation.base_page) != Some(frame) {
                 return Err(CapabilityError::PermissionDenied);
             }
-            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
             if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
             let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
             let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)

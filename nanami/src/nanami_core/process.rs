@@ -214,6 +214,23 @@ pub struct PhysicalPageReference {
     index: usize,
 }
 
+/// Borrowed alongside the owner's VM during synchronous page installation.
+/// The allocation table cannot change while these references are in use.
+pub(crate) struct ActivePages<'a> {
+    owner: usize,
+    allocations: &'a PhysicalAllocations,
+}
+
+impl ActivePages<'_> {
+    pub(crate) fn at(&self, va: usize) -> Option<ProcessPhysicalAllocation> {
+        self.allocations.find(AllocationState::Active, self.owner, va, 1)
+    }
+
+    pub(crate) fn count(&self, page: ProcessPhysicalAllocation) -> usize {
+        self.allocations.count(page)
+    }
+}
+
 impl ProcessManager {
     pub fn new_alpha(
         alpha_root_node: CapabilityDescriptor,
@@ -329,11 +346,18 @@ impl ProcessManager {
     }
 
     pub fn vm_space_mut(&mut self, pid: usize) -> Option<&mut VmSpace> {
+        self.vm_space_with_active_pages(pid).map(|(vm, _)| vm)
+    }
+
+    pub(crate) fn vm_space_with_active_pages(&mut self, pid: usize)
+        -> Option<(&mut VmSpace, ActivePages<'_>)>
+    {
         #[cfg(test)]
         VM_MUTABLE_LOOKUPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let pid = self.memory_owner_pid(pid);
-        let index = self.vm_index(pid)?;
-        Some(self.vm_spaces[index].space.as_mut())
+        let owner = self.memory_owner_pid(pid);
+        let index = self.vm_index(owner)?;
+        let pages = ActivePages { owner, allocations: &self.physical_allocations };
+        Some((self.vm_spaces[index].space.as_mut(), pages))
     }
 
     pub fn vm_space(&self, pid: usize) -> Option<&VmSpace> {

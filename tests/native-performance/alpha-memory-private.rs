@@ -497,7 +497,7 @@ fn eager_snapshot_marks_the_source_once_and_keeps_all_independent_aliases() {
             a.map_process_private_snapshot(4, 1, input, base, pages * PAGE_SIZE, rights).unwrap();
             let lookups = a.processes.take_mutable_vm_lookups();
             println!("SNAPSHOT-ALIAS-BATCH pages={pages} rights={rights} mutable_vm_lookups={lookups} guest_maps={pages}");
-            assert!(lookups <= pages + 8, "source marking must not resolve its VM per page: {lookups}");
+            assert!(lookups <= 8, "snapshot construction must resolve both VMs once per range: {lookups}");
             KERNEL.with_borrow(|k| assert_eq!((k.maps.len() - before.0, k.allocations, k.copies),
                 (pages, before.1, before.2)));
             for page in 0..pages + 6 {
@@ -2529,8 +2529,13 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     a.map_private_snapshot_with_prefix(4,1,source,base,pages*PAGE_SIZE,1,None,Some(16*PAGE_SIZE)).unwrap();
     a.processes.take_physical_page_range_visits();
     a.processes.take_physical_page_point_visits();
+    a.processes.take_immutable_vm_lookups();
+    a.processes.take_mutable_vm_lookups();
     let before = KERNEL.with_borrow(|k| (k.maps.len(),k.allocations,k.frame_reads));
     assert_eq!(populate(&mut a,base+256*PAGE_SIZE,1),Ok(1));
+    let reads = a.processes.take_immutable_vm_lookups();
+    let edits = a.processes.take_mutable_vm_lookups();
+    assert_eq!((reads, edits), (1, 1), "resolve the fault and the complete cluster once each");
     let point = a.processes.take_physical_page_point_visits();
     let range = a.processes.take_physical_page_range_visits();
     let cluster = snapshots::SNAPSHOT_POPULATE_PAGES;
@@ -2581,8 +2586,9 @@ fn fault_windows_stop_at_boundaries_and_recheck_the_next_window_on_access() {
 
 #[test]
 fn deferred_population_duplicate_records_keep_newest_selection_and_failure_prefix() {
-    for newest_valid in [false,true] {
+    for (task, newest_valid) in [(1, false), (1, true), (3, false), (3, true)] {
         let mut a = Alpha::new();
+        if task != 1 { a.processes.share_address_space(task, 1).unwrap(); }
         let source = snapshot(&mut a,64);
         let base = 0x1000000;
         a.map_private_snapshot_with_prefix(4,1,source,base,64*PAGE_SIZE,1,None,Some(16*PAGE_SIZE)).unwrap();
@@ -2595,7 +2601,9 @@ fn deferred_population_duplicate_records_keep_newest_selection_and_failure_prefi
         a.processes.take_physical_page_point_visits();
         a.processes.take_physical_page_range_visits();
         let before = KERNEL.with_borrow(|k|k.maps.len());
-        let result = populate(&mut a,base+20*PAGE_SIZE,1);
+        let result = a.handle_populate_snapshot(OsRequestEvent {
+            identifier: 4, code: 0, arg0: task, arg1: base + 20 * PAGE_SIZE, arg2: 1, arg3: 0,
+        });
         let point = a.processes.take_physical_page_point_visits();
         let range = a.processes.take_physical_page_range_visits();
         assert_eq!(result,if newest_valid {Ok(1)} else {Err(CapabilityError::PermissionDenied)});

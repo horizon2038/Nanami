@@ -1,5 +1,5 @@
 use super::{
-    read_target_memory, write_u32_to_target, Runtime, Word, EACCES, EFAULT, EINVAL, ENOMEM, ENOTTY,
+    read_guest_u32, write_u32_to_target, Runtime, Word, EACCES, EFAULT, EINVAL, ENOMEM, ENOTTY,
     EPERM, ESRCH, LINUX_TIOCGPGRP, LINUX_TIOCGSID, LINUX_TIOCNOTTY, LINUX_TIOCSCTTY,
     LINUX_TIOCSPGRP,
 };
@@ -63,9 +63,7 @@ pub(super) fn terminal_ioctl_for_id(
                         write_u32_to_target(runtime, pid, argument, control.session as u32)?
                     }
                     LINUX_TIOCSPGRP => {
-                        read_target_memory(runtime, pid, argument, 4)?;
-                        let group =
-                            unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) };
+                        let group = read_guest_u32(runtime, pid, argument)? as i32;
                         if group < 0 {
                             return Err(EINVAL);
                         }

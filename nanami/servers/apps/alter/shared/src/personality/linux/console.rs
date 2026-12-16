@@ -167,10 +167,7 @@ fn reply(runtime: &Runtime, pid: Word, output: Word, bytes: &[u8]) -> Result<Wor
     if output == 0 {
         return Err(EFAULT);
     }
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), runtime.posix_shm as *mut u8, bytes.len());
-    }
-    write_target_memory(runtime, pid, output, bytes.len())?;
+    copyout_owned(runtime, pid, output, bytes)?;
     Ok(0)
 }
 pub(super) fn ioctl(
@@ -191,15 +188,7 @@ pub(super) fn ioctl(
         }
         VT_SETMODE => {
             // This window has one VT, never switches the host.
-            read_target_memory(runtime, pid, argument, 8)?;
-            let mut mode = [0; 8];
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
-                    mode.as_mut_ptr(),
-                    8,
-                );
-            }
+            let mode = read_guest_bytes::<8>(runtime, pid, argument)?;
             if mode[0] > 1 {
                 return Err(EINVAL);
             }
@@ -234,9 +223,7 @@ pub(super) fn ioctl(
         }
         KDGKBTYPE => reply(runtime, pid, argument, &[2]), // KB_101
         KDGKBENT => {
-            read_target_memory(runtime, pid, argument, 4)?;
-            let table = unsafe { *(runtime.posix_shm as *const u8) };
-            let key = unsafe { *((runtime.posix_shm + 1) as *const u8) };
+            let [table, key, _, _] = read_guest_bytes(runtime, pid, argument)?;
             let value = keymap(table, key).to_le_bytes();
             reply(runtime, pid, argument, &[table, key, value[0], value[1]])
         }
@@ -253,20 +240,10 @@ pub(super) fn ioctl(
             if let Some(termios) = termios {
                 return reply(runtime, pid, argument, &termios);
             }
-            write_linux_termios(runtime.posix_shm, false, false);
-            write_target_memory(runtime, pid, argument, LINUX_TERMIOS_BYTES)?;
-            Ok(0)
+            reply(runtime, pid, argument, &linux_termios(false, false))
         }
         LINUX_TCSETS | LINUX_TCSETSW | LINUX_TCSETSF => {
-            read_target_memory(runtime, pid, argument, 36)?;
-            let mut termios = [0; 36];
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
-                    termios.as_mut_ptr(),
-                    36,
-                );
-            }
+            let termios = read_guest_bytes(runtime, pid, argument)?;
             state(runtime, file)?.termios = Some(termios);
             Ok(0)
         }

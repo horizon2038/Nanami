@@ -1,6 +1,7 @@
 use super::{
-    map_request_error, personality, read_target_memory, sys_evdev_ioctl, sys_framebuffer_ioctl,
-    write_target_memory, write_u16, write_u32, write_u8, LinuxFileKind, LinuxSyscallContext,
+    copyout_owned, map_request_error, personality, read_guest_bytes, read_guest_u32,
+    sys_evdev_ioctl, sys_framebuffer_ioctl,
+    LinuxFileKind, LinuxSyscallContext,
     Runtime, Word, EAGAIN, EBADF, EFAULT, EIO, ENOTTY, ESRCH, LINUX_CREAD, LINUX_CS8, LINUX_ECHO,
     LINUX_ECHOE, LINUX_ECHOK, LINUX_ICANON, LINUX_ICRNL, LINUX_IEXTEN, LINUX_ISIG, LINUX_IXON,
     LINUX_ONLCR, LINUX_OPOST, LINUX_TCGETS, LINUX_TCSETS, LINUX_TCSETSF, LINUX_TCSETSW,
@@ -253,8 +254,7 @@ pub(super) fn sys_ioctl(
         if argument == 0 {
             return Err(EFAULT);
         }
-        read_target_memory(runtime, pid, argument, 4)?;
-        let enabled = unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) != 0 };
+        let enabled = read_guest_u32(runtime, pid, argument)? != 0;
         let mut flags = super::sys_fcntl(runtime, pid, fd, super::LINUX_F_GETFL, 0)?;
         if enabled {
             flags |= super::LINUX_O_NONBLOCK;
@@ -291,40 +291,20 @@ pub(super) fn sys_ioctl(
         if argument == 0 {
             return Err(EFAULT);
         }
-        let (canonical, echo) = runtime
-            .managed_process(pid)
-            .map(|process| (process.terminal_canonical, process.terminal_echo))
-            .unwrap_or((true, true));
-        write_linux_termios(runtime.posix_shm, canonical, echo);
-        if let Some(termios) = runtime
-            .managed_process(pid)
-            .and_then(|p| p.terminal_termios)
-        {
-            unsafe {
-                ::core::ptr::copy_nonoverlapping(
-                    termios.as_ptr(),
-                    runtime.posix_shm as *mut u8,
-                    termios.len(),
-                );
-            }
-        }
-        write_target_memory(runtime, pid, argument, LINUX_TERMIOS_BYTES)?;
+        let termios = match runtime.managed_process(pid) {
+            Some(p) => p.terminal_termios.unwrap_or_else(||
+                linux_termios(p.terminal_canonical, p.terminal_echo)),
+            None => linux_termios(true, true),
+        };
+        copyout_owned(runtime, pid, argument, &termios)?;
         return Ok(0);
     }
     if request == LINUX_TCSETS || request == LINUX_TCSETSW || request == LINUX_TCSETSF {
         if argument == 0 {
             return Err(EFAULT);
         }
-        read_target_memory(runtime, pid, argument, LINUX_TERMIOS_BYTES)?;
-        let mut termios = [0; 36];
-        unsafe {
-            ::core::ptr::copy_nonoverlapping(
-                runtime.posix_shm as *const u8,
-                termios.as_mut_ptr(),
-                termios.len(),
-            );
-        }
-        let lflag = unsafe { ::core::ptr::read_unaligned((runtime.posix_shm + 12) as *const u32) };
+        let termios = read_guest_bytes::<LINUX_TERMIOS_BYTES>(runtime, pid, argument)?;
+        let lflag = u32::from_ne_bytes(termios[12..16].try_into().unwrap());
         let oflag = u32::from_ne_bytes(termios[4..8].try_into().unwrap());
         let echo_enabled = (lflag & LINUX_ECHO) != 0;
         let terminal_id = terminal_id_for_pid(runtime, pid)?;
@@ -371,13 +351,7 @@ pub(super) fn sys_ioctl(
         let (columns, rows) =
             nanami_client::terminal::terminal_get_size(runtime.terminal_port, terminal_id)
                 .map_err(map_request_error)?;
-        unsafe {
-            write_u16(runtime.posix_shm, rows as u16);
-            write_u16(runtime.posix_shm + 2, columns as u16);
-            write_u16(runtime.posix_shm + 4, 0);
-            write_u16(runtime.posix_shm + 6, 0);
-        }
-        write_target_memory(runtime, pid, argument, 8)?;
+        write_winsize(runtime, pid, argument, [rows as u16, columns as u16, 0, 0])?;
         return Ok(0);
     }
     if request == super::LINUX_TIOCSWINSZ {
@@ -385,9 +359,7 @@ pub(super) fn sys_ioctl(
         if argument == 0 {
             return Err(EFAULT);
         }
-        read_target_memory(runtime, pid, argument, 8)?;
-        let rows = unsafe { ::core::ptr::read_unaligned(runtime.posix_shm as *const u16) };
-        let cols = unsafe { ::core::ptr::read_unaligned((runtime.posix_shm + 2) as *const u16) };
+        let [rows, cols, _, _] = read_winsize(runtime, pid, argument)?;
         let terminal_id = terminal_id_for_pid(runtime, pid)?;
         nanami_client::terminal::terminal_set_size(
             runtime.terminal_port,
@@ -402,34 +374,39 @@ pub(super) fn sys_ioctl(
     Err(ENOTTY)
 }
 
-pub(super) fn write_linux_termios(base: Word, canonical: bool, echo: bool) {
-    unsafe {
-        ::core::ptr::write_bytes(base as *mut u8, 0, LINUX_TERMIOS_BYTES as usize);
-        write_u32(base, LINUX_ICRNL | LINUX_IXON);
-        write_u32(base + 4, LINUX_OPOST | LINUX_ONLCR);
-        write_u32(base + 8, LINUX_CREAD | LINUX_CS8);
-        let mut lflag =
-            LINUX_ISIG | super::LINUX_ECHOCTL | LINUX_ECHOE | LINUX_ECHOK | LINUX_IEXTEN;
-        if canonical {
-            lflag |= LINUX_ICANON;
-        }
-        if echo {
-            lflag |= LINUX_ECHO;
-        }
-        write_u32(base + 12, lflag);
-        write_u8(base + 16, 0);
-        write_u8(base + 17 + LINUX_VEOF, 4);
-        write_u8(base + 17 + LINUX_VEOL, 0);
-        write_u8(base + 17 + LINUX_VERASE, 0x7f);
-        write_u8(base + 17 + LINUX_VINTR, 3);
-        write_u8(base + 17 + LINUX_VKILL, 21);
-        write_u8(base + 17 + LINUX_VMIN, 1);
-        write_u8(base + 17 + LINUX_VQUIT, 28);
-        write_u8(base + 17 + LINUX_VSTART, 17);
-        write_u8(base + 17 + LINUX_VSTOP, 19);
-        write_u8(base + 17 + LINUX_VSUSP, 26);
-        write_u8(base + 17 + LINUX_VTIME, 0);
-    }
+pub(super) fn read_winsize(runtime: &mut Runtime, pid: Word, address: Word) -> Result<[u16; 4], i32> {
+    let bytes = read_guest_bytes::<8>(runtime, pid, address)?;
+    Ok(core::array::from_fn(|i| u16::from_ne_bytes([bytes[2 * i], bytes[2 * i + 1]])))
+}
+
+pub(super) fn write_winsize(
+    runtime: &Runtime, pid: Word, address: Word, value: [u16; 4],
+) -> Result<(), i32> {
+    copyout_owned(runtime, pid, address, value.map(u16::to_ne_bytes).as_flattened())
+}
+
+pub(super) fn linux_termios(canonical: bool, echo: bool) -> [u8; LINUX_TERMIOS_BYTES] {
+    let mut bytes = [0; LINUX_TERMIOS_BYTES];
+    let mut lflag = LINUX_ISIG | super::LINUX_ECHOCTL | LINUX_ECHOE | LINUX_ECHOK | LINUX_IEXTEN;
+    if canonical { lflag |= LINUX_ICANON; }
+    if echo { lflag |= LINUX_ECHO; }
+    bytes[..4].copy_from_slice(&(LINUX_ICRNL | LINUX_IXON).to_ne_bytes());
+    bytes[4..8].copy_from_slice(&(LINUX_OPOST | LINUX_ONLCR).to_ne_bytes());
+    bytes[8..12].copy_from_slice(&(LINUX_CREAD | LINUX_CS8).to_ne_bytes());
+    bytes[12..16].copy_from_slice(&lflag.to_ne_bytes());
+    let cc = &mut bytes[17..];
+    cc[LINUX_VEOF] = 4;
+    cc[LINUX_VEOL] = 0;
+    cc[LINUX_VERASE] = 0x7f;
+    cc[LINUX_VINTR] = 3;
+    cc[LINUX_VKILL] = 21;
+    cc[LINUX_VMIN] = 1;
+    cc[LINUX_VQUIT] = 28;
+    cc[LINUX_VSTART] = 17;
+    cc[LINUX_VSTOP] = 19;
+    cc[LINUX_VSUSP] = 26;
+    cc[LINUX_VTIME] = 0;
+    bytes
 }
 
 pub(super) fn terminal_bounded_len(runtime: &Runtime, len: Word) -> Result<Word, i32> {

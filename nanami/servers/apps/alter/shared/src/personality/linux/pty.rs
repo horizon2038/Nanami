@@ -566,8 +566,7 @@ pub(super) fn retry(
 }
 
 fn read_i32(runtime: &mut Runtime, pid: Word, argument: Word) -> Result<i32, i32> {
-    read_target_memory(runtime, pid, argument, 4)?;
-    Ok(unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) })
+    Ok(read_guest_u32(runtime, pid, argument)? as i32)
 }
 
 pub(super) fn ioctl(
@@ -664,25 +663,10 @@ pub(super) fn ioctl(
         }
         LINUX_TCGETS => {
             let value = runtime.ptys.get(file.resource).map_err(errno)?.termios;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    value.as_ptr(),
-                    runtime.posix_shm as *mut u8,
-                    value.len(),
-                );
-            }
-            write_target_memory(runtime, pid, argument, 36)?;
+            copyout_owned(runtime, pid, argument, &value)?;
         }
         LINUX_TCSETS | LINUX_TCSETSW | LINUX_TCSETSF => {
-            read_target_memory(runtime, pid, argument, 36)?;
-            let mut value = [0; 36];
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
-                    value.as_mut_ptr(),
-                    36,
-                );
-            }
+            let value = read_guest_bytes(runtime, pid, argument)?;
             let pair = runtime.ptys.get_mut(file.resource).map_err(errno)?;
             if request != LINUX_TCSETS && pair.output_len() != 0 {
                 return Err(EAGAIN);
@@ -691,21 +675,10 @@ pub(super) fn ioctl(
         }
         LINUX_TIOCGWINSZ => {
             let value = runtime.ptys.get(file.resource).map_err(errno)?.winsize;
-            for (index, item) in value.into_iter().enumerate() {
-                unsafe {
-                    write_u16(runtime.posix_shm + index * 2, item);
-                }
-            }
-            write_target_memory(runtime, pid, argument, 8)?;
+            write_winsize(runtime, pid, argument, value)?;
         }
         LINUX_TIOCSWINSZ => {
-            read_target_memory(runtime, pid, argument, 8)?;
-            let mut value = [0u16; 4];
-            for (index, item) in value.iter_mut().enumerate() {
-                *item = unsafe {
-                    core::ptr::read_unaligned((runtime.posix_shm + index * 2) as *const u16)
-                };
-            }
+            let value = read_winsize(runtime, pid, argument)?;
             let pair = runtime.ptys.get_mut(file.resource).map_err(errno)?;
             let changed = pair.winsize != value;
             pair.winsize = value;

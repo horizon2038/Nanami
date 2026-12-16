@@ -30,19 +30,13 @@ struct ManagedProcess {
 struct Runtime {
     managed: Vec<ManagedProcess>,
     terminal_controls: [TerminalControl; 8],
-    posix_shm: Word,
-    scratch: Box<[u8; 8]>,
     fail_memory: bool,
 }
 impl Runtime {
     fn new() -> Self {
-        let mut scratch = Box::new([0; 8]);
-        let posix_shm = scratch.as_mut_ptr() as Word;
         Self {
             managed: Vec::new(),
             terminal_controls: [TerminalControl::EMPTY; 8],
-            posix_shm,
-            scratch,
             fail_memory: false,
         }
     }
@@ -67,20 +61,11 @@ impl Runtime {
         self.initialize_job_control(pid, parent);
     }
 }
-fn read_target_memory(
-    runtime: &mut Runtime,
-    _: Word,
-    address: Word,
-    bytes: Word,
-) -> Result<(), i32> {
+fn read_guest_u32(runtime: &mut Runtime, _: Word, address: Word) -> Result<u32, i32> {
     if runtime.fail_memory || address == 0 {
         return Err(EFAULT);
     }
-    assert_eq!(bytes, 4);
-    unsafe {
-        core::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_shm as *mut u8, bytes);
-    }
-    Ok(())
+    Ok(unsafe { (address as *const u32).read_unaligned() })
 }
 fn write_u32_to_target(
     runtime: &mut Runtime,

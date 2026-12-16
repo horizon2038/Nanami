@@ -56,6 +56,11 @@ impl Runtime {
         self.managed_process_mut(pid)?.files.clear(fd)
     }
 
+    pub fn prepare_linux_file(&mut self, pid: Word) -> Option<Word> {
+        let process = self.managed_process_mut(pid)?;
+        process.files.prepare_slot(0, process.nofile[0])
+    }
+
     pub fn allocate_linux_file(
         &mut self,
         pid: Word,

@@ -68,13 +68,21 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             let offset = PathCredentials::offset(message.arg0, session.shm_size).ok_or(Error::Invalid)?;
             unsafe { ptr::read_unaligned((session.shm_local + offset) as *const PathCredentials) }
         } else { PathCredentials::default() };
-        // Mutations and reconstructing a handle's name require additional
-        // checks. Do not service these with unrestricted provider authority.
+        // Creation uses the resolved parent's current write/search rights.
+        // Existing-object attribute changes still require a separate check.
         if credentials.uid != 0 && !matches!(request.operation,
-            VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT)
+            VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
+            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_SYMLINK)
         {
             return Err(Error::Access);
         }
+        let creation = if matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
+            if request.flags != 0 || request.output_bytes != 0 { return Err(Error::Invalid); }
+            let value = super::path_input::word(session.shm_local, session.shm_size,
+                request.target_offset, request.target_bytes)?;
+            Some(PathCreate::decode(value, request.operation == VFS_PATH_MKDIR)
+                .ok_or(Error::Invalid)?)
+        } else { None };
         if request.flags
             & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES)
             != 0
@@ -127,15 +135,41 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         let follow = request.operation != VFS_PATH_READLINK
             && request.operation != VFS_PATH_SYMLINK
             && request.flags & VFS_PATH_FOLLOW_FINAL != 0;
-        let allow_missing = request.operation == VFS_PATH_SYMLINK
+        let creating = creation.is_some() || request.operation == VFS_PATH_SYMLINK;
+        let allow_missing = creating
             || (matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY)
                 && request.flags & VFS_PATH_ALLOW_MISSING != 0);
-        // Only SYMLINK consumes the owned final name (including rollback).
-        // Keep the same complete walk and canonical path for other requests.
+        // Creation needs the exact leaf retained across disk I/O.
         let cacheable = matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT);
         let (resolved, inode) = disk::resolve_for(runtime, root, start, &path, follow,
-            allow_missing, request.operation == VFS_PATH_SYMLINK, cacheable, credentials)?;
+            allow_missing, creating, cacheable, credentials)?;
+        if creating {
+            if resolved.node.is_some() { return Err(Error::Exists); }
+            if resolved.name.is_empty() { return Err(Error::Invalid); }
+            let parent = read_inode(runtime, resolved.parent).map_err(|_| Error::Io)?;
+            let directory = request.operation == VFS_PATH_MKDIR;
+            let (owner, mode) = super::rooted_create::permissions(
+                credentials, parent.mode, PathCredentials { uid: parent.uid, gid: parent.gid },
+                creation.map_or(0o777, |options| options.mode), directory,
+            )?;
+            writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
+            if let Some(options) = creation {
+                // Reserve capacity before creation. No other dispatch may
+                // allocate this slot while the child is being published.
+                if !directory && vacant_handle(runtime).is_none() { return Err(Error::NoSpace); }
+                let (number, inode) = create_node_as(
+                    runtime, resolved.parent, resolved.name.as_ptr(), resolved.name.len(),
+                    if directory { EXT2_S_IFDIR } else { EXT2_S_IFREG }, mode, owner,
+                ).map_err(|_| Error::Io)?;
+                if directory { return Ok((0, 0)); }
+                let handle = alloc_handle(runtime, message.identifier, number, inode)
+                    .ok_or(Error::Io)?;
+                super::watch::opened(runtime, handle, resolved.parent, &resolved.name, options.writable);
+                return Ok((handle, VFS_FILE_TYPE_REGULAR));
+            }
+            return create_symlink(runtime, session, request, &resolved, owner);
+        }
         let load_inode = |runtime: &mut Ext2Runtime, number| {
             inode.map_or_else(|| read_inode(runtime, number).map_err(|_| Error::Io), Ok)
         };
@@ -255,58 +289,6 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 runtime.watches.emit(resolved.parent, nanami_client::vfs::watch::ATTRIB, 0, name);
                 Ok((0, 0))
             }
-            VFS_PATH_SYMLINK => {
-                if resolved.node.is_some() {
-                    return Err(Error::Exists);
-                }
-                if resolved.name.is_empty() {
-                    return Err(Error::Invalid);
-                }
-                writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
-                let target = input(session, request.target_offset, request.target_bytes)?;
-                if target.is_empty() || target.contains(&0) {
-                    return Err(Error::Invalid);
-                }
-                let number = create_node(
-                    runtime,
-                    resolved.parent,
-                    resolved.name.as_ptr(),
-                    resolved.name.len(),
-                    EXT2_S_IFLNK,
-                    VFS_MODE_PRESENT | 0o777,
-                )
-                .map_err(|_| Error::Io)?;
-                let mut inode = read_inode(runtime, number).map_err(|_| Error::Io)?;
-                inode.mode = EXT2_S_IFLNK | 0o777;
-                let result = if target.len() <= EXT2_INODE_BLOCK_POINTERS * 4 {
-                    for (index, byte) in target.iter().enumerate() {
-                        inode.block[index / 4] |= (*byte as u32) << ((index % 4) * 8);
-                    }
-                    inode.size = target.len() as u32;
-                    write_inode(runtime, number, inode).map_err(|_| Error::Io)
-                } else {
-                    inode.sectors = 1; // Mark block-backed data while constructing the inode.
-                    let source = ClientSession {
-                        shm_local: target.as_ptr() as Word,
-                        shm_size: target.len(),
-                        ..session
-                    };
-                    write_file(runtime, source, &mut inode, number, 0, target.len(), 0)
-                        .map(|_| ())
-                        .map_err(|_| Error::Io)
-                };
-                if let Err(error) = result {
-                    let _ = write_inode(runtime, number, inode);
-                    let _ = remove_node(
-                        runtime,
-                        resolved.parent,
-                        resolved.name.as_ptr(),
-                        resolved.name.len(),
-                    );
-                    return Err(error);
-                }
-                Ok((number as Word, 0))
-            }
             _ => Err(Error::Invalid),
         }
     })();
@@ -314,6 +296,53 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         Ok((detail0, detail1)) => (nanami_runtime::OS_RESPONSE_OK, detail0, detail1),
         Err(error) => (VFS_PATH_RESPONSE_ERROR, error_code(error), 0),
     }
+}
+
+fn create_symlink(
+    runtime: &mut Ext2Runtime, session: ClientSession, request: PathRequest,
+    resolved: &path_walk::Resolved, owner: PathCredentials,
+) -> Result<(Word, Word), Error> {
+    let target = input(session, request.target_offset, request.target_bytes)?;
+    if target.is_empty() || target.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    let (number, mut inode) = create_node_as(
+        runtime,
+        resolved.parent,
+        resolved.name.as_ptr(),
+        resolved.name.len(),
+        EXT2_S_IFLNK,
+        0o777, owner,
+    )
+    .map_err(|_| Error::Io)?;
+    let result = if target.len() <= EXT2_INODE_BLOCK_POINTERS * 4 {
+        for (index, byte) in target.iter().enumerate() {
+            inode.block[index / 4] |= (*byte as u32) << ((index % 4) * 8);
+        }
+        inode.size = target.len() as u32;
+        write_inode(runtime, number, inode).map_err(|_| Error::Io)
+    } else {
+        inode.sectors = 1; // Mark block-backed data while constructing the inode.
+        let source = ClientSession {
+            shm_local: target.as_ptr() as Word,
+            shm_size: target.len(),
+            ..session
+        };
+        write_file(runtime, source, &mut inode, number, 0, target.len(), 0)
+            .map(|_| ())
+            .map_err(|_| Error::Io)
+    };
+    if let Err(error) = result {
+        let _ = write_inode(runtime, number, inode);
+        let _ = remove_node(
+            runtime,
+            resolved.parent,
+            resolved.name.as_ptr(),
+            resolved.name.len(),
+        );
+        return Err(error);
+    }
+    Ok((number as Word, 0))
 }
 
 fn set_attributes(runtime: &mut Ext2Runtime, number: u32, operation: Word, value: Word) -> Result<(), Error> {

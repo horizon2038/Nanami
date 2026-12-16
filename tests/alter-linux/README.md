@@ -1855,6 +1855,16 @@ limited to the separately approved `x_save_mask` declaration and the IPC fastpat
 follow-up described above. The only register-writeback change in that follow-up
 is skipping redundant FS/GS base programming after a process switch.
 
+## Exclusive creation under the guest root
+
+Build the libc fixture with
+`cc -O2 -Wall -Wextra -Werror tests/alter-linux/rooted-create.c -o rooted-create`.
+Run it in a disposable, writable ext2 directory in the Debian guest.
+Require exit status 0 and `ROOTED-CREATE-PASS`. The test uses relative
+directory FDs, checks umask and owner fields, writes and reads through
+the original description, and checks that a second exclusive open
+cannot truncate a file or follow a live or dangling symlink.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

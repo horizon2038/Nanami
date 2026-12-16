@@ -164,7 +164,15 @@ impl Alpha {
             0,
         )?;
         *stage = "affinity";
-        let affinity = self.configure_process_affinity(pcb, None, priority)?;
+        // Reserve the ordinary CPU even when the child starts close to its
+        // supervisor. Other processes keep their round-robin assignments.
+        let fork_home = (caller.affinity == 0
+            && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
+            && self.process_policies.local_fork(priority, source.capabilities_sealed, shared_vm))
+            .then(|| self.processes.allocate_affinity());
+        let affinity = self.configure_process_affinity(
+            pcb, fork_home.map(|_| caller.affinity), priority,
+        )?;
         *stage = "process-record";
         let memory = self
             .processes
@@ -224,6 +232,14 @@ impl Alpha {
         self.processes
             .root_types_mut(caller.pid)?
             .other(destination);
+        if let Some(home) = fork_home {
+            self.processes.remember_fork_home(pid, home);
+        }
+        if shared_vm {
+            self.processes.finish_fork_placement(
+                source.pid, super::process_requests::configure_pcb_affinity,
+            );
+        }
         // Success traces are opt-in: each formatted character is a native
         // debug call and synchronous UART output. Keep failures unconditional
         // above, but never serialize ordinary fork throughput on the console.

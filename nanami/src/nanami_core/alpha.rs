@@ -431,7 +431,7 @@ impl Alpha {
                     .split_whitespace()
                     .next()
                     .is_some_and(|directive| {
-                        matches!(directive, "@process" | "@placement" | "@import")
+                        matches!(directive, "@process" | "@placement" | "@fork-local" | "@import")
                     })
                 {
                     continue;

@@ -4,8 +4,9 @@
 # Labels do not grant authority. Platform metadata access is explicitly assigned.
 # Preferred CPU for a priority class: @placement <priority> <cpu>.
 # Exact @process affinity wins; absent CPUs retain ordinary round-robin.
-# Keep compatibility, namespace and VFS brokers local without pinning Linux
-# workers, rendering or device drivers. Preferences grant no authority.
+# Start sealed priority-4 forks on their supervisor's CPU until they create
+# a shared address-space peer. Workers and drivers use automatic placement.
+@fork-local 4
 @placement 21 0
 @placement 22 0
 #

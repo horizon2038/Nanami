@@ -64,6 +64,8 @@ pub struct ProcessEntry {
     pub os_port: CapabilityDescriptor,
     pub os_port_identifier: Word,
     pub affinity: Word,
+    // Original round-robin slot of a fork initially local to its supervisor.
+    fork_home: Option<u8>,
     pub platform_information_access: bool,
     pub service_admin: bool,
     pub resource_quarantined: bool,
@@ -244,6 +246,7 @@ impl ProcessManager {
             os_port: alpha_os_port,
             os_port_identifier: 0,
             affinity: 0,
+            fork_home: None,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,
@@ -408,6 +411,35 @@ impl ProcessManager {
         }
         let index = self.entry_index(pid)?;
         self.entries.get_mut(index).filter(|entry| entry.used)
+    }
+
+    pub fn remember_fork_home(&mut self, pid: usize, home: Word) {
+        if home < self.online_core_count {
+            if let Some(entry) = self.entry_mut_by_pid(pid) {
+                if entry.capabilities_sealed && !entry.exited && entry.affinity != home {
+                    entry.fork_home = Some(home as u8);
+                }
+            }
+        }
+    }
+
+    /// A new VM peer ends temporary placement. Only the PCB affinity changes.
+    /// A9N rejects a ready or running target. Keep the original assignment on
+    /// failure and never cancel an outstanding fault or resume a parked task.
+    pub fn finish_fork_placement(
+        &mut self,
+        pid: usize,
+        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
+    ) {
+        let Some(entry) = self.entry_mut_by_pid(pid) else { return };
+        if entry.exited || entry.resource_quarantined || !entry.capabilities_sealed {
+            return;
+        }
+        let Some(home) = entry.fork_home else { return };
+        if configure(entry.pcb, home as Word).is_ok() {
+            entry.affinity = home as Word;
+            entry.fork_home = None;
+        }
     }
 
     pub fn has_frame_chunk(&self, pid: usize, chunk_index: usize) -> bool {
@@ -1174,6 +1206,7 @@ impl ProcessManager {
             os_port,
             os_port_identifier,
             affinity,
+            fork_home: None,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,

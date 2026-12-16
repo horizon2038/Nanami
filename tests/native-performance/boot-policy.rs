@@ -157,6 +157,25 @@ fn all_priority_classes_remain_bounded_and_legacy_defaults_stay_automatic() {
 }
 
 #[test]
+fn fork_locality_is_limited_to_private_sealed_children() {
+    let config = include_str!("../../nanami/servers/boot-list");
+    for cores in [1, 2, 4, 64] {
+        let p = ProcessPolicies::parse(config, cores).unwrap();
+        assert_eq!(p.local_fork(4, true, false), cores > 1);
+        assert!(!p.local_fork(4, true, true));
+        assert!(!p.local_fork(4, false, false));
+        assert!(!p.local_fork(5, true, false));
+        assert!(!p.local_fork(32, true, false));
+    }
+    for bad in [
+        "@fork-local", "@fork-local 32", "@fork-local 4 0", "@fork-local 4\n@fork-local 4",
+        "@placement 4 0\n@fork-local 4", "@fork-local 4\n@placement 4 0",
+    ] {
+        assert!(ProcessPolicies::parse(bad, 4).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
     let config = include_str!("../../nanami/servers/boot-list");
     for cores in [1, 2, 4] {

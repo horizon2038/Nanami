@@ -1546,7 +1546,7 @@ impl Alpha {
     }
 }
 
-fn configure_pcb_affinity(
+pub(super) fn configure_pcb_affinity(
     pcb: CapabilityDescriptor,
     affinity: Word,
 ) -> Result<(), CapabilityError> {

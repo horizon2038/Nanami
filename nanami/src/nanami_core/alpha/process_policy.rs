@@ -58,6 +58,7 @@ impl ProcessPolicy {
 pub(super) struct ProcessPolicies<'a> {
     entries: Vec<(&'a str, ProcessPolicy)>,
     priority_placements: Vec<(Word, Word)>,
+    local_forks: u32,
     cores: Word,
 }
 
@@ -82,16 +83,29 @@ impl<'a> ProcessPolicies<'a> {
             return Err(CapabilityError::InvalidArgument);
         }
         let mut entries: Vec<(&'a str, ProcessPolicy)> = Vec::new();
+        let mut local_forks = 0u32;
         let mut priority_placements: Vec<(Word, Word)> = Vec::new();
         for line in configuration.lines() {
             let mut tokens = line.split('#').next().unwrap_or("").split_whitespace();
             let directive = tokens.next();
+            if directive == Some("@fork-local") {
+                let priority = decimal_word(tokens.next().ok_or(CapabilityError::InvalidArgument)?)?;
+                if priority > 31 || tokens.next().is_some()
+                    || local_forks & (1 << priority) != 0
+                    || priority_placements.iter().any(|(key, _)| *key == priority)
+                {
+                    return Err(CapabilityError::InvalidArgument);
+                }
+                local_forks |= 1 << priority;
+                continue;
+            }
             if directive == Some("@placement") {
                 let priority =
                     decimal_word(tokens.next().ok_or(CapabilityError::InvalidArgument)?)?;
                 let core = decimal_word(tokens.next().ok_or(CapabilityError::InvalidArgument)?)?;
                 if priority > 31
                     || core >= 64
+                    || local_forks & (1 << priority) != 0
                     || tokens.next().is_some()
                     || priority_placements.iter().any(|(key, _)| *key == priority)
                 {
@@ -147,8 +161,14 @@ impl<'a> ProcessPolicies<'a> {
         Ok(Self {
             entries,
             priority_placements,
+            local_forks,
             cores,
         })
+    }
+
+    pub fn local_fork(&self, priority: Word, sealed: bool, shared_vm: bool) -> bool {
+        self.cores > 1 && sealed && !shared_vm && priority <= 31
+            && self.local_forks & (1 << priority) != 0
     }
 
     /// Exact per-image placement wins. A configured priority-class preference

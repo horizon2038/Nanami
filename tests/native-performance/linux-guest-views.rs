@@ -3,6 +3,16 @@
 extern crate self as nanami_runtime;
 use std::cell::Cell;
 pub type Word = usize;
+
+const fn views_enabled(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => matches!(v.as_bytes(), b"1"),
+        None => cfg!(target_arch = "x86_64"),
+    }
+}
+const READ_VIEWS: bool = views_enabled(option_env!("NANAMI_GUEST_READ_VIEWS"));
+const WRITE_VIEWS: bool = views_enabled(option_env!("NANAMI_GUEST_WRITE_VIEWS"));
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OsPersonality {
     Linux,
@@ -216,8 +226,7 @@ fn large_direct_write_inputs_use_readonly_native_aliases_and_fresh_samples() {
     let mut runtime = runtime(&control, OsPersonality::Linux);
     runtime.posix_direct_shm = direct.as_mut_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
-    let enabled = option_env!("NANAMI_GUEST_READ_VIEWS").map_or(cfg!(target_arch="x86_64"), |v| v == "1");
-    if !enabled { return; }
+    if !READ_VIEWS { return; }
     INSTALL_READ_VIEWS.with(|mode| mode.set(true));
     for epoch in 0..20 {
         if epoch != 0 {
@@ -249,8 +258,7 @@ fn repeated_direct_write_inputs_reuse_readonly_cross_page_views_and_current_samp
     let mut runtime = runtime(&control,OsPersonality::Linux);
     runtime.posix_direct_shm=direct.as_mut_ptr() as Word;
     runtime.posix_direct_shm_size=direct.len();
-    let enabled=option_env!("NANAMI_GUEST_READ_VIEWS").map_or(cfg!(target_arch="x86_64"),|v|v=="1");
-    if !enabled {
+    if !READ_VIEWS {
         assert!(!production::copy_into_scratch(&runtime,7,0x5013,runtime.posix_direct_shm+7,4096));
         REQUESTS.with(|count|assert_eq!(count.get(),0));
         return;
@@ -289,9 +297,8 @@ fn delegated_write_destination_bounds_and_failed_read_lease_preserve_bytes() {
     runtime.posix_direct_shm = direct.as_mut_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
     let base = runtime.posix_direct_shm;
-    let enabled = option_env!("NANAMI_GUEST_READ_VIEWS").map_or(cfg!(target_arch="x86_64"), |v|v=="1");
     assert!(!production::copy_into_scratch(&runtime,7,4096,base+120,8));
-    REQUESTS.with(|count|assert_eq!(count.replace(0),usize::from(enabled)));
+    REQUESTS.with(|count|assert_eq!(count.replace(0),usize::from(READ_VIEWS)));
     for (destination,bytes) in [(base-1,1),(base+127,2),(base+128,1),(Word::MAX-3,8),(base,4097)] {
         assert!(!production::copy_into_scratch(&runtime,7,4096,destination,bytes));
     }
@@ -312,14 +319,10 @@ fn network_scratch_admission_is_bounded_and_failed_leases_preserve_payload() {
     runtime.network_shm = network.as_mut_ptr() as Word;
     runtime.network_shm_size = network.len();
     let base = runtime.network_shm;
-    let read_enabled = option_env!("NANAMI_GUEST_READ_VIEWS")
-        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
-    let write_enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS")
-        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
     assert!(!production::copy_into_scratch(&runtime, 7, 4096, base + 120, 8));
     assert!(!production::copy_from_scratch(&runtime, 7, 4096, base + 120, 8));
     REQUESTS.with(|count| {
-        assert_eq!(count.replace(0), usize::from(read_enabled) + usize::from(write_enabled));
+        assert_eq!(count.replace(0), usize::from(READ_VIEWS) + usize::from(WRITE_VIEWS));
     });
     for (address, bytes) in [
         (base - 1, 1), (base + 127, 2), (base + 128, 1), (Word::MAX - 3, 8),
@@ -341,11 +344,7 @@ fn network_scratch_admission_is_bounded_and_failed_leases_preserve_payload() {
 #[test]
 #[cfg(target_os = "linux")]
 fn network_copies_reuse_authorized_guest_pages_and_sample_current_payloads() {
-    let read_enabled = option_env!("NANAMI_GUEST_READ_VIEWS")
-        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
-    let write_enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS")
-        .map_or(cfg!(target_arch = "x86_64"), |value| value == "1");
-    if !read_enabled || !write_enabled {
+    if !READ_VIEWS || !WRITE_VIEWS {
         return;
     }
     let mut network = vec![0xa5u8; 4119];
@@ -474,22 +473,29 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn capture_views(runtime: &Runtime) -> Option<production::BeforeMmap> {
+    let before = production::BeforeMmap::capture(runtime, 7);
+    assert_eq!(before.is_some(), READ_VIEWS || WRITE_VIEWS);
+    before
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn protection_preflight_errors_leave_current_native_views_and_generation_untouched() {
     let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
     INSTALL_VIEWS.with(|n| n.set(true));
-    assert!(production::copy_from_owned(&r, 7, 8192, &[19; 8]));
+    assert_eq!(production::copy_from_owned(&r, 7, 8192, &[19; 8]), WRITE_VIEWS);
     let generation = r.process.mappings.generation();
     for (pid, base, bytes, prot, error) in [(7, 0, 1, 1, EINVAL), (7, 1, 1, 1, EINVAL),
         (7, 4096, 0, 1, EINVAL), (7, 4096, 4096, 8, EINVAL),
         (7, 4096, Word::MAX, 1, ENOMEM), (99, 4096, 4096, 1, ENOMEM)] {
         assert_eq!(protection::protect(&mut r, pid, base, bytes, prot), Err(error));
         assert_eq!(r.process.mappings.generation(), generation);
-        assert!(production::copy_from_owned_cached(&r, 7, 8192, &[21; 8]));
+        assert_eq!(production::copy_from_owned_cached(&r, 7, 8192, &[21; 8]), WRITE_VIEWS);
     }
     assert_eq!(PROTECT_CALLS.with(Cell::get), 0);
-    assert_eq!(REQUESTS.with(Cell::get), 1);
+    assert_eq!(REQUESTS.with(Cell::get), usize::from(WRITE_VIEWS));
     production::invalidate(&r, 7);
     INSTALL_VIEWS.with(|n| n.set(false));
 }
@@ -501,19 +507,20 @@ fn readonly_protection_commits_keep_disjoint_native_aliases_and_withdraw_touched
     INSTALL_READ_VIEWS.with(|n| n.set(true));
     INSTALL_VIEWS.with(|n| n.set(true));
     let mut output = [core::mem::MaybeUninit::uninit(); 8];
-    assert!(production::copy_into_owned(&r, 7, 4096, &mut output));
-    assert!(production::copy_from_owned(&r, 7, 8192, &[19; 8]));
-    assert!(production::copy_into_owned(&r, 7, 0x401000, &mut output));
-    assert!(production::copy_from_owned(&r, 7, 0x401000, &[21; 8]));
-    let grants = REQUESTS.with(Cell::get);
+    assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+    assert_eq!(production::copy_from_owned(&r, 7, 8192, &[19; 8]), WRITE_VIEWS);
+    assert_eq!(production::copy_into_owned(&r, 7, 0x401000, &mut output), READ_VIEWS);
+    assert_eq!(production::copy_from_owned(&r, 7, 0x401000, &[21; 8]), WRITE_VIEWS);
+    let grants = 2 * (usize::from(READ_VIEWS) + usize::from(WRITE_VIEWS));
+    assert_eq!(REQUESTS.with(Cell::get), grants);
     for round in 0..128 {
         assert_eq!(protection::protect(&mut r, 7, 0x401000, 4096, round & 1), Ok(0));
-        assert!(production::copy_into_owned(&r, 7, 4096, &mut output));
-        assert!(production::copy_from_owned_cached(&r, 7, 8192, &[round as u8; 8]));
+        assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
+        assert_eq!(production::copy_from_owned_cached(&r, 7, 8192, &[round as u8; 8]), WRITE_VIEWS);
         assert!(!production::copy_from_owned_cached(&r, 7, 0x401000, &[99; 8]));
     }
     assert_eq!(REQUESTS.with(Cell::get), grants);
-    VIEWS.with(|v| assert_eq!(v.borrow().len(), 2));
+    VIEWS.with(|v| assert_eq!(v.borrow().len(), usize::from(READ_VIEWS) + usize::from(WRITE_VIEWS)));
     production::invalidate(&r, 7);
     INSTALL_READ_VIEWS.with(|n| n.set(false));
     INSTALL_VIEWS.with(|n| n.set(false));
@@ -525,17 +532,17 @@ fn failed_protection_and_write_upgrades_never_reactivate_retained_aliases() {
     for failure in 0..3 {
         let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
         INSTALL_VIEWS.with(|n| n.set(true));
-        assert!(production::copy_from_owned(&r, 7, 8192, &[19; 8]));
+        assert_eq!(production::copy_from_owned(&r, 7, 8192, &[19; 8]), WRITE_VIEWS);
         PROTECT_FAIL.with(|fail| fail.set(failure == 0));
         r.fail_metadata = failure == 1;
         let (prot, expected) = match failure { 0 => (1, Err(5)), 1 => (1, Err(ENOMEM)), _ => (3, Ok(0)) };
         assert_eq!(protection::protect(&mut r, 7, 0x401000, 4096, prot), expected);
         assert!(!production::copy_from_owned_cached(&r, 7, 8192, &[99; 8]));
-        let before = production::BeforeMmap::capture(&r, 7).unwrap();
+        let before = capture_views(&r);
         r.process.mappings.invalidate_views();
-        before.completed(&r, 7, 0x800000, 4096);
+        if let Some(before) = before { before.completed(&r, 7, 0x800000, 4096); }
         assert!(!production::copy_from_owned_cached(&r, 7, 8192, &[99; 8]));
-        assert_eq!(REQUESTS.with(Cell::get), 1);
+        assert_eq!(REQUESTS.with(Cell::get), usize::from(WRITE_VIEWS));
         production::invalidate(&r, 7);
         VIEWS.with(|v| assert!(v.borrow().is_empty()));
         INSTALL_VIEWS.with(|n| n.set(false));
@@ -549,32 +556,33 @@ fn completed_private_mmap_preserves_disjoint_native_views_and_replacement_revali
     INSTALL_READ_VIEWS.with(|mode|mode.set(true));
     INSTALL_VIEWS.with(|mode|mode.set(true));
     let mut output=[core::mem::MaybeUninit::uninit();8];
-    assert!(production::copy_into_owned(&runtime,7,4096,&mut output));
-    assert!(production::copy_from_owned(&runtime,7,8192,&[19;8]));
-    let first=REQUESTS.with(Cell::get);
+    assert_eq!(production::copy_into_owned(&runtime,7,4096,&mut output), READ_VIEWS);
+    assert_eq!(production::copy_from_owned(&runtime,7,8192,&[19;8]), WRITE_VIEWS);
+    let first = usize::from(READ_VIEWS) + usize::from(WRITE_VIEWS);
+    assert_eq!(REQUESTS.with(Cell::get), first);
     for next in 2..130 {
-        let before=production::BeforeMmap::capture(&runtime,7).unwrap();
+        let before = capture_views(&runtime);
         runtime.process.mappings.generation.set(next);
-        before.completed(&runtime,7,0x100000,8192);
-        assert!(production::copy_into_owned(&runtime,7,4096,&mut output));
-        assert!(production::copy_from_owned_cached(&runtime,7,8192,&[next as u8;8]));
+        if let Some(before) = before { before.completed(&runtime,7,0x100000,8192); }
+        assert_eq!(production::copy_into_owned(&runtime,7,4096,&mut output), READ_VIEWS);
+        assert_eq!(production::copy_from_owned_cached(&runtime,7,8192,&[next as u8;8]), WRITE_VIEWS);
     }
     assert_eq!(REQUESTS.with(Cell::get),first);
-    let before=production::BeforeMmap::capture(&runtime,7).unwrap();
+    let before = capture_views(&runtime);
     runtime.process.mappings.generation.set(130);
-    before.completed(&runtime,7,8192,4096);
+    if let Some(before) = before { before.completed(&runtime,7,8192,4096); }
     assert!(!production::copy_from_owned_cached(&runtime,7,8192,&[88;8]));
     assert_eq!(REQUESTS.with(Cell::get),first);
-    assert!(production::copy_from_owned(&runtime,7,8192,&[88;8]));
-    assert_eq!(REQUESTS.with(Cell::get),first+1);
+    assert_eq!(production::copy_from_owned(&runtime,7,8192,&[88;8]), WRITE_VIEWS);
+    assert_eq!(REQUESTS.with(Cell::get), first + usize::from(WRITE_VIEWS));
     // A full COW/fork/exec invalidation releases aliases and cannot be undone
     // by the older saved generation, even for a disjoint completion range.
-    let before=production::BeforeMmap::capture(&runtime,7).unwrap();
+    let before = capture_views(&runtime);
     production::invalidate(&runtime,7);
-    before.completed(&runtime,7,0x100000,8192);
+    if let Some(before) = before { before.completed(&runtime,7,0x100000,8192); }
     assert!(!production::copy_from_owned_cached(&runtime,7,8192,&[99;8]));
-    assert!(production::copy_into_owned(&runtime,7,4096,&mut output));
-    assert_eq!(REQUESTS.with(Cell::get),first+2);
+    assert_eq!(production::copy_into_owned(&runtime,7,4096,&mut output), READ_VIEWS);
+    assert_eq!(REQUESTS.with(Cell::get), first * 2);
     production::invalidate(&runtime,7);
     INSTALL_READ_VIEWS.with(|mode|mode.set(false));
     INSTALL_VIEWS.with(|mode|mode.set(false));
@@ -584,21 +592,30 @@ fn completed_private_mmap_preserves_disjoint_native_views_and_replacement_revali
 #[cfg(target_os = "linux")]
 fn mmap_view_snapshot_cannot_rebase_exited_changed_owner_or_personality() {
     for case in 0..3 {
-        let mut runtime=runtime(&[0u8;32],OsPersonality::Linux);
-        INSTALL_VIEWS.with(|mode|mode.set(true));
-        assert!(production::copy_from_owned(&runtime,7,4096,&[19;8]));
-        let before=production::BeforeMmap::capture(&runtime,7).unwrap();
+        let mut runtime = runtime(&[0u8; 32], OsPersonality::Linux);
+        INSTALL_VIEWS.with(|mode| mode.set(true));
+        INSTALL_READ_VIEWS.with(|mode| mode.set(true));
+        let mut output = [core::mem::MaybeUninit::uninit(); 8];
+        assert_eq!(production::copy_from_owned(&runtime, 7, 4096, &[19; 8]), WRITE_VIEWS);
+        assert_eq!(production::copy_into_owned(&runtime, 7, 8192, &mut output), READ_VIEWS);
+        let before = capture_views(&runtime);
         runtime.process.mappings.generation.set(2);
         match case {
-            0=>runtime.process.exited=true,
-            1=>runtime.process.vm_group=8,
-            _=>runtime.process.personality=OsPersonality::FreeBsd,
+            0 => runtime.process.exited = true,
+            1 => runtime.process.vm_group = 8,
+            _ => runtime.process.personality = OsPersonality::FreeBsd,
         }
-        before.completed(&runtime,7,0x100000,8192);
-        runtime.process.exited=false;runtime.process.vm_group=7;runtime.process.personality=OsPersonality::Linux;
-        assert!(!production::copy_from_owned_cached(&runtime,7,4096,&[99;8]));
-        production::invalidate(&runtime,7);
-        INSTALL_VIEWS.with(|mode|mode.set(false));
+        if let Some(before) = before { before.completed(&runtime, 7, 0x100000, 8192); }
+        runtime.process.exited = false;
+        runtime.process.vm_group = 7;
+        runtime.process.personality = OsPersonality::Linux;
+        assert!(!production::copy_from_owned_cached(&runtime, 7, 4096, &[99; 8]));
+        // Reacquire the readable page. A stale rebase would skip this grant.
+        assert_eq!(production::copy_into_owned(&runtime, 7, 8192, &mut output), READ_VIEWS);
+        assert_eq!(REQUESTS.with(Cell::get), usize::from(WRITE_VIEWS) + 2 * usize::from(READ_VIEWS));
+        production::invalidate(&runtime, 7);
+        INSTALL_READ_VIEWS.with(|mode| mode.set(false));
+        INSTALL_VIEWS.with(|mode| mode.set(false));
     }
 }
 
@@ -627,17 +644,13 @@ fn live_linux_can_attempt_the_optional_request_and_decline_without_storing() {
     let scratch = [17u8; 32];
     let runtime = runtime(&scratch, OsPersonality::Linux);
     assert!(!production::copy_from_owned(&runtime, 7, 4096, &[1; 8]));
-    let enabled = match option_env!("NANAMI_GUEST_WRITE_VIEWS") {
-        Some(value) => value == "1",
-        None => cfg!(target_arch = "x86_64"),
-    };
-    REQUESTS.with(|count| assert_eq!(count.get(), usize::from(enabled)));
+    REQUESTS.with(|count| assert_eq!(count.get(), usize::from(WRITE_VIEWS)));
     assert!(!production::copy_from_owned_many(
         &runtime,
         7,
         &[(4096, &[1; 8])]
     ));
-    REQUESTS.with(|count| assert_eq!(count.get(), 2 * usize::from(enabled)));
+    REQUESTS.with(|count| assert_eq!(count.get(), 2 * usize::from(WRITE_VIEWS)));
     assert_eq!(scratch, [17; 32]);
 }
 
@@ -674,10 +687,9 @@ fn direct_read_source_bounds_and_disabled_buffers_reject_before_grant() {
     let mut runtime = runtime(&control, OsPersonality::Linux);
     runtime.posix_direct_shm = direct.as_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch = "x86_64"), |v| v == "1");
     // A refused lease must leave the original checked-copy fallback possible.
     assert!(!production::copy_from_scratch(&runtime, 7, 4096, runtime.posix_direct_shm + 120, 8));
-    REQUESTS.with(|count| assert_eq!(count.replace(0), usize::from(enabled)));
+    REQUESTS.with(|count| assert_eq!(count.replace(0), usize::from(WRITE_VIEWS)));
     for (source, bytes) in [(runtime.posix_direct_shm - 1, 1),
         (runtime.posix_direct_shm + 127, 2), (runtime.posix_direct_shm + 128, 1),
         (Word::MAX - 3, 8), (runtime.posix_direct_shm, 4097)] {
@@ -708,8 +720,7 @@ fn cached_copyout_adapter_never_installs_and_rejects_unowned_scratch() {
     let runtime = runtime(&control, OsPersonality::Linux);
     assert!(!production::copy_from_owned_cached(&runtime, 7, 0x5013, &control));
     REQUESTS.with(|n| assert_eq!(n.get(), 0));
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch="x86_64"), |v| v == "1");
-    if !enabled { return; }
+    if !WRITE_VIEWS { return; }
     INSTALL_VIEWS.with(|mode| mode.set(true));
     assert!(production::copy_from_owned(&runtime, 7, 0x5013, &control));
     assert!(!production::copy_from_owned_many_cached(&runtime, 7,
@@ -741,8 +752,7 @@ fn large_direct_copyouts_prepare_five_native_pages_then_need_no_more_grants() {
     let mut runtime = runtime(&control, OsPersonality::Linux);
     runtime.posix_direct_shm = direct.as_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch = "x86_64"), |v| v == "1");
-    if !enabled { return; }
+    if !WRITE_VIEWS { return; }
     INSTALL_VIEWS.with(|mode| mode.set(true));
     let mut expected = vec![0u8; 5 * 4096];
     for epoch in 0..20 {
@@ -774,8 +784,7 @@ fn repeated_direct_read_copyouts_use_two_cross_page_leases_without_more_requests
     let mut runtime = runtime(&control, OsPersonality::Linux);
     runtime.posix_direct_shm = direct.as_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch = "x86_64"), |v| v == "1");
-    if !enabled {
+    if !WRITE_VIEWS {
         assert!(!production::copy_from_scratch(&runtime, 7, 0x5013, runtime.posix_direct_shm + 7, 4096));
         REQUESTS.with(|count| assert_eq!(count.get(), 0));
         return;
@@ -808,8 +817,7 @@ fn repeated_direct_read_copyouts_use_two_cross_page_leases_without_more_requests
 #[test]
 #[cfg(target_os = "linux")]
 fn native_vector_fatal_transport_and_malformed_replies_keep_every_uncertain_pin() {
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch="x86_64"), |v| v=="1");
-    if !enabled || option_env!("NANAMI_BATCH_PAGE_VIEWS") == Some("0") { return; }
+    if !WRITE_VIEWS || option_env!("NANAMI_BATCH_PAGE_VIEWS") == Some("0") { return; }
     for reply in [Err(RequestError::Status(OS_RESPONSE_FATAL)), Err(RequestError::Transport),
         Err(RequestError::Protocol), Ok((99, 0))] {
         let scratch = vec![0x57; 4096];
@@ -836,8 +844,7 @@ fn native_vector_fatal_transport_and_malformed_replies_keep_every_uncertain_pin(
 #[test]
 #[cfg(target_os = "linux")]
 fn native_release_vectors_keep_unknown_acks_unready_and_retry_already_released_pages() {
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch="x86_64"), |v| v=="1");
-    if !enabled || option_env!("NANAMI_BATCH_PAGE_RELEASE") == Some("0") { return; }
+    if !WRITE_VIEWS || option_env!("NANAMI_BATCH_PAGE_RELEASE") == Some("0") { return; }
     for reply in [Err(RequestError::Transport), Err(RequestError::Protocol),
         Err(RequestError::Status(OS_RESPONSE_FATAL)), Ok(1 << 8)] {
         let scratch = vec![0x57; 4096];
@@ -865,8 +872,7 @@ fn full_io_quantum_copyouts_use_seventeen_native_aliases_and_cached_only_reuse()
     let mut runtime = runtime(&control, OsPersonality::Linux);
     runtime.posix_direct_shm = direct.as_ptr() as Word;
     runtime.posix_direct_shm_size = direct.len();
-    let enabled = option_env!("NANAMI_GUEST_WRITE_VIEWS").map_or(cfg!(target_arch = "x86_64"), |v| v == "1");
-    if !enabled { return; }
+    if !WRITE_VIEWS { return; }
     INSTALL_VIEWS.with(|mode| mode.set(true));
     let mut expected = vec![0u8; 17 * 4096];
     let batched = option_env!("NANAMI_BATCH_PAGE_VIEWS") != Some("0");

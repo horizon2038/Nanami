@@ -59,6 +59,20 @@ int test_main(void) {
         } else if (linux_call(9, base, size, 1, 2 | 16, fd, 0) != (long)base) { return 2; }
         volatile unsigned char *data = (void *)base;
         if (data[0] != 0x7f || data[56] != 2) { return 3; }
+        if (!executable) {
+            // Reinstall a cold read-only segment from the same file before
+            // touching it. Read the last page through kernel copyin first.
+            const word offset = mapped - 8192;
+            if (linux_call(9, base + offset, 8192, 1, 2 | 16, fd, offset)
+                != (long)(base + offset)) { return 15; }
+            int pipefd[2];
+            unsigned char seen = 0;
+            if (call(22, (word)pipefd, 0, 0, 0) != 0
+                || call(1, pipefd[1], base + size - 1, 1, 0) != 1
+                || call(0, pipefd[0], (word)&seen, 1, 0) != 1
+                || call(3, pipefd[0], 0, 0, 0) || call(3, pipefd[1], 0, 0, 0)
+                || seen != mark || data[size - 1] != mark || data[size] != 0) { return 16; }
+        }
         // Setup, file I/O, fork, faults and data checks are outside this loop.
         for (word sample = 0; sample < 3; ++sample) {
             word start = now();

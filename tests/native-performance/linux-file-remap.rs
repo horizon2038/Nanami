@@ -4,6 +4,8 @@ extern crate alloc;
 extern crate self as nanami_runtime;
 type Word = usize;
 const LINUX_MAP_FIXED: Word = 16;
+const LINUX_MAP_POPULATE: Word = 0x8000;
+const LINUX_MAP_LOCKED: Word = 0x2000;
 const LINUX_PAGE_SIZE: Word = 4096;
 const ALTER_PROCESS_MAPPING_MAX: usize = 128;
 #[derive(Clone, Copy)]
@@ -336,11 +338,27 @@ mod private_memory {
         operation: impl FnOnce() -> Result<T,i32>) -> Result<T,i32> {operation()}
 }
 #[test]
-fn deferred_fixed_read_segment_populates_even_when_logical_rights_are_unchanged() {
-    let mut r=fixture();r.readonly_mapping.set(7, r.readonly_mapping.get(7).with_deferred_snapshot());
-    FORCED.with_borrow_mut(|calls| calls.clear());
-    assert_eq!(production::reuse(&mut r,7,ID,SIZE,BASE+4096,8192,4096,1,18),Ok(true));
-    FORCED.with_borrow(|calls| assert_eq!(calls.as_slice(),&[(BASE+4096,8192,1)]));
-    assert!(r.protections.is_empty());assert!(r.releases.is_empty());
-    assert!(r.readonly_mapping.get(7).deferred_snapshot());
+fn matching_read_segment_retains_deferred_backing_unless_residency_is_requested() {
+    for flags in [0, LINUX_MAP_POPULATE, LINUX_MAP_LOCKED] {
+        let mut r = fixture();
+        r.readonly_mapping.set(7, r.readonly_mapping.get(7).with_deferred_snapshot());
+        FORCED.with_borrow_mut(|calls| calls.clear());
+        let gen = r.process.mappings.generation();
+        let reuse = |r: &mut Runtime, id, prot| {
+            production::reuse(r, 7, id, SIZE, BASE + 4096, 8192, 4096, prot, 18 | flags)
+        };
+        assert_eq!(reuse(&mut r, ID + (1 << 32), 1), Ok(false));
+        assert_eq!(reuse(&mut r, ID, 1), Ok(true));
+        FORCED.with_borrow(|calls| {
+            if flags == 0 { assert!(calls.is_empty()); }
+            else { assert_eq!(calls.as_slice(), &[(BASE + 4096, 8192, 1)]); }
+        });
+        assert_eq!(r.process.mappings.generation(), gen);
+        assert!(r.protections.is_empty() && r.releases.is_empty());
+        assert!(r.readonly_mapping.get(7).deferred_snapshot());
+        assert_eq!(reuse(&mut r, ID, 5), Ok(true));
+        assert_eq!(r.protections, [(BASE + 4096, 8192, 5)]);
+        r.process.mappings.invalidate_views();
+        assert_eq!(reuse(&mut r, ID, 1), Ok(false));
+    }
 }

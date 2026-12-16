@@ -56,9 +56,41 @@ impl Lease {
 struct State {
     leases: [Lease; SLOTS],
     next: [usize; SETS],
+    refused: Option<RefusedWrite>,
+}
+
+// A denied write view is common for shared backing. This is only a hint to
+// take the ordinary checked-copy path. It owns no mapping and can never
+// authorize a load or store. An intervening detach clears it with the views.
+struct RefusedWrite {
+    owner: Word,
+    generation: Word,
+    page: Word,
+    remaining: u8,
+}
+
+impl State {
+    fn defer_write(&mut self, owner: Word, generation: Word, page: Word) -> bool {
+        let Some(previous) = &mut self.refused else { return false; };
+        if previous.owner != owner || previous.generation != generation || previous.page != page {
+            return false;
+        }
+        if previous.remaining == 0 {
+            self.refused = None;
+            return false;
+        }
+        previous.remaining -= 1;
+        true
+    }
+
+    fn refused_write(&mut self, owner: Word, generation: Word, page: Word) {
+        // Re-probe periodically even when no mapping event was observed.
+        self.refused = Some(RefusedWrite { owner, generation, page, remaining: 8 });
+    }
 }
 
 pub enum GrantError {
+    PermissionDenied,
     NotInstalled,
     Uncertain,
 }
@@ -161,6 +193,7 @@ impl Cache {
             state: RefCell::new(State {
                 leases: [Lease::EMPTY; SLOTS],
                 next: [0; SETS],
+                refused: None,
             }),
         }
     }
@@ -185,6 +218,9 @@ impl Cache {
         let index = if let Some(way) = found {
             first + way
         } else {
+            if self.base == WRITE_BASE && state.defer_write(owner, generation, page) {
+                return None;
+            }
             let way = state.leases[first..first + WAYS]
                 .iter()
                 .position(|lease| !lease.occupied)
@@ -215,7 +251,10 @@ impl Cache {
             self.record(0);
             match effects.grant(pid, page, local) {
                 Ok(()) => state.leases[index].ready = true,
-                Err(GrantError::NotInstalled) => {
+                Err(error @ (GrantError::NotInstalled | GrantError::PermissionDenied)) => {
+                    if self.base == WRITE_BASE && matches!(error, GrantError::PermissionDenied) {
+                        state.refused_write(owner, generation, page);
+                    }
                     state.leases[index] = Lease::EMPTY;
                     return None;
                 }
@@ -247,6 +286,9 @@ impl Cache {
             if let Some(local) = self.cached(state, owner, generation, page) {
                 locals[index] = local;
                 protected |= 1u64 << ((local - self.base) / PAGE);
+            } else if self.base == WRITE_BASE && state.defer_write(owner, generation, page) {
+                // Check before evicting any other fragment of the vector.
+                return None;
             }
         }
         let mut pending = [PageGrant::default(); MAX_BATCH_PAGES];
@@ -299,6 +341,9 @@ impl Cache {
             BatchGrant::Stopped { completed, error } if completed < count => (completed, Some(error)),
             _ => return None,
         };
+        if self.base == WRITE_BASE && matches!(failure, Some(GrantError::PermissionDenied)) {
+            state.refused_write(owner, generation, pending[completed].page);
+        }
         for (offset, &index) in indices[..count].iter().enumerate() {
             if offset < completed {
                 state.leases[index].ready = true;
@@ -343,6 +388,9 @@ impl Cache {
 
     fn clear_selected(&self, owner: Word, range: Option<(Word, Word)>, effects: &mut impl LeaseEffects) {
         let mut state = self.state.borrow_mut();
+        if state.refused.as_ref().is_some_and(|entry| entry.owner == owner) {
+            state.refused = None;
+        }
         let mut selected = 0u64;
         for (index, lease) in state.leases.iter_mut().enumerate() {
             if lease.occupied && lease.owner == owner && range.is_none_or(|(base, end)| {

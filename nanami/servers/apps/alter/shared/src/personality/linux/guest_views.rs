@@ -63,7 +63,9 @@ impl<const WRITE: bool> LeaseEffects for NativeEffects<WRITE> {
             Ok((completed, status)) if completed < pages.len() && status != 0 =>
                 BatchGrant::Stopped { completed, error: grant_error(nanami_runtime::RequestError::Status(status)) },
             Err(error) => match grant_error(error) {
-                GrantError::NotInstalled => BatchGrant::Stopped { completed: 0, error: GrantError::NotInstalled },
+                // A request-level rejection does not identify a page.
+                GrantError::PermissionDenied | GrantError::NotInstalled =>
+                    BatchGrant::Stopped { completed: 0, error: GrantError::NotInstalled },
                 GrantError::Uncertain => BatchGrant::Uncertain,
             },
             _ => BatchGrant::Uncertain,
@@ -118,9 +120,10 @@ fn report_view_release(_pages: usize, _batch: bool) {
 
 fn grant_error(error: nanami_runtime::RequestError) -> GrantError {
         match error {
+            nanami_runtime::RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED) =>
+                GrantError::PermissionDenied,
             nanami_runtime::RequestError::Status(
                 nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT
-                | nanami_runtime::OS_RESPONSE_PERMISSION_DENIED
                 | nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR
                 | nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
             ) => GrantError::NotInstalled,

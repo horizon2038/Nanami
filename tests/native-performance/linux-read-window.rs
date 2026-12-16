@@ -17,6 +17,7 @@ struct Machine {
     batch: bool,
     batches: usize,
     grant_fail_at: Option<usize>,
+    denied_at: Option<usize>,
     uncertain_grant_at: Option<usize>,
     lost_batch_reply: bool,
     bad_batch_reply: bool,
@@ -56,6 +57,7 @@ impl LeaseEffects for Machine {
     }
     fn grant(&mut self, pid: Word, page: Word, local: Word) -> Result<(), GrantError> {
         self.grants += 1;
+        if self.denied_at == Some(self.grants) { return Err(GrantError::PermissionDenied); }
         if self.grant_fail_at == Some(self.grants) { return Err(GrantError::NotInstalled); }
         let Some(backing) = self.pages.get(&(pid, page)).cloned() else {
             return Err(GrantError::NotInstalled);
@@ -1178,4 +1180,27 @@ fn receiver_residency_proof_ignores_unconfirmed_and_invalidated_views() {
     machine.uncertain = true;
     assert!(!writer.copy_from(7, 1, 7, PAGE, &[1], &mut machine));
     assert!(!writer.resident(7, 1, PAGE));
+}
+
+#[test]
+fn denied_vector_fragment_neither_stores_a_prefix_nor_prevents_a_new_owner() {
+    let window = WriteWindow::new();
+    let mut m = Machine { batch: true, denied_at: Some(2), ..Machine::default() };
+    m.page(7, PAGE, 11);
+    m.page(7, 2 * PAGE, 22);
+    m.page(8, 2 * PAGE, 33);
+    let fields = [(PAGE, &[1, 2][..]), (2 * PAGE, &[3, 4][..])];
+    for _ in 0..3 {
+        assert!(!window.copy_from_many(7, 1, 7, &fields, &mut m));
+        assert_eq!(m.grants, 2);
+        assert_eq!(m.maps.len(), 1);
+        assert_eq!(m.pages[&(7, PAGE)].borrow()[0], 11);
+        assert_eq!(m.pages[&(7, 2 * PAGE)].borrow()[0], 22);
+    }
+    assert!(window.copy_from(8, 1, 8, 2 * PAGE, &[55], &mut m));
+    assert_eq!(m.pages[&(8, 2 * PAGE)].borrow()[0], 55);
+    window.clear_owner(7, &mut m);
+    assert!(window.copy_from_many(7, 1, 7, &fields, &mut m));
+    assert_eq!(m.pages[&(7, PAGE)].borrow()[0], 1);
+    assert_eq!(m.pages[&(7, 2 * PAGE)].borrow()[0], 3);
 }

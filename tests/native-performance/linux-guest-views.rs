@@ -731,6 +731,9 @@ fn live_linux_can_attempt_the_optional_request_and_decline_without_storing() {
         7,
         &[(4096, &[1; 8])]
     ));
+    // Scalar and vector writes share the refusal for this page only.
+    REQUESTS.with(|count| assert_eq!(count.get(), usize::from(WRITE_VIEWS)));
+    assert!(!production::copy_from_owned_many(&runtime, 7, &[(8192, &[1; 8])]));
     REQUESTS.with(|count| assert_eq!(count.get(), 2 * usize::from(WRITE_VIEWS)));
     assert_eq!(scratch, [17; 32]);
 }
@@ -986,4 +989,30 @@ fn full_io_quantum_copyouts_use_seventeen_native_aliases_and_cached_only_reuse()
     production::invalidate(&runtime, 7);
     VIEWS.with(|views| assert!(views.borrow().is_empty()));
     INSTALL_VIEWS.with(|mode| mode.set(false));
+}
+
+#[test]
+fn repeated_write_view_refusals_fall_back_without_authority_and_expire() {
+    if !WRITE_VIEWS { return; }
+    let scratch = [0u8; 16];
+    let r = runtime(&scratch, OsPersonality::Linux);
+    let copy = || production::copy_from_owned(&r, 7, 8192, &[1, 2, 3]);
+    assert!(!copy());
+    for _ in 0..8 {
+        assert!(!copy());
+        assert!(!production::copy_from_owned_cached(&r, 7, 8192, &[3, 2, 1]));
+    }
+    assert_eq!(REQUESTS.with(Cell::get), 1);
+    assert!(!copy());
+    assert_eq!(REQUESTS.with(Cell::get), 2);
+    r.process.mappings.generation.set(2);
+    assert!(!copy());
+    assert_eq!(REQUESTS.with(Cell::get), 3);
+    production::invalidate_range(&r, 7, 8192, 4096);
+    assert!(!copy());
+    assert_eq!(REQUESTS.with(Cell::get), 4);
+    production::invalidate(&r, 7);
+    assert!(!copy());
+    assert_eq!(REQUESTS.with(Cell::get), 5);
+    assert!(!r.write_window.has_owner(7));
 }

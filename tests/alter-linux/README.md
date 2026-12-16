@@ -21,7 +21,20 @@ workload exercises scheduling races. The native tests in `linux-queued-io`
 control the exact order of mapping changes and provider completions.
 
 Deferred protection journal trial
-records `deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
+records `exec-snapshot-x86_64.S` checks a large executable loaded by `execve`.
+Its entry point is in the last complete page of an 18 MiB executable
+segment. It calls code in the middle, then a child changes one cold page
+to read-write and modifies it. The parent must observe the original byte.
+Run the binary twice from a writable test root to check the cached image too.
+Each execution prints `EXEC-SNAPSHOT-PASS` and exits successfully.
+
+```sh
+cc -static -nostdlib -no-pie -Wl,-Ttext-segment=0x08000000 \
+    exec-snapshot-x86_64.S -o exec-snapshot
+./exec-snapshot && ./exec-snapshot
+```
+
+`deferred-protection.c`: RX/R transitions, EOF padding and fork/COW.
 The proposed journal was rejected after slower stock-Surf results.
 
 [Pipe request/reply bursts](../native-performance/pipe-capacity.md) records

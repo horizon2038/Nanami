@@ -734,7 +734,7 @@ impl Runtime {
             trapped_faults: 0,
             trace_ever_enabled: false,
             signals_pending: false,
-            managed: task_slots::new(ManagedProcess::EMPTY),
+            managed: task_slots::new(),
             process_index: process_index::ProcessIndex::new(),
             pipes: [LinuxPipe::EMPTY; LINUX_PIPE_MAX],
             poll_objects: poll_objects::Objects::new(),

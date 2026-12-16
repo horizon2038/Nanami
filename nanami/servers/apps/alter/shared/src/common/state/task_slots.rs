@@ -3,12 +3,10 @@
 use crate::abi::ALTER_MANAGED_PROCESS_MAX;
 use alloc::vec::Vec;
 
-const INITIAL: usize = 128;
-
-pub(super) fn new<T: Copy>(empty: T) -> Vec<T> {
-    let mut slots = Vec::with_capacity(ALTER_MANAGED_PROCESS_MAX);
-    slots.resize(INITIAL, empty);
-    slots
+pub(super) fn new<T>() -> Vec<T> {
+    // Callers reserve a slot before installing any guest. An unused row
+    // must not participate in signal, wait or descriptor scans.
+    Vec::with_capacity(ALTER_MANAGED_PROCESS_MAX)
 }
 
 pub(super) fn available<T: Copy>(

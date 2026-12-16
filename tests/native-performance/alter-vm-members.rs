@@ -211,8 +211,8 @@ fn hot_group_enumeration_visits_only_members_without_allocating_or_scanning_othe
 #[test]
 fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
     let mut runtime = Runtime::new(0);
-    runtime.managed = task_slots::new(Process::EMPTY);
-    assert_eq!(runtime.managed.len(), 128);
+    runtime.managed = task_slots::new();
+    assert!(runtime.managed.is_empty());
     let first = runtime.managed.as_ptr();
     let next = |r: &mut Runtime| {
         task_slots::available(&mut r.managed, Process::EMPTY, |row| row.pid == 0)
@@ -220,7 +220,7 @@ fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
     for slot in 0..192 {
         assert_eq!(next(&mut runtime), Some(slot));
         assert_eq!(next(&mut runtime), Some(slot)); // failed create before installation
-        assert_eq!(runtime.managed.len(), 128.max(slot + 1));
+        assert_eq!(runtime.managed.len(), slot + 1);
         runtime.install(slot, slot + 1);
         if slot > 0 { runtime.share_vm_members(0, slot); }
     }

@@ -985,6 +985,24 @@ pub(super) fn resume_receive(
     receive(runtime, pid, file, &message, context.args[2], context)
 }
 
+/// Import a fixed LP64 record directly into the handler's stack. The source
+/// can be unaligned or span pages. Never borrow a guest-provided address.
+fn import_words<const N: usize>(
+    runtime: &Runtime, pid: Word, source: Word,
+) -> Result<[Word; N], i32> {
+    use core::mem::{size_of, MaybeUninit};
+    const _: () = assert!(size_of::<Word>() == 8);
+    if source == 0 { return Err(EFAULT); }
+    let mut words = MaybeUninit::<[Word; N]>::uninit();
+    // The destination is our entire uninitialized array. copyin_owned checks
+    // read access and initializes every byte on success. All Word bits are valid.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of::<[Word; N]>())
+    };
+    guest_memory::copyin_owned(runtime, pid, source, bytes).map_err(|_| EFAULT)?;
+    Ok(unsafe { words.assume_init() })
+}
+
 fn with_message<T>(
     runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext,
     operation: impl FnOnce(&mut Runtime, &Message<'_>) -> Result<T, i32>,
@@ -1000,30 +1018,31 @@ fn with_message<T>(
     let a = context.args;
     let vector = match context.number {
         SYS_SENDMSG | SYS_RECVMSG => {
-            read_target_memory(runtime, pid, a[1], 56).map_err(|_| EFAULT)?;
-            message.name = read_shm_u64(runtime, 0);
-            message.name_len = read_shm_u32(runtime, 8) as Word;
-            message.control = read_shm_u64(runtime, 32);
-            message.control_len = read_shm_u64(runtime, 40);
+            let [name, name_len, iov, count, control, control_len, _] =
+                import_words(runtime, pid, a[1])?;
+            message.name = name;
+            message.name_len = name_len as u32 as Word;
+            message.control = control;
+            message.control_len = control_len;
             message.header = Some(a[1]);
-            Some((read_shm_u64(runtime, 16), read_shm_u64(runtime, 24)))
+            Some((iov, count))
         }
         SYS_READV | SYS_WRITEV => Some((a[1], a[2])),
         _ => None,
     };
     if let Some((iov, count)) = vector {
-        if count == 1 {
-            let mut bases = [0; 1];
-            let mut lengths = [0; 1];
-            read_linux_iovecs(runtime, pid, iov, count, &mut bases, &mut lengths)?;
-            message.vectors = Vectors::One { base: bases[0], length: lengths[0] };
-        } else if count == 0 {
-            let mut bases = [];
-            let mut lengths = [];
-            read_linux_iovecs(runtime, pid, iov, count, &mut bases, &mut lengths)?;
-            message.vectors = Vectors::Many { bases: &[], lengths: &[] };
-        } else {
-            return io_many(runtime, pid, message, iov, count, operation);
+        const INLINE: usize = 8;
+        match count {
+            0 => message.vectors = Vectors::Many { bases: &[], lengths: &[] },
+            1 => {
+                let [base, length] = import_words(runtime, pid, iov)?;
+                if base == 0 && length != 0 { return Err(EFAULT); }
+                message.vectors = Vectors::One { base, length };
+            }
+            2..=INLINE => return io_many::<INLINE, _>(runtime, pid, message, iov, count, operation),
+            _ if count <= LINUX_IOV_MAX =>
+                return io_many::<{ LINUX_IOV_MAX as usize }, _>(runtime, pid, message, iov, count, operation),
+            _ => return Err(EINVAL),
         }
     } else {
         message.vectors = Vectors::One { base: a[1], length: a[2] };
@@ -1038,14 +1057,15 @@ fn with_message<T>(
     operation(runtime, &message)
 }
 
-// Keep the maximum-sized arrays out of scalar and single-iovec stack frames.
+// Small writev calls must not clear two IOV_MAX arrays. Keep the large
+// fallback in its own frame, without adding a heap allocation or an ABI cap.
 #[inline(never)]
-fn io_many<T>(
+fn io_many<const N: usize, T>(
     runtime: &mut Runtime, pid: Word, metadata: Message<'_>, iov: Word, count: Word,
     operation: impl FnOnce(&mut Runtime, &Message<'_>) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    let mut bases = [0; LINUX_IOV_MAX as usize];
-    let mut lengths = [0; LINUX_IOV_MAX as usize];
+    let mut bases = [0; N];
+    let mut lengths = [0; N];
     read_linux_iovecs(runtime, pid, iov, count, &mut bases, &mut lengths)?;
     let message = Message {
         vectors: Vectors::Many { bases: &bases[..count], lengths: &lengths[..count] },

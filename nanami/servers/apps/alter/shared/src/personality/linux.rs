@@ -96,6 +96,10 @@ mod guest_memory;
 mod guest_views;
 use guest_memory::*;
 
+#[path = "linux/socket_result.rs"]
+mod socket_result;
+use socket_result::write_socket_result;
+
 #[path = "linux/network_packet.rs"]
 mod network_packet;
 use network_packet::*;

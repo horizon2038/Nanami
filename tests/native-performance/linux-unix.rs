@@ -3210,3 +3210,42 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn address_reply_copies_a_bounded_prefix_then_length_in_one_request() {
+    let address = crate::state::unix_sockets::Address::UNNAMED;
+    for (capacity, bad_data, bad_length) in [
+        (0, true, false), (1, false, false), (8, false, false),
+        (8, true, false), (8, false, true),
+    ] {
+        let mut r = Runtime::new();
+        let mut length = capacity as u32;
+        let lenp = &mut length as *mut u32 as Word;
+        let mut bytes = [0xcc; 8];
+        let pointer = bytes.as_mut_ptr() as Word;
+        if bad_data { r.bad_write = pointer; }
+        if bad_length { r.bad_write = lenp; }
+        let result = unix::write_address(&mut r, 10, address, pointer, lenp);
+        let data_error = bad_data && capacity != 0;
+        if data_error || bad_length {
+            assert_eq!(result, Err(EFAULT));
+            assert_eq!(length, capacity as u32);
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(length, 2);
+        }
+        let written = if data_error { 0 } else { capacity.min(2) };
+        assert_eq!(&bytes[..written], &address.bytes[..written]);
+        assert!(bytes[written..].iter().all(|&b| b == 0xcc));
+        assert_eq!(r.output_requests.get(), 1);
+    }
+    let mut r = Runtime::new();
+    let mut overlapped = 4u32;
+    let pointer = &mut overlapped as *mut u32 as Word;
+    unix::write_address(&mut r, 10, address, pointer, pointer).unwrap();
+    assert_eq!(overlapped, 2);
+}
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/socket_result.rs"]
+mod socket_result;
+use socket_result::write_socket_result;

@@ -2,7 +2,7 @@ use super::{
     build_netlink_dump, ensure_udp_bound, map_network_error, map_request_error, net, network_ipv4,
     process_netlink_request, read_linux_iovecs, read_linux_msghdr, read_network_u16_be,
     read_network_u32_be, read_sockaddr_in, read_target_memory_to_network, sys_netlink_send,
-    write_linux_ipv4_header, write_sockaddr_nl_value, write_sockaddr_result, write_target_memory,
+    write_linux_ipv4_header, sockaddr_nl, write_sockaddr_result,
     write_u32_to_target, LinuxFileKind, RequestError, Runtime, Word, EAGAIN, EBADF, EDESTADDRREQ,
     EFAULT, EIO, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
     LINUX_ICMP_HEADER_LEN, LINUX_IOV_MAX, LINUX_IPPROTO_ICMP, LINUX_IPV4_HEADER_LEN,
@@ -377,8 +377,7 @@ pub(super) fn sys_recvmsg(
     }
 
     if name != 0 && name_len >= LINUX_SOCKADDR_NL_LEN {
-        write_sockaddr_nl_value(runtime.posix_shm, 0);
-        write_target_memory(runtime, pid, name, LINUX_SOCKADDR_NL_LEN)?;
+        super::copyout_owned(runtime, pid, name, &sockaddr_nl(0))?;
     }
     write_u32_to_target(runtime, pid, message + 8, LINUX_SOCKADDR_NL_LEN as u32)?;
     write_u32_to_target(runtime, pid, message + 48, 0)?;

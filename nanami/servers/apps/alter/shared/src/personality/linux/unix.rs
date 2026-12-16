@@ -163,14 +163,12 @@ fn read_address(
     if !(3..=110).contains(&len) {
         return Err(EINVAL);
     }
-    read_target_memory(runtime, pid, pointer, len).map_err(|_| EFAULT)?;
-    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let bytes = read_guest_prefix(runtime, pid, pointer, len).map_err(|_| EFAULT)?;
+    let mut address = Address { bytes, len };
+    let bytes = &address.bytes[..len];
     if u16::from_ne_bytes(bytes[..2].try_into().unwrap()) != AF_UNIX as u16 {
         return Err(EAFNOSUPPORT);
     }
-    let mut address = Address::UNNAMED;
-    address.bytes[..len].copy_from_slice(bytes);
-    address.len = len;
     if bytes[2] != 0 {
         let used = bytes[2..]
             .iter()
@@ -279,18 +277,17 @@ fn connect(
     len: Word,
 ) -> Result<Word, i32> {
     let this = socket(runtime, id)?;
-    let kind = this.kind;
-    if kind == Kind::Datagram && len == 2 {
-        read_target_memory(runtime, pid, pointer, 2).map_err(|_| EFAULT)?;
-        if read_shm_u16(runtime, 0) == 0 {
-            runtime.unix_sockets.get_mut(id).unwrap().peer = None;
-            return Ok(0);
-        }
+    let (kind, listening, connected) = (this.kind, this.listening, this.peer.is_some());
+    if kind == Kind::Datagram && len == 2
+        && read_guest_bytes::<2>(runtime, pid, pointer).map_err(|_| EFAULT)? == [0, 0]
+    {
+        runtime.unix_sockets.get_mut(id).unwrap().peer = None;
+        return Ok(0);
     }
-    if this.listening {
+    if listening {
         return Err(EINVAL);
     }
-    if kind != Kind::Datagram && this.peer.is_some() {
+    if kind != Kind::Datagram && connected {
         return Err(EISCONN);
     }
     let destination = destination(runtime, pid, pointer, len)?;
@@ -353,15 +350,7 @@ pub(super) fn write_address(
         return Ok(());
     }
     let capacity = read_guest_u32(runtime, pid, length).map_err(|_| EFAULT)? as usize;
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            address.bytes.as_ptr(),
-            runtime.posix_shm as *mut u8,
-            address.len,
-        );
-    }
-    write_target_memory(runtime, pid, pointer, capacity.min(address.len)).map_err(|_| EFAULT)?;
-    write_u32_to_target(runtime, pid, length, address.len as u32).map(|_| ())
+    write_socket_result(runtime, pid, pointer, length, capacity, &address.bytes[..address.len])
 }
 
 fn accept(
@@ -573,11 +562,7 @@ fn option(
         output[..4].copy_from_slice(&value.to_ne_bytes());
         4
     };
-    unsafe {
-        core::ptr::copy_nonoverlapping(output.as_ptr(), runtime.posix_shm as *mut u8, size);
-    }
-    write_target_memory(runtime, pid, args[3], size.min(capacity)).map_err(|_| EFAULT)?;
-    write_u32_to_target(runtime, pid, args[4], size as u32).map(|_| 0)
+    write_socket_result(runtime, pid, args[3], args[4], capacity, &output[..size]).map(|_| 0)
 }
 
 pub(super) fn nonblocking(runtime: &Runtime, file: LinuxFile) -> bool {

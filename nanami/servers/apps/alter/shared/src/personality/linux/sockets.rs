@@ -1,7 +1,7 @@
 use super::{
     map_network_bind_error, map_network_error, net, network_ipv4, read_network_u16_be,
     read_network_u32_be, read_guest_bytes, read_guest_u32, read_sockaddr_nl,
-    copyout_owned, write_sockaddr_nl, write_sockaddr_result, write_guest_u32,
+    write_sockaddr_nl, write_sockaddr_result, write_socket_result,
     LinuxFile, LinuxFileKind, RequestError, Runtime, Word, ALTER_DEFAULT_SHM_BYTES, EADDRINUSE,
     EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINVAL, EMFILE, ENETDOWN,
     ENOTCONN, ENOTSOCK, EPROTONOSUPPORT, ESOCKTNOSUPPORT, LINUX_AF_INET, LINUX_AF_NETLINK,
@@ -341,8 +341,7 @@ pub(super) fn sys_getsockopt(
         0
     };
     let bytes = (result as u32).to_ne_bytes();
-    copyout_owned(runtime, pid, value, &bytes[..requested.min(bytes.len())])?;
-    write_guest_u32(runtime, pid, value_len, bytes.len() as u32)?;
+    write_socket_result(runtime, pid, value, value_len, requested, &bytes)?;
     Ok(0)
 }
 

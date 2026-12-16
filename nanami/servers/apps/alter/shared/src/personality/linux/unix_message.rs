@@ -764,15 +764,8 @@ fn receive(
         if let Some(header) = message.header {
             let address_len = if message.name == 0 { 0 } else { source.len };
             if address_len != 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        source.bytes.as_ptr(),
-                        runtime.posix_shm as *mut u8,
-                        source.len,
-                    );
-                }
-                write_target_memory(runtime, pid, message.name, source.len.min(message.name_len))
-                    .map_err(|_| EFAULT)?;
+                let bytes = &source.bytes[..source.len.min(message.name_len)];
+                guest_memory::copyout_owned(runtime, pid, message.name, bytes).map_err(|_| EFAULT)?;
             }
             let mut control_len = cred_space;
             if cred_space != 0 || !descriptors.is_empty() {
@@ -797,14 +790,7 @@ fn receive(
                             .copy_from_slice(&(*fd as u32).to_ne_bytes());
                     }
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        control.as_ptr(),
-                        runtime.posix_shm as *mut u8,
-                        control_len,
-                    );
-                }
-                write_target_memory(runtime, pid, message.control, control_len)
+                guest_memory::copyout_owned(runtime, pid, message.control, &control[..control_len])
                     .map_err(|_| EFAULT)?;
             }
             write_receive_result(

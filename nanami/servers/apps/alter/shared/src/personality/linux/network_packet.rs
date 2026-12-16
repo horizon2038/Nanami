@@ -1,5 +1,5 @@
 use super::{
-    copyout_owned, map_network_error, net, read_guest_u32, write_guest_u32,
+    map_network_error, net, read_guest_u32, write_socket_result,
     write_u8, Runtime, Word, EFAULT, EMSGSIZE, LINUX_AF_INET, LINUX_IPV4_HEADER_LEN,
     LINUX_SOCKADDR_IN_LEN,
 };
@@ -27,8 +27,7 @@ pub(super) fn write_sockaddr_result(
     bytes[..2].copy_from_slice(&(LINUX_AF_INET as u16).to_ne_bytes());
     bytes[2..4].copy_from_slice(&port.to_be_bytes());
     bytes[4..8].copy_from_slice(&ip.to_be_bytes());
-    copyout_owned(runtime, pid, address, &bytes[..available.min(bytes.len())])?;
-    write_guest_u32(runtime, pid, address_len, bytes.len() as u32)
+    write_socket_result(runtime, pid, address, address_len, available, &bytes)
 }
 
 pub(super) fn read_target_memory_to_network(

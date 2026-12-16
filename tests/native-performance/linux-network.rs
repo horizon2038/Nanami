@@ -479,3 +479,7 @@ fn link_errors_do_not_hide_missing_parents_or_real_io_failures() {
     );
     assert_eq!(map_link_request_error(RequestError::Transport), EIO);
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

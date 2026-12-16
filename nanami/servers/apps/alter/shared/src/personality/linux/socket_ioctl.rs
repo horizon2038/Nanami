@@ -1,6 +1,6 @@
 //! Linux LP64 ifreq/ifconf ABI (x86-64 and AArch64).
 use super::{
-    map_network_error, net, read_target_memory, write_target_memory, Runtime, Word, EFAULT, EINVAL,
+    copyout_owned, map_network_error, net, read_guest_bytes, Runtime, Word, EFAULT, EINVAL,
     ENODEV, ENOTTY, LINUX_AF_INET, LINUX_ARPHRD_ETHER, LINUX_ARPHRD_LOOPBACK, LINUX_IFF_BROADCAST,
     LINUX_IFF_LOOPBACK, LINUX_IFF_MULTICAST, LINUX_IFF_RUNNING, LINUX_IFF_UP,
 };
@@ -45,15 +45,7 @@ pub(super) fn sys_socket_ioctl(
     if request == SIOCGIFCONF {
         return interface_list(runtime, pid, argument);
     }
-    read_target_memory(runtime, pid, argument, IFREQ_BYTES)?;
-    let mut data = [0u8; IFREQ_BYTES];
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
-            data.as_mut_ptr(),
-            data.len(),
-        );
-    }
+    let mut data = read_guest_bytes::<IFREQ_BYTES>(runtime, pid, argument)?;
     let index = if request == SIOCGIFNAME {
         u32::from_le_bytes(data[16..20].try_into().unwrap())
     } else {
@@ -124,7 +116,7 @@ pub(super) fn sys_socket_ioctl(
             write_address(&mut data, address);
         }
     }
-    copy_result(runtime, pid, argument, &data)?;
+    copyout_owned(runtime, pid, argument, &data)?;
     Ok(0)
 }
 
@@ -150,23 +142,8 @@ fn write_address(data: &mut [u8; IFREQ_BYTES], address: [u8; 4]) {
     data[20..24].copy_from_slice(&address);
 }
 
-fn copy_result(runtime: &Runtime, pid: Word, address: Word, data: &[u8]) -> Result<(), i32> {
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), runtime.posix_shm as *mut u8, data.len());
-    }
-    write_target_memory(runtime, pid, address, data.len())
-}
-
 fn interface_list(runtime: &mut Runtime, pid: Word, argument: Word) -> Result<Word, i32> {
-    read_target_memory(runtime, pid, argument, IFCONF_BYTES)?;
-    let mut conf = [0u8; IFCONF_BYTES];
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
-            conf.as_mut_ptr(),
-            conf.len(),
-        );
-    }
+    let mut conf = read_guest_bytes::<IFCONF_BYTES>(runtime, pid, argument)?;
     let capacity = i32::from_le_bytes(conf[..4].try_into().unwrap());
     let address = u64::from_le_bytes(conf[8..].try_into().unwrap()) as Word;
     let count = if address == 0 {
@@ -184,10 +161,10 @@ fn interface_list(runtime: &mut Runtime, pid: Word, argument: Word) -> Result<Wo
             entry[..name.len()].copy_from_slice(name);
             write_address(&mut entry, interface_address(runtime, index as u32 + 1)?);
             let destination = address.checked_add(index * IFREQ_BYTES).ok_or(EFAULT)?;
-            copy_result(runtime, pid, destination, &entry)?;
+            copyout_owned(runtime, pid, destination, &entry)?;
         }
     }
     conf[..4].copy_from_slice(&((count * IFREQ_BYTES) as i32).to_le_bytes());
-    copy_result(runtime, pid, argument, &conf)?;
+    copyout_owned(runtime, pid, argument, &conf)?;
     Ok(0)
 }

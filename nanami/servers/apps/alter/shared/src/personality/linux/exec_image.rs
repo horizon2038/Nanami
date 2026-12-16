@@ -23,6 +23,7 @@ pub(super) fn map_load_error(error: LoadError) -> i32 {
     match error {
         LoadError::InvalidArgument => EINVAL,
         LoadError::NotFound => ENOENT,
+        LoadError::PermissionDenied => super::EACCES,
         LoadError::Io => EIO,
         LoadError::InvalidElf | LoadError::UnsupportedElf => ENOEXEC,
     }
@@ -63,6 +64,7 @@ pub(super) fn load_error_name(error: LoadError) -> &'static str {
     match error {
         LoadError::InvalidArgument => "invalid-argument",
         LoadError::NotFound => "not-found",
+        LoadError::PermissionDenied => "permission-denied",
         LoadError::Io => "io",
         LoadError::InvalidElf => "invalid-elf",
         LoadError::UnsupportedElf => "unsupported-elf",

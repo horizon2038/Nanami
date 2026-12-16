@@ -228,6 +228,9 @@ fn read_script_header(
     let fd = super::posix::posix_open(runtime.posix_port, 0, path_len, 0)
         .map_err(super::map_request_error)?;
     let result = (|| {
+        // The script path was reopened after the ELF probe. Check that
+        // description too, since it may now name a replacement inode.
+        crate::loader::executable_identity(runtime, fd).map_err(map_load_error)?;
         let mut header = [0; super::exec_script::HEADER_BYTES];
         let mut copied = 0;
         while copied < header.len() {

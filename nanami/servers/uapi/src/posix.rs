@@ -116,6 +116,9 @@ pub const POSIX_MODE_PRESENT: Word = 1 << 16;
 pub const POSIX_STAT_INCLUDE_MODE: Word = 1;
 /// FSTAT only; forwards VFS content identity. Exclusive with MODE and LINKS.
 pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
+/// With INCLUDE_VERSION, check that the same open inode is a regular file
+/// with an execute bit before returning its cache identity to the loader.
+pub const POSIX_STAT_REQUIRE_EXECUTABLE: Word = crate::vfs::VFS_STAT_REQUIRE_EXECUTABLE;
 /// STAT/FSTAT: forwards VFS hard-link counts in detail0 bits 48..64.
 pub const POSIX_STAT_INCLUDE_LINKS: Word = 4;
 /// FSTAT on a regular file or directory writes vfs::StatAttributes at offset zero.

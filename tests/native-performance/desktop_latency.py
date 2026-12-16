@@ -42,13 +42,16 @@ def surf(text):
             "Surf first paint": [int(first[1])], "Surf navigation": [int(nav[1])]}
 
 
-def capture(directory, accel):
+def _capture(directory, accel):
     mode = directory / "mode.json"
     cache = None
-    if mode.is_file():
+    if accel == "both" or mode.is_file():
         device = json.loads(mode.read_text())
         cache = device["cache"]
-        if device["accel"]["enabled"] is not (accel == "kvm") or cache["no-flush"] is not False:
+        enabled = device["accel"]["enabled"]
+        if accel == "both":
+            accel = "kvm" if enabled else "tcg"
+        if enabled is not (accel == "kvm") or cache["no-flush"] is not False:
             raise ValueError("unexpected QEMU accelerator or disabled flush")
     if not (directory / "redirect").read_bytes():
         raise ValueError("empty Fastfetch output")
@@ -58,49 +61,86 @@ def capture(directory, accel):
     kinds = tuple(item["type"] for item in modules)
     timings = fastfetch((directory / "ff.log").read_text())
     timings.update(surf((directory / "browser").read_text()))
-    return (kinds, cache), timings
+    return accel, (kinds, cache), timings
 
 
-def compare(before, after, accel):
+def capture(directory, accel):
+    _, conditions, timings = _capture(directory, accel)
+    return conditions, timings
+
+
+def comparisons(before, after, accel):
     seen = set()
     expected = None
-    groups = []
-    for boots in (before, after):
-        group = {}
+    modes = ("kvm", "tcg") if accel == "both" else (accel,)
+    groups = {mode: [{}, {}] for mode in modes}
+    for index, boots in enumerate((before, after)):
         for path in boots:
-            if str(path) in seen:
+            path = path.resolve()
+            if path in seen:
                 raise ValueError(f"{path} used twice")
-            seen.add(str(path))
+            seen.add(path)
             try:
-                conditions, sample = capture(path, accel)
+                mode, conditions, sample = _capture(path, accel)
                 if expected is not None and expected != conditions:
                     raise ValueError("different Fastfetch module list or disk cache settings")
                 expected = conditions
             except (KeyError, OSError, TypeError, ValueError) as error:
                 raise ValueError(f"{path} {error}") from error
             for key, values in sample.items():
-                group.setdefault(key, []).extend(values)
-        groups.append(group)
+                groups[mode][index].setdefault(key, []).extend(values)
+        if accel == "both":
+            for mode in modes:
+                if len(groups[mode][index].get("Fastfetch first", [])) < 2:
+                    side = "before" if index == 0 else "after"
+                    raise ValueError(f"need at least two {mode} boots in --{side}")
     return groups
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--accel", choices=("kvm", "tcg"), required=True)
-    for name in ("--before", "--after"):
-        parser.add_argument(name, type=lambda value: Path(value).resolve(), nargs="+", required=True)
-    args = parser.parse_args()
-    try:
-        base, changed = compare(args.before, args.after, args.accel)
-    except ValueError as error:
-        parser.error(str(error))
-    print(args.accel.upper(), "seconds, lower is faster")
+def compare(before, after, accel):
+    groups = comparisons(before, after, accel)
+    return groups if accel == "both" else groups[accel]
+
+
+def print_timings(mode, base, changed):
+    print(mode.upper(), "seconds, lower is faster")
     print("metric\tbefore n\tafter n\tbefore median\tafter median\tchange\tbefore max\tafter max")
     for label, original in base.items():
         new = changed[label]
         a, b = median(original), median(new)
         print(label, len(original), len(new), f"{a / 1e9:.3f}", f"{b / 1e9:.3f}",
               f"{b / a - 1:+.1%}", f"{max(original) / 1e9:.3f}", f"{max(new) / 1e9:.3f}", sep="\t")
+
+
+def assessment(kvm_before, kvm_after, tcg_before, tcg_after):
+    if kvm_after < kvm_before and tcg_after < tcg_before:
+        return "both faster"
+    if 100 * kvm_after <= 95 * kvm_before:
+        return "KVM >=5% shorter, review TCG"
+    return "no joint gain"
+
+
+def print_joint(kvm, tcg):
+    print("metric\tKVM elapsed change\tTCG elapsed change\tmedian comparison")
+    for label in kvm[0]:
+        a, b, c, d = (median(group[label]) for group in (*kvm, *tcg))
+        print(label, f"{b / a - 1:+.2%}", f"{d / c - 1:+.2%}", assessment(a, b, c, d), sep="\t")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accel", choices=("kvm", "tcg", "both"), required=True)
+    for name in ("--before", "--after"):
+        parser.add_argument(name, type=Path, nargs="+", required=True)
+    args = parser.parse_args()
+    try:
+        groups = comparisons(args.before, args.after, args.accel)
+    except ValueError as error:
+        parser.error(str(error))
+    for mode, timings in groups.items():
+        print_timings(mode, *timings)
+    if args.accel == "both":
+        print_joint(**groups)
 
 
 if __name__ == "__main__":

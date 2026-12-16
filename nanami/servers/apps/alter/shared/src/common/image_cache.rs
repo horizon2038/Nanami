@@ -1,10 +1,9 @@
 //! File snapshots with optional parsed ELF metadata, keyed by open-file identity.
+extern crate alloc;
+use self::alloc::boxed::Box;
 use crate::elf::ElfMetadata;
 use nanami_runtime::Word;
 
-// Owner slots fit one bounded bitmap. Prefer expensive readonly dependencies
-// over filling these slots with many tiny cold mmap probes.
-pub const ENTRIES: usize = 128;
 pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LARGE_READONLY") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => cfg!(feature = "large-readonly-cache"),
@@ -14,9 +13,12 @@ pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LAR
 pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
 // Retention is not permission to turn a larger mmap into a synchronous fill.
 pub const MAX_MAPPING_BYTES: Word = 64 * 1024 * 1024;
+// Keep the same 112 slots available to large owners. Under the larger
+// byte budget, use the extra slots for frequently remapped small DSOs.
+pub const ENTRIES: usize = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 256 } else { 128 };
 const SMALL_READONLY_BYTES: Word = 256 * 1024;
-const SMALL_READONLY_OWNERS: usize = 16;
-const _: () = assert!(ENTRIES <= u128::BITS as usize);
+pub(crate) const SMALL_READONLY_OWNERS: usize = ENTRIES - 112;
+const _: () = assert!(ENTRIES % 64 == 0);
 const _: () = assert!(MAX_MAPPING_BYTES <= MAX_RETAINED_BYTES);
 // Writable and ordinary executable fills retain their existing per-image cap.
 pub const MAX_IMAGE_BYTES: Word = 2 * 1024 * 1024;
@@ -83,10 +85,42 @@ pub fn deferred_elf_prefix(metadata: &ElfMetadata, bytes: Word) -> Option<Word> 
     Some(prefix)
 }
 
+/// One bit per owner. Iterate in slot order for both lookup ties and
+/// retirement. Iteration consumes a copy, leaving the indexes intact.
+#[derive(Clone, Copy)]
+pub struct Slots([u64; ENTRIES / 64]);
+
+impl Slots {
+    const EMPTY: Self = Self([0; ENTRIES / 64]);
+
+    fn insert(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.0[index / 64] &= !(1 << (index % 64));
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    pub fn indices(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            core::iter::from_fn(move || {
+                if bits == 0 { return None; }
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(index)
+            })
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MappingReplacement {
     pub slot: usize,
-    pub victims: u128,
+    pub victims: Slots,
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +201,7 @@ mod index_tests {
     #[test]
     fn hot_ownership_record_fits_one_cache_line_without_changing_total_capacity() {
         assert!(core::mem::size_of::<CachedImage>() <= 64);
-        assert_eq!(core::mem::size_of_val(&ImageCache::new().metadata),
+        assert_eq!(core::mem::size_of_val(&*ImageCache::new().metadata),
             ENTRIES * core::mem::size_of::<Option<ElfMetadata>>());
     }
 
@@ -398,9 +432,9 @@ mod index_tests {
         RETAINED_SLOT_VISITS.with(|count| count.set(0));
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
         assert_eq!(core::mem::size_of::<ImageCache>(), core::mem::size_of::<Linear>()
-            + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<u128>() + core::mem::size_of::<Word>()
+            + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<Slots>() + core::mem::size_of::<Word>()
             + core::mem::size_of::<Option<Word>>()
-            + ENTRIES * core::mem::size_of::<Option<ElfMetadata>>());
+            + core::mem::size_of::<Box<[Option<ElfMetadata>]>>());
         let mut rng = 0x87ad_119bu32;
         for step in 0..20_000 {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -424,6 +458,27 @@ mod index_tests {
         }
         println!("retained-total slot-visits={}", RETAINED_SLOT_VISITS.with(|count| count.get()));
     }
+    #[test]
+    fn retiring_a_small_snapshot_across_bitmap_words_preserves_its_neighbour() {
+        if !IMMUTABLE_STORAGE { return; }
+        let mut cache = ImageCache::new();
+        let boundary = ENTRIES / 2;
+        let key = 2 << 32 | 17;
+        for slot in [boundary, boundary - 1] {
+            cache.insert(slot, key, 0x100000 + slot * 8192, 8192, 8192, None);
+        }
+        let later = 0x100000 + boundary * 8192;
+        assert_eq!(cache.get(key, 8192).unwrap().address, later - 8192);
+        assert!(cache.begin_retirement(boundary - 1));
+        assert!(!cache.immutable_range(later - 4096, 4096));
+        assert_eq!(cache.get(key, 8192).unwrap().address, later);
+        assert!(cache.immutable_range(later + 4096, 4096));
+        cache.quarantine_retirement(boundary);
+        assert!(!cache.immutable_range(later + 4096, 4096));
+        assert!(!cache.contains(key, 8192));
+        assert_eq!(cache.retained_bytes(), 16384);
+    }
+
     #[test]
     fn duplicate_keys_keep_first_slot_and_clock_rollover_preserves_lru() {
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
@@ -469,26 +524,26 @@ pub struct ImageCache {
     retained_capacity: Word,
     // Bucket bits are slot numbers. Ascending bit iteration preserves the
     // original first-slot choice even if equal keys occur in multiple slots.
-    keys: [u128; KEY_BUCKETS],
+    keys: [Slots; KEY_BUCKETS],
     // Coarse address regions only select candidates; each query still checks
     // the current identity and complete, checked allocation extent.
-    ranges: [u128; RANGE_BUCKETS],
+    ranges: [Slots; RANGE_BUCKETS],
     // Cold ELF tables are not part of the ownership/LRU scan or copied during
     // retirement. Slot-indexed storage needs no per-image heap allocation.
-    metadata: [Option<ElfMetadata>; ENTRIES],
+    metadata: Box<[Option<ElfMetadata>]>,
 }
 
 impl ImageCache {
-    pub const fn new() -> Self {
-        assert!(ENTRIES <= u128::BITS as usize);
+    pub fn new() -> Self {
         Self {
             owner_pid: None,
             entries: [None; ENTRIES],
             clock: 0,
             retained_capacity: 0,
-            keys: [0; KEY_BUCKETS],
-            ranges: [0; RANGE_BUCKETS],
-            metadata: [None; ENTRIES],
+            keys: [Slots::EMPTY; KEY_BUCKETS],
+            ranges: [Slots::EMPTY; RANGE_BUCKETS],
+            // Build directly on the heap. The full table exceeds the startup stack.
+            metadata: alloc::vec![None; ENTRIES].into_boxed_slice(),
         }
     }
 
@@ -523,12 +578,12 @@ impl ImageCache {
         if let Some(image) = self.entries[index].as_ref() {
             if image.identity >> 32 != 0 {
                 let bucket = Self::key_bucket(image.identity, image.size);
-                self.keys[bucket] &= !(1u128 << index);
+                self.keys[bucket].remove(index);
             }
             if image.identity != 0 {
                 if let Some((first, count)) = Self::range_buckets(image.address, image.capacity) {
                     for offset in 0..count {
-                        self.ranges[(first + offset) & (RANGE_BUCKETS - 1)] &= !(1u128 << index);
+                        self.ranges[(first + offset) & (RANGE_BUCKETS - 1)].remove(index);
                     }
                 }
             }
@@ -539,10 +594,7 @@ impl ImageCache {
         if identity >> 32 == 0 {
             return None;
         }
-        let mut candidates = self.keys[Self::key_bucket(identity, size)];
-        while candidates != 0 {
-            let index = candidates.trailing_zeros() as usize;
-            candidates &= candidates - 1;
+        for index in self.keys[Self::key_bucket(identity, size)].indices() {
             if self.entries[index].as_ref()
                 .is_some_and(|image| !image.retiring() && image.identity == identity && image.size == size)
             {
@@ -590,10 +642,7 @@ impl ImageCache {
     pub fn immutable_range(&self, address: Word, bytes: Word) -> bool {
         if !IMMUTABLE_STORAGE || bytes == 0 { return false; }
         let Some(end) = address.checked_add(bytes) else { return false; };
-        let mut candidates = self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)];
-        while candidates != 0 {
-            let index = candidates.trailing_zeros() as usize;
-            candidates &= candidates - 1;
+        for index in self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)].indices() {
             if self.entries[index].as_ref().is_some_and(|image| {
                 !image.retiring() && image.identity != 0 && address >= image.address
                     && image.address.checked_add(image.capacity).is_some_and(|limit| end <= limit)
@@ -606,10 +655,7 @@ impl ImageCache {
     /// LOAD segments. Keep its header resident and defer that temporary suffix.
     pub fn elf_snapshot_prefix(&self, address: Word, bytes: Word) -> Option<Word> {
         if !IMMUTABLE_STORAGE || bytes < ELF_DEFER_MIN_BYTES { return None; }
-        let mut candidates = self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)];
-        while candidates != 0 {
-            let index = candidates.trailing_zeros() as usize;
-            candidates &= candidates - 1;
+        for index in self.ranges[(address >> RANGE_SHIFT) & (RANGE_BUCKETS - 1)].indices() {
             if let Some(image) = self.entries[index].as_ref() {
                 if image.retiring() || image.identity >> 32 == 0 || image.address != address || bytes > image.size { continue; }
                 if let Some(prefix) = self.metadata[index].as_ref().and_then(|metadata| deferred_elf_prefix(metadata, bytes)) {
@@ -661,7 +707,7 @@ impl ImageCache {
     pub fn mapping_replacement(&self, size: Word, readonly_alias: bool, identity: Word) -> Option<MappingReplacement> {
         if !IMMUTABLE_STORAGE || !readonly_alias {
             return self.replacement_mapping(size, readonly_alias, identity)
-                .map(|slot| MappingReplacement { slot, victims: 0 });
+                .map(|slot| MappingReplacement { slot, victims: Slots::EMPTY });
         }
         self.readonly_replacement(size, identity, MAX_MAPPING_BYTES)
     }
@@ -689,20 +735,20 @@ impl ImageCache {
             && image.identity != identity && image.identity as u32 == identity as u32;
         let generation = self.entries.iter().flatten().any(superseded);
         let mut slot = self.entries.iter().position(Option::is_none);
-        let mut victims = 0u128;
+        let mut victims = Slots::EMPTY;
         loop {
             if retained.checked_add(capacity)? <= MAX_RETAINED_BYTES {
                 if let Some(slot) = slot { return Some(MappingReplacement { slot, victims }); }
             }
             let (index, image) = self.entries.iter().enumerate()
-                .filter(|(index, _)| victims & (1u128 << index) == 0)
+                .filter(|(index, _)| !victims.contains(*index))
                 .filter_map(|(index, entry)| entry.as_ref().filter(|image| image.can_retire()).map(|image| (index, image)))
                 .min_by_key(|(index, image)| (
                     if generation && (superseded(image) || image.identity == 0) { 0 } else { 1 },
                     image.used, *index,
                 ))?;
             retained = retained.checked_sub(image.capacity)?;
-            victims |= 1u128 << index;
+            victims.insert(index);
             slot.get_or_insert(index);
         }
     }
@@ -828,12 +874,12 @@ impl ImageCache {
         });
         self.metadata[index] = metadata;
         if identity >> 32 != 0 {
-            self.keys[Self::key_bucket(identity, size)] |= 1u128 << index;
+            self.keys[Self::key_bucket(identity, size)].insert(index);
         }
         if identity != 0 {
             if let Some((first, count)) = Self::range_buckets(address, capacity) {
                 for offset in 0..count {
-                    self.ranges[(first + offset) & (RANGE_BUCKETS - 1)] |= 1u128 << index;
+                    self.ranges[(first + offset) & (RANGE_BUCKETS - 1)].insert(index);
                 }
             }
         }

@@ -793,7 +793,7 @@ fn small_owner_slots(runtime: &mut state::Runtime, start: usize, count: usize) {
 fn cold_small_readonly_mapping_bypasses_source_construction_at_the_owner_quota() {
     let mut shm = vec![0; 16384];
     let mut runtime = fixture(&mut shm);
-    small_owner_slots(&mut runtime, 0, 16);
+    small_owner_slots(&mut runtime, 0, image_cache::SMALL_READONLY_OWNERS);
     let source = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 0, 8193).ok().unwrap();
     let bypass = image_cache::LARGE_READONLY_WORKING_SET && image_cache::IMMUTABLE_STORAGE;
     assert_eq!(source.is_none(), bypass);
@@ -801,7 +801,24 @@ fn cold_small_readonly_mapping_bypasses_source_construction_at_the_owner_quota()
         assert_eq!(backend.reads, usize::from(!bypass));
         if bypass { assert!(backend.allocations.is_empty()); }
     });
-    assert_eq!(runtime.image_cache.retained_bytes(), 16 * 4096 + if bypass { 0 } else { 12288 });
+    assert_eq!(runtime.image_cache.retained_bytes(), image_cache::SMALL_READONLY_OWNERS * 4096 + if bypass { 0 } else { 12288 });
+}
+
+#[test]
+fn a_small_source_above_slot_127_can_be_reused_then_retired() {
+    if !image_cache::LARGE_READONLY_WORKING_SET || !image_cache::IMMUTABLE_STORAGE { return; }
+    let mut shm = vec![0; 16384];
+    let mut runtime = fixture(&mut shm);
+    small_owner_slots(&mut runtime, 0, 128);
+    let key = 1 << 32 | 7;
+    let read = loader::readonly_file_mapping_source;
+    let source = read(&mut runtime, 7, key, 8193, 0, 8193).ok().unwrap().unwrap();
+    assert_eq!(read(&mut runtime, 7, key, 8193, 4096, 17).ok().unwrap(), Some(source + 4096));
+    assert!(runtime.image_cache.immutable_range(source, 12288));
+    assert!(runtime.image_cache.begin_retirement(128));
+    assert!(!runtime.image_cache.contains(key, 8193));
+    assert!(!runtime.image_cache.immutable_range(source, 12288));
+    BACKEND.with_borrow(|backend| assert_eq!(backend.reads, 1));
 }
 
 #[test]
@@ -809,7 +826,7 @@ fn small_warm_hits_and_writable_admission_survive_the_readonly_owner_quota() {
     let mut shm = vec![0; 16384];
     let mut runtime = fixture(&mut shm);
     let first = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 0, 8193).ok().unwrap().unwrap();
-    small_owner_slots(&mut runtime, 1, 16);
+    small_owner_slots(&mut runtime, 1, image_cache::SMALL_READONLY_OWNERS);
     assert_eq!(loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, 8193, 4096, 17).ok().unwrap(), Some(first + 4096));
     BACKEND.with_borrow(|backend| assert_eq!(backend.reads, 1));
     BACKEND.with_borrow_mut(|backend| backend.identity = 2 << 32 | 7);
@@ -821,7 +838,7 @@ fn large_readonly_dependencies_remain_admissible_after_small_owner_quota() {
     let size = 512 * 1024 + 17usize;
     let mut shm = vec![0; size.next_multiple_of(4096)];
     let mut runtime = fixture(&mut shm);
-    small_owner_slots(&mut runtime, 0, 16);
+    small_owner_slots(&mut runtime, 0, image_cache::SMALL_READONLY_OWNERS);
     BACKEND.with_borrow_mut(|backend| backend.bytes = elf_bytes(size));
     let source = loader::readonly_file_mapping_source(&mut runtime, 7, 1 << 32 | 7, size, 0, size).ok().unwrap().unwrap();
     assert_eq!(unsafe { std::slice::from_raw_parts(source as *const u8, size) }, elf_bytes(size));
@@ -1111,7 +1128,7 @@ fn mapping_plan_retires_multiple_cold_owners_instead_of_the_hot_large_library() 
     assert_eq!(cache.replacement_mapping(7 * mb / 2, true, 1 << 32 | 7),
         (image_cache::MAX_RETAINED_BYTES > image_cache::MAX_MAPPING_BYTES).then_some(4));
     let plan = cache.mapping_replacement(7 * mb / 2, true, 1 << 32 | 7).unwrap();
-    assert_eq!((plan.slot, plan.victims), (owners, 0b1111));
+    assert_eq!((plan.slot, plan.victims.indices().collect::<Vec<_>>()), (owners, vec![0, 1, 2, 3]));
     assert_eq!(cache.retained_bytes(), image_cache::MAX_RETAINED_BYTES); // Planning never mutates ownership.
     for index in 0..owners { assert!(cache.entry(index).is_some()); }
     assert!(cache.mapping_replacement(7 * mb / 2, false, 1 << 32 | 7).is_none());
@@ -1125,12 +1142,12 @@ fn mapping_plan_uses_empty_room_then_lru_and_prioritizes_superseded_generations(
     if !image_cache::IMMUTABLE_STORAGE { return; }
     let mut cache = image_cache::ImageCache::new();
     let plan = cache.mapping_replacement(4097, true, 1 << 32 | 7).unwrap();
-    assert_eq!((plan.slot, plan.victims), (0, 0));
+    assert_eq!((plan.slot, plan.victims.indices().collect::<Vec<_>>()), (0, vec![]));
     for index in 0..image_cache::ENTRIES {
         cache.insert(index, 1 << 32 | (100 + index), 0x100000 + index * 4096, 4096, 4096, None);
     }
     let plan = cache.mapping_replacement(4097, true, 1 << 32 | 7).unwrap();
-    assert_eq!((plan.slot, plan.victims), (0, 1)); // Slot pressure alone.
+    assert_eq!((plan.slot, plan.victims.indices().collect::<Vec<_>>()), (0, vec![0])); // Slot pressure alone.
     let last = image_cache::ENTRIES - 1;
     let capacity = image_cache::MAX_RETAINED_BYTES / image_cache::ENTRIES;
     for index in 0..image_cache::ENTRIES {
@@ -1141,11 +1158,11 @@ fn mapping_plan_uses_empty_room_then_lru_and_prioritizes_superseded_generations(
     let victims = image_cache::MAX_MAPPING_BYTES / capacity;
     let plan = cache.mapping_replacement(image_cache::MAX_MAPPING_BYTES - capacity, true, 2 << 32 | 7).unwrap();
     assert_eq!(plan.slot, last - 1);
-    assert_eq!(plan.victims.count_ones(), victims as u32 - 1);
-    assert_eq!(plan.victims & (3u128 << (last - 1)), 3u128 << (last - 1));
-    assert_eq!(plan.victims & (1u128 << (last - 2)), 0); // Newest unrelated owner survives.
+    assert_eq!(plan.victims.indices().count(), victims - 1);
+    assert!(plan.victims.contains(last) && plan.victims.contains(last - 1));
+    assert!(!plan.victims.contains(last - 2)); // Newest unrelated owner survives.
     let rounded = cache.mapping_replacement(image_cache::MAX_MAPPING_BYTES - 1, true, 2 << 32 | 7).unwrap();
-    assert_eq!(rounded.victims.count_ones(), victims as u32);
+    assert_eq!(rounded.victims.indices().count(), victims);
     cache.insert(0, 1 << 32 | 100, 0x100000, 4096, image_cache::MAX_RETAINED_BYTES, None);
     assert!(cache.mapping_replacement(4096, true, 1 << 32 | 8).is_none());
 }

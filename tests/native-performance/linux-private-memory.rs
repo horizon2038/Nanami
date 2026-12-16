@@ -51,6 +51,9 @@ const LINUX_MAP_FIXED: Word = 16;
 mod guest_views {
     pub(super) struct BeforeMmap;
     impl BeforeMmap {
+        pub(super) fn completed_protection(self, _: &super::Runtime, _: usize, base: usize, bytes: usize) {
+            super::REBASED.with_borrow_mut(|rows| rows.push((base, bytes)));
+        }
         pub(super) fn capture(_: &super::Runtime, _: usize) -> Option<Self> { Some(Self) }
         pub(super) fn completed_fault(self, _: &super::Runtime, _: usize, base: usize, bytes: usize) {
             super::REBASED.with_borrow_mut(|rows| rows.push((base, bytes)));
@@ -247,20 +250,31 @@ mod anonymous_fault;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/file_remap.rs"]
 mod remap;
 
-// Model the mprotect adapter's hardware/metadata effects, using the production
-// private-write guard. This checks that writable remap admission still enters
-// its stop/DETACH/protect protocol rather than returning after a rights update.
-fn sys_mprotect(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word, prot: Word) -> Result<Word,i32> {
-    let origin=remap::before_protect(runtime,pid,prot);
-    production::with_private_protect(runtime,pid,base,bytes,|| {
-        request_process_mapping_protect(pid,base,bytes,prot).map_err(map_request_error)
-    })?;
-    let group=runtime.vm_group(pid);
-    for process in &mut runtime.managed {
-        if process.vm_group==group { process.mappings.0+=1; }
+// Use the actual remap -> mprotect -> COW guard sequence. Model just
+// the final provider and VMA publication, including its generation change.
+use remap as file_remap;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_protection.rs"]
+mod memory_protection;
+use memory_protection::protect as sys_mprotect;
+const LINUX_PROT_ALL: Word = 7;
+const LINUX_PROT_WRITE: Word = 2;
+const EINVAL: i32 = 22;
+const ENOMEM: i32 = 12;
+impl Runtime {
+    fn protect_mapping(&mut self, pid: Word, _: Word, _: Word, _: Word) -> bool {
+        let group = self.vm_group(pid);
+        for process in &mut self.managed {
+            if process.vm_group == group { process.mappings.0 += 1; }
+        }
+        true
     }
-    remap::after_protect(runtime,pid,origin);
-    Ok(0)
+}
+mod memfd {
+    use super::*;
+    pub(super) fn protect(runtime: &Runtime, pid: Word, base: Word, bytes: Word, prot: Word) -> Result<(),i32> {
+        assert_eq!(runtime.readonly_mapping.get(runtime.vm_group(pid)).generation, 0);
+        request_process_mapping_protect(pid,base,bytes,prot).map_err(map_request_error)
+    }
 }
 fn sys_munmap(_: &mut Runtime, _: Word, _: Word, _: Word) -> Result<Word,i32> {
     BACKEND.with_borrow_mut(|b| b.calls.push(Call::Release));
@@ -446,19 +460,31 @@ fn writable_fixed_reuse_keeps_cow_peer_stop_and_cleanup_ack_failures_authoritati
             assert_eq!(remap::reuse(&mut r,1,1<<32|7,8192,4096,4096,0,3,18),
                 if failure==0 {Ok(true)} else {Err(EIO)});
             assert_eq!(r.readonly_mapping.get(1).generation,0);
-            match failure {
-                0 => calls(&[Call::Query,Call::Suspend(102),Call::Detach,Call::Protect,Call::Resume(102)]),
-                1 => calls(&[Call::Query,Call::Suspend(102),Call::Release]),
-                2 => calls(&[Call::Query,Call::Suspend(102),Call::Detach,Call::Resume(102),Call::Release]),
-                _ => calls(&[Call::Query,Call::Suspend(102),Call::Detach,Call::Protect,Call::Resume(102),Call::Release]),
+            let mut expected = vec![Call::Invalidate];
+            if copied { expected.push(Call::Query); }
+            expected.push(Call::Suspend(102));
+            if failure != 1 {
+                expected.push(Call::Detach);
+                if failure != 2 { expected.push(Call::Protect); }
+                expected.push(Call::Resume(102));
             }
+            if failure != 0 { expected.push(Call::Release); }
+            calls(&expected);
+            RANGE_INVALIDATIONS.with_borrow(|log| {
+                if copied || failure == 1 { assert!(log.is_empty()); }
+                else { assert_eq!(log.as_slice(), &[(4096,4096,vec![Call::Invalidate,Call::Suspend(102)])]); }
+            });
+            REBASED.with_borrow(|log| {
+                if copied || failure != 0 { assert!(log.is_empty()); }
+                else { assert_eq!(log.as_slice(), &[(4096,4096)]); }
+            });
         }
     }
     let mut r=setup();
     for p in &mut r.managed { p.vm_private_shared=false; }
     r.readonly_mapping.set(1, state::ReadonlyMapping::copied(1,1<<32|7,8192,4096,8192,0).in_vm(1));
     assert_eq!(remap::reuse(&mut r,1,1<<32|7,8192,4096,4096,0,3,18),Ok(true));
-    calls(&[Call::Protect]); // sole-owner copied backing needs no detach
+    calls(&[Call::Invalidate,Call::Protect]); // sole-owner copied backing needs no detach
 }
 
 #[test]
@@ -1152,9 +1178,7 @@ fn snapshot_fault_requires_missing_pte_current_vma_and_alpha_admission_without_s
     POPULATE.with(|p|p.set(Ok(true)));
 }
 
-mod private_memory {
-    pub(super) use super::production::{with_mapping_mutation, with_vm_quiescence};
-}
+use production as private_memory;
 
 #[test]
 fn unmarked_readonly_and_none_backing_still_detach_before_privileged_write_or_upgrade() {

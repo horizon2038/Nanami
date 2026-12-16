@@ -84,11 +84,14 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     {
         return Ok(false);
     }
-    // Clear before any partial PTE mutation. On failure MAP_FIXED's caller
-    // owns whole-range cleanup, just as with a failed new snapshot mapping.
+    // On WRITE, mprotect must see the verified origin to select the bounded
+    // snapshot detach. Its before_protect consumes the proof before any PTE
+    // mutation. The direct read-only path below can bypass before_protect.
     #[cfg(target_os = "none")]
     let previous_generation = origin.generation;
-    runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
+    if !writable {
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
+    }
     let protection = if origin.deferred_snapshot() && !writable
         && runtime.mapping_protection_needed(pid, base, mapped, prot) == Some(false) {
         // MAP_FIXED asks for a real segment mapping even when its logical
@@ -98,6 +101,9 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
                 .map_err(super::map_request_error))
     } else { super::sys_mprotect(runtime, pid, base, mapped, prot).map(|_| ()) };
     if let Err(error) = protection {
+        // A preflight failure may precede before_protect. Never carry
+        // provenance across MAP_FIXED cleanup, even if release also fails.
+        runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
         let _ = super::sys_munmap(runtime, pid, base, mapped);
         return Err(error);
     }

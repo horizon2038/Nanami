@@ -782,6 +782,17 @@ fn proc_dirfd_paths_and_uptime_have_linux_formats() {
 }
 
 #[test]
+fn mount_text_has_the_requested_mode_even_across_short_reads() {
+    let mutable = virtual_fs::mounts(false);
+    let readonly = virtual_fs::mounts(true);
+    assert_eq!(virtual_fs::static_file(VirtualNode::ProcMounts), Some(mutable));
+    assert_eq!(&mutable[..16], b"nanami / ext2 rw");
+    assert_eq!(&readonly[..16], b"nanami / ext2 ro");
+    assert_eq!(&mutable[16..], &readonly[16..]);
+    assert_eq!(readonly[15], b'o');
+}
+
+#[test]
 fn mount_info_is_scoped_and_dev_shm_is_enumerated_with_or_without_graphics() {
     let runtime = Runtime::new();
     assert_eq!(entry(&runtime, 8, b"/proc/self/mountinfo"), entry(&runtime, 9, b"/proc/3/mountinfo"));

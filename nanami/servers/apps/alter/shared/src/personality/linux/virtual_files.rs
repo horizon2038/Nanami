@@ -104,19 +104,18 @@ pub(super) fn sys_virtual_read(
         let amount = if let Some(result) = super::procfs::try_read_current_shm(
             runtime, pid, file.resource, file.offset, len,
         ) {
-            result?
+            let amount = result?;
+            write_target_memory(runtime, pid, user_buffer, amount)?;
+            amount
         } else {
             let mut buffer = [0u8; 4096];
             let limit = len.min(buffer.len()).min(runtime.posix_shm_size);
             let amount = super::procfs::read(
                 runtime, pid, file.resource, file.offset, &mut buffer[..limit],
             )?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(buffer.as_ptr(), runtime.posix_shm as *mut u8, amount);
-            }
+            super::guest_memory::copyout_owned(runtime, pid, user_buffer, &buffer[..amount])?;
             amount
         };
-        write_target_memory(runtime, pid, user_buffer, amount)?;
         file.offset = file.offset.checked_add(amount).ok_or(EINVAL)?;
         if !runtime.set_linux_file(pid, fd, file) {
             return Err(EBADF);
@@ -136,7 +135,6 @@ pub(super) fn sys_virtual_read(
     let memory_text_len;
     let mut network_text;
     let mut resolver_text;
-    let image_name;
     let bytes = if node == VirtualNode::ProcMemInfo {
         let info = nanami_runtime::request_nanami_info_memory().map_err(map_request_error)?;
         (memory_text, memory_text_len) = super::proc_meminfo::format(info.total_bytes, info.free_bytes);
@@ -151,10 +149,11 @@ pub(super) fn sys_virtual_read(
         &resolver_text[..len]
     } else if matches!(node, VirtualNode::ProcMountInfo | VirtualNode::ProcMounts) {
         super::procfs::validate(runtime, pid, file.resource)?;
+        let readonly = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly;
         if node == VirtualNode::ProcMountInfo {
-            virtual_fs::mount_info(runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly)
+            virtual_fs::mount_info(readonly)
         } else {
-            virtual_fs::static_file(node).ok_or(EINVAL)?
+            virtual_fs::mounts(readonly)
         }
     } else if node == VirtualNode::ProcSelfExe {
         super::procfs::validate(runtime, pid, file.resource)?;
@@ -164,8 +163,7 @@ pub(super) fn sys_virtual_read(
             file.resource >> 32
         };
         let process = runtime.managed_process(subject).ok_or(ESRCH)?;
-        image_name = process.image_name;
-        &image_name[..process.image_name_len]
+        &process.image_name[..process.image_name_len]
     } else {
         virtual_fs::static_file(node).ok_or(EINVAL)?
     };
@@ -176,19 +174,9 @@ pub(super) fn sys_virtual_read(
     let amount = (bytes.len() - offset)
         .min(len as usize)
         .min(runtime.posix_shm_size as usize);
-    unsafe {
-        ::core::ptr::copy_nonoverlapping(
-            bytes[offset..offset + amount].as_ptr(),
-            runtime.posix_shm as *mut u8,
-            amount,
-        );
-    }
-    if node == VirtualNode::ProcMounts && offset <= 15 && offset + amount > 15
-        && runtime.managed_process(pid).is_some_and(|process| process.rootfs.readonly)
-    {
-        unsafe { *((runtime.posix_shm + 15 - offset) as *mut u8) = b'o'; }
-    }
-    write_target_memory(runtime, pid, user_buffer, amount as Word)?;
+    // The native slice stays live for the checked transfer and any demand
+    // fault retry. Publish the new offset only after copyout succeeds.
+    super::guest_memory::copyout_owned(runtime, pid, user_buffer, &bytes[offset..offset + amount])?;
     file.offset += amount as Word;
     if !runtime.set_linux_file(pid, fd, file) {
         return Err(EBADF);

@@ -477,11 +477,23 @@ pub fn mount_info(readonly: bool) -> &'static [u8] {
     if readonly { mounts!("ro") } else { mounts!("rw") }
 }
 
+pub fn mounts(readonly: bool) -> &'static [u8] {
+    macro_rules! list {
+        ($mode:literal) => { concat!(
+            "nanami / ext2 ", $mode, " 0 0\n",
+            "proc /proc proc ro 0 0\n",
+            "dev /dev devtmpfs rw 0 0\n",
+            "sys /sys sysfs ro 0 0\n",
+        ).as_bytes() };
+    }
+    if readonly { list!("ro") } else { list!("rw") }
+}
+
 pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
     match node {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
         VirtualNode::ProcMountInfo => Some(mount_info(false)),
-        VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
+        VirtualNode::ProcMounts => Some(mounts(false)),
         VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n"),
         VirtualNode::SysDrmDev => Some(b"226:0\n"),
         VirtualNode::SysDrmUevent => Some(b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"),

@@ -13,9 +13,9 @@ pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LAR
 pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
 // Retention is not permission to turn a larger mmap into a synchronous fill.
 pub const MAX_MAPPING_BYTES: Word = 64 * 1024 * 1024;
-// Desktop processes repeatedly map hundreds of small DSOs alongside large
-// libraries. Keep their combined byte budget and the 112 large slots fixed.
-pub const ENTRIES: usize = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 512 } else { 128 };
+// Keep the same 112 slots available to large owners. Under the larger
+// byte budget, use the extra slots for frequently remapped small DSOs.
+pub const ENTRIES: usize = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 256 } else { 128 };
 const SMALL_READONLY_BYTES: Word = 256 * 1024;
 pub(crate) const SMALL_READONLY_OWNERS: usize = ENTRIES - 112;
 const _: () = assert!(ENTRIES % 64 == 0);
@@ -196,23 +196,6 @@ mod index_tests {
         // of the quarantined addresses. One acknowledged slot becomes free.
         cache.remove(0);
         assert!(cache.admit_readonly_mapping(PAGE_BYTES));
-    }
-
-    #[test]
-    fn small_owner_count_follows_capacity_and_survives_invalidation() {
-        let mut cache = ImageCache::new();
-        for i in 0..ENTRIES {
-            cache.insert(i, 1 << 32 | i, (i + 1) * PAGE_BYTES, PAGE_BYTES, SMALL_READONLY_BYTES, None);
-            cache.invalidate(i);
-            assert_eq!(cache.small_owners, i + 1);
-        }
-        for i in 0..ENTRIES {
-            cache.insert(i, 0, PAGE_BYTES, PAGE_BYTES, SMALL_READONLY_BYTES + PAGE_BYTES, None);
-            cache.remove(i);
-            cache.remove(i);
-            assert_eq!(cache.small_owners, ENTRIES - i - 1);
-        }
-        assert_eq!(cache.retained_bytes(), 0);
     }
 
     #[test]
@@ -441,8 +424,6 @@ mod index_tests {
     }
     fn same(actual: &ImageCache, linear: &Linear) {
         assert_eq!(actual.clock, linear.clock);
-        assert_eq!(actual.small_owners, linear.entries.iter().flatten()
-            .filter(|entry| entry.capacity <= SMALL_READONLY_BYTES).count());
         for slot in 0..ENTRIES { assert_eq!(image(actual.entry(slot)), image(linear.entries[slot].as_ref())); }
         assert_eq!(actual.retained_bytes(), linear.entries.iter().flatten().map(|e| e.capacity).sum());
     }
@@ -452,7 +433,6 @@ mod index_tests {
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
         assert_eq!(core::mem::size_of::<ImageCache>(), core::mem::size_of::<Linear>()
             + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<Slots>() + core::mem::size_of::<Word>()
-            + core::mem::size_of::<usize>() // small_owners
             + core::mem::size_of::<Option<Word>>()
             + core::mem::size_of::<Box<[Option<ElfMetadata>]>>());
         let mut rng = 0x87ad_119bu32;
@@ -542,8 +522,6 @@ pub struct ImageCache {
     // Allocation ownership survives invalidation; only insert/remove change
     // this exact capacity sum. Like the release sum, arithmetic is modulo Word.
     retained_capacity: Word,
-    // Count owned allocations, including those awaiting retirement ACK.
-    small_owners: usize,
     // Bucket bits are slot numbers. Ascending bit iteration preserves the
     // original first-slot choice even if equal keys occur in multiple slots.
     keys: [Slots; KEY_BUCKETS],
@@ -562,7 +540,6 @@ impl ImageCache {
             entries: [None; ENTRIES],
             clock: 0,
             retained_capacity: 0,
-            small_owners: 0,
             keys: [Slots::EMPTY; KEY_BUCKETS],
             ranges: [Slots::EMPTY; RANGE_BUCKETS],
             // Build directly on the heap. The full table exceeds the startup stack.
@@ -658,7 +635,8 @@ impl ImageCache {
     /// unchanged; bypassing optional admission uses the ordinary mmap reader.
     pub fn admit_readonly_mapping(&self, size: Word) -> bool {
         if !LARGE_READONLY_WORKING_SET || !IMMUTABLE_STORAGE || size >= SMALL_READONLY_BYTES { return true; }
-        self.small_owners < SMALL_READONLY_OWNERS
+        self.entries.iter().flatten().filter(|entry| entry.capacity <= SMALL_READONLY_BYTES)
+            .take(SMALL_READONLY_OWNERS).count() < SMALL_READONLY_OWNERS
     }
 
     pub fn immutable_range(&self, address: Word, bytes: Word) -> bool {
@@ -862,17 +840,11 @@ impl ImageCache {
         self.metadata[index] = None;
     }
 
-    fn detach_owner(&mut self, index: usize) {
-        self.detach_indexes(index);
-        if let Some(entry) = &self.entries[index] {
-            self.retained_capacity = self.retained_capacity.wrapping_sub(entry.capacity);
-            self.small_owners -= usize::from(entry.capacity <= SMALL_READONLY_BYTES);
-        }
-    }
-
     /// Only after successful release of the recorded allocation.
     pub fn remove(&mut self, index: usize) {
-        self.detach_owner(index);
+        self.detach_indexes(index);
+        self.retained_capacity = self.retained_capacity
+            .wrapping_sub(self.entries[index].as_ref().map_or(0, |image| image.capacity));
         self.entries[index] = None;
         self.metadata[index] = None;
     }
@@ -886,9 +858,10 @@ impl ImageCache {
         capacity: Word,
         metadata: Option<ElfMetadata>,
     ) {
-        self.detach_owner(index);
-        self.retained_capacity = self.retained_capacity.wrapping_add(capacity);
-        self.small_owners += usize::from(capacity <= SMALL_READONLY_BYTES);
+        self.detach_indexes(index);
+        self.retained_capacity = self.retained_capacity
+            .wrapping_sub(self.entries[index].as_ref().map_or(0, |image| image.capacity))
+            .wrapping_add(capacity);
         let used = self.tick();
         self.entries[index] = Some(CachedImage {
             identity,

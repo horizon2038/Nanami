@@ -36,31 +36,60 @@ pub trait View {
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
 }
 
-pub fn dispatch(view: &impl View, number: Word, [a, b, c]: [Word; 3]) -> Option<Word> {
-    match number {
-        SYS_GETPID | SYS_GETTID => Some(view.pid()),
-        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => view.credential(number),
-        SYS_BRK if a == 0 && view.program_break() != 0 => Some(view.program_break()),
-        SYS_GETGROUPS if (a as i32) >= 0 => Some(0),
-        SYS_SCHED_GETSCHEDULER if a == 0 => Some(0),
-        SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
-            priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX)
+/// Decode register arguments before consulting task state. Most faults
+/// cannot be answered locally even with a fully populated snapshot.
+#[derive(Clone, Copy)]
+pub enum Call {
+    TaskId,
+    Credential(Word),
+    ProgramBreak,
+    Constant(Word),
+    DescriptorFlags(Word),
+    ReadEof(Word),
+    Discard(Word, Word),
+}
+
+impl Call {
+    #[inline]
+    pub fn decode(number: Word, [a, b, c]: [Word; 3]) -> Option<Self> {
+        match number {
+            SYS_GETPID | SYS_GETTID => Some(Self::TaskId),
+            SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => Some(Self::Credential(number)),
+            SYS_BRK if a == 0 => Some(Self::ProgramBreak),
+            SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Constant(0)),
+            SYS_SCHED_GETSCHEDULER if a == 0 => Some(Self::Constant(0)),
+            SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
+                priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
+            }
+            SYS_FCNTL if a < FD_COUNT && b == GETFD => Some(Self::DescriptorFlags(a)),
+            SYS_READ | SYS_WRITE
+                if a < FD_COUNT && (b != 0 || c == 0) && c <= isize::MAX as Word =>
+            {
+                Some(if number == SYS_READ {
+                    Self::ReadEof(a)
+                } else {
+                    Self::Discard(a, c)
+                })
+            }
+            _ => None,
         }
-        SYS_FCNTL if a < FD_COUNT && b == GETFD => {
-            let file = view.descriptor(a)?;
-            Some(Word::from(file.0 & Descriptor::CLOEXEC != 0))
-        }
-        SYS_READ | SYS_WRITE if a < FD_COUNT && (b != 0 || c == 0) && c <= isize::MAX as Word => {
-            let file = view.descriptor(a)?;
-            if number == SYS_READ && file.0 & Descriptor::EOF != 0 {
-                Some(0)
-            } else if number == SYS_WRITE && file.0 & Descriptor::DISCARD != 0 {
-                Some(c)
-            } else {
-                None
+    }
+
+    #[inline]
+    pub fn resolve(self, view: &impl View) -> Option<Word> {
+        match self {
+            Self::TaskId => Some(view.pid()),
+            Self::Credential(nr) => view.credential(nr),
+            Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
+            Self::Constant(value) => Some(value),
+            Self::DescriptorFlags(fd) => Some(Word::from(
+                view.descriptor(fd)?.0 & Descriptor::CLOEXEC != 0,
+            )),
+            Self::ReadEof(fd) => (view.descriptor(fd)?.0 & Descriptor::EOF != 0).then_some(0),
+            Self::Discard(fd, count) => {
+                (view.descriptor(fd)?.0 & Descriptor::DISCARD != 0).then_some(count)
             }
         }
-        _ => None,
     }
 }
 

@@ -259,8 +259,9 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_MUNMAP, [0; 3], None),
         (Word::MAX, [0; 3], None),
     ] {
-        assert_eq!(local::dispatch(&live, nr, args), expected);
-        assert_eq!(local::dispatch(&snapshot, nr, args), expected);
+        let call = local::Call::decode(nr, args);
+        assert_eq!(call.and_then(|c| c.resolve(&live)), expected);
+        assert_eq!(call.and_then(|c| c.resolve(&snapshot)), expected);
     }
 }
 
@@ -268,6 +269,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
 fn shared_descriptor_tables_never_contribute_local_results() {
     let snapshot = local::Snapshot::capture(&Guest { shared_files: true });
     for nr in [SYS_FCNTL, SYS_READ, SYS_WRITE] {
-        assert_eq!(local::dispatch(&snapshot, nr, [5, 1, 64]), None);
+        let call = local::Call::decode(nr, [5, 1, 64]).unwrap();
+        assert_eq!(call.resolve(&snapshot), None);
     }
 }

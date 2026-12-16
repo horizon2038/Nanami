@@ -37,7 +37,8 @@ core::arch::global_asm!(
 // occupy saved-register slots 3, 4 and 5 in the read-only IPC frame.
 extern "C" fn dispatch(state: &local::Snapshot, number: Word, frame: *const Word) -> Word {
     let argument = |slot: usize| unsafe { frame.add(7 + slot).read_volatile() };
-    local::dispatch(state, number, [argument(4), argument(5), argument(3)])
+    local::Call::decode(number, [argument(4), argument(5), argument(3)])
+        .and_then(|call| call.resolve(state))
         .unwrap_or(local::UNKNOWN)
 }
 

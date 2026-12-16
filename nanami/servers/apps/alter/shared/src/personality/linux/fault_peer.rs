@@ -76,6 +76,16 @@ mod native {
         {
             return Ok(());
         }
+        let Some(call) =
+            local::Call::decode(number, [args[0], args[1], args[2]]).filter(|_| result >= 0)
+        else {
+            // The original lookup already supplied the route. Only a broken
+            // run of eligible calls needs an update to the task record.
+            if matches!(route, Route::Counting(_)) {
+                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+            }
+            return Ok(());
+        };
         let Some(task) = runtime.managed_process(pid) else {
             return Ok(());
         };
@@ -93,8 +103,7 @@ mod native {
             brk: task.program_break,
             files: &task.files,
         };
-        let inputs = [args[0], args[1], args[2]];
-        let matches = local::dispatch(&current, number, inputs) == Some(result as Word);
+        let matches = call.resolve(&current) == Some(result as Word);
         let mut next = route;
         if !next.observe(matches) || runtime.vm_member_indices(pid).count() != 1 {
             if next != route {
@@ -110,7 +119,7 @@ mod native {
             current.files
         };
         let state = local::Snapshot::capture(&Current { files, ..current });
-        if local::dispatch(&state, number, inputs) != Some(result as Word) {
+        if call.resolve(&state) != Some(result as Word) {
             runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
             return Ok(());
         }

@@ -10,7 +10,8 @@ call with a fresh stack pointer and uses no guest-supplied pointer as a Rust
 reference. No writable state survives a reply as an input to the next call.
 
 The receiver owns no descriptor table, scheduler, signals or memory manager.
-`local_calls::dispatch` runs against a live view during admission and an
+`Call::decode` rejects ineligible register arguments before looking up
+a task again. `Call::resolve` runs on a live view during admission and an
 immutable snapshot on the receiver. A return value completes the fault
 directly. A miss hands the unresolved fault back before changing any guest
 state. The controller detaches the receiver and resumes the original

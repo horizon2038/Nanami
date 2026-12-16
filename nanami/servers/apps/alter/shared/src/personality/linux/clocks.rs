@@ -1,13 +1,16 @@
 use super::{
-    arm_clock_timer, map_request_error, read_guest_words, write_guest_words, write_target_memory,
+    arm_clock_timer, map_request_error, read_target_memory, write_target_memory, write_u64,
     EmulationAction, LinuxSyscallContext, Runtime, Word, EFAULT, EINVAL, EIO, EOPNOTSUPP, ESRCH,
-    LINUX_CPU_MASK_BYTES, LINUX_PAGE_SIZE,
+    LINUX_CPU_MASK_BYTES, LINUX_PAGE_SIZE, LINUX_TIMESPEC_BYTES,
 };
 
 pub(super) fn sys_time(runtime: &mut Runtime, pid: Word, tloc: Word) -> Result<Word, i32> {
     let (seconds, _) = super::realtime::realtime(runtime)?;
     if tloc != 0 {
-        write_guest_words(runtime, pid, tloc, [seconds]).map_err(|_| EFAULT)?;
+        unsafe {
+            write_u64(runtime.posix_shm, seconds);
+        }
+        write_target_memory(runtime, pid, tloc, 8).map_err(|_| EFAULT)?;
     }
     Ok(seconds)
 }
@@ -19,7 +22,11 @@ pub(super) fn sys_gettimeofday(
 ) -> Result<Word, i32> {
     if timeval != 0 {
         let (seconds, nanos) = super::realtime::realtime(runtime)?;
-        write_guest_words(runtime, pid, timeval, [seconds, nanos / 1000])?;
+        unsafe {
+            write_u64(runtime.posix_shm, seconds);
+            write_u64(runtime.posix_shm + 8, nanos / 1000);
+        }
+        write_target_memory(runtime, pid, timeval, 16)?;
     }
     Ok(0)
 }
@@ -40,7 +47,7 @@ pub(super) fn sys_sched_getaffinity(
     }
     unsafe {
         ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, cpuset_size as usize);
-        ::core::ptr::write_unaligned(runtime.posix_shm as *mut u64, super::fixed_abi::AFFINITY as u64);
+        ::core::ptr::write_unaligned(runtime.posix_shm as *mut u64, 1);
     }
     write_target_memory(runtime, current_pid, mask, cpuset_size)?;
     Ok(LINUX_CPU_MASK_BYTES)
@@ -65,7 +72,11 @@ pub(super) fn sys_clock_gettime(
         // misrepresent system uptime as process/thread CPU time or TAI.
         _ => return Err(EINVAL),
     };
-    write_guest_words(runtime, pid, timespec, [seconds, nanoseconds])?;
+    unsafe {
+        write_u64(runtime.posix_shm, seconds);
+        write_u64(runtime.posix_shm + 8, nanoseconds);
+    }
+    write_target_memory(runtime, pid, timespec, LINUX_TIMESPEC_BYTES)?;
     Ok(0)
 }
 
@@ -86,7 +97,11 @@ pub(super) fn sys_clock_getres(
             return Err(EIO);
         }
         let nanos = 1_000_000_000usize.div_ceil(hz).max(1);
-        write_guest_words(runtime, pid, timespec, [nanos / 1_000_000_000, nanos % 1_000_000_000]).map_err(|_| EFAULT)?;
+        unsafe {
+            write_u64(runtime.posix_shm, nanos / 1_000_000_000);
+            write_u64(runtime.posix_shm + 8, nanos % 1_000_000_000);
+        }
+        write_target_memory(runtime, pid, timespec, LINUX_TIMESPEC_BYTES).map_err(|_| EFAULT)?;
     }
     Ok(0)
 }
@@ -175,8 +190,10 @@ pub(super) fn sleep_deadline(
     if request == 0 {
         return Err(EFAULT);
     }
-    let [seconds, nanoseconds] = read_guest_words(runtime, pid, request)
-        .map_err(|_| EFAULT)?.map(|v| v as i64);
+    read_target_memory(runtime, pid, request, LINUX_TIMESPEC_BYTES).map_err(|_| EFAULT)?;
+
+    let seconds = unsafe { ::core::ptr::read_unaligned(runtime.posix_shm as *const i64) };
+    let nanoseconds = unsafe { ::core::ptr::read_unaligned((runtime.posix_shm + 8) as *const i64) };
     if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
         return Err(EINVAL);
     }

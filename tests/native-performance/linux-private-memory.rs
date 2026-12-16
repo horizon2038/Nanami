@@ -48,8 +48,6 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
 }
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_MAP_FIXED: Word = 16;
-const LINUX_MAP_LOCKED: Word = 0x2000;
-const LINUX_MAP_POPULATE: Word = 0x8000;
 mod guest_views {
     pub(super) struct BeforeMmap;
     impl BeforeMmap {
@@ -124,7 +122,6 @@ struct Runtime {
     cached_owner: bool,
     readonly_mapping: state::ReadonlyOrigins,
     anonymous_fault_support: Cell<u8>,
-    private_protect_support: Cell<u8>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -171,13 +168,6 @@ struct Backend {
 }
 thread_local! {
     static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
-}
-pub fn request_process_private_protect_supported() -> Result<bool, ()> {
-    request_process_anonymous_fault_supported()
-}
-pub fn request_process_private_protect(pid: Word, page: Word, bytes: Word, prot: Word) -> Result<(), ()> {
-    assert_eq!((pid, page, bytes, prot), (1, 4096, 4096, 3));
-    request_process_anonymous_fault(pid, page)
 }
 pub fn request_process_anonymous_fault_supported() -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|backend| {
@@ -303,7 +293,6 @@ fn setup() -> Runtime {
         cached_owner: false,
         readonly_mapping: state::ReadonlyOrigins::new(),
         anonymous_fault_support: Cell::new(0),
-        private_protect_support: Cell::new(0),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -419,7 +408,7 @@ fn protection_writes_and_faults_select_their_distinct_detach_contracts() {
         let r = setup();
         let result = match kind {
             0 => production::with_private_protect(&r, 1, 4096, 4096, write),
-            1 => production::protect_snapshot(&r, 1, 4096, 4096, 3, || write().map(drop)).map(|()| 91),
+            1 => production::with_snapshot_write(&r, 1, 4096, 4096, write),
             2 => production::with_private_write(&r, 1, 4096, 4096, write),
             3 => production::with_checked_private_write(&r, 1, 4096, 4096, write),
             _ => {
@@ -646,7 +635,7 @@ fn known_snapshot_skips_query_but_still_detaches_under_vm_quiescence() {
         runtime.managed[0].vm_private_shared = marker;
         runtime.readonly_mapping.set(1, state::ReadonlyMapping::new(3, 1 << 32 | 7, 4096, 4096, 4096, 0));
         BACKEND.with(|b| b.borrow_mut().shared = false);
-        assert_eq!(production::protect_snapshot(&runtime, 1, 4096, 4096, 3, || write().map(drop)), Ok(()));
+        assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, write), Ok(91));
         RANGE_INVALIDATIONS.with_borrow(|rows| {
             assert_eq!(rows.as_slice(), &[(4096, 4096, vec![Call::Suspend(102)])]);
         });
@@ -664,8 +653,8 @@ fn known_snapshot_stop_detach_and_operation_failures_keep_barrier_order() {
             let mut b = b.borrow_mut(); b.fail_stop = if stage == 0 { 102 } else { 0 };
             b.fail_detach = stage == 1;
         });
-        assert_eq!(production::protect_snapshot(&runtime, 1, 4096, 4096, 3, || {
-            write()?; Err(EIO)
+        assert_eq!(production::with_snapshot_write(&runtime, 1, 4096, 4096, || {
+            write()?; Err::<Word, _>(EIO)
         }), Err(EIO));
         RANGE_INVALIDATIONS.with_borrow(|rows| {
             if stage == 0 {
@@ -1451,21 +1440,4 @@ fn fused_support_cache_is_runtime_local_and_keeps_old_servers_on_legacy_operatio
         assert!(backend.calls.contains(&Call::Fused));
         assert!(!backend.calls.contains(&Call::Detach));
     });
-}
-
-#[test]
-fn snapshot_protection_probes_once_and_never_replays_a_failed_commit() {
-    let mut runtime = setup();
-    runtime.managed.truncate(2);
-    BACKEND.with_borrow_mut(|b| b.fused_supported = true);
-    for failed in [false, true] {
-        BACKEND.with_borrow_mut(|b| b.fail_fused = failed);
-        let result = production::protect_snapshot(&runtime, 1, 4096, 4096, 3, || {
-            panic!("unexpected split protection")
-        });
-        assert_eq!(result, if failed { Err(EIO) } else { Ok(()) });
-    }
-    BACKEND.with_borrow(|b| assert_eq!(b.support_queries, 1));
-    calls(&[Call::Suspend(102), Call::Fused, Call::Resume(102),
-        Call::Suspend(102), Call::Fused, Call::Resume(102)]);
 }

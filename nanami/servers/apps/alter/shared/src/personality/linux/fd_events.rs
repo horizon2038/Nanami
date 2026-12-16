@@ -42,9 +42,9 @@ fn timer(runtime: &Runtime, pid: Word, fd: Word) -> Result<(Word, Timer), i32> {
     }
 }
 
-fn timespec_ticks(runtime: &Runtime, [seconds, nanos]: [Word; 2]) -> Result<Word, i32> {
-    let seconds = seconds as isize;
-    let nanos = nanos as isize;
+fn timespec_ticks(runtime: &Runtime, offset: Word) -> Result<Word, i32> {
+    let seconds = read_shm_u64(runtime, offset) as isize;
+    let nanos = read_shm_u64(runtime, offset + 8) as isize;
     if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
         return Err(EINVAL);
     }
@@ -62,11 +62,14 @@ fn report_timer(runtime: &mut Runtime, pid: Word, timer: Timer, output: Word) ->
     let remaining = timer.deadline.map_or(0, |deadline| {
         deadline.saturating_sub(runtime.monotonic_ticks)
     });
-    let (interval_sec, interval_ns) = split_ticks(timer.interval, runtime.monotonic_tick_hz);
-    let (value_sec, value_ns) = split_ticks(remaining, runtime.monotonic_tick_hz);
-    write_guest_words(runtime, pid, output, [
-        interval_sec, interval_ns, value_sec, value_ns,
-    ])
+    for (index, ticks) in [timer.interval, remaining].into_iter().enumerate() {
+        let (seconds, nanos) = split_ticks(ticks, runtime.monotonic_tick_hz);
+        unsafe {
+            write_u64(runtime.posix_shm + index * 16, seconds);
+            write_u64(runtime.posix_shm + index * 16 + 8, nanos);
+        }
+    }
+    write_target_memory(runtime, pid, output, 32)
 }
 
 pub(super) fn timer_get(
@@ -101,10 +104,9 @@ pub(super) fn timer_set(
     if proposed.clock == 0 && flags & TIMER_ABSTIME != 0 {
         super::realtime::realtime(runtime)?;
     }
-    let [interval_sec, interval_subsec, value_sec, value_subsec] =
-        read_guest_words(runtime, pid, input)?;
-    proposed.interval = timespec_ticks(runtime, [interval_sec, interval_subsec])?;
-    let value = timespec_ticks(runtime, [value_sec, value_subsec])?;
+    read_target_memory(runtime, pid, input, 32)?;
+    proposed.interval = timespec_ticks(runtime, 0)?;
+    let value = timespec_ticks(runtime, 16)?;
     proposed.deadline = if value == 0 {
         None
     } else if flags & TIMER_ABSTIME == 0 {
@@ -145,8 +147,8 @@ pub(super) fn signal_create(
     if size != 8 || flags & !(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK) != 0 {
         return Err(EINVAL);
     }
-    let [bits] = read_guest_words(runtime, pid, mask)?;
-    let mask = signals::blockable(bits as u64);
+    read_target_memory(runtime, pid, mask, 8)?;
+    let mask = signals::blockable(read_shm_u64(runtime, 0) as u64);
     if fd as i32 != -1 {
         let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
         let Some(object) = runtime.poll_objects.signals_mut(file.resource) else {

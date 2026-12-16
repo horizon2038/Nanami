@@ -251,12 +251,6 @@ pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
 /// Run a restricted fault receiver in the supervised task's address space.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
-/// Install a full-page receiver image only if one page in the target VM can
-/// already be accessed without a fault. The final argument is a page VA
-/// with FAULT_RECEIVER_WRITABLE set for output, clear for input.
-/// No demand population or change of access rights is permitted.
-pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE: Word = 0x1042;
-pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;
 pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);
@@ -326,22 +320,6 @@ pub const OS_PRIVATE_WRITE_ANONYMOUS_MAGIC: Word = 0x4146_0001;
 /// All-zero range arguments query support: (MAGIC, 0), without a guest target.
 pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS: Word = 5;
 pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC: Word = 0x4650_0001;
-
-/// The reaper has stopped the VM and revoked aliases for this page range.
-/// Detach shared backing without installing intermediate PTEs, then apply
-/// the low three permission bits. Only writable transitions are supported.
-/// The flag alone with a zero target and range is a read-only feature probe.
-pub const OS_PRIVATE_WRITE_PROTECT: Word = 0x10;
-pub const OS_PRIVATE_WRITE_PROTECT_MAGIC: Word = 0x5057_0001;
-
-pub const fn private_write_protection(mode: Word) -> Option<Word> {
-    if mode & !7 == OS_PRIVATE_WRITE_PROTECT && mode & 2 != 0 {
-        Some(mode & 7)
-    } else {
-        None
-    }
-}
-
 /// A one-page POPULATE may also repair matching COW aliases inside this aligned
 /// window, but must not change any page outside it. Supervisors must invalidate
 /// the whole window, not just the faulting page, before issuing that request.

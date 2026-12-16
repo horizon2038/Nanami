@@ -17,26 +17,6 @@ directly. A miss hands the unresolved fault back before changing any guest
 state. The controller detaches the receiver and resumes the original
 instruction. No completed I/O can be restarted this way.
 
-For short vectors the controller may also identify a single readable guest
-page. Admission requires a current, acknowledged private RAM view for this
-VM and mapping generation. Alpha verifies a present readable translation in
-the installation request. A deferred or uncertain mapping leaves routing
-with the controller. The receiver reads aligned words at the original
-guest VA only while the sole VM user is stopped. It samples fresh iovec
-lengths on every fault and never follows a payload pointer. A mapping change
-requires handback first. No controller alias, heap address or capability
-is passed to the receiver.
-
-For output, the receiver needs a current writable private RAM view.
-Alpha checks the hardware translation and excludes shared and COW pages.
-The receiver validates all destinations before its first store. It uses
-aligned words for bulk output and byte stores for potentially unaligned
-records. A miss has no side effects. The output page belongs to the guest
-and cannot overlap the receiver.
-The controller uses the same native stat encoder for ordinary delivery
-and for the one immutable descriptor in the image. Regular file metadata
-and file positions remain with their owners.
-
 ## Dispatch inventory
 
 The rows partition the syscall names in the Linux dispatchers. This is a
@@ -52,17 +32,14 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `sched_get_priority_min` `sched_get_priority_max` `sched_getscheduler` | Use common policy limits and the current task's normal scheduler. Queries for other tasks require lookup. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
 | Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
-| Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
-| Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
+| Local | `read` `write` | EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
-| Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs must be cached. Scheduling queries are for self only, with an aligned word-sized mask for affinity. |
-| Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
+| Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
-| Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
-| Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
+| Controller | `pread64` `pwrite64` `readv` `writev` `sendfile` `lseek` `getdents64` | Decode vectors locally only with validated memory. Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
-| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
+| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `fstat` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
 | Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |
 | Controller | `chown` `lchown` `fchown` `fchownat` `chmod` `fchmod` `fchmodat` `fchmodat2` `utimes` `utimensat` `futimesat` | Authorize and update inode metadata once. |
 | Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |
@@ -72,7 +49,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `eventfd` `eventfd2` `inotify_init` `inotify_init1` `inotify_add_watch` `inotify_rm_watch` `io_uring_setup` `io_uring_register` `io_uring_enter` `ioctl` | Live device state, notifications, rings or descriptor registration require shared ownership. |
 | Controller | `mmap` `mprotect` `munmap` `mremap` `madvise` `mlock` `munlock` `mincore` `msync` `shmget` `shmctl` `shmat` `shmdt` | Detach before any VM observation or mutation. Alpha owns backing, page-table edits and publication. |
 | Controller | `clone` `clone3` `fork` `vfork` `execve` `exit` `exit_group` `wait4` `waitid` | Process identity, peer lifetimes, image replacement and reaping must remain serialized. |
-| Controller | `setuid` `setgid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
+| Controller | `setuid` `setgid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
 | Controller | `sched_setparam` `sched_setscheduler` `sched_yield` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
 | Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigprocmask` `rt_sigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

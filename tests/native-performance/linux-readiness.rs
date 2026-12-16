@@ -6597,7 +6597,3 @@ fn missing_write_fault_does_not_upgrade_read_only_file_grant() {
     FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
     memfd::unmap(&mut r, 1, base, 128 * 1024 * 1024).unwrap();
 }
-
-#[path = "guest-record-transport.rs"]
-mod guest_records;
-use guest_records::*;

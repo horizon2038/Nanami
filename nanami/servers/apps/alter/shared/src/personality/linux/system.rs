@@ -1,15 +1,24 @@
 use super::{
     map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
-    write_register_value, IdentityField, LinuxSyscallContext,
+    write_register_value, write_target_memory, write_u64, IdentityField, LinuxSyscallContext,
     Runtime, Word, ARCH_GET_FS, ARCH_SET_FS, EFAULT, EINVAL, EIO, ESRCH, REG_FS_BASE,
-    SYS_PRLIMIT64,
+    SYS_PRLIMIT64, UNAME_MACHINE,
 };
 
 pub(super) fn sys_uname(runtime: &mut Runtime, pid: Word, user_buffer: Word) -> Result<Word, i32> {
     if user_buffer == 0 {
         return Err(EFAULT);
     }
-    super::copyout_owned(runtime, pid, user_buffer, &super::fixed_abi::UTS)?;
+    unsafe {
+        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, 390);
+    }
+    write_uts_field(runtime.posix_shm, 0, b"Nanami Alter/Linux");
+    write_uts_field(runtime.posix_shm, 65, b"nanami");
+    write_uts_field(runtime.posix_shm, 130, b"0.1.0");
+    write_uts_field(runtime.posix_shm, 195, b"#1 Nanami/A9N");
+    write_uts_field(runtime.posix_shm, 260, UNAME_MACHINE);
+    write_uts_field(runtime.posix_shm, 325, b"(none)");
+    write_target_memory(runtime, pid, user_buffer, 390)?;
     Ok(0)
 }
 
@@ -83,7 +92,8 @@ pub(super) fn sys_getrlimit(
         _ => [Word::MAX; 2],
     };
     if update != 0 {
-        let new = super::read_guest_words::<2>(runtime, pid, update)?;
+        super::read_target_memory(runtime, pid, update, 16)?;
+        let new = [super::read_shm_u64(runtime, 0), super::read_shm_u64(runtime, 8)];
         if new[0] > new[1] { return Err(EINVAL); }
         if resource == RLIMIT_NOFILE {
             // No guest authority to raise a hard limit. Linux associates
@@ -101,7 +111,11 @@ pub(super) fn sys_getrlimit(
     if out == 0 {
         return Ok(0);
     }
-    super::write_guest_words(runtime, pid, out, old)?;
+    unsafe {
+        write_u64(runtime.posix_shm, old[0]);
+        write_u64(runtime.posix_shm + 8, old[1]);
+    }
+    write_target_memory(runtime, pid, out, 16)?;
     Ok(0)
 }
 
@@ -215,4 +229,14 @@ pub(super) fn sys_kill(
         return Ok(0);
     }
     map_unit(posix::posix_kill(runtime.posix_port, target_pid, signal), 0)
+}
+
+pub(super) fn write_uts_field(base: Word, offset: Word, value: &[u8]) {
+    let mut i = 0usize;
+    while i < value.len() && i < 64 {
+        unsafe {
+            ::core::ptr::write((base + offset + i as Word) as *mut u8, value[i]);
+        }
+        i += 1;
+    }
 }

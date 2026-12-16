@@ -36,11 +36,11 @@ pub(super) fn create(
     let notify = if event == 0 {
         None
     } else {
-        let event = read_guest_bytes::<64>(runtime, pid, event)?;
-        let value = Word::from_ne_bytes(event[..8].try_into().unwrap());
-        let signal = u32::from_ne_bytes(event[8..12].try_into().unwrap()) as Word;
-        let notification = u32::from_ne_bytes(event[12..16].try_into().unwrap());
-        let target = i32::from_ne_bytes(event[16..20].try_into().unwrap());
+        read_target_memory(runtime, pid, event, 64)?;
+        let value = read_shm_u64(runtime, 0);
+        let signal = read_shm_u32(runtime, 8) as Word;
+        let notification = read_shm_u32(runtime, 12);
+        let target = read_shm_u32(runtime, 16) as i32;
         match notification {
             1 => Some(Notify::None),
             0 | 4 => {
@@ -81,9 +81,9 @@ pub(super) fn create(
     Ok(0)
 }
 
-fn ticks(runtime: &Runtime, [seconds, nanos]: [Word; 2]) -> Result<Word, i32> {
-    let seconds = seconds as isize;
-    let nanos = nanos as isize;
+fn ticks(runtime: &Runtime, offset: Word) -> Result<Word, i32> {
+    let seconds = read_shm_u64(runtime, offset) as isize;
+    let nanos = read_shm_u64(runtime, offset + 8) as isize;
     if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
         return Err(EINVAL);
     }
@@ -124,10 +124,9 @@ pub(super) fn set(
     if flags & 1 != 0 && proposed.clock == 0 {
         super::realtime::realtime(runtime)?;
     }
-    let [interval_sec, interval_subsec, value_sec, value_subsec] =
-        read_guest_words(runtime, pid, input)?;
-    let interval = ticks(runtime, [interval_sec, interval_subsec])?;
-    let value = ticks(runtime, [value_sec, value_subsec])?;
+    read_target_memory(runtime, pid, input, 32)?;
+    let interval = ticks(runtime, 0)?;
+    let value = ticks(runtime, 16)?;
     let deadline = if value == 0 {
         None
     } else if flags & 1 == 0 {

@@ -1,6 +1,6 @@
 use super::{
-    copyout_owned, map_network_error, net, read_guest_u32, write_guest_u32,
-    write_u8, Runtime, Word, EFAULT, EMSGSIZE, LINUX_AF_INET, LINUX_IPV4_HEADER_LEN,
+    map_network_error, net, read_shm_u32, read_target_memory, write_target_memory, write_u16,
+    write_u32, write_u8, Runtime, Word, EFAULT, EMSGSIZE, LINUX_AF_INET, LINUX_IPV4_HEADER_LEN,
     LINUX_SOCKADDR_IN_LEN,
 };
 
@@ -22,13 +22,27 @@ pub(super) fn write_sockaddr_result(
     if address_len == 0 {
         return Err(EFAULT);
     }
-    let available = read_guest_u32(runtime, pid, address_len)? as usize;
-    let mut bytes = [0; LINUX_SOCKADDR_IN_LEN];
-    bytes[..2].copy_from_slice(&(LINUX_AF_INET as u16).to_ne_bytes());
-    bytes[2..4].copy_from_slice(&port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&ip.to_be_bytes());
-    copyout_owned(runtime, pid, address, &bytes[..available.min(bytes.len())])?;
-    write_guest_u32(runtime, pid, address_len, bytes.len() as u32)
+    read_target_memory(runtime, pid, address_len, 4)?;
+    let available = read_shm_u32(runtime, 0) as Word;
+    unsafe {
+        ::core::ptr::write_bytes(
+            runtime.posix_shm as *mut u8,
+            0,
+            LINUX_SOCKADDR_IN_LEN as usize,
+        );
+        write_u16(runtime.posix_shm, LINUX_AF_INET as u16);
+        write_u8(runtime.posix_shm + 2, (port >> 8) as u8);
+        write_u8(runtime.posix_shm + 3, port as u8);
+        write_u8(runtime.posix_shm + 4, (ip >> 24) as u8);
+        write_u8(runtime.posix_shm + 5, (ip >> 16) as u8);
+        write_u8(runtime.posix_shm + 6, (ip >> 8) as u8);
+        write_u8(runtime.posix_shm + 7, ip as u8);
+    }
+    write_target_memory(runtime, pid, address, available.min(LINUX_SOCKADDR_IN_LEN))?;
+    unsafe {
+        write_u32(runtime.posix_shm, LINUX_SOCKADDR_IN_LEN as u32);
+    }
+    write_target_memory(runtime, pid, address_len, 4)
 }
 
 pub(super) fn read_target_memory_to_network(

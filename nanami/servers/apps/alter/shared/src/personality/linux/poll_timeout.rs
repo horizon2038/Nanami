@@ -22,7 +22,13 @@ pub(super) fn poll_timeout(
     if ptr == 0 {
         return Ok(None);
     }
-    let [seconds, fraction] = read_guest_words(runtime, pid, ptr)?.map(|v| v as i64);
+    read_target_memory(runtime, pid, ptr, LINUX_TIMESPEC_BYTES)?;
+    let (seconds, fraction) = unsafe {
+        (
+            (runtime.posix_shm as *const i64).read_unaligned(),
+            ((runtime.posix_shm + 8) as *const i64).read_unaligned(),
+        )
+    };
     let scale = if context.number == SYS_SELECT {
         1_000_000
     } else {
@@ -46,8 +52,13 @@ pub(super) fn temporary_signal_mask(
         number if number == super::SYS_EPOLL_PWAIT => (context.args[4], context.args[5]),
         super::SYS_IO_URING_ENTER => (context.args[4], context.args[5]),
         SYS_PSELECT6 if context.args[5] != 0 => {
-            let [mask, bytes] = read_guest_words(runtime, pid, context.args[5])?;
-            (mask, bytes)
+            read_target_memory(runtime, pid, context.args[5], 16)?;
+            unsafe {
+                (
+                    (runtime.posix_shm as *const Word).read_unaligned(),
+                    ((runtime.posix_shm + 8) as *const Word).read_unaligned(),
+                )
+            }
         }
         _ => (0, 0),
     };
@@ -55,8 +66,8 @@ pub(super) fn temporary_signal_mask(
         if size != 8 {
             return Err(EINVAL);
         }
-        let [mask] = read_guest_words(runtime, pid, mask)?;
-        let mask = mask as u64;
+        read_target_memory(runtime, pid, mask, 8)?;
+        let mask = read_shm_u64(runtime, 0) as u64;
         return Ok(Some(crate::common::signals::blockable(mask)));
     }
     Ok(None)
@@ -91,9 +102,19 @@ pub(super) fn write_poll_timeout(
     } else {
         split_ticks(ticks, hz)
     };
-    // Raw ppoll/pselect6 update the timeout. libc preserves its own copy.
-    let fraction = if wait.context.number == SYS_SELECT { nanos / 1000 } else { nanos };
-    write_guest_words(runtime, pid, ptr, [seconds, fraction])
+    unsafe {
+        write_u64(runtime.posix_shm, seconds);
+        write_u64(
+            runtime.posix_shm + 8,
+            if wait.context.number == SYS_SELECT {
+                nanos / 1000
+            } else {
+                nanos
+            },
+        );
+    }
+    // Raw ppoll/pselect6 update the timeout; libc preserves its own copy.
+    write_target_memory(runtime, pid, ptr, LINUX_TIMESPEC_BYTES)
 }
 
 fn timeout_pointer(context: LinuxSyscallContext) -> Word {

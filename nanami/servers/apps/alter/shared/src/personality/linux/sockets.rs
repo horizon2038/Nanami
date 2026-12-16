@@ -1,7 +1,7 @@
 use super::{
     map_network_bind_error, map_network_error, net, network_ipv4, read_network_u16_be,
-    read_network_u32_be, read_guest_bytes, read_guest_u32, read_sockaddr_nl,
-    copyout_owned, write_sockaddr_nl, write_sockaddr_result, write_guest_u32,
+    read_network_u32_be, read_shm_u16, read_shm_u32, read_shm_u8, read_sockaddr_nl,
+    read_target_memory, write_sockaddr_nl, write_sockaddr_result, write_target_memory, write_u32,
     LinuxFile, LinuxFileKind, RequestError, Runtime, Word, ALTER_DEFAULT_SHM_BYTES, EADDRINUSE,
     EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINVAL, EMFILE, ENETDOWN,
     ENOTCONN, ENOTSOCK, EPROTONOSUPPORT, ESOCKTNOSUPPORT, LINUX_AF_INET, LINUX_AF_NETLINK,
@@ -327,7 +327,8 @@ pub(super) fn sys_getsockopt(
     if value == 0 || value_len == 0 {
         return Err(EFAULT);
     }
-    let requested = read_guest_u32(runtime, pid, value_len)? as usize;
+    read_target_memory(runtime, pid, value_len, 4)?;
+    let requested = read_shm_u32(runtime, 0) as Word;
     let result = if level == LINUX_SOL_SOCKET && option == LINUX_SO_TYPE {
         match file.kind {
             LinuxFileKind::SocketUdp => LINUX_SOCK_DGRAM,
@@ -340,9 +341,15 @@ pub(super) fn sys_getsockopt(
     } else {
         0
     };
-    let bytes = (result as u32).to_ne_bytes();
-    copyout_owned(runtime, pid, value, &bytes[..requested.min(bytes.len())])?;
-    write_guest_u32(runtime, pid, value_len, bytes.len() as u32)?;
+    let copy_len = requested.min(4);
+    unsafe {
+        write_u32(runtime.posix_shm, result as u32);
+    }
+    write_target_memory(runtime, pid, value, copy_len)?;
+    unsafe {
+        write_u32(runtime.posix_shm, 4);
+    }
+    write_target_memory(runtime, pid, value_len, 4)?;
     Ok(0)
 }
 
@@ -443,12 +450,15 @@ pub(super) fn read_sockaddr_in(
     if address_len < LINUX_SOCKADDR_IN_LEN {
         return Err(EINVAL);
     }
-    let bytes = read_guest_bytes::<LINUX_SOCKADDR_IN_LEN>(runtime, pid, address)?;
-    if u16::from_ne_bytes([bytes[0], bytes[1]]) as Word != LINUX_AF_INET {
+    read_target_memory(runtime, pid, address, LINUX_SOCKADDR_IN_LEN)?;
+    if read_shm_u16(runtime, 0) as Word != LINUX_AF_INET {
         return Err(EAFNOSUPPORT);
     }
-    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
-    let ip = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let port = ((read_shm_u8(runtime, 2) as u16) << 8) | read_shm_u8(runtime, 3) as u16;
+    let ip = ((read_shm_u8(runtime, 4) as u32) << 24)
+        | ((read_shm_u8(runtime, 5) as u32) << 16)
+        | ((read_shm_u8(runtime, 6) as u32) << 8)
+        | read_shm_u8(runtime, 7) as u32;
     Ok((ip, port))
 }
 

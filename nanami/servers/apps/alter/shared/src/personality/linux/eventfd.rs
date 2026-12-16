@@ -71,7 +71,10 @@ pub(super) fn read(
         return Err(EAGAIN);
     }
     let value = if counter.semaphore { 1 } else { counter.value };
-    write_guest_words(runtime, pid, buffer, [value as Word]).map_err(|_| EFAULT)?;
+    unsafe {
+        write_u64(runtime.posix_shm, value as Word);
+    }
+    write_target_memory(runtime, pid, buffer, 8).map_err(|_| EFAULT)?;
     let Some(counter) = runtime.poll_objects.counter_mut(file.resource) else {
         return Err(EBADF);
     };
@@ -91,8 +94,8 @@ pub(super) fn write(
     if bytes < 8 {
         return Err(EINVAL);
     }
-    let [value] = read_guest_words(runtime, pid, buffer).map_err(|_| EFAULT)?;
-    let value = value as u64;
+    read_target_memory(runtime, pid, buffer, 8).map_err(|_| EFAULT)?;
+    let value = unsafe { (runtime.posix_shm as *const u64).read_unaligned() };
     if value == u64::MAX {
         return Err(EINVAL);
     }

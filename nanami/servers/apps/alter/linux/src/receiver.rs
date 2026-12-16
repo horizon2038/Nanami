@@ -14,8 +14,6 @@ use numbers::*;
 mod bounds;
 use bounds::priority_bound;
 #[allow(dead_code)]
-#[path = "../../shared/src/personality/linux/fixed_abi.rs"]
-mod fixed_abi;
 #[path = "../../shared/src/personality/linux/local_calls.rs"]
 mod local;
 
@@ -34,30 +32,14 @@ core::arch::global_asm!(
     dispatch = sym dispatch,
 );
 
+// Only the interrupted task's own register values cross this boundary.
 // A9N invalid-call payload words 0..7 are the header. RDX, RDI and RSI
 // occupy saved-register slots 3, 4 and 5 in the read-only IPC frame.
 extern "C" fn dispatch(state: &local::Snapshot, number: Word, frame: *const Word) -> Word {
     let argument = |slot: usize| unsafe { frame.add(7 + slot).read_volatile() };
-    state.execute(number, [argument(4), argument(5), argument(3)], Guest)
+    local::Call::decode(number, [argument(4), argument(5), argument(3)])
+        .and_then(|call| call.resolve(state))
         .unwrap_or(local::UNKNOWN)
-}
-
-// The peer shares the guest page table. The controller and Alpha admitted a
-// resident page before installation. execute checks each complete span and
-// alignment before using it. The sole VM user is stopped for this fault.
-struct Guest;
-impl local::UserMemory for Guest {
-    fn load(&mut self, address: Word) -> Word {
-        unsafe { (address as *const Word).read_volatile() }
-    }
-
-    fn store_byte(&mut self, address: Word, value: u8) {
-        unsafe { (address as *mut u8).write_volatile(value); }
-    }
-
-    fn store(&mut self, address: Word, value: Word) {
-        unsafe { (address as *mut Word).write_volatile(value); }
-    }
 }
 
 #[panic_handler]

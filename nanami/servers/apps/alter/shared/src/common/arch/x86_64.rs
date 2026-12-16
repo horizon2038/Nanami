@@ -3,6 +3,7 @@ use nanami_runtime::Word;
 pub const ELF_MACHINE: u16 = 0x3e;
 pub const PLATFORM: &[u8] = b"x86_64";
 pub const PLATFORM_NUL: &[u8] = b"x86_64\0";
+pub const UNAME_MACHINE: &[u8] = b"x86_64";
 pub const PROC_VERSION: &[u8] = b"Linux version 6.1.0-alter (Nanami/A9N) x86_64\n";
 #[path = "x86_cpu_info.rs"]
 mod cpu_info;

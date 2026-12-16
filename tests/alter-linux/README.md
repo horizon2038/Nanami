@@ -602,31 +602,6 @@ reuse, one pipe byte and EOF after a handback. Compare identical launches
 with diagnostics disabled. This test measures syscall overhead. Measure
 storage transfer and desktop startup independently.
 
-Build the vector check with
-`cc -O2 -Wall -Wextra -Werror -o utd-vector-input utd-vector-input.c`.
-Run the same binary in both modes and require status 0 and
-`UTD-VECTOR-INPUT-PASS`. Each of five samples contains 256 pairs of
-writev and readv calls. The program changes the first iovec length on
-every iteration. It also checks a longer vector, protection changes,
-FD replacement and a real pipe transfer after handback. Use a separate
-`NANAMI_UTD_DIAG=1` run to check local completions.
-
-Build the direct output test with
-`cc -O2 -Wall -Wextra -Werror -o utd-memory utd-memory.c`. Require
-`UTD-MEMORY-PASS` and exit 0. Each sample alternates 256 fstat and
-/dev/zero reads, varying the destination and length. The program compares
-the entire ABI object to the controller result, checks adjacent bytes,
-crosses a page boundary, revokes WRITE, replaces the mapping and reuses
-the FD for a pipe. Also require `GUEST-RECORDS-PASS` for unaligned
-cross-page uname, clock, prlimit, signal mask, eventfd and socket records.
-The eventfd read must report a protected tail page, and aliased signal mask
-arguments must capture the input before returning the old mask.
-Require `FIXED-OUTPUT-PASS` for the five-query loop covering uname, real,
-effective and saved user and group IDs, scheduling parameters and affinity.
-Each `FIXED-NS` sample includes 256 iterations. Check the handback count in
-a separate diagnostic run
-to distinguish local execution from the controller fallback.
-
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.

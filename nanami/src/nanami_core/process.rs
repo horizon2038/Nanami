@@ -1,11 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
-#[cfg(test)]
-static VM_IMMUTABLE_LOOKUPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-static VM_MUTABLE_LOOKUPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 #[path = "process/shared_memory.rs"]
 mod shared_memory;
 pub use shared_memory::SharedMemoryReservation;
@@ -131,6 +125,10 @@ pub struct ProcessManager {
     used_root_slots: Vec<usize>,
     vm_spaces: Vec<ProcessVmSpace>,
     vm_hints: [usize; PROCESS_VM_HINTS],
+    #[cfg(test)]
+    immutable_lookups: core::cell::Cell<usize>,
+    #[cfg(test)]
+    mutable_lookups: usize,
     frame_chunks: Vec<ProcessFrameChunk>,
     frame_chunk_hints: [core::cell::Cell<usize>; PROCESS_FRAME_HINTS],
     physical_allocations: PhysicalAllocations,
@@ -292,6 +290,10 @@ impl ProcessManager {
             used_root_slots: Vec::new(),
             vm_spaces: Vec::new(),
             vm_hints: [0; PROCESS_VM_HINTS],
+            #[cfg(test)]
+            immutable_lookups: core::cell::Cell::new(0),
+            #[cfg(test)]
+            mutable_lookups: 0,
             frame_chunks: Vec::new(),
             frame_chunk_hints: core::array::from_fn(|_| core::cell::Cell::new(0)),
             physical_allocations: PhysicalAllocations::default(),
@@ -353,7 +355,7 @@ impl ProcessManager {
         -> Option<(&mut VmSpace, ActivePages<'_>)>
     {
         #[cfg(test)]
-        VM_MUTABLE_LOOKUPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        { self.mutable_lookups += 1; }
         let owner = self.memory_owner_pid(pid);
         let index = self.vm_index(owner)?;
         let pages = ActivePages { owner, allocations: &self.physical_allocations };
@@ -362,7 +364,7 @@ impl ProcessManager {
 
     pub fn vm_space(&self, pid: usize) -> Option<&VmSpace> {
         #[cfg(test)]
-        VM_IMMUTABLE_LOOKUPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.immutable_lookups.set(self.immutable_lookups.get() + 1);
         let pid = self.memory_owner_pid(pid);
         let index = self.vm_index(pid)?;
         Some(self.vm_spaces[index].space.as_ref())
@@ -395,12 +397,12 @@ impl ProcessManager {
 
     #[cfg(test)]
     pub fn take_immutable_vm_lookups(&self) -> usize {
-        VM_IMMUTABLE_LOOKUPS.swap(0, core::sync::atomic::Ordering::Relaxed)
+        self.immutable_lookups.take()
     }
 
     #[cfg(test)]
-    pub fn take_mutable_vm_lookups(&self) -> usize {
-        VM_MUTABLE_LOOKUPS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    pub fn take_mutable_vm_lookups(&mut self) -> usize {
+        core::mem::take(&mut self.mutable_lookups)
     }
 
     pub fn ensure_vm_space_for_pid(&mut self, pid: usize) -> Result<(), CapabilityError> {

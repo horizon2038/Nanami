@@ -273,3 +273,34 @@ fn shared_descriptor_tables_never_contribute_local_results() {
         assert_eq!(call.resolve(&snapshot), None);
     }
 }
+
+#[test]
+fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page() {
+    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
+    let page = 0x20_000;
+    let address = page + local::PAGE - 32;
+    let args = [5, address, 2];
+    let reject = |_| panic!("unexpected guest read");
+    assert_eq!(state.execute(SYS_WRITEV, args, reject), None);
+    state.authorize_input(page);
+    for (fd, pointer, count) in [
+        (7, address, 2), (5, address + 8, 2), (5, address - 1, 2),
+        (5, page - 16, 1), (5, page, 9), (5, 0, 1), (5, page, Word::MAX),
+        (5, Word::MAX - 15, 1), (5, page + local::PAGE, 1),
+    ] {
+        assert_eq!(state.execute(SYS_WRITEV, [fd, pointer, count], reject), None);
+    }
+    for len in [1, 19, 0, 70] {
+        let words = [0x101, len, 0x202, 3];
+        let sample = |p: Word| words[(p - address) / 8];
+        assert_eq!(state.execute(SYS_WRITEV, args, sample), Some(len + 3));
+        assert_eq!(state.execute(SYS_READV, args, sample), Some(0));
+        assert_eq!(state.execute(SYS_READV, [6, address, 2], reject), None);
+    }
+    for words in [[0, 1, 2, 3], [1, isize::MAX as Word, 2, 1], [1, Word::MAX, 2, 1]] {
+        assert_eq!(state.execute(SYS_WRITEV, args, |p| words[(p - address) / 8]), None);
+    }
+    let mut shared = local::Snapshot::capture(&Guest { shared_files: true });
+    shared.authorize_input(page);
+    assert_eq!(shared.execute(SYS_WRITEV, args, reject), None);
+}

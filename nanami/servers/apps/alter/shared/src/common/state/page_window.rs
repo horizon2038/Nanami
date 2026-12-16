@@ -367,6 +367,10 @@ impl Cache {
 
 pub struct ReadWindow(Cache);
 impl ReadWindow {
+    pub fn resident(&self, owner: Word, generation: Word, page: Word) -> bool {
+        self.0.cached(&self.0.state.borrow(), owner, generation, page).is_some()
+    }
+
     pub fn clear_range(&self, owner: Word, base: Word, bytes: Word, effects: &mut impl LeaseEffects) {
         self.0.clear_range(owner, base, bytes, effects);
     }
@@ -454,6 +458,10 @@ struct WriteFragment {
     bytes: Word,
 }
 impl WriteWindow {
+    pub fn resident(&self, owner: Word, generation: Word, page: Word) -> bool {
+        self.0.cached(&self.0.state.borrow(), owner, generation, page).is_some()
+    }
+
     pub fn clear_range(&self, owner: Word, base: Word, bytes: Word, effects: &mut impl LeaseEffects) {
         self.0.clear_range(owner, base, bytes, effects);
     }

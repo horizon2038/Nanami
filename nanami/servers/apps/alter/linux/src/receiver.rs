@@ -32,14 +32,15 @@ core::arch::global_asm!(
     dispatch = sym dispatch,
 );
 
-// Only the interrupted task's own register values cross this boundary.
 // A9N invalid-call payload words 0..7 are the header. RDX, RDI and RSI
 // occupy saved-register slots 3, 4 and 5 in the read-only IPC frame.
 extern "C" fn dispatch(state: &local::Snapshot, number: Word, frame: *const Word) -> Word {
     let argument = |slot: usize| unsafe { frame.add(7 + slot).read_volatile() };
-    local::Call::decode(number, [argument(4), argument(5), argument(3)])
-        .and_then(|call| call.resolve(state))
-        .unwrap_or(local::UNKNOWN)
+    state.execute(number, [argument(4), argument(5), argument(3)], |address| {
+        // execute has checked the entire aligned record against the page
+        // admitted by the controller. The sole VM user is stopped at fault.
+        unsafe { (address as *const Word).read_volatile() }
+    }).unwrap_or(local::UNKNOWN)
 }
 
 #[panic_handler]

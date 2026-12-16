@@ -104,7 +104,7 @@ mod native {
             brk: task.program_break,
             files: &task.files,
         };
-        let matches = call.resolve(&current) == Some(result as Word);
+        let matches = call.admits(&current, result as Word);
         let mut next = route;
         if !next.observe(matches) || runtime.vm_member_indices(pid).count() != 1 {
             if next != route {
@@ -119,10 +119,25 @@ mod native {
         } else {
             current.files
         };
-        let state = local::Snapshot::capture(&Current { files, ..current });
-        if call.resolve(&state) != Some(result as Word) {
+        let mut state = local::Snapshot::capture(&Current { files, ..current });
+        if !call.admits(&state, result as Word) {
             runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
             return Ok(());
+        }
+        if let Some(page) = call.input_page() {
+            // Only this task can change its VM, and every VM mutation first
+            // detaches this receiver. Alpha granted an alias only for a live
+            // private RAM frame. Eviction releases the supervisor alias, not
+            // the original guest mapping. Never fault in a page for admission.
+            let generation = task.mappings.generation();
+            if !runtime.memory_access_allowed(pid, page, local::PAGE, 1)
+                || !(runtime.read_window.resident(pid, generation, page)
+                    || runtime.write_window.resident(pid, generation, page))
+            {
+                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+                return Ok(());
+            }
+            state.authorize_input(page);
         }
         let installed = install_snapshot(runtime, pid, state)?;
         runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {

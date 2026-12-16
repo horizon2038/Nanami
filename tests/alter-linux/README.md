@@ -602,6 +602,15 @@ reuse, one pipe byte and EOF after a handback. Compare identical launches
 with diagnostics disabled. This test measures syscall overhead. Measure
 storage transfer and desktop startup independently.
 
+Build the vector check with
+`cc -O2 -Wall -Wextra -Werror -o utd-vector-input utd-vector-input.c`.
+Run the same binary in both modes and require status 0 and
+`UTD-VECTOR-INPUT-PASS`. Each of five samples contains 256 pairs of
+writev and readv calls. The program changes the first iovec length on
+every iteration. It also checks a longer vector, protection changes,
+FD replacement and a real pipe transfer after handback. Use a separate
+`NANAMI_UTD_DIAG=1` run to check local completions.
+
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.

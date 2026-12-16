@@ -17,6 +17,14 @@ directly. A miss hands the unresolved fault back before changing any guest
 state. The controller detaches the receiver and resumes the original
 instruction. No completed I/O can be restarted this way.
 
+For short vectors the controller may also identify a single readable guest
+page. Admission requires a current, acknowledged private RAM view for this
+VM and mapping generation. The receiver reads aligned words at the original
+guest VA only while the sole VM user is stopped. It samples fresh iovec
+lengths on every fault and never follows a payload pointer. A mapping change
+requires handback first. No controller alias, heap address or capability
+is passed to the receiver.
+
 ## Dispatch inventory
 
 The rows partition the syscall names in the Linux dispatchers. This is a
@@ -37,7 +45,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
-| Controller | `pread64` `pwrite64` `readv` `writev` `sendfile` `lseek` `getdents64` | Decode vectors locally only with validated memory. Keep I/O submission, partial transfers, shared file positions and append ordering together. |
+| Local | `readv` `writev` | Only EOF and discard devices with 1–8 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
+| Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
 | Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `fstat` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
 | Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |

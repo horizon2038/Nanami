@@ -348,6 +348,36 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<usize, CapabilityError> {
+        use nanami_uapi::os::{private_write_protection, OS_PRIVATE_WRITE_PROTECT,
+            OS_PRIVATE_WRITE_PROTECT_MAGIC, OS_REQUEST_PROCESS_MAPPING_PROTECT};
+        if request.arg3 == OS_PRIVATE_WRITE_PROTECT
+            && (request.arg0, request.arg1, request.arg2) == (0, 0, 0)
+        {
+            self.authorize_private_fault_support_query(request.identifier)?;
+            return Ok(OS_PRIVATE_WRITE_PROTECT_MAGIC);
+        }
+        if let Some(permissions) = private_write_protection(request.arg3) {
+            // Both operations retain their normal authorization and rollback
+            // checks. No IPC or guest execution can intervene between them.
+            let (pid, base, bytes) = (request.arg0, request.arg1, request.arg2);
+            if pid == 0 || base == 0 || bytes == 0 || (base | bytes) & (PAGE_SIZE - 1) != 0
+                || base.checked_add(bytes).is_none()
+                || self.processes.find_entry_by_pid(pid).is_none_or(|target| target.exited)
+            {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            self.handle_process_private_write(OsRequestEvent {
+                identifier: request.identifier, code: request.code,
+                arg0: pid, arg1: base, arg2: bytes, arg3: OS_PRIVATE_WRITE_DETACH_DEFERRED,
+            })?;
+            // Even exclusive pages need the new permissions. On failure,
+            // detached pages retain initialized backing and old logical rights.
+            self.handle_mapping_protect_request(OsRequestEvent {
+                identifier: request.identifier, code: OS_REQUEST_PROCESS_MAPPING_PROTECT,
+                arg0: pid, arg1: base, arg2: bytes, arg3: permissions,
+            })?;
+            return Ok(1);
+        }
         if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_ANONYMOUS {
             if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
                 self.authorize_private_fault_support_query(request.identifier)?;

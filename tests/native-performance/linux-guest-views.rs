@@ -532,6 +532,25 @@ fn readonly_protection_commits_keep_disjoint_native_aliases_and_withdraw_touched
 
 #[test]
 #[cfg(target_os = "linux")]
+fn owned_header_read_can_borrow_the_current_output_page_without_another_mapping() {
+    if !READ_VIEWS || !WRITE_VIEWS { return; }
+    let r = runtime(&[0; 32], OsPersonality::Linux);
+    INSTALL_VIEWS.with(|n| n.set(true));
+    let mut header = [core::mem::MaybeUninit::uninit(); 56];
+    for value in [1, 7, 11] {
+        assert!(production::copy_from_owned(&r, 7, 0x4013, &[value; 56]));
+        assert!(production::copy_into_owned(&r, 7, 0x4013, &mut header));
+        assert!(header.iter().all(|b| unsafe { b.assume_init() } == value));
+        assert_eq!(REQUESTS.with(Cell::get), 1);
+    }
+    production::invalidate_range(&r, 7, 0x4000, 4096);
+    assert!(!production::copy_into_owned(&r, 7, 0x4013, &mut header));
+    assert_eq!(REQUESTS.with(Cell::get), 2);
+    INSTALL_VIEWS.with(|n| n.set(false));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn snapshot_write_keeps_only_disjoint_views_after_both_commits() {
     SNAPSHOT.with(|enabled| enabled.set(true));
     for failure in [None, Some(5), Some(ENOMEM)] {

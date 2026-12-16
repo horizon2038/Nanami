@@ -94,6 +94,38 @@ impl WriteEffects for Machine {
 }
 
 #[test]
+fn read_from_write_lease_resamples_bytes_without_new_grants_or_stale_fallback() {
+    let window = WriteWindow::new();
+    let mut machine = Machine::default();
+    let mut out = [MaybeUninit::new(0); 8];
+    machine.page(7, PAGE, 0x11);
+    let source = 2 * PAGE - out.len();
+    assert!(!window.read_cached(7, 3, source, &mut out, &mut machine));
+    assert!(window.copy_from(7, 3, 7, source, &[0x23; 8], &mut machine));
+    for expected in [0x23, 0x47] {
+        assert!(window.read_cached(7, 3, source, &mut out, &mut machine));
+        assert!(out.iter().all(|b| unsafe { b.assume_init() } == expected));
+        machine.pages[&(7, PAGE)].borrow_mut().fill(0x47);
+    }
+    for (owner, generation, address) in [
+        (8, 3, source), (7, 4, source), (7, 0, source), (7, 3, source + 1), (7, 3, Word::MAX - 7),
+    ] {
+        assert!(!window.read_cached(owner, generation, address, &mut out, &mut machine));
+    }
+    assert_eq!((machine.grants, machine.releases), (1, 0));
+    machine.fail_release = true;
+    window.clear_owner(7, &mut machine);
+    assert!(window.has_owner(7));
+    assert!(!window.read_cached(7, 3, source, &mut out, &mut machine));
+    machine.fail_release = false;
+    window.clear_owner(7, &mut machine);
+    machine.uncertain = true;
+    assert!(!window.copy_from(7, 4, 7, source, &[0; 8], &mut machine));
+    assert!(!window.read_cached(7, 4, source, &mut out, &mut machine));
+    assert_eq!(machine.grants, 2);
+}
+
+#[test]
 fn full_lease_invalidation_batches_all_slots_without_touching_source_bytes() {
     for pages in [1, 17, 18, 64] {
         for write in [false, true] {

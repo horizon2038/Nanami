@@ -18,6 +18,7 @@ pub(super) fn map_request_error(error: RequestError) -> i32 {
         RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT) => EINVAL,
         RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED) => EACCES,
         RequestError::Status(nanami_client::vfs::VFS_RESPONSE_MAPPING_BUSY) => EBUSY,
+        RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NO_MEMORY) => super::ENOMEM,
         RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NO_SPACE) => ENOSPC,
         RequestError::Status(nanami_client::vfs::VFS_RESPONSE_FILE_TOO_LARGE) => EFBIG,
         RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NOT_DIRECTORY) => ENOTDIR,

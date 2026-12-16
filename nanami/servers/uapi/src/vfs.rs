@@ -180,6 +180,8 @@ pub struct FilesystemStats {
 /// Resizing a file with read-page leases requires VMA invalidation and is
 /// currently refused before any on-disk mutation; callers may unmap and retry.
 pub const VFS_RESPONSE_MAPPING_BUSY: Word = 0x9118_0001;
+/// File page or lease metadata could not be reserved.
+pub const VFS_RESPONSE_NO_MEMORY: Word = 0x9118_0002;
 pub const VFS_PATH_RESPONSE_ERROR: Word = 0x9116_0001;
 pub const VFS_PATH_RESOLVE: Word = 1;
 pub const VFS_PATH_SYMLINK: Word = 2;

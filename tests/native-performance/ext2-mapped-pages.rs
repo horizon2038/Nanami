@@ -213,7 +213,7 @@ fn lease_lookup_at_capacity_and_permuted_removal_preserve_counts() {
 }
 
 #[test]
-fn page_lookup_at_capacity_and_swapped_slot_reuse_preserve_alias_identity() {
+fn page_lookup_and_swapped_slot_reuse_preserve_alias_identity() {
     let mut r = runtime();
     r.data.resize(1024 * 4096, 0x35);
     r.mapped_pages.take_page_key_checks();
@@ -268,7 +268,32 @@ fn page_lookup_at_capacity_and_swapped_slot_reuse_preserve_alias_identity() {
 }
 
 #[test]
-fn last_page_release_does_not_scan_unrelated_leases_at_the_existing_limit() {
+fn more_than_1024_resident_pages_can_have_more_than_4096_live_leases() {
+    let mut r = runtime();
+    let count = 1025;
+    r.data.resize(count * 4096, 0x35);
+    for page in 0..count {
+        let mut first = None;
+        for peer in 20..24 {
+            let (status, address, _) = mapped_pages::handle(request(0, peer, page * 4096, false), &mut r);
+            assert_eq!(status, OS_RESPONSE_OK);
+            assert_eq!(*first.get_or_insert(address), address);
+        }
+    }
+    ALPHA.with(|alpha| assert_eq!(alpha.borrow().pages.len(), count));
+    r.mapped_pages.assert_consistent();
+    for page in 0..count {
+        for peer in 20..24 {
+            assert_eq!(mapped_pages::handle(request(0, peer, page * 4096, true), &mut r).0, OS_RESPONSE_OK);
+        }
+    }
+    assert!(!r.mapped_pages.pins(7));
+    ALPHA.with(|alpha| assert!(alpha.borrow().pages.is_empty()));
+    r.mapped_pages.assert_consistent();
+}
+
+#[test]
+fn last_page_release_does_not_scan_unrelated_leases() {
     let mut runtime = runtime();
     runtime.data.resize(4 * 4096, 0x35);
     for _ in 0..4093 {
@@ -277,7 +302,8 @@ fn last_page_release_does_not_scan_unrelated_leases_at_the_existing_limit() {
     for page in 1..4 {
         assert_eq!(mapped_pages::handle(request(0, 20 + page, page * 4096, false), &mut runtime).0, OS_RESPONSE_OK);
     }
-    assert_ne!(mapped_pages::handle(request(0, 30, 0, false), &mut runtime).0, OS_RESPONSE_OK);
+    assert_eq!(mapped_pages::handle(request(0, 30, 0, false), &mut runtime).0, OS_RESPONSE_OK);
+    assert_eq!(mapped_pages::handle(request(0, 30, 0, true), &mut runtime).0, OS_RESPONSE_OK);
     assert_eq!(runtime.mapped_pages.page_record_bytes(), 24);
     runtime.mapped_pages.assert_consistent();
     runtime.mapped_pages.take_last_lease_checks();

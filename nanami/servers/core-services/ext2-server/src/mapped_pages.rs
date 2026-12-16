@@ -4,8 +4,6 @@ use super::*;
 use alloc::vec::Vec;
 
 pub(super) const PAGE_BYTES: usize = 4096;
-const MAX_PAGES: usize = 1024;
-const MAX_LEASES: usize = 4096;
 const PAGE_BUCKETS: usize = 256;
 const LEASE_BUCKETS: usize = 256;
 
@@ -25,35 +23,36 @@ fn lease_matches(lease: &Lease, owner: Word, handle: Word, peer: Word, inode: u3
     #[cfg(test)]
     LEASE_KEY_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     lease.owner == owner && lease.handle == handle && lease.peer == peer
-        && lease.inode == inode && lease.offset == offset
+        && lease.inode == inode && lease.offset as usize == offset
 }
 
 fn page_matches(page: &Page, inode: u32, offset: usize) -> bool {
     #[cfg(test)]
     PAGE_KEY_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    page.inode == inode && page.offset == offset
+    page.inode == inode && page.offset as usize == offset
 }
 
 struct Page {
     inode: u32,
-    lease_count: u16,
-    next_in_bucket: u16,
-    offset: usize,
+    lease_count: u32,
+    next_in_bucket: u32,
+    offset: u32,
     address: Word,
 }
 
-// The bucket link occupies the former padding beside the lease count.
+// An admitted offset is strictly below the provider's u32 inode size.
+// Use the saved space for wider links and counts without growing records.
 const _: () = assert!(core::mem::size_of::<Page>()
-    == core::mem::size_of::<(u32, u16, usize, Word)>());
+    == core::mem::size_of::<(u32, u32, usize, Word)>());
 
 struct Lease {
     owner: Word,
     handle: Word,
     peer: Word,
     inode: u32,
-    previous_in_bucket: u16,
-    next_in_bucket: u16,
-    offset: usize,
+    previous_in_bucket: u32,
+    next_in_bucket: u32,
+    offset: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -66,8 +65,8 @@ pub(super) struct Pages {
     // flags, so retain writeback responsibility until the last alias dies.
     scratch: Vec<(u32, usize)>,
     leases: Vec<Lease>,
-    heads: [u16; PAGE_BUCKETS],
-    lease_heads: [u16; LEASE_BUCKETS],
+    heads: [u32; PAGE_BUCKETS],
+    lease_heads: [u32; LEASE_BUCKETS],
 }
 
 impl Pages {
@@ -104,12 +103,12 @@ impl Pages {
             let mut previous = 0;
             let mut link = head;
             while link != 0 {
-                let index = usize::from(link) - 1;
+                let index = link as usize - 1;
                 assert!(!seen_leases[index]);
                 seen_leases[index] = true;
                 let lease = &self.leases[index];
                 assert_eq!(lease.previous_in_bucket, previous);
-                assert_eq!(Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset), bucket);
+                assert_eq!(Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize), bucket);
                 previous = link;
                 link = lease.next_in_bucket;
             }
@@ -119,17 +118,17 @@ impl Pages {
         for (bucket, &head) in self.heads.iter().enumerate() {
             let mut link = head;
             while link != 0 {
-                let index = usize::from(link) - 1;
+                let index = link as usize - 1;
                 assert!(!seen[index]);
                 seen[index] = true;
                 let page = &self.pages[index];
-                assert_eq!(Self::bucket(page.inode, page.offset), bucket);
+                assert_eq!(Self::bucket(page.inode, page.offset as usize), bucket);
                 link = page.next_in_bucket;
             }
         }
         assert!(seen.into_iter().all(|present| present));
         for page in &self.pages {
-            assert_eq!(usize::from(page.lease_count), self.leases.iter()
+            assert_eq!(page.lease_count as usize, self.leases.iter()
                 .filter(|lease| lease.inode == page.inode && lease.offset == page.offset).count());
             assert_eq!(self.pages.iter().filter(|other|
                 other.inode == page.inode && other.offset == page.offset).count(), 1);
@@ -140,8 +139,6 @@ impl Pages {
     }
 
     pub(super) const fn new() -> Self {
-        assert!(MAX_LEASES <= u16::MAX as usize);
-        assert!(MAX_PAGES <= u16::MAX as usize);
         Self {
             pages: Vec::new(),
             scratch: Vec::new(),
@@ -160,7 +157,7 @@ impl Pages {
     fn find_lease(&self, owner: Word, handle: Word, peer: Word, inode: u32, offset: usize) -> Option<usize> {
         let mut link = self.lease_heads[Self::lease_bucket(owner, handle, peer, inode, offset)];
         while link != 0 {
-            let index = usize::from(link) - 1;
+            let index = link as usize - 1;
             let lease = &self.leases[index];
             if lease_matches(lease, owner, handle, peer, inode, offset) {
                 return Some(index);
@@ -171,12 +168,12 @@ impl Pages {
     }
 
     fn insert_lease(&mut self, mut lease: Lease) {
-        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset);
-        let link = (self.leases.len() + 1) as u16;
+        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize);
+        let link = (self.leases.len() + 1) as u32;
         lease.previous_in_bucket = 0;
         lease.next_in_bucket = self.lease_heads[bucket];
         if lease.next_in_bucket != 0 {
-            self.leases[usize::from(lease.next_in_bucket) - 1].previous_in_bucket = link;
+            self.leases[lease.next_in_bucket as usize - 1].previous_in_bucket = link;
         }
         self.leases.push(lease);
         self.lease_heads[bucket] = link;
@@ -184,30 +181,30 @@ impl Pages {
 
     fn remove_lease(&mut self, index: usize) {
         let lease = &self.leases[index];
-        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset);
+        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize);
         let (previous, next) = (lease.previous_in_bucket, lease.next_in_bucket);
         if previous == 0 {
             self.lease_heads[bucket] = next;
         } else {
-            self.leases[usize::from(previous) - 1].next_in_bucket = next;
+            self.leases[previous as usize - 1].next_in_bucket = next;
         }
         if next != 0 {
-            self.leases[usize::from(next) - 1].previous_in_bucket = previous;
+            self.leases[next as usize - 1].previous_in_bucket = previous;
         }
         let last = self.leases.len() - 1;
         self.leases.swap_remove(index);
         if index != last {
             let moved = &self.leases[index];
-            let bucket = Self::lease_bucket(moved.owner, moved.handle, moved.peer, moved.inode, moved.offset);
+            let bucket = Self::lease_bucket(moved.owner, moved.handle, moved.peer, moved.inode, moved.offset as usize);
             let (previous, next) = (moved.previous_in_bucket, moved.next_in_bucket);
-            let link = (index + 1) as u16;
+            let link = (index + 1) as u32;
             if previous == 0 {
                 self.lease_heads[bucket] = link;
             } else {
-                self.leases[usize::from(previous) - 1].next_in_bucket = link;
+                self.leases[previous as usize - 1].next_in_bucket = link;
             }
             if next != 0 {
-                self.leases[usize::from(next) - 1].previous_in_bucket = link;
+                self.leases[next as usize - 1].previous_in_bucket = link;
             }
         }
     }
@@ -220,7 +217,7 @@ impl Pages {
     fn find_page(&self, inode: u32, offset: usize) -> Option<usize> {
         let mut link = self.heads[Self::bucket(inode, offset)];
         while link != 0 {
-            let index = usize::from(link) - 1;
+            let index = link as usize - 1;
             let page = &self.pages[index];
             if page_matches(page, inode, offset) {
                 return Some(index);
@@ -230,14 +227,14 @@ impl Pages {
         None
     }
 
-    fn replace_link(&mut self, bucket: usize, old: u16, new: u16) {
+    fn replace_link(&mut self, bucket: usize, old: u32, new: u32) {
         if self.heads[bucket] == old {
             self.heads[bucket] = new;
             return;
         }
         let mut link = self.heads[bucket];
         while link != 0 {
-            let page = &mut self.pages[usize::from(link) - 1];
+            let page = &mut self.pages[link as usize - 1];
             if page.next_in_bucket == old {
                 page.next_in_bucket = new;
                 return;
@@ -249,21 +246,21 @@ impl Pages {
 
     fn remove_page(&mut self, index: usize) {
         let page = &self.pages[index];
-        self.replace_link(Self::bucket(page.inode, page.offset), (index + 1) as u16, page.next_in_bucket);
+        self.replace_link(Self::bucket(page.inode, page.offset as usize), (index + 1) as u32, page.next_in_bucket);
         let last = self.pages.len() - 1;
         self.pages.swap_remove(index);
         if index != last {
             let moved = &self.pages[index];
-            self.replace_link(Self::bucket(moved.inode, moved.offset), (last + 1) as u16, (index + 1) as u16);
+            self.replace_link(Self::bucket(moved.inode, moved.offset as usize), (last + 1) as u32, (index + 1) as u32);
         }
     }
 
     fn rebuild_buckets(&mut self) {
         self.heads.fill(0);
         for (index, page) in self.pages.iter_mut().enumerate() {
-            let bucket = Self::bucket(page.inode, page.offset);
+            let bucket = Self::bucket(page.inode, page.offset as usize);
             page.next_in_bucket = self.heads[bucket];
-            self.heads[bucket] = (index + 1) as u16;
+            self.heads[bucket] = (index + 1) as u32;
         }
     }
 
@@ -299,7 +296,7 @@ impl Pages {
         if bytes == 0 {
             return;
         }
-        // Keep large/sparse ranges on the original bounded page-table scan.
+        // Keep large/sparse ranges on the resident page scan.
         // Candidate slots are request-local and sorted to preserve copy order,
         // even when one destination is part of a later copy's source range.
         const UPDATE_SLOTS: usize = 32;
@@ -336,14 +333,15 @@ impl Pages {
     }
 
     unsafe fn update_page(page: &Page, offset: usize, end: usize, source: Word) {
-        let start = offset.max(page.offset);
-        let stop = end.min(page.offset + PAGE_BYTES);
+        let page_offset = page.offset as usize;
+        let start = offset.max(page_offset);
+        let stop = end.min(page_offset + PAGE_BYTES);
         // A flush is sourced directly from this page. Never copy a
         // snapshot back over newer stores, or copy a range onto itself.
-        if start < stop && source + (start - offset) != page.address + (start - page.offset) {
+        if start < stop && source + (start - offset) != page.address + (start - page_offset) {
             ptr::copy_nonoverlapping(
                 (source + start - offset) as *const u8,
-                (page.address + start - page.offset) as *mut u8,
+                (page.address + start - page_offset) as *mut u8,
                 stop - start,
             );
         }
@@ -369,7 +367,7 @@ pub(super) fn submit(
 fn submit_page(runtime: &mut Ext2Runtime, index: usize) -> Result<(), RequestError> {
     writeback::check_writable(runtime)?;
     let page = &runtime.mapped_pages.pages[index];
-    let (id, offset, address) = (page.inode, page.offset, page.address);
+    let (id, offset, address) = (page.inode, page.offset as usize, page.address);
     let mut inode = read_inode(runtime, id)?;
     // The live lease pins this inode and its size even across unlink or
     // replacement by rename. Only file bytes may reach the block cache.
@@ -457,31 +455,34 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
         writeback::check_writable(runtime)?;
     }
     let add_writer = writable && !runtime.mapped_pages.scratch.contains(&(file.inode, offset));
+    // Allocate bookkeeping only for acquired pages. Check link encoding
+    // and reserve all fallible metadata before publishing a capability.
+    let no_memory = || RequestError::Status(nanami_client::vfs::VFS_RESPONSE_NO_MEMORY);
     if add_writer {
-        runtime.mapped_pages.scratch.try_reserve(1).map_err(|_| RequestError::Unsupported)?;
+        runtime.mapped_pages.scratch.try_reserve(1).map_err(|_| no_memory())?;
     }
-    if runtime.mapped_pages.leases.len() >= MAX_LEASES {
-        return Err(RequestError::Unsupported);
+    if runtime.mapped_pages.leases.len() >= u32::MAX as usize {
+        return Err(no_memory());
     }
     runtime
         .mapped_pages
         .leases
         .try_reserve(1)
-        .map_err(|_| RequestError::Unsupported)?;
+        .map_err(|_| no_memory())?;
     let page = if let Some(page) = runtime
         .mapped_pages
         .find_page(file.inode, offset)
     {
         page
     } else {
-        if runtime.mapped_pages.pages.len() >= MAX_PAGES {
-            return Err(RequestError::Unsupported);
+        if runtime.mapped_pages.pages.len() >= u32::MAX as usize {
+            return Err(no_memory());
         }
         runtime
             .mapped_pages
             .pages
             .try_reserve(1)
-            .map_err(|_| RequestError::Unsupported)?;
+            .map_err(|_| no_memory())?;
         let address = nanami_runtime::request_memory_create(PAGE_BYTES)?;
         let session = ClientSession {
             active: true,
@@ -499,10 +500,10 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
             inode: file.inode,
             lease_count: 0,
             next_in_bucket,
-            offset,
+            offset: offset as u32,
             address,
         });
-        runtime.mapped_pages.heads[bucket] = runtime.mapped_pages.pages.len() as u16;
+        runtime.mapped_pages.heads[bucket] = runtime.mapped_pages.pages.len() as u32;
         runtime.mapped_pages.pages.len() - 1
     };
     let address = runtime.mapped_pages.pages[page].address;
@@ -529,7 +530,7 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
         inode: file.inode,
         previous_in_bucket: 0,
         next_in_bucket: 0,
-        offset,
+        offset: offset as u32,
     });
     // Lease capacity was reserved before sharing. Publish the count only after
     // success; a failed final release leaves both the lease and count intact.
@@ -549,12 +550,12 @@ fn colliding_page_keys_keep_chains_valid_when_slots_move() {
             offset += PAGE_BYTES;
         }
         keys.push((inode, offset));
-        pages.pages.push(Page { inode, offset, address: inode as Word, lease_count: 0, next_in_bucket: 0 });
+        pages.pages.push(Page { inode, offset: offset as u32, address: inode as Word, lease_count: 0, next_in_bucket: 0 });
     }
     pages.rebuild_buckets();
     for step in 0..128 {
         for &(inode, offset) in &keys {
-            let expected = pages.pages.iter().position(|page| page.inode == inode && page.offset == offset);
+            let expected = pages.pages.iter().position(|page| page.inode == inode && page.offset as usize == offset);
             assert_eq!(pages.find_page(inode, offset), expected);
             assert_eq!(pages.find_page(inode, offset + PAGE_BYTES), None);
         }
@@ -599,7 +600,7 @@ fn colliding_lease_keys_keep_both_links_valid_when_slots_move() {
                 (owner, handle, peer, 7, PAGE_BYTES),
             ] {
                 let expected = pages.leases.iter().position(|lease| lease.owner == owner
-                    && lease.handle == handle && lease.peer == peer && lease.inode == inode && lease.offset == offset);
+                    && lease.handle == handle && lease.peer == peer && lease.inode == inode && lease.offset as usize == offset);
                 assert_eq!(pages.find_lease(owner, handle, peer, inode, offset), expected);
             }
         }
@@ -621,7 +622,7 @@ fn indexed_updates_keep_original_slot_order_when_copies_feed_each_other() {
     let source = storage.as_mut_ptr() as Word;
     let mut pages = Pages::new();
     for (offset, address) in [(PAGE_BYTES, source + PAGE_BYTES * 2), (0, source + PAGE_BYTES)] {
-        pages.pages.push(Page { inode: 7, offset, address, lease_count: 0, next_in_bucket: 0 });
+        pages.pages.push(Page { inode: 7, offset: offset as u32, address, lease_count: 0, next_in_bucket: 0 });
     }
     pages.rebuild_buckets();
     unsafe { pages.update(7, 0, source, PAGE_BYTES * 2); }

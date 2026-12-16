@@ -281,7 +281,7 @@ pub struct OsPageViewEntry {
     pub local: Word,
 }
 /// PRIVATE_SNAPSHOT permission flag: descriptor adds page-aligned eager bytes.
-/// Only R snapshots accept it; remaining initialized pages retain logical R
+/// Only R and RX snapshots accept it. Deferred pages retain their requested rights
 /// while their PTE is deferred. A matching supervisor handles missing faults.
 pub const OS_PRIVATE_SNAPSHOT_DEFER: Word = 1 << 8;
 pub const OS_PRIVATE_WRITE_QUERY: Word = 0;

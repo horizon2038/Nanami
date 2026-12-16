@@ -326,16 +326,17 @@ fn deferred_snapshot_slices_preserve_their_live_neighbours() {
     let at = |page: usize| base + page * 4096;
     vm.record_frame(at(0), 15).unwrap();
     vm.set_permissions(at(0), 3);
-    vm.record_deferred_frame_run(at(48), &[401; 16], false).unwrap();
+    vm.record_deferred_frame_run(at(48), &[401; 16], false, 1).unwrap();
     vm.complete_deferred_mapping(at(48));
     vm.set_permissions(at(48), 5);
-    assert!(vm.record_deferred_frame_run(at(49), &[55; 16], true).is_err());
-    assert!(vm.record_deferred_frame_run(at(33), &[55; 16], true).is_err());
-    assert!(vm.record_deferred_frame_run(at(1), &[], true).is_err());
-    assert!(vm.record_deferred_frame_run(at(1) + 1, &[55; 16], true).is_err());
-    assert!(vm.record_deferred_frame_run(usize::MAX & !4095, &[55], true).is_err());
+    assert!(vm.record_deferred_frame_run(at(49), &[55; 16], true, 1).is_err());
+    assert!(vm.record_deferred_frame_run(at(33), &[55; 16], true, 1).is_err());
+    assert!(vm.record_deferred_frame_run(at(1), &[], true, 1).is_err());
+    assert!(vm.record_deferred_frame_run(at(1), &[55; 16], true, 7).is_err());
+    assert!(vm.record_deferred_frame_run(at(1) + 1, &[55; 16], true, 1).is_err());
+    assert!(vm.record_deferred_frame_run(usize::MAX & !4095, &[55], true, 1).is_err());
     assert_eq!(vm.find_frame(at(33)), None);
-    vm.record_deferred_frame_run(at(1), &[201; 47], true).unwrap();
+    vm.record_deferred_frame_run(at(1), &[201; 47], true, 1).unwrap();
     for page in 0..64 {
         let va = at(page);
         let (frame, rights) = match page {

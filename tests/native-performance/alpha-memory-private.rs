@@ -827,6 +827,34 @@ fn eager_snapshot_words_stop_at_the_original_deferred_prefix_boundary() {
 }
 
 #[test]
+fn executable_snapshot_faults_keep_exact_rights_across_partial_words() {
+    let mut a = Alpha::new();
+    let pages = 146;
+    let source = immutable_snapshot(&mut a, pages);
+    let base = 0x1001000;
+    let space = a.processes.memory_context(1).unwrap().address_space;
+    for rights in [0, 2, 3, 4, 6, 7] {
+        assert_eq!(a.map_private_snapshot_with_prefix(4, 1, source, base,
+            pages * PAGE_SIZE, rights, None, Some(16 * PAGE_SIZE)), Err(CapabilityError::InvalidArgument));
+    }
+    a.map_private_snapshot_with_prefix(4, 1, source, base, pages * PAGE_SIZE,
+        5, None, Some(16 * PAGE_SIZE)).unwrap();
+    for page in 0..pages {
+        let va = base + page * PAGE_SIZE;
+        assert_eq!(a.processes.vm_space(1).unwrap().permissions(va), 5);
+        let mapped = KERNEL.with_borrow(|k| k.ptes.get(&(space, va)).map(|pte| pte.1));
+        assert_eq!(mapped, (page < 16).then_some(5));
+    }
+    for page in [16, 65, 145] {
+        let va = base + page * PAGE_SIZE;
+        assert_eq!(populate(&mut a, va, 2), Ok(0));
+        assert_eq!(populate(&mut a, va, 4), Ok(1));
+        assert_eq!(KERNEL.with_borrow(|k| k.ptes[&(space, va)].1), 5);
+        assert_eq!(a.byte(1, va), 0x30u8.wrapping_add(page as u8));
+    }
+}
+
+#[test]
 fn deferred_contiguous_snapshot_word_fallback_replaces_partial_results_and_keeps_ownership() {
     for reject in [false, true] {
         for eager in [None, Some(16 * PAGE_SIZE)] {

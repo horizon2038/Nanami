@@ -172,15 +172,37 @@ fn failures_never_retry_or_copy_after_a_possible_alias_prefix() {
     }
 }
 
-pub fn request_process_map_private_snapshot_prefix(_: Word, base: Word, bytes: Word, source: Word, prefix: Word) -> Result<(), RequestError> {
-    record(Call { kind: 4, base, bytes, source, initialized: prefix, prot: 1 })
+pub fn request_process_map_private_snapshot_with_prefix(_: Word, base: Word, bytes: Word, source: Word,
+    prot: Word, prefix: Word) -> Result<(), RequestError> {
+    record(Call { kind: 4, base, bytes, source, initialized: prefix, prot })
 }
 fn eager_dso_header_floor() -> usize {
     if option_env!("NANAMI_EXACT_ELF_PREFIX") == Some("0") { 65536 } else { 4096 }
 }
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn dynamic_library_prefix_is_used_only_for_initial_readonly_mapping() {
+fn large_executable_prefix_requires_elf_metadata_and_keeps_loader_tables_resident() {
+    let limit = 64 * 1024 * 1024;
+    for (size, prefix, expected) in [
+        (limit, Some(4096), None),
+        (limit + 4096, None, None),
+        (limit + 4096, Some(4096), Some(2 * 1024 * 1024)),
+        (limit + 4096, Some(3 * 1024 * 1024), Some(3 * 1024 * 1024)),
+    ] {
+        let mut r = fixture();
+        let source = loader::CompletedSource { address: 0x500000000000, size, prefix };
+        assert_eq!(file_snapshot::map_completed_readonly(&mut r, 2, 0x2000000, size, &source, 5), Ok(true));
+        CALLS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].initialized, expected.unwrap_or(size));
+            assert_eq!(calls[0].prot, 5);
+        });
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn small_dynamic_library_prefix_is_used_only_for_initial_readonly_mapping() {
     for prot in [1,5] {
         let mut r=fixture();let data=dso(3514368,3514368);
         r.image_cache.insert(0,1<<32|7,0x1000000,3514368,3514368,Some(elf::parse_elf64_image(&data).unwrap()));

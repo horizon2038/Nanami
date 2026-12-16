@@ -69,7 +69,7 @@ impl Alpha {
         let [source, permissions] =
             unsafe { ptr::read_unaligned(descriptor.as_ptr() as *const [Word; 2]) };
         let eager = if permissions & nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER != 0 {
-            if permissions & !nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER != 1 {
+            if !matches!(permissions & !nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER, 1 | 5) {
                 return Err(CapabilityError::InvalidArgument);
             }
             let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
@@ -125,7 +125,7 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if eager.is_some_and(|prefix| permissions != 1 || prefix == 0
+        if eager.is_some_and(|prefix| prefix == 0
             || prefix > bytes || prefix & (PAGE_SIZE - 1) != 0) {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -244,7 +244,7 @@ impl Alpha {
                     }
                 }
                 if deferred {
-                    vm.record_deferred_frame_run(va, frames, true)
+                    vm.record_deferred_frame_run(va, frames, true, permissions)
                         .map_err(|_| CapabilityError::Fatal)?;
                 } else {
                     // One aligned word cannot cross a 512-page leaf table.

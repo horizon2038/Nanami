@@ -756,15 +756,15 @@ impl VmSpace {
     pub fn record_deferred_frame_word(
         &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES], shared: bool,
     ) -> Result<(), ()> {
-        self.record_deferred_frame_run(base, frames, shared)
+        self.record_deferred_frame_run(base, frames, shared, 1)
     }
 
     /// One part of a 64-page word. Neighbours may already belong to an
     /// unrelated mapping, including pages whose deferred PTE is now live.
     pub fn record_deferred_frame_run(
-        &mut self, base: usize, frames: &[CapabilityDescriptor], shared: bool,
+        &mut self, base: usize, frames: &[CapabilityDescriptor], shared: bool, permissions: usize,
     ) -> Result<(), ()> {
-        if base & 4095 != 0 || frames.is_empty() || frames.len() > FRAME_WORD_PAGES {
+        if !matches!(permissions, 1 | 5) || base & 4095 != 0 || frames.is_empty() || frames.len() > FRAME_WORD_PAGES {
             return Err(());
         }
         let end = base.checked_add(frames.len() * 4096).ok_or(())?;
@@ -785,9 +785,9 @@ impl VmSpace {
         }
         self.invalidate_page_table_region(base);
         if frames.len() == FRAME_WORD_PAGES {
-            self.set_permission_words(base, end, 1);
+            self.set_permission_words(base, end, permissions);
         } else {
-            for va in (base..end).step_by(4096) { self.set_permissions(va, 1); }
+            for va in (base..end).step_by(4096) { self.set_permissions(va, permissions); }
         }
         Ok(())
     }

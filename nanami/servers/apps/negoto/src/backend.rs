@@ -43,6 +43,7 @@ impl Backend {
         executable: &str,
         terminal: Word,
         resolution: Option<FramebufferSize>,
+        mode: ExecutionMode,
     ) -> Result<Word, String> {
         let mut launch = Vec::new();
         launch.extend_from_slice(&(config.args.len() as u64).to_le_bytes());
@@ -54,7 +55,7 @@ impl Backend {
             launch.extend_from_slice(string.as_bytes());
             launch.push(0);
         }
-        let mut flags = 0;
+        let mut flags = mode.flags();
         if config.readonly {
             flags |= ALTER_CONTEXT_READONLY;
         }

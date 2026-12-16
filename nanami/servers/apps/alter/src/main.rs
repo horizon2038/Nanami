@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use nanami_client::uapi::alter::ExecutionMode;
 use nanami_runtime::Word;
 
 mod cli;
@@ -52,7 +53,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         Ok(launch) => launch,
         Err(()) => {
             terminal.write_line(
-                b"usage: alter [-t] [-d] [-g [--fb-size WIDTHxHEIGHT]] [-os linux|freebsd] <binary> [args]",
+                b"usage: alter [-t] [-d] [-g [--fb-size WIDTHxHEIGHT]] [-os linux|freebsd] [--mode isolated|utd] <binary> [args]",
             );
             return Ok(());
         }
@@ -77,7 +78,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
     };
 
-    let mut flags = 0;
+    let mut flags = launch.mode.flags();
     if launch.trace {
         flags |= ALTER_LAUNCH_FLAG_STRACE;
     }

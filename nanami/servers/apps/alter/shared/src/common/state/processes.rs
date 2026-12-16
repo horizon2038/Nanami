@@ -84,6 +84,7 @@ impl Runtime {
         // The exec caller marks any potential new immutable main aliases next.
         process.vm_private_shared = false;
         process.keep_capabilities = false;
+        process.fault_route = FaultRoute::Central;
         process.vm_writable_private_shared = false;
         process.program_break = 0;
         process.argument_vector = 0;
@@ -176,6 +177,8 @@ impl Runtime {
         if identifier != 0 {
             let process = self.managed_process(identifier)?;
             return Some(FaultProcess {
+                mode: process.mode,
+                fault_route: process.fault_route,
                 pid: process.pid,
                 pcb: process.pcb,
                 personality: process.personality,
@@ -192,6 +195,8 @@ impl Runtime {
             let entry = &self.managed[i];
             if entry.pid != 0 && entry.pcb != 0 {
                 found = Some(FaultProcess {
+                    mode: entry.mode,
+                    fault_route: entry.fault_route,
                     pid: entry.pid,
                     pcb: entry.pcb,
                     personality: entry.personality,

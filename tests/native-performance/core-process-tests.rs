@@ -113,6 +113,9 @@ mod memory_private_tests;
 mod memory_staging_tests;
 #[path = "alpha-capability-sealing.rs"]
 mod capability_sealing_tests;
+#[cfg(target_arch = "x86_64")]
+#[path = "alpha-fault-receiver.rs"]
+mod fault_receiver_tests;
 #[path = "alpha-memory-retirement.rs"]
 mod memory_retirement_tests;
 #[path = "alpha-exec-retirement.rs"]

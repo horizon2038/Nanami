@@ -1,8 +1,64 @@
 # Alter launcher
 
 ```text
-alter [-t] [-d] [-g [--fb-size WIDTHxHEIGHT]] [-os linux|freebsd] <binary> [args]
+alter [-t] [-d] [-g [--fb-size WIDTHxHEIGHT]] [-os linux|freebsd] [--mode isolated|utd] <binary> [args]
 ```
+
+## Linux execution mode
+
+The default is `isolated`. On x86-64, `utd` selects **Under the Desk** for
+one launch. Set the option before the executable, or when creating a Negoto
+container. For example, use one of the following in the Nanami shell.
+
+```sh
+alter --mode isolated linux /alter/linux/bin/busybox uname -a
+alter --mode utd linux /alter/linux/bin/busybox uname -a
+negoto run --mode utd --bundle /alter/linux/debian-desktop --resolution 1280x720 debian-desktop
+```
+
+To switch back, stop the container and launch a new one with `--mode isolated`
+or omit the option. `negoto create` records the choice when preparing the
+guest. A later `start` uses that choice. Fork, thread creation and exec keep
+the launch mode. No guest argument, environment variable or runtime syscall
+changes it. The option is Linux-only.
+
+For repeated identity queries A9N delivers faults to a **second thread in
+the exact guest address space**. After eight eligible calls by a single
+thread group leader with an exclusive VM, the next calls go to this peer.
+It handles getpid, gettid and already cached POSIX getuid, geteuid, getgid
+and getegid values. Each still incurs a fault IPC and reply. The peer uses
+register arguments and one temporary RX page with a separate capability
+root and an IPC buffer that is never mapped into guest memory.
+
+Alter looks for a free page below the vDSO, then in the normal private
+mapping range. It uses the current VMAs, including PROT_NONE reservations.
+Alpha rejects occupied or uncertain pages before mapping. Only an explicit
+occupancy result permits retry at another address. The guest and peer use
+the same top-level page table. No guest subtree is attached to Alter.
+
+All other operations use the common controller. It owns the dispatcher,
+descriptor tables, signal handling, VM policy and I/O actors. Both modes
+use the same checked memory access paths.
+
+The peer cannot issue filesystem or memory management operations. On the
+first other fault it calls the controller **before** emulation. Alpha stops
+both PCBs, restores the controller as resolver, detaches the peer and removes
+the RX page. A9N rewinds an unresolved syscall when suspended. The original
+instruction then runs under the controller. Signal delivery uses the same
+stop path. Failed stops retain the mapping. The inactive PCB belongs to the
+process arena until reap. Syscall tracing and profiling suppress activation.
+
+**Trust boundary.** The guest can see the temporary executable page.
+The receiver cannot access the controller's stack or heap. Its only two
+ports are a private fault endpoint and an identified controller callback.
+The guest retains its sealed root. If another thread shares the VM or
+no suitable RX page is available, the controller keeps the request path.
+
+Build with `NANAMI_UTD_DIAG=1` to count local replies at normal handback
+in the serial log under `[alter.utd.peer]`. Asynchronous interruption can
+end a run without that record. Keep this setting unset for timing.
+
+## Tracing and graphics
 
 `-t` prints syscall traces to the guest terminal. Combining `-t -d` sends them
 to serial instead, so diagnostics do not overwrite an ncurses/TUI screen.

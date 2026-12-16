@@ -1,0 +1,305 @@
+//! Real Alpha handler, process manager and VM membership. Kernel calls are
+//! recorded to check capability placement and stop-before-unmap ordering.
+use super::*;
+use crate::capability_call::address_space::Attribute;
+use a9n_abi::CapabilityType;
+use std::{cell::RefCell, ptr};
+const PAGE_SIZE: Word = 4096;
+const PROCESS_ROOT_RADIX: Word = 8;
+const PROCESS_SLOT_SERVICE_PORT: Word = 20;
+const PROCESS_SLOT_FAULT_RESOLVER: Word = 22;
+const IDENTIFIED_IPC_RIGHTS: Word = 3;
+
+#[derive(Clone, Copy)]
+struct OsRequestEvent {
+    identifier: Word,
+    arg0: Word,
+    arg1: Word,
+    arg2: Word,
+    arg3: Word,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Create(Word),
+    Copy(Word, Word, Word),
+    Map(Word, Word, Word),
+    Configure(Word, Word, Word, Word, Word),
+    Start(Word),
+    Stop(Word),
+    Unmap(Word, Word),
+}
+
+thread_local! {
+    static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    static FAIL: RefCell<Option<Call>> = const { RefCell::new(None) };
+}
+
+type ResultCode = Result<(), CapabilityError>;
+fn call(op: Call) -> ResultCode {
+    let fail = FAIL.with(|f| f.borrow().as_ref() == Some(&op));
+    CALLS.with(|calls| calls.borrow_mut().push(op));
+    if fail {
+        Err(CapabilityError::Fatal)
+    } else {
+        Ok(())
+    }
+}
+fn calls() -> Vec<Call> {
+    CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+}
+
+fn make_child_slot_descriptor(root: Word, radix: Word, index: Word) -> Word {
+    (root << radix) | index
+}
+fn slot(index: Word) -> Word {
+    make_child_slot_descriptor(100, 8, index)
+}
+
+struct Alpha {
+    processes: ProcessManager,
+    receivers: Vec<(Word, production::Receiver)>,
+    memory: Memory,
+    frame: Box<[u8; PAGE_SIZE]>,
+}
+struct Memory;
+impl Memory {
+    fn ensure_page_tables(&mut self, _: Word, _: Word, _: &mut vm_space::VmSpace) -> ResultCode {
+        Ok(())
+    }
+}
+impl Alpha {
+    fn process_arena_for_root(&self, root: Word) -> Result<Word, CapabilityError> {
+        Ok(root)
+    }
+    fn copy_process_memory_into(&self, pid: Word, _: Word, out: &mut [u8]) -> ResultCode {
+        assert_eq!(pid, 9);
+        out.fill(0x55);
+        Ok(())
+    }
+    fn map_process_copy_frame(
+        &mut self,
+        pid: Word,
+        frame: Word,
+        _: Option<Word>,
+    ) -> Result<Word, CapabilityError> {
+        assert_eq!((pid, frame), (1, slot(26)));
+        Ok(self.frame.as_mut_ptr() as Word)
+    }
+}
+
+mod arch {
+    use super::*;
+    pub mod generic {
+        use super::*;
+        pub fn convert(
+            _: Word,
+            _: CapabilityType,
+            _: Word,
+            _: Word,
+            root: Word,
+            index: Word,
+        ) -> ResultCode {
+            assert_eq!(root, 100);
+            call(Call::Create(index))
+        }
+    }
+    pub mod node {
+        use super::*;
+        pub fn copy(root: Word, index: Word, source: Word) -> ResultCode {
+            call(Call::Copy(root, index, source))
+        }
+        pub fn demote(root: Word, index: Word, rights: Word) -> ResultCode {
+            assert_eq!((root, index, rights), (slot(24), 2, 3));
+            Ok(())
+        }
+    }
+    pub mod ipc_port {
+        use super::*;
+        pub fn identify(port: Word, id: Word) -> ResultCode {
+            if port == slot(27) {
+                assert_eq!(id, 1)
+            } else {
+                assert_eq!(port, make_child_slot_descriptor(slot(24), 8, 2));
+                assert_eq!(id, 1 | nanami_uapi::os::FAULT_RECEIVER_BADGE);
+            }
+            Ok(())
+        }
+    }
+    pub mod process_control_block {
+        use super::*;
+        pub fn suspend(pcb: Word) -> ResultCode {
+            call(Call::Stop(pcb))
+        }
+        pub fn resume(pcb: Word) -> ResultCode {
+            call(Call::Start(pcb))
+        }
+        pub fn configure(
+            pcb: Word,
+            _: capability_call::process_control_block::ConfigurationInfo,
+            space: Word,
+            root: Word,
+            ipc: Word,
+            _: Word,
+            port: Word,
+            _: Word,
+            _: Word,
+            _: Word,
+            _: Word,
+            _: Word,
+        ) -> ResultCode {
+            call(Call::Configure(pcb, space, root, ipc, port))
+        }
+    }
+    pub mod address_space {
+        use super::*;
+        pub fn map(space: Word, frame: Word, base: Word, access: Attribute) -> ResultCode {
+            assert_eq!(access.bits(), 5);
+            call(Call::Map(space, frame, base))
+        }
+        pub fn unmap(space: Word, _: Word, base: Word) -> ResultCode {
+            call(Call::Unmap(space, base))
+        }
+    }
+}
+#[path = "../../nanami/src/nanami_core/alpha/fault_receiver.rs"]
+mod production;
+
+fn setup() -> (Alpha, OsRequestEvent) {
+    let mut processes = manager();
+    install(&mut processes, 9, 290);
+    processes
+        .install_process(1, 9, 201, 100, 101, 102, 103, 1, 2, 0, 4096, 8192)
+        .unwrap();
+    processes.ensure_vm_space_for_pid(1).unwrap();
+    processes.seal_capabilities(1).unwrap();
+    (
+        Alpha {
+            processes,
+            receivers: Vec::new(),
+            memory: Memory,
+            frame: Box::new([0xff; PAGE_SIZE]),
+        },
+        OsRequestEvent {
+            identifier: 9,
+            arg0: 1,
+            arg1: 0x8000,
+            arg2: 0x3000,
+            arg3: 16,
+        },
+    )
+}
+fn stop(req: OsRequestEvent) -> OsRequestEvent {
+    OsRequestEvent {
+        arg1: 0,
+        arg2: 0,
+        arg3: 0,
+        ..req
+    }
+}
+
+#[test]
+fn exact_guest_space_private_ipc_and_detach_before_reuse() {
+    let (mut a, req) = setup();
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    assert_eq!(&a.frame[..16], &[0x55; 16]);
+    assert!(a.frame[16..].iter().all(|b| *b == 0));
+    let sequence = calls();
+    assert_eq!(
+        sequence
+            .iter()
+            .filter(|c| matches!(c, Call::Copy(..)))
+            .count(),
+        2
+    );
+    assert!(sequence.contains(&Call::Copy(slot(24), 1, slot(27))));
+    assert!(sequence.ends_with(&[
+        Call::Map(102, slot(26), 0x8000),
+        Call::Configure(slot(23), 102, slot(24), slot(25), 0),
+        Call::Configure(101, 0, 0, 0, slot(27)),
+        Call::Start(slot(23))
+    ]));
+    assert_eq!(
+        a.handle_fault_receiver(req),
+        Err(CapabilityError::IllegalOperation)
+    );
+    assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+    assert_eq!(
+        calls(),
+        [
+            Call::Stop(101),
+            Call::Stop(slot(23)),
+            Call::Configure(101, 0, 0, 0, slot(22)),
+            Call::Configure(slot(23), slot(28), 0, 0, 0),
+            Call::Unmap(102, 0x8000)
+        ]
+    );
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    assert!(!calls().iter().any(|c| matches!(c, Call::Create(_))));
+}
+
+#[test]
+fn stop_failure_keeps_mapping_and_never_rearms() {
+    let (mut a, req) = setup();
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    calls();
+    FAIL.with(|f| *f.borrow_mut() = Some(Call::Stop(slot(23))));
+    assert_eq!(
+        a.handle_fault_receiver(stop(req)),
+        Err(CapabilityError::Fatal)
+    );
+    assert_eq!(
+        a.handle_fault_receiver(req),
+        Err(CapabilityError::IllegalOperation)
+    );
+    assert_eq!(calls(), [Call::Stop(101), Call::Stop(slot(23))]);
+}
+
+#[test]
+fn wrong_supervisor_bad_geometry_or_shared_vm_cannot_arm() {
+    let (mut a, req) = setup();
+    assert_eq!(
+        a.handle_fault_receiver(OsRequestEvent {
+            identifier: 2,
+            ..req
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert_eq!(
+        a.handle_fault_receiver(OsRequestEvent { arg3: 513, ..req }),
+        Err(CapabilityError::InvalidArgument)
+    );
+    install(&mut a.processes, 2, 202);
+    a.processes.share_address_space(2, 1).unwrap();
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn occupied_or_uncertain_page_is_skipped_without_allocating_or_touching_it() {
+    let (mut a, req) = setup();
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.record_frame(req.arg1, 17).unwrap();
+    vm.mark_mapping_uncertain(req.arg1 + PAGE_SIZE);
+    for delta in [0, PAGE_SIZE] {
+        assert_eq!(
+            a.handle_fault_receiver(OsRequestEvent {
+                arg1: req.arg1 + delta,
+                ..req
+            }),
+            Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED)
+        );
+        assert!(calls().is_empty());
+    }
+    let next = OsRequestEvent {
+        arg1: req.arg1 + 2 * PAGE_SIZE,
+        ..req
+    };
+    assert_eq!(a.handle_fault_receiver(next), Ok(1));
+    assert!(calls().contains(&Call::Map(102, slot(26), next.arg1)));
+    assert_eq!(a.handle_fault_receiver(stop(next)), Ok(0));
+    assert_eq!(
+        a.processes.vm_space(1).unwrap().find_frame(req.arg1),
+        Some(17)
+    );
+}

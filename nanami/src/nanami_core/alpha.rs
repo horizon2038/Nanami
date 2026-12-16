@@ -26,6 +26,8 @@ mod memory_anonymous;
 mod memory_private;
 mod memory_requests;
 mod memory_residency;
+#[cfg(target_arch = "x86_64")]
+mod fault_receiver;
 mod memory_retirement;
 mod memory_snapshot;
 mod memory_staging;
@@ -224,6 +226,8 @@ pub struct Alpha {
     managed_events: crate::nanami_core::communication::events::Events,
     event_directory_ready: bool,
     sealed_capability_root: Option<CapabilityDescriptor>,
+    #[cfg(target_arch = "x86_64")]
+    receivers: Vec<(Word, fault_receiver::Receiver)>,
 }
 
 enum FaultDisposition {
@@ -392,6 +396,8 @@ impl Alpha {
             managed_events: crate::nanami_core::communication::events::Events::new(),
             event_directory_ready: false,
             sealed_capability_root: None,
+            #[cfg(target_arch = "x86_64")]
+            receivers: Vec::new(),
         })
     }
 
@@ -842,6 +848,10 @@ impl Alpha {
             }
             OS_REQUEST_PROCESS_MAP_ANONYMOUS | nanami_uapi::os::OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED => {
                 response_from_details_result(self.handle_process_map_anonymous_request(request))
+            }
+            #[cfg(target_arch = "x86_64")]
+            nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER => {
+                response_from_detail_result(self.handle_fault_receiver(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_READ_VIEW => {
                 response_from_status_result(self.handle_process_read_view_request(request))

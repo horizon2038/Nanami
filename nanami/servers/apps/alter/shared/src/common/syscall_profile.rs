@@ -3,7 +3,7 @@
 //! memory, timers or scheduling are changed. Never use as exclusive CPU time.
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const ENABLED: bool = match option_env!("NANAMI_ALTER_PROFILE") {
+pub(crate) const ENABLED: bool = match option_env!("NANAMI_ALTER_PROFILE") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => false,
 };

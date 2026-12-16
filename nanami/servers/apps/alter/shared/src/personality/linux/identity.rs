@@ -4,6 +4,15 @@ use crate::state::{IdentityField, Runtime};
 use nanami_client::posix;
 use nanami_runtime::{RequestError, Word};
 
+/// Only no-argument getters of the immutable POSIX session belong here.
+/// The central handler and the read-only fault peer use the same field order.
+pub(super) const GETTERS: [(Word, IdentityField); 4] = [
+    (super::SYS_GETUID, IdentityField::RealUser),
+    (super::SYS_GETEUID, IdentityField::EffectiveUser),
+    (super::SYS_GETGID, IdentityField::RealGroup),
+    (super::SYS_GETEGID, IdentityField::EffectiveGroup),
+];
+
 pub(super) fn read(runtime: &mut Runtime, field: IdentityField) -> Result<Word, RequestError> {
     let port = runtime.posix_port;
     runtime

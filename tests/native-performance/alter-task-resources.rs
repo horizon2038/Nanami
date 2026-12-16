@@ -11,6 +11,9 @@ mod image_name;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_member_set.rs"]
 mod vm_member_set;
 use vm_member_set::VmMembers;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/fault_route.rs"]
+mod fault_route;
+use fault_route::FaultRoute;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/vm_members.rs"]
 mod vm_members;
 
@@ -134,6 +137,8 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub nofile: [Word; 2],
+    pub mode: nanami_uapi::alter::ExecutionMode,
+    pub fault_route: FaultRoute,
     pub parent_pid: Word,
     pub child_subreaper: bool,
     pub orphaned: bool,
@@ -213,6 +218,8 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
+        mode: nanami_uapi::alter::ExecutionMode::Isolated,
+        fault_route: FaultRoute::Central,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -328,6 +335,24 @@ fn parent(r: &mut Runtime) {
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
+}
+
+#[test]
+fn execution_mode_is_per_launch_and_inherited_by_fork_and_vm_peers() {
+    use nanami_uapi::alter::ExecutionMode;
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    assert_eq!(runtime.managed_process(1).unwrap().mode, ExecutionMode::Isolated);
+    runtime.managed_process_mut(1).unwrap().mode = ExecutionMode::UnderTheDesk;
+    for pid in [2, 3] {
+        assert!(runtime.install_managed_child_process(pid, 1, 9, pid + 10, 7, b"child"));
+        if pid == 3 {
+            assert!(runtime.share_task_resources(1, pid, false, false, false));
+        }
+        assert_eq!(runtime.managed_process(pid).unwrap().mode, ExecutionMode::UnderTheDesk);
+    }
+    assert!(runtime.install_managed_process(4, 9, 14, 7, b"other"));
+    assert_eq!(runtime.managed_process(4).unwrap().mode, ExecutionMode::Isolated);
 }
 
 fn assert_vm_members(runtime: &Runtime) {
@@ -562,4 +587,21 @@ fn shared_table_grows_at_the_requested_limit_and_reuses_the_lowest_hole() {
     assert_eq!(table.allocate(file, 0, 1), Some(0));
     assert!(!table.ensure_len(65537));
     table.release();
+}
+
+#[test]
+fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
+    let mut route = FaultRoute::Central;
+    for _ in 0..7 { assert!(!route.observe(true)); }
+    assert!(!route.observe(false));
+    for _ in 0..7 { assert!(!route.observe(true)); }
+    assert!(route.observe(true));
+    for mut fixed in [FaultRoute::Disabled, FaultRoute::Local] {
+        let original = fixed;
+        for _ in 0..32 {
+            assert!(!fixed.observe(true));
+            assert!(!fixed.observe(false));
+        }
+        assert!(original == fixed);
+    }
 }

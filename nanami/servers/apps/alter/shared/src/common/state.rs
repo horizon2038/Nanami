@@ -43,6 +43,9 @@ pub use readonly_mapping::{ReadonlyMapping, ReadonlyOrigins};
 pub mod poll_objects;
 #[path = "state/process_index.rs"]
 mod process_index;
+#[path = "state/fault_route.rs"]
+mod fault_route;
+pub use fault_route::FaultRoute;
 #[path = "state/vm_member_set.rs"]
 pub mod vm_member_set;
 pub use vm_member_set::VmMembers;
@@ -317,6 +320,8 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub nofile: [Word; 2],
+    pub mode: nanami_uapi::alter::ExecutionMode,
+    pub fault_route: FaultRoute,
     pub parent_pid: Word,
     // Guest process-tree policy belongs to Alter, never the native Kernel.
     // Subreaper state is per thread group and is not inherited by fork.
@@ -396,6 +401,8 @@ pub struct ManagedProcess {
 
 #[derive(Clone, Copy)]
 pub struct FaultProcess {
+    pub mode: nanami_uapi::alter::ExecutionMode,
+    pub fault_route: FaultRoute,
     pub pid: Word,
     pub pcb: Word,
     pub personality: OsPersonality,
@@ -412,6 +419,8 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
+        mode: nanami_uapi::alter::ExecutionMode::Isolated,
+        fault_route: FaultRoute::Central,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,

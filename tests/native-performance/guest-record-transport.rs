@@ -2,6 +2,7 @@
 #![allow(dead_code, unused_imports)]
 use super::{read_target_memory, write_target_memory, Runtime, Word};
 use core::mem::MaybeUninit;
+const EINVAL: i32 = 22;
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/guest_records.rs"]
 mod records;

@@ -9,9 +9,22 @@ pub(crate) fn read_guest_bytes<const N: usize>(
     pid: Word,
     address: Word,
 ) -> Result<[u8; N], i32> {
+    read_guest_prefix(runtime, pid, address, N)
+}
+
+/// Read the supplied part of a bounded ABI record exactly once. In particular,
+/// a short sockaddr may end at an unmapped page. The suffix is local padding.
+pub(crate) fn read_guest_prefix<const N: usize>(
+    runtime: &mut Runtime,
+    pid: Word,
+    address: Word,
+    len: usize,
+) -> Result<[u8; N], i32> {
     let mut bytes = [MaybeUninit::uninit(); N];
-    copyin_owned(runtime, pid, address, &mut bytes)?;
-    // The copy contract initializes the complete destination on success.
+    let (input, padding) = bytes.split_at_mut_checked(len).ok_or(super::EINVAL)?;
+    copyin_owned(runtime, pid, address, input)?;
+    padding.fill(MaybeUninit::new(0));
+    // The checked copy and the zero-filled suffix cover the complete record.
     Ok(bytes.map(|b| unsafe { b.assume_init() }))
 }
 

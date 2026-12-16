@@ -1394,3 +1394,35 @@ fn fixed_records_bypass_service_scratch_and_check_the_complete_guest_range() {
     assert_eq!(data, [0, 1, 2, Word::MAX]);
     assert_eq!(scratch, [0xa5; 128]);
 }
+
+#[test]
+fn short_input_record_never_touches_the_inaccessible_suffix_or_shared_scratch() {
+    let mut scratch = [0xcc; 16];
+    let mut r = runtime(&mut scratch);
+    let input = [1u8, 0, 3, 0xff];
+    let address = input.as_ptr() as Word;
+    r.denied = Some(address + 3);
+    guest_views::HIT.with(|copy| copy.set(true));
+    assert_eq!(read_guest_prefix::<6>(&mut r, 7, address, 3), Ok([1, 0, 3, 0, 0, 0]));
+    assert_eq!(read_guest_prefix::<6>(&mut r, 7, address, 4), Err(EFAULT));
+    assert_eq!(read_guest_prefix::<6>(&mut r, 7, address, 7), Err(EINVAL));
+    assert_eq!(scratch, [0xcc; 16]);
+}
+
+#[test]
+fn vector_copyout_repairs_lazy_file_backing_without_replaying_io() {
+    for lazy in [false, true] {
+        let mut scratch = [0; 32];
+        let mut output = [0xccu8; 12];
+        let base = output.as_mut_ptr() as Word;
+        let r = runtime(&mut scratch);
+        memfd::REPAIR.with(|repair| repair.set(lazy));
+        TRANSPORT.with_borrow_mut(|transport| transport.fail = true);
+        let result = copyout_owned_many(&r, 1, &[(base, &[1, 2][..]), (base + 8, &2u32.to_ne_bytes())]);
+        assert_eq!(result, if lazy { Ok(()) } else { Err(EFAULT) });
+        assert_eq!(&output[..2], if lazy { &[1, 2] } else { &[0xcc, 0xcc] });
+        assert_eq!(&output[2..8], &[0xcc; 6]);
+        assert_eq!(output[8..], if lazy { 2u32.to_ne_bytes() } else { [0xcc; 4] });
+        TRANSPORT.with_borrow(|transport| assert_eq!(transport.batches, if lazy { 2 } else { 1 }));
+    }
+}

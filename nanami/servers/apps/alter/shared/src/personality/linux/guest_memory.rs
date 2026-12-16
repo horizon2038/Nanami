@@ -6,7 +6,7 @@ use core::mem::MaybeUninit;
 
 #[path = "guest_records.rs"]
 mod records;
-pub(super) use records::{read_guest_bytes, read_guest_u32, read_guest_words, write_guest_words};
+pub(super) use records::{read_guest_bytes, read_guest_prefix, read_guest_u32, read_guest_words, write_guest_words};
 
 #[path = "owned_gather.rs"]
 mod owned_gather;
@@ -382,7 +382,7 @@ pub(super) fn copyout_owned_many<const N: usize>(
     if result.is_err() {
         let mut changed = false;
         for &(target, source) in buffers {
-            changed |= super::anonymous_fault::prepare(runtime, pid, target, source.len(), 2)?;
+            changed |= prepare_copyout(runtime, pid, target, source.len())?;
         }
         if changed { return copyout_owned_many_inner(runtime, pid, buffers); }
     }

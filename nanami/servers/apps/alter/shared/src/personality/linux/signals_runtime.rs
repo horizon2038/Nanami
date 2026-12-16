@@ -147,7 +147,7 @@ fn restorer(runtime: &mut Runtime, pid: Word, action: Action) -> Result<Word, i3
     Ok(address)
 }
 
-fn enter_handler(
+pub(super) fn enter_handler(
     runtime: &mut Runtime,
     pid: Word,
     registers: &mut HardwareContext,

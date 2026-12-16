@@ -4,6 +4,8 @@ extern crate alloc;
 extern crate self as nanami_runtime;
 extern crate self as nanami_client;
 use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/syscall_filters.rs"]
+mod syscall_filters;
 type Word = usize;
 const ALTER_IMAGE_NAME_MAX: usize = 24;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/image_name.rs"]
@@ -286,9 +288,9 @@ impl ManagedProcess {
 }
 
 
-struct Runtime { managed: [ManagedProcess;16], timer_port: Word, clock_reader: timer::MonotonicReader }
+struct Runtime { syscall_filters: syscall_filters::Filters, managed: [ManagedProcess;16], timer_port: Word, clock_reader: timer::MonotonicReader }
 impl Runtime {
-    fn new() -> Self { Self { managed: [ManagedProcess::EMPTY;16], timer_port: 0, clock_reader: Default::default() } }
+    fn new() -> Self { Self { syscall_filters: syscall_filters::Filters::new(), managed: [ManagedProcess::EMPTY;16], timer_port: 0, clock_reader: Default::default() } }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         self.managed.iter().find(|p| pid != 0 && p.pid == pid)
     }
@@ -335,6 +337,22 @@ fn parent(r: &mut Runtime) {
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
+}
+
+#[test]
+fn installed_children_inherit_the_callers_filter_even_with_shared_descriptors() {
+    use syscall_filters::{Instruction, ALLOW, ERRNO};
+    let mut r = Runtime::new();
+    parent(&mut r);
+    let code = vec![Instruction { code: 6, k: ERRNO | 13, ..Instruction::default() }];
+    r.syscall_filters.install(1, code).unwrap();
+    for (pid, shared) in [(2, false), (3, true)] {
+        assert!(r.install_managed_child_task(pid, 1, 9, pid + 10, 7, b"child", shared));
+        assert!(r.managed_process(pid).unwrap().no_new_privs);
+        assert_eq!(r.syscall_filters.evaluate(pid, 39, 0, &[0; 6]), ERRNO | 13);
+    }
+    assert!(r.install_managed_process(4, 9, 14, 7, b"unrelated"));
+    assert_eq!(r.syscall_filters.evaluate(4, 39, 0, &[0; 6]), ALLOW);
 }
 
 #[test]

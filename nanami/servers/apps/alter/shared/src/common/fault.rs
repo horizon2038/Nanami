@@ -125,7 +125,22 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             pid: task.pid, tgid: task.tgid, comm: task.comm, image: task.image_name,
         })
     } else { None };
-    let action = personality::dispatch_syscall(process.personality, runtime, pid, context);
+    // Filter at the guest entry boundary, before UNIX I/O, continuations or
+    // other side effects. Retrying a parked operation is not a new entry.
+    let verdict = runtime.syscall_filters.evaluate(
+        pid, context.number, context.program_counter, &context.args,
+    );
+    let action = match verdict {
+        crate::state::syscall_filters::ALLOW => {
+            personality::dispatch_syscall(process.personality, runtime, pid, context)
+        }
+        value if value & 0xffff_0000 == crate::state::syscall_filters::ERRNO => {
+            EmulationAction::Return(-((value & 0xffff).min(4095) as isize))
+        }
+        value => return crate::linux::seccomp::signal(
+            runtime, pid, pcb, context, fault.hardware_context, fast_context, value,
+        ),
+    };
     #[cfg(feature = "syscall-scope")]
     {
         let provider = runtime.timer_port;

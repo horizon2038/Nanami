@@ -163,6 +163,7 @@ impl Runtime {
                     readiness_wait: None,
                     mappings: MappingTable::EMPTY,
                 };
+                self.syscall_filters.inherit(parent_pid, pid);
                 self.initialize_job_control(pid, parent_pid);
                 if let Some(parent) = self.managed_process_mut(parent_group) {
                     parent.children_may_exist = true;

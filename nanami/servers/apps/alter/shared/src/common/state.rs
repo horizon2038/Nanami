@@ -10,6 +10,8 @@ mod pipe_limits;
 pub use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 #[path = "state/tcp_receive.rs"]
 pub mod tcp_receive;
+#[path = "state/syscall_filters.rs"]
+pub mod syscall_filters;
 #[path = "state/record_locks.rs"]
 pub mod record_locks;
 #[path = "state/file_table.rs"]
@@ -633,6 +635,7 @@ pub struct Runtime {
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
     pub trace_ever_enabled: bool,
+    pub syscall_filters: syscall_filters::Filters,
     pub signals_pending: bool,
     pub managed: alloc::vec::Vec<ManagedProcess>,
     process_index: process_index::ProcessIndex,
@@ -744,6 +747,7 @@ impl Runtime {
             anonymous_fault_support: core::cell::Cell::new(0),
             trapped_faults: 0,
             trace_ever_enabled: false,
+            syscall_filters: syscall_filters::Filters::new(),
             signals_pending: false,
             managed: task_slots::new(),
             process_index: process_index::ProcessIndex::new(),

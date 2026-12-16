@@ -27,6 +27,8 @@ mod memory_lock;
 #[path = "linux/random.rs"]
 mod random;
 pub(crate) use private_memory::materialize_private_write_fault;
+#[path = "linux/seccomp.rs"]
+pub(crate) mod seccomp;
 #[path = "linux/prctl.rs"]
 mod prctl;
 #[path = "linux/statfs.rs"]
@@ -926,6 +928,13 @@ pub fn dispatch_syscall(
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
+        }
+        SYS_SECCOMP => seccomp::syscall(runtime, native_pid, context.args),
+        SYS_PRCTL if context.args[0] as u32 == 21 => {
+            Ok(if runtime.syscall_filters.active(native_pid) { 2 } else { 0 })
+        }
+        SYS_PRCTL if context.args[0] as u32 == 22 => {
+            seccomp::set_mode(runtime, native_pid, context.args[1], context.args[2])
         }
         SYS_PRCTL => prctl::prctl(runtime, native_pid, context.args),
         SYS_SETRESUID | SYS_SETRESGID => prctl::setresid(context.args),

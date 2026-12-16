@@ -36,6 +36,7 @@ impl Runtime {
                 if self.managed[i].file_io_waiting {
                     crate::personality::linux::queued_io::cancel_waiting(self, pid);
                 }
+                self.syscall_filters.remove(pid);
                 self.release_signals(i);
                 let process = self.managed[i];
                 if !self

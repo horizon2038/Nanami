@@ -150,7 +150,13 @@ impl Runtime {
         if !self.has_mapping(pid, base, size) || !self.can_remove_mapping(pid, base, size) {
             return false;
         }
-        self.remove_mapping_validated(pid, base, end)
+        if !self.remove_mapping_validated(pid, base, end) { return false; }
+        // Only a real unmap retires locks. Protection edits also use the
+        // internal fragment remover, and must preserve them.
+        if let Some(process) = self.managed_process_mut(pid) {
+            process.mappings.set_page_lock(base, end, false);
+        }
+        true
     }
 
     // The caller has proved coverage and sufficient fragment capacity. Keep

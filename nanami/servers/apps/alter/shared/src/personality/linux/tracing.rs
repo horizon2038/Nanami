@@ -297,6 +297,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_LCHOWN
         | SYS_SETITIMER
         | SYS_SCHED_GETAFFINITY => 3,
+        super::SYS_MLOCK | super::SYS_MUNLOCK => 2,
         super::SYS_GETXATTR | super::SYS_LGETXATTR | super::SYS_FGETXATTR => 4,
         SYS_MMAP
         | SYS_SENDMMSG
@@ -438,6 +439,8 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_MPROTECT => b"mprotect",
         SYS_MUNMAP => b"munmap",
         SYS_MSYNC => b"msync",
+        super::SYS_MLOCK => b"mlock",
+        super::SYS_MUNLOCK => b"munlock",
         SYS_MADVISE => b"madvise",
         SYS_MREMAP => b"mremap",
         SYS_BRK => b"brk",

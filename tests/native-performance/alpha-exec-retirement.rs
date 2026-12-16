@@ -25,7 +25,7 @@ fn process_frame_directory_descriptor(root: usize) -> usize { root + 1000 }
 fn process_frame_chunk_descriptor(root: usize, chunk: usize) -> usize { root + chunk }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Call { Invalidate, RemoveAs, NewAs, Configure, Table(usize), Revoke(usize), Free(usize) }
+enum Call { Detach, Invalidate, RemoveAs, NewAs, Configure, Table(usize), Revoke(usize), Free(usize) }
 struct Calls {
     events: Vec<Call>, leaves: BTreeSet<usize>, caps: BTreeSet<usize>, tables: BTreeSet<usize>,
     old_as_reachable: bool, fail: Option<Call>, fail_after: bool,
@@ -53,7 +53,10 @@ mod arch {
     use super::*;
     pub mod address_space {
         use super::*;
-        pub fn unmap(_: usize, _: usize, _: usize) -> CapabilityResult {
+        pub fn unmap(space: usize, table: usize, base: usize) -> CapabilityResult {
+            if (space, table, base) == (205, 77, nanami_uapi::os::SUPERVISOR_VIEW_FIRST) {
+                return kernel(Call::Detach, |_| {});
+            }
             panic!("unreachable exec must not walk or unmap individual leaves")
         }
     }
@@ -272,4 +275,88 @@ fn only_sealed_exclusive_vms_can_use_bulk_exec_retirement() {
     let mut a = Alpha::new(); a.processes.share_address_space(2, 1).unwrap();
     assert_eq!(a.retire(), Err(CapabilityError::IllegalOperation));
     CALLS.with_borrow(|calls| assert!(calls.events.is_empty()));
+}
+
+#[test]
+fn shared_subtree_is_unique_and_detaches_before_any_exec_retirement() {
+    let mut a = Alpha::new();
+    let tables = &mut a.memory.tables;
+    tables.record_primary(204, 77, 3, 4096);
+    let base = tables.join(204, 205, |_| Ok(true), |table, _| {
+        assert_eq!(table, 77);
+        Ok(())
+    }).unwrap();
+    assert_eq!(base, nanami_uapi::os::SUPERVISOR_VIEW_FIRST);
+    assert_eq!(tables.join(204, 205, |_| unreachable!(), |_, _| unreachable!()), Ok(base));
+    assert!(tables.join(204, 206, |_| unreachable!(), |_, _| unreachable!()).is_err());
+    a.page(1, 101, 3);
+    a.retire().unwrap();
+    CALLS.with_borrow(|calls| {
+        assert_eq!(&calls.events[3..6], &[Call::Configure, Call::Detach, Call::Table(3)]);
+        assert_eq!(calls.freed.len(), 1);
+    });
+}
+
+#[test]
+fn ambiguous_attach_and_failed_detach_retain_all_table_and_ram_owners() {
+    let mut a = Alpha::new();
+    let tables = &mut a.memory.tables;
+    tables.record_primary(204, 77, 3, 4096);
+    assert!(tables.join(204, 205, |_| Ok(false), |_, _| unreachable!()).is_err());
+    assert!(tables.join(204, 205, |_| Ok(true), |_, _| Err(CapabilityError::Fatal)).is_err());
+    assert!(tables.join(204, 205, |_| unreachable!(), |_, _| unreachable!()).is_err());
+    a.page(1, 101, 3);
+    CALLS.with_borrow_mut(|calls| calls.fail = Some(Call::Detach));
+    assert!(a.retire().is_err());
+    CALLS.with_borrow(|calls| {
+        assert_eq!(calls.events.last(), Some(&Call::Detach));
+        assert!(calls.freed.is_empty());
+        assert_eq!(calls.tables.len(), 4);
+    });
+}
+
+#[path = "../../nanami/src/nanami_core/alpha/supervisor_view.rs"]
+mod supervisor_view;
+impl Memory {
+    fn supervisor_view(&mut self, space: usize, supervisor: usize)
+        -> Result<usize, CapabilityError>
+    {
+        self.tables.join(space, supervisor, |_| Ok(true), |_, _| Ok(()))
+    }
+}
+
+#[test]
+fn supervisor_requires_ownership_resident_ram_and_hardware_write_access() {
+    let mut a = Alpha::new();
+    a.processes.install_process(3, 2, 301, 302, 303, 304, 305, 3, 0, 0, 0x200000, 0x400000).unwrap();
+    a.processes.ensure_vm_space_for_pid(3).unwrap();
+    a.memory.tables.record_primary(304, 78, 3, 4096);
+    let request = |caller, address, pages, permissions| OsRequestEvent {
+        code: nanami_uapi::os::OS_REQUEST_PROCESS_SUPERVISOR_VIEW, identifier: caller,
+        arg0: 3, arg1: address, arg2: pages, arg3: permissions,
+    };
+    assert!(a.handle_supervisor_view(request(2, 0, 0, 0)).is_err());
+    a.processes.seal_capabilities(3).unwrap();
+    assert!(a.handle_supervisor_view(request(1, 0, 0, 0)).is_err());
+    assert!(a.handle_supervisor_view(request(3, 0, 0, 0)).is_err());
+    let base = nanami_uapi::os::SUPERVISOR_VIEW_FIRST;
+    assert_eq!(a.handle_supervisor_view(request(2, 0, 0, 0)), Ok((base, 0)));
+    let vm = a.processes.vm_space_mut(3).unwrap();
+    vm.record_device_page(0x4000, vm_space::DevicePage {
+        frame: 4, canonical: 40, cache: 0, maximum: 1, view: true,
+    }).unwrap();
+    for page in 1..=4 {
+        vm.record_frame(page * 4096, page).unwrap();
+        vm.set_permissions(page * 4096, if page == 4 { 1 } else { 3 });
+    }
+    vm.mark_private_page_shared(0x2000, true);
+    vm.mark_mapping_deferred(0x3000);
+    assert_eq!(a.handle_supervisor_view(request(2, 0x1000, 1, 3)), Ok((base, 1)));
+    assert_eq!(a.handle_supervisor_view(request(2, 0x1000, 2, 1)), Ok((base, 2)));
+    for (address, pages, rights) in [(0x1000, 2, 3), (0x3000, 1, 1), (0x4000, 1, 1),
+        (0x5000, 1, 1), (0x1000, 0, 0), (0, 1, 1), (0x1000, 1, 7), (0x1001, 1, 1),
+        ((1 << 39) - 4096, 2, 1), (0x1000, usize::MAX, 1)]
+    {
+        assert!(a.handle_supervisor_view(request(2, address, pages, rights)).is_err());
+    }
 }

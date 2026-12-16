@@ -796,6 +796,9 @@ impl MemoryManager {
             let attr = Attribute::ALL;
             match arch::address_space::map(address_space, page_table, virtual_address, attr) {
                 Ok(()) => {
+                    if self.physical_allocator.is_some() {
+                        self.page_tables.record_primary(address_space, page_table, depth, virtual_address);
+                    }
                     vm_space
                         .record_page_table(virtual_address, slot)
                         .map_err(|_| CapabilityError::InvalidArgument)?;
@@ -813,6 +816,17 @@ impl MemoryManager {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn supervisor_view(&mut self, space: CapabilityDescriptor,
+        supervisor: CapabilityDescriptor) -> Result<usize, CapabilityError> {
+        self.page_tables.join(space, supervisor, |base| {
+            arch::address_space::get_unset_depth(supervisor, base, PAGE_BITS).map(|depth| depth == 3)
+        }, |table, base| {
+            // NX on the supervisor side even for executable guest pages.
+            arch::address_space::map(supervisor, table, base, Attribute::READ | Attribute::WRITE)
+        })
     }
 
     /// The caller must first destroy the address space, after stopping every

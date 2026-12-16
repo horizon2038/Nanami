@@ -84,15 +84,21 @@ pub(super) fn reuse(runtime: &mut Runtime, pid: Word, identity: Word, file_size:
     {
         return Ok(false);
     }
+    // A loader often maps the R segment back over an R reservation.
+    // The VMA, version, private backing and file offsets already match.
+    // Its absent PTEs can take the same first-touch path as before the
+    // remap. Explicit population and any change in rights still go to Alpha.
+    let unchanged = origin.deferred_snapshot() && !writable
+        && runtime.mapping_protection_needed(pid, base, mapped, prot) == Some(false);
+    if unchanged && flags & (super::LINUX_MAP_POPULATE | super::LINUX_MAP_LOCKED) == 0 {
+        return Ok(true);
+    }
     // Clear before any partial PTE mutation. On failure MAP_FIXED's caller
     // owns whole-range cleanup, just as with a failed new snapshot mapping.
     #[cfg(target_os = "none")]
     let previous_generation = origin.generation;
     runtime.readonly_mapping.set(runtime.vm_group(pid), ReadonlyMapping::EMPTY);
-    let protection = if origin.deferred_snapshot() && !writable
-        && runtime.mapping_protection_needed(pid, base, mapped, prot) == Some(false) {
-        // MAP_FIXED asks for a real segment mapping even when its logical
-        // rights equal the temporary whole-file R reservation's rights.
+    let protection = if unchanged {
         super::private_memory::with_mapping_mutation(runtime, pid, base, mapped, false, ||
             nanami_runtime::request_process_mapping_protect(pid, base, mapped, prot)
                 .map_err(super::map_request_error))

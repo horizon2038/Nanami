@@ -7,6 +7,55 @@ use core::mem::MaybeUninit;
 #[path = "owned_gather.rs"]
 mod owned_gather;
 
+/// Do not turn live guest memory into a Rust slice. Each field is sampled
+/// once while the current lease is borrowed. The checked slow path handles
+/// unaligned input, multiple pages, first touches and unavailable views.
+struct InputWords {
+    address: Word,
+    bytes: Word,
+}
+
+impl InputWords {
+    #[inline]
+    fn get(&self, index: usize) -> Word {
+        assert!(index < self.bytes / core::mem::size_of::<Word>());
+        let p = (self.address as *const Word).wrapping_add(index);
+        if p.is_aligned() {
+            unsafe { p.read_volatile() }
+        } else {
+            // Only owned scratch can have an unaligned base here.
+            unsafe { p.read_unaligned() }
+        }
+    }
+}
+
+#[inline]
+fn with_input_words<T>(
+    runtime: &Runtime, pid: Word, address: Word, bytes: Word,
+    mut extract: impl FnMut(&InputWords) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if address % core::mem::align_of::<Word>() == 0 {
+        if let Some(result) = super::guest_views::inspect_cached(runtime, pid, address, bytes, |local| {
+            if !runtime.memory_access_allowed(pid, address, bytes, 1) { return Err(EFAULT); }
+            extract(&InputWords { address: local, bytes })
+        }) {
+            return result;
+        }
+    }
+    read_target_memory(runtime, pid, address, bytes)?;
+    extract(&InputWords { address: runtime.posix_shm, bytes })
+}
+
+/// Validate the full Linux LP64 msghdr, including the flags word. Only the
+/// six input words are needed by sendmsg/recvmsg and their vector variants.
+pub(super) fn read_message_words(runtime: &Runtime, pid: Word, address: Word)
+    -> Result<[Word; 6], i32>
+{
+    with_input_words(runtime, pid, address, LINUX_MSGHDR_LEN, |input| {
+        Ok(core::array::from_fn(|i| input.get(i)))
+    })
+}
+
 pub(super) fn read_linux_msghdr(
     runtime: &mut Runtime,
     pid: Word,
@@ -15,11 +64,8 @@ pub(super) fn read_linux_msghdr(
     if message == 0 {
         return Err(EFAULT);
     }
-    read_target_memory(runtime, pid, message, LINUX_MSGHDR_LEN)?;
-    let name = read_shm_u64(runtime, 0);
-    let name_len = read_shm_u32(runtime, 8) as Word;
-    let iov = read_shm_u64(runtime, 16);
-    let iov_count = read_shm_u64(runtime, 24);
+    let [name, name_len, iov, iov_count, _, _] = read_message_words(runtime, pid, message)?;
+    let name_len = name_len as u32 as Word;
     if iov_count == 0 || iov_count > LINUX_IOV_MAX || iov == 0 {
         return Err(EINVAL);
     }
@@ -41,17 +87,16 @@ pub(super) fn read_linux_iovecs<const N: usize>(
         return Err(EFAULT);
     }
     let bytes = iov_count.checked_mul(LINUX_IOVEC_LEN).ok_or(EINVAL)?;
-    read_target_memory(runtime, pid, iov, bytes)?;
-    let mut index = 0usize;
-    while index < iov_count as usize {
-        bases[index] = read_shm_u64(runtime, index * LINUX_IOVEC_LEN as usize);
-        lens[index] = read_shm_u64(runtime, index * LINUX_IOVEC_LEN as usize + 8);
-        if bases[index] == 0 && lens[index] != 0 {
-            return Err(EFAULT);
+    with_input_words(runtime, pid, iov, bytes, |input| {
+        for index in 0..iov_count {
+            bases[index] = input.get(2 * index);
+            lens[index] = input.get(2 * index + 1);
+            if bases[index] == 0 && lens[index] != 0 {
+                return Err(EFAULT);
+            }
         }
-        index += 1;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(super) fn read_target_memory(

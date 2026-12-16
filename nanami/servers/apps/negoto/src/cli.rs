@@ -25,12 +25,23 @@ pub fn run(out: &mut Output) -> Result<(), String> {
     }
     let mut bundle = None;
     let mut resolution = None;
+    let mut mode = None;
     let mut positional = Vec::new();
     let mut index = 1;
     while index < args.len() {
         if matches!(args[index].as_str(), "--bundle" | "-b") {
             index += 1;
             bundle = Some(args.get(index).ok_or("--bundle needs a pathname")?.clone());
+        } else if args[index] == "--mode" {
+            if mode.is_some() {
+                return Err("--mode may only be specified once".into());
+            }
+            index += 1;
+            let value = args.get(index).ok_or("--mode requires isolated or utd")?;
+            mode = Some(
+                nanami_client::uapi::alter::ExecutionMode::parse(value.as_bytes())
+                    .ok_or("--mode requires isolated or utd")?,
+            );
         } else if args[index] == "--resolution" {
             if resolution.is_some() {
                 return Err("--resolution may only be specified once".into());
@@ -56,6 +67,9 @@ pub fn run(out: &mut Output) -> Result<(), String> {
     if positional.len() > positional_max {
         return Err(usage().into());
     }
+    if mode.is_some() && !matches!(operation, "create" | "run") {
+        return Err("--mode is only available for create/run".into());
+    }
     if resolution.is_some() && !matches!(operation, "create" | "run") {
         return Err("--resolution is only available for create/run".into());
     }
@@ -75,6 +89,9 @@ pub fn run(out: &mut Output) -> Result<(), String> {
                 let mut create = json!({"operation":"create","id":id,"bundle":bundle,"terminal":out.terminal_id()});
                 if let Some(resolution) = &resolution {
                     create["resolution"] = json!(resolution);
+                }
+                if let Some(mode) = mode {
+                    create["mode"] = json!(mode.name());
                 }
                 client.call(&create)?;
                 if operation == "create" {
@@ -188,5 +205,5 @@ impl Client {
 }
 
 fn usage() -> &'static str {
-    "usage: negoto create|run --bundle /path/to/bundle [--resolution WIDTHxHEIGHT] ID\n       negoto start|state|delete ID\n       negoto kill ID [TERM|KILL|0]\n       negoto features\n"
+    "usage: negoto create|run --bundle /path/to/bundle [--resolution WIDTHxHEIGHT] [--mode isolated|utd] ID\n       negoto start|state|delete ID\n       negoto kill ID [TERM|KILL|0]\n       negoto features\n"
 }

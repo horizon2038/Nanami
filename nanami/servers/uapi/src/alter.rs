@@ -30,8 +30,51 @@ pub const ALTER_CONTEXT_READONLY: Word = 1;
 pub const ALTER_CONTEXT_GRAPHICS: Word = 1 << 1;
 /// An additional packed FramebufferSize follows argc/envc in the launch block.
 pub const ALTER_CONTEXT_FB_SIZE: Word = 1 << 2;
+/// Per-launch Linux execution policy. Zero is the legacy, isolated path.
+/// Both wire formats reserve bit 4. There is no guest argv or env override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExecutionMode {
+    #[default]
+    Isolated,
+    UnderTheDesk,
+}
+
+impl ExecutionMode {
+    const UTD: Word = 1 << 4;
+
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"isolated" => Some(Self::Isolated),
+            b"utd" => Some(Self::UnderTheDesk),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::UnderTheDesk => "utd",
+        }
+    }
+
+    pub const fn flags(self) -> Word {
+        match self {
+            Self::Isolated => 0,
+            Self::UnderTheDesk => Self::UTD,
+        }
+    }
+
+    pub const fn from_flags(flags: Word) -> Self {
+        if flags & Self::UTD != 0 {
+            Self::UnderTheDesk
+        } else {
+            Self::Isolated
+        }
+    }
+}
+
 const ALTER_CONTEXT_FLAGS: Word =
-    ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE;
+    ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE | ExecutionMode::UTD;
 pub const ALTER_CONTEXT_ABI: Word = 1;
 pub const ALTER_CONTEXT_HEADER_BYTES: usize = 48;
 
@@ -162,9 +205,21 @@ mod tests {
         let decoded = ExecutionRequest::decode(&bytes[..len]).unwrap();
         assert_eq!(decoded.flags, request.flags);
         assert_eq!(decoded.launch, request.launch);
+        assert_eq!(
+            ExecutionMode::from_flags(decoded.flags),
+            ExecutionMode::Isolated
+        );
         let packed = u64::from_le_bytes(decoded.launch[16..24].try_into().unwrap()) as usize;
         assert_eq!(FramebufferSize::from_packed(packed), Some(size));
         assert_eq!(&decoded.launch[24..], b"/init\0");
+        request.flags |= ExecutionMode::UnderTheDesk.flags();
+        let size = request.encode(&mut bytes).unwrap();
+        let decoded = ExecutionRequest::decode(&bytes[..size]).unwrap();
+        assert_eq!(
+            ExecutionMode::from_flags(decoded.flags),
+            ExecutionMode::UnderTheDesk
+        );
+        assert_eq!(decoded.launch, request.launch);
         request.flags = ALTER_CONTEXT_FB_SIZE;
         assert!(request.encode(&mut bytes).is_none());
         bytes[8] = ALTER_CONTEXT_FB_SIZE as u8;

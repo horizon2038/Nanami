@@ -35,6 +35,8 @@ mod mapping_table;
 mod mappings;
 #[path = "state/page_window.rs"]
 pub mod page_window;
+#[path = "state/utd.rs"]
+mod utd;
 pub use mapping_table::MappingTable;
 #[path = "state/readonly_mapping.rs"]
 mod readonly_mapping;
@@ -317,6 +319,7 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub nofile: [Word; 2],
+    pub mode: nanami_uapi::alter::ExecutionMode,
     pub parent_pid: Word,
     // Guest process-tree policy belongs to Alter, never the native Kernel.
     // Subreaper state is per thread group and is not inherited by fork.
@@ -412,6 +415,7 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
+        mode: nanami_uapi::alter::ExecutionMode::Isolated,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -547,6 +551,7 @@ pub struct Runtime {
     pub(crate) syscall_scope: super::scope_controller::Controller,
     #[cfg(feature = "wait-shape")]
     pub(crate) wait_shape: super::wait_shape::Trace,
+    pub utd: utd::SupervisorView,
     pub read_window: page_window::ReadWindow,
     pub write_window: page_window::WriteWindow,
     /// Accepted fault whose reply has not yet been sent. Not a runnable task.
@@ -656,6 +661,7 @@ impl Runtime {
             #[cfg(target_os = "none")]
             queued_file_io: crate::personality::linux::queued_io::Controller::new(),
             deferred_mmap: crate::personality::linux::deferred_mmap::Controller::new(),
+            utd: utd::SupervisorView::new(),
             read_window: page_window::ReadWindow::new(),
             random: super::random::Generator::new(),
             #[cfg(feature = "syscall-scope")]

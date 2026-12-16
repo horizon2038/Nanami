@@ -1,4 +1,5 @@
 use nanami_runtime::ipc::ServiceRequest;
+use nanami_client::uapi::alter::ExecutionMode;
 use nanami_runtime::Word;
 
 #[path = "launch/stack.rs"]
@@ -28,6 +29,7 @@ pub struct LaunchInfo {
     pub image_name: [u8; ALTER_IMAGE_NAME_MAX],
     pub image_name_len: usize,
     context: Option<PreparedContext>,
+    mode: ExecutionMode,
     framebuffer_size: FramebufferSize,
     argc: usize,
     envc: usize,
@@ -42,6 +44,7 @@ impl LaunchInfo {
         image_name: [0; ALTER_IMAGE_NAME_MAX],
         image_name_len: 0,
         context: None,
+        mode: ExecutionMode::Isolated,
         framebuffer_size: FramebufferSize::DEFAULT,
         argc: 0,
         envc: 0,
@@ -81,7 +84,7 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
             + input.root.len()
             + input.cwd.len()
             + input.executable.len();
-        let launch_flags = if input.flags & ALTER_CONTEXT_FB_SIZE != 0 {
+        let launch_flags = ExecutionMode::from_flags(input.flags).flags() | if input.flags & ALTER_CONTEXT_FB_SIZE != 0 {
             ALTER_LAUNCH_FLAG_GRAPHICS | ALTER_LAUNCH_FLAG_FB_SIZE
         } else {
             0
@@ -181,7 +184,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = configure_guest(pid, personality, info.mode) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -224,6 +227,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
                 return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
             }
             if let Some(process) = runtime.managed_process_mut(pid) {
+                process.mode = info.mode;
                 process.argument_vector = stack_pointer + 8;
                 process.argument_count = info.argc;
             }
@@ -314,7 +318,7 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = configure_guest(pid, personality, info.mode) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -372,6 +376,7 @@ fn spawn_rootfs_linux_image(
                 return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
             }
             if let Some(process) = runtime.managed_process_mut(pid) {
+                process.mode = info.mode;
                 process.argument_vector = stack_pointer + 8;
                 process.argument_count = info.argc;
             }
@@ -465,10 +470,14 @@ fn discard_spawned_process(pid: Word) {
     let _ = nanami_runtime::request_process_reap(pid);
 }
 
-fn seal_linux_capabilities(pid: Word, personality: OsPersonality) -> Result<(), Word> {
+fn configure_guest(pid: Word, personality: OsPersonality, mode: ExecutionMode) -> Result<(), Word> {
     if personality == OsPersonality::Linux {
         nanami_runtime::request_process_seal_capabilities(pid)
             .map_err(map_request_error_to_status)?;
+        if mode == ExecutionMode::UnderTheDesk {
+            nanami_runtime::request_process_supervisor_view(pid, 0, 0, 0)
+                .map_err(map_request_error_to_status)?;
+        }
     }
     Ok(())
 }
@@ -524,6 +533,11 @@ fn parse_launch_arguments(
 ) -> Option<LaunchInfo> {
     // Legacy callers keep the 16-byte argc/envc header. The optional third
     // word carries width/height, not guest argv or environment variables.
+    if ExecutionMode::from_flags(flags) == ExecutionMode::UnderTheDesk
+        && (!cfg!(target_arch = "x86_64") || personality_from_flags(flags) != OsPersonality::Linux)
+    {
+        return None;
+    }
     let has_size = flags & ALTER_LAUNCH_FLAG_FB_SIZE != 0;
     let header_bytes = if has_size { 24 } else { 16 };
     if len < header_bytes
@@ -539,6 +553,7 @@ fn parse_launch_arguments(
     }
 
     let mut info = LaunchInfo::EMPTY;
+    info.mode = ExecutionMode::from_flags(flags);
     if has_size {
         info.framebuffer_size =
             FramebufferSize::from_packed(read_client_word(runtime, offset + 16)?)?;

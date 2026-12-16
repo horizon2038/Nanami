@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use nanami_uapi::alter::ExecutionMode;
 
 #[path = "../../nanami/servers/uapi/src/alter/framebuffer_size.rs"]
 pub mod framebuffer_size;
@@ -164,4 +165,25 @@ fn screeninfo_reports_session_geometry_without_touching_canaries() {
             assert_eq!(word(var, offset), value);
         }
     }
+}
+
+#[test]
+fn mode_is_linux_only_explicit_and_stops_at_guest_argv() {
+    let launch = parse(&[b"alter", b"dash", b"--mode", b"utd"]).unwrap();
+    assert_eq!(launch.mode, ExecutionMode::Isolated);
+    assert_eq!(launch.argc, 3);
+    let launch = parse(&[b"alter", b"--mode", b"utd", b"-g", b"linux", b"dash"]).unwrap();
+    assert_eq!(launch.first_arg, 5);
+    assert_eq!(launch.mode, ExecutionMode::UnderTheDesk);
+    assert!(launch.graphics);
+    assert_eq!(
+        parse(&[b"alter", b"--mode", b"isolated", b"dash"])
+            .unwrap()
+            .mode,
+        ExecutionMode::Isolated
+    );
+    assert!(parse(&[b"alter", b"--mode", b"utd", b"freebsd", b"sh"]).is_err());
+    assert!(parse(&[b"alter", b"--mode", b"other", b"dash"]).is_err());
+    assert!(parse(&[b"alter", b"--mode", b"utd", b"--mode", b"isolated", b"dash"]).is_err());
+    assert!(parse(&[b"alter", b"--mode"]).is_err());
 }

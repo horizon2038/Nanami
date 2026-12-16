@@ -41,6 +41,8 @@ fn request_process_write_views(pid: Word, entries: &[OsPageViewEntry]) -> Result
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/page_window.rs"]
 pub mod page_window;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/utd.rs"]
+mod utd;
 mod state {
     pub use super::{page_window, OsPersonality};
 }
@@ -53,6 +55,7 @@ impl Mappings {
 }
 struct Process {
     personality: OsPersonality,
+    mode: nanami_uapi::alter::ExecutionMode,
     exited: bool,
     vm_group: Word,
     mappings: Mappings,
@@ -65,6 +68,7 @@ struct Runtime {
     posix_direct_shm_size: Word,
     network_shm: Word,
     network_shm_size: Word,
+    utd: utd::SupervisorView,
     read_window: page_window::ReadWindow,
     write_window: page_window::WriteWindow,
     process: Process,
@@ -463,10 +467,12 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
         posix_direct_shm_size: 0,
         network_shm: 0,
         network_shm_size: 0,
+        utd: utd::SupervisorView::new(),
         read_window: page_window::ReadWindow::new(),
         write_window: page_window::WriteWindow::new(),
         process: Process {
             personality,
+            mode: nanami_uapi::alter::ExecutionMode::Isolated,
             exited: false,
             vm_group: 7,
             mappings: Mappings { generation: Cell::new(1) },
@@ -899,4 +905,77 @@ fn full_io_quantum_copyouts_use_seventeen_native_aliases_and_cached_only_reuse()
     production::invalidate(&runtime, 7);
     VIEWS.with(|views| assert!(views.borrow().is_empty()));
     INSTALL_VIEWS.with(|mode| mode.set(false));
+}
+
+thread_local! {
+    static SHARED_BASE: Cell<Word> = const { Cell::new(0) };
+    static CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+fn request_process_supervisor_view(pid: Word, page: Word, count: Word, rights: Word)
+    -> Result<Word, RequestError>
+{
+    assert_eq!(pid, 7);
+    CHECKS.with(|calls| calls.set(calls.get() + 1));
+    assert!(nanami_uapi::os::valid_supervisor_range(page, count, rights));
+    let base = SHARED_BASE.with(Cell::get);
+    if page < 4096 || page + count * 4096 > 3 * 4096 || base == 0 {
+        return Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED));
+    }
+    Ok(base)
+}
+
+#[test]
+fn utd_uses_shared_pages_without_leases_and_forgets_proofs_on_vm_change() {
+    let mut r = runtime(&[], OsPersonality::Linux);
+    r.process.mode = nanami_uapi::alter::ExecutionMode::UnderTheDesk;
+    let mut memory = vec![42u8; 8192];
+    let addr = 8192 - 2;
+    SHARED_BASE.with(|base| base.set(memory.as_mut_ptr() as Word - 4096));
+    CHECKS.with(|calls| calls.set(0));
+    let mut out = [core::mem::MaybeUninit::uninit(); 4];
+    assert!(production::copy_into_owned(&r, 7, addr, &mut out));
+    assert_eq!(out.map(|b| unsafe { b.assume_init() }), [42; 4]);
+    assert!(!production::copy_from_owned_cached(&r, 7, addr, &[1; 4]));
+    assert_eq!(CHECKS.with(Cell::get), 1);
+    assert!(production::copy_from_owned(&r, 7, addr, &[2; 4]));
+    assert!(production::copy_from_owned_cached(&r, 7, addr, &[3; 4]));
+    assert_eq!(&memory[4094..4098], &[3; 4]);
+    assert_eq!(CHECKS.with(Cell::get), 2);
+    // Denying a later store must leave the entire vector untouched.
+    assert!(!production::copy_from_owned_many(&r, 7, &[(addr, &[55]), (12288, &[66])]));
+    assert_eq!(memory[4094], 3);
+    assert!(production::has_cached_owner(&r, 7));
+    production::invalidate_range(&r, 7, 8192, 4096);
+    SHARED_BASE.with(|base| base.set(0));
+    assert!(!production::has_cached_owner(&r, 7));
+    assert!(!production::copy_from_owned_cached(&r, 7, addr, &[1; 4]));
+    assert!(!production::copy_into_owned(&r, 7, addr, &mut out));
+    assert!(!production::copy_into_owned(&r, 7, Word::MAX - 1, &mut out));
+    assert!(!production::copy_from_owned(&r, 7, 1 << 39, &[1]));
+    assert_eq!(CHECKS.with(Cell::get), 4);
+    assert_eq!(REQUESTS.with(Cell::get), 0);
+    assert_eq!(BATCH_REQUESTS.with(Cell::get), 0);
+}
+
+#[test]
+fn utd_rebases_only_complete_disjoint_ranges_and_never_revives_a_revoked_owner() {
+    let view = utd::SupervisorView::new();
+    SHARED_BASE.with(|base| base.set(0x10000));
+    let cached = |owner, generation| view.resolve::<true, true>(owner, generation, 7, 8190, 4);
+    assert!(view.resolve::<true, false>(7, 1, 7, 8190, 4).is_some());
+    view.preserve_disjoint(7, 1, 2, 12288, 4096);
+    assert_eq!(cached(7, 1), None);
+    assert_eq!(cached(7, 2), Some(0x10000 + 8190));
+    assert_eq!(cached(39, 2), None);
+    view.preserve_disjoint(7, 2, 3, 8192, 4096);
+    assert_eq!(cached(7, 3), None);
+    assert!(view.resolve::<true, false>(7, 4, 7, 8190, 4).is_some());
+    view.invalidate(7);
+    view.preserve_disjoint(7, 4, 5, 16384, 4096);
+    assert_eq!(cached(7, 5), None);
+    // A different VM recycled the same bucket. No proof crosses the change.
+    assert!(view.resolve::<false, false>(39, 6, 7, 8190, 4).is_some());
+    assert_eq!(cached(39, 6), None);
+    assert_eq!(cached(7, 4), None);
+    SHARED_BASE.with(|base| base.set(0));
 }

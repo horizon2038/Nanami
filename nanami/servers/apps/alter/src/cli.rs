@@ -1,8 +1,10 @@
 use crate::framebuffer_size::FramebufferSize;
+use crate::ExecutionMode;
 
 pub const ALTER_LAUNCH_MAX_ARGS: usize = 8;
 
 pub struct Launch {
+    pub mode: ExecutionMode,
     pub trace: bool,
     pub diagnostics: bool,
     pub graphics: bool,
@@ -36,6 +38,7 @@ impl AlterOs {
 
 pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Result<Launch, ()> {
     let mut index = 1usize;
+    let mut mode = None;
     let mut trace = false;
     let mut diagnostics = false;
     let mut graphics = false;
@@ -46,6 +49,13 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
             b"-t" | b"--strace" => trace = true,
             b"-d" | b"--diagnostics" => diagnostics = true,
             b"-g" | b"--graphics" => graphics = true,
+            b"--mode" => {
+                if mode.is_some() {
+                    return Err(());
+                }
+                index += 1;
+                mode = Some(ExecutionMode::parse(arg(index).ok_or(())?).ok_or(())?);
+            }
             b"--fb-size" => {
                 if framebuffer_size.is_some() {
                     return Err(());
@@ -81,10 +91,12 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
     if index >= argc
         || argc - index > ALTER_LAUNCH_MAX_ARGS
         || (framebuffer_size.is_some() && !graphics)
+        || (mode.is_some() && !matches!(os, AlterOs::Linux))
     {
         return Err(());
     }
     Ok(Launch {
+        mode: mode.unwrap_or_default(),
         trace,
         diagnostics,
         graphics,

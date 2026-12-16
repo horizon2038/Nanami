@@ -219,6 +219,13 @@ impl Server {
         let files = self.files.as_ref().unwrap();
         let config =
             Config::parse(&files.read(&format!("{bundle}/config.json"))?).map_err(|e| e.0)?;
+        let mode = match command.get("mode") {
+            None => ExecutionMode::default(),
+            Some(value) => value
+                .as_str()
+                .and_then(|name| ExecutionMode::parse(name.as_bytes()))
+                .ok_or("invalid Linux execution mode")?,
+        };
         let override_resolution = command
             .get("resolution")
             .map(|value| value.as_str().ok_or("resolution must be a string"))
@@ -254,11 +261,14 @@ impl Server {
         if self.backend.is_none() {
             self.backend = Some(Backend::connect()?);
         }
-        let pid = self
-            .backend
-            .as_ref()
-            .unwrap()
-            .prepare(&config, &root, &executable, terminal, resolution)?;
+        let pid = self.backend.as_ref().unwrap().prepare(
+            &config,
+            &root,
+            &executable,
+            terminal,
+            resolution,
+            mode,
+        )?;
         container.created(pid).map_err(|e| e.0)?;
         self.containers.push(Managed {
             container,

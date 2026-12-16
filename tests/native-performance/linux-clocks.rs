@@ -852,3 +852,7 @@ fn clock_getres_reports_backend_tick_and_accepts_null_destination() {
     assert_eq!(sys_clock_getres(&mut runtime, 1, 0, pointer), Ok(0));
     assert_eq!(scratch, [0, 1]);
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

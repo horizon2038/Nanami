@@ -1376,3 +1376,21 @@ fn cached_header_and_vector_sample_fresh_words_without_staging() {
     assert_eq!(scratch, [0xa5; 256]);
     guest_views::SAMPLE.set(None);
 }
+
+#[test]
+fn fixed_records_bypass_service_scratch_and_check_the_complete_guest_range() {
+    let mut scratch = [0xa5; 128];
+    let mut r = runtime(&mut scratch);
+    let mut data = [1usize, 2, 3, 4];
+    let target = data.as_mut_ptr() as Word;
+    assert_eq!(read_guest_words::<4>(&mut r, 1, target), Ok(data));
+    assert_eq!(read_guest_bytes::<8>(&mut r, 1, target), Ok(data[0].to_ne_bytes()));
+    assert_eq!(read_guest_u32(&mut r, 1, target), Ok(1));
+    write_guest_words(&mut r, 1, target, [0, 1, 2, Word::MAX]).unwrap();
+    assert_eq!(data, [0, 1, 2, Word::MAX]);
+    r.denied = Some(target + 31);
+    assert_eq!(read_guest_words::<4>(&mut r, 1, target), Err(EFAULT));
+    assert_eq!(write_guest_words(&mut r, 1, target, [9; 4]), Err(EFAULT));
+    assert_eq!(data, [0, 1, 2, Word::MAX]);
+    assert_eq!(scratch, [0xa5; 128]);
+}

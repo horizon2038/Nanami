@@ -3205,3 +3205,7 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
         }
     }
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

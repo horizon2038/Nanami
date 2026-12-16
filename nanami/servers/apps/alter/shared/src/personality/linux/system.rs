@@ -1,6 +1,6 @@
 use super::{
     map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
-    write_register_value, write_target_memory, write_u64, IdentityField, LinuxSyscallContext,
+    write_register_value, IdentityField, LinuxSyscallContext,
     Runtime, Word, ARCH_GET_FS, ARCH_SET_FS, EFAULT, EINVAL, EIO, ESRCH, REG_FS_BASE,
     SYS_PRLIMIT64, UNAME_MACHINE,
 };
@@ -9,16 +9,25 @@ pub(super) fn sys_uname(runtime: &mut Runtime, pid: Word, user_buffer: Word) -> 
     if user_buffer == 0 {
         return Err(EFAULT);
     }
-    unsafe {
-        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, 390);
-    }
-    write_uts_field(runtime.posix_shm, 0, b"Nanami Alter/Linux");
-    write_uts_field(runtime.posix_shm, 65, b"nanami");
-    write_uts_field(runtime.posix_shm, 130, b"0.1.0");
-    write_uts_field(runtime.posix_shm, 195, b"#1 Nanami/A9N");
-    write_uts_field(runtime.posix_shm, 260, UNAME_MACHINE);
-    write_uts_field(runtime.posix_shm, 325, b"(none)");
-    write_target_memory(runtime, pid, user_buffer, 390)?;
+    // Constant fields are shared across calls. Leave one byte for the
+    // terminating NUL even when the architecture name fills the field.
+    static UTS: [u8; 65 * 6] = {
+        let fields: [&[u8]; 6] = [
+            b"Nanami Alter/Linux", b"nanami", b"0.1.0", b"#1 Nanami/A9N", UNAME_MACHINE, b"(none)",
+        ];
+        let mut output = [0; 65 * 6];
+        let mut field = 0;
+        while field < fields.len() {
+            let mut byte = 0;
+            while byte < fields[field].len() && byte < 64 {
+                output[field * 65 + byte] = fields[field][byte];
+                byte += 1;
+            }
+            field += 1;
+        }
+        output
+    };
+    super::copyout_owned(runtime, pid, user_buffer, &UTS)?;
     Ok(0)
 }
 
@@ -92,8 +101,7 @@ pub(super) fn sys_getrlimit(
         _ => [Word::MAX; 2],
     };
     if update != 0 {
-        super::read_target_memory(runtime, pid, update, 16)?;
-        let new = [super::read_shm_u64(runtime, 0), super::read_shm_u64(runtime, 8)];
+        let new = super::read_guest_words::<2>(runtime, pid, update)?;
         if new[0] > new[1] { return Err(EINVAL); }
         if resource == RLIMIT_NOFILE {
             // No guest authority to raise a hard limit. Linux associates
@@ -111,11 +119,7 @@ pub(super) fn sys_getrlimit(
     if out == 0 {
         return Ok(0);
     }
-    unsafe {
-        write_u64(runtime.posix_shm, old[0]);
-        write_u64(runtime.posix_shm + 8, old[1]);
-    }
-    write_target_memory(runtime, pid, out, 16)?;
+    super::write_guest_words(runtime, pid, out, old)?;
     Ok(0)
 }
 
@@ -229,14 +233,4 @@ pub(super) fn sys_kill(
         return Ok(0);
     }
     map_unit(posix::posix_kill(runtime.posix_port, target_pid, signal), 0)
-}
-
-pub(super) fn write_uts_field(base: Word, offset: Word, value: &[u8]) {
-    let mut i = 0usize;
-    while i < value.len() && i < 64 {
-        unsafe {
-            ::core::ptr::write((base + offset + i as Word) as *mut u8, value[i]);
-        }
-        i += 1;
-    }
 }

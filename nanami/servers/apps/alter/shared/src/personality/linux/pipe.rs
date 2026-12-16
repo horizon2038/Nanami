@@ -1,5 +1,5 @@
 use super::{
-    bounded_len, read_target_memory, write_target_memory, write_u32, LinuxFile, LinuxFileKind,
+    bounded_len, read_target_memory, write_target_memory, LinuxFile, LinuxFileKind,
     Runtime, Word, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, LINUX_FD_CLOEXEC, LINUX_O_CLOEXEC,
     LINUX_PIPE_BUF, LINUX_PIPE_BYTES,
 };
@@ -132,11 +132,8 @@ pub(super) fn sys_pipe(
                 return Err(EMFILE);
             }
         };
-    unsafe {
-        write_u32(runtime.posix_shm, read_fd as u32);
-        write_u32(runtime.posix_shm + 4, write_fd as u32);
-    }
-    if let Err(error) = write_target_memory(runtime, pid, pipefd_ptr, 8) {
+    let pair = [read_fd as u32, write_fd as u32].map(u32::to_ne_bytes);
+    if let Err(error) = super::guest_memory::copyout_owned(runtime, pid, pipefd_ptr, pair.as_flattened()) {
         runtime.clear_linux_file(pid, read_fd);
         runtime.clear_linux_file(pid, write_fd);
         release_pipe_id(runtime, pipe_id);

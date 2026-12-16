@@ -118,11 +118,8 @@ fn pair(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> 
     let b = runtime.allocate_linux_file(pid, file(right, args[1]), 0);
     let result = match (a, b) {
         (Some(a), Some(b)) => {
-            unsafe {
-                write_u32(runtime.posix_shm, a as u32);
-                write_u32(runtime.posix_shm + 4, b as u32);
-            }
-            write_target_memory(runtime, pid, args[3], 8)
+            let pair = [a as u32, b as u32].map(u32::to_ne_bytes);
+            guest_memory::copyout_owned(runtime, pid, args[3], pair.as_flattened())
                 .map(|_| 0)
                 .map_err(|_| EFAULT)
         }
@@ -355,8 +352,7 @@ pub(super) fn write_address(
     if pointer == 0 {
         return Ok(());
     }
-    read_target_memory(runtime, pid, length, 4).map_err(|_| EFAULT)?;
-    let capacity = read_shm_u32(runtime, 0) as usize;
+    let capacity = read_guest_u32(runtime, pid, length).map_err(|_| EFAULT)? as usize;
     unsafe {
         core::ptr::copy_nonoverlapping(
             address.bytes.as_ptr(),
@@ -526,8 +522,7 @@ fn option(
         if args[4] < 4 {
             return Err(EINVAL);
         }
-        read_target_memory(runtime, pid, args[3], 4).map_err(|_| EFAULT)?;
-        let value = read_shm_u32(runtime, 0) as usize;
+        let value = read_guest_u32(runtime, pid, args[3]).map_err(|_| EFAULT)? as usize;
         let socket = runtime.unix_sockets.get_mut(id).ok_or(EBADF)?;
         let size = value
             .saturating_mul(2)
@@ -550,8 +545,7 @@ fn option(
         runtime.readiness_changes |= READY_UNIX;
         return Ok(0);
     }
-    read_target_memory(runtime, pid, args[4], 4).map_err(|_| EFAULT)?;
-    let capacity = read_shm_u32(runtime, 0) as usize;
+    let capacity = read_guest_u32(runtime, pid, args[4]).map_err(|_| EFAULT)? as usize;
     let socket = socket(runtime, id)?;
     let mut output = [0u8; 12];
     let size = if args[2] == SO_PEERCRED {

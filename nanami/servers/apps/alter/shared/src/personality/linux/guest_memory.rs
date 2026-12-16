@@ -4,6 +4,10 @@ use super::{
 };
 use core::mem::MaybeUninit;
 
+#[path = "guest_records.rs"]
+mod records;
+pub(super) use records::{read_guest_bytes, read_guest_u32, read_guest_words, write_guest_words};
+
 #[path = "owned_gather.rs"]
 mod owned_gather;
 
@@ -531,10 +535,7 @@ pub(super) fn write_u32_to_target(
     user_ptr: Word,
     value: u32,
 ) -> Result<(), i32> {
-    unsafe {
-        write_u32(runtime.posix_shm, value);
-    }
-    write_target_memory(runtime, pid, user_ptr, 4)
+    copyout_owned(runtime, pid, user_ptr, &value.to_ne_bytes())
 }
 
 pub(super) fn write_guest_u32(
@@ -546,10 +547,7 @@ pub(super) fn write_guest_u32(
     if user_ptr == 0 {
         return Err(EFAULT);
     }
-    unsafe {
-        write_u32(runtime.posix_shm, value);
-    }
-    write_target_memory(runtime, pid, user_ptr, 4)
+    copyout_owned(runtime, pid, user_ptr, &value.to_ne_bytes())
 }
 
 pub(super) fn write_guest_u64(
@@ -561,10 +559,7 @@ pub(super) fn write_guest_u64(
     if user_ptr == 0 {
         return Err(EFAULT);
     }
-    unsafe {
-        write_u64(runtime.posix_shm, value);
-    }
-    write_target_memory(runtime, pid, user_ptr, 8)
+    copyout_owned(runtime, pid, user_ptr, &value.to_ne_bytes())
 }
 
 /// Coalesce adjacent outputs without changing ordered stores on a bad pointer.

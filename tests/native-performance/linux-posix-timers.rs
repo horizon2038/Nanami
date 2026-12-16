@@ -644,3 +644,7 @@ fn interval_timer_expiration_skips_missed_periods_and_queues_one_group_signal() 
     interval_timers::expire(&mut runtime);
     assert!(!runtime.managed[0].signals.has_pending());
 }
+
+#[path = "guest-record-transport.rs"]
+mod guest_records;
+use guest_records::*;

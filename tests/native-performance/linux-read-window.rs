@@ -823,6 +823,46 @@ fn bulk_wrapped_range_protects_its_early_hit_from_the_later_victim_selection() {
 }
 
 #[test]
+fn replacing_a_full_set_of_views_batches_evictions_before_granting() {
+    for fault in 0..=3 {
+        let window = WriteWindow::new();
+        let mut machine = Machine { batch: true, ..Machine::default() };
+        // Four ways per set. The next four consecutive pages evict four
+        // separate slots; none of the requested bytes may be written early.
+        for way in 0..=4 {
+            let start = (1 + way * 16) * PAGE;
+            for page in 0..4 { machine.page(7, start + page * PAGE, 0x55); }
+            if way < 4 {
+                assert!(window.copy_from(7, 1, 7, start, &[0x55; 4 * PAGE], &mut machine));
+            }
+        }
+        let start = 65 * PAGE;
+        let data = [0x77; 4 * PAGE];
+        machine.release_fail_at = (fault == 1).then_some(2);
+        machine.lost_release_reply = fault == 2;
+        machine.bad_release_reply = fault == 3;
+        assert_eq!(window.copy_from(7, 1, 7, start, &data, &mut machine), fault == 0);
+        assert_eq!((machine.release_batches, machine.releases), (1, 4));
+        if fault != 0 {
+            assert_eq!(machine.grants, 16);
+            for page in 1..=4 {
+                assert!(!window.copy_from_cached(7, 1, 7, page * PAGE, &[0x22], &mut machine));
+            }
+            assert!(machine.pages.values().all(|p| p.borrow().iter().all(|&b| b == 0x55)));
+            machine.lost_release_reply = false;
+            machine.bad_release_reply = false;
+            assert!(window.copy_from(7, 1, 7, start, &data, &mut machine));
+        }
+        assert_eq!(machine.grants, 20);
+        for page in 0..4 {
+            assert!(machine.pages[&(7, start + page * PAGE)].borrow().iter().all(|&b| b == 0x77));
+        }
+        window.clear_owner(7, &mut machine);
+        assert!(machine.maps.is_empty());
+    }
+}
+
+#[test]
 fn bulk_planning_failure_never_issues_a_grant_for_its_unpublished_slots() {
     let window = WriteWindow::new();
     let mut machine = Machine { batch: true, ..Machine::default() };

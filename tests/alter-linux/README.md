@@ -2035,6 +2035,13 @@ write isolation. Require exit status zero and `DESKTOP-IPC-PASS` before using
 any timings. Measure application latency separately with the real desktop
 workloads.
 
+Build `unix-recvmsg-bulk.c` with the same compiler flags. Each of its five
+samples times 12 unaligned 32 KiB receives with `MSG_PEEK | MSG_DONTWAIT`.
+The destinations span more pages than the writable view cache. Outside the
+timed section the probe compares every byte, checks the guards, consumes the
+message once, then checks for `EAGAIN`. Require status 0 and
+`UNIX-RECVMSG-BULK-PASS` before comparing `UNIX-BULK-NS` values.
+
 ## Process creation and ELF snapshot cache
 
 The file-mapping fixture also keeps a readonly mapping with a partial EOF page

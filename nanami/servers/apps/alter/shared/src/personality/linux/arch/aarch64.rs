@@ -178,6 +178,7 @@ pub const SYS_MADVISE: Word = 233;
 pub const SYS_ACCEPT4: Word = 242;
 pub const SYS_WAIT4: Word = 260;
 pub const SYS_PRLIMIT64: Word = 261;
+pub const SYS_SECCOMP: Word = 277;
 pub const SYS_GETRANDOM: Word = 278;
 pub const SYS_GETXATTR: Word = 8;
 pub const SYS_LGETXATTR: Word = 9;

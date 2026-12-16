@@ -769,3 +769,7 @@ path = "ext2-async-read.rs"
 [[test]]
 name = "linux-queued-io"
 path = "linux-queued-io.rs"
+
+[[test]]
+name = "linux-syscall-filters"
+path = "linux-syscall-filters.rs"

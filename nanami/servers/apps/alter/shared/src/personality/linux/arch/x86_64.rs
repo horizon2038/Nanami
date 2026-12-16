@@ -207,6 +207,7 @@ pub const SYS_ACCEPT4: Word = 288;
 pub const SYS_DUP3: Word = 292;
 pub const SYS_PIPE2: Word = 293;
 pub const SYS_PRLIMIT64: Word = 302;
+pub const SYS_SECCOMP: Word = 317;
 pub const SYS_GETRANDOM: Word = 318;
 pub const SYS_MEMFD_CREATE: Word = 319;
 pub const SYS_GETXATTR: Word = 191;

@@ -478,7 +478,9 @@ impl<'a> CoverageCursor<'a> {
 }
 
 fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> bool {
-    let mut selected = None;
+    let Some(mut selected) = MappingMask::new(process.mappings.len(), 0) else {
+        return false;
+    };
     let mut count = 0;
     let mut cursor = CoverageCursor::new(&process.mappings, base, end);
     loop {
@@ -490,15 +492,7 @@ fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> 
                 if mapping.base != start || mapping.base + mapping.size > end {
                     return false;
                 }
-                // Only the disjoint index proves that no second entry covers
-                // a selected address. Legacy overlaps need exact slot IDs.
-                if count == 0 && !matches!(cursor.state, CoverageState::Indexed(_)) {
-                    selected = MappingMask::new(process.mappings.len(), 0);
-                    if selected.is_none() { return false; }
-                }
-                if let Some(mask) = &mut selected {
-                    *mask.word_mut(index / Word::BITS as usize) |= 1usize << (index % Word::BITS as usize);
-                }
+                *selected.word_mut(index / Word::BITS as usize) |= 1usize << (index % Word::BITS as usize);
                 count += 1;
             }
             Ok(None) => break,
@@ -506,10 +500,6 @@ fn remove_whole_entries(process: &mut ManagedProcess, base: Word, end: Word) -> 
         }
     }
     if count < 3 { return false; }
-    let Some(selected) = selected else {
-        process.mappings.retain(|mapping| !(base..end).contains(&mapping.base));
-        return true;
-    };
     // The coverage cursor selected only whole entries, in the same first-
     // covering order as removal. No appended boundary fragment can alter a
     // later selection. Stable retain also leaves unselected overlaps in place.

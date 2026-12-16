@@ -632,45 +632,6 @@ fn failed_protection_and_write_upgrades_never_reactivate_retained_aliases() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn unmap_keeps_only_disjoint_views_after_the_last_release_succeeds() {
-    let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
-    INSTALL_READ_VIEWS.with(|mode| mode.set(true));
-    INSTALL_VIEWS.with(|mode| mode.set(true));
-    let mut output = [core::mem::MaybeUninit::uninit(); 8];
-    assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
-    for page in [8192, 12288, 16384] {
-        assert_eq!(production::copy_from_owned(&r, 7, page, &[7; 8]), WRITE_VIEWS);
-    }
-    let grants = REQUESTS.with(Cell::get);
-    let result = production::unmap(&mut r, 7, 8192, 4097, |r, pid, base, bytes| {
-        assert_eq!((pid, base, bytes), (7, 8192, 4097));
-        r.process.mappings.invalidate_views();
-        assert!(!production::copy_from_owned_cached(r, 7, 16384, &[9; 8]));
-        r.process.mappings.invalidate_views();
-        Ok(0)
-    });
-    assert_eq!(result, Ok(0));
-    assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
-    for page in [8192, 12288] {
-        assert!(!production::copy_from_owned_cached(&r, 7, page, &[9; 8]));
-    }
-    assert_eq!(production::copy_from_owned_cached(&r, 7, 16384, &[9; 8]), WRITE_VIEWS);
-    assert_eq!(REQUESTS.with(Cell::get), grants);
-    let result = production::unmap(&mut r, 7, 32768, 8192, |r, _, _, _| {
-        r.process.mappings.invalidate_views();
-        Err(ENOMEM)
-    });
-    assert_eq!(result, Err(ENOMEM));
-    assert!(!production::copy_from_owned_cached(&r, 7, 16384, &[19; 8]));
-    assert_eq!(production::copy_into_owned(&r, 7, 4096, &mut output), READ_VIEWS);
-    assert_eq!(REQUESTS.with(Cell::get), grants + usize::from(READ_VIEWS));
-    production::invalidate(&r, 7);
-    INSTALL_READ_VIEWS.with(|mode| mode.set(false));
-    INSTALL_VIEWS.with(|mode| mode.set(false));
-}
-
-#[test]
-#[cfg(target_os = "linux")]
 fn completed_private_mmap_preserves_disjoint_native_views_and_replacement_revalidates() {
     let mut runtime=runtime(&[0u8;32],OsPersonality::Linux);
     INSTALL_READ_VIEWS.with(|mode|mode.set(true));

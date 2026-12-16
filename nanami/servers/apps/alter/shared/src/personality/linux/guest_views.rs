@@ -426,28 +426,7 @@ pub(super) fn has_cached_owner(runtime: &Runtime, pid: Word) -> bool {
     })
 }
 
-/// A standalone munmap has one commit point. MAP_FIXED, mremap and error
-/// cleanup call sys_munmap directly: a successful inner release says nothing
-/// about the enclosing transaction. sys_munmap invalidates the old generation
-/// before the first release, including when a later release fails.
-pub(super) fn unmap(
-    runtime: &mut Runtime,
-    pid: Word,
-    base: Word,
-    bytes: Word,
-    release: impl FnOnce(&mut Runtime, Word, Word, Word) -> Result<Word, i32>,
-) -> Result<Word, i32> {
-    let before = BeforeMmap::capture(runtime, pid);
-    let result = release(runtime, pid, base, bytes)?;
-    if let Some(before) = before {
-        // preserve_disjoint tests whole aligned pages. Even one byte in the
-        // last page excludes it, exactly as rounding the unmap length up does.
-        before.completed_inner(runtime, pid, base, bytes, "munmap");
-    }
-    Ok(result)
-}
-
-/// Request-local identity for a range-confined VM change.
+/// Request-local identity for a private mmap or a nonwritable protection edit.
 /// Complete only after the range-confined hardware and metadata commit.
 /// Never carry across fork/exec or a failed operation. A deferred mmap may
 /// retain this proof across dispatch only while its SOLE VM user stays parked;

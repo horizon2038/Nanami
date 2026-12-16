@@ -692,6 +692,11 @@ pub(super) fn retry(
 pub(super) fn retry_file(
     runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, file: LinuxFile,
 ) -> Option<Result<Word, i32>> {
+    if context.number == SYS_RECVMSG && file.kind == LinuxFileKind::SocketUnix {
+        return runtime.retry_unix_receive(pid, file.resource, |runtime, input| {
+            super::unix_message::resume_receive(runtime, pid, file, context, input)
+        });
+    }
     let result = attempt_file(runtime, pid, context, file)?;
     finish_retry(runtime, pid, context, result)
 }
@@ -710,6 +715,11 @@ pub(super) fn dispatch(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> Option<EmulationAction> {
+    if context.number == SYS_RECVMSG {
+        let file = runtime.linux_file(pid, context.args[0])?;
+        if file.kind != LinuxFileKind::SocketUnix { return None; }
+        return Some(super::unix_message::recvmsg(runtime, pid, file, context));
+    }
     let result = if context.number == SYS_SOCKETPAIR {
         pair(runtime, pid, context.args)
     } else if context.number == SYS_SOCKET && context.args[0] == AF_UNIX {
@@ -730,27 +740,30 @@ pub(super) fn dispatch(
                 }
                 _ => return Some(EmulationAction::Return(-(EAGAIN as isize))),
             };
-            let mut entries = [PollFd::EMPTY; PollFd::INLINE];
-            entries[0] = PollFd {
-                fd: context.args[0] as i32,
-                events,
-                revents: 0,
-            };
-            if !runtime.park_readiness_wait(pid, ReadinessWait {
-                context,
-                unix_io_resource: file.resource,
-                entries,
-                count: 1,
-                sources,
-                files_generation: 0,
-                unix_interests: Default::default(),
-                deadline: None,
-                select: false,
-            }) { return None; }
+            let wait = socket_wait(context, file, events, sources);
+            if !runtime.park_readiness_wait(pid, wait) { return None; }
             return Some(EmulationAction::Park);
         }
     }
     Some(EmulationAction::Return(result_to_linux_return(result)))
+}
+
+pub(super) fn socket_wait(
+    context: LinuxSyscallContext, file: LinuxFile, events: i16, sources: Word,
+) -> ReadinessWait {
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
+    entries[0] = PollFd { fd: context.args[0] as i32, events, revents: 0 };
+    ReadinessWait {
+        context,
+        unix_io_resource: file.resource,
+        entries,
+        count: 1,
+        sources,
+        files_generation: 0,
+        unix_interests: Default::default(),
+        deadline: None,
+        select: false,
+    }
 }
 
 /// Trace descriptor/accept ownership so SCM_RIGHTS cycles cannot leak sockets.

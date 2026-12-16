@@ -36,6 +36,22 @@ pub fn counter_writable(id: Word) -> Word {
     counter_readable(id) << COUNTER_BUCKETS
 }
 
+/// Imported input for a sleeping recvmsg. All pointers are guest addresses.
+/// Payload and output-header access must still go through checked copyout.
+pub struct RecvInput {
+    pub name: Word,
+    pub name_len: Word,
+    pub control: Word,
+    pub control_len: Word,
+    pub vectors: RecvVectors,
+}
+
+pub enum RecvVectors {
+    One { base: Word, length: Word },
+    /// First the bases, then the lengths, in the same order.
+    Many(Vec<Word>),
+}
+
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
@@ -44,12 +60,15 @@ pub struct WaiterSlots {
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
     wide: Vec<Vec<PollFd>>,
+    // Keep the copyable wait small. Only allocate this table on the first
+    // blocking receive, and drop imported vectors with the description hold.
+    receives: Vec<Option<RecvInput>>,
 }
 
 impl WaiterSlots {
     pub const PREFIX: usize = 4 * Word::BITS as usize;
 
-    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new() } }
+    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new(), receives: Vec::new() } }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }
@@ -73,6 +92,9 @@ impl WaiterSlots {
 
     pub fn remove(&mut self, slot: usize) {
         drop(self.take_entries(slot));
+        if let Some(input) = self.receives.get_mut(slot) {
+            *input = None;
+        }
         if slot < Self::PREFIX {
             self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
         }
@@ -102,6 +124,34 @@ impl WaiterSlots {
 }
 
 impl Runtime {
+    pub fn park_unix_receive(&mut self, pid: Word, wait: ReadinessWait, input: RecvInput) -> bool {
+        let Some(slot) = self.managed_slot(pid) else { return false; };
+        let table = &mut self.readiness_waiters.receives;
+        if slot >= table.len() {
+            if table.try_reserve(slot + 1 - table.len()).is_err() { return false; }
+            table.resize_with(slot + 1, || None);
+        }
+        if !self.park_readiness_wait(pid, wait) { return false; }
+        self.readiness_waiters.receives[slot] = Some(input);
+        true
+    }
+
+    /// Temporarily own the imported vectors during a synchronous receive.
+    /// No other event is dispatched before the original wait is restored or
+    /// completed. A spurious wake must retain exactly the same destinations.
+    pub fn retry_unix_receive(
+        &mut self, pid: Word, resource: Word,
+        receive: impl FnOnce(&mut Self, &RecvInput) -> Result<Word, i32>,
+    ) -> Option<Result<Word, i32>> {
+        let slot = self.managed_slot(pid)?;
+        let wait = self.managed.get(slot)?.readiness_wait.as_ref()?;
+        if resource == 0 || wait.unix_io_resource != resource { return None; }
+        let input = self.readiness_waiters.receives.get_mut(slot)?.take()?;
+        let result = receive(self, &input);
+        self.readiness_waiters.receives[slot] = Some(input);
+        Some(result)
+    }
+
     /// All new readiness parks register here before returning control to the
     /// event loop. Replacing a wait also retires its old description hold.
     pub fn park_readiness_wait(&mut self, pid: Word, wait: ReadinessWait) -> bool {

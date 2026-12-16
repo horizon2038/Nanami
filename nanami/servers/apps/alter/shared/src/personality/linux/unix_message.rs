@@ -1,7 +1,7 @@
 //! LP64 msghdr/cmsghdr marshaling and transactional local-socket I/O.
 use super::unix::*;
 use super::*;
-use crate::state::readiness::{READY_UNIX_READ, READY_UNIX_WRITE};
+use crate::state::readiness::{RecvInput, RecvVectors, READY_UNIX, READY_UNIX_READ, READY_UNIX_WRITE};
 use crate::state::unix_sockets::{
     Address, Credentials, Kind, Packet, Socket, QUEUE_BYTES, QUEUE_MESSAGES, RIGHTS_LIMIT,
 };
@@ -922,6 +922,73 @@ pub(super) fn io(
     file: LinuxFile,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
+    with_message(runtime, pid, context, |runtime, message| {
+        transfer(runtime, pid, file, context, message)
+    })
+}
+
+/// Import the header and vectors before inspecting the socket. A nonblocking
+/// miss still observes invalid inputs, but never allocates a saved request.
+pub(super) fn recvmsg(
+    runtime: &mut Runtime, pid: Word, file: LinuxFile, context: LinuxSyscallContext,
+) -> EmulationAction {
+    let result = with_message(runtime, pid, context, |runtime, message| {
+        let flags = context.args[2];
+        match receive(runtime, pid, file, message, flags, context) {
+            Err(EAGAIN) if flags & MSG_DONTWAIT == 0 && !nonblocking(runtime, file) => {
+                park_receive(runtime, pid, file, context, message)?;
+                Ok(EmulationAction::Park)
+            }
+            result => Ok(EmulationAction::Return(result_to_linux_return(result))),
+        }
+    });
+    result.unwrap_or_else(|error| EmulationAction::Return(-(error as isize)))
+}
+
+#[inline(never)]
+fn park_receive(
+    runtime: &mut Runtime, pid: Word, file: LinuxFile, context: LinuxSyscallContext, message: &Message,
+) -> Result<(), i32> {
+    let vectors = match &message.vectors {
+        Vectors::One { base, length } => RecvVectors::One { base: *base, length: *length },
+        Vectors::Many { bases, lengths } => {
+            let mut data = Vec::new();
+            data.try_reserve_exact(bases.len() + lengths.len()).map_err(|_| ENOMEM)?;
+            data.extend_from_slice(bases);
+            data.extend_from_slice(lengths);
+            RecvVectors::Many(data)
+        }
+    };
+    let input = RecvInput {
+        name: message.name, name_len: message.name_len,
+        control: message.control, control_len: message.control_len, vectors,
+    };
+    let wait = socket_wait(context, file, LINUX_POLLIN, READY_UNIX | READY_UNIX_READ);
+    runtime.park_unix_receive(pid, wait, input).then_some(()).ok_or(ENOMEM)
+}
+
+pub(super) fn resume_receive(
+    runtime: &mut Runtime, pid: Word, file: LinuxFile, context: LinuxSyscallContext, input: &RecvInput,
+) -> Result<Word, i32> {
+    let vectors = match &input.vectors {
+        RecvVectors::One { base, length } => Vectors::One { base: *base, length: *length },
+        RecvVectors::Many(data) => {
+            let (bases, lengths) = data.split_at(data.len() / 2);
+            Vectors::Many { bases, lengths }
+        }
+    };
+    let message = Message {
+        name: input.name, name_len: input.name_len,
+        control: input.control, control_len: input.control_len,
+        header: Some(context.args[1]), vectors,
+    };
+    receive(runtime, pid, file, &message, context.args[2], context)
+}
+
+fn with_message<T>(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext,
+    operation: impl FnOnce(&mut Runtime, &Message<'_>) -> Result<T, i32>,
+) -> Result<T, i32> {
     let mut message = Message {
         vectors: Vectors::One { base: 0, length: 0 },
         control: 0,
@@ -956,7 +1023,7 @@ pub(super) fn io(
             read_linux_iovecs(runtime, pid, iov, count, &mut bases, &mut lengths)?;
             message.vectors = Vectors::Many { bases: &[], lengths: &[] };
         } else {
-            return io_many(runtime, pid, file, context, message, iov, count);
+            return io_many(runtime, pid, message, iov, count, operation);
         }
     } else {
         message.vectors = Vectors::One { base: a[1], length: a[2] };
@@ -968,20 +1035,15 @@ pub(super) fn io(
             message.name_len = a[5];
         }
     }
-    transfer(runtime, pid, file, context, &message)
+    operation(runtime, &message)
 }
 
 // Keep the maximum-sized arrays out of scalar and single-iovec stack frames.
 #[inline(never)]
-fn io_many(
-    runtime: &mut Runtime,
-    pid: Word,
-    file: LinuxFile,
-    context: LinuxSyscallContext,
-    metadata: Message<'_>,
-    iov: Word,
-    count: Word,
-) -> Result<Word, i32> {
+fn io_many<T>(
+    runtime: &mut Runtime, pid: Word, metadata: Message<'_>, iov: Word, count: Word,
+    operation: impl FnOnce(&mut Runtime, &Message<'_>) -> Result<T, i32>,
+) -> Result<T, i32> {
     let mut bases = [0; LINUX_IOV_MAX as usize];
     let mut lengths = [0; LINUX_IOV_MAX as usize];
     read_linux_iovecs(runtime, pid, iov, count, &mut bases, &mut lengths)?;
@@ -993,7 +1055,7 @@ fn io_many(
         name_len: metadata.name_len,
         header: metadata.header,
     };
-    transfer(runtime, pid, file, context, &message)
+    operation(runtime, &message)
 }
 
 fn transfer(

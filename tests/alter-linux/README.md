@@ -1887,6 +1887,19 @@ The last fixture sets and reads `SO_PASSCRED` on a seqpacket socket pair.
 It requires `UNIX-PASSCRED-PASS` after the parent receives the sending
 child's PID, UID and GID following exit and wait4.
 
+For blocking Unix message receives, build the threaded fixture separately.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -fno-stack-protector -ffreestanding -nostdlib \
+  -static -no-pie tests/alter-linux/unix-recvmsg-wait.c \
+  tests/alter-linux/signals-x86_64.S tests/alter-linux/threads-x86_64.S \
+  -o unix-recvmsg-wait
+```
+
+Require status 0 and `UNIX-RECVMSG-WAIT-PASS`. A peer changes the header and
+the first vector while the receiver sleeps. Both the one-vector and two-vector
+calls must copy into the original destinations on wake.
+
 For the APT regression, use the Debian profile including its existing
 `99nanami` configuration and a signed repository. Verify that `apt update`
 reads its index successfully. Have another process hold a whole-file

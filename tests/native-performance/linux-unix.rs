@@ -3201,3 +3201,88 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
         }
     }
 }
+
+#[test]
+fn parked_recvmsg_owns_imported_vectors_and_socket_until_completion() {
+    for count in [1, 2] {
+        let mut r = Runtime::new();
+        let [writer, reader] = pair(&mut r, 1);
+        let [other_writer, other_reader] = pair(&mut r, 1);
+        let mut output = [0u8; 4];
+        let mut other = [0u8; 4];
+        let start = output.as_mut_ptr() as Word;
+        let mut vectors = [
+            Iov { pointer: start, len: 4 / count },
+            Iov { pointer: start + 2, len: 2 },
+        ];
+        let mut control = [0u8; 32];
+        let mut msg = header(&mut vectors[..count], &mut control);
+        let address = &mut msg as *mut _ as Word;
+        let args = [reader as Word, address, 0, 0, 0, 0];
+        assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Park);
+        let wait = r.managed[0].readiness_wait.unwrap();
+        let file = unix::file(wait.unix_io_resource, 0);
+        // A VM peer may overwrite all of the input after the blocking call.
+        vectors[0].pointer = other.as_mut_ptr() as Word;
+        msg.iov = 0;
+        msg.count = 0;
+        r.bad_read = address;
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, file), Some(Err(EAGAIN)));
+        close_linux_fd(&mut r, 10, reader as Word).unwrap();
+        r.managed[0].files[reader as usize] = r.linux_file(10, other_reader as Word).unwrap();
+        assert_eq!(send(&mut r, other_writer, b"else"), EmulationAction::Return(4));
+        assert_eq!(send(&mut r, writer, b"test"), EmulationAction::Return(4));
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, file), Some(Ok(4)));
+        assert_eq!(&output, b"test");
+        assert_eq!(other, [0; 4]);
+        assert_eq!((msg.iov, msg.count, msg.control_len), (0, 0, 0));
+        assert_eq!(vectors[0].pointer, other.as_mut_ptr() as Word);
+        r.clear_readiness_wait(10);
+        assert_eq!(unix::retry_file(&mut r, 10, wait.context, file), None);
+    }
+}
+
+#[test]
+fn parked_recvmsg_checks_current_output_and_cancellation_discards_inputs() {
+    let mut r = Runtime::new();
+    let [writer, reader] = pair(&mut r, 1);
+    let mut output = [0u8; 3];
+    let mut vectors = [Iov { pointer: output.as_mut_ptr() as Word, len: 3 }];
+    let mut control = [0u8; 24];
+    let mut msg = header(&mut vectors, &mut control);
+    let args = [reader as Word, &mut msg as *mut _ as Word, 0, 0, 0, 0];
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Park);
+    let wait = r.managed[0].readiness_wait.unwrap();
+    let file = unix::file(wait.unix_io_resource, 0);
+    r.clear_readiness_wait(10);
+    assert_eq!(unix::retry_file(&mut r, 10, wait.context, file), None);
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Park);
+    assert_eq!(send(&mut r, writer, b"abc"), EmulationAction::Return(3));
+    r.bad_write = output.as_mut_ptr() as Word + 1;
+    assert_eq!(unix::retry_file(&mut r, 10, wait.context, file), Some(Err(EFAULT)));
+    assert_eq!(r.unix_sockets.get(file.resource).unwrap().queued_bytes, 3);
+    assert_eq!(output, [0; 3]);
+    r.clear_readiness_wait(10);
+    r.bad_write = 0;
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(3));
+    assert_eq!(&output, b"abc");
+}
+
+#[test]
+fn dontwait_still_validates_the_header_and_never_parks() {
+    let mut r = Runtime::new();
+    let [_, reader] = pair(&mut r, 1);
+    let mut output = [0u8; 4];
+    let mut vectors = [Iov { pointer: output.as_mut_ptr() as Word, len: output.len() }];
+    let mut control = [0u8; 24];
+    let mut msg = header(&mut vectors, &mut control);
+    let address = &mut msg as *mut _ as Word;
+    let args = [reader as Word, address, MSG_DONTWAIT, 0, 0, 0];
+    r.bad_read = address;
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EFAULT as isize)));
+    r.bad_read = 0;
+    r.fd_lookups.set(0);
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EAGAIN as isize)));
+    assert_eq!(r.fd_lookups.get(), 1);
+    assert!(r.managed[0].readiness_wait.is_none());
+}

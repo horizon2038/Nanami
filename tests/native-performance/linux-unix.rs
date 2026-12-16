@@ -1236,6 +1236,7 @@ fn stream_receive_wakes_writers_at_either_byte_limit_and_packet_limit() {
 fn small_payload_large_receive_buffer_avoids_full_capacity_allocation_and_staging() {
     let mut r = Runtime::new();
     let [a, b] = pair(&mut r, 1);
+    assert_eq!(r.direct_output.replace(0), 1, "socketpair should copy the two FDs directly");
     assert_eq!(send(&mut r, a, b"eight123"), EmulationAction::Return(8));
     assert_eq!(r.direct_input.get(), 1);
     let socket = r.linux_file(10, b as Word).unwrap().resource;

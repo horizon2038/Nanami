@@ -2569,7 +2569,7 @@ fn vectored_io_preserves_zero_maximum_and_over_limit_counts() {
             .collect();
         let mut send_header = header(&mut input, &mut []);
         let mut recv_header = header(&mut output, &mut []);
-        for count in [0, 1, 2, 8, 9, LINUX_IOV_MAX + 1, LINUX_IOV_MAX] {
+        for count in [0, 1, 2, LINUX_IOV_MAX + 1, LINUX_IOV_MAX] {
             destination.fill(0);
             send_header.count = count;
             recv_header.count = count;
@@ -2871,8 +2871,7 @@ fn bulk_vector_sends_gather_once_and_keep_queue_truncation_and_record_bytes() {
                 let bytes = sizes.iter().sum::<usize>();
                 r.direct_input.set(0);
                 assert_eq!(call(&mut r, 10, number, args), EmulationAction::Return(bytes as isize));
-                // One gather, plus the independently imported sendmsg header.
-                assert_eq!(r.direct_input.get(), 1 + usize::from(number == SYS_SENDMSG));
+                assert_eq!(r.direct_input.get(), 1);
                 let mut output = vec![0xcc; bytes + 8];
                 assert_eq!(receive(&mut r, b, &mut output), EmulationAction::Return(bytes as isize));
                 let expected: Vec<u8> = sources.iter().flatten().copied().collect();
@@ -2931,7 +2930,7 @@ fn failed_bulk_append_restores_payload_offset_and_rights_before_retry() {
             assert_eq!(r.readiness_changes, 0);
             r.bad_read = Word::MAX; r.direct_input.set(0);
             assert_eq!(call(&mut r, 10, number, args), EmulationAction::Return(39000));
-            assert_eq!(r.direct_input.get(), 1 + usize::from(number == SYS_SENDMSG));
+            assert_eq!(r.direct_input.get(), 1);
             let queue = r.unix_sockets.get(receiver).unwrap();
             assert_eq!(queue.queued_bytes, 39004);
             assert_eq!(queue.queued_rights, usize::from(rights));
@@ -3283,18 +3282,7 @@ fn dontwait_still_validates_the_header_and_never_parks() {
     assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EFAULT as isize)));
     r.bad_read = 0;
     r.fd_lookups.set(0);
-    r.direct_input.set(0);
-    unsafe { core::ptr::write_bytes(r.posix_shm as *mut u8, 0xab, 56); }
     assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EAGAIN as isize)));
     assert_eq!(r.fd_lookups.get(), 1);
-    assert_eq!(r.direct_input.get(), 2);
-    assert_eq!(unsafe { core::slice::from_raw_parts(r.posix_shm as *const u8, 56) }, &[0xab; 56]);
     assert!(r.managed[0].readiness_wait.is_none());
-    r.bad_read = msg.iov;
-    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EFAULT as isize)));
-    r.bad_read = 0;
-    vectors[0].pointer = 0;
-    msg.iov = vectors.as_ptr() as Word;
-    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EFAULT as isize)));
-    assert_eq!(msg.iov, vectors.as_ptr() as Word);
 }

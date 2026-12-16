@@ -103,18 +103,28 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if task.memory_owner != pid
-            || self.processes.has_memory_peers(pid)
-            || self
-                .processes
-                .vm_space(pid)
-                .is_none_or(|vm| vm.find_frame(base).is_some())
+        if task.memory_owner != pid || self.processes.has_memory_peers(pid) {
+            return Ok(0);
+        }
+        // The supervisor checked its VMAs. It cannot see every resident
+        // image page, lazy allocation or shared mapping owned by Alpha.
+        let vm = self
+            .processes
+            .vm_space(pid)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        let end = base + PAGE_SIZE;
+        if vm.find_frame(base).is_some()
+            || vm.mapping_is_uncertain(base)
+            || vm.has_device_pages(base, end)
+            || self.processes.lazy_mapping_overlaps(pid, base, end)
             || self
                 .processes
                 .shared_memory_overlapping_range(pid, base, PAGE_SIZE)
                 .is_some()
         {
-            return Ok(0);
+            // No changes have been attempted. Only this response permits
+            // the caller to try a different address.
+            return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED);
         }
         let index = self.receivers.iter().position(|(id, _)| *id == pid);
         let first = index.is_none();

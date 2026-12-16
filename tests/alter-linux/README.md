@@ -583,11 +583,16 @@ established. Raw reports and hashes are in `out/private-free-LDm2ck/`.
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.
+Use a disposable guest. The test explicitly places a mapping at
+`0x7ffffe800000` and protects two adjacent pages. It checks the original
+contents and unmaps this range before the next run of identity queries.
 It checks PID, TID and four credential getters, exact pipe contents after
 handback, a fork followed by a private write and exec, and signal delivery
 during a run of identity requests. Require exit 0 and `UTD-FAULT-PEER-PASS`.
 In a separate diagnostic build set `NANAMI_UTD_DIAG=1` and check the serial
-log for local replies. A functional pass alone cannot prove that the guest
+log for `[alter.utd.peer]` at `entry=0x7ffffe803000` and then
+`entry=0x7ffffe800000` for the same PID in a fresh test VM.
+A functional pass alone cannot prove that the guest
 used the same-address-space peer.
 
 `debian-performance.c` times three complete samples of 2,048 getpid calls,

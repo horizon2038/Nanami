@@ -31,12 +31,23 @@ int main(int argc, char **argv) {
     if (argc == 2)
         return atoi(argv[1]) == self && identities(self) ? 0 : 2;
 
+    /* Controlled guest image. Keep both a resident mapping and a PROT_NONE
+     * reservation across local handling. The receiver must move past both. */
+    unsigned char *hint = (unsigned char *)0x7ffffe800000UL;
+    unsigned char *guard = mmap(hint, 3 * 4096, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (guard != hint) return 20;
+    guard[0] = 0x5a;
+    guard[4095] = 0xa5;
+    if (mprotect(guard + 4096, 8192, PROT_NONE)) return 21;
     const long ids[] = { getuid(), geteuid(), getgid(), getegid() };
     for (int i = 0; i < 32; ++i) {
         if (syscall(SYS_getuid) != ids[0] || syscall(SYS_geteuid) != ids[1]
             || syscall(SYS_getgid) != ids[2] || syscall(SYS_getegid) != ids[3])
             return 19;
     }
+    if (!identities(self) || guard[0] != 0x5a || guard[4095] != 0xa5
+        || munmap(guard, 3 * 4096)) return 22;
     int pipefd[2];
     if (pipe(pipefd)) return 3;
     for (int i = 0; i < 4; ++i) {

@@ -274,3 +274,32 @@ fn wrong_supervisor_bad_geometry_or_shared_vm_cannot_arm() {
     assert_eq!(a.handle_fault_receiver(req), Ok(0));
     assert!(calls().is_empty());
 }
+
+#[test]
+fn occupied_or_uncertain_page_is_skipped_without_allocating_or_touching_it() {
+    let (mut a, req) = setup();
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.record_frame(req.arg1, 17).unwrap();
+    vm.mark_mapping_uncertain(req.arg1 + PAGE_SIZE);
+    for delta in [0, PAGE_SIZE] {
+        assert_eq!(
+            a.handle_fault_receiver(OsRequestEvent {
+                arg1: req.arg1 + delta,
+                ..req
+            }),
+            Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED)
+        );
+        assert!(calls().is_empty());
+    }
+    let next = OsRequestEvent {
+        arg1: req.arg1 + 2 * PAGE_SIZE,
+        ..req
+    };
+    assert_eq!(a.handle_fault_receiver(next), Ok(1));
+    assert!(calls().contains(&Call::Map(102, slot(26), next.arg1)));
+    assert_eq!(a.handle_fault_receiver(stop(next)), Ok(0));
+    assert_eq!(
+        a.processes.vm_space(1).unwrap().find_frame(req.arg1),
+        Some(17)
+    );
+}

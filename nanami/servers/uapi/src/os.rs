@@ -247,6 +247,7 @@ pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 /// Run a restricted fault receiver on a private supervisor-supplied RX page.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
+pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_BADGE: Word = 1 << (Word::BITS - 1);
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = 17;
 pub const OS_MAPPING_RELEASE_PAGES_MAGIC: Word = 0x524c_5350;

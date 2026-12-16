@@ -5,6 +5,7 @@
 .balign 16
 .global nanami_fault_peer_start
 nanami_fault_peer_start:
+.Lpeer_start:
     xor ebp, ebp
     mov esi, {receive}
     mov edx, 1
@@ -39,9 +40,10 @@ nanami_fault_peer_start:
     mov rax, {kernel_call}
     mov rdi, {callback}
     mov esi, {call}
-    mov edx, 5
+    mov edx, 7
     mov r9, {hand_back}
     mov r10, rbp
+    lea r12, [rip + .Lpeer_start]
     syscall
     ud2
 .balign 8

@@ -178,6 +178,7 @@ impl Runtime {
             let process = self.managed_process(identifier)?;
             return Some(FaultProcess {
                 mode: process.mode,
+                fault_route: process.fault_route,
                 pid: process.pid,
                 pcb: process.pcb,
                 personality: process.personality,
@@ -195,6 +196,7 @@ impl Runtime {
             if entry.pid != 0 && entry.pcb != 0 {
                 found = Some(FaultProcess {
                     mode: entry.mode,
+                    fault_route: entry.fault_route,
                     pid: entry.pid,
                     pcb: entry.pcb,
                     personality: entry.personality,

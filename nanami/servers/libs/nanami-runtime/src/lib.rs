@@ -1159,10 +1159,17 @@ pub fn request_process_write_view(
     request_process_page_view(OS_REQUEST_PROCESS_WRITE_VIEW, pid, target, local)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultReceiverState {
+    Inactive,
+    Active,
+    Occupied,
+}
+
 /// Install a fault peer while the supervised task is blocked in its resolver.
 /// None stops the task and its peer, leaving the task suspended.
 pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>)
-    -> Result<bool, RequestError>
+    -> Result<FaultReceiverState, RequestError>
 {
     let (base, source, len) = match receiver {
         Some((base, bytes)) if base != 0 && !bytes.is_empty() && bytes.len() <= 512 =>
@@ -1173,8 +1180,10 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     let (status, active, _) = call_os_port(
         nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len, 5)?;
     match (status, active) {
-        (OS_RESPONSE_OK, 0) => Ok(false),
-        (OS_RESPONSE_OK, 1) if receiver.is_some() => Ok(true),
+        (OS_RESPONSE_OK, 0) => Ok(FaultReceiverState::Inactive),
+        (OS_RESPONSE_OK, 1) if receiver.is_some() => Ok(FaultReceiverState::Active),
+        (OS_RESPONSE_OK, nanami_uapi::os::FAULT_RECEIVER_OCCUPIED) if receiver.is_some() =>
+            Ok(FaultReceiverState::Occupied),
         (OS_RESPONSE_OK, _) => Err(RequestError::Protocol),
         _ => Err(RequestError::Status(status)),
     }

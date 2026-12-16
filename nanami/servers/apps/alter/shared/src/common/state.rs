@@ -402,6 +402,7 @@ pub struct ManagedProcess {
 #[derive(Clone, Copy)]
 pub struct FaultProcess {
     pub mode: nanami_uapi::alter::ExecutionMode,
+    pub fault_route: FaultRoute,
     pub pid: Word,
     pub pcb: Word,
     pub personality: OsPersonality,

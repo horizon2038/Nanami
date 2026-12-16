@@ -4,7 +4,9 @@ use crate::state::{FaultRoute as Route, ReplyAction, Runtime};
 use nanami_runtime::{ipc::ServiceRequest, Word};
 
 const HAND_BACK: Word = 0x555444;
-const ENTRY: Word = 0x0000_7fff_fe80_0000;
+// Placement hints only. Keep the normal mmap reservation cursor intact.
+const PREFERRED: Word = 0x0000_7fff_fe80_0000;
+const END: Word = 0x0000_7fff_ff00_0000;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod native {
@@ -43,12 +45,28 @@ fn append(cursor: &mut &mut [u8], data: &[u8]) -> Option<()> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn observe(runtime: &mut Runtime, pid: Word, number: Word, result: isize) -> Result<(), ()> {
+pub fn observe(
+    runtime: &mut Runtime,
+    pid: Word,
+    route: Route,
+    number: Word,
+    result: isize,
+) -> Result<(), ()> {
     if crate::common::syscall_profile::ENABLED
         || cfg!(feature = "syscall-scope")
         || runtime.signals_pending
         || runtime.trace_ever_enabled
     {
+        return Ok(());
+    }
+    let local = if matches!(number, super::SYS_GETPID | super::SYS_GETTID) {
+        result == pid as isize
+    } else {
+        result >= 0 && super::identity::GETTERS.iter().any(|(nr, _)| *nr == number)
+    };
+    // The fault lookup already captured the route. Most mixed workloads
+    // need neither another process lookup nor a controller state write.
+    if !local && route == Route::Central || route == Route::Disabled {
         return Ok(());
     }
     let Some(task) = runtime.managed_process_mut(pid) else {
@@ -62,11 +80,6 @@ pub fn observe(runtime: &mut Runtime, pid: Word, number: Word, result: isize) ->
     {
         return Ok(());
     }
-    let local = if matches!(number, super::SYS_GETPID | super::SYS_GETTID) {
-        result == pid as isize
-    } else {
-        result >= 0 && super::identity::GETTERS.iter().any(|(nr, _)| *nr == number)
-    };
     if !task.fault_route.observe(local) || runtime.vm_member_indices(pid).count() != 1 {
         return Ok(());
     }
@@ -95,15 +108,52 @@ pub fn observe(runtime: &mut Runtime, pid: Word, number: Word, result: isize) ->
         append(&mut bytes, &value.to_ne_bytes()).ok_or(())?;
     }
     let used = 512 - bytes.len();
-    let installed =
-        nanami_runtime::request_process_fault_receiver(pid, Some((ENTRY, &page[..used])))
-            .map_err(|_| ())?;
+    let installed = install(runtime, pid, &page[..used])?;
     runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {
         Route::Local
     } else {
         Route::Disabled
     };
     Ok(())
+}
+
+/// The faulting thread is blocked, there are no VM peers, and the only
+/// locally accepted operations are register reads. Unmap before allowing any
+/// mmap, fork, exec, signal frame or other operation to observe this range.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn install(runtime: &Runtime, pid: Word, code: &[u8]) -> Result<bool, ()> {
+    use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
+    use nanami_runtime::FaultReceiverState;
+    let mappings = &runtime.managed_process(pid).ok_or(())?.mappings;
+    for (mut start, limit) in [
+        (PREFERRED, END),
+        (
+            super::LINUX_VIRTUAL_RESERVATION_BASE,
+            super::LINUX_VIRTUAL_RESERVATION_LIMIT,
+        ),
+    ] {
+        // Bound RPCs even when the supervisor cannot see some native mappings.
+        for _ in 0..4 {
+            let Some(base) = address_gap::private_first_fit_with(
+                mappings.iter().map(|m| (m.base, m.size)),
+                start,
+                PAGE,
+                limit,
+                start,
+                |hint, align| mappings.indexed_gap(hint, PAGE, limit, align),
+            ) else {
+                break;
+            };
+            match nanami_runtime::request_process_fault_receiver(pid, Some((base, code)))
+                .map_err(|_| ())?
+            {
+                FaultReceiverState::Active => return Ok(true),
+                FaultReceiverState::Inactive => return Ok(false),
+                FaultReceiverState::Occupied => start = base + PAGE,
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub fn suspend(runtime: &mut Runtime, pid: Word, pcb: Word) -> Result<(), ()> {
@@ -137,7 +187,12 @@ pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAc
         super::signals_runtime::terminate(runtime, pid, 11);
     }
     if option_env!("NANAMI_UTD_DIAG") == Some("1") {
-        nanami_runtime::println!("[alter.utd.peer] pid={} local={}", pid, request.arg0);
+        nanami_runtime::println!(
+            "[alter.utd.peer] pid={} local={} entry={:#x}",
+            pid,
+            request.arg0,
+            request.arg1
+        );
     }
     Some(ReplyAction::DropReply)
 }

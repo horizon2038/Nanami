@@ -30,6 +30,12 @@ and getegid values. Each still incurs a fault IPC and reply. The peer uses
 register arguments and one temporary RX page with a separate capability
 root and an IPC buffer that is never mapped into guest memory.
 
+Alter looks for a free page below the vDSO, then in the normal private
+mapping range. It uses the current VMAs, including PROT_NONE reservations.
+Alpha rejects occupied or uncertain pages before mapping. Only an explicit
+occupancy result permits retry at another address. The guest and peer use
+the same top-level page table. No guest subtree is attached to Alter.
+
 All other operations use the common controller. It owns the dispatcher,
 descriptor tables, signal handling, VM policy and I/O actors. Both modes
 use the same checked memory access paths.
@@ -46,7 +52,7 @@ process arena until reap. Syscall tracing and profiling suppress activation.
 The receiver cannot access the controller's stack or heap. Its only two
 ports are a private fault endpoint and an identified controller callback.
 The guest retains its sealed root. If another thread shares the VM or
-the RX address is already occupied, the controller keeps the request path.
+no suitable RX page is available, the controller keeps the request path.
 
 Build with `NANAMI_UTD_DIAG=1` to count local replies at normal handback
 in the serial log under `[alter.utd.peer]`. Asynchronous interruption can

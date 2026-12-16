@@ -23,6 +23,7 @@ fn slot(task: &ProcessEntry, index: usize) -> Word {
 #[derive(Clone, Copy)]
 pub(super) enum Receiver {
     Unavailable,
+    Quarantined,
     Idle,
     Running(Word),
 }
@@ -135,7 +136,9 @@ impl Alpha {
         let first = index.is_none();
         let index = match index {
             Some(i) => match self.receivers[i].1 {
-                Receiver::Running(_) => return Err(CapabilityError::IllegalOperation),
+                Receiver::Running(_) | Receiver::Quarantined => {
+                    return Err(CapabilityError::IllegalOperation);
+                }
                 Receiver::Unavailable => return Ok(0),
                 Receiver::Idle => i,
             },
@@ -170,7 +173,7 @@ impl Alpha {
         }
         // A transport failure may leave a PTE installed. Never reuse the
         // reservation or run either thread on an incomplete installation.
-        self.receivers[index].1 = Receiver::Unavailable;
+        self.receivers[index].1 = Receiver::Quarantined;
         for (offset, (cap, rights)) in LAYOUT.into_iter().enumerate() {
             let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
                 .ok_or(CapabilityError::InvalidArgument)?;

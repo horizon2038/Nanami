@@ -339,6 +339,6 @@ fn failed_stack_install_does_not_start_or_reuse_a_partial_receiver() {
     FAIL.with(|f| *f.borrow_mut() = Some(Call::Map(102, slot(29), req.arg1 + 2 * PAGE_SIZE)));
     assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::Fatal));
     assert!(!calls().iter().any(|c| matches!(c, Call::Start(_) | Call::Configure(..))));
-    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::IllegalOperation));
     assert!(calls().is_empty());
 }

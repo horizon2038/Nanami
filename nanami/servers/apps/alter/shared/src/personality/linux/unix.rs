@@ -730,7 +730,7 @@ pub(super) fn dispatch(
                 }
                 _ => return Some(EmulationAction::Return(-(EAGAIN as isize))),
             };
-            let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+            let mut entries = [PollFd::EMPTY; PollFd::INLINE];
             entries[0] = PollFd {
                 fd: context.args[0] as i32,
                 events,

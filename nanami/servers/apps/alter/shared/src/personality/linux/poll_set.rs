@@ -1,15 +1,37 @@
 use super::*;
+use alloc::vec::Vec;
 use crate::state::readiness::{PollFd, ReadinessWait};
 
 // Linux copies whole native words through the last descriptor, not the
 // full libc fd_set. The supported Linux personalities are both LP64.
 const BITS: usize = Word::BITS as usize;
-const SET_WORDS: usize = LINUX_FD_MAX.div_ceil(BITS);
+const INLINE_WORDS: usize = 1024 / BITS;
+
+// Keep the usual libc fd_sets on the stack. The raw syscall also accepts
+// larger bitmaps. Allocate just the requested words, including zero padding.
+fn bitmaps<'a>(
+    words: usize, local: &'a mut [Word; 3 * INLINE_WORDS], large: &'a mut Vec<Word>,
+) -> Result<[&'a mut [Word]; 3], i32> {
+    let storage = if words <= INLINE_WORDS {
+        &mut local[..3 * words]
+    } else {
+        large.try_reserve_exact(3 * words).map_err(|_| ENOMEM)?;
+        large.resize(3 * words, 0);
+        large.as_mut_slice()
+    };
+    let (read, rest) = storage.split_at_mut(words);
+    let (write, except) = rest.split_at_mut(words);
+    Ok([read, write, except])
+}
+
+const _: () = assert!(core::mem::size_of::<PollFd>() == LINUX_POLLFD_BYTES);
+
 
 pub(super) fn read_poll_set(
     runtime: &mut Runtime,
     pid: Word,
     context: LinuxSyscallContext,
+    wide: &mut Vec<PollFd>,
 ) -> Result<ReadinessWait, i32> {
     if super::epoll::is_wait(context.number) {
         return super::epoll::wait_set(runtime, pid, context);
@@ -18,7 +40,7 @@ pub(super) fn read_poll_set(
     let mut wait = ReadinessWait {
         context,
         unix_io_resource: 0,
-        entries: [PollFd::EMPTY; LINUX_FD_MAX],
+        entries: [PollFd::EMPTY; PollFd::INLINE],
         count: 0,
         sources: 0,
         files_generation: 0,
@@ -32,18 +54,15 @@ pub(super) fn read_poll_set(
             return Err(EINVAL);
         }
         // Snapshot all three sets before writing anything back (sets may alias).
-        let mut sets = [[0usize; SET_WORDS]; 3];
         let words = nfds.div_ceil(BITS);
+        let mut local = [0; 3 * INLINE_WORDS];
+        let mut large = Vec::new();
+        let mut sets = bitmaps(words, &mut local, &mut large)?;
         if words != 0 {
             let bytes = words * core::mem::size_of::<Word>();
             for (set, &ptr) in sets.iter_mut().zip(&context.args[1..4]) {
                 if ptr != 0 {
-                    read_target_memory(runtime, pid, ptr, bytes)?;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            runtime.posix_shm as *const u8, set.as_mut_ptr().cast::<u8>(), bytes,
-                        );
-                    }
+                    super::guest_memory::copyin_into(runtime, pid, ptr, set.as_mut_ptr() as Word, bytes)?;
                 }
             }
         }
@@ -61,27 +80,40 @@ pub(super) fn read_poll_set(
                 let events = (if read & bit != 0 { LINUX_POLLIN } else { 0 })
                     | (if write & bit != 0 { LINUX_POLLOUT } else { 0 })
                     | (if except & bit != 0 { LINUX_POLLPRI } else { 0 });
-                wait.entries[wait.count] = PollFd { fd: fd as i32, events, revents: 0 };
+                let entry = PollFd { fd: fd as i32, events, revents: 0 };
+                if wait.count < PollFd::INLINE {
+                    wait.entries[wait.count] = entry;
+                } else {
+                    if wait.count == PollFd::INLINE {
+                        wide.try_reserve(PollFd::INLINE + 1).map_err(|_| ENOMEM)?;
+                        wide.extend_from_slice(&wait.entries);
+                    }
+                    wide.try_reserve(1).map_err(|_| ENOMEM)?;
+                    wide.push(entry);
+                }
                 wait.count += 1;
             }
         }
     } else {
         let [ptr, count, ..] = context.args;
-        if count > LINUX_POLLFD_MAX {
+        if count > LINUX_POLLFD_MAX || count > runtime.nofile_limit(pid) {
             return Err(EINVAL);
         }
         if ptr == 0 && count != 0 {
             return Err(EFAULT);
         }
         if count != 0 {
-            read_target_memory(runtime, pid, ptr, count * LINUX_POLLFD_BYTES)?;
-            unsafe {
-                ::core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
-                    wait.entries.as_mut_ptr() as *mut u8,
-                    count * LINUX_POLLFD_BYTES,
-                );
-            }
+            let entries = if count <= PollFd::INLINE {
+                &mut wait.entries[..count]
+            } else {
+                wide.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+                wide.resize(count, PollFd::EMPTY);
+                wide.as_mut_slice()
+            };
+            // A full set can exceed the POSIX scratch window. PollFd is a
+            // repr(C) pair of shorts following an int; all bit patterns are valid.
+            super::guest_memory::copyin_into(runtime, pid, ptr, entries.as_mut_ptr() as Word,
+                core::mem::size_of_val(entries))?;
         }
         wait.count = count;
     }
@@ -92,13 +124,22 @@ pub(super) fn write_poll_set(
     runtime: &mut Runtime,
     pid: Word,
     wait: &ReadinessWait,
+    wide: &[PollFd],
 ) -> Result<Word, i32> {
     if super::epoll::is_wait(wait.context.number) {
         return super::epoll::complete(runtime, pid, wait.context);
     }
+    let entries = if wait.count <= PollFd::INLINE {
+        &wait.entries[..wait.count]
+    } else {
+        wide
+    };
     if wait.select {
-        let mut sets = [[0usize; SET_WORDS]; 3];
-        for entry in &wait.entries[..wait.count] {
+        let words = wait.context.args[0].div_ceil(BITS);
+        let mut local = [0; 3 * INLINE_WORDS];
+        let mut large = Vec::new();
+        let sets = bitmaps(words, &mut local, &mut large)?;
+        for entry in entries {
             let word = entry.fd as usize / BITS;
             let bit = 1usize << (entry.fd as usize % BITS);
             if entry.events & LINUX_POLLIN != 0
@@ -117,12 +158,14 @@ pub(super) fn write_poll_set(
         }
         if wait.context.args[0] != 0 {
             let size = wait.context.args[0].div_ceil(BITS) * core::mem::size_of::<Word>();
-            let bytes = sets.map(|set| set.map(Word::to_ne_bytes));
             let mut fields: [(Word, &[u8]); 3] = [(0, &[]); 3];
             let mut count = 0;
-            for (set, ptr) in bytes.iter().zip(&wait.context.args[1..4]) {
+            for (set, ptr) in sets.iter().zip(&wait.context.args[1..4]) {
                 if *ptr != 0 {
-                    fields[count] = (*ptr, &set.as_flattened()[..size]);
+                    // Native LP64 words are initialized, with no padding.
+                    fields[count] = (*ptr, unsafe {
+                        core::slice::from_raw_parts(set.as_ptr().cast::<u8>(), size)
+                    });
                     count += 1;
                 }
             }
@@ -136,27 +179,14 @@ pub(super) fn write_poll_set(
                 _ => super::guest_memory::copyout_owned_many(runtime, pid, &fields)?,
             }
         }
-        Ok(sets.iter().flatten().map(|set| set.count_ones() as Word).sum())
+        Ok(sets.iter().flat_map(|s| s.iter()).map(|set| set.count_ones() as Word).sum())
     } else {
-        let count = wait.count;
-        if count != 0 {
-            unsafe {
-                ::core::ptr::copy_nonoverlapping(
-                    wait.entries.as_ptr() as *const u8,
-                    runtime.posix_shm as *mut u8,
-                    count * LINUX_POLLFD_BYTES,
-                );
-            }
-            write_target_memory(
-                runtime,
-                pid,
-                wait.context.args[0],
-                count * LINUX_POLLFD_BYTES,
-            )?;
+        if !entries.is_empty() {
+            let bytes = unsafe {
+                core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), core::mem::size_of_val(entries))
+            };
+            super::copyout_owned(runtime, pid, wait.context.args[0], bytes)?;
         }
-        Ok(wait.entries[..count]
-            .iter()
-            .filter(|entry| entry.revents != 0)
-            .count())
+        Ok(entries.iter().filter(|entry| entry.revents != 0).count())
     }
 }

@@ -66,33 +66,45 @@ pub(super) fn sys_getrlimit(
     const RLIMIT_STACK: Word = 3;
     const RLIMIT_NOFILE: Word = 7;
     const RLIMIT_COUNT: Word = 16;
+    let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let (tgid, nofile) = (task.tgid, task.nofile);
     let (resource, update, out) = if context.number == SYS_PRLIMIT64 {
-        if context.args[0] != 0 && context.args[0] != pid {
+        let target = context.args[0];
+        if target != 0 && target != pid && target != tgid
+            && !runtime.managed_process(target).is_some_and(|other| other.tgid == tgid)
+        {
             return Err(ESRCH);
         }
         (context.args[1], context.args[2], context.args[3])
+    } else if context.args[1] == 0 {
+        return Err(EFAULT);
+    } else if context.number == super::SYS_SETRLIMIT {
+        (context.args[0], context.args[1], 0)
     } else {
-        if context.args[1] == 0 {
-            return Err(EFAULT);
-        }
         (context.args[0], 0, context.args[1])
     };
     if resource >= RLIMIT_COUNT {
         return Err(EINVAL);
     }
-    // These are actual Alter limits, not RLIM_INFINITY. In particular libc's
-    // getdtablesize() returns int; infinity becomes -1 and Xtrans then rejects
-    // every successfully created socket as outside its descriptor table.
-    let limit = match resource {
-        RLIMIT_STACK => super::LINUX_STACK_BYTES,
-        RLIMIT_NOFILE => crate::state::LINUX_FD_MAX as Word,
-        _ => Word::MAX,
+    let old = match resource {
+        RLIMIT_STACK => [super::LINUX_STACK_BYTES; 2],
+        RLIMIT_NOFILE => nofile,
+        _ => [Word::MAX; 2],
     };
     if update != 0 {
         super::read_target_memory(runtime, pid, update, 16)?;
-        if super::read_shm_u64(runtime, 0) != limit || super::read_shm_u64(runtime, 8) != limit {
-            // Resource-policy updates are not implemented. Do not pretend a
-            // lower limit is enforced (or a higher fixed capacity available).
+        let new = [super::read_shm_u64(runtime, 0), super::read_shm_u64(runtime, 8)];
+        if new[0] > new[1] { return Err(EINVAL); }
+        if resource == RLIMIT_NOFILE {
+            // No guest authority to raise a hard limit. Linux associates
+            // limits with the thread group, independently of CLONE_FILES.
+            if new[1] > old[1] { return Err(super::EPERM); }
+            for peer in &mut runtime.managed {
+                if peer.pid != 0 && peer.tgid == tgid {
+                    peer.nofile = new;
+                }
+            }
+        } else if new != old {
             return Err(super::EOPNOTSUPP);
         }
     }
@@ -100,8 +112,8 @@ pub(super) fn sys_getrlimit(
         return Ok(0);
     }
     unsafe {
-        write_u64(runtime.posix_shm, limit);
-        write_u64(runtime.posix_shm + 8, limit);
+        write_u64(runtime.posix_shm, old[0]);
+        write_u64(runtime.posix_shm + 8, old[1]);
     }
     write_target_memory(runtime, pid, out, 16)?;
     Ok(0)

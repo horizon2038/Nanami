@@ -104,7 +104,7 @@ fn ordinary_wait(context: LinuxSyscallContext) -> bool {
 
 fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
-    selected: Option<Word>,
+    selected: Option<Word>, wide: &mut [PollFd],
 ) -> Result<(Word, Option<Word>), i32> {
     if wait.sources == READY_RECORD_LOCK {
         // A close in a CLONE_FILES peer invalidates the saved request even
@@ -147,7 +147,7 @@ fn scan_wait(
         }
     }
     // A closed or recycled descriptor keeps the ordinary scan/error path.
-    super::readiness::scan_selected(runtime, pid, wait, selected).map(|ready| (ready, None))
+    super::readiness::scan_selected(runtime, pid, wait, selected, wide).map(|ready| (ready, None))
 }
 
 // A strictly earlier alarm already covers this wait. Its handler will
@@ -167,7 +167,8 @@ fn start_wait(
     context: LinuxSyscallContext,
 ) -> Result<Option<Word>, i32> {
     let timeout = poll_timeout(runtime, pid, context)?;
-    let mut wait = read_poll_set(runtime, pid, context)?;
+    let mut wide = alloc::vec::Vec::new();
+    let mut wait = read_poll_set(runtime, pid, context, &mut wide)?;
     if let Some(nanos) = timeout.filter(|nanos| *nanos != 0) {
         refresh_clock(runtime)?;
         wait.deadline = Some(poll_deadline(
@@ -176,7 +177,7 @@ fn start_wait(
             nanos,
         ));
     }
-    let (ready, completion) = scan_wait(runtime, pid, &mut wait, None)?;
+    let (ready, completion) = scan_wait(runtime, pid, &mut wait, None, &mut wide)?;
     if ready != 0 || timeout == Some(0) {
         if wait.deadline.is_some() && completion_needs_clock(context) {
             refresh_clock(runtime)?;
@@ -185,21 +186,23 @@ fn start_wait(
         super::wait_shape::note(runtime, pid, &wait, 0, timeout, Some(ready), 0, false, 0);
         return match completion {
             Some(value) => Ok(Some(value)),
-            None => complete_wait(runtime, pid, &wait).map(Some),
+            None => complete_wait(runtime, pid, &wait, &wide).map(Some),
         };
     }
     // Notifications are attached before the readiness query. IPC preserves
     // notifications received during the query, closing the check/park race.
     let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
     let previous_deadline = process.readiness_wait.as_ref().and_then(|old| old.deadline);
-    if !runtime.park_readiness_wait(pid, wait) { return Err(ESRCH); }
+    if !runtime.park_with_entries(pid, wait, wide) {
+        return Err(super::ENOMEM);
+    }
     // An indefinite wait adds no alarm. TimerFD queries can expire/advance
     // provider deadlines, and replacing an old finite wait must cancel it.
     if previous_deadline.is_some() || wait.sources & READY_TIMER != 0
         || can_change_alarm(runtime, wait.deadline)
     {
         if let Err(errno) = arm_clock_timer(runtime) {
-            runtime.managed_process_mut(pid).unwrap().readiness_wait = None;
+            runtime.clear_readiness_wait(pid);
             return Err(errno);
         }
     }
@@ -208,14 +211,14 @@ fn start_wait(
     Ok(None)
 }
 
-fn complete_wait(runtime: &mut Runtime, pid: Word, wait: &ReadinessWait) -> Result<Word, i32> {
+fn complete_wait(runtime: &mut Runtime, pid: Word, wait: &ReadinessWait, wide: &[PollFd]) -> Result<Word, i32> {
     if let Some(result) = super::unix::retry(runtime, pid, wait.context) {
         return result;
     }
     if let Some(result) = super::pipe_wait::retry(runtime, pid, wait.context) {
         return result;
     }
-    let ready = write_poll_set(runtime, pid, wait)?;
+    let ready = write_poll_set(runtime, pid, wait, wide)?;
     write_poll_timeout(runtime, pid, wait)?;
     Ok(ready)
 }
@@ -353,7 +356,8 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         }
         #[cfg(feature = "wait-shape")]
         let mut scanned = None;
-        let result = scan_wait(runtime, pid, &mut wait, selected).and_then(|(ready, completion)| {
+        let mut wide = runtime.readiness_waiters.take_entries(index);
+        let result = scan_wait(runtime, pid, &mut wait, selected, &mut wide).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
             if wait.unix_io_resource != 0 || wait.sources == READY_RECORD_LOCK {
@@ -402,7 +406,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             }
             let result = match completion {
                 Some(value) => Ok(value),
-                None => complete_wait(runtime, pid, &wait),
+                None => complete_wait(runtime, pid, &wait, &wide),
             };
             match result {
                 Err(EAGAIN) => Ok(None),
@@ -426,6 +430,8 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
                 // Another process can modify a shared epoll interest set.
                 // Retain the newly discovered notification sources even when
                 // this change did not immediately make an FD ready.
+                // take_entries leaves the slot allocated; restoring cannot grow it.
+                runtime.readiness_waiters.store_entries(index, wide);
                 retain_pending_wait(runtime, index, &wait);
                 continue;
             }

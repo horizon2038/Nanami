@@ -1,6 +1,6 @@
 //! Reuse the existing readiness record for blocking pipe I/O; no polling loop.
 use super::{
-    LinuxFileKind, LinuxSyscallContext, Runtime, Word, LINUX_FD_MAX, LINUX_O_NONBLOCK,
+    LinuxFileKind, LinuxSyscallContext, Runtime, Word, LINUX_O_NONBLOCK,
     LINUX_POLLIN, LINUX_POLLOUT, SYS_READ, SYS_READV, SYS_WRITE, SYS_WRITEV,
 };
 use crate::state::readiness::{PollFd, ReadinessWait};
@@ -36,7 +36,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     {
         return false;
     }
-    let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
     entries[0] = PollFd {
         fd: fd as i32,
         events,

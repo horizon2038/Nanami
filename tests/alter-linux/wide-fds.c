@@ -5,14 +5,16 @@ extern long linux_call(long, word, word, word, word, word, word);
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 enum { READ = 0, WRITE = 1, CLOSE = 3, POLL = 7, MMAP = 9, MUNMAP = 11, SELECT = 23, DUP2 = 33,
        FORK = 57, WAIT4 = 61, FCNTL = 72, FTRUNCATE = 77, EXIT_GROUP = 231, PSELECT6 = 270,
+       GETRLIMIT = 97, SETRLIMIT = 160, CLOSE_RANGE = 436,
        EVENTFD2 = 290, PIPE2 = 293, PRLIMIT64 = 302, MEMFD_CREATE = 319 };
 static const char pass[] = "WIDE-FDS-PASS\n";
-static struct pollfd { int fd; short events, revents; } entries[129];
+static struct pollfd { int fd; short events, revents; } entries[65536];
+static word bitmap[1025];
 
 int test_main(void) {
     word limit[2], value = 0, timeout[2] = {0, 0};
     CHECK(linux_call(PRLIMIT64, 0, 7, 0, (word)limit, 0, 0) == 0);
-    CHECK(limit[0] == 256 && limit[1] == 256);
+    CHECK(limit[0] == 1024 && limit[1] == 65536);
     /* The fd argument can arrive in the low half of a wider register. */
     long mem = CALL(MEMFD_CREATE, "shared-buffer", 2, 0);
     CHECK(mem >= 0 && CALL(FTRUNCATE, mem, 0x10020, 0) == 0);
@@ -31,7 +33,15 @@ int test_main(void) {
     CHECK(CALL(FCNTL, fd, 0, 64) == 64);
     CHECK(CALL(DUP2, fd, 128, 0) == 128);
     CHECK(CALL(DUP2, fd, 255, 0) == 255);
-    CHECK(CALL(DUP2, fd, 256, 0) == -9);
+    CHECK(CALL(DUP2, fd, 1024, 0) == -9);
+    CHECK(CALL(FCNTL, fd, 0, 1024) == -22);
+    CHECK(CALL(POLL, entries, 1025, 0) == -22);
+    word new_limit[2] = {65536, 65536};
+    CHECK(linux_call(PRLIMIT64, 0, 7, (word)new_limit, (word)limit, 0, 0) == 0);
+    CHECK(limit[0] == 1024 && limit[1] == 65536);
+    CHECK(CALL(FCNTL, fd, 1030, 65535) == 65535);
+    CHECK(CALL(FCNTL, 65535, 1, 0) == 1);
+    CHECK(CALL(DUP2, fd, 65536, 0) == -9);
     CHECK(CALL(CLOSE, fd, 0, 0) == 0);
 
     const word high = 1UL << 63;
@@ -47,22 +57,45 @@ int test_main(void) {
     entries[128].events = 1;
     CHECK(CALL(POLL, entries, 129, 0) == 1 && entries[128].revents == 1);
 
+    for (int i = 0; i < 65536; i++) entries[i].fd = -1;
+    entries[65535].fd = 65535;
+    entries[65535].events = 1;
+    CHECK(CALL(POLL, entries, 65536, 0) == 1 && entries[65535].revents == 1);
+    bitmap[1023] = high;
+    bitmap[1024] = 19;
+    CHECK(linux_call(SELECT, 65536, (word)bitmap, 0, 0, (word)timeout, 0) == 1);
+    CHECK(bitmap[1023] == high && bitmap[1024] == 19);
+
     long child = CALL(FORK, 0, 0, 0);
     CHECK(child >= 0);
     if (!child) {
-        int failed = CALL(READ, 255, &value, 8) != 8 || value != 1;
+        int failed = CALL(GETRLIMIT, 7, limit, 0) != 0 || limit[0] != 65536 ||
+                     CALL(READ, 65535, &value, 8) != 8 || value != 1;
+        word reduced[2] = {64, 64};
+        failed |= CALL(SETRLIMIT, 7, reduced, 0) != 0 || CALL(FCNTL, 65535, 1, 0) != 1;
+        failed |= CALL(SETRLIMIT, 7, new_limit, 0) != -1;
         CALL(EXIT_GROUP, failed, 0, 0);
         return 1;
     }
     int status = -1;
     CHECK(CALL(WAIT4, child, &status, 0) == child && status == 0);
+    CHECK(CALL(GETRLIMIT, 7, limit, 0) == 0 && limit[0] == 65536);
+    CHECK(CALL(CLOSE_RANGE, 65535, ~0UL, 0) == 0 && CALL(FCNTL, 65535, 1, 0) == -9);
+    word normal[2] = {1024, 65536};
+    CHECK(CALL(SETRLIMIT, 7, normal, 0) == 0);
+    entries[128].fd = 255;
+    entries[128].revents = 1;
     CHECK(CALL(POLL, entries, 129, 0) == 0 && entries[128].revents == 0);
     CHECK(linux_call(SELECT, 256, (word)reads, 0, 0, (word)timeout, 0) == 0);
     CHECK((reads[0] | reads[1] | reads[2] | reads[3]) == 0 && reads[4] == 123);
 
     /* Fill the table with aliases, then free two slots for a worker's pipe. */
     while (CALL(FCNTL, 255, 0, 0) >= 0) {}
+    CHECK(CALL(FCNTL, 1023, 1, 0) == 0);
     CHECK(CALL(EVENTFD2, 0, 0, 0) == -24);
+    for (int i = 0; i < 16; i++) bitmap[i] = ~0UL;
+    bitmap[0] &= ~7UL;
+    CHECK(linux_call(SELECT, 1024, 0, (word)bitmap, 0, (word)timeout, 0) == 1021);
     CHECK(CALL(CLOSE, 128, 0, 0) == 0 && CALL(CLOSE, 255, 0, 0) == 0);
     int ends[2];
     CHECK(CALL(PIPE2, ends, 0, 0) == 0 && ends[0] == 128 && ends[1] == 255);

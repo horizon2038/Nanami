@@ -166,7 +166,7 @@ pub(super) fn directory_entry<'a>(
     if directory == VirtualNode::ProcFd {
         // Resume at the next descriptor number, independent of holes and
         // closes. No table snapshot, file pin or capability is exported.
-        let Some(fd) = (cookie..LINUX_FD_MAX).find(|&fd| runtime.linux_file(caller, fd).is_some()) else {
+        let Some(fd) = (cookie..runtime.fd_table_len(caller)).find(|&fd| runtime.linux_file(caller, fd).is_some()) else {
             return Ok(None);
         };
         let mut text = Text::new(name);
@@ -463,7 +463,7 @@ pub(super) fn read(
                 process.tgid,
                 process.pid,
                 parent,
-                LINUX_FD_MAX,
+                runtime.fd_table_len(process.pid),
                 threads,
                 virtual_bytes / 1024
             ),

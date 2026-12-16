@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use super::{LinuxFileKind, LinuxSyscallContext, Runtime, Word, LINUX_FD_MAX};
 
 pub const READY_INPUT: Word = 1;
@@ -40,12 +41,29 @@ pub fn counter_writable(id: Word) -> Word {
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
 pub struct WaiterSlots {
     words: [Word; 4],
+    // Large poll snapshots live only for the duration of a parked wait.
+    // ManagedProcess copies never own or retain pointers to these buffers.
+    wide: Vec<Vec<PollFd>>,
 }
 
 impl WaiterSlots {
     pub const PREFIX: usize = 4 * Word::BITS as usize;
 
-    pub const fn new() -> Self { Self { words: [0; 4] } }
+    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new() } }
+
+    pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
+        if entries.is_empty() { return true; }
+        if slot >= self.wide.len() {
+            if self.wide.try_reserve(slot + 1 - self.wide.len()).is_err() { return false; }
+            self.wide.resize_with(slot + 1, Vec::new);
+        }
+        self.wide[slot] = entries;
+        true
+    }
+
+    pub fn take_entries(&mut self, slot: usize) -> Vec<PollFd> {
+        self.wide.get_mut(slot).map(core::mem::take).unwrap_or_default()
+    }
 
     pub fn insert(&mut self, slot: usize) {
         if slot < Self::PREFIX {
@@ -54,6 +72,7 @@ impl WaiterSlots {
     }
 
     pub fn remove(&mut self, slot: usize) {
+        drop(self.take_entries(slot));
         if slot < Self::PREFIX {
             self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
         }
@@ -86,8 +105,13 @@ impl Runtime {
     /// All new readiness parks register here before returning control to the
     /// event loop. Replacing a wait also retires its old description hold.
     pub fn park_readiness_wait(&mut self, pid: Word, wait: ReadinessWait) -> bool {
+        self.park_with_entries(pid, wait, Vec::new())
+    }
+
+    pub fn park_with_entries(&mut self, pid: Word, wait: ReadinessWait, wide: Vec<PollFd>) -> bool {
         let Some(slot) = self.managed_slot(pid) else { return false; };
         self.clear_readiness_wait_at(slot);
+        if !self.readiness_waiters.store_entries(slot, wide) { return false; }
         self.managed[slot].readiness_wait = Some(wait);
         self.readiness_waiters.insert(slot);
         true
@@ -100,13 +124,13 @@ impl Runtime {
 
     /// Return only the retired hold ID, not a copy of the entire poll set.
     pub fn clear_readiness_wait_at(&mut self, slot: usize) -> Option<Word> {
+        self.readiness_waiters.remove(slot);
         let wait = self.managed.get(slot)?.readiness_wait.as_ref()?;
         let (resource, descriptor) = (wait.unix_io_resource, wait.context.args[0]);
         if wait.sources == READY_RECORD_LOCK {
             self.record_locks.cancel(self.managed[slot].pid);
         }
         self.managed[slot].readiness_wait = None;
-        self.readiness_waiters.remove(slot);
         if resource != 0 {
             // The usual completion still has its FD, so it needs no GC walk.
             // Only a closed/replaced FD may leave the parked call as last root.
@@ -178,6 +202,7 @@ pub struct PollFd {
 }
 
 impl PollFd {
+    pub const INLINE: usize = if LINUX_FD_MAX < 256 { LINUX_FD_MAX } else { 256 };
     pub const EMPTY: Self = Self {
         fd: -1,
         events: 0,
@@ -193,7 +218,7 @@ pub struct ReadinessWait {
     pub unix_io_resource: Word,
     // Snapshot the interest set once: another process can modify shared guest
     // memory while this process is blocked. Never retain the IPC scratch buffer.
-    pub entries: [PollFd; LINUX_FD_MAX],
+    pub entries: [PollFd; PollFd::INLINE],
     pub count: usize,
     pub sources: Word,
     // Only a successful full scan certifies the descriptions used to compute

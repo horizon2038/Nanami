@@ -45,11 +45,11 @@ impl Runtime {
         }
         // These inherited values are captured before any service request or
         // process mutation. One lookup supplies the same parent for all fields.
-        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files, parent_group) =
+        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files, parent_group, nofile) =
             if let Some(parent) = self.managed_process(parent_pid) {
                 (parent.rootfs, parent.umask, parent.comm, parent.no_new_privs, parent.keep_capabilities,
                  parent.argument_vector, parent.argument_count,
-                 if share_files { Some(parent.files) } else { None }, parent.tgid)
+                 if share_files { Some(parent.files) } else { None }, parent.tgid, parent.nofile)
             } else {
                 if share_files {
                     return false;
@@ -57,7 +57,8 @@ impl Runtime {
                 let mut comm = [0; 16];
                 let count = image_name.len().min(15);
                 comm[..count].copy_from_slice(&image_name[..count]);
-                (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None, 0)
+                (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None, 0,
+                 [LINUX_FD_DEFAULT, LINUX_FD_MAX])
             };
         // Sample once at creation, not from a stale syscall clock cache.
         // If the timer is unavailable, proc reports an unknown start time (0).
@@ -96,6 +97,7 @@ impl Runtime {
                     vm_members: VmMembers::singleton(i),
                     fs_group: pid,
                     umask,
+                    nofile,
                     parent_pid,
                     child_subreaper: false,
                     orphaned: false,

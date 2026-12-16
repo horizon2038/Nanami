@@ -3,7 +3,9 @@
 use super::{LinuxFile, Word};
 use alloc::{collections::VecDeque, vec::Vec};
 
-pub const SOCKET_LIMIT: usize = 128;
+pub const SOCKET_LIMIT: usize = 2048;
+// Lookup stores slot + 1; mark traversal stores the slot itself.
+const _: () = assert!(SOCKET_LIMIT <= u16::MAX as usize);
 #[cfg(test)]
 static RIGHTS_PACKET_VISITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 // A hint, never an identity or capacity limit. Collisions retain the original
@@ -140,7 +142,7 @@ impl Socket {
 
 pub struct Sockets {
     entries: Vec<Socket>,
-    lookup: [usize; LOOKUP_SLOTS],
+    lookup: [u16; LOOKUP_SLOTS],
     next_id: Word,
     sweeping: bool,
 }
@@ -189,6 +191,7 @@ impl Sockets {
     fn index(&self, id: Word) -> Option<usize> {
         if LOOKUP_SLOTS != 0 {
             if let Some(index) = self.lookup[id % SOCKET_LIMIT].checked_sub(1) {
+                let index = usize::from(index);
                 if self.entries.get(index).is_some_and(|socket| socket.id == id) {
                     return Some(index);
                 }
@@ -199,14 +202,14 @@ impl Sockets {
 
     fn remember(&mut self, index: usize) {
         if LOOKUP_SLOTS != 0 {
-            self.lookup[self.entries[index].id % SOCKET_LIMIT] = index + 1;
+            self.lookup[self.entries[index].id % SOCKET_LIMIT] = (index + 1) as u16;
         }
     }
 
     fn remove_index(&mut self, index: usize) -> Socket {
         if LOOKUP_SLOTS != 0 {
             let slot = self.entries[index].id % SOCKET_LIMIT;
-            if self.lookup[slot] == index + 1 {
+            if usize::from(self.lookup[slot]) == index + 1 {
                 self.lookup[slot] = 0;
             }
         }
@@ -291,12 +294,11 @@ impl Sockets {
     // must not force a complete rescan of every marked packet at each depth.
     // Entry indices stay stable until tracing finishes and sweep begins.
     pub fn trace_marks(&mut self) {
-        const _: () = assert!(SOCKET_LIMIT <= u8::MAX as usize + 1);
-        let mut pending = [0u8; SOCKET_LIMIT];
+        let mut pending = [0u16; SOCKET_LIMIT];
         let mut count = 0;
         for (index, socket) in self.entries.iter().enumerate() {
             if socket.marked {
-                pending[count] = index as u8;
+                pending[count] = index as u16;
                 count += 1;
             }
         }
@@ -322,11 +324,11 @@ impl Sockets {
         }
     }
 
-    fn queue_mark(&mut self, id: Word, pending: &mut [u8; SOCKET_LIMIT], count: &mut usize) {
+    fn queue_mark(&mut self, id: Word, pending: &mut [u16; SOCKET_LIMIT], count: &mut usize) {
         if let Some(index) = self.index(id) {
             if !self.entries[index].marked {
                 self.entries[index].marked = true;
-                pending[*count] = index as u8;
+                pending[*count] = index as u16;
                 *count += 1;
             }
         }

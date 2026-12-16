@@ -7,7 +7,7 @@ use core::cell::RefCell;
 #[path = "drm.rs"]
 pub mod drm;
 
-pub const OBJECT_LIMIT: usize = 256;
+pub const OBJECT_LIMIT: usize = 2048;
 pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
 pub const EPOLL_EDGE: u32 = 1 << 31;
 const EPOLL_ERROR: u32 = 8;

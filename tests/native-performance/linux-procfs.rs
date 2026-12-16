@@ -215,6 +215,7 @@ impl Runtime {
             memory_maps: Vec::new(),
         }
     }
+    fn fd_table_len(&self, _: Word) -> Word { LINUX_FD_MAX }
     fn linux_file(&self, pid: Word, fd: Word) -> Option<()> {
         self.managed_process(pid)?.open_fds.contains(&fd).then_some(())
     }

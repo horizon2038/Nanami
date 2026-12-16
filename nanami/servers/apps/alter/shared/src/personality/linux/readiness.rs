@@ -56,13 +56,13 @@ pub(super) fn scan_readiness(
     pid: Word,
     wait: &mut ReadinessWait,
 ) -> Result<Word, i32> {
-    scan_selected(runtime, pid, wait, None)
+    scan_selected(runtime, pid, wait, None, &mut [])
 }
 
 /// A mask is admitted only for a stable, previously empty ordinary poll set.
 /// Other sources and changed descriptions retain the full provider scan.
 pub(super) fn scan_selected(runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
-    selected: Option<Word>) -> Result<Word, i32>
+    selected: Option<Word>, wide: &mut [PollFd]) -> Result<Word, i32>
 {
     let mut ready = 0;
     let mut input_pumped = false;
@@ -70,7 +70,14 @@ pub(super) fn scan_selected(runtime: &mut Runtime, pid: Word, wait: &mut Readine
         wait.sources = 0;
         wait.unix_interests = UnixWakeTargets::EMPTY;
     }
-    for (index, entry) in wait.entries[..wait.count].iter_mut().enumerate() {
+    let entries = if wait.count <= PollFd::INLINE {
+        &mut wait.entries[..wait.count]
+    } else if wide.len() == wait.count {
+        wide
+    } else {
+        return Err(super::EIO);
+    };
+    for (index, entry) in entries.iter_mut().enumerate() {
         if selected.is_some_and(|mask| index < Word::BITS as usize && mask & (1 << index) == 0) {
             // Zero was proved by the preceding scan. Preserve its source
             // subscriptions, not a cached live-ready result or guest bytes.

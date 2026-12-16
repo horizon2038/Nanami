@@ -1,6 +1,14 @@
 use super::*;
 
 impl Runtime {
+    pub fn fd_table_len(&self, pid: Word) -> Word {
+        self.managed_process(pid).map_or(0, |process| process.files.len())
+    }
+
+    pub fn nofile_limit(&self, pid: Word) -> Word {
+        self.managed_process(pid).map_or(0, |process| process.nofile[0])
+    }
+
     pub fn files_generation(&self, pid: Word) -> Word {
         self.managed_process(pid).map_or(0, |process| process.files.generation())
     }
@@ -9,7 +17,7 @@ impl Runtime {
         if fd as usize >= LINUX_FD_MAX {
             return None;
         }
-        let file = self.managed_process(pid)?.files[fd as usize];
+        let file = *self.managed_process(pid)?.files.get(fd)?;
         file.is_open().then_some(file)
     }
 
@@ -36,7 +44,8 @@ impl Runtime {
         let Some(process) = self.managed_process_mut(pid) else {
             return false;
         };
-        process.files[fd as usize] = file;
+        if !process.files.ensure_len(fd + 1) { return false; }
+        process.files[fd] = file;
         true
     }
 
@@ -44,14 +53,7 @@ impl Runtime {
         if fd as usize >= LINUX_FD_MAX {
             return None;
         }
-        let process = self.managed_process_mut(pid)?;
-        let old = process.files[fd as usize];
-        process.files[fd as usize] = LinuxFile::EMPTY;
-        if old.is_open() {
-            Some(old)
-        } else {
-            None
-        }
+        self.managed_process_mut(pid)?.files.clear(fd)
     }
 
     pub fn allocate_linux_file(
@@ -61,18 +63,7 @@ impl Runtime {
         min_fd: Word,
     ) -> Option<Word> {
         let process = self.managed_process_mut(pid)?;
-        let mut fd = min_fd as usize;
-        if fd >= process.files.len() {
-            return None;
-        }
-        while fd < process.files.len() {
-            if !process.files[fd].is_open() {
-                process.files[fd] = file;
-                return Some(fd as Word);
-            }
-            fd += 1;
-        }
-        None
+        process.files.allocate(file, min_fd, process.nofile[0])
     }
 
     pub fn set_cwd(&mut self, pid: Word, path: &[u8]) -> bool {
@@ -102,35 +93,37 @@ impl Runtime {
         };
         child.cwd = cwd;
         child.cwd_len = cwd_len;
-        child.files.copy_from_slice(&files);
+        if child.files.same_storage(files) { return true; }
+        if !child.files.ensure_len(files.len()) { return false; }
+        child.files[..files.len()].copy_from_slice(&files);
+        child.files[files.len()..].fill(LinuxFile::EMPTY);
         true
     }
 
     pub fn allocate_pipe(&mut self) -> Option<Word> {
-        let mut i = 0usize;
-        while i < self.pipes.len() {
-            if !self.pipes[i].active {
-                let layout = ::core::alloc::Layout::new::<[u8; LINUX_PIPE_BYTES]>();
-                // len starts at zero. copy_in initializes bytes before making
-                // them readable, so unused capacity need not be zeroed.
-                let buffer = unsafe { alloc::alloc::alloc(layout) };
-                if buffer.is_null() {
-                    return None;
-                }
-                self.pipes[i] = LinuxPipe {
-                    active: true,
-                    readers: 1,
-                    writers: 1,
-                    buffer: buffer as Word,
-                    read: 0,
-                    write: 0,
-                    len: 0,
-                };
-                return Some(i as Word);
-            }
-            i += 1;
+        let i = self.pipes.iter().position(|pipe| !pipe.active).unwrap_or(self.pipes.len());
+        if i == self.pipes.len() {
+            if i == LINUX_PIPE_MAX { return None; }
+            self.pipes.try_reserve(1).ok()?;
+            self.pipes.push(LinuxPipe::EMPTY);
         }
-        None
+        let layout = ::core::alloc::Layout::new::<[u8; LINUX_PIPE_BYTES]>();
+        // len starts at zero. copy_in initializes bytes before making
+        // them readable, so unused capacity need not be zeroed.
+        let buffer = unsafe { alloc::alloc::alloc(layout) };
+        if buffer.is_null() {
+            return None;
+        }
+        self.pipes[i] = LinuxPipe {
+            active: true,
+            readers: 1,
+            writers: 1,
+            buffer: buffer as Word,
+            read: 0,
+            write: 0,
+            len: 0,
+        };
+        Some(i)
     }
 
     pub fn release_pipe(&mut self, pipe_id: Word) {

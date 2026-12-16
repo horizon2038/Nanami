@@ -18,6 +18,7 @@ pub struct LinuxFile {
     flags: usize,
 }
 impl LinuxFile {
+    fn is_open(self) -> bool { self.kind != LinuxFileKind::Empty }
     const EMPTY: Self = Self {
         kind: LinuxFileKind::Empty,
         flags: 0,

@@ -465,7 +465,7 @@ pub(super) fn park(
     if flags(runtime, file, None)? & LINUX_O_NONBLOCK != 0 && !job_stop {
         return Ok(false);
     }
-    let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
     entries[0] = PollFd {
         fd: context.args[0] as i32,
         events: if matches!(context.number, SYS_READ | SYS_READV) {

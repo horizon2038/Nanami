@@ -1,7 +1,7 @@
 use super::{
     cleanup_graphics_for_process, close_socket_file, map_request_error,
     map_word, posix, release_pipe_file, translate_open_flags, virtual_node_stat, LinuxFile, LinuxFileKind, Runtime,
-    VirtualNode, Word, EBADF, EINVAL, EMFILE, ESPIPE, ESRCH, LINUX_FD_CLOEXEC, LINUX_FD_MAX,
+    VirtualNode, Word, EBADF, EINVAL, EMFILE, ESPIPE, ESRCH, LINUX_FD_CLOEXEC,
     LINUX_F_DUPFD, LINUX_F_DUPFD_CLOEXEC, LINUX_F_GETFD, LINUX_F_GETFL, LINUX_F_SETFD,
     LINUX_F_SETFL, LINUX_O_APPEND, LINUX_O_CLOEXEC, LINUX_O_CREAT,
     LINUX_O_NONBLOCK, LINUX_O_TRUNC,
@@ -44,15 +44,18 @@ pub(super) fn sys_dup2(
     old_fd: Word,
     new_fd: Word,
 ) -> Result<Word, i32> {
-    if new_fd as usize >= LINUX_FD_MAX {
-        return Err(EBADF);
-    }
     let file = runtime.linux_file(pid, old_fd).ok_or(EBADF)?;
     if old_fd == new_fd {
         return Ok(new_fd);
     }
-    close_linux_fd(runtime, pid, new_fd)?;
+    let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+    if new_fd >= process.nofile[0] { return Err(EBADF); }
+    if !process.files.ensure_len(new_fd + 1) { return Err(EMFILE); }
     let mut new_file = duplicate_linux_file(runtime, file)?;
+    if let Err(error) = close_linux_fd(runtime, pid, new_fd) {
+        release_file_description(runtime, new_file);
+        return Err(error);
+    }
     new_file.flags &= !LINUX_FD_CLOEXEC;
     if runtime.set_linux_file(pid, new_fd, new_file) {
         if new_fd <= 2 && super::process_trace_enabled(runtime, pid) {
@@ -66,9 +69,7 @@ pub(super) fn sys_dup2(
         }
         Ok(new_fd)
     } else {
-        if new_file.has_posix_backend() {
-            let _ = close_posix_reference(runtime, new_file.posix_fd);
-        }
+        release_file_description(runtime, new_file);
         Err(EBADF)
     }
 }
@@ -224,6 +225,10 @@ pub(super) fn sys_fcntl(
     match command {
         LINUX_F_DUPFD | LINUX_F_DUPFD_CLOEXEC => {
             let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+            let argument = argument as u32 as Word;
+            if argument >= runtime.managed_process(pid).ok_or(ESRCH)?.nofile[0] {
+                return Err(EINVAL);
+            }
             let mut new_file = duplicate_linux_file(runtime, file)?;
             new_file.flags = if command == LINUX_F_DUPFD_CLOEXEC {
                 new_file.flags | LINUX_FD_CLOEXEC
@@ -533,7 +538,8 @@ pub fn close_process_files_checked(runtime: &mut Runtime, pid: Word) -> Result<(
             }
         }
     }
-    while !shared_files && fd < LINUX_FD_MAX {
+    let end = runtime.managed_process(pid).map_or(0, |p| p.files.len());
+    while !shared_files && fd < end {
         if let Err(error) = close_linux_fd(runtime, pid, fd as Word) {
             first_error.get_or_insert(error);
         }
@@ -550,7 +556,8 @@ pub fn close_process_files_checked(runtime: &mut Runtime, pid: Word) -> Result<(
 
 pub(super) fn close_cloexec_files(runtime: &mut Runtime, pid: Word) {
     let mut fd = 0usize;
-    while fd < LINUX_FD_MAX {
+    let end = runtime.managed_process(pid).map_or(0, |p| p.files.len());
+    while fd < end {
         if let Some(file) = runtime.linux_file(pid, fd as Word) {
             if (file.flags & LINUX_FD_CLOEXEC) != 0 {
                 let _ = close_linux_fd(runtime, pid, fd as Word);
@@ -575,7 +582,10 @@ pub(super) fn inherit_linux_files(
         return Err(EINVAL);
     }
     let mut fd = 0usize;
-    while fd < LINUX_FD_MAX {
+    if !runtime.managed_process_mut(child_pid).ok_or(ESRCH)?.files.ensure_len(files.len()) {
+        return Err(EMFILE);
+    }
+    while fd < files.len() {
         let file = files[fd];
         if file.is_open() {
             let child_file = match duplicate_linux_file(runtime, file) {

@@ -4,6 +4,9 @@ use crate::state::readiness::*;
 use alloc::vec::Vec;
 
 const ONESHOT: u32 = 1 << 30;
+// A bounded reply is independent of the registration limit. The next
+// epoll_wait resumes at the watch after the last successfully copied event.
+const EVENT_BATCH: usize = 256;
 
 #[cfg(test)]
 static WATCH_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -151,7 +154,7 @@ pub(super) fn wait_set(
         return Err(EFAULT);
     }
     object(runtime, file.resource)?;
-    let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
     entries[0] = PollFd {
         fd: context.args[0] as i32,
         events: LINUX_POLLIN,
@@ -305,7 +308,7 @@ pub(super) fn complete(
     let id = file.resource;
     let count = object(runtime, id)?.watches.len();
     let max = (context.args[2] as usize)
-        .min(WATCH_LIMIT)
+        .min(EVENT_BATCH)
         .min(runtime.posix_shm_size / EVENT_BYTES);
     if max == 0 {
         return Err(EINVAL);
@@ -332,7 +335,7 @@ pub(super) fn complete(
             continue;
         }
         let (bytes, selected) = output.get_or_insert_with(|| (
-            [0u8; WATCH_LIMIT * EVENT_BYTES], [0usize; WATCH_LIMIT],
+            [0u8; EVENT_BATCH * EVENT_BYTES], [0usize; EVENT_BATCH],
         ));
         let event = &mut bytes[written * EVENT_BYTES..(written + 1) * EVENT_BYTES];
         event[..4].copy_from_slice(&events.to_le_bytes());

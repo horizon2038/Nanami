@@ -17,7 +17,11 @@ pub(super) fn close(
     }
     if flags & UNSHARE != 0 && runtime.files_shared_with_live_task(pid) {
         let original = runtime.managed_process(pid).ok_or(ESRCH)?.files;
-        let mut private = crate::state::FileTable::new([LinuxFile::EMPTY; LINUX_FD_MAX]);
+        let mut private = crate::state::FileTable::new([]);
+        if !private.ensure_len(original.len()) {
+            private.release();
+            return Err(EMFILE);
+        }
         for (index, file) in original.iter().copied().enumerate() {
             if file.kind == LinuxFileKind::Empty {
                 continue;
@@ -35,7 +39,8 @@ pub(super) fn close(
         }
         runtime.managed_process_mut(pid).ok_or(ESRCH)?.files = private;
     }
-    for fd in first as usize..=(last as usize).min(LINUX_FD_MAX - 1) {
+    let len = runtime.managed_process(pid).ok_or(ESRCH)?.files.len();
+    for fd in first as usize..len.min((last as usize).saturating_add(1)) {
         if flags & CLOEXEC != 0 {
             if let Some(mut file) = runtime.linux_file(pid, fd) {
                 file.flags |= LINUX_FD_CLOEXEC;

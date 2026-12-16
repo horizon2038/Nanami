@@ -1234,7 +1234,7 @@ pub fn dispatch_syscall(
             context.args[2],
         ),
         SYS_GETRANDOM => random::getrandom(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
-        SYS_GETRLIMIT | SYS_PRLIMIT64 => sys_getrlimit(runtime, native_pid, context),
+        SYS_GETRLIMIT | SYS_SETRLIMIT | SYS_PRLIMIT64 => sys_getrlimit(runtime, native_pid, context),
         SYS_FUTEX => return futex::dispatch(runtime, native_pid, context),
         SYS_RSEQ => Err(ENOSYS),
         _ => {

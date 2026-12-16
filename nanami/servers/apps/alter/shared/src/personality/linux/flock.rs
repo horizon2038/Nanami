@@ -39,7 +39,7 @@ pub(super) fn park(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContex
     runtime.park_readiness_wait(pid, ReadinessWait {
         context,
         unix_io_resource: 0,
-        entries: [PollFd::EMPTY; LINUX_FD_MAX],
+        entries: [PollFd::EMPTY; PollFd::INLINE],
         count: 0,
         sources: READY_FLOCK,
         files_generation: 0,

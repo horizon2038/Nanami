@@ -38,7 +38,8 @@ fn executable_names_truncate_only_display_metadata_and_clear_old_suffixes() {
 }
 const LINUX_CWD_MAX: usize = 128;
 const LINUX_TERMINAL_LINE_MAX: usize = 256;
-const LINUX_FD_MAX: usize = 64;
+const LINUX_FD_MAX: usize = 65_536;
+const LINUX_FD_DEFAULT: usize = 1024;
 mod abi { pub const ALTER_PATH_MAX: usize = 256; pub const SLOT_TIMER_SERVICE: usize = 31; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 mod context;
@@ -50,6 +51,7 @@ pub struct LinuxFile {
     local_port: u16, peer_port: u16, peer_ip: u32, offset: Word, resource: Word,
 }
 impl LinuxFile {
+    fn is_open(self) -> bool { self.kind != LinuxFileKind::Empty }
     const EMPTY: Self = Self { kind: LinuxFileKind::Empty, posix_fd: 0, flags: 0,
         local_port: 0, peer_port: 0, peer_ip: 0, offset: 0, resource: 0 };
 }
@@ -131,6 +133,7 @@ pub struct ManagedProcess {
     pub vm_writable_private_shared: bool,
     pub fs_group: Word,
     pub umask: Word,
+    pub nofile: [Word; 2],
     pub parent_pid: Word,
     pub child_subreaper: bool,
     pub orphaned: bool,
@@ -209,6 +212,7 @@ impl ManagedProcess {
         vm_writable_private_shared: false,
         fs_group: 0,
         umask: 0o022,
+        nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -305,8 +309,8 @@ impl Runtime {
     }
 }
 fn root_cwd() -> [u8;LINUX_CWD_MAX] { let mut a=[0;LINUX_CWD_MAX]; a[0]=b'/'; a }
-fn default_files(terminal: Word) -> [LinuxFile;LINUX_FD_MAX] {
-    let mut files = [LinuxFile::EMPTY;LINUX_FD_MAX];
+fn default_files(terminal: Word) -> [LinuxFile;16] {
+    let mut files = [LinuxFile::EMPTY;16];
     if terminal != 0 { for f in &mut files[..3] { f.kind = LinuxFileKind::Terminal; } }
     files
 }
@@ -459,12 +463,12 @@ fn exec_drops_only_the_child_borrowed_mapping_handle_including_exited_peers() {
 #[test]
 fn clone_files_installer_avoids_temporary_allocation_and_keeps_parent_table_alive() {
     let mut r=Runtime::new(); parent(&mut r);
-    let size=FileTable::allocation_bytes();
+    let size=FileTable::allocation_bytes() + 16 * core::mem::size_of::<LinuxFile>();
     let control=measured(|| {
         assert!(r.install_managed_child_process(2,1,9,12,7,b"child"));
         assert!(r.share_task_resources(1,2,true,true,true));
     });
-    assert_eq!(control,(1,size,1,size)); r.remove(2);
+    assert_eq!(control,(2,size,2,size)); r.remove(2);
     let shared=measured(|| {
         for _ in 0..128 {
             assert!(r.install_managed_child_task(2,1,9,12,7,b"child",true));
@@ -481,7 +485,7 @@ fn clone_files_installer_avoids_temporary_allocation_and_keeps_parent_table_aliv
     });
     assert_eq!(shared,(0,0,0,0));
     println!("CLONE-FILES-TABLE control={control:?} shared128={shared:?}");
-    assert_eq!(measured(||r.remove(1)),(0,0,1,size));
+    assert_eq!(measured(||r.remove(1)),(0,0,2,size));
 }
 #[test]
 fn rollback_before_and_after_resource_sharing_preserves_parent_and_last_owner_release() {
@@ -499,8 +503,8 @@ fn rollback_before_and_after_resource_sharing_preserves_parent_and_last_owner_re
     assert_eq!(measured(||r.remove(1)),(0,0,0,0));
     assert!(!r.files_shared_with_live_task(2));
     assert_eq!(r.managed_process(2).unwrap().files[9].posix_fd,123);
-    let size=FileTable::allocation_bytes();
-    assert_eq!(measured(||r.remove(2)),(0,0,1,size));
+    let size=FileTable::allocation_bytes() + 16 * core::mem::size_of::<LinuxFile>();
+    assert_eq!(measured(||r.remove(2)),(0,0,2,size));
 }
 #[test]
 fn private_child_retains_default_stdio_and_installer_metadata() {
@@ -531,4 +535,31 @@ fn invalid_name_missing_shared_parent_and_full_table_do_not_allocate() {
     assert_eq!(measured(||assert!(!r.install_managed_child_task(99,1,9,12,7,b"child",true))),(0,0,0,0));
     assert_eq!(r.managed_process(1).unwrap().files[9].posix_fd,123);
     r.remove(1);
+}
+
+
+#[test]
+fn shared_table_grows_at_the_requested_limit_and_reuses_the_lowest_hole() {
+    let mut table = FileTable::new([LinuxFile::EMPTY; 16]);
+    let mut alias = table;
+    let identity = table.lock_owner();
+    let file = LinuxFile { kind: LinuxFileKind::Posix, ..LinuxFile::EMPTY };
+    for fd in 0..1024 {
+        assert_eq!(alias.allocate(file, 0, 1024), Some(fd));
+    }
+    assert!(table.allocate(file, 0, 1024).is_none());
+    let generation = table.generation();
+    assert_eq!(table.allocate(file, 65535, 65536), Some(65535));
+    assert_ne!(generation, alias.generation());
+    assert_eq!(alias.lock_owner(), identity);
+    assert!(alias[65535].is_open());
+    assert!(alias.clear(65535).is_some());
+    assert_eq!(table.len(), 1024);
+    assert!(table.clear(3).is_some());
+    assert!(alias.allocate(file, 4, 1024).is_none());
+    assert_eq!(table.allocate(file, 0, 16), Some(3));
+    alias[0] = LinuxFile::EMPTY;
+    assert_eq!(table.allocate(file, 0, 1), Some(0));
+    assert!(!table.ensure_len(65537));
+    table.release();
 }

@@ -82,12 +82,12 @@ use super::framebuffer_size::FramebufferSize;
 use crate::abi::{ALTER_IMAGE_NAME_MAX, ALTER_CONTROL_CLIENT_MAX};
 use crate::process::LinuxSyscallContext;
 
-// Shared by allocation, RLIMIT_NOFILE, poll, select and epoll. Each
-// WebKit worker can hold its own eventfd and timers alongside the page's FDs.
-pub const LINUX_FD_MAX: usize = 256;
+// This is an FD number bound, never an allocation size.
+pub const LINUX_FD_MAX: usize = 65_536;
+pub const LINUX_FD_DEFAULT: usize = 1024;
 pub const LINUX_CWD_MAX: usize = 4096;
 pub const LINUX_TERMINAL_LINE_MAX: usize = 256;
-pub const LINUX_PIPE_MAX: usize = 16;
+pub const LINUX_PIPE_MAX: usize = 1024;
 pub const ALTER_GRAPHICS_SESSION_MAX: usize = 4;
 pub const ALTER_EVDEV_QUEUE_CAPACITY: usize = 128;
 pub const ALTER_EVDEV_KEY_BYTES: usize = (0x2ff + 1) / 8; // Linux KEY_MAX
@@ -316,6 +316,7 @@ pub struct ManagedProcess {
     pub vm_writable_private_shared: bool,
     pub fs_group: Word,
     pub umask: Word,
+    pub nofile: [Word; 2],
     pub parent_pid: Word,
     // Guest process-tree policy belongs to Alter, never the native Kernel.
     // Subreaper state is per thread group and is not inherited by fork.
@@ -410,6 +411,7 @@ impl ManagedProcess {
         vm_writable_private_shared: false,
         fs_group: 0,
         umask: 0o022,
+        nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -625,7 +627,7 @@ pub struct Runtime {
     pub signals_pending: bool,
     pub managed: alloc::vec::Vec<ManagedProcess>,
     process_index: process_index::ProcessIndex,
-    pub pipes: [LinuxPipe; LINUX_PIPE_MAX],
+    pub pipes: alloc::vec::Vec<LinuxPipe>,
     pub poll_objects: poll_objects::Objects,
     memfd_page_factory: core::cell::RefCell<nanami_runtime::MemoryPageFactory>,
     pub tasks: task_sync::Tasks,
@@ -736,7 +738,7 @@ impl Runtime {
             signals_pending: false,
             managed: task_slots::new(),
             process_index: process_index::ProcessIndex::new(),
-            pipes: [LinuxPipe::EMPTY; LINUX_PIPE_MAX],
+            pipes: alloc::vec::Vec::new(),
             poll_objects: poll_objects::Objects::new(),
             memfd_page_factory: core::cell::RefCell::new(nanami_runtime::MemoryPageFactory::new()),
             tasks: task_sync::Tasks::new(),
@@ -751,8 +753,8 @@ fn root_cwd() -> [u8; LINUX_CWD_MAX] {
     cwd
 }
 
-fn default_files(terminal_id: Word) -> [LinuxFile; LINUX_FD_MAX] {
-    let mut files = [LinuxFile::EMPTY; LINUX_FD_MAX];
+fn default_files(terminal_id: Word) -> [LinuxFile; 16] {
+    let mut files = [LinuxFile::EMPTY; 16];
     if terminal_id != 0 {
         files[0] = LinuxFile::terminal();
         files[1] = LinuxFile::terminal();

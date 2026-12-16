@@ -274,7 +274,7 @@ const LINUX_FD_MAX: usize = 256;
 mod pipe_limits;
 use pipe_limits::LINUX_PIPE_BYTES;
 const LINUX_POLLFD_BYTES: usize = 8;
-const LINUX_POLLFD_MAX: usize = LINUX_FD_MAX;
+const LINUX_POLLFD_MAX: usize = 2048;
 const LINUX_TIMESPEC_BYTES: usize = 16;
 const LINUX_POLLIN: i16 = 1;
 const LINUX_POLLPRI: i16 = 2;
@@ -531,6 +531,7 @@ impl Runtime {
         Ok(true)
     }
 
+    fn nofile_limit(&self, _: Word) -> Word { LINUX_POLLFD_MAX }
     fn managed_slot(&self, pid: Word) -> Option<usize> {
         self.managed.iter().position(|process| process.pid == pid)
     }
@@ -665,6 +666,12 @@ fn copyout_owned(r: &mut Runtime, _: Word, ptr: Word, source: &[u8]) -> Result<(
 }
 mod guest_memory {
     use super::*;
+    pub(super) fn copyin_into(r: &mut Runtime, pid: Word, ptr: Word, dst: Word, bytes: Word) -> Result<(), i32> {
+        let saved = core::mem::replace(&mut r.posix_shm, dst);
+        let result = read_target_memory(r, pid, ptr, bytes);
+        r.posix_shm = saved;
+        result
+    }
     pub(super) fn copyout_owned_many<const N: usize>(r: &mut Runtime, pid: Word, fields: &[(Word, &[u8]); N]) -> Result<(), i32> {
         SELECT_BATCH_CALLS.with(|n| n.set(n.get() + 1));
         for &(ptr, bytes) in fields { copyout_owned(r, pid, ptr, bytes)?; }
@@ -2210,7 +2217,7 @@ fn readiness_wake_preserves_live_slot_order_when_a_query_installs_a_waiter() {
         assert_eq!(poll(&mut r, &mut input, -1), EmulationAction::Park);
         let context = LinuxSyscallContext { number: SYS_POLL,
             args: [pipe.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
-        let mut wait = read_poll_set(&mut r, 2, context).unwrap();
+        let mut wait = read_poll_set(&mut r, 2, context, &mut Vec::new()).unwrap();
         wait.sources = READY_PIPE;
         r.install_wait_on_pump = Some((2, wait));
         r.pipe.len = 1;
@@ -2475,6 +2482,29 @@ fn infinite_wait_only_rechecks_its_sources_and_snapshots_guest_interest() {
     RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 1)]));
 }
 #[test]
+fn wide_poll_owns_its_snapshot_across_rescans_and_discards_it_on_cancel() {
+    let mut r = runtime();
+    let mut entries = vec![fd(-1, 0); 1100];
+    entries[1099] = fd(1, LINUX_POLLIN);
+    assert_eq!(poll(&mut r, &mut entries, -1), EmulationAction::Park);
+    entries[1099] = fd(999, 0);
+    wake_readiness_waiters(&mut r, READY_INPUT);
+    assert!(r.managed[0].readiness_wait.is_some());
+    r.mouse_ready = true;
+    wake_readiness_waiters(&mut r, READY_INPUT);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(entries[1099].revents, LINUX_POLLIN);
+    assert!(r.readiness_waiters.take_entries(0).is_empty());
+    r.mouse_ready = false;
+    entries[1099] = fd(1, LINUX_POLLIN);
+    assert_eq!(poll(&mut r, &mut entries, -1), EmulationAction::Park);
+    r.clear_readiness_wait(1);
+    assert!(r.readiness_waiters.take_entries(0).is_empty());
+    wake_readiness_waiters(&mut r, READY_INPUT);
+    RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 1)]));
+}
+
+#[test]
 fn finite_wait_is_one_shot_and_not_rescanned_by_early_timer() {
     let mut r = runtime();
     let mut fds = [fd(1, LINUX_POLLIN)];
@@ -2650,7 +2680,7 @@ fn sparse_select_entries_match_scalar_fd_scan_at_every_nfds_boundary() {
                         | (if sets[2][word] & bit != 0 { LINUX_POLLPRI } else { 0 });
                     (events != 0).then_some((fd as i32, events, 0i16))
                 }).collect();
-                let wait = read_poll_set(&mut r, 1, ctx).unwrap();
+                let wait = read_poll_set(&mut r, 1, ctx, &mut Vec::new()).unwrap();
                 let actual: Vec<_> = wait.entries[..wait.count].iter()
                     .map(|entry| (entry.fd, entry.events, entry.revents)).collect();
                 assert_eq!(actual, expected);
@@ -2660,7 +2690,7 @@ fn sparse_select_entries_match_scalar_fd_scan_at_every_nfds_boundary() {
     }
     r.copy_error = true;
     let empty = LinuxSyscallContext { number: SYS_SELECT, args: [0, 1, 2, 3, 0, 0] };
-    assert_eq!(read_poll_set(&mut r, 1, empty).unwrap().count, 0);
+    assert_eq!(read_poll_set(&mut r, 1, empty, &mut Vec::new()).unwrap().count, 0);
 }
 #[test]
 fn select_results_batch_present_sets_in_order_and_preserve_aliases() {
@@ -2673,12 +2703,12 @@ fn select_results_batch_present_sets_in_order_and_preserve_aliases() {
                     if mask & (1 << i) == 0 { 0 } else { base + if alias { 0 } else { i * 8 } }
                 });
                 let ctx = LinuxSyscallContext { number, args: [3, pointers[0], pointers[1], pointers[2], 0, 0] };
-                let mut wait = read_poll_set(&mut r, 1, ctx).unwrap();
+                let mut wait = read_poll_set(&mut r, 1, ctx, &mut Vec::new()).unwrap();
                 for entry in &mut wait.entries[..wait.count] {
                     entry.revents = [LINUX_POLLIN, LINUX_POLLOUT, LINUX_POLLPRI][entry.fd as usize];
                 }
                 SELECT_BATCH_CALLS.with(|n| n.set(0));
-                assert_eq!(write_poll_set(&mut r, 1, &wait), Ok(mask.count_ones() as usize));
+                assert_eq!(write_poll_set(&mut r, 1, &wait, &[]), Ok(mask.count_ones() as usize));
                 let mut expected = [7usize; 3];
                 for i in 0..3 {
                     if pointers[i] != 0 { expected[if alias { 0 } else { i }] = 1 << i; }
@@ -2699,13 +2729,13 @@ fn select_outputs_boundary_fds_without_touching_the_tail() {
             let context = LinuxSyscallContext { number,
                 args: [nfds, sets[0].as_mut_ptr() as Word, sets[1].as_mut_ptr() as Word,
                     sets[2].as_mut_ptr() as Word, 0, 0] };
-            let mut wait = read_poll_set(&mut r, 1, context).unwrap();
+            let mut wait = read_poll_set(&mut r, 1, context, &mut Vec::new()).unwrap();
             for entry in &mut wait.entries[..wait.count] {
                 if entry.fd as usize == nfds - 1 {
                     entry.revents = LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI;
                 }
             }
-            assert_eq!(write_poll_set(&mut r, 1, &wait), Ok(3));
+            assert_eq!(write_poll_set(&mut r, 1, &wait, &[]), Ok(3));
             for set in sets {
                 let words = nfds.div_ceil(64);
                 for (index, value) in set.iter().copied().enumerate() {
@@ -2728,14 +2758,14 @@ fn select_result_batch_keeps_fault_prefix_and_skips_zero_nfds_outputs() {
     for fail in 0..3 {
         let mut r = runtime(); let mut sets = [7usize; 3]; let base = sets.as_mut_ptr() as Word;
         let ctx = LinuxSyscallContext { number: SYS_SELECT, args: [3, base, base + 8, base + 16, 0, 0] };
-        let mut wait = read_poll_set(&mut r, 1, ctx).unwrap();
+        let mut wait = read_poll_set(&mut r, 1, ctx, &mut Vec::new()).unwrap();
         for entry in &mut wait.entries[..wait.count] { entry.revents = 0; }
         COPYOUT_ATTEMPTS.with(|n| n.set(0)); COPYOUT_FAIL_AT.with(|n| n.set(Some(fail)));
-        assert_eq!(write_poll_set(&mut r, 1, &wait), Err(EFAULT));
+        assert_eq!(write_poll_set(&mut r, 1, &wait, &[]), Err(EFAULT));
         assert_eq!(sets, core::array::from_fn(|i| if i < fail { 0 } else { 7 }));
         COPYOUT_FAIL_AT.with(|n| n.set(None));
         wait.context.args[0] = 0; r.copy_error = true;
-        assert_eq!(write_poll_set(&mut r, 1, &wait), Ok(0));
+        assert_eq!(write_poll_set(&mut r, 1, &wait, &[]), Ok(0));
     }
 }
 
@@ -2756,7 +2786,7 @@ fn nanosecond_poll_deadlines_and_remaining_times_match_generic_arithmetic() {
                 let mut r = runtime(); r.monotonic_ticks = 0; r.monotonic_tick_hz = hz;
                 let mut output = [Word::MAX; 2]; let pointer = output.as_mut_ptr() as Word;
                 let context = LinuxSyscallContext { number, args: if number == SYS_PPOLL { [0, 0, pointer, 0, 0, 0] } else { [0, 0, 0, 0, pointer, 0] } };
-                let mut wait = read_poll_set(&mut r, 1, context).unwrap(); wait.deadline = Some(ticks);
+                let mut wait = read_poll_set(&mut r, 1, context, &mut Vec::new()).unwrap(); wait.deadline = Some(ticks);
                 write_poll_timeout(&mut r, 1, &wait).unwrap();
                 let ns = ((ticks % hz) as u128 * 1_000_000_000 / hz as u128) as Word;
                 assert_eq!(output, [ticks / hz, if number == SYS_SELECT { ns / 1000 } else { ns }]);
@@ -3172,7 +3202,7 @@ fn qualified_unix_notifications_keep_live_order_when_a_provider_parks_another_ta
         let mut child_output = [fd(socket as i32, LINUX_POLLIN)];
         let child_context = LinuxSyscallContext { number: SYS_POLL,
             args: [child_output.as_mut_ptr() as Word, 1, Word::MAX, 0, 0, 0] };
-        let mut child_wait = read_poll_set(&mut r, 2, child_context).unwrap();
+        let mut child_wait = read_poll_set(&mut r, 2, child_context, &mut Vec::new()).unwrap();
         assert_eq!(readiness::scan_readiness(&mut r, 2, &mut child_wait), Ok(0));
         let mut output = [0u8; TEST_EVENT_BYTES];
         let parent_context = epoll_context(ep, &mut output, -1);
@@ -4236,7 +4266,7 @@ fn poll_timer_membership_tracks_creation_and_swap_churn_without_rebuilds() {
     }
     println!("poll timer inspections creation/churn-no-timer/churn-one-timer: {counts:?}");
     // Include the new insertion/moved-slot kind checks, not just query work.
-    assert_eq!(counts, [256, 16, 25]);
+    assert_eq!(counts, [OBJECT_LIMIT, 16, 25]);
 }
 
 #[test]

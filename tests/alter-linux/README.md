@@ -1792,10 +1792,19 @@ Require `PROC-FD-LINK-PASS` from the third fixture. It checks bounded readlinkat
 on a duplicate, tracking a renamed file, and the error after close. It
 also enumerates both FD directories with short getdents64 buffers and
 checks the link type and relative readlinkat.
-Require `WIDE-FDS-PASS` from the fourth fixture. It checks select and pselect6
-across four words, poll beyond entry 64, forked aliases, exhaustion and reuse
-of high descriptors for a pipe. It also passes an mmap FD with nonzero
-upper register bits and verifies that close invalidates it.
+Require `WIDE-FDS-PASS` from the fourth fixture. Run it with a soft
+RLIMIT_NOFILE of 1024 and a hard limit of 65536. It checks raising and
+lowering limits, fork isolation, raw select and poll through FD 65535,
+exhaustion and reuse for a pipe. It also checks the low 32 bits of mmap FDs.
+
+For the shared-table test on x86-64, build `fd-growth.c` with
+`cc -O2 -pthread tests/alter-linux/fd-growth.c -o fd-growth` and run it
+with a hard limit of at least 65536. Require status zero and
+`OPEN-1100-PASS`, `FD-PROVIDERS-PASS` and `FD-GROWTH-PASS`. It opens
+1100 independent descriptions of an existing regular file, exercises
+eventfd, UNIX sockets and pipes, grows a shared FD table while a thread is
+live, and uses a high FD after its peer lowers the shared soft limit.
+
 On the default ext2 build require `SHARED-TEMPORARY-PASS` from the
 temporary-file fixture. It uses two independent opens, unlink, a partial last page, fork,
 read/write, msync and final unmap. The fixture checks that named files,

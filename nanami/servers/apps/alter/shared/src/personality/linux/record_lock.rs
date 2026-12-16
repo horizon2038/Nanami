@@ -142,7 +142,7 @@ pub(super) fn fcntl(
         ReadinessWait {
             context,
             unix_io_resource: 0,
-            entries: [PollFd::EMPTY; LINUX_FD_MAX],
+            entries: [PollFd::EMPTY; PollFd::INLINE],
             count: 0,
             sources: READY_RECORD_LOCK,
             files_generation: 0,

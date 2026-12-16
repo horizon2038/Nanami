@@ -27,6 +27,14 @@ lengths on every fault and never follows a payload pointer. A mapping change
 requires handback first. No controller alias, heap address or capability
 is passed to the receiver.
 
+For output, the receiver needs a current writable private RAM view.
+Alpha checks the hardware translation and excludes shared and COW pages.
+The receiver validates the entire aligned destination before storing the
+first word. A miss has no side effects. The output page belongs to the guest and cannot overlap the receiver.
+The controller uses the same native stat encoder for ordinary delivery
+and for the one immutable descriptor in the image. Regular file metadata
+and file positions remain with their owners.
+
 ## Dispatch inventory
 
 The rows partition the syscall names in the Linux dispatchers. This is a
@@ -42,7 +50,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `sched_get_priority_min` `sched_get_priority_max` `sched_getscheduler` | Use common policy limits and the current task's normal scheduler. Queries for other tasks require lookup. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
 | Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
-| Local | `read` `write` | EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
+| Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
+| Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
 | Controller | `getresuid` `getresgid` `uname` `getrlimit` `sched_getparam` `sched_getaffinity` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
@@ -50,7 +59,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `readv` `writev` | Only EOF and discard devices with 1–8 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
 | Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
-| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `fstat` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
+| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
 | Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |
 | Controller | `chown` `lchown` `fchown` `fchownat` `chmod` `fchmod` `fchmodat` `fchmodat2` `utimes` `utimensat` `futimesat` | Authorize and update inode metadata once. |
 | Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |

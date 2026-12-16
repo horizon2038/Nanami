@@ -99,6 +99,19 @@ int test_main(void) {
     CHECK(CALL(CLOSE, 128, 0, 0) == 0 && CALL(CLOSE, 255, 0, 0) == 0);
     int ends[2];
     CHECK(CALL(PIPE2, ends, 0, 0) == 0 && ends[0] == 128 && ends[1] == 255);
+    /* Fill every remaining slot, not just the highest descriptor number.
+       Pipe aliases keep the number of underlying objects constant. */
+    CHECK(CALL(SETRLIMIT, 7, new_limit, 0) == 0);
+    for (long expected = 1024; expected < 65536; ++expected)
+        CHECK(CALL(FCNTL, ends[1], 0, 0) == expected);
+    CHECK(CALL(FCNTL, ends[1], 0, 0) == -24);
+    CHECK(CALL(WRITE, 65535, "X", 1) == 1);
+    CHECK(CALL(READ, ends[0], &first, 1) == 1 && first == 'X');
+    CHECK(CALL(CLOSE, 32768, 0, 0) == 0);
+    CHECK(CALL(FCNTL, ends[1], 0, 0) == 32768);
+    CHECK(CALL(CLOSE_RANGE, 1024, ~0UL, 0) == 0);
+    CHECK(CALL(CLOSE, ends[1], 0, 0) == 0);
+    CHECK(CALL(READ, ends[0], &first, 1) == 0);
     CHECK(CALL(WRITE, 1, pass, sizeof(pass)-1) == sizeof(pass)-1);
     return 0;
 }

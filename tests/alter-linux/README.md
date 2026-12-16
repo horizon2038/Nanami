@@ -1795,7 +1795,9 @@ checks the link type and relative readlinkat.
 Require `WIDE-FDS-PASS` from the fourth fixture. Run it with a soft
 RLIMIT_NOFILE of 1024 and a hard limit of 65536. It checks raising and
 lowering limits, fork isolation, raw select and poll through FD 65535,
-exhaustion and reuse for a pipe. It also checks the low 32 bits of mmap FDs.
+exhaustion at both limits and reuse of a hole at FD 32768. The full table
+uses pipe aliases and checks EOF after close_range retires all extra writers.
+It also checks the low 32 bits of mmap FDs.
 
 For the shared-table test on x86-64, build `fd-growth.c` with
 `cc -O2 -pthread tests/alter-linux/fd-growth.c -o fd-growth` and run it

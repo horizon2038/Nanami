@@ -2011,6 +2011,10 @@ The fstatfs check expects Tiny Core's 1024-byte ext2 blocks by default.
 For a Debian test image built with `--rootfs-block-size 4096`, compile this
 fixture with `-DEXPECTED_EXT2_BLOCK_SIZE=4096`. Both builds check that clone
 and clone3 reject unsupported namespace flags before creating a child.
+They also compare an ordinary child with CLONE_FS children using separate
+address spaces. Only the CLONE_FS children change the parent's working
+directory and umask. Closing a descriptor and writing to private memory
+in the child leave the parent unaffected in all three cases.
 
 The Tiny Core `--with-tests` build includes the fixture and both console and
 desktop probes run it. Desktop verification subsequently uses the unmodified

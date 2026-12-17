@@ -2,7 +2,7 @@ use super::{
     arch, inherit_linux_files, map_request_error, read_register_value,
     write_guest_u32, LinuxSyscallContext, Runtime, Word, EINVAL, EIO, ENOMEM,
     ENOSYS, ESRCH, LINUX_CLONE_CHILD_SETTID, LINUX_CLONE_PARENT_SETTID, LINUX_CLONE_SETTLS,
-    LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
+    LINUX_CLONE_FS, LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
 };
 
 const CLONE_NEWNS: Word = 0x0002_0000;
@@ -34,6 +34,7 @@ pub(super) fn sys_fork(
     }
     if context.number == SYS_CLONE {
         let allowed = 0xff
+            | LINUX_CLONE_FS
             | LINUX_CLONE_PARENT_SETTID
             | LINUX_CLONE_CHILD_SETTID
             | LINUX_CLONE_SETTLS
@@ -52,14 +53,14 @@ pub(super) fn sys_fork(
         parent_trace_enabled, parent_diagnostics_enabled, parent_graphics_enabled,
         parent_framebuffer_size, parent_graphics_session, parent_personality,
         parent_terminal_canonical, parent_terminal_echo, parent_terminal_termios, parent_tgid,
-        parent_has_tracked_image) = {
+        parent_fs_group, parent_has_tracked_image) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
         (parent.pcb, parent.fs_base, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.program_break, parent.mapped_break,
          parent.trace_enabled, parent.diagnostics_enabled, parent.graphics_enabled,
          parent.framebuffer_size, parent.graphics_session, parent.personality,
          parent.terminal_canonical, parent.terminal_echo, parent.terminal_termios, parent.tgid,
-         parent.rootfs.root_len != 0)
+         parent.fs_group, parent.rootfs.root_len != 0)
     };
     let image_name =
         ::core::str::from_utf8(&parent_image_name[..parent_image_name_len]).map_err(|_| EINVAL)?;
@@ -215,6 +216,11 @@ pub(super) fn sys_fork(
             runtime.remove_process(child_pid);
             return Err(ESRCH);
         };
+        // The child already inherited the rooted context, cwd and umask.
+        // Join future cwd and umask changes without borrowing a VM or FD table.
+        if context.number == SYS_CLONE && context.args[0] & LINUX_CLONE_FS != 0 {
+            child.fs_group = parent_fs_group;
+        }
         child.program_break = parent_program_break;
         child.mapped_break = parent_mapped_break;
         child.fs_base = child_fs_base;

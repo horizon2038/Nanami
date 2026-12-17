@@ -9,7 +9,7 @@ extern long clone3_child(void *, word, void (*)(void));
 static long call(long n, word a, word b, word c, word d) {
     return linux_call(n, a, b, c, d, 0, 0);
 }
-#define CHECK(test) do { if (!(test)) { return __LINE__; } } while (0)
+#define CHECK(test) do { if (!(test)) { return 1 + (__LINE__ - 1) % 255; } } while (0)
 static int equal(const char *a, const char *b, word n) {
     for (word i = 0; i < n; ++i) {
         if (a[i] != b[i]) { return 0; }
@@ -20,6 +20,42 @@ struct clone_args { word flags, pidfd, child_tid, parent_tid, signal, stack, siz
 static volatile word shared;
 enum { STACK_BYTES = 16384 };
 static void shared_child(void) { shared = 0x1234; }
+
+/* A separate VM may share cwd and umask while keeping its own descriptor table. */
+static int clone_fs_checks(void) {
+    char saved[4096], current[16];
+    CHECK(call(79, (word)saved, sizeof(saved), 0, 0) > 0);
+    long mask = call(95, 0022, 0, 0, 0);
+    CHECK(mask >= 0);
+    int pipe_fds[2];
+    CHECK(call(293, (word)pipe_fds, 0, 0, 0) == 0);
+    for (int mode = 0; mode < 3; ++mode) {
+        CHECK(call(80, (word)"/tmp", 0, 0, 0) == 0);
+        struct clone_args args = {.flags = 0x200, .signal = 17};
+        long child = mode == 2 ? call(435, (word)&args, 88, 0, 0)
+                               : call(56, (mode ? args.flags : 0) | 17, 0, 0, 0);
+        CHECK(child >= 0);
+        if (child == 0) {
+            shared = 0x88;
+            CHECK(call(3, pipe_fds[0], 0, 0, 0) == 0);
+            CHECK(call(80, (word)"/", 0, 0, 0) == 0);
+            CHECK(call(95, 0077, 0, 0, 0) == 0022);
+            call(60, 0, 0, 0, 0);
+            __builtin_unreachable();
+        }
+        int status = -1;
+        CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0);
+        CHECK(shared == 0 && call(72, pipe_fds[0], 1, 0, 0) == 0);
+        CHECK(call(95, 0022, 0, 0, 0) == (mode ? 0077 : 0022));
+        CHECK(call(79, (word)current, sizeof(current), 0, 0) == (mode ? 2 : 5));
+        CHECK(equal(current, mode ? "/" : "/tmp", mode ? 2 : 5));
+    }
+    CHECK(call(3, pipe_fds[0], 0, 0, 0) == 0);
+    CHECK(call(3, pipe_fds[1], 0, 0, 0) == 0);
+    CHECK(call(80, (word)saved, 0, 0, 0) == 0);
+    CHECK(call(95, mask, 0, 0, 0) == 0022);
+    return 0;
+}
 
 static int resid_copyout_checks(void) {
     for (long syscall = 118; syscall <= 120; syscall += 2) {
@@ -54,6 +90,8 @@ static int resid_copyout_checks(void) {
 int test_main(void) {
     int resid_status = resid_copyout_checks();
     if (resid_status != 0) { return resid_status; }
+    int fs_status = clone_fs_checks();
+    if (fs_status != 0) { return fs_status; }
     _Alignas(8) unsigned char system_info[120];
     for (word i = 0; i < sizeof(system_info); ++i) { system_info[i] = 0xa5; }
     word before[2], after[2];

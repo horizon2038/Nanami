@@ -501,7 +501,9 @@ fn exec_drops_only_the_child_borrowed_mapping_handle_including_exited_peers() {
         assert!(r.detach_exec_mappings(2));
         assert_eq!(r.managed_process(1).unwrap().mappings.address, storage);
         let child = r.managed_process(2).unwrap();
-        assert_eq!((child.mappings.address, child.vm_group, child.fs_group), (0, 2, 2));
+        assert_eq!((child.mappings.address, child.vm_group, child.fs_group), (0, 2, 1));
+        assert!(r.set_umask(2, 0o077).is_some());
+        assert_eq!(r.managed_process(1).unwrap().umask, 0o077);
     }
 }
 #[test]

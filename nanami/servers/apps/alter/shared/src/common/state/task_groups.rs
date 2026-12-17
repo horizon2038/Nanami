@@ -120,7 +120,7 @@ impl Runtime {
         if borrowed {
             process.mappings = MappingTable::EMPTY;
         }
-        process.fs_group = pid;
+        // Replacing the VM leaves an independently shared CLONE_FS group intact.
         true
     }
 }

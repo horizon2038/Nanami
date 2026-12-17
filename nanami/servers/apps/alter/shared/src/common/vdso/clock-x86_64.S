@@ -40,13 +40,6 @@
     test r8, r8
     jz 24f
     mov r9, qword ptr [rip + 26f]
-    // The capability bits and period are in one immutable register.
-    mov rax, qword ptr [r8]
-    test eax, 0x2000
-    jz 24f
-    shr rax, 32
-    cmp eax, r9d
-    jne 24f
     mov r10d, 8
 21:
     // Even an aligned HPET read can split in either order. Accept the
@@ -59,17 +52,28 @@
     cmp ecx, eax
     jb 23f
     xor rcx, rax
-    shr rcx, 32
     jz 22f
+    shr rcx, 32
+    // Matching highs and a strictly advancing low witness a live clock.
+    // Installation validated the immutable width and period against the
+    // continuous source. No other device register is needed in this case.
+    jz 43f
 23:
     dec r10d
     jnz 21b
     jmp 24f
 22:
-    // Installation requires a continuously running wide counter. Check
-    // that it is still enabled before publishing the sample.
+    // Equal samples can be a slow tick or a stopped counter. Revalidate
+    // the source and enable bit before accepting a stationary sample.
+    mov rcx, qword ptr [r8]
+    test ecx, 0x2000
+    jz 24f
+    shr rcx, 32
+    cmp ecx, r9d
+    jne 24f
     test dword ptr [r8 + 0x10], 1
     jz 24f
+43:
     mul r9
     mov ecx, 1000000
     cmp rdx, rcx

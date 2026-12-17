@@ -414,6 +414,21 @@ impl Alpha {
                 && vm.permissions(start) & 3 == 3 && self.memory.is_pool_frame_descriptor(frame)
                 && (start.checked_add(PAGE_SIZE).is_some_and(|va| vm.find_frame(va) == Some(frame))
                     || start.checked_sub(PAGE_SIZE).is_some_and(|va| vm.find_frame(va) == Some(frame))));
+        // A point detach has no list of later pages to preserve across the
+        // mutation. The indexed walk yields at most one matching VA, and its
+        // chain fallback visits duplicates newest first, as in page_references.
+        if cluster_frame.is_none() {
+            if let Some(shared) = vm.single_page_sharing(start, end) {
+                if !shared { return Ok(0); }
+                let reference = self.processes.private_page_reference_walk(pid, start, end)
+                    .find(|row| row.allocation.base_va == start)
+                    .ok_or(CapabilityError::Fatal)?;
+                self.invalidate_process_copy_mappings(pid)?;
+                self.detach_private_page(pid, reference, &mut None, defer_replacement,
+                    populate_replacement, None)?;
+                return Ok(1);
+            }
+        }
         let (start, end, pages) = if let Some(frame) = cluster_frame {
             let bytes = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE_SIZE;
             let base = start & !(bytes - 1);
@@ -434,7 +449,11 @@ impl Alpha {
         } else { 0 };
         // DETACH is a trusted supervisor contract: all users of this VM are
         // already trapped, parked, prepared, stopped, or synchronously suspended.
-        let mut references = self.processes.private_page_references(pid, start, end);
+        let mut references = if cluster_frame.is_some() {
+            self.processes.private_page_references_reserved(pid, start, end)
+        } else {
+            self.processes.private_page_references(pid, start, end)
+        };
         let mut index = 0;
         references.retain(|reference| {
             while index < pages.len() && pages[index] < reference.allocation.base_va { index += 1; }

@@ -908,6 +908,16 @@ impl VmSpace {
         ABSENT_FRAME_WORD_RETIREMENTS.swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// None preserves the range walk for exceptional, unaligned keys.
+    pub fn single_page_sharing(&self, start: usize, end: usize) -> Option<bool> {
+        if start & 4095 != 0 || start >= end || end - start > 4096
+            || !self.shared_private_unaligned.is_empty()
+        {
+            return None;
+        }
+        Some(self.private_page_shared(start))
+    }
+
     pub fn private_page_shared(&self, va: usize) -> bool {
         #[cfg(test)]
         SHARED_POINT_QUERIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

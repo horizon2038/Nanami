@@ -2117,6 +2117,46 @@ fn fused_anonymous_fault_initializes_one_rw_page_without_touching_its_neighbors(
 }
 
 #[test]
+fn last_byte_write_detaches_only_the_current_page_and_cannot_repeat_the_copy() {
+    let (mut a, original) = readonly_private_pair(128, 3);
+    let page = 0x400000 + 20 * PAGE_SIZE;
+    let request = || OsRequestEvent {
+        identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        arg0: 1, arg1: page + PAGE_SIZE - 1, arg2: 1,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH,
+    };
+    let vm = a.processes.vm_space(1).unwrap();
+    assert_eq!(vm.single_page_sharing(page, page + PAGE_SIZE), Some(true));
+    assert_eq!(vm.single_page_sharing(page, page + PAGE_SIZE + 1), None);
+    assert_eq!(a.handle_process_private_write(request()), Ok(1));
+    let child = a.processes.find_active_physical_allocation_reference(1, page, 1).unwrap();
+    let last = PAGE_SIZE - 1;
+    a.memory.pages.get_mut(&child.base_page).unwrap()[last] = 0x98;
+    assert_eq!(a.handle_process_private_write(request()), Ok(0));
+    assert_eq!(transfer_bytes(&a, 1, page, PAGE_SIZE)[last], 0x98);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, original.len()), original);
+    let vm = a.processes.vm_space(1).unwrap();
+    assert!(!vm.private_page_shared(page));
+    assert!(vm.private_page_shared(page - PAGE_SIZE) && vm.private_page_shared(page + PAGE_SIZE));
+}
+
+#[test]
+fn point_detach_does_not_ignore_a_shared_key_without_a_backing_record() {
+    let (mut a, _) = readonly_private_pair(128, 3);
+    let page = 0x400000 + 20 * PAGE_SIZE;
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.mark_private_page_shared(page + 1, true);
+    assert_eq!(vm.single_page_sharing(page, page + PAGE_SIZE), None);
+    let request = OsRequestEvent {
+        identifier: 3, code: nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        arg0: 1, arg1: page, arg2: PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH,
+    };
+    assert_eq!(a.handle_process_private_write(request), Err(CapabilityError::Fatal));
+    assert!(a.processes.vm_space(1).unwrap().private_page_shared(page));
+}
+
+#[test]
 fn fused_anonymous_fault_detaches_deferred_cow_in_one_request_preserving_parent_bytes() {
     let (mut a, original) = readonly_private_pair(128, 3);
     a.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,

@@ -124,6 +124,37 @@ epoch to the serial `alter.scope-caller` rows. Filter by image and PID for
 application counts. The scope also includes the observer, Xorg and other
 clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
 
+### Public HTTPS measurement
+
+Use the same stock Surf, Fastfetch run and observer on a fresh, signed-out
+desktop snapshot with Internet access. Use a 24-bit TrueColor 800×600 Surf
+client at scale 1, with no other window covering it. Run this command once
+per boot in place of the local HTTP measurement.
+
+```sh
+./surf-interactive 'https://www.google.com/?hl=en' --google > /tmp/browser
+```
+
+This workload requests the live English home page. The browser handles DNS,
+TLS and JavaScript as usual. No search or sign-in is performed. The observer
+checks Surf's TLS indicator and title, the four colors of the wordmark and
+the search field outline. The first paint interval includes startup through
+the first confirmed display of these elements. The Images link can arrive
+later. The observer waits for visible text and checks the destination shown
+by Surf on hover before clicking. The link ready interval runs from launch
+to this confirmation. Navigation runs from click through the Google Images
+title, wordmark, field and distinct blue Images label.
+
+These are upper bounds on X11 display and link availability. They include
+the observer's queries. They do not establish completion of all requests.
+Inspect the final framebuffer separately. A different layout, consent
+screen, interstitial, logo, link or title can invalidate the workload.
+Keep failures and report their frequency. Do not count error pages or
+substitute a local result. Network, CDN and page changes can dominate
+individual boots. Interleave control and candidate boots, compare like
+accelerators and report the spread. The comparison tool rejects pooling
+this workload with the local HTTP fixture.
+
 ### Comparing desktop boots
 
 Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the

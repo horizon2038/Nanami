@@ -33,7 +33,7 @@ static int (*fake_button)(AppDisplay *, unsigned int, int, unsigned long);
 static int (*fake_motion)(AppDisplay *, int, int, int, unsigned long);
 static unsigned long title_queries, pixel_queries, discovery_visits;
 static int host_pixels, native_only_pixels;
-static int timing_split, latency;
+static int timing_split, latency, google;
 static int timing_valid = 1;
 static unsigned long action_injected, action_synced, pixel_query_ns;
 
@@ -92,17 +92,24 @@ static void sync_action(AppDisplay *display) {
 #include "surf-host-pixels.h"
 #include "surf-wait-policy.h"
 
+static int move_pointer(AppDisplay *display, int x, int y);
+#include "surf-google.h"
+
 static int channel(unsigned short actual, unsigned int expected) {
     int difference = (int)actual - (int)(expected * 257);
     if (difference < 0) { difference = -difference; }
     return difference <= 128;
 }
 
-static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
+static int painted(AppDisplay *display, unsigned long rgb, int navigation, int diagnostic) {
     ++pixel_queries;
     struct app_window_attributes attributes;
     if (XGetWindowAttributes(display, candidate, &attributes) == 0 || attributes.map_state != 2
         || attributes.width < 144 || attributes.height < 144) { return 0; }
+    if (google) {
+        return attributes.width == 800 && attributes.height == 600 && attributes.depth == 24
+            && google_paint(display, navigation);
+    }
     void *image = XGetImage(display, candidate, 16, 16, 128, 128, ~0UL, 2);
     if (image == 0) { return 0; }
     struct probe_color colors[4] = {0};
@@ -139,15 +146,13 @@ static int painted(AppDisplay *display, unsigned long rgb, int diagnostic) {
     return result;
 }
 
-static int checked_paint(AppDisplay *display, unsigned long rgb, int diagnostic) {
-    if (!timing_split) { return painted(display, rgb, diagnostic); }
+static int checked_paint(AppDisplay *display, unsigned long rgb, int navigation, int diagnostic) {
+    if (!timing_split) { return painted(display, rgb, navigation, diagnostic); }
     unsigned long before = stamp();
-    int result = painted(display, rgb, diagnostic);
+    int result = painted(display, rgb, navigation, diagnostic);
     pixel_query_ns += split_interval(before, stamp());
     return result;
 }
-
-static int move_pointer(AppDisplay *display, int x, int y);
 
 static int await_stage(AppDisplay *display, const char *title, unsigned long rgb,
     const char *stage, unsigned long begin) {
@@ -159,7 +164,8 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
     unsigned long title_timeouts = 0, paint_timeouts = 0;
     pixel_query_ns = 0;
     int refresh = 1, match = 0, native_confirmed = 0;
-    int clear_navigation_hover = equal(stage, "navigation");
+    int navigation = equal(stage, "navigation");
+    int clear_navigation_hover = navigation;
     while (stamp() < deadline) {
         while (XPending(display) != 0) {
             union app_event event;
@@ -176,9 +182,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             if (timing_split) { query_begin = stamp(); }
             if (XFetchName(display, candidate, &actual) != 0 && actual != 0) {
                 /* Stock Surf prepends indicators; require the exact page-title suffix. */
-                unsigned long actual_length = length(actual), title_length = length(title);
-                match = actual_length >= title_length
-                    && equal(actual + actual_length - title_length, title);
+                match = title_ends_with(actual, title);
             }
             if (actual != 0) {
                 unsigned int i = 0;
@@ -204,7 +208,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             }
             native_confirmed = 1;
         }
-        if (!match && clear_navigation_hover && (native_confirmed || checked_paint(display, rgb, 0))) {
+        if (!match && clear_navigation_hover && (native_confirmed || checked_paint(display, rgb, navigation, 0))) {
             // Surf's hovered URI hides WM_NAME even after a successful load.
             // Move only after destination pixels prove the click completed.
             if (!move_pointer(display, 550, 240)) { return 0; }
@@ -213,7 +217,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
             refresh = 1;
             continue;
         }
-        if (match && (native_confirmed || checked_paint(display, rgb, 0))) {
+        if (match && (native_confirmed || checked_paint(display, rgb, navigation, 0))) {
             unsigned long painted_at = stamp();
             if (native_only_pixels) {
                 printf("SURF-INTERACTIVE stage=%s native-pixels=pass elapsed-ns=%lu\n", stage, painted_at - begin);
@@ -273,7 +277,7 @@ static int await_stage(AppDisplay *display, const char *title, unsigned long rgb
         if (ready == 0 && !paint_wait) { refresh = 1; }
     }
     printf("SURF-INTERACTIVE-FAIL stage=%s expected-title=%s actual-title=%s\n", stage, title, last_title);
-    (void)checked_paint(display, rgb, 1);
+    (void)checked_paint(display, rgb, navigation, 1);
     return 0;
 }
 
@@ -297,7 +301,9 @@ static int click(AppDisplay *display, int x, int y) {
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { return 2; }
     native_only_pixels = argc == 3 && equal(argv[2], "--native-pixels-only");
-    latency = argc == 3 && equal(argv[2], "--latency");
+    google = argc == 3 && equal(argv[2], "--google");
+    if (google && !equal(argv[1], GOOGLE_HOME)) { return 2; }
+    latency = google || (argc == 3 && equal(argv[2], "--latency"));
     timing_split = argc == 3 && equal(argv[2], "--timing-split");
     host_pixels = native_only_pixels || (argc == 3 && equal(argv[2], "--host-pixels"));
     if (argc == 3 && !host_pixels && !timing_split && !latency) { return 2; }
@@ -367,7 +373,10 @@ int main(int argc, char **argv) {
     printf("SURF-OBSERVATION discovery-visits=%lu window=%lx\n", discovery_visits, candidate);
     if (passed) {
         XSelectInput(display, candidate, (1L << 17) | (1L << 22));
-        passed = await_stage(display, "Nanami-Interactive-Ready", 0x1256a1, "first-paint", begin);
+        if (google) { printf("SURF-PAGE google-home-to-images-en\n"); }
+        passed = google
+            ? await_stage(display, ":T | Google", 0, "first-paint", begin)
+            : await_stage(display, "Nanami-Interactive-Ready", 0x1256a1, "first-paint", begin);
     }
     if (passed && latency) {
         printf("SURF-STARTUP mapped-ns=%lu responsive-ns=%lu ping-roundtrip-ns=%lu\n",
@@ -405,8 +414,17 @@ int main(int argc, char **argv) {
     if (passed) {
         /* Do not race GTK/WebKit's asynchronous click with a pointer leave.
          * await_stage clears hover only after the destination has painted. */
-        begin = stamp(); passed = click(display, 320, 165); sync_action(display);
-        if (passed) { passed = await_stage(display, "Nanami-Navigation", 0x6d46a5, "navigation", begin); }
+        if (google) { passed = await_images_link(display, begin); }
+        if (passed) {
+            begin = stamp();
+            passed = google ? click(display, IMAGES_X, IMAGES_Y) : click(display, 320, 165);
+            sync_action(display);
+        }
+        if (passed) {
+            passed = google
+                ? await_stage(display, ":T | Google Images", 0, "navigation", begin)
+                : await_stage(display, "Nanami-Navigation", 0x6d46a5, "navigation", begin);
+        }
     }
 #ifdef NANAMI_LATENCY_SCOPE
     if (latency) {

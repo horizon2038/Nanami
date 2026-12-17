@@ -10,7 +10,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at+8].t
 #[test]
 fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocations() {
     let mut page = [0xa5; image::PAGE];
-    assert!(image::build(&mut page, 0x8000, 10_000_000));
+    assert!(image::build(&mut page, 0x8000, 10_000_000, None));
     assert_eq!(&page[..7], b"\x7fELF\x02\x01\x01");
     assert_eq!((u16_at(&page,16),u16_at(&page,18)),(3,62));
     assert_eq!((u16_at(&page,52),u16_at(&page,54),u16_at(&page,56)),(64,56,2));
@@ -50,7 +50,16 @@ fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocation
     assert_eq!((u16_at(&page,version),u16_at(&page,version+4),u16_at(&page,version+6)),(1,2,1));
     assert_eq!(string(u32_at(&page,version+u32_at(&page,version+12) as usize) as usize),b"LINUX_2.6");
     let hash=tags[&4];
-    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,2,1));
+    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,4,1));
+    assert_eq!((u32_at(&page,hash+16),u32_at(&page,hash+20),u32_at(&page,hash+24)),(2,3,0));
+    for (index,name) in [(2, b"__vdso_time".as_slice()), (3, b"__vdso_gettimeofday".as_slice())] {
+        let at=tags[&6]+index*24;
+        assert_eq!(string(u32_at(&page,at) as usize),name);
+        assert_eq!(page[at+4],0x12);
+        assert_eq!(u16_at(&page,tags[&0x6ffffff0]+2*index),2);
+        let pc=u64_at(&page,at+8) as usize;
+        assert_eq!(&page[pc..pc+4], &[0xf3,0x0f,0x1e,0xfa]);
+    }
     assert!(page[image::CODE..].windows(8).any(|b|b==[0xb8,228,0,0,0,0x0f,0x05,0xc3]));
     let sections = u64_at(&page,40) as usize;
     assert_eq!((u16_at(&page,58),u16_at(&page,60),u16_at(&page,62)),(64,9,8));
@@ -78,7 +87,7 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
     let mut page=[0u8;4096];
     for period in [1, 9_999_999, 10_000_000, 100_000_000] {
         registers[0]=(period<<32)|0x2000;registers[2]=1;
-        assert!(image::build(&mut page,registers.as_ptr() as u64,period));
+        assert!(image::build(&mut page,registers.as_ptr() as u64,period,None));
         let flags=if cfg!(target_os="macos") {0x1002} else {0x22};
         let memory=unsafe {mmap(core::ptr::null_mut(),4096,3,flags,-1,0)};
         assert_ne!(memory as usize,usize::MAX);
@@ -146,6 +155,67 @@ fn check_split_counter(registers: &mut [u64; 512], call: unsafe extern "C" fn(i3
 #[test]
 fn unsupported_architecture_does_not_publish_an_x86_image_or_modify_the_buffer() {
     let mut page=[0xa5;image::PAGE];
-    assert!(!image::build(&mut page,0x8000,10_000_000));
+    assert!(!image::build(&mut page,0x8000,10_000_000,None));
     assert_eq!(page,[0xa5;image::PAGE]);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn wall_clock_exports_share_the_origin_and_fall_back_on_unavailable_samples() {
+    unsafe extern "C" {
+        fn mmap(address: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mprotect(address: *mut u8, size: usize, prot: i32) -> i32;
+        fn munmap(address: *mut u8, size: usize) -> i32;
+        fn time(result: *mut u64) -> u64;
+    }
+    let mut regs = [0u64; 512];
+    let period = 10_000_000;
+    regs[0] = (period << 32) | 0x2000;
+    let origin = 100_000_007;
+    for anchor in [Some((1_545_000_000, origin)), None] {
+        let mut page = [0; 4096];
+        assert!(image::build(&mut page, regs.as_ptr() as u64, period, anchor));
+        let section = u64_at(&page, 40) as usize + 2 * 64;
+        let symbols = u64_at(&page, section + 24) as usize;
+        let entry = |index: usize| u64_at(&page, symbols + 24 * index + 8) as usize;
+        unsafe {
+            let p = mmap(core::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+            assert_ne!(p as usize, usize::MAX);
+            core::ptr::copy_nonoverlapping(page.as_ptr(), p, 4096);
+            assert_eq!(mprotect(p, 4096, 5), 0);
+            let clock: extern "C" fn(i32, &mut [u64; 2]) -> i32 = core::mem::transmute(p.add(entry(1)));
+            let seconds: extern "C" fn(*mut u64) -> u64 = core::mem::transmute(p.add(entry(2)));
+            let timeval: extern "C" fn(&mut [u64; 2], usize) -> i32 = core::mem::transmute(p.add(entry(3)));
+            for (raw, enabled) in [(11, 1), (110_000_000, 1), (110_000_001, 1), (123_456_789, 1), (123_456_789, 0)] {
+                regs[0xf0 / 8] = raw;
+                regs[2] = enabled;
+                let snapshot = regs;
+                let before = time(core::ptr::null_mut());
+                let mut out = 0;
+                let now = seconds(&mut out);
+                assert_eq!(out, now);
+                let optional = seconds(core::ptr::null_mut());
+                let mut tv = [u64::MAX; 2];
+                assert_eq!(timeval(&mut tv, 0), 0);
+                for id in [0, 5, 8] {
+                    let mut ts = [u64::MAX; 2];
+                    assert_eq!(clock(id, &mut ts), 0);
+                    if anchor.is_some() && raw * 10 >= origin as u64 && enabled == 1 {
+                        let ns = raw * 10 - origin as u64;
+                        let sec = 1_545_000_000 + ns / 1_000_000_000;
+                        assert_eq!((now, optional), (sec, sec));
+                        assert_eq!(tv, [sec, ns % 1_000_000_000 / 1000]);
+                        assert_eq!(ts, [sec, ns % 1_000_000_000]);
+                    } else {
+                        let after = time(core::ptr::null_mut());
+                        for t in [now, optional, tv[0], ts[0]] {
+                            assert!((before - 1..=after + 1).contains(&t));
+                        }
+                    }
+                }
+                assert_eq!(snapshot, regs);
+            }
+            assert_eq!(munmap(p, 4096), 0);
+        }
+    }
 }

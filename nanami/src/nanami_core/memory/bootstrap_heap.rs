@@ -57,7 +57,13 @@ impl MemoryManager {
                 self.ensure_alpha_frame_at_physical_index(base_page + mapped)?;
                 let frame = self.physical_frame_descriptor_from_index(base_page + mapped)
                     .ok_or(CapabilityError::InvalidArgument)?;
-                self.ensure_page_tables(space, va, vm)?;
+                // Permanent heap leaves intentionally bypass record_frame, so
+                // the VM's usual page-table hint never warms up here. Alpha
+                // cannot remove or replace a table during this walk. Check
+                // the first page even when the extension starts mid-table.
+                if !cfg!(target_arch = "x86_64") || mapped == 0 || va & ((1 << LARGE_BITS) - 1) == 0 {
+                    self.ensure_page_tables(space, va, vm)?;
+                }
                 // A failed MAP can have installed a leaf before reporting its
                 // error. Include the attempted page in acknowledged rollback.
                 mapped += 1;

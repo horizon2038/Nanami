@@ -1004,6 +1004,43 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn permanent_heap_checks_first_leaf_and_each_table_crossing_per_extension() {
+    const PAGE: usize = 4096;
+    const TABLE: usize = 512 * PAGE;
+    let layout = std::alloc::Layout::from_size_align(3 * TABLE, TABLE).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    let (mut memory, _) = boot(30, true);
+    let mut vm = HeapVm::default();
+    let boundary = region as usize + TABLE;
+    let start = boundary - 2 * PAGE;
+    let bytes = TABLE + 4 * PAGE;
+    FAKE.with_borrow_mut(|fake| fake.depth_queries.clear());
+    memory.map_permanent_heap(3000, start, bytes, &mut vm).unwrap();
+    FAKE.with_borrow_mut(|fake| {
+        // Constructing missing tables can query several depths for a VA.
+        // No other address in that table should need another query.
+        fake.depth_queries.dedup();
+        assert_eq!(fake.depth_queries, [
+            (3000, start, 12), (3000, boundary, 12), (3000, boundary + TABLE, 12),
+        ]);
+        assert_eq!(fake.frame_maps.len(), bytes / PAGE);
+        fake.fail_depth_query = true;
+    });
+    // The proof is local to one walk, even for a contiguous extension.
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    assert!(memory.map_permanent_heap(3000, start + bytes, PAGE, &mut vm).is_err());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+    assert!(vm.frames.is_empty());
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.depth_queries.last(), Some(&(3000, start + bytes, 12)));
+        assert_eq!(fake.frame_maps.len(), bytes / PAGE);
+    });
+    unsafe { std::alloc::dealloc(region, layout); }
+}
+
+#[test]
 fn permanent_heap_failed_map_rolls_back_attempted_leaf_or_retains_all_ram() {
     let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();
     let region = unsafe { std::alloc::alloc(layout) };

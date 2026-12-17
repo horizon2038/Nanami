@@ -9,9 +9,13 @@ pub(super) fn sync_range(runtime: &mut Ext2Runtime, inode: &Ext2Inode,
     }
     let end = if bytes == 0 { inode.size as usize }
         else { offset.checked_add(bytes).ok_or(RequestError::InvalidArgument)?.min(inode.size as usize) };
-    // Device requests complete synchronously, so waits have no pending work.
-    // Retained I/O failures must still reach callers requesting completion.
+    // Drain a pending periodic barrier before reporting completion or
+    // submitting another range through the same device.
     if flags != 0 {
+        #[cfg(target_os = "none")]
+        if async_read::async_writeback() {
+            async_read::settle_background(runtime)?;
+        }
         runtime.block_cache.check_writable()?;
     }
     if flags & SYNC_RANGE_WRITE == 0 || offset >= end {

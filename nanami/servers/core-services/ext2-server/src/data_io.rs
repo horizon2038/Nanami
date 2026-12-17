@@ -57,7 +57,7 @@ pub(super) fn read_file(
         return Ok(0);
     }
     let mut remaining = min(len, file_size - file_offset);
-    let streaming = remaining > runtime.block_cache.capacity_bytes();
+    let streaming = remaining > runtime.block_cache.io_budget_bytes();
     let mut copied = 0usize;
     // Device geometry is fixed after mount; block/cache I/O cannot change it.
     let block_size = runtime.block_size;

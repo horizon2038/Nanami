@@ -30,7 +30,7 @@ mod vfs {
             let request = unsafe { ((state.shm + offset) as *const PathRequest).read_unaligned() };
             state.requests.push(request);
             let descriptor = state.descriptor;
-            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY) {
                 return Ok((descriptor, state.kind));
             }
             let base = state.shm + request.output_offset;
@@ -473,7 +473,8 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
 #[test]
 fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
     for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
-        (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
+        (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),
+        (VFS_PATH_OPEN_WRONLY, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
         verify_mutable_open(operation, flags);
     }
 }

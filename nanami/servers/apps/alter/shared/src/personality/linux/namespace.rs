@@ -318,7 +318,7 @@ fn request_path_reply(
         VFS_PATH_READLINK => super::wait_shape::path_step(runtime, pid, 1),
         _ => {},
     }
-    let details = if matches!(operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+    let details = if matches!(operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY) {
         // A lost reply may have created the inode. Never retry the operation.
         posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
     } else if operation == VFS_PATH_OPEN_READONLY {

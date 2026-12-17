@@ -30,7 +30,7 @@ fn open_current_path(
     if let Some(fd) = io_stage!(runtime, OpenVirtual, open_virtual_path(runtime, pid, len, linux_flags))? {
         return Ok(fd);
     }
-    if linux_flags & (LINUX_O_ACCMODE | LINUX_O_DIRECTORY) == LINUX_O_RDWR {
+    if matches!(linux_flags & (LINUX_O_ACCMODE | LINUX_O_DIRECTORY), LINUX_O_WRONLY | LINUX_O_RDWR) {
         return open_disk_file(runtime, pid, len, linux_flags, mode, false);
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
@@ -73,7 +73,12 @@ fn open_disk_file(
         let mut policy = 0;
         if flags & LINUX_O_CREAT != 0 { policy |= VFS_PATH_ALLOW_MISSING; }
         if flags & LINUX_O_TRUNC != 0 { policy |= VFS_PATH_TRUNCATE; }
-        super::namespace::open_current(runtime, pid, len, options, VFS_PATH_OPEN_RDWR, policy)?
+        let op = match flags & LINUX_O_ACCMODE {
+            LINUX_O_WRONLY => VFS_PATH_OPEN_WRONLY,
+            LINUX_O_RDWR => VFS_PATH_OPEN_RDWR,
+            _ => return Err(EINVAL),
+        };
+        super::namespace::open_current(runtime, pid, len, options, op, policy)?
     };
     allocate_posix_file(runtime, pid, fd, flags, 0, false)
 }

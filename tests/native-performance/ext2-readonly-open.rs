@@ -95,6 +95,8 @@ fn read_write_flags_cannot_modify_a_different_operation() {
                   VFS_PATH_TRUNCATE | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_CREDENTIALS] {
         assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, bits), Some(options));
         assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, 0), None);
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_WRONLY, flags, bits), Some(options));
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_WRONLY, flags, 0), None);
     }
     for op in [VFS_PATH_MKDIR, VFS_PATH_CREATE_FILE, VFS_PATH_OPEN_READONLY] {
         assert_eq!(PathCreate::from_request(op, VFS_PATH_TRUNCATE, bits), None);

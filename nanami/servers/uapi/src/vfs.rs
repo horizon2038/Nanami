@@ -227,6 +227,9 @@ pub const VFS_PATH_RENAME_NOREPLACE: Word = 15;
 /// Create a hard link at an absent target under the same root. FOLLOW_FINAL
 /// applies only to the source. The destination is never followed.
 pub const VFS_PATH_LINK: Word = 16;
+/// The same atomic open/create/truncate transaction as OPEN_RDWR, with
+/// write permission on the leaf. No read grant may accompany the reply.
+pub const VFS_PATH_OPEN_WRONLY: Word = 17;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
@@ -247,7 +250,7 @@ impl PathCreate {
         let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
         match operation {
             VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
-            VFS_PATH_OPEN_RDWR if options.writable
+            VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY if options.writable
                 && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
             _ => None,
         }

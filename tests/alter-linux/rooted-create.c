@@ -47,6 +47,23 @@ int main(void) {
         CHECK(fchmod(profile, 0750) == 0);
         CHECK(fstatat(profile, "denied", &st, 0) == -1 && errno == ENOENT);
     }
+    int output = openat(profile, "output", O_CREAT | O_WRONLY, 0200);
+    CHECK(output >= 0 && write(output, "saved", 5) == 5);
+    char scratch;
+    CHECK(read(output, &scratch, 1) == -1 && errno == EBADF);
+    CHECK(fstat(output, &st) == 0 && st.st_uid == euid && st.st_gid == egid);
+    CHECK(close(output) == 0);
+    if (euid != 0) {
+        CHECK(openat(profile, "output", O_RDWR | O_TRUNC) == -1 && errno == EACCES);
+        CHECK(fstatat(profile, "output", &st, 0) == 0 && st.st_size == 5);
+    }
+    output = openat(profile, "output", O_WRONLY | O_TRUNC);
+    CHECK(output >= 0 && fstat(output, &st) == 0 && st.st_size == 0);
+    CHECK(fchmod(output, 0400) == 0 && close(output) == 0);
+    if (euid != 0) {
+        CHECK(openat(profile, "output", O_WRONLY | O_TRUNC) == -1 && errno == EACCES);
+    }
+    CHECK(unlinkat(profile, "output", 0) == 0);
     int flags = O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC;
     int fd = openat(profile, "lock", flags, 0666);
     CHECK(fd >= 0);

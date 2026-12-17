@@ -54,6 +54,7 @@ const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
 const LINUX_O_RDONLY: Word = 0;
+const LINUX_O_WRONLY: Word = 1;
 const LINUX_O_RDWR: Word = 2;
 const LINUX_O_CREAT: Word = 0o100;
 const LINUX_O_EXCL: Word = 0o200;
@@ -215,7 +216,7 @@ mod vfs {
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
             }
-            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY) {
                 assert!(!direct);
                 return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
@@ -980,8 +981,8 @@ fn translated_away_flags_preserve_virtual_mount_precedence() {
 }
 
 #[test]
-fn production_mutating_opens_retain_the_legacy_path() {
-    for flags in [1, LINUX_O_CREAT, LINUX_O_TRUNC] {
+fn readonly_creation_flags_retain_the_legacy_path() {
+    for flags in [LINUX_O_CREAT, LINUX_O_TRUNC] {
         let mut runtime = Runtime::new(); let path = b"value\0";
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, flags, 0o600), Ok(3));
         PROVIDER.with(|p| {
@@ -1036,10 +1037,10 @@ fn nofollow_open_restores_path_after_stat_without_heap_snapshot() {
         PROVIDER.with(|p| {
             let mut p = p.borrow_mut();
             p.path = path.clone(); p.clobber_nofollow_stat = true;
-            p.requests.reserve(1); p.inputs.reserve(1);
+            p.requests.reserve(2); p.inputs.reserve(2);
         });
         CWD_ALLOCATIONS.with(|count| count.set(Some(0)));
-        let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, 1 | LINUX_O_NOFOLLOW, 0);
+        let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, LINUX_O_WRONLY | LINUX_O_NOFOLLOW, 0);
         counts.push(CWD_ALLOCATIONS.with(|count| count.replace(None).unwrap()));
         assert_eq!(result, Ok(if length == 1 { 33 } else { 3 }));
         assert_eq!(&r.buffer[..length], path.as_slice());
@@ -1048,12 +1049,16 @@ fn nofollow_open_restores_path_after_stat_without_heap_snapshot() {
             assert_eq!(p.nofollow_stat_calls, 1);
             assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
             assert_eq!(p.requests[0].flags, VFS_PATH_ALLOW_MISSING);
-            if length != 1 { assert_eq!(&p.opened_path[..p.opened_path_len], path.as_slice()); }
+            assert_eq!(p.legacy_opens, 0);
+            if length != 1 {
+                assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_WRONLY);
+                assert_eq!(p.inputs[1], path);
+            }
         });
     }
     println!("nofollow open allocations for canonical lengths1/12/127: {counts:?}");
     // Only the transport mock's owned request-input capture remains.
-    assert_eq!(counts, [1, 1, 1]);
+    assert_eq!(counts, [1, 2, 2]);
 }
 
 #[test]
@@ -1069,14 +1074,18 @@ fn nofollow_open_keeps_stat_error_and_symlink_order_after_scratch_overwrite() {
                     p.stat_error = error.then_some(99);
                     if symlink { p.metadata.file_type = VFS_FILE_TYPE_SYMLINK; }
                 });
-                let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, 1 | LINUX_O_NOFOLLOW, 0);
+                let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, LINUX_O_WRONLY | LINUX_O_NOFOLLOW, 0);
                 assert_eq!(result, if symlink && !error { Err(ELOOP) } else { Ok(3) });
                 assert_eq!(&r.buffer[..length], path.as_slice());
                 assert!(r.buffer[length..256].iter().all(|byte| *byte == 0xda));
                 PROVIDER.with(|p| {
                     let p = p.borrow(); assert_eq!(p.nofollow_stat_calls, 1);
-                    assert_eq!(p.legacy_opens, usize::from(!(symlink && !error)));
-                    if p.legacy_opens != 0 { assert_eq!(&p.opened_path[..p.opened_path_len], path.as_slice()); }
+                    assert_eq!(p.legacy_opens, 0);
+                    assert_eq!(p.requests.len(), if symlink && !error { 1 } else { 2 });
+                    if p.requests.len() == 2 {
+                        assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_WRONLY);
+                        assert_eq!(p.inputs[1], path);
+                    }
                 });
             }
         }
@@ -1715,31 +1724,33 @@ fn exclusive_create_preflights_the_guest_fd_before_mutation() {
 }
 
 #[test]
-fn read_write_open_never_retries_or_requests_a_read_grant() {
-    for (error, expected) in [
-        (None, Ok(3)),
-        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
-        (Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
-        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
-        (Some(VFS_PATH_ERROR_IO), Err(EIO)),
-    ] {
-        let mut runtime = Runtime::new();
-        PROVIDER.with(|p| {
-            let mut p = p.borrow_mut();
-            p.error = error;
-            p.error_operation = Some(VFS_PATH_OPEN_RDWR);
-        });
-        let flags = LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC;
-        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
-            flags, 0o640), expected);
-        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
-        PROVIDER.with(|p| {
-            let p = p.borrow();
-            assert_eq!(p.requests.len(), 2);
-            assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_RDWR);
-            assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
-            assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
-        });
+fn writable_open_never_retries_or_requests_a_read_grant() {
+    for (access, op) in [(LINUX_O_RDWR, VFS_PATH_OPEN_RDWR), (LINUX_O_WRONLY, VFS_PATH_OPEN_WRONLY)] {
+        for (error, expected) in [
+            (None, Ok(3)),
+            (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+            (Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+            (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+            (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+        ] {
+            let mut runtime = Runtime::new();
+            PROVIDER.with(|p| {
+                let mut p = p.borrow_mut();
+                p.error = error;
+                p.error_operation = Some(op);
+            });
+            let flags = access | LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC;
+            assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+                flags, 0o640), expected);
+            assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+            PROVIDER.with(|p| {
+                let p = p.borrow();
+                assert_eq!(p.requests.len(), 2);
+                assert_eq!(p.requests[1].operation, op);
+                assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
+                assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
+            });
+        }
     }
 }
 

@@ -37,6 +37,18 @@ int main(void) {
     CHECK(close(fd) == 0);
     CHECK(symlinkat("lock", profile, "link") == 0);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
+    CHECK(openat(profile, "link", O_NOFOLLOW | O_RDWR | O_TRUNC) == -1 && errno == ELOOP);
+    CHECK(openat(profile, ".", O_RDWR) == -1 && errno == EISDIR);
+    fd = openat(profile, "link", O_RDWR | O_CREAT, 0600);
+    CHECK(fd >= 0 && read(fd, data, sizeof(data)) == 4 && !memcmp(data, "test", 4));
+    CHECK(fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0640);
+    int second = openat(profile, "lock", O_RDWR | O_TRUNC);
+    CHECK(second >= 0 && close(second) == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 0 && close(fd) == 0);
+    CHECK(openat(profile, "missing", O_RDWR) == -1 && errno == ENOENT);
+    second = openat(profile, "missing", O_RDWR | O_CREAT, 0666);
+    CHECK(second >= 0 && fstat(second, &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(close(second) == 0 && unlinkat(profile, "missing", 0) == 0);
     CHECK(unlinkat(profile, "lock", 0) == 0);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "lock", O_RDONLY) == -1 && errno == ENOENT);

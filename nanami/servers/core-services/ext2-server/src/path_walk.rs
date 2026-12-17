@@ -80,6 +80,7 @@ pub enum Error {
     Invalid,
     Missing,
     NotDirectory,
+    IsDirectory,
     Loop,
     TooLong,
     Exists,

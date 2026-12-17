@@ -65,10 +65,10 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     } else { None };
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
-    let create = original.operation == VFS_PATH_CREATE_FILE;
+    let file_open = matches!(original.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR);
     if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted)
-        != (original.operation == VFS_PATH_OPEN_READONLY || create)
-        || (create && granted)
+        != (original.operation == VFS_PATH_OPEN_READONLY || file_open)
+        || (file_open && granted)
     {
         // The legacy PATH entry must not silently acquire/return raw VFS handles.
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
@@ -138,16 +138,16 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     };
     let client_output = session.shm_local + original.output_offset;
     let open_prefix = core::mem::size_of::<PathOpenResult>();
-    let create_status = if create {
+    let file_status = if file_open {
         if original.target_bytes != core::mem::size_of::<Word>()
-            || original.flags & !VFS_PATH_WITH_CREDENTIALS != 0 || original.output_bytes != 0
+            || original.output_bytes != 0
         {
             return invalid;
         }
         let bits = unsafe {
             core::ptr::read_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *const Word)
         };
-        let Some(options) = PathCreate::decode(Word::from_le(bits), false) else {
+        let Some(options) = PathCreate::from_request(original.operation, original.flags, Word::from_le(bits)) else {
             return invalid;
         };
         // Unavailable descriptor space must not leave a new file behind.
@@ -222,7 +222,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         }
     } else { vfs_path_request(runtime.vfs_port, 0) };
     match result {
-        Ok((handle, kind)) if create => {
+        Ok((handle, kind)) if file_open => {
             if handle == VFS_PATH_OPEN_NONE || kind != VFS_FILE_TYPE_REGULAR {
                 if handle != VFS_PATH_OPEN_NONE {
                     let _ = vfs_close(runtime.vfs_port, handle);
@@ -230,7 +230,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
                 return invalid;
             }
             let (status, fd, _) = alloc_open_file_and_fd(
-                runtime, index, FdKind::Regular, handle, create_status,
+                runtime, index, FdKind::Regular, handle, file_status,
             );
             (status, fd, kind)
         }

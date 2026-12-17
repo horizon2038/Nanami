@@ -208,6 +208,11 @@ pub const VFS_PATH_HANDLE_NAME: Word = 7;
 /// returns the newly owned handle and its type directly in the reply.
 pub const VFS_PATH_CREATE_FILE: Word = 9;
 pub const VFS_PATH_MKDIR: Word = 10;
+/// Open a canonical regular file for both reading and writing. The target
+/// carries PathCreate status and mode. ALLOW_MISSING permits creation.
+/// A final symlink is rejected, including after a concurrent rename.
+pub const VFS_PATH_OPEN_RDWR: Word = 11;
+pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -220,6 +225,19 @@ pub struct PathCreate {
 }
 
 impl PathCreate {
+    /// Validate before forwarding and again at the filesystem. A malformed
+    /// request must never turn an exclusive create into a truncating open.
+    pub fn from_request(operation: Word, flags: Word, bits: Word) -> Option<Self> {
+        let flags = flags & !VFS_PATH_WITH_CREDENTIALS;
+        let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
+        match operation {
+            VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
+            VFS_PATH_OPEN_RDWR if options.writable
+                && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
+            _ => None,
+        }
+    }
+
     pub fn encode(self) -> Word {
         (self.mode & 0o7777) as Word
             | ((self.writable as Word) << 12)
@@ -357,6 +375,7 @@ pub const VFS_PATH_ERROR_READ_ONLY: Word = 9;
 pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_PATH_ERROR_ACCESS: Word = 11;
 pub const VFS_PATH_ERROR_FD_LIMIT: Word = 12;
+pub const VFS_PATH_ERROR_IS_DIRECTORY: Word = 13;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

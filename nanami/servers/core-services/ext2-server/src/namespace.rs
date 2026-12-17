@@ -72,17 +72,20 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         // Existing-object attribute changes still require a separate check.
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
-            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_SYMLINK)
+            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK)
         {
             return Err(Error::Access);
         }
-        let creation = if matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
-            if request.flags != 0 || request.output_bytes != 0 { return Err(Error::Invalid); }
+        let read_write = request.operation == VFS_PATH_OPEN_RDWR;
+        let truncate = read_write && request.flags & VFS_PATH_TRUNCATE != 0;
+        let creation = if read_write || matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
+            if request.output_bytes != 0 { return Err(Error::Invalid); }
             let value = super::path_input::word(session.shm_local, session.shm_size,
                 request.target_offset, request.target_bytes)?;
-            Some(PathCreate::decode(value, request.operation == VFS_PATH_MKDIR)
+            Some(PathCreate::from_request(request.operation, request.flags, value)
                 .ok_or(Error::Invalid)?)
         } else { None };
+        if truncate { request.flags &= !VFS_PATH_TRUNCATE; }
         if request.flags
             & !(VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES)
             != 0
@@ -135,7 +138,11 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         let follow = request.operation != VFS_PATH_READLINK
             && request.operation != VFS_PATH_SYMLINK
             && request.flags & VFS_PATH_FOLLOW_FINAL != 0;
-        let creating = creation.is_some() || request.operation == VFS_PATH_SYMLINK;
+        let creating = if read_write {
+            request.flags & VFS_PATH_ALLOW_MISSING != 0
+        } else {
+            creation.is_some() || request.operation == VFS_PATH_SYMLINK
+        };
         let allow_missing = creating
             || (matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY)
                 && request.flags & VFS_PATH_ALLOW_MISSING != 0);
@@ -144,6 +151,10 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT);
         let (resolved, inode) = disk::resolve_for(runtime, root, start, &path, follow,
             allow_missing, creating, cacheable, credentials)?;
+        if let (true, Some(node)) = (read_write, resolved.node) {
+            let file = inode.map_or_else(|| read_inode(runtime, node.inode).map_err(|_| Error::Io), Ok)?;
+            return open_read_write(runtime, message.identifier, &resolved, file, credentials, truncate);
+        }
         if creating {
             if resolved.node.is_some() { return Err(Error::Exists); }
             if resolved.name.is_empty() { return Err(Error::Invalid); }
@@ -298,6 +309,33 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
     }
 }
 
+/// The resolved leaf, access check, optional truncate and handle publication
+/// belong to a single dispatch. Never re-open the checked path by name.
+fn open_read_write(
+    runtime: &mut Ext2Runtime, owner: Word, resolved: &path_walk::Resolved,
+    mut inode: Ext2Inode, credentials: PathCredentials, truncate: bool,
+) -> Result<(Word, Word), Error> {
+    let number = resolved.node.ok_or(Error::Missing)?.inode;
+    match kind(inode) {
+        Kind::Directory => return Err(Error::IsDirectory),
+        Kind::Symlink => return Err(Error::Loop),
+        Kind::Socket => return Err(Error::Unsupported),
+        Kind::File if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG => return Err(Error::Unsupported),
+        Kind::File => {}
+    }
+    if !credentials.allows(inode.mode, inode.uid, inode.gid, 6) { return Err(Error::Access); }
+    if vacant_handle(runtime).is_none() { return Err(Error::NoSpace); }
+    writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
+    if truncate {
+        truncate::resize_inode(runtime, number, &mut inode, 0).map_err(|_| Error::Io)?;
+    }
+    let handle = alloc_handle(runtime, owner, number, inode).ok_or(Error::Io)?;
+    let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
+    super::watch::opened(runtime, handle, resolved.parent, name, true);
+    if truncate { super::watch::file_event(runtime, handle, nanami_client::vfs::watch::MODIFY); }
+    Ok((handle, VFS_FILE_TYPE_REGULAR))
+}
+
 fn create_symlink(
     runtime: &mut Ext2Runtime, session: ClientSession, request: PathRequest,
     resolved: &path_walk::Resolved, owner: PathCredentials,
@@ -399,6 +437,7 @@ pub(super) fn error_code(error: Error) -> Word {
         Error::Invalid => VFS_PATH_ERROR_INVALID,
         Error::Missing => VFS_PATH_ERROR_MISSING,
         Error::NotDirectory => VFS_PATH_ERROR_NOT_DIRECTORY,
+        Error::IsDirectory => VFS_PATH_ERROR_IS_DIRECTORY,
         Error::Loop => VFS_PATH_ERROR_LOOP,
         Error::TooLong => VFS_PATH_ERROR_TOO_LONG,
         Error::Exists => VFS_PATH_ERROR_EXISTS,

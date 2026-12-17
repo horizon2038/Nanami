@@ -30,7 +30,9 @@ mod vfs {
             let request = unsafe { ((state.shm + offset) as *const PathRequest).read_unaligned() };
             state.requests.push(request);
             let descriptor = state.descriptor;
-            if request.operation == VFS_PATH_CREATE_FILE { return Ok((descriptor, state.kind)); }
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+                return Ok((descriptor, state.kind));
+            }
             let base = state.shm + request.output_offset;
             let prefix = if request.operation == VFS_PATH_OPEN_READONLY { std::mem::size_of::<PathOpenResult>() } else { 0 };
             unsafe {
@@ -464,7 +466,14 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
 }
 
 #[test]
-fn exclusive_create_preflights_the_proxy_and_owns_the_new_description() {
+fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
+    for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
+        (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
+        verify_mutable_open(operation, flags);
+    }
+}
+
+fn verify_mutable_open(operation: Word, flags: Word) {
     let options = PathCreate { mode: 0o600, append: true, writable: true, nonblocking: true, sync: true };
     for (bits, full) in [(options.encode(), false), (options.encode(), true), (1 << 16, false)] {
         let mut f = Fixture::new();
@@ -474,7 +483,7 @@ fn exclusive_create_preflights_the_proxy_and_owns_the_new_description() {
             f.runtime.open_files.resize(MAX_OPEN_FILES, OpenFile::EMPTY);
             for file in &mut f.runtime.open_files { file.active = true; }
         }
-        let req = PathRequest { operation: VFS_PATH_CREATE_FILE, flags: 0, output_bytes: 0, ..f.request() };
+        let req = PathRequest { operation, flags, output_bytes: 0, ..f.request() };
         f.set_request(req);
         f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
         let result = f.handle(16);
@@ -491,7 +500,7 @@ fn exclusive_create_preflights_the_proxy_and_owns_the_new_description() {
         BACKEND.with(|b| {
             let state = b.borrow();
             assert_eq!(state.requests.len(), 1);
-            assert_eq!(state.requests[0].flags, VFS_PATH_WITH_CREDENTIALS);
+            assert_eq!(state.requests[0].flags, flags | VFS_PATH_WITH_CREDENTIALS);
             let offset = PathCredentials::offset(0, f.backend.len()).unwrap();
             let ids = unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() };
             assert_eq!(ids, PathCredentials { uid: 70_001, gid: 70_002 });

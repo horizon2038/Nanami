@@ -1874,6 +1874,9 @@ Require exit status 0 and `ROOTED-CREATE-PASS`. The test uses relative
 directory FDs, checks umask and owner fields, writes and reads through
 the original description, and checks that a second exclusive open
 cannot truncate a file or follow a live or dangling symlink.
+The test also reopens the file for reading and writing through a symlink,
+checks rejection with O_NOFOLLOW, verifies that truncation through a second
+descriptor is visible to the first and checks the mode on nonexclusive creation.
 
 ## POSIX record locks
 

@@ -24,6 +24,7 @@ pub(super) fn path_error(error: PathError) -> i32 {
         PathError::Filesystem(code) => match code {
             VFS_PATH_ERROR_MISSING => ENOENT,
             VFS_PATH_ERROR_NOT_DIRECTORY => ENOTDIR,
+            VFS_PATH_ERROR_IS_DIRECTORY => EISDIR,
             VFS_PATH_ERROR_LOOP => ELOOP,
             VFS_PATH_ERROR_TOO_LONG => ENAMETOOLONG,
             VFS_PATH_ERROR_EXISTS => EEXIST,
@@ -61,12 +62,18 @@ pub(super) fn request_path(
 pub(super) fn create_current(
     runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, directory: bool,
 ) -> Result<Word, i32> {
+    let op = if directory { VFS_PATH_MKDIR } else { VFS_PATH_CREATE_FILE };
+    open_current(runtime, pid, len, options, op, 0)
+}
+
+pub(super) fn open_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, op: Word, flags: Word,
+) -> Result<Word, i32> {
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
     if path.first() != Some(&b'/') || len >= LINUX_CWD_MAX { return Err(EINVAL); }
-    let op = if directory { VFS_PATH_MKDIR } else { VFS_PATH_CREATE_FILE };
     let (result, kind) = request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT,
-        path, &options.encode().to_le_bytes(), 0, 0)?;
-    if directory {
+        path, &options.encode().to_le_bytes(), flags, 0)?;
+    if op == VFS_PATH_MKDIR {
         if result != 0 || kind != 0 { return Err(EIO); }
     } else if kind != VFS_FILE_TYPE_REGULAR || result == VFS_PATH_OPEN_NONE {
         if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, result); }
@@ -187,7 +194,7 @@ fn request_path_reply(
         VFS_PATH_READLINK => super::wait_shape::path_step(runtime, pid, 1),
         _ => {},
     }
-    let details = if operation == VFS_PATH_CREATE_FILE {
+    let details = if matches!(operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
         // A lost reply may have created the inode. Never retry the operation.
         posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
     } else if operation == VFS_PATH_OPEN_READONLY {

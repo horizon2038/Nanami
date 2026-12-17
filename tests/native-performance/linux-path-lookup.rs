@@ -36,6 +36,7 @@ const EBADF: i32 = 9;
 const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
@@ -50,6 +51,7 @@ const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
 const LINUX_O_RDONLY: Word = 0;
+const LINUX_O_RDWR: Word = 2;
 const LINUX_O_CREAT: Word = 0o100;
 const LINUX_O_EXCL: Word = 0o200;
 const LINUX_O_TRUNC: Word = 0o1000;
@@ -210,7 +212,7 @@ mod vfs {
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
             }
-            if request.operation == VFS_PATH_CREATE_FILE {
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
                 assert!(!direct);
                 return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
@@ -1703,4 +1705,33 @@ fn exclusive_create_preflights_the_guest_fd_before_mutation() {
     assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
         LINUX_O_CREAT | LINUX_O_EXCL, 0o600), Err(EMFILE));
     PROVIDER.with(|p| assert!(p.borrow().requests.iter().all(|r| r.operation == VFS_PATH_RESOLVE)));
+}
+
+#[test]
+fn read_write_open_never_retries_or_requests_a_read_grant() {
+    for (error, expected) in [
+        (None, Ok(3)),
+        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+        (Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+        (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_OPEN_RDWR);
+        });
+        let flags = LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC;
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            flags, 0o640), expected);
+        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_RDWR);
+            assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
+            assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
+        });
+    }
 }

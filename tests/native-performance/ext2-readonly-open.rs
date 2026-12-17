@@ -86,3 +86,18 @@ fn creation_options_distinguish_mode_zero_from_an_invalid_payload() {
     assert_eq!(PathCreate::decode(1 << 16, false), None);
     assert_eq!(PathCreate::decode(0, true), Some(PathCreate::default()));
 }
+
+#[test]
+fn read_write_flags_cannot_modify_a_different_operation() {
+    let options = PathCreate { mode: 0o640, writable: true, ..Default::default() };
+    let bits = options.encode();
+    for flags in [0, VFS_PATH_TRUNCATE, VFS_PATH_ALLOW_MISSING,
+                  VFS_PATH_TRUNCATE | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_CREDENTIALS] {
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, bits), Some(options));
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, 0), None);
+    }
+    for op in [VFS_PATH_MKDIR, VFS_PATH_CREATE_FILE, VFS_PATH_OPEN_READONLY] {
+        assert_eq!(PathCreate::from_request(op, VFS_PATH_TRUNCATE, bits), None);
+    }
+    assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, VFS_PATH_FOLLOW_FINAL, bits), None);
+}

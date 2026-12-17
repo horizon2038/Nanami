@@ -1,5 +1,5 @@
 use super::{
-    RequestError, Word, EACCES, EADDRINUSE, EAGAIN, EBUSY, EEXIST, EFBIG, EINVAL, EIO, EISDIR,
+    RequestError, Word, EACCES, EADDRINUSE, EAGAIN, EBUSY, EFBIG, EINVAL, EIO, EISDIR,
     ENETDOWN, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY,
 };
 
@@ -54,13 +54,6 @@ pub(super) fn map_network_bind_error(error: RequestError) -> i32 {
     match error {
         RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION) => EADDRINUSE,
         other => map_network_error(other),
-    }
-}
-
-pub(super) fn map_create_request_error(error: RequestError) -> i32 {
-    match error {
-        RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT) => EEXIST,
-        other => map_path_request_error(other),
     }
 }
 

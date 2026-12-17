@@ -666,15 +666,6 @@ pub(super) fn fchdir(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word,
     Ok(0)
 }
 
-pub(super) fn resolve_nofollow(
-    runtime: &mut Runtime,
-    pid: Word,
-    pointer: Word,
-) -> Result<Word, i32> {
-    let bytes = read_c_string(runtime, pid, pointer)?;
-    resolve_at(runtime, pid, LINUX_AT_FDCWD, bytes, false)
-}
-
 pub(super) fn symlink(
     runtime: &mut Runtime,
     pid: Word,

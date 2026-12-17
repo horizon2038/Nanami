@@ -440,6 +440,8 @@ pub(super) const LINUX_S_IFCHR: Word = 0o020000;
 
 pub(super) const LINUX_S_IFBLK: Word = 0o060000;
 
+pub(super) const LINUX_S_IFREG: Word = 0o100000;
+
 
 pub(super) const POSIX_FILE_TYPE_PIPE: Word = 0xffff_fffe;
 

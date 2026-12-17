@@ -35,6 +35,18 @@ int main(void) {
     int profile = openat(parent, "profile", O_RDONLY | O_DIRECTORY);
     CHECK(profile >= 0);
     CHECK(fstat(profile, &st) == 0 && (st.st_mode & 07777) == 0750);
+    CHECK(mknodat(profile, "node", S_IFREG | 0666, 0) == 0);
+    CHECK(fstatat(profile, "node", &st, 0) == 0 && S_ISREG(st.st_mode));
+    CHECK(st.st_uid == euid && st.st_gid == egid && (st.st_mode & 07777) == 0640);
+    CHECK(mknodat(profile, "node", 0600, 0) == -1 && errno == EEXIST);
+    CHECK(unlinkat(profile, "node", 0) == 0);
+    CHECK(mknodat(parent, "profile", 0600, 0) == -1 && errno == EEXIST);
+    if (euid != 0) {
+        CHECK(fchmod(profile, 0500) == 0);
+        CHECK(mknodat(profile, "denied", 0600, 0) == -1 && errno == EACCES);
+        CHECK(fchmod(profile, 0750) == 0);
+        CHECK(fstatat(profile, "denied", &st, 0) == -1 && errno == ENOENT);
+    }
     int flags = O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC;
     int fd = openat(profile, "lock", flags, 0666);
     CHECK(fd >= 0);
@@ -66,6 +78,9 @@ int main(void) {
     CHECK(unlinkat(parent, "alias", 0) == 0);
     CHECK(fstatat(parent, "profile", &st, 0) == 0 && S_ISDIR(st.st_mode));
     CHECK(symlinkat("lock", profile, "link") == 0);
+    CHECK(mknodat(profile, "lock", 0600, 0) == -1 && errno == EEXIST);
+    CHECK(mknodat(profile, "link", S_IFREG | 0600, 0) == -1 && errno == EEXIST);
+    CHECK(fstatat(profile, "lock", &st, 0) == 0 && st.st_size == 4);
     /* A hard link to a symlink and one to its referent are distinct. */
     struct stat source;
     CHECK(fstatat(profile, "link", &source, AT_SYMLINK_NOFOLLOW) == 0);
@@ -83,6 +98,7 @@ int main(void) {
     CHECK(linkat(profile, "lock", parent, "hard/", 0) == -1 && errno == ENOENT);
     CHECK(linkat(profile, "lock", parent, "profile/", 0) == -1 && errno == EEXIST);
     CHECK(linkat(parent, "profile", parent, "hard", 0) == -1 && errno == EPERM);
+    CHECK(mknodat(profile, "link", 0644, 0) == -1 && errno == EEXIST);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "link", O_NOFOLLOW | O_RDWR | O_TRUNC) == -1 && errno == ELOOP);
     CHECK(openat(profile, ".", O_RDWR) == -1 && errno == EISDIR);
@@ -118,6 +134,7 @@ int main(void) {
     CHECK(saved >= 0 && read(saved, data, 4) == 4 && !memcmp(data, "data", 4));
     CHECK(close(saved) == 0);
     CHECK(unlinkat(profile, "lock", 0) == 0);
+    CHECK(mknodat(profile, "link", 0644, 0) == -1 && errno == EEXIST);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "lock", O_RDONLY) == -1 && errno == ENOENT);
     CHECK(unlinkat(profile, "link", 0) == 0);

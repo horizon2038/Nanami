@@ -1,10 +1,11 @@
 use super::{
-    bounded_len, current_virtual_node, is_linux_virtual_path, map_create_request_error,
+    bounded_len, current_virtual_node, is_linux_virtual_path,
     map_request_error, move_shm_bytes,
     posix, read_c_string, reject_virtual_fs_mutation,
-    translate_guest_path_for_vfs, write_target_memory, Runtime, Word, EFAULT, EINVAL,
+    write_target_memory, Runtime, Word, EFAULT, EINVAL,
     ENOSYS, ERANGE, ESRCH, LINUX_AT_REMOVEDIR, LINUX_AT_SYMLINK_FOLLOW,
-    LINUX_SECOND_PATH_OFFSET, LINUX_S_IFBLK, LINUX_S_IFCHR, LINUX_S_IFMT,
+    LINUX_SECOND_PATH_OFFSET, LINUX_S_IFBLK, LINUX_S_IFCHR, LINUX_S_IFIFO, LINUX_S_IFMT,
+    LINUX_S_IFREG, LINUX_S_IFSOCK,
 };
 
 pub(super) fn sys_chdir(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
@@ -50,8 +51,7 @@ pub(super) fn sys_mknod(
     mode: Word,
     dev: Word,
 ) -> Result<Word, i32> {
-    let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
-    mknod_current_path(runtime, pid, len, mode, dev)
+    sys_mknodat(runtime, pid, super::LINUX_AT_FDCWD, path_ptr, mode, dev)
 }
 
 pub(super) fn sys_mknodat(
@@ -60,34 +60,23 @@ pub(super) fn sys_mknodat(
     dirfd: Word,
     path_ptr: Word,
     mode: Word,
-    dev: Word,
+    _dev: Word,
 ) -> Result<Word, i32> {
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
     let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
-    mknod_current_path(runtime, pid, len, mode, dev)
-}
-
-pub(super) fn mknod_current_path(
-    runtime: &mut Runtime,
-    pid: Word,
-    len: Word,
-    mode: Word,
-    _dev: Word,
-) -> Result<Word, i32> {
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let file_type = mode & LINUX_S_IFMT;
-    if file_type == LINUX_S_IFCHR || file_type == LINUX_S_IFBLK {
-        return Err(ENOSYS);
+    match mode & LINUX_S_IFMT {
+        0 | LINUX_S_IFREG => {}
+        LINUX_S_IFCHR | LINUX_S_IFBLK | LINUX_S_IFIFO | LINUX_S_IFSOCK => return Err(ENOSYS),
+        _ => return Err(EINVAL),
     }
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    let fd = posix::posix_open_mode(
-        runtime.posix_port,
-        0,
-        vfs_len,
-        posix::POSIX_O_CREAT | posix::POSIX_O_TRUNC,
-        creation_mode(runtime, pid, mode)?,
-    )
-    .map_err(map_create_request_error)?;
+    // Keep the existence check and insertion together at the rooted provider.
+    // mknod never opens or truncates a pre-existing entry, including a symlink.
+    let options = nanami_client::vfs::PathCreate {
+        mode: creation_mode(runtime, pid, mode)? as u16,
+        ..Default::default()
+    };
+    let fd = super::namespace::create_current(runtime, pid, len, options, false)?;
     let _ = posix::posix_close(runtime.posix_port, fd);
     Ok(0)
 }

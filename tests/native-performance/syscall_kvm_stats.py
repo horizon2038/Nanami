@@ -18,10 +18,12 @@ class SerialActivity:
     def snapshot(self):
         # Only consume complete records. Never include the serial data in the report.
         with self.trace.open('rb') as stream:
-            if stream.seek(0, 2) < self.offset:
+            end = stream.seek(0, 2)
+            if end < self.offset:
                 raise ValueError('QEMU trace truncated')
             stream.seek(self.offset)
-            while line := stream.readline():
+            while self.offset < end:
+                line = stream.readline(end - self.offset)
                 if not line.endswith(b'\n'):
                     break
                 self.offset = stream.tell()

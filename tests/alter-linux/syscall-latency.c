@@ -5,6 +5,7 @@
 #include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/futex.h>
 #include <poll.h>
 #include <sched.h>
@@ -60,14 +61,53 @@ static long result;
 static int guest_cpu = -1;
 static unsigned checks;
 
-/* QEMU's one-thread-per-core topology gives each vCPU its index as APIC ID.
- * Check placement outside the timed region, including runs without sched_getcpu. */
+#ifdef BENCH_BARE_METAL
+#ifdef BENCH_KVM_STATS
+#error Physical measurements cannot use the KVM observer
+#endif
+static unsigned vendor_b, vendor_d, vendor_c, signature, topology;
+
+/* Linux CPU numbers and Alpha core indices may differ. Compare hardware IDs.
+ * Use full APIC IDs on machines with an extended topology leaf. */
+static int physical_cpu(void) {
+    unsigned max, a, b, c, d;
+    __cpuid(0, max, vendor_b, vendor_c, vendor_d);
+    __cpuid(1, signature, b, c, d);
+    if (c & (1u << 31)) return 0;
+    const unsigned leaves[] = {0x1f, 0xb};
+    for (unsigned i = 0; i < sizeof leaves / sizeof *leaves; ++i) {
+        if (max < leaves[i]) continue;
+        __cpuid_count(leaves[i], 0, a, b, c, d);
+        if (b & 0xffff) {
+            topology = leaves[i];
+            return 1;
+        }
+    }
+    if (__get_cpuid_max(0x80000000, NULL) >= 0x8000001e) {
+        __cpuid(0x80000001, a, b, c, d);
+        if (c & (1u << 22)) topology = 0x8000001e;
+    }
+    return 1;
+}
+#endif
+
+static unsigned apic_id(void) {
+    unsigned a, b, c, d;
+#ifdef BENCH_BARE_METAL
+    if (topology) {
+        __cpuid_count(topology, 0, a, b, c, d);
+        return topology == 0x8000001e ? a : d;
+    }
+#endif
+    __cpuid(1, a, b, c, d);
+    return b >> 24;
+}
+
+/* Check placement outside the timed region, including runs without sched_getcpu. */
 static int placement_ok(void) {
     if (guest_cpu < 0) return 1;
-    unsigned a, b, c, d;
-    __cpuid(1, a, b, c, d);
     ++checks;
-    result = b >> 24;
+    result = apic_id();
     return result == guest_cpu;
 }
 
@@ -212,6 +252,10 @@ static int measure(const char *path) {
 
     uint64_t t1 = stamp(), ns1 = now_ns();
     CHECK(ns0 && ns1 > ns0 && t1 > t0);
+#ifdef BENCH_BARE_METAL
+    printf("PHYSICAL vendor=%08x%08x%08x signature=%08x topology=%08x\n",
+           vendor_b, vendor_d, vendor_c, signature, topology);
+#endif
     if (guest_cpu >= 0) printf("PLACEMENT apic=%d checks=%u\n", guest_cpu, checks);
     printf("COUNTER ticks=%lu ns=%lu warmup=%d kernel=%s release=%s\n",
            t1 - t0, ns1 - ns0, WARM, uts.sysname, uts.release);
@@ -229,6 +273,18 @@ static int measure(const char *path) {
 }
 
 int main(int argc, char **argv) {
+#ifdef BENCH_BARE_METAL
+    if (!physical_cpu()) {
+        puts("BENCH-ERROR CPUID reports a hypervisor, physical measurement refused");
+        return 1;
+    }
+    const char *id_string = getenv("BENCH_APIC_ID");
+    CHECK(id_string && *id_string);
+    char *end;
+    long id = strtol(id_string, &end, 10);
+    CHECK(!*end && id >= 0 && id <= INT_MAX);
+    guest_cpu = (int)id;
+#else
     const char *cpu = getenv("BENCH_GUEST_CPU");
     if (cpu) {
         char *end;
@@ -243,6 +299,7 @@ int main(int argc, char **argv) {
             CHECK(sched_setaffinity(0, sizeof mask, &mask) == 0);
         }
     }
+#endif
     int status = measure(argc > 1 ? argv[1] : "/usr/local/bin/latency.dat");
     fflush(stdout);
     if (getpid() == 1 && !strcmp(argv[0], "/init")) {

@@ -58,6 +58,55 @@ uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect
 individual boots and the timer floor before interpreting small differences.
 
+## Separate physical boots
+
+Boot Linux and both Alter modes directly on the same x86-64 machine. Use a
+dedicated test disk. Keep firmware settings, online cores, SMT sibling load,
+power settings and storage conditions consistent. Build once and verify the
+same ELF and fixture hashes on every installation.
+
+```sh
+gcc -O2 -std=gnu11 -Wall -Wextra -Werror -static -no-pie -DBENCH_BARE_METAL \
+    tests/alter-linux/syscall-latency.c -o syscall-physical
+python3 -c 'from pathlib import Path; Path("latency.dat").write_bytes(b"N" * 65536)'
+sha256sum syscall-physical latency.dat
+```
+
+Use the hardware APIC ID of the selected logical processor. On Linux,
+check the `processor` and `initial apicid` fields in the same entry of
+`/proc/cpuinfo`. Match the ID on Nanami using the core placement in
+the dedicated boot list. CPU indices can differ across OSes. For example,
+if Linux CPU 0 and Alpha core 0 both refer to APIC ID 0, use
+`@placement 4 0` on the test image and collect stdout as follows.
+
+```sh
+# Linux
+BENCH_APIC_ID=0 taskset -c 0 ./syscall-physical ./latency.dat
+# Alter, once per boot in the selected mode
+BENCH_APIC_ID=0 ./syscall-physical ./latency.dat
+```
+
+The physical build refuses a reported hypervisor and checks the APIC ID
+at both ends of each case. It prefers full topology IDs and falls back to
+the 8-bit initial ID on older CPUs. With that fallback, verify that IDs are
+unique on the test machine. A clear hypervisor bit and matching CPU signatures
+alone cannot establish that the same physical machine was used. Record the
+boot provenance, OS revisions, hashes and disk conditions in a separate
+metadata file. Include a stable machine label and the decimal APIC ID,
+for example `{"bare_metal":{"machine":"lab-1","apic_id":0}}`. Omit `qemu`.
+
+Collect two or more distinct boots per system and keep the physical results
+in their own file. The comparison rejects missing CPU checks, mixed CPU
+signatures, repeated captures and VM inputs. The ratios under
+`comparisons.bare_metal` use only these physical runs.
+
+```sh
+python3 tests/native-performance/compare_syscalls.py --bare-metal \
+    --metadata physical.json --output syscall-benchmark-physical.json \
+    --linux linux-physical-*.log --isolated isolated-physical-*.log \
+    --utd utd-physical-*.log
+```
+
 ## Separate KVM counter diagnostic
 
 Build the same C file with `-DBENCH_KVM_STATS`. Use that identical diagnostic

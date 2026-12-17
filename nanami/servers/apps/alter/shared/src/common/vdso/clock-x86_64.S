@@ -1,6 +1,7 @@
 // SysV x86_64: int clock_gettime(int clock, struct timespec *result).
 // Only caller-saved integer registers. No CPU/FPU state or cached time.
     endbr64
+    xor r11d, r11d
     cmp edi, 1
     je 20f
     cmp edi, 4
@@ -10,7 +11,30 @@
     cmp edi, 7
     je 20f
     cmp edi, 9
+    je 20f
+    test edi, edi
+    je 32f
+    cmp edi, 5
+    je 32f
+    cmp edi, 8
     jne 24f
+32:
+    mov r11d, 1
+    jmp 33f
+30: // time(time_t *optional)
+    endbr64
+    mov r11d, 2
+    jmp 33f
+31: // gettimeofday(struct timeval *result, struct timezone *zone)
+    endbr64
+    mov r11d, 3
+    test rsi, rsi
+    jnz 24f
+    test rdi, rdi
+    jz 24f
+33:
+    cmp qword ptr [rip + 38f], -1
+    je 24f
 20:
     mov r8, qword ptr [rip + 25f]
     test r8, r8
@@ -51,19 +75,60 @@
     cmp rdx, rcx
     jae 24f
     div rcx
+    test r11d, r11d
+    jz 34f
+    // Subtract the exact nanosecond origin before splitting seconds.
+    sub rax, qword ptr [rip + 39f]
+    jc 24f
+34:
     xor edx, edx
     mov ecx, 1000000000
     div rcx
+    test r11d, r11d
+    jz 35f
+    add rax, qword ptr [rip + 38f]
+    jc 24f
+    cmp r11d, 2
+    je 36f
+    ja 37f
+35:
     mov qword ptr [rsi], rax
     mov qword ptr [rsi + 8], rdx
     xor eax, eax
     ret
+36:
+    test rdi, rdi
+    jz 40f
+    mov qword ptr [rdi], rax
+40:
+    ret
+37:
+    mov qword ptr [rdi], rax
+    mov eax, edx
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    mov qword ptr [rdi + 8], rax
+    xor eax, eax
+    ret
 24:
-    // glibc propagates a vDSO error; it does not necessarily retry ENOSYS.
-    // Keep the original RDI/RSI and execute the real Linux syscall here.
+    // Preserve both input registers for the original system call.
+    cmp r11d, 2
+    je 41f
+    ja 42f
     mov eax, 228
     syscall
     ret
+41:
+    mov eax, 201
+    syscall
+    ret
+42:
+    mov eax, 96
+    syscall
+    ret
     .balign 8
+38: .quad 0
+39: .quad 0
 25: .quad 0
 26: .quad 0

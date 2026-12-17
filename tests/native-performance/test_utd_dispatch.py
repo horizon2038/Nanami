@@ -15,6 +15,12 @@ def calls(source):
 
 
 class DispatchInventory(unittest.TestCase):
+    def test_checked_transfer_rpcs_go_through_guest_memory(self):
+        checked = re.compile(r"\brequest_process_memory_(?:read|write)v?_checked\b")
+        sources = [LINUX.with_suffix(".rs"), *LINUX.rglob("*.rs")]
+        callers = {path for path in sources if checked.search(path.read_text())}
+        self.assertEqual(callers, {LINUX / "guest_memory.rs"})
+
     def test_all_dispatch_entries_have_one_placement(self):
         rows = collections.defaultdict(list)
         for line in (ALTER / "linux/utd.md").read_text().splitlines():

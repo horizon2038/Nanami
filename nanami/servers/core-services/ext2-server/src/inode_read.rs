@@ -114,7 +114,7 @@ fn table_read_ahead(
     Some(remaining.min(16)
         .min(runtime.block_count.checked_sub(block)?)
         .min(runtime.block_shm_size / runtime.block_size)
-        .min(runtime.block_cache.capacity_bytes() / runtime.block_size / 4)
+        .min(runtime.block_cache.io_budget_bytes() / runtime.block_size / 4)
         .max(1))
 }
 

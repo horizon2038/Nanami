@@ -5,12 +5,20 @@ use nanami_client::vfs;
 
 const COMPLETION_SLOT: Word = 24;
 
+pub(super) fn enabled() -> bool {
+    cfg!(test) || match option_env!("NANAMI_POSIX_QUEUED_IO") {
+        None => cfg!(target_arch = "x86_64"),
+        Some(mode) => mode == "1",
+    }
+}
+
 pub(super) struct Endpoint {
     peer: Word,
     local: Word,
     suffix: Word,
     ticket: Word,
     enabled: bool,
+    sync_only: bool,
     read_completion: Word,
     failed: bool,
     pending: Option<Read>,
@@ -42,6 +50,7 @@ impl Endpoint {
             suffix: 0,
             ticket: 0,
             enabled: false,
+            sync_only: false,
             read_completion: 0,
             failed: false,
             pending: None,
@@ -50,19 +59,21 @@ impl Endpoint {
     }
 
     pub(super) fn attach(&mut self, runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
-        if !cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1") {
+        let sync_only = request.arg2 == POSIX_FILE_SYNC_PROTOCOL;
+        if !enabled() || (!sync_only && !cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1")) {
             return ReplyAction::error(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
         }
         let Some(session) = find_session(runtime, request.identifier) else {
             return ReplyAction::error(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
         };
         let client = &runtime.sessions[session];
-        if request.arg0 == 0
-            || request.arg1 & 4095 != 0
-            || request.arg2 != POSIX_FILE_IO_CONSUMPTION_PROTOCOL
-            || request.arg3 != 0
-            || client.direct_vfs_delegate == 0
-            || request.arg1.checked_add(POSIX_FILE_IO_CAPACITY) != Some(client.direct_io_size)
+        let valid_window = if sync_only {
+            request.arg1 == 0
+        } else {
+            request.arg2 == POSIX_FILE_IO_CONSUMPTION_PROTOCOL && request.arg1 & 4095 == 0
+                && request.arg1.checked_add(POSIX_FILE_IO_CAPACITY) == Some(client.direct_io_size)
+        };
+        if request.arg0 == 0 || request.arg3 != 0 || client.direct_vfs_delegate == 0 || !valid_window
         {
             return ReplyAction::error(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
         }
@@ -84,6 +95,10 @@ impl Endpoint {
             )?;
             self.suffix = request.arg1;
             self.enabled = true;
+            self.sync_only = sync_only;
+            if sync_only {
+                return Ok((view, 0));
+            }
             self.read_completion = vfs::vfs_file_read_notify(
                 runtime.vfs_port,
                 nanami_runtime::PROCESS_SLOT_NOTIFICATION,
@@ -123,6 +138,10 @@ impl Endpoint {
         let len = mailbox.length.load(Relaxed);
         let fd = mailbox.fd.load(Relaxed);
         let offset = mailbox.offset.load(Relaxed);
+        if self.sync_only && (code != POSIX_REQUEST_FSYNC || len != 0 || offset != 0) {
+            self.publish(ticket, nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0);
+            return;
+        }
         let batched = code == POSIX_FILE_IO_BATCH_READ;
         let operation = if batched { POSIX_REQUEST_READ } else { code };
         if self.read_completion != 0 && self.submit_read(runtime, ticket, operation, fd, len, offset) {

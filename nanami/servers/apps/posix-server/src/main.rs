@@ -67,7 +67,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut pending = ReplyAction::DropReply;
     let mut queued_io = queued_io::Endpoint::new();
-    if option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1") {
+    if queued_io::enabled() {
         let notification = nanami_runtime::ipc::process_slot_descriptor(nanami_runtime::PROCESS_SLOT_NOTIFICATION);
         nanami_runtime::ipc::bind_current_thread_notification(notification)?;
     }

@@ -202,6 +202,9 @@ pub const POSIX_FILE_IO_CAPACITY: Word = 8 * 1024 * 1024;
 pub const POSIX_FILE_IO_HAS_ASYNC_CURSOR: Word = 1 << (Word::BITS - 1);
 /// Sequential reads may require the controller's consumed-byte acknowledgement.
 pub const POSIX_FILE_IO_CONSUMPTION_PROTOCOL: Word = 2;
+/// Control page only. arg1, returned capacity and cursor flags are zero.
+/// A request may only synchronize an existing descriptor, never transfer data.
+pub const POSIX_FILE_SYNC_PROTOCOL: Word = 3;
 /// The provider may sleep in a legacy cursor request while waiting for an acknowledgement.
 pub const POSIX_FILE_IO_CONSUMPTION_WAIT: Word = 1 << (Word::BITS - 1);
 /// Mailbox operation for a vectored read backed by a cursor reservation.

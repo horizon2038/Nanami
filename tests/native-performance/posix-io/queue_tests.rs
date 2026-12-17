@@ -324,6 +324,36 @@ fn queued_fsync_waits_for_consumption_and_uses_the_requested_description() {
 }
 
 #[test]
+fn control_only_queue_needs_no_data_suffix_and_rejects_non_sync_operations() {
+    let mut f = Fixture::new();
+    f.endpoint = Endpoint::new();
+    f.runtime.sessions[0].direct_io_size = SUFFIX;
+    let mut req = request(POSIX_REQUEST_ATTACH_FILE_IO, 8, SUFFIX, POSIX_FILE_SYNC_PROTOCOL);
+    req.arg3 = 0;
+    assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+        ReplyAction::Reply(OS_RESPONSE_INVALID_ARGUMENT, _, _)));
+    req.arg1 = 0;
+    assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+        ReplyAction::Reply(OS_RESPONSE_OK, _, 0)));
+    for (ticket, op) in [(1, POSIX_REQUEST_WRITE), (2, POSIX_REQUEST_SEEK),
+                         (3, POSIX_REQUEST_READ), (4, POSIX_REQUEST_FSYNC)] {
+        f.submit(ticket, op, 3);
+        assert_eq!(f.result(), (ticket, OS_RESPONSE_INVALID_ARGUMENT, 0));
+    }
+    let m = &f.mailbox.0;
+    m.length.store(0, Relaxed);
+    m.offset.store(0, Relaxed);
+    m.ticket.store(5, Release);
+    f.endpoint.work(&mut f.runtime);
+    f.endpoint.work(&mut f.runtime);
+    assert_eq!(f.result(), (5, OS_RESPONSE_OK, 0));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.calls.len(), 1);
+        assert_eq!(b.calls[0].code, vfs::VFS_REQUEST_FSYNC);
+    });
+}
+
+#[test]
 fn queued_fsync_reports_a_failed_barrier_once_without_replaying_on_wakeup() {
     let mut f = Fixture::new();
     BACKEND.with_borrow_mut(|b| b.sync_error = Some(RequestError::Transport));

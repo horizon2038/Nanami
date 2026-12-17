@@ -94,6 +94,13 @@ These are compile-time options. Set them in the build shell before running
 the image recipe below. Rebuild the participating services together. Use a
 fresh output directory for experiments and keep the original disk intact.
 
+On x86_64, Alter and POSIX normally use one control page for fsync and
+fdatasync. The caller sleeps until POSIX reports the result. This mode
+leaves ordinary reads and writes on their existing paths and reserves no
+transfer window. Set `NANAMI_POSIX_QUEUED_IO=0` to compare with synchronous
+dispatch. An older provider that declines the control page also uses
+synchronous dispatch.
+
 For x86_64 guests using the AHCI driver, the following options let Alter
 park a caller while POSIX and ext2 handle eligible reads. The driver reports
 DMA completion to ext2. An interrupt can wake the driver, with a timer as

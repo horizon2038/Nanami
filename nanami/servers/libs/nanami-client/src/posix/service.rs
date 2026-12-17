@@ -765,15 +765,35 @@ pub fn posix_attach_file_io(
     notification_slot: Word,
     suffix: Word,
 ) -> Result<(Word, Word, bool), RequestError> {
+    attach_file_queue(port, notification_slot, Some(suffix))
+}
+
+pub fn posix_attach_file_sync(
+    port: CapabilityDescriptor,
+    notification_slot: Word,
+) -> Result<Word, RequestError> {
+    attach_file_queue(port, notification_slot, None).map(|(view, _, _)| view)
+}
+
+fn attach_file_queue(
+    port: CapabilityDescriptor,
+    notification_slot: Word,
+    suffix: Option<Word>,
+) -> Result<(Word, Word, bool), RequestError> {
+    let protocol = if suffix.is_some() { POSIX_FILE_IO_CONSUMPTION_PROTOCOL } else { POSIX_FILE_SYNC_PROTOCOL };
     let (status, view, size) =
-        call_port(port, POSIX_REQUEST_ATTACH_FILE_IO, notification_slot, suffix,
-            POSIX_FILE_IO_CONSUMPTION_PROTOCOL, 0, 4)?;
+        call_port(port, POSIX_REQUEST_ATTACH_FILE_IO, notification_slot, suffix.unwrap_or(0),
+            protocol, 0, 4)?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
     let async_cursor = size & POSIX_FILE_IO_HAS_ASYNC_CURSOR != 0;
     let capacity = size & !POSIX_FILE_IO_HAS_ASYNC_CURSOR;
-    if capacity == 0 || capacity > POSIX_FILE_IO_CAPACITY || view == 0 || view & 4095 != 0
+    let valid = match suffix {
+        None => size == 0,
+        Some(_) => (1..=POSIX_FILE_IO_CAPACITY).contains(&capacity),
+    };
+    if !valid || view == 0 || view & 4095 != 0
         || view.checked_add(POSIX_FILE_IO_CONTROL_BYTES).is_none()
     {
         return Err(RequestError::Protocol);

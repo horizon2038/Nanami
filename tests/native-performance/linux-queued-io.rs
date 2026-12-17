@@ -84,6 +84,9 @@ mod ipc {
 mod posix {
     use super::*;
     pub use nanami_uapi::posix::*;
+    pub fn posix_attach_file_sync(_: Word, _: Word) -> Result<Word, RequestError> {
+        unreachable!()
+    }
     pub fn posix_attach_file_io(
         _: Word,
         _: Word,
@@ -364,6 +367,13 @@ impl Provider {
 mod queued_io {
     include!("../../nanami/servers/apps/alter/shared/src/personality/linux/queued_io.rs");
 
+    pub(super) fn control_only(io: &mut Controller) {
+        io.capacity = 0;
+        io.data = 0;
+        io.cache = 0;
+        io.async_cursor = false;
+    }
+
     pub(super) fn attached(p: &Provider) -> Controller {
         let mut io = Controller::new();
         io.enabled = true;
@@ -414,6 +424,51 @@ fn setup() -> (Runtime, Rc<Provider>) {
     assert!(r.add_anonymous_mapping(1, ADDRESS, 4096, 3));
     assert!(r.add_anonymous_mapping(2, ADDRESS, 4096, 3));
     (r, p)
+}
+
+#[test]
+fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion() {
+    let (mut r, p) = setup();
+    queued_io::control_only(&mut r.queued_file_io);
+    for number in [SYS_READ, SYS_WRITE, SYS_PREAD64, SYS_LSEEK] {
+        assert!(queued_io::start(&mut r, 1, LinuxSyscallContext {
+            number, args: [FD, ADDRESS, 8, 0, 0, 0],
+        }).is_none());
+    }
+    r.park(1, SYS_FDATASYNC, usize::MAX);
+    assert!(r.tasks[0].file_io_waiting && !r.tasks[1].file_io_waiting);
+    let m = &p.mailbox;
+    assert_eq!(m.ticket.load(Acquire), 1);
+    assert_eq!(m.operation.load(Relaxed), posix::POSIX_REQUEST_FSYNC);
+    assert_eq!((m.fd.load(Relaxed), m.offset.load(Relaxed), m.length.load(Relaxed)), (BACKEND, 0, 0));
+    assert!(r.queued_file_io.delay_close(BACKEND));
+    r.fd = BACKEND + 1;
+    r.park(2, SYS_FSYNC, 1);
+    assert_eq!(m.ticket.load(Acquire), 1);
+    assert!(r.closed.is_empty() && r.results.is_empty());
+    p.posix(1, OS_RESPONSE_OK, 0);
+    queued_io::drive(&mut r);
+    assert_eq!(r.closed, [BACKEND]);
+    assert_eq!(r.results, [(1, 0)]);
+    assert_eq!((m.ticket.load(Acquire), m.fd.load(Relaxed)), (2, BACKEND + 1));
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, 0)]);
+    p.posix(2, nanami_uapi::os::OS_RESPONSE_FATAL, 0);
+    queued_io::drive(&mut r);
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, 0), (2, -(EIO as isize))]);
+    assert_eq!(m.ticket.load(Acquire), 2);
+}
+
+#[test]
+fn sync_rejects_a_transfer_length_in_place_of_an_acknowledgement() {
+    let (mut r, p) = setup();
+    queued_io::control_only(&mut r.queued_file_io);
+    r.park(1, SYS_FSYNC, 0);
+    p.posix(1, OS_RESPONSE_OK, 1);
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, -(EIO as isize))]);
+    assert!(r.queued_file_io.delay_close(BACKEND));
 }
 
 #[test]

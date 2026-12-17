@@ -13,6 +13,14 @@ mod memfd {
     use super::*;
     pub(super) fn io(_: &mut Runtime, _: Word, _: LinuxFile, _: Word, _: Word, _: Option<Word>, _: bool) -> Result<Word, i32> { Err(EOPNOTSUPP) }
 }
+mod virtual_files {
+    use super::*;
+    pub(super) fn pread(_: &mut Runtime, pid: Word, resource: Word, buffer: Word,
+        len: Word, offset: Word) -> Result<Word, i32> {
+        assert_eq!((pid, resource, buffer, len, offset), (1, (9 << 32) | 18, 4096, 17, 53));
+        Ok(11)
+    }
+}
 fn map_request_error(_: RequestError) -> i32 { EIO }
 fn copyout_from(_: &Runtime, _: Word, output: Word, source: Word, bytes: Word) -> Result<(), i32> {
     BACKEND.with(|b| {
@@ -32,6 +40,20 @@ mod guest_memory {
 }
 #[path = "../../../nanami/servers/apps/alter/shared/src/personality/linux/positioned_io.rs"]
 mod production;
+
+#[test]
+fn virtual_pread_routes_the_full_subject_and_offset_without_a_posix_request() {
+    let (mut r, _control, _direct, _) = setup(200);
+    let f = r.file.as_mut().unwrap();
+    f.kind = LinuxFileKind::VirtualFile;
+    f.resource = (9 << 32) | 18;
+    f.offset = 37;
+    assert_eq!(production::sys_positioned_io(&mut r, 1, 3, 4096, 17, 53, false), Ok(11));
+    assert_eq!(production::sys_positioned_io(&mut r, 1, 3, 4096, 17, 53, true), Err(ESPIPE));
+    assert_eq!(r.file.unwrap().offset, 37);
+    assert_eq!(r.rooted_channel.connections, 0);
+    BACKEND.with(|b| assert!(b.borrow().calls.is_empty()));
+}
 
 fn setup(bytes: usize) -> (Runtime, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut r = runtime();

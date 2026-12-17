@@ -138,7 +138,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     };
     let client_output = session.shm_local + original.output_offset;
     let open_prefix = core::mem::size_of::<PathOpenResult>();
-    let file_status = if file_open {
+    let mut file_status = if file_open {
         if original.target_bytes != core::mem::size_of::<Word>()
             || original.output_bytes != 0
         {
@@ -174,8 +174,16 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         let options = unsafe {
             core::ptr::read_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *const Word)
         };
-        if Word::from_le(options) & !VFS_OPEN_DIRECTORY != 0 {
+        let options = Word::from_le(options);
+        if options & !(POSIX_O_DIRECTORY | POSIX_ROOTED_READ_STATUS) != 0 {
             return invalid;
+        }
+        file_status = options & POSIX_ROOTED_READ_STATUS;
+        // The two protocols use overlapping bits, e.g. POSIX_O_APPEND
+        // must never become VFS_OPEN_WRITABLE. Translate our private copy.
+        let vfs = if options & POSIX_O_DIRECTORY != 0 { VFS_OPEN_DIRECTORY } else { 0 };
+        unsafe {
+            core::ptr::write_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *mut Word, vfs.to_le());
         }
         // A malformed reply must not expose an old descriptor left in SHM.
         unsafe {
@@ -269,7 +277,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
                         FdKind::Regular
                     };
                     let (status, fd, _) = alloc_open_file_and_fd(
-                        runtime, index, kind, opened.descriptor, 0,
+                        runtime, index, kind, opened.descriptor, file_status,
                     );
                     if status != nanami_runtime::OS_RESPONSE_OK {
                         // The allocator closes the VFS handle on either failure.

@@ -471,6 +471,28 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
 }
 
 #[test]
+fn readonly_status_stays_with_the_posix_description() {
+    for dir in [0, POSIX_O_DIRECTORY] {
+        let mut f = Fixture::new();
+        let req = f.request();
+        if dir != 0 { BACKEND.with(|s| s.borrow_mut().kind = VFS_FILE_TYPE_DIRECTORY); }
+        let status = POSIX_O_APPEND | POSIX_O_SYNC | POSIX_O_NONBLOCK;
+        f.client[req.target_offset..req.target_offset + req.target_bytes]
+            .copy_from_slice(&(status | dir).to_le_bytes());
+        assert_eq!(f.handle(16).0, OS_RESPONSE_OK);
+        let fd = output_fd(&f);
+        let open = f.runtime.sessions[0].fds[fd].open_file;
+        assert_eq!(f.runtime.open_files[open].status_flags, status);
+        BACKEND.with(|s| {
+            let s = s.borrow();
+            let target = s.requests[0].target_offset;
+            let options = unsafe { ((s.shm + target) as *const Word).read_unaligned() };
+            assert_eq!(Word::from_le(options), if dir == 0 { 0 } else { VFS_OPEN_DIRECTORY });
+        });
+    }
+}
+
+#[test]
 fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
     for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
         (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),

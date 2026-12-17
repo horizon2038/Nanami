@@ -954,7 +954,7 @@ fn translated_away_readonly_flags_use_one_request_and_keep_linux_descriptor_stat
 }
 
 #[test]
-fn readonly_status_flags_keep_the_full_legacy_open_and_backend_flags() {
+fn readonly_status_flags_are_forwarded_to_the_descriptor_owner() {
     for (linux, backend) in [(LINUX_O_NONBLOCK, posix::POSIX_O_NONBLOCK),
         (LINUX_O_APPEND, posix::POSIX_O_APPEND), (LINUX_O_SYNC, posix::POSIX_O_SYNC),
         (LINUX_O_DSYNC, posix::POSIX_O_SYNC)] {
@@ -964,8 +964,38 @@ fn readonly_status_flags_keep_the_full_legacy_open_and_backend_flags() {
         assert_eq!(r.allocated[0].status, flags);
         PROVIDER.with(|p| {
             let p = p.borrow(); assert_eq!(p.requests.len(), 1);
-            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
-            assert_eq!(p.backend_open_flags, Some(backend));
+            if option_env!("NANAMI_ROOTED_READONLY_OPEN") == Some("0") {
+                assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+                assert_eq!(p.backend_open_flags, Some(backend));
+            } else {
+                assert_eq!(p.requests[0].operation, VFS_PATH_OPEN_READONLY);
+                assert_eq!(&p.captured_target[..p.captured_target_len], &backend.to_le_bytes());
+                assert_eq!(p.legacy_opens, 0);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_non_root_open_cannot_retry_as_the_proxy_user() {
+    for (kind, extra, error) in [
+        (VFS_FILE_TYPE_REGULAR, LINUX_O_NONBLOCK, EMFILE),
+        (VFS_FILE_TYPE_REGULAR, LINUX_O_DIRECTORY, ENOTDIR),
+        (VFS_FILE_TYPE_UNKNOWN, 0, ENOENT),
+    ] {
+        let mut r = Runtime::new();
+        r.process.rootfs.credentials = PathCredentials { uid: 70001, gid: 70002 };
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.opened = VFS_PATH_OPEN_NONE;
+            p.metadata.file_type = kind;
+        });
+        assert_eq!(opening::sys_open(&mut r, 1, c"value".as_ptr() as Word, extra, 0), Err(error));
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests[0].operation, VFS_PATH_OPEN_READONLY);
+            assert_ne!(p.requests[0].flags & VFS_PATH_WITH_CREDENTIALS, 0);
+            assert_eq!(p.legacy_opens, 0);
         });
     }
 }

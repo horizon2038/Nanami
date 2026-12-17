@@ -16,6 +16,7 @@ fn open_current_path(
     runtime: &mut Runtime,
     pid: Word,
     len: Word,
+    kind: Word,
     linux_flags: Word,
     mode: Word,
 ) -> Result<Word, i32> {
@@ -37,6 +38,28 @@ fn open_current_path(
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
     let fallback = super::virtual_fs::fallback_file(path);
+    // An unsupported rooted operation, missing leaf or exhausted proxy
+    // must not reopen the canonical path under the session owner's identity.
+    if runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials != Default::default() {
+        use nanami_client::vfs::*;
+        if kind != VFS_FILE_TYPE_UNKNOWN {
+            if linux_flags & LINUX_O_DIRECTORY != 0 && kind != VFS_FILE_TYPE_DIRECTORY {
+                return Err(ENOTDIR);
+            }
+            if linux_flags & (LINUX_O_ACCMODE | LINUX_O_TRUNC) != 0 {
+                return Err(EISDIR);
+            }
+            return Err(if matches!(kind, VFS_FILE_TYPE_REGULAR | VFS_FILE_TYPE_DIRECTORY) {
+                EMFILE
+            } else { EOPNOTSUPP });
+        }
+        if let Some(node) = fallback {
+            if linux_flags & (LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) == 0 {
+                return super::open_virtual_node(runtime, pid, node, linux_flags);
+            }
+        }
+        return Err(ENOENT);
+    }
     let flags = translate_open_flags(linux_flags);
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     let mode = super::filesystem::creation_mode(runtime, pid, mode)?;
@@ -132,17 +155,14 @@ pub(super) fn sys_openat(
         }
         return open_disk_file(runtime, pid, len, linux_flags, mode, true);
     }
-    // Fusion preserves the Linux flags on the local descriptor. It may omit
-    // only flags that the legacy backend translation already omits. Status or
-    // mutating backend flags still require the ordinary open request.
-    let eligible = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0")
-        && linux_flags & LINUX_O_ACCMODE == 0
-        && translate_open_flags(linux_flags) & !posix::POSIX_O_DIRECTORY == 0;
+    // A session-wide open cannot carry a per-task identity. A rooted
+    // read returns an owned descriptor and preserves POSIX status flags.
+    let eligible = (option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0")
+        || runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials != Default::default())
+        && linux_flags & (LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) == LINUX_O_RDONLY;
     let follow = linux_flags & super::LINUX_O_NOFOLLOW == 0;
-    let len = if eligible {
-        let flags = if linux_flags & LINUX_O_DIRECTORY != 0 {
-            nanami_client::vfs::VFS_OPEN_DIRECTORY
-        } else { 0 };
+    let resolved = if eligible {
+        let flags = translate_open_flags(linux_flags);
         let resolved = io_stage!(runtime, OpenResolve,
             super::namespace::resolve_for_open(runtime, pid, dirfd, raw_len, follow, flags))?;
         if let Some(fd) = resolved.opened {
@@ -152,7 +172,7 @@ pub(super) fn sys_openat(
                 || super::is_linux_virtual_path(runtime.posix_shm, resolved.bytes)
             {
                 posix::posix_close(runtime.posix_port, fd).map_err(map_request_error)?;
-                return open_current_path(runtime, pid, resolved.bytes, linux_flags, mode);
+                return open_current_path(runtime, pid, resolved.bytes, resolved.file_type, linux_flags, mode);
             }
             #[cfg(target_os = "none")]
             if option_env!("NANAMI_ROOTED_OPEN_DIAG") == Some("1") {
@@ -171,20 +191,16 @@ pub(super) fn sys_openat(
             }
             return allocate_posix_file(runtime, pid, fd, linux_flags, resolved.read_grant, resolved.read_cursor);
         }
-        resolved.bytes
+        resolved
     } else {
-        io_stage!(runtime, OpenResolve, super::resolve_at(
-        runtime,
-        pid,
-        dirfd,
-        raw_len,
-        follow,
-        ))?
+        io_stage!(runtime, OpenResolve,
+            super::namespace::resolve_for_check(runtime, pid, dirfd, raw_len, follow))?
     };
+    let len = resolved.bytes;
     if linux_flags & super::LINUX_O_NOFOLLOW != 0 {
         check_no_follow(runtime, pid, len)?;
     }
-    open_current_path(runtime, pid, len, linux_flags, mode)
+    open_current_path(runtime, pid, len, resolved.file_type, linux_flags, mode)
 }
 
 pub(super) fn translate_open_flags(flags: Word) -> Word {

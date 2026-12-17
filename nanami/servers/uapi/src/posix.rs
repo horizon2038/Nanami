@@ -100,7 +100,10 @@ pub const POSIX_REQUEST_PREAD_VERSIONED: Word = 0xa144;
 pub const POSIX_READ_DIR_BIASED_ERROR: Word = 0xa143_0001;
 /// Rooted read-only open. Separate from PATH so older proxies cannot forward
 /// an operation whose returned VFS handle they do not know how to own/translate.
+/// The target word of VFS_PATH_OPEN_READONLY may carry POSIX_O_DIRECTORY
+/// and these status flags. Only the directory requirement reaches VFS.
 pub const POSIX_REQUEST_OPEN_ROOTED: Word = 0xa142;
+pub const POSIX_ROOTED_READ_STATUS: Word = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
 /// Same path/FD payload as OPEN_ROOTED; detail1 also carries a VFS read grant.
 pub const POSIX_REQUEST_OPEN_ROOTED_GRANTED: Word = 0xa145;
 /// Negotiated readonly FD whose shared offset is owned by VFS. A cursor flag

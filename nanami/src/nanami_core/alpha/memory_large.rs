@@ -137,7 +137,7 @@ impl Alpha {
         }
         if range.permissions != 0 { vm.set_permission_words(range.base, end, range.permissions); }
         #[cfg(not(test))]
-        {
+        if option_env!("NANAMI_OWNED_HUGE_INIT_TRACE") == Some("1") {
             use core::sync::atomic::{AtomicUsize, Ordering};
             static REPORTS: AtomicUsize = AtomicUsize::new(0);
             if range.permissions != 0 && REPORTS.fetch_add(1, Ordering::Relaxed) < 16 {

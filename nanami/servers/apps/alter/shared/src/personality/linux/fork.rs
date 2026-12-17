@@ -5,11 +5,27 @@ use super::{
     LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
 };
 
+const CLONE_NEWNS: Word = 0x0002_0000;
+const CLONE_NEWCGROUP: Word = 0x0200_0000;
+const CLONE_NEWUTS: Word = 0x0400_0000;
+const CLONE_NEWIPC: Word = 0x0800_0000;
+const CLONE_NEWUSER: Word = 0x1000_0000;
+const CLONE_NEWPID: Word = 0x2000_0000;
+const CLONE_NEWNET: Word = 0x4000_0000;
+const UNAVAILABLE_NAMESPACES: Word = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS
+    | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
+
 pub(super) fn sys_fork(
     runtime: &mut Runtime,
     parent_pid: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
+    // Linux callers probe for configured namespaces using clone. Reject
+    // unavailable namespaces before either VM path creates a child. clone3
+    // arrives here translated, while fork has no flags argument.
+    if context.number == SYS_CLONE && context.args[0] & UNAVAILABLE_NAMESPACES != 0 {
+        return Err(EINVAL);
+    }
     if context.number == SYS_CLONE && (context.args[0] & LINUX_CLONE_VM) != 0 {
         return super::threads::clone_vm(runtime, parent_pid, context);
     }

@@ -155,6 +155,17 @@ int test_main(void) {
     args.tail = 0;
     args.flags = 17;
     CHECK(call(435, (word)&args, 88, 0, 0) == -22);
+    /* Both clone ABIs report unavailable namespace types before forking. */
+    const word namespaces[] = {
+        0x00020000, 0x02000000, 0x04000000, 0x08000000,
+        0x10000000, 0x20000000, 0x40000000,
+    };
+    for (word index = 0; index < sizeof(namespaces) / sizeof(*namespaces); ++index) {
+        args.flags = namespaces[index];
+        CHECK(call(56, args.flags | 17, 0, 0, 0) == -22);
+        CHECK(call(435, (word)&args, 88, 0, 0) == -22);
+        CHECK(call(56, args.flags | 0x4100 | 17, 0, 0, 0) == -22);
+    }
     args.flags = 0;
     long child = call(435, (word)&args, 88, 0, 0);
     CHECK(child >= 0);

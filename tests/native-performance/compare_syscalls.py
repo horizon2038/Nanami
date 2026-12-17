@@ -1,4 +1,4 @@
-"""Validate syscall-latency captures and compare like-for-like guest accelerators."""
+"""Compare syscall-latency captures from matching VMs or separate physical boots."""
 import argparse
 import hashlib
 import json
@@ -7,7 +7,7 @@ import re
 from statistics import median
 
 
-def parse(path):
+def parse(path, *, physical=False):
     raw = path.read_bytes()
     text = raw.decode(errors='replace').replace('\r', '')
     headers = re.findall(r'^COUNTER ticks=(\d+) ns=(\d+) warmup=(\d+) kernel=([^\n]+) release=(\S+)$',
@@ -36,17 +36,27 @@ def parse(path):
     placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
     if 'PLACEMENT ' in text and (len(placement) != 1 or int(placement[0][1]) != 2 * len(samples)):
         raise ValueError(f'incomplete CPU verification in {path}')
-    return dict(capture_sha256=hashlib.sha256(raw).hexdigest(), kernel=kernel, release=release,
-                guest_apic_id=int(placement[0][0]) if placement else None,
-                placement_checks=int(placement[0][1]) if placement else 0,
-                warmup_per_case=int(warm), calibration_ticks=int(ticks), calibration_ns=int(ns),
-                tsc_ticks_per_ns=round(frequency, 8), samples=samples)
+    result = dict(capture_sha256=hashlib.sha256(raw).hexdigest(), kernel=kernel, release=release,
+                  guest_apic_id=int(placement[0][0]) if placement else None,
+                  placement_checks=int(placement[0][1]) if placement else 0,
+                  warmup_per_case=int(warm), calibration_ticks=int(ticks), calibration_ns=int(ns),
+                  tsc_ticks_per_ns=round(frequency, 8), samples=samples)
+    if physical:
+        ids = re.findall(r'^PHYSICAL vendor=([0-9a-f]{24}) signature=([0-9a-f]{8}) '
+                         r'topology=([0-9a-f]{8})$', text, re.MULTILINE)
+        if len(ids) != 1 or not placement:
+            raise ValueError(f'missing physical CPU verification in {path}')
+        result['physical_cpu'] = dict(zip(('vendor', 'signature', 'topology'), ids[0]))
+    elif re.search(r'^PHYSICAL ', text, re.MULTILINE):
+        raise ValueError(f'physical capture in VM inputs: {path}')
+    return result
 
 
 def compare(groups):
-    cpus = {run['guest_apic_id'] for runs in groups.values() for run in runs}
+    cpus = {(run['guest_apic_id'], tuple(sorted(run.get('physical_cpu', {}).items())))
+            for runs in groups.values() for run in runs}
     if len(cpus) != 1:
-        raise ValueError('mismatched guest CPU placement')
+        raise ValueError('mismatched CPU identity or placement')
     signatures = {tuple((k, v['n']) for k, v in run['samples'].items())
                   for runs in groups.values() for run in runs}
     if len(signatures) != 1 or any(len(runs) < 2 for runs in groups.values()):
@@ -67,11 +77,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    modes = ('kvm', 'tcg')
+    parser.add_argument('--bare-metal', action='store_true',
+                        help='compare physical boots only, using --linux, --isolated and --utd')
     systems = ('linux', 'isolated', 'utd')
-    for mode in modes:
+    inputs = {'kvm': 'kvm_', 'tcg': 'tcg_', 'bare_metal': ''}
+    for prefix in inputs.values():
         for system in systems:
-            parser.add_argument(f'--{mode}-{system}', type=Path, nargs='+', required=True)
+            option = (prefix + system).replace('_', '-')
+            parser.add_argument(f'--{option}', type=Path, nargs='+')
     args = parser.parse_args()
     result = dict(schema_version=1, metadata=json.loads(args.metadata.read_text()),
                   method=dict(clock='LFENCE/RDTSC/LFENCE on both sides of one raw x86-64 syscall',
@@ -84,18 +97,30 @@ def main():
                   comparisons={}, boots={})
     seen = set()
     guest_cpu = result['metadata'].get('qemu', {}).get('guest_benchmark_cpu')
-    for mode in modes:
+    if args.bare_metal:
+        hardware = result['metadata'].get('bare_metal', {})
+        guest_cpu = hardware.get('apic_id')
+        if ('qemu' in result['metadata'] or not hardware.get('machine')
+                or type(guest_cpu) is not int or guest_cpu < 0):
+            parser.error('physical measurements need bare_metal.machine, bare_metal.apic_id and no qemu metadata')
+    for mode, prefix in inputs.items():
+        if (mode == 'bare_metal') != args.bare_metal:
+            if any(getattr(args, prefix + system) for system in systems):
+                parser.error('supply physical and VM captures separately')
+            continue
         groups = {}
         for system in systems:
-            paths = getattr(args, f'{mode}_{system}')
+            paths = getattr(args, prefix + system)
+            if not paths:
+                parser.error('missing --' + (prefix + system).replace('_', '-'))
             runs = []
             for path in paths:
-                if path.resolve() in seen:
-                    raise ValueError(f'duplicate input {path}')
-                seen.add(path.resolve())
-                capture = parse(path)
+                capture = parse(path, physical=args.bare_metal)
+                if capture['capture_sha256'] in seen:
+                    raise ValueError(f'repeated capture in {path}')
+                seen.add(capture['capture_sha256'])
                 if guest_cpu is not None and capture['guest_apic_id'] != guest_cpu:
-                    raise ValueError(f'expected guest CPU {guest_cpu} in {path}')
+                    raise ValueError(f'expected APIC ID {guest_cpu} in {path}')
                 expected = 'Linux' if system == 'linux' else 'Nanami Alter/Linux'
                 if capture['kernel'] != expected:
                     raise ValueError(f'expected {expected} in {path}')

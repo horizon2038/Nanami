@@ -176,3 +176,28 @@ counters. LSR reads use register 5. Writes at offset 0 represent transmitted
 data when the divisor latch is disabled. Additional polling can produce
 more reads than writes. KVM `io_exits` also includes other port devices.
 Old captures without UART observation omit this field.
+
+### Isolating x86 context costs
+
+The freestanding multiboot probe runs only on the boot vCPU of a four-vCPU
+VM. It requires NASM, QEMU and x86-64 with FSGSBASE, AVX and XSAVEOPT.
+Run it from a writable work directory. Use the same five distinct host CPU
+IDs as the syscall runs. The last four are assigned in vCPU order.
+
+```sh
+python3 tests/native-performance/context_probe.py --accel kvm --helper 2 --cpus 8 10 12 14
+python3 tests/native-performance/context_probe.py --accel tcg --helper 2 --cpus 8 10 12 14
+```
+
+Each case runs once to warm up, followed by five measured batches of
+8192 iterations. The guest reads the TSC around each loop. It exchanges
+batch numbers through shared RAM so there is no serial or port I/O for
+markers. The host reads the KVM exit counter before releasing the guest
+and after observing completion. This interval can include host scheduling
+and background exits. Compare the empty loop with the CPUID control and
+inspect individual batches for variation. TCG reports TSC ticks only.
+
+The `same_root` case combines an XSAVEOPT/XRSTOR pair using one save area,
+a write of FS base and the inactive GS base, and a CR3 comparison. It
+omits scheduling, IPC and all OS code. Use it to isolate instructions on
+a particular host. Confirm their effect separately in the actual guest.

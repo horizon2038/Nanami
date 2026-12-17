@@ -16,6 +16,23 @@ use signal_reply::signal_return;
 #[path = "fault_memory.rs"]
 mod memory_reply;
 
+// Library probes recur across threads and children of the same Alter server.
+// Retain the first diagnostic for each ordinary Linux syscall number. Keep
+// unusual numbers visible without indexing or allocating from guest input.
+fn trace_unsupported_linux(number: Word) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    match option_env!("NANAMI_LINUX_UNSUPPORTED_TRACE") {
+        Some("0") => false,
+        Some("1") => true,
+        _ => {
+            let Some(bits) = SEEN.get(number / 64) else { return true; };
+            let bit = 1u64 << (number % 64);
+            bits.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        }
+    }
+}
+
 pub struct FaultEvent {
     pub identifier: Word,
     pub reason: Word,
@@ -262,11 +279,8 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                 crate::state::OsPersonality::Linux => 38,
                 crate::state::OsPersonality::FreeBsd => 78,
             };
-            // Libraries can probe the same optional syscall for every entry
-            // in a directory. Allow Linux builds to skip synchronous UART
-            // output while keeping the normal ENOSYS and signal reply path.
             if process.personality != crate::state::OsPersonality::Linux
-                || option_env!("NANAMI_LINUX_UNSUPPORTED_TRACE") != Some("0")
+                || trace_unsupported_linux(number)
             {
                 nanami_runtime::println!(
                     "[alter/{}] unsupported syscall {}, returning -ENOSYS",

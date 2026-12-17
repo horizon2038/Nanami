@@ -1,30 +1,34 @@
 # Chunked immutable-source construction
 
-The under-limit synchronous integration below remains opt-in. A later
-[bounded large-file continuation](completed-file-sources.md) reuses this
-negotiated constructor by default without increasing the synchronous fill limit.
+On x86-64, Alter streams a synchronous readonly mapping into Alpha when its
+source is immutable, needs no native mapping and is larger than one positioned
+read window. Set `NANAMI_STREAMED_SOURCES=0` when building Alter to compare
+with the previous multi-window constructor. On other targets, enabling this
+path requires `NANAMI_STREAMED_SOURCES=1`, `NANAMI_IMMUTABLE_SNAPSHOTS=1` and
+`NANAMI_UNMAPPED_IMAGE_SOURCES=1`.
+
+The switch leaves single-window reads, cache admission and the synchronous
+fill limit unchanged. A synchronous fill still waits for each read. The
+[bounded large-file continuation](completed-file-sources.md) uses the same
+builder independently of this switch.
 
 Large readonly cache fills previously allocated and zeroed a native RW object,
 copied successive positioned-read windows in Alter, then changed every leaf to
 readonly. The new path copies each window once into an opaque source owned by
 native Alpha, without installing native PTEs or zeroing the entire file first.
-Only the final partial page needs zero padding. This is Nanami user-level work;
-the Kernel, A9N ABI crates, default guest packages and cache budget are unchanged.
+Only the final partial page needs zero padding. This changes the Nanami loader
+and preserves the A9N ABI, default guest packages and cache budget.
 
 ## Ownership and compatibility
 
 The existing native `MEMORY_SOURCE_CREATE` service retains its original form.
-An allocation-free query negotiates streaming support once per Alter process;
-an older Alpha's invalid-header response selects the previous construction
-path. Other errors are not silently treated as a successful query. The Alter
-integration is opt-in (`NANAMI_STREAMED_SOURCES=1`) and only handles unmapped
-immutable sources larger than the positioned-read window. The normal build
-retains the previous policy: isolated constructor savings did not translate
-into a whole-Surf startup improvement in the final comparison.
+Alter queries streaming support before the first read and caches the answer
+for the lifetime of the process. An older Alpha's invalid-header response
+selects the previous constructor. Other errors stop the fill.
 
 A builder owns its complete reservation from the first acknowledged prefix.
 Append offsets must exactly match the confirmed progress. Nonfinal prefixes
-end on a page boundary; short service reads use at most one partial-page
+end on a page boundary. Short service reads use at most one partial-page
 scratch buffer. Full pages go directly from the read window to Alpha's backing
 initializer. No whole-file staging buffer is introduced.
 
@@ -32,11 +36,14 @@ Pending and failed sources cannot supply private snapshots or shared aliases.
 An append becomes uncertain before backing is touched and is never replayed
 after a failed response. Its exact owner remains releasable. A complete append
 seals the source, but Alter still checks the file version before publishing a
-cache identity. An initial read failure needs no allocation; a later failure
-retains an invalid owner until acknowledged retirement. EOF padding is zero;
+cache identity. An initial read failure needs no allocation. A later failure
+retains an invalid owner until acknowledged retirement. EOF padding is zero and
 initialized bytes remain immutable and readonly after publication.
 
-## Native construction measurement
+## Historical measurements with opt-in streaming
+
+The measurements below describe the original integration and the specific
+binaries listed here. They predate the current x86-64 default.
 
 Final source validation passes 3,152 host tests across 170 targets (24 opt-in
 tests ignored), plus all 64 image-cache tests with immutable unmapped streaming
@@ -136,9 +143,8 @@ general responsiveness win. Final post-close free RAM is 2,839,744 / 2,848,664
 KiB in the control VMs and 2,848,524 / 2,848,332 KiB in stream VMs. The same
 64-MiB snapshot budget is used throughout.
 
-The Alter integration therefore remains **off by default**. The negotiated
-native constructor is retained, with an opt-in integration for further
-service-wait/source-consumer investigation, not described as a desktop speedup.
+These results led to keeping streaming opt-in in that revision. They show
+why a constructor benchmark alone cannot establish a desktop speedup.
 
 ## Rejected remap trial
 

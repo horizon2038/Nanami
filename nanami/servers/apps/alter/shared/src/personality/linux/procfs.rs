@@ -404,10 +404,16 @@ pub(super) fn read(
         if node == VirtualNode::ProcSetgroups {
             writeln!(text, "{}", if ns.deny_groups { "deny" } else { "allow" }).map_err(|_| EIO)?;
         } else {
+            // The second column is relative to the immediate parent for
+            // self reads, or to the reader for cross-namespace reads.
+            let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
+            let same = reader.user_ids.serial == ns.serial;
             let (inside, owner) = if node == VirtualNode::ProcUidMap {
-                (ns.uid, root.credentials.uid)
+                (ns.uid, if same { ns.parent_uid }
+                    else { reader.user_ids.user(reader.credentials.uid, root.credentials.uid) })
             } else {
-                (ns.gid, root.credentials.gid)
+                (ns.gid, if same { ns.parent_gid }
+                    else { reader.user_ids.group(reader.credentials.gid, root.credentials.gid) })
             };
             if inside != u32::MAX {
                 writeln!(text, "{inside:10} {owner:10}          1").map_err(|_| EIO)?;

@@ -87,6 +87,32 @@ static int child(void *unused) {
     return 0;
 }
 
+static void nested(void) {
+    CHECK(unshare(CLONE_NEWUSER) == 0);
+    CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EPERM);
+    put(getpid(), "uid_map", "123 70001 1", 0);
+    put(getpid(), "setgroups", "deny", 0);
+    put(getpid(), "gid_map", "456 70002 1", 0);
+    CHECK(getuid() == 123 && getgid() == 456);
+    CHECK(unshare(CLONE_NEWUSER) == 0);
+    CHECK(getuid() == 65534 && getgid() == 65534);
+    put(getpid(), "uid_map", "99 70001 1", EPERM);
+    put(getpid(), "setgroups", "allow", EPERM);
+    put(getpid(), "uid_map", "99 123 1", 0);
+    put(getpid(), "gid_map", "77 456 1", 0);
+    CHECK(getuid() == 99 && getgid() == 77);
+    struct stat st;
+    CHECK(fstat(file, &st) == 0 && st.st_uid == 99 && st.st_gid == 77);
+    int fd = open("/proc/self/uid_map", O_RDONLY);
+    char buf[80] = {0};
+    unsigned a, b, c;
+    CHECK(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0 && close(fd) == 0);
+    CHECK(sscanf(buf, "%u %u %u", &a, &b, &c) == 3 && a == 99 && b == 123 && c == 1);
+    CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(write(channel[1], "N", 1) == 1);
+    CHECK(read(channel[1], buf, 1) == 1 && buf[0] == 'P');
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "exec")) {
         CHECK(getuid() == 0 && getgid() == 42);
@@ -126,6 +152,21 @@ int main(int argc, char **argv) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     struct stat st;
     CHECK(fstat(file, &st) == 0 && st.st_uid == 70001 && st.st_gid == 70002);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        nested();
+        _exit(0);
+    }
+    CHECK(read(channel[0], &byte, 1) == 1 && byte == 'N');
+    char name[64], buf[80] = {0};
+    unsigned a, b, c;
+    snprintf(name, sizeof(name), "/proc/%d/uid_map", pid);
+    int fd = open(name, O_RDONLY);
+    CHECK(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0 && close(fd) == 0);
+    CHECK(sscanf(buf, "%u %u %u", &a, &b, &c) == 3 && a == 99 && b == 70001 && c == 1);
+    CHECK(write(channel[0], "P", 1) == 1);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     int prior = open("/proc/self/uid_map", O_RDONLY);
     CHECK(prior >= 0 && unshare(CLONE_NEWUSER) == 0);
     CHECK(getuid() == 65534 && getgid() == 65534);

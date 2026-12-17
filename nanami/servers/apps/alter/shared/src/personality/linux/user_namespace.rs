@@ -27,18 +27,19 @@ pub(super) fn create(runtime: &Runtime, pid: Word) -> Result<UserIds, i32> {
     if process.rootfs.root_len == 0 {
         return Err(EPERM);
     }
-    // An unmapped parent cannot create a user namespace. Nested maps
-    // also require tracking ancestry beyond the prepared backing tree.
     let parent = process.rootfs.user_ids;
-    if parent.serial != 0 {
-        return Err(if parent.uid == u32::MAX || parent.gid == u32::MAX { EPERM } else { EINVAL });
+    // Linux bounds the user namespace hierarchy at 32 levels.
+    if parent.depth >= 32 { return Err(ENOSPC); }
+    if parent.serial != 0 && (parent.uid == u32::MAX || parent.gid == u32::MAX) {
+        return Err(EPERM);
     }
     // Keep an open map descriptor from ever authorizing a replacement
     // namespace after unshare or PID reuse. Low two bits hold the open mode.
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let serial = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n|
         (n <= usize::MAX >> 2).then_some(n + 1)).map_err(|_| ENOSPC)?;
-    Ok(UserIds::child(serial))
+    let owner = process.rootfs.credentials;
+    Ok(parent.child(serial, owner.uid, owner.gid))
 }
 
 pub(super) fn unshare(runtime: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
@@ -62,7 +63,8 @@ fn authorize(runtime: &Runtime, pid: Word, subject: Word) -> Result<(), i32> {
     let caller = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
     let target = &runtime.managed_process(subject).ok_or(ENOENT)?.rootfs;
     if caller.leader != target.leader || caller.credentials != target.credentials
-        || (caller.user_ids.serial != 0 && caller.user_ids.serial != target.user_ids.serial)
+        || (caller.user_ids.serial != target.user_ids.parent
+            && caller.user_ids.serial != target.user_ids.serial)
     {
         return Err(EPERM);
     }
@@ -134,20 +136,19 @@ pub(super) fn write(
     if file.offset != 0 || len >= LINUX_PAGE_SIZE { return Err(EINVAL); }
     let task = runtime.managed_process(target).ok_or(ENOENT)?;
     let mut ns = task.rootfs.user_ids;
-    let owner = task.rootfs.credentials;
     if ns.serial == 0 { return Err(EPERM); }
     let mut data = [0; LINUX_PAGE_SIZE];
     let bytes = &mut data[..len];
     guest_memory::copyin_bytes(runtime, pid, source, bytes)?;
     match node {
         VirtualNode::ProcUidMap => {
-            // Initial credentials have no CAP_SETFCAP in the parent.
-            if ns.uid != u32::MAX || owner.uid == 0 { return Err(EPERM); }
-            ns.uid = parse_map(bytes, owner.uid)?;
+            // No CAP_SETFCAP is granted in the immediate parent.
+            if ns.uid != u32::MAX || ns.parent_uid == 0 { return Err(EPERM); }
+            ns.uid = parse_map(bytes, ns.parent_uid)?;
         }
         VirtualNode::ProcGidMap => {
             if ns.gid != u32::MAX || !ns.deny_groups { return Err(EPERM); }
-            ns.gid = parse_map(bytes, owner.gid)?;
+            ns.gid = parse_map(bytes, ns.parent_gid)?;
         }
         VirtualNode::ProcSetgroups => match bytes.trim_ascii_end() {
             b"deny" if ns.gid == u32::MAX => ns.deny_groups = true,

@@ -137,3 +137,34 @@ fn id_changes_require_a_mapping_even_for_an_overflow_id_or_inside_zero() {
     assert_eq!(validate_ids(&rt, 2, false, &[0]), Err(EINVAL));
     assert_eq!(validate_ids(&rt, 2, true, &[0, Word::MAX, 70001]), Err(EINVAL));
 }
+
+#[test]
+fn nested_maps_use_immediate_parent_and_preserve_the_setgroups_denial() {
+    let mut rt = Runtime::new();
+    unshare(&mut rt, 2, CLONE_NEWUSER).unwrap();
+    assert_eq!(unshare(&mut rt, 2, CLONE_NEWUSER), Err(EPERM));
+    rt.put(2, ProcUidMap, "123 70001 1").unwrap();
+    rt.put(2, ProcSetgroups, "deny").unwrap();
+    rt.put(2, ProcGidMap, "456 70002 1").unwrap();
+    rt.managed[2].rootfs = rt.managed[1].rootfs;
+    unshare(&mut rt, 2, CLONE_NEWUSER).unwrap();
+    assert_eq!(rt.put(1, ProcUidMap, "99 123 1"), Err(EPERM));
+    assert_eq!(rt.put(2, ProcUidMap, "99 70001 1"), Err(EPERM));
+    assert_eq!(rt.put(2, ProcSetgroups, "allow"), Err(EPERM));
+    rt.put(3, ProcUidMap, "99 123 1").unwrap();
+    rt.put(2, ProcGidMap, "77 456 1").unwrap();
+    rt.managed[2].pid = 0;
+    let ns = rt.managed[1].rootfs.user_ids;
+    assert_eq!((ns.parent_uid, ns.parent_gid), (123, 456));
+    assert_eq!(ns.user(70001, 70001), 99);
+    assert_eq!(ns.group(70002, 70002), 77);
+    for depth in 3..=32 {
+        unshare(&mut rt, 2, CLONE_NEWUSER).unwrap();
+        rt.put(2, ProcUidMap, "99 99 1").unwrap();
+        rt.put(2, ProcGidMap, "77 77 1").unwrap();
+        assert_eq!(rt.managed[1].rootfs.user_ids.depth, depth);
+    }
+    let before = rt.managed[1].rootfs;
+    assert_eq!(unshare(&mut rt, 2, CLONE_NEWUSER), Err(ENOSPC));
+    assert_eq!(rt.managed[1].rootfs.user_ids, before.user_ids);
+}

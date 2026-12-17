@@ -438,7 +438,7 @@ fn namespace_getters_do_not_change_backing_ids_or_cache_unmapped_ids() {
     let mut runtime = Runtime::new(7);
     let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
     runtime.processes[1].rootfs.credentials = ids;
-    runtime.processes[1].rootfs.user_ids = user_ids::UserIds::child(12);
+    runtime.processes[1].rootfs.user_ids = user_ids::UserIds::INITIAL.child(12, 70001, 70002);
     for (i, field) in fields().into_iter().enumerate() {
         assert_eq!(identity::visible_for(&mut runtime, 1, field), Ok(65534));
         assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(70001 + i / 2));

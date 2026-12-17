@@ -112,7 +112,7 @@ impl Alpha {
             }
             j += 1;
         }
-        nun::println!("[alpha.heap] leaf-bytes={} leaves={} bytes={}",
+        crate::serial_println!("[alpha.heap] leaf-bytes={} leaves={} bytes={}",
             heap.leaf_bytes(), heap.leaves(), ALPHA_HEAP_PAGES * PAGE_SIZE);
 
         Ok((frames.physical_base(), reserved_pages * PAGE_SIZE))
@@ -128,7 +128,7 @@ impl Alpha {
                 self.memory.map_bootstrap_heap_frame(alpha_as, frame, va, frames.leaf_bits(), vm)?;
                 unsafe { ptr::write_bytes(va as *mut u8, 0, frames.leaf_bytes()); }
             }
-            nun::println!("[alpha.stack] leaf-bytes={} leaves={} bytes={}",
+            crate::serial_println!("[alpha.stack] leaf-bytes={} leaves={} bytes={}",
                 frames.leaf_bytes(), frames.leaves(), ALPHA_RUNTIME_STACK_PAGES * PAGE_SIZE);
             return Ok((ALPHA_RUNTIME_STACK_BASE + ALPHA_RUNTIME_STACK_PAGES * PAGE_SIZE - 16) & !0xFusize);
         }

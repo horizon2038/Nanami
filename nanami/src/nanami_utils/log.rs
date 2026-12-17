@@ -10,13 +10,23 @@ pub fn info_enabled() -> bool {
     INFO_LOG_ENABLED.load(Ordering::Relaxed)
 }
 
+// Keep framebuffer output independent of the per-character kernel debug call.
+#[macro_export]
+macro_rules! serial_println {
+    ($($arg:tt)*) => {{
+        if !matches!(option_env!("NANAMI_DEBUG_SERIAL"), Some("0")) {
+            nun::println!($($arg)*);
+        }
+    }};
+}
+
 #[macro_export]
 macro_rules! force_info {
     ($($arg:tt)*) => {{
         if $crate::boot_display::enabled() {
             $crate::boot_display::write(format_args!($($arg)*));
         }
-        nun::println!(
+        $crate::serial_println!(
             "[Nanami][{:>6}] {}",
             "INFO",
             format_args!($($arg)*)
@@ -31,7 +41,7 @@ macro_rules! info {
             $crate::boot_display::write(format_args!($($arg)*));
         }
         if $crate::nanami_utils::log::info_enabled() {
-            nun::println!(
+            $crate::serial_println!(
                 "[Nanami][{:>6}] {}",
                 "INFO",
                 format_args!($($arg)*)
@@ -46,7 +56,7 @@ macro_rules! error {
         if $crate::boot_display::enabled() {
             $crate::boot_display::write(format_args!("ERROR: {}", format_args!($($arg)*)));
         }
-        nun::println!(
+        $crate::serial_println!(
             "[Nanami][{}{:>6}\x1b[0m] {}",
             "\x1b[31m",
             "ERROR",
@@ -61,7 +71,7 @@ macro_rules! warn {
         if $crate::boot_display::enabled() {
             $crate::boot_display::write(format_args!("WARN: {}", format_args!($($arg)*)));
         }
-        nun::println!(
+        $crate::serial_println!(
             "[Nanami][{}{:>6}\x1b[0m] {}",
             "\x1b[38;5;208m",
             "WARN",
@@ -75,7 +85,7 @@ macro_rules! warn {
 #[macro_export]
 macro_rules! debug {
     ($($arg:tt)*) => {{
-        nun::println!(
+        $crate::serial_println!(
             "[Nanami][{}{:>6}\x1b[0m] {}",
             "\x1b[34m",
             "DEBUG",

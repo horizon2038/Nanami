@@ -176,3 +176,15 @@ counters. LSR reads use register 5. Writes at offset 0 represent transmitted
 data when the divisor latch is disabled. Additional polling can produce
 more reads than writes. KVM `io_exits` also includes other port devices.
 Old captures without UART observation omit this field.
+
+### Temporary build without the debug character call
+
+Set `NANAMI_DEBUG_SERIAL=0` for the entire `cargo xtask build` invocation.
+Refresh both the embedded boot archive and the Rust services on the test
+rootfs. Unset the variable and rebuild to restore serial logging. This
+suppresses Rust server and Alpha debug printing, including panic text on
+the serial channel. Boot display and Linux terminal I/O remain active.
+Firmware, the kernel and independently built programs have their own output.
+Use screen or guest readiness checks instead of waiting for serial banners.
+Run `cargo test --manifest-path tests/native-performance/Cargo.toml --test debug-serial`
+with the variable unset and again with it set to zero.

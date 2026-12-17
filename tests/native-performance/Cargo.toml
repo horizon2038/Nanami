@@ -773,3 +773,7 @@ path = "linux-queued-io.rs"
 [[test]]
 name = "linux-syscall-filters"
 path = "linux-syscall-filters.rs"
+
+[[test]]
+name = "debug-serial"
+path = "debug-serial.rs"

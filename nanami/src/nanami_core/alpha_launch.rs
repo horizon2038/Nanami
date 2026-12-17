@@ -685,7 +685,7 @@ pub fn prepare(
     arch::node::copy(own_root, slots.control, pcb)?;
     crate::info!("[alpha.launch] construction complete");
     #[cfg(not(test))]
-    nun::println!("[alpha.launch] image-2m={} archive-2m={}", image_large, archive_large);
+    crate::serial_println!("[alpha.launch] image-2m={} archive-2m={}", image_large, archive_large);
     #[cfg(test)]
     let _ = (image_large, archive_large);
     Ok(PreparedAlpha {

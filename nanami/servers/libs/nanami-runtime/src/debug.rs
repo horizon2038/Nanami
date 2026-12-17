@@ -1,10 +1,21 @@
 use core::fmt;
 
+// Applies only to the kernel debug channel, independently of terminal I/O.
+#[inline]
+fn enabled() -> bool {
+    !matches!(option_env!("NANAMI_DEBUG_SERIAL"), Some("0"))
+}
+
 pub fn write_char(c: char) {
-    a9n_abi::arch::debug_call::write_char(c);
+    if enabled() {
+        a9n_abi::arch::debug_call::write_char(c);
+    }
 }
 
 pub fn write_string(s: &str) {
+    if !enabled() {
+        return;
+    }
     for b in s.as_bytes().iter().copied() {
         let c = if b.is_ascii() { b as char } else { '?' };
         write_char(c);
@@ -64,6 +75,9 @@ impl fmt::Write for DebugWriter {
 }
 
 pub fn print(args: fmt::Arguments<'_>) {
+    if !enabled() {
+        return;
+    }
     let mut writer = DebugWriter;
     let _ = fmt::write(&mut writer, args);
 }

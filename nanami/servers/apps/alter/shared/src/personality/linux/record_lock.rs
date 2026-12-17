@@ -55,14 +55,10 @@ pub(super) fn fcntl(
     if file.resource & O_PATH != 0 {
         return Err(EBADF);
     }
-    let mut user = Flock::default();
-    copyin_into(
-        runtime,
-        pid,
-        address,
-        &mut user as *mut Flock as Word,
-        BYTES,
-    )?;
+    // All fields are integer types and both padding fields are explicit.
+    // Convert only the owned snapshot, never a live guest pointer.
+    let bytes = read_guest_bytes::<BYTES>(runtime, pid, address)?;
+    let mut user = unsafe { core::mem::transmute::<[u8; BYTES], Flock>(bytes) };
     let ofd = matches!(command, LINUX_F_OFD_GETLK | LINUX_F_OFD_SETLK | LINUX_F_OFD_SETLKW);
     let query = matches!(command, LINUX_F_GETLK | LINUX_F_OFD_GETLK);
     if ofd && user.pid != 0 {
@@ -125,7 +121,8 @@ pub(super) fn fcntl(
         } else {
             user.kind = F_UNLCK;
         }
-        copyout_from(runtime, pid, address, &user as *const Flock as Word, BYTES)?;
+        let bytes = unsafe { core::mem::transmute::<Flock, [u8; BYTES]>(user) };
+        copyout_owned(runtime, pid, address, &bytes)?;
         return Ok(Some(0));
     }
     if runtime.record_locks.apply(request)? {

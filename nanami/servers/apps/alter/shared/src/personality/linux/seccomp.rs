@@ -14,8 +14,7 @@ pub(super) fn syscall(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Resu
     match args[0] as u32 {
         1 if flags & !TSYNC == 0 => install(runtime, pid, args[2], flags == TSYNC),
         2 if flags == 0 => {
-            read_target_memory(runtime, pid, args[2], 4)?;
-            if filter::supported(read_shm_u32(runtime, 0)) {
+            if filter::supported(read_guest_u32(runtime, pid, args[2])?) {
                 Ok(0)
             } else {
                 Err(EOPNOTSUPP)
@@ -44,20 +43,18 @@ fn install(runtime: &mut Runtime, pid: Word, program: Word, sync: bool) -> Resul
     }
     let group = caller.tgid;
     // LP64 sock_fprog. Copy to controller memory before decoding any opcode.
-    read_target_memory(runtime, pid, program, 16)?;
-    let len = read_shm_u16(runtime, 0) as usize;
-    let address = read_shm_u64(runtime, 8);
+    let [header, address] = read_guest_words(runtime, pid, program)?;
+    let len = header as u16 as usize;
     if len == 0 || len > filter::MAX_INSNS {
         return Err(EINVAL);
     }
     let mut code = vec![filter::Instruction::default(); len];
-    super::guest_memory::copyin_into(
-        runtime,
-        pid,
-        address,
-        code.as_mut_ptr() as Word,
-        core::mem::size_of_val(code.as_slice()),
-    )?;
+    // Instruction is repr(C), eight bytes of integers without padding.
+    // Copy to the final owned allocation before validation and installation.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(code.as_mut_ptr().cast(), core::mem::size_of_val(code.as_slice()))
+    };
+    copyin_bytes(runtime, pid, address, bytes)?;
     // Peers can only acquire descendants of their current chain. Do not
     // publish a partial group change or leave an active local receiver.
     let peers = |p: &crate::state::ManagedProcess| {

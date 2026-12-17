@@ -1,5 +1,5 @@
 //! Linux 64-bit sysinfo layout, populated from live Nanami accounting.
-use super::{clocks, copyout_from, map_request_error, Runtime, Word, EFAULT};
+use super::{clocks, copyout_owned, map_request_error, Runtime, Word, EFAULT};
 
 pub(super) fn sysinfo(runtime: &mut Runtime, pid: Word, output: Word) -> Result<Word, i32> {
     const BYTES: usize = 112;
@@ -21,6 +21,6 @@ pub(super) fn sysinfo(runtime: &mut Runtime, pid: Word, output: Word) -> Result<
     // No swap or separate high-memory zone. Load averages and shared/buffer
     // subdivisions have no accounting source yet, so remain zero, not invented
     // from the count of live (possibly blocked) processes or total used memory.
-    copyout_from(runtime, pid, output, bytes.as_ptr() as Word, BYTES)?;
+    copyout_owned(runtime, pid, output, &bytes)?;
     Ok(0)
 }

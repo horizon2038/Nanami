@@ -107,7 +107,7 @@ pub(super) fn consume_wait(runtime: &mut Runtime, pid: Word, pointer: Word) -> O
         let _ = arm_clock_timer(runtime);
     }
     if pointer != 0 {
-        if super::copyout_from(runtime, pid, pointer, info.bytes.as_ptr() as Word, 128).is_err() {
+        if super::copyout_owned(runtime, pid, pointer, &info.bytes).is_err() {
             runtime
                 .managed_process_mut(pid)?
                 .signals_mut()

@@ -152,18 +152,17 @@ fn read_target_memory(runtime: &Runtime, _: Word, source: Word, bytes: Word) -> 
     }
     Ok(())
 }
-fn copyout_from(
+fn copyout_owned(
     _: &Runtime,
     _: Word,
     destination: Word,
-    source: Word,
-    bytes: Word,
+    source: &[u8],
 ) -> Result<(), i32> {
     if destination < 4096 {
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(source.as_ptr(), destination as *mut u8, source.len());
     }
     Ok(())
 }

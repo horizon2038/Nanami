@@ -294,13 +294,7 @@ pub(super) fn control(
                 })
                 .count();
             put(&mut output_bytes, 88, attachments);
-            copyout_from(
-                runtime,
-                pid,
-                output,
-                output_bytes.as_ptr() as Word,
-                output_bytes.len(),
-            )?;
+            copyout_owned(runtime, pid, output, &output_bytes)?;
         }
         _ => return Err(EINVAL),
     }

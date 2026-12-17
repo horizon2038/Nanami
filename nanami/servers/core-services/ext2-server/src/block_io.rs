@@ -26,6 +26,10 @@ pub(super) fn read_blocks_into(
     if runtime.block_cache.load_range(block, offset, target) {
         return Ok(());
     }
+    let short = count == 1 && target.len() <= block_cache::PREFIX_BYTES;
+    if short && runtime.block_cache.load_prefix(block, offset, target) {
+        return Ok(());
+    }
     if streaming && count * runtime.block_size >= 64 * 1024 {
         let blocks = block..block + count;
         // Read only gaps. Until every transfer succeeds, leave both the
@@ -78,6 +82,9 @@ pub(super) fn read_blocks_into(
             core::slice::from_raw_parts(runtime.block_shm as *const u8, count * runtime.block_size)
         };
         target.copy_from_slice(&scratch[offset..offset + target.len()]);
+        if short && offset == 0 {
+            runtime.block_cache.remember_prefix(block, scratch);
+        }
         runtime.block_cache.store_read_misses(block, scratch);
     }
     Ok(())

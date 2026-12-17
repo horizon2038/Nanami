@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn short_read_reuses_device_bytes_after_eviction_and_rejects_stale_data() {
+    for kind in 0..3 {
+        let mut r = runtime_with_window(vec![5], BLOCK_SIZE, BLOCK_SIZE);
+        let mut out = [0u8; 832];
+        let session = ClientSession { shm_local: out.as_mut_ptr() as Word, shm_size: out.len() };
+        let inode = Ext2Inode { size: BLOCK_SIZE as u32 };
+        assert_eq!(read_file(&mut r, session, inode, 0, 832, 0), Ok(832));
+        assert_eq!(out, [0x77; 832]);
+        out.fill(0xee);
+        read_block(&mut r, 9).unwrap();
+        assert!(!r.block_cache.contains(5));
+        assert_eq!(read_file(&mut r, session, inode, 800, 832, 0), Ok(224));
+        assert_eq!(out[..224], [0x77; 224]);
+        assert_eq!(out[224..], [0xee; 608]);
+        FAKE.with(|fake| assert_eq!(fake.borrow().reads, [(5, 1), (9, 1)]));
+
+        r.scratch.fill(0xaa);
+        match kind {
+            0 => write_block(&mut r, 5).unwrap(),
+            1 => write_blocks(&mut r, 5, 1).unwrap(),
+            _ => r.block_cache.store_overwrites(5, &r.scratch, 7.try_into().unwrap()),
+        }
+        assert_eq!(read_file(&mut r, session, inode, 0, 832, 0), Ok(832));
+        assert_eq!(out, [0xaa; 832]);
+        flush_blocks(&mut r).unwrap();
+        read_block(&mut r, 9).unwrap();
+        out.fill(0);
+        assert_eq!(read_file(&mut r, session, inode, 0, 832, 0), Ok(832));
+        assert_eq!(out, [0xaa; 832]);
+        FAKE.with(|fake| assert_eq!(fake.borrow().reads.last(), Some(&(5, 1))));
+    }
+}
+
+#[test]
+fn prefix_hit_cannot_shortcut_a_read_crossing_the_retained_range() {
+    let mut r = runtime_with_window(vec![], 4096, 4096);
+    r.block_size = 4096;
+    r.block_count /= 4;
+    r.device_blocks_per_block = 4;
+    r.block_cache = block_cache::BlockCache::new(4096, 4096, 4096);
+    FAKE.with(|fake| fake.borrow_mut().disk[9 * BLOCK_SIZE..10 * BLOCK_SIZE].fill(0xcc));
+    let mut out = [0u8; 832];
+    read_blocks_into(&mut r, 2, 1, 0, &mut out, false).unwrap();
+    read_block(&mut r, 3).unwrap();
+    read_blocks_into(&mut r, 2, 1, 512, &mut out, false).unwrap();
+    assert_eq!(out[..512], [0x77; 512]);
+    assert_eq!(out[512..], [0xcc; 320]);
+    FAKE.with(|fake| assert_eq!(fake.borrow().reads, [(8, 4), (12, 4), (8, 4)]));
+}
+
+#[test]
 fn separate_read_window_validates_against_its_own_capacity() {
     let runtime = runtime(Vec::new());
     let bytes = 2 * runtime.block_shm_size;

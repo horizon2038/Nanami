@@ -71,6 +71,7 @@ impl<'a> DirectoryQuery<'a> {
 
 pub(super) struct BlockCache {
     index: BTreeMap<usize, usize>,
+    prefixes: Vec<FilePrefix>,
     hints: [u16; 256],
     #[cfg(test)]
     tree_lookup: bool,
@@ -90,6 +91,23 @@ pub(super) struct BlockCache {
     dirty_count: usize,
     write_generation: usize,
     error: Option<WritebackFailure>,
+}
+
+// Short file probes tend to be followed by a bulk read that displaces the
+// entire CLOCK working set. Keep at most one minimum ext2 block per probe,
+// keyed by physical block within this mount. Never cache client memory.
+pub(super) const PREFIX_BYTES: usize = 1024;
+const PREFIX_SLOTS: usize = 512;
+
+#[derive(Clone)]
+struct FilePrefix {
+    block: Option<usize>,
+    bytes: [u8; PREFIX_BYTES],
+}
+
+fn prefix_slot(block: usize) -> usize {
+    let hash = (block as u32).wrapping_mul(0x9e37_79b1);
+    hash as usize >> (u32::BITS - PREFIX_SLOTS.ilog2())
 }
 
 const INLINE_READ_BLOCKS: usize = 64;
@@ -133,6 +151,26 @@ impl ReadPlan {
 }
 
 impl BlockCache {
+    pub(super) fn load_prefix(&self, block: usize, offset: usize, target: &mut [u8]) -> bool {
+        let Some(entry) = self.prefixes.get(prefix_slot(block)) else { return false };
+        if entry.block != Some(block) { return false; }
+        let Some(source) = entry.bytes.get(offset..).and_then(|tail| tail.get(..target.len()))
+            else { return false };
+        target.copy_from_slice(source);
+        true
+    }
+
+    pub(super) fn remember_prefix(&mut self, block: usize, source: &[u8]) {
+        let Some(bytes) = source.get(..PREFIX_BYTES) else { return };
+        if self.prefixes.is_empty() {
+            if self.prefixes.try_reserve_exact(PREFIX_SLOTS).is_err() { return; }
+            self.prefixes.resize(PREFIX_SLOTS, FilePrefix { block: None, bytes: [0; PREFIX_BYTES] });
+        }
+        let entry = &mut self.prefixes[prefix_slot(block)];
+        entry.block = Some(block);
+        entry.bytes.copy_from_slice(bytes);
+    }
+
     pub(super) fn capacity_bytes(&self) -> usize { self.data.len() }
 
     pub(super) fn write_generation(&self) -> usize {
@@ -294,6 +332,7 @@ impl BlockCache {
         let capacity = budget / block_size;
         Self {
             index: BTreeMap::new(),
+            prefixes: Vec::new(),
             hints: [u16::MAX; 256],
             #[cfg(test)]
             tree_lookup: false,
@@ -760,6 +799,11 @@ impl BlockCache {
             data_owner
         };
         if dirty.is_some() {
+            // Both scalar and batched writes, including metadata and reused
+            // allocations, pass here before the modified block is visible.
+            if let Some(entry) = self.prefixes.get_mut(prefix_slot(block)) {
+                if entry.block == Some(block) { entry.block = None; }
+            }
             self.dirty_count += usize::from(previous.dirty.is_none());
             if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1"))
                 && self.write_generation != 0

@@ -619,7 +619,14 @@ impl BlockCache {
         if end <= block {
             return true;
         }
-        let available = self.io_slots - self.dirty_count;
+        // A transfer-sized allocation also dirties its bitmap, indirect
+        // blocks and inode. Leave room for a second window before forcing
+        // a synchronous flush in the middle of that allocation. All dirty
+        // blocks count against the short ring, even overwrites resident in
+        // the bulk ring. Thus a new write always has an evictable slot.
+        let short_slots = self.entries.len() - self.io_slots;
+        let limit = short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        let available = limit - self.dirty_count;
         if count <= available {
             return true;
         }

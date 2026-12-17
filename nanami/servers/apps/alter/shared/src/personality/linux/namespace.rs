@@ -139,8 +139,45 @@ pub(super) fn rename_path(
     Ok(resolved)
 }
 
-pub(super) fn rename_current(
-    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word, no_replace: bool,
+#[derive(Clone, Copy)]
+pub(super) enum LinkPath {
+    Source { follow: bool },
+    Destination,
+}
+
+/// A destination with trailing slashes must already exist, so a link can
+/// never create it. Resolve the last component without following symlinks.
+pub(super) fn link_path(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, pointer: Word, path: LinkPath,
+) -> Result<Word, i32> {
+    let len = read_c_string(runtime, pid, pointer)?;
+    if len == 0 { return Err(ENOENT); }
+    let (end, follow) = match path {
+        LinkPath::Source { follow } => (len, follow),
+        LinkPath::Destination => {
+            let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+            (input.iter().rposition(|&b| b != b'/').ok_or(EEXIST)? + 1, false)
+        }
+    };
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, follow)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    match (path, resolved.file_type) {
+        (LinkPath::Source { .. }, VFS_FILE_TYPE_UNKNOWN) => Err(ENOENT),
+        (LinkPath::Source { .. }, _) => Ok(resolved.bytes),
+        (LinkPath::Destination, VFS_FILE_TYPE_UNKNOWN) if end != len => Err(ENOENT),
+        (LinkPath::Destination, VFS_FILE_TYPE_UNKNOWN) => Ok(resolved.bytes),
+        (LinkPath::Destination, _) => Err(EEXIST),
+    }
+}
+
+pub(super) enum PairMutation {
+    Link { follow: bool },
+    Rename { no_replace: bool },
+}
+
+pub(super) fn mutate_pair(
+    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word,
+    mutation: PairMutation,
 ) -> Result<Word, i32> {
     // Keep the two inputs below the disjoint high request area.
     if new_len > old_offset || old_offset.checked_add(old_len).is_none_or(|end| end > DESCRIPTOR) {
@@ -148,8 +185,12 @@ pub(super) fn rename_current(
     }
     let old = unsafe { core::slice::from_raw_parts((runtime.posix_shm + old_offset) as *const u8, old_len) };
     let new = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, new_len) };
-    let op = if no_replace { VFS_PATH_RENAME_NOREPLACE } else { VFS_PATH_RENAME };
-    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, old, new, 0, 0)? {
+    let (op, flags) = match mutation {
+        PairMutation::Rename { no_replace: true } => (VFS_PATH_RENAME_NOREPLACE, 0),
+        PairMutation::Rename { no_replace: false } => (VFS_PATH_RENAME, 0),
+        PairMutation::Link { follow } => (VFS_PATH_LINK, if follow { VFS_PATH_FOLLOW_FINAL } else { 0 }),
+    };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, old, new, flags, 0)? {
         (0, 0) => Ok(0),
         _ => Err(EIO),
     }

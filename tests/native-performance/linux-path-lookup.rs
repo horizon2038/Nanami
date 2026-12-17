@@ -1779,36 +1779,72 @@ fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
 }
 
 #[test]
-fn rename_submits_both_guest_paths_in_one_mutation_and_preserves_provider_errors() {
-    for (error, expected) in [
-        (None, Ok(0)),
-        (Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
-        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
-        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
-        (Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
-        (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+fn hard_link_checks_distinguish_missing_sources_and_destination_slashes() {
+    use namespace::LinkPath::{Destination, Source};
+    for (path, role, kind, error) in [
+        (c"value", Source { follow: false }, VFS_FILE_TYPE_UNKNOWN, Some(ENOENT)),
+        (c"value", Source { follow: true }, VFS_FILE_TYPE_REGULAR, None),
+        (c"value", Source { follow: false }, VFS_FILE_TYPE_SYMLINK, None),
+        (c"value", Destination, VFS_FILE_TYPE_UNKNOWN, None),
+        (c"value/", Destination, VFS_FILE_TYPE_UNKNOWN, Some(ENOENT)),
+        (c"value/", Destination, VFS_FILE_TYPE_SYMLINK, Some(EEXIST)),
+        (c"value", Destination, VFS_FILE_TYPE_REGULAR, Some(EEXIST)),
     ] {
         let mut runtime = Runtime::new();
-        let no_replace = error == Some(VFS_PATH_ERROR_EXISTS);
-        let op = if no_replace { VFS_PATH_RENAME_NOREPLACE } else { VFS_PATH_RENAME };
-        let old = b"/tmp/write";
-        let new = b"/profile/preferences";
-        PROVIDER.with_borrow_mut(|p| {
-            p.error = error;
-            p.error_operation = Some(op);
-        });
-        runtime.path(old);
-        runtime.buffer.copy_within(..old.len(), 4096);
-        runtime.path(new);
-        assert_eq!(namespace::rename_current(&mut runtime, 1, 4096, old.len(), new.len(), no_replace), expected);
+        PROVIDER.with_borrow_mut(|p| p.reply_type = Some(kind));
+        let result = namespace::link_path(&mut runtime, 1, 3, path.as_ptr() as Word, role);
+        assert_eq!(result.err(), error);
         PROVIDER.with_borrow(|p| {
-            assert_eq!(p.requests.len(), 1);
-            assert_eq!(p.requests[0].operation, op);
-            assert_eq!(p.requests[0].directory, VFS_PATH_DIRECTORY_ROOT);
-            assert_eq!(p.requests[0].flags, 0);
-            assert_eq!(p.inputs[0], old);
-            assert_eq!(&p.captured_target[..p.captured_target_len], new);
+            assert_eq!(p.inputs[0], b"value");
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL != 0,
+                matches!(role, Source { follow: true }));
         });
+    }
+}
+
+#[test]
+fn link_and_rename_submit_both_guest_paths_and_preserve_provider_errors() {
+    use namespace::PairMutation;
+    for (op, flags) in [
+        (VFS_PATH_RENAME, 0),
+        (VFS_PATH_RENAME_NOREPLACE, 0),
+        (VFS_PATH_LINK, 0),
+        (VFS_PATH_LINK, VFS_PATH_FOLLOW_FINAL),
+    ] {
+        for (error, expected) in [
+            (None, Ok(0)),
+            (Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
+            (Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+            (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+            (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+            (Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+            (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+        ] {
+            let mut runtime = Runtime::new();
+            let mutation = if op == VFS_PATH_LINK {
+                PairMutation::Link { follow: flags != 0 }
+            } else {
+                PairMutation::Rename { no_replace: op == VFS_PATH_RENAME_NOREPLACE }
+            };
+            let old = b"/tmp/write";
+            let new = b"/profile/preferences";
+            PROVIDER.with_borrow_mut(|p| {
+                p.error = error;
+                p.error_operation = Some(op);
+            });
+            runtime.path(old);
+            runtime.buffer.copy_within(..old.len(), 4096);
+            runtime.path(new);
+            assert_eq!(namespace::mutate_pair(&mut runtime, 1, 4096, old.len(), new.len(), mutation), expected);
+            PROVIDER.with_borrow(|p| {
+                assert_eq!(p.requests.len(), 1);
+                assert_eq!(p.requests[0].operation, op);
+                assert_eq!(p.requests[0].directory, VFS_PATH_DIRECTORY_ROOT);
+                assert_eq!(p.requests[0].flags, flags);
+                assert_eq!(p.inputs[0], old);
+                assert_eq!(&p.captured_target[..p.captured_target_len], new);
+            });
+        }
     }
 }
 

@@ -462,19 +462,3 @@ fn proc_arp_formats_linux_columns_without_fabricating_neighbors() {
     );
     assert!(proc_net::format_arp(&record, &mut [0; 1]).is_err());
 }
-#[test]
-fn link_errors_do_not_hide_missing_parents_or_real_io_failures() {
-    assert_eq!(
-        map_link_request_error(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)),
-        ENOENT
-    );
-    assert_eq!(
-        map_link_request_error(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)),
-        EEXIST
-    );
-    assert_eq!(
-        map_link_request_error(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)),
-        EIO
-    );
-    assert_eq!(map_link_request_error(RequestError::Transport), EIO);
-}

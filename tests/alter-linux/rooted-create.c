@@ -66,6 +66,23 @@ int main(void) {
     CHECK(unlinkat(parent, "alias", 0) == 0);
     CHECK(fstatat(parent, "profile", &st, 0) == 0 && S_ISDIR(st.st_mode));
     CHECK(symlinkat("lock", profile, "link") == 0);
+    /* A hard link to a symlink and one to its referent are distinct. */
+    struct stat source;
+    CHECK(fstatat(profile, "link", &source, AT_SYMLINK_NOFOLLOW) == 0);
+    CHECK(linkat(profile, "link", parent, "hard", 0) == 0);
+    CHECK(fstatat(parent, "hard", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+    CHECK(st.st_ino == source.st_ino && st.st_nlink == 2);
+    CHECK(linkat(profile, "lock", parent, "hard", 0) == -1 && errno == EEXIST);
+    CHECK(unlinkat(parent, "hard", 0) == 0);
+    CHECK(linkat(profile, "link", parent, "hard", AT_SYMLINK_FOLLOW) == 0);
+    CHECK(fstatat(profile, "lock", &source, 0) == 0 && source.st_nlink == 2);
+    CHECK(fstatat(parent, "hard", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode));
+    CHECK(st.st_ino == source.st_ino && st.st_uid == euid);
+    CHECK(unlinkat(parent, "hard", 0) == 0);
+    CHECK(linkat(profile, "absent", parent, "hard", 0) == -1 && errno == ENOENT);
+    CHECK(linkat(profile, "lock", parent, "hard/", 0) == -1 && errno == ENOENT);
+    CHECK(linkat(profile, "lock", parent, "profile/", 0) == -1 && errno == EEXIST);
+    CHECK(linkat(parent, "profile", parent, "hard", 0) == -1 && errno == EPERM);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "link", O_NOFOLLOW | O_RDWR | O_TRUNC) == -1 && errno == ELOOP);
     CHECK(openat(profile, ".", O_RDWR) == -1 && errno == EISDIR);

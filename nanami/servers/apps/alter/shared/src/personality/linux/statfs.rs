@@ -42,6 +42,9 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcCmdline
         | VirtualNode::ProcComm
         | VirtualNode::ProcStatm
+        | VirtualNode::ProcUidMap
+        | VirtualNode::ProcGidMap
+        | VirtualNode::ProcSetgroups
         | VirtualNode::ProcUptime => 0x9fa0,
         _ => 0x01021994, // RAM-backed synthetic namespace / devices.
     };

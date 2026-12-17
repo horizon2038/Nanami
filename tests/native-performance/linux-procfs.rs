@@ -290,6 +290,36 @@ fn read(runtime: &mut Runtime, value: usize) -> String {
 }
 
 #[test]
+fn initial_id_maps_belong_to_visible_tasks_and_support_partial_reads() {
+    let mut rt = Runtime::new();
+    let mut inodes = Vec::new();
+    for (name, expected) in [
+        ("uid_map", "         0          0 4294967295\n"),
+        ("gid_map", "         0          0 4294967295\n"),
+        ("setgroups", "allow\n"),
+    ] {
+        let v = entry(&rt, 9, format!("/proc/self/{name}").as_bytes());
+        assert_eq!(entry(&rt, 9, format!("/proc/9/task/9/{name}").as_bytes()), v);
+        assert_eq!(read(&mut rt, v), expected);
+        assert!(procfs::node(v).unwrap().is_regular_file());
+        let (info, size, kind, _, _) = procfs::stat(&rt, 9, v).unwrap();
+        assert_eq!((size, kind), (0, posix::POSIX_FILE_TYPE_REGULAR));
+        assert!(!inodes.contains(&info));
+        inodes.push(info);
+        assert!(procfs::lookup(&rt, 7, format!("/proc/9/{name}").as_bytes()).is_none());
+        assert_eq!(procfs::read(&mut rt, 7, v, 0, &mut [0; 32]), Err(ENOENT));
+        for off in (0..=expected.len()).chain([usize::MAX]) {
+            let mut buf = [0xa5; 5];
+            let bytes = &expected.as_bytes()[off.min(expected.len())..];
+            let n = bytes.len().min(4);
+            assert_eq!(procfs::read(&mut rt, 9, v, off, &mut buf[..4]), Ok(n));
+            assert_eq!(&buf[..n], &bytes[..n]);
+            assert!(buf[n..].iter().all(|&b| b == 0xa5));
+        }
+    }
+}
+
+#[test]
 fn maps_orders_vmas_and_intersects_overlapping_permissions_without_reporting_holes() {
     let mut runtime = Runtime::new();
     runtime.managed[0].mappings = vec![
@@ -421,7 +451,9 @@ fn self_visibility_avoids_reloading_the_same_pid_but_checks_unknown_identity() {
 #[test]
 fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
     let mut cases = 0;
-    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm, VirtualNode::ProcStatm, VirtualNode::ProcMaps] {
+    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm,
+        VirtualNode::ProcStatm, VirtualNode::ProcMaps, VirtualNode::ProcUidMap,
+        VirtualNode::ProcGidMap, VirtualNode::ProcSetgroups] {
         for caller in [9, 3, 7, 99] {
             for subject in [9, 3, 7, 99] {
                 for offset in [0, 1, 8, 128, 2048, usize::MAX] {

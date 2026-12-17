@@ -67,6 +67,9 @@ pub enum VirtualNode {
     ProcMaxUserWatches,
     ProcSysKernel,
     ProcCapLastCap,
+    ProcUidMap,
+    ProcGidMap,
+    ProcSetgroups,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -140,6 +143,9 @@ impl VirtualNode {
             60 => Some(Self::ProcMaxUserWatches),
             61 => Some(Self::ProcSysKernel),
             62 => Some(Self::ProcCapLastCap),
+            63 => Some(Self::ProcUidMap),
+            64 => Some(Self::ProcGidMap),
+            65 => Some(Self::ProcSetgroups),
             _ => None,
         }
     }
@@ -210,6 +216,9 @@ impl VirtualNode {
                 | Self::ProcCmdline
                 | Self::ProcComm
                 | Self::ProcStatm
+                | Self::ProcUidMap
+                | Self::ProcGidMap
+                | Self::ProcSetgroups
                 | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf

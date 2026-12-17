@@ -116,6 +116,9 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"cmdline" => VirtualNode::ProcCmdline,
         b"comm" => VirtualNode::ProcComm,
         b"statm" => VirtualNode::ProcStatm,
+        b"uid_map" => VirtualNode::ProcUidMap,
+        b"gid_map" => VirtualNode::ProcGidMap,
+        b"setgroups" => VirtualNode::ProcSetgroups,
         b"maps" => VirtualNode::ProcMaps,
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
@@ -200,6 +203,9 @@ pub(super) fn directory_entry<'a>(
             (b"maps", VirtualNode::ProcMaps),
             (b"mountinfo", VirtualNode::ProcMountInfo),
             (b"mounts", VirtualNode::ProcMounts),
+            (b"uid_map", VirtualNode::ProcUidMap),
+            (b"gid_map", VirtualNode::ProcGidMap),
+            (b"setgroups", VirtualNode::ProcSetgroups),
         ];
         if cookie == entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
             return Ok(Some(Entry {
@@ -286,7 +292,10 @@ pub(super) fn stat(
     } else {
         posix::POSIX_FILE_TYPE_REGULAR
     };
-    let mut inode = (subject * 64 + node.id()) & NODE_MASK;
+    // Leave enough space for the per-process node IDs in the low 32 bits.
+    const STRIDE: Word = 128;
+    const _: () = assert!(VirtualNode::ProcSetgroups.id() < STRIDE);
+    let mut inode = (subject * STRIDE + node.id()) & NODE_MASK;
     if node == VirtualNode::ProcTask {
         // Linux proc_task_getattr counts the two directory links and one
         // per visible TID. Recompute even for an already-open directory.
@@ -331,7 +340,8 @@ pub(super) fn try_read_current_shm(
     runtime: &mut Runtime, caller: Word, value: Word, offset: Word, len: Word,
 ) -> Option<Result<usize, i32>> {
     if !matches!(node(value), Some(VirtualNode::ProcStat | VirtualNode::ProcStatus
-        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps)) {
+        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps
+        | VirtualNode::ProcUidMap | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups)) {
         return None;
     }
     // These readers inspect process records and format/copy into out;
@@ -364,6 +374,21 @@ pub(super) fn read(
         let mut text = Window { bytes: out, skip: offset, used: 0 };
         writeln!(text, "{limit}").map_err(|_| EIO)?;
         return Ok(text.used);
+    }
+    // Every task currently belongs to the initial user namespace. Its map
+    // is the identity on the full ID range except for the invalid ID -1.
+    // The namespace setgroups policy is separate from task privileges.
+    let initial: Option<&[u8]> = match node {
+        VirtualNode::ProcUidMap | VirtualNode::ProcGidMap => Some(b"         0          0 4294967295\n"),
+        VirtualNode::ProcSetgroups => Some(b"allow\n"),
+        _ => None,
+    };
+    if let Some(bytes) = initial {
+        if subject == 0 { return Err(ENOENT); }
+        let bytes = &bytes[offset.min(bytes.len())..];
+        let count = bytes.len().min(out.len());
+        out[..count].copy_from_slice(&bytes[..count]);
+        return Ok(count);
     }
     if node == VirtualNode::ProcCpuInfo {
         let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;

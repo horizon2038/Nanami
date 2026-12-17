@@ -65,7 +65,7 @@ fn put64(data: &mut [u8], offset: usize, value: Word) {
 }
 
 fn output(runtime: &Runtime, pid: Word, address: Word, data: &[u8]) -> Result<(), i32> {
-    super::copyout_from(runtime, pid, address, data.as_ptr() as Word, data.len())
+    super::copyout_owned(runtime, pid, address, data)
 }
 
 fn array(
@@ -162,7 +162,7 @@ pub(super) fn ioctl(
     device(runtime, id)?;
     let mut data = [0; CONTROL_BYTES];
     if direction & 1 != 0 {
-        super::copyin_into(runtime, pid, argument, data.as_mut_ptr() as Word, bytes)?;
+        super::copyin_bytes(runtime, pid, argument, &mut data[..bytes])?;
     }
     match number {
         0x00 => {
@@ -285,13 +285,7 @@ pub(super) fn ioctl(
                     return Err(EINVAL);
                 }
                 let mut connector = [0; 4];
-                super::copyin_into(
-                    runtime,
-                    pid,
-                    get64(&data, 0),
-                    connector.as_mut_ptr() as Word,
-                    4,
-                )?;
+                super::copyin_bytes(runtime, pid, get64(&data, 0), &mut connector)?;
                 if u32::from_le_bytes(connector) != CONNECTOR {
                     return Err(EINVAL);
                 }
@@ -423,13 +417,23 @@ pub(super) fn ioctl(
             if count > CLIP_LIMIT {
                 return Err(EINVAL);
             }
-            let mut clips = alloc::vec![0u8; count * 8];
+            // Validate the complete snapshot before presenting any damage.
+            // The common small batch needs no heap allocation.
+            let mut inline = [0u8; 8 * 8];
+            let mut large;
+            let bytes = count * 8;
+            let clips = if bytes <= inline.len() {
+                &mut inline[..bytes]
+            } else {
+                large = alloc::vec![0u8; bytes];
+                large.as_mut_slice()
+            };
             let rectangle = |clip: &[u8]| -> [Word; 4] {
                 core::array::from_fn(|index| u16::from_le_bytes([clip[index * 2], clip[index * 2 + 1]]) as Word)
             };
             if count != 0 {
                 io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmClips, {
-                    super::copyin_into(runtime, pid, get64(&data, 16), clips.as_mut_ptr() as Word, clips.len())?;
+                    super::copyin_bytes(runtime, pid, get64(&data, 16), clips)?;
                     for clip in clips.chunks_exact(8) {
                         let [x1, y1, x2, y2] = rectangle(clip);
                         if x1 > x2 || y1 > y2 || x2 > session.width || y2 > session.height {

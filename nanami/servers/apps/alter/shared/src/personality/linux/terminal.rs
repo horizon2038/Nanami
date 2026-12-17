@@ -211,13 +211,8 @@ pub(super) fn sys_terminal_write(
     let mut done = 0;
     while done < len {
         let chunk = terminal_bounded_len(runtime, len - done)?;
-        nanami_runtime::request_process_memory_read_checked(
-            pid,
-            user_buffer + done,
-            runtime.terminal_shm,
-            chunk,
-        )
-        .map_err(|_| super::EFAULT)?;
+        let address = user_buffer.checked_add(done).ok_or(super::EFAULT)?;
+        super::copyin_into(runtime, pid, address, runtime.terminal_shm, chunk)?;
         let written = nanami_client::terminal::terminal_write_output(
             runtime.terminal_port,
             terminal_id,

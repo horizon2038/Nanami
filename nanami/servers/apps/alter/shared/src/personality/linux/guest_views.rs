@@ -223,6 +223,16 @@ pub(super) unsafe fn write_native_for_test(destination: Word, source: &[u8]) {
     NativeEffects::<true>.write(destination, 0, source);
 }
 
+fn owns_io_window(runtime: &Runtime, address: Word, bytes: Word) -> bool {
+    let owned = |base: Word, size: Word| base != 0 && size != 0
+        && address.checked_sub(base).and_then(|offset| offset.checked_add(bytes))
+            .is_some_and(|end| end <= size);
+    owned(runtime.posix_shm, runtime.posix_shm_size)
+        || owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
+        || owned(runtime.network_shm, runtime.network_shm_size)
+        || owned(runtime.terminal_shm, runtime.terminal_shm_size)
+}
+
 /// The caller has already applied current personality read permissions.
 pub(super) fn copy_into_scratch(
     runtime: &Runtime,
@@ -234,17 +244,9 @@ pub(super) fn copy_into_scratch(
     if !ENABLED || bytes > MAX_CONTIGUOUS_READ_BYTES || destination.checked_add(bytes).is_none() {
         return false;
     }
-    let owned = |base: Word, size: Word| base != 0 && size != 0
-        && destination.checked_sub(base).and_then(|offset| offset.checked_add(bytes))
-            .is_some_and(|end| end <= size);
-    if !owned(runtime.posix_shm, runtime.posix_shm_size)
-        && !owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
-        && !owned(runtime.network_shm, runtime.network_shm_size)
-    {
-        return false;
-    }
+    if !owns_io_window(runtime, destination, bytes) { return false; }
     // Runtime owns this mapped scratch range for the complete synchronous
-    // request, including delegated POSIX and synchronous network windows. No
+    // request, including delegated POSIX and synchronous network/terminal windows. No
     // borrowed guest pointer is reinterpreted as an owned buffer.
     let buffer =
         unsafe { core::slice::from_raw_parts_mut(destination as *mut MaybeUninit<u8>, bytes) };
@@ -315,15 +317,7 @@ fn copy_from_scratch_inner<const CACHED: bool>(
     // POSIX reads return the delegated window, not the ordinary control SHM.
     // Keeping that window eligible lets repeated small file reads reuse the
     // same authorized writable guest lease instead of copying through Alpha.
-    let owned = |base: Word, size: Word| base != 0 && size != 0
-        && source.checked_sub(base).and_then(|offset| offset.checked_add(bytes))
-            .is_some_and(|end| end <= size);
-    if !owned(runtime.posix_shm, runtime.posix_shm_size)
-        && !owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
-        && !owned(runtime.network_shm, runtime.network_shm_size)
-    {
-        return false;
-    }
+    if !owns_io_window(runtime, source, bytes) { return false; }
     let buffer = unsafe { core::slice::from_raw_parts(source as *const u8, bytes) };
     copy_from_owned_inner::<CACHED>(runtime, pid, destination, buffer)
 }

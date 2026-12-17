@@ -327,13 +327,7 @@ pub(super) fn sys_sendmsg(
             return Err(EMSGSIZE);
         }
         if len != 0 {
-            nanami_runtime::request_process_memory_read_checked(
-                pid,
-                bases[index],
-                runtime.posix_shm + total,
-                len,
-            )
-            .map_err(map_request_error)?;
+            super::copyin_into(runtime, pid, bases[index], runtime.posix_shm + total, len)?;
         }
         total += len;
         index += 1;

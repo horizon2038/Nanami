@@ -798,6 +798,24 @@ fn raw_destinations_outside_owned_scratch_keep_the_checked_path() {
 }
 
 #[test]
+fn initialized_input_uses_the_same_current_lease_and_only_writes_the_record() {
+    let mut scratch = [0xabu8; 32];
+    let runtime = runtime(&mut scratch);
+    let mut guest = [0u8; 32];
+    let mut record = [0x55u8; 34];
+    guest_views::HIT.with(|hit| hit.set(true));
+    for value in [0x17, 0xf4] {
+        guest.fill(value);
+        copyin_bytes(&runtime, 7, guest.as_ptr() as Word, &mut record[1..33]).unwrap();
+        assert_eq!(record[1..33], guest);
+        assert_eq!((record[0], record[33]), (0x55, 0x55));
+    }
+    assert_eq!(scratch, [0xab; 32]);
+    guest_views::CALLS.with(|calls| assert_eq!(calls.get(), 2));
+    TRANSPORT.with(|transport| assert!(transport.borrow().calls.is_empty()));
+}
+
+#[test]
 fn owned_input_samples_fresh_bytes_directly_without_scratch_or_copy_rpc() {
     let mut scratch = [0xabu8; 32];
     let runtime = runtime(&mut scratch);

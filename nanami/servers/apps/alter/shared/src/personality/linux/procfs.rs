@@ -571,39 +571,23 @@ fn cmdline(
     if process.exited || process.argument_count == 0 || out.is_empty() {
         return Ok(0);
     }
-    let mut pointers = [0usize; ALTER_LAUNCH_MAX_ARGS];
+    // Keep both the pointer snapshot and the live string samples private.
+    // cmdline may target a different process and must not overwrite POSIX SHM.
+    let mut pointers = [[0u8; size_of::<Word>()]; ALTER_LAUNCH_MAX_ARGS];
     let argc = process.argument_count.min(pointers.len());
-    nanami_runtime::request_process_memory_read_checked(
-        subject,
-        process.argument_vector,
-        runtime.posix_shm,
-        argc * 8,
-    )
-    .map_err(|_| EIO)?;
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const Word,
-            pointers.as_mut_ptr(),
-            argc,
-        );
-    }
+    copyin_bytes(runtime, subject, process.argument_vector, pointers[..argc].as_flattened_mut())
+        .map_err(|_| EIO)?;
+    let mut sample = [0u8; 128];
     let mut used = 0;
     for &pointer in &pointers[..argc] {
-        let mut cursor = pointer;
+        let mut cursor = Word::from_ne_bytes(pointer);
         let mut remaining = LINUX_EXEC_STRING_MAX;
         while remaining != 0 {
             let count = remaining
-                .min(128)
+                .min(sample.len())
                 .min(LINUX_PAGE_SIZE - (cursor & (LINUX_PAGE_SIZE - 1)));
-            nanami_runtime::request_process_memory_read_checked(
-                subject,
-                cursor,
-                runtime.posix_shm,
-                count,
-            )
-            .map_err(|_| EIO)?;
-            let bytes =
-                unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, count) };
+            let bytes = &mut sample[..count];
+            copyin_bytes(runtime, subject, cursor, bytes).map_err(|_| EIO)?;
             let end = bytes.iter().position(|byte| *byte == 0);
             let count = end.map_or(count, |end| end + 1);
             let start = skip.min(count);

@@ -37,6 +37,31 @@ The controller uses the same native stat encoder for ordinary delivery
 and for the one immutable descriptor in the image. Regular file metadata
 and file positions remain with their owners.
 
+## Guest memory in controller calls
+
+Syscall placement and byte transfer are separate decisions. For example,
+the controller owns pathname lookup and may sample the path through a
+current RAM mapping. Only the local receiver uses the guest virtual address
+itself. The controller uses its own authorized mapping of the same pages
+in either execution mode.
+
+Use the checked operations in `guest_memory.rs` for Linux user buffers.
+Use owned byte slices for local records, spare capacity for uninitialized
+output, and the bounded scratch helpers for POSIX, network and terminal
+service windows. The window must stay owned through the transfer.
+Never borrow a live guest page as a Rust slice. Recheck the Linux
+permissions and mapping generation on each access. Alpha authorizes new
+views and handles ineligible ranges, including COW preparation on writes.
+Only the memory transfer can be retried after resolving a first touch.
+A device or file operation must never be replayed for this reason.
+
+Exec keeps one dedicated page for the pointer arrays and strings.
+A failed refill invalidates the old page even when only a prefix changed.
+DRM validates a complete local snapshot of the damage rectangles before
+drawing. The inline buffer holds eight rectangles, with larger batches
+using owned storage. Controller-only image construction and privileged
+VM copies have different permission contracts from Linux user buffers.
+
 ## Dispatch inventory
 
 The rows partition the syscall names in the Linux dispatchers. This is a

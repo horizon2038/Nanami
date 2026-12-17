@@ -33,7 +33,7 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                 runtime.managed_process_mut(group).ok_or(ESRCH)?.child_subreaper = args[1] != 0;
             } else {
                 let value = runtime.managed_process(group).ok_or(ESRCH)?.child_subreaper as u32;
-                copyout_from(runtime, pid, args[1], &value as *const u32 as Word, 4)?;
+                copyout_owned(runtime, pid, args[1], &value.to_ne_bytes())?;
             }
             Ok(0)
         }
@@ -50,15 +50,13 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
             while copied < 15 {
                 let address = args[1].checked_add(copied).ok_or(EFAULT)?;
                 let chunk = (15 - copied).min(LINUX_PAGE_SIZE - address % LINUX_PAGE_SIZE);
-                read_target_memory(runtime, pid, address, chunk)?;
-                let source =
-                    unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, chunk) };
-                let bytes = source.iter().position(|byte| *byte == 0).unwrap_or(chunk);
-                name[copied..copied + bytes].copy_from_slice(&source[..bytes]);
-                if bytes != chunk {
+                let target = &mut name[copied..copied + chunk];
+                copyin_bytes(runtime, pid, address, target)?;
+                if let Some(nul) = target.iter().position(|byte| *byte == 0) {
+                    target[nul..].fill(0);
                     break;
                 }
-                copied += bytes;
+                copied += chunk;
             }
             runtime.managed_process_mut(pid).ok_or(ESRCH)?.comm = name;
             #[cfg(feature = "syscall-scope")]
@@ -146,7 +144,7 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
         16 => {
             // PR_GET_NAME always copies TASK_COMM_LEN bytes.
             let name = runtime.managed_process(pid).ok_or(ESRCH)?.comm;
-            copyout_from(runtime, pid, args[1], name.as_ptr() as Word, name.len())?;
+            copyout_owned(runtime, pid, args[1], &name)?;
             Ok(0)
         }
         38 | 39 => {

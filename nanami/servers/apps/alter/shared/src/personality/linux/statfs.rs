@@ -60,7 +60,7 @@ fn write(runtime: &Runtime, pid: Word, output: Word, stats: FilesystemStats) -> 
     for (index, field) in fields.iter().enumerate() {
         bytes[index * 8..index * 8 + 8].copy_from_slice(&field.to_le_bytes());
     }
-    copyout_from(runtime, pid, output, bytes.as_ptr() as Word, bytes.len())?;
+    copyout_owned(runtime, pid, output, &bytes)?;
     Ok(0)
 }
 

@@ -31,7 +31,9 @@ impl Memory {
     }
 }
 thread_local! { static MEMORY: std::cell::RefCell<Memory> = Default::default(); }
-pub fn request_process_memory_read_checked(pid: Word, page: Word, destination: Word, bytes: Word) -> Result<(),i32> {
+fn copyin_owned(_: &Runtime, pid: Word, page: Word, output: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), i32> {
+    let bytes = output.len();
+    let destination = output.as_mut_ptr();
     assert_eq!(bytes,LINUX_PAGE_SIZE);
     MEMORY.with(|m| m.borrow_mut().fetch(pid,page,unsafe {core::slice::from_raw_parts_mut(destination as *mut u8,bytes)}))
 }
@@ -92,6 +94,9 @@ impl Original {
                 let address=source.checked_add(copied).ok_or(EFAULT)?;
                 let page=address&!(LINUX_PAGE_SIZE-1);
                 if !self.valid || self.page!=page || self.pid!=pid {
+                    // The transfer may change a prefix even on failure.
+                    // Only a complete read can validate the cache again.
+                    self.valid = false;
                     self.memory.fetch(pid,page,&mut self.buffer)?;
                     self.valid=true;self.page=page;self.pid=pid;
                 }
@@ -109,7 +114,7 @@ impl Original {
 fn compare(array: Word, slots: usize, memory: Memory) {
     let mut original=Original {page:0,valid:false,pid:0,buffer:vec![0xa5;LINUX_PAGE_SIZE],memory:memory.clone()};
     let mut scratch=vec![0xa5;LINUX_PAGE_SIZE+32];
-    let mut page=production::ExecGuestPage {buffer:scratch[16..].as_mut_ptr() as Word,pid:0,page:0,valid:false};
+    let mut page=production::ExecGuestPage {runtime:&Runtime { exec_snapshot_buffer: 0, exec_snapshot_buffer_size: 0 },buffer:scratch[16..].as_mut_ptr() as Word,pid:0,page:0,valid:false};
     let mut expected=vec![0xdead;slots];let mut actual=expected.clone();
     MEMORY.with(|m| *m.borrow_mut()=memory);
     let old=original.decode(7,array,&mut expected);
@@ -160,7 +165,7 @@ fn exec_string_search_keeps_nul_length_page_reads_and_initialized_output_prefix(
             for (i,p) in data.chunks(LINUX_PAGE_SIZE).enumerate() {memory.pages.insert(base+i*LINUX_PAGE_SIZE,p.to_vec());}
             MEMORY.with(|m|*m.borrow_mut()=memory);
             let mut page_bytes=vec![0xa5u8;LINUX_PAGE_SIZE];
-            let mut page=production::ExecGuestPage {buffer:page_bytes.as_mut_ptr() as Word,pid:0,page:0,valid:false};
+            let mut page=production::ExecGuestPage {runtime:&Runtime { exec_snapshot_buffer: 0, exec_snapshot_buffer_size: 0 },buffer:page_bytes.as_mut_ptr() as Word,pid:0,page:0,valid:false};
             let mut output=vec![0xa5u8;LINUX_EXEC_SNAPSHOT_BYTES];
             let result=production::snapshot_guest_string(&mut page,7,output.as_mut_ptr() as Word,13,base+offset);
             assert_eq!(result,if len==4096 {Err(ENAMETOOLONG)} else {Ok((13,len))});
@@ -170,4 +175,26 @@ fn exec_string_search_keeps_nul_length_page_reads_and_initialized_output_prefix(
             MEMORY.with(|m|assert_eq!(m.borrow().calls,(0..=last).map(|i|(7,base+i*LINUX_PAGE_SIZE)).collect::<Vec<_>>()));
         }
     }
+}
+
+#[test]
+fn failed_page_change_must_reload_the_previous_pointer_array() {
+    let base = 0x1_0000;
+    let second = base + LINUX_PAGE_SIZE;
+    let runtime = Runtime { exec_snapshot_buffer: 0, exec_snapshot_buffer_size: 0 };
+    let mut scratch = vec![0u8; LINUX_PAGE_SIZE];
+    let mut page = production::ExecGuestPage {
+        runtime: &runtime, buffer: scratch.as_mut_ptr() as Word, pid: 0, page: 0, valid: false,
+    };
+    let mut memory = Memory::default();
+    memory.pages.insert(base, vec![0; LINUX_PAGE_SIZE]);
+    memory.pages.insert(second, vec![0x55; LINUX_PAGE_SIZE]);
+    memory.fail = Some(second);
+    MEMORY.with(|m| *m.borrow_mut() = memory);
+    let mut output = [0];
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, base, &mut output), Ok(0));
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, second, &mut output), Err(EFAULT));
+    assert!(!page.valid);
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, base, &mut output), Ok(0));
+    MEMORY.with(|m| assert_eq!(m.borrow().calls, [(7, base), (7, second), (7, base)]));
 }

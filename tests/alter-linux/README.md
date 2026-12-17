@@ -2093,3 +2093,13 @@ the measurement notes.
 `qemu-smoke.py --tinycore-startup-perf` separately measures OCI create/start
 through a real X11 terminal's fresh readiness marker, including three complete
 startup/forced-stop/delete cycles with the same container ID.
+
+## First exec input from a shared file
+
+Build with `cc -O2 -Wall -Wextra -Werror tests/alter-linux/shared-exec-input.c -o shared-exec-input`.
+Invoke the binary by its absolute path with no arguments on a disposable
+desktop with writable ext2 storage at `/tmp`. Expect exit status 0 and
+`SHARED-EXEC-INPUT-PASS`. The program passes two untouched file-backed
+pointer arrays to execve, including an argument spanning a page boundary.
+The new image checks the arguments, environment and NUL-separated
+`/proc/self/cmdline`. Run in both UtD and isolated mode.

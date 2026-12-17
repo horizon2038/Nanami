@@ -84,18 +84,17 @@ mod clocks {
         Ok(())
     }
 }
-fn copyout_from(
+fn copyout_owned(
     runtime: &Runtime,
     _: Word,
     output: Word,
-    input: Word,
-    bytes: Word,
+    input: &[u8],
 ) -> Result<(), i32> {
     if runtime.copy_fails {
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(input as *const u8, output as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(input.as_ptr(), output as *mut u8, input.len());
     }
     Ok(())
 }

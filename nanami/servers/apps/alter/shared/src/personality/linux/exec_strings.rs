@@ -15,16 +15,18 @@ pub(super) struct ExecStringSnapshot {
     pub(super) env_lens: [usize; ALTER_LAUNCH_MAX_ENVS],
 }
 
-pub(super) struct ExecGuestPage {
+pub(super) struct ExecGuestPage<'a> {
+    pub(super) runtime: &'a Runtime,
     pub(super) buffer: Word,
     pub(super) pid: Word,
     pub(super) page: Word,
     pub(super) valid: bool,
 }
 
-impl ExecGuestPage {
-    fn new(buffer: Word) -> Self {
+impl<'a> ExecGuestPage<'a> {
+    fn new(runtime: &'a Runtime, buffer: Word) -> Self {
         Self {
+            runtime,
             buffer,
             pid: 0,
             page: 0,
@@ -35,13 +37,13 @@ impl ExecGuestPage {
     fn ensure(&mut self, pid: Word, address: Word) -> Result<usize, i32> {
         let page = address & !(LINUX_PAGE_SIZE - 1);
         if !self.valid || self.pid != pid || self.page != page {
-            nanami_runtime::request_process_memory_read_checked(
-                pid,
-                page,
-                self.buffer,
-                LINUX_PAGE_SIZE,
-            )
-            .map_err(|_| EFAULT)?;
+            // The last page of the exec allocation is dedicated scratch,
+            // disjoint from the saved strings. Only publish a complete page.
+            self.valid = false;
+            let output = unsafe {
+                core::slice::from_raw_parts_mut(self.buffer as *mut _, LINUX_PAGE_SIZE)
+            };
+            super::copyin_owned(self.runtime, pid, page, output)?;
             self.pid = pid;
             self.page = page;
             self.valid = true;
@@ -95,7 +97,7 @@ pub(super) fn snapshot_exec_strings(
     }
 
     let mut guest_page =
-        ExecGuestPage::new(runtime.exec_snapshot_buffer + LINUX_EXEC_SNAPSHOT_BYTES as Word);
+        ExecGuestPage::new(runtime, runtime.exec_snapshot_buffer + LINUX_EXEC_SNAPSHOT_BYTES as Word);
     let (argv, argc) = read_guest_pointer_array_args(&mut guest_page, pid, argv_ptr)?;
     let (envp, envc) = read_guest_pointer_array_envs(&mut guest_page, pid, envp_ptr)?;
 

@@ -159,14 +159,11 @@ fn copyin_into(_: &Runtime, _: Word, from: Word, to: Word, bytes: Word) -> Resul
     }
     Ok(())
 }
-fn copyout_from(
-    runtime: &Runtime,
-    pid: Word,
-    to: Word,
-    from: Word,
-    bytes: Word,
-) -> Result<(), i32> {
-    copyin_into(runtime, pid, from, to, bytes)
+fn copyin_bytes(runtime: &Runtime, pid: Word, from: Word, output: &mut [u8]) -> Result<(), i32> {
+    copyin_into(runtime, pid, from, output.as_mut_ptr() as Word, output.len())
+}
+fn copyout_owned(runtime: &Runtime, pid: Word, to: Word, input: &[u8]) -> Result<(), i32> {
+    copyin_into(runtime, pid, input.as_ptr() as Word, to, input.len())
 }
 fn request_process_memory_copy_within(
     _: Word,
@@ -443,6 +440,19 @@ fn separated_dirty_rectangles_do_not_copy_the_unchanged_space_between_them() {
     clips[1][2] = 65;
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
     assert!(runtime.framebuffer.iter().all(|byte| *byte == 0), "validate the last clip before copying the first");
+    for count in [8, 9, 256] {
+        let mut batch = vec![[0u16; 4]; count];
+        batch[0] = [0, 0, 1, 1];
+        batch[count - 1] = [63, 47, 65, 48];
+        put(&mut dirty, 12, count as u32);
+        put64(&mut dirty, 16, batch.as_mut_ptr() as usize);
+        assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
+        assert!(runtime.framebuffer.iter().all(|byte| *byte == 0));
+        batch[count - 1][2] = 64;
+        assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
+        assert_eq!(runtime.framebuffer.iter().filter(|byte| **byte == 0x42).count(), 8);
+        runtime.framebuffer.fill(0);
+    }
     put(&mut dirty, 12, 0);
     runtime.page_calls = 0;
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));

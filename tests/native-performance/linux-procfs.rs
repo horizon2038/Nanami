@@ -253,12 +253,9 @@ fn register(bytes: &[u8]) {
             .push((bytes.as_ptr() as usize, bytes.len()))
     });
 }
-fn request_process_memory_read_checked(
-    _: usize,
-    address: usize,
-    out: usize,
-    bytes: usize,
-) -> Result<(), ()> {
+fn copyin_bytes(_: &Runtime, _: Word, address: Word, output: &mut [u8]) -> Result<(), ()> {
+    let bytes = output.len();
+    let out = output.as_mut_ptr();
     let valid = MEMORY.with(|memory| {
         memory
             .borrow()
@@ -269,7 +266,7 @@ fn request_process_memory_read_checked(
         return Err(());
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(address as *const u8, out as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(address as *const u8, out, bytes);
     }
     Ok(())
 }
@@ -752,6 +749,7 @@ fn cmdline_preserves_nul_separators_live_arguments_and_offsets() {
     runtime.managed[0].argument_vector = pointers.as_ptr() as usize;
     runtime.managed[0].argument_count = 2;
     let value = entry(&runtime, 9, b"/proc/self/cmdline");
+    runtime._shm.fill(0x5a);
     let mut text = [0; 6];
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Ok(6));
     assert_eq!(&text, b"sh\0-i\0");
@@ -759,6 +757,9 @@ fn cmdline_preserves_nul_separators_live_arguments_and_offsets() {
     assert_eq!(b[1], b'c');
     assert_eq!(procfs::read(&mut runtime, 9, value, 4, &mut text), Ok(2));
     assert_eq!(&text[..2], b"c\0");
+    assert!(runtime._shm.iter().all(|byte| *byte == 0x5a));
+    runtime.managed[0].argument_vector = 0;
+    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Err(EIO));
     runtime.managed[0].exited = true;
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Ok(0));
 }

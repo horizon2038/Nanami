@@ -132,6 +132,15 @@ fn read_target_memory(
     }
     Ok(())
 }
+fn copyin_bytes(_: &Runtime, _: usize, pointer: usize, output: &mut [u8]) -> Result<(), i32> {
+    if pointer < 4096 || output.len() > 4096 {
+        return Err(EFAULT);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(pointer as *const u8, output.as_mut_ptr(), output.len());
+    }
+    Ok(())
+}
 fn read_shm_u8(runtime: &Runtime, offset: usize) -> u8 {
     runtime.scratch[offset]
 }
@@ -154,7 +163,6 @@ fn sys_fork(runtime: &mut Runtime, _: usize, context: LinuxSyscallContext) -> Re
     runtime.captured = Some(context);
     Ok(77)
 }
-#[cfg(feature = "syscall-scope")]
 fn copyout_owned(runtime: &Runtime, pid: usize, destination: usize, source: &[u8]) -> Result<(), i32> {
     copyout_from(runtime, pid, destination, source.as_ptr() as usize, source.len())
 }
@@ -261,7 +269,8 @@ fn comm_truncates_pads_and_preserves_the_old_name_on_fault() {
         Err(EFAULT)
     );
     assert_eq!(&runtime.process.comm, b"0123456789abcde\0");
-    let mut short = [0; 16];
+    let mut short = [0x5a; 16];
+    short[1] = 0;
     short[0] = b'x';
     assert_eq!(
         prctl::prctl(&mut runtime, 1, [15, short.as_ptr() as usize, 0, 0, 0, 0]),

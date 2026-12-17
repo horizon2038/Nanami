@@ -1,6 +1,9 @@
 //! Production procfs lookup, enumeration and Linux text formats; only IPC is mocked.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/syscall_filters.rs"]
+mod syscall_filters;
 use std::cell::RefCell;
 thread_local! {
     static PROCESS_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -104,6 +107,7 @@ mod state {
 }
 #[derive(Default)]
 struct Root {
+    credentials: nanami_uapi::vfs::PathCredentials,
     leader: usize,
 }
 #[derive(Default)]
@@ -121,6 +125,7 @@ struct Mapping {
 }
 #[derive(Default)]
 pub struct Process {
+    no_new_privs: bool,
     dumpable: bool,
     pid: usize,
     tgid: usize,
@@ -154,7 +159,7 @@ impl Process {
             pid,
             tgid: group,
             dumpable: true,
-            rootfs: Root { leader },
+            rootfs: Root { leader, ..Root::default() },
             ..Self::default()
         };
         process.image_name[..8].copy_from_slice(b"foo) bar");
@@ -186,6 +191,7 @@ struct Terminal {
     foreground: usize,
 }
 struct Runtime {
+    syscall_filters: syscall_filters::Filters,
     managed: Vec<Process>,
     tasks: Tasks,
     ptys: Ptys,
@@ -201,6 +207,7 @@ impl Runtime {
     fn new() -> Self {
         let mut shm = Box::new([0u8; 4096]);
         Self {
+            syscall_filters: syscall_filters::Filters::new(),
             managed: vec![
                 Process::new(9, 9, 9),
                 Process::new(3, 3, 9),
@@ -629,6 +636,42 @@ fn task_directories_list_all_and_only_the_groups_threads() {
     let text = read(&mut runtime, status);
     assert!(text.contains("Tgid:\t3\nPid:\t8\n"));
     assert!(text.contains("Threads:\t2\n"));
+}
+
+#[test]
+fn status_reads_subject_ids_and_current_per_thread_filter_chain() {
+    let mut runtime = Runtime::new();
+    let value = entry(&runtime, 9, b"/proc/3/task/8/status");
+    let self_status = entry(&runtime, 9, b"/proc/self/status");
+    runtime.managed[2].rootfs.credentials = nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 };
+    let before = read(&mut runtime, value);
+    assert!(before.contains("Uid:\t70001\t70001\t70001\t70001\n"));
+    assert!(before.contains("Gid:\t70002\t70002\t70002\t70002\n"));
+    assert!(before.contains("Groups:\t\n"));
+    for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+        assert!(before.contains(&format!("{field}:\t0000000000000000\n")));
+    }
+    assert!(before.contains("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"));
+    runtime.managed[2].no_new_privs = true;
+    for n in 1..=2 {
+        let allow = syscall_filters::Instruction {
+            code: 6, k: syscall_filters::ALLOW, ..Default::default()
+        };
+        runtime.syscall_filters.install(8, vec![allow]).unwrap();
+        let after = read(&mut runtime, value);
+        assert!(after.contains(&format!("NoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t{n}\n")));
+        let mut copy = Vec::new();
+        loop {
+            let mut chunk = [0; 7];
+            let count = procfs::read(&mut runtime, 9, value, copy.len(), &mut chunk).unwrap();
+            if count == 0 { break; }
+            copy.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(copy, after.as_bytes());
+    }
+    let own = read(&mut runtime, self_status);
+    assert!(own.contains("Uid:\t0\t0\t0\t0\n"));
+    assert!(own.contains("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"));
 }
 
 #[test]

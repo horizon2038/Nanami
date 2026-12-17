@@ -487,22 +487,39 @@ pub(super) fn read(
                 }
                 writeln!(text)
             }
-            VirtualNode::ProcStatus => write!(
-                text,
-                concat!(
-                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
-                    "TracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
-                    "FDSize:\t{}\nGroups:\t0\nThreads:\t{}\nVmSize:\t{} kB\n"
-                ),
-                name,
-                state,
-                process.tgid,
-                process.pid,
-                parent,
-                runtime.fd_table_len(process.pid),
-                threads,
-                virtual_bytes / 1024
-            ),
+            VirtualNode::ProcStatus => {
+                // The rooted task owns the four fixed IDs for each class.
+                // No supplementary groups or capability sets are granted.
+                // A task/ directory can name a peer with its own filters.
+                let ids = process.rootfs.credentials;
+                let filters = runtime.syscall_filters.count(process.pid);
+                write!(
+                    text,
+                    concat!(
+                        "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
+                        "TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+                        "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n",
+                        "FDSize:\t{}\nGroups:\t\nThreads:\t{}\nVmSize:\t{} kB\n",
+                        "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n",
+                        "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n",
+                        "CapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n",
+                        "Seccomp:\t{}\nSeccomp_filters:\t{}\n"
+                    ),
+                    name,
+                    state,
+                    process.tgid,
+                    process.pid,
+                    parent,
+                    runtime.fd_table_len(process.pid),
+                    threads,
+                    virtual_bytes / 1024,
+                    u8::from(process.no_new_privs),
+                    if filters == 0 { 0 } else { 2 },
+                    filters,
+                    uid = ids.uid,
+                    gid = ids.gid,
+                )
+            }
             VirtualNode::ProcStatm => {
                 writeln!(text, "{} 0 0 0 0 0 0", virtual_bytes / LINUX_PAGE_SIZE)
             }

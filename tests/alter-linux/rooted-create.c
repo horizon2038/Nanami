@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -16,6 +17,15 @@
 int main(void) {
     char dir[] = "rooted-create.XXXXXX";
     struct stat st;
+    uid_t uid, euid, suid;
+    gid_t gid, egid, sgid;
+    CHECK(getresuid(&uid, &euid, &suid) == 0 && getresgid(&gid, &egid, &sgid) == 0);
+    CHECK(uid == getuid() && euid == geteuid() && suid == euid);
+    CHECK(gid == getgid() && egid == getegid() && sgid == egid);
+    errno = 0;
+    CHECK(getauxval(AT_UID) == uid && getauxval(AT_EUID) == euid && !errno);
+    CHECK(getauxval(AT_GID) == gid && getauxval(AT_EGID) == egid && !errno);
+    CHECK(setresuid(-1, euid, -1) == 0 && setresgid(-1, egid, -1) == 0);
     umask(0027);
     CHECK(mkdtemp(dir));
     int parent = open(dir, O_RDONLY | O_DIRECTORY);
@@ -33,6 +43,16 @@ int main(void) {
     CHECK(openat(profile, "lock", flags | O_TRUNC, 0600) == -1 && errno == EEXIST);
     CHECK(fstat(fd, &st) == 0 && st.st_size == 4 && (st.st_mode & 07777) == 0640);
     CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
+    CHECK(fchmod(fd, 0600) == 0);
+    CHECK(fstatat(profile, "lock", &st, 0) == 0 && (st.st_mode & 07777) == 0600);
+    CHECK(fchown(fd, -1, egid) == 0);
+    if (euid != 0) {
+        CHECK(setuid(0) == -1 && errno == EPERM);
+        CHECK(fchown(fd, 0, -1) == -1 && errno == EPERM);
+        CHECK(fchownat(profile, "lock", 0, -1, 0) == -1 && errno == EPERM);
+    }
+    CHECK(fchmodat(profile, "lock", 0640, 0) == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_uid == euid && st.st_gid == egid);
     char data[4];
     CHECK(pread(fd, data, sizeof(data), 0) == 4 && !memcmp(data, "test", 4));
     CHECK(close(fd) == 0);

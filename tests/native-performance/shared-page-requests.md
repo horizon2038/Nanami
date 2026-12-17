@@ -1,16 +1,21 @@
 # Bounded requests for independent shared RAM pages
 
-Fresh multi-page anonymous/memfd/System V mappings now send at most 17 source
-addresses in each `OS_REQUEST_MAPPING_SHARE_PAGES` request. This is a Nanami
-userland Alpha service and SDK change, not a Kernel or Kernel ABI change.
-The client reuses one stack array. Only addresses are copied; guest payload is
-never serialized or copied by this path. Ordinary per-page source creation,
-mapping operations, reference accounting and exact reservation sizes remain.
+Fresh multi-page anonymous, memfd and System V mappings send up to 17
+source addresses per request. Each call uses a stack array of addresses.
+The guest payload stays in its original RAM. Each source and target keeps
+its own page lifetime, reference count and reservation.
 
-For N pages, SHARE IPC round trips fall from N to ceil(N/17), plus one read-only
-support query per Alter lifetime. The existing final range protection remains
-one transaction. One-page mappings keep their original scalar path without a
-query or additional peer barrier. Empty/EOF-only ranges still do no work.
+For uniform nonzero rights, Alter probes
+`OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED` and encodes the requested R/W/X
+bits in the low three bits of the aligned target address. Alpha installs each
+leaf with those attributes and records the same permissions for checked
+accesses. N pages need ceil(N/17) requests after discovery. A second range
+protection operation and the corresponding leaf replacements are unnecessary.
+
+Older providers, PROT_NONE and inheritance with potentially split VMAs keep
+the original SHARE and protection sequence. The two batch operations have
+independent read-only discovery. A single page keeps the original scalar path.
+Empty and EOF-only ranges need no backing.
 
 ## Authority, publication and failure
 

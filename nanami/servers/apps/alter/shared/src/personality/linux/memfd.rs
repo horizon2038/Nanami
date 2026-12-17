@@ -382,8 +382,9 @@ fn alias_page(
     Ok(())
 }
 
-/// Fresh anonymous shared mappings have uniform rights. Install their aliases
-/// while VM peers are stopped, then publish those rights in one transaction.
+/// Fresh anonymous shared mappings have uniform rights. Install the final
+/// permissions with each alias while VM peers are stopped. Older providers
+/// and PROT_NONE still require the separate range protection transaction.
 /// Keep the one-page owners: partial unmap/truncate still retire exact objects.
 fn alias_anonymous_range(
     runtime: &Runtime, id: Word, mapping: MemoryMapping, bytes: Word,
@@ -396,7 +397,7 @@ fn alias_anonymous_range(
         // protection/cleanup path without an additional peer barrier.
         return shared_stage!(runtime, SinglePage, alias_page(runtime, id, mapping, 0));
     }
-    let batch = share_pages_supported(runtime)?;
+    let batch = ShareMode::select(runtime, Some(mapping.prot))?;
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
         let mut attempted = 0;
@@ -404,7 +405,7 @@ fn alias_anonymous_range(
             let mut offset = 0;
             let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
             while offset < bytes {
-                let count = if batch { ((bytes - offset) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+                let count = batch.count(bytes - offset);
                 shared_stage!(runtime, BackingPages, backing_pages(
                     runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE, &mut sources[..count],
                 ))?;
@@ -413,12 +414,14 @@ fn alias_anonymous_range(
                 // empty fresh reservation, safe for existing sparse rollback.
                 attempted = offset + count * LINUX_PAGE_SIZE;
                 shared_stage!(runtime, AliasPages,
-                    share_page_batch(mapping.pid, &sources[..count], mapping.base + offset, batch))?;
+                    batch.install(mapping.pid, &sources[..count], mapping.base + offset))?;
                 offset += count * LINUX_PAGE_SIZE;
             }
-            shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
-                mapping.pid, mapping.base, bytes, mapping.prot,
-            ).map_err(map_request_error))?;
+            if !matches!(batch, ShareMode::Protected(_)) {
+                shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
+                    mapping.pid, mapping.base, bytes, mapping.prot,
+                ).map_err(map_request_error))?;
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -443,33 +446,73 @@ fn alias_anonymous_range(
     })
 }
 
-fn share_pages_supported(runtime: &Runtime) -> Result<bool, i32> {
-    // Alpha stays fixed for this native server lifetime. Only the read-only
-    // query chooses scalar fallback, never a failed mapping operation.
-    if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") { return Ok(false); }
-    if let Some(supported) = runtime.mapping_share_pages_supported.get() { return Ok(supported); }
-    let supported = nanami_runtime::request_mapping_share_pages_supported().map_err(map_request_error)?;
-    runtime.mapping_share_pages_supported.set(Some(supported));
-    #[cfg(target_os = "none")]
-    if option_env!("NANAMI_BATCH_SHARED_RAM_DIAG") == Some("1") {
-        nanami_runtime::println!("[linux.shm-batch] supported={}", supported);
-    }
-    Ok(supported)
+#[derive(Clone, Copy)]
+enum ShareMode {
+    Single,
+    Batch,
+    Protected(Word),
 }
 
-fn share_page_batch(pid: Word, sources: &[Word], target: Word, batch: bool) -> Result<(), i32> {
-    if batch {
-        let (completed, failure) = nanami_runtime::request_mapping_share_pages(pid, sources, target)
-            .map_err(map_request_error)?;
+impl ShareMode {
+    // Alpha stays fixed for this server lifetime. Negotiate before installing
+    // any alias. Inherited VMAs may have different permissions on each page.
+    fn select(runtime: &Runtime, uniform: Option<Word>) -> Result<Self, i32> {
+        if option_env!("NANAMI_BATCH_SHARED_RAM") == Some("0") {
+            return Ok(Self::Single);
+        }
+        if let Some(rights @ 1..=7) = uniform {
+            if Self::supported(&runtime.protected_share_supported,
+                nanami_runtime::request_mapping_share_pages_protected_supported)?
+            {
+                return Ok(Self::Protected(rights));
+            }
+        }
+        if Self::supported(&runtime.mapping_share_pages_supported,
+            nanami_runtime::request_mapping_share_pages_supported)?
+        {
+            Ok(Self::Batch)
+        } else {
+            Ok(Self::Single)
+        }
+    }
+
+    fn supported(
+        cache: &core::cell::Cell<Option<bool>>,
+        probe: fn() -> Result<bool, nanami_runtime::RequestError>,
+    ) -> Result<bool, i32> {
+        if let Some(supported) = cache.get() { return Ok(supported); }
+        let supported = probe().map_err(map_request_error)?;
+        cache.set(Some(supported));
+        #[cfg(target_os = "none")]
+        if option_env!("NANAMI_BATCH_SHARED_RAM_DIAG") == Some("1") {
+            nanami_runtime::println!("[linux.shm-batch] supported={}", supported);
+        }
+        Ok(supported)
+    }
+
+    fn count(self, bytes: Word) -> Word {
+        match self {
+            Self::Single => 1,
+            _ => (bytes / LINUX_PAGE_SIZE).min(nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX),
+        }
+    }
+
+    fn install(self, pid: Word, sources: &[Word], target: Word) -> Result<(), i32> {
+        let (completed, failure) = match self {
+            Self::Single => return nanami_runtime::request_mapping_share_at(
+                pid, sources[0], LINUX_PAGE_SIZE, target,
+            ).map(|_| ()).map_err(map_request_error),
+            Self::Batch => nanami_runtime::request_mapping_share_pages(pid, sources, target),
+            Self::Protected(rights) => nanami_runtime::request_mapping_share_pages_protected(
+                pid, sources, target, rights,
+            ),
+        }.map_err(map_request_error)?;
         if failure != 0 {
             return Err(map_request_error(nanami_runtime::RequestError::Status(failure)));
         }
         if completed != sources.len() { return Err(EIO); }
-    } else {
-        nanami_runtime::request_mapping_share_at(pid, sources[0], LINUX_PAGE_SIZE, target)
-            .map_err(map_request_error)?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Fresh anonymous/shared RAM retains distinct native page objects. Batch the
@@ -517,19 +560,19 @@ fn release_anonymous_range(runtime: &Runtime, pid: Word, start: Word, end: Word)
 /// discards it on any error. No child or live VM peer may observe these
 /// temporary aliases. Preserve one-page owners; never replay a failed SHARE.
 fn inherit_shared_ram(runtime: &Runtime, id: Word, mapping: MemoryMapping, valid: Word) -> Result<(), i32> {
-    let batch = share_pages_supported(runtime)?;
+    let batch = ShareMode::select(runtime, None)?;
     let mut sources = [0; nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX];
     let mut first = 0;
     let mut protection: Option<(Word, Word)> = None;
     while first < valid {
-        let count = if batch { ((valid - first) / LINUX_PAGE_SIZE).min(sources.len()) } else { 1 };
+        let count = batch.count(valid - first);
         for (index, source) in sources[..count].iter_mut().enumerate() {
             let offset = first + index * LINUX_PAGE_SIZE;
             nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
                 mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
             *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
         }
-        share_page_batch(mapping.pid, &sources[..count], mapping.base + first, batch)?;
+        batch.install(mapping.pid, &sources[..count], mapping.base + first)?;
         for index in 0..count {
             let target = mapping.base + first + index * LINUX_PAGE_SIZE;
             // Sample exactly the same child page starts as alias_page. Do not

@@ -48,6 +48,14 @@ pub const UNMAPPED_SOURCES: bool = match option_env!("NANAMI_UNMAPPED_IMAGE_SOUR
     None => cfg!(target_arch = "x86_64"),
 };
 
+/// Reuse the negotiated source builder when a readonly mapping spans
+/// multiple I/O windows. Keep the admission and dispatch budgets unchanged.
+pub const STREAMED_SOURCES: bool = IMMUTABLE_STORAGE && UNMAPPED_SOURCES
+    && match option_env!("NANAMI_STREAMED_SOURCES") {
+        Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
+        None => cfg!(target_arch = "x86_64"),
+    };
+
 /// A loader may map all LOAD bytes while leaving nonloaded file metadata out.
 /// Keep the leading readonly LOAD resident: the dynamic loader reads its hash,
 /// symbol/version and relocation tables before remapping executable LOADs.

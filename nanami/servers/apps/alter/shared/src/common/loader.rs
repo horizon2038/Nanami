@@ -553,14 +553,16 @@ fn create_immutable_snapshot(
         // excluded by replacement(), so it cannot be retired here.
         retire_cached_image(runtime, slot)?;
     }
+    // Negotiate before the first read. Once a prefix is owned by Alpha,
+    // an append failure must leave that owner intact for retirement.
+    if source_only && super::image_cache::STREAMED_SOURCES
+        && size > runtime.posix_image_read_buffer_size() && stream::supported()? {
+        return stream::create(runtime, slot, fd, size, capacity);
+    }
     // A complete positioned read fits in one stable service window. Build
     // owned readonly RAM directly from it instead of zeroing the whole image,
     // copying in Alter, then changing every leaf's permissions. A short read
     // keeps its prefix and continues through the ordinary owned-RAM path.
-    if source_only && option_env!("NANAMI_STREAMED_SOURCES") == Some("1")
-        && size > runtime.posix_image_read_buffer_size() && stream::supported()? {
-        return stream::create(runtime, slot, fd, size, capacity);
-    }
     let verified = runtime.pread_versioned_image(fd, size, identity).map_err(|_| LoadError::Io)?;
     let prefix = if let Some(source) = verified {
         Some((size, source))

@@ -675,9 +675,8 @@ fn completed_source_reuse_avoids_a_second_large_read_without_relaxing_synchronou
 }
 
 #[test]
-#[ignore = "requires NANAMI_STREAMED_SOURCES=1 at compile time"]
 fn streamed_source_loader_preserves_short_read_bytes_padding_identity_and_source_ownership() {
-    assert_eq!(option_env!("NANAMI_STREAMED_SOURCES"), Some("1"));
+    if !image_cache::STREAMED_SOURCES { return; }
     for short in [None, Some(17), Some(4093), Some(8193)] {
         let size = 128 * 1024 + 19;
         let mut window = vec![0; 64 * 1024];
@@ -701,9 +700,8 @@ fn streamed_source_loader_preserves_short_read_bytes_padding_identity_and_source
 }
 
 #[test]
-#[ignore = "requires NANAMI_STREAMED_SOURCES=1 at compile time"]
 fn streamed_source_loader_does_not_publish_changed_file_identity_after_sealing() {
-    assert_eq!(option_env!("NANAMI_STREAMED_SOURCES"), Some("1"));
+    if !image_cache::STREAMED_SOURCES { return; }
     let size = 128 * 1024 + 19;
     let mut window = vec![0; 64 * 1024];
     let mut runtime = fixture(&mut window);
@@ -717,8 +715,8 @@ fn streamed_source_loader_does_not_publish_changed_file_identity_after_sealing()
 }
 
 #[test]
-#[ignore = "requires immutable unmapped sources with streaming enabled"]
 fn streamed_source_loader_retains_failed_append_without_replay_and_retires_before_replacement() {
+    if !image_cache::STREAMED_SOURCES { return; }
     // This is a retirement test, not a tiny-cold-admission test. Keep the
     // failed source admissible when all small-owner slots are occupied.
     let size = 256 * 1024 + 19;
@@ -1624,7 +1622,7 @@ fn a_preselected_mapping_fill_failure_retains_ownership_without_closing_the_call
     image_cache::take_query_counts();
     assert!(loader::readonly_file_mapping_source(&mut runtime, 7, identity, bytes, 0, bytes).is_err());
     assert_eq!(image_cache::take_query_counts(), (1, 1));
-    let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1");
+    let streamed = image_cache::STREAMED_SOURCES;
     let address = if image_cache::IMMUTABLE_STORAGE && (capacity >= bytes || streamed) {
         assert!(runtime.image_cache.entry(0).is_none());
         None // The failed first read precedes owned-RAM construction.
@@ -1777,7 +1775,7 @@ fn readonly_tail_fill_errors_and_changed_versions_never_publish() {
         });
         assert!(loader::readonly_file_mapping_source(&mut runtime, 7, identity, 8193, 0, 8192).is_err());
         assert!(runtime.image_cache.get(identity, 8193).is_none());
-        let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1");
+        let streamed = image_cache::STREAMED_SOURCES;
         if !change && streamed {
             assert!(runtime.image_cache.entry(0).is_none());
         } else {
@@ -1837,7 +1835,7 @@ fn large_dso_window_uses_sealed_construction_instead_of_mutable_fill_and_protect
             assert!(unsafe{core::slice::from_raw_parts((source+size) as *const u8,capacity-size)}.iter().all(|&b|b==0));
             assert_eq!(loader::readonly_file_mapping_source(&mut r,7,1<<32|7,size,4096,4096).ok().unwrap(),Some(source+4096));
             BACKEND.with(|b|{let b=b.borrow();assert_eq!(b.reads,size.div_ceil(window_bytes));
-                let streamed = image_cache::UNMAPPED_SOURCES && option_env!("NANAMI_STREAMED_SOURCES") == Some("1") && window_bytes < size;
+                let streamed = image_cache::STREAMED_SOURCES && window_bytes < size;
                 assert_eq!(b.readonly_creates,usize::from(window_bytes>=size));
                 assert_eq!(b.protection_attempts.len(),usize::from(window_bytes<size && !streamed));
                 assert_eq!(b.reclaimable_creates,usize::from(!streamed));

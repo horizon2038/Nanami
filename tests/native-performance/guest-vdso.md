@@ -49,8 +49,11 @@ splits at the known source-page boundary before issuing effects.
 
 The machine code uses caller-saved integer registers only. The native reader
 validates the fixed period and counter width before installation. The x86_64
-image uses that period for each conversion. The common path takes three MMIO
-loads, two aligned 64-bit counter samples and one check of the enable bit.
+image uses that period for each conversion. It reads the aligned 64-bit main
+counter twice. When the samples agree on the upper half and the lower half
+has advanced, the counter was running during the call. Only an identical
+pair needs a third MMIO load to check the enable bit. This relies on the
+continuous source contract that the device owner never rewrites the count.
 The device can split a counter load into two 32-bit reads in either order.
 
 The two high words must match and the second low word must be at least

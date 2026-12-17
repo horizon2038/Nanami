@@ -42,7 +42,6 @@
     mov r9, qword ptr [rip + 26f]
     // Counter::prepare checked the immutable width and period. Only a
     // continuous HPET with that same period can supply this readonly view.
-    // Read the live counter and enable bit on every call.
     mov r10d, 8
 21:
     // Even an aligned HPET read can split in either order. Accept the
@@ -55,17 +54,20 @@
     cmp ecx, eax
     jb 23f
     xor rcx, rax
-    shr rcx, 32
     jz 22f
+    shr rcx, 32
+    jz 43f
 23:
     dec r10d
     jnz 21b
     jmp 24f
 22:
-    // Installation requires a continuously running wide counter. Check
-    // that it is still enabled before publishing the sample.
+    // A strictly advancing pair witnessed a live counter during this
+    // call. Only equal samples need to distinguish a slow tick from a
+    // stopped device. The continuous source forbids writes to the count.
     test dword ptr [r8 + 0x10], 1
     jz 24f
+43:
     mul r9
     mov ecx, 1000000
     cmp rdx, rcx

@@ -90,7 +90,7 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
         assert!(image::build(&mut page,registers.as_ptr() as u64,period,None));
         // The source has already been validated. Poison the static
         // capability register to catch a redundant MMIO read on this path.
-        // Dynamic counter and enable reads must still affect each result.
+        // Equal samples still require a live enable bit.
         registers[0] = 0;
         let flags=if cfg!(target_os="macos") {0x1002} else {0x22};
         let memory=unsafe {mmap(core::ptr::null_mut(),4096,3,flags,-1,0)};
@@ -135,13 +135,18 @@ fn check_split_counter(registers: &mut [u64; 512], call: unsafe extern "C" fn(i3
         ts
     };
     let wrap = 1u64 << 32;
-    for (first, second, coherent) in [
-        (wrap - 3, wrap - 1, true),
-        (wrap + 1, wrap + 2, true),
-        (wrap - 1, wrap, false),
-        (1, wrap + 2, false),             // new low, old high
-        (2 * wrap - 1, wrap + 1, false),  // old low, new high
+    for (first, second, enabled, coherent) in [
+        (wrap - 3, wrap - 1, 1, true),
+        (wrap + 1, wrap + 2, 1, true),
+        (wrap + 1, wrap + 2, 0, true), // stopped after observing progress
+        (wrap + 1, wrap + 1, 1, true), // two reads within a single tick
+        (wrap + 1, wrap + 1, 0, false),
+        (wrap - 1, wrap, 1, false),
+        (1, wrap + 1, 1, false),       // equal low halves, different highs
+        (1, wrap + 2, 1, false),       // new low, old high
+        (2 * wrap - 1, wrap + 1, 1, false), // old low, new high
     ] {
+        registers[2] = enabled;
         registers[0xf0 / 8] = first;
         registers[0xf8 / 8] = second;
         let before = host_time();

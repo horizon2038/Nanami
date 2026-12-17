@@ -131,13 +131,25 @@ fn check_split_counter(registers: &mut [u64; 512], call: unsafe extern "C" fn(i3
         ts
     };
     let wrap = 1u64 << 32;
-    for (first, second, coherent) in [
-        (wrap - 3, wrap - 1, true),
-        (wrap + 1, wrap + 2, true),
-        (wrap - 1, wrap, false),
-        (1, wrap + 2, false),             // new low, old high
-        (2 * wrap - 1, wrap + 1, false),  // old low, new high
+    let wide = (10_000_000 << 32) | 0x2000;
+    for (first, second, capabilities, enabled, coherent) in [
+        (wrap - 3, wrap - 1, wide, 1, true),
+        (wrap + 1, wrap + 2, wide, 1, true),
+        // An advancing pair alone suffices. Poison both other registers
+        // to catch a dependency on their values when the counter moved.
+        (wrap + 1, wrap + 2, 0, 0, true),
+        (wrap + 1, wrap + 1, wide, 1, true),
+        (wrap + 1, wrap + 1, wide, 0, false),
+        (wrap + 1, wrap + 1, wide ^ 0x2000, 1, false),
+        (wrap + 1, wrap + 1, wide + wrap, 1, false),
+        (wrap - 1, wrap, wide, 1, false),
+        (1, wrap + 1, wide, 1, false), // only the low halves agree
+        (1, wrap + 2, wide, 1, false), // new low, old high
+        (2 * wrap - 1, wrap + 1, wide, 1, false), // old low, new high
+        (wrap + 2, wrap + 1, wide, 1, false), // low went backwards
     ] {
+        registers[0] = capabilities;
+        registers[2] = enabled;
         registers[0xf0 / 8] = first;
         registers[0xf8 / 8] = second;
         let before = host_time();

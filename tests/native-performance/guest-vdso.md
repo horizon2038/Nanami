@@ -48,10 +48,12 @@ Normal VMA tracking includes the image and source. Shared-object retirement
 splits at the known source-page boundary before issuing effects.
 
 The machine code uses caller-saved integer registers only. On x86_64 it
-reads the period and wide-counter bit together, takes two aligned 64-bit
-counter samples and checks the enable bit before returning the time.
-This takes four MMIO loads on the common path. The device can split a
-counter load into two 32-bit reads in either order.
+takes two aligned 64-bit counter samples. A coherent advancing pair
+establishes that the continuous counter ran during the call. This path
+uses the width and period validated at installation and needs just the
+two MMIO loads. Equal samples also require a live check of the width,
+period and enable bit. The device can split a counter load into two
+32-bit reads in either order.
 
 The two high words must match and the second low word must be at least
 the first. If the first low was read after the first high, both highs

@@ -22,6 +22,7 @@ mod state {
     pub enum OsPersonality { Linux, FreeBsd }
     pub struct Runtime {
         pub timer_port: usize, pub clock_reader: super::Clock,
+        pub realtime_anchor: Option<(usize, usize)>, pub monotonic_tick_hz: usize,
         pub vdso_supported: Option<bool>, pub mappings: Vec<(usize,usize,usize,usize)>,
     }
     impl Runtime {
@@ -60,6 +61,7 @@ mod production;
 fn runtime() -> state::Runtime {
     FAKE.with_borrow_mut(|f| *f=Fake::default());
     state::Runtime { timer_port:0,clock_reader:Clock {source:Some(Source {page:0x500000,offset:0x100,period_fs:10_000_000})},
+        realtime_anchor:Some((1_700_000_000,500)),monotonic_tick_hz:1_000_000_000,
         vdso_supported:None,mappings:vec![] }
 }
 
@@ -128,4 +130,27 @@ fn linux_on_an_unimplemented_architecture_keeps_the_syscall_path_without_any_eff
     assert_eq!(production::install(&mut r,77,state::OsPersonality::Linux),Ok(0));
     FAKE.with_borrow(|f|assert!(f.calls.is_empty()));
     assert_eq!(r.vdso_supported,None);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn only_the_established_nanosecond_epoch_is_published() {
+    if option_env!("NANAMI_GUEST_VDSO") == Some("0") { return; }
+    for (hz, anchor, expected) in [
+        (1_000_000_000, Some((123, 456)), (123, 456)),
+        (1_000_000_000, None, (u64::MAX, 0)),
+        (1_000, Some((123, 456)), (u64::MAX, 0)),
+    ] {
+        let mut r = runtime();
+        r.monotonic_tick_hz = hz;
+        r.realtime_anchor = anchor;
+        assert_eq!(production::install(&mut r, 77, state::OsPersonality::Linux), Ok(production::BASE));
+        FAKE.with_borrow(|f| {
+            let code = &f.pages[0];
+            let word = |at: usize| u64::from_le_bytes(code[at..at+8].try_into().unwrap());
+            let text = word(40) as usize + 64;
+            let end = (word(text + 24) + word(text + 32)) as usize;
+            assert_eq!((word(end - 32), word(end - 24)), expected);
+        });
+    }
 }

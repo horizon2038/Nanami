@@ -16,24 +16,41 @@ extern void _exit(int);
 extern int execl(const char *, const char *, ...);
 extern int *__errno_location(void);
 extern int fflush(void *);
-struct symbol { unsigned name; unsigned char info, other; unsigned short section; word value, size; };
+/* The HPET pointer and period are the final two words of .text. Several
+ * public entry points share that section, each with its own symbol size. */
 static word *clock_info(unsigned char *elf, void *function) {
-    word phoff = *(word *)(elf + 32);
-    unsigned short phnum = *(unsigned short *)(elf + 56);
-    word *dynamic = 0;
-    for (unsigned i = 0; i < phnum; ++i) {
-        unsigned char *header = elf + phoff + i * 56;
-        if (*(unsigned *)header == 2) { dynamic = (void *)(elf + *(word *)(header + 16)); }
+    word sections = *(word *)(elf + 40);
+    unsigned count = *(unsigned short *)(elf + 60);
+    if (sections > 4096 || count > (4096 - sections) / 64) { return 0; }
+    for (unsigned i = 1; i < count; ++i) {
+        word *entry = (void *)(elf + sections + i * 64);
+        if (!(entry[1] & 4)) { continue; }
+        word offset = entry[3], size = entry[4];
+        if (offset > 4096 || size < 32 || size > 4096 - offset
+            || (word)function - (word)elf - offset >= size - 16) { return 0; }
+        return (void *)(elf + offset + size - 16);
     }
-    if (!dynamic) { return 0; }
-    for (; dynamic[0]; dynamic += 2) {
-        if (dynamic[0] == 6) {
-            struct symbol *symbols = (void *)(elf + dynamic[1]);
-            if (elf + symbols[1].value != (unsigned char *)function
-                || symbols[1].value + symbols[1].size + 16 > 4096) { return 0; }
-            return (void *)(elf + symbols[1].value + symbols[1].size);
-        }
+    return 0;
+}
+
+static int check_wall_time(void *handle, int (*clock)(int, struct timespec *)) {
+    struct timeval { long sec, usec; };
+    long (*seconds)(long *) = dlvsym(handle, "__vdso_time", "LINUX_2.6");
+    int (*tv)(struct timeval *, void *) = dlvsym(handle, "__vdso_gettimeofday", "LINUX_2.6");
+    if (!seconds || !tv) { return 39; }
+    for (int i = 0; i < 8; ++i) {
+        struct timespec before, now, after;
+        struct timeval value;
+        long stored = -1;
+        if (syscall(228, 0, &before) || clock(0, &now) || tv(&value, 0)) { return 40; }
+        long a = seconds(&stored), b = seconds(0);
+        if (syscall(228, 0, &after)) { return 41; }
+        word us = (word)value.sec * 1000000 + value.usec;
+        if (value.usec < 0 || value.usec >= 1000000 || nanos(before) > nanos(now)
+            || nanos(now) / 1000 > us || us > nanos(after) / 1000
+            || stored != a || value.sec > a || a > b || b > after.sec) { return 42; }
     }
+    printf("VDSO-WALL-PASS clock_gettime/gettimeofday/time\n");
     return 0;
 }
 static word scope_packet[1034];
@@ -123,6 +140,12 @@ int test_main(int argc, char **argv) {
     word *info = clock_info(elf, (void *)direct);
     if (!info || !info[0] || !info[1]) { return 17; }
     if (argc > 1 && argv[1][0] == 's') { return scope_clocks(); }
+    int wall_status = check_wall_time(handle, direct);
+    if (wall_status) { return wall_status; }
+    if (argc > 1 && argv[1][0] == 'w') {
+        printf("VDSO-WALL-ANCHOR=%s\n", info[-2] == (word)-1 ? "unavailable" : "present");
+        return 0;
+    }
     int fallback = fallback_cases(elf, (void *)direct, info);
     if (fallback) { return fallback; }
     for (int i = 0; i < 64; ++i) {
@@ -131,9 +154,9 @@ int test_main(int argc, char **argv) {
         if (nanos(a) > nanos(b) || nanos(b) > nanos(c)) { return 7; }
         if (direct(1, &b) || b.nsec < 0 || b.nsec >= 1000000000) { return 8; }
     }
-    /* The actual syscall fallback must work, not just return ENOSYS to libc. */
     struct timespec wall;
     if (direct(0, &wall) || wall.sec < 1000000000) { return 9; }
+    /* An unsupported ID must still execute the original syscall. */
     long expected = syscall(228, 12345, &wall);
     int expected_errno = *__errno_location();
     if (expected != -1 || direct(12345, &wall) != -expected_errno) { return 10; }

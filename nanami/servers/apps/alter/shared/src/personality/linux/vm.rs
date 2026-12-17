@@ -420,9 +420,11 @@ pub(super) fn sys_msync(
     pid: Word,
     addr: Word,
     len: Word,
+    flags: u32,
 ) -> Result<Word, i32> {
-    if addr == 0 || len == 0 {
-        return Err(EINVAL);
+    let request = super::memory_sync::Request::new(addr, len, flags)?;
+    if len == 0 {
+        return Ok(0);
     }
     let mut index = 0usize;
     while index < runtime.graphics.len() {
@@ -445,7 +447,7 @@ pub(super) fn sys_msync(
         }
         index += 1;
     }
-    super::memfd::sync_files(runtime, pid, addr, len)?;
+    request.apply(runtime, pid)?;
     Ok(0)
 }
 

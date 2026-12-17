@@ -1,36 +1,40 @@
 //! Small relocation-free ELF64 DSO. All offsets are checked by parser tests.
 pub const PAGE: usize = 4096;
-pub const CODE: usize = 512;
+pub const CODE: usize = 576;
 const DYNAMIC: usize = 176;
 const SYMBOLS: usize = 336;
-const HASH: usize = 384;
-const VERSIONS: usize = 404;
-const DEFINITION: usize = 408;
-const STRINGS: usize = 436;
-const NAMES: &[u8] = b"\0__vdso_clock_gettime\0LINUX_2.6\0linux-vdso.so.1\0";
+const HASH: usize = SYMBOLS + 4 * 24;
+const VERSIONS: usize = HASH + 7 * 4;
+const DEFINITION: usize = VERSIONS + 4 * 2;
+const STRINGS: usize = DEFINITION + 28;
+const NAMES: &[u8] = b"\0__vdso_clock_gettime\0LINUX_2.6\0linux-vdso.so.1\0__vdso_time\0__vdso_gettimeofday\0";
 
 #[cfg(target_arch = "x86_64")]
-fn instructions() -> &'static [u8] {
+fn instructions() -> (&'static [u8], usize, usize) {
+    let time: usize;
+    let timeval: usize;
     let start: usize;
     let end: usize;
     // Skip the literal body when obtaining its bytes. Internal RIP references
     // are relative to that body and remain valid after copying into the DSO.
     unsafe {
-        core::arch::asm!("jmp 29f", "28:", include_str!("clock-x86_64.S"), "27:",
+        core::arch::asm!("jmp 29f", ".balign 8", "28:", include_str!("clock-x86_64.S"), "27:",
             "29:", "lea {start}, [rip + 28b]", "lea {end}, [rip + 27b]",
+            "lea {time}, [rip + 30b]", "lea {timeval}, [rip + 31b]",
             start = out(reg) start, end = out(reg) end,
+            time = out(reg) time, timeval = out(reg) timeval,
             options(nostack, preserves_flags));
-        core::slice::from_raw_parts(start as *const u8, end - start)
+        (core::slice::from_raw_parts(start as *const u8, end - start), time - start, timeval - start)
     }
 }
 
-pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64) -> bool {
+pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(usize, usize)>) -> bool {
     #[cfg(not(target_arch = "x86_64"))]
-    { let _ = (page, counter, period); false }
+    { let _ = (page, counter, period, anchor); false }
     #[cfg(target_arch = "x86_64")]
     {
-        let code = instructions();
-        if code.len() < 16 || CODE + code.len() > PAGE || STRINGS + NAMES.len() > CODE
+        let (code, time, timeval) = instructions();
+        if code.len() < 32 || CODE + code.len() > 2048 || STRINGS + NAMES.len() > CODE
             || period == 0 || period > 100_000_000 {
             return false;
         }
@@ -56,18 +60,31 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64) -> bool {
             (0x6ffffffc, DEFINITION), (0x6ffffffd, 1), (0, 0)].into_iter().enumerate() {
             u64_at(page, DYNAMIC + i * 16, tag); u64_at(page, DYNAMIC + i * 16 + 8, value as u64);
         }
-        u32_at(page, SYMBOLS + 24, 1); page[SYMBOLS + 28] = 0x12;
-        u16_at(page, SYMBOLS + 30, 1); u64_at(page, SYMBOLS + 32, CODE as u64);
-        u64_at(page, SYMBOLS + 40, (code.len() - 16) as u64);
-        // SysV hash: one bucket, null symbol and one exported function.
-        for (i, value) in [1, 2, 1, 0, 0].into_iter().enumerate() { u32_at(page, HASH + i * 4, value); }
-        u16_at(page, VERSIONS + 2, 2);
+        // Each public entry shares the counter reader and the fallback tail.
+        for (index, (name, start, stop)) in [
+            (1, 0, time), (48, time, timeval), (60, timeval, code.len() - 32),
+        ].into_iter().enumerate() {
+            let at = SYMBOLS + 24 * (index + 1);
+            u32_at(page, at, name);
+            page[at + 4] = 0x12;
+            u16_at(page, at + 6, 1);
+            u64_at(page, at + 8, (CODE + start) as u64);
+            u64_at(page, at + 16, (stop - start) as u64);
+            u16_at(page, VERSIONS + 2 * (index + 1), 2);
+        }
+        // One SysV bucket chaining indices 1 -> 2 -> 3 -> STN_UNDEF.
+        for (i, value) in [1, 4, 1, 0, 2, 3, 0].into_iter().enumerate() {
+            u32_at(page, HASH + i * 4, value);
+        }
         u16_at(page, DEFINITION, 1); u16_at(page, DEFINITION + 4, 2);
         u16_at(page, DEFINITION + 6, 1);
         u32_at(page, DEFINITION + 8, elf_hash(b"LINUX_2.6"));
         u32_at(page, DEFINITION + 12, 20); u32_at(page, DEFINITION + 20, version);
         page[STRINGS..STRINGS + NAMES.len()].copy_from_slice(NAMES);
         page[CODE..CODE + code.len()].copy_from_slice(code);
+        let (epoch, origin) = anchor.unwrap_or((usize::MAX, 0));
+        u64_at(page, CODE + code.len() - 32, epoch as u64);
+        u64_at(page, CODE + code.len() - 24, origin as u64);
         u64_at(page, CODE + code.len() - 16, counter);
         u64_at(page, CODE + code.len() - 8, period);
         let section_names = b"\0.text\0.dynsym\0.dynstr\0.hash\0.dynamic\0.gnu.version\0.gnu.version_d\0.shstrtab\0";
@@ -76,11 +93,11 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64) -> bool {
         let mut name = 1;
         for (i, (kind, flags, offset, bytes, link, info, alignment, entry)) in [
             (1, 6, CODE, code.len(), 0, 0, 1, 0),
-            (11, 2, SYMBOLS, 48, 3, 1, 8, 24),
+            (11, 2, SYMBOLS, 96, 3, 1, 8, 24),
             (3, 2, STRINGS, NAMES.len(), 0, 0, 1, 0),
-            (5, 2, HASH, 20, 2, 0, 4, 4),
+            (5, 2, HASH, 28, 2, 0, 4, 4),
             (6, 2, DYNAMIC, 160, 3, 0, 8, 16),
-            (0x6fffffff, 2, VERSIONS, 4, 2, 0, 2, 2),
+            (0x6fffffff, 2, VERSIONS, 8, 2, 0, 2, 2),
             (0x6ffffffd, 2, DEFINITION, 28, 3, 1, 4, 0),
             (3, 0, name_base, section_names.len(), 0, 0, 1, 0),
         ].into_iter().enumerate() {

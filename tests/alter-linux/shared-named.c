@@ -47,8 +47,16 @@ static int exercise(word size) {
     CHECK(CALL(CLOSE, fd, 0, 0) == 0);
     rw[0] = 0x42;
     if (size & 4095) rw[size] = 0xc5;
+    CHECK(CALL(MSYNC, base + 1, size, 1) == -22);
+    CHECK(CALL(MSYNC, base, size, 5) == -22);
+    CHECK(CALL(MSYNC, base, size, 8) == -22);
+    CHECK(CALL(MSYNC, base, 0, 4) == 0);
+    CHECK(CALL(MSYNC, base, size, 0) == 0);
+    CHECK(CALL(MSYNC, base, size, 1) == 0);
+    CHECK(CALL(MSYNC, base, size, 3) == 0);
     CHECK(CALL(MSYNC, base, size, 4) == 0);
     CHECK(CALL(MUNMAP, base, size, 0) == 0);
+    CHECK(CALL(MSYNC, base, 4096, 1) == -12);
     rd = CALL(OPEN, path, 0, 0);
     CHECK(rd >= 0);
     CHECK(linux_call(PREAD, rd, (word)&value, 1, 0, 0, 0) == 1 && value == 0x42);

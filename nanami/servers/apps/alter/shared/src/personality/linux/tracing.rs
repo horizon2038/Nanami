@@ -263,7 +263,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_DUP | SYS_CLOCK_GETTIME | SYS_SET_TID_ADDRESS | SYS_GETRANDOM | SYS_GETRLIMIT | SYS_SETRLIMIT
         | SYS_CHDIR | SYS_MKDIR | SYS_RMDIR | SYS_LINK | SYS_UNLINK | SYS_UTIMES | SYS_DUP2
         | SYS_RENAME | SYS_RT_SIGSUSPEND | SYS_SIGALTSTACK | SYS_PIPE2 | SYS_KILL | SYS_SETPGID
-        | SYS_MSYNC | SYS_NANOSLEEP | SYS_FTRUNCATE | SYS_CLOCK_GETRES | SYS_EVENTFD2 => 2,
+        | SYS_NANOSLEEP | SYS_FTRUNCATE | SYS_CLOCK_GETRES | SYS_EVENTFD2 => 2,
         SYS_READ
         | SYS_WRITE
         | SYS_READV
@@ -292,6 +292,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_GETRESUID
         | SYS_GETRESGID
         | SYS_MADVISE
+        | SYS_MSYNC
         | SYS_CHOWN
         | SYS_FCHOWN
         | SYS_LCHOWN

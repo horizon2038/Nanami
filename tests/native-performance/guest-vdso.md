@@ -1,4 +1,4 @@
-# Direct guest monotonic clocks
+# Direct guest clock reads
 
 Alter/Linux can now supply a real, versioned x86_64 vDSO, instead of trapping
 every glibc monotonic-clock call into the supervisor. The hot path has no PID,
@@ -38,8 +38,10 @@ Both initial-launch and exec stacks publish `AT_SYSINFO_EHDR` only after a
 successful installation. FreeBSD and AArch64 retain their previous paths.
 The image is one initialized RX RAM page, containing ELF64 ET_DYN headers,
 PT_LOAD/PT_DYNAMIC, section headers, dynamic strings/symbols, SysV hash,
-version definition/symbol version and `linux-vdso.so.1` soname. The exported
-`__vdso_clock_gettime` has version `LINUX_2.6`; there are no relocations or TLS.
+version definition/symbol version and `linux-vdso.so.1` soname. The three
+entry points `__vdso_clock_gettime`, `__vdso_time` and `__vdso_gettimeofday`
+share the `LINUX_2.6` version and a single counter reader. The image needs
+neither relocations nor TLS.
 The source page is separately mapped with the typed **readonly UC device**
 API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
@@ -57,14 +59,20 @@ bracket it. If it was read before a rollover into the observed high,
 the counter must have reached that low again by the second low read.
 In both cases the first assembled value occurred during the call. The
 code makes up to eight attempts and computes nanoseconds with a full-width
-integer multiply/divide. It supports the existing syscall's
-monotonic-family IDs 1/4/6/7/9. Unsupported clocks, disabled/mismatched sources,
-incoherence and quotient overflow execute the real syscall228 with the original
-arguments. There is no raw TSC conversion, cached NOW value, periodic clock
-update, fixed1ms wait or Kernel CPU accounting.
+integer multiply/divide. The monotonic family uses clock IDs 1/4/6/7/9.
 
-The fallback must be inside the vDSO: glibc propagates a found vDSO function's
-error rather than necessarily retrying ENOSYS. Versioned, prelinked dynamic
+For wall time the supervisor publishes the same fixed RTC epoch and
+nanosecond origin it uses in `realtime.rs`. The pair is available at exec
+only after the first successful RTC read. Clock IDs 0/5/8, `time` and
+`gettimeofday` subtract the origin before splitting elapsed seconds and
+adding the epoch. The timeval result truncates nanoseconds to microseconds.
+A missing epoch, a sample earlier than the origin, a timezone request,
+a disabled or inconsistent source, overflow and unsupported clock IDs take
+the original syscall with both arguments preserved. This also covers
+processes launched before the supervisor first obtained a wall time.
+
+The fallback runs inside the vDSO because libc may propagate the error.
+Versioned, prelinked dynamic
 metadata also matters to its loader. See the primary
 [glibc clock implementation](https://raw.githubusercontent.com/bminor/glibc/glibc-2.41/sysdeps/unix/sysv/linux/clock_gettime.c)
 and [vDSO setup](https://raw.githubusercontent.com/bminor/glibc/glibc-2.41/elf/setup-vdso.h).
@@ -98,10 +106,12 @@ pass on both architectures and the shared FreeBSD build passes on x86_64.
 `tests/alter-linux/vdso-clock.c` is an optional dynamically linked glibc probe,
 not a replacement libc or a standard package. It verifies `getauxval(33)`,
 `dlopen`/`dlvsym` with the exact version, fresh syscall bracketing, real-time
-and invalid-ID fallback, fork, parent alias removal/cap retirement, child
+clock comparisons and invalid-ID fallback, fork, parent alias removal/cap retirement, child
 survival and new exec. A copied private code image and mock register RAM test
 disabled/narrow/period-mismatch/overflow/null-source fallback without ever
-changing real HPET registers. All these cases pass under four-CPU/4-GiB x86_64
+changing real HPET registers. The `wall` argument runs just the three wall
+time checks. The following historical measurements cover the original
+monotonic implementation on four-CPU/4-GiB x86_64
 QEMU TCG. The first normal run's 4,096 glibc calls take roughly7.5ms versus
 95–224ms for explicit syscalls, with parent/exec-child phases retained
 separately in the raw log; this is not a whole-browser or hardware ratio.

@@ -302,13 +302,7 @@ pub(super) fn sys_writev(
                 iovecs,
                 capacity,
                 |source, offset, len| {
-                    nanami_runtime::request_process_memory_read_checked(
-                        pid,
-                        source,
-                        runtime.terminal_shm + offset,
-                        len,
-                    )
-                    .map_err(|_| EFAULT)
+                    super::copyin_into(runtime, pid, source, runtime.terminal_shm + offset, len)
                 },
                 |len| {
                     let written = nanami_client::terminal::terminal_write_output(

@@ -164,6 +164,19 @@ pub(super) fn copyin_posix_write(
     checked_read(runtime, pid, source, destination, bytes)
 }
 
+/// Read into an already initialized local record. This has the same access,
+/// lease and first-touch rules as a read into spare capacity. Both the local
+/// reader and checked transfer only ever store initialized bytes, including
+/// on a partial failure. The original slice thus stays initialized on error.
+pub(super) fn copyin_bytes(
+    runtime: &Runtime, pid: Word, source: Word, destination: &mut [u8],
+) -> Result<(), i32> {
+    let output = unsafe {
+        core::slice::from_raw_parts_mut(destination.as_mut_ptr().cast(), destination.len())
+    };
+    copyin_owned(runtime, pid, source, output)
+}
+
 /// Initialize an owned buffer directly. Small inputs may use read leases;
 /// larger inputs keep the original single checked transfer, without staging
 /// through scratch or splitting into page-sized requests.

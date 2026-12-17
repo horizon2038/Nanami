@@ -75,6 +75,8 @@ struct Runtime {
     posix_direct_shm_size: Word,
     network_shm: Word,
     network_shm_size: Word,
+    terminal_shm: Word,
+    terminal_shm_size: Word,
     read_window: page_window::ReadWindow,
     write_window: page_window::WriteWindow,
     process: Process,
@@ -348,25 +350,46 @@ fn network_scratch_admission_is_bounded_and_failed_leases_preserve_payload() {
 #[test]
 #[cfg(target_os = "linux")]
 fn network_copies_reuse_authorized_guest_pages_and_sample_current_payloads() {
+    check_io_window(false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_copies_reuse_authorized_guest_pages_and_sample_current_payloads() {
+    check_io_window(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_io_window(terminal: bool) {
     if !READ_VIEWS || !WRITE_VIEWS {
         return;
     }
-    let mut network = vec![0xa5u8; 4119];
+    let mut window = vec![0xa5u8; 4119];
     let mut runtime = runtime(&[0u8; 32], OsPersonality::Linux);
-    runtime.network_shm = network.as_mut_ptr() as Word;
-    runtime.network_shm_size = network.len();
+    let base = window.as_mut_ptr() as Word;
+    if terminal {
+        runtime.terminal_shm = base;
+        runtime.terminal_shm_size = window.len();
+    } else {
+        runtime.network_shm = base;
+        runtime.network_shm_size = window.len();
+    }
+    for ptr in [base - 1, base + window.len() - 7, Word::MAX - 3] {
+        assert!(!production::copy_into_scratch(&runtime, 7, 4096, ptr, 8));
+        assert!(!production::copy_from_scratch(&runtime, 7, 4096, ptr, 8));
+    }
     INSTALL_READ_VIEWS.with(|mode| mode.set(true));
     INSTALL_VIEWS.with(|mode| mode.set(true));
-    assert!(production::copy_into_scratch(&runtime, 7, 0x5013, runtime.network_shm + 7, 4096));
+    assert!(production::copy_into_scratch(&runtime, 7, 0x5013, base + 7, 4096));
     for offset in 0..4096 {
-        assert_eq!(network[7 + offset], read_sample(0x5013 + offset, 0));
+        assert_eq!(window[7 + offset], read_sample(0x5013 + offset, 0));
     }
-    assert!(network[..7].iter().chain(&network[4103..]).all(|byte| *byte == 0xa5));
+    assert!(window[..7].iter().chain(&window[4103..]).all(|byte| *byte == 0xa5));
     for epoch in 0..64 {
         let bytes = [4096, 5, 163, 1024, 4095][epoch % 5];
-        network[7..7 + bytes].fill(epoch as u8);
+        window[7..7 + bytes].fill(epoch as u8);
         assert!(production::copy_from_scratch(&runtime, 7, 0x9013,
-            runtime.network_shm + 7, bytes));
+            base + 7, bytes));
         VIEWS.with(|views| {
             for &(page, local) in views.borrow().iter().filter(|(page, _)| *page >= 0x9000) {
                 let begin = page.max(0x9013);
@@ -382,7 +405,7 @@ fn network_copies_reuse_authorized_guest_pages_and_sample_current_payloads() {
         REQUESTS.with(|count| assert_eq!(count.get(), 4));
     }
     production::invalidate(&runtime, 7);
-    assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x9013, runtime.network_shm + 7, 5));
+    assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x9013, base + 7, 5));
     VIEWS.with(|views| assert!(views.borrow().is_empty()));
     INSTALL_READ_VIEWS.with(|mode| mode.set(false));
     INSTALL_VIEWS.with(|mode| mode.set(false));

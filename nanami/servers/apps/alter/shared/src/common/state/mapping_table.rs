@@ -39,7 +39,48 @@ impl AccessProof {
     const EMPTY: Self = Self { generation: 0, base: 0, end: 0 };
 }
 
+// A placement hint, never a proof of backing, coverage or write permission.
+// Learn from one successfully faulted mapping. Re-sample after at most three
+// adjacent allocations so a phase change cannot turn off demand allocation.
+#[derive(Clone, Copy, Default)]
+pub struct AnonymousWrites {
+    base: Word,
+    bytes: Word,
+    touched: u16,
+    eager: u8,
+}
+
+impl AnonymousWrites {
+    const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+
+    pub fn populate(self) -> bool { self.eager != 0 }
+
+    fn next(self, base: Word, bytes: Word, prot: Word) -> Self {
+        // Only ordinary RW zero-COW candidates below the huge page size.
+        if prot != 3 || !(128 * 4096..2 * 1024 * 1024).contains(&bytes) {
+            return Self::default();
+        }
+        let mut next = Self { base, bytes, ..Self::default() };
+        if self.bytes == bytes && self.base.checked_add(bytes) == Some(base) {
+            let clusters = (base - 1) / Self::CLUSTER - self.base / Self::CLUSTER + 1;
+            // An unaligned prefix may already be writable. Require at least
+            // three distinct clusters and allow at most one without a fault.
+            let hits = self.touched.count_ones() as usize;
+            next.eager = if hits >= 3 && hits + 1 >= clusters { 3 } else { self.eager.saturating_sub(1) };
+        }
+        next
+    }
+
+    fn record(&mut self, page: Word) {
+        if !self.populate() && page.wrapping_sub(self.base) < self.bytes {
+            let bit = page / Self::CLUSTER - self.base / Self::CLUSTER;
+            if bit < u16::BITS as usize { self.touched |= 1 << bit; }
+        }
+    }
+}
+
 struct Storage {
+    anonymous_writes: Cell<AnonymousWrites>,
     addresses: AddressIndex,
     generation: Cell<Word>,
     layout_generation: Word,
@@ -66,6 +107,7 @@ struct Storage {
 
 impl Storage {
     fn changed_layout(&mut self) {
+        self.anonymous_writes.set(AnonymousWrites::default());
         let generation = next_generation();
         self.layout_generation = generation;
         self.generation.set(generation);
@@ -232,6 +274,26 @@ impl MappingTable {
         storage.entries.iter().copied().any(|mapping| mapping.base < end
             && mapping.base.checked_add(mapping.size).is_some_and(|stop| address < stop)
             && matches(mapping))
+    }
+
+    fn write_history(&self) -> Option<&Cell<AnonymousWrites>> {
+        (self.address != 0).then(|| unsafe { &(*(self.address as *const Storage)).anonymous_writes })
+    }
+
+    pub fn plan_anonymous(&self, base: Word, bytes: Word, prot: Word) -> AnonymousWrites {
+        self.write_history().map(Cell::get).unwrap_or_default().next(base, bytes, prot)
+    }
+
+    pub fn published_anonymous(&self, plan: AnonymousWrites) {
+        if let Some(cell) = self.write_history() { cell.set(plan); }
+    }
+
+    pub fn record_anonymous_write(&self, page: Word) {
+        if let Some(cell) = self.write_history() {
+            let mut history = cell.get();
+            history.record(page);
+            cell.set(history);
+        }
     }
 
     pub fn reservation_cursor(&self) -> Word {
@@ -414,6 +476,7 @@ impl MappingTable {
             let generation = next_generation();
             unsafe {
                 storage.write(Storage {
+                    anonymous_writes: Cell::new(AnonymousWrites::default()),
                     addresses: AddressIndex::new(),
                     generation: Cell::new(generation),
                     layout_generation: generation,

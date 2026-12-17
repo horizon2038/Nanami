@@ -21,6 +21,14 @@ pub(super) fn setresid(current: u32, args: [Word; 6]) -> Result<Word, i32> {
 
 pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> {
     match args[0] as u32 {
+        3 => Ok(runtime.managed_process(pid).ok_or(ESRCH)?.dumpable as Word),
+        4 => {
+            if args[1] > 1 {
+                return Err(EINVAL);
+            }
+            runtime.set_dumpable(pid, args[1] != 0).ok_or(ESRCH)?;
+            Ok(0)
+        }
         36 | 37 => {
             // PR_SET/GET_CHILD_SUBREAPER belongs to the process, not its
             // calling thread. Fork does not inherit it; exec preserves it.

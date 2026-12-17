@@ -135,6 +135,7 @@ pub struct ManagedProcess {
     pub tgid: Word,
     pub vm_group: Word,
     pub vm_members: VmMembers,
+    pub dumpable: bool,
     pub vm_private_shared: bool,
     pub vm_writable_private_shared: bool,
     pub fs_group: Word,
@@ -216,6 +217,7 @@ impl ManagedProcess {
         tgid: 0,
         vm_group: 0,
         vm_members: VmMembers::EMPTY,
+        dumpable: false,
         vm_private_shared: false,
         vm_writable_private_shared: false,
         fs_group: 0,
@@ -640,4 +642,25 @@ fn cloned_tasks_inherit_filesystem_ids_without_changing_session_defaults() {
     }
     assert_eq!(context::RootfsContext::DEFAULT.credentials, vfs::PathCredentials::default());
     r.remove(1);
+}
+
+#[test]
+fn dumpability_follows_the_vm_instead_of_thread_or_fs_groups() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    assert!(r.managed_process(1).unwrap().dumpable);
+    assert_eq!(r.set_dumpable(1, false), Some(()));
+    for pid in [2, 3] {
+        assert!(r.install_managed_child_process(pid, 1, 9, pid + 10, 7, b"child"));
+        assert!(!r.managed_process(pid).unwrap().dumpable);
+    }
+    assert!(r.share_task_resources(1, 2, false, false, false));
+    assert_eq!(r.set_dumpable(2, true), Some(()));
+    assert!(r.managed_process(1).unwrap().dumpable);
+    assert!(!r.managed_process(3).unwrap().dumpable);
+    assert_eq!(r.set_dumpable(1, false), Some(()));
+    assert!(!r.managed_process(2).unwrap().dumpable);
+    assert!(r.detach_exec_mappings(2));
+    assert!(r.managed_process(2).unwrap().dumpable);
+    assert!(!r.managed_process(1).unwrap().dumpable);
 }

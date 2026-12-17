@@ -23,6 +23,20 @@ impl Runtime {
             .map_or(pid, |process| process.vm_group)
     }
 
+    // Dumpability belongs to the address space. A CLONE_VM child may
+    // have its own thread group. The linear fallback also visits unrelated
+    // slots, so check membership before updating any process record.
+    pub fn set_dumpable(&mut self, pid: Word, enabled: bool) -> Option<()> {
+        let group = self.managed_process(pid)?.vm_group;
+        for index in self.vm_member_indices(pid) {
+            let peer = &mut self.managed[index];
+            if peer.pid != 0 && peer.vm_group == group {
+                peer.dumpable = enabled;
+            }
+        }
+        Some(())
+    }
+
     pub fn has_live_threads(&self, pid: Word) -> bool {
         let group = self.thread_group(pid);
         self.managed
@@ -67,6 +81,7 @@ impl Runtime {
         let target = &mut self.managed[child_index];
         target.mappings.release();
         target.mappings = source.mappings;
+        target.dumpable = source.dumpable;
         target.vm_private_shared = source.vm_private_shared;
         target.vm_writable_private_shared = source.vm_writable_private_shared;
         if files {
@@ -120,6 +135,9 @@ impl Runtime {
         if borrowed {
             process.mappings = MappingTable::EMPTY;
         }
+        // Executing an ordinary image installs a fresh VM. The current
+        // launcher does not grant set-ID or file capability transitions.
+        process.dumpable = true;
         // Replacing the VM leaves an independently shared CLONE_FS group intact.
         true
     }

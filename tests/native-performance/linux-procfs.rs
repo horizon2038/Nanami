@@ -9,6 +9,7 @@ type Word = usize;
 struct SmpInfo { online_cores: Word }
 fn map_request_error(error: i32) -> i32 { error }
 fn request_nanami_info_smp() -> Result<SmpInfo, i32> { Ok(SmpInfo { online_cores: 4 }) }
+const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EIO: i32 = 5;
@@ -120,6 +121,7 @@ struct Mapping {
 }
 #[derive(Default)]
 pub struct Process {
+    dumpable: bool,
     pid: usize,
     tgid: usize,
     parent_pid: usize,
@@ -151,6 +153,7 @@ impl Process {
         let mut process = Self {
             pid,
             tgid: group,
+            dumpable: true,
             rootfs: Root { leader },
             ..Self::default()
         };
@@ -832,4 +835,27 @@ fn fd_directory_resumes_after_holes_and_never_enumerates_a_peer_table() {
     assert!(procfs::directory_entry(&r, 9, directory, 15, &mut name).unwrap().is_none());
     let own = procfs::directory_entry(&r, 3, directory, 0, &mut name).unwrap().unwrap();
     assert_eq!(own.name, b"8");
+}
+
+#[test]
+fn non_dumpable_task_keeps_its_maps_and_executable_private() {
+    let mut r = Runtime::new();
+    let maps = procfs::lookup(&r, 9, b"/proc/3/maps").unwrap();
+    let exe = procfs::lookup(&r, 9, b"/proc/3/exe").unwrap();
+    let comm = procfs::lookup(&r, 9, b"/proc/3/comm").unwrap();
+    assert_eq!(procfs::validate(&r, 9, maps), Ok(()));
+    r.managed[1].dumpable = false;
+    for file in [maps, exe] {
+        assert_eq!(procfs::validate(&r, 3, file), Ok(()));
+        assert_eq!(procfs::validate(&r, 8, file), Ok(()));
+        assert_eq!(procfs::validate(&r, 9, file), Err(EACCES));
+        assert_eq!(procfs::validate(&r, 7, file), Err(ENOENT));
+    }
+    assert!(procfs::stat(&r, 9, maps).is_ok());
+    assert_eq!(procfs::validate(&r, 9, comm), Ok(()));
+    let mut bytes = [0x7f; 64];
+    assert_eq!(procfs::read(&mut r, 9, maps, 0, &mut bytes), Err(EACCES));
+    assert_eq!(bytes, [0x7f; 64]);
+    r.managed[1].dumpable = true;
+    assert_eq!(procfs::validate(&r, 9, maps), Ok(()));
 }

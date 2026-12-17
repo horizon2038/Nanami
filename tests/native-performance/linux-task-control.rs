@@ -48,6 +48,7 @@ struct LinuxSyscallContext {
     program_counter: Word,
 }
 struct Process {
+    dumpable: bool,
     comm: [u8; 16],
     no_new_privs: bool,
     keep_capabilities: bool,
@@ -87,6 +88,7 @@ impl Runtime {
             #[cfg(feature = "syscall-scope")]
             clock_reader: ClockReader,
             process: Process {
+                dumpable: true,
                 comm: [0; 16],
                 no_new_privs: false,
                 keep_capabilities: false,
@@ -114,6 +116,10 @@ impl Runtime {
         true
     }
     fn has_live_threads(&self, _: usize) -> bool { self.threads }
+    fn set_dumpable(&mut self, pid: Word, enabled: bool) -> Option<()> {
+        self.managed_process_mut(pid)?.dumpable = enabled;
+        Some(())
+    }
     fn thread_group(&self, pid: usize) -> usize {
         if pid == 17 { 1 } else { pid }
     }
@@ -425,4 +431,21 @@ fn multithreaded_vfork_shares_the_vm_and_parks_only_the_original_caller() {
     assert_eq!((caller, child), (1, 77));
     assert_eq!(resumed.args, original.args);
     assert_eq!(resumed.program_counter, original.program_counter);
+}
+
+#[test]
+fn dumpable_is_checked_before_mutation_and_read_back() {
+    let mut r = Runtime::new();
+    let get = [3, 0, 0, 0, 0, 0];
+    let set = |v| [4, v, 0, 0, 0, 0];
+    assert_eq!(prctl::prctl(&mut r, 1, get), Ok(1));
+    for value in [0, 1] {
+        assert_eq!(prctl::prctl(&mut r, 1, set(value)), Ok(0));
+        for invalid in [2, 1 << 32, Word::MAX] {
+            assert_eq!(prctl::prctl(&mut r, 1, set(invalid)), Err(EINVAL));
+        }
+        assert_eq!(prctl::prctl(&mut r, 1, get), Ok(value));
+    }
+    assert_eq!(prctl::prctl(&mut r, 2, set(1)), Err(ESRCH));
+    assert_eq!(prctl::prctl(&mut r, 2, get), Err(ESRCH));
 }

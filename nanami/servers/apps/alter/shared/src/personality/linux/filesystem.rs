@@ -201,6 +201,7 @@ pub(super) fn readlink_from_current_path(
         if len == 0 {
             return Err(EINVAL);
         }
+        super::procfs::validate(runtime, pid, resource)?;
         let Some(process) = runtime.managed_process(resource >> 32) else {
             return Err(ESRCH);
         };

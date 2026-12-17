@@ -130,8 +130,15 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
 
 pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(), i32> {
     let subject = value >> 32;
-    if subject != 0 && visible(runtime, caller, subject).is_none() {
-        return Err(ENOENT);
+    if subject != 0 {
+        let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
+        // Check on open and again on access, including a descriptor passed
+        // to another process. Alter grants no cross-task tracing override.
+        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe))
+            && caller != subject && runtime.thread_group(caller) != process.tgid
+        {
+            return Err(EACCES);
+        }
     }
     Ok(())
 }
@@ -264,7 +271,10 @@ pub(super) fn stat(
     caller: Word,
     value: Word,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
-    validate(runtime, caller, value)?;
+    // Metadata lookup does not read mappings or follow the executable link.
+    if value >> 32 != 0 && visible(runtime, caller, value >> 32).is_none() {
+        return Err(ENOENT);
+    }
     let node = node(value).ok_or(ENOENT)?;
     let kind = if node.is_directory() {
         posix::POSIX_FILE_TYPE_DIRECTORY

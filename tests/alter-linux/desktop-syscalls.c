@@ -19,7 +19,11 @@ static int equal(const char *a, const char *b, word n) {
 struct clone_args { word flags, pidfd, child_tid, parent_tid, signal, stack, size, tls, set_tid, set_tid_size, cgroup, tail; };
 static volatile word shared;
 enum { STACK_BYTES = 16384 };
-static void shared_child(void) { shared = 0x1234; }
+static void shared_child(void) {
+    if (call(157, 3, 0, 0, 0) == 1 && call(157, 4, 0, 0, 0) == 0) {
+        shared = 0x1234;
+    }
+}
 
 /* A separate VM may share cwd and umask while keeping its own descriptor table. */
 static int clone_fs_checks(void) {
@@ -29,6 +33,9 @@ static int clone_fs_checks(void) {
     CHECK(mask >= 0);
     int pipe_fds[2];
     CHECK(call(293, (word)pipe_fds, 0, 0, 0) == 0);
+    CHECK(call(157, 3, 0, 0, 0) == 1);
+    CHECK(call(157, 4, 0, 0, 0) == 0);
+    CHECK(call(157, 4, 2, 0, 0) == -22);
     for (int mode = 0; mode < 3; ++mode) {
         CHECK(call(80, (word)"/tmp", 0, 0, 0) == 0);
         struct clone_args args = {.flags = 0x200, .signal = 17};
@@ -36,6 +43,8 @@ static int clone_fs_checks(void) {
                                : call(56, (mode ? args.flags : 0) | 17, 0, 0, 0);
         CHECK(child >= 0);
         if (child == 0) {
+            CHECK(call(157, 3, 0, 0, 0) == 0);
+            CHECK(call(157, 4, 1, 0, 0) == 0);
             shared = 0x88;
             CHECK(call(3, pipe_fds[0], 0, 0, 0) == 0);
             CHECK(call(80, (word)"/", 0, 0, 0) == 0);
@@ -45,6 +54,7 @@ static int clone_fs_checks(void) {
         }
         int status = -1;
         CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0);
+        CHECK(call(157, 3, 0, 0, 0) == 0);
         CHECK(shared == 0 && call(72, pipe_fds[0], 1, 0, 0) == 0);
         CHECK(call(95, 0022, 0, 0, 0) == (mode ? 0077 : 0022));
         CHECK(call(79, (word)current, sizeof(current), 0, 0) == (mode ? 2 : 5));
@@ -52,6 +62,7 @@ static int clone_fs_checks(void) {
     }
     CHECK(call(3, pipe_fds[0], 0, 0, 0) == 0);
     CHECK(call(3, pipe_fds[1], 0, 0, 0) == 0);
+    CHECK(call(157, 4, 1, 0, 0) == 0);
     CHECK(call(80, (word)saved, 0, 0, 0) == 0);
     CHECK(call(95, mask, 0, 0, 0) == 0022);
     return 0;
@@ -250,6 +261,8 @@ int test_main(void) {
     child = clone3_child(&args, 88, shared_child);
     CHECK(child > 0);
     CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0 && shared == 0x1234);
+    CHECK(call(157, 3, 0, 0, 0) == 0);
+    CHECK(call(157, 4, 1, 0, 0) == 0);
     CHECK(call(11, guarded, STACK_BYTES + 4096, 0, 0) == 0);
     /* vfork with shared file tables is still outside the supported subset. */
     args.flags |= 0x4000 | 0x400;

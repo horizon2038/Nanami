@@ -73,6 +73,30 @@ class DesktopLatency(unittest.TestCase):
             "Surf first paint": [120], "Surf navigation": [22],
         })
 
+    def test_public_and_fixture_paints_cannot_be_pooled(self):
+        public = "SURF-PAGE google-home-to-images-en\n" + BROWSER.replace(
+            "ping-roundtrip-ns=15", "ping-roundtrip-ns=15\nSURF-LINK ready-ns=148")
+        self.assertEqual(latency.surf(public), {**latency.surf(BROWSER), "Surf link ready": [148]})
+        for log in (public.replace("images-en", "other"), public + public,
+                    public.replace("ready-ns=148", "ready-ns=119"),
+                    public.replace("SURF-LINK ready-ns=148\n", ""),
+                    public.replace("pixels=pass", "pixels=fail")):
+            with self.assertRaises(ValueError):
+                latency.surf(log)
+        with tempfile.TemporaryDirectory() as root:
+            left, right = (Path(root) / name for name in ("base", "after"))
+            for path, browser in ((left, BROWSER), (right, public)):
+                path.mkdir()
+                (path / "redirect").write_text("GPU\n")
+                (path / "json").write_text('[{"type":"GPU"}]')
+                (path / "ff.log").write_text(trials())
+                (path / "browser").write_text(browser)
+            with self.assertRaisesRegex(ValueError, "Surf workload"):
+                latency.compare([left], [right], "kvm")
+            (left / "browser").write_text(public)
+            before, after = latency.compare([left], [right], "kvm")
+            self.assertEqual(before, after)
+
     def test_invalid_paint_order_times_and_trace(self):
         for old, new in (("x11-pixels=pass", "x11-pixels=fail"), ("STATUS=0", "STATUS=1"),
                          ("120", "80"), ("15", "51"), ("navigation", "first-paint"),

@@ -23,10 +23,18 @@ def fastfetch(text):
             "Fastfetch file": samples[6:7]}
 
 
-def surf(text):
+def _browser_capture(text):
     # Discovery and polling counts vary. Accept exactly one completed X11
     # latency sequence and reject diagnostics, failures and concatenated runs.
     lines = [line for line in text.splitlines() if not line.startswith("SURF-OBSERVATION ")]
+    workload = "local"
+    ready = None
+    if lines and lines[0] == "SURF-PAGE google-home-to-images-en":
+        workload = lines.pop(0).split()[1]
+        link = len(lines) == 5 and re.fullmatch(r"SURF-LINK ready-ns=(\d+)", lines.pop(2))
+        if not link:
+            raise ValueError("missing public link confirmation")
+        ready = int(link[1])
     if len(lines) != 4 or lines[-1] != "SURF-INTERACTIVE-STATUS=0":
         raise ValueError("expected a complete unprofiled Surf latency run")
     paint = r"SURF-INTERACTIVE stage={} x11-pixels=pass elapsed-ns=(\d+)"
@@ -38,8 +46,17 @@ def surf(text):
     mapped, response, ping = map(int, start.groups())
     if not 0 < mapped <= response <= int(first[1]) or ping > response - mapped or not int(nav[1]):
         raise ValueError("inconsistent Surf times")
-    return {"Surf mapped": [mapped], "Surf responsive": [response],
-            "Surf first paint": [int(first[1])], "Surf navigation": [int(nav[1])]}
+    timings = {"Surf mapped": [mapped], "Surf responsive": [response],
+               "Surf first paint": [int(first[1])], "Surf navigation": [int(nav[1])]}
+    if ready is not None:
+        if ready < int(first[1]):
+            raise ValueError("link confirmed before first paint")
+        timings["Surf link ready"] = [ready]
+    return workload, timings
+
+
+def surf(text):
+    return _browser_capture(text)[1]
 
 
 def _capture(directory, accel):
@@ -60,8 +77,9 @@ def _capture(directory, accel):
         raise ValueError("empty Fastfetch module list")
     kinds = tuple(item["type"] for item in modules)
     timings = fastfetch((directory / "ff.log").read_text())
-    timings.update(surf((directory / "browser").read_text()))
-    return accel, (kinds, cache), timings
+    workload, browser = _browser_capture((directory / "browser").read_text())
+    timings.update(browser)
+    return accel, (kinds, cache, workload), timings
 
 
 def capture(directory, accel):
@@ -83,7 +101,7 @@ def comparisons(before, after, accel):
             try:
                 mode, conditions, sample = _capture(path, accel)
                 if expected is not None and expected != conditions:
-                    raise ValueError("different Fastfetch module list or disk cache settings")
+                    raise ValueError("different Fastfetch module list, disk cache settings or Surf workload")
                 expected = conditions
             except (KeyError, OSError, TypeError, ValueError) as error:
                 raise ValueError(f"{path} {error}") from error

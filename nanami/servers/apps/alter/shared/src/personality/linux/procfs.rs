@@ -119,6 +119,8 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"uid_map" => VirtualNode::ProcUidMap,
         b"gid_map" => VirtualNode::ProcGidMap,
         b"setgroups" => VirtualNode::ProcSetgroups,
+        b"ns" => VirtualNode::ProcNamespaces,
+        b"ns/user" => VirtualNode::ProcUserNamespace,
         b"maps" => VirtualNode::ProcMaps,
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
@@ -139,7 +141,7 @@ pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(
         let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
         // Check on open and again on access, including a descriptor passed
         // to another process. Alter grants no cross-task tracing override.
-        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe))
+        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe | VirtualNode::ProcUserNamespace))
             && caller != subject && runtime.thread_group(caller) != process.tgid
         {
             return Err(EACCES);
@@ -154,6 +156,7 @@ pub(super) fn directory_path(value: Word, out: &mut [u8]) -> Option<usize> {
         VirtualNode::ProcProcess => write!(text, "/proc/{}", value >> 32).ok()?,
         VirtualNode::ProcFd => text.write_str("/proc/self/fd").ok()?,
         VirtualNode::ProcTask => write!(text, "/proc/{}/task", value >> 32).ok()?,
+        VirtualNode::ProcNamespaces => write!(text, "/proc/{}/ns", value >> 32).ok()?,
         _ => return None,
     }
     Some(text.used)
@@ -175,6 +178,11 @@ pub(super) fn directory_entry<'a>(
     validate(runtime, caller, value)?;
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
+    if directory == VirtualNode::ProcNamespaces {
+        return Ok((cookie == 0).then_some(Entry {
+            name: b"user", resource: resource(VirtualNode::ProcUserNamespace, subject), next: 1,
+        }));
+    }
     if directory == VirtualNode::ProcFd {
         // Resume at the next descriptor number, independent of holes and
         // closes. No table snapshot, file pin or capability is exported.
@@ -206,6 +214,7 @@ pub(super) fn directory_entry<'a>(
             (b"uid_map", VirtualNode::ProcUidMap),
             (b"gid_map", VirtualNode::ProcGidMap),
             (b"setgroups", VirtualNode::ProcSetgroups),
+            (b"ns", VirtualNode::ProcNamespaces),
         ];
         if cookie == entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
             return Ok(Some(Entry {
@@ -274,6 +283,30 @@ pub(super) fn directory_entry<'a>(
 }
 
 // proc stat uses zero st_size, unlike an ordinary file's current text length.
+/// Namespace serials are never reused. The nsfs inode fits the packed
+/// stat ABI and can be retained by an open file after the task exits.
+pub(super) fn namespace_inode(runtime: &Runtime, caller: Word, value: Word) -> Result<Word, i32> {
+    const EOVERFLOW: i32 = 75;
+    validate(runtime, caller, value)?;
+    let target = runtime.managed_process(value >> 32).ok_or(ENOENT)?;
+    let reader = runtime.managed_process(caller).ok_or(ESRCH)?;
+    if reader.tgid != target.tgid && reader.rootfs.credentials != target.rootfs.credentials {
+        return Err(EACCES);
+    }
+    (u32::MAX as Word).checked_sub(target.rootfs.user_ids.serial)
+        .filter(|&inode| inode != 0).ok_or(EOVERFLOW)
+}
+
+pub(super) fn namespace_stat(inode: Word) -> (Word, Word, Word, Word, Word) {
+    (inode | (0o100444 << 32) | (1 << 48), 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)
+}
+
+pub(super) fn namespace_link(inode: Word, target: &mut [u8]) -> Result<usize, i32> {
+    let mut text = Text::new(target);
+    write!(text, "user:[{inode}]").map_err(|_| EIO)?;
+    Ok(text.used)
+}
+
 pub(super) fn stat(
     runtime: &Runtime,
     caller: Word,
@@ -294,8 +327,11 @@ pub(super) fn stat(
     };
     // Leave enough space for the per-process node IDs in the low 32 bits.
     const STRIDE: Word = 128;
-    const _: () = assert!(VirtualNode::ProcSetgroups.id() < STRIDE);
+    const _: () = assert!(VirtualNode::ProcUserNamespace.id() < STRIDE);
     let mut inode = (subject * STRIDE + node.id()) & NODE_MASK;
+    if node == VirtualNode::ProcUserNamespace {
+        return Ok((inode, 0, posix::POSIX_FILE_TYPE_SYMLINK, 0, 0));
+    }
     if node == VirtualNode::ProcTask {
         // Linux proc_task_getattr counts the two directory links and one
         // per visible TID. Recompute even for an already-open directory.

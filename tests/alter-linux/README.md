@@ -2011,7 +2011,8 @@ Compile `user-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run it
 by absolute path in a disposable Debian bundle with UID 70001, GID 70002
 and a writable `/tmp`. It checks parent-installed and self-installed
 single-ID maps, nested namespaces, rejected writes, file permissions, peer credentials,
-and the auxiliary vector after exec. A successful run prints
+namespace links and retained namespace handles, and the auxiliary vector
+after exec. A successful run prints
 `USER-NAMESPACE-PASS`. The child retains the original filesystem
 credentials even when its mapped UID is zero. This fixture covers the
 user ID mapping interface only. It does not establish PID, network or

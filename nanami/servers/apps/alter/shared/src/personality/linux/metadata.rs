@@ -211,6 +211,7 @@ pub(super) fn stat_resolved_path(
     runtime: &mut Runtime,
     pid: Word,
     resolved: super::namespace::ResolvedPath,
+    follow: bool,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     if let Some(metadata) = resolved.metadata {
         if let Some(stat) = super::namespace::decode_metadata(metadata)? {
@@ -226,13 +227,22 @@ pub(super) fn stat_resolved_path(
         return Err(ENOENT);
     }
     // Personality-owned /dev, /proc and /sys never request disk metadata.
-    stat_current_path(runtime, pid, resolved.bytes)
+    stat_current_path_with_follow(runtime, pid, resolved.bytes, follow)
 }
 
 pub(super) fn stat_current_path(
     runtime: &mut Runtime,
     pid: Word,
     len: Word,
+) -> Result<(Word, Word, Word, Word, Word), i32> {
+    stat_current_path_with_follow(runtime, pid, len, true)
+}
+
+fn stat_current_path_with_follow(
+    runtime: &mut Runtime,
+    pid: Word,
+    len: Word,
+    follow: bool,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     let path =
         unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, len as usize) };
@@ -241,6 +251,10 @@ pub(super) fn stat_current_path(
         return super::pty::stat(runtime, id, false);
     }
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
+        if follow && super::procfs::node(resource) == Some(VirtualNode::ProcUserNamespace) {
+            let inode = super::procfs::namespace_inode(runtime, pid, resource)?;
+            return Ok(super::procfs::namespace_stat(inode));
+        }
         return super::procfs::stat(runtime, pid, resource);
     }
     if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid)) {
@@ -368,6 +382,9 @@ pub(super) fn virtual_node_stat(
     pid: Word,
     file: LinuxFile,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
+    if file.kind == LinuxFileKind::VirtualFile && file.resource == VirtualNode::ProcUserNamespace.id() {
+        return Ok(super::procfs::namespace_stat(file.posix_fd));
+    }
     if matches!(
         file.kind,
         LinuxFileKind::VirtualDirectory | LinuxFileKind::VirtualFile

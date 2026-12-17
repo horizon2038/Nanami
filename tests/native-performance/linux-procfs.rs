@@ -31,6 +31,7 @@ mod arch;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/arch/x86_cpu_info.rs"]
 mod x86_cpu_info;
 mod posix {
+    pub const POSIX_FILE_TYPE_SYMLINK: usize = 7;
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
 }
@@ -1024,4 +1025,36 @@ fn last_capability_index_is_readable_through_the_kernel_directory() {
     let mut out = [0; 8];
     let size = procfs::read(&mut runtime, 9, file.id(), 0, &mut out).unwrap();
     assert_eq!(&out[..size], b"40\n");
+}
+
+#[test]
+fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
+    let mut rt = Runtime::new();
+    let root = procfs::lookup(&rt, 9, b"/proc/self/ns/user").unwrap();
+    let link = procfs::lookup(&rt, 9, b"/proc/3/ns/user").unwrap();
+    let path = procfs::lookup(&rt, 9, b"/proc/3/ns").unwrap();
+    assert!(procfs::lookup(&rt, 7, b"/proc/3/ns/user").is_none());
+    assert!(procfs::lookup(&rt, 9, b"/proc/self/ns/net").is_none());
+    let mut bytes = [0; 32];
+    let len = procfs::directory_path(path, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], b"/proc/3/ns");
+    let entry = procfs::directory_entry(&rt, 9, path, 0, &mut bytes).unwrap().unwrap();
+    assert_eq!((entry.name, entry.resource), (&b"user"[..], link));
+    assert!(procfs::directory_entry(&rt, 9, path, 1, &mut bytes).unwrap().is_none());
+    let original = procfs::namespace_inode(&rt, 9, root).unwrap();
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Ok(original));
+    rt.managed[1].rootfs.user_ids = user_ids::UserIds::INITIAL.child(17, 0, 0);
+    let child = procfs::namespace_inode(&rt, 9, link).unwrap();
+    assert_ne!(child, original);
+    let len = procfs::namespace_link(child, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], format!("user:[{child}]").as_bytes());
+    assert_eq!(procfs::namespace_stat(child).0 & 0xffff_ffff, child);
+    assert_eq!(procfs::stat(&rt, 9, link).unwrap().2, posix::POSIX_FILE_TYPE_SYMLINK);
+    rt.managed[1].dumpable = false;
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));
+    assert_eq!(procfs::namespace_inode(&rt, 8, link), Ok(child));
+    assert_eq!(procfs::namespace_inode(&rt, 7, link), Err(ENOENT));
+    rt.managed[1].dumpable = true;
+    rt.managed[1].rootfs.credentials.uid = 11;
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));
 }

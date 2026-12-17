@@ -462,7 +462,7 @@ pub(super) fn stat_with_attributes(
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     let resolved = resolve_at_with_metadata(runtime, pid, dirfd, input_bytes, follow, true)?;
     let attributes = resolved.attributes;
-    let stat = super::metadata::stat_resolved_path(runtime, pid, resolved)?;
+    let stat = super::metadata::stat_resolved_path(runtime, pid, resolved, follow)?;
     Ok((stat, attributes))
 }
 

@@ -620,6 +620,7 @@ mod metadata {
         _: &mut Runtime,
         _: Word,
         resolved: namespace::ResolvedPath,
+        _: bool,
     ) -> Result<(Word, Word, Word, Word, Word), i32> {
         if let Some(metadata) = resolved.metadata {
             return namespace::decode_metadata(metadata)?.ok_or(ENOENT);

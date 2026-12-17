@@ -195,6 +195,16 @@ pub(super) fn readlink_from_current_path(
         return Ok(size);
     }
     let proc_entry = super::procfs::lookup(runtime, pid, path);
+    if let Some(resource) = proc_entry.filter(|&id| {
+        super::procfs::node(id) == Some(super::VirtualNode::ProcUserNamespace)
+    }) {
+        if len == 0 { return Err(EINVAL); }
+        let inode = super::procfs::namespace_inode(runtime, pid, resource)?;
+        let mut name = [0u8; 32];
+        let size = super::procfs::namespace_link(inode, &mut name)?.min(len);
+        super::guest_memory::copyout_owned(runtime, pid, user_buffer, &name[..size])?;
+        return Ok(size);
+    }
     if let Some(resource) = proc_entry
         .filter(|value| super::procfs::node(*value) == Some(super::VirtualNode::ProcSelfExe))
     {

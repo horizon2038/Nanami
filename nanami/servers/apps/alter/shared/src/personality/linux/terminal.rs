@@ -242,6 +242,12 @@ pub(super) fn sys_ioctl(
     // with bit 31 set when placing its int parameter in a syscall register.
     let request = request as u32 as Word;
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    const NS_GET_NSTYPE: Word = 0xb703;
+    if request == NS_GET_NSTYPE && file.kind == LinuxFileKind::VirtualFile
+        && file.resource == super::VirtualNode::ProcUserNamespace.id()
+    {
+        return Ok(super::user_namespace::CLONE_NEWUSER);
+    }
     // FIONBIO changes the open-file status, not tty attributes. libuv also
     // uses it on anonymous pipes before starting a child/RPC channel.
     if request == super::LINUX_FIONBIO {

@@ -70,6 +70,8 @@ pub enum VirtualNode {
     ProcUidMap,
     ProcGidMap,
     ProcSetgroups,
+    ProcNamespaces,
+    ProcUserNamespace,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -146,6 +148,8 @@ impl VirtualNode {
             63 => Some(Self::ProcUidMap),
             64 => Some(Self::ProcGidMap),
             65 => Some(Self::ProcSetgroups),
+            66 => Some(Self::ProcNamespaces),
+            67 => Some(Self::ProcUserNamespace),
             _ => None,
         }
     }
@@ -179,6 +183,7 @@ impl VirtualNode {
                 | Self::ProcSelf
                 | Self::ProcProcess
                 | Self::ProcTask
+                | Self::ProcNamespaces
                 | Self::ProcFd
                 | Self::Sys
                 | Self::SysClass
@@ -219,6 +224,7 @@ impl VirtualNode {
                 | Self::ProcUidMap
                 | Self::ProcGidMap
                 | Self::ProcSetgroups
+                | Self::ProcUserNamespace
                 | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf

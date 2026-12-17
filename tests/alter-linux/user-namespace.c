@@ -1,16 +1,21 @@
 // Verify single-ID maps from both sides of an unprivileged user namespace.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/sched.h>
+#include <linux/nsfs.h>
+#include <linux/magic.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +27,28 @@
 
 static char user_map[64], group_map[64], path[128];
 static int file, channel[2];
+
+static int namespace_handle(pid_t pid, struct stat *st) {
+    char path[96], name[64], tag[64];
+    if (pid) snprintf(path, sizeof(path), "/proc/%d/ns/user", pid);
+    else strcpy(path, "/proc/self/ns/user");
+    CHECK(access(path, F_OK) == 0);
+    CHECK(lstat(path, st) == 0 && S_ISLNK(st->st_mode));
+    CHECK(stat(path, st) == 0 && S_ISREG(st->st_mode));
+    int n = snprintf(tag, sizeof(tag), "user:[%lu]", (unsigned long)st->st_ino);
+    CHECK(readlink(path, name, sizeof(name)) == n && memcmp(name, tag, n) == 0);
+    CHECK(readlink(path, name, 3) == 3 && memcmp(name, "use", 3) == 0);
+    CHECK(open(path, O_NOFOLLOW | O_RDONLY) == -1 && errno == ELOOP);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct stat desc;
+    CHECK(fstat(fd, &desc) == 0 && st->st_ino == desc.st_ino && st->st_dev == desc.st_dev);
+    CHECK(ioctl(fd, NS_GET_NSTYPE) == CLONE_NEWUSER);
+    struct statfs fs;
+    CHECK(fstatfs(fd, &fs) == 0 && fs.f_type == NSFS_MAGIC);
+    CHECK(read(fd, name, 1) == -1 && errno == EINVAL);
+    return fd;
+}
 
 static void put(pid_t pid, const char *name, const char *data, int error) {
     char namebuf[80];
@@ -123,6 +150,17 @@ int main(int argc, char **argv) {
     }
     CHECK(getuid() == 70001 && getgid() == 70002);
     alarm(60);
+    struct stat initial, current, saved;
+    int initial_fd = namespace_handle(0, &initial);
+    DIR *dir = opendir("/proc/self/ns");
+    CHECK(dir);
+    int found = 0;
+    for (struct dirent *ent; (ent = readdir(dir));) {
+        if (!strcmp(ent->d_name, "user") && ent->d_type == DT_LNK) ++found;
+    }
+    CHECK(found == 1);
+    CHECK(fstatat(dirfd(dir), "user", &current, 0) == 0 && current.st_ino == initial.st_ino);
+    CHECK(closedir(dir) == 0);
     snprintf(user_map, sizeof(user_map), "0 %u 1\n", getuid());
     snprintf(group_map, sizeof(group_map), "42 %u 1\n", getgid());
     snprintf(path, sizeof(path), "/tmp/user-namespace-%d", getpid());
@@ -135,10 +173,14 @@ int main(int argc, char **argv) {
     CHECK(pid > 0);
     char byte;
     CHECK(read(channel[0], &byte, 1) == 1 && byte == 'A');
+    int child_fd = namespace_handle(pid, &current);
+    CHECK(current.st_ino != initial.st_ino);
     install(pid);
     CHECK(write(channel[0], "B", 1) == 1);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(fstat(child_fd, &saved) == 0 && saved.st_ino == current.st_ino);
+    CHECK(close(child_fd) == 0);
     CHECK(getuid() == 70001 && getgid() == 70002);
     struct clone_args args = { .flags = CLONE_NEWUSER, .exit_signal = SIGCHLD };
     pid = syscall(SYS_clone3, &args, sizeof(args));
@@ -169,6 +211,10 @@ int main(int argc, char **argv) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     int prior = open("/proc/self/uid_map", O_RDONLY);
     CHECK(prior >= 0 && unshare(CLONE_NEWUSER) == 0);
+    int self_fd = namespace_handle(0, &current);
+    CHECK(current.st_ino != initial.st_ino && current.st_ino != saved.st_ino);
+    CHECK(fstat(initial_fd, &saved) == 0 && saved.st_ino == initial.st_ino);
+    CHECK(close(initial_fd) == 0 && close(self_fd) == 0);
     CHECK(getuid() == 65534 && getgid() == 65534);
     char prior_map[64] = {0};
     CHECK(read(prior, prior_map, sizeof(prior_map)) > 0);

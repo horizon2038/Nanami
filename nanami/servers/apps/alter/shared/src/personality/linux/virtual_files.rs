@@ -30,6 +30,7 @@ pub(super) fn sys_virtual_getdents(
         let entry = if matches!(
             directory,
             VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
+                | VirtualNode::ProcNamespaces
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
@@ -55,7 +56,7 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if node == VirtualNode::ProcFdEntry {
+        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::ProcUserNamespace) {
             super::LINUX_DT_LNK
         } else if node.is_directory() {
             LINUX_DT_DIR
@@ -91,6 +92,7 @@ pub(super) fn sys_virtual_read(
     len: Word,
 ) -> Result<Word, i32> {
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
+    if node == VirtualNode::ProcUserNamespace { return Err(EINVAL); }
     if super::user_namespace::is_map(node) {
         super::user_namespace::check_file(runtime, file, false)?;
     }
@@ -128,6 +130,7 @@ pub(super) fn pread(
 ) -> Result<Word, i32> {
     let resource = file.resource;
     let node = super::procfs::node(resource).ok_or(EBADF)?;
+    if node == VirtualNode::ProcUserNamespace { return Err(super::ESPIPE); }
     if super::user_namespace::is_map(node) {
         super::user_namespace::check_file(runtime, file, false)?;
     }
@@ -367,6 +370,14 @@ fn open_virtual_resource(
         0
     } | (linux_flags & LINUX_O_NONBLOCK);
     let file = match node {
+        VirtualNode::ProcUserNamespace => {
+            if linux_flags & super::LINUX_O_NOFOLLOW != 0 { return Err(super::ELOOP); }
+            // Hold an immutable nsfs identity, independent of PID lifetime
+            // and subsequent unshare. There is no POSIX backend for this fd.
+            let mut file = LinuxFile::virtual_node(LinuxFileKind::VirtualFile, node.id(), fd_flags);
+            file.posix_fd = super::procfs::namespace_inode(runtime, pid, resource)?;
+            file
+        }
         node if super::user_namespace::is_map(node) => {
             super::user_namespace::open(runtime, pid, resource, linux_flags, fd_flags)?
         }

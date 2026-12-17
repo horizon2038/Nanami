@@ -40,13 +40,9 @@
     test r8, r8
     jz 24f
     mov r9, qword ptr [rip + 26f]
-    // The capability bits and period are in one immutable register.
-    mov rax, qword ptr [r8]
-    test eax, 0x2000
-    jz 24f
-    shr rax, 32
-    cmp eax, r9d
-    jne 24f
+    // Counter::prepare checked the immutable width and period. Only a
+    // continuous HPET with that same period can supply this readonly view.
+    // Read the live counter and enable bit on every call.
     mov r10d, 8
 21:
     // Even an aligned HPET read can split in either order. Accept the

@@ -1,5 +1,30 @@
 # ext2 dirty buffers and durable synchronization
 
+## Periodic device barriers
+
+Set `NANAMI_EXT2_ASYNC_BARRIERS=1`, `NANAMI_AHCI_ASYNC_READ=1` and
+`NANAMI_AHCI_ASYNC_WRITEBACK=1` to use the device completion port for
+periodic FLUSH commands. The asynchronous read channel for clients remains
+independently selectable. A provider without this facility uses synchronous
+writeback.
+
+The ext2 server submits the existing coalesced writes. It returns to dispatch
+with dirty cache entries pinned while the device makes them durable. In a
+mixed batch, the data fence must complete before the server submits metadata.
+A conflicting store drains that first fence and submits the old metadata,
+preserving the store's input in the shared scratch window. Stores can replace
+entries while the last fence is pending. Each replacement drops its old
+selection so the earlier completion cannot clean new bytes.
+
+Explicit sync, freeze, pressure and range submission drain pending barriers.
+A failed write or fence latches an error with its data or metadata stage.
+Cache misses that require the same device can still wait.
+
+Run `cargo test --manifest-path tests/native-performance/Cargo.toml --test ext2-async-read`
+to exercise the controller with held device completions. The tests cover cache
+hits during each fence, scratch preservation, overwrites and failures in both
+passes.
+
 ## Contract
 
 Regular writes now update ext2's dirty buffers, not the storage medium before

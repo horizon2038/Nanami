@@ -49,8 +49,8 @@ fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
 }
 
 impl Alpha {
-    // A new VM peer can move the source PCB back to its fork home. Require
-    // handback first, including when a previous detach failed partway.
+    // The receiver relies on exclusive access to this VM. Require handback
+    // before creating a peer, even if a previous detach failed partway.
     pub(super) fn require_receiver_detached(&self, pid: Word) -> Result<(), CapabilityError> {
         if self.receivers.iter().any(|(owner, state)| {
             *owner == pid && matches!(state, Receiver::Running(_) | Receiver::Quarantined)

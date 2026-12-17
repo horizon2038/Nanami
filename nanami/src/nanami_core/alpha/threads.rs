@@ -1,6 +1,7 @@
 //! Suspended raw tasks: shared VM for threads, private snapshot for fork.
 //! Roots and PCBs are independent; shared frame arenas outlive their last task.
 use super::*;
+use super::process_policy::RawTask;
 
 impl Alpha {
     pub(super) fn handle_thread_create(
@@ -26,10 +27,8 @@ impl Alpha {
             .filter(|entry| !entry.exited && entry.pid != 0)
             .ok_or(CapabilityError::PermissionDenied)?;
         let slot = request.arg1;
-        let share_readonly = !shared_vm && request.arg3 == nanami_uapi::os::OS_FORK_SHARE_READONLY;
-        if (request.arg3 != 0 && !share_readonly)
-            || (share_readonly && !source.capabilities_sealed)
-            || request.arg2 > 31
+        let task = RawTask::decode(shared_vm, request.arg3, source.capabilities_sealed)?;
+        if request.arg2 > 31
             || slot == 0
             || slot >= (1 << PROCESS_ROOT_RADIX)
             || (20..=22).contains(&slot)
@@ -50,8 +49,7 @@ impl Alpha {
             caller,
             slot,
             request.arg2,
-            shared_vm,
-            share_readonly,
+            task,
             &mut stage,
         );
         if let Err(error) = &result {
@@ -71,10 +69,10 @@ impl Alpha {
         caller: crate::nanami_core::process::ProcessEntry,
         destination: usize,
         priority: Word,
-        shared_vm: bool,
-        share_readonly: bool,
+        task: RawTask,
         stage: &mut &'static str,
     ) -> Result<(), CapabilityError> {
+        let shared_vm = task.shares_vm();
         let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
         let generic = self.memory.ensure_process_arena(root_slot)?;
         *stage = "process-root";
@@ -172,11 +170,14 @@ impl Alpha {
         // supervisor. Other processes keep their round-robin assignments.
         let fork_home = (caller.affinity == 0
             && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
-            && self.process_policies.local_fork(priority, source.capabilities_sealed, shared_vm))
+            && self.process_policies.local_fork(priority, source.capabilities_sealed, task))
             .then(|| self.processes.allocate_affinity());
+        // A serial child cannot overlap its parent. Leave the parent's CPU
+        // reservation intact for the first genuinely concurrent VM peer.
+        let worker = task == RawTask::Worker;
         let affinity = self.configure_process_affinity(
             pcb, fork_home.map(|_| caller.affinity), priority,
-            if shared_vm { source.pending_fork_home().map(|_| source.affinity) } else { None },
+            if worker { source.pending_fork_home() } else { None },
         )?;
         *stage = "process-record";
         let memory = self
@@ -207,7 +208,7 @@ impl Alpha {
             self.processes.ensure_vm_space_for_pid(pid)?;
             // Walk only backed pages, including retained PROT_NONE backing.
             // No ELF parsing, pathname lookup, initial stack or zero-fill pass.
-            if share_readonly {
+            if task == RawTask::PrivateCow {
                 self.clone_process_vm_private_cow(source.pid, pid)?;
             } else {
                 self.clone_process_vm(source.pid, pid)?;
@@ -240,10 +241,8 @@ impl Alpha {
         if let Some(home) = fork_home {
             self.processes.remember_fork_home(pid, home);
         }
-        if shared_vm {
-            self.processes.finish_fork_placement(
-                source.pid, super::process_requests::configure_pcb_affinity,
-            );
+        if worker {
+            self.processes.finish_fork_placement(source.pid);
         }
         // Success traces are opt-in: each formatted character is a native
         // debug call and synchronous UART output. Keep failures unconditional

@@ -81,8 +81,12 @@ pub(super) fn clone_vm(
     let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
     let parent_registers = crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?;
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
-    let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
-        .map_err(map_request_error)?;
+    let pid = if vfork {
+        nanami_runtime::request_process_serial_child(parent_pid, slot, priority)
+    } else {
+        nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
+    }
+    .map_err(map_request_error)?;
     let pcb = nanami_runtime::ipc::process_slot_descriptor(slot);
     let result = (|| {
         let fs_base = if options.set_tls {

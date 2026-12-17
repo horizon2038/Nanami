@@ -7,7 +7,7 @@ pub use a9n_abi::CapabilityError;
 mod cpio;
 #[path = "../../nanami/src/nanami_core/alpha/process_policy.rs"]
 mod policy;
-use policy::{ComponentSpec, ProcessPolicies, ProcessPolicy};
+use policy::{ComponentSpec, ProcessPolicies, ProcessPolicy, RawTask};
 
 #[test]
 fn intel_graphics_short_spawn_name_preserves_resolved_archive_policy() {
@@ -157,15 +157,37 @@ fn all_priority_classes_remain_bounded_and_legacy_defaults_stay_automatic() {
 }
 
 #[test]
-fn fork_locality_is_limited_to_private_sealed_children() {
+fn shared_vm_hint_changes_placement_only_for_sealed_serial_children() {
+    use nanami_uapi::os::{OS_FORK_SHARE_READONLY, OS_THREAD_PARENT_WAITS};
+    let child = RawTask::decode(true, OS_THREAD_PARENT_WAITS, true).unwrap();
+    assert_eq!(child, RawTask::SerialChild);
+    assert!(child.shares_vm());
+    assert!(RawTask::decode(true, 0, true).unwrap().shares_vm());
+    assert!(!RawTask::decode(false, OS_FORK_SHARE_READONLY, true).unwrap().shares_vm());
+    assert!(!RawTask::decode(false, 0, false).unwrap().shares_vm());
+    for (shared, option, sealed) in [
+        (true, OS_THREAD_PARENT_WAITS, false),
+        (false, OS_FORK_SHARE_READONLY, false),
+        (false, OS_THREAD_PARENT_WAITS, true),
+        (true, OS_FORK_SHARE_READONLY, true),
+        (true, OS_FORK_SHARE_READONLY | OS_THREAD_PARENT_WAITS, true),
+    ] {
+        assert!(RawTask::decode(shared, option, sealed).is_err());
+    }
+}
+
+#[test]
+fn fork_locality_is_limited_to_sealed_children_without_parallel_workers() {
     let config = include_str!("../../nanami/servers/boot-list");
     for cores in [1, 2, 4, 64] {
         let p = ProcessPolicies::parse(config, cores).unwrap();
-        assert_eq!(p.local_fork(4, true, false), cores > 1);
-        assert!(!p.local_fork(4, true, true));
-        assert!(!p.local_fork(4, false, false));
-        assert!(!p.local_fork(5, true, false));
-        assert!(!p.local_fork(32, true, false));
+        for task in [RawTask::Private, RawTask::PrivateCow, RawTask::SerialChild] {
+            assert_eq!(p.local_fork(4, true, task), cores > 1);
+            assert!(!p.local_fork(4, false, task));
+            assert!(!p.local_fork(5, true, task));
+            assert!(!p.local_fork(32, true, task));
+        }
+        assert!(!p.local_fork(4, true, RawTask::Worker));
     }
     for bad in [
         "@fork-local", "@fork-local 32", "@fork-local 4 0", "@fork-local 4\n@fork-local 4",

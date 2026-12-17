@@ -180,10 +180,14 @@ mod arch {
 mod production;
 
 fn setup() -> (Alpha, OsRequestEvent) {
+    setup_on_cpu(2)
+}
+
+fn setup_on_cpu(cpu: Word) -> (Alpha, OsRequestEvent) {
     let mut processes = manager();
     install(&mut processes, 9, 290);
     processes
-        .install_process(1, 9, 201, 100, 101, 102, 103, 1, 2, 0, 4096, 8192)
+        .install_process(1, 9, 201, 100, 101, 102, 103, 1, cpu, 0, 4096, 8192)
         .unwrap();
     processes.ensure_vm_space_for_pid(1).unwrap();
     processes.seal_capabilities(1).unwrap();
@@ -263,10 +267,10 @@ fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
 
 #[test]
 fn reused_receiver_follows_the_guests_committed_cpu_including_cpu_zero() {
-    let (mut a, req) = setup();
-    assert_eq!(a.handle_fault_receiver(req), Ok(1));
-    a.processes.remember_fork_home(1, 0);
-    for (placement, expected) in [(Err(CapabilityError::Fatal), 2), (Ok(()), 0)] {
+    for (expected, worker) in [(2, 0), (0, 2)] {
+        let (mut a, req) = setup_on_cpu(expected);
+        assert_eq!(a.handle_fault_receiver(req), Ok(1));
+        a.processes.remember_fork_home(1, worker);
         assert_eq!(
             a.require_receiver_detached(1),
             Err(CapabilityError::IllegalOperation)
@@ -275,10 +279,9 @@ fn reused_receiver_follows_the_guests_committed_cpu_including_cpu_zero() {
         assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
         assert_eq!(a.require_receiver_detached(1), Ok(()));
         calls();
-        a.processes.finish_fork_placement(1, |pcb, cpu| {
-            assert_eq!((pcb, cpu), (101, 0));
-            placement
-        });
+        assert_eq!(a.processes.find_entry_by_pid(1).unwrap().pending_fork_home(), Some(worker));
+        a.processes.finish_fork_placement(1);
+        assert_eq!(a.processes.find_entry_by_pid(1).unwrap().affinity, expected);
         assert_eq!(a.handle_fault_receiver(req), Ok(1));
         assert!(calls().ends_with(&[
             Call::Affinity(slot(23), expected),

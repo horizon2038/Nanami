@@ -2,6 +2,32 @@
 use alloc::vec::Vec;
 use nun::{CapabilityError, Word};
 
+/// Sharing a VM does not necessarily introduce another runnable worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawTask {
+    Private,
+    PrivateCow,
+    Worker,
+    SerialChild,
+}
+
+impl RawTask {
+    pub fn decode(shared_vm: bool, option: Word, sealed: bool) -> Result<Self, CapabilityError> {
+        use nanami_uapi::os::{OS_FORK_SHARE_READONLY, OS_THREAD_PARENT_WAITS};
+        match (shared_vm, option) {
+            (false, 0) => Ok(Self::Private),
+            (false, OS_FORK_SHARE_READONLY) if sealed => Ok(Self::PrivateCow),
+            (true, 0) => Ok(Self::Worker),
+            (true, OS_THREAD_PARENT_WAITS) if sealed => Ok(Self::SerialChild),
+            _ => Err(CapabilityError::InvalidArgument),
+        }
+    }
+
+    pub fn shares_vm(self) -> bool {
+        matches!(self, Self::Worker | Self::SerialChild)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ProcessPolicy {
     pub priority: Option<Word>,
@@ -166,8 +192,8 @@ impl<'a> ProcessPolicies<'a> {
         })
     }
 
-    pub fn local_fork(&self, priority: Word, sealed: bool, shared_vm: bool) -> bool {
-        self.cores > 1 && sealed && !shared_vm && priority <= 31
+    pub fn local_fork(&self, priority: Word, sealed: bool, task: RawTask) -> bool {
+        self.cores > 1 && sealed && task != RawTask::Worker && priority <= 31
             && self.local_forks & (1 << priority) != 0
     }
 

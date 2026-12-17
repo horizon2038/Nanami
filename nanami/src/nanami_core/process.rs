@@ -96,8 +96,8 @@ pub struct ProcessStatistics {
 }
 
 impl ProcessEntry {
-    /// The first VM peer can take over the CPU being vacated by its
-    /// parent. Later peers follow the regular allocation sequence.
+    /// The first concurrent worker can use the CPU reserved at fork.
+    /// Later workers follow the regular allocation sequence.
     pub fn pending_fork_home(&self) -> Option<Word> {
         self.fork_home.map(Word::from)
     }
@@ -429,21 +429,12 @@ impl ProcessManager {
         }
     }
 
-    /// A new VM peer ends temporary placement. Only the PCB affinity changes.
-    /// A9N rejects a ready or running target. Keep the original assignment on
-    /// failure and never cancel an outstanding fault or resume a parked task.
-    pub fn finish_fork_placement(
-        &mut self,
-        pid: usize,
-        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
-    ) {
+    /// The first successfully published worker consumes the CPU reserved
+    /// at fork. Keep the leader and any existing fault receiver on their CPU.
+    /// A policy override or fallback applies only to that newly created PCB.
+    pub fn finish_fork_placement(&mut self, pid: usize) {
         let Some(entry) = self.entry_mut_by_pid(pid) else { return };
-        if entry.exited || entry.resource_quarantined || !entry.capabilities_sealed {
-            return;
-        }
-        let Some(home) = entry.fork_home else { return };
-        if configure(entry.pcb, home as Word).is_ok() {
-            entry.affinity = home as Word;
+        if entry.capabilities_sealed && !entry.exited && !entry.resource_quarantined {
             entry.fork_home = None;
         }
     }

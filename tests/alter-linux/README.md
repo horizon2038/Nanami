@@ -1870,6 +1870,19 @@ mode. Two iovecs point into the same untouched page of a large shared
 file mapping. The fixture checks the gap between the fields, reads the
 result back through the file, and checks that the socket queue is empty.
 
+## Paired recvmsg on a shared VM
+
+Build with
+`cc -O2 -Wall -Wextra -Werror -pthread tests/alter-linux/paired-recvmsg.c -o paired-recvmsg`.
+Run the binary in both UtD and isolated mode. Require exit status 0 and
+`PAIRED-RECVMSG-PASS`. A child process sends pairs of 56-byte Unix
+sequenced packets. A worker thread checks both payloads, their guards,
+the output fields of the message header and an empty nonblocking receive.
+The main thread checks the second payload after an eventfd notification
+before acknowledging each pair. Across 256 rounds the receiver rotates
+through eight locations and crosses page boundaries with the header,
+the payload, both or neither.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

@@ -12,6 +12,7 @@ pub const SYS_MKDIRAT: Word = 34;
 pub const SYS_UNLINKAT: Word = 35;
 pub const SYS_LINKAT: Word = 37;
 pub const SYS_RENAMEAT: Word = 38;
+pub const SYS_RENAMEAT2: Word = 276;
 pub const SYS_FACCESSAT: Word = 48;
 pub const SYS_CHDIR: Word = 49;
 pub const SYS_FCHDIR: Word = 50;

@@ -140,7 +140,7 @@ pub(super) fn rename_path(
 }
 
 pub(super) fn rename_current(
-    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word,
+    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word, no_replace: bool,
 ) -> Result<Word, i32> {
     // Keep the two inputs below the disjoint high request area.
     if new_len > old_offset || old_offset.checked_add(old_len).is_none_or(|end| end > DESCRIPTOR) {
@@ -148,7 +148,8 @@ pub(super) fn rename_current(
     }
     let old = unsafe { core::slice::from_raw_parts((runtime.posix_shm + old_offset) as *const u8, old_len) };
     let new = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, new_len) };
-    match request_path_reply(runtime, pid, VFS_PATH_RENAME, VFS_PATH_DIRECTORY_ROOT, old, new, 0, 0)? {
+    let op = if no_replace { VFS_PATH_RENAME_NOREPLACE } else { VFS_PATH_RENAME };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, old, new, 0, 0)? {
         (0, 0) => Ok(0),
         _ => Err(EIO),
     }

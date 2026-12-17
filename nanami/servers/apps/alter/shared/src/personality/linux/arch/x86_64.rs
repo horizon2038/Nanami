@@ -192,6 +192,7 @@ pub const SYS_FUTIMESAT: Word = 261;
 pub const SYS_NEWFSTATAT: Word = 262;
 pub const SYS_UNLINKAT: Word = 263;
 pub const SYS_RENAMEAT: Word = 264;
+pub const SYS_RENAMEAT2: Word = 316;
 pub const SYS_LINKAT: Word = 265;
 pub const SYS_READLINKAT: Word = 267;
 pub const SYS_SYMLINKAT: Word = 266;

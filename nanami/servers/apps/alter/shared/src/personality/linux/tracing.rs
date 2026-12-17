@@ -316,7 +316,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | super::SYS_CLOCK_NANOSLEEP
         | SYS_EPOLL_CTL
         | SYS_EPOLL_WAIT => 4,
-        SYS_CLONE | SYS_STATX | SYS_FCHOWNAT | SYS_LINKAT => 5,
+        SYS_CLONE | SYS_STATX | SYS_FCHOWNAT | SYS_LINKAT | super::SYS_RENAMEAT2 => 5,
         _ => 6,
     }
 }
@@ -501,6 +501,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_UNLINKAT => b"unlinkat",
         SYS_LINKAT => b"linkat",
         SYS_RENAMEAT => b"renameat",
+        super::SYS_RENAMEAT2 => b"renameat2",
         SYS_READLINKAT => b"readlinkat",
         SYS_FACCESSAT => b"faccessat",
         SYS_FACCESSAT2 => b"faccessat2",

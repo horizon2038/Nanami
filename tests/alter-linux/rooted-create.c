@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -65,6 +66,10 @@ int main(void) {
     CHECK(saved >= 0 && write(saved, "data", 4) == 4 && close(saved) == 0);
     CHECK(renameat(parent, "tmp/", profile, "lock") == -1 && errno == ENOTDIR);
     CHECK(renameat(parent, "tmp", parent, "profile") == -1 && errno == EISDIR);
+    CHECK(syscall(SYS_renameat2, parent, "tmp", profile, "lock", RENAME_NOREPLACE) == -1 && errno == EEXIST);
+    CHECK(syscall(SYS_renameat2, parent, "tmp", profile, "link", RENAME_NOREPLACE) == -1 && errno == EEXIST);
+    CHECK(syscall(SYS_renameat2, parent, "tmp", profile, "new", RENAME_NOREPLACE) == 0);
+    CHECK(syscall(SYS_renameat2, profile, "new", parent, "tmp", 0) == 0);
     CHECK(renameat(parent, "tmp", profile, "lock") == 0);
     CHECK(fstat(old, &st) == 0 && st.st_size == 0 && close(old) == 0);
     CHECK(renameat(parent, "tmp", profile, "lock") == -1 && errno == ENOENT);

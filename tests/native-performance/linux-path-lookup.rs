@@ -1778,24 +1778,27 @@ fn rename_submits_both_guest_paths_in_one_mutation_and_preserves_provider_errors
     for (error, expected) in [
         (None, Ok(0)),
         (Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
         (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
         (Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
         (Some(VFS_PATH_ERROR_IO), Err(EIO)),
     ] {
         let mut runtime = Runtime::new();
+        let no_replace = error == Some(VFS_PATH_ERROR_EXISTS);
+        let op = if no_replace { VFS_PATH_RENAME_NOREPLACE } else { VFS_PATH_RENAME };
         let old = b"/tmp/write";
         let new = b"/profile/preferences";
         PROVIDER.with_borrow_mut(|p| {
             p.error = error;
-            p.error_operation = Some(VFS_PATH_RENAME);
+            p.error_operation = Some(op);
         });
         runtime.path(old);
         runtime.buffer.copy_within(..old.len(), 4096);
         runtime.path(new);
-        assert_eq!(namespace::rename_current(&mut runtime, 1, 4096, old.len(), new.len()), expected);
+        assert_eq!(namespace::rename_current(&mut runtime, 1, 4096, old.len(), new.len(), no_replace), expected);
         PROVIDER.with_borrow(|p| {
             assert_eq!(p.requests.len(), 1);
-            assert_eq!(p.requests[0].operation, VFS_PATH_RENAME);
+            assert_eq!(p.requests[0].operation, op);
             assert_eq!(p.requests[0].directory, VFS_PATH_DIRECTORY_ROOT);
             assert_eq!(p.requests[0].flags, 0);
             assert_eq!(p.inputs[0], old);

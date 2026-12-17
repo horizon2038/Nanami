@@ -182,7 +182,7 @@ pub(super) fn sys_rename(
     new_path_ptr: Word,
 ) -> Result<Word, i32> {
     sys_renameat(runtime, pid, super::LINUX_AT_FDCWD, old_path_ptr,
-        super::LINUX_AT_FDCWD, new_path_ptr)
+        super::LINUX_AT_FDCWD, new_path_ptr, 0)
 }
 
 pub(super) fn sys_renameat(
@@ -192,11 +192,14 @@ pub(super) fn sys_renameat(
     old_path_ptr: Word,
     new_dirfd: Word,
     new_path_ptr: Word,
+    flags: u32,
 ) -> Result<Word, i32> {
+    const RENAME_NOREPLACE: u32 = 1;
+    if flags & !RENAME_NOREPLACE != 0 { return Err(EINVAL); }
     let old = super::namespace::rename_path(runtime, pid, old_dirfd, old_path_ptr, None)?;
     move_shm_bytes(runtime, 0, LINUX_SECOND_PATH_OFFSET, old.bytes);
     let new = super::namespace::rename_path(runtime, pid, new_dirfd, new_path_ptr, Some(old.file_type))?;
-    super::namespace::rename_current(runtime, pid, LINUX_SECOND_PATH_OFFSET, old.bytes, new.bytes)
+    super::namespace::rename_current(runtime, pid, LINUX_SECOND_PATH_OFFSET, old.bytes, new.bytes, flags != 0)
 }
 
 pub(super) fn readlink_from_current_path(

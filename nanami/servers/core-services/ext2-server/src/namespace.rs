@@ -45,7 +45,7 @@ fn output(session: ClientSession, request: PathRequest, bytes: &[u8]) -> Result<
 /// Both paths are owned by this dispatch. Check both parents, including
 /// sticky directories, before changing either directory entry.
 fn rename(
-    runtime: &mut Ext2Runtime, root: u32, old: &[u8], new: &[u8], caller: PathCredentials,
+    runtime: &mut Ext2Runtime, root: u32, old: &[u8], new: &[u8], caller: PathCredentials, no_replace: bool,
 ) -> Result<(), Error> {
     for path in [old, new] {
         if !path.starts_with(b"/")
@@ -57,6 +57,7 @@ fn rename(
     let (from, source) = disk::resolve_for(runtime, root, root, old, false, false, true, false, caller)?;
     let node = from.node.ok_or(Error::Missing)?;
     let (to, target) = disk::resolve_for(runtime, root, root, new, false, true, true, false, caller)?;
+    if no_replace && to.node.is_some() { return Err(Error::Exists); }
     if from.name.is_empty() || to.name.is_empty() || node.inode == root
         || to.node.is_some_and(|dst| dst.inode == root)
     {
@@ -125,7 +126,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
             | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK
-            | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME)
+            | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE)
         {
             return Err(Error::Access);
         }
@@ -188,14 +189,14 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             }
             handle.inode
         };
-        if request.operation == VFS_PATH_RENAME {
+        if matches!(request.operation, VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE) {
             if request.flags != 0 || request.directory != VFS_PATH_DIRECTORY_ROOT || request.output_bytes != 0 {
                 return Err(Error::Invalid);
             }
             let mut target_storage = [0; 256];
             let target = super::path_input::path(session.shm_local, session.shm_size,
                 request.target_offset, request.target_bytes, &mut target_storage)?;
-            rename(runtime, root, &path, &target, credentials)?;
+            rename(runtime, root, &path, &target, credentials, request.operation == VFS_PATH_RENAME_NOREPLACE)?;
             return Ok((0, 0));
         }
         let remove = matches!(request.operation, VFS_PATH_UNLINK | VFS_PATH_RMDIR);

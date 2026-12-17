@@ -219,6 +219,8 @@ pub const VFS_PATH_RMDIR: Word = 13;
 /// Both names are absolute within the same root. The target field holds the
 /// new name. Neither final component is followed.
 pub const VFS_PATH_RENAME: Word = 14;
+/// As above, but the destination must be absent in the mutation dispatch.
+pub const VFS_PATH_RENAME_NOREPLACE: Word = 15;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 

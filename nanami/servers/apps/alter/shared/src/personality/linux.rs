@@ -1103,13 +1103,14 @@ pub fn dispatch_syscall(
             context.args[3],
             context.args[4],
         ),
-        SYS_RENAMEAT => sys_renameat(
+        SYS_RENAMEAT | SYS_RENAMEAT2 => sys_renameat(
             runtime,
             native_pid,
             context.args[0],
             context.args[1],
             context.args[2],
             context.args[3],
+            if context.number == SYS_RENAMEAT2 { context.args[4] as u32 } else { 0 },
         ),
         SYS_READLINKAT => sys_readlinkat(
             runtime,

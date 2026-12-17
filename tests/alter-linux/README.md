@@ -18,6 +18,9 @@ half of that interval. Compare multiple slow syncs with the queue enabled
 and disabled. Short intervals may give the child no time to run. A sampled
 count of 65536 means the recording buffer filled. Exit zero checks file
 contents, successful sync and process group stability independently of timing.
+Run again with `--statx` to measure a warmed descriptor on a different file
+on the same mount. This checks inode, type and size on every call and exposes
+any remaining waits at the filesystem even when the controller can make progress.
 
 `queued-io-peers.c` checks regular-file reads into a private mapping after
 fork. A sibling thread maps, protects and unmaps a separate page. The child

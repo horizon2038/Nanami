@@ -7,7 +7,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,17 +28,27 @@ static uint64_t ns(void) {
     return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-static int probe(struct shared *s) {
+static int check_stat(int fd, ino_t ino) {
+    struct statx st;
+    unsigned mask = STATX_INO | STATX_TYPE | STATX_SIZE;
+    return statx(fd, "", AT_EMPTY_PATH, mask, &st) == 0 &&
+           (st.stx_mask & mask) == mask && st.stx_ino == ino &&
+           S_ISREG(st.stx_mode) && st.stx_size == 1;
+}
+
+static int probe(struct shared *s, int reader) {
     // Unlike getpid or uname, getpgid needs the controller's job-control state.
     pid_t group = getpgid(0);
     if (group < 0) return 1;
+    struct stat file = {0};
+    if (reader >= 0 && (fstat(reader, &file) || !check_stat(reader, file.st_ino))) return 3;
     for (int i = 0; i < ROUNDS; i++) {
         atomic_store(&s->ready, i * 2 + 1);
         while (atomic_load(&s->command) == i * 3) sched_yield();
         unsigned n = 0;
         while (atomic_load(&s->command) == i * 3 + 1) {
             uint64_t a = ns();
-            if (getpgid(0) != group) return 2;
+            if (reader >= 0 ? !check_stat(reader, file.st_ino) : getpgid(0) != group) return 2;
             uint64_t b = ns();
             if (n < CAPACITY) s->samples[n++] = (struct sample){a, b};
         }
@@ -47,7 +59,8 @@ static int probe(struct shared *s) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--statx"))) return 11;
     alarm(60);
     struct shared *s = mmap(NULL, sizeof(*s), PROT_READ | PROT_WRITE,
                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -57,11 +70,19 @@ int main(void) {
     char path[] = "./sync-progress-XXXXXX";
     int file = mkstemp(path);
     if (file < 0 || unlink(path)) return 2;
+    int reader = -1;
+    if (argc == 2) {
+        char other[] = "./sync-observed-XXXXXX";
+        int writer = mkstemp(other);
+        if (writer < 0 || write(writer, "x", 1) != 1 || close(writer)) return 12;
+        reader = open(other, O_RDONLY);
+        if (reader < 0 || unlink(other)) return 13;
+    }
     pid_t child = fork();
     if (child < 0) return 3;
     if (!child) {
         alarm(59);
-        int result = probe(s);
+        int result = probe(s, reader);
         if (result) atomic_store(&s->ready, -1);
         _exit(result);
     }
@@ -98,6 +119,7 @@ int main(void) {
     }
     int status;
     if (waitpid(child, &status, 0) != child || status || close(file)) return 9;
+    if (reader >= 0 && close(reader)) return 14;
     for (int i = 0; i < ROUNDS; i++)
         printf("%s ns=%" PRIu64 " middle=%u sampled=%u\n", i % 2 ? "fdatasync" : "fsync", duration[i], hits[i], total[i]);
     return 0;

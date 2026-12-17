@@ -23,17 +23,7 @@ pub(super) fn sys_mkdir(
     path_ptr: Word,
     mode: Word,
 ) -> Result<Word, i32> {
-    let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    posix::posix_mkdir_mode(
-        runtime.posix_port,
-        0,
-        vfs_len,
-        creation_mode(runtime, pid, mode)?,
-    )
-    .map(|_| 0)
-    .map_err(map_create_request_error)
+    sys_mkdirat(runtime, pid, super::LINUX_AT_FDCWD, path_ptr, mode)
 }
 
 pub(super) fn sys_mkdirat(
@@ -46,15 +36,11 @@ pub(super) fn sys_mkdirat(
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
     let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    posix::posix_mkdir_mode(
-        runtime.posix_port,
-        0,
-        vfs_len,
-        creation_mode(runtime, pid, mode)?,
-    )
-    .map(|_| 0)
-    .map_err(map_create_request_error)
+    let options = nanami_client::vfs::PathCreate {
+        mode: creation_mode(runtime, pid, mode)? as u16,
+        ..Default::default()
+    };
+    super::namespace::create_current(runtime, pid, len, options, true)
 }
 
 pub(super) fn sys_mknod(
@@ -107,10 +93,7 @@ pub(super) fn mknod_current_path(
 }
 
 pub(super) fn sys_unlink(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
-    let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    posix::posix_unlink(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
+    sys_unlinkat(runtime, pid, super::LINUX_AT_FDCWD, path_ptr, 0)
 }
 
 pub(super) fn sys_link(
@@ -144,17 +127,9 @@ pub(super) fn sys_unlinkat(
     path_ptr: Word,
     flags: Word,
 ) -> Result<Word, i32> {
+    if flags & !LINUX_AT_REMOVEDIR != 0 { return Err(EINVAL); }
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
-    if flags & !LINUX_AT_REMOVEDIR != 0 {
-        return Err(EINVAL);
-    }
-    let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    if (flags & LINUX_AT_REMOVEDIR) != 0 {
-        return posix::posix_rmdir(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error);
-    }
-    posix::posix_unlink(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
+    super::namespace::remove_at(runtime, pid, dirfd, raw_len, flags != 0)
 }
 
 pub(super) fn sys_linkat(
@@ -197,10 +172,7 @@ pub(super) fn sys_linkat(
 }
 
 pub(super) fn sys_rmdir(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
-    let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    posix::posix_rmdir(runtime.posix_port, 0, vfs_len).map(|()| 0).map_err(map_remove_request_error)
+    sys_unlinkat(runtime, pid, super::LINUX_AT_FDCWD, path_ptr, LINUX_AT_REMOVEDIR)
 }
 
 pub(super) fn sys_rename(

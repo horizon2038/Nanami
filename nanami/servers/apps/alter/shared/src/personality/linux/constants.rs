@@ -269,6 +269,7 @@ pub(super) const LINUX_CLONE_SETTLS: Word = 0x0008_0000;
 pub(super) const LINUX_CLONE_CHILD_SETTID: Word = 0x0100_0000;
 
 pub(super) const LINUX_O_CREAT: Word = 0o100;
+pub(super) const LINUX_O_EXCL: Word = 0o200;
 
 pub(super) const LINUX_O_ACCMODE: Word = 0o3;
 

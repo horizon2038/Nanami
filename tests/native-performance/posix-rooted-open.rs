@@ -30,6 +30,9 @@ mod vfs {
             let request = unsafe { ((state.shm + offset) as *const PathRequest).read_unaligned() };
             state.requests.push(request);
             let descriptor = state.descriptor;
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+                return Ok((descriptor, state.kind));
+            }
             let base = state.shm + request.output_offset;
             let prefix = if request.operation == VFS_PATH_OPEN_READONLY { std::mem::size_of::<PathOpenResult>() } else { 0 };
             unsafe {
@@ -458,6 +461,49 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
             let ids = unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() };
             let expected = if uid == 0 { requested } else { PathCredentials { uid: 70_004, gid: 70_005 } };
             assert_eq!(ids, expected);
+        });
+    }
+}
+
+#[test]
+fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
+    for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
+        (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
+        verify_mutable_open(operation, flags);
+    }
+}
+
+fn verify_mutable_open(operation: Word, flags: Word) {
+    let options = PathCreate { mode: 0o600, append: true, writable: true, nonblocking: true, sync: true };
+    for (bits, full) in [(options.encode(), false), (options.encode(), true), (1 << 16, false)] {
+        let mut f = Fixture::new();
+        f.runtime.sessions[0].euid = 70_001;
+        f.runtime.sessions[0].egid = 70_002;
+        if full {
+            f.runtime.open_files.resize(MAX_OPEN_FILES, OpenFile::EMPTY);
+            for file in &mut f.runtime.open_files { file.active = true; }
+        }
+        let req = PathRequest { operation, flags, output_bytes: 0, ..f.request() };
+        f.set_request(req);
+        f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
+        let result = f.handle(16);
+        if full || bits != options.encode() {
+            assert_eq!(result.0, VFS_PATH_RESPONSE_ERROR);
+            assert_eq!(result.1, if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID });
+            BACKEND.with(|b| assert!(b.borrow().requests.is_empty()));
+            continue;
+        }
+        assert_eq!(result, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+        let file = f.runtime.open_files[f.runtime.sessions[0].fds[3].open_file];
+        assert_eq!(file.vfs_handle, 7);
+        assert_eq!(file.status_flags, POSIX_O_APPEND | POSIX_O_WRITABLE | POSIX_O_NONBLOCK | POSIX_O_SYNC);
+        BACKEND.with(|b| {
+            let state = b.borrow();
+            assert_eq!(state.requests.len(), 1);
+            assert_eq!(state.requests[0].flags, flags | VFS_PATH_WITH_CREDENTIALS);
+            let offset = PathCredentials::offset(0, f.backend.len()).unwrap();
+            let ids = unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() };
+            assert_eq!(ids, PathCredentials { uid: 70_001, gid: 70_002 });
         });
     }
 }

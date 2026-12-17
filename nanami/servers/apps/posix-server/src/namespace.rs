@@ -65,7 +65,11 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     } else { None };
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
-    if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted) != (original.operation == VFS_PATH_OPEN_READONLY) {
+    let file_open = matches!(original.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR);
+    if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted)
+        != (original.operation == VFS_PATH_OPEN_READONLY || file_open)
+        || (file_open && granted)
+    {
         // The legacy PATH entry must not silently acquire/return raw VFS handles.
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
     }
@@ -134,6 +138,30 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     };
     let client_output = session.shm_local + original.output_offset;
     let open_prefix = core::mem::size_of::<PathOpenResult>();
+    let file_status = if file_open {
+        if original.target_bytes != core::mem::size_of::<Word>()
+            || original.output_bytes != 0
+        {
+            return invalid;
+        }
+        let bits = unsafe {
+            core::ptr::read_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *const Word)
+        };
+        let Some(options) = PathCreate::from_request(original.operation, original.flags, Word::from_le(bits)) else {
+            return invalid;
+        };
+        // Unavailable descriptor space must not leave a new file behind.
+        // This dispatch owns both tables until the provider replies.
+        if !can_allocate_open_file_and_fd(runtime, index) {
+            return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_FD_LIMIT, 0);
+        }
+        let mut flags = 0;
+        if options.writable { flags |= POSIX_O_WRITABLE; }
+        if options.append { flags |= POSIX_O_APPEND; }
+        if options.nonblocking { flags |= POSIX_O_NONBLOCK; }
+        if options.sync { flags |= POSIX_O_SYNC; }
+        flags
+    } else { 0 };
     let requested_open = request.operation == VFS_PATH_OPEN_READONLY;
     let output_limit = request.output_bytes;
     let resolve_only = requested_open && !can_allocate_open_file_and_fd(runtime, index);
@@ -194,6 +222,18 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         }
     } else { vfs_path_request(runtime.vfs_port, 0) };
     match result {
+        Ok((handle, kind)) if file_open => {
+            if handle == VFS_PATH_OPEN_NONE || kind != VFS_FILE_TYPE_REGULAR {
+                if handle != VFS_PATH_OPEN_NONE {
+                    let _ = vfs_close(runtime.vfs_port, handle);
+                }
+                return invalid;
+            }
+            let (status, fd, _) = alloc_open_file_and_fd(
+                runtime, index, FdKind::Regular, handle, file_status,
+            );
+            (status, fd, kind)
+        }
         Ok((mut detail0, wire_type)) => {
             let cursor = cursor_open && wire_type & VFS_OPEN_CURSOR_TYPE_FLAG != 0;
             let detail1 = if granted { wire_type & VFS_OPEN_GRANT_TYPE_MASK } else { wire_type };

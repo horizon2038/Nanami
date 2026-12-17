@@ -203,7 +203,64 @@ pub const VFS_PATH_OPEN_READONLY: Word = 6;
 /// Resolve the caller-owned handle in directory, confined to the supplied
 /// root. Input path must be ".". Output is a path, never a handle or grant.
 pub const VFS_PATH_HANDLE_NAME: Word = 7;
+/// Exclusive creation never follows an existing final link. The target is
+/// one little-endian word (mode and open status). A successful file request
+/// returns the newly owned handle and its type directly in the reply.
+pub const VFS_PATH_CREATE_FILE: Word = 9;
+pub const VFS_PATH_MKDIR: Word = 10;
+/// Open a canonical regular file for both reading and writing. The target
+/// carries PathCreate status and mode. ALLOW_MISSING permits creation.
+/// A final symlink is rejected, including after a concurrent rename.
+pub const VFS_PATH_OPEN_RDWR: Word = 11;
+/// Remove exactly the final entry under the given root. Never follow a
+/// terminal link or accept a dot component as the name to remove.
+pub const VFS_PATH_UNLINK: Word = 12;
+pub const VFS_PATH_RMDIR: Word = 13;
+pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathCreate {
+    pub mode: u16,
+    pub writable: bool,
+    pub append: bool,
+    pub nonblocking: bool,
+    pub sync: bool,
+}
+
+impl PathCreate {
+    /// Validate before forwarding and again at the filesystem. A malformed
+    /// request must never turn an exclusive create into a truncating open.
+    pub fn from_request(operation: Word, flags: Word, bits: Word) -> Option<Self> {
+        let flags = flags & !VFS_PATH_WITH_CREDENTIALS;
+        let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
+        match operation {
+            VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
+            VFS_PATH_OPEN_RDWR if options.writable
+                && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
+            _ => None,
+        }
+    }
+
+    pub fn encode(self) -> Word {
+        (self.mode & 0o7777) as Word
+            | ((self.writable as Word) << 12)
+            | ((self.append as Word) << 13)
+            | ((self.nonblocking as Word) << 14)
+            | ((self.sync as Word) << 15)
+    }
+
+    pub fn decode(bits: Word, directory: bool) -> Option<Self> {
+        let maximum = if directory { 0o7777 } else { u16::MAX as Word };
+        (bits <= maximum).then_some(Self {
+            mode: (bits & 0o7777) as u16,
+            writable: bits & (1 << 12) != 0,
+            append: bits & (1 << 13) != 0,
+            nonblocking: bits & (1 << 14) != 0,
+            sync: bits & (1 << 15) != 0,
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -321,6 +378,10 @@ pub const VFS_PATH_ERROR_NO_SPACE: Word = 8;
 pub const VFS_PATH_ERROR_READ_ONLY: Word = 9;
 pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_PATH_ERROR_ACCESS: Word = 11;
+pub const VFS_PATH_ERROR_FD_LIMIT: Word = 12;
+pub const VFS_PATH_ERROR_IS_DIRECTORY: Word = 13;
+pub const VFS_PATH_ERROR_NOT_EMPTY: Word = 14;
+pub const VFS_PATH_ERROR_PERMISSION: Word = 15;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

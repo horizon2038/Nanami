@@ -50,7 +50,9 @@ impl FileTable {
         true
     }
 
-    pub(crate) fn allocate(&mut self, file: LinuxFile, minimum: Word, limit: Word) -> Option<Word> {
+    /// Ensure a synchronous open can finish before it modifies the namespace.
+    /// No descriptor is published and the file-table generation stays intact.
+    pub(crate) fn prepare_slot(&mut self, minimum: Word, limit: Word) -> Option<Word> {
         if self.address == 0 || minimum >= limit { return None; }
         let storage = unsafe { &*(self.address as *const Storage) };
         let first = storage.first_free;
@@ -60,10 +62,15 @@ impl FileTable {
         let fd = (start..files.len().min(limit)).find(|&i| !files[i].is_open())
             .unwrap_or(start.max(files.len()));
         if fd >= limit || !self.ensure_len(fd + 1) { return None; }
+        Some(fd)
+    }
+
+    pub(crate) fn allocate(&mut self, file: LinuxFile, minimum: Word, limit: Word) -> Option<Word> {
+        let fd = self.prepare_slot(minimum, limit)?;
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         storage.files[fd] = file;
         storage.generation.set(next_generation(&NEXT_GENERATION));
-        if start == first && file.is_open() { storage.first_free = fd + 1; }
+        if minimum <= storage.first_free && file.is_open() { storage.first_free = fd + 1; }
         Some(fd)
     }
 

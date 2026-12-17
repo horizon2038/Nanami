@@ -30,6 +30,9 @@ fn open_current_path(
     if let Some(fd) = io_stage!(runtime, OpenVirtual, open_virtual_path(runtime, pid, len, linux_flags))? {
         return Ok(fd);
     }
+    if linux_flags & (LINUX_O_ACCMODE | LINUX_O_DIRECTORY) == LINUX_O_RDWR {
+        return open_disk_file(runtime, pid, len, linux_flags, mode, false);
+    }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
     let fallback = super::virtual_fs::fallback_file(path);
     let flags = translate_open_flags(linux_flags);
@@ -50,6 +53,29 @@ fn open_current_path(
         (result, _) => result.map_err(map_path_request_error)?,
     };
     allocate_posix_file(runtime, pid, fd, linux_flags, 0, false)
+}
+
+fn open_disk_file(
+    runtime: &mut Runtime, pid: Word, len: Word, flags: Word, mode: Word, exclusive: bool,
+) -> Result<Word, i32> {
+    use nanami_client::vfs::*;
+    let options = PathCreate {
+        mode: super::filesystem::creation_mode(runtime, pid, mode)? as u16,
+        writable: flags & LINUX_O_ACCMODE != 0,
+        append: flags & LINUX_O_APPEND != 0,
+        nonblocking: flags & LINUX_O_NONBLOCK != 0,
+        sync: flags & (LINUX_O_SYNC | LINUX_O_DSYNC) != 0,
+    };
+    runtime.prepare_linux_file(pid).ok_or(EMFILE)?;
+    let fd = if exclusive {
+        super::namespace::create_current(runtime, pid, len, options, false)?
+    } else {
+        let mut policy = 0;
+        if flags & LINUX_O_CREAT != 0 { policy |= VFS_PATH_ALLOW_MISSING; }
+        if flags & LINUX_O_TRUNC != 0 { policy |= VFS_PATH_TRUNCATE; }
+        super::namespace::open_current(runtime, pid, len, options, VFS_PATH_OPEN_RDWR, policy)?
+    };
+    allocate_posix_file(runtime, pid, fd, flags, 0, false)
 }
 
 fn allocate_posix_file(runtime: &mut Runtime, pid: Word, fd: Word, linux_flags: Word, grant: Word, cursor: bool) -> Result<Word, i32> {
@@ -81,6 +107,20 @@ pub(super) fn sys_openat(
     // use their create/unlink fallback instead of receiving a directory FD.
     if linux_flags & super::LINUX_O_TMPFILE_BIT != 0 {
         return Err(super::EOPNOTSUPP);
+    }
+    let exclusive = LINUX_O_CREAT | LINUX_O_EXCL;
+    if linux_flags & exclusive == exclusive {
+        // An existing link (even a dangling one) must cause EEXIST. Never
+        // follow the leaf or retry via a separate non-exclusive open.
+        if linux_flags & LINUX_O_DIRECTORY != 0 { return Err(EINVAL); }
+        let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
+        if super::current_virtual_node(runtime, pid, len).is_some() { return Err(EEXIST); }
+        if super::is_linux_virtual_path(runtime.posix_shm, len)
+            || runtime.managed_process(pid).is_some_and(|p| p.rootfs.readonly)
+        {
+            return Err(EROFS);
+        }
+        return open_disk_file(runtime, pid, len, linux_flags, mode, true);
     }
     // Fusion preserves the Linux flags on the local descriptor. It may omit
     // only flags that the legacy backend translation already omits. Status or

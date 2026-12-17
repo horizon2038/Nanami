@@ -24,6 +24,7 @@ pub(super) fn path_error(error: PathError) -> i32 {
         PathError::Filesystem(code) => match code {
             VFS_PATH_ERROR_MISSING => ENOENT,
             VFS_PATH_ERROR_NOT_DIRECTORY => ENOTDIR,
+            VFS_PATH_ERROR_IS_DIRECTORY => EISDIR,
             VFS_PATH_ERROR_LOOP => ELOOP,
             VFS_PATH_ERROR_TOO_LONG => ENAMETOOLONG,
             VFS_PATH_ERROR_EXISTS => EEXIST,
@@ -32,6 +33,9 @@ pub(super) fn path_error(error: PathError) -> i32 {
             VFS_PATH_ERROR_READ_ONLY => EROFS,
             VFS_PATH_ERROR_UNSUPPORTED => EOPNOTSUPP,
             VFS_PATH_ERROR_ACCESS => EACCES,
+            VFS_PATH_ERROR_NOT_EMPTY => ENOTEMPTY,
+            VFS_PATH_ERROR_PERMISSION => EPERM,
+            VFS_PATH_ERROR_FD_LIMIT => EMFILE,
             _ => EINVAL,
         },
     }
@@ -52,6 +56,65 @@ pub(super) fn request_path(
         copy_reply_to_shm(runtime, details.0);
     }
     Ok(details)
+}
+
+/// The Linux caller has already handled virtual mounts. Rewalk the canonical
+/// path under the guest root and test the final component in the same dispatch
+/// as insertion. Do not reopen by name after a successful create.
+pub(super) fn create_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, directory: bool,
+) -> Result<Word, i32> {
+    let op = if directory { VFS_PATH_MKDIR } else { VFS_PATH_CREATE_FILE };
+    open_current(runtime, pid, len, options, op, 0)
+}
+
+pub(super) fn open_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, op: Word, flags: Word,
+) -> Result<Word, i32> {
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    if path.first() != Some(&b'/') || len >= LINUX_CWD_MAX { return Err(EINVAL); }
+    let (result, kind) = request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT,
+        path, &options.encode().to_le_bytes(), flags, 0)?;
+    if op == VFS_PATH_MKDIR {
+        if result != 0 || kind != 0 { return Err(EIO); }
+    } else if kind != VFS_FILE_TYPE_REGULAR || result == VFS_PATH_OPEN_NONE {
+        if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, result); }
+        return Err(EIO);
+    }
+    Ok(result)
+}
+
+/// Preserve the final component before canonicalization. In particular,
+/// "link/" must never turn an unlink or rmdir into removal of its target.
+pub(super) fn remove_at(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, directory: bool,
+) -> Result<Word, i32> {
+    if input_bytes == 0 { return Err(ENOENT); }
+    if input_bytes >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let end = input.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
+    let special = match input[..end].rsplit(|&b| b == b'/').next() {
+        Some(b".") => Some(if directory { EINVAL } else { EISDIR }),
+        Some(b"..") => Some(if directory { ENOTEMPTY } else { EISDIR }),
+        _ => None,
+    };
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
+    if let Some(error) = special { return Err(error); }
+    let len = resolved.bytes;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    if !directory && end != input_bytes {
+        return Err(match resolved.file_type {
+            VFS_FILE_TYPE_DIRECTORY => EISDIR,
+            VFS_FILE_TYPE_UNKNOWN => ENOENT,
+            _ => ENOTDIR,
+        });
+    }
+    let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, path, &[], 0, 0)? {
+        (0, 0) => Ok(0),
+        _ => Err(EIO),
+    }
 }
 
 pub(super) fn readlink_current_path(
@@ -166,7 +229,10 @@ fn request_path_reply(
         VFS_PATH_READLINK => super::wait_shape::path_step(runtime, pid, 1),
         _ => {},
     }
-    let details = if operation == VFS_PATH_OPEN_READONLY {
+    let details = if matches!(operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+        // A lost reply may have created the inode. Never retry the operation.
+        posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
+    } else if operation == VFS_PATH_OPEN_READONLY {
         loop {
             let result = match runtime.rooted_grants {
                 2 => posix_rooted_open_cursor_granted_request(runtime.posix_port, DESCRIPTOR),

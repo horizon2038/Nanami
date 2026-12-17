@@ -36,6 +36,10 @@ const EBADF: i32 = 9;
 const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+const EBUSY: i32 = 16;
+const EPERM: i32 = 1;
+const ENOTEMPTY: i32 = 39;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
@@ -50,7 +54,9 @@ const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
 const LINUX_O_RDONLY: Word = 0;
+const LINUX_O_RDWR: Word = 2;
 const LINUX_O_CREAT: Word = 0o100;
+const LINUX_O_EXCL: Word = 0o200;
 const LINUX_O_TRUNC: Word = 0o1000;
 const LINUX_O_APPEND: Word = 0o2000;
 const LINUX_O_NONBLOCK: Word = 0o4000;
@@ -208,6 +214,10 @@ mod vfs {
             }
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
+            }
+            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR) {
+                assert!(!direct);
+                return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
             if !matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
                 return Ok((0, 0));
@@ -498,6 +508,9 @@ impl Runtime {
         self.process.cwd_len = path.len();
         self.cwd_source = path.as_ptr() as Word;
         true
+    }
+    fn prepare_linux_file(&mut self, _: Word) -> Option<Word> {
+        (!self.allocation_full).then_some(3)
     }
     fn allocate_linux_file(&mut self, _: Word, file: LinuxFile, _: Word) -> Option<Word> {
         if self.allocation_full { return None; }
@@ -1650,5 +1663,122 @@ fn maximum_canonical_reply_and_mismatched_metadata_type_are_validated() {
             namespace::stat_at(&mut r, 1, LINUX_AT_FDCWD, bytes, true),
             Err(EIO)
         );
+    }
+}
+
+#[test]
+fn exclusive_create_never_follows_the_leaf_or_retries_a_failed_create() {
+    for (error, expected) in [
+        (None, Ok(3)),
+        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+        (Some(VFS_PATH_ERROR_FD_LIMIT), Err(EMFILE)),
+        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_CREATE_FILE);
+        });
+        let flags = LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_APPEND | LINUX_O_CLOEXEC | 2;
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            flags, 0o640), expected);
+        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+        if error.is_none() {
+            assert_eq!(runtime.allocated[0].posix_fd, 21);
+            assert_eq!(runtime.allocated[0].flags, LINUX_FD_CLOEXEC);
+        }
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.requests[1].operation, VFS_PATH_CREATE_FILE);
+            assert_eq!(p.legacy_opens, 0);
+            let options = PathCreate { mode: 0o640, append: true, writable: true, ..Default::default() };
+            assert_eq!(&p.captured_target[..p.captured_target_len], &options.encode().to_le_bytes());
+        });
+    }
+}
+
+#[test]
+fn exclusive_create_preflights_the_guest_fd_before_mutation() {
+    let mut runtime = Runtime::new();
+    runtime.allocation_full = true;
+    assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+        LINUX_O_CREAT | LINUX_O_EXCL, 0o600), Err(EMFILE));
+    PROVIDER.with(|p| assert!(p.borrow().requests.iter().all(|r| r.operation == VFS_PATH_RESOLVE)));
+}
+
+#[test]
+fn read_write_open_never_retries_or_requests_a_read_grant() {
+    for (error, expected) in [
+        (None, Ok(3)),
+        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+        (Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+        (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_OPEN_RDWR);
+        });
+        let flags = LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC;
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            flags, 0o640), expected);
+        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_RDWR);
+            assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
+            assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
+        });
+    }
+}
+
+#[test]
+fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
+    for (directory, error, expected) in [
+        (false, None, Ok(0)),
+        (true, None, Ok(0)),
+        (false, Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+        (false, Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+        (true, Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+        (true, Some(VFS_PATH_ERROR_NOT_DIRECTORY), Err(ENOTDIR)),
+        (false, Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
+        (false, Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+        PROVIDER.with_borrow_mut(|p| {
+            p.error = error;
+            p.error_operation = Some(op);
+            p.path = b"/profile/item".to_vec();
+        });
+        let n = runtime.path(if directory { b"item///" } else { b"item" });
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, directory), expected);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.inputs[0], b"item");
+            assert_eq!(p.requests[1].operation, op);
+            assert_eq!(p.requests[1].flags, 0);
+            assert_eq!(p.requests[1].directory, VFS_PATH_DIRECTORY_ROOT);
+            assert_eq!(p.inputs[1], b"/profile/item");
+        });
+    }
+}
+
+#[test]
+fn terminal_dot_components_and_root_are_never_removed() {
+    for (path, error) in [(b"/" as &[u8], EBUSY), (b"item/.", EINVAL), (b"item/../", ENOTEMPTY)] {
+        let mut runtime = Runtime::new();
+        let n = runtime.path(path);
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, true), Err(error));
+        PROVIDER.with_borrow(|p| assert!(p.requests.iter().all(|q| q.operation == VFS_PATH_RESOLVE)));
     }
 }

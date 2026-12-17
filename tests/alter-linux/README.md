@@ -1865,6 +1865,19 @@ mode. Two iovecs point into the same untouched page of a large shared
 file mapping. The fixture checks the gap between the fields, reads the
 result back through the file, and checks that the socket queue is empty.
 
+## Exclusive creation under the guest root
+
+Build the libc fixture with
+`cc -O2 -Wall -Wextra -Werror tests/alter-linux/rooted-create.c -o rooted-create`.
+Run it in a disposable, writable ext2 directory in the Debian guest.
+Require exit status 0 and `ROOTED-CREATE-PASS`. The test uses relative
+directory FDs, checks umask and owner fields, writes and reads through
+the original description, and checks that a second exclusive open
+cannot truncate a file or follow a live or dangling symlink.
+The test also reopens the file for reading and writing through a symlink,
+checks rejection with O_NOFOLLOW, verifies that truncation through a second
+descriptor is visible to the first and checks the mode on nonexclusive creation.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

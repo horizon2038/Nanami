@@ -118,8 +118,11 @@ pub const OS_REQUEST_PROCESS_MAPPING_PROTECT: Word = 0x102a;
 /// Atomic u32 compare/exchange on supervised RAM: (PID, VA, expected, desired) -> previous.
 pub const OS_REQUEST_PROCESS_MEMORY_COMPARE_EXCHANGE: Word = 0x102b;
 /// Create a suspended raw task sharing a supervised task's address space.
-/// args: source PID, PCB destination slot, priority, reserved (zero).
+/// args: source PID, PCB destination slot, priority, zero or OS_THREAD_PARENT_WAITS.
 pub const OS_REQUEST_PROCESS_THREAD_CREATE: Word = 0x102c;
+/// Placement hint for a sealed child whose supervisor parks the parent until
+/// the child exits or detaches the shared VM. Does not suspend either task.
+pub const OS_THREAD_PARENT_WAITS: Word = 2;
 /// Create a suspended raw task with a private snapshot of a supervised VM.
 /// args: source PID, PCB destination slot, priority, options (zero or
 /// OS_FORK_SHARE_READONLY). Zero retains the eager private-copy behavior.

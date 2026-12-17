@@ -661,18 +661,22 @@ pub fn request_process_thread_create(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    let (status, pid, _) = call_os_port(
+    request_raw_task(OS_REQUEST_PROCESS_THREAD_CREATE, source_pid, pcb_destination_slot, priority, 0)
+}
+
+/// The supervisor parks the parent until the shared-VM child exits or execs.
+pub fn request_process_serial_child(
+    source_pid: Word,
+    pcb_destination_slot: Word,
+    priority: Word,
+) -> Result<Word, RequestError> {
+    request_raw_task(
         OS_REQUEST_PROCESS_THREAD_CREATE,
         source_pid,
         pcb_destination_slot,
         priority,
-        0,
-        5,
-    )?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(pid)
+        OS_THREAD_PARENT_WAITS,
+    )
 }
 
 /// Snapshot the current VM, without opening or loading its executable again.
@@ -682,7 +686,7 @@ pub fn request_process_fork(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    request_process_fork_options(source_pid, pcb_destination_slot, priority, 0)
+    request_raw_task(OS_REQUEST_PROCESS_FORK, source_pid, pcb_destination_slot, priority, 0)
 }
 
 /// Opt-in private COW (legacy function name). The supervisor must quiesce all
@@ -693,7 +697,8 @@ pub fn request_process_fork_shared_readonly(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    request_process_fork_options(
+    request_raw_task(
+        OS_REQUEST_PROCESS_FORK,
         source_pid,
         pcb_destination_slot,
         priority,
@@ -701,14 +706,15 @@ pub fn request_process_fork_shared_readonly(
     )
 }
 
-fn request_process_fork_options(
+fn request_raw_task(
+    operation: Word,
     source_pid: Word,
     pcb_destination_slot: Word,
     priority: Word,
     options: Word,
 ) -> Result<Word, RequestError> {
     let (status, pid, _) = call_os_port(
-        OS_REQUEST_PROCESS_FORK,
+        operation,
         source_pid,
         pcb_destination_slot,
         priority,

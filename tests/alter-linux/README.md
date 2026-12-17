@@ -2103,3 +2103,14 @@ desktop with writable ext2 storage at `/tmp`. Expect exit status 0 and
 pointer arrays to execve, including an argument spanning a page boundary.
 The new image checks the arguments, environment and NUL-separated
 `/proc/self/cmdline`. Run in both UtD and isolated mode.
+
+## Initial access rights on shared pages
+
+Build with `cc -O2 -Wall -Wextra -Werror tests/alter-linux/shared-initial-prot.c -o shared-initial-prot`.
+Run in UtD and isolated mode and expect exit status 0 with
+`SHARED-INITIAL-PROT-PASS`. Three children each create a fresh read-only
+alias after fork. They check a read and an unsuccessful uname copyout,
+then attempt a direct store. The parent checks for SIGSEGV at each store
+and verifies the original bytes through its writable alias. The selected
+pages cover two full batches and the final short batch. Finally, a write
+to a single page after mprotect must become visible through both aliases.

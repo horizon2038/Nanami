@@ -834,6 +834,8 @@ mod futex;
 mod descriptors;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memfd.rs"]
 mod memfd;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_sync.rs"]
+mod memory_sync;
 #[path = "linux-file-page-ranges.rs"]
 mod file_page_range_tests;
 #[path = "shared-inherit-tests.rs"]
@@ -5530,6 +5532,45 @@ fn memfd_truncate_sparse_pages_matches_byte_reference_and_regrowth() {
             assert_eq!(unsafe { core::slice::from_raw_parts(address as *const u8, LINUX_PAGE_SIZE) }, expected);
         }
     }
+}
+
+#[test]
+fn msync_validates_before_contacting_the_provider_and_only_waits_for_shared_sync() {
+    let (mut r, id, _) = collectible_memfd(0);
+    let base = 0x500000;
+    let page = LINUX_PAGE_SIZE;
+    assert!(r.add_mapping(1, base, page, 3));
+    assert!(r.add_mapping(1, base + 2 * page, page, 1));
+    let memory = r.poll_objects.memory_mut(id).unwrap();
+    memory.maps.push(lookup_mapping(1, base));
+    memory.maps.push(poll_objects::MemoryMapping {
+        shared: false, ..lookup_mapping(1, base + 2 * page)
+    });
+    let sync = |r: &Runtime, start, len, flags| {
+        memory_sync::Request::new(start, len, flags)?.apply(r, 1)
+    };
+    for flags in [0, 1, 2, 3] {
+        assert_eq!(sync(&r, base, page - 1, flags), Ok(()));
+        assert_eq!(sync(&r, base, page + 1, flags), Err(ENOMEM));
+    }
+    for flags in [5, 7, 8, u32::MAX] {
+        assert_eq!(sync(&r, base, page, flags), Err(EINVAL));
+    }
+    assert_eq!(sync(&r, base + 1, 1, 4), Err(EINVAL));
+    assert_eq!(sync(&r, base, Word::MAX - page, 4), Err(ENOMEM));
+    assert_eq!(sync(&r, base + page, 0, 4), Ok(()));
+    assert_eq!(sync(&r, base + 2 * page, page, 4), Ok(()));
+    assert!(r.managed[0].mappings.set_page_lock(base, base + page, true));
+    assert_eq!(sync(&r, base, 1, 6), Err(EBUSY));
+    assert_eq!(sync(&r, base, page, 3), Err(EBUSY));
+    MEMFD_SYNCS.with(|trace| assert!(trace.borrow().0.is_empty()));
+    assert_eq!(sync(&r, base, 1, 4), Ok(()));
+    assert_eq!(sync(&r, base, 3 * page, 4), Err(ENOMEM));
+    MEMFD_SYNCS.with(|trace| {
+        assert_eq!(trace.borrow().0, [77, 77]);
+        trace.borrow_mut().1 = Some(3);
+    });
+    assert_eq!(sync(&r, base, 1, 4), Err(EIO));
 }
 
 #[test]

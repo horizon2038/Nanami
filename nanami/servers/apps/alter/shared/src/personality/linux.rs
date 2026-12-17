@@ -24,6 +24,8 @@ mod private_memory;
 mod memory_advice;
 #[path = "linux/memory_lock.rs"]
 mod memory_lock;
+#[path = "linux/memory_sync.rs"]
+mod memory_sync;
 #[path = "linux/random.rs"]
 mod random;
 pub(crate) use private_memory::materialize_private_write_fault;
@@ -815,7 +817,7 @@ pub fn dispatch_syscall(
             context.args[2],
         ),
         SYS_MUNMAP => sys_munmap(runtime, native_pid, context.args[0], context.args[1]),
-        SYS_MSYNC => sys_msync(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_MSYNC => sys_msync(runtime, native_pid, context.args[0], context.args[1], context.args[2] as u32),
         SYS_MINCORE => memory_advice::mincore(runtime, native_pid, context.args[0], context.args[1], context.args[2]),
         SYS_SYNC_FILE_RANGE => sync::sync_file_range(runtime, native_pid, context.args),
         SYS_MLOCK | SYS_MUNLOCK => memory_lock::change(

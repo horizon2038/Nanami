@@ -1396,6 +1396,35 @@ fn direct_deferred_image_has_one_private_owner_and_initialized_bytes_before_any_
 }
 
 #[test]
+fn indexed_snapshot_fault_uses_live_owner_without_collecting_a_range() {
+    let mut a = huge_alpha();
+    a.memory.large_enabled = false;
+    let base = 0x800000;
+    let pages = memory_snapshot::SNAPSHOT_POPULATE_PAGES;
+    a.map_process_initialized_pages_deferred(2, base - pages * PAGE_SIZE,
+        pages * 2, None, PAGE_SIZE).unwrap();
+    for i in 0..2048 {
+        a.processes.register_pool_alias(2, 0x2000000 + i * PAGE_SIZE,
+            100000 + i, 200000 + i).unwrap();
+    }
+    assert!(a.processes.find_active_physical_allocation_reference(2, base, 1).is_some());
+    assert!(a.processes.physical_pages_indexed(2));
+    let before = a.processes.snapshots.get();
+    a.processes.take_physical_page_range_visits();
+    assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
+        identifier: 3, code: 0, arg0: 2, arg1: base, arg2: 1, arg3: 0,
+    }), Ok(1));
+    assert_eq!(a.processes.snapshots.get(), before);
+    assert_eq!(a.processes.take_physical_page_range_visits(), 0);
+    let vm = a.processes.vm_space(2).unwrap();
+    for i in 0..pages {
+        let va = base + i * PAGE_SIZE;
+        assert!(!vm.mapping_deferred(va));
+        assert_eq!(vm.hardware_permissions(va), 1);
+    }
+}
+
+#[test]
 fn snapshot_population_preserves_reference_counts_and_failed_map_prefix() {
     for ordinal in [1, 17, memory_snapshot::SNAPSHOT_POPULATE_PAGES,
         memory_snapshot::SNAPSHOT_POPULATE_PAGES + 1] {

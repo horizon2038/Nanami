@@ -357,39 +357,47 @@ impl Alpha {
         const CLUSTER: usize = SNAPSHOT_POPULATE_PAGES * PAGE_SIZE;
         let base = page & !(CLUSTER - 1);
         let end = base.checked_add(CLUSTER).ok_or(CapabilityError::InvalidArgument)?;
-        // No Alpha event can mutate ownership during this synchronous walk.
-        // Collect bounded one-page records once instead of restarting the
-        // owner's chain for every leaf. Allocation failure or duplicate VAs
-        // retain point lookup's original newest-record semantics below.
-        // Refcounts, pool Frames and VM rights are still checked at each MAP.
-        let allocations = self.processes.try_physical_pages_in_range(pid, base, end, SNAPSHOT_POPULATE_PAGES);
+        // An indexed owner already supports exact, newest-record lookups.
+        // Avoid collecting a second index (and probing each key twice).
+        // For unindexed owners retain one bounded walk and its scalar fallback.
+        let allocations = if self.processes.physical_pages_indexed(pid) {
+            None
+        } else {
+            self.processes.try_physical_pages_in_range(pid, base, end, SNAPSHOT_POPULATE_PAGES)
+        };
+        let (vm, pages) = self.processes.snapshot_window(pid).ok_or(CapabilityError::Fatal)?;
+        // R/RX only, all leaves backed, pending and certain at entry. MAP
+        // changes only the current leaf. Mixed windows still check every VA.
+        let uniform = vm.deferred_snapshot_permissions(base, end);
         let mut allocation_index = 0;
         #[cfg(not(test))]
         let mut populated = 0;
         for va in (base..end).step_by(PAGE_SIZE) {
-            let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
-            if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) || vm.permissions(va) == 0 {
-                continue;
-            }
+            let permissions = if let Some(rights) = uniform {
+                rights
+            } else {
+                if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) { continue; }
+                let rights = vm.permissions(va);
+                if rights == 0 { continue; }
+                rights
+            };
             let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
-            let permissions = vm.permissions(va);
             let allocation = if let Some(rows) = &allocations {
                 while allocation_index < rows.len() && rows[allocation_index].base_va < va {
                     allocation_index += 1;
                 }
                 rows.get(allocation_index).filter(|row| row.base_va == va).copied()
             } else {
-                self.processes.find_active_physical_allocation_reference(pid, va, 1)
+                pages.active(va)
             }
                 .filter(|allocation| !allocation.owns_frame_cap)
                 .ok_or(CapabilityError::PermissionDenied)?;
-            if self.processes.physical_reference_count(allocation) == 0
+            if !pages.referenced(allocation)
                 || self.memory.physical_frame_descriptor_from_index(allocation.base_page) != Some(frame) {
                 return Err(CapabilityError::PermissionDenied);
             }
-            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
             if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
-            let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
+            let hardware = if permissions & 2 != 0 && vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
             let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)
                 .ok_or(CapabilityError::Fatal)?;
             if let Err(error) = arch::address_space::map(context.address_space, frame, va, attributes) {

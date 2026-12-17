@@ -212,6 +212,21 @@ pub struct ProcessPhysicalAllocation {
     pub owns_frame_cap: bool,
 }
 
+pub(crate) struct SnapshotPages<'a> {
+    owner: usize,
+    allocations: &'a PhysicalAllocations,
+}
+
+impl SnapshotPages<'_> {
+    pub(crate) fn active(&self, va: usize) -> Option<ProcessPhysicalAllocation> {
+        self.allocations.find(AllocationState::Active, self.owner, va, 1)
+    }
+
+    pub(crate) fn referenced(&self, allocation: ProcessPhysicalAllocation) -> bool {
+        self.allocations.count(allocation) != 0
+    }
+}
+
 /// Request-local ownership handle. Never retain across event-loop iterations.
 #[derive(Clone, Copy)]
 pub struct PhysicalPageReference {
@@ -1019,6 +1034,22 @@ impl ProcessManager {
                 allocations.push((allocation, last));
             });
         Ok(allocations)
+    }
+
+    pub(crate) fn physical_pages_indexed(&self, pid: usize) -> bool {
+        self.physical_allocations.indexed(self.memory_owner_pid(pid))
+    }
+
+    /// A synchronous fault can install PTEs, but cannot change backing or
+    /// refcounts. Resolve the VM owner once and keep those borrows disjoint.
+    pub(crate) fn snapshot_window(&mut self, pid: usize)
+        -> Option<(&mut VmSpace, SnapshotPages<'_>)>
+    {
+        let owner = self.memory_owner_pid(pid);
+        let index = self.vm_index(owner)?;
+        Some((self.vm_spaces[index].space.as_mut(), SnapshotPages {
+            owner, allocations: &self.physical_allocations,
+        }))
     }
 
     pub fn find_active_physical_allocation_reference(

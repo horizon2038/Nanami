@@ -895,9 +895,13 @@ impl PhysicalAllocations {
         true
     }
 
+    pub(super) fn indexed(&self, pid: usize) -> bool {
+        self.lookup.borrow().owners.get(pid).is_some()
+    }
+
     pub(super) fn find(&self, state: AllocationState, pid: usize, base: usize, pages: usize)
         -> Option<ProcessPhysicalAllocation> {
-        if self.lookup.borrow().owners.get(pid).is_some() {
+        if self.indexed(pid) {
             return self.find_indexed(state, pid, base, pages);
         }
         let mut next = self.heads(state).get(pid);

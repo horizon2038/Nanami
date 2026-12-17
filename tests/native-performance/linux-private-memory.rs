@@ -1378,8 +1378,10 @@ fn parked_peers_do_not_need_a_fresh_probe() {
     runtime.managed[1].parked = true;
     runtime.managed[2].file_io_waiting = true;
     BACKEND.with_borrow_mut(|b| b.fresh = Some(Err(())));
-    assert!(private_repaired(&runtime, 1, 0x12345, 6));
+    let expected = cfg!(target_arch = "x86_64").then_some(true);
+    assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6), expected);
     BACKEND.with_borrow(|b| {
+        if expected.is_none() { assert!(b.calls.is_empty()); }
         assert_eq!(b.fresh_queries, 0);
         assert!(!b.calls.iter().any(|c| matches!(c, Call::Suspend(_))));
     });

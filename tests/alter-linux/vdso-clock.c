@@ -16,6 +16,60 @@ extern void _exit(int);
 extern int execl(const char *, const char *, ...);
 extern int *__errno_location(void);
 extern int fflush(void *);
+
+#if defined(__x86_64__)
+/* Optional diagnostic for the same dynamic executable on Linux and Alter.
+ * Keep the lazy linker, printing and percentile calculation outside the
+ * timestamp brackets. TSC deltas include preemption and VM exits. */
+extern void qsort(void *, word, word, int (*)(const void *, const void *));
+static int compare_ticks(const void *a, const void *b) {
+    word x = *(const word *)a, y = *(const word *)b;
+    return (x > y) - (x < y);
+}
+static word tsc(void) {
+    unsigned low, high;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(low), "=d"(high) :: "memory");
+    return ((word)high << 32) | low;
+}
+static unsigned apic_id(void) {
+    unsigned a = 1, b;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b) : : "ecx", "edx", "memory");
+    return b >> 24;
+}
+static int trap_clock(int id, struct timespec *value) {
+    return (int)syscall(228, id, value);
+}
+static int clock_latency(int (*direct)(int, struct timespec *)) {
+    enum { WARM = 48, COUNT = 2048 };
+    static word ticks[3][COUNT];
+    int (*const read_time[])(int, struct timespec *) = {direct, clock_gettime, trap_clock};
+    const char *const path[] = {"vdso", "glibc", "syscall"};
+    unsigned cpu = apic_id();
+    struct timespec value;
+    word last = 0;
+    for (int i = -WARM; i < COUNT; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            word start = tsc();
+            int rc = read_time[j](1, &value);
+            word end = tsc();
+            if (rc || end <= start || value.nsec < 0 || value.nsec >= 1000000000
+                || nanos(value) < last) { return 43; }
+            last = nanos(value);
+            if (i >= 0) { ticks[j][i] = end - start; }
+        }
+    }
+    if (apic_id() != cpu) { return 44; }
+    for (int j = 0; j < 3; ++j) {
+        word *v = ticks[j];
+        qsort(v, COUNT, sizeof(*v), compare_ticks);
+        printf("CLOCK-TSC path=%s apic=%u n=%d median=%lu p95=%lu p99=%lu\n",
+               path[j], cpu, COUNT, v[COUNT / 2 - 1] + (v[COUNT / 2] - v[COUNT / 2 - 1]) / 2,
+               v[(COUNT * 95 + 99) / 100 - 1], v[(COUNT * 99 + 99) / 100 - 1]);
+    }
+    return 0;
+}
+#endif
+
 /* The HPET pointer and period are the final two words of .text. Several
  * public entry points share that section, each with its own symbol size. */
 static word *clock_info(unsigned char *elf, void *function) {
@@ -137,6 +191,9 @@ int test_main(int argc, char **argv) {
     if (!handle) { return 4; }
     int (*direct)(int, struct timespec *) = dlvsym(handle, "__vdso_clock_gettime", "LINUX_2.6");
     if (!direct) { return 5; }
+#if defined(__x86_64__)
+    if (argc > 1 && argv[1][0] == 'b') { return clock_latency(direct); }
+#endif
     word *info = clock_info(elf, (void *)direct);
     if (!info || !info[0] || !info[1]) { return 17; }
     if (argc > 1 && argv[1][0] == 's') { return scope_clocks(); }

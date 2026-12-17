@@ -48,10 +48,12 @@ Normal VMA tracking includes the image and source. Shared-object retirement
 splits at the known source-page boundary before issuing effects.
 
 The machine code uses caller-saved integer registers only. On x86_64 it
-reads the period and wide-counter bit together, takes two aligned 64-bit
-counter samples and checks the enable bit before returning the time.
-This takes four MMIO loads on the common path. The device can split a
-counter load into two 32-bit reads in either order.
+takes two aligned 64-bit counter samples. A coherent advancing pair
+establishes that the continuous counter ran during the call. This path
+uses the width and period validated at installation and needs just the
+two MMIO loads. Equal samples also require a live check of the width,
+period and enable bit. The device can split a counter load into two
+32-bit reads in either order.
 
 The two high words must match and the second low word must be at least
 the first. If the first low was read after the first high, both highs
@@ -110,7 +112,19 @@ clock comparisons and invalid-ID fallback, fork, parent alias removal/cap retire
 survival and new exec. A copied private code image and mock register RAM test
 disabled/narrow/period-mismatch/overflow/null-source fallback without ever
 changing real HPET registers. The `wall` argument runs just the three wall
-time checks. The following historical measurements cover the original
+time checks.
+
+On x86_64, pass `bench` to the same dynamically linked executable on
+Linux or Alter. It resolves the versioned symbol before looking for any
+Alter-specific data. Each iteration reads CLOCK_MONOTONIC via the vDSO
+symbol, glibc and `syscall(228, ...)`, in that order, checking that time
+never moves backwards. It warms each path 48 times, then collects 2,048
+samples per path using LFENCE and RDTSC. Median, p95 and p99 are in TSC
+ticks, including the timestamp overhead and scheduling delays. Pin the
+guest and host CPUs separately. The initial and final APIC ID check alone
+cannot detect a migration followed by a return to the original CPU.
+
+The following historical measurements cover the original
 monotonic implementation on four-CPU/4-GiB x86_64
 QEMU TCG. The first normal run's 4,096 glibc calls take roughly7.5ms versus
 95–224ms for explicit syscalls, with parent/exec-child phases retained

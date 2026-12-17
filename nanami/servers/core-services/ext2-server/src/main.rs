@@ -1387,6 +1387,16 @@ fn link_node(
 ) -> Result<(), Word> {
     let (inode_no, _, _) = find_directory_entry(runtime, old_parent, old_name, old_name_len)
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
+    link_inode(runtime, inode_no, new_parent, new_name, new_name_len)
+}
+
+fn link_inode(
+    runtime: &mut Ext2Runtime,
+    inode_no: u32,
+    new_parent: u32,
+    new_name: *const u8,
+    new_name_len: usize,
+) -> Result<(), Word> {
     let mut inode = read_inode(runtime, inode_no)
         .map_err(|_| nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
     if (inode.mode & EXT2_S_IFMT) == EXT2_S_IFDIR {

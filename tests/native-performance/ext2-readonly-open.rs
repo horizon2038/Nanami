@@ -141,3 +141,22 @@ fn attributes_require_current_ownership_and_preserve_full_width_ids() {
     assert_eq!(chown(owner, owner, PathCredentials { uid: 0, ..keep }), Err(Error::Permission));
     assert_eq!(chown(root, owner, foreign), Ok(foreign));
 }
+
+#[test]
+fn hard_links_require_destination_access_and_a_linkable_source() {
+    use rooted_access::check_link;
+    let owner = PathCredentials { uid: 70001, gid: 70002 };
+    let other = PathCredentials { uid: 70003, gid: 70004 };
+    let root = PathCredentials::default();
+    for caller in [root, owner, other] {
+        assert_eq!(check_link(caller, 0o1777, root, Kind::Directory, 0o777, owner), Err(Error::Permission));
+    }
+    assert_eq!(check_link(owner, 0o1555, other, Kind::File, 0o600, owner), Err(Error::Access));
+    assert_eq!(check_link(owner, 0o1777, root, Kind::Symlink, 0o777, owner), Ok(()));
+    assert_eq!(check_link(root, 0o500, owner, Kind::File, 0o4000, owner), Ok(()));
+    assert_eq!(check_link(other, 0o1777, root, Kind::File, 0o666, owner), Ok(()));
+    for (kind, mode) in [(Kind::File, 0o644), (Kind::Symlink, 0o777), (Kind::Socket, 0o777),
+                         (Kind::File, 0o4666), (Kind::File, 0o2777)] {
+        assert_eq!(check_link(other, 0o1777, root, kind, mode, owner), Err(Error::Permission));
+    }
+}

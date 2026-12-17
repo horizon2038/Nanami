@@ -224,6 +224,9 @@ pub const VFS_PATH_RMDIR: Word = 13;
 pub const VFS_PATH_RENAME: Word = 14;
 /// As above, but the destination must be absent in the mutation dispatch.
 pub const VFS_PATH_RENAME_NOREPLACE: Word = 15;
+/// Create a hard link at an absent target under the same root. FOLLOW_FINAL
+/// applies only to the source. The destination is never followed.
+pub const VFS_PATH_LINK: Word = 16;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 

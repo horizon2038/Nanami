@@ -81,3 +81,27 @@ pub(super) fn chown(
     }
     Ok(result)
 }
+
+/// Adding a name does not remove the old one. Only the destination
+/// parent needs write permission. A caller linking someone else's inode
+/// must be able to read and write a regular file without privileged bits.
+pub(super) fn check_link(
+    caller: PathCredentials, parent_mode: u16, parent: PathCredentials,
+    kind: Kind, mode: u16, owner: PathCredentials,
+) -> Result<(), Error> {
+    if !caller.allows(parent_mode, parent.uid, parent.gid, 3) {
+        return Err(Error::Access);
+    }
+    if kind == Kind::Directory {
+        return Err(Error::Permission);
+    }
+    if caller.uid == 0 || caller.uid == owner.uid {
+        return Ok(());
+    }
+    let privileged = mode & 0o4000 != 0 || mode & 0o2010 == 0o2010;
+    if kind == Kind::File && !privileged && caller.allows(mode, owner.uid, owner.gid, 6) {
+        Ok(())
+    } else {
+        Err(Error::Permission)
+    }
+}

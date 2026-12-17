@@ -309,32 +309,33 @@ fn node_is_unaligned(node: &Node) -> bool {
         && node.allocation.base_va & (super::USER_PAGE_SIZE - 1) != 0
 }
 
-/// Request-local, allocation-free range plan over an already complete exact
-/// index. Unique keys are preflighted before returning any records; duplicates
-/// preserve the original newest-first chain and stable-dedup path instead.
-/// The immutable ownership borrow prevents record changes during either pass.
+/// A duplicate invalidates the entire result, including earlier probes.
+/// Only use directly for tentative results that can be discarded in full.
 /// Do not pin a RefCell borrow across yields: another read-only query may
 /// activate/rehash an unrelated owner's optional index between two records.
-struct IndexedPageWalk<'a> {
+#[derive(Clone)]
+struct PageProbes<'a> {
     allocations: &'a PhysicalAllocations,
     pid: usize,
     start: usize,
     remaining: usize,
 }
 
-impl Iterator for IndexedPageWalk<'_> {
-    type Item = (usize, ProcessPhysicalAllocation);
+impl Iterator for PageProbes<'_> {
+    type Item = Result<(usize, ProcessPhysicalAllocation), ()>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let lookup = self.allocations.lookup.borrow();
         while self.remaining != 0 {
             self.remaining -= 1;
             let va = self.start + self.remaining * super::USER_PAGE_SIZE;
-            let index = self.allocations.unique_position(&lookup,
-                AllocationState::Active, self.pid, va, 1)
-                .expect("unique range preflight under immutable borrow");
-            if let Some(index) = index {
-                return Some((index, self.allocations.nodes[index].allocation));
+            match self.allocations.unique_position(&lookup, AllocationState::Active, self.pid, va, 1) {
+                Ok(Some(index)) => return Some(Ok((index, self.allocations.nodes[index].allocation))),
+                Ok(None) => continue,
+                Err(()) => {
+                    self.remaining = 0;
+                    return Some(Err(()));
+                }
             }
         }
         None
@@ -947,8 +948,7 @@ impl PhysicalAllocations {
 
     /// Prefer exact probes only when the bounded query is small relative to
     /// the owner. Large/sparse address spans must not enumerate a huge hole.
-    fn indexed_page_walk(&self, pid: usize, start: usize, end: usize)
-        -> Option<IndexedPageWalk<'_>> {
+    fn page_probes(&self, pid: usize, start: usize, end: usize) -> Option<PageProbes<'_>> {
         if start & (super::USER_PAGE_SIZE - 1) != 0 { return None; }
         let count = end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
             / super::USER_PAGE_SIZE;
@@ -961,11 +961,30 @@ impl PhysicalAllocations {
         // without probing individual empty addresses.
         let count = if self.active.get(pid).is_none_or(|head|
             !self.nodes[head].pages.intersects(start, end)) { 0 } else { count };
-        for offset in 0..count {
-            let va = start.checked_add(offset.checked_mul(super::USER_PAGE_SIZE)?)?;
-            self.unique_position(&lookup, AllocationState::Active, pid, va, 1).ok()?;
-        }
-        Some(IndexedPageWalk { allocations: self, pid, start, remaining: count })
+        Some(PageProbes { allocations: self, pid, start, remaining: count })
+    }
+
+    // Consumers of live handles need the original newest-first order on any
+    // duplicate. Prove uniqueness before handing out even the first handle.
+    fn indexed_page_walk(&self, pid: usize, start: usize, end: usize)
+        -> Option<impl Iterator<Item = (usize, ProcessPhysicalAllocation)> + '_> {
+        let probes = self.page_probes(pid, start, end)?;
+        probes.clone().try_for_each(|row| row.map(|_| ())).ok()?;
+        Some(probes.map(|row| row.expect("unique range preflight under immutable borrow")))
+    }
+
+    /// Validation only. A duplicate, a gap or a non-descending address must
+    /// send the caller back to the canonical sorted reference collection.
+    pub(super) fn snapshot_pages(&self, pid: usize, start: usize, end: usize)
+        -> impl Iterator<Item = Result<ProcessPhysicalAllocation, ()>> + '_ {
+        let mut probes = if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0") {
+            None
+        } else { self.page_probes(pid, start, end) };
+        let mut linear = self.pages_in_range(pid, start, end);
+        core::iter::from_fn(move || match &mut probes {
+            Some(probes) => probes.next().map(|row| row.map(|(_, page)| page)),
+            None => linear.next().map(Ok),
+        })
     }
 
     /// Collect an address-ordered snapshot without scanning unrelated records.
@@ -979,10 +998,11 @@ impl PhysicalAllocations {
         if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0")
             && end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
                 / super::USER_PAGE_SIZE > SMALL_INDEXED_RANGE_PAGES { return None; }
-        let walk = self.indexed_page_walk(pid, start, end)?;
+        let walk = self.page_probes(pid, start, end)?;
         let capacity = walk.remaining.min(limit);
         let mut pages = Vec::new();
-        for (_, page) in walk {
+        for row in walk {
+            let (_, page) = row.ok()?;
             if pages.len() == capacity { return None; }
             if pages.is_empty() { pages.try_reserve_exact(capacity).ok()?; }
             pages.push(page);
@@ -2523,6 +2543,38 @@ mod tests {
         assert!(a.indexed_page_walk(1, 0, usize::MAX).is_none());
         assert!(a.indexed_page_walk(1, 0x10000000, 0x10000000 + 8192 * 4096).is_none());
         assert_range_oracle(&a);
+    }
+
+    #[test]
+    fn tentative_snapshot_and_page_collection_probe_each_key_once() {
+        if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0") { return; }
+        let mut a = PhysicalAllocations::default();
+        for i in 0..4096 { a.insert(Active, 1, sample(i * 4096, i + 1, 1)); }
+        assert!(a.index_owner(1));
+        let (start, end) = (4096, 257 * 4096);
+        a.take_point_visits();
+        let expected: Vec<_> = a.page_reference_walk(1, start, end)
+            .map(|r| r.allocation.base_page).collect();
+        let both_passes = a.take_point_visits();
+        assert_eq!(expected.len(), 256);
+        assert!(both_passes >= 512);
+        let actual: Vec<_> = a.snapshot_pages(1, start, end)
+            .map(|r| r.unwrap().base_page).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(a.take_point_visits() * 2, both_passes);
+        let collected = a.small_indexed_pages(1, start, end, 256).unwrap();
+        assert!(collected.iter().rev().map(|p| p.base_page).eq(expected));
+        assert_eq!(a.take_point_visits() * 2, both_passes);
+
+        // The duplicate is the final probe. A provisional prefix is never a
+        // complete backing plan, even when all earlier lookups succeeded.
+        a.insert(Active, 1, sample(start, 80_000, 1));
+        let mut rows = a.snapshot_pages(1, start, end);
+        for _ in 0..255 { assert!(matches!(rows.next(), Some(Ok(_)))); }
+        assert!(matches!(rows.next(), Some(Err(()))));
+        assert!(rows.next().is_none());
+        assert!(a.small_indexed_pages(1, start, end, 256).is_none());
+        assert_eq!(a.page_references(1, start, end)[0].allocation.base_page, 80_000);
     }
 
     #[test]

@@ -438,17 +438,18 @@ impl Alpha {
         // Metadata stays immutably borrowed throughout this walk. Resolve the
         // current owner VM once, but validate each page's live Frame/sharing.
         let mut frames = self.processes.vm_space(caller).map(|vm| vm.snapshot_page_cursor());
-        for reference in self.processes.private_page_reference_walk(caller, source, admitted.end) {
+        for row in self.processes.snapshot_pages(caller, source, admitted.end) {
             let Some(expected) = next.checked_sub(PAGE_SIZE).filter(|va| *va >= source) else {
                 dense = false;
                 break;
             };
-            if reference.allocation.base_va != expected {
+            let Ok(page) = row else { dense = false; break; };
+            if page.base_va != expected {
                 dense = false;
                 break;
             }
             next = expected;
-            valid &= self.snapshot_page_valid(&admitted, reference.allocation, frames.as_mut());
+            valid &= self.snapshot_page_valid(&admitted, page, frames.as_mut());
         }
         if dense && next == source {
             return if valid { Ok(()) } else { Err(CapabilityError::PermissionDenied) };
@@ -512,11 +513,11 @@ impl Alpha {
         let mut first = None;
         let mut valid = true;
         let mut frames = self.processes.vm_space(admitted.caller).map(|vm| vm.snapshot_page_cursor());
-        for reference in self.processes.private_page_reference_walk(admitted.caller, admitted.source, admitted.end) {
+        for row in self.processes.snapshot_pages(admitted.caller, admitted.source, admitted.end) {
             let Some(va) = next.checked_sub(PAGE_SIZE).filter(|va| *va >= admitted.source) else {
                 return Ok(None);
             };
-            let page = reference.allocation;
+            let Ok(page) = row else { return Ok(None); };
             if page.base_va != va || page.owns_frame_cap { return Ok(None); }
             let offset = (va - admitted.source) / PAGE_SIZE;
             let Some(base) = page.base_page.checked_sub(offset) else { return Ok(None); };

@@ -158,8 +158,15 @@ struct LookupPartition {
 
 impl AllocationLookup {
     fn hash(pid: usize, base: usize, pages: usize) -> usize {
+        // Eight adjacent bucket heads occupy 64 bytes on x86_64. Keep
+        // successive pages together during range walks. XOR with the mixed
+        // low bits so equally aligned sparse mappings still use every bucket.
+        const GROUP_PAGES: usize = 8;
+        const LANE_MASK: usize = (GROUP_PAGES - 1) * super::USER_PAGE_SIZE;
+        let lane = (base & LANE_MASK) / super::USER_PAGE_SIZE;
+        let group = base & !LANE_MASK;
         mix((pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (base as u64).rotate_left(17) ^ (pages as u64).rotate_left(41))
+            ^ (group as u64).rotate_left(17) ^ (pages as u64).rotate_left(41)) ^ lane
     }
 
     fn partition(hash: usize) -> usize {
@@ -1947,6 +1954,38 @@ mod tests {
 
     use super::*;
     use AllocationState::Active;
+
+    #[test]
+    fn adjacent_page_probes_share_bucket_groups_without_clustering_sparse_pages() {
+        use super::super::USER_PAGE_SIZE;
+        let mut a = PhysicalAllocations::default();
+        let mut sparse_lanes = 0u8;
+        for group in 0..512 {
+            let base = group * 512 * USER_PAGE_SIZE;
+            let first = AllocationLookup::hash(1, base, 1);
+            sparse_lanes |= 1 << (first & 7);
+            let mut used = 0u8;
+            for offset in 0..8 {
+                let va = base + offset * USER_PAGE_SIZE;
+                let hash = AllocationLookup::hash(1, va, 1);
+                assert_eq!(hash >> 3, first >> 3);
+                used |= 1 << (hash & 7);
+                a.insert(Active, 1, sample(va, group * 8 + offset + 1, 1));
+            }
+            assert_eq!(used, u8::MAX);
+            if group == 128 { assert!(a.index_owner(1)); }
+        }
+        assert_eq!(sparse_lanes, u8::MAX);
+        assert_lookup_integrity(&a, &[1]);
+        for group in 0..512 {
+            let base = group * 512 * USER_PAGE_SIZE;
+            let pages = a.small_indexed_pages(1, base, base + 8 * USER_PAGE_SIZE, 8).unwrap();
+            assert_eq!(pages.len(), 8);
+            for (offset, page) in pages.iter().enumerate() {
+                assert_eq!(page.base_page, group * 8 + offset + 1);
+            }
+        }
+    }
 
     fn assert_lookup_integrity(a: &PhysicalAllocations, pids: &[usize]) {
         let lookup = a.lookup.borrow();

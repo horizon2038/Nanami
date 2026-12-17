@@ -160,3 +160,19 @@ Use `quiet_exits / quiet_ns` to assess background activity. Counter classes
 can overlap. An exit count gives neither the individual reason for each
 exit nor its duration. Do not subtract an assumed exit cost from latencies
 or extrapolate the result to bare metal.
+
+### Checking serial traffic
+
+Use a separate diagnostic run with a file-backed COM1 and a fresh QEMU
+text trace (`-serial file:serial.log -D uart.trace -d trace:serial_read,trace:serial_write`).
+For Alter, pass `uart=SerialActivity(Path('serial.log'), Path('uart.trace'))`
+to `BatchStats` while keeping the UDP markers. Import both classes from
+`syscall_kvm_stats`. Use a single UART and verify a known line of output
+is visible in both files. Tracing slows I/O, so keep these timings separate.
+
+`uart_vm` reports changes in the output byte count and QEMU device reads
+and writes across all vCPUs between the same two snapshots as the KVM
+counters. LSR reads use register 5. Writes at offset 0 represent transmitted
+data when the divisor latch is disabled. Additional polling can produce
+more reads than writes. KVM `io_exits` also includes other port devices.
+Old captures without UART observation omit this field.

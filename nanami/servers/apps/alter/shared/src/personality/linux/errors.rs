@@ -39,13 +39,6 @@ pub(super) fn map_path_request_error(error: RequestError) -> i32 {
     }
 }
 
-pub(super) fn map_remove_request_error(error: RequestError) -> i32 {
-    match error {
-        RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR) => ENOENT,
-        other => map_request_error(other),
-    }
-}
-
 pub(super) fn map_network_error(error: RequestError) -> i32 {
     match error {
         RequestError::InvalidArgument

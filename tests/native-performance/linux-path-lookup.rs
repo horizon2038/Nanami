@@ -1748,6 +1748,7 @@ fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
         (false, Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
         (true, Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
         (true, Some(VFS_PATH_ERROR_NOT_DIRECTORY), Err(ENOTDIR)),
+        (false, Some(VFS_PATH_ERROR_IO), Err(EIO)),
         (false, Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
         (false, Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
     ] {

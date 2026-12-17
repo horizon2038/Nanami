@@ -109,13 +109,12 @@ mod readiness_tests {
 }
 
 #[test]
-fn missing_remove_is_enoent_but_real_storage_failures_remain_errors() {
-    assert_eq!(map_remove_request_error(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)), ENOENT);
-    assert_eq!(map_remove_request_error(RequestError::Transport), EIO);
-    assert_eq!(map_remove_request_error(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)), EIO);
-    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_DIRECTORY)), ENOTDIR);
-    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_IS_DIRECTORY)), EISDIR);
-    assert_eq!(map_remove_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_EMPTY)), ENOTEMPTY);
+fn storage_errors_preserve_directory_and_transport_failures() {
+    assert_eq!(map_request_error(RequestError::Transport), EIO);
+    assert_eq!(map_request_error(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)), EIO);
+    assert_eq!(map_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_DIRECTORY)), ENOTDIR);
+    assert_eq!(map_request_error(RequestError::Status(vfs::VFS_RESPONSE_IS_DIRECTORY)), EISDIR);
+    assert_eq!(map_request_error(RequestError::Status(vfs::VFS_RESPONSE_NOT_EMPTY)), ENOTEMPTY);
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/proc_net.rs"]
 mod proc_net;

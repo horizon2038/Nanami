@@ -382,7 +382,7 @@ pub(super) fn copyout_owned_many<const N: usize>(
     if result.is_err() {
         let mut changed = false;
         for &(target, source) in buffers {
-            changed |= super::anonymous_fault::prepare(runtime, pid, target, source.len(), 2)?;
+            changed |= prepare_copyout(runtime, pid, target, source.len())?;
         }
         if changed { return copyout_owned_many_inner(runtime, pid, buffers); }
     }

@@ -489,6 +489,8 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
         posix_direct_shm_size: 0,
         network_shm: 0,
         network_shm_size: 0,
+        terminal_shm: 0,
+        terminal_shm_size: 0,
         read_window: page_window::ReadWindow::new(),
         write_window: page_window::WriteWindow::new(),
         process: Process {

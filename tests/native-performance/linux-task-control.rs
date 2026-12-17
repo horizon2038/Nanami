@@ -118,6 +118,20 @@ impl Runtime {
         if pid == 17 { 1 } else { pid }
     }
 }
+fn read_target_memory(
+    runtime: &Runtime,
+    _: usize,
+    pointer: usize,
+    bytes: usize,
+) -> Result<(), i32> {
+    if pointer < 4096 || bytes > 4096 {
+        return Err(EFAULT);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(pointer as *const u8, runtime.posix_shm as *mut u8, bytes);
+    }
+    Ok(())
+}
 fn copyin_bytes(_: &Runtime, _: usize, pointer: usize, output: &mut [u8]) -> Result<(), i32> {
     if pointer < 4096 || output.len() > 4096 {
         return Err(EFAULT);
@@ -149,7 +163,6 @@ fn sys_fork(runtime: &mut Runtime, _: usize, context: LinuxSyscallContext) -> Re
     runtime.captured = Some(context);
     Ok(77)
 }
-#[cfg(feature = "syscall-scope")]
 fn copyout_owned(runtime: &Runtime, pid: usize, destination: usize, source: &[u8]) -> Result<(), i32> {
     copyout_from(runtime, pid, destination, source.as_ptr() as usize, source.len())
 }

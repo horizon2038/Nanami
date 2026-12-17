@@ -94,6 +94,9 @@ impl Original {
                 let address=source.checked_add(copied).ok_or(EFAULT)?;
                 let page=address&!(LINUX_PAGE_SIZE-1);
                 if !self.valid || self.page!=page || self.pid!=pid {
+                    // The transfer may change a prefix even on failure.
+                    // Only a complete read can validate the cache again.
+                    self.valid = false;
                     self.memory.fetch(pid,page,&mut self.buffer)?;
                     self.valid=true;self.page=page;self.pid=pid;
                 }
@@ -172,4 +175,26 @@ fn exec_string_search_keeps_nul_length_page_reads_and_initialized_output_prefix(
             MEMORY.with(|m|assert_eq!(m.borrow().calls,(0..=last).map(|i|(7,base+i*LINUX_PAGE_SIZE)).collect::<Vec<_>>()));
         }
     }
+}
+
+#[test]
+fn failed_page_change_must_reload_the_previous_pointer_array() {
+    let base = 0x1_0000;
+    let second = base + LINUX_PAGE_SIZE;
+    let runtime = Runtime { exec_snapshot_buffer: 0, exec_snapshot_buffer_size: 0 };
+    let mut scratch = vec![0u8; LINUX_PAGE_SIZE];
+    let mut page = production::ExecGuestPage {
+        runtime: &runtime, buffer: scratch.as_mut_ptr() as Word, pid: 0, page: 0, valid: false,
+    };
+    let mut memory = Memory::default();
+    memory.pages.insert(base, vec![0; LINUX_PAGE_SIZE]);
+    memory.pages.insert(second, vec![0x55; LINUX_PAGE_SIZE]);
+    memory.fail = Some(second);
+    MEMORY.with(|m| *m.borrow_mut() = memory);
+    let mut output = [0];
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, base, &mut output), Ok(0));
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, second, &mut output), Err(EFAULT));
+    assert!(!page.valid);
+    assert_eq!(production::read_guest_pointer_array(&mut page, 7, base, &mut output), Ok(0));
+    MEMORY.with(|m| assert_eq!(m.borrow().calls, [(7, base), (7, second), (7, base)]));
 }

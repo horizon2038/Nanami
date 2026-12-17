@@ -21,6 +21,44 @@ fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
     }
 }
 
+/// A sequential fault is a hint, never evidence of page ownership. Stay
+/// inside one ordinary RW VMA and the window already invalidated by DETACH.
+/// The last page of a successful run predicts the next fault in that direction.
+fn write_run(runtime: &Runtime, pid: Word, page: Word, window: Word, bytes: Word)
+    -> Option<(Word, Word, Word)>
+{
+    const PAGE: Word = 4096;
+    const RUN: Word = 8 * PAGE;
+    let (group, previous) = runtime.last_anonymous_write.get()?;
+    if group != runtime.vm_group(pid) || page.abs_diff(previous) != PAGE { return None; }
+    let mapping = runtime.mapping_at(pid, page)?;
+    let limit = mapping.base.checked_add(mapping.size)?;
+    if !mapping.anonymous || mapping.prot != 3 || previous < mapping.base || previous >= limit {
+        return None;
+    }
+    let (start, end, last) = if previous < page {
+        let end = limit.min(window.checked_add(bytes)?).min(page.checked_add(RUN)?);
+        (page, end, end.checked_sub(PAGE)?)
+    } else {
+        let end = page.checked_add(PAGE)?;
+        let start = mapping.base.max(window).max(end.saturating_sub(RUN));
+        (start, end, start)
+    };
+    if start == 0 || start >= end || end - start < 2 * PAGE || (start | end) & (PAGE - 1) != 0 {
+        return None;
+    }
+    let mappings = &runtime.managed_process(pid)?.mappings;
+    if mappings.any_checked_overlap(start, end, |m| !m.anonymous || m.prot != 3) {
+        return None;
+    }
+    let supported = runtime.empty_run_support.get().unwrap_or_else(|| {
+        let ok = nanami_runtime::request_process_memory_fresh_supported() == Ok(true);
+        runtime.empty_run_support.set(Some(ok));
+        ok
+    });
+    supported.then_some((start, end - start, last))
+}
+
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
     runtime.managed_process(pid).is_some_and(|process| process.vm_writable_private_shared)
 }
@@ -125,11 +163,27 @@ pub(crate) fn materialize_private_write_fault(
     // Invalidate the entire possible cluster, even for a one-byte write.
     const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
+    let track = fused && architecture_code == 6 && runtime.current_fault_pid == pid;
+    let run = if track { write_run(runtime, pid, page, base, CLUSTER) } else { None };
+    let mut last = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
+            if let Some((start, bytes, frontier)) = run {
+                // Only a positive, tagged absence proof for the ENTIRE range
+                // admits this constructor. Keep all VM peers stopped between
+                // the read-only inspection and publication. A failed constructor
+                // can own a prefix, so never replay it through the point path.
+                if nanami_runtime::request_process_memory_fresh_range(pid, start, bytes / PAGE) == Ok(true) {
+                    nanami_runtime::request_process_map_initialized_protected_at(
+                        pid, start, bytes, 0, 0, 3,
+                    ).map_err(map_request_error)?;
+                    last = frontier;
+                    return Ok(true);
+                }
+            }
             nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
             return Ok(true);
         }
@@ -150,6 +204,7 @@ pub(crate) fn materialize_private_write_fault(
     });
     match result {
         Ok(true) => {
+            if track { runtime.last_anonymous_write.set(Some((runtime.vm_group(pid), last))); }
             if anonymous && permissions == 3 {
                 if let Some(process) = runtime.managed_process(pid) {
                     process.mappings.record_anonymous_write(page);

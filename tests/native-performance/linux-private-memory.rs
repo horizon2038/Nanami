@@ -125,6 +125,8 @@ struct Runtime {
     cached_owner: bool,
     readonly_mapping: state::ReadonlyOrigins,
     anonymous_fault_support: Cell<u8>,
+    empty_run_support: Cell<Option<bool>>,
+    last_anonymous_write: Cell<Option<(Word, Word)>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -148,6 +150,8 @@ impl Runtime {
 enum Call {
     Query,
     Fused,
+    Fresh(Word, Word),
+    Populate(Word, Word),
     Suspend(Word),
     Detach,
     Protect,
@@ -171,6 +175,23 @@ struct Backend {
 }
 thread_local! {
     static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
+}
+thread_local! {
+    static FRESH: Cell<Result<bool, ()>> = const { Cell::new(Ok(false)) };
+}
+pub fn request_process_memory_fresh_supported() -> Result<bool, ()> { Ok(true) }
+pub fn request_process_memory_fresh_range(_: Word, base: Word, pages: Word) -> Result<bool, ()> {
+    BACKEND.with_borrow_mut(|b| b.calls.push(Call::Fresh(base, pages)));
+    FRESH.get()
+}
+pub fn request_process_map_initialized_protected_at(_: Word, base: Word, bytes: Word,
+    source: Word, copied: Word, prot: Word) -> Result<(), ()>
+{
+    assert_eq!((source, copied, prot), (0, 0, 3));
+    BACKEND.with_borrow_mut(|b| {
+        b.calls.push(Call::Populate(base, bytes));
+        if b.fail_fused { Err(()) } else { Ok(()) }
+    })
 }
 pub fn request_process_anonymous_fault_supported() -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|backend| {
@@ -296,6 +317,8 @@ fn setup() -> Runtime {
         cached_owner: false,
         readonly_mapping: state::ReadonlyOrigins::new(),
         anonymous_fault_support: Cell::new(0),
+        empty_run_support: Cell::new(None),
+        last_anonymous_write: Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -1443,4 +1466,46 @@ fn fused_support_cache_is_runtime_local_and_keeps_old_servers_on_legacy_operatio
         assert!(backend.calls.contains(&Call::Fused));
         assert!(!backend.calls.contains(&Call::Detach));
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sequential_empty_writes_are_bounded_and_proved_under_one_vm_barrier() {
+    let mut r = anonymous_fault_fixture();
+    r.managed[0].mappings.1[0].size = 0x30000;
+    BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+    FRESH.set(Ok(true));
+    for (page, start, pages) in [
+        (0x12000, 0, 0), (0x13000, 0x13000, 8), (0x1b000, 0x1b000, 8),
+        (0x15000, 0, 0), (0x14000, 0x12000, 3),
+        (0x3c000, 0, 0), (0x3d000, 0x3d000, 3), (0x40000, 0x40000, 2),
+    ] {
+        BACKEND.with_borrow_mut(|b| b.calls.clear());
+        assert_eq!(production::materialize_private_write_fault(&r, 1, page, 6), Some(true));
+        let mut expected = vec![Call::Suspend(102), Call::Suspend(103), Call::Invalidate];
+        if pages != 0 {
+            expected.extend([Call::Fresh(start, pages), Call::Populate(start, pages * 4096)]);
+        } else {
+            expected.push(Call::Fused);
+        }
+        expected.extend([Call::Resume(103), Call::Resume(102)]);
+        calls(&expected);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn occupied_or_unproven_runs_keep_point_repair_and_failed_publication_is_terminal() {
+    for proof in [Ok(false), Err(()), Ok(true)] {
+        let mut r = anonymous_fault_fixture();
+        r.managed[0].mappings.1[0].size = 0x10000;
+        r.last_anonymous_write.set(Some((r.vm_group(1), 0x12000)));
+        FRESH.set(proof);
+        let failed = proof == Ok(true);
+        BACKEND.with_borrow_mut(|b| { b.fused_supported = true; b.fail_fused = failed; });
+        assert_eq!(production::materialize_private_write_fault(&r, 1, 0x13000, 6), Some(!failed));
+        calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate, Call::Fresh(0x13000, 8),
+            if failed { Call::Populate(0x13000, 32768) } else { Call::Fused },
+            Call::Resume(103), Call::Resume(102)]);
+    }
 }

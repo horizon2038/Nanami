@@ -67,6 +67,11 @@ mod vfs {
         let (grant,flag) = BACKEND.with(|b| { let b=b.borrow(); (b.grant,b.cursor_flag.unwrap_or(b.grant!=0)) });
         Ok((bytes, kind | (grant << VFS_OPEN_GRANT_TYPE_BITS) | if flag { VFS_OPEN_CURSOR_TYPE_FLAG } else { 0 }))
     }
+    pub fn vfs_fsetattr_as(_: Word, handle: Word, op: Word, value: Word, caller: PathCredentials)
+        -> Result<(), PathError> {
+        ATTR.with(|a| a.set(Some((handle, op, value, caller))));
+        Err(PathError::Filesystem(VFS_PATH_ERROR_PERMISSION))
+    }
     pub fn vfs_fchmod(_: Word, _: Word, _: Word) -> Result<(), PathError> { Ok(()) }
     pub fn vfs_fchown(_: Word, _: Word, _: Word) -> Result<(), PathError> { unreachable!() }
     pub fn vfs_attach_delegated_shared_memory(_: Word, _: Word, _: Word) -> Result<(Word, Word, Word), RequestError> {
@@ -506,4 +511,33 @@ fn verify_mutable_open(operation: Word, flags: Word) {
             assert_eq!(ids, PathCredentials { uid: 70_001, gid: 70_002 });
         });
     }
+}
+
+thread_local! {
+    static ATTR: std::cell::Cell<Option<(Word,Word,Word,PathCredentials)>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn descriptor_attributes_use_owned_handle_and_effective_session_ids() {
+    let mut f = Fixture::new();
+    assert_eq!(cursor_open(&mut f).0, OS_RESPONSE_OK);
+    let fd = output_fd(&f);
+    let delegated = PathCredentials { uid: 70001, gid: 70002 };
+    let session = PathCredentials { uid: 70003, gid: 70004 };
+    let mut message = ServiceRequest { identifier: 16, code: POSIX_REQUEST_FSETATTR_AS, arg0: fd,
+        arg1: VFS_PATH_CHMOD, arg2: 0o777, arg3: delegated.pack() };
+    for (uid, gid, expected) in [(0, 0, delegated), (session.uid, session.gid, session)] {
+        f.runtime.sessions[0].euid = uid as Word;
+        f.runtime.sessions[0].egid = gid as Word;
+        assert_eq!(namespace::handle_setattr(&mut f.runtime, message),
+            (VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_PERMISSION,0));
+        assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHMOD,0o777,expected)));
+    }
+    message.code = POSIX_REQUEST_FCHOWN;
+    message.arg1 = 0;
+    assert_eq!(namespace::handle_setattr(&mut f.runtime, message).1, VFS_PATH_ERROR_PERMISSION);
+    assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHOWN,0,session)));
+    message.arg0 = Word::MAX;
+    assert_eq!(namespace::handle_setattr(&mut f.runtime, message).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert!(ATTR.with(|a| a.take()).is_none());
 }

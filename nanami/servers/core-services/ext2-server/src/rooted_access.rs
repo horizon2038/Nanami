@@ -48,3 +48,36 @@ pub(super) fn check_removal(
         (false, _) => Ok(()),
     }
 }
+
+/// The single-group credential model permits setgid only on the caller's
+/// own group. A different group can be inherited from a setgid directory.
+pub(super) fn chmod(
+    caller: PathCredentials, owner: PathCredentials, requested: u16,
+) -> Result<u16, Error> {
+    if caller.uid != 0 && caller.uid != owner.uid {
+        return Err(Error::Permission);
+    }
+    let mode = requested & 0o7777;
+    Ok(if caller.uid != 0 && caller.gid != owner.gid { mode & !0o2000 } else { mode })
+}
+
+pub(super) fn chown(
+    caller: PathCredentials, owner: PathCredentials, requested: PathCredentials,
+) -> Result<PathCredentials, Error> {
+    let mut result = owner;
+    if requested.uid != u32::MAX {
+        if caller.uid != 0 && (caller.uid != owner.uid || requested.uid != owner.uid) {
+            return Err(Error::Permission);
+        }
+        result.uid = requested.uid;
+    }
+    if requested.gid != u32::MAX {
+        if caller.uid != 0 && (caller.uid != owner.uid
+            || (requested.gid != owner.gid && requested.gid != caller.gid))
+        {
+            return Err(Error::Permission);
+        }
+        result.gid = requested.gid;
+    }
+    Ok(result)
+}

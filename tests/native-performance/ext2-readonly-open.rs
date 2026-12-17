@@ -121,3 +121,23 @@ fn removal_checks_parent_write_search_sticky_ownership_and_leaf_kind() {
         }
     }
 }
+
+#[test]
+fn attributes_require_current_ownership_and_preserve_full_width_ids() {
+    use rooted_access::{chmod, chown};
+    let owner = PathCredentials { uid: 70001, gid: 70002 };
+    let foreign = PathCredentials { uid: 70003, gid: 70004 };
+    let inherited = PathCredentials { gid: foreign.gid, ..owner };
+    let keep = PathCredentials { uid: u32::MAX, gid: u32::MAX };
+    let root = PathCredentials::default();
+    assert_eq!(chmod(foreign, owner, 0o777), Err(Error::Permission));
+    assert_eq!(chmod(owner, owner, 0o2750), Ok(0o2750));
+    assert_eq!(chmod(owner, inherited, 0o2750), Ok(0o750));
+    assert_eq!(chmod(root, inherited, 0o2750), Ok(0o2750));
+    assert_eq!(chown(owner, inherited, keep), Ok(inherited));
+    assert_eq!(chown(owner, inherited, owner), Ok(owner));
+    assert_eq!(chown(owner, owner, inherited), Err(Error::Permission));
+    assert_eq!(chown(foreign, owner, owner), Err(Error::Permission));
+    assert_eq!(chown(owner, owner, PathCredentials { uid: 0, ..keep }), Err(Error::Permission));
+    assert_eq!(chown(root, owner, foreign), Ok(foreign));
+}

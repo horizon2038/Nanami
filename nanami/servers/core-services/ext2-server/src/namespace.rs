@@ -122,11 +122,12 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             unsafe { ptr::read_unaligned((session.shm_local + offset) as *const PathCredentials) }
         } else { PathCredentials::default() };
         // Creation uses the resolved parent's current write/search rights.
-        // Existing-object attribute changes still require a separate check.
+        // Attribute changes check the current inode owner in set_attributes.
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
             | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK
-            | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE)
+            | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE
+            | VFS_PATH_CHMOD | VFS_PATH_CHOWN)
         {
             return Err(Error::Access);
         }
@@ -385,7 +386,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 let value = super::path_input::word(session.shm_local, session.shm_size,
                     request.target_offset, request.target_bytes)?;
                 let number = resolved.node.ok_or(Error::Missing)?.inode;
-                set_attributes(runtime, number, request.operation, value)?;
+                set_attributes(runtime, number, request.operation, value, credentials)?;
                 let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
                 runtime.watches.emit(resolved.parent, nanami_client::vfs::watch::ATTRIB, 0, name);
                 Ok((0, 0))
@@ -474,18 +475,22 @@ fn create_symlink(
     Ok((number as Word, 0))
 }
 
-fn set_attributes(runtime: &mut Ext2Runtime, number: u32, operation: Word, value: Word) -> Result<(), Error> {
+fn set_attributes(
+    runtime: &mut Ext2Runtime, number: u32, operation: Word, value: Word, caller: PathCredentials,
+) -> Result<(), Error> {
     writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
     let mut inode = read_inode(runtime, number).map_err(|_| Error::Io)?;
+    let owner = PathCredentials { uid: inode.uid, gid: inode.gid };
     match operation {
         VFS_PATH_CHMOD if value & !0o7777 == 0 => {
             if kind(inode) == Kind::Symlink { return Err(Error::Unsupported); }
-            inode.mode = (inode.mode & EXT2_S_IFMT) | value as u16;
+            let mode = super::rooted_access::chmod(caller, owner, value as u16)?;
+            inode.mode = (inode.mode & EXT2_S_IFMT) | mode;
         }
         VFS_PATH_CHOWN => {
-            let (uid, gid) = (value as u32, (value >> 32) as u32);
-            if uid != u32::MAX { inode.uid = uid; }
-            if gid != u32::MAX { inode.gid = gid; }
+            let ids = super::rooted_access::chown(caller, owner, PathCredentials::unpack(value))?;
+            inode.uid = ids.uid;
+            inode.gid = ids.gid;
             if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG {
                 inode.mode &= !0o4000;
                 if inode.mode & 0o010 != 0 { inode.mode &= !0o2000; }
@@ -512,12 +517,13 @@ pub(super) fn handle_setattr(
     else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    let operation = match request.code {
-        VFS_REQUEST_FCHMOD => VFS_PATH_CHMOD,
-        VFS_REQUEST_FCHOWN => VFS_PATH_CHOWN,
+    let (operation, value, caller) = match request.code {
+        VFS_REQUEST_FCHMOD => (VFS_PATH_CHMOD, request.arg1, PathCredentials::default()),
+        VFS_REQUEST_FCHOWN => (VFS_PATH_CHOWN, request.arg1, PathCredentials::default()),
+        VFS_REQUEST_FSETATTR_AS => (request.arg1, request.arg2, PathCredentials::unpack(request.arg3)),
         _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };
-    match set_attributes(runtime, handle.inode, operation, request.arg1) {
+    match set_attributes(runtime, handle.inode, operation, value, caller) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(error) => (VFS_PATH_RESPONSE_ERROR, error_code(error), 0),
     }

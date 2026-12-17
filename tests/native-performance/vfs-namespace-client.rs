@@ -109,3 +109,19 @@ fn transport_and_filesystem_errors_are_not_fallback_signals() {
     REPLY.with(|reply| reply.set(Ok((VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_IO,0))));
     assert!(matches!(namespace::posix_rooted_open_request(1,64),Err(namespace::PathError::Filesystem(VFS_PATH_ERROR_IO))));
 }
+
+#[test]
+fn descriptor_attributes_distinguish_caller_from_requested_owner() {
+    let caller = PathCredentials { uid: 70001, gid: 0x8765_4321 };
+    let value = PathCredentials { uid: u32::MAX, gid: 0x1234_5678 }.pack();
+    assert_eq!(PathCredentials::unpack(caller.pack()), caller);
+    REPLY.with(|r| r.set(Ok((OS_RESPONSE_OK,0,0))));
+    namespace::posix_fsetattr_as(1, 5, VFS_PATH_CHOWN, value, caller).unwrap();
+    CALL.with(|c| assert_eq!(c.get(), (POSIX_REQUEST_FSETATTR_AS, 5, 5)));
+    ARGS.with(|a| assert_eq!(a.get(), [5, VFS_PATH_CHOWN, value, caller.pack()]));
+    REPLY.with(|r| r.set(Ok((VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_PERMISSION,0))));
+    assert!(matches!(namespace::vfs_fsetattr_as(2, 13, VFS_PATH_CHMOD, 0o777, caller),
+        Err(namespace::PathError::Filesystem(VFS_PATH_ERROR_PERMISSION))));
+    CALL.with(|c| assert_eq!(c.get(), (VFS_REQUEST_FSETATTR_AS, 13, 5)));
+    ARGS.with(|a| assert_eq!(a.get(), [13, VFS_PATH_CHMOD, 0o777, caller.pack()]));
+}

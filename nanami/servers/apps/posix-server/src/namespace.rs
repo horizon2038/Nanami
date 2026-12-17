@@ -325,12 +325,29 @@ pub(crate) fn handle_setattr(runtime: &mut Runtime, request: ServiceRequest) -> 
     if !matches!(file.kind, FdKind::Regular | FdKind::Directory) {
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
     }
-    let update = match request.code {
-        POSIX_REQUEST_FCHMOD => vfs_fchmod,
-        POSIX_REQUEST_FCHOWN => vfs_fchown,
-        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+    let invalid = (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    let (op, value, mut caller) = match request.code {
+        POSIX_REQUEST_FCHMOD => (VFS_PATH_CHMOD, request.arg1, PathCredentials::default()),
+        POSIX_REQUEST_FCHOWN => (VFS_PATH_CHOWN, request.arg1, PathCredentials::default()),
+        POSIX_REQUEST_FSETATTR_AS if matches!(request.arg1, VFS_PATH_CHMOD | VFS_PATH_CHOWN) =>
+            (request.arg1, request.arg2, PathCredentials::unpack(request.arg3)),
+        _ => return invalid,
     };
-    match update(runtime.vfs_port, file.vfs_handle, request.arg1) {
+    let owner = &runtime.sessions[session];
+    if owner.euid != 0 {
+        let (Ok(uid), Ok(gid)) = (u32::try_from(owner.euid), u32::try_from(owner.egid)) else {
+            return invalid;
+        };
+        caller = PathCredentials { uid, gid };
+    }
+    let result = if request.code == POSIX_REQUEST_FSETATTR_AS || caller.uid != 0 {
+        vfs_fsetattr_as(runtime.vfs_port, file.vfs_handle, op, value, caller)
+    } else if op == VFS_PATH_CHMOD {
+        vfs_fchmod(runtime.vfs_port, file.vfs_handle, value)
+    } else {
+        vfs_fchown(runtime.vfs_port, file.vfs_handle, value)
+    };
+    match result {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(PathError::Filesystem(error)) => (VFS_PATH_RESPONSE_ERROR, error, 0),
         Err(PathError::Transport(error)) => (map_request_error_to_status(error), 0, 0),

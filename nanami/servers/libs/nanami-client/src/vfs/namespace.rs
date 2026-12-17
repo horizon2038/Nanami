@@ -72,6 +72,22 @@ fn granted_open(port: CapabilityDescriptor, code: Word, offset: Word) -> Result<
     }
 }
 
+pub fn vfs_fsetattr_as(
+    port: CapabilityDescriptor, handle: Word, operation: Word, value: Word, caller: PathCredentials,
+) -> Result<(), PathError> {
+    let reply = call_port(port, VFS_REQUEST_FSETATTR_AS, handle, operation, value, caller.pack(), 5)
+        .map_err(PathError::Transport)?;
+    decode_reply(reply).map(|_| ())
+}
+
+pub fn posix_fsetattr_as(
+    port: CapabilityDescriptor, fd: Word, operation: Word, value: Word, caller: PathCredentials,
+) -> Result<(), PathError> {
+    let reply = call_port(port, crate::uapi::posix::POSIX_REQUEST_FSETATTR_AS,
+        fd, operation, value, caller.pack(), 5).map_err(PathError::Transport)?;
+    decode_reply(reply).map(|_| ())
+}
+
 pub fn vfs_fchmod(port: CapabilityDescriptor, handle: Word, mode: Word) -> Result<(), PathError> {
     set_attributes(port, VFS_REQUEST_FCHMOD, handle, mode)
 }

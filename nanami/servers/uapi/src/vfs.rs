@@ -27,9 +27,12 @@ pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;
 pub const VFS_REQUEST_FREEZE: Word = 0x9114;
 pub const VFS_REQUEST_THAW: Word = 0x9115;
 pub const VFS_REQUEST_PATH: Word = 0x9116;
-/// arg0: owned open handle, arg1: permission/special mode bits (0000..7777).
-/// Returns the same precise filesystem errors as VFS_REQUEST_PATH.
+/// Owned handle and packed UID/GID. Use u32::MAX to leave a field unchanged.
 pub const VFS_REQUEST_FCHOWN: Word = 0x9150;
+/// Handle, VFS_PATH_CHMOD or VFS_PATH_CHOWN, new value, packed caller.
+/// A separate request prevents a legacy provider from ignoring the caller.
+pub const VFS_REQUEST_FSETATTR_AS: Word = 0x9139;
+/// Descriptor and permission bits (0000..7777). Uses VFS path-error replies.
 pub const VFS_REQUEST_FCHMOD: Word = 0x9117;
 /// Read-only shared file page: arg0 owned handle, arg1 aligned file offset,
 /// arg2 peer PID. Returns a page-aligned alias in that peer. UNMAP releases
@@ -349,6 +352,14 @@ pub struct PathCredentials {
 }
 
 impl PathCredentials {
+    pub const fn pack(self) -> Word {
+        self.uid as Word | ((self.gid as Word) << 32)
+    }
+
+    pub const fn unpack(ids: Word) -> Self {
+        Self { uid: ids as u32, gid: (ids >> 32) as u32 }
+    }
+
     pub fn offset(descriptor: Word, bytes: Word) -> Option<Word> {
         let offset = descriptor.checked_add(core::mem::size_of::<PathRequest>())?;
         (offset.checked_add(core::mem::size_of::<Self>())? <= bytes).then_some(offset)

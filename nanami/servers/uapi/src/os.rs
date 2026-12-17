@@ -256,6 +256,11 @@ pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;
 /// with FAULT_RECEIVER_WRITABLE set for output, clear for input.
 /// No demand population or change of access rights is permitted.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE: Word = 0x1042;
+/// Same source vector, reaper check and prefix reply as MAPPING_SHARE_PAGES.
+/// The aligned fixed destination carries nonzero R/W/X bits in its low three
+/// bits. Each alias is installed with these rights from its first visible PTE.
+/// All-zero arguments probe this operation independently of the legacy opcode.
+pub const OS_REQUEST_MAPPING_SHARE_PAGES_PROTECTED: Word = 0x1043;
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;

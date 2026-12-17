@@ -91,12 +91,16 @@ fn share_pages_do_not_expand_partial_source_or_supervision_authority() {
         entry.next_frame_slot, entry.user_heap_next_va, entry.user_heap_limit_va).unwrap();
     let req = request(&mut alpha, &sources);
     assert_eq!(alpha.handle_mapping_share_pages_request(req), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
+    let protected = OsRequestEvent { arg3: req.arg3 | 1, ..req };
+    assert_eq!(alpha.handle_protected_share_pages_request(protected), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
     finish(&mut alpha, &sources, 0);
 
     let mut alpha = super::alpha();
     let source = alpha.handle_shared_memory_request(owned_request(3 * PAGE_SIZE, 0, 0)).unwrap().0;
     let req = request(&mut alpha, &[source, source + PAGE_SIZE]);
     assert_eq!(alpha.handle_mapping_share_pages_request(req), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
+    let protected = OsRequestEvent { arg3: req.arg3 | 1, ..req };
+    assert_eq!(alpha.handle_protected_share_pages_request(protected), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
     release(&mut alpha, 1, source, 3).unwrap(); assert_empty();
 }
 
@@ -141,4 +145,46 @@ fn share_pages_failed_rollback_retains_the_failing_owner_but_never_touches_suffi
     assert!(alpha.processes.shared_memory_reservation(2, DEST + 2 * PAGE_SIZE, 1).is_none());
     machine(|m| { m.fail_at = None; m.fail_unmap = false; });
     finish(&mut alpha, &sources, 2);
+}
+
+#[test]
+fn protected_shares_apply_current_rights_to_the_first_pte_and_checked_copies() {
+    for rights in 1..=7 {
+        let (mut alpha, sources) = setup(OS_MAPPING_SHARE_PAGES_MAX);
+        let space = alpha.processes.memory_entry(2).unwrap().address_space;
+        let mut req = request(&mut alpha, &sources);
+        req.arg3 |= rights;
+        let before = machine(|m| m.user_map_calls);
+        assert_eq!(alpha.handle_protected_share_pages_request(req), Ok((sources.len(), 0)));
+        assert_eq!(machine(|m| m.user_map_calls) - before, sources.len());
+        for (i, &source) in sources.iter().enumerate() {
+            let va = DEST + i * PAGE_SIZE;
+            let vm = alpha.processes.vm_space(2).unwrap();
+            assert_eq!(vm.permissions(va), rights);
+            for bit in [1, 2] {
+                assert_eq!(vm.user_range_allowed(va, va + PAGE_SIZE, bit), rights & bit != 0);
+            }
+            assert_eq!(machine(|m| m.permissions.get(&(space, va)).copied().unwrap_or(7)), rights);
+            let owner = alpha.processes.vm_space(1).unwrap();
+            assert_eq!(owner.permissions(source), 7);
+            assert_eq!(owner.find_frame(source), vm.find_frame(va));
+        }
+        finish(&mut alpha, &sources, sources.len());
+    }
+}
+
+#[test]
+fn protected_share_probe_and_invalid_destinations_create_no_aliases() {
+    let (mut alpha, sources) = setup(2);
+    let query = OsRequestEvent { identifier: 1, arg0: 0, arg1: 0, arg2: 0, arg3: 0 };
+    assert_eq!(alpha.handle_protected_share_pages_request(query),
+        Ok((OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION)));
+    let mut req = request(&mut alpha, &sources);
+    for target in [1, 7, DEST, DEST | 9, Word::MAX] {
+        req.arg3 = target;
+        assert_eq!(alpha.handle_protected_share_pages_request(req), Err(CapabilityError::InvalidArgument));
+    }
+    assert_eq!(alpha.descriptor_reads, 0);
+    assert!(alpha.processes.shared_memory_reservation(2, DEST, 1).is_none());
+    finish(&mut alpha, &sources, 0);
 }

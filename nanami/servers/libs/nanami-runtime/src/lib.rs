@@ -15,7 +15,10 @@ mod page_views;
 mod share_pages;
 mod memory_pages;
 pub use memory_pages::MemoryPageFactory;
-pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
+pub use share_pages::{
+    request_mapping_share_pages, request_mapping_share_pages_supported,
+    request_mapping_share_pages_protected, request_mapping_share_pages_protected_supported,
+};
 mod release_pages;
 mod memory_fresh;
 mod anonymous_fault;

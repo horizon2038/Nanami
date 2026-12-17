@@ -859,3 +859,29 @@ fn non_dumpable_task_keeps_its_maps_and_executable_private() {
     r.managed[1].dumpable = true;
     assert_eq!(procfs::validate(&r, 9, maps), Ok(()));
 }
+
+#[test]
+fn watch_limit_matches_the_filesystem_ceiling_and_supports_partial_reads() {
+    let mut runtime = Runtime::new();
+    let mut parent = VirtualNode::Proc;
+    let mut path = b"/proc".to_vec();
+    for name in [b"sys".as_slice(), b"fs", b"inotify", b"max_user_watches"] {
+        assert!(parent.is_directory());
+        path.push(b'/');
+        path.extend_from_slice(name);
+        let child = virtual_fs::lookup(&path, false).unwrap();
+        let entry = (0..virtual_fs::PROC_ROOT_ENTRIES)
+            .filter_map(|index| virtual_fs::directory_entry(parent, index, false))
+            .find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.node.id(), child.id());
+        parent = VirtualNode::from_id(child.id()).unwrap();
+    }
+    assert!(parent.is_regular_file());
+    let expected = format!("{}\n", nanami_uapi::vfs::watch::WATCH_LIMIT);
+    let mut data = [0xaa; 2];
+    for (idx, byte) in expected.bytes().enumerate() {
+        assert_eq!(procfs::read(&mut runtime, 9, parent.id(), idx, &mut data[..1]), Ok(1));
+        assert_eq!(data, [byte, 0xaa]);
+    }
+    assert_eq!(procfs::read(&mut runtime, 9, parent.id(), expected.len(), &mut data), Ok(0));
+}

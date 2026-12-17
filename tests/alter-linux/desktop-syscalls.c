@@ -140,6 +140,14 @@ int test_main(void) {
     CHECK(call(157, 38, 0, 0, 0) == -22);
     CHECK(call(157, 39, 1, 0, 0) == -22);
     CHECK(call(157, 0x7fffffff, 0, 0, 0) == -22);
+    long watches = call(2, (word)"/proc/sys/fs/inotify/max_user_watches", 0, 0, 0);
+    CHECK(watches >= 0);
+    char limit[8];
+    CHECK(call(0, watches, (word)limit, 2, 0) == 2);
+    CHECK(call(0, watches, (word)(limit + 2), sizeof(limit) - 2, 0) == 3);
+    CHECK(equal(limit, "4096\n", 5));
+    CHECK(call(0, watches, (word)limit, 1, 0) == 0);
+    CHECK(call(3, watches, 0, 0, 0) == 0);
     long comm = call(2, (word)"/proc/self/comm", 0, 0, 0);
     CHECK(comm >= 0 && call(0, comm, (word)result, 16, 0) == 16);
     CHECK(equal(result, name, 15) && result[15] == '\n');

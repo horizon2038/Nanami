@@ -57,7 +57,7 @@ fn events() -> Vec<Event> { EFFECTS.with_borrow_mut(|s| std::mem::take(&mut s.ev
 fn fixed_zero_backing_uses_one_request_and_publishes_final_rights() {
     for prot in 1..=7 { for len in [1, 4096, 4097, 64*4096] {
         let mut r=reset();let bytes=(len+4095)&!4095;
-        assert_eq!(production::map(&mut r,7,Some(BASE),len,prot),Ok((BASE,bytes)));
+        assert_eq!(production::map(&mut r,7,Some(BASE),len,prot,false),Ok((BASE,bytes)));
         assert_eq!(events(),vec![Event::Final(7,BASE,bytes,0,0,prot),Event::Add(BASE,bytes,prot)]);
     }}
 }
@@ -65,7 +65,7 @@ fn fixed_zero_backing_uses_one_request_and_publishes_final_rights() {
 fn none_and_invalid_rights_keep_original_constructor_and_protection() {
     for requested in [None,Some(BASE)] { for prot in 0..=8 {
         if (1..=7).contains(&prot) {continue}
-        let mut r=reset();assert_eq!(production::map(&mut r,7,requested,4097,prot),Ok((BASE,8192)));
+        let mut r=reset();assert_eq!(production::map(&mut r,7,requested,4097,prot,false),Ok((BASE,8192)));
         let first=if requested.is_some() {Event::Fixed(7,BASE,4097)} else {Event::Dynamic(7,4097)};
         assert_eq!(events(),vec![first,Event::Add(BASE,8192,prot),Event::Protect(BASE,8192,prot)]);
     }}
@@ -74,31 +74,31 @@ fn none_and_invalid_rights_keep_original_constructor_and_protection() {
 fn constructor_failure_never_publishes_or_retries() {
     for requested in [None,Some(BASE)] {
         let mut r=reset();EFFECTS.with_borrow_mut(|s|s.construct_error=true);
-        assert_eq!(production::map(&mut r,7,requested,4096,3),Err(5));assert_eq!(events().len(),1);
+        assert_eq!(production::map(&mut r,7,requested,4096,3,false),Err(5));assert_eq!(events().len(),1);
     }
 }
 #[test]
 fn rejected_publication_releases_new_backing_and_preserves_release_error() {
     for release_error in [false,true] {
         let mut r=reset();r.reject=true;EFFECTS.with_borrow_mut(|s|s.release_error=release_error);
-        assert_eq!(production::map(&mut r,7,Some(BASE),4097,3),Err(if release_error {9} else {ENOMEM}));
+        assert_eq!(production::map(&mut r,7,Some(BASE),4097,3,false),Err(if release_error {9} else {ENOMEM}));
         assert_eq!(events(),vec![Event::Final(7,BASE,8192,0,0,3),Event::Add(BASE,8192,3),Event::Release(BASE,8192)]);
     }
 }
 #[test]
 fn legacy_bad_response_and_protection_failure_cleanup_are_preserved() {
     let mut r=reset();EFFECTS.with_borrow_mut(|s|s.response=Some((BASE,4096)));
-    assert_eq!(production::map(&mut r,7,None,8192,3),Err(ENOMEM));
+    assert_eq!(production::map(&mut r,7,None,8192,3,false),Err(ENOMEM));
     assert_eq!(events(),vec![Event::AutoFinal(7,8192,3),Event::Release(BASE,4096)]);
     let mut r=reset();EFFECTS.with_borrow_mut(|s|s.protect_error=true);
-    assert_eq!(production::map(&mut r,7,None,4096,0),Err(13));
+    assert_eq!(production::map(&mut r,7,None,4096,0,false),Err(13));
     assert_eq!(events(),vec![Event::Dynamic(7,4096),Event::Add(BASE,4096,0),Event::Protect(BASE,4096,0),Event::Unmap(BASE,4096)]);
 }
 #[test]
 fn automatic_placement_publishes_final_rights_without_protect() {
     for prot in 1..=7 { for len in [1,4096,4097,256*4096] {
         let mut r=reset(); let mapped=(len+4095)&!4095;
-        assert_eq!(production::map(&mut r,7,None,len,prot),Ok((BASE,mapped)));
+        assert_eq!(production::map(&mut r,7,None,len,prot,false),Ok((BASE,mapped)));
         let expected = if cfg!(target_arch="x86_64") && len >= 128*4096 && matches!(prot,3|7) {
             vec![Event::Shared,Event::Barrier,Event::Cow(7,0,len,prot),Event::Add(BASE,mapped,prot)]
         } else { vec![Event::AutoFinal(7,len,prot),Event::Add(BASE,mapped,prot)] };
@@ -109,14 +109,14 @@ fn automatic_placement_publishes_final_rights_without_protect() {
 fn automatic_publication_failure_releases_without_retry_or_protect() {
     for release_error in [false,true] {
         let mut r=reset();r.reject=true;EFFECTS.with_borrow_mut(|s|s.release_error=release_error);
-        assert_eq!(production::map(&mut r,7,None,4097,3),Err(if release_error {9} else {ENOMEM}));
+        assert_eq!(production::map(&mut r,7,None,4097,3,false),Err(if release_error {9} else {ENOMEM}));
         assert_eq!(events(),vec![Event::AutoFinal(7,4097,3),Event::Add(BASE,8192,3),Event::Release(BASE,8192)]);
     }
 }
 #[test]
 fn fixed_rounding_overflow_and_invalid_address_do_not_publish() {
-    let mut r=reset();assert_eq!(production::map(&mut r,7,Some(BASE),usize::MAX,3),Err(ENOMEM));assert!(events().is_empty());
-    for base in [0,BASE+1] {let mut r=reset();assert_eq!(production::map(&mut r,7,Some(base),4096,3),Err(22));assert_eq!(events().len(),1);}
+    let mut r=reset();assert_eq!(production::map(&mut r,7,Some(BASE),usize::MAX,3,false),Err(ENOMEM));assert!(events().is_empty());
+    for base in [0,BASE+1] {let mut r=reset();assert_eq!(production::map(&mut r,7,Some(base),4096,3,false),Err(22));assert_eq!(events().len(),1);}
 }
 
 #[test]
@@ -124,10 +124,28 @@ fn large_zero_cow_marks_sharing_and_enters_barrier_before_construction_or_failur
     if !cfg!(target_arch="x86_64") { return; }
     for requested in [None,Some(BASE)] { for fail in [false,true] {
         let mut r=reset();EFFECTS.with_borrow_mut(|s|s.construct_error=fail);
-        let got=production::map(&mut r,7,requested,128*4096,3);
+        let got=production::map(&mut r,7,requested,128*4096,3,false);
         assert_eq!(got,if fail {Err(5)} else {Ok((BASE,128*4096))});
         let mut expected=vec![Event::Shared,Event::Barrier,Event::Cow(7,requested.unwrap_or(0),128*4096,3)];
         if !fail {expected.push(Event::Add(BASE,128*4096,3));}
         assert_eq!(events(),expected);
     }}
+}
+
+#[test]
+fn populated_rw_uses_one_final_constructor_even_on_error() {
+    let len = 256 * LINUX_PAGE_SIZE;
+    for fail in [false, true] {
+        let mut runtime = reset();
+        EFFECTS.with_borrow_mut(|s| s.construct_error = fail);
+        let got = production::map(&mut runtime, 7, Some(BASE), len, 3, true);
+        let mut expected = vec![Event::Final(7, BASE, len, 0, 0, 3)];
+        if fail {
+            assert_eq!(got, Err(5));
+        } else {
+            assert_eq!(got, Ok((BASE, len)));
+            expected.push(Event::Add(BASE, len, 3));
+        }
+        assert_eq!(events(), expected);
+    }
 }

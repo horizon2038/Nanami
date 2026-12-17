@@ -2,11 +2,11 @@
 use super::{map_request_error, sys_munmap, Runtime, Word, ENOMEM, LINUX_PAGE_SIZE};
 
 pub(super) fn map(
-    runtime: &mut Runtime, pid: Word, requested: Option<Word>, len: Word, prot: Word,
+    runtime: &mut Runtime, pid: Word, requested: Option<Word>, len: Word, prot: Word, populate: bool,
 ) -> Result<(Word, Word), i32> {
     let final_permissions = prot != 0 && prot & !7 == 0;
     let cow_size = len.checked_add(LINUX_PAGE_SIZE - 1).map(|n| n & !(LINUX_PAGE_SIZE - 1));
-    let cow_zero = cfg!(target_arch = "x86_64") && len >= 128 * LINUX_PAGE_SIZE && matches!(prot, 3 | 7)
+    let cow_zero = !populate && cfg!(target_arch = "x86_64") && len >= 128 * LINUX_PAGE_SIZE && matches!(prot, 3 | 7)
         && cow_size.is_some_and(|bytes| requested.is_none_or(|base|
             base != 0 && base & (LINUX_PAGE_SIZE - 1) == 0 && base.checked_add(bytes).is_some()));
     if cow_zero { super::private_memory::mark_shared(runtime, pid); }

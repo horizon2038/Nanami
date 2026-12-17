@@ -150,6 +150,11 @@ pub(crate) fn materialize_private_write_fault(
     });
     match result {
         Ok(true) => {
+            if anonymous && permissions == 3 {
+                if let Some(process) = runtime.managed_process(pid) {
+                    process.mappings.record_anonymous_write(page);
+                }
+            }
             if let Some(before) = views {
                 before.completed_fault(runtime, pid, base, CLUSTER);
             }

@@ -346,16 +346,32 @@ impl Iterator for IndexedPageWalk<'_> {
 /// addresses only, never the presence, identity or ownership of a page.
 #[derive(Clone, Copy)]
 struct PageBounds {
-    low: usize,
-    high: usize,
-    upper_low: usize,
-    upper_high: usize,
+    low: u32,
+    high: u32,
+    upper_low: u32,
+    upper_high: u32,
 }
 
 impl PageBounds {
-    const EMPTY: Self = Self { low: usize::MAX, high: 0, upper_low: usize::MAX, upper_high: 0 };
+    const EMPTY: Self = Self { low: u32::MAX, high: 0, upper_low: u32::MAX, upper_high: 0 };
+
+    // Preserve page resolution in the low 8 TiB. Use 32-page buckets above
+    // that, saturating for addresses beyond the last bucket. This monotone
+    // projection can only add candidates to a range probe. The ownership
+    // chain still checks the exact byte address, including unaligned rows.
+    #[inline]
+    fn key(va: usize) -> u32 {
+        const SPLIT: usize = 1 << 31;
+        let page = va / super::USER_PAGE_SIZE;
+        if page < SPLIT {
+            page as u32
+        } else {
+            u32::try_from(SPLIT + (page - SPLIT) / 32).unwrap_or(u32::MAX)
+        }
+    }
 
     fn include(&mut self, va: usize) {
+        let va = Self::key(va);
         if self.low > self.high {
             self.low = va; self.high = va;
         } else if self.upper_low > self.upper_high {
@@ -382,8 +398,11 @@ impl PageBounds {
     }
 
     fn intersects(self, start: usize, end: usize) -> bool {
-        start < end && ((self.low <= self.high && self.low < end && self.high >= start)
-            || (self.upper_low <= self.upper_high && self.upper_low < end && self.upper_high >= start))
+        if start >= end { return false; }
+        let first = Self::key(start);
+        let last = Self::key(end - 1);
+        (self.low <= self.high && self.low <= last && self.high >= first)
+            || (self.upper_low <= self.upper_high && self.upper_low <= last && self.upper_high >= first)
     }
 }
 
@@ -1906,9 +1925,8 @@ mod tests {
             _state: AllocationState,
         }
         assert_eq!(core::mem::size_of::<OldNode>() - core::mem::size_of::<Node>(), core::mem::size_of::<usize>());
-        // One extra word versus the previous 104-byte node buys constant-time
-        // unlink; next still saves a word compared to an ordinary Option.
-        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Node>(), 112); }
+        assert_eq!(core::mem::size_of::<PageBounds>(), 16);
+        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Node>(), 96); }
         let mut allocations = PhysicalAllocations::default();
         for page in 0..513 {
             let mut allocation = sample((page + 1) * 4096, 100 + page % 17, 1);
@@ -2310,7 +2328,7 @@ mod tests {
         assert!(small.find(Active, 1, 0, 1).is_some());
         assert!(small.find(Active, 1, 0, 2).is_none());
         assert!(small.lookup.borrow().owners.len == 0);
-        assert_eq!(core::mem::size_of::<Node>(), 112);
+        assert_eq!(core::mem::size_of::<Node>(), 96);
         let pages = 16384;
         let mut a = PhysicalAllocations::default();
         for page in 0..pages {
@@ -2645,6 +2663,7 @@ mod tests {
             for va in sequence {
                 points.push(va); bounds.include(va);
                 for &point in &points {
+                    let point = PageBounds::key(point);
                     assert!((bounds.low <= point && point <= bounds.high)
                         || (bounds.upper_low <= point && point <= bounds.upper_high));
                 }
@@ -2656,6 +2675,27 @@ mod tests {
         }
         assert!(!bounds.intersects(0x10002000, 0x10010000));
         assert!(bounds.intersects(0x60000000, 0x60001000));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn compact_bounds_keep_exact_half_open_queries_across_bucket_transitions() {
+        let split = (1usize << 31) * super::super::USER_PAGE_SIZE;
+        let last = split + (split - 1) * 32;
+        let points = [0, 1, 4095, 4096, split - 1, split, split + 1, split + 4096,
+            split + 131071, split + 131072, last - 1, last, last + 1, usize::MAX - 1];
+        let mut a = PhysicalAllocations::default();
+        for (i, &va) in points.iter().enumerate() {
+            a.insert(Active, 1, sample(va, i + 1, 1));
+        }
+        for start in points {
+            for end in points.into_iter().chain([start + 1, usize::MAX]) {
+                let expected: Vec<_> = points.iter().copied().rev()
+                    .filter(|&va| va >= start && va < end).collect();
+                let actual: Vec<_> = a.pages_in_range(1, start, end).map(|a| a.base_va).collect();
+                assert_eq!(actual, expected, "{start:#x}..{end:#x}");
+            }
+        }
     }
 
     #[test]

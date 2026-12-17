@@ -34,6 +34,51 @@ static int wait_child(long child) {
     int status = -1;
     return call(61, child, (word)&status, 0, 0, 0, 0) == child && status == 0;
 }
+
+/* Run after the timed probes. Exercise both repeated write-first mappings
+ * and a switch to sparse access, without assuming a particular placement. */
+static int anonymous_run(void) {
+    enum { count = 6, page = 4096, pages = 256, bytes = pages * page };
+    volatile unsigned char *regions[count];
+    for (word i = 0; i < count; ++i) {
+        long mapped = call(9, 0, bytes, 3, 0x22, (word)-1, 0);
+        if (mapped < 0) { return 22; }
+        regions[i] = (void *)mapped;
+        if (i < 4) {
+            for (word p = 0; p < pages; ++p) {
+                regions[i][p * page] = pattern(i * pages + p);
+            }
+        }
+    }
+    long child = call(57, 0, 0, 0, 0, 0, 0);
+    if (child < 0) { return 23; }
+    if (child == 0) {
+        for (word i = 0; i < count; ++i) {
+            regions[i][bytes - 1] = 0x53 + i;
+            regions[i][0] = 0x86 + i;
+        }
+        for (word i = 0; i < count; ++i) {
+            if (regions[i][0] != 0x86 + i || regions[i][bytes - 1] != 0x53 + i) {
+                call(60, 24, 0, 0, 0, 0, 0);
+                return 24;
+            }
+        }
+        call(60, 0, 0, 0, 0, 0, 0);
+        return 24;
+    }
+    if (!wait_child(child)) { return 25; }
+    for (word i = 0; i < count; ++i) {
+        for (word p = 0; p < pages; ++p) {
+            unsigned char value = i < 4 ? pattern(i * pages + p) : 0;
+            if (regions[i][p * page] != value || regions[i][(p + 1) * page - 1] != 0) {
+                return 26;
+            }
+        }
+        if (call(11, (word)regions[i], bytes, 0, 0, 0, 0) != 0) { return 27; }
+    }
+    return 0;
+}
+
 static volatile unsigned char private_byte = 0x47;
 int main(void) {
     /* A real private fork installs the conservative sharing marker. Verify a
@@ -103,6 +148,8 @@ int main(void) {
         if (data[offsets[i]] != 0x71 + i) { return 19; }
     }
     if (call(11, sparse, sparse_size, 0, 0, 0, 0) != 0) { return 20; }
+    int result = anonymous_run();
+    if (result != 0) { return result; }
     static const char pass[] = "ANONYMOUS-HOLE-PASS writes=3072 sparse=256GiB cow=preserved shared=coherent\n";
     return output(pass, sizeof(pass) - 1) ? 0 : 21;
 }

@@ -1788,3 +1788,40 @@ fn lock_lifetime_tracks_vm_and_real_unmaps_only() {
     r.process.mappings.clear();
     assert!(!peer.has_page_lock(PAGE, 11 * PAGE));
 }
+
+#[test]
+fn dense_anonymous_write_history_is_shared_bounded_and_reset_on_layout_change() {
+    let mut table = MappingTable::EMPTY;
+    let base = 0x100000;
+    let cluster = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+    let len = cluster * 4;
+    let first = table.plan_anonymous(base, len, 3);
+    assert!(!first.populate());
+    assert!(table.push(ProcessMapping { anonymous: true, base, size: len, prot: 3 }));
+    table.published_anonymous(first);
+    let peer = table;
+    for page in [base, base + 4096, base + cluster, base - 4096, base + len] {
+        peer.record_anonymous_write(page);
+    }
+    assert!(!table.plan_anonymous(base + len, len, 3).populate());
+    peer.record_anonymous_write(base + cluster * 2);
+    assert!(!table.plan_anonymous(base + len + 4096, len, 3).populate());
+    assert!(!table.plan_anonymous(base + len, len, 7).populate());
+    assert!(!table.plan_anonymous(base + len, len * 2, 3).populate());
+    let mut fork = MappingTable::EMPTY;
+    assert!(fork.initialize_from(table));
+    assert!(!fork.plan_anonymous(base + len, len, 3).populate());
+    fork.release();
+    for index in 1..=4 {
+        let start = base + index * len;
+        let plan = table.plan_anonymous(start, len, 3);
+        assert_eq!(plan.populate(), index < 4);
+        assert!(table.push(ProcessMapping { anonymous: true, base: start, size: len, prot: 3 }));
+        table.published_anonymous(plan);
+        for bit in 0..4 { peer.record_anonymous_write(start + bit * cluster); }
+    }
+    assert!(table.plan_anonymous(base + 5 * len, len, 3).populate());
+    table.remove(4);
+    assert!(!table.plan_anonymous(base + 5 * len, len, 3).populate());
+    table.release();
+}

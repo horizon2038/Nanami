@@ -673,20 +673,24 @@ fn map_anonymous_tracked_impl(
     // Alpha only owns resident backing, not the personality's virtual holes.
     // Automatic mmap placement must therefore use the complete logical table
     // too; its native heap cursor could otherwise land inside MAP_NORESERVE.
-    let selected = if let Some(base) = requested { base } else {
+    let (selected, plan) = if let Some(base) = requested { (base, None) } else {
         let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
         let process = runtime.managed_process(pid).ok_or(ESRCH)?;
-        super::address_gap::private_first_fit_with(
+        let base = super::address_gap::private_first_fit_with(
             process.mappings.iter().map(|mapping| (mapping.base, mapping.size)),
             LINUX_VIRTUAL_RESERVATION_BASE, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT,
             process.mappings.reservation_cursor(),
             |start, alignment| process.mappings.indexed_gap(start, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT, alignment),
-        ).ok_or(ENOMEM)?
+        ).ok_or(ENOMEM)?;
+        (base, Some(process.mappings.plan_anonymous(base, mapped, prot)))
     };
-    let mapped = super::anonymous_mapping::map(runtime, pid, Some(selected), len, prot)?;
-    if requested.is_none() {
-        runtime.managed_process(pid).ok_or(ESRCH)?.mappings
-            .advance_reservation_cursor(mapped.0 + mapped.1);
+    let mapped = super::anonymous_mapping::map(
+        runtime, pid, Some(selected), len, prot, plan.is_some_and(|p| p.populate()),
+    )?;
+    if let Some(plan) = plan {
+        let mappings = &runtime.managed_process(pid).ok_or(ESRCH)?.mappings;
+        mappings.advance_reservation_cursor(mapped.0 + mapped.1);
+        mappings.published_anonymous(plan);
     }
     Ok(mapped)
 }

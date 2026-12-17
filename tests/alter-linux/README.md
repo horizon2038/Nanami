@@ -5,6 +5,8 @@
 
 `anonymous-hole.c` checks write-first anonymous pages, zero padding, fork/COW,
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.
+After timing, it allocates six 1-MiB mappings, writes every page in the first
+four and checks zero padding and fork isolation across all six.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
 
 `queued-io-peers.c` checks regular-file reads into a private mapping after

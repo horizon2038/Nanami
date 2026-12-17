@@ -73,6 +73,25 @@ class DesktopLatency(unittest.TestCase):
             "Surf first paint": [120], "Surf navigation": [22],
         })
 
+    def test_browser_crash_invalidates_successful_pixel_capture(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / "redirect").write_text("GPU\n")
+            (path / "json").write_text('[{"type":"GPU"}]')
+            (path / "ff.log").write_text(trials())
+            (path / "browser").write_text(BROWSER)
+            stderr = path / "browser-err"
+            warning = "WARNING: Disabled hardware acceleration\n"
+            stderr.write_text(warning)
+            self.assertEqual(latency.capture(path, "kvm")[1]["Surf navigation"], [22])
+            for failure in ("malloc(): unaligned tcache chunk detected",
+                            "void WebKit::WebLoaderStrategy::networkProcessCrashed()",
+                            "web process terminated: crashed", "Segmentation fault",
+                            "free(): invalid pointer", "double free or corruption (out)"):
+                stderr.write_text(warning + failure + "\n")
+                with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, "browser-err"):
+                    latency.capture(path, "kvm")
+
     def test_public_and_fixture_paints_cannot_be_pooled(self):
         public = "SURF-PAGE google-home-to-images-en\n" + BROWSER.replace(
             "ping-roundtrip-ns=15", "ping-roundtrip-ns=15\nSURF-LINK ready-ns=148")

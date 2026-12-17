@@ -274,17 +274,29 @@ pub(super) fn stat(
     value: Word,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     // Metadata lookup does not read mappings or follow the executable link.
-    if value >> 32 != 0 && visible(runtime, caller, value >> 32).is_none() {
-        return Err(ENOENT);
-    }
+    let subject = value >> 32;
+    let process = if subject == 0 {
+        None
+    } else {
+        Some(visible(runtime, caller, subject).ok_or(ENOENT)?)
+    };
     let node = node(value).ok_or(ENOENT)?;
     let kind = if node.is_directory() {
         posix::POSIX_FILE_TYPE_DIRECTORY
     } else {
         posix::POSIX_FILE_TYPE_REGULAR
     };
-    // High inode bits carry POSIX mode in metadata.rs; never pack a PID there.
-    let inode = ((value >> 32) * 64 + node.id()) & NODE_MASK;
+    let mut inode = (subject * 64 + node.id()) & NODE_MASK;
+    if node == VirtualNode::ProcTask {
+        // Linux proc_task_getattr counts the two directory links and one
+        // per visible TID. Recompute even for an already-open directory.
+        let group = process.ok_or(ENOENT)?;
+        let threads = runtime.managed.iter().filter(|task| {
+            task.pid != 0 && task.tgid == group.tgid && task.rootfs.leader == group.rootfs.leader
+        }).count();
+        // Same packed mode and link fields as a VFS directory stat.
+        inode |= (0o040555 << 32) | ((2 + threads) << 48);
+    }
     Ok((inode, 0, kind, 0, 0))
 }
 

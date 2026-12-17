@@ -583,6 +583,31 @@ fn stat_numeric_field_bytes_match_decimal_reference_and_keep_guards() {
 }
 
 #[test]
+fn task_directory_links_follow_visible_group_members_on_each_stat() {
+    let mut r = Runtime::new();
+    let tasks = entry(&r, 8, b"/proc/self/task");
+    assert_eq!(tasks, entry(&r, 9, b"/proc/3/task"));
+    let stat = |r: &Runtime| procfs::stat(r, 9, tasks).unwrap();
+    let (number, size, kind, _, _) = stat(&r);
+    assert_eq!(kind, posix::POSIX_FILE_TYPE_DIRECTORY);
+    assert_eq!(size, 0);
+    assert_eq!((number >> 32) & 0xffff, 0o040555);
+    assert_eq!(number >> 48, 4);
+    assert_eq!(procfs::stat(&r, 7, tasks), Err(ENOENT));
+
+    // Preserve the low inode bits when the same directory gains a TID.
+    r.managed.push(Process::new(10, 3, 9));
+    r.managed.push(Process::new(11, 3, 7));
+    r.managed.push(Process::new(12, 12, 9));
+    assert_eq!(stat(&r).0 >> 48, 5);
+    assert_eq!(stat(&r).0 as u32, number as u32);
+    r.managed.retain(|p| p.pid != 8 && p.pid != 10);
+    assert_eq!(stat(&r).0 >> 48, 3);
+    r.managed.retain(|p| p.pid != 3);
+    assert_eq!(procfs::stat(&r, 9, tasks), Err(ENOENT));
+}
+
+#[test]
 fn task_directories_list_all_and_only_the_groups_threads() {
     let mut runtime = Runtime::new();
     let tasks = entry(&runtime, 9, b"/proc/3/task");

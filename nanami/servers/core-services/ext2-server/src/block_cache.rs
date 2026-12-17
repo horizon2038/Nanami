@@ -19,7 +19,7 @@ pub(super) struct WritebackFailure {
     pub blocks: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Entry {
     block: Option<usize>,
     dirty: Option<BlockKind>,
@@ -86,7 +86,11 @@ pub(super) struct BlockCache {
     data: Vec<u8>,
     scratch_backup: Vec<u8>,
     block_size: usize,
+    // Both CLOCK rings use one index. An overwrite of a cached block
+    // stays in its original slot, regardless of which ring admitted it.
+    io_slots: usize,
     hand: usize,
+    bulk_hand: usize,
     dirty_count: usize,
     write_generation: usize,
     error: Option<WritebackFailure>,
@@ -133,7 +137,30 @@ impl ReadPlan {
 }
 
 impl BlockCache {
-    pub(super) fn capacity_bytes(&self) -> usize { self.data.len() }
+    /// Preserve write pressure, inode prefetch and the streaming threshold
+    /// independently of how much extra space was available at mount.
+    pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
+
+    /// Optionally isolate short reads and metadata from large sequential
+    /// fills. The original transfer-sized ring remains available for bulk
+    /// reads. New writes can always use the first ring, even when every
+    /// slot in the second ring is dirty.
+    pub(super) fn reserve_short_reads(&mut self, bytes: usize) {
+        let slots = bytes / self.block_size;
+        if slots < self.io_slots || self.entries.len() != self.io_slots {
+            return;
+        }
+        // Reserve both buffers before changing either length. Allocation
+        // failure leaves the original single CLOCK and all payloads usable.
+        if self.entries.try_reserve_exact(slots).is_err()
+            || self.data.try_reserve_exact(slots * self.block_size).is_err()
+        {
+            return;
+        }
+        self.entries.resize(self.io_slots + slots, Entry::default());
+        self.data.resize(self.entries.len() * self.block_size, 0);
+        self.bulk_hand = slots;
+    }
 
     pub(super) fn write_generation(&self) -> usize {
         self.write_generation
@@ -305,22 +332,13 @@ impl BlockCache {
             store_copies: 0,
             #[cfg(test)]
             directory_scans: 0,
-            entries: vec![
-                Entry {
-                    block: None,
-                    dirty: None,
-                    data_owner: None,
-                    submitted: false,
-                    background: false,
-                    referenced: false,
-                    directory: None,
-                };
-                capacity
-            ],
+            entries: vec![Entry::default(); capacity],
             data: vec![0; capacity * block_size],
             scratch_backup: vec![0; transfer_bytes],
             block_size,
+            io_slots: capacity,
             hand: 0,
+            bulk_hand: 0,
             dirty_count: 0,
             write_generation: 1,
             error: None,
@@ -601,7 +619,14 @@ impl BlockCache {
         if end <= block {
             return true;
         }
-        let available = self.entries.len() - self.dirty_count;
+        // A transfer-sized allocation also dirties its bitmap, indirect
+        // blocks and inode. Leave room for a second window before forcing
+        // a synchronous flush in the middle of that allocation. All dirty
+        // blocks count against the short ring, even overwrites resident in
+        // the bulk ring. Thus a new write always has an evictable slot.
+        let short_slots = self.entries.len() - self.io_slots;
+        let limit = short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        let available = limit - self.dirty_count;
         if count <= available {
             return true;
         }
@@ -656,6 +681,7 @@ impl BlockCache {
     #[inline]
     fn store_run(&mut self, block: usize, source: &[u8], inode: Option<NonZeroU32>) {
         debug_assert_eq!(source.len() % self.block_size, 0);
+        let bulk = inode.is_none() && source.len() >= 64 * 1024;
         let mut pending: Option<(usize, usize, usize)> = None;
         for index in 0..source.len() / self.block_size {
             let number = block + index;
@@ -665,7 +691,7 @@ impl BlockCache {
                 debug_assert!(!self.index.contains_key(&number));
                 (None, None)
             };
-            let slot = self.claim_store_slot(number, dirty, inode, resident);
+            let slot = self.claim_store_slot(number, dirty, inode, resident, bulk);
             if let Some((first, start, count)) = pending {
                 if slot == Some(first + count) {
                     pending = Some((first, start, count + 1));
@@ -675,7 +701,10 @@ impl BlockCache {
                 // that reused one of these slots under dirty-cache pressure.
                 self.copy_store_extent(first, &source[start * self.block_size..(start + count) * self.block_size]);
             }
-            pending = slot.map(|slot| (slot, index, 1));
+            // No victim means the entire selected ring is dirty. The rest
+            // of this clean gap cannot gain a victim during this fill.
+            let Some(slot) = slot else { return };
+            pending = Some((slot, index, 1));
         }
         if let Some((first, start, count)) = pending {
             self.copy_store_extent(first, &source[start * self.block_size..(start + count) * self.block_size]);
@@ -690,7 +719,7 @@ impl BlockCache {
         data_owner: Option<NonZeroU32>,
         resident: Option<usize>,
     ) {
-        if let Some(slot) = self.claim_store_slot(block, dirty, data_owner, resident) {
+        if let Some(slot) = self.claim_store_slot(block, dirty, data_owner, resident, false) {
             assert_eq!(source.len(), self.block_size);
             self.copy_store_extent(slot, source);
         }
@@ -709,6 +738,7 @@ impl BlockCache {
         dirty: Option<BlockKind>,
         data_owner: Option<NonZeroU32>,
         resident: Option<usize>,
+        bulk: bool,
     ) -> Option<usize> {
         debug_assert!(data_owner.is_none() || dirty == Some(BlockKind::Data));
         let slot = if let Some(slot) = resident {
@@ -722,13 +752,19 @@ impl BlockCache {
                 assert!(dirty.is_none());
                 return None;
             }
+            let split = self.entries.len() - self.io_slots;
+            let (hand, start, end) = if split == 0 {
+                (&mut self.hand, 0, self.entries.len())
+            } else if bulk {
+                (&mut self.bulk_hand, split, self.entries.len())
+            } else {
+                (&mut self.hand, 0, split)
+            };
             let mut chosen = None;
-            for _ in 0..self.entries.len() * 2 {
-                let slot = self.hand;
-                // The cache is nonempty and hand always names an entry.
-                // Advance once and wrap only at the end, without division.
+            for _ in 0..(end - start) * 2 {
+                let slot = *hand;
                 let next = slot + 1;
-                self.hand = if next == self.entries.len() { 0 } else { next };
+                *hand = if next == end { start } else { next };
                 let entry = &mut self.entries[slot];
                 if entry.dirty.is_some() {
                     continue;

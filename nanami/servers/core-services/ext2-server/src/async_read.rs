@@ -744,7 +744,7 @@ impl Job {
         let block_bytes = runtime.block_size;
         // Large source reads build a separate snapshot in the caller. Keep
         // the inode and indirect-block cache useful while streaming data.
-        let stream = end > runtime.block_cache.capacity_bytes()
+        let stream = end > runtime.block_cache.io_budget_bytes()
             && (matches!(self.authority, Authority::File { .. })
                 || option_env!("NANAMI_EXT2_STREAM_SOURCE_READ") == Some("1"));
         while self.copied < end {

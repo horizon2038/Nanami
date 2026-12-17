@@ -45,10 +45,19 @@ API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
 splits at the known source-page boundary before issuing effects.
 
-The machine code uses caller-saved integer registers only. It samples fresh
-high/low/high words, retries incoherent reads at most eight times, checks the
-wide-counter flag, current period and enable state, and computes nanoseconds
-with a full-width integer multiply/divide. It supports the existing syscall's
+The machine code uses caller-saved integer registers only. On x86_64 it
+reads the period and wide-counter bit together, takes two aligned 64-bit
+counter samples and checks the enable bit before returning the time.
+This takes four MMIO loads on the common path. The device can split a
+counter load into two 32-bit reads in either order.
+
+The two high words must match and the second low word must be at least
+the first. If the first low was read after the first high, both highs
+bracket it. If it was read before a rollover into the observed high,
+the counter must have reached that low again by the second low read.
+In both cases the first assembled value occurred during the call. The
+code makes up to eight attempts and computes nanoseconds with a full-width
+integer multiply/divide. It supports the existing syscall's
 monotonic-family IDs 1/4/6/7/9. Unsupported clocks, disabled/mismatched sources,
 incoherence and quotient overflow execute the real syscall228 with the original
 arguments. There is no raw TSC conversion, cached NOW value, periodic clock

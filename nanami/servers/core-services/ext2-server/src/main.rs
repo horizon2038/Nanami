@@ -94,6 +94,9 @@ const EXT2_DOUBLE_INDIRECT_INDEX: usize = 13;
 const EXT2_INODE_BLOCK_POINTERS: usize = 15;
 // Payload budget, independent of filesystem block size; allocated on the heap.
 const EXT2_BLOCK_CACHE_BUDGET: usize = 1024 * 1024;
+// Optional clean-read headroom, allocated once after discovering the
+// filesystem block size. This does not raise the dirty block limit.
+const EXT2_SHORT_READ_BYTES: usize = 8 * 1024 * 1024;
 const EXT2_INODE_CACHE_ENTRIES: usize = 64;
 // Compact names permit four times the previous short-name working set with
 // less than 24KiB additional metadata. Keep block I/O/cache and heap limits.
@@ -1082,6 +1085,7 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     runtime.device_blocks_per_block = device_blocks_per_block;
     runtime.block_count = blocks_count as usize;
     runtime.groups = groups::read_groups(runtime, group_count)?;
+    runtime.block_cache.reserve_short_reads(EXT2_SHORT_READ_BYTES);
     runtime.group_count = group_count;
     nanami_runtime::print!("[ext2-server] mounted ext2 block-size={}", block_size);
     nanami_runtime::print!(

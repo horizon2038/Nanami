@@ -1029,3 +1029,110 @@ fn invalid_block_runs_fail_before_ipc() {
     }
     FAKE.with(|fake| assert!(fake.borrow().writes.is_empty()));
 }
+
+#[test]
+fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
+    let window = 64 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    // The mount can already have live metadata when it learns the geometry.
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    rt.block_cache.reserve_short_reads(2 * window);
+    for b in [64, 128, 192] {
+        block_io::read_blocks(&mut rt, b, 64).unwrap();
+    }
+    assert!(rt.block_cache.contains(1));
+    assert!(!rt.block_cache.contains(64));
+    assert!(rt.block_cache.contains(192));
+    FAKE.with_borrow_mut(|fake| fake.events.clear());
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    block_io::read_blocks(&mut rt, 192, 64).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+
+    // A small overwrite targets the one indexed copy in the bulk ring.
+    rt.block_cache.store(193, &[42; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    block_io::read_blocks(&mut rt, 256, 64).unwrap();
+    assert!(rt.block_cache.load(193, &mut rt.scratch[..BLOCK_SIZE]));
+    assert_eq!(&rt.scratch[..BLOCK_SIZE], &[42; BLOCK_SIZE]);
+    rt.block_cache.flush(1, &mut rt.scratch, 1).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(&fake.durable[193 * BLOCK_SIZE..194 * BLOCK_SIZE], &[42; BLOCK_SIZE]));
+}
+
+#[test]
+fn one_window_reserve_handles_a_fully_dirty_bulk_ring() {
+    let window = 64 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    rt.block_cache.reserve_short_reads(window);
+    assert_eq!(rt.block_cache.io_budget_bytes(), window);
+    block_io::read_blocks(&mut rt, 64, 64).unwrap();
+    for b in 64..128 {
+        rt.block_cache.store(b, &[1; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    }
+    assert!(!rt.block_cache.has_room_for(2, 1));
+    assert!(rt.block_cache.has_room_for(64, 64));
+    block_io::read_blocks(&mut rt, 128, 64).unwrap();
+    assert_eq!(&*rt.scratch, &vec![0x77; window]);
+    block_io::read_blocks(&mut rt, 2, 1).unwrap();
+    assert!(rt.block_cache.contains(2));
+    block_io::read_blocks(&mut rt, 64, 64).unwrap();
+    assert_eq!(&*rt.scratch, &vec![1; window]);
+    assert_eq!(rt.block_cache.dirty_blocks(), 64);
+}
+
+#[test]
+fn oversized_read_reserve_keeps_existing_clock_and_geometry() {
+    let mut cache = block_cache::BlockCache::new(BLOCK_SIZE, 2 * BLOCK_SIZE, BLOCK_SIZE);
+    cache.store(8, &[13; BLOCK_SIZE], None);
+    cache.reserve_short_reads(usize::MAX);
+    assert_eq!(cache.io_budget_bytes(), 2 * BLOCK_SIZE);
+    let mut data = [0; BLOCK_SIZE];
+    assert!(cache.load(8, &mut data));
+    assert_eq!(data, [13; BLOCK_SIZE]);
+    for b in 9..12 { cache.store(b, &data, None); }
+    assert!(!cache.contains(8));
+}
+
+#[test]
+fn two_dirty_windows_flush_in_transfer_sized_runs_before_metadata() {
+    let window = 4 * BLOCK_SIZE;
+    for fail in [false, true] {
+        let mut rt = runtime_with_window(vec![], window, window);
+        rt.block_cache.reserve_short_reads(8 * window);
+        assert_eq!(rt.block_cache.io_budget_bytes(), window);
+        rt.scratch.fill(1);
+        block_io::write_inode_table_block(&mut rt, 4).unwrap();
+        rt.scratch.fill(2);
+        block_io::write_blocks(&mut rt, 10, 4).unwrap();
+        rt.scratch.fill(3);
+        block_io::write_blocks(&mut rt, 14, 3).unwrap();
+        assert_eq!(rt.block_cache.dirty_blocks(), 8);
+        assert!(rt.block_cache.has_room_for(12, 4));
+        assert!(!rt.block_cache.has_room_for(14, 4));
+        FAKE.with_borrow_mut(|fake| {
+            assert!(fake.events.is_empty());
+            if fail { fake.flush_error = Some(RequestError::Transport); }
+        });
+
+        // The next write triggers pressure. Preserve its source across
+        // both device windows, even if the data barrier fails.
+        rt.scratch.fill(4);
+        let result = block_io::write_blocks(&mut rt, 17, 1);
+        assert!(rt.scratch.iter().all(|&byte| byte == 4));
+        let mut events = vec![('W', 10, 4), ('W', 14, 3), ('F', 0, 0)];
+        if fail {
+            assert_eq!(result, Err(RequestError::Transport));
+            assert_eq!(rt.block_cache.dirty_blocks(), 8);
+            assert_eq!(block_io::flush_blocks(&mut rt), Err(RequestError::Transport));
+        } else {
+            result.unwrap();
+            events.extend([('W', 4, 1), ('F', 0, 0)]);
+            assert_eq!(rt.block_cache.dirty_blocks(), 1);
+            FAKE.with_borrow(|fake| {
+                for (range, byte) in [(4..5, 1), (10..14, 2), (14..17, 3), (17..18, 0x77)] {
+                    let bytes = &fake.durable[range.start * BLOCK_SIZE..range.end * BLOCK_SIZE];
+                    assert!(bytes.iter().all(|&b| b == byte));
+                }
+            });
+        }
+        FAKE.with_borrow(|fake| assert_eq!(fake.events, events));
+    }
+}

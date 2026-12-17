@@ -96,7 +96,49 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
             }
             assert_eq!(registers,before);
         }
+        #[cfg(target_os = "linux")]
+        if period == 10_000_000 {
+            // Feed the second MOV a distinct register so rollover is deterministic.
+            // Run the emitted comparison, retry, scaling and syscall fallback intact.
+            let second = [0x49, 0x8b, 0x88, 0xf0, 0, 0, 0]; // mov rcx, [r8+0xf0]
+            let at = page.windows(second.len()).position(|w| w == second).unwrap();
+            assert_eq!(unsafe { mprotect(memory, 4096, 3) }, 0);
+            unsafe { memory.add(at + 3).write(0xf8); }
+            assert_eq!(unsafe { mprotect(memory, 4096, 5) }, 0);
+            check_split_counter(&mut registers, call);
+        }
         assert_eq!(unsafe {munmap(memory,4096)},0);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn check_split_counter(registers: &mut [u64; 512], call: unsafe extern "C" fn(i32, *mut u64) -> i32) {
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, result: *mut u64) -> i32;
+    }
+    let host_time = || {
+        let mut ts = [0; 2];
+        assert_eq!(unsafe { clock_gettime(1, ts.as_mut_ptr()) }, 0);
+        ts
+    };
+    let wrap = 1u64 << 32;
+    for (first, second, coherent) in [
+        (wrap - 3, wrap - 1, true),
+        (wrap + 1, wrap + 2, true),
+        (wrap - 1, wrap, false),
+        (1, wrap + 2, false),             // new low, old high
+        (2 * wrap - 1, wrap + 1, false),  // old low, new high
+    ] {
+        registers[0xf0 / 8] = first;
+        registers[0xf8 / 8] = second;
+        let before = host_time();
+        let mut ts = [u64::MAX; 2];
+        assert_eq!(unsafe { call(1, ts.as_mut_ptr()) }, 0);
+        if coherent {
+            assert_eq!(ts[0] * 1_000_000_000 + ts[1], first * 10);
+        } else {
+            assert!(before <= ts && ts <= host_time());
+        }
     }
 }
 

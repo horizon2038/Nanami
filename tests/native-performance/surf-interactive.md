@@ -158,7 +158,10 @@ this workload with the local HTTP fixture.
 ### Comparing desktop boots
 
 Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the
-`browser` file from the same boot. Keep each boot in a separate directory.
+`browser` file from the same boot. Save Surf and WebKit stderr as
+`browser-err`. When present, the comparison checks it for process crashes
+and allocator errors even if the observer recorded both paints. Older
+captures without this file still work. Keep each boot in a separate directory.
 Run the comparison once per accelerator with the same image settings,
 commands and observation conditions in each group.
 

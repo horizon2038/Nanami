@@ -10,11 +10,16 @@ pub fn info_enabled() -> bool {
     INFO_LOG_ENABLED.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn serial_enabled() -> bool {
+    !matches!(option_env!("NANAMI_DEBUG_SERIAL"), Some("0"))
+}
+
 // Keep framebuffer output independent of the per-character kernel debug call.
 #[macro_export]
 macro_rules! serial_println {
     ($($arg:tt)*) => {{
-        if !matches!(option_env!("NANAMI_DEBUG_SERIAL"), Some("0")) {
+        if $crate::nanami_utils::log::serial_enabled() {
             nun::println!($($arg)*);
         }
     }};

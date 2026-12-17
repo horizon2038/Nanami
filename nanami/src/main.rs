@@ -24,7 +24,9 @@ fn entry(init_info: *const InitInfo) {
     .expect("initial IPC configuration failed");
     boot_display::bootstrap::start(init).expect("boot display mapping failed");
     crate::force_info!("[boot] Nanami entry; IPC buffer ready");
-    nun::entry_point::nun_logo();
+    if nanami_utils::log::serial_enabled() {
+        nun::entry_point::nun_logo();
+    }
     main(init);
 }
 

@@ -38,7 +38,10 @@ mod boot_display {
 #[path = "../../nanami/servers/libs/nanami-runtime/src/debug.rs"]
 mod debug;
 #[path = "../../nanami/src/nanami_utils/log.rs"]
-mod log;
+pub mod log;
+mod nanami_utils {
+    pub use crate::log;
+}
 
 #[test]
 fn alpha_preserves_the_boot_display() {

@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from syscall_kvm_stats import summarize
+from syscall_kvm_stats import SerialActivity, summarize
 
 
 class CounterWindows(unittest.TestCase):
@@ -26,6 +28,35 @@ class CounterWindows(unittest.TestCase):
         self.assertEqual(sample['snapshot_interval_ns'], 600)
         self.assertEqual(sample['counters_by_vcpu']['1']['exits'], 8192)
         self.assertEqual(sample['iterations'], 2096)
+
+    def test_serial_counts_cover_only_the_inner_interval(self):
+        batch = self.batches['getpid']
+        for row, size in zip(batch['samples'], (50, 75, 81, 100)):
+            row.append(dict(output_bytes=size, reads=size, writes=size))
+        results = summarize(self.batches, self.capture)
+        self.assertEqual(results['getpid']['uart_vm'], dict(output_bytes=6, reads=6, writes=6))
+        self.assertNotIn('uart_vm', results['cpuid_control'])
+        batch['samples'][2][3]['reads'] = 0
+        with self.assertRaisesRegex(ValueError, 'serial counter decreased'):
+            summarize(self.batches, self.capture)
+
+    def test_uart_trace_split_records_and_polling(self):
+        with tempfile.TemporaryDirectory() as folder:
+            trace, output = Path(folder) / 'trace', Path(folder) / 'output'
+            output.write_bytes(b'A')
+            trace.write_bytes(b'123@0.1:serial_read read addr 0x05 val 0x00\n'
+                              b'serial_read read addr 0x05 val 0x20\nserial_write write addr')
+            uart = SerialActivity(output, trace)
+            first = uart.snapshot()
+            with trace.open('ab') as stream:
+                stream.write(b' 0x00 val 0x41\nserial_write write addr 0x01 val 0x00\n')
+            second = uart.snapshot()
+            self.assertEqual(first['writes'], 0)
+            self.assertEqual(second, dict(reads=2, writes=2, lsr_reads=2, data_writes=1, output_bytes=1))
+            self.assertEqual(uart.snapshot(), second)
+            trace.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                uart.snapshot()
 
     def test_late_marker(self):
         self.batches['getpid']['end_ns'] += 120

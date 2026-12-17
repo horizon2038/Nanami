@@ -6,13 +6,50 @@ import socket
 import time
 
 
+class SerialActivity:
+    """Count QEMU UART activity across the VM, independently of the marker channel."""
+
+    def __init__(self, output, trace):
+        self.output = output
+        self.trace = trace
+        self.offset = 0
+        self.counts = dict(reads=0, writes=0, lsr_reads=0, data_writes=0)
+
+    def snapshot(self):
+        # Only consume complete records. Never include the serial data in the report.
+        with self.trace.open('rb') as stream:
+            end = stream.seek(0, 2)
+            if end < self.offset:
+                raise ValueError('QEMU trace truncated')
+            stream.seek(self.offset)
+            while self.offset < end:
+                line = stream.readline(end - self.offset)
+                if not line.endswith(b'\n'):
+                    break
+                self.offset = stream.tell()
+                event = re.search(rb'\bserial_(read|write) \w+ addr (0x[0-9a-fA-F]+)', line)
+                if not event:
+                    if b'serial_write ' in line or b'serial_read ' in line:
+                        raise ValueError('unrecognized QEMU serial event')
+                    continue
+                address = int(event[2], 16)
+                if event[1] == b'read':
+                    self.counts['reads'] += 1
+                    self.counts['lsr_reads'] += address == 5
+                else:
+                    self.counts['writes'] += 1
+                    self.counts['data_writes'] += address == 0
+        return dict(self.counts, output_bytes=self.output.stat().st_size)
+
+
 class BatchStats:
     """Poll on the launcher thread. No QMP stop/cont inside a timed batch."""
 
-    def __init__(self, call, serial=None):
+    def __init__(self, call, serial=None, *, uart=None):
         self.call = call
         self.cpu_ids = {v['qom-path']: v['cpu-index'] for v in call('query-cpus-fast')}
         self.serial = serial
+        self.uart = uart
         self.udp = None
         if serial is None:
             self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -51,9 +88,12 @@ class BatchStats:
             cpu = self.cpu_ids[item['qom-path']]
             counters[cpu] = {v['name']: v['value'] for v in item['stats']
                              if type(v['value']) is int and v['name'] != 'guest_mode'}
+        activity = self.uart.snapshot() if self.uart else None
         end = time.monotonic_ns()
         if set(counters) != set(self.cpu_ids.values()) or any('exits' not in c for c in counters.values()):
             raise RuntimeError('missing KVM per-vCPU counters')
+        if activity is not None:
+            return start, end, counters, activity
         return start, end, counters
 
     def poll(self):
@@ -151,6 +191,15 @@ def summarize(batches, capture, *, rejected=None):
                            snapshot_interval_ns=interval(a, b), quiet_ns=quiet_ns,
                            quiet_exits=quiet_exits,
                            counters_by_vcpu=delta, exits_per_iteration=round(exits / count, 5))
+        if len(a) != len(b):
+            raise ValueError(f'inconsistent serial observation for {key}')
+        if len(a) == 4:
+            if a[3].keys() != b[3].keys():
+                raise ValueError(f'inconsistent serial counters for {key}')
+            activity = {name: value - a[3][name] for name, value in b[3].items()}
+            if any(value < 0 for value in activity.values()):
+                raise ValueError(f'serial counter decreased for {key}')
+            result[key]['uart_vm'] = activity
     return result
 
 

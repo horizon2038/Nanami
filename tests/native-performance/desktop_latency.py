@@ -59,6 +59,20 @@ def surf(text):
     return _browser_capture(text)[1]
 
 
+def _check_browser_stderr(path):
+    # The X11 observer can finish before a separate WebKit process exits.
+    # Older captures only kept its stdout.
+    if not path.exists():
+        return
+    failures = ("web process terminated: crashed", "networkProcessCrashed()",
+                "malloc():", "free():", "double free or corruption", "Segmentation fault")
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            for marker in failures:
+                if marker in line:
+                    raise ValueError(f"browser-err reports {marker}")
+
+
 def _capture(directory, accel):
     mode = directory / "mode.json"
     cache = None
@@ -77,6 +91,7 @@ def _capture(directory, accel):
         raise ValueError("empty Fastfetch module list")
     kinds = tuple(item["type"] for item in modules)
     timings = fastfetch((directory / "ff.log").read_text())
+    _check_browser_stderr(directory / "browser-err")
     workload, browser = _browser_capture((directory / "browser").read_text())
     timings.update(browser)
     return accel, (kinds, cache, workload), timings

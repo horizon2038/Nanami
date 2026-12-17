@@ -1,5 +1,5 @@
 //! Additive Alter/Linux execution-context API; existing launch requests remain unchanged.
-use crate::Word;
+use crate::{vfs::PathCredentials, Word};
 // Raw Linux processes keep the native initial SP, but reserve a demand-backed
 // 8-MiB stack below it. Native Nanami processes retain their own stack layout.
 pub const LINUX_STACK_TOP: Word = 0x0404_0000;
@@ -30,6 +30,9 @@ pub const ALTER_CONTEXT_READONLY: Word = 1;
 pub const ALTER_CONTEXT_GRAPHICS: Word = 1 << 1;
 /// An additional packed FramebufferSize follows argc/envc in the launch block.
 pub const ALTER_CONTEXT_FB_SIZE: Word = 1 << 2;
+/// A packed UID/GID follows the launch block. Older receivers reject this
+/// flag, so a request for a different user cannot silently launch as root.
+const ALTER_CONTEXT_USER: Word = 1 << 5;
 /// Per-launch Linux execution policy. Zero is the legacy, isolated path.
 /// Both wire formats reserve bit 4. There is no guest argv or env override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +89,7 @@ pub struct ExecutionRequest<'a> {
     /// NUL-terminated argv/envp. Without the flag the legacy layout is unchanged.
     pub launch: &'a [u8],
     pub flags: Word,
+    pub credentials: PathCredentials,
 }
 
 impl<'a> ExecutionRequest<'a> {
@@ -96,7 +100,8 @@ impl<'a> ExecutionRequest<'a> {
         let word = |index: usize| -> Option<usize> {
             Some(u64::from_le_bytes(bytes.get(index * 8..index * 8 + 8)?.try_into().ok()?) as usize)
         };
-        if word(0)? != ALTER_CONTEXT_ABI || !valid_flags(word(1)?) {
+        let flags = word(1)? & !ALTER_CONTEXT_USER;
+        if word(0)? != ALTER_CONTEXT_ABI || !valid_flags(flags) {
             return None;
         }
         let mut cursor = ALTER_CONTEXT_HEADER_BYTES;
@@ -110,6 +115,16 @@ impl<'a> ExecutionRequest<'a> {
         let cwd = take(word(3)?)?;
         let executable = take(word(4)?)?;
         let launch = take(word(5)?)?;
+        let credentials = if word(1)? & ALTER_CONTEXT_USER != 0 {
+            let packed = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let ids = PathCredentials::unpack(packed as Word);
+            if ids.uid == u32::MAX || ids.gid == u32::MAX {
+                return None;
+            }
+            ids
+        } else {
+            PathCredentials::default()
+        };
         if cursor != bytes.len() {
             return None;
         }
@@ -118,12 +133,22 @@ impl<'a> ExecutionRequest<'a> {
             cwd,
             executable,
             launch,
-            flags: word(1)?,
+            flags,
+            credentials,
         })
     }
 
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let parts = [self.root, self.cwd, self.executable, self.launch];
+        if self.credentials.uid == u32::MAX || self.credentials.gid == u32::MAX {
+            return None;
+        }
+        let ids = (self.credentials.pack() as u64).to_le_bytes();
+        let (flags, suffix) = if self.credentials == PathCredentials::default() {
+            (self.flags, &[][..])
+        } else {
+            (self.flags | ALTER_CONTEXT_USER, &ids[..])
+        };
+        let parts = [self.root, self.cwd, self.executable, self.launch, suffix];
         let size = parts
             .iter()
             .try_fold(ALTER_CONTEXT_HEADER_BYTES, |total, part| {
@@ -134,7 +159,7 @@ impl<'a> ExecutionRequest<'a> {
         }
         for (index, value) in [
             ALTER_CONTEXT_ABI,
-            self.flags,
+            flags,
             self.root.len(),
             self.cwd.len(),
             self.executable.len(),
@@ -170,6 +195,7 @@ mod tests {
             executable: b"/bin/busybox",
             launch: b"payload",
             flags: ALTER_CONTEXT_READONLY,
+            credentials: PathCredentials::default(),
         };
         let mut bytes = [0; 128];
         let size = request.encode(&mut bytes).unwrap();
@@ -187,6 +213,42 @@ mod tests {
     }
 
     #[test]
+    fn initial_ids_do_not_change_launch_offsets_or_the_legacy_root_wire() {
+        let mut request = ExecutionRequest {
+            root: b"/bundle/rootfs",
+            cwd: b"/",
+            executable: b"/init",
+            launch: b"abc",
+            flags: ExecutionMode::UnderTheDesk.flags(),
+            credentials: PathCredentials::default(),
+        };
+        let mut bytes = [0; 128];
+        let legacy = request.encode(&mut bytes).unwrap();
+        assert_eq!(legacy, ALTER_CONTEXT_HEADER_BYTES + 14 + 1 + 5 + 3);
+        assert_eq!(bytes[8], request.flags as u8);
+        assert_eq!(
+            ExecutionRequest::decode(&bytes[..legacy])
+                .unwrap()
+                .credentials,
+            request.credentials
+        );
+        request.credentials = PathCredentials {
+            uid: 70001,
+            gid: 70002,
+        };
+        assert!(request.encode(&mut bytes[..legacy]).is_none());
+        let len = request.encode(&mut bytes).unwrap();
+        assert_eq!(len, legacy + 8);
+        assert!(ExecutionRequest::decode(&bytes[..legacy]).is_none());
+        let decoded = ExecutionRequest::decode(&bytes[..len]).unwrap();
+        assert_eq!(decoded.credentials, request.credentials);
+        assert_eq!(decoded.flags, request.flags);
+        assert_eq!(decoded.launch, request.launch);
+        bytes[legacy..len].fill(0xff);
+        assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+    }
+
+    #[test]
     fn optional_context_size_preserves_arguments_and_requires_graphics() {
         let size = FramebufferSize::new(1280, 720).unwrap();
         let mut launch = [0; 32];
@@ -199,6 +261,7 @@ mod tests {
             executable: b"/init",
             launch: &launch[..30],
             flags: ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE,
+            credentials: PathCredentials::default(),
         };
         let mut bytes = [0; 128];
         let len = request.encode(&mut bytes).unwrap();

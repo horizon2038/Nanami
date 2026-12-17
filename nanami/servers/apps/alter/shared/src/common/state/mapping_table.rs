@@ -46,6 +46,9 @@ struct Storage {
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
     reservation_cursor: Cell<Word>,
+    // The most recent reservation eligible for a large first-touch mapping.
+    // Shared by VM peers. It never certifies that physical backing is absent.
+    first_touch: Cell<Option<(Word, Word)>>,
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
     denied: Vec<[Word; 3]>,
@@ -69,6 +72,7 @@ impl Storage {
         let generation = next_generation();
         self.layout_generation = generation;
         self.generation.set(generation);
+        self.first_touch.set(None);
     }
 }
 
@@ -237,6 +241,24 @@ impl MappingTable {
     pub fn reservation_cursor(&self) -> Word {
         if self.address == 0 { return 0; }
         unsafe { (*(self.address as *const Storage)).reservation_cursor.get() }
+    }
+
+    pub fn remember_first_touch(&self, base: Word, end: Word) {
+        if self.address != 0 && base < end {
+            unsafe { (*(self.address as *const Storage)).first_touch.set(Some((base, end))) }
+        }
+    }
+
+    /// Consume each candidate at most once. Skipped prefixes continue to use
+    /// normal page faults. A new VMA or a protection edit clears the hint.
+    pub fn take_first_touch(&self, base: Word, bytes: Word) -> bool {
+        if self.address == 0 { return false; }
+        let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
+        let Some((start, end)) = pending.get() else { return false; };
+        if base < start || base >= end || bytes > end - base { return false; }
+        let next = base + bytes;
+        pending.set((next < end).then_some((next, end)));
+        true
     }
 
     /// Optional acceleration only; callers keep their existing unordered
@@ -418,6 +440,7 @@ impl MappingTable {
                     generation: Cell::new(generation),
                     layout_generation: generation,
                     reservation_cursor: Cell::new(0),
+                    first_touch: Cell::new(None),
                     denied: Vec::new(),
                     denied_counts: [0; 3],
                     locked: Vec::new(),

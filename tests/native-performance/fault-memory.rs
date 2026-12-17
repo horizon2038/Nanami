@@ -38,6 +38,7 @@ mod state {
 use state::{OsPersonality, Runtime};
 mod linux {
     use super::*;
+    pub fn try_large_fault(_: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> { None }
     pub fn bus_fault(r: &Runtime, _: Word, _: Word) -> bool { record("bus"); r.bus }
     pub fn materialize_private_write_fault(r: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> {
         record("cow"); r.cow

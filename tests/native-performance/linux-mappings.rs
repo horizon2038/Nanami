@@ -539,12 +539,14 @@ struct Runtime {
     process: ManagedProcess,
     child: ManagedProcess,
     read_window: read_window::ReadWindow,
+    fresh_range_supported: Cell<Option<bool>>,
 }
 impl Runtime {
     fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
 
     fn new() -> Self {
         Self {
+            fresh_range_supported: Cell::new(None),
             process: ManagedProcess {
                 mappings: MappingTable::EMPTY,
                 vm_group: 1,
@@ -584,6 +586,76 @@ mod mappings;
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/anonymous_fault.rs"]
 mod anonymous_fault;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/large_fault.rs"]
+mod large_fault;
+
+thread_local! {
+    static FRESH_WINDOWS: Cell<usize> = const { Cell::new(0) };
+    static OCCUPIED: Cell<usize> = const { Cell::new(usize::MAX) };
+    static INIT_RESULT: Cell<Result<(), ()>> = const { Cell::new(Ok(())) };
+    static CONSTRUCTIONS: Cell<usize> = const { Cell::new(0) };
+}
+pub fn request_process_memory_fresh_supported() -> Result<bool, ()> { Ok(true) }
+pub fn request_process_memory_fresh_range(pid: Word, base: Word, pages: Word) -> Result<bool, ()> {
+    assert!(STACK_QUIESCED.with(Cell::get));
+    let index = FRESH_WINDOWS.with(|n| n.replace(n.get() + 1));
+    assert_eq!(pid, 1);
+    assert_eq!(pages, OS_MEMORY_RESIDENCY_PAGES);
+    assert_eq!(base, large_fault::LARGE_PAGE + index * pages * 4096);
+    Ok(index != OCCUPIED.with(Cell::get))
+}
+pub fn request_process_map_initialized_protected_at(
+    pid: Word, base: Word, bytes: Word, source: Word, copied: Word, prot: Word,
+) -> Result<(), ()> {
+    assert!(STACK_QUIESCED.with(Cell::get));
+    assert_eq!((pid, base, bytes, source, copied, prot), (1, 2 << 20, 2 << 20, 0, 0, 3));
+    CONSTRUCTIONS.with(|n| n.set(n.get() + 1));
+    INIT_RESULT.with(Cell::get)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn huge_first_touch_checks_every_window_and_never_replays_a_failed_constructor() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for (occupied, result, expected, windows) in [
+        (3, Ok(()), None, 4),
+        (7, Ok(()), None, 8),
+        (usize::MAX, Err(()), Some(false), 8),
+        (usize::MAX, Ok(()), Some(true), 8),
+    ] {
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, N, 3));
+        r.process.mappings.remember_first_touch(N, 2 * N);
+        FRESH_WINDOWS.set(0);
+        CONSTRUCTIONS.set(0);
+        OCCUPIED.set(occupied);
+        INIT_RESULT.set(result);
+        for (address, code) in [(N - 1, 6), (2 * N, 6), (N, 7), (N, 20)] {
+            assert_eq!(try_large_fault(&r, 1, address, code), None);
+        }
+        assert_eq!(try_large_fault(&r, 1, N + 7, 6), expected);
+        assert_eq!(try_large_fault(&r, 1, N + 8, 4), None);
+        assert_eq!(FRESH_WINDOWS.get(), windows);
+        assert_eq!(CONSTRUCTIONS.get(), usize::from(expected.is_some()));
+        assert!(!STACK_QUIESCED.get());
+    }
+}
+
+#[test]
+fn huge_first_touch_is_shared_by_vm_peers_and_cleared_by_replacement() {
+    const N: Word = large_fault::LARGE_PAGE;
+    let mut r = Runtime::new();
+    assert!(r.add_anonymous_mapping(1, N, 3 * N, 3));
+    let table = r.process.mappings;
+    table.remember_first_touch(N, 4 * N);
+    r.child.mappings = table;
+    assert!(r.child.mappings.take_first_touch(N, N));
+    assert!(!table.take_first_touch(N, N));
+    assert!(table.take_first_touch(2 * N, N));
+    assert!(r.remove_mapping(1, 3 * N, N));
+    assert!(r.add_anonymous_mapping(1, 3 * N, N, 3));
+    assert!(!r.child.mappings.take_first_touch(3 * N, N));
+}
 #[path = "../../nanami/src/nanami_core/alpha/stack_population.rs"]
 mod stack_population;
 thread_local! {

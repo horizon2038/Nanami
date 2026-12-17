@@ -149,8 +149,12 @@ fn mmap_inner(
             })?;
         return Ok(requested_addr);
     }
-    if _prot == LINUX_PROT_NONE || demand || super::anonymous_mapping::reserve_on_fault(len, _prot, flags) {
-        let (base, _mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
+    let large = super::anonymous_mapping::reserve_on_fault(len, _prot, flags);
+    if _prot == LINUX_PROT_NONE || demand || large {
+        let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
+        if large {
+            runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_first_touch(base, base + mapped);
+        }
         return Ok(base);
     }
 

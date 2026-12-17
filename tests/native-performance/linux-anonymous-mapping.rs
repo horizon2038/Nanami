@@ -8,6 +8,7 @@ const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_PROT_READ: Word = 1;
 const LINUX_PROT_WRITE: Word = 2;
 const LINUX_MAP_ANONYMOUS: Word = 0x20;
+mod large_fault { pub const LARGE_PAGE: usize = 2 << 20; }
 const BASE: Word = 0x100000;
 #[derive(Debug, PartialEq)]
 enum Event { Shared, Barrier, Cow(Word, Word, Word, Word), AutoFinal(Word, Word, Word), Final(Word, Word, Word, Word, Word, Word), Dynamic(Word, Word), Fixed(Word, Word, Word), Add(Word, Word, Word), Protect(Word, Word, Word), Release(Word, Word), Unmap(Word, Word) }
@@ -56,10 +57,10 @@ mod production;
 
 #[test]
 fn only_plain_large_private_rw_can_replace_zero_aliases_with_a_reservation() {
-    let threshold = 128 * LINUX_PAGE_SIZE;
+    let threshold = large_fault::LARGE_PAGE;
     for flags in [0x21, 0x22, 0x32, 0x2022, 0x8022, 0x20022, 0x40022] {
         for prot in 0..8 {
-            for len in [threshold - 1, threshold, threshold + 1, 2 << 20] {
+            for len in [128 * LINUX_PAGE_SIZE, threshold - 1, threshold, threshold + 1, 4 << 20] {
                 assert_eq!(production::reserve_on_fault(len, prot, flags),
                     cfg!(target_arch = "x86_64") && flags == 0x22 && prot == 3 && len >= threshold);
             }

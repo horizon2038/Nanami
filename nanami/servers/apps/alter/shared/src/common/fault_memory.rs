@@ -8,6 +8,9 @@ pub(super) fn materialize(
     if crate::linux::bus_fault(runtime, pid, address) {
         return false;
     }
+    if let Some(repaired) = crate::linux::try_large_fault(runtime, pid, address, code) {
+        return repaired;
+    }
     if let Some(repaired) = crate::linux::materialize_private_write_fault(runtime, pid, address, code) {
         // Failed COW/backing work must not become a second initialization.
         return repaired;

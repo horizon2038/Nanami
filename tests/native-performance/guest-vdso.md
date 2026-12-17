@@ -47,11 +47,11 @@ API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
 splits at the known source-page boundary before issuing effects.
 
-The machine code uses caller-saved integer registers only. On x86_64 it
-reads the period and wide-counter bit together, takes two aligned 64-bit
-counter samples and checks the enable bit before returning the time.
-This takes four MMIO loads on the common path. The device can split a
-counter load into two 32-bit reads in either order.
+The machine code uses caller-saved integer registers only. The native reader
+validates the fixed period and counter width before installation. The x86_64
+image uses that period for each conversion. The common path takes three MMIO
+loads, two aligned 64-bit counter samples and one check of the enable bit.
+The device can split a counter load into two 32-bit reads in either order.
 
 The two high words must match and the second low word must be at least
 the first. If the first low was read after the first high, both highs
@@ -107,9 +107,10 @@ pass on both architectures and the shared FreeBSD build passes on x86_64.
 not a replacement libc or a standard package. It verifies `getauxval(33)`,
 `dlopen`/`dlvsym` with the exact version, fresh syscall bracketing, real-time
 clock comparisons and invalid-ID fallback, fork, parent alias removal/cap retirement, child
-survival and new exec. A copied private code image and mock register RAM test
-disabled/narrow/period-mismatch/overflow/null-source fallback without ever
-changing real HPET registers. The `wall` argument runs just the three wall
+survival and new exec. A private image with mock register RAM checks fallback
+when the counter is disabled, conversion overflows or the source is null.
+Changing the mock capability bits also verifies that the installed image
+keeps using the validated period. The `wall` argument runs just the three wall
 time checks. The following historical measurements cover the original
 monotonic implementation on four-CPU/4-GiB x86_64
 QEMU TCG. The first normal run's 4,096 glibc calls take roughly7.5ms versus

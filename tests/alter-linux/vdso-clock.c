@@ -88,6 +88,8 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
         registers[2] = 1;
         registers[0xf0 / 8] = 1234;
         if (variant == 1) { registers[2] = 0; }
+        /* The image already contains a validated period. Poison the mock
+         * capabilities to catch any dependence on them during sampling. */
         if (variant == 2) { registers[0] &= ~0x2000UL; }
         if (variant == 3) { registers[0] += 1UL << 32; }
         if (variant == 4) {
@@ -101,12 +103,13 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
         word before = stamp();
         if (copy(1, &value)) { return 33; }
         word after = stamp();
-        if (variant == 0) {
+        if (variant == 0 || variant == 2 || variant == 3) {
             if (nanos(value) != 12340) { return 34; }
         } else if (nanos(value) < before || nanos(value) > after) { return 35; }
     }
     if (syscall(11, memory, 8192UL)) { return 36; }
-    printf("VDSO-FALLBACK-PASS disabled/narrow/period/overflow/null-source\n");
+    printf("VDSO-FALLBACK-PASS disabled/overflow/null-source\n");
+    printf("VDSO-SOURCE-PASS installed-period-and-width\n");
     return 0;
 }
 static word nanos(struct timespec value) { return (word)value.sec * 1000000000 + (word)value.nsec; }

@@ -203,7 +203,42 @@ pub const VFS_PATH_OPEN_READONLY: Word = 6;
 /// Resolve the caller-owned handle in directory, confined to the supplied
 /// root. Input path must be ".". Output is a path, never a handle or grant.
 pub const VFS_PATH_HANDLE_NAME: Word = 7;
+/// Exclusive creation never follows an existing final link. The target is
+/// one little-endian word (mode and open status). A successful file request
+/// returns the newly owned handle and its type directly in the reply.
+pub const VFS_PATH_CREATE_FILE: Word = 9;
+pub const VFS_PATH_MKDIR: Word = 10;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathCreate {
+    pub mode: u16,
+    pub writable: bool,
+    pub append: bool,
+    pub nonblocking: bool,
+    pub sync: bool,
+}
+
+impl PathCreate {
+    pub fn encode(self) -> Word {
+        (self.mode & 0o7777) as Word
+            | ((self.writable as Word) << 12)
+            | ((self.append as Word) << 13)
+            | ((self.nonblocking as Word) << 14)
+            | ((self.sync as Word) << 15)
+    }
+
+    pub fn decode(bits: Word, directory: bool) -> Option<Self> {
+        let maximum = if directory { 0o7777 } else { u16::MAX as Word };
+        (bits <= maximum).then_some(Self {
+            mode: (bits & 0o7777) as u16,
+            writable: bits & (1 << 12) != 0,
+            append: bits & (1 << 13) != 0,
+            nonblocking: bits & (1 << 14) != 0,
+            sync: bits & (1 << 15) != 0,
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -321,6 +356,7 @@ pub const VFS_PATH_ERROR_NO_SPACE: Word = 8;
 pub const VFS_PATH_ERROR_READ_ONLY: Word = 9;
 pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_PATH_ERROR_ACCESS: Word = 11;
+pub const VFS_PATH_ERROR_FD_LIMIT: Word = 12;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

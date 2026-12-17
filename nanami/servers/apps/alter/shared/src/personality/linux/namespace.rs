@@ -32,6 +32,7 @@ pub(super) fn path_error(error: PathError) -> i32 {
             VFS_PATH_ERROR_READ_ONLY => EROFS,
             VFS_PATH_ERROR_UNSUPPORTED => EOPNOTSUPP,
             VFS_PATH_ERROR_ACCESS => EACCES,
+            VFS_PATH_ERROR_FD_LIMIT => EMFILE,
             _ => EINVAL,
         },
     }
@@ -52,6 +53,26 @@ pub(super) fn request_path(
         copy_reply_to_shm(runtime, details.0);
     }
     Ok(details)
+}
+
+/// The Linux caller has already handled virtual mounts. Rewalk the canonical
+/// path under the guest root and test the final component in the same dispatch
+/// as insertion. Do not reopen by name after a successful create.
+pub(super) fn create_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, directory: bool,
+) -> Result<Word, i32> {
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    if path.first() != Some(&b'/') || len >= LINUX_CWD_MAX { return Err(EINVAL); }
+    let op = if directory { VFS_PATH_MKDIR } else { VFS_PATH_CREATE_FILE };
+    let (result, kind) = request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT,
+        path, &options.encode().to_le_bytes(), 0, 0)?;
+    if directory {
+        if result != 0 || kind != 0 { return Err(EIO); }
+    } else if kind != VFS_FILE_TYPE_REGULAR || result == VFS_PATH_OPEN_NONE {
+        if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, result); }
+        return Err(EIO);
+    }
+    Ok(result)
 }
 
 pub(super) fn readlink_current_path(
@@ -166,7 +187,10 @@ fn request_path_reply(
         VFS_PATH_READLINK => super::wait_shape::path_step(runtime, pid, 1),
         _ => {},
     }
-    let details = if operation == VFS_PATH_OPEN_READONLY {
+    let details = if operation == VFS_PATH_CREATE_FILE {
+        // A lost reply may have created the inode. Never retry the operation.
+        posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
+    } else if operation == VFS_PATH_OPEN_READONLY {
         loop {
             let result = match runtime.rooted_grants {
                 2 => posix_rooted_open_cursor_granted_request(runtime.posix_port, DESCRIPTOR),

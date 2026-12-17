@@ -48,6 +48,7 @@ mod namespace;
 mod path_input;
 mod link_target;
 mod readonly_open;
+mod rooted_create;
 mod path_walk;
 mod truncate;
 mod mapped_pages;
@@ -1213,9 +1214,23 @@ fn create_node(
     } else {
         0o644
     };
+    create_node_as(runtime, parent_inode, name, name_len, file_type, permissions,
+        nanami_client::vfs::PathCredentials::default()).map(|(number, _)| number)
+}
+
+fn create_node_as(
+    runtime: &mut Ext2Runtime,
+    parent_inode: u32,
+    name: *const u8,
+    name_len: usize,
+    file_type: u16,
+    permissions: u16,
+    owner: nanami_client::vfs::PathCredentials,
+) -> Result<(u32, Ext2Inode), Word> {
+    let is_directory = file_type == EXT2_S_IFDIR;
     let inode_no = alloc_inode(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)? as u32;
     let mut inode = Ext2Inode {
-        uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0,
+        uid: owner.uid, gid: owner.gid, atime: 0, mtime: 0, ctime: 0,
         mode: file_type | permissions,
         size: if is_directory {
             runtime.block_size as u32
@@ -1269,7 +1284,7 @@ fn create_node(
     runtime.watches.emit(parent_inode,
         nanami_client::vfs::watch::CREATE | if is_directory { nanami_client::vfs::watch::ISDIR } else { 0 },
         0, unsafe { core::slice::from_raw_parts(name, name_len) });
-    Ok(inode_no)
+    Ok((inode_no, inode))
 }
 
 fn remove_node(

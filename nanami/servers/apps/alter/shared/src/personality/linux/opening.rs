@@ -82,6 +82,29 @@ pub(super) fn sys_openat(
     if linux_flags & super::LINUX_O_TMPFILE_BIT != 0 {
         return Err(super::EOPNOTSUPP);
     }
+    let exclusive = LINUX_O_CREAT | LINUX_O_EXCL;
+    if linux_flags & exclusive == exclusive {
+        // An existing link (even a dangling one) must cause EEXIST. Never
+        // follow the leaf or retry via a separate non-exclusive open.
+        if linux_flags & LINUX_O_DIRECTORY != 0 { return Err(EINVAL); }
+        let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
+        if super::current_virtual_node(runtime, pid, len).is_some() { return Err(EEXIST); }
+        if super::is_linux_virtual_path(runtime.posix_shm, len)
+            || runtime.managed_process(pid).is_some_and(|p| p.rootfs.readonly)
+        {
+            return Err(EROFS);
+        }
+        let options = nanami_client::vfs::PathCreate {
+            mode: super::filesystem::creation_mode(runtime, pid, mode)? as u16,
+            writable: linux_flags & LINUX_O_ACCMODE != 0,
+            append: linux_flags & LINUX_O_APPEND != 0,
+            nonblocking: linux_flags & LINUX_O_NONBLOCK != 0,
+            sync: linux_flags & (LINUX_O_SYNC | LINUX_O_DSYNC) != 0,
+        };
+        runtime.prepare_linux_file(pid).ok_or(EMFILE)?;
+        let fd = super::namespace::create_current(runtime, pid, len, options, false)?;
+        return allocate_posix_file(runtime, pid, fd, linux_flags, 0, false);
+    }
     // Fusion preserves the Linux flags on the local descriptor. It may omit
     // only flags that the legacy backend translation already omits. Status or
     // mutating backend flags still require the ordinary open request.

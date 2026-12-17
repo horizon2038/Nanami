@@ -51,6 +51,7 @@ const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
 const LINUX_O_RDONLY: Word = 0;
 const LINUX_O_CREAT: Word = 0o100;
+const LINUX_O_EXCL: Word = 0o200;
 const LINUX_O_TRUNC: Word = 0o1000;
 const LINUX_O_APPEND: Word = 0o2000;
 const LINUX_O_NONBLOCK: Word = 0o4000;
@@ -208,6 +209,10 @@ mod vfs {
             }
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
+            }
+            if request.operation == VFS_PATH_CREATE_FILE {
+                assert!(!direct);
+                return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
             if !matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
                 return Ok((0, 0));
@@ -498,6 +503,9 @@ impl Runtime {
         self.process.cwd_len = path.len();
         self.cwd_source = path.as_ptr() as Word;
         true
+    }
+    fn prepare_linux_file(&mut self, _: Word) -> Option<Word> {
+        (!self.allocation_full).then_some(3)
     }
     fn allocate_linux_file(&mut self, _: Word, file: LinuxFile, _: Word) -> Option<Word> {
         if self.allocation_full { return None; }
@@ -1651,4 +1659,48 @@ fn maximum_canonical_reply_and_mismatched_metadata_type_are_validated() {
             Err(EIO)
         );
     }
+}
+
+#[test]
+fn exclusive_create_never_follows_the_leaf_or_retries_a_failed_create() {
+    for (error, expected) in [
+        (None, Ok(3)),
+        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+        (Some(VFS_PATH_ERROR_FD_LIMIT), Err(EMFILE)),
+        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_CREATE_FILE);
+        });
+        let flags = LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_APPEND | LINUX_O_CLOEXEC | 2;
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            flags, 0o640), expected);
+        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+        if error.is_none() {
+            assert_eq!(runtime.allocated[0].posix_fd, 21);
+            assert_eq!(runtime.allocated[0].flags, LINUX_FD_CLOEXEC);
+        }
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.requests[1].operation, VFS_PATH_CREATE_FILE);
+            assert_eq!(p.legacy_opens, 0);
+            let options = PathCreate { mode: 0o640, append: true, writable: true, ..Default::default() };
+            assert_eq!(&p.captured_target[..p.captured_target_len], &options.encode().to_le_bytes());
+        });
+    }
+}
+
+#[test]
+fn exclusive_create_preflights_the_guest_fd_before_mutation() {
+    let mut runtime = Runtime::new();
+    runtime.allocation_full = true;
+    assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+        LINUX_O_CREAT | LINUX_O_EXCL, 0o600), Err(EMFILE));
+    PROVIDER.with(|p| assert!(p.borrow().requests.iter().all(|r| r.operation == VFS_PATH_RESOLVE)));
 }

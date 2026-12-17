@@ -58,3 +58,31 @@ fn failed_acquisition_does_not_publish_and_full_table_declines_cleanly() {
         &mut output, || Ok(None)).unwrap();
     assert_eq!(&output[..8], &VFS_PATH_OPEN_NONE.to_ne_bytes());
 }
+
+#[path = "../../nanami/servers/core-services/ext2-server/src/rooted_create.rs"]
+mod rooted_create;
+
+#[test]
+fn create_requires_search_and_write_and_inherits_the_parents_setgid() {
+    use rooted_create::permissions;
+    let user = PathCredentials { uid: 70_001, gid: 70_002 };
+    let parent = PathCredentials { uid: 70_003, gid: 70_004 };
+    let inherited = PathCredentials { gid: parent.gid, ..user };
+    for mode in [0o776, 0o775, 0o770] {
+        assert_eq!(permissions(user, mode, parent, 0o600, false), Err(Error::Access));
+    }
+    assert_eq!(permissions(user, 0o577, user, 0o600, false), Err(Error::Access));
+    assert_eq!(permissions(user, 0o770, PathCredentials { gid: user.gid, ..parent }, 0, false), Ok((user, 0)));
+    assert_eq!(permissions(user, 0o2777, parent, 0o700, true), Ok((inherited, 0o2700)));
+    assert_eq!(permissions(user, 0o2777, parent, 0o2700, false), Ok((inherited, 0o700)));
+    assert_eq!(permissions(user, 0o2770, user, 0o2700, false), Ok((user, 0o2700)));
+}
+
+#[test]
+fn creation_options_distinguish_mode_zero_from_an_invalid_payload() {
+    let file = PathCreate { mode: 0o7777, writable: true, append: true, nonblocking: true, sync: true };
+    assert_eq!(PathCreate::decode(file.encode(), false), Some(file));
+    assert_eq!(PathCreate::decode(file.encode(), true), None);
+    assert_eq!(PathCreate::decode(1 << 16, false), None);
+    assert_eq!(PathCreate::decode(0, true), Some(PathCreate::default()));
+}

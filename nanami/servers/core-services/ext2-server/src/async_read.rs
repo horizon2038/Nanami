@@ -12,7 +12,19 @@ pub(crate) mod cached;
 
 #[path = "async_read/background.rs"]
 mod background;
-pub(super) use background::{periodic_writeback, settle_background};
+pub(super) use background::{periodic_writeback, settle_background, settle_ordered};
+
+fn ordered_writeback() -> bool {
+    cfg!(test) || option_env!("NANAMI_EXT2_ORDERED_WRITEBACK") == Some("1")
+}
+
+pub(super) fn async_writeback() -> bool {
+    ordered_writeback() || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1")
+}
+
+fn async_reads() -> bool {
+    cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1")
+}
 
 const SLOT_SOURCE_NOTIFY: Word = 30;
 const SLOT_FILE_NOTIFY: Word = 31;
@@ -140,7 +152,7 @@ fn response(status: Word) -> (Word, Word, Word) {
 }
 
 pub(super) fn configure(runtime: &mut Ext2Runtime) {
-    if !cfg!(test) && option_env!("NANAMI_EXT2_ASYNC_CHANNEL") != Some("1") {
+    if !async_reads() && !ordered_writeback() {
         return;
     }
     let open = |bytes| {
@@ -165,8 +177,7 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
         Ok((window, bytes)) if bytes >= runtime.block_size => {
             reads.window = window;
             reads.capacity = bytes;
-            if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1"))
-                && super::writeback::file_sync_enabled()
+            if ordered_writeback() || (async_writeback() && super::writeback::file_sync_enabled())
             {
                 reads.background.enable(runtime.block_port);
             }
@@ -182,6 +193,9 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
 }
 
 fn attach_peer(runtime: &mut Ext2Runtime, lane: Lane, pid: Word, slot: Word) -> (Word, Word, Word) {
+    if !async_reads() {
+        return response(OS_RESPONSE_ILLEGAL_OPERATION);
+    }
     let reads = &mut runtime.async_read;
     if reads.failed {
         return response(OS_RESPONSE_FATAL);

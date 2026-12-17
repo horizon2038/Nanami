@@ -905,6 +905,23 @@ impl BlockCache {
         Ok(Some(self.stage_background_run(window, 0)))
     }
 
+    /// The ext2 dispatcher serializes mutations for this snapshot. Dirty
+    /// entries cannot be evicted, even when a pass spans several DMA windows.
+    pub(super) fn prepare_ordered_pass(
+        &mut self, window: &mut [u8], kind: BlockKind,
+    ) -> Option<(usize, usize)> {
+        debug_assert!(window.len() >= self.block_size);
+        let mut selected = false;
+        for entry in &mut self.entries {
+            debug_assert!(!entry.background);
+            if entry.dirty == Some(kind) {
+                entry.background = true;
+                selected = true;
+            }
+        }
+        selected.then(|| self.stage_background_run(window, 0))
+    }
+
     pub(super) fn stage_background_run(&self, window: &mut [u8], cursor: usize) -> (usize, usize) {
         let capacity = window.len() / self.block_size;
         let mut first = 0;

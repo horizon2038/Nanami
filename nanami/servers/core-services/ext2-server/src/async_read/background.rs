@@ -8,7 +8,19 @@ enum Operation {
     Barrier,
 }
 
+impl Operation {
+    fn from_run((first, count): (usize, usize)) -> Self {
+        if count == 0 {
+            Self::Barrier
+        } else {
+            Self::Write { first, count }
+        }
+    }
+}
+
 pub(super) struct Writeback {
+    // None for independent overwrites, which may be superseded during DMA.
+    ordered: Option<BlockKind>,
     enabled: bool,
     pending: Option<(Word, Operation)>,
 }
@@ -17,6 +29,7 @@ impl Writeback {
     pub(super) const fn new() -> Self {
         Self {
             enabled: false,
+            ordered: None,
             pending: None,
         }
     }
@@ -57,13 +70,12 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     // queued source read owns its request but has not used this window yet.
     let window =
         unsafe { core::slice::from_raw_parts_mut(reads.window as *mut u8, reads.capacity) };
-    let result = runtime.block_cache.prepare_background_write(window);
-    let pending = match result {
-        Ok(Some((_, 0))) => reads
-            .submit_background(runtime, Operation::Barrier)
+    let pending = match runtime.block_cache.prepare_background_write(window) {
+        Ok(Some(run)) => reads
+            .submit_background(runtime, Operation::from_run(run))
             .map(|()| true),
-        Ok(Some((first, count))) => reads
-            .submit_background(runtime, Operation::Write { first, count })
+        Ok(None) if ordered_writeback() && runtime.block_cache.is_dirty() => reads
+            .start_ordered_pass(runtime, BlockKind::Data)
             .map(|()| true),
         Ok(None) => Ok(false),
         Err(error) => Err(error),
@@ -78,16 +90,26 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
 }
 
-/// Pressure, freeze, and explicit sync retain their synchronous semantics.
-/// Drain only the command in flight before handing the cache to that path.
+/// Before storing new bytes or submitting a range, finish any ordered pass.
+/// Ordinary independent overwrites keep their per-entry invalidation rules.
+pub(crate) fn settle_ordered(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
+    if ordered_writeback() && runtime.async_read.background.ordered.is_some() {
+        settle_background(runtime)?;
+    }
+    Ok(())
+}
+
+/// Pressure, freeze, and explicit sync drain the outstanding command.
+/// Ordered snapshots continue through the final metadata barrier.
 pub(crate) fn settle_background(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     if runtime.async_read.has_background_write() {
         let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
-        reads.finish_background_io(runtime, true);
+        while reads.has_background_write() {
+            reads.finish_background_io(runtime, true);
+        }
         runtime.async_read = reads;
         // A source or ordinary read may have queued behind the write. Drive
         // it from dispatch, after this caller releases its synchronous scratch.
-        nanami_runtime::ipc::preserve_interrupted_notification(block::BLOCK_DEVICE_READ_NOTIFICATION);
         wake();
     }
     runtime.block_cache.check_writable()
@@ -98,6 +120,27 @@ fn wake() {
 }
 
 impl Reads {
+    fn start_ordered_pass(
+        &mut self,
+        runtime: &mut Ext2Runtime,
+        first: BlockKind,
+    ) -> Result<(), RequestError> {
+        // No other command owns the window. The metadata pass starts only
+        // after all data has reached its durability barrier, or there is none.
+        let window =
+            unsafe { core::slice::from_raw_parts_mut(self.window as *mut u8, self.capacity) };
+        for kind in [BlockKind::Data, BlockKind::Metadata] {
+            if kind == BlockKind::Data && first == BlockKind::Metadata {
+                continue;
+            }
+            if let Some(run) = runtime.block_cache.prepare_ordered_pass(window, kind) {
+                self.background.ordered = Some(kind);
+                return self.submit_background(runtime, Operation::from_run(run));
+            }
+        }
+        Ok(())
+    }
+
     fn submit_background(
         &mut self,
         runtime: &mut Ext2Runtime,
@@ -149,7 +192,7 @@ impl Reads {
         match operation {
             Operation::Write { first, count } => {
                 runtime.block_cache.complete_background_write(first, count);
-                if wait {
+                if wait && self.background.ordered.is_none() {
                     runtime.block_cache.finish_background_write(false);
                 } else {
                     // The matching completion releases the DMA window for the
@@ -157,18 +200,20 @@ impl Reads {
                     let window = unsafe {
                         core::slice::from_raw_parts_mut(self.window as *mut u8, self.capacity)
                     };
-                    let (first, count) = runtime
+                    let run = runtime
                         .block_cache
                         .stage_background_run(window, first + count);
-                    let operation = if count == 0 {
-                        Operation::Barrier
-                    } else {
-                        Operation::Write { first, count }
-                    };
-                    let _ = self.submit_background(runtime, operation);
+                    let _ = self.submit_background(runtime, Operation::from_run(run));
                 }
             }
-            Operation::Barrier => runtime.block_cache.finish_background_write(true),
+            Operation::Barrier => {
+                runtime.block_cache.finish_background_write(true);
+                if self.background.ordered.take() == Some(BlockKind::Data)
+                    && runtime.block_cache.is_dirty()
+                {
+                    let _ = self.start_ordered_pass(runtime, BlockKind::Metadata);
+                }
+            }
         }
     }
 
@@ -187,7 +232,7 @@ impl Reads {
         };
         runtime.block_cache.fail_background_write(WritebackFailure {
             error,
-            kind: BlockKind::Data,
+            kind: self.background.ordered.take().unwrap_or(BlockKind::Data),
             flush,
             block,
             blocks,

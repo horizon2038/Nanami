@@ -292,6 +292,10 @@ fn cache_write(
     owner: Option<NonZeroU32>,
 ) -> Result<(), RequestError> {
     validate_run(runtime, block, count)?;
+    // A mixed snapshot pins the old data and metadata until both fences.
+    // Its DMA window is separate from the caller's prepared scratch bytes.
+    #[cfg(target_os = "none")]
+    async_read::settle_ordered(runtime)?;
     runtime.block_cache.check_writable()?;
     if !runtime.block_cache.has_room_for(block, count) {
         flush_blocks(runtime)?;
@@ -322,7 +326,7 @@ fn cache_write(
 
 pub(super) fn flush_blocks(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     #[cfg(target_os = "none")]
-    if option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1") {
+    if async_read::async_writeback() {
         async_read::settle_background(runtime)?;
     }
     let scratch = unsafe {

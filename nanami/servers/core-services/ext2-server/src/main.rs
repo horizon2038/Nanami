@@ -459,7 +459,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     runtime.writeback.armed = false;
-                    let result = if option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1") {
+                    let result = if async_read::async_writeback() {
                         async_read::periodic_writeback(&mut runtime)
                     } else {
                         flush_blocks(&mut runtime)
@@ -499,6 +499,7 @@ fn handle_sync_range(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             let end = if request.arg2 == 0 { inode.size as Word } else {
                 request.arg1.checked_add(request.arg2).ok_or(RequestError::InvalidArgument)?
             };
+            async_read::settle_ordered(runtime)?;
             mapped_pages::submit(runtime, Some(inode_no), request.arg1, end)?;
         }
         data_io::sync_range(runtime, &inode, request.arg1, request.arg2, request.arg3)

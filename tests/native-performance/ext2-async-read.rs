@@ -94,6 +94,7 @@ struct Device {
     writeback: bool,
     write_bytes: usize,
     wrote: Vec<u8>,
+    writes: Vec<(Word, Word)>,
     barriers: usize,
 }
 
@@ -156,8 +157,8 @@ pub mod block {
     }
 
     pub fn block_device_submit_write(_: Word, block: Word, count: Word) -> Result<(Word, bool), RequestError> {
-        assert_eq!((block, count), (30, 1));
         DEVICE.with_borrow_mut(|device| {
+            device.writes.push((block, count));
             assert!(device.pending.is_none());
             device.tickets += 1;
             device.pending = Some(device.tickets);
@@ -532,6 +533,7 @@ fn a_read_waits_for_background_dma_without_publishing_a_stale_writeback_generati
     async_read::completed(&mut fixture.runtime);
     DEVICE.with_borrow_mut(|device| {
         assert_eq!(device.tickets, 2);
+        assert_eq!(device.writes, [(30, 1)]);
         assert!(device.wrote.iter().all(|&byte| byte == 0x49));
         assert_eq!(device.wrote.len(), BLOCK);
         assert_eq!(device.barriers, 0);
@@ -1086,5 +1088,85 @@ fn cache_grant_is_checked_on_each_ticket_without_disturbing_background_dma() {
             assert_eq!((device.tickets, device.pending), (1, Some(1)));
             assert_eq!(device.notifications, ticket);
         });
+    }
+}
+
+fn ordered_fixture(blocks: &[(Word, block_cache::BlockKind)]) -> Fixture {
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure(&mut fixture.runtime);
+    for &(block, kind) in blocks {
+        fixture.runtime.block_cache.store(block, &[block as u8; BLOCK], Some(kind));
+    }
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    fixture
+}
+
+#[test]
+fn ordered_passes_allow_cached_reads_and_fence_data_before_metadata() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let mut fixture = ordered_fixture(&[(7, Metadata), (31, Data), (30, Data)]);
+    fixture.runtime.block_cache.store_read_misses(40, &[0x37; BLOCK]);
+    // The DMA window can hold only one block. Observe both commands and
+    // both barriers independently of ordinary file completion tickets.
+    for (step, dirty) in [3, 3, 1, 1, 0].into_iter().enumerate() {
+        let ticket = step + 1;
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, 32),
+            (OS_RESPONSE_OK, ticket, 1)
+        );
+        assert_eq!(&fixture.file_output[..32], &[0x37; 32]);
+        async_read::completed(&mut fixture.runtime);
+        DEVICE.with_borrow_mut(|device| {
+            assert_eq!(device.pending, Some(ticket));
+            assert_eq!(device.barriers, usize::from(step >= 3));
+            assert_eq!(device.writes.len(), [1, 2, 2, 3, 3][step]);
+            device.ready = true;
+        });
+        async_read::completed(&mut fixture.runtime);
+        assert_eq!(fixture.runtime.block_cache.dirty_blocks(), dirty);
+    }
+    DEVICE.with_borrow(|device| {
+        assert_eq!(device.writes, [(30, 1), (31, 1), (7, 1)]);
+        assert_eq!(device.wrote, [[30; BLOCK], [31; BLOCK], [7; BLOCK]].concat());
+        assert_eq!((device.pending, device.barriers), (None, 2));
+    });
+}
+
+#[test]
+fn mutation_drains_only_the_needed_ordered_passes() {
+    use block_cache::BlockKind::{Data, Metadata};
+    for blocks in [&[(5, Metadata)][..], &[(6, Data)], &[(6, Data), (5, Metadata)]] {
+        let mut fixture = ordered_fixture(blocks);
+        async_read::settle_ordered(&mut fixture.runtime).unwrap();
+        DEVICE.with_borrow(|device| {
+            assert_eq!((device.pending, device.barriers), (None, blocks.len()));
+            assert_eq!(device.tickets, blocks.len() * 2);
+        });
+        assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 0);
+        assert!(!fixture.runtime.async_read.has_background_write());
+    }
+}
+
+#[test]
+fn ordered_failure_keeps_unfenced_bytes_dirty_and_never_replays() {
+    use block_cache::BlockKind::{Data, Metadata};
+    for step in 0..4 {
+        let mut fixture = ordered_fixture(&[(7, Metadata), (30, Data)]);
+        for _ in 0..step {
+            DEVICE.with_borrow_mut(|device| device.ready = true);
+            async_read::completed(&mut fixture.runtime);
+        }
+        DEVICE.with_borrow_mut(|device| device.failed = true);
+        assert_eq!(async_read::settle_ordered(&mut fixture.runtime), Err(RequestError::Transport));
+        let cache = &fixture.runtime.block_cache;
+        let failure = cache.failure().unwrap();
+        assert_eq!(failure.kind, if step < 2 { Data } else { Metadata });
+        assert_eq!(failure.flush, step % 2 == 1);
+        assert_eq!(cache.dirty_blocks(), if step < 2 { 2 } else { 1 });
+        DEVICE.with_borrow_mut(|device| device.ready = true);
+        async_read::completed(&mut fixture.runtime);
+        assert!(async_read::settle_background(&mut fixture.runtime).is_err());
+        DEVICE.with_borrow(|device| assert_eq!(device.tickets, step + 1));
     }
 }

@@ -17,7 +17,7 @@ mod io;
 mod file_reader;
 
 #[derive(Clone, Copy, PartialEq)]
-enum LinuxFileKind { Posix, VirtualDirectory, MemoryFile }
+enum LinuxFileKind { Posix, VirtualDirectory, VirtualFile, MemoryFile }
 #[derive(Clone, Copy)]
 struct LinuxFile {
     kind: LinuxFileKind,

@@ -86,43 +86,15 @@ pub(super) fn sys_virtual_read(
     runtime: &mut Runtime,
     pid: Word,
     fd: Word,
+    mut file: LinuxFile,
     user_buffer: Word,
     len: Word,
 ) -> Result<Word, i32> {
-    let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
     if node.is_random_device() {
         return super::random::read_device(
             runtime, pid, user_buffer, len, file.flags & LINUX_O_NONBLOCK != 0,
         );
-    }
-    if file.resource >> 32 != 0 && !matches!(node, VirtualNode::ProcSelfExe | VirtualNode::ProcMounts | VirtualNode::ProcMountInfo)
-        || node == VirtualNode::ProcUptime
-        || node == VirtualNode::ProcSystemStat
-        || matches!(node, VirtualNode::ProcMaxUserWatches | VirtualNode::ProcCapLastCap)
-        || node == VirtualNode::ProcCpuInfo
-    {
-        let amount = if let Some(result) = super::procfs::try_read_current_shm(
-            runtime, pid, file.resource, file.offset, len,
-        ) {
-            result?
-        } else {
-            let mut buffer = [0u8; 4096];
-            let limit = len.min(buffer.len()).min(runtime.posix_shm_size);
-            let amount = super::procfs::read(
-                runtime, pid, file.resource, file.offset, &mut buffer[..limit],
-            )?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(buffer.as_ptr(), runtime.posix_shm as *mut u8, amount);
-            }
-            amount
-        };
-        write_target_memory(runtime, pid, user_buffer, amount)?;
-        file.offset = file.offset.checked_add(amount).ok_or(EINVAL)?;
-        if !runtime.set_linux_file(pid, fd, file) {
-            return Err(EBADF);
-        }
-        return Ok(amount);
     }
     if node.reads_as_eof() {
         return Ok(0);
@@ -132,6 +104,75 @@ pub(super) fn sys_virtual_read(
         unsafe { ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes as usize) };
         write_target_memory(runtime, pid, user_buffer, bytes)?;
         return Ok(bytes);
+    }
+    let amount = read_contents(runtime, pid, node, file.resource, file.offset, user_buffer, len)?;
+    if amount != 0 {
+        file.offset = file.offset.checked_add(amount).ok_or(EINVAL)?;
+        if !runtime.set_linux_file(pid, fd, file) {
+            return Err(EBADF);
+        }
+    }
+    Ok(amount)
+}
+
+pub(super) fn pread(
+    runtime: &mut Runtime,
+    pid: Word,
+    resource: Word,
+    buffer: Word,
+    len: Word,
+    offset: Word,
+) -> Result<Word, i32> {
+    let node = super::procfs::node(resource).ok_or(EBADF)?;
+    if !node.is_regular_file() {
+        return Err(super::ESPIPE);
+    }
+    if offset > isize::MAX as Word {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    if buffer == 0 || buffer.checked_add(len).is_none() {
+        return Err(super::EFAULT);
+    }
+    read_contents(runtime, pid, node, resource, offset, buffer, len)
+}
+
+// Both reads resolve the same subject and permissions on every call. Only
+// sequential reads commit a new cursor, after successful guest copyout.
+fn read_contents(
+    runtime: &mut Runtime,
+    pid: Word,
+    node: VirtualNode,
+    resource: Word,
+    offset: Word,
+    user_buffer: Word,
+    len: Word,
+) -> Result<Word, i32> {
+    if resource >> 32 != 0 && !matches!(node, VirtualNode::ProcSelfExe | VirtualNode::ProcMounts | VirtualNode::ProcMountInfo)
+        || node == VirtualNode::ProcUptime
+        || node == VirtualNode::ProcSystemStat
+        || matches!(node, VirtualNode::ProcMaxUserWatches | VirtualNode::ProcCapLastCap)
+        || node == VirtualNode::ProcCpuInfo
+    {
+        let amount = if let Some(result) = super::procfs::try_read_current_shm(
+            runtime, pid, resource, offset, len,
+        ) {
+            result?
+        } else {
+            let mut buffer = [0u8; 4096];
+            let limit = len.min(buffer.len()).min(runtime.posix_shm_size);
+            let amount = super::procfs::read(
+                runtime, pid, resource, offset, &mut buffer[..limit],
+            )?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(buffer.as_ptr(), runtime.posix_shm as *mut u8, amount);
+            }
+            amount
+        };
+        write_target_memory(runtime, pid, user_buffer, amount)?;
+        return Ok(amount);
     }
     let memory_text;
     let memory_text_len;
@@ -151,18 +192,18 @@ pub(super) fn sys_virtual_read(
         let len = super::resolver::read_resolv_conf(runtime, &mut resolver_text)?;
         &resolver_text[..len]
     } else if matches!(node, VirtualNode::ProcMountInfo | VirtualNode::ProcMounts) {
-        super::procfs::validate(runtime, pid, file.resource)?;
+        super::procfs::validate(runtime, pid, resource)?;
         if node == VirtualNode::ProcMountInfo {
             virtual_fs::mount_info(runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly)
         } else {
             virtual_fs::static_file(node).ok_or(EINVAL)?
         }
     } else if node == VirtualNode::ProcSelfExe {
-        super::procfs::validate(runtime, pid, file.resource)?;
-        let subject = if file.resource >> 32 == 0 {
+        super::procfs::validate(runtime, pid, resource)?;
+        let subject = if resource >> 32 == 0 {
             pid
         } else {
-            file.resource >> 32
+            resource >> 32
         };
         let process = runtime.managed_process(subject).ok_or(ESRCH)?;
         image_name = process.image_name;
@@ -170,7 +211,6 @@ pub(super) fn sys_virtual_read(
     } else {
         virtual_fs::static_file(node).ok_or(EINVAL)?
     };
-    let offset = file.offset as usize;
     if offset >= bytes.len() {
         return Ok(0);
     }
@@ -190,10 +230,6 @@ pub(super) fn sys_virtual_read(
         unsafe { *((runtime.posix_shm + 15 - offset) as *mut u8) = b'o'; }
     }
     write_target_memory(runtime, pid, user_buffer, amount as Word)?;
-    file.offset += amount as Word;
-    if !runtime.set_linux_file(pid, fd, file) {
-        return Err(EBADF);
-    }
     Ok(amount as Word)
 }
 

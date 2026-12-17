@@ -44,6 +44,9 @@ static int check_initial_maps(void) {
         char buf[64];
         size_t size = strlen(expected);
         CHECK(read(fd, buf, 3) == 3);
+        char tail[3];
+        CHECK(pread(fd, tail, sizeof(tail), size - 2) == 2);
+        CHECK(memcmp(tail, expected + size - 2, 2) == 0);
         CHECK(read(fd, buf + 3, sizeof(buf) - 3) == (ssize_t)size - 3);
         CHECK(memcmp(buf, expected, size) == 0 && read(fd, buf, 1) == 0);
         CHECK(lseek(fd, 0, SEEK_SET) == 0);

@@ -1774,6 +1774,37 @@ fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
 }
 
 #[test]
+fn rename_submits_both_guest_paths_in_one_mutation_and_preserves_provider_errors() {
+    for (error, expected) in [
+        (None, Ok(0)),
+        (Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+        (Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+        (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+    ] {
+        let mut runtime = Runtime::new();
+        let old = b"/tmp/write";
+        let new = b"/profile/preferences";
+        PROVIDER.with_borrow_mut(|p| {
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_RENAME);
+        });
+        runtime.path(old);
+        runtime.buffer.copy_within(..old.len(), 4096);
+        runtime.path(new);
+        assert_eq!(namespace::rename_current(&mut runtime, 1, 4096, old.len(), new.len()), expected);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.requests.len(), 1);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RENAME);
+            assert_eq!(p.requests[0].directory, VFS_PATH_DIRECTORY_ROOT);
+            assert_eq!(p.requests[0].flags, 0);
+            assert_eq!(p.inputs[0], old);
+            assert_eq!(&p.captured_target[..p.captured_target_len], new);
+        });
+    }
+}
+
+#[test]
 fn terminal_dot_components_and_root_are_never_removed() {
     for (path, error) in [(b"/" as &[u8], EBUSY), (b"item/.", EINVAL), (b"item/../", ENOTEMPTY)] {
         let mut runtime = Runtime::new();

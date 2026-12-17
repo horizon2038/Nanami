@@ -1012,6 +1012,7 @@ fn handle_rename(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
         new_parent,
         new_name,
         new_name_len,
+        None,
     ) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(status) => (status, 0, 0),
@@ -1421,6 +1422,7 @@ fn rename_node(
     new_parent: u32,
     new_name: *const u8,
     new_name_len: usize,
+    expected: Option<(u32, Option<u32>)>,
 ) -> Result<(), Word> {
     let (inode_no, old_block, old_offset) =
         find_directory_entry(runtime, old_parent, old_name, old_name_len)
@@ -1431,9 +1433,13 @@ fn rename_node(
     if file_type == EXT2_FT_DIR && is_directory_ancestor(runtime, inode_no, new_parent)? {
         return Err(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    let replaced = if let Some((target, block, offset)) =
-        find_directory_entry(runtime, new_parent, new_name, new_name_len)
-    {
+    let destination = find_directory_entry(runtime, new_parent, new_name, new_name_len);
+    // The rooted path checked permissions on these exact inodes. A failed
+    // second lookup must not turn a replacement into a fresh insertion.
+    if expected.is_some_and(|pair| pair != (inode_no, destination.map(|entry| entry.0))) {
+        return Err(nanami_runtime::OS_RESPONSE_FATAL);
+    }
+    let replaced = if let Some((target, block, offset)) = destination {
         if target == inode_no {
             return Ok(()); // Two hard links to the same inode: no change.
         }

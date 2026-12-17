@@ -117,6 +117,43 @@ pub(super) fn remove_at(
     }
 }
 
+/// Strip trailing slashes before the no-follow walk so a symlink to a
+/// directory never becomes the object moved. Both dirfds are resolved
+/// independently before submitting one rooted namespace mutation.
+pub(super) fn rename_path(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, pointer: Word, source_kind: Option<Word>,
+) -> Result<ResolvedPath, i32> {
+    let len = read_c_string(runtime, pid, pointer)?;
+    if len == 0 { return Err(ENOENT); }
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let end = path.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
+    let special = matches!(path[..end].rsplit(|&b| b == b'/').next(), Some(b"." | b".."));
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
+    if special { return Err(EBUSY); }
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    if end != len {
+        let kind = source_kind.unwrap_or(resolved.file_type);
+        if kind == VFS_FILE_TYPE_UNKNOWN { return Err(ENOENT); }
+        if kind != VFS_FILE_TYPE_DIRECTORY { return Err(ENOTDIR); }
+    }
+    Ok(resolved)
+}
+
+pub(super) fn rename_current(
+    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word,
+) -> Result<Word, i32> {
+    // Keep the two inputs below the disjoint high request area.
+    if new_len > old_offset || old_offset.checked_add(old_len).is_none_or(|end| end > DESCRIPTOR) {
+        return Err(ENAMETOOLONG);
+    }
+    let old = unsafe { core::slice::from_raw_parts((runtime.posix_shm + old_offset) as *const u8, old_len) };
+    let new = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, new_len) };
+    match request_path_reply(runtime, pid, VFS_PATH_RENAME, VFS_PATH_DIRECTORY_ROOT, old, new, 0, 0)? {
+        (0, 0) => Ok(0),
+        _ => Err(EIO),
+    }
+}
+
 pub(super) fn readlink_current_path(
     runtime: &mut Runtime,
     pid: Word,

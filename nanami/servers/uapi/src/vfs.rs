@@ -216,6 +216,9 @@ pub const VFS_PATH_OPEN_RDWR: Word = 11;
 /// terminal link or accept a dot component as the name to remove.
 pub const VFS_PATH_UNLINK: Word = 12;
 pub const VFS_PATH_RMDIR: Word = 13;
+/// Both names are absolute within the same root. The target field holds the
+/// new name. Neither final component is followed.
+pub const VFS_PATH_RENAME: Word = 14;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 

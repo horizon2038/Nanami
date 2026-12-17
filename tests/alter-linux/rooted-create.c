@@ -58,6 +58,23 @@ int main(void) {
     second = openat(profile, "missing", O_RDWR | O_CREAT, 0666);
     CHECK(second >= 0 && fstat(second, &st) == 0 && (st.st_mode & 07777) == 0640);
     CHECK(close(second) == 0 && unlinkat(profile, "missing", 0) == 0);
+    /* Save a new profile under a temporary name, replacing a live file. */
+    int old = openat(profile, "lock", O_RDONLY);
+    CHECK(old >= 0);
+    int saved = openat(parent, "tmp", flags, 0600);
+    CHECK(saved >= 0 && write(saved, "data", 4) == 4 && close(saved) == 0);
+    CHECK(renameat(parent, "tmp/", profile, "lock") == -1 && errno == ENOTDIR);
+    CHECK(renameat(parent, "tmp", parent, "profile") == -1 && errno == EISDIR);
+    CHECK(renameat(parent, "tmp", profile, "lock") == 0);
+    CHECK(fstat(old, &st) == 0 && st.st_size == 0 && close(old) == 0);
+    CHECK(renameat(parent, "tmp", profile, "lock") == -1 && errno == ENOENT);
+    CHECK(renameat(profile, "lock", profile, "lock") == 0);
+    CHECK(renameat(profile, "link", profile, "alias") == 0);
+    CHECK(fstatat(profile, "alias", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+    CHECK(renameat(profile, "alias", profile, "link") == 0);
+    saved = openat(profile, "link", O_RDONLY);
+    CHECK(saved >= 0 && read(saved, data, 4) == 4 && !memcmp(data, "data", 4));
+    CHECK(close(saved) == 0);
     CHECK(unlinkat(profile, "lock", 0) == 0);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "lock", O_RDONLY) == -1 && errno == ENOENT);

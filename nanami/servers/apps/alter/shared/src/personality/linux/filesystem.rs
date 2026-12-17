@@ -1,6 +1,6 @@
 use super::{
     bounded_len, current_virtual_node, is_linux_virtual_path, map_create_request_error,
-    map_link_request_error, map_request_error, map_remove_request_error, move_shm_bytes,
+    map_link_request_error, map_request_error, move_shm_bytes,
     posix, read_c_string, reject_virtual_fs_mutation, translate_guest_path_at,
     translate_guest_path_for_vfs, write_target_memory, Runtime, Word, EFAULT, EINVAL,
     ENOSYS, ERANGE, ESRCH, LINUX_AT_REMOVEDIR, LINUX_AT_SYMLINK_FOLLOW,
@@ -181,22 +181,8 @@ pub(super) fn sys_rename(
     old_path_ptr: Word,
     new_path_ptr: Word,
 ) -> Result<Word, i32> {
-    let old_len = super::resolve_nofollow(runtime, pid, old_path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, old_len)?;
-    move_shm_bytes(runtime, 0, LINUX_SECOND_PATH_OFFSET, old_len);
-    let old_vfs_len = translate_guest_path_at(runtime, pid, LINUX_SECOND_PATH_OFFSET, old_len)?;
-    let new_len = super::resolve_nofollow(runtime, pid, new_path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, new_len)?;
-    let new_vfs_len = translate_guest_path_for_vfs(runtime, pid, new_len)?;
-    posix::posix_rename(
-        runtime.posix_port,
-        LINUX_SECOND_PATH_OFFSET,
-        old_vfs_len,
-        0,
-        new_vfs_len,
-    )
-    .map(|_| 0)
-    .map_err(map_remove_request_error)
+    sys_renameat(runtime, pid, super::LINUX_AT_FDCWD, old_path_ptr,
+        super::LINUX_AT_FDCWD, new_path_ptr)
 }
 
 pub(super) fn sys_renameat(
@@ -207,24 +193,10 @@ pub(super) fn sys_renameat(
     new_dirfd: Word,
     new_path_ptr: Word,
 ) -> Result<Word, i32> {
-    let old_raw_len = read_c_string(runtime, pid, old_path_ptr)?;
-    let old_len = super::resolve_at(runtime, pid, old_dirfd, old_raw_len, false)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, old_len)?;
-    move_shm_bytes(runtime, 0, LINUX_SECOND_PATH_OFFSET, old_len);
-    let old_vfs_len = translate_guest_path_at(runtime, pid, LINUX_SECOND_PATH_OFFSET, old_len)?;
-    let new_raw_len = read_c_string(runtime, pid, new_path_ptr)?;
-    let new_len = super::resolve_at(runtime, pid, new_dirfd, new_raw_len, false)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, new_len)?;
-    let new_vfs_len = translate_guest_path_for_vfs(runtime, pid, new_len)?;
-    posix::posix_rename(
-        runtime.posix_port,
-        LINUX_SECOND_PATH_OFFSET,
-        old_vfs_len,
-        0,
-        new_vfs_len,
-    )
-    .map(|_| 0)
-    .map_err(map_remove_request_error)
+    let old = super::namespace::rename_path(runtime, pid, old_dirfd, old_path_ptr, None)?;
+    move_shm_bytes(runtime, 0, LINUX_SECOND_PATH_OFFSET, old.bytes);
+    let new = super::namespace::rename_path(runtime, pid, new_dirfd, new_path_ptr, Some(old.file_type))?;
+    super::namespace::rename_current(runtime, pid, LINUX_SECOND_PATH_OFFSET, old.bytes, new.bytes)
 }
 
 pub(super) fn readlink_from_current_path(

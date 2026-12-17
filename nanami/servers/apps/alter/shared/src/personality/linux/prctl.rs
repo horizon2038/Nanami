@@ -152,6 +152,16 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
             copyout_owned(runtime, pid, args[1], &name)?;
             Ok(0)
         }
+        23 | 24 => {
+            runtime.managed_process(pid).ok_or(ESRCH)?;
+            // PR_CAPBSET_DROP requires CAP_SETPCAP, including when the
+            // requested bit is already absent. Fixed identities have none.
+            if args[0] as u32 == 24 { return Err(EPERM); }
+            // PR_CAPBSET_READ queries the bounding set, not the effective
+            // mask. No capability can be acquired on exec in this model.
+            if args[1] > nanami_uapi::alter::LINUX_CAP_LAST_CAP { return Err(EINVAL); }
+            Ok(0)
+        }
         38 | 39 => {
             // PR_SET/GET_NO_NEW_PRIVS, inherited and irreversible.
             if args[2..5].iter().any(|arg| *arg != 0) || (args[0] == 39 && args[1] != 0) {

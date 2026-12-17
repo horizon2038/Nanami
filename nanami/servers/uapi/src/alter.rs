@@ -4,6 +4,9 @@ use crate::{vfs::PathCredentials, Word};
 // 8-MiB stack below it. Native Nanami processes retain their own stack layout.
 pub const LINUX_STACK_TOP: Word = 0x0404_0000;
 pub const LINUX_STACK_BYTES: Word = 8 * 1024 * 1024;
+/// Linux ABI capability indices through CAP_CHECKPOINT_RESTORE inclusive.
+/// Recognizing a capability number does not grant that capability.
+pub const LINUX_CAP_LAST_CAP: Word = 40;
 /// Keep the usual 4 MiB PIE bias unless a LOAD would reach the raw
 /// guest's stack (including its guard). The interpreter has its own bias.
 pub const fn pie_load_bias(relative_end: Word) -> Word {

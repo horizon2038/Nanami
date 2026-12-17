@@ -449,3 +449,17 @@ fn dumpable_is_checked_before_mutation_and_read_back() {
     assert_eq!(prctl::prctl(&mut r, 2, set(1)), Err(ESRCH));
     assert_eq!(prctl::prctl(&mut r, 2, get), Err(ESRCH));
 }
+
+#[test]
+fn bounding_set_is_empty_and_drop_never_claims_privilege() {
+    let mut r = Runtime::new();
+    for cap in 0..=40 {
+        assert_eq!(prctl::prctl(&mut r, 1, [23, cap, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(prctl::prctl(&mut r, 1, [24, cap, 0, 0, 0, 0]), Err(EPERM));
+    }
+    for cap in [41, usize::MAX] {
+        assert_eq!(prctl::prctl(&mut r, 1, [23, cap, 0, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(prctl::prctl(&mut r, 1, [24, cap, 0, 0, 0, 0]), Err(EPERM));
+    }
+    assert_eq!(prctl::prctl(&mut r, 2, [23, 0, 0, 0, 0, 0]), Err(ESRCH));
+}

@@ -367,6 +367,7 @@ fn virtual_directory(node: VirtualNode) -> Option<&'static [u8]> {
         VirtualNode::ProcSelf => Some(b"/proc/self"),
         VirtualNode::ProcNet => Some(b"/proc/net"),
         VirtualNode::ProcSys => Some(b"/proc/sys"),
+        VirtualNode::ProcSysKernel => Some(b"/proc/sys/kernel"),
         VirtualNode::ProcSysFs => Some(b"/proc/sys/fs"),
         VirtualNode::ProcSysFsInotify => Some(b"/proc/sys/fs/inotify"),
         VirtualNode::Sys => Some(b"/sys"),

@@ -885,3 +885,17 @@ fn watch_limit_matches_the_filesystem_ceiling_and_supports_partial_reads() {
     }
     assert_eq!(procfs::read(&mut runtime, 9, parent.id(), expected.len(), &mut data), Ok(0));
 }
+
+#[test]
+fn last_capability_index_is_readable_through_the_kernel_directory() {
+    let mut runtime = Runtime::new();
+    let dir = virtual_fs::lookup(b"/proc/sys/kernel", false).unwrap();
+    assert!(dir.is_directory());
+    let ent = virtual_fs::directory_entry(dir, 0, false).unwrap();
+    assert_eq!(ent.name, b"cap_last_cap");
+    let file = virtual_fs::lookup(b"/proc/sys/kernel/cap_last_cap", false).unwrap();
+    assert_eq!(file.id(), ent.node.id());
+    let mut out = [0; 8];
+    let size = procfs::read(&mut runtime, 9, file.id(), 0, &mut out).unwrap();
+    assert_eq!(&out[..size], b"40\n");
+}

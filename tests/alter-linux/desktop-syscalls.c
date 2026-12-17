@@ -148,6 +148,15 @@ int test_main(void) {
     CHECK(equal(limit, "4096\n", 5));
     CHECK(call(0, watches, (word)limit, 1, 0) == 0);
     CHECK(call(3, watches, 0, 0, 0) == 0);
+    long last_cap = call(2, (word)"/proc/sys/kernel/cap_last_cap", 0, 0, 0);
+    CHECK(last_cap >= 0);
+    CHECK(call(0, last_cap, (word)limit, sizeof(limit), 0) == 3);
+    CHECK(equal(limit, "40\n", 3));
+    CHECK(call(3, last_cap, 0, 0, 0) == 0);
+    CHECK(call(157, 23, 0, 0, 0) == 0);
+    CHECK(call(157, 23, 40, 0, 0) == 0);
+    CHECK(call(157, 23, 41, 0, 0) == -22);
+    CHECK(call(157, 24, 0, 0, 0) == -1);
     long comm = call(2, (word)"/proc/self/comm", 0, 0, 0);
     CHECK(comm >= 0 && call(0, comm, (word)result, 16, 0) == 16);
     CHECK(equal(result, name, 15) && result[15] == '\n');

@@ -36,6 +36,8 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcSysFs
         | VirtualNode::ProcSysFsInotify
         | VirtualNode::ProcMaxUserWatches
+        | VirtualNode::ProcSysKernel
+        | VirtualNode::ProcCapLastCap
         | VirtualNode::ProcStatus
         | VirtualNode::ProcCmdline
         | VirtualNode::ProcComm

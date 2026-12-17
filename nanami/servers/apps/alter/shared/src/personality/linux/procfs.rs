@@ -341,11 +341,16 @@ pub(super) fn read(
     validate(runtime, caller, value)?;
     let node = node(value).ok_or(EBADF)?;
     let subject = value >> 32;
-    if node == VirtualNode::ProcMaxUserWatches {
+    let limit = match node {
         // All inotify objects use the same filesystem watch table. Its
         // ceiling is an upper bound for any one user, not remaining slots.
+        VirtualNode::ProcMaxUserWatches => Some(nanami_uapi::vfs::watch::WATCH_LIMIT),
+        VirtualNode::ProcCapLastCap => Some(nanami_uapi::alter::LINUX_CAP_LAST_CAP),
+        _ => None,
+    };
+    if let Some(limit) = limit {
         let mut text = Window { bytes: out, skip: offset, used: 0 };
-        writeln!(text, "{}", nanami_uapi::vfs::watch::WATCH_LIMIT).map_err(|_| EIO)?;
+        writeln!(text, "{limit}").map_err(|_| EIO)?;
         return Ok(text.used);
     }
     if node == VirtualNode::ProcCpuInfo {

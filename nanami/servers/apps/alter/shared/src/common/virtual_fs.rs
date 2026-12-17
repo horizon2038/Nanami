@@ -65,6 +65,8 @@ pub enum VirtualNode {
     ProcSysFs,
     ProcSysFsInotify,
     ProcMaxUserWatches,
+    ProcSysKernel,
+    ProcCapLastCap,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -136,6 +138,8 @@ impl VirtualNode {
             58 => Some(Self::ProcSysFs),
             59 => Some(Self::ProcSysFsInotify),
             60 => Some(Self::ProcMaxUserWatches),
+            61 => Some(Self::ProcSysKernel),
+            62 => Some(Self::ProcCapLastCap),
             _ => None,
         }
     }
@@ -183,6 +187,7 @@ impl VirtualNode {
                 | Self::ProcNet
                 | Self::ProcSys
                 | Self::ProcSysFs
+                | Self::ProcSysKernel
                 | Self::ProcSysFsInotify
         )
     }
@@ -193,6 +198,7 @@ impl VirtualNode {
             Self::ProcSelfExe
                 | Self::ProcVersion
                 | Self::ProcMaxUserWatches
+                | Self::ProcCapLastCap
                 | Self::ProcCpuInfo
                 | Self::ProcMemInfo
                 | Self::ProcMounts
@@ -293,6 +299,8 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/cpuinfo" => Some(VirtualNode::ProcCpuInfo),
         b"/proc/stat" => Some(VirtualNode::ProcSystemStat),
         b"/proc/sys" => Some(VirtualNode::ProcSys),
+        b"/proc/sys/kernel" => Some(VirtualNode::ProcSysKernel),
+        b"/proc/sys/kernel/cap_last_cap" => Some(VirtualNode::ProcCapLastCap),
         b"/proc/sys/fs" => Some(VirtualNode::ProcSysFs),
         b"/proc/sys/fs/inotify" => Some(VirtualNode::ProcSysFsInotify),
         b"/proc/sys/fs/inotify/max_user_watches" => Some(VirtualNode::ProcMaxUserWatches),
@@ -408,6 +416,14 @@ pub fn directory_entry(
         VirtualNode::ProcSys if index == 0 => DirectoryEntry {
             name: b"fs",
             node: VirtualNode::ProcSysFs,
+        },
+        VirtualNode::ProcSys if index == 1 => DirectoryEntry {
+            name: b"kernel",
+            node: VirtualNode::ProcSysKernel,
+        },
+        VirtualNode::ProcSysKernel if index == 0 => DirectoryEntry {
+            name: b"cap_last_cap",
+            node: VirtualNode::ProcCapLastCap,
         },
         VirtualNode::ProcSysFs if index == 0 => DirectoryEntry {
             name: b"inotify",

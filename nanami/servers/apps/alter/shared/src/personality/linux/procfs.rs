@@ -319,6 +319,13 @@ pub(super) fn try_read_current_shm(
     Some(read(runtime, caller, value, offset, out))
 }
 
+fn virtual_size(process: &ManagedProcess) -> Word {
+    process.mappings.iter()
+        .filter(|mapping| mapping.base != 0)
+        .map(|mapping| mapping.size)
+        .sum()
+}
+
 pub(super) fn read(
     runtime: &mut Runtime,
     caller: Word,
@@ -355,6 +362,14 @@ pub(super) fn read(
         }
         if name_bytes < count { out[name_bytes] = b'\n'; }
         return Ok(count);
+    }
+    if node == VirtualNode::ProcStatm {
+        // A memory sample needs no parent, job or thread-group lookup.
+        let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        writeln!(text, "{} 0 0 0 0 0 0", virtual_size(process) / LINUX_PAGE_SIZE)
+            .map_err(|_| EIO)?;
+        return Ok(text.used);
     }
     let mut buffer = [0u8; 2048];
     let mut text = Text::new(&mut buffer);
@@ -397,12 +412,7 @@ pub(super) fn read(
             .filter(|other| other.pid != 0 && other.tgid == process.tgid && !other.exited)
             .count()
             .max(1);
-        let virtual_bytes: Word = process
-            .mappings
-            .iter()
-            .filter(|mapping| mapping.base != 0)
-            .map(|mapping| mapping.size)
-            .sum();
+        let virtual_bytes = virtual_size(process);
         match node {
             VirtualNode::ProcStat => {
                 let terminal = process.job.controlling_terminal;
@@ -467,9 +477,6 @@ pub(super) fn read(
                 threads,
                 virtual_bytes / 1024
             ),
-            VirtualNode::ProcStatm => {
-                writeln!(text, "{} 0 0 0 0 0 0", virtual_bytes / LINUX_PAGE_SIZE)
-            }
             _ => return Err(EINVAL),
         }
         .map_err(|_| EIO)?;

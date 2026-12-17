@@ -504,6 +504,28 @@ fn enumeration_uses_stable_pid_cookies_not_reusable_process_table_indices() {
 }
 
 #[test]
+fn statm_reads_only_the_requested_bytes_and_tracks_live_mapping_sizes() {
+    let mut runtime = Runtime::new();
+    let value = entry(&runtime, 9, b"/proc/9/statm");
+    runtime.managed[0].mappings.extend([
+        Mapping { base: 4096, size: 12 * 4096, prot: 3 },
+        Mapping { base: 0, size: 4096, prot: 0 },
+    ]);
+    let expected = b"12 0 0 0 0 0 0\n";
+    for offset in 0..=expected.len() + 1 {
+        let mut out = [0xa5; 5];
+        let bytes = &expected[offset.min(expected.len())..];
+        let n = bytes.len().min(3);
+        assert_eq!(procfs::read(&mut runtime, 9, value, offset, &mut out[1..4]), Ok(n));
+        assert_eq!(&out[1..1 + n], &bytes[..n]);
+        assert_eq!(out[0], 0xa5);
+        assert!(out[1 + n..].iter().all(|&b| b == 0xa5));
+    }
+    runtime.managed[0].mappings[0].size = 4096;
+    assert_eq!(read(&mut runtime, value), "1 0 0 0 0 0 0\n");
+}
+
+#[test]
 fn stat_has_52_linux_fields_correct_units_and_signed_foreground() {
     let mut runtime = Runtime::new();
     runtime.managed[0].parent_pid = 7; // Parent outside the execution context is hidden.

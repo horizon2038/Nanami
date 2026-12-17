@@ -1,5 +1,6 @@
 //! Immutable owned RAM snapshots mapped privately into supervised sealed tasks.
 use super::*;
+use crate::nanami_core::process::ProcessPhysicalAllocation;
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 pub(super) const SNAPSHOT_POPULATE_PAGES: usize = match option_env!("NANAMI_SNAPSHOT_POPULATE_WIDE") {
@@ -363,8 +364,72 @@ impl Alpha {
         // retain point lookup's original newest-record semantics below.
         // Refcounts, pool Frames and VM rights are still checked at each MAP.
         let allocations = self.processes.try_physical_pages_in_range(pid, base, end, SNAPSHOT_POPULATE_PAGES);
-        let mut allocation_index = 0;
+        let _populated = self.populate_snapshot_pages(
+            pid, context.address_space, base, end, allocations.as_deref(),
+        )?;
+        // Record only the triggering page, after successful population.
+        // Neighbouring pages may never be accessed.
+        if !allocation.owns_frame_cap && required != 2 {
+            self.processes.note_snapshot_fault(allocation.base_page);
+        }
         #[cfg(not(test))]
+        if option_env!("NANAMI_SNAPSHOT_POPULATE_DIAG") == Some("1") {
+            crate::force_info!("[snapshot.populate] pid={} page={:#x} mapped={} indexed={} cluster={}",
+                pid, page, _populated, usize::from(allocations.is_some()), SNAPSHOT_POPULATE_PAGES);
+        }
+        Ok(1)
+    }
+
+    // Prove a complete R/RX word from current owner records, live pool slots
+    // and the VM's permission and presence bitmaps. No event can change these
+    // during population. A failed proof leaves the scalar walk in control,
+    // including its original error position and any valid prefix.
+    fn deferred_pool_word(
+        &self, pid: usize, base: usize, rows: &[ProcessPhysicalAllocation],
+    ) -> Option<([CapabilityDescriptor; FRAME_WORD_PAGES], usize)> {
+        if rows.len() != FRAME_WORD_PAGES { return None; }
+        let first = rows[0].base_page;
+        for (index, &row) in rows.iter().enumerate() {
+            if row.base_va != base + index * PAGE_SIZE || row.owns_frame_cap
+                || row.base_page != first.checked_add(index)?
+                || self.processes.physical_reference_count(row) == 0
+            {
+                return None;
+            }
+        }
+        let mut frames = [0; FRAME_WORD_PAGES];
+        self.memory.read_ready_pool_frames(first, &mut frames).ok()?;
+        let rights = self.processes.vm_space(pid)?.deferred_word_rights(base, &frames)?;
+        Some((frames, rights))
+    }
+
+    fn populate_snapshot_pages(
+        &mut self, pid: usize, space: CapabilityDescriptor, base: usize, end: usize,
+        allocations: Option<&[ProcessPhysicalAllocation]>,
+    ) -> Result<usize, CapabilityError> {
+        if end - base == FRAME_WORD_BYTES {
+            if let Some((frames, rights)) = allocations.and_then(|rows| self.deferred_pool_word(pid, base, rows)) {
+                let attributes = nun::capability_call::address_space::Attribute::from_bits(rights)
+                    .ok_or(CapabilityError::Fatal)?;
+                let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+                // A word fits in one leaf table. Only publish acknowledged
+                // mappings. Never retry a failed MAP through the scalar walk.
+                if !vm.page_tables_ready(base) {
+                    self.memory.ensure_page_tables(space, base, vm)?;
+                }
+                for (index, &frame) in frames.iter().enumerate() {
+                    let va = base + index * PAGE_SIZE;
+                    if let Err(error) = arch::address_space::map(space, frame, va, attributes) {
+                        vm.complete_deferred_prefix(base, index);
+                        vm.mark_mapping_uncertain(va);
+                        return Err(error);
+                    }
+                }
+                vm.complete_deferred_prefix(base, FRAME_WORD_PAGES);
+                return Ok(FRAME_WORD_PAGES);
+            }
+        }
+        let mut allocation_index = 0;
         let mut populated = 0;
         for va in (base..end).step_by(PAGE_SIZE) {
             let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
@@ -373,7 +438,7 @@ impl Alpha {
             }
             let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
             let permissions = vm.permissions(va);
-            let allocation = if let Some(rows) = &allocations {
+            let allocation = if let Some(rows) = allocations {
                 while allocation_index < rows.len() && rows[allocation_index].base_va < va {
                     allocation_index += 1;
                 }
@@ -388,29 +453,18 @@ impl Alpha {
                 return Err(CapabilityError::PermissionDenied);
             }
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
-            if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
+            if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(space, va, vm)?; }
             let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
             let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)
                 .ok_or(CapabilityError::Fatal)?;
-            if let Err(error) = arch::address_space::map(context.address_space, frame, va, attributes) {
+            if let Err(error) = arch::address_space::map(space, frame, va, attributes) {
                 vm.mark_mapping_uncertain(va);
                 return Err(error);
             }
             vm.complete_deferred_mapping(va);
-            #[cfg(not(test))]
-            { populated += 1; }
+            populated += 1;
         }
-        // Record only the triggering page, after successful population.
-        // Neighbouring pages may never be accessed.
-        if !allocation.owns_frame_cap && required != 2 {
-            self.processes.note_snapshot_fault(allocation.base_page);
-        }
-        #[cfg(not(test))]
-        if option_env!("NANAMI_SNAPSHOT_POPULATE_DIAG") == Some("1") {
-            crate::force_info!("[snapshot.populate] pid={} page={:#x} mapped={} indexed={} cluster={}",
-                pid, page, populated, usize::from(allocations.is_some()), SNAPSHOT_POPULATE_PAGES);
-        }
-        Ok(1)
+        Ok(populated)
     }
 
     /// Source-only preflight may canonicalize ownership records, but creates

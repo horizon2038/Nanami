@@ -2593,7 +2593,7 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     a.map_private_snapshot_with_prefix(4,1,source,base,pages*PAGE_SIZE,1,None,Some(16*PAGE_SIZE)).unwrap();
     a.processes.take_physical_page_range_visits();
     a.processes.take_physical_page_point_visits();
-    let before = KERNEL.with_borrow(|k| (k.maps.len(),k.allocations,k.frame_reads));
+    let before = KERNEL.with_borrow(|k| (k.maps.len(), k.allocations, k.frame_reads, k.pool_word_reads));
     assert_eq!(populate(&mut a,base+256*PAGE_SIZE,1),Ok(1));
     let point = a.processes.take_physical_page_point_visits();
     let range = a.processes.take_physical_page_range_visits();
@@ -2601,7 +2601,14 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     let start = (256 / cluster) * cluster;
     let end = (start + cluster).min(pages);
     let mapped = (start..end).filter(|&page|page>=16).count();
-    assert_eq!(KERNEL.with_borrow(|k| (k.maps.len()-before.0,k.allocations,k.frame_reads-before.2)),(mapped,before.1,mapped+1));
+    let words = usize::from(cluster == vm_space::FRAME_WORD_PAGES);
+    KERNEL.with_borrow(|k| {
+        assert_eq!((k.maps.len() - before.0, k.allocations), (mapped, before.1));
+        assert_eq!(k.pool_word_reads - before.3, words);
+        // Always validate the triggering frame. A proven dense word needs
+        // one live pool range lookup in place of 64 more scalar lookups.
+        assert_eq!(k.frame_reads - before.2, 1 + mapped - words * vm_space::FRAME_WORD_PAGES);
+    });
     assert!(point <= pages && range <= pages + 1);
     assert!(point + range < 377976);
     for page in 0..pages {
@@ -2611,6 +2618,78 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
         assert_eq!(a.byte(1,va),0x30u8.wrapping_add(page as u8));
     }
     println!("POPULATE-OWNERSHIP pages={pages} mapped={mapped} point-node-visits={point} range-node-visits={range}");
+}
+
+#[test]
+fn deferred_word_failure_keeps_ownership_and_exact_confirmed_prefix() {
+    for rights in [1, 5] {
+        for failed in [0, 31, 63] {
+            for installed in [false, true] {
+                let mut a = Alpha::new();
+                let source = snapshot(&mut a, 128);
+                let base = 0x1000000;
+                let word = base + 64 * PAGE_SIZE;
+                a.map_private_snapshot_with_prefix(4, 1, source, base, 128 * PAGE_SIZE,
+                    rights, None, Some(64 * PAGE_SIZE)).unwrap();
+                let before = KERNEL.with_borrow_mut(|k| {
+                    k.fail_map = 1;
+                    k.fail_map_at = Some(k.maps.len() + failed);
+                    k.fail_map_after_install = installed;
+                    (k.maps.len(), k.pool_word_reads)
+                });
+                assert_eq!(populate(&mut a, word + 7 * PAGE_SIZE, 1), Err(CapabilityError::Fatal));
+                let vm = a.processes.vm_space(1).unwrap();
+                KERNEL.with_borrow(|k| {
+                    assert_eq!(k.maps.len() - before.0, failed + 1);
+                    assert_eq!(k.pool_word_reads - before.1,
+                        usize::from(snapshots::SNAPSHOT_POPULATE_PAGES == 64));
+                    for i in 0..64 {
+                        let va = word + i * PAGE_SIZE;
+                        assert!(vm.snapshot_page_managed(va));
+                        assert_eq!(vm.mapping_deferred(va), i >= failed);
+                        assert_eq!(vm.mapping_is_uncertain(va), i == failed);
+                        let present = i < failed || (i == failed && installed);
+                        assert_eq!(k.ptes.get(&(501, va)).map(|pair| pair.1), present.then_some(rights));
+                        let row = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+                        assert_eq!(a.processes.physical_reference_count(row), 2);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_word_rechecks_neighbor_rights_and_rejects_stale_pool_entries() {
+    for stale in [false, true] {
+        let mut a = Alpha::new();
+        let source = snapshot(&mut a, 128);
+        let base = 0x1000000;
+        let word = base + 64 * PAGE_SIZE;
+        a.map_private_snapshot_with_prefix(4, 1, source, base, 128 * PAGE_SIZE,
+            5, None, Some(64 * PAGE_SIZE)).unwrap();
+        let neighbor = word + 19 * PAGE_SIZE;
+        if stale {
+            let physical = a.physical(1, neighbor);
+            KERNEL.with_borrow_mut(|k| k.unready_pool = Some(physical));
+        } else {
+            a.processes.vm_space_mut(1).unwrap().set_permissions(neighbor, 1);
+        }
+        let before = KERNEL.with_borrow(|k| k.maps.len());
+        let result = populate(&mut a, word, 4);
+        if stale {
+            assert_eq!(result, Err(CapabilityError::PermissionDenied));
+            assert_eq!(KERNEL.with_borrow(|k| k.maps.len() - before), 19);
+            assert!(a.processes.vm_space(1).unwrap().mapping_deferred(neighbor));
+        } else {
+            assert_eq!(result, Ok(1));
+            KERNEL.with_borrow(|k| {
+                assert_eq!(k.maps.len() - before, 64);
+                assert_eq!(k.ptes[&(501, neighbor)].1, 1);
+                assert_eq!(k.ptes[&(501, neighbor + PAGE_SIZE)].1, 5);
+            });
+        }
+    }
 }
 
 #[test]

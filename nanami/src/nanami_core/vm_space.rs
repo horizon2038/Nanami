@@ -991,6 +991,28 @@ impl VmSpace {
         [1, 5].into_iter().find(|&rights| self.backed_range_with_permissions(start, end, rights))
     }
 
+    /// Only complete, confirmed absent R/RX words with exactly these Frames.
+    /// Writable COW and partially populated words use per-page validation.
+    pub(crate) fn deferred_word_rights(
+        &self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
+    ) -> Option<usize> {
+        if base % FRAME_WORD_BYTES != 0 { return None; }
+        let end = base.checked_add(FRAME_WORD_BYTES)?;
+        let word = self.frame_by_va.dense.get(&(base >> 18))?;
+        if word.present != u64::MAX || word.descriptors.as_slice() != frames { return None; }
+        self.deferred_snapshot_permissions(base, end)
+    }
+
+    /// Commit only the acknowledged prefix of a validated deferred word.
+    /// The managed bitmap survives, just as for complete_deferred_mapping.
+    pub(crate) fn complete_deferred_prefix(&mut self, base: usize, pages: usize) {
+        if pages == 0 { return; }
+        debug_assert!(base % FRAME_WORD_BYTES == 0 && pages <= FRAME_WORD_PAGES);
+        let bits = self.deferred_snapshots.get_mut(&(base >> 18)).expect("deferred word");
+        bits[0] &= u64::MAX.checked_shl(pages as u32).unwrap_or(0);
+        self.remember_page_table_region(base);
+    }
+
     /// Only for initialized, referenced RAM whose PTE is confirmed absent.
     pub fn mark_mapping_deferred(&mut self, va: usize) {
         assert_eq!(va & 4095, 0);

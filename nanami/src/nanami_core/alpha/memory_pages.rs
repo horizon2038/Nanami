@@ -954,10 +954,11 @@ impl Alpha {
                     )?,
                 };
                 unsafe {
-                    ptr::copy_nonoverlapping(
+                    copy_initializer_chunk(
                         (mapped + within) as *const u8,
                         (destination + copied) as *mut u8,
                         chunk,
+                        capacity,
                     );
                 }
                 copied += chunk;
@@ -1110,5 +1111,65 @@ impl Alpha {
         // Request-local use of an existing permanent Alpha pool alias. Nothing
         // is retained across event-loop turns; destination swaps use CopyWindow.
         Some(address)
+    }
+}
+
+/// Both aliases must cover `bytes` of disjoint RAM. The destination is fresh
+/// private backing and stays pinned until all stores have been ordered.
+#[inline]
+unsafe fn copy_initializer_chunk(src: *const u8, dst: *mut u8, bytes: usize, span: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if span >= super::memory_large::LARGE_PAGE_BYTES && bytes == PAGE_SIZE && (dst as usize).is_multiple_of(64) {
+        unsafe { stream_initializer_page(src, dst) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = span;
+    unsafe { ptr::copy_nonoverlapping(src, dst, bytes) };
+}
+
+/// Avoid fetching each cold destination line into the cache before replacing
+/// it. Alpha uses integer registers only. The caller supplies one whole page.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn stream_initializer_page(src: *const u8, dst: *mut u8) {
+    for offset in (0..PAGE_SIZE).step_by(32) {
+        unsafe {
+            core::arch::asm!(
+                "mov {a}, [{src}]",
+                "mov {b}, [{src} + 8]",
+                "mov {c}, [{src} + 16]",
+                "mov {d}, [{src} + 24]",
+                "movnti [{dst}], {a}",
+                "movnti [{dst} + 8], {b}",
+                "movnti [{dst} + 16], {c}",
+                "movnti [{dst} + 24], {d}",
+                src = in(reg) src.add(offset), dst = in(reg) dst.add(offset),
+                a = out(reg) _, b = out(reg) _, c = out(reg) _, d = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+    // The next page can fail or remap a window. Never defer this to the
+    // success path that publishes the completed multi-page allocation.
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+#[test]
+fn initializer_copies_only_requested_bytes_in_large_and_small_spans() {
+    let src: alloc::vec::Vec<_> = (0..=PAGE_SIZE).map(|i| (i % 251) as u8).collect();
+    let mut dst = alloc::vec![0u8; PAGE_SIZE + 192];
+    let aligned = dst.as_ptr().align_offset(64) + 64;
+    for span in [PAGE_SIZE, super::memory_large::LARGE_PAGE_BYTES] {
+        for (from, to) in [(0, aligned), (1, aligned), (0, aligned + 1)] {
+            for bytes in [0, 1, PAGE_SIZE - 1, PAGE_SIZE] {
+                dst.fill(0xff);
+                unsafe {
+                    copy_initializer_chunk(src.as_ptr().add(from), dst.as_mut_ptr().add(to), bytes, span);
+                }
+                assert_eq!(&dst[to..to + bytes], &src[from..from + bytes]);
+                assert!(dst[..to].iter().chain(&dst[to + bytes..]).all(|&b| b == 0xff));
+            }
+        }
     }
 }

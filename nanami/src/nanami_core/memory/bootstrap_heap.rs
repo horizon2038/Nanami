@@ -37,9 +37,19 @@ impl BootstrapHeapFrames {
 }
 
 impl MemoryManager {
-    /// Runtime heap leaves are permanent, unlike process mappings. Track only
-    /// their page tables; no per-page bootstrap AVL entry or fixed frame count
-    /// is required. Publish to TLSF only after every MAP and zeroing succeeds.
+    /// TLSF accepts disjoint regions. Skip a partial virtual leaf between
+    /// extensions without rounding up the physical reservation or its charge.
+    pub(crate) fn heap_extension_start(next: usize, bytes: usize) -> Option<usize> {
+        if cfg!(target_arch = "x86_64") && bytes >= private_large::BYTES {
+            let mask = private_large::BYTES - 1;
+            return next.checked_add(mask).map(|address| address & !mask);
+        }
+        Some(next)
+    }
+
+    /// Permanent Alpha mappings need no per-page bootstrap AVL entries.
+    /// Retain a single physical reservation across large and small leaves.
+    /// Publish to TLSF only after every MAP and zeroing succeeds.
     pub(crate) fn map_permanent_heap(
         &mut self, space: CapabilityDescriptor, start: usize, bytes: usize,
         vm: &mut impl VmTracker,
@@ -54,8 +64,21 @@ impl MemoryManager {
         let result = (|| {
             while mapped < bytes / PAGE_SIZE {
                 let va = start + mapped * PAGE_SIZE;
-                self.ensure_alpha_frame_at_physical_index(base_page + mapped)?;
-                let frame = self.physical_frame_descriptor_from_index(base_page + mapped)
+                let first = base_page + mapped;
+                // A retained small table or previously typed RAM needs the
+                // ordinary 4 KiB path. Never retry a failed MAP at another size.
+                if va % private_large::BYTES == 0
+                    && bytes / PAGE_SIZE - mapped >= private_large::PAGES
+                    && self.private_large_virtual_available(space, va)?
+                    && self.prepare_reserved_large_frame(first)?.is_some_and(|frame| frame.large)
+                {
+                    mapped += private_large::PAGES;
+                    self.map_private_large_frame(first, space, va, (Attribute::READ | Attribute::WRITE).bits())?;
+                    unsafe { core::ptr::write_bytes(va as *mut u8, 0, private_large::BYTES); }
+                    continue;
+                }
+                self.ensure_alpha_frame_at_physical_index(first)?;
+                let frame = self.physical_frame_descriptor_from_index(first)
                     .ok_or(CapabilityError::InvalidArgument)?;
                 self.ensure_page_tables(space, va, vm)?;
                 // A failed MAP can have installed a leaf before reporting its
@@ -69,10 +92,20 @@ impl MemoryManager {
         if result.is_err() {
             // If any UNMAP fails, retain the complete backing reservation.
             // Leaking on a fatal capability failure is safer than RAM reuse.
-            for offset in 0..mapped {
-                let frame = self.physical_frame_descriptor_from_index(base_page + offset)
+            let mut offset = 0;
+            while offset < mapped {
+                let first = base_page + offset;
+                let frame = self.physical_frame_descriptor_from_index(first)
                     .ok_or(CapabilityError::Fatal)?;
-                arch::address_space::unmap(space, frame, start + offset * PAGE_SIZE)?;
+                if private_large::is_slice_key(frame) {
+                    self.unmap_private_large_frame(first)?;
+                    self.demote_private_large_pool(first)?;
+                    self.finish_private_large_split(first)?;
+                    offset += private_large::PAGES;
+                } else {
+                    arch::address_space::unmap(space, frame, start + offset * PAGE_SIZE)?;
+                    offset += 1;
+                }
             }
             self.free_physical(base_page * PAGE_SIZE, bytes)?;
         }

@@ -10,7 +10,8 @@ impl Alpha {
             return Ok(());
         }
         let bytes = align_up_checked(bytes, PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
-        let start = self.heap_next_va;
+        let start = MemoryManager::heap_extension_start(self.heap_next_va, bytes)
+            .ok_or(CapabilityError::InvalidArgument)?;
         let end = start.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
         let space = self.processes.alpha_entry().address_space;
         // Never reuse a range whose failed rollback could retain a leaf.

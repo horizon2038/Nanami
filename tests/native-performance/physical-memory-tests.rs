@@ -1003,6 +1003,98 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
     unsafe { std::alloc::dealloc(region, layout); }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod heap_growth {
+    use super::*;
+    const LARGE: usize = 1 << 21;
+    const SMALL: usize = 4096;
+
+    fn with_region(bytes: usize, test: impl FnOnce(&mut MemoryManager, usize)) {
+        let layout = std::alloc::Layout::from_size_align(bytes, LARGE).unwrap();
+        let region = unsafe { std::alloc::alloc(layout) };
+        assert!(!region.is_null());
+        unsafe { region.write_bytes(0xa5, bytes); }
+        let (mut memory, _) = boot(30, true);
+        test(&mut memory, region as usize);
+        unsafe { std::alloc::dealloc(region, layout); }
+    }
+
+    #[test]
+    fn keeps_large_leaves_and_zeroes_the_exact_small_tail() {
+        let bytes = 2 * LARGE + SMALL;
+        with_region(bytes + SMALL, |memory, base| {
+            assert_eq!(MemoryManager::heap_extension_start(base - SMALL, bytes), Some(base));
+            assert_eq!(MemoryManager::heap_extension_start(base + SMALL, SMALL), Some(base + SMALL));
+            assert_eq!(MemoryManager::heap_extension_start(usize::MAX, bytes), None);
+            let before = memory.physical_memory_info().unwrap().free_pages;
+            let mut vm = HeapVm::default();
+            memory.map_permanent_heap(3000, base, bytes, &mut vm).unwrap();
+            assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - bytes / SMALL);
+            let region = unsafe { core::slice::from_raw_parts(base as *const u8, bytes + SMALL) };
+            assert!(region[..bytes].iter().all(|&x| x == 0));
+            assert!(region[bytes..].iter().all(|&x| x == 0xa5));
+            assert!(vm.frames.is_empty());
+            FAKE.with_borrow(|fake| {
+                assert_eq!(fake.frame_maps, [(base, 21), (base + LARGE, 21), (base + 2 * LARGE, 12)]);
+                assert_eq!(fake.map_attributes.iter().filter(|&&rights| rights == 3).count(), 3);
+            });
+            let mapping = memory.private_large_mapping(3000, base, base + LARGE).unwrap();
+            assert_eq!(mapping.permissions, 3);
+            assert!(memory.free_physical(mapping.first * SMALL, SMALL).is_err());
+        });
+    }
+
+    #[test]
+    fn retained_tables_and_unsupported_frames_keep_the_same_reservation() {
+        for installed in [None, Some(0), Some(1)] {
+            with_region(LARGE, |memory, base| {
+                let mut vm = HeapVm::default();
+                if let Some(prefix) = installed {
+                    FAKE.with_borrow_mut(|fake| {
+                        fake.huge_failure = Some((prefix, CapabilityError::InvalidArgument));
+                    });
+                } else {
+                    memory.ensure_page_tables(3000, base, &mut vm).unwrap();
+                }
+                let before = memory.physical_memory_info().unwrap().free_pages;
+                memory.map_permanent_heap(3000, base, LARGE, &mut vm).unwrap();
+                assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - LARGE / SMALL);
+                FAKE.with_borrow(|fake| {
+                    assert_eq!(fake.heap_events.contains(&"large-attempt"), installed.is_some());
+                    assert_eq!(fake.frame_maps.len(), LARGE / SMALL);
+                    assert!(fake.frame_maps.iter().all(|&(_, bits)| bits == 12));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn failed_large_map_or_small_tail_requires_acknowledged_rollback() {
+        let bytes = LARGE + SMALL;
+        for failed_leaf in [1, 2] {
+            for after in [false, true] {
+                for fail_unmap in [false, true] {
+                    with_region(bytes, |memory, base| {
+                        let before = memory.physical_memory_info().unwrap().free_pages;
+                        FAKE.with_borrow_mut(|fake| {
+                            fake.fail_frame_map_at = Some((failed_leaf, after));
+                            fake.fail_unmap = fail_unmap;
+                        });
+                        assert!(memory.map_permanent_heap(3000, base, bytes, &mut HeapVm::default()).is_err());
+                        let retained = if fail_unmap { bytes / SMALL } else { 0 };
+                        assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - retained);
+                        FAKE.with_borrow(|fake| {
+                            let unmaps = fake.heap_events.iter().filter(|&&event| event == "unmap").count();
+                            assert_eq!(unmaps, if fail_unmap { 1 } else { failed_leaf });
+                            assert_eq!(fake.frame_maps.len(), failed_leaf - usize::from(!after));
+                        });
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn permanent_heap_failed_map_rolls_back_attempted_leaf_or_retains_all_ram() {
     let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();

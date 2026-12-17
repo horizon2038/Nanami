@@ -103,7 +103,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     let handle_name = original.operation == VFS_PATH_HANDLE_NAME;
     if handle_name && (absolute || original.directory == VFS_PATH_DIRECTORY_ROOT
         || original.path_bytes != 1 || unsafe { *((runtime.vfs_shm + PATH_OFFSET) as *const u8) } != b'.'
-        || original.flags != 0 || original.target_bytes != 0)
+        || original.flags & !VFS_PATH_WITH_CREDENTIALS != 0 || original.target_bytes != 0)
     {
         return invalid;
     }

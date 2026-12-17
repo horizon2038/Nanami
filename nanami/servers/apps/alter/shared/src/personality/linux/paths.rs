@@ -165,13 +165,20 @@ pub(super) fn current_virtual_node(runtime: &Runtime, pid: Word, len: Word) -> O
 }
 
 pub(super) fn guest_root_for_process(runtime: &Runtime, pid: Word) -> Result<&[u8], i32> {
-    let Some(process) = runtime.managed_process(pid) else {
-        return Err(ESRCH);
+    guest_namespace(runtime, pid).map(|(root, _)| root)
+}
+
+pub(super) fn guest_namespace(
+    runtime: &Runtime, pid: Word,
+) -> Result<(&[u8], nanami_client::vfs::PathCredentials), i32> {
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let fs = &process.rootfs;
+    let root = if fs.root_len == 0 {
+        personality::root(process.personality)
+    } else {
+        &fs.root[..fs.root_len]
     };
-    if process.rootfs.root_len != 0 {
-        return Ok(&process.rootfs.root[..process.rootfs.root_len]);
-    }
-    Ok(personality::root(process.personality))
+    Ok((root, fs.credentials))
 }
 
 pub(super) fn resolve_current_shm_path(

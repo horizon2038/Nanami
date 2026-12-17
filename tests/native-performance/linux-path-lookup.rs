@@ -435,6 +435,7 @@ impl LinuxFile {
     }
 }
 struct Rootfs {
+    credentials: PathCredentials,
     readonly: bool,
 }
 struct Process {
@@ -464,7 +465,7 @@ impl Runtime {
         let mut process = Process {
             cwd: [0; LINUX_CWD_MAX],
             cwd_len: 4,
-            rootfs: Rootfs { readonly: false },
+            rootfs: Rootfs { readonly: false, credentials: PathCredentials::default() },
         };
         process.cwd[..4].copy_from_slice(b"/lib");
         Self {
@@ -551,6 +552,9 @@ fn stat_current_path(runtime: &mut Runtime, _: Word, _: Word) -> Result<(Word, W
 }
 fn map_request_error(error: i32) -> i32 {
     error
+}
+fn guest_namespace(r: &Runtime, _: Word) -> Result<(&[u8], PathCredentials), i32> {
+    Ok((b"/test/rootfs", r.process.rootfs.credentials))
 }
 fn guest_root_for_process(_: &Runtime, _: Word) -> Result<&[u8], i32> {
     Ok(b"/test/rootfs")
@@ -1816,4 +1820,30 @@ fn terminal_dot_components_and_root_are_never_removed() {
         assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, true), Err(error));
         PROVIDER.with_borrow(|p| assert!(p.requests.iter().all(|q| q.operation == VFS_PATH_RESOLVE)));
     }
+}
+
+#[test]
+fn rooted_queries_bind_the_callers_ids_and_clear_the_flag_for_the_next_process() {
+    let mut r = Runtime::new();
+    let mut shared = vec![0u8; 65536];
+    PROVIDER.with_borrow_mut(|p| {
+        p.direct_pid = 42;
+        p.direct_shm = shared.as_mut_ptr() as Word;
+    });
+    let ids = PathCredentials { uid: 70_001, gid: 70_002 };
+    for caller in [PathCredentials::default(), ids, PathCredentials::default()] {
+        r.process.rootfs.credentials = caller;
+        let len = r.path(b"/lib/value");
+        namespace::resolve_for_check(&mut r, 1, LINUX_AT_FDCWD, len, true).unwrap();
+        PROVIDER.with_borrow(|p| {
+            let request = p.requests.last().unwrap();
+            assert_eq!(request.flags & VFS_PATH_WITH_CREDENTIALS != 0, caller == ids);
+            if caller == ids {
+                let offset = PathCredentials::offset(0xc000, request.root_offset).unwrap();
+                let supplied = unsafe { ((p.shm + offset) as *const PathCredentials).read_unaligned() };
+                assert_eq!(supplied, ids);
+            }
+        });
+    }
+    PROVIDER.with_borrow(|p| assert_eq!((p.direct_calls, p.proxy_calls), (2, 1)));
 }

@@ -46,6 +46,7 @@ const LINUX_TERMINAL_LINE_MAX: usize = 256;
 const LINUX_FD_MAX: usize = 65_536;
 const LINUX_FD_DEFAULT: usize = 1024;
 mod abi { pub const ALTER_PATH_MAX: usize = 256; pub const SLOT_TIMER_SERVICE: usize = 31; }
+mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 mod context;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -622,4 +623,19 @@ fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
         }
         assert!(original == fixed);
     }
+}
+
+#[test]
+fn cloned_tasks_inherit_filesystem_ids_without_changing_session_defaults() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    let caller = vfs::PathCredentials { uid: 70_001, gid: 70_002 };
+    r.managed_process_mut(1).unwrap().rootfs.credentials = caller;
+    for (pid, share_files) in [(2, false), (3, true)] {
+        assert!(r.install_managed_child_task(pid, 1, 9, 12, 7, b"child", share_files));
+        assert_eq!(r.managed_process(pid).unwrap().rootfs.credentials, caller);
+        r.remove(pid);
+    }
+    assert_eq!(context::RootfsContext::DEFAULT.credentials, vfs::PathCredentials::default());
+    r.remove(1);
 }

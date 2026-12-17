@@ -4,6 +4,9 @@ use super::abi::ALTER_PATH_MAX;
 #[derive(Clone, Copy)]
 pub struct RootfsContext {
     pub leader: usize,
+    /// Filesystem identity of this process tree. Never put this in the
+    /// shared POSIX session or a mutable global on the syscall receiver.
+    pub credentials: nanami_client::vfs::PathCredentials,
     pub root: [u8; ALTER_PATH_MAX],
     pub root_len: usize,
     pub executable: [u8; ALTER_PATH_MAX],
@@ -15,6 +18,7 @@ pub struct RootfsContext {
 impl RootfsContext {
     pub const DEFAULT: Self = Self {
         leader: 0,
+        credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
         root: [0; ALTER_PATH_MAX],
         root_len: 0,
         executable: [0; ALTER_PATH_MAX],

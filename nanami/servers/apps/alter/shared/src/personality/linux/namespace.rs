@@ -217,9 +217,19 @@ fn request_path_reply(
     if operation == VFS_PATH_OPEN_READONLY && output_bytes < core::mem::size_of::<PathOpenResult>() {
         return Err(EINVAL);
     }
-    let root = guest_root_for_process(runtime, pid)?;
+    let (root, caller) = guest_namespace(runtime, pid)?;
     if root.len() > PATH - ROOT {
         return Err(ENAMETOOLONG);
+    }
+    // The receiver is shared. Only the request carrying this flag may
+    // consume the identity in the descriptor tail, including after reuse.
+    let mut flags = flags;
+    if caller != PathCredentials::default() {
+        let offset = PathCredentials::offset(DESCRIPTOR, ROOT).ok_or(EIO)?;
+        unsafe {
+            core::ptr::write_unaligned((runtime.posix_shm + offset) as *mut PathCredentials, caller);
+        }
+        flags |= VFS_PATH_WITH_CREDENTIALS;
     }
     let request = PathRequest {
         operation,

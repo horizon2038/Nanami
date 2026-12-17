@@ -127,7 +127,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
             | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK
             | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE
-            | VFS_PATH_CHMOD | VFS_PATH_CHOWN)
+            | VFS_PATH_CHMOD | VFS_PATH_CHOWN | VFS_PATH_HANDLE_NAME)
         {
             return Err(Error::Access);
         }
@@ -171,7 +171,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             // Rebuild the ancestry in this dispatch. The walk rejects a
             // subtree moved outside root. Verify the leaf without following
             // symlinks and without accepting an old cache entry.
-            let (resolved, _) = disk::resolve(runtime, root, parent, &name, false, false, false, false)?;
+            let (resolved, _) = disk::resolve_for(runtime, root, parent, &name,
+                false, false, false, false, credentials)?;
             if !resolved.node.is_some_and(|node| node.inode == inode) {
                 return Err(Error::Missing);
             }

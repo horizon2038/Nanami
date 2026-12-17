@@ -82,6 +82,13 @@ static int order(const void *x, const void *y) {
     return (a > b) - (a < b);
 }
 
+#ifdef BENCH_KVM_STATS
+#include "syscall-kvm-stats.h"
+#else
+#define BEGIN_BATCH(label, n) ((void)0)
+#define END_BATCH(label) ((void)0)
+#endif
+
 /* Nearest-rank percentiles are per boot. Do not pool p99 across boots. */
 #define RUN(label, n, prepare, op, ok, cleanup) do { \
     _Static_assert((n) > 0 && (n) <= FAST, "array capacity"); \
@@ -89,6 +96,7 @@ static int order(const void *x, const void *y) {
     struct row *row = &rows[used++]; \
     row->name = label; row->count = (n); \
     CHECK(placement_ok()); \
+    BEGIN_BATCH(label, (n) + WARM); \
     for (int i = -WARM; i < (n); ++i) { \
         prepare; \
         uint64_t before = stamp(); \
@@ -99,6 +107,7 @@ static int order(const void *x, const void *y) {
         if (i >= 0) row->values[i] = after - before; \
         cleanup; \
     } \
+    END_BATCH(label); \
     CHECK(placement_ok()); \
 } while (0)
 #define SIMPLE(label,n,op,ok) RUN(label,n,(void)0,op,ok,(void)0)
@@ -133,6 +142,16 @@ static int measure(const char *path) {
     CHECK(pid > 0 && tid > 0 && uid >= 0 && brk0 > 0);
     uint64_t ns0 = now_ns(), t0 = stamp();
 
+#ifdef BENCH_KVM_STATS
+    CHECK(guest_cpu >= 0 && start_markers());
+    BEGIN_BATCH("cpuid_control", FAST);
+    for (int i = 0; i < FAST; ++i) {
+        unsigned a, b, c, d;
+        __cpuid(1, a, b, c, d);
+        CHECK((int)(b >> 24) == guest_cpu);
+    }
+    END_BATCH("cpuid_control");
+#endif
     SIMPLE("timer_floor", FAST, 0, value == 0);
     SIMPLE("getpid", FAST, CALL(getpid,0,0,0), value == pid);
     SIMPLE("gettid", FAST, CALL(gettid,0,0,0), value == tid);

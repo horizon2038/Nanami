@@ -57,3 +57,57 @@ Median and tail values use nearest ranks within a boot. The comparison
 uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect
 individual boots and the timer floor before interpreting small differences.
+
+## Separate KVM counter diagnostic
+
+Build the same C file with `-DBENCH_KVM_STATS`. Use that identical diagnostic
+ELF on both systems. Keep its results separate from the normal latency runs.
+For Linux use the launcher above with `--kvm-stats` and a new output folder.
+Linux init sends markers to the serial console. For Alter use the test VM
+with QEMU user networking, the default host address 10.0.2.2 and a dedicated
+loopback UDP listener on port 18087. After setting affinity, before resuming
+the VM, attach the observer to the existing QMP connection. Here `call`
+takes a command name and keyword arguments, returning the QMP result.
+
+```python
+from pathlib import Path
+from syscall_kvm_stats import BatchStats
+from time import sleep
+
+stats = BatchStats(call)
+try:
+    call('cont')
+    launch_guest_benchmark()
+    while not guest_finished():
+        stats.poll()
+        sleep(0.01)
+    stats.poll()
+    stats.save(Path('kvm-stats.json'))
+finally:
+    stats.close()
+```
+
+Poll from before the first marker until after the last marker. Run one
+diagnostic VM at a time. Analyze each capture with
+
+```sh
+python3 tests/native-performance/syscall_kvm_stats.py guest-output kvm-stats.json
+```
+
+The benchmark spins on the TSC for 480 million ticks on each side of a
+batch. The observer reads cumulative KVM counters with `query-stats` and
+matches QOM paths to vCPU indices. Snapshots near the midpoint of each
+guard bracket the batch. Two further snapshots one sixth of a guard from
+each marker allow measuring the adjacent background rate. A marker span that
+disagrees with the calibrated duration by at least a quarter of one guard,
+or a missing snapshot, excludes the affected batch. Keep the rejection
+list. Check the empty bracket and the CPUID loop before interpreting data.
+
+The counters cover the entire vCPU, including interrupts, guard time,
+48 warm-ups per syscall case, setup and cleanup inside each iteration.
+For example, the nonempty recvmsg case also sends data, and mmap includes
+the matching munmap. The CPUID control only measures 2,048 iterations.
+Use `quiet_exits / quiet_ns` to assess background activity. Counter classes
+can overlap. An exit count gives neither the individual reason for each
+exit nor its duration. Do not subtract an assumed exit cost from latencies
+or extrapolate the result to bare metal.

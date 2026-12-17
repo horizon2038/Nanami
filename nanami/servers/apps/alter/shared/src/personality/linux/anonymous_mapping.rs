@@ -1,12 +1,26 @@
 //! Fresh anonymous backing can be zeroed with its final permissions.
 use super::{map_request_error, sys_munmap, Runtime, Word, ENOMEM, LINUX_PAGE_SIZE};
 
+const LARGE_MAPPING: Word = 128 * LINUX_PAGE_SIZE;
+
+/// At the existing zero-COW threshold a plain private RW allocation can
+/// reserve the same virtual extent without first installing zero aliases.
+/// Use the established anonymous fault and usercopy paths. Keep explicit
+/// placement, stack, locking and population requests on their own paths.
+pub(super) fn reserve_on_fault(len: Word, prot: Word, flags: Word) -> bool {
+    const PRIVATE: Word = 2;
+    cfg!(target_arch = "x86_64")
+        && len >= LARGE_MAPPING
+        && prot == (super::LINUX_PROT_READ | super::LINUX_PROT_WRITE)
+        && flags == (PRIVATE | super::LINUX_MAP_ANONYMOUS)
+}
+
 pub(super) fn map(
     runtime: &mut Runtime, pid: Word, requested: Option<Word>, len: Word, prot: Word,
 ) -> Result<(Word, Word), i32> {
     let final_permissions = prot != 0 && prot & !7 == 0;
     let cow_size = len.checked_add(LINUX_PAGE_SIZE - 1).map(|n| n & !(LINUX_PAGE_SIZE - 1));
-    let cow_zero = cfg!(target_arch = "x86_64") && len >= 128 * LINUX_PAGE_SIZE && matches!(prot, 3 | 7)
+    let cow_zero = cfg!(target_arch = "x86_64") && len >= LARGE_MAPPING && matches!(prot, 3 | 7)
         && cow_size.is_some_and(|bytes| requested.is_none_or(|base|
             base != 0 && base & (LINUX_PAGE_SIZE - 1) == 0 && base.checked_add(bytes).is_some()));
     if cow_zero { super::private_memory::mark_shared(runtime, pid); }

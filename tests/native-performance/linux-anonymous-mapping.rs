@@ -5,6 +5,9 @@ use std::cell::RefCell;
 type Word = usize;
 const ENOMEM: i32 = 12;
 const LINUX_PAGE_SIZE: Word = 4096;
+const LINUX_PROT_READ: Word = 1;
+const LINUX_PROT_WRITE: Word = 2;
+const LINUX_MAP_ANONYMOUS: Word = 0x20;
 const BASE: Word = 0x100000;
 #[derive(Debug, PartialEq)]
 enum Event { Shared, Barrier, Cow(Word, Word, Word, Word), AutoFinal(Word, Word, Word), Final(Word, Word, Word, Word, Word, Word), Dynamic(Word, Word), Fixed(Word, Word, Word), Add(Word, Word, Word), Protect(Word, Word, Word), Release(Word, Word), Unmap(Word, Word) }
@@ -50,6 +53,20 @@ impl Runtime { fn add_anonymous_mapping(&mut self, _: Word, base: Word, bytes: W
 fn sys_munmap(_: &mut Runtime, _: Word, base: Word, bytes: Word) -> Result<Word, i32> { event(Event::Unmap(base, bytes)); Ok(0) }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/anonymous_mapping.rs"]
 mod production;
+
+#[test]
+fn only_plain_large_private_rw_can_replace_zero_aliases_with_a_reservation() {
+    let threshold = 128 * LINUX_PAGE_SIZE;
+    for flags in [0x21, 0x22, 0x32, 0x2022, 0x8022, 0x20022, 0x40022] {
+        for prot in 0..8 {
+            for len in [threshold - 1, threshold, threshold + 1, 2 << 20] {
+                assert_eq!(production::reserve_on_fault(len, prot, flags),
+                    cfg!(target_arch = "x86_64") && flags == 0x22 && prot == 3 && len >= threshold);
+            }
+        }
+    }
+}
+
 fn reset() -> Runtime { EFFECTS.with_borrow_mut(|s| *s=Effects::default()); Runtime { reject: false } }
 fn events() -> Vec<Event> { EFFECTS.with_borrow_mut(|s| std::mem::take(&mut s.events)) }
 

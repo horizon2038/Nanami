@@ -149,7 +149,7 @@ fn mmap_inner(
             })?;
         return Ok(requested_addr);
     }
-    if _prot == LINUX_PROT_NONE || demand {
+    if _prot == LINUX_PROT_NONE || demand || super::anonymous_mapping::reserve_on_fault(len, _prot, flags) {
         let (base, _mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
         return Ok(base);
     }

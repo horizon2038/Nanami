@@ -1,6 +1,7 @@
 """Boot a reference Linux kernel with the same static syscall benchmark as Alter."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -44,7 +45,8 @@ def initramfs(executable, fixture):
     return archive
 
 
-def pin_vcpus(control, cpus):
+@contextmanager
+def pinned_vm(control, cpus, accel):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(10)
         # A unix socket becomes visible between bind and listen.
@@ -57,12 +59,13 @@ def pin_vcpus(control, cpus):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.02)
-        with sock.makefile('rwb', buffering=0) as stream:
+        with sock.makefile('rwb') as stream:
             if 'QMP' not in json.loads(stream.readline()):
                 raise RuntimeError('missing QMP greeting')
 
-            def call(command):
-                stream.write(json.dumps({'execute': command}).encode() + b'\n')
+            def call(command, **arguments):
+                stream.write(json.dumps({'execute': command, 'arguments': arguments}).encode() + b'\n')
+                stream.flush()
                 while True:
                     reply = json.loads(stream.readline())
                     if 'error' in reply:
@@ -81,9 +84,12 @@ def pin_vcpus(control, cpus):
                 os.sched_setaffinity(tid, {cpu})
                 if os.sched_getaffinity(tid) != {cpu}:
                     raise RuntimeError('could not pin vCPU')
-            kvm = call('query-kvm')['enabled']
-            call('cont')
-            return kvm
+            if call('query-kvm')['enabled'] != (accel == 'kvm'):
+                raise RuntimeError('wrong accelerator')
+            yield call
+            for record in call('query-cpus-fast'):
+                if os.sched_getaffinity(record['thread-id']) != {cpus[record['cpu-index']]}:
+                    raise RuntimeError('lost vCPU affinity')
 
 
 def boot(args):
@@ -116,24 +122,32 @@ def boot(args):
                     time.sleep(0.01)
                 if not os.sched_getaffinity(vm.pid).isdisjoint(args.cpus):
                     raise RuntimeError('reserve different host CPUs for emulator threads and vCPUs')
-                if pin_vcpus(control, args.cpus) != (args.accel == 'kvm'):
-                    raise RuntimeError('wrong accelerator')
-                manifest = dict(accel=args.accel, cpu=cpu, vcpu_affinity=args.cpus, guest_cpu=args.guest_cpu,
-                                helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
-                                executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
-                                initrd_sha256=sha(ramdisk))
-                (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-                while time.monotonic() < deadline and vm.poll() is None:
-                    if serial.exists():
-                        text = serial.read_text(errors='replace')
-                        if 'SYSCALL-LATENCY-PASS\n' in text:
-                            if f'PLACEMENT apic={args.guest_cpu} checks=62\n' not in text:
-                                raise RuntimeError('guest placement was not verified')
-                            return
-                        if 'BENCH-ERROR' in text or 'Kernel panic' in text:
-                            break
-                    time.sleep(0.1)
-                raise RuntimeError(f'benchmark incomplete, see {out}')
+                with pinned_vm(control, args.cpus, args.accel) as call:
+                    manifest = dict(accel=args.accel, cpu=cpu, vcpu_affinity=args.cpus, guest_cpu=args.guest_cpu,
+                                    helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
+                                    executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
+                                    initrd_sha256=sha(ramdisk))
+                    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+                    stats = None
+                    if args.kvm_stats:
+                        from syscall_kvm_stats import BatchStats
+                        stats = BatchStats(call, serial)
+                    call('cont')
+                    while time.monotonic() < deadline and vm.poll() is None:
+                        if stats:
+                            stats.poll()
+                        if serial.exists():
+                            text = serial.read_text(errors='replace')
+                            if 'SYSCALL-LATENCY-PASS\n' in text:
+                                if f'PLACEMENT apic={args.guest_cpu} checks=62\n' not in text:
+                                    raise RuntimeError('guest placement was not verified')
+                                if stats:
+                                    stats.save(out / "kvm-stats.json")
+                                return
+                            if 'BENCH-ERROR' in text or 'Kernel panic' in text:
+                                break
+                        time.sleep(0.01 if stats else 0.1)
+                    raise RuntimeError(f'benchmark incomplete, see {out}')
             finally:
                 if vm.poll() is None:
                     vm.terminate()
@@ -150,4 +164,8 @@ if __name__ == '__main__':
     parser.add_argument('--cpus', type=int, nargs='+', required=True)
     parser.add_argument('--guest-cpu', type=int, default=0)
     parser.add_argument('--helpers', required=True, help='taskset CPU list for emulator threads')
-    boot(parser.parse_args())
+    parser.add_argument('--kvm-stats', action='store_true', help='diagnostic BENCH_KVM_STATS executable only')
+    args = parser.parse_args()
+    if args.kvm_stats and args.accel != 'kvm':
+        parser.error('--kvm-stats requires --accel kvm')
+    boot(args)

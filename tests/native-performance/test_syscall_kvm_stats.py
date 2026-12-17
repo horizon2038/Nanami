@@ -1,0 +1,56 @@
+import unittest
+
+from syscall_kvm_stats import summarize
+
+
+class CounterWindows(unittest.TestCase):
+    def setUp(self):
+        self.capture = dict(samples={'getpid': {'n': 2048}}, warmup_per_case=48,
+                            guest_apic_id=0, tsc_ticks_per_ns=3)
+
+        def batch(n):
+            # The observer runs after BEGIN and before END. Two vCPUs have
+            # different counter rates and a nonzero initial value.
+            return dict(count=n, guard_ticks=1200, batch_ticks=600, start_ns=0, end_ns=1000,
+                        samples=[[t-1, t+1, {'0': {'exits': x}, '1': {'exits': 2*x}}]
+                                 for t, x in [(100, 3), (300, 5), (700, 4101), (900, 4104)]])
+
+        self.batches = dict(getpid=batch(2096), cpuid_control=batch(2048))
+
+    def test_per_cpu_and_background_counts_are_separate(self):
+        results = summarize(self.batches, self.capture)
+        self.assertEqual(results['cpuid_control']['exits_per_iteration'], 2)
+        sample = results['getpid']
+        self.assertEqual(sample['quiet_ns'], 400)
+        self.assertEqual(sample['quiet_exits'], 5)
+        self.assertEqual(sample['snapshot_interval_ns'], 400)
+        self.assertEqual(sample['counters_by_vcpu']['1']['exits'], 8192)
+        self.assertEqual(sample['iterations'], 2096)
+
+    def test_late_marker(self):
+        self.batches['getpid']['end_ns'] += 120
+        with self.assertRaisesRegex(ValueError, 'inconsistent timing'):
+            summarize(self.batches, self.capture)
+        rejected = {}
+        valid = summarize(self.batches, self.capture, rejected=rejected)
+        self.assertEqual(set(valid), {'cpuid_control'})
+        self.assertEqual(rejected['getpid']['skew_ns'], 120)
+
+    def test_no_snapshot_during_guard(self):
+        del self.batches['getpid']['samples'][1]
+        with self.assertRaisesRegex(ValueError, 'no guarded sample'):
+            summarize(self.batches, self.capture)
+
+    def test_counter_reset(self):
+        self.batches['getpid']['samples'][2][2]['0']['exits'] = 1
+        with self.assertRaisesRegex(ValueError, 'decreased'):
+            summarize(self.batches, self.capture)
+
+    def test_missing_control(self):
+        del self.batches['cpuid_control']
+        with self.assertRaisesRegex(ValueError, 'names'):
+            summarize(self.batches, self.capture)
+
+
+if __name__ == '__main__':
+    unittest.main()

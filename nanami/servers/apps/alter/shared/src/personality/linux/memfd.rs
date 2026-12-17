@@ -806,7 +806,7 @@ fn file_aliases(runtime: &Runtime, id: Word, pid: Word,
 pub(super) fn sync_files(runtime: &Runtime, pid: Word, base: Word, bytes: Word) -> Result<(), i32> {
     let end = base.checked_add(bytes).ok_or(EINVAL)?;
     for (id, mapping) in mappings(runtime, pid) {
-        if mapping.base < end && base < mapping.base + mapping.bytes {
+        if mapping.shared && mapping.base < end && base < mapping.base + mapping.bytes {
             if let Some(fd) = object(runtime, id)?.backing {
                 posix::posix_fsync(runtime.posix_port, fd).map_err(map_request_error)?;
             }

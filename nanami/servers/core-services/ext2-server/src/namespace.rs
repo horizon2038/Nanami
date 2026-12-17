@@ -135,17 +135,14 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         // Attribute changes check the current inode owner in set_attributes.
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
-            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY | VFS_PATH_SYMLINK
+            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY
+            | VFS_PATH_OPEN_RDONLY | VFS_PATH_SYMLINK
             | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE | VFS_PATH_LINK
             | VFS_PATH_CHMOD | VFS_PATH_CHOWN | VFS_PATH_HANDLE_NAME)
         {
             return Err(Error::Access);
         }
-        let access = match request.operation {
-            VFS_PATH_OPEN_RDWR => Some(6),
-            VFS_PATH_OPEN_WRONLY => Some(2),
-            _ => None,
-        };
+        let access = PathCreate::existing_access(request.operation, request.flags);
         let truncate = access.is_some() && request.flags & VFS_PATH_TRUNCATE != 0;
         let creation = if access.is_some() || matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
             if request.output_bytes != 0 { return Err(Error::Invalid); }
@@ -260,7 +257,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         }
         if let (Some(required), Some(node)) = (access, resolved.node) {
             let file = inode.map_or_else(|| read_inode(runtime, node.inode).map_err(|_| Error::Io), Ok)?;
-            return open_writable(runtime, message.identifier, &resolved, file, credentials, required, truncate);
+            let options = creation.ok_or(Error::Invalid)?;
+            return open_existing(runtime, message.identifier, &resolved, file, credentials,
+                required, options.writable, truncate);
         }
         if creating {
             if resolved.node.is_some() { return Err(Error::Exists); }
@@ -418,9 +417,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
 
 /// The resolved leaf, access check, optional truncate and handle publication
 /// belong to a single dispatch. Never re-open the checked path by name.
-fn open_writable(
+fn open_existing(
     runtime: &mut Ext2Runtime, owner: Word, resolved: &path_walk::Resolved,
-    mut inode: Ext2Inode, credentials: PathCredentials, required: u16, truncate: bool,
+    mut inode: Ext2Inode, credentials: PathCredentials, required: u16, writable: bool, truncate: bool,
 ) -> Result<(Word, Word), Error> {
     let number = resolved.node.ok_or(Error::Missing)?.inode;
     match kind(inode) {
@@ -432,13 +431,15 @@ fn open_writable(
     }
     if !credentials.allows(inode.mode, inode.uid, inode.gid, required) { return Err(Error::Access); }
     if vacant_handle(runtime).is_none() { return Err(Error::NoSpace); }
-    writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
+    if writable || truncate {
+        writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
+    }
     if truncate {
         truncate::resize_inode(runtime, number, &mut inode, 0).map_err(|_| Error::Io)?;
     }
     let handle = alloc_handle(runtime, owner, number, inode).ok_or(Error::Io)?;
     let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
-    super::watch::opened(runtime, handle, resolved.parent, name, true);
+    super::watch::opened(runtime, handle, resolved.parent, name, writable);
     if truncate { super::watch::file_event(runtime, handle, nanami_client::vfs::watch::MODIFY); }
     Ok((handle, VFS_FILE_TYPE_REGULAR))
 }

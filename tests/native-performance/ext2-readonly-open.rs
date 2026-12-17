@@ -105,6 +105,22 @@ fn read_write_flags_cannot_modify_a_different_operation() {
 }
 
 #[test]
+fn readonly_creation_does_not_grant_writes_or_allow_unchecked_truncation() {
+    let options = PathCreate { mode: 0o600, ..Default::default() };
+    for (flags, mask) in [(VFS_PATH_ALLOW_MISSING, 4), (VFS_PATH_TRUNCATE, 6),
+                          (VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE, 6)] {
+        let op = VFS_PATH_OPEN_RDONLY;
+        assert_eq!(PathCreate::existing_access(op, flags), Some(mask));
+        assert_eq!(PathCreate::from_request(op, flags, options.encode()), Some(options));
+        let write = PathCreate { writable: true, ..options };
+        assert_eq!(PathCreate::from_request(op, flags, write.encode()), None);
+    }
+    for flags in [0, VFS_PATH_FOLLOW_FINAL, VFS_PATH_WITH_CREDENTIALS] {
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDONLY, flags, options.encode()), None);
+    }
+}
+
+#[test]
 fn removal_checks_parent_write_search_sticky_ownership_and_leaf_kind() {
     use rooted_access::check_removal;
     let parent = PathCredentials { uid: 70001, gid: 80001 };

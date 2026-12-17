@@ -65,7 +65,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     } else { None };
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
-    let file_open = matches!(original.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY);
+    let file_open = PathCreate::opens_file(original.operation);
     if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted)
         != (original.operation == VFS_PATH_OPEN_READONLY || file_open)
         || (file_open && granted)

@@ -230,6 +230,9 @@ pub const VFS_PATH_LINK: Word = 16;
 /// The same atomic open/create/truncate transaction as OPEN_RDWR, with
 /// write permission on the leaf. No read grant may accompany the reply.
 pub const VFS_PATH_OPEN_WRONLY: Word = 17;
+/// A read-only description with create or truncate side effects. Existing
+/// files require read access, plus write access for truncation only.
+pub const VFS_PATH_OPEN_RDONLY: Word = 18;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
@@ -243,6 +246,22 @@ pub struct PathCreate {
 }
 
 impl PathCreate {
+    /// Access required on an existing regular file, independent of the
+    /// permissions of the resulting description. Exclusive creates have
+    /// no existing leaf and use the parent directory's permissions.
+    pub fn existing_access(operation: Word, flags: Word) -> Option<u16> {
+        match operation {
+            VFS_PATH_OPEN_RDWR => Some(6),
+            VFS_PATH_OPEN_WRONLY => Some(2),
+            VFS_PATH_OPEN_RDONLY => Some(if flags & VFS_PATH_TRUNCATE != 0 { 6 } else { 4 }),
+            _ => None,
+        }
+    }
+
+    pub fn opens_file(operation: Word) -> bool {
+        operation == VFS_PATH_CREATE_FILE || Self::existing_access(operation, 0).is_some()
+    }
+
     /// Validate before forwarding and again at the filesystem. A malformed
     /// request must never turn an exclusive create into a truncating open.
     pub fn from_request(operation: Word, flags: Word, bits: Word) -> Option<Self> {
@@ -250,6 +269,8 @@ impl PathCreate {
         let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
         match operation {
             VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
+            VFS_PATH_OPEN_RDONLY if !options.writable && flags != 0
+                && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
             VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY if options.writable
                 && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
             _ => None,

@@ -216,7 +216,7 @@ mod vfs {
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
             }
-            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY) {
+            if PathCreate::opens_file(request.operation) {
                 assert!(!direct);
                 return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
@@ -957,8 +957,7 @@ fn translated_away_readonly_flags_use_one_request_and_keep_linux_descriptor_stat
 fn readonly_status_flags_keep_the_full_legacy_open_and_backend_flags() {
     for (linux, backend) in [(LINUX_O_NONBLOCK, posix::POSIX_O_NONBLOCK),
         (LINUX_O_APPEND, posix::POSIX_O_APPEND), (LINUX_O_SYNC, posix::POSIX_O_SYNC),
-        (LINUX_O_DSYNC, posix::POSIX_O_SYNC), (LINUX_O_CREAT, posix::POSIX_O_CREAT),
-        (LINUX_O_TRUNC, posix::POSIX_O_TRUNC)] {
+        (LINUX_O_DSYNC, posix::POSIX_O_SYNC)] {
         let mut r = Runtime::new();
         let flags = linux | LINUX_O_CLOEXEC | 0o400;
         assert_eq!(opening::sys_open(&mut r, 1, c"value".as_ptr() as Word, flags, 0), Ok(3));
@@ -981,14 +980,16 @@ fn translated_away_flags_preserve_virtual_mount_precedence() {
 }
 
 #[test]
-fn readonly_creation_flags_retain_the_legacy_path() {
+fn readonly_creation_and_truncation_use_the_rooted_transaction() {
     for flags in [LINUX_O_CREAT, LINUX_O_TRUNC] {
         let mut runtime = Runtime::new(); let path = b"value\0";
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, flags, 0o600), Ok(3));
         PROVIDER.with(|p| {
             let p = p.borrow();
             assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
-            assert_eq!(p.legacy_opens, 1);
+            assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_RDONLY);
+            assert_eq!(p.requests[1].flags, if flags == LINUX_O_CREAT { VFS_PATH_ALLOW_MISSING } else { VFS_PATH_TRUNCATE });
+            assert_eq!(p.legacy_opens, 0);
         });
     }
 }
@@ -999,8 +1000,16 @@ fn production_open_closes_posix_fd_on_local_descriptor_exhaustion() {
         let mut runtime = Runtime::new(); runtime.allocation_full = true;
         let path = b"value\0";
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, flags, 0), Err(EMFILE));
-        PROVIDER.with(|p| assert_eq!(p.borrow().closed,
-            [if flags == 0 && option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0") { 7 } else { 21 }]));
+        PROVIDER.with(|p| {
+            if flags == LINUX_O_CREAT {
+                // A mutating open preflights the descriptor before submission.
+                assert_eq!(p.borrow().requests.len(), 1);
+                assert!(p.borrow().closed.is_empty());
+            } else {
+                let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
+                assert_eq!(p.borrow().closed, [if fused { 7 } else { 21 }]);
+            }
+        });
     }
 }
 
@@ -1725,7 +1734,7 @@ fn exclusive_create_preflights_the_guest_fd_before_mutation() {
 
 #[test]
 fn writable_open_never_retries_or_requests_a_read_grant() {
-    for (access, op) in [(LINUX_O_RDWR, VFS_PATH_OPEN_RDWR), (LINUX_O_WRONLY, VFS_PATH_OPEN_WRONLY)] {
+    for (access, op) in [(LINUX_O_RDONLY, VFS_PATH_OPEN_RDONLY), (LINUX_O_RDWR, VFS_PATH_OPEN_RDWR), (LINUX_O_WRONLY, VFS_PATH_OPEN_WRONLY)] {
         for (error, expected) in [
             (None, Ok(3)),
             (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),

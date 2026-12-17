@@ -47,6 +47,23 @@ int main(void) {
         CHECK(fchmod(profile, 0750) == 0);
         CHECK(fstatat(profile, "denied", &st, 0) == -1 && errno == ENOENT);
     }
+    /* O_TRUNC requires write access even when the resulting fd is read-only. */
+    int input = openat(profile, "input", O_CREAT | O_RDONLY, 0666);
+    CHECK(input >= 0 && fstat(input, &st) == 0);
+    CHECK(st.st_uid == euid && st.st_gid == egid && (st.st_mode & 07777) == 0640);
+    CHECK(write(input, "x", 1) == -1 && errno == EBADF && close(input) == 0);
+    input = openat(profile, "input", O_WRONLY);
+    CHECK(input >= 0 && write(input, "yes", 3) == 3 && fchmod(input, 0400) == 0 && close(input) == 0);
+    if (euid != 0) {
+        CHECK(openat(profile, "input", O_RDONLY | O_TRUNC) == -1 && errno == EACCES);
+    }
+    input = openat(profile, "input", O_RDONLY | O_CREAT, 0);
+    CHECK(input >= 0 && fstat(input, &st) == 0 && st.st_size == 3);
+    CHECK(fchmod(input, 0600) == 0 && close(input) == 0);
+    input = openat(profile, "input", O_RDONLY | O_TRUNC);
+    CHECK(input >= 0 && fstat(input, &st) == 0 && st.st_size == 0);
+    CHECK(write(input, "x", 1) == -1 && errno == EBADF && close(input) == 0);
+    CHECK(unlinkat(profile, "input", 0) == 0);
     int output = openat(profile, "output", O_CREAT | O_WRONLY, 0200);
     CHECK(output >= 0 && write(output, "saved", 5) == 5);
     char scratch;

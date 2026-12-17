@@ -30,7 +30,9 @@ fn open_current_path(
     if let Some(fd) = io_stage!(runtime, OpenVirtual, open_virtual_path(runtime, pid, len, linux_flags))? {
         return Ok(fd);
     }
-    if matches!(linux_flags & (LINUX_O_ACCMODE | LINUX_O_DIRECTORY), LINUX_O_WRONLY | LINUX_O_RDWR) {
+    if linux_flags & LINUX_O_DIRECTORY == 0
+        && linux_flags & (LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) != 0
+    {
         return open_disk_file(runtime, pid, len, linux_flags, mode, false);
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
@@ -74,6 +76,7 @@ fn open_disk_file(
         if flags & LINUX_O_CREAT != 0 { policy |= VFS_PATH_ALLOW_MISSING; }
         if flags & LINUX_O_TRUNC != 0 { policy |= VFS_PATH_TRUNCATE; }
         let op = match flags & LINUX_O_ACCMODE {
+            LINUX_O_RDONLY => VFS_PATH_OPEN_RDONLY,
             LINUX_O_WRONLY => VFS_PATH_OPEN_WRONLY,
             LINUX_O_RDWR => VFS_PATH_OPEN_RDWR,
             _ => return Err(EINVAL),
@@ -113,11 +116,13 @@ pub(super) fn sys_openat(
     if linux_flags & super::LINUX_O_TMPFILE_BIT != 0 {
         return Err(super::EOPNOTSUPP);
     }
+    if linux_flags & LINUX_O_CREAT != 0 && linux_flags & LINUX_O_DIRECTORY != 0 {
+        return Err(EINVAL);
+    }
     let exclusive = LINUX_O_CREAT | LINUX_O_EXCL;
     if linux_flags & exclusive == exclusive {
         // An existing link (even a dangling one) must cause EEXIST. Never
         // follow the leaf or retry via a separate non-exclusive open.
-        if linux_flags & LINUX_O_DIRECTORY != 0 { return Err(EINVAL); }
         let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
         if super::current_virtual_node(runtime, pid, len).is_some() { return Err(EEXIST); }
         if super::is_linux_virtual_path(runtime.posix_shm, len)

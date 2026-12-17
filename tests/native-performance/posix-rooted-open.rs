@@ -30,7 +30,7 @@ mod vfs {
             let request = unsafe { ((state.shm + offset) as *const PathRequest).read_unaligned() };
             state.requests.push(request);
             let descriptor = state.descriptor;
-            if matches!(request.operation, VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY) {
+            if PathCreate::opens_file(request.operation) {
                 return Ok((descriptor, state.kind));
             }
             let base = state.shm + request.output_offset;
@@ -474,13 +474,14 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
 fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
     for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
         (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),
+        (VFS_PATH_OPEN_RDONLY, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),
         (VFS_PATH_OPEN_WRONLY, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
         verify_mutable_open(operation, flags);
     }
 }
 
 fn verify_mutable_open(operation: Word, flags: Word) {
-    let options = PathCreate { mode: 0o600, append: true, writable: true, nonblocking: true, sync: true };
+    let options = PathCreate { mode: 0o600, append: true, writable: operation != VFS_PATH_OPEN_RDONLY, nonblocking: true, sync: true };
     for (bits, full) in [(options.encode(), false), (options.encode(), true), (1 << 16, false)] {
         let mut f = Fixture::new();
         f.runtime.sessions[0].euid = 70_001;
@@ -502,7 +503,8 @@ fn verify_mutable_open(operation: Word, flags: Word) {
         assert_eq!(result, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
         let file = f.runtime.open_files[f.runtime.sessions[0].fds[3].open_file];
         assert_eq!(file.vfs_handle, 7);
-        assert_eq!(file.status_flags, POSIX_O_APPEND | POSIX_O_WRITABLE | POSIX_O_NONBLOCK | POSIX_O_SYNC);
+        let status = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
+        assert_eq!(file.status_flags, if options.writable { status | POSIX_O_WRITABLE } else { status });
         BACKEND.with(|b| {
             let state = b.borrow();
             assert_eq!(state.requests.len(), 1);

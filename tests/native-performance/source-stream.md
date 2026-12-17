@@ -1,8 +1,10 @@
 # Chunked immutable-source construction
 
-The under-limit synchronous integration below remains opt-in. A later
-[bounded large-file continuation](completed-file-sources.md) reuses this
-negotiated constructor by default without increasing the synchronous fill limit.
+On x86_64 the loader streams read-only file snapshots that span multiple
+read windows when the cache uses unmapped immutable sources. Set
+`NANAMI_STREAMED_SOURCES=0` at build time to compare the mapped constructor.
+The [bounded large-file continuation](completed-file-sources.md) uses the
+same negotiated constructor. The synchronous fill limit is unchanged.
 
 Large readonly cache fills previously allocated and zeroed a native RW object,
 copied successive positioned-read windows in Alter, then changed every leaf to
@@ -16,11 +18,9 @@ the Kernel, A9N ABI crates, default guest packages and cache budget are unchange
 The existing native `MEMORY_SOURCE_CREATE` service retains its original form.
 An allocation-free query negotiates streaming support once per Alter process;
 an older Alpha's invalid-header response selects the previous construction
-path. Other errors are not silently treated as a successful query. The Alter
-integration is opt-in (`NANAMI_STREAMED_SOURCES=1`) and only handles unmapped
-immutable sources larger than the positioned-read window. The normal build
-retains the previous policy: isolated constructor savings did not translate
-into a whole-Surf startup improvement in the final comparison.
+path. Other errors are not silently treated as a successful query. Single-window
+sources keep the one-call constructor. The streaming path makes no changes
+to executable buffers that the loader must dereference.
 
 A builder owns its complete reservation from the first acknowledged prefix.
 Append offsets must exactly match the confirmed progress. Nonfinal prefixes
@@ -136,9 +136,8 @@ general responsiveness win. Final post-close free RAM is 2,839,744 / 2,848,664
 KiB in the control VMs and 2,848,524 / 2,848,332 KiB in stream VMs. The same
 64-MiB snapshot budget is used throughout.
 
-The Alter integration therefore remains **off by default**. The negotiated
-native constructor is retained, with an opt-in integration for further
-service-wait/source-consumer investigation, not described as a desktop speedup.
+That experiment retained the opt-in policy for the 64 MiB cache.
+Its timings only describe the tested configuration.
 
 ## Rejected remap trial
 

@@ -557,7 +557,7 @@ fn create_immutable_snapshot(
     // owned readonly RAM directly from it instead of zeroing the whole image,
     // copying in Alter, then changing every leaf's permissions. A short read
     // keeps its prefix and continues through the ordinary owned-RAM path.
-    if source_only && option_env!("NANAMI_STREAMED_SOURCES") == Some("1")
+    if source_only && super::image_cache::STREAMED_SOURCES
         && size > runtime.posix_image_read_buffer_size() && stream::supported()? {
         return stream::create(runtime, slot, fd, size, capacity);
     }

@@ -48,6 +48,15 @@ pub const UNMAPPED_SOURCES: bool = match option_env!("NANAMI_UNMAPPED_IMAGE_SOUR
     None => cfg!(target_arch = "x86_64"),
 };
 
+/// A multi-window readonly fill can build the same immutable source as
+/// a single-window fill without installing temporary writable aliases.
+/// The loader still negotiates provider support before the first read.
+pub const STREAMED_SOURCES: bool = UNMAPPED_SOURCES && IMMUTABLE_STORAGE
+    && match option_env!("NANAMI_STREAMED_SOURCES") {
+        Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
+        None => cfg!(target_arch = "x86_64"),
+    };
+
 /// A loader may map all LOAD bytes while leaving nonloaded file metadata out.
 /// Keep the leading readonly LOAD resident: the dynamic loader reads its hash,
 /// symbol/version and relocation tables before remapping executable LOADs.

@@ -43,6 +43,15 @@ pub(super) fn file(id: Word, flags: Word) -> LinuxFile {
     }
 }
 
+// Sockets retain the backing credentials of the sender. Translate only
+// while encoding a result for the receiving namespace.
+pub(super) fn visible_credentials(runtime: &Runtime, pid: Word, mut id: Credentials) -> Result<Credentials, i32> {
+    let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    id.uid = root.user_ids.user(root.credentials.uid, id.uid);
+    id.gid = root.user_ids.group(root.credentials.gid, id.gid);
+    Ok(id)
+}
+
 pub(super) fn credentials(runtime: &Runtime, pid: Word) -> Result<Credentials, i32> {
     let ids = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
     Ok(Credentials {
@@ -549,7 +558,7 @@ fn option(
     let socket = socket(runtime, id)?;
     let mut output = [0u8; 12];
     let size = if args[2] == SO_PEERCRED {
-        let cred = socket.peer_credentials.ok_or(ENOTCONN)?;
+        let cred = visible_credentials(runtime, pid, socket.peer_credentials.ok_or(ENOTCONN)?)?;
         output[..4].copy_from_slice(&cred.pid.to_ne_bytes());
         output[4..8].copy_from_slice(&cred.uid.to_ne_bytes());
         output[8..].copy_from_slice(&cred.gid.to_ne_bytes());

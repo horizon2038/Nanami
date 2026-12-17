@@ -336,6 +336,14 @@ fn comm_name(process: &ManagedProcess) -> &str {
     core::str::from_utf8(bytes).unwrap_or("?")
 }
 
+pub(super) fn initial_id_map(node: VirtualNode) -> &'static [u8] {
+    match node {
+        VirtualNode::ProcUidMap | VirtualNode::ProcGidMap => b"         0          0 4294967295\n",
+        VirtualNode::ProcSetgroups => b"allow\n",
+        _ => &[],
+    }
+}
+
 pub(super) fn try_read_current_shm(
     runtime: &mut Runtime, caller: Word, value: Word, offset: Word, len: Word,
 ) -> Option<Result<usize, i32>> {
@@ -382,20 +390,30 @@ pub(super) fn read(
         writeln!(text, "{limit}").map_err(|_| EIO)?;
         return Ok(text.used);
     }
-    // Every task currently belongs to the initial user namespace. Its map
-    // is the identity on the full ID range except for the invalid ID -1.
-    // The namespace setgroups policy is separate from task privileges.
-    let initial: Option<&[u8]> = match node {
-        VirtualNode::ProcUidMap | VirtualNode::ProcGidMap => Some(b"         0          0 4294967295\n"),
-        VirtualNode::ProcSetgroups => Some(b"allow\n"),
-        _ => None,
-    };
-    if let Some(bytes) = initial {
-        if subject == 0 { return Err(ENOENT); }
-        let bytes = &bytes[offset.min(bytes.len())..];
-        let count = bytes.len().min(out.len());
-        out[..count].copy_from_slice(&bytes[..count]);
-        return Ok(count);
+    if matches!(node, VirtualNode::ProcUidMap | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups) {
+        let root = &visible(runtime, caller, subject).ok_or(ENOENT)?.rootfs;
+        let ns = root.user_ids;
+        if ns.serial == 0 {
+            let bytes = initial_id_map(node);
+            let suffix = &bytes[offset.min(bytes.len())..];
+            let count = suffix.len().min(out.len());
+            out[..count].copy_from_slice(&suffix[..count]);
+            return Ok(count);
+        }
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        if node == VirtualNode::ProcSetgroups {
+            writeln!(text, "{}", if ns.deny_groups { "deny" } else { "allow" }).map_err(|_| EIO)?;
+        } else {
+            let (inside, owner) = if node == VirtualNode::ProcUidMap {
+                (ns.uid, root.credentials.uid)
+            } else {
+                (ns.gid, root.credentials.gid)
+            };
+            if inside != u32::MAX {
+                writeln!(text, "{inside:10} {owner:10}          1").map_err(|_| EIO)?;
+            }
+        }
+        return Ok(text.used);
     }
     if node == VirtualNode::ProcCpuInfo {
         let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
@@ -527,6 +545,7 @@ pub(super) fn read(
                 // No supplementary groups or capability sets are granted.
                 // A task/ directory can name a peer with its own filters.
                 let ids = process.rootfs.credentials;
+                let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
                 let filters = runtime.syscall_filters.count(process.pid);
                 write!(
                     text,
@@ -551,8 +570,8 @@ pub(super) fn read(
                     u8::from(process.no_new_privs),
                     if filters == 0 { 0 } else { 2 },
                     filters,
-                    uid = ids.uid,
-                    gid = ids.gid,
+                    uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
+                    gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
                 )
             }
             _ => return Err(EINVAL),

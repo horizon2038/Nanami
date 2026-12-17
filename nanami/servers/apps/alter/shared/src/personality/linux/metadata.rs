@@ -469,6 +469,17 @@ pub(super) fn fixed_descriptor_stat(file: LinuxFile) -> Option<FixedStat> {
     Some(FixedStat { inode, size, mode, device: (major << 8) | minor, links })
 }
 
+fn visible_owners(runtime: &Runtime, pid: Word, attrs: Option<StatAttributes>) -> Option<StatAttributes> {
+    attrs.map(|mut a| {
+        if let Some(task) = runtime.managed_process(pid) {
+            let root = &task.rootfs;
+            a.uid = root.user_ids.user(root.credentials.uid, a.uid);
+            a.gid = root.user_ids.group(root.credentials.gid, a.gid);
+        }
+        a
+    })
+}
+
 pub(super) fn write_linux_stat(
     runtime: &mut Runtime,
     pid: Word,
@@ -486,7 +497,7 @@ pub(super) fn write_linux_stat(
     let base = bytes.as_mut_ptr() as Word;
     unsafe {
         arch::write_stat_buffer(base, inode, size, mode, rdev, links_count);
-        if let Some(a) = attributes {
+        if let Some(a) = visible_owners(runtime, pid, attributes) {
             super::stat::write_stat_attributes(base, arch::STAT_UID_OFFSET, a);
         }
     }
@@ -505,7 +516,7 @@ pub(super) fn write_linux_statx(
     let mut bytes = [0; LINUX_STATX_SIZE];
     unsafe {
         super::stat::write_statx_buffer(
-            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, attributes,
+            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, visible_owners(runtime, pid, attributes),
         );
     }
     copyout_owned(runtime, pid, user_ptr, &bytes)

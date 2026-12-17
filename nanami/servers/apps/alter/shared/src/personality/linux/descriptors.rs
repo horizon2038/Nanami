@@ -280,6 +280,8 @@ pub(super) fn sys_fcntl(
             }
             if file.kind != LinuxFileKind::Posix {
                 let access = match file.kind {
+                    LinuxFileKind::VirtualFile if super::procfs::node(file.resource)
+                        .is_some_and(super::user_namespace::is_map) => file.posix_fd & super::LINUX_O_ACCMODE,
                     LinuxFileKind::PipeWrite => super::LINUX_O_WRONLY,
                     // Native terminal descriptors support both directions.
                     // libuv uses this access mode to enable TUI writes too.

@@ -21,9 +21,28 @@ pub(super) fn local(ids: nanami_client::vfs::PathCredentials, field: IdentityFie
     })
 }
 
+/// Translate at the Linux ABI boundary. Permission checks and requests to
+/// the filesystem must always use the unchanged backing identity.
+pub(super) fn visible_for(runtime: &mut Runtime, pid: Word, field: IdentityField) -> Result<Word, RequestError> {
+    let process = runtime.managed_process(pid).ok_or(RequestError::InvalidArgument)?;
+    let ns = process.rootfs.user_ids;
+    let owner = process.rootfs.credentials;
+    let id = backing_id(runtime, owner, field)?;
+    if ns.serial == 0 { return Ok(id); }
+    Ok(match field {
+        IdentityField::RealUser | IdentityField::EffectiveUser => ns.user(owner.uid, id as u32),
+        IdentityField::RealGroup | IdentityField::EffectiveGroup => ns.group(owner.gid, id as u32),
+    } as Word)
+}
+
 pub(super) fn read_for(runtime: &mut Runtime, pid: Word, field: IdentityField) -> Result<Word, RequestError> {
     let process = runtime.managed_process(pid).ok_or(RequestError::InvalidArgument)?;
-    match local(process.rootfs.credentials, field) {
+    backing_id(runtime, process.rootfs.credentials, field)
+}
+
+fn backing_id(runtime: &mut Runtime, owner: nanami_client::vfs::PathCredentials,
+              field: IdentityField) -> Result<Word, RequestError> {
+    match local(owner, field) {
         Some(id) => Ok(id),
         None => read(runtime, field),
     }

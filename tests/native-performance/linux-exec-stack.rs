@@ -44,8 +44,14 @@ mod common {
         }
     }
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 #[derive(Clone, Copy, Default)]
-struct Rootfs { credentials: nanami_uapi::vfs::PathCredentials }
+struct Rootfs {
+    user_ids: crate::user_ids::UserIds,
+    credentials: nanami_uapi::vfs::PathCredentials,
+}
 struct Process {
     rootfs: Rootfs,
     pcb: Word, personality: OsPersonality, argument_vector: Word, argument_count: usize,

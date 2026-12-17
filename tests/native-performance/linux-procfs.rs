@@ -105,8 +105,12 @@ mod state {
         pub const TERMINAL_TAG: usize = 1 << 63;
     }
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 #[derive(Default)]
 struct Root {
+    pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
     leader: usize,
 }

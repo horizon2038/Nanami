@@ -22,9 +22,15 @@ pub enum RequestError {
 mod identity_cache;
 
 pub mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 pub mod state {
     #[derive(Clone, Copy, Default)]
-    pub struct Rootfs { pub credentials: super::vfs::PathCredentials }
+    pub struct Rootfs {
+        pub user_ids: crate::user_ids::UserIds,
+        pub credentials: super::vfs::PathCredentials,
+    }
     #[derive(Clone, Copy, Default)]
     pub struct Process { pub rootfs: Rootfs }
     pub use super::identity_cache::{IdentityCache, IdentityField};
@@ -425,4 +431,23 @@ fn process_ids_are_independent_of_the_posix_session_cache() {
         assert_eq!(identity::read_for(&mut runtime, 2, field), Err(RequestError::InvalidArgument));
     }
     posix::MOCK.with(|m| assert_eq!(m.borrow().calls.len(), 4));
+}
+
+#[test]
+fn namespace_getters_do_not_change_backing_ids_or_cache_unmapped_ids() {
+    let mut runtime = Runtime::new(7);
+    let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
+    runtime.processes[1].rootfs.credentials = ids;
+    runtime.processes[1].rootfs.user_ids = user_ids::UserIds::child(12);
+    for (i, field) in fields().into_iter().enumerate() {
+        assert_eq!(identity::visible_for(&mut runtime, 1, field), Ok(65534));
+        assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(70001 + i / 2));
+    }
+    runtime.processes[1].rootfs.user_ids.uid = 0;
+    runtime.processes[1].rootfs.user_ids.gid = 47;
+    for (i, field) in fields().into_iter().enumerate() {
+        assert_eq!(identity::visible_for(&mut runtime, 1, field), Ok([0, 47][i / 2]));
+        assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(70001 + i / 2));
+    }
+    assert_eq!(runtime.processes[1].rootfs.user_ids.user(70001, 0), 65534);
 }

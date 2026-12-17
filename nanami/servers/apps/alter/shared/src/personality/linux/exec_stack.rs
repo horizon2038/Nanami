@@ -21,7 +21,9 @@ pub(super) fn rewrite_linux_stack(
     let task = runtime.managed_process(pid).ok_or(ESRCH)?;
     let pcb = task.pcb;
     let personality = task.personality;
-    let ids = task.rootfs.credentials;
+    let mut ids = task.rootfs.credentials;
+    ids.uid = task.rootfs.user_ids.user(ids.uid, ids.uid);
+    ids.gid = task.rootfs.user_ids.group(ids.gid, ids.gid);
     let elf = match loaded_elf {
         Some(elf) => elf,
         None => read_current_elf_metadata(runtime, pid, preferred_image_base)?,

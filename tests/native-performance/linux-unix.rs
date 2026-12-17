@@ -103,6 +103,9 @@ enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 #[derive(Clone, Copy, Debug)]
 struct LinuxFile {
     kind: LinuxFileKind,
@@ -133,6 +136,7 @@ mod state {
 }
 use readiness::*;
 struct Rootfs {
+    pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
     leader: Word,
 }
@@ -191,7 +195,7 @@ impl Runtime {
                     pid,
                     exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
-                    rootfs: Rootfs { leader: 0, credentials: Default::default() },
+                    rootfs: Rootfs { leader: 0, credentials: Default::default(), user_ids: Default::default() },
                     readiness_wait: None,
                 })
                 .collect(),

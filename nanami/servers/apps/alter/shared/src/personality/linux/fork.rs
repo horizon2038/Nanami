@@ -9,11 +9,11 @@ const CLONE_NEWNS: Word = 0x0002_0000;
 const CLONE_NEWCGROUP: Word = 0x0200_0000;
 const CLONE_NEWUTS: Word = 0x0400_0000;
 const CLONE_NEWIPC: Word = 0x0800_0000;
-const CLONE_NEWUSER: Word = 0x1000_0000;
+use super::user_namespace::CLONE_NEWUSER;
 const CLONE_NEWPID: Word = 0x2000_0000;
 const CLONE_NEWNET: Word = 0x4000_0000;
 const UNAVAILABLE_NAMESPACES: Word = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS
-    | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
+    | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET;
 
 pub(super) fn sys_fork(
     runtime: &mut Runtime,
@@ -26,6 +26,10 @@ pub(super) fn sys_fork(
     if context.number == SYS_CLONE && context.args[0] & UNAVAILABLE_NAMESPACES != 0 {
         return Err(EINVAL);
     }
+    let new_user = context.number == SYS_CLONE && context.args[0] & CLONE_NEWUSER != 0;
+    if new_user && context.args[0] & (LINUX_CLONE_FS | LINUX_CLONE_VM | 0x10000) != 0 {
+        return Err(EINVAL);
+    }
     if context.number == SYS_CLONE && (context.args[0] & LINUX_CLONE_VM) != 0 {
         return super::threads::clone_vm(runtime, parent_pid, context);
     }
@@ -33,7 +37,7 @@ pub(super) fn sys_fork(
         return Err(EINVAL);
     }
     if context.number == SYS_CLONE {
-        let allowed = 0xff
+        let allowed = 0xff | CLONE_NEWUSER
             | LINUX_CLONE_FS
             | LINUX_CLONE_PARENT_SETTID
             | LINUX_CLONE_CHILD_SETTID
@@ -46,6 +50,9 @@ pub(super) fn sys_fork(
             return Err(EINVAL);
         }
     }
+    let user_ids = if new_user {
+        Some(super::user_namespace::create(runtime, parent_pid)?)
+    } else { None };
     // Keep the consumed parent values at the original snapshot point. The
     // image name must remain owned across process construction and mutation.
     let (parent_pcb, parent_fs_base, parent_owner_pid, parent_terminal_id,
@@ -233,6 +240,9 @@ pub(super) fn sys_fork(
         child.terminal_canonical = parent_terminal_canonical;
         child.terminal_echo = parent_terminal_echo;
         child.terminal_termios = parent_terminal_termios;
+        if let Some(ids) = user_ids {
+            child.rootfs.user_ids = ids;
+        }
         child.parent_pid = parent_tgid;
     }
     runtime.inherit_signals(parent_pid, child_pid);

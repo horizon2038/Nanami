@@ -228,7 +228,7 @@ int test_main(void) {
     /* Both clone ABIs report unavailable namespace types before forking. */
     const word namespaces[] = {
         0x00020000, 0x02000000, 0x04000000, 0x08000000,
-        0x10000000, 0x20000000, 0x40000000,
+        0x20000000, 0x40000000,
     };
     for (word index = 0; index < sizeof(namespaces) / sizeof(*namespaces); ++index) {
         args.flags = namespaces[index];
@@ -236,6 +236,10 @@ int test_main(void) {
         CHECK(call(435, (word)&args, 88, 0, 0) == -22);
         CHECK(call(56, args.flags | 0x4100 | 17, 0, 0, 0) == -22);
     }
+    /* CLONE_NEWUSER may not share filesystem state with the parent. */
+    args.flags = 0x10000000 | 0x200;
+    CHECK(call(56, args.flags | 17, 0, 0, 0) == -22);
+    CHECK(call(435, (word)&args, 88, 0, 0) == -22);
     args.flags = 0;
     long child = call(435, (word)&args, 88, 0, 0);
     CHECK(child >= 0);

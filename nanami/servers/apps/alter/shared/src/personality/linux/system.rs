@@ -114,9 +114,9 @@ pub(super) fn sys_getresid(
     is_user: bool,
 ) -> Result<Word, i32> {
     let id = if is_user {
-        map_word(super::identity::read_for(runtime, pid, IdentityField::RealUser))?
+        map_word(super::identity::visible_for(runtime, pid, IdentityField::RealUser))?
     } else {
-        map_word(super::identity::read_for(runtime, pid, IdentityField::RealGroup))?
+        map_word(super::identity::visible_for(runtime, pid, IdentityField::RealGroup))?
     } as u32;
     write_guest_u32s(runtime, pid, [real_ptr, effective_ptr, saved_ptr], [id; 3])?;
     Ok(0)

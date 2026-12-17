@@ -1,0 +1,144 @@
+"""Boot a reference Linux kernel with the same static syscall benchmark as Alter."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import os
+import socket
+import stat
+import subprocess
+import tempfile
+import time
+
+
+def sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def initramfs(executable, fixture):
+    """Uncompressed newc with an explicit console, built without host device nodes."""
+    archive = bytearray()
+    inode = 0
+
+    def put(name, mode, data=b'', major=0, minor=0):
+        nonlocal inode
+        inode += 1
+        name = name.encode() + b'\0'
+        fields = (inode, mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(name), 0)
+        archive.extend(('070701' + ''.join(f'{v:08x}' for v in fields)).encode())
+        archive.extend(name)
+        archive.extend(bytes(-len(archive) % 4))
+        archive.extend(data)
+        archive.extend(bytes(-len(archive) % 4))
+
+    for name in ('dev', 'usr', 'usr/local', 'usr/local/bin'):
+        put(name, stat.S_IFDIR | 0o755)
+    for name, major, minor in [('console', 5, 1), ('null', 1, 3), ('zero', 1, 5)]:
+        put('dev/' + name, stat.S_IFCHR | 0o666, major=major, minor=minor)
+    put('init', stat.S_IFREG | 0o755, executable.read_bytes())
+    put('usr/local/bin/latency.dat', stat.S_IFREG | 0o644, fixture.read_bytes())
+    put('TRAILER!!!', 0)
+    archive.extend(bytes(-len(archive) % 512))
+    return archive
+
+
+def pin_vcpus(control, cpus):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        # A unix socket becomes visible between bind and listen.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                sock.connect(str(control))
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        with sock.makefile('rwb', buffering=0) as stream:
+            if 'QMP' not in json.loads(stream.readline()):
+                raise RuntimeError('missing QMP greeting')
+
+            def call(command):
+                stream.write(json.dumps({'execute': command}).encode() + b'\n')
+                while True:
+                    reply = json.loads(stream.readline())
+                    if 'error' in reply:
+                        raise RuntimeError(reply['error'])
+                    if 'return' in reply:
+                        return reply['return']
+
+            call('qmp_capabilities')
+            vcpus = call('query-cpus-fast')
+            if sorted(r['cpu-index'] for r in vcpus) != list(range(len(cpus))):
+                raise RuntimeError('unexpected vCPU configuration')
+            for record in vcpus:
+                tid = record['thread-id']
+                cpu = cpus[record['cpu-index']]
+                os.sched_setaffinity(tid, {cpu})
+                if os.sched_getaffinity(tid) != {cpu}:
+                    raise RuntimeError('could not pin vCPU')
+            kvm = call('query-kvm')['enabled']
+            call('cont')
+            return kvm
+
+
+def boot(args):
+    out = args.out.resolve()
+    out.mkdir()
+    if args.fixture.read_bytes() != b'N' * 65536:
+        raise ValueError('expected a 65536-byte fixture filled with N')
+    kernel = args.kernel.resolve()
+    serial = out / 'serial.log'
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        ramdisk = Path(work) / 'initrd'
+        ramdisk.write_bytes(initramfs(args.executable, args.fixture))
+        control = Path(work) / 'q'
+        cpu = 'host' if args.accel == 'kvm' else 'max'
+        cmd = ['qemu-system-x86_64', '-machine', 'hpet=on,i8042=off', '-cpu', cpu,
+               '-accel', args.accel, '-smp', str(len(args.cpus)), '-m', '4G',
+               '-display', 'none', '-no-reboot', '-nic', 'none', '-S',
+               '-qmp', f'unix:{control},server=on,wait=off',
+               '-kernel', str(kernel), '-initrd', str(ramdisk),
+               '-append', 'quiet console=ttyS0,115200 rdinit=/init', '-serial', f'file:{serial}']
+        with (out / 'qemu.log').open('wb') as log:
+            vm = subprocess.Popen(['taskset', '--cpu-list', args.helpers, *cmd],
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 120
+                while not control.exists() and vm.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if pin_vcpus(control, args.cpus) != (args.accel == 'kvm'):
+                    raise RuntimeError('wrong accelerator')
+                manifest = dict(accel=args.accel, cpu=cpu, vcpu_affinity=args.cpus,
+                                helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
+                                executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
+                                initrd_sha256=sha(ramdisk))
+                (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+                while time.monotonic() < deadline and vm.poll() is None:
+                    if serial.exists():
+                        text = serial.read_text(errors='replace')
+                        if 'SYSCALL-LATENCY-PASS\n' in text:
+                            return
+                        if 'BENCH-ERROR' in text or 'Kernel panic' in text:
+                            break
+                    time.sleep(0.1)
+                raise RuntimeError(f'benchmark incomplete, see {out}')
+            finally:
+                if vm.poll() is None:
+                    vm.terminate()
+                    vm.wait(timeout=10)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--executable', type=Path, required=True)
+    parser.add_argument('--fixture', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--accel', choices=('kvm', 'tcg'), required=True)
+    parser.add_argument('--cpus', type=int, nargs='+', required=True)
+    parser.add_argument('--helpers', required=True, help='taskset CPU list for emulator threads')
+    boot(parser.parse_args())

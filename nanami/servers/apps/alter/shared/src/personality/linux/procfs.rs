@@ -7,10 +7,12 @@ const NODE_MASK: Word = 0xffff_ffff;
 const ROOT_ENTRIES: Word = virtual_fs::PROC_ROOT_ENTRIES;
 
 #[cfg(test)]
-static STAT_NUMERIC_FORMATS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static STAT_NUMERIC_FORMATS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn take_stat_numeric_formats() -> usize {
-    STAT_NUMERIC_FORMATS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    STAT_NUMERIC_FORMATS.replace(0)
 }
 
 fn write_stat_field(text: &mut Text<'_>, field: isize) -> fmt::Result {
@@ -20,7 +22,7 @@ fn write_stat_field(text: &mut Text<'_>, field: isize) -> fmt::Result {
         return text.write_str(" 0");
     }
     #[cfg(test)]
-    STAT_NUMERIC_FORMATS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    STAT_NUMERIC_FORMATS.set(STAT_NUMERIC_FORMATS.get() + 1);
     write!(text, " {field}")
 }
 

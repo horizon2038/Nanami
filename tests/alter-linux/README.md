@@ -1855,6 +1855,16 @@ limited to the separately approved `x_save_mask` declaration and the IPC fastpat
 follow-up described above. The only register-writeback change in that follow-up
 is skipping redundant FS/GS base programming after a process switch.
 
+## First vector output to a shared file
+
+Build the libc fixture with
+`cc -O2 -Wall -Wextra -Werror tests/alter-linux/shared-recvmsg.c -o shared-recvmsg`.
+Run it on a disposable desktop with writable ext2 storage at `/tmp`.
+Require `SHARED-RECVMSG-PASS` and exit status 0 in both UtD and isolated
+mode. Two iovecs point into the same untouched page of a large shared
+file mapping. The fixture checks the gap between the fields, reads the
+result back through the file, and checks that the socket queue is empty.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

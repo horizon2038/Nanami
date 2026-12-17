@@ -33,12 +33,20 @@ def parse(path):
         samples[name] = dict(n=n, tsc_ticks=counts, ns=durations)
     if len(samples) != 31 or 'timer_floor' not in samples:
         raise ValueError(f'missing benchmark rows in {path}')
+    placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
+    if 'PLACEMENT ' in text and (len(placement) != 1 or int(placement[0][1]) != 2 * len(samples)):
+        raise ValueError(f'incomplete CPU verification in {path}')
     return dict(capture_sha256=hashlib.sha256(raw).hexdigest(), kernel=kernel, release=release,
+                guest_apic_id=int(placement[0][0]) if placement else None,
+                placement_checks=int(placement[0][1]) if placement else 0,
                 warmup_per_case=int(warm), calibration_ticks=int(ticks), calibration_ns=int(ns),
                 tsc_ticks_per_ns=round(frequency, 8), samples=samples)
 
 
 def compare(groups):
+    cpus = {run['guest_apic_id'] for runs in groups.values() for run in runs}
+    if len(cpus) != 1:
+        raise ValueError('mismatched guest CPU placement')
     signatures = {tuple((k, v['n']) for k, v in run['samples'].items())
                   for runs in groups.values() for run in runs}
     if len(signatures) != 1 or any(len(runs) < 2 for runs in groups.values()):
@@ -75,6 +83,7 @@ def main():
                               exclusions='Preparation, result checks, cleanup and printing are outside each sample.'),
                   comparisons={}, boots={})
     seen = set()
+    guest_cpu = result['metadata'].get('qemu', {}).get('guest_benchmark_cpu')
     for mode in modes:
         groups = {}
         for system in systems:
@@ -85,6 +94,8 @@ def main():
                     raise ValueError(f'duplicate input {path}')
                 seen.add(path.resolve())
                 capture = parse(path)
+                if guest_cpu is not None and capture['guest_apic_id'] != guest_cpu:
+                    raise ValueError(f'expected guest CPU {guest_cpu} in {path}')
                 expected = 'Linux' if system == 'linux' else 'Nanami Alter/Linux'
                 if capture['kernel'] != expected:
                     raise ValueError(f'expected {expected} in {path}')

@@ -72,7 +72,8 @@ def pin_vcpus(control, cpus):
 
             call('qmp_capabilities')
             vcpus = call('query-cpus-fast')
-            if sorted(r['cpu-index'] for r in vcpus) != list(range(len(cpus))):
+            if (sorted(r['cpu-index'] for r in vcpus) != list(range(len(cpus)))
+                    or len({r['thread-id'] for r in vcpus}) != len(cpus)):
                 raise RuntimeError('unexpected vCPU configuration')
             for record in vcpus:
                 tid = record['thread-id']
@@ -97,12 +98,15 @@ def boot(args):
         ramdisk.write_bytes(initramfs(args.executable, args.fixture))
         control = Path(work) / 'q'
         cpu = 'host' if args.accel == 'kvm' else 'max'
+        if len(set(args.cpus)) != len(args.cpus) or not 0 <= args.guest_cpu < len(args.cpus):
+            raise ValueError('choose distinct host CPUs and an online guest CPU')
         cmd = ['qemu-system-x86_64', '-machine', 'hpet=on,i8042=off', '-cpu', cpu,
-               '-accel', args.accel, '-smp', str(len(args.cpus)), '-m', '4G',
+               '-accel', args.accel, '-smp', f'{len(args.cpus)},sockets=1,cores={len(args.cpus)},threads=1', '-m', '4G',
                '-display', 'none', '-no-reboot', '-nic', 'none', '-S',
                '-qmp', f'unix:{control},server=on,wait=off',
                '-kernel', str(kernel), '-initrd', str(ramdisk),
-               '-append', 'quiet console=ttyS0,115200 rdinit=/init', '-serial', f'file:{serial}']
+               '-append', f'quiet console=ttyS0,115200 rdinit=/init BENCH_GUEST_CPU={args.guest_cpu}',
+               '-serial', f'file:{serial}']
         with (out / 'qemu.log').open('wb') as log:
             vm = subprocess.Popen(['taskset', '--cpu-list', args.helpers, *cmd],
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -110,9 +114,11 @@ def boot(args):
                 deadline = time.monotonic() + 120
                 while not control.exists() and vm.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
+                if not os.sched_getaffinity(vm.pid).isdisjoint(args.cpus):
+                    raise RuntimeError('reserve different host CPUs for emulator threads and vCPUs')
                 if pin_vcpus(control, args.cpus) != (args.accel == 'kvm'):
                     raise RuntimeError('wrong accelerator')
-                manifest = dict(accel=args.accel, cpu=cpu, vcpu_affinity=args.cpus,
+                manifest = dict(accel=args.accel, cpu=cpu, vcpu_affinity=args.cpus, guest_cpu=args.guest_cpu,
                                 helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
                                 executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
                                 initrd_sha256=sha(ramdisk))
@@ -121,6 +127,8 @@ def boot(args):
                     if serial.exists():
                         text = serial.read_text(errors='replace')
                         if 'SYSCALL-LATENCY-PASS\n' in text:
+                            if f'PLACEMENT apic={args.guest_cpu} checks=62\n' not in text:
+                                raise RuntimeError('guest placement was not verified')
                             return
                         if 'BENCH-ERROR' in text or 'Kernel panic' in text:
                             break
@@ -140,5 +148,6 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--accel', choices=('kvm', 'tcg'), required=True)
     parser.add_argument('--cpus', type=int, nargs='+', required=True)
+    parser.add_argument('--guest-cpu', type=int, default=0)
     parser.add_argument('--helpers', required=True, help='taskset CPU list for emulator threads')
     boot(parser.parse_args())

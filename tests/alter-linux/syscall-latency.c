@@ -2,10 +2,12 @@
  * Sample one raw entry at a time. Setups, checks and teardown are outside
  * the TSC brackets. Output is delayed until all samples have been collected. */
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +57,19 @@ struct row {
 static struct row rows[48];
 static size_t used;
 static long result;
+static int guest_cpu = -1;
+static unsigned checks;
+
+/* QEMU's one-thread-per-core topology gives each vCPU its index as APIC ID.
+ * Check placement outside the timed region, including runs without sched_getcpu. */
+static int placement_ok(void) {
+    if (guest_cpu < 0) return 1;
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    ++checks;
+    result = b >> 24;
+    return result == guest_cpu;
+}
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -73,6 +88,7 @@ static int order(const void *x, const void *y) {
     CHECK(used < sizeof rows / sizeof *rows); \
     struct row *row = &rows[used++]; \
     row->name = label; row->count = (n); \
+    CHECK(placement_ok()); \
     for (int i = -WARM; i < (n); ++i) { \
         prepare; \
         uint64_t before = stamp(); \
@@ -83,6 +99,7 @@ static int order(const void *x, const void *y) {
         if (i >= 0) row->values[i] = after - before; \
         cleanup; \
     } \
+    CHECK(placement_ok()); \
 } while (0)
 #define SIMPLE(label,n,op,ok) RUN(label,n,(void)0,op,ok,(void)0)
 
@@ -176,6 +193,7 @@ static int measure(const char *path) {
 
     uint64_t t1 = stamp(), ns1 = now_ns();
     CHECK(ns0 && ns1 > ns0 && t1 > t0);
+    if (guest_cpu >= 0) printf("PLACEMENT apic=%d checks=%u\n", guest_cpu, checks);
     printf("COUNTER ticks=%lu ns=%lu warmup=%d kernel=%s release=%s\n",
            t1 - t0, ns1 - ns0, WARM, uts.sysname, uts.release);
     for (size_t j = 0; j < used; j++) {
@@ -192,6 +210,20 @@ static int measure(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    const char *cpu = getenv("BENCH_GUEST_CPU");
+    if (cpu) {
+        char *end;
+        long id = strtol(cpu, &end, 10);
+        CHECK(*cpu && !*end && id >= 0 && id < 256);
+        guest_cpu = (int)id;
+        /* On Nanami, Alpha sets the affinity when it creates the PCB. */
+        if (getpid() == 1 && !strcmp(argv[0], "/init")) {
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(guest_cpu, &mask);
+            CHECK(sched_setaffinity(0, sizeof mask, &mask) == 0);
+        }
+    }
     int status = measure(argc > 1 ? argv[1] : "/usr/local/bin/latency.dat");
     fflush(stdout);
     if (getpid() == 1 && !strcmp(argv[0], "/init")) {

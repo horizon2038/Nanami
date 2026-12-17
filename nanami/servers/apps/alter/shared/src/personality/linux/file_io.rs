@@ -58,7 +58,7 @@ pub(super) fn sys_read(
         LinuxFileKind::SocketNetlink => return Err(EOPNOTSUPP),
         LinuxFileKind::SocketTcpListener => return Err(ENOTCONN),
         LinuxFileKind::VirtualDirectory => return Err(EISDIR),
-        LinuxFileKind::VirtualFile => return sys_virtual_read(runtime, pid, fd, user_buffer, len),
+        LinuxFileKind::VirtualFile => return sys_virtual_read(runtime, pid, fd, file, user_buffer, len),
         LinuxFileKind::EvdevKeyboard | LinuxFileKind::EvdevMouse => {
             return sys_evdev_read(runtime, pid, fd, user_buffer, len);
         }

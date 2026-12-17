@@ -6,19 +6,12 @@ use nanami_runtime::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE
 
 // Discover once per native supervisor runtime, not once per guest task. A pure
 // query rejection/lost/malformed reply safely retains the legacy operations.
-fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
-    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
-        return false;
-    }
-    match runtime.anonymous_fault_support.get() {
-        1 => false,
-        2 => true,
-        _ => {
-            let supported = nanami_runtime::request_process_anonymous_fault_supported() == Ok(true);
-            runtime.anonymous_fault_support.set(if supported { 2 } else { 1 });
-            supported
-        }
-    }
+fn supports(cache: &core::cell::Cell<Option<bool>>, query: impl FnOnce() -> bool) -> bool {
+    cache.get().unwrap_or_else(|| {
+        let supported = query();
+        cache.set(Some(supported));
+        supported
+    })
 }
 
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
@@ -112,7 +105,8 @@ pub(crate) fn materialize_private_write_fault(
     if permissions & !7 != 0 || permissions & 2 == 0
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return None; }
-    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
+    let group = runtime.vm_group(pid);
+    runtime.readonly_mapping.set(group, crate::state::ReadonlyMapping::EMPTY);
     // A missing anonymous write often has no shared backing to detach. Keep
     // the same acknowledged barrier across the empty DETACH and initialized
     // population instead of resuming peers only to stop them again. File and
@@ -120,12 +114,38 @@ pub(crate) fn materialize_private_write_fault(
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
-    let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
+    let ordinary_rw = anonymous && permissions == 3 && page != 0;
+    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
+    // Alpha can prove one page has no backing and publish initialized RW
+    // memory in the same event. This cannot replace an alias or roll back a
+    // peer's first store. Only use the extra probe when peers would stop.
+    if ordinary_rw && runtime.current_fault_pid == pid
+        && option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") != Some("0")
+        && runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
+        && supports(&runtime.fresh_anonymous_fault_support, ||
+            nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true))
+    {
+        super::guest_views::invalidate_range(runtime, pid, page, PAGE);
+        runtime.managed_process(pid)?.mappings.invalidate_views();
+        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
+            Ok(true) => {
+                if let Some(before) = views {
+                    before.completed_fault(runtime, pid, page, PAGE);
+                }
+                return Some(true);
+            }
+            // Only an explicit decline proves that nothing was published.
+            Ok(false) => {}
+            Err(_) => return Some(false),
+        }
+    }
+    let fused = ordinary_rw && option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") != Some("0")
+        && supports(&runtime.anonymous_fault_support, ||
+            nanami_runtime::request_process_anonymous_fault_supported() == Ok(true));
     // DETACH_POPULATE can repair adjacent aliases of the same zero frame.
     // Invalidate the entire possible cluster, even for a one-byte write.
     const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
-    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {

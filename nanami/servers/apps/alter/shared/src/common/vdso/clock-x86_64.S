@@ -16,26 +16,36 @@
     test r8, r8
     jz 24f
     mov r9, qword ptr [rip + 26f]
-    test dword ptr [r8 + 0x10], 1
+    // The capability bits and period are in one immutable register.
+    mov rax, qword ptr [r8]
+    test eax, 0x2000
     jz 24f
-    cmp dword ptr [r8 + 4], r9d
+    shr rax, 32
+    cmp eax, r9d
     jne 24f
-    test dword ptr [r8], 0x2000
-    jz 24f
     mov r10d, 8
 21:
-    mov eax, dword ptr [r8 + 0xf4]
-    mov edx, dword ptr [r8 + 0xf0]
-    cmp eax, dword ptr [r8 + 0xf4]
-    je 22f
+    // Even an aligned HPET read can split in either order. Accept the
+    // first sample only if both highs agree and the low did not wrap.
+    // A low read before its high is then either in that high's interval
+    // or reached again by the second low. A low read after its high is
+    // already bracketed by the two highs.
+    mov rax, qword ptr [r8 + 0xf0]
+    mov rcx, qword ptr [r8 + 0xf0]
+    cmp ecx, eax
+    jb 23f
+    xor rcx, rax
+    shr rcx, 32
+    jz 22f
+23:
     dec r10d
     jnz 21b
     jmp 24f
 22:
+    // Installation requires a continuously running wide counter. Check
+    // that it is still enabled before publishing the sample.
     test dword ptr [r8 + 0x10], 1
     jz 24f
-    shl rax, 32
-    or rax, rdx
     mul r9
     mov ecx, 1000000
     cmp rdx, rcx

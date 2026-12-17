@@ -2007,6 +2007,11 @@ and System V shared RAM aliases. Shared-memory cases include zero initialization
 fork coherence, readonly protection, IPC_STAT layout/canaries, deferred RMID,
 partial unmap/replacement/detach and 270 object allocate/remove cycles.
 
+The fstatfs check expects Tiny Core's 1024-byte ext2 blocks by default.
+For a Debian test image built with `--rootfs-block-size 4096`, compile this
+fixture with `-DEXPECTED_EXT2_BLOCK_SIZE=4096`. Both builds check that clone
+and clone3 reject unsupported namespace flags before creating a child.
+
 The Tiny Core `--with-tests` build includes the fixture and both console and
 desktop probes run it. Desktop verification subsequently uses the unmodified
 Xfbdev/GLib/FLWM/wbar/aterm packages, so a successful raw clone3 test alone cannot

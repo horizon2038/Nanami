@@ -1,4 +1,8 @@
 /* Integer-only regression of the Linux ABI used by the Tiny Core desktop. */
+#ifndef EXPECTED_EXT2_BLOCK_SIZE
+#define EXPECTED_EXT2_BLOCK_SIZE 1024
+#endif
+
 typedef unsigned long word;
 extern long linux_call(long, word, word, word, word, word, word);
 extern long clone3_child(void *, word, void (*)(void));
@@ -115,7 +119,7 @@ int test_main(void) {
     CHECK(call(221, pipe_fds[1], 0, (word)-1, 99) == -29);
     CHECK(call(3, pipe_fds[0], 0, 0, 0) == 0);
     CHECK(call(3, pipe_fds[1], 0, 0, 0) == 0);
-    CHECK(stats[0] == 0xef53 && stats[1] == 1024 && stats[2] > stats[3]);
+    CHECK(stats[0] == 0xef53 && stats[1] == EXPECTED_EXT2_BLOCK_SIZE && stats[2] > stats[3]);
     CHECK(stats[3] >= stats[4] && stats[5] > stats[6] && stats[8] == 255);
     CHECK(stats[15] == 0x12345678);
     CHECK(call(138, fd, 1, 0, 0) == -14);

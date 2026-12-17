@@ -632,6 +632,8 @@ pub struct Runtime {
     // Optional Alpha protocol support belongs to this supervisor's lifetime.
     pub anonymous_fault_support: core::cell::Cell<Option<bool>>,
     pub fresh_anonymous_fault_support: core::cell::Cell<Option<bool>>,
+    // A locality hint only. A new address still needs VMA and provider checks.
+    pub last_anon_write: core::cell::Cell<Option<(Word, Word)>>,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
@@ -747,6 +749,7 @@ impl Runtime {
             readonly_mapping: ReadonlyOrigins::new(),
             anonymous_fault_support: core::cell::Cell::new(None),
             fresh_anonymous_fault_support: core::cell::Cell::new(None),
+            last_anon_write: core::cell::Cell::new(None),
             trapped_faults: 0,
             trace_ever_enabled: false,
             syscall_filters: syscall_filters::Filters::new(),

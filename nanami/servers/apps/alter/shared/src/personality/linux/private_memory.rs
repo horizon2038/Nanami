@@ -83,14 +83,38 @@ pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
     }
 }
 
+const PAGE: Word = 4096;
+
+/// An adjacent fault predicts a run, never ownership. Confine optional
+/// first touches to the same private RW mapping and recheck its permissions.
+fn fault_run(runtime: &Runtime, pid: Word, group: Word, page: Word) -> (Word, Word) {
+    let single = (page, PAGE);
+    let Some((owner, prev)) = runtime.last_anon_write.replace(Some((group, page))) else {
+        return single;
+    };
+    if owner != group || prev.abs_diff(page) != PAGE { return single; }
+    let Some(m) = runtime.mapping_at(pid, page) else { return single; };
+    let Some(end) = m.base.checked_add(m.size) else { return single; };
+    if !m.anonymous || m.prot != 3 || prev < m.base || prev >= end { return single; }
+    let (base, bytes) = if prev < page {
+        (page, (end - page).min(4 * PAGE))
+    } else {
+        let extra = (page - m.base.max(PAGE)).min(3 * PAGE);
+        (page - extra, PAGE + extra)
+    };
+    if bytes <= PAGE || bytes % PAGE != 0 || runtime.mapping_prot(pid, base, bytes) != Some(3)
+        || !runtime.memory_access_allowed(pid, base, bytes, 2)
+    { return single; }
+    (base, bytes)
+}
+
 /// Repair an ordinary present or missing write fault on logically writable
 /// private memory. Alpha is authoritative about sharing; unrelated faults must
 /// keep their signal behavior. DETACH restores Alpha's tracked logical rights
-/// before clearing COW. All VM peers remain stopped and views invalidated.
+/// before clearing COW. Only proven fresh pages can bypass VM suspension.
 pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
 ) -> Option<bool> {
-    const PAGE: Word = 4096;
     if !cfg!(target_arch = "x86_64") || architecture_code & !7 != 0
         || architecture_code & 2 == 0
         // Readonly image/file aliases cannot cover a logically writable VMA.
@@ -116,27 +140,39 @@ pub(crate) fn materialize_private_write_fault(
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
     let ordinary_rw = anonymous && permissions == 3 && page != 0;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    // Alpha can prove one page has no backing and publish initialized RW
-    // memory in the same event. This cannot replace an alias or roll back a
-    // peer's first store. Only use the extra probe when peers would stop.
+    // Publish the faulting page first. Each optional neighbor uses the
+    // same atomic absence check and publication, never DETACH or PROTECT.
     if ordinary_rw && runtime.current_fault_pid == pid
         && option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") != Some("0")
-        && runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
-        && supports(&runtime.fresh_anonymous_fault_support, ||
-            nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true))
     {
-        super::guest_views::invalidate_range(runtime, pid, page, PAGE);
-        runtime.managed_process(pid)?.mappings.invalidate_views();
-        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
-            Ok(true) => {
-                if let Some(before) = views {
-                    before.completed_fault(runtime, pid, page, PAGE);
+        let (base, bytes) = fault_run(runtime, pid, group, page);
+        let active = || runtime.vm_member_indices(pid).any(|i| active_vm_user(runtime, i, group));
+        if (bytes > PAGE || active()) && supports(&runtime.fresh_anonymous_fault_support, ||
+            nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true))
+        {
+            super::guest_views::invalidate_range(runtime, pid, base, bytes);
+            runtime.managed_process(pid)?.mappings.invalidate_views();
+            match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
+                Ok(true) => {
+                    for offset in (PAGE..bytes).step_by(PAGE) {
+                        let next = if base == page { page + offset } else { page - offset };
+                        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, next) {
+                            Ok(true) => runtime.last_anon_write.set(Some((group, next))),
+                            Ok(false) => break,
+                            // The demanded page is complete. On an uncertain
+                            // optional publication, don't replay or rebase.
+                            Err(_) => return Some(true),
+                        }
+                    }
+                    if let Some(before) = views {
+                        before.completed_fault(runtime, pid, base, bytes);
+                    }
+                    return Some(true);
                 }
-                return Some(true);
+                // Only an explicit decline proves that nothing was published.
+                Ok(false) => {}
+                Err(_) => return Some(false),
             }
-            // Only an explicit decline proves that nothing was published.
-            Ok(false) => {}
-            Err(_) => return Some(false),
         }
     }
     let fused = ordinary_rw && option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") != Some("0")

@@ -125,6 +125,7 @@ struct Runtime {
     readonly_mapping: state::ReadonlyOrigins,
     anonymous_fault_support: Cell<Option<bool>>,
     fresh_anonymous_fault_support: Cell<Option<bool>>,
+    last_anon_write: Cell<Option<(Word, Word)>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -148,7 +149,7 @@ impl Runtime {
 enum Call {
     Query,
     Fused,
-    Fresh,
+    Fresh(Word),
     Suspend(Word),
     Detach,
     Protect,
@@ -161,6 +162,7 @@ enum Call {
 struct Backend {
     fresh: Option<Result<bool, ()>>,
     fresh_queries: usize,
+    fresh_stop: Option<(Word, Result<bool, ()>)>,
     fused_supported: bool,
     support_queries: usize,
     fail_fused: bool,
@@ -173,15 +175,18 @@ struct Backend {
     detach_modes: Vec<Word>,
 }
 thread_local! {
-    static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fresh: None, fresh_queries: 0, fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
+    static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fresh: None, fresh_queries: 0, fresh_stop: None, fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
 }
 pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|b| { b.fresh_queries += 1; Ok(b.fresh.is_some()) })
 }
 pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Result<bool, ()> {
-    assert_eq!((pid, page), (1, 0x12000));
+    assert_eq!(pid, 1);
     BACKEND.with_borrow_mut(|b| {
-        b.calls.push(Call::Fresh);
+        b.calls.push(Call::Fresh(page));
+        if let Some((stop, result)) = b.fresh_stop {
+            if page == stop { return result; }
+        }
         b.fresh.unwrap()
     })
 }
@@ -291,7 +296,7 @@ fn setup() -> Runtime {
     REBASED.with_borrow_mut(Vec::clear);
     BACKEND.with(|backend| {
         *backend.borrow_mut() = Backend {
-            fresh: None, fresh_queries: 0,
+            fresh: None, fresh_queries: 0, fresh_stop: None,
             fused_supported: false,
             support_queries: 0,
             fail_fused: false,
@@ -311,6 +316,7 @@ fn setup() -> Runtime {
         readonly_mapping: state::ReadonlyOrigins::new(),
         anonymous_fault_support: Cell::new(None),
         fresh_anonymous_fault_support: Cell::new(None),
+        last_anon_write: Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -1362,13 +1368,71 @@ fn fresh_anonymous_publication_avoids_stops_and_uncertain_failure_never_replays(
         assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6),
             Some(result.is_ok()));
         BACKEND.with_borrow(|b| {
-            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh]);
+            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh(0x12000)]);
             assert_eq!((b.fresh_queries, b.support_queries), (1, 0));
         });
         RANGE_INVALIDATIONS.with_borrow(|v| assert_eq!(v.as_slice(), &[(0x12000, 4096, vec![])]));
         REBASED.with_borrow(|v| if result.is_ok() {
             assert_eq!(v.as_slice(), &[(0x12000, 4096)]);
         } else { assert!(v.is_empty()); });
+    }
+}
+
+#[test]
+fn consecutive_anonymous_writes_prepare_only_neighbors_in_the_current_mapping() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (previous, page, expected) in [
+        (0x12000, 0x13000, vec![0x13000, 0x14000, 0x15000, 0x16000]),
+        (0x16000, 0x15000, vec![0x15000, 0x14000, 0x13000, 0x12000]),
+        (0x16000, 0x17000, vec![0x17000, 0x18000]),
+        (0x13000, 0x12000, vec![0x12000]),
+        (0x11000, 0x12000, vec![0x12000]),
+        (0x12000, 0x15000, vec![0x15000]),
+    ] {
+        let mut r = anonymous_fault_fixture();
+        r.managed[0].mappings.1[0].size = 7 * 4096;
+        r.managed[0].mappings.1.push(Mapping {
+            base: 0x19000, size: 4096, prot: 3, anonymous: false,
+        });
+        r.last_anon_write.set(Some((1, previous)));
+        BACKEND.with_borrow_mut(|b| b.fresh = Some(Ok(true)));
+        assert_eq!(production::materialize_private_write_fault(&r, 1, page + 55, 6), Some(true));
+        let range = (*expected.iter().min().unwrap(), expected.len() * 4096);
+        REBASED.with_borrow(|v| assert_eq!(v.as_slice(), &[range]));
+        BACKEND.with_borrow(|b| {
+            let mut calls = vec![Call::Invalidate];
+            calls.extend(expected.iter().copied().map(Call::Fresh));
+            assert_eq!(b.calls, calls);
+        });
+        assert_eq!(r.last_anon_write.get(), Some((1, *expected.last().unwrap())));
+    }
+}
+
+#[test]
+fn optional_neighbor_decline_or_error_never_replays_or_undoes_the_first_store() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for outcome in [Ok(false), Err(())] {
+        let mut r = anonymous_fault_fixture();
+        r.managed[0].mappings.1[0].size = 8 * 4096;
+        BACKEND.with_borrow_mut(|b| {
+            b.fresh = Some(Ok(true));
+            b.fresh_stop = Some((0x14000, outcome));
+        });
+        for page in [0x12000, 0x13000] {
+            assert_eq!(production::materialize_private_write_fault(&r, 1, page, 6), Some(true));
+        }
+        BACKEND.with_borrow(|b| {
+            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh(0x12000),
+                Call::Invalidate, Call::Fresh(0x13000), Call::Fresh(0x14000)]);
+        });
+        RANGE_INVALIDATIONS.with_borrow(|v| {
+            assert_eq!((v[1].0, v[1].1), (0x13000, 4 * 4096));
+        });
+        REBASED.with_borrow(|v| assert_eq!(v.len(), if outcome.is_err() { 1 } else { 2 }));
     }
 }
 
@@ -1396,7 +1460,7 @@ fn only_explicit_fresh_decline_retries_under_the_ordinary_vm_barrier() {
     }
     BACKEND.with_borrow(|b| {
         assert_eq!((b.fresh_queries, b.support_queries), (1, 1));
-        let one = [Call::Invalidate, Call::Fresh, Call::Suspend(102), Call::Suspend(103),
+        let one = [Call::Invalidate, Call::Fresh(0x12000), Call::Suspend(102), Call::Suspend(103),
             Call::Invalidate, Call::Fused, Call::Resume(103), Call::Resume(102)];
         assert_eq!(b.calls, one.iter().chain(one.iter()).cloned().collect::<Vec<_>>());
     });

@@ -49,14 +49,47 @@ impl Link {
     fn get(self) -> Option<usize> { self.0.map(|index| index.get() - 1) }
 }
 
+/// Back link in an owner's active or deferred chain. The low bit selects
+/// the chain, including for its head (no predecessor). A live index always
+/// fits in the remaining bits: each indexed Node takes more than two bytes
+/// of address space, even when the nodes are split across chunks.
+#[derive(Clone, Copy)]
+struct OwnerLink(usize);
+
+impl OwnerLink {
+    const DEFERRED: usize = 1;
+
+    fn new(state: AllocationState, previous: Option<usize>) -> Self {
+        let link = previous.map_or(0, |index| {
+            assert!(index < usize::MAX >> 1, "owner link overflow");
+            (index + 1) << 1
+        });
+        Self(link | match state {
+            AllocationState::Active => 0,
+            AllocationState::Deferred => Self::DEFERRED,
+        })
+    }
+
+    fn state(self) -> AllocationState {
+        if self.0 & Self::DEFERRED == 0 { AllocationState::Active } else { AllocationState::Deferred }
+    }
+
+    fn previous(self) -> Option<usize> { (self.0 >> 1).checked_sub(1) }
+
+    fn set_previous(&mut self, previous: Option<usize>) {
+        *self = Self::new(self.state(), previous);
+    }
+
+    fn defer(&mut self) { self.0 |= Self::DEFERRED; }
+}
+
 #[derive(Clone)]
 struct Node {
     allocation: ProcessPhysicalAllocation,
     next: Link,
-    previous: Link,
+    chain: OwnerLink,
     lookup_next: core::cell::Cell<Link>,
     owner: usize,
-    state: AllocationState,
     // Inclusive bounds of one-page VAs in this active suffix at insertion.
     // Active chains only gain nodes at the head. Unlink/retirement can leave
     // these bounds conservatively wide; backing replacement preserves VA.
@@ -564,14 +597,14 @@ impl PhysicalAllocations {
             return;
         };
         let mut tail = head;
-        self.nodes[tail].state = AllocationState::Deferred;
+        self.nodes[tail].chain.defer();
         while let Some(next) = self.nodes[tail].next.get() {
             tail = next;
-            self.nodes[tail].state = AllocationState::Deferred;
+            self.nodes[tail].chain.defer();
         }
         self.nodes[tail].next = Link::new(self.deferred.get(pid));
         if let Some(next) = self.nodes[tail].next.get() {
-            self.nodes[next].previous = Link::new(Some(tail));
+            self.nodes[next].chain.set_previous(Some(tail));
         }
         self.deferred.insert(pid, head);
     }
@@ -705,8 +738,8 @@ impl PhysicalAllocations {
         nodes: &mut Nodes, free: &mut Option<usize>, state: AllocationState, pid: usize,
         allocation: ProcessPhysicalAllocation, previous: Option<usize>,
     ) -> usize {
-        let mut node = Node { allocation, next: Link::new(previous), previous: Link::new(None), pages: PageBounds::EMPTY,
-            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state };
+        let mut node = Node { allocation, next: Link::new(previous), chain: OwnerLink::new(state, None), pages: PageBounds::EMPTY,
+            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid };
         if matches!(state, AllocationState::Active) {
             if let Some(next) = previous { node.pages = nodes[next].pages; }
             if allocation.page_count == 1 { node.pages.include(allocation.base_va); }
@@ -720,7 +753,7 @@ impl PhysicalAllocations {
             nodes.len() - 1
         };
         if let Some(previous) = previous {
-            nodes[previous].previous = Link::new(Some(index));
+            nodes[previous].chain = OwnerLink::new(state, Some(index));
         }
         index
     }
@@ -1034,7 +1067,7 @@ impl PhysicalAllocations {
             #[cfg(test)]
             self.point_visits.set(self.point_visits.get() + 1);
             next = node.lookup_next.get().get();
-            if node.owner == pid && node.state == state
+            if node.owner == pid && node.chain.state() == state
                 && node.allocation.base_va == base_va && node.allocation.page_count == page_count
             {
                 if found.is_some() {
@@ -1103,11 +1136,10 @@ impl PhysicalAllocations {
 
     fn prepend_deferred(&mut self, pid: usize, index: usize) {
         self.nodes[index].next = Link::new(self.deferred.get(pid));
-        self.nodes[index].previous = Link::new(None);
+        self.nodes[index].chain = OwnerLink::new(AllocationState::Deferred, None);
         if let Some(next) = self.nodes[index].next.get() {
-            self.nodes[next].previous = Link::new(Some(index));
+            self.nodes[next].chain.set_previous(Some(index));
         }
-        self.nodes[index].state = AllocationState::Deferred;
         self.deferred.insert(pid, index);
     }
 
@@ -1116,15 +1148,15 @@ impl PhysicalAllocations {
     // position for constant-time unlink. Ambiguous keys retain chain order.
     fn linked(&self, index: usize) -> bool {
         let node = &self.nodes[index];
-        let previous = if let Some(previous) = node.previous.get() {
+        let previous = if let Some(previous) = node.chain.previous() {
             let previous = &self.nodes[previous];
-            previous.owner == node.owner && previous.state == node.state
+            previous.owner == node.owner && previous.chain.state() == node.chain.state()
                 && previous.next.get() == Some(index)
-        } else { self.heads(node.state).get(node.owner) == Some(index) };
+        } else { self.heads(node.chain.state()).get(node.owner) == Some(index) };
         previous && node.next.get().is_none_or(|next| {
             let next = &self.nodes[next];
-            next.owner == node.owner && next.state == node.state
-                && next.previous.get() == Some(index)
+            next.owner == node.owner && next.chain.state() == node.chain.state()
+                && next.chain.previous() == Some(index)
         })
     }
 
@@ -1205,14 +1237,13 @@ impl PhysicalAllocations {
                     head = node.next.get();
                 }
                 if let Some(next) = node.next.get() {
-                    self.nodes[next].previous = Link::new(previous);
+                    self.nodes[next].chain.set_previous(previous);
                 }
                 self.nodes[index].next = Link::new(deferred);
-                self.nodes[index].previous = Link::new(None);
+                self.nodes[index].chain = OwnerLink::new(AllocationState::Deferred, None);
                 if let Some(deferred) = deferred {
-                    self.nodes[deferred].previous = Link::new(Some(index));
+                    self.nodes[deferred].chain.set_previous(Some(index));
                 }
-                self.nodes[index].state = AllocationState::Deferred;
                 deferred = Some(index);
                 remaining -= 1;
                 if remaining == 0 { break; }
@@ -1301,7 +1332,7 @@ impl PhysicalAllocations {
                     self.active.remove_at(head_slot);
                 }
                 if let Some(next) = node.next.get() {
-                    self.nodes[next].previous = Link::new(previous);
+                    self.nodes[next].chain.set_previous(previous);
                 }
                 self.recycle_reference(index, reference);
                 remaining -= 1;
@@ -1371,7 +1402,7 @@ impl PhysicalAllocations {
 
     fn unlink(&mut self, index: usize) {
         let node = &self.nodes[index];
-        let (previous, next, owner, state) = (node.previous.get(), node.next, node.owner, node.state);
+        let (previous, next, owner, state) = (node.chain.previous(), node.next, node.owner, node.chain.state());
         if let Some(previous) = previous {
             self.nodes[previous].next = next;
         } else if let Some(head) = next.get() {
@@ -1380,9 +1411,9 @@ impl PhysicalAllocations {
             self.heads_mut(state).remove(owner);
         }
         if let Some(next) = next.get() {
-            self.nodes[next].previous = Link::new(previous);
+            self.nodes[next].chain.set_previous(previous);
         }
-        self.nodes[index].previous = Link::new(None);
+        self.nodes[index].chain.set_previous(None);
         self.nodes[index].next = Link::new(None);
     }
 
@@ -1413,7 +1444,7 @@ impl PhysicalAllocations {
     ) -> Result<(), E> {
         let mut next = self.heads_mut(state).remove(pid);
         while let Some(index) = next {
-            self.nodes[index].previous = Link::new(None);
+            self.nodes[index].chain.set_previous(None);
             let node = self.nodes[index].clone();
             let reference = self.references.entry(Self::key(node.allocation));
             if let Err(error) = release(node.allocation, reference.count == 1) {
@@ -1440,7 +1471,7 @@ impl PhysicalAllocations {
         let last = reference.count == 1;
         self.references.retire(reference);
         self.lookup.get_mut().remove(&self.nodes, index);
-        self.nodes[index].previous = Link::new(None);
+        self.nodes[index].chain.set_previous(None);
         self.nodes[index].next = Link::new(self.free);
         self.free = Some(index);
         (allocation, last)
@@ -1749,7 +1780,7 @@ mod tests {
                     if let Some(previous)=previous { a.nodes[previous].next=Link::new(node.next.get()); }
                     else if let Some(head)=node.next.get() { a.active.insert(pid,head); }
                     else { a.active.remove(pid); }
-                    if let Some(next)=node.next.get() { a.nodes[next].previous=Link::new(previous); }
+                    if let Some(next)=node.next.get() { a.nodes[next].chain.set_previous(previous); }
                     a.recycle_reference(index,reference); remaining-=1;
                     if remaining==0 { break; }
                 } else { previous=Some(index); }
@@ -1777,7 +1808,7 @@ mod tests {
             assert_eq!(a.nodes.len(),b.nodes.len());
             for (a,b) in a.nodes.iter().zip(b.nodes.iter()) {
                 assert!(a.allocation==b.allocation); assert_eq!(a.next.get(),b.next.get());
-                assert_eq!(a.previous.get(),b.previous.get());
+                assert_eq!(a.chain.previous(),b.chain.previous());
                 assert_eq!([a.pages.low,a.pages.high,a.pages.upper_low,a.pages.upper_high],
                     [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);
             }
@@ -1817,8 +1848,8 @@ mod tests {
         use core::sync::atomic::Ordering::Relaxed;
         fn old_insert(a: &mut PhysicalAllocations, state: AllocationState, pid: usize, allocation: ProcessPhysicalAllocation) {
             a.references.increment(PhysicalAllocations::key(allocation));
-            let mut node=Node { allocation,next:Link::new(a.heads(state).get(pid)),previous:Link::new(None),pages:PageBounds::EMPTY,
-                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state };
+            let mut node=Node { allocation,next:Link::new(a.heads(state).get(pid)),chain:OwnerLink::new(state, None),pages:PageBounds::EMPTY,
+                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid };
             if matches!(state,AllocationState::Active) {
                 if let Some(next)=node.next.get() { node.pages=a.nodes[next].pages; }
                 if allocation.page_count==1 { node.pages.include(allocation.base_va); }
@@ -1826,7 +1857,7 @@ mod tests {
             let index=if let Some(free)=a.free {
                 a.free=a.nodes[free].next.get(); a.nodes[free]=node; free
             } else { a.nodes.push(node); a.nodes.len()-1 };
-            if let Some(next)=a.nodes[index].next.get() { a.nodes[next].previous=Link::new(Some(index)); }
+            if let Some(next)=a.nodes[index].next.get() { a.nodes[next].chain.set_previous(Some(index)); }
             a.lookup.get_mut().insert(&a.nodes,index);
             a.heads_mut(state).insert(pid,index);
         }
@@ -1836,7 +1867,7 @@ mod tests {
             assert_eq!(a.nodes.len(),b.nodes.len());
             for (a,b) in a.nodes.iter().zip(b.nodes.iter()) {
                 assert!(a.allocation==b.allocation); assert_eq!(a.next.get(),b.next.get());
-                assert_eq!(a.previous.get(),b.previous.get());
+                assert_eq!(a.chain.previous(),b.chain.previous());
                 assert_eq!([a.pages.low,a.pages.high,a.pages.upper_low,a.pages.upper_high],
                     [b.pages.low,b.pages.high,b.pages.upper_low,b.pages.upper_high]);
             }
@@ -1913,11 +1944,30 @@ mod tests {
     }
 
     #[test]
-    fn compact_nodes_recover_cap_flag_overhead_and_preserve_it_through_reuse() {
+    fn owner_chain_splices_and_deferral_preserve_independent_fields() {
+        use super::*;
+        let mut link = OwnerLink::new(AllocationState::Active, None);
+        for state in [AllocationState::Active, AllocationState::Deferred] {
+            for index in [None, Some(0), Some(255), Some(256), Some((usize::MAX >> 1) - 1)] {
+                link.set_previous(index);
+                assert_eq!(link.previous(), index);
+                assert!(link.state() == state);
+            }
+            let previous = link.previous();
+            link.defer();
+            assert_eq!(link.previous(), previous);
+            assert!(link.state() == AllocationState::Deferred);
+        }
+        assert!(std::panic::catch_unwind(||
+            OwnerLink::new(AllocationState::Active, Some(usize::MAX >> 1))).is_err());
+    }
+
+    #[test]
+    fn compact_nodes_preserve_frame_cap_ownership_through_reuse() {
         use super::*;
         struct OldNode {
             _allocation: ProcessPhysicalAllocation,
-            _next: Option<usize>,
+            _next: Link,
             _previous: Link,
             _pages: PageBounds,
             _lookup_next: core::cell::Cell<Link>,
@@ -1926,7 +1976,7 @@ mod tests {
         }
         assert_eq!(core::mem::size_of::<OldNode>() - core::mem::size_of::<Node>(), core::mem::size_of::<usize>());
         assert_eq!(core::mem::size_of::<PageBounds>(), 16);
-        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Node>(), 96); }
+        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Node>(), 88); }
         let mut allocations = PhysicalAllocations::default();
         for page in 0..513 {
             let mut allocation = sample((page + 1) * 4096, 100 + page % 17, 1);
@@ -2009,8 +2059,8 @@ mod tests {
                     assert!(!live[index]);
                     live[index] = true;
                     assert_eq!(a.nodes[index].owner, pid);
-                    assert!(a.nodes[index].state == state);
-                    assert_eq!(a.nodes[index].previous.get(), previous);
+                    assert!(a.nodes[index].chain.state() == state);
+                    assert_eq!(a.nodes[index].chain.previous(), previous);
                     assert!(a.linked(index));
                     assert_eq!(indexed[index], lookup.owners.get(pid).is_some());
                     previous = Some(index);
@@ -2024,7 +2074,7 @@ mod tests {
         let mut next = a.free;
         while let Some(index) = next {
             assert!(!live[index], "duplicate or cyclic free node");
-            assert!(a.nodes[index].previous.get().is_none());
+            assert!(a.nodes[index].chain.previous().is_none());
             live[index] = true;
             next = a.nodes[index].next.get();
         }
@@ -2328,7 +2378,7 @@ mod tests {
         assert!(small.find(Active, 1, 0, 1).is_some());
         assert!(small.find(Active, 1, 0, 2).is_none());
         assert!(small.lookup.borrow().owners.len == 0);
-        assert_eq!(core::mem::size_of::<Node>(), 96);
+        assert_eq!(core::mem::size_of::<Node>(), 88);
         let pages = 16384;
         let mut a = PhysicalAllocations::default();
         for page in 0..pages {

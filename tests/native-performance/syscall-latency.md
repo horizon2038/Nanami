@@ -96,9 +96,9 @@ python3 tests/native-performance/syscall_kvm_stats.py guest-output kvm-stats.jso
 
 The benchmark spins on the TSC for 480 million ticks on each side of a
 batch. The observer reads cumulative KVM counters with `query-stats` and
-matches QOM paths to vCPU indices. It uses snapshots near 25% and 75% of
-each guard interval. The two inner samples bracket the batch. The two
-outer pairs measure the surrounding background rate. A marker span that
+matches QOM paths to vCPU indices. Snapshots near the midpoint of each
+guard bracket the batch. Two further snapshots one sixth of a guard from
+each marker allow measuring the adjacent background rate. A marker span that
 disagrees with the calibrated duration by at least a quarter of one guard,
 or a missing snapshot, excludes the affected batch. Keep the rejection
 list. Check the empty bracket and the CPUID loop before interpreting data.

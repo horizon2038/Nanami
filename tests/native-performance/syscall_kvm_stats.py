@@ -108,14 +108,16 @@ def summarize(batches, capture, *, rejected=None):
 
         def snapshot(center):
             candidates = [s for s in batch['samples']
-                          if s[0] >= center - guard / 8 and s[1] <= center + guard / 8]
+                          if s[0] >= center - guard / 10 and s[1] <= center + guard / 10]
             if not candidates:
                 raise ValueError(f'no guarded sample for {key}')
             return min(candidates, key=lambda s: abs((s[1] + s[0]) / 2 - center))
 
+        # A delayed marker can consume up to a quarter of a guard. Keep
+        # both inner snapshots near the midpoint, away from the workload.
         try:
-            left, a = snapshot(start + guard / 4), snapshot(start + 3 * guard / 4)
-            b, right = snapshot(end - 3 * guard / 4), snapshot(end - guard / 4)
+            left, a = snapshot(start + guard / 6), snapshot(start + guard / 2)
+            b, right = snapshot(end - guard / 2), snapshot(end - guard / 6)
         except ValueError:
             if rejected is None:
                 raise
@@ -131,6 +133,9 @@ def summarize(batches, capture, *, rejected=None):
             delta[str(cpu)] = {name: v for name, v in changes.items() if v or name == 'exits'}
         target = str(capture['guest_apic_id'])
         exits = delta[target]['exits']
+
+        if key == 'cpuid_control' and exits < count:
+            raise ValueError('CPUID control missed exits, check marker alignment')
 
         def interval(x, y):
             return (y[0] + y[1] - x[0] - x[1]) // 2

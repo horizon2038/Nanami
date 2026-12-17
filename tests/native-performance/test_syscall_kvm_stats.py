@@ -13,7 +13,7 @@ class CounterWindows(unittest.TestCase):
             # different counter rates and a nonzero initial value.
             return dict(count=n, guard_ticks=1200, batch_ticks=600, start_ns=0, end_ns=1000,
                         samples=[[t-1, t+1, {'0': {'exits': x}, '1': {'exits': 2*x}}]
-                                 for t, x in [(100, 3), (300, 5), (700, 4101), (900, 4104)]])
+                                 for t, x in [(70, 3), (200, 5), (800, 4101), (930, 4104)]])
 
         self.batches = dict(getpid=batch(2096), cpuid_control=batch(2048))
 
@@ -21,9 +21,9 @@ class CounterWindows(unittest.TestCase):
         results = summarize(self.batches, self.capture)
         self.assertEqual(results['cpuid_control']['exits_per_iteration'], 2)
         sample = results['getpid']
-        self.assertEqual(sample['quiet_ns'], 400)
+        self.assertEqual(sample['quiet_ns'], 260)
         self.assertEqual(sample['quiet_exits'], 5)
-        self.assertEqual(sample['snapshot_interval_ns'], 400)
+        self.assertEqual(sample['snapshot_interval_ns'], 600)
         self.assertEqual(sample['counters_by_vcpu']['1']['exits'], 8192)
         self.assertEqual(sample['iterations'], 2096)
 
@@ -44,6 +44,16 @@ class CounterWindows(unittest.TestCase):
     def test_counter_reset(self):
         self.batches['getpid']['samples'][2][2]['0']['exits'] = 1
         with self.assertRaisesRegex(ValueError, 'decreased'):
+            summarize(self.batches, self.capture)
+
+    def test_delayed_marker_does_not_sample_inside_the_control(self):
+        samples = self.batches['cpuid_control']['samples']
+        samples.insert(2, [298, 302, {'0': {'exits': 3950}, '1': {'exits': 40}}])
+        self.assertEqual(summarize(self.batches, self.capture)['cpuid_control']['exits_per_iteration'], 2)
+
+    def test_positive_control_with_too_few_exits(self):
+        self.batches['cpuid_control']['samples'][2][2]['0']['exits'] = 500
+        with self.assertRaisesRegex(ValueError, 'CPUID control'):
             summarize(self.batches, self.capture)
 
     def test_missing_control(self):

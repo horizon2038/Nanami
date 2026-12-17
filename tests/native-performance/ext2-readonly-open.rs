@@ -59,12 +59,12 @@ fn failed_acquisition_does_not_publish_and_full_table_declines_cleanly() {
     assert_eq!(&output[..8], &VFS_PATH_OPEN_NONE.to_ne_bytes());
 }
 
-#[path = "../../nanami/servers/core-services/ext2-server/src/rooted_create.rs"]
-mod rooted_create;
+#[path = "../../nanami/servers/core-services/ext2-server/src/rooted_access.rs"]
+mod rooted_access;
 
 #[test]
 fn create_requires_search_and_write_and_inherits_the_parents_setgid() {
-    use rooted_create::permissions;
+    use rooted_access::permissions;
     let user = PathCredentials { uid: 70_001, gid: 70_002 };
     let parent = PathCredentials { uid: 70_003, gid: 70_004 };
     let inherited = PathCredentials { gid: parent.gid, ..user };
@@ -100,4 +100,24 @@ fn read_write_flags_cannot_modify_a_different_operation() {
         assert_eq!(PathCreate::from_request(op, VFS_PATH_TRUNCATE, bits), None);
     }
     assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, VFS_PATH_FOLLOW_FINAL, bits), None);
+}
+
+#[test]
+fn removal_checks_parent_write_search_sticky_ownership_and_leaf_kind() {
+    use rooted_access::check_removal;
+    let parent = PathCredentials { uid: 70001, gid: 80001 };
+    let member = PathCredentials { uid: 70002, gid: 80001 };
+    let other = PathCredentials { uid: 70003, gid: 80002 };
+    for bits in [0o750, 0o720, 0o747, 0o700] {
+        assert_eq!(check_removal(member, bits, parent, member.uid, Kind::File, false), Err(Error::Access));
+    }
+    assert_eq!(check_removal(member, 0o770, parent, other.uid, Kind::Symlink, false), Ok(()));
+    assert_eq!(check_removal(other, 0o1777, parent, member.uid, Kind::File, false), Err(Error::Permission));
+    for allowed in [member, parent, PathCredentials { uid: 0, gid: 0 }] {
+        assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, Kind::Directory, true), Ok(()));
+        assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, Kind::Directory, false), Err(Error::IsDirectory));
+        for kind in [Kind::File, Kind::Symlink, Kind::Socket] {
+            assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, kind, true), Err(Error::NotDirectory));
+        }
+    }
 }

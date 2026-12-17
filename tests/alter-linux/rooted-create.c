@@ -35,6 +35,15 @@ int main(void) {
     char data[4];
     CHECK(pread(fd, data, sizeof(data), 0) == 4 && !memcmp(data, "test", 4));
     CHECK(close(fd) == 0);
+    CHECK(unlinkat(parent, "profile", 0) == -1 && errno == EISDIR);
+    CHECK(unlinkat(parent, "profile/.", AT_REMOVEDIR) == -1 && errno == EINVAL);
+    CHECK(unlinkat(parent, "profile", AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+    CHECK(unlinkat(profile, "lock", AT_REMOVEDIR) == -1 && errno == ENOTDIR);
+    CHECK(unlinkat(profile, "lock/", 0) == -1 && errno == ENOTDIR);
+    CHECK(symlinkat("profile", parent, "alias") == 0);
+    CHECK(unlinkat(parent, "alias/", AT_REMOVEDIR) == -1 && errno == ENOTDIR);
+    CHECK(unlinkat(parent, "alias", 0) == 0);
+    CHECK(fstatat(parent, "profile", &st, 0) == 0 && S_ISDIR(st.st_mode));
     CHECK(symlinkat("lock", profile, "link") == 0);
     CHECK(openat(profile, "link", flags, 0600) == -1 && errno == EEXIST);
     CHECK(openat(profile, "link", O_NOFOLLOW | O_RDWR | O_TRUNC) == -1 && errno == ELOOP);

@@ -33,6 +33,8 @@ pub(super) fn path_error(error: PathError) -> i32 {
             VFS_PATH_ERROR_READ_ONLY => EROFS,
             VFS_PATH_ERROR_UNSUPPORTED => EOPNOTSUPP,
             VFS_PATH_ERROR_ACCESS => EACCES,
+            VFS_PATH_ERROR_NOT_EMPTY => ENOTEMPTY,
+            VFS_PATH_ERROR_PERMISSION => EPERM,
             VFS_PATH_ERROR_FD_LIMIT => EMFILE,
             _ => EINVAL,
         },
@@ -80,6 +82,39 @@ pub(super) fn open_current(
         return Err(EIO);
     }
     Ok(result)
+}
+
+/// Preserve the final component before canonicalization. In particular,
+/// "link/" must never turn an unlink or rmdir into removal of its target.
+pub(super) fn remove_at(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, directory: bool,
+) -> Result<Word, i32> {
+    if input_bytes == 0 { return Err(ENOENT); }
+    if input_bytes >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let end = input.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
+    let special = match input[..end].rsplit(|&b| b == b'/').next() {
+        Some(b".") => Some(if directory { EINVAL } else { EISDIR }),
+        Some(b"..") => Some(if directory { ENOTEMPTY } else { EISDIR }),
+        _ => None,
+    };
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
+    if let Some(error) = special { return Err(error); }
+    let len = resolved.bytes;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    if !directory && end != input_bytes {
+        return Err(match resolved.file_type {
+            VFS_FILE_TYPE_DIRECTORY => EISDIR,
+            VFS_FILE_TYPE_UNKNOWN => ENOENT,
+            _ => ENOTDIR,
+        });
+    }
+    let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, path, &[], 0, 0)? {
+        (0, 0) => Ok(0),
+        _ => Err(EIO),
+    }
 }
 
 pub(super) fn readlink_current_path(

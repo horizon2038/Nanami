@@ -48,7 +48,7 @@ mod namespace;
 mod path_input;
 mod link_target;
 mod readonly_open;
-mod rooted_create;
+mod rooted_access;
 mod path_walk;
 mod truncate;
 mod mapped_pages;
@@ -935,7 +935,7 @@ fn handle_remove(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
     ) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    match remove_node(runtime, parent_inode, name_ptr, name_len) {
+    match remove_node(runtime, parent_inode, name_ptr, name_len, None) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(status) => (status, 0, 0),
     }
@@ -1292,8 +1292,10 @@ fn remove_node(
     parent_inode: u32,
     name: *const u8,
     name_len: usize,
+    expected: Option<u32>,
 ) -> Result<(), Word> {
     let (inode_no, block, offset) = find_directory_entry(runtime, parent_inode, name, name_len)
+        .filter(|&(number, _, _)| expected.is_none_or(|checked| checked == number))
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
     let inode = read_inode(runtime, inode_no)
         .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;

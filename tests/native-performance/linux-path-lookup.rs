@@ -37,6 +37,9 @@ const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
+const EBUSY: i32 = 16;
+const EPERM: i32 = 1;
+const ENOTEMPTY: i32 = 39;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
@@ -1733,5 +1736,49 @@ fn read_write_open_never_retries_or_requests_a_read_grant() {
             assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
             assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
         });
+    }
+}
+
+#[test]
+fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
+    for (directory, error, expected) in [
+        (false, None, Ok(0)),
+        (true, None, Ok(0)),
+        (false, Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+        (false, Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+        (true, Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+        (true, Some(VFS_PATH_ERROR_NOT_DIRECTORY), Err(ENOTDIR)),
+        (false, Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
+        (false, Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+        PROVIDER.with_borrow_mut(|p| {
+            p.error = error;
+            p.error_operation = Some(op);
+            p.path = b"/profile/item".to_vec();
+        });
+        let n = runtime.path(if directory { b"item///" } else { b"item" });
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, directory), expected);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.inputs[0], b"item");
+            assert_eq!(p.requests[1].operation, op);
+            assert_eq!(p.requests[1].flags, 0);
+            assert_eq!(p.requests[1].directory, VFS_PATH_DIRECTORY_ROOT);
+            assert_eq!(p.inputs[1], b"/profile/item");
+        });
+    }
+}
+
+#[test]
+fn terminal_dot_components_and_root_are_never_removed() {
+    for (path, error) in [(b"/" as &[u8], EBUSY), (b"item/.", EINVAL), (b"item/../", ENOTEMPTY)] {
+        let mut runtime = Runtime::new();
+        let n = runtime.path(path);
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, true), Err(error));
+        PROVIDER.with_borrow(|p| assert!(p.requests.iter().all(|q| q.operation == VFS_PATH_RESOLVE)));
     }
 }

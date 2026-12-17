@@ -72,7 +72,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         // Existing-object attribute changes still require a separate check.
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
-            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK)
+            | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_SYMLINK
+            | VFS_PATH_UNLINK | VFS_PATH_RMDIR)
         {
             return Err(Error::Access);
         }
@@ -135,6 +136,12 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             }
             handle.inode
         };
+        let remove = matches!(request.operation, VFS_PATH_UNLINK | VFS_PATH_RMDIR);
+        if remove && (request.flags != 0 || request.target_bytes != 0 || request.output_bytes != 0
+            || matches!(path.rsplit(|&b| b == b'/').next(), None | Some(b"" | b"." | b"..")))
+        {
+            return Err(Error::Invalid);
+        }
         let follow = request.operation != VFS_PATH_READLINK
             && request.operation != VFS_PATH_SYMLINK
             && request.flags & VFS_PATH_FOLLOW_FINAL != 0;
@@ -146,11 +153,31 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         let allow_missing = creating
             || (matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY)
                 && request.flags & VFS_PATH_ALLOW_MISSING != 0);
-        // Creation needs the exact leaf retained across disk I/O.
+        // Mutations need the exact leaf retained across disk I/O.
         let cacheable = matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT);
         let (resolved, inode) = disk::resolve_for(runtime, root, start, &path, follow,
-            allow_missing, creating, cacheable, credentials)?;
+            allow_missing, creating || remove, cacheable, credentials)?;
+        if remove {
+            let node = resolved.node.ok_or(Error::Missing)?;
+            if node.inode == root || resolved.name.is_empty() { return Err(Error::Invalid); }
+            let parent = read_inode(runtime, resolved.parent).map_err(|_| Error::Io)?;
+            let child = inode.map_or_else(|| read_inode(runtime, node.inode).map_err(|_| Error::Io), Ok)?;
+            super::rooted_access::check_removal(
+                credentials, parent.mode, PathCredentials { uid: parent.uid, gid: parent.gid },
+                child.uid, kind(child), request.operation == VFS_PATH_RMDIR,
+            )?;
+            writeback::check_writable(runtime).map_err(|_| Error::ReadOnly)?;
+            // The resolved name is server-owned. Recheck the directory
+            // entry's inode at the point where the block will be changed.
+            remove_node(runtime, resolved.parent, resolved.name.as_ptr(), resolved.name.len(),
+                Some(node.inode)).map_err(|status| match status {
+                    VFS_RESPONSE_NOT_EMPTY => Error::NotEmpty,
+                    nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR => Error::Missing,
+                    _ => Error::Io,
+                })?;
+            return Ok((0, 0));
+        }
         if let (true, Some(node)) = (read_write, resolved.node) {
             let file = inode.map_or_else(|| read_inode(runtime, node.inode).map_err(|_| Error::Io), Ok)?;
             return open_read_write(runtime, message.identifier, &resolved, file, credentials, truncate);
@@ -160,7 +187,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             if resolved.name.is_empty() { return Err(Error::Invalid); }
             let parent = read_inode(runtime, resolved.parent).map_err(|_| Error::Io)?;
             let directory = request.operation == VFS_PATH_MKDIR;
-            let (owner, mode) = super::rooted_create::permissions(
+            let (owner, mode) = super::rooted_access::permissions(
                 credentials, parent.mode, PathCredentials { uid: parent.uid, gid: parent.gid },
                 creation.map_or(0o777, |options| options.mode), directory,
             )?;
@@ -377,6 +404,7 @@ fn create_symlink(
             resolved.parent,
             resolved.name.as_ptr(),
             resolved.name.len(),
+            Some(number),
         );
         return Err(error);
     }
@@ -446,5 +474,7 @@ pub(super) fn error_code(error: Error) -> Word {
         Error::ReadOnly => VFS_PATH_ERROR_READ_ONLY,
         Error::Unsupported => VFS_PATH_ERROR_UNSUPPORTED,
         Error::Access => VFS_PATH_ERROR_ACCESS,
+        Error::NotEmpty => VFS_PATH_ERROR_NOT_EMPTY,
+        Error::Permission => VFS_PATH_ERROR_PERMISSION,
     }
 }

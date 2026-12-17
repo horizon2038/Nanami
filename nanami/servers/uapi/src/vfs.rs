@@ -212,6 +212,10 @@ pub const VFS_PATH_MKDIR: Word = 10;
 /// carries PathCreate status and mode. ALLOW_MISSING permits creation.
 /// A final symlink is rejected, including after a concurrent rename.
 pub const VFS_PATH_OPEN_RDWR: Word = 11;
+/// Remove exactly the final entry under the given root. Never follow a
+/// terminal link or accept a dot component as the name to remove.
+pub const VFS_PATH_UNLINK: Word = 12;
+pub const VFS_PATH_RMDIR: Word = 13;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
@@ -376,6 +380,8 @@ pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_PATH_ERROR_ACCESS: Word = 11;
 pub const VFS_PATH_ERROR_FD_LIMIT: Word = 12;
 pub const VFS_PATH_ERROR_IS_DIRECTORY: Word = 13;
+pub const VFS_PATH_ERROR_NOT_EMPTY: Word = 14;
+pub const VFS_PATH_ERROR_PERMISSION: Word = 15;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

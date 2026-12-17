@@ -44,7 +44,10 @@ mod common {
         }
     }
 }
+#[derive(Clone, Copy, Default)]
+struct Rootfs { credentials: nanami_uapi::vfs::PathCredentials }
 struct Process {
+    rootfs: Rootfs,
     pcb: Word, personality: OsPersonality, argument_vector: Word, argument_count: usize,
 }
 struct Runtime {
@@ -97,7 +100,7 @@ fn snapshot(args: &[Vec<u8>], env: &[Vec<u8>], storage: &mut Vec<u8>) -> ExecStr
     s.buffer = storage.as_ptr() as Word; s.used = storage.len(); s
 }
 
-fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, interp: bool)
+fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, interp: bool, ids: nanami_uapi::vfs::PathCredentials)
     -> Result<(Word, Vec<u8>, usize), i32> {
     let mut bytes = vec![0; LINUX_EXEC_STACK_BYTES];
     let base = LINUX_STACK_TOP - bytes.len();
@@ -115,7 +118,7 @@ fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, inte
     let platform = push(PLATFORM)?;
     let mut aux = vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,LINUX_PAGE_SIZE),
         (AT_BASE,if interp { 0x700000 } else { 0 }),(AT_FLAGS,0),(AT_ENTRY,0x401000),
-        (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,0),(AT_EUID,0),(AT_GID,0),(AT_EGID,0),
+        (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,ids.uid as Word),(AT_EUID,ids.uid as Word),(AT_GID,ids.gid as Word),(AT_EGID,ids.gid as Word),
         (AT_SECURE,0),(AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
     let vdso=VDSO.with(|v|v.get());
     if !freebsd && vdso != 0 { aux.push((33,vdso)); }
@@ -135,7 +138,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES + 32];
     let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work[16..].as_mut_ptr() as Word,
         exec_stack_buffer_size: LINUX_EXEC_STACK_BYTES,
-        process: Process { pcb: 19, personality: OsPersonality::Linux, argument_vector: 0, argument_count: 0 }, register_ok: true };
+        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_vector: 0, argument_count: 0 }, register_ok: true };
     let mut seed = 71u64;
     for step in 0..512 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -154,7 +157,11 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
         BACKEND.with(|b| *b.borrow_mut() = Backend::default());
         work.fill((step as u8).wrapping_add(1));
         let interpreter = common::dynamic::Interpreter { load_bias: 0x700000, entry: 0x701000 };
-        let expected = reference(&args,&env,&path[..pathlen],freebsd,interp);
+        let ids = if !freebsd && step & 8 != 0 {
+            nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 }
+        } else { Default::default() };
+        r.process.rootfs.credentials = ids;
+        let expected = reference(&args,&env,&path[..pathlen],freebsd,interp,ids);
         let actual = production::rewrite_linux_stack(&mut r, 1, &path, pathlen, &s, 0,
             Some(elf()), if interp { Some(&interpreter) } else { None });
         match expected {
@@ -175,7 +182,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
 fn failed_copyout_or_registration_keeps_publication_order() {
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES];
     let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work.as_mut_ptr() as Word, exec_stack_buffer_size: work.len(),
-        process: Process { pcb: 19, personality: OsPersonality::Linux, argument_vector: 999, argument_count: 999 }, register_ok: true };
+        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_vector: 999, argument_count: 999 }, register_ok: true };
     let mut storage = vec![];let s=snapshot(&[b"hello".to_vec()],&[],&mut storage);let path=[0;LINUX_EXEC_PATH_MAX];
     for fail in [true,false] {
         BACKEND.with(|b| *b.borrow_mut()=Backend { fail, ..Backend::default() });r.register_ok=fail;

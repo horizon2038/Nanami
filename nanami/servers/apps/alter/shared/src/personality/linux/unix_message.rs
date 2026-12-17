@@ -327,7 +327,7 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
             if len != 28 {
                 return Err(EINVAL);
             }
-            let identity = credentials(runtime.thread_group(pid));
+            let identity = credentials(runtime, pid)?;
             if read_shm_u32(runtime, offset + 16) != identity.pid
                 || read_shm_u32(runtime, offset + 20) != identity.uid
                 || read_shm_u32(runtime, offset + 24) != identity.gid
@@ -447,7 +447,7 @@ fn send(
         return Err(EAGAIN);
     }
     let count = total.min(available);
-    let sender = credentials(runtime.thread_group(pid));
+    let sender = credentials(runtime, pid)?;
     if option_env!("NANAMI_UNIX_STREAM_APPEND") != Some("0")
         && kind == Kind::Stream && files.is_empty()
     {

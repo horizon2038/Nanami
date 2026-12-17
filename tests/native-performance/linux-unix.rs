@@ -133,6 +133,7 @@ mod state {
 }
 use readiness::*;
 struct Rootfs {
+    credentials: nanami_uapi::vfs::PathCredentials,
     leader: Word,
 }
 mod filesystem {
@@ -190,7 +191,7 @@ impl Runtime {
                     pid,
                     exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
-                    rootfs: Rootfs { leader: 0 },
+                    rootfs: Rootfs { leader: 0, credentials: Default::default() },
                     readiness_wait: None,
                 })
                 .collect(),
@@ -1519,7 +1520,14 @@ fn header(iov: &mut [Iov], control: &mut [u8]) -> Header {
 }
 #[test]
 fn dbus_credentials_authentication_accepts_only_the_actual_sender_identity() {
+    for (uid, gid) in [(0, 0), (70001, 70002)] {
+        check_sender_identity(uid, gid);
+    }
+}
+
+fn check_sender_identity(uid: u32, gid: u32) {
     let mut r = Runtime::new();
+    r.managed_process_mut(10).unwrap().rootfs.credentials = nanami_uapi::vfs::PathCredentials { uid, gid };
     let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
     let mut control = [0u8; 32];
     control[..8].copy_from_slice(&28u64.to_ne_bytes());
@@ -1531,10 +1539,10 @@ fn dbus_credentials_authentication_accepts_only_the_actual_sender_identity() {
         len: 1,
     }];
     for (identity, expected) in [
-        ([11u32, 0, 0], -EPERM as isize),
-        ([10, 1000, 0], -EPERM as isize),
-        ([10, 0, 1000], -EPERM as isize),
-        ([10, 0, 0], 1),
+        ([11u32, uid, gid], -EPERM as isize),
+        ([10, uid ^ 1, gid], -EPERM as isize),
+        ([10, uid, gid ^ 1], -EPERM as isize),
+        ([10, uid, gid], 1),
     ] {
         for (index, value) in identity.iter().enumerate() {
             control[16 + index * 4..20 + index * 4].copy_from_slice(&value.to_ne_bytes());

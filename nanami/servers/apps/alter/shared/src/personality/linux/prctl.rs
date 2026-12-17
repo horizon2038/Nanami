@@ -1,23 +1,20 @@
 //! Task metadata, without changing executable identity or granting privileges.
 use super::*;
 
-pub(super) fn setid(id: Word) -> Result<Word, i32> {
-    // POSIX/OCI currently expose only uid/gid 0, as for setresid below.
-    // In particular, -1 is not a KEEP value for setuid/setgid.
-    if id as u32 != 0 {
-        return Err(EOPNOTSUPP);
+// The mounted identity is immutable. Accept a no-op, never a transition
+// that would leave the filesystem acting on behalf of the previous user.
+pub(super) fn setid(current: u32, id: Word) -> Result<Word, i32> {
+    if id as u32 == current && current != u32::MAX {
+        return Ok(0);
     }
-    Ok(0)
+    Err(if current == 0 { EOPNOTSUPP } else { EPERM })
 }
 
-pub(super) fn setresid(args: [Word; 6]) -> Result<Word, i32> {
-    // Native POSIX and OCI currently expose only uid/gid 0. Do not pretend a
-    // privilege drop succeeded while VFS would still execute with root rights.
-    if args[..3]
-        .iter()
-        .any(|id| !matches!(*id as u32, 0 | u32::MAX))
-    {
-        return Err(EOPNOTSUPP);
+pub(super) fn setresid(current: u32, args: [Word; 6]) -> Result<Word, i32> {
+    for &id in &args[..3] {
+        if id as u32 != u32::MAX {
+            setid(current, id)?;
+        }
     }
     Ok(0)
 }

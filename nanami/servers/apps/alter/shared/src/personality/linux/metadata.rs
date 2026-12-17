@@ -136,10 +136,10 @@ pub(super) fn sys_faccessat(
     } else {
         (RealUser, RealGroup)
     };
-    let uid = super::identity::read(runtime, user).map_err(map_request_error)?;
+    let uid = super::identity::read_for(runtime, pid, user).map_err(map_request_error)?;
     let (owner, group_id) = attributes.map_or((0, 0), |a| (a.uid as Word, a.gid as Word));
     let member = uid != 0 && uid != owner
-        && super::identity::read(runtime, group).map_err(map_request_error)? == group_id;
+        && super::identity::read_for(runtime, pid, group).map_err(map_request_error)? == group_id;
     if !super::stat::allows_access(bits, mode, uid, owner, member) {
         return Err(super::EACCES);
     }

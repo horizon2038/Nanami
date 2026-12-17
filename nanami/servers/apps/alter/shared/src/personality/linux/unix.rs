@@ -43,13 +43,13 @@ pub(super) fn file(id: Word, flags: Word) -> LinuxFile {
     }
 }
 
-pub(super) fn credentials(pid: Word) -> Credentials {
-    // Alter's current credential backend exposes uid/gid zero.
-    Credentials {
-        pid: pid as u32,
-        uid: 0,
-        gid: 0,
-    }
+pub(super) fn credentials(runtime: &Runtime, pid: Word) -> Result<Credentials, i32> {
+    let ids = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
+    Ok(Credentials {
+        pid: runtime.thread_group(pid) as u32,
+        uid: ids.uid,
+        gid: ids.gid,
+    })
 }
 
 fn kind(value: Word) -> Result<Kind, i32> {
@@ -73,7 +73,7 @@ fn create_id(
     if protocol != 0 {
         return Err(EPROTONOSUPPORT);
     }
-    let owner = credentials(runtime.thread_group(pid));
+    let owner = credentials(runtime, pid)?;
     runtime
         .unix_sockets
         .create(
@@ -104,6 +104,7 @@ fn pair(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> 
     if args[0] != AF_UNIX {
         return Err(EAFNOSUPPORT);
     }
+    let owner = credentials(runtime, pid)?;
     let left = create_id(runtime, pid, args[1], args[2])?;
     let right = match create_id(runtime, pid, args[1], args[2]) {
         Ok(id) => id,
@@ -112,7 +113,6 @@ fn pair(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> 
             return Err(error);
         }
     };
-    let owner = credentials(runtime.thread_group(pid));
     join(runtime, left, right, owner, owner);
     let a = runtime.allocate_linux_file(pid, file(left, args[1]), 0);
     let b = runtime.allocate_linux_file(pid, file(right, args[1]), 0);
@@ -257,7 +257,7 @@ fn bind(runtime: &mut Runtime, pid: Word, id: Word, pointer: Word, len: Word) ->
 }
 
 fn listen(runtime: &mut Runtime, pid: Word, id: Word, backlog: Word) -> Result<Word, i32> {
-    let owner = credentials(runtime.thread_group(pid));
+    let owner = credentials(runtime, pid)?;
     let socket = runtime.unix_sockets.get_mut(id).ok_or(EBADF)?;
     if socket.kind == Kind::Datagram {
         return Err(EOPNOTSUPP);
@@ -321,6 +321,7 @@ fn connect(
         .pending
         .try_reserve(1)
         .map_err(|_| ENOMEM)?;
+    let owner = credentials(runtime, pid)?;
     let child = runtime
         .unix_sockets
         .create(kind, peer_cred, false)
@@ -328,7 +329,6 @@ fn connect(
     let endpoint = runtime.unix_sockets.get_mut(child).unwrap();
     endpoint.address = local_address;
     endpoint.passcred = passcred;
-    let owner = credentials(runtime.thread_group(pid));
     join(runtime, id, child, owner, peer_cred);
     runtime
         .unix_sockets

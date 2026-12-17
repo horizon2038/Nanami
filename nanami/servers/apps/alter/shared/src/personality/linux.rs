@@ -939,7 +939,11 @@ pub fn dispatch_syscall(
             seccomp::set_mode(runtime, native_pid, context.args[1], context.args[2])
         }
         SYS_PRCTL => prctl::prctl(runtime, native_pid, context.args),
-        SYS_SETRESUID | SYS_SETRESGID => prctl::setresid(context.args),
+        SYS_SETRESUID | SYS_SETRESGID => {
+            let field = if context.number == SYS_SETRESUID { IdentityField::RealUser } else { IdentityField::RealGroup };
+            map_word(identity::read_for(runtime, native_pid, field))
+                .and_then(|id| prctl::setresid(id as u32, context.args))
+        }
         SYS_SHMGET => sysv_shm::get(
             runtime,
             native_pid,
@@ -1161,17 +1165,21 @@ pub fn dispatch_syscall(
         SYS_GETGROUPS => credentials::getgroups(context.args[0]),
         SYS_SETGROUPS => credentials::setgroups(context.args[0]),
         SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),
-        SYS_SETFSUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
-        SYS_SETFSGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
+        SYS_SETFSUID => map_word(identity::read_for(runtime, native_pid, IdentityField::EffectiveUser)),
+        SYS_SETFSGID => map_word(identity::read_for(runtime, native_pid, IdentityField::EffectiveGroup)),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == context.number)
                 .map(|(_, field)| *field);
             match field {
-                Some(field) => map_word(identity::read(runtime, field)),
+                Some(field) => map_word(identity::read_for(runtime, native_pid, field)),
                 None => Err(ENOSYS),
             }
         }
-        SYS_SETUID | SYS_SETGID => prctl::setid(context.args[0]),
+        SYS_SETUID | SYS_SETGID => {
+            let field = if context.number == SYS_SETUID { IdentityField::RealUser } else { IdentityField::RealGroup };
+            map_word(identity::read_for(runtime, native_pid, field))
+                .and_then(|id| prctl::setid(id as u32, context.args[0]))
+        }
         SYS_GETRESUID => sys_getresid(
             runtime,
             native_pid,

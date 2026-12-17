@@ -241,18 +241,22 @@ fn clone(runtime: &mut Runtime, words: &[u64; 12], bytes: usize) -> Result<usize
 
 #[test]
 fn root_only_credentials_never_fake_a_privilege_drop() {
-    assert_eq!(prctl::setid(0), Ok(0));
+    assert_eq!(prctl::setid(70001, 70001), Ok(0));
+    assert_eq!(prctl::setid(70001, 0), Err(EPERM));
+    assert_eq!(prctl::setresid(70001, [70001, usize::MAX, 70001, 0, 0, 0]), Ok(0));
+    assert_eq!(prctl::setresid(70001, [usize::MAX, 0, usize::MAX, 0, 0, 0]), Err(EPERM));
+    assert_eq!(prctl::setid(0, 0), Ok(0));
     for id in [1, 1000, u32::MAX as usize, usize::MAX] {
-        assert_eq!(prctl::setid(id), Err(EOPNOTSUPP));
+        assert_eq!(prctl::setid(0, id), Err(EOPNOTSUPP));
     }
     assert_eq!(
-        prctl::setresid([0, 0xffff_ffff, usize::MAX, 0, 0, 0]),
+        prctl::setresid(0, [0, 0xffff_ffff, usize::MAX, 0, 0, 0]),
         Ok(0)
     );
     for index in 0..3 {
         let mut args = [0; 6];
         args[index] = 1000;
-        assert_eq!(prctl::setresid(args), Err(EOPNOTSUPP));
+        assert_eq!(prctl::setresid(0, args), Err(EOPNOTSUPP));
     }
 }
 #[test]

@@ -56,7 +56,9 @@ fn target_elf_metadata_from_loaded(e:&ElfMetadata)->TargetElfMetadata {*e}
 fn read_target_elf_metadata(_: &mut Runtime,_:Word)->TargetElfMetadata {elf()}
 struct Runtime {random:common::random::Generator,exec_stack_buffer:Word,exec_stack_buffer_size:Word,client_shm:Word}
 impl Runtime {fn set_fs_base(&mut self,_:Word,_:Word)->bool {true}}
-struct LaunchInfo {argc:usize,envc:usize,argv_offsets:[usize;64],argv_lens:[usize;64],env_offsets:[usize;64],env_lens:[usize;64]}
+struct Rootfs { credentials: nanami_uapi::vfs::PathCredentials }
+struct Context { rootfs: Rootfs }
+struct LaunchInfo {context:Option<Context>,argc:usize,envc:usize,argv_offsets:[usize;64],argv_lens:[usize;64],env_offsets:[usize;64],env_lens:[usize;64]}
 fn linux_argv0(_: &Runtime,i:&LaunchInfo)->Result<(usize,usize),Word> {Ok((i.argv_offsets[0],i.argv_lens[0]))}
 fn install_freebsd_initial_tls(_: &mut Runtime,_:Word,_:&TargetElfMetadata)->Result<Word,i32> {Ok(123)}
 fn map_request_error_to_status(_:i32)->Word {OS_RESPONSE_INVALID_ARGUMENT}
@@ -78,13 +80,13 @@ fn write_exec_registers(_:Word,_:Word,_:Word,_:Word,_:Word,_:Word,_:Word,_:Word)
 mod production;
 
 fn fixture(args:&[Vec<u8>],env:&[Vec<u8>],strings:&mut Vec<u8>)->LaunchInfo {
-    let mut i=LaunchInfo {argc:args.len(),envc:env.len(),argv_offsets:[0;64],argv_lens:[0;64],env_offsets:[0;64],env_lens:[0;64]};
+    let mut i=LaunchInfo {context:None,argc:args.len(),envc:env.len(),argv_offsets:[0;64],argv_lens:[0;64],env_offsets:[0;64],env_lens:[0;64]};
     for (data,offsets,lens) in [(args,&mut i.argv_offsets,&mut i.argv_lens),(env,&mut i.env_offsets,&mut i.env_lens)] {
         for (n,s) in data.iter().enumerate() {offsets[n]=strings.len();lens[n]=s.len();strings.extend_from_slice(s);}
     }
     i
 }
-fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(Word,Vec<u8>),Word> {
+fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool, ids: nanami_uapi::vfs::PathCredentials)->Result<(Word,Vec<u8>),Word> {
     let mut bytes=vec![0;LINUX_INITIAL_STACK_BYTES];let base=LINUX_STACK_TOP-bytes.len();let mut cursor=bytes.len();
     let mut push=|s:&[u8],terminate:bool|->Result<Word,Word> {
         let start=cursor.checked_sub(s.len()+usize::from(terminate)).ok_or(OS_RESPONSE_INVALID_ARGUMENT)?;
@@ -97,7 +99,7 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(W
     let platform=push(PLATFORM_NUL,false)?;
     let mut aux=vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,4096),
         (AT_BASE,if interp {0x700000} else {0}),(AT_FLAGS,0),(AT_ENTRY,0x401000),(AT_HWCAP,0),
-        (AT_CLKTCK,100),(AT_UID,0),(AT_EUID,0),(AT_GID,0),(AT_EGID,0),(AT_SECURE,0),
+        (AT_CLKTCK,100),(AT_UID,ids.uid as Word),(AT_EUID,ids.uid as Word),(AT_GID,ids.gid as Word),(AT_EGID,ids.gid as Word),(AT_SECURE,0),
         (AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
     let vdso=VDSO.with(|v|v.get());
     if !freebsd && vdso != 0 { aux.push((33,vdso)); }
@@ -122,12 +124,16 @@ fn initial_stack_matches_zeroed_model_with_dirty_reuse_alignment_limits_and_pers
         let size=[0,1,7,8,15,16,31,127,255,511][(seed>>48) as usize%10];
         let args:Vec<_>=(0..argc).map(|i|vec![b'a'+(i%26) as u8;size+i%8]).collect();
         let env:Vec<_>=(0..envc).map(|i|vec![b'A'+(i%26) as u8;size+i%16]).collect();
-        let mut strings=vec![];let info=fixture(&args,&env,&mut strings);runtime.client_shm=strings.as_ptr() as Word;
+        let mut strings=vec![];let mut info=fixture(&args,&env,&mut strings);runtime.client_shm=strings.as_ptr() as Word;
         let freebsd=step&1!=0;let interp=step&2!=0;let personality=if freebsd {OsPersonality::FreeBsd} else {OsPersonality::Linux};
         VDSO.with(|v|v.set(if step&4==0 {0} else {0x7fff_ff00_0000}));
         let interpreter=common::dynamic::Interpreter {load_bias:0x700000,entry:0x701000};
         work.fill((step as u8).wrapping_add(1));BACKEND.with(|b|*b.borrow_mut()=Backend::default());
-        let expected=reference(&args,&env,freebsd,interp);
+        let ids = if !freebsd && step & 8 != 0 {
+            nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 }
+        } else { Default::default() };
+        if ids.uid != 0 { info.context = Some(Context { rootfs: Rootfs { credentials: ids } }); }
+        let expected=reference(&args,&env,freebsd,interp,ids);
         let actual=production::prepare_initial_stack(&mut runtime,7,19,&info,personality,false,Some(&elf()),if interp {Some(&interpreter)} else {None}).map(|(pointer, vdso)| {
             assert_eq!(vdso,if freebsd {0} else {VDSO.with(|v|v.get())});pointer
         });

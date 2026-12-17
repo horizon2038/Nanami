@@ -14,23 +14,32 @@ mod syscalls;
 use syscalls::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
+    InvalidArgument,
     Io,
 }
 
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/identity_cache.rs"]
 mod identity_cache;
 
+pub mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 pub mod state {
+    #[derive(Clone, Copy, Default)]
+    pub struct Rootfs { pub credentials: super::vfs::PathCredentials }
+    #[derive(Clone, Copy, Default)]
+    pub struct Process { pub rootfs: Rootfs }
     pub use super::identity_cache::{IdentityCache, IdentityField};
     use super::Word;
 
     pub struct Runtime {
+        pub processes: [Process; 2],
         pub posix_port: Word,
         pub identity_cache: IdentityCache,
     }
     impl Runtime {
+        pub fn managed_process(&self, pid: Word) -> Option<&Process> { self.processes.get(pid) }
         pub fn new(port: Word) -> Self {
             Self {
+                processes: [Process::default(); 2],
                 posix_port: port,
                 identity_cache: IdentityCache::new(),
             }
@@ -401,4 +410,19 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
     assert_eq!(state.execute(SYS_SCHED_GETAFFINITY, [0, 16, PAGE], &mut out), Some(8));
     assert_eq!(out.0[0], 1);
     assert_eq!(&out.0[1..16], &[0; 15]);
+}
+
+#[test]
+fn process_ids_are_independent_of_the_posix_session_cache() {
+    let mut runtime = Runtime::new(7);
+    let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
+    runtime.processes[1].rootfs.credentials = ids;
+    for (i, field) in fields().into_iter().enumerate() {
+        assert_eq!(identity::read_for(&mut runtime, 0, field), Ok(700 + i));
+        assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(70001 + i / 2));
+        assert_eq!(identity::local(ids, field), Some(70001 + i / 2));
+        assert_eq!(identity::read_for(&mut runtime, 0, field), Ok(700 + i));
+        assert_eq!(identity::read_for(&mut runtime, 2, field), Err(RequestError::InvalidArgument));
+    }
+    posix::MOCK.with(|m| assert_eq!(m.borrow().calls.len(), 4));
 }

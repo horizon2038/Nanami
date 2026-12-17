@@ -57,6 +57,8 @@ impl Runtime {
                     self.managed[i].mappings.release();
                 }
                 self.forget_vm_member(i);
+                // Do not let reuse of the leader PID join an older CLONE_FS group.
+                self.detach_fs_at(i);
                 self.managed[i] = ManagedProcess::EMPTY;
                 return true;
             }

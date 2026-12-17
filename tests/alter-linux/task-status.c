@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sched.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,46 @@
     fprintf(stderr, "task-status line %d failed %s (errno %d)\n", __LINE__, #test, errno); \
     return 1; \
 } } while (0)
+
+static int separate_child(void *arg) {
+    int fd = *(int *)arg;
+    const int both = CLONE_FS | CLONE_FILES;
+    CHECK(syscall(SYS_unshare, (1UL << 60) | both) == -1 && errno == EINVAL);
+    CHECK(chdir("/") == 0);
+    CHECK(umask(0077) == 0022);
+    CHECK(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+    CHECK(unshare(both) == 0);
+    CHECK(chdir("/tmp") == 0);
+    CHECK(umask(0002) == 0077);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(fcntl(fd, F_SETFD, 0) == 0);
+    char c;
+    CHECK(read(fd, &c, 1) == 1);
+    CHECK(close(fd) == 0);
+    return 0;
+}
+
+static int check_unshare(void) {
+    static unsigned char stack[65536] __attribute__((aligned(16)));
+    char cwd[4096], after[4096];
+    CHECK(getcwd(cwd, sizeof(cwd)));
+    CHECK(chdir("/tmp") == 0);
+    mode_t mask = umask(0022);
+    int fd = open("/etc/os-release", O_RDONLY);
+    CHECK(fd >= 0);
+    pid_t child = clone(separate_child, stack + sizeof(stack),
+                        CLONE_VM | CLONE_FS | CLONE_FILES | SIGCHLD, &fd);
+    CHECK(child > 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(getcwd(after, sizeof(after)) && strcmp(after, "/") == 0);
+    CHECK(chdir(cwd) == 0);
+    CHECK(umask(mask) == 0077);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+    CHECK(close(fd) == 0);
+    return 0;
+}
 
 static int check_initial_maps(void) {
     const char *names[] = {"uid_map", "gid_map", "setgroups"};
@@ -93,6 +135,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 3);
     unsigned uid = strtoul(argv[1], NULL, 10), gid = strtoul(argv[2], NULL, 10);
     CHECK(check_initial_maps() == 0);
+    CHECK(check_unshare() == 0);
     CHECK(check_status(uid, gid, 0, 0) == 0);
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0);
     CHECK(check_status(uid, gid, 1, 0) == 0);

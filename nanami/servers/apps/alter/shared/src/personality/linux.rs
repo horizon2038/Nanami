@@ -1134,6 +1134,7 @@ pub fn dispatch_syscall(
             context.args[2],
             0,
         ),
+        SYS_UNSHARE => fd_range::unshare(runtime, native_pid, context.args[0]),
         SYS_CLOSE_RANGE => descriptors::close_range(
             runtime, native_pid, context.args[0], context.args[1], context.args[2],
         ),

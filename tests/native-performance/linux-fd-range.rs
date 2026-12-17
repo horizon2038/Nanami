@@ -4,6 +4,8 @@ extern crate alloc;
 type Word = usize;
 const LINUX_FD_MAX: usize = 8;
 const LINUX_FD_CLOEXEC: usize = 1;
+const LINUX_CLONE_FS: usize = 0x200;
+const LINUX_CLONE_FILES: usize = 0x400;
 const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
 const EMFILE: i32 = 24;
@@ -38,6 +40,7 @@ struct Runtime {
     duplicates: usize,
     fail_at: usize,
     releases: usize,
+    fs_detached: Option<Word>,
 }
 impl Runtime {
     fn new() -> Self {
@@ -54,6 +57,7 @@ impl Runtime {
             duplicates: 0,
             fail_at: usize::MAX,
             releases: 0,
+            fs_detached: None,
         }
     }
     fn managed_process(&self, pid: Word) -> Option<&Process> {
@@ -62,6 +66,7 @@ impl Runtime {
     fn managed_process_mut(&mut self, pid: Word) -> Option<&mut Process> {
         self.managed.iter_mut().find(|process| process.pid == pid)
     }
+    fn unshare_fs(&mut self, pid: Word) { self.fs_detached = Some(pid); }
     fn files_shared_with_live_task(&self, _: Word) -> bool {
         self.managed[0].files.same_storage(self.managed[1].files)
     }
@@ -158,4 +163,37 @@ fn invalid_flags_and_ranges_do_not_touch_the_tables() {
     assert_eq!(fd_range::close(&mut runtime, 1, 5, 2, 2), Err(EINVAL));
     assert_eq!(fd_range::close(&mut runtime, 1, 0, 5, 1), Err(EINVAL));
     assert_eq!(runtime.duplicates + runtime.releases, 0);
+}
+
+#[test]
+fn unshare_detaches_only_requested_resources_and_never_closes_any_files() {
+    for flags in [0, LINUX_CLONE_FS, LINUX_CLONE_FILES, LINUX_CLONE_FS | LINUX_CLONE_FILES] {
+        let mut runtime = Runtime::new();
+        for _ in 0..2 {
+            assert_eq!(fd_range::unshare(&mut runtime, 2, flags), Ok(0));
+            let files = flags & LINUX_CLONE_FILES != 0;
+            assert_eq!(runtime.files_shared_with_live_task(2), !files);
+            assert_eq!(runtime.fs_detached, (flags & LINUX_CLONE_FS != 0).then_some(2));
+            assert_eq!(runtime.duplicates, if files { 4 } else { 0 });
+            assert_eq!(runtime.releases, 0);
+            for fd in 2..6 {
+                assert!(runtime.linux_file(2, fd).is_some());
+                assert_eq!(runtime.linux_file(1, fd).unwrap().flags, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn combined_unshare_validates_every_flag_and_rolls_back_failure_before_fs_detach() {
+    let mut runtime = Runtime::new();
+    let flags = LINUX_CLONE_FS | LINUX_CLONE_FILES;
+    assert_eq!(fd_range::unshare(&mut runtime, 3, flags), Err(ESRCH));
+    assert_eq!(fd_range::unshare(&mut runtime, 2, flags | 0x1000_0000), Err(EINVAL));
+    assert_eq!(runtime.duplicates, 0);
+    runtime.fail_at = 2;
+    assert_eq!(fd_range::unshare(&mut runtime, 2, flags), Err(EMFILE));
+    assert!(runtime.files_shared_with_live_task(2));
+    assert_eq!(runtime.fs_detached, None);
+    assert_eq!((runtime.duplicates, runtime.releases), (2, 2));
 }

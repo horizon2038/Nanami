@@ -217,7 +217,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | super::SYS_OPEN_BY_HANDLE_AT => return 3,
         super::SYS_PIDFD_SEND_SIGNAL => return 4,
         super::SYS_WAITID | super::SYS_NAME_TO_HANDLE_AT => return 5,
-        super::SYS_SETUID | super::SYS_SETGID => return 1,
+        super::SYS_UNSHARE | super::SYS_SETUID | super::SYS_SETGID => return 1,
         super::SYS_SETRESUID
         | super::SYS_SETRESGID
         | super::SYS_SHMGET
@@ -330,6 +330,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_TIMER_GETTIME => return b"timer_gettime",
         SYS_TIMER_GETOVERRUN => return b"timer_getoverrun",
         SYS_TIMER_DELETE => return b"timer_delete",
+        super::SYS_UNSHARE => return b"unshare",
         super::SYS_CLOSE_RANGE => return b"close_range",
         super::SYS_INOTIFY_INIT => return b"inotify_init",
         super::SYS_INOTIFY_INIT1 => return b"inotify_init1",

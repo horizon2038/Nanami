@@ -10,6 +10,7 @@ pub const SYS_WRITE: Word = 1;
 pub const SYS_SENDFILE: Word = 40;
 pub const SYS_OPEN: Word = 2;
 pub const SYS_CLOSE: Word = 3;
+pub const SYS_UNSHARE: Word = 272;
 pub const SYS_CLOSE_RANGE: Word = 436;
 pub const SYS_GETGROUPS: Word = 115;
 pub const SYS_SETGROUPS: Word = 116;

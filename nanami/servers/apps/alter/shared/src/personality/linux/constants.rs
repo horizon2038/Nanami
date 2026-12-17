@@ -263,6 +263,7 @@ pub(super) const LINUX_SIGCHLD: Word = 17;
 pub(super) const LINUX_CLONE_VM: Word = 0x0000_0100;
 
 pub(super) const LINUX_CLONE_FS: Word = 0x0000_0200;
+pub(super) const LINUX_CLONE_FILES: Word = 0x0000_0400;
 
 pub(super) const LINUX_CLONE_PARENT_SETTID: Word = 0x0010_0000;
 

@@ -1,7 +1,6 @@
 //! CLONE_VM uses a real shared A9N AddressSpace; no page copying or mirrored PTEs.
 use super::*;
 
-const CLONE_FILES: Word = 0x400;
 const CLONE_SIGHAND: Word = 0x800;
 const CLONE_THREAD: Word = 0x10000;
 const CLONE_SYSVSEM: Word = 0x40000;
@@ -18,7 +17,7 @@ pub(super) fn clone_vm(
     let allowed = 0xff
         | LINUX_CLONE_VM
         | LINUX_CLONE_FS
-        | CLONE_FILES
+        | LINUX_CLONE_FILES
         | CLONE_SIGHAND
         | CLONE_THREAD
         | CLONE_SYSVSEM
@@ -39,7 +38,7 @@ pub(super) fn clone_vm(
     }
     // posix_spawn needs independent file/signal tables. Other parent threads
     // may keep running: exec detaches only this child's address-space alias.
-    if vfork && flags & (LINUX_CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0 {
+    if vfork && flags & (LINUX_CLONE_FS | LINUX_CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0 {
         return Err(ENOSYS);
     }
     if (thread && (flags & CLONE_SIGHAND == 0 || flags & 0xff != 0))
@@ -98,7 +97,7 @@ pub(super) fn clone_vm(
             pcb,
             terminal_id,
             &image_name[..image_name_len],
-            flags & CLONE_FILES != 0,
+            flags & LINUX_CLONE_FILES != 0,
         ) {
             return Err(ENOMEM);
         }
@@ -108,13 +107,13 @@ pub(super) fn clone_vm(
             .ok_or(ESRCH)?
             .rootfs
             .prepared = true;
-        if flags & CLONE_FILES == 0 {
+        if flags & LINUX_CLONE_FILES == 0 {
             inherit_linux_files(runtime, parent_pid, pid)?;
         }
         if !runtime.share_task_resources(
             parent_pid,
             pid,
-            flags & CLONE_FILES != 0,
+            flags & LINUX_CLONE_FILES != 0,
             flags & LINUX_CLONE_FS != 0,
             thread,
         ) {

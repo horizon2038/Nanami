@@ -20,6 +20,7 @@ pub const SYS_FCHOWNAT: Word = 54;
 pub const SYS_FCHOWN: Word = 55;
 pub const SYS_OPENAT: Word = 56;
 pub const SYS_CLOSE: Word = 57;
+pub const SYS_UNSHARE: Word = 97;
 pub const SYS_CLOSE_RANGE: Word = 436;
 pub const SYS_GETGROUPS: Word = 158;
 pub const SYS_SETGROUPS: Word = 159;

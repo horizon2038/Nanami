@@ -664,3 +664,24 @@ fn dumpability_follows_the_vm_instead_of_thread_or_fs_groups() {
     assert!(r.managed_process(2).unwrap().dumpable);
     assert!(!r.managed_process(1).unwrap().dumpable);
 }
+
+#[test]
+fn unsharing_fs_keeps_surviving_members_together_even_when_the_naming_task_leaves() {
+    for departing in [1, 2, 3] {
+        let mut r = Runtime::new();
+        parent(&mut r);
+        for pid in 2..=3 {
+            assert!(r.install_managed_child_task(pid, 1, 9, 12, 7, b"child", false));
+            assert!(r.share_task_resources(1, pid, false, true, false));
+        }
+        r.unshare_fs(departing);
+        r.unshare_fs(departing);
+        let remaining = if departing == 1 { 2 } else { 1 };
+        assert_eq!(r.set_umask(remaining, 0o022), Some(0o077));
+        for pid in 1..=3 {
+            let task = r.managed_process(pid).unwrap();
+            assert_eq!(task.umask, if pid == departing { 0o077 } else { 0o022 });
+            assert_eq!(task.vm_group, 1);
+        }
+    }
+}

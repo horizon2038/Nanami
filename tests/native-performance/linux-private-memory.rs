@@ -1358,29 +1358,9 @@ fn private_fault_distinguishes_failed_work_from_an_unrelated_fault() {
 }
 
 #[test]
-fn fresh_anonymous_publication_avoids_stops_and_uncertain_failure_never_replays() {
-    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
-        return;
-    }
-    for result in [Ok(true), Err(())] {
-        let runtime = anonymous_fault_fixture();
-        BACKEND.with_borrow_mut(|b| b.fresh = Some(result));
-        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6),
-            Some(result.is_ok()));
-        BACKEND.with_borrow(|b| {
-            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh(0x12000)]);
-            assert_eq!((b.fresh_queries, b.support_queries), (1, 0));
-        });
-        RANGE_INVALIDATIONS.with_borrow(|v| assert_eq!(v.as_slice(), &[(0x12000, 4096, vec![])]));
-        REBASED.with_borrow(|v| if result.is_ok() {
-            assert_eq!(v.as_slice(), &[(0x12000, 4096)]);
-        } else { assert!(v.is_empty()); });
-    }
-}
-
-#[test]
 fn consecutive_anonymous_writes_prepare_only_neighbors_in_the_current_mapping() {
-    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
         return;
     }
     for (previous, page, expected) in [
@@ -1397,13 +1377,14 @@ fn consecutive_anonymous_writes_prepare_only_neighbors_in_the_current_mapping() 
             base: 0x19000, size: 4096, prot: 3, anonymous: false,
         });
         r.last_anon_write.set(Some((1, previous)));
-        BACKEND.with_borrow_mut(|b| b.fresh = Some(Ok(true)));
+        BACKEND.with_borrow_mut(|b| { b.fused_supported = true; b.fresh = Some(Ok(true)); });
         assert_eq!(production::materialize_private_write_fault(&r, 1, page + 55, 6), Some(true));
-        let range = (*expected.iter().min().unwrap(), expected.len() * 4096);
+        let range = (0, 64 * 4096);
         REBASED.with_borrow(|v| assert_eq!(v.as_slice(), &[range]));
         BACKEND.with_borrow(|b| {
-            let mut calls = vec![Call::Invalidate];
-            calls.extend(expected.iter().copied().map(Call::Fresh));
+            let mut calls = vec![Call::Suspend(102), Call::Suspend(103), Call::Invalidate, Call::Fused];
+            calls.extend(expected.iter().skip(1).copied().map(Call::Fresh));
+            calls.extend([Call::Resume(103), Call::Resume(102)]);
             assert_eq!(b.calls, calls);
         });
         assert_eq!(r.last_anon_write.get(), Some((1, *expected.last().unwrap())));
@@ -1412,7 +1393,8 @@ fn consecutive_anonymous_writes_prepare_only_neighbors_in_the_current_mapping() 
 
 #[test]
 fn optional_neighbor_decline_or_error_never_replays_or_undoes_the_first_store() {
-    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
         return;
     }
     for outcome in [Ok(false), Err(())] {
@@ -1420,17 +1402,22 @@ fn optional_neighbor_decline_or_error_never_replays_or_undoes_the_first_store() 
         r.managed[0].mappings.1[0].size = 8 * 4096;
         BACKEND.with_borrow_mut(|b| {
             b.fresh = Some(Ok(true));
+            b.fused_supported = true;
             b.fresh_stop = Some((0x14000, outcome));
         });
         for page in [0x12000, 0x13000] {
             assert_eq!(production::materialize_private_write_fault(&r, 1, page, 6), Some(true));
         }
         BACKEND.with_borrow(|b| {
-            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh(0x12000),
-                Call::Invalidate, Call::Fresh(0x13000), Call::Fresh(0x14000)]);
+            assert_eq!(b.calls, [
+                Call::Suspend(102), Call::Suspend(103), Call::Invalidate, Call::Fused,
+                Call::Resume(103), Call::Resume(102),
+                Call::Suspend(102), Call::Suspend(103), Call::Invalidate, Call::Fused,
+                Call::Fresh(0x14000), Call::Resume(103), Call::Resume(102),
+            ]);
         });
         RANGE_INVALIDATIONS.with_borrow(|v| {
-            assert_eq!((v[1].0, v[1].1), (0x13000, 4 * 4096));
+            assert_eq!((v[1].0, v[1].1), (0, 64 * 4096));
         });
         REBASED.with_borrow(|v| assert_eq!(v.len(), if outcome.is_err() { 1 } else { 2 }));
     }
@@ -1448,23 +1435,6 @@ fn parked_peers_do_not_need_a_fresh_probe() {
         if expected.is_none() { assert!(b.calls.is_empty()); }
         assert_eq!(b.fresh_queries, 0);
         assert!(!b.calls.iter().any(|c| matches!(c, Call::Suspend(_))));
-    });
-}
-
-#[test]
-fn only_explicit_fresh_decline_retries_under_the_ordinary_vm_barrier() {
-    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0")
-        || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") { return; }
-    let runtime = anonymous_fault_fixture();
-    BACKEND.with_borrow_mut(|b| { b.fresh = Some(Ok(false)); b.fused_supported = true; });
-    for _ in 0..2 {
-        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6), Some(true));
-    }
-    BACKEND.with_borrow(|b| {
-        assert_eq!((b.fresh_queries, b.support_queries), (1, 1));
-        let one = [Call::Invalidate, Call::Fresh(0x12000), Call::Suspend(102), Call::Suspend(103),
-            Call::Invalidate, Call::Fused, Call::Resume(103), Call::Resume(102)];
-        assert_eq!(b.calls, one.iter().chain(one.iter()).cloned().collect::<Vec<_>>());
     });
 }
 

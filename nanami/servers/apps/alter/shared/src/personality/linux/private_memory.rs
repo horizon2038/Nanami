@@ -111,7 +111,7 @@ fn fault_run(runtime: &Runtime, pid: Word, group: Word, page: Word) -> (Word, Wo
 /// Repair an ordinary present or missing write fault on logically writable
 /// private memory. Alpha is authoritative about sharing; unrelated faults must
 /// keep their signal behavior. DETACH restores Alpha's tracked logical rights
-/// before clearing COW. Only proven fresh pages can bypass VM suspension.
+/// before clearing COW. VM suspension covers the entire run.
 pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
 ) -> Option<bool> {
@@ -140,41 +140,6 @@ pub(crate) fn materialize_private_write_fault(
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
     let ordinary_rw = anonymous && permissions == 3 && page != 0;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    // Publish the faulting page first. Each optional neighbor uses the
-    // same atomic absence check and publication, never DETACH or PROTECT.
-    if ordinary_rw && runtime.current_fault_pid == pid
-        && option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") != Some("0")
-    {
-        let (base, bytes) = fault_run(runtime, pid, group, page);
-        let active = || runtime.vm_member_indices(pid).any(|i| active_vm_user(runtime, i, group));
-        if (bytes > PAGE || active()) && supports(&runtime.fresh_anonymous_fault_support, ||
-            nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true))
-        {
-            super::guest_views::invalidate_range(runtime, pid, base, bytes);
-            runtime.managed_process(pid)?.mappings.invalidate_views();
-            match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
-                Ok(true) => {
-                    for offset in (PAGE..bytes).step_by(PAGE) {
-                        let next = if base == page { page + offset } else { page - offset };
-                        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, next) {
-                            Ok(true) => runtime.last_anon_write.set(Some((group, next))),
-                            Ok(false) => break,
-                            // The demanded page is complete. On an uncertain
-                            // optional publication, don't replay or rebase.
-                            Err(_) => return Some(true),
-                        }
-                    }
-                    if let Some(before) = views {
-                        before.completed_fault(runtime, pid, base, bytes);
-                    }
-                    return Some(true);
-                }
-                // Only an explicit decline proves that nothing was published.
-                Ok(false) => {}
-                Err(_) => return Some(false),
-            }
-        }
-    }
     let fused = ordinary_rw && option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") != Some("0")
         && supports(&runtime.anonymous_fault_support, ||
             nanami_runtime::request_process_anonymous_fault_supported() == Ok(true));
@@ -182,11 +147,34 @@ pub(crate) fn materialize_private_write_fault(
     // Invalidate the entire possible cluster, even for a one-byte write.
     const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
+    // Preserve the ordinary demand fault, including its peer barrier. Stop
+    // speculative first touches at the edge of the invalidated view cluster.
+    let (start, len) = if fused && runtime.current_fault_pid == pid
+        && option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") != Some("0")
+    {
+        fault_run(runtime, pid, group, page)
+    } else { (page, PAGE) };
+    let ahead = len > PAGE && supports(&runtime.fresh_anonymous_fault_support, ||
+        nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true));
+    let mut rebase = true;
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
             nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
+            if ahead {
+                for offset in (PAGE..len).step_by(PAGE) {
+                    let next = if start == page { page + offset } else { page - offset };
+                    if next & !(CLUSTER - 1) != base { break; }
+                    match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, next) {
+                        Ok(true) => runtime.last_anon_write.set(Some((group, next))),
+                        Ok(false) => break,
+                        // The demand fault succeeded. Never replay an uncertain
+                        // optional operation or reuse views from before it.
+                        Err(_) => { rebase = false; break; }
+                    }
+                }
+            }
             return Ok(true);
         }
         // Both the sole-owner repair and a copied replacement already install
@@ -206,7 +194,7 @@ pub(crate) fn materialize_private_write_fault(
     });
     match result {
         Ok(true) => {
-            if let Some(before) = views {
+            if let Some(before) = views.filter(|_| rebase) {
                 before.completed_fault(runtime, pid, base, CLUSTER);
             }
             Some(true)

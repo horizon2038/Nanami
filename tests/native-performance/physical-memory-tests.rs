@@ -1024,7 +1024,7 @@ struct HeapVm {
 }
 
 #[test]
-fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_slots() {
+fn permanent_heap_growth_leaves_private_storage_untouched_without_frame_tracker_slots() {
     let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();
     let region = unsafe { std::alloc::alloc(layout) };
     assert!(!region.is_null());
@@ -1033,7 +1033,7 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
     let before = memory.physical_memory_info().unwrap().free_pages;
     let mut vm = HeapVm::default();
     memory.map_permanent_heap(3000, region as usize, layout.size(), &mut vm).unwrap();
-    assert!(unsafe { core::slice::from_raw_parts(region, layout.size()) }.iter().all(|&byte| byte == 0));
+    assert!(unsafe { core::slice::from_raw_parts(region, layout.size()) }.iter().all(|&byte| byte == 0xa5));
     assert!(vm.frames.is_empty());
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - 3);
     FAKE.with_borrow(|fake| {
@@ -1044,7 +1044,7 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
 }
 
 #[test]
-fn permanent_heap_batches_cross_table_growth_and_zeroes_only_the_request() {
+fn permanent_heap_batches_cross_table_growth_without_touching_payload_or_guards() {
     let layout = std::alloc::Layout::from_size_align(518 * 4096, 1 << 21).unwrap();
     let memory_area = unsafe { std::alloc::alloc(layout) };
     assert!(!memory_area.is_null());
@@ -1066,7 +1066,7 @@ fn permanent_heap_batches_cross_table_growth_and_zeroes_only_the_request() {
     });
     let bytes = unsafe { core::slice::from_raw_parts(memory_area, layout.size()) };
     assert!(bytes[..4096].iter().all(|&b| b == 0x5a));
-    assert!(bytes[4096..517 * 4096].iter().all(|&b| b == 0));
+    assert!(bytes[4096..517 * 4096].iter().all(|&b| b == 0x5a));
     assert!(bytes[517 * 4096..].iter().all(|&b| b == 0x5a));
     unsafe { std::alloc::dealloc(memory_area, layout); }
 }

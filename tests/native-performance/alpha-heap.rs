@@ -137,3 +137,25 @@ fn alpha_parallel_allocate_free_coalesces_without_overlapping_live_blocks() {
         allocator.dealloc(pointer, large);
     }
 }
+
+#[test]
+fn poisoned_private_pools_zero_only_requested_allocations_even_after_reuse() {
+    let base = Region::new(64 * 1024);
+    let extension = Region::new(2 * 1024 * 1024);
+    unsafe {
+        base.pointer.write_bytes(0xa5, base.layout.size());
+        extension.pointer.write_bytes(0x5a, extension.layout.size());
+        let allocator = base.allocator();
+        assert!(allocator.extend(extension.pointer as usize, extension.layout.size()));
+        let layout = Layout::from_size_align(512 * 1024, 4096).unwrap();
+        for _ in 0..2 {
+            let p = allocator.alloc_zeroed(layout);
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p, layout.size()).iter().all(|&b| b == 0));
+            p.write_bytes(0x77, layout.size());
+            allocator.dealloc(p, layout);
+        }
+        // Only the caller's allocation and TLSF headers should be written.
+        assert_eq!(*extension.pointer.add(1536 * 1024), 0x5a);
+    }
+}

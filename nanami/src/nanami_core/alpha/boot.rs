@@ -16,7 +16,7 @@ impl Alpha {
         // Never reuse a range whose failed rollback could retain a leaf.
         self.heap_next_va = end;
         self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
-        // The complete range is now initialized, writable, and permanently
+        // The complete range is now mapped, writable, and permanently
         // owned. Never return its RAM to the process allocator after publishing.
         if !unsafe { allocator.extend(start, bytes) } {
             return Err(CapabilityError::Fatal);
@@ -107,9 +107,8 @@ impl Alpha {
                 );
                 return Err(e);
             }
-            unsafe {
-                ptr::write_bytes(va as *mut u8, 0, heap.leaf_bytes());
-            }
+            // This is private TLSF storage. Only the allocator's own
+            // headers need touching before use. The stack is separate.
             j += 1;
         }
         nun::println!("[alpha.heap] leaf-bytes={} leaves={} bytes={}",

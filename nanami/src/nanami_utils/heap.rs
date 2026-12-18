@@ -80,7 +80,9 @@ impl LockedHeapAllocator {
         });
     }
 
-    /// Add disjoint writable backing owned permanently by Alpha. This method
+    /// Add disjoint, possibly uninitialized storage owned permanently by Alpha.
+    /// Callers that need zeros use GlobalAlloc::alloc_zeroed, including when
+    /// storage comes from a previously used allocation. This method
     /// allocates nothing and never calls the physical memory manager.
     pub unsafe fn extend(&self, start: usize, size: usize) -> bool {
         if start == 0 || start % GRANULARITY != 0 || size < GRANULARITY * 2

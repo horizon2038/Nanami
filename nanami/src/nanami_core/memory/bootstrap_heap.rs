@@ -39,7 +39,9 @@ impl BootstrapHeapFrames {
 impl MemoryManager {
     /// Runtime heap leaves are permanent, unlike process mappings. Track only
     /// their page tables; no per-page bootstrap AVL entry or fixed frame count
-    /// is required. Publish to TLSF only after every MAP and zeroing succeeds.
+    /// is required. These pages belong exclusively to Alpha's allocator.
+    /// Like a recycled TLSF block, backing is uninitialized until allocated.
+    /// Never use this path to publish frames in another address space.
     pub(crate) fn map_permanent_heap(
         &mut self, space: CapabilityDescriptor, start: usize, bytes: usize,
         vm: &mut impl VmTracker,
@@ -70,7 +72,6 @@ impl MemoryManager {
                 }
                 attempted += count;
                 if done != count { return Err(CapabilityError::Fatal); }
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, count * PAGE_SIZE); }
             }
             Ok(())
         })();

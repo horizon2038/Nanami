@@ -84,6 +84,37 @@ class DesktopLatency(unittest.TestCase):
             "Fastfetch first": [1], "Fastfetch repeat": [2, 3, 4, 5, 6], "Fastfetch file": [7],
         })
 
+    def test_gpu_profile_rejects_failed_or_unmeasured_devices(self):
+        gpu = {"type": "GPU", "result": [{"name": "llvmpipe"}], "stat": 1.5}
+        for modules in ([], [gpu, gpu], [dict(gpu, error="no renderer")],
+                        [dict(gpu, result=[])], [dict(gpu, result=[{}])]):
+            with self.subTest(modules=modules), self.assertRaises(ValueError):
+                latency.gpu_profile(modules)
+        for stat in (None, True, 0, -1, "3", float("nan"), float("inf"), 1e-9):
+            with self.subTest(stat=stat), self.assertRaises(ValueError):
+                latency.gpu_profile([dict(gpu, stat=stat)])
+
+    def test_gpu_module_time_is_independent_and_requires_the_same_renderer(self):
+        with tempfile.TemporaryDirectory() as root:
+            before, after = Path(root) / "before", Path(root) / "after"
+            device = {"vendor": "Mesa", "name": "llvmpipe", "platformApi": "OpenGL 4.5"}
+            for path, ms in ((before, 101.25), (after, 90)):
+                path.mkdir()
+                (path / "redirect").write_text("GPU\n")
+                (path / "ff.log").write_text(trials())
+                (path / "browser").write_text(BROWSER)
+                (path / "json").write_text(json.dumps([{"type": "GPU", "stat": ms, "result": [device]}]))
+            a, b = latency.comparisons([before], [after], "kvm", fastfetch_gpu=True)["kvm"]
+            self.assertEqual(a["Fastfetch GPU (--stat)"], [101_250_000])
+            self.assertEqual(b["Fastfetch GPU (--stat)"], [90_000_000])
+            self.assertEqual(a["Fastfetch repeat"], b["Fastfetch repeat"])
+            for field in device:
+                gpu = {"type": "GPU", "stat": 1, "result": [{**device, field: "changed"}]}
+                (after / "json").write_text(json.dumps([gpu]))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "different Fastfetch GPU"):
+                    latency.comparisons([before], [after], "kvm", fastfetch_gpu=True)
+                self.assertNotIn("Fastfetch GPU (--stat)", latency.compare([before], [after], "kvm")[0])
+
     def test_failed_partial_duplicate_and_traced_trials_are_rejected(self):
         good = trials()
         for bad in (good.replace("status=0", "status=256", 1), good.replace("trial=4", "trial=3"),

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -73,7 +74,30 @@ def _check_browser_stderr(path):
                     raise ValueError(f"browser-err reports {marker}")
 
 
-def _capture(directory, accel):
+def gpu_profile(modules):
+    """Return the device identities and module time from the separate --stat run."""
+    gpu = [m for m in modules if m["type"] == "GPU"]
+    if len(gpu) != 1 or "error" in gpu[0]:
+        raise ValueError("expected one successful Fastfetch GPU module")
+    devices = gpu[0].get("result")
+    if not isinstance(devices, list) or not devices:
+        raise ValueError("missing Fastfetch GPU devices")
+    identity = []
+    for device in devices:
+        name = device.get("name") if isinstance(device, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("missing Fastfetch GPU name")
+        identity.append((device.get("vendor"), name, device.get("platformApi")))
+    ms = gpu[0].get("stat")
+    if type(ms) not in (int, float) or not 0 < ms < math.inf:
+        raise ValueError("invalid Fastfetch GPU module time")
+    ns = round(ms * 1_000_000)
+    if not ns:
+        raise ValueError("Fastfetch GPU module time below one nanosecond")
+    return tuple(identity), ns
+
+
+def _capture(directory, accel, *, fastfetch_gpu=False):
     mode = directory / "mode.json"
     cache = None
     if accel == "both" or mode.is_file():
@@ -94,7 +118,12 @@ def _capture(directory, accel):
     _check_browser_stderr(directory / "browser-err")
     workload, browser = _browser_capture((directory / "browser").read_text())
     timings.update(browser)
-    return accel, (kinds, cache, workload), timings
+    conditions = (kinds, cache, workload)
+    if fastfetch_gpu:
+        identity, elapsed = gpu_profile(modules)
+        conditions += (identity,)
+        timings["Fastfetch GPU (--stat)"] = [elapsed]
+    return accel, conditions, timings
 
 
 def capture(directory, accel):
@@ -102,7 +131,7 @@ def capture(directory, accel):
     return conditions, timings
 
 
-def comparisons(before, after, accel):
+def comparisons(before, after, accel, *, fastfetch_gpu=False):
     seen = set()
     expected = None
     modes = ("kvm", "tcg") if accel == "both" else (accel,)
@@ -114,11 +143,13 @@ def comparisons(before, after, accel):
                 raise ValueError(f"{path} used twice")
             seen.add(path)
             try:
-                mode, conditions, sample = _capture(path, accel)
+                mode, conditions, sample = _capture(path, accel, fastfetch_gpu=fastfetch_gpu)
                 if expected is not None and expected != conditions:
+                    if fastfetch_gpu and expected[-1] != conditions[-1]:
+                        raise ValueError("different Fastfetch GPU devices or APIs")
                     raise ValueError("different Fastfetch module list, disk cache settings or Surf workload")
                 expected = conditions
-            except (KeyError, OSError, TypeError, ValueError) as error:
+            except (KeyError, OSError, OverflowError, TypeError, ValueError) as error:
                 raise ValueError(f"{path} {error}") from error
             for key, values in sample.items():
                 groups[mode][index].setdefault(key, []).extend(values)
@@ -188,11 +219,13 @@ def main():
     parser.add_argument("--accel", choices=("kvm", "tcg", "both"), required=True)
     parser.add_argument("--surf-stages", action="store_true",
                         help="show per-boot intervals and count first paints below five seconds")
+    parser.add_argument("--fastfetch-gpu", action="store_true",
+                        help="compare GPU module times from separate --stat runs with matching devices")
     for name in ("--before", "--after"):
         parser.add_argument(name, type=Path, nargs="+", required=True)
     args = parser.parse_args()
     try:
-        groups = comparisons(args.before, args.after, args.accel)
+        groups = comparisons(args.before, args.after, args.accel, fastfetch_gpu=args.fastfetch_gpu)
     except ValueError as error:
         parser.error(str(error))
     for mode, timings in groups.items():

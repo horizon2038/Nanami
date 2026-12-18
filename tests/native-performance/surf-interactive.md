@@ -201,6 +201,14 @@ subtracts timestamps within each boot before computing medians. These
 intervals include scheduling and network waits. The count of first
 paints under five seconds uses unrounded time from launch.
 
+Add `--fastfetch-gpu` to compare Fastfetch's GPU module separately. Each
+boot contributes one module time from the JSON `--stat` invocation. The
+tool converts milliseconds to nanoseconds before aggregation and checks
+that the device names, vendors and platform APIs match across captures.
+It rejects missing or failed GPU results. The cold and repeated terminal
+samples remain independent of this extra invocation. A software renderer
+such as llvmpipe measures discovery through Mesa on that configuration.
+
 The final table pairs the changes in elapsed time for each metric. When
 the KVM median falls by at least 5% and TCG stays flat or gets slower,
 the table flags that row for review using the unrounded medians. Check

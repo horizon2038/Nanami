@@ -461,9 +461,7 @@ pub(super) fn stat_with_attributes(
     runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, follow: bool,
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     let resolved = resolve_at_with_metadata(runtime, pid, dirfd, input_bytes, follow, true)?;
-    let attributes = resolved.attributes;
-    let stat = super::metadata::stat_resolved_path(runtime, pid, resolved, follow)?;
-    Ok((stat, attributes))
+    super::metadata::stat_resolved_path(runtime, pid, resolved, follow)
 }
 
 fn resolve_at_with_metadata(
@@ -507,7 +505,9 @@ fn resolve_inner(
             if node == VirtualNode::ProcFdInfo && dir.resource >> 32 == root {
                 true
             } else {
-                if node != VirtualNode::Proc || input.split(|b| *b == b'/').any(|c| c == b"..") {
+                if !matches!(node, VirtualNode::Proc | VirtualNode::ProcFd | VirtualNode::ProcTask)
+                    || input.split(|b| *b == b'/').any(|c| c == b"..")
+                {
                     return Err(ENOENT);
                 }
                 false

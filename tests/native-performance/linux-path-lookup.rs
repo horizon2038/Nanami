@@ -622,11 +622,11 @@ mod metadata {
         _: Word,
         resolved: namespace::ResolvedPath,
         _: bool,
-    ) -> Result<(Word, Word, Word, Word, Word), i32> {
+    ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
         if let Some(metadata) = resolved.metadata {
-            return namespace::decode_metadata(metadata)?.ok_or(ENOENT);
+            return Ok((namespace::decode_metadata(metadata)?.ok_or(ENOENT)?, resolved.attributes));
         }
-        Ok((999, 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0))
+        Ok(((999, 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), None))
     }
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/namespace.rs"]

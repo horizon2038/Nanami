@@ -955,6 +955,31 @@ fn contiguous_snapshot_map_failures_keep_every_owner_and_unknown_pte() {
 }
 
 #[test]
+fn indexed_snapshot_rechecks_the_lowest_page_before_publishing_the_prefix() {
+    let mut a = Alpha::new();
+    let source = immutable_snapshot(&mut a, 2048);
+    let bytes = 256 * PAGE_SIZE;
+    a.check_private_snapshot_source(4, source, bytes).unwrap();
+    // Query the oldest page to build the owner's index. In descending
+    // address order the conflicting record is seen only after 255 pages.
+    let page = a.processes.find_active_physical_allocation_reference(4, source, 1).unwrap();
+    a.processes.take_physical_page_point_visits();
+    assert_eq!(a.test_snapshot_backing(4, source, bytes), Ok((true, 256)));
+    if option_env!("NANAMI_INDEXED_PAGE_RANGES") != Some("0") {
+        assert!(a.processes.take_physical_page_point_visits() >= 256);
+    }
+    let before = KERNEL.with_borrow(|k| (k.maps.len(), k.allocations, k.copies));
+    a.processes.register_pool_allocation(4, source, page.start_slot + 27, page.base_page, 1).unwrap();
+    assert_eq!(a.check_private_snapshot_source(4, source, bytes), Err(CapabilityError::PermissionDenied));
+    assert_eq!(a.map_process_private_snapshot(4, 1, source, 0x1000000, bytes, 5),
+               Err(CapabilityError::PermissionDenied));
+    KERNEL.with_borrow(|k| assert_eq!(before, (k.maps.len(), k.allocations, k.copies)));
+    a.processes.register_pool_allocation(4, source, page.start_slot, page.base_page, 1).unwrap();
+    a.check_private_snapshot_source(4, source, bytes).unwrap();
+    assert_eq!(a.test_snapshot_backing(4, source, bytes), Ok((false, 256)));
+}
+
+#[test]
 fn noncanonical_snapshot_records_keep_the_original_newest_duplicate_fallback() {
     for duplicate in [false, true] {
         let mut a = Alpha::new();

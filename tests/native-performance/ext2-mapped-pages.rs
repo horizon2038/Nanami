@@ -56,7 +56,10 @@ struct ClientSession {
     shm_local: Word,
     shm_size: Word,
 }
+#[path = "../../nanami/servers/core-services/ext2-server/src/file_versions.rs"]
+mod file_versions;
 struct Ext2Runtime {
+    file_versions: file_versions::Versions,
     handles: [FileHandle; 2],
     mapped_pages: mapped_pages::Pages,
     frozen_by: Option<Word>,
@@ -145,6 +148,7 @@ fn runtime() -> Ext2Runtime {
             mode: EXT2_S_IFREG,
         }; 2],
         mapped_pages: mapped_pages::Pages::new(),
+        file_versions: file_versions::Versions::new(),
         frozen_by: None,
         data: vec![0x35; 5000],
         fail_read: false,
@@ -601,4 +605,31 @@ fn named_writer_validates_current_size_and_keeps_the_inode_across_unlink() {
     assert_eq!(r.data[4096], 17);
     assert!(!r.mapped_pages.pins(7));
     r.mapped_pages.assert_consistent();
+}
+
+#[test]
+fn writable_lease_retires_only_the_mapped_inode_version_even_after_final_unmap() {
+    let mut r = runtime();
+    let prior = r.file_versions.get(7);
+    let other = r.file_versions.get(8);
+    let mut req = request(0, 20, 0, false);
+    req.code = vfs::VFS_REQUEST_MAP_WRITE_PAGE;
+    req.arg3 = r.data.len();
+    ALPHA.with(|alpha| alpha.borrow_mut().fail_share = true);
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    assert_eq!(r.file_versions.get(7), prior);
+    ALPHA.with(|alpha| alpha.borrow_mut().fail_share = false);
+    let (status, address, _) = mapped_pages::handle(req, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.pins(7));
+    assert!(!r.mapped_pages.pins(8));
+    unsafe { *(address as *mut u8) = 42; }
+    let mut byte = 0u8;
+    unsafe { r.mapped_pages.overlay(7, 0, &mut byte as *mut u8 as Word, 1); }
+    assert_eq!(byte, 42);
+    assert_eq!(mapped_pages::handle(request(0, 20, 0, true), &mut r).0, OS_RESPONSE_OK);
+    assert!(!r.mapped_pages.pins(7));
+    assert_ne!(r.file_versions.get(7), prior);
+    assert_eq!(r.file_versions.get(8), other);
+    assert_eq!(r.data[0], 42);
 }

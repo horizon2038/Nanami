@@ -443,12 +443,9 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     let scratch = request.code == nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
     let writable = scratch || request.code == nanami_client::vfs::VFS_REQUEST_MAP_WRITE_PAGE;
     if writable {
-        // The optional direct block reader cannot overlay writable RAM.
-        // Refuse this lease before sharing any capability on that build.
         // A legacy scratch grant cannot authorize named files. For the
         // new request, close the fstat-to-first-lease size race here.
         if (scratch && inode.links_count != 0) || (!scratch && request.arg3 != inode.size as Word)
-            || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1")
         {
             return Err(RequestError::Unsupported);
         }
@@ -534,7 +531,14 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     });
     // Lease capacity was reserved before sharing. Publish the count only after
     // success; a failed final release leaves both the lease and count intact.
-    if add_writer { runtime.mapped_pages.scratch.push((file.inode, offset)); }
+    if add_writer {
+        // This dispatch owns the pin through publication. While pinned,
+        // versioned_file_identity declines direct reads and ordinary reads
+        // overlay RAM. Retire the old token too, so a DMA completion after
+        // the last unmap cannot accept the pre-lease version.
+        runtime.file_versions.invalidate(file.inode);
+        runtime.mapped_pages.scratch.push((file.inode, offset));
+    }
     runtime.mapped_pages.pages[page].lease_count += 1;
     Ok(peer_address)
 }

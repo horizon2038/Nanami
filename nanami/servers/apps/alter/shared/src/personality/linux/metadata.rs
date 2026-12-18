@@ -136,10 +136,10 @@ pub(super) fn sys_faccessat(
     } else {
         (RealUser, RealGroup)
     };
-    let uid = super::identity::read(runtime, user).map_err(map_request_error)?;
+    let uid = super::identity::read_for(runtime, pid, user).map_err(map_request_error)?;
     let (owner, group_id) = attributes.map_or((0, 0), |a| (a.uid as Word, a.gid as Word));
     let member = uid != 0 && uid != owner
-        && super::identity::read(runtime, group).map_err(map_request_error)? == group_id;
+        && super::identity::read_for(runtime, pid, group).map_err(map_request_error)? == group_id;
     if !super::stat::allows_access(bits, mode, uid, owner, member) {
         return Err(super::EACCES);
     }
@@ -161,78 +161,105 @@ fn lookup_metadata(
             return super::namespace::stat_with_attributes(runtime, pid, dirfd, 1, true);
         }
         let file = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
-        // The guest root is a virtual directory backed by a POSIX handle.
-        let kind = if file.is_root_directory() { LinuxFileKind::Posix } else { file.kind };
-        let stat = match kind {
-            LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
-            LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::stat(
-                runtime,
-                file.resource,
-                file.kind == LinuxFileKind::PtyMaster,
-            )?,
-            LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
-                (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
-            }
-            LinuxFileKind::Posix => return posix_fd_stat(runtime, file),
-            LinuxFileKind::MemoryFile => (
-                file.resource,
-                super::memfd::size(runtime, file)?,
-                posix::POSIX_FILE_TYPE_REGULAR,
-                0,
-                0,
-            ),
-            LinuxFileKind::SocketUdp
-            | LinuxFileKind::SocketTcp
-            | LinuxFileKind::SocketTcpListener
-            | LinuxFileKind::SocketIcmp
-            | LinuxFileKind::SocketNetlink
-            | LinuxFileKind::SocketUnix => (0, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
-            LinuxFileKind::VirtualDirectory
-            | LinuxFileKind::VirtualFile
-            | LinuxFileKind::EvdevKeyboard
-            | LinuxFileKind::EvdevMouse
-            | LinuxFileKind::Drm
-            | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
-            LinuxFileKind::Empty => return Err(EBADF),
-            LinuxFileKind::EventFd
-            | LinuxFileKind::Inotify
-            | LinuxFileKind::PidFd
-            | LinuxFileKind::TimerFd
-            | LinuxFileKind::SignalFd
-            | LinuxFileKind::Epoll => return Err(EOPNOTSUPP),
-            LinuxFileKind::IoUring => return Err(EOPNOTSUPP),
-        };
-        return Ok((stat, None));
+        return descriptor_metadata(runtime, pid, file);
     }
     super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len, flags & 0x100 == 0)
+}
+
+fn descriptor_metadata(
+    runtime: &mut Runtime, pid: Word, file: LinuxFile,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
+    // The guest root is a virtual directory backed by a POSIX handle.
+    let kind = if file.is_root_directory() { LinuxFileKind::Posix } else { file.kind };
+    let stat = match kind {
+        LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
+        LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::stat(
+            runtime,
+            file.resource,
+            file.kind == LinuxFileKind::PtyMaster,
+        )?,
+        LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
+            (0, 4096, POSIX_FILE_TYPE_PIPE, 0, 0)
+        }
+        LinuxFileKind::Posix => return posix_fd_stat(runtime, file),
+        LinuxFileKind::MemoryFile => (
+            file.resource,
+            super::memfd::size(runtime, file)?,
+            posix::POSIX_FILE_TYPE_REGULAR,
+            0,
+            0,
+        ),
+        LinuxFileKind::SocketUnix => (file.resource, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
+        LinuxFileKind::SocketUdp
+        | LinuxFileKind::SocketTcp
+        | LinuxFileKind::SocketTcpListener
+        | LinuxFileKind::SocketIcmp
+        | LinuxFileKind::SocketNetlink => (0, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
+        LinuxFileKind::VirtualDirectory
+        | LinuxFileKind::VirtualFile
+        | LinuxFileKind::EvdevKeyboard
+        | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::Drm
+        | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
+        LinuxFileKind::Empty => return Err(EBADF),
+        LinuxFileKind::EventFd
+        | LinuxFileKind::Inotify
+        | LinuxFileKind::PidFd
+        | LinuxFileKind::TimerFd
+        | LinuxFileKind::SignalFd
+        | LinuxFileKind::Epoll => return Err(EOPNOTSUPP),
+        LinuxFileKind::IoUring => return Err(EOPNOTSUPP),
+    };
+    Ok((stat, None))
 }
 
 pub(super) fn stat_resolved_path(
     runtime: &mut Runtime,
     pid: Word,
     resolved: super::namespace::ResolvedPath,
-) -> Result<(Word, Word, Word, Word, Word), i32> {
+    follow: bool,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     if let Some(metadata) = resolved.metadata {
         if let Some(stat) = super::namespace::decode_metadata(metadata)? {
-            return Ok(stat);
+            return Ok((stat, resolved.attributes));
         }
         // A missing final inode still has its canonical pathname. Preserve
         // the resolver/hosts fallback without another filesystem request.
         let path =
             unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, resolved.bytes) };
         if let Some(node) = virtual_fs::fallback_file(path) {
-            return virtual_node_stat_from_node(runtime, pid, node);
+            return virtual_node_stat_from_node(runtime, pid, node).map(|stat| (stat, None));
         }
         return Err(ENOENT);
     }
     // Personality-owned /dev, /proc and /sys never request disk metadata.
-    stat_current_path(runtime, pid, resolved.bytes)
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, resolved.bytes) };
+    if let Some(fd) = super::procfs::self_fd(path) {
+        let file = runtime.linux_file(pid, fd).ok_or(ENOENT)?;
+        if !follow {
+            let inode = (fd + 1) | (0o120700 << 32) | (1 << 48);
+            return Ok(((inode, 64, posix::POSIX_FILE_TYPE_SYMLINK, 0, 0), None));
+        }
+        // The descriptor itself selects the open object. Do not resolve
+        // its old pathname or reacquire any authority through the link.
+        return descriptor_metadata(runtime, pid, file);
+    }
+    stat_current_path_with_follow(runtime, pid, resolved.bytes, follow).map(|stat| (stat, None))
 }
 
 pub(super) fn stat_current_path(
     runtime: &mut Runtime,
     pid: Word,
     len: Word,
+) -> Result<(Word, Word, Word, Word, Word), i32> {
+    stat_current_path_with_follow(runtime, pid, len, true)
+}
+
+fn stat_current_path_with_follow(
+    runtime: &mut Runtime,
+    pid: Word,
+    len: Word,
+    follow: bool,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     let path =
         unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, len as usize) };
@@ -241,6 +268,10 @@ pub(super) fn stat_current_path(
         return super::pty::stat(runtime, id, false);
     }
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
+        if follow && super::procfs::node(resource).is_some_and(VirtualNode::is_namespace) {
+            let inode = super::procfs::namespace_inode(runtime, pid, resource)?;
+            return Ok(super::procfs::namespace_stat(inode));
+        }
         return super::procfs::stat(runtime, pid, resource);
     }
     if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid)) {
@@ -368,6 +399,9 @@ pub(super) fn virtual_node_stat(
     pid: Word,
     file: LinuxFile,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
+    if file.kind == LinuxFileKind::VirtualFile && VirtualNode::from_id(file.resource).is_some_and(VirtualNode::is_namespace) {
+        return Ok(super::procfs::namespace_stat(file.posix_fd));
+    }
     if matches!(
         file.kind,
         LinuxFileKind::VirtualDirectory | LinuxFileKind::VirtualFile
@@ -469,6 +503,17 @@ pub(super) fn fixed_descriptor_stat(file: LinuxFile) -> Option<FixedStat> {
     Some(FixedStat { inode, size, mode, device: (major << 8) | minor, links })
 }
 
+fn visible_owners(runtime: &Runtime, pid: Word, attrs: Option<StatAttributes>) -> Option<StatAttributes> {
+    attrs.map(|mut a| {
+        if let Some(task) = runtime.managed_process(pid) {
+            let root = &task.rootfs;
+            a.uid = root.user_ids.user(root.credentials.uid, a.uid);
+            a.gid = root.user_ids.group(root.credentials.gid, a.gid);
+        }
+        a
+    })
+}
+
 pub(super) fn write_linux_stat(
     runtime: &mut Runtime,
     pid: Word,
@@ -486,7 +531,7 @@ pub(super) fn write_linux_stat(
     let base = bytes.as_mut_ptr() as Word;
     unsafe {
         arch::write_stat_buffer(base, inode, size, mode, rdev, links_count);
-        if let Some(a) = attributes {
+        if let Some(a) = visible_owners(runtime, pid, attributes) {
             super::stat::write_stat_attributes(base, arch::STAT_UID_OFFSET, a);
         }
     }
@@ -505,7 +550,7 @@ pub(super) fn write_linux_statx(
     let mut bytes = [0; LINUX_STATX_SIZE];
     unsafe {
         super::stat::write_statx_buffer(
-            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, attributes,
+            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, visible_owners(runtime, pid, attributes),
         );
     }
     copyout_owned(runtime, pid, user_ptr, &bytes)

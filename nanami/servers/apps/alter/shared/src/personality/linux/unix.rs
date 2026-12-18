@@ -43,13 +43,37 @@ pub(super) fn file(id: Word, flags: Word) -> LinuxFile {
     }
 }
 
-pub(super) fn credentials(pid: Word) -> Credentials {
-    // Alter's current credential backend exposes uid/gid zero.
-    Credentials {
-        pid: pid as u32,
-        uid: 0,
-        gid: 0,
+// Sockets retain the backing credentials of the sender. Translate only
+// while encoding a result for the receiving namespace.
+pub(super) fn visible_credentials(runtime: &Runtime, pid: Word, mut id: Credentials) -> Result<Credentials, i32> {
+    let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    let namespace = root.pid_namespace;
+    if namespace.init != 0 {
+        let lookup = |id| runtime.managed_process(id).map(|p| p.rootfs.pid_namespace);
+        id.pid = if namespace.init == id.pid_init as Word {
+            namespace.local(id.pid as Word) as u32
+        } else if id.pid_init != 0 && lookup(id.pid_init as Word)
+            .is_some_and(|other| namespace.contains(other, lookup))
+        {
+            id.pid
+        } else {
+            0
+        };
     }
+    id.uid = root.user_ids.user(root.credentials.uid, id.uid);
+    id.gid = root.user_ids.group(root.credentials.gid, id.gid);
+    Ok(id)
+}
+
+pub(super) fn credentials(runtime: &Runtime, pid: Word) -> Result<Credentials, i32> {
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let ids = process.rootfs.credentials;
+    Ok(Credentials {
+        pid_init: process.rootfs.pid_namespace.init as u32,
+        pid: runtime.thread_group(pid) as u32,
+        uid: ids.uid,
+        gid: ids.gid,
+    })
 }
 
 fn kind(value: Word) -> Result<Kind, i32> {
@@ -73,7 +97,7 @@ fn create_id(
     if protocol != 0 {
         return Err(EPROTONOSUPPORT);
     }
-    let owner = credentials(runtime.thread_group(pid));
+    let owner = credentials(runtime, pid)?;
     runtime
         .unix_sockets
         .create(
@@ -104,6 +128,7 @@ fn pair(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> 
     if args[0] != AF_UNIX {
         return Err(EAFNOSUPPORT);
     }
+    let owner = credentials(runtime, pid)?;
     let left = create_id(runtime, pid, args[1], args[2])?;
     let right = match create_id(runtime, pid, args[1], args[2]) {
         Ok(id) => id,
@@ -112,7 +137,6 @@ fn pair(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> 
             return Err(error);
         }
     };
-    let owner = credentials(runtime.thread_group(pid));
     join(runtime, left, right, owner, owner);
     let a = runtime.allocate_linux_file(pid, file(left, args[1]), 0);
     let b = runtime.allocate_linux_file(pid, file(right, args[1]), 0);
@@ -257,7 +281,7 @@ fn bind(runtime: &mut Runtime, pid: Word, id: Word, pointer: Word, len: Word) ->
 }
 
 fn listen(runtime: &mut Runtime, pid: Word, id: Word, backlog: Word) -> Result<Word, i32> {
-    let owner = credentials(runtime.thread_group(pid));
+    let owner = credentials(runtime, pid)?;
     let socket = runtime.unix_sockets.get_mut(id).ok_or(EBADF)?;
     if socket.kind == Kind::Datagram {
         return Err(EOPNOTSUPP);
@@ -321,6 +345,7 @@ fn connect(
         .pending
         .try_reserve(1)
         .map_err(|_| ENOMEM)?;
+    let owner = credentials(runtime, pid)?;
     let child = runtime
         .unix_sockets
         .create(kind, peer_cred, false)
@@ -328,7 +353,6 @@ fn connect(
     let endpoint = runtime.unix_sockets.get_mut(child).unwrap();
     endpoint.address = local_address;
     endpoint.passcred = passcred;
-    let owner = credentials(runtime.thread_group(pid));
     join(runtime, id, child, owner, peer_cred);
     runtime
         .unix_sockets
@@ -549,7 +573,7 @@ fn option(
     let socket = socket(runtime, id)?;
     let mut output = [0u8; 12];
     let size = if args[2] == SO_PEERCRED {
-        let cred = socket.peer_credentials.ok_or(ENOTCONN)?;
+        let cred = visible_credentials(runtime, pid, socket.peer_credentials.ok_or(ENOTCONN)?)?;
         output[..4].copy_from_slice(&cred.pid.to_ne_bytes());
         output[4..8].copy_from_slice(&cred.uid.to_ne_bytes());
         output[8..].copy_from_slice(&cred.gid.to_ne_bytes());

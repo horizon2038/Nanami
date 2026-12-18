@@ -18,14 +18,12 @@ pub(super) fn rewrite_linux_stack(
     loaded_elf: Option<CurrentElfMetadata>,
     interpreter: Option<&crate::common::dynamic::Interpreter>,
 ) -> Result<(), i32> {
-    let pcb = runtime
-        .managed_process(pid)
-        .map(|process| process.pcb)
-        .ok_or(ESRCH)?;
-    let personality = runtime
-        .managed_process(pid)
-        .map(|process| process.personality)
-        .ok_or(ESRCH)?;
+    let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let pcb = task.pcb;
+    let personality = task.personality;
+    let mut ids = task.rootfs.credentials;
+    ids.uid = task.rootfs.user_ids.user(ids.uid, ids.uid);
+    ids.gid = task.rootfs.user_ids.group(ids.gid, ids.gid);
     let elf = match loaded_elf {
         Some(elf) => elf,
         None => read_current_elf_metadata(runtime, pid, preferred_image_base)?,
@@ -159,10 +157,10 @@ pub(super) fn rewrite_linux_stack(
     out = write_aux(stack_buffer, out, AT_ENTRY, elf.entry_point);
     out = write_aux(stack_buffer, out, AT_HWCAP, 0);
     out = write_aux(stack_buffer, out, AT_CLKTCK, 100);
-    out = write_aux(stack_buffer, out, AT_UID, 0);
-    out = write_aux(stack_buffer, out, AT_EUID, 0);
-    out = write_aux(stack_buffer, out, AT_GID, 0);
-    out = write_aux(stack_buffer, out, AT_EGID, 0);
+    out = write_aux(stack_buffer, out, AT_UID, ids.uid as Word);
+    out = write_aux(stack_buffer, out, AT_EUID, ids.uid as Word);
+    out = write_aux(stack_buffer, out, AT_GID, ids.gid as Word);
+    out = write_aux(stack_buffer, out, AT_EGID, ids.gid as Word);
     out = write_aux(stack_buffer, out, AT_SECURE, 0);
     out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
     out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);

@@ -48,6 +48,7 @@ mod namespace;
 mod path_input;
 mod link_target;
 mod readonly_open;
+mod rooted_access;
 mod path_walk;
 mod truncate;
 mod mapped_pages;
@@ -521,7 +522,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     {
         return watch::handle(runtime, request);
     }
-    if matches!(request.code, nanami_client::vfs::VFS_REQUEST_FCHMOD | nanami_client::vfs::VFS_REQUEST_FCHOWN) {
+    if matches!(request.code, nanami_client::vfs::VFS_REQUEST_FCHMOD
+        | nanami_client::vfs::VFS_REQUEST_FCHOWN | nanami_client::vfs::VFS_REQUEST_FSETATTR_AS) {
         return namespace::handle_setattr(request, runtime);
     }
     if let Err(error) = writeback::check_request(runtime, request) {
@@ -937,7 +939,7 @@ fn handle_remove(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
     ) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    match remove_node(runtime, parent_inode, name_ptr, name_len) {
+    match remove_node(runtime, parent_inode, name_ptr, name_len, None) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(status) => (status, 0, 0),
     }
@@ -1014,6 +1016,7 @@ fn handle_rename(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, W
         new_parent,
         new_name,
         new_name_len,
+        None,
     ) {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(status) => (status, 0, 0),
@@ -1217,9 +1220,23 @@ fn create_node(
     } else {
         0o644
     };
+    create_node_as(runtime, parent_inode, name, name_len, file_type, permissions,
+        nanami_client::vfs::PathCredentials::default()).map(|(number, _)| number)
+}
+
+fn create_node_as(
+    runtime: &mut Ext2Runtime,
+    parent_inode: u32,
+    name: *const u8,
+    name_len: usize,
+    file_type: u16,
+    permissions: u16,
+    owner: nanami_client::vfs::PathCredentials,
+) -> Result<(u32, Ext2Inode), Word> {
+    let is_directory = file_type == EXT2_S_IFDIR;
     let inode_no = alloc_inode(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)? as u32;
     let mut inode = Ext2Inode {
-        uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0,
+        uid: owner.uid, gid: owner.gid, atime: 0, mtime: 0, ctime: 0,
         mode: file_type | permissions,
         size: if is_directory {
             runtime.block_size as u32
@@ -1273,7 +1290,7 @@ fn create_node(
     runtime.watches.emit(parent_inode,
         nanami_client::vfs::watch::CREATE | if is_directory { nanami_client::vfs::watch::ISDIR } else { 0 },
         0, unsafe { core::slice::from_raw_parts(name, name_len) });
-    Ok(inode_no)
+    Ok((inode_no, inode))
 }
 
 fn remove_node(
@@ -1281,8 +1298,10 @@ fn remove_node(
     parent_inode: u32,
     name: *const u8,
     name_len: usize,
+    expected: Option<u32>,
 ) -> Result<(), Word> {
     let (inode_no, block, offset) = find_directory_entry(runtime, parent_inode, name, name_len)
+        .filter(|&(number, _, _)| expected.is_none_or(|checked| checked == number))
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
     let inode = read_inode(runtime, inode_no)
         .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
@@ -1372,6 +1391,16 @@ fn link_node(
 ) -> Result<(), Word> {
     let (inode_no, _, _) = find_directory_entry(runtime, old_parent, old_name, old_name_len)
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
+    link_inode(runtime, inode_no, new_parent, new_name, new_name_len)
+}
+
+fn link_inode(
+    runtime: &mut Ext2Runtime,
+    inode_no: u32,
+    new_parent: u32,
+    new_name: *const u8,
+    new_name_len: usize,
+) -> Result<(), Word> {
     let mut inode = read_inode(runtime, inode_no)
         .map_err(|_| nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
     if (inode.mode & EXT2_S_IFMT) == EXT2_S_IFDIR {
@@ -1408,6 +1437,7 @@ fn rename_node(
     new_parent: u32,
     new_name: *const u8,
     new_name_len: usize,
+    expected: Option<(u32, Option<u32>)>,
 ) -> Result<(), Word> {
     let (inode_no, old_block, old_offset) =
         find_directory_entry(runtime, old_parent, old_name, old_name_len)
@@ -1418,9 +1448,13 @@ fn rename_node(
     if file_type == EXT2_FT_DIR && is_directory_ancestor(runtime, inode_no, new_parent)? {
         return Err(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
     }
-    let replaced = if let Some((target, block, offset)) =
-        find_directory_entry(runtime, new_parent, new_name, new_name_len)
-    {
+    let destination = find_directory_entry(runtime, new_parent, new_name, new_name_len);
+    // The rooted path checked permissions on these exact inodes. A failed
+    // second lookup must not turn a replacement into a fresh insertion.
+    if expected.is_some_and(|pair| pair != (inode_no, destination.map(|entry| entry.0))) {
+        return Err(nanami_runtime::OS_RESPONSE_FATAL);
+    }
+    let replaced = if let Some((target, block, offset)) = destination {
         if target == inode_no {
             return Ok(()); // Two hard links to the same inode: no change.
         }

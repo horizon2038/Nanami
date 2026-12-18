@@ -103,6 +103,9 @@ enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 #[derive(Clone, Copy, Debug)]
 struct LinuxFile {
     kind: LinuxFileKind,
@@ -132,7 +135,12 @@ mod state {
     pub use crate::{poll_objects, readiness, unix_sockets};
 }
 use readiness::*;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
 struct Rootfs {
+    pid_namespace: pid_model::PidNamespace,
+    pub user_ids: crate::user_ids::UserIds,
+    credentials: nanami_uapi::vfs::PathCredentials,
     leader: Word,
 }
 mod filesystem {
@@ -190,7 +198,7 @@ impl Runtime {
                     pid,
                     exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
-                    rootfs: Rootfs { leader: 0 },
+                    rootfs: Rootfs { pid_namespace: Default::default(), leader: 0, credentials: Default::default(), user_ids: Default::default() },
                     readiness_wait: None,
                 })
                 .collect(),
@@ -1519,7 +1527,14 @@ fn header(iov: &mut [Iov], control: &mut [u8]) -> Header {
 }
 #[test]
 fn dbus_credentials_authentication_accepts_only_the_actual_sender_identity() {
+    for (uid, gid) in [(0, 0), (70001, 70002)] {
+        check_sender_identity(uid, gid);
+    }
+}
+
+fn check_sender_identity(uid: u32, gid: u32) {
     let mut r = Runtime::new();
+    r.managed_process_mut(10).unwrap().rootfs.credentials = nanami_uapi::vfs::PathCredentials { uid, gid };
     let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
     let mut control = [0u8; 32];
     control[..8].copy_from_slice(&28u64.to_ne_bytes());
@@ -1531,10 +1546,10 @@ fn dbus_credentials_authentication_accepts_only_the_actual_sender_identity() {
         len: 1,
     }];
     for (identity, expected) in [
-        ([11u32, 0, 0], -EPERM as isize),
-        ([10, 1000, 0], -EPERM as isize),
-        ([10, 0, 1000], -EPERM as isize),
-        ([10, 0, 0], 1),
+        ([11u32, uid, gid], -EPERM as isize),
+        ([10, uid ^ 1, gid], -EPERM as isize),
+        ([10, uid, gid ^ 1], -EPERM as isize),
+        ([10, uid, gid], 1),
     ] {
         for (index, value) in identity.iter().enumerate() {
             control[16 + index * 4..20 + index * 4].copy_from_slice(&value.to_ne_bytes());
@@ -3210,3 +3225,17 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn queued_sender_and_peer_credentials_use_the_receivers_pid_namespace() {
+    let mut rt = Runtime::new();
+    let original = credentials(&rt, 10).unwrap();
+    rt.managed[1].rootfs.pid_namespace = pid_model::PidNamespace::INITIAL.child(20);
+    let inside = credentials(&rt, 20).unwrap();
+    assert_eq!(visible_credentials(&rt, 20, inside).unwrap().pid, 1);
+    assert_eq!(visible_credentials(&rt, 20, original).unwrap().pid, 0);
+    assert_eq!(visible_credentials(&rt, 10, inside).unwrap().pid, 20);
+    rt.managed[0].rootfs.pid_namespace = rt.managed[1].rootfs.pid_namespace;
+    rt.managed.pop();
+    assert_eq!(visible_credentials(&rt, 10, inside).unwrap().pid, 1);
+}

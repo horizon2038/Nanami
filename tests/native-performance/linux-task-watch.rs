@@ -85,6 +85,7 @@ impl Channel {
     }
 }
 struct Process {
+    rootfs: Root,
     pid: Word,
     tgid: Word,
     domain: Word,
@@ -126,6 +127,7 @@ impl Runtime {
         Self {
             managed: vec![
                 Process {
+                    rootfs: Root::default(),
                     pid: 1,
                     tgid: 1,
                     domain: 1,
@@ -133,6 +135,7 @@ impl Runtime {
                     files: vec![LinuxFile::EMPTY; LINUX_FD_MAX],
                 },
                 Process {
+                    rootfs: Root::default(),
                     pid: 2,
                     tgid: 2,
                     domain: 1,
@@ -150,6 +153,9 @@ impl Runtime {
             scratch,
             queue,
         }
+    }
+    fn managed_process_mut(&mut self, pid: Word) -> Option<&mut Process> {
+        self.managed.iter_mut().find(|p| p.pid == pid)
     }
     fn managed_process(&self, pid: Word) -> Option<&Process> {
         self.managed.iter().find(|process| process.pid == pid)
@@ -453,3 +459,16 @@ fn pidfd_checks_context_and_survives_reaping_and_process_slot_reuse() {
         Err(ESRCH)
     );
 }
+
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
+#[derive(Clone, Copy, Debug, Default)]
+struct Root {
+    ns_caps: ns_caps::NamespaceCaps,
+    proc_root: usize,
+    pid_namespace: pid_model::PidNamespace,
+}
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/namespace_caps.rs"]
+mod ns_caps;

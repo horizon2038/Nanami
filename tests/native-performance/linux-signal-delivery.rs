@@ -109,6 +109,7 @@ struct TerminalControl {
 }
 #[derive(Clone, Copy, Default)]
 struct Rootfs {
+    pid_namespace: pid_model::PidNamespace,
     prepared: bool,
     leader: Word,
 }
@@ -1014,3 +1015,7 @@ fn consumed_signal_wait_restores_arguments_without_entering_a_handler() {
     });
     assert!(!runtime.managed[0].signal_waiting);
 }
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;

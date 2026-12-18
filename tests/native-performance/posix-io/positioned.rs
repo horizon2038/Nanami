@@ -15,9 +15,9 @@ mod memfd {
 }
 mod virtual_files {
     use super::*;
-    pub(super) fn pread(_: &mut Runtime, pid: Word, resource: Word, buffer: Word,
+    pub(super) fn pread(_: &mut Runtime, pid: Word, file: LinuxFile, buffer: Word,
         len: Word, offset: Word) -> Result<Word, i32> {
-        assert_eq!((pid, resource, buffer, len, offset), (1, (9 << 32) | 18, 4096, 17, 53));
+        assert_eq!((pid, file.resource, buffer, len, offset), (1, (9 << 32) | 18, 4096, 17, 53));
         Ok(11)
     }
 }

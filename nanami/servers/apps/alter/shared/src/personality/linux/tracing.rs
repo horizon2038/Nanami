@@ -217,7 +217,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | super::SYS_OPEN_BY_HANDLE_AT => return 3,
         super::SYS_PIDFD_SEND_SIGNAL => return 4,
         super::SYS_WAITID | super::SYS_NAME_TO_HANDLE_AT => return 5,
-        super::SYS_SETUID | super::SYS_SETGID => return 1,
+        super::SYS_UNSHARE | super::SYS_SETUID | super::SYS_SETGID => return 1,
         super::SYS_SETRESUID
         | super::SYS_SETRESGID
         | super::SYS_SHMGET
@@ -317,7 +317,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | super::SYS_CLOCK_NANOSLEEP
         | SYS_EPOLL_CTL
         | SYS_EPOLL_WAIT => 4,
-        SYS_CLONE | SYS_STATX | SYS_FCHOWNAT | SYS_LINKAT => 5,
+        SYS_CLONE | SYS_STATX | SYS_FCHOWNAT | SYS_LINKAT | super::SYS_RENAMEAT2 => 5,
         _ => 6,
     }
 }
@@ -330,6 +330,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_TIMER_GETTIME => return b"timer_gettime",
         SYS_TIMER_GETOVERRUN => return b"timer_getoverrun",
         SYS_TIMER_DELETE => return b"timer_delete",
+        super::SYS_UNSHARE => return b"unshare",
         super::SYS_CLOSE_RANGE => return b"close_range",
         super::SYS_INOTIFY_INIT => return b"inotify_init",
         super::SYS_INOTIFY_INIT1 => return b"inotify_init1",
@@ -502,6 +503,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_UNLINKAT => b"unlinkat",
         SYS_LINKAT => b"linkat",
         SYS_RENAMEAT => b"renameat",
+        super::SYS_RENAMEAT2 => b"renameat2",
         SYS_READLINKAT => b"readlinkat",
         SYS_FACCESSAT => b"faccessat",
         SYS_FACCESSAT2 => b"faccessat2",

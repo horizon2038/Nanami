@@ -48,14 +48,15 @@ pub(super) fn create(
                     return Err(EINVAL);
                 }
                 let tid = if notification == 4 {
-                    if target <= 0
-                        || runtime.managed_process(target as Word).is_none_or(|task| {
+                    if target <= 0 { return Err(EINVAL); }
+                    let target = pid_namespace::resolve(runtime, pid, target as Word).map_err(|_| EINVAL)?;
+                    if runtime.managed_process(target).is_none_or(|task| {
                             task.exited || task.tgid != runtime.thread_group(pid)
                         })
                     {
                         return Err(EINVAL);
                     }
-                    Some(target as Word)
+                    Some(target)
                 } else {
                     None
                 };

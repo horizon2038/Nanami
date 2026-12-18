@@ -68,8 +68,12 @@ pub const POSIX_REQUEST_FTRUNCATE: Word = 0xa13a;
 pub const POSIX_REQUEST_CREATE_SOCKET_NODE: Word = 0xa13b;
 pub const POSIX_REQUEST_PATH: Word = 0xa13c;
 pub const POSIX_REQUEST_FLOCK: Word = 0xa13d;
-/// arg0: FD, arg1: permission/special mode bits; VFS path-error reply format.
+/// FD and packed UID/GID. Use u32::MAX to leave a field unchanged.
 pub const POSIX_REQUEST_FCHOWN: Word = 0xa150;
+/// Translate an owned FD and forward VFS_REQUEST_FSETATTR_AS. Only a
+/// privileged supervisor can supply another identity for an operation.
+pub const POSIX_REQUEST_FSETATTR_AS: Word = 0xa14c;
+/// Descriptor and permission bits (0000..7777). Uses VFS path-error replies.
 pub const POSIX_REQUEST_FCHMOD: Word = 0xa13e;
 /// arg0 FD, arg1 aligned file offset. MAP returns a backing-page alias in the
 /// authenticated mapper, which must expose only read-only application aliases.
@@ -96,7 +100,10 @@ pub const POSIX_REQUEST_PREAD_VERSIONED: Word = 0xa144;
 pub const POSIX_READ_DIR_BIASED_ERROR: Word = 0xa143_0001;
 /// Rooted read-only open. Separate from PATH so older proxies cannot forward
 /// an operation whose returned VFS handle they do not know how to own/translate.
+/// The target word of VFS_PATH_OPEN_READONLY may carry POSIX_O_DIRECTORY
+/// and these status flags. Only the directory requirement reaches VFS.
 pub const POSIX_REQUEST_OPEN_ROOTED: Word = 0xa142;
+pub const POSIX_ROOTED_READ_STATUS: Word = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
 /// Same path/FD payload as OPEN_ROOTED; detail1 also carries a VFS read grant.
 pub const POSIX_REQUEST_OPEN_ROOTED_GRANTED: Word = 0xa145;
 /// Negotiated readonly FD whose shared offset is owned by VFS. A cursor flag

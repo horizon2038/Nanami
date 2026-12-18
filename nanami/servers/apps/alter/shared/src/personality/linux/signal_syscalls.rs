@@ -264,8 +264,9 @@ pub(super) fn sys_tgkill(
         return Err(ESRCH);
     }
     sys_kill(runtime, caller, tid, 0)?;
-    if signal != 0 {
-        signals_runtime::queue(runtime, tid, Info::new(signal, -6, caller))?;
+    if signal != 0 && pid_namespace::accepts(runtime, caller, tid, signal) {
+        let sender = pid_namespace::visible(runtime, tid, runtime.thread_group(caller));
+        signals_runtime::queue(runtime, tid, Info::new(signal, -6, sender))?;
     }
     Ok(0)
 }
@@ -288,6 +289,8 @@ pub(super) fn sys_sigqueue(
         return Err(EPERM);
     }
     info.bytes[..4].copy_from_slice(&(signal as u32).to_le_bytes());
-    signals_runtime::queue_group(runtime, target, info)?;
+    if pid_namespace::accepts(runtime, caller, target, signal) {
+        signals_runtime::queue_group(runtime, target, info)?;
+    }
     Ok(0)
 }

@@ -24,6 +24,7 @@ pub(super) fn path_error(error: PathError) -> i32 {
         PathError::Filesystem(code) => match code {
             VFS_PATH_ERROR_MISSING => ENOENT,
             VFS_PATH_ERROR_NOT_DIRECTORY => ENOTDIR,
+            VFS_PATH_ERROR_IS_DIRECTORY => EISDIR,
             VFS_PATH_ERROR_LOOP => ELOOP,
             VFS_PATH_ERROR_TOO_LONG => ENAMETOOLONG,
             VFS_PATH_ERROR_EXISTS => EEXIST,
@@ -32,6 +33,9 @@ pub(super) fn path_error(error: PathError) -> i32 {
             VFS_PATH_ERROR_READ_ONLY => EROFS,
             VFS_PATH_ERROR_UNSUPPORTED => EOPNOTSUPP,
             VFS_PATH_ERROR_ACCESS => EACCES,
+            VFS_PATH_ERROR_NOT_EMPTY => ENOTEMPTY,
+            VFS_PATH_ERROR_PERMISSION => EPERM,
+            VFS_PATH_ERROR_FD_LIMIT => EMFILE,
             _ => EINVAL,
         },
     }
@@ -52,6 +56,144 @@ pub(super) fn request_path(
         copy_reply_to_shm(runtime, details.0);
     }
     Ok(details)
+}
+
+/// The Linux caller has already handled virtual mounts. Rewalk the canonical
+/// path under the guest root and test the final component in the same dispatch
+/// as insertion. Do not reopen by name after a successful create.
+pub(super) fn create_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, directory: bool,
+) -> Result<Word, i32> {
+    let op = if directory { VFS_PATH_MKDIR } else { VFS_PATH_CREATE_FILE };
+    open_current(runtime, pid, len, options, op, 0)
+}
+
+pub(super) fn open_current(
+    runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, op: Word, flags: Word,
+) -> Result<Word, i32> {
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    if path.first() != Some(&b'/') || len >= LINUX_CWD_MAX { return Err(EINVAL); }
+    let (result, kind) = request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT,
+        path, &options.encode().to_le_bytes(), flags, 0)?;
+    if op == VFS_PATH_MKDIR {
+        if result != 0 || kind != 0 { return Err(EIO); }
+    } else if kind != VFS_FILE_TYPE_REGULAR || result == VFS_PATH_OPEN_NONE {
+        if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, result); }
+        return Err(EIO);
+    }
+    Ok(result)
+}
+
+/// Preserve the final component before canonicalization. In particular,
+/// "link/" must never turn an unlink or rmdir into removal of its target.
+pub(super) fn remove_at(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, directory: bool,
+) -> Result<Word, i32> {
+    if input_bytes == 0 { return Err(ENOENT); }
+    if input_bytes >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let end = input.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
+    let special = match input[..end].rsplit(|&b| b == b'/').next() {
+        Some(b".") => Some(if directory { EINVAL } else { EISDIR }),
+        Some(b"..") => Some(if directory { ENOTEMPTY } else { EISDIR }),
+        _ => None,
+    };
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
+    if let Some(error) = special { return Err(error); }
+    let len = resolved.bytes;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    if !directory && end != input_bytes {
+        return Err(match resolved.file_type {
+            VFS_FILE_TYPE_DIRECTORY => EISDIR,
+            VFS_FILE_TYPE_UNKNOWN => ENOENT,
+            _ => ENOTDIR,
+        });
+    }
+    let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, path, &[], 0, 0)? {
+        (0, 0) => Ok(0),
+        _ => Err(EIO),
+    }
+}
+
+/// Strip trailing slashes before the no-follow walk so a symlink to a
+/// directory never becomes the object moved. Both dirfds are resolved
+/// independently before submitting one rooted namespace mutation.
+pub(super) fn rename_path(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, pointer: Word, source_kind: Option<Word>,
+) -> Result<ResolvedPath, i32> {
+    let len = read_c_string(runtime, pid, pointer)?;
+    if len == 0 { return Err(ENOENT); }
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let end = path.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
+    let special = matches!(path[..end].rsplit(|&b| b == b'/').next(), Some(b"." | b".."));
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
+    if special { return Err(EBUSY); }
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    if end != len {
+        let kind = source_kind.unwrap_or(resolved.file_type);
+        if kind == VFS_FILE_TYPE_UNKNOWN { return Err(ENOENT); }
+        if kind != VFS_FILE_TYPE_DIRECTORY { return Err(ENOTDIR); }
+    }
+    Ok(resolved)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LinkPath {
+    Source { follow: bool },
+    Destination,
+}
+
+/// A destination with trailing slashes must already exist, so a link can
+/// never create it. Resolve the last component without following symlinks.
+pub(super) fn link_path(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, pointer: Word, path: LinkPath,
+) -> Result<Word, i32> {
+    let len = read_c_string(runtime, pid, pointer)?;
+    if len == 0 { return Err(ENOENT); }
+    let (end, follow) = match path {
+        LinkPath::Source { follow } => (len, follow),
+        LinkPath::Destination => {
+            let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+            (input.iter().rposition(|&b| b != b'/').ok_or(EEXIST)? + 1, false)
+        }
+    };
+    let resolved = resolve_for_check(runtime, pid, dirfd, end, follow)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    match (path, resolved.file_type) {
+        (LinkPath::Source { .. }, VFS_FILE_TYPE_UNKNOWN) => Err(ENOENT),
+        (LinkPath::Source { .. }, _) => Ok(resolved.bytes),
+        (LinkPath::Destination, VFS_FILE_TYPE_UNKNOWN) if end != len => Err(ENOENT),
+        (LinkPath::Destination, VFS_FILE_TYPE_UNKNOWN) => Ok(resolved.bytes),
+        (LinkPath::Destination, _) => Err(EEXIST),
+    }
+}
+
+pub(super) enum PairMutation {
+    Link { follow: bool },
+    Rename { no_replace: bool },
+}
+
+pub(super) fn mutate_pair(
+    runtime: &mut Runtime, pid: Word, old_offset: Word, old_len: Word, new_len: Word,
+    mutation: PairMutation,
+) -> Result<Word, i32> {
+    // Keep the two inputs below the disjoint high request area.
+    if new_len > old_offset || old_offset.checked_add(old_len).is_none_or(|end| end > DESCRIPTOR) {
+        return Err(ENAMETOOLONG);
+    }
+    let old = unsafe { core::slice::from_raw_parts((runtime.posix_shm + old_offset) as *const u8, old_len) };
+    let new = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, new_len) };
+    let (op, flags) = match mutation {
+        PairMutation::Rename { no_replace: true } => (VFS_PATH_RENAME_NOREPLACE, 0),
+        PairMutation::Rename { no_replace: false } => (VFS_PATH_RENAME, 0),
+        PairMutation::Link { follow } => (VFS_PATH_LINK, if follow { VFS_PATH_FOLLOW_FINAL } else { 0 }),
+    };
+    match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, old, new, flags, 0)? {
+        (0, 0) => Ok(0),
+        _ => Err(EIO),
+    }
 }
 
 pub(super) fn readlink_current_path(
@@ -116,9 +258,19 @@ fn request_path_reply(
     if operation == VFS_PATH_OPEN_READONLY && output_bytes < core::mem::size_of::<PathOpenResult>() {
         return Err(EINVAL);
     }
-    let root = guest_root_for_process(runtime, pid)?;
+    let (root, caller) = guest_namespace(runtime, pid)?;
     if root.len() > PATH - ROOT {
         return Err(ENAMETOOLONG);
+    }
+    // The receiver is shared. Only the request carrying this flag may
+    // consume the identity in the descriptor tail, including after reuse.
+    let mut flags = flags;
+    if caller != PathCredentials::default() {
+        let offset = PathCredentials::offset(DESCRIPTOR, ROOT).ok_or(EIO)?;
+        unsafe {
+            core::ptr::write_unaligned((runtime.posix_shm + offset) as *mut PathCredentials, caller);
+        }
+        flags |= VFS_PATH_WITH_CREDENTIALS;
     }
     let request = PathRequest {
         operation,
@@ -166,7 +318,10 @@ fn request_path_reply(
         VFS_PATH_READLINK => super::wait_shape::path_step(runtime, pid, 1),
         _ => {},
     }
-    let details = if operation == VFS_PATH_OPEN_READONLY {
+    let details = if PathCreate::opens_file(operation) {
+        // A lost reply may have created the inode. Never retry the operation.
+        posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
+    } else if operation == VFS_PATH_OPEN_READONLY {
         loop {
             let result = match runtime.rooted_grants {
                 2 => posix_rooted_open_cursor_granted_request(runtime.posix_port, DESCRIPTOR),
@@ -211,6 +366,10 @@ fn virtual_directory(node: VirtualNode) -> Option<&'static [u8]> {
         VirtualNode::Proc => Some(b"/proc"),
         VirtualNode::ProcSelf => Some(b"/proc/self"),
         VirtualNode::ProcNet => Some(b"/proc/net"),
+        VirtualNode::ProcSys => Some(b"/proc/sys"),
+        VirtualNode::ProcSysKernel => Some(b"/proc/sys/kernel"),
+        VirtualNode::ProcSysFs => Some(b"/proc/sys/fs"),
+        VirtualNode::ProcSysFsInotify => Some(b"/proc/sys/fs/inotify"),
         VirtualNode::Sys => Some(b"/sys"),
         VirtualNode::SysClass => Some(b"/sys/class"),
         VirtualNode::SysClassInput => Some(b"/sys/class/input"),
@@ -302,9 +461,7 @@ pub(super) fn stat_with_attributes(
     runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word, follow: bool,
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     let resolved = resolve_at_with_metadata(runtime, pid, dirfd, input_bytes, follow, true)?;
-    let attributes = resolved.attributes;
-    let stat = super::metadata::stat_resolved_path(runtime, pid, resolved)?;
-    Ok((stat, attributes))
+    super::metadata::stat_resolved_path(runtime, pid, resolved, follow)
 }
 
 fn resolve_at_with_metadata(
@@ -335,6 +492,40 @@ fn resolve_inner(
     }
     let mut path = [0u8; LINUX_CWD_MAX];
     let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let root = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root;
+    if root != 0 {
+        let from_root = if input[0] == b'/' || is_at_fdcwd(dirfd) {
+            true
+        } else {
+            // Existing proc handles remain usable for relative lookups.
+            // Never reinterpret them as the original filesystem root.
+            let dir = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
+            if dir.kind != LinuxFileKind::VirtualDirectory { return Err(ENOTDIR); }
+            let node = super::procfs::node(dir.resource).ok_or(ENOTDIR)?;
+            if node == VirtualNode::ProcFdInfo && dir.resource >> 32 == root {
+                true
+            } else {
+                if !matches!(node, VirtualNode::Proc | VirtualNode::ProcFd | VirtualNode::ProcTask)
+                    || input.split(|b| *b == b'/').any(|c| c == b"..")
+                {
+                    return Err(ENOENT);
+                }
+                false
+            }
+        };
+        if from_root {
+            // This virtual directory has no subdirectories. Never normalize
+            // missing/.. into success, or fall through to a VFS mount.
+            if !input.split(|b| *b == b'/').all(|c| matches!(c, b"" | b"." | b"..")) {
+                return Err(ENOENT);
+            }
+            unsafe { (runtime.posix_shm as *mut u8).write(b'/'); }
+            return Ok(ResolvedPath {
+                bytes: 1, metadata: None, attributes: None, file_type: VFS_FILE_TYPE_DIRECTORY,
+                opened: None, read_grant: 0, read_cursor: false,
+            });
+        }
+    }
     let mut directory = VFS_PATH_DIRECTORY_ROOT;
     let mut proc_directory = [0u8; 64];
     let (prefix, prefix_bytes) = if input[0] == b'/' {
@@ -503,21 +694,15 @@ pub(super) fn fchdir(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word,
         *(runtime.posix_shm as *mut u8) = b'.';
     }
     let bytes = resolve_at(runtime, pid, fd, 1, true)?;
+    if bytes != 1 && runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root != 0 {
+        return Err(ENOENT);
+    }
     // set_cwd only copies into process records; it does not mutate SHM or do I/O.
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
     if !runtime.set_cwd(pid, path) {
         return Err(ENAMETOOLONG);
     }
     Ok(0)
-}
-
-pub(super) fn resolve_nofollow(
-    runtime: &mut Runtime,
-    pid: Word,
-    pointer: Word,
-) -> Result<Word, i32> {
-    let bytes = read_c_string(runtime, pid, pointer)?;
-    resolve_at(runtime, pid, LINUX_AT_FDCWD, bytes, false)
 }
 
 pub(super) fn symlink(

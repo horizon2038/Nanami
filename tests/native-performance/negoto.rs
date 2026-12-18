@@ -7,6 +7,7 @@ mod graphics;
 mod abi {
     pub const ALTER_PATH_MAX: usize = 256;
 }
+mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 mod context;
 use context::RootfsContext;

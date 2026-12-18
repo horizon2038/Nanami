@@ -3,6 +3,10 @@
 use crate::Word;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+/// Maximum registrations in the filesystem service, shared across clients.
+/// Replacing an existing registration does not consume a slot.
+pub const WATCH_LIMIT: usize = 4096;
+
 pub const ATTACH: Word = 0x9125;
 pub const ADD: Word = 0x9126;
 pub const REMOVE: Word = 0x9127;

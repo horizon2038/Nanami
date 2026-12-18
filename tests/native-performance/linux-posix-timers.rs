@@ -14,7 +14,14 @@ mod process {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/signals.rs"]
 mod signals;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/pid_namespace.rs"]
+mod pid_namespace;
+struct LinuxSyscallContext { number: Word, args: [Word; 6] }
+use x86::*;
 mod common {
+    pub mod context { pub use crate::pid_model::PidNamespace; }
     pub(crate) use crate::signals;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/aarch64.rs"]
@@ -33,7 +40,11 @@ fn timers_deadline(runtime: &Runtime) -> Option<Word> {
         .min()
 }
 
+#[derive(Default)]
+struct Root { pid_namespace: pid_model::PidNamespace }
 struct Process {
+    rootfs: Root,
+    parent_pid: Word,
     pid: Word,
     tgid: Word,
     exited: bool,
@@ -68,18 +79,21 @@ impl Runtime {
         Self {
             managed: vec![
                 Process {
+                    rootfs: Root::default(), parent_pid: 0,
                     pid: 10,
                     tgid: 10,
                     exited: false,
                     signals: leader,
                 },
                 Process {
+                    rootfs: Root::default(), parent_pid: 0,
                     pid: 11,
                     tgid: 10,
                     exited: false,
                     signals: helper,
                 },
                 Process {
+                    rootfs: Root::default(), parent_pid: 0,
                     pid: 20,
                     tgid: 20,
                     exited: false,
@@ -648,3 +662,25 @@ fn interval_timer_expiration_skips_missed_periods_and_queues_one_group_signal() 
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn timer_target_and_signal_ids_resolve_in_the_callers_pid_namespace() {
+    let mut rt = Runtime::new();
+    let root = pid_model::PidNamespace::INITIAL;
+    let child = root.child(10);
+    rt.managed[0].rootfs.pid_namespace = child;
+    rt.managed[1].rootfs.pid_namespace = child;
+    rt.managed[0].parent_pid = 20;
+    assert_eq!(pid_namespace::ppid(&rt, 10), Ok(0));
+    assert_eq!(pid_namespace::tgid(&rt, 11), Ok(1));
+    assert_eq!(pid_namespace::tid(&rt, 11), Ok(11));
+    assert_eq!(pid_namespace::resolve(&rt, 11, 1), Ok(10));
+    assert_eq!(pid_namespace::resolve(&rt, 11, 10), Err(ESRCH));
+    assert_eq!(pid_namespace::resolve(&rt, 11, 20), Err(ESRCH));
+    assert_eq!(pid_namespace::resolve(&rt, 20, 10), Ok(10));
+    let mut syscall = LinuxSyscallContext { number: SYS_TGKILL, args: [1, 11, 0, 0, 0, 0] };
+    pid_namespace::translate(&rt, 11, &mut syscall).unwrap();
+    assert_eq!(syscall.args[..2], [10, 11]);
+    assert!(!pid_namespace::accepts(&rt, 11, 10, signals::SIGKILL));
+    assert!(pid_namespace::accepts(&rt, 20, 10, signals::SIGKILL));
+}

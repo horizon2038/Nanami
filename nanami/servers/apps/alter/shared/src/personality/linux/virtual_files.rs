@@ -30,6 +30,7 @@ pub(super) fn sys_virtual_getdents(
         let entry = if matches!(
             directory,
             VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
+                | VirtualNode::ProcNamespaces | VirtualNode::ProcFdInfo
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
@@ -55,7 +56,7 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if node == VirtualNode::ProcFdEntry {
+        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace) {
             super::LINUX_DT_LNK
         } else if node.is_directory() {
             LINUX_DT_DIR
@@ -91,6 +92,10 @@ pub(super) fn sys_virtual_read(
     len: Word,
 ) -> Result<Word, i32> {
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
+    if node.is_namespace() { return Err(EINVAL); }
+    if super::user_namespace::is_map(node) {
+        super::user_namespace::check_file(runtime, file, false)?;
+    }
     if node.is_random_device() {
         return super::random::read_device(
             runtime, pid, user_buffer, len, file.flags & LINUX_O_NONBLOCK != 0,
@@ -105,7 +110,7 @@ pub(super) fn sys_virtual_read(
         write_target_memory(runtime, pid, user_buffer, bytes)?;
         return Ok(bytes);
     }
-    let amount = read_contents(runtime, pid, node, file.resource, file.offset, user_buffer, len)?;
+    let amount = read_contents(runtime, pid, node, file, file.offset, user_buffer, len)?;
     if amount != 0 {
         file.offset = file.offset.checked_add(amount).ok_or(EINVAL)?;
         if !runtime.set_linux_file(pid, fd, file) {
@@ -118,12 +123,17 @@ pub(super) fn sys_virtual_read(
 pub(super) fn pread(
     runtime: &mut Runtime,
     pid: Word,
-    resource: Word,
+    file: LinuxFile,
     buffer: Word,
     len: Word,
     offset: Word,
 ) -> Result<Word, i32> {
+    let resource = file.resource;
     let node = super::procfs::node(resource).ok_or(EBADF)?;
+    if node.is_namespace() { return Err(super::ESPIPE); }
+    if super::user_namespace::is_map(node) {
+        super::user_namespace::check_file(runtime, file, false)?;
+    }
     if !node.is_regular_file() {
         return Err(super::ESPIPE);
     }
@@ -136,7 +146,7 @@ pub(super) fn pread(
     if buffer == 0 || buffer.checked_add(len).is_none() {
         return Err(super::EFAULT);
     }
-    read_contents(runtime, pid, node, resource, offset, buffer, len)
+    read_contents(runtime, pid, node, file, offset, buffer, len)
 }
 
 // Both reads resolve the same subject and permissions on every call. Only
@@ -145,14 +155,28 @@ fn read_contents(
     runtime: &mut Runtime,
     pid: Word,
     node: VirtualNode,
-    resource: Word,
+    file: LinuxFile,
     offset: Word,
     user_buffer: Word,
     len: Word,
 ) -> Result<Word, i32> {
+    let resource = file.resource;
+    // An fd opened before unshare still selects the initial namespace,
+    // even when /proc/self now points at different ID maps.
+    if file.posix_fd == 0 && super::user_namespace::is_map(node) {
+        super::procfs::validate(runtime, pid, resource)?;
+        let bytes = super::procfs::initial_id_map(node);
+        let suffix = &bytes[offset.min(bytes.len())..];
+        let count = suffix.len().min(len);
+        if count != 0 {
+            super::guest_memory::copyout_owned(runtime, pid, user_buffer, &suffix[..count])?;
+        }
+        return Ok(count);
+    }
     if resource >> 32 != 0 && !matches!(node, VirtualNode::ProcSelfExe | VirtualNode::ProcMounts | VirtualNode::ProcMountInfo)
         || node == VirtualNode::ProcUptime
         || node == VirtualNode::ProcSystemStat
+        || matches!(node, VirtualNode::ProcMaxUserWatches | VirtualNode::ProcCapLastCap)
         || node == VirtualNode::ProcCpuInfo
     {
         let amount = if let Some(result) = super::procfs::try_read_current_shm(
@@ -233,13 +257,17 @@ fn read_contents(
 }
 
 pub(super) fn sys_virtual_write(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     pid: Word,
     fd: Word,
+    user_buffer: Word,
     len: Word,
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
-    let node = VirtualNode::from_id(file.resource).ok_or(EBADF)?;
+    let node = super::procfs::node(file.resource).ok_or(EBADF)?;
+    if super::user_namespace::is_map(node) {
+        return super::user_namespace::write(runtime, pid, fd, file, node, user_buffer, len);
+    }
     node.discards_writes().then_some(len).ok_or(EBADF)
 }
 
@@ -331,7 +359,7 @@ fn open_virtual_resource(
     if node.is_directory() && access_mode != LINUX_O_RDONLY {
         return Err(EISDIR);
     }
-    if node.is_regular_file()
+    if node.is_regular_file() && !super::user_namespace::is_map(node)
         && (access_mode != LINUX_O_RDONLY || (linux_flags & (LINUX_O_CREAT | LINUX_O_TRUNC)) != 0)
     {
         return Err(EROFS);
@@ -342,6 +370,17 @@ fn open_virtual_resource(
         0
     } | (linux_flags & LINUX_O_NONBLOCK);
     let file = match node {
+        VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace => {
+            if linux_flags & super::LINUX_O_NOFOLLOW != 0 { return Err(super::ELOOP); }
+            // Hold an immutable nsfs identity, independent of PID lifetime
+            // and subsequent unshare. There is no POSIX backend for this fd.
+            let mut file = LinuxFile::virtual_node(LinuxFileKind::VirtualFile, node.id(), fd_flags);
+            file.posix_fd = super::procfs::namespace_inode(runtime, pid, resource)?;
+            file
+        }
+        node if super::user_namespace::is_map(node) => {
+            super::user_namespace::open(runtime, pid, resource, linux_flags, fd_flags)?
+        }
         VirtualNode::Root => {
             let root = super::guest_root_for_process(runtime, pid)?;
             unsafe {

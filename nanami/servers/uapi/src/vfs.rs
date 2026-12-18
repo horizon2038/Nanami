@@ -27,9 +27,12 @@ pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;
 pub const VFS_REQUEST_FREEZE: Word = 0x9114;
 pub const VFS_REQUEST_THAW: Word = 0x9115;
 pub const VFS_REQUEST_PATH: Word = 0x9116;
-/// arg0: owned open handle, arg1: permission/special mode bits (0000..7777).
-/// Returns the same precise filesystem errors as VFS_REQUEST_PATH.
+/// Owned handle and packed UID/GID. Use u32::MAX to leave a field unchanged.
 pub const VFS_REQUEST_FCHOWN: Word = 0x9150;
+/// Handle, VFS_PATH_CHMOD or VFS_PATH_CHOWN, new value, packed caller.
+/// A separate request prevents a legacy provider from ignoring the caller.
+pub const VFS_REQUEST_FSETATTR_AS: Word = 0x9139;
+/// Descriptor and permission bits (0000..7777). Uses VFS path-error replies.
 pub const VFS_REQUEST_FCHMOD: Word = 0x9117;
 /// Read-only shared file page: arg0 owned handle, arg1 aligned file offset,
 /// arg2 peer PID. Returns a page-aligned alias in that peer. UNMAP releases
@@ -203,7 +206,96 @@ pub const VFS_PATH_OPEN_READONLY: Word = 6;
 /// Resolve the caller-owned handle in directory, confined to the supplied
 /// root. Input path must be ".". Output is a path, never a handle or grant.
 pub const VFS_PATH_HANDLE_NAME: Word = 7;
+/// Exclusive creation never follows an existing final link. The target is
+/// one little-endian word (mode and open status). A successful file request
+/// returns the newly owned handle and its type directly in the reply.
+pub const VFS_PATH_CREATE_FILE: Word = 9;
+pub const VFS_PATH_MKDIR: Word = 10;
+/// Open a canonical regular file for both reading and writing. The target
+/// carries PathCreate status and mode. ALLOW_MISSING permits creation.
+/// A final symlink is rejected, including after a concurrent rename.
+pub const VFS_PATH_OPEN_RDWR: Word = 11;
+/// Remove exactly the final entry under the given root. Never follow a
+/// terminal link or accept a dot component as the name to remove.
+pub const VFS_PATH_UNLINK: Word = 12;
+pub const VFS_PATH_RMDIR: Word = 13;
+/// Both names are absolute within the same root. The target field holds the
+/// new name. Neither final component is followed.
+pub const VFS_PATH_RENAME: Word = 14;
+/// As above, but the destination must be absent in the mutation dispatch.
+pub const VFS_PATH_RENAME_NOREPLACE: Word = 15;
+/// Create a hard link at an absent target under the same root. FOLLOW_FINAL
+/// applies only to the source. The destination is never followed.
+pub const VFS_PATH_LINK: Word = 16;
+/// The same atomic open/create/truncate transaction as OPEN_RDWR, with
+/// write permission on the leaf. No read grant may accompany the reply.
+pub const VFS_PATH_OPEN_WRONLY: Word = 17;
+/// A read-only description with create or truncate side effects. Existing
+/// files require read access, plus write access for truncation only.
+pub const VFS_PATH_OPEN_RDONLY: Word = 18;
+pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathCreate {
+    pub mode: u16,
+    pub writable: bool,
+    pub append: bool,
+    pub nonblocking: bool,
+    pub sync: bool,
+}
+
+impl PathCreate {
+    /// Access required on an existing regular file, independent of the
+    /// permissions of the resulting description. Exclusive creates have
+    /// no existing leaf and use the parent directory's permissions.
+    pub fn existing_access(operation: Word, flags: Word) -> Option<u16> {
+        match operation {
+            VFS_PATH_OPEN_RDWR => Some(6),
+            VFS_PATH_OPEN_WRONLY => Some(2),
+            VFS_PATH_OPEN_RDONLY => Some(if flags & VFS_PATH_TRUNCATE != 0 { 6 } else { 4 }),
+            _ => None,
+        }
+    }
+
+    pub fn opens_file(operation: Word) -> bool {
+        operation == VFS_PATH_CREATE_FILE || Self::existing_access(operation, 0).is_some()
+    }
+
+    /// Validate before forwarding and again at the filesystem. A malformed
+    /// request must never turn an exclusive create into a truncating open.
+    pub fn from_request(operation: Word, flags: Word, bits: Word) -> Option<Self> {
+        let flags = flags & !VFS_PATH_WITH_CREDENTIALS;
+        let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
+        match operation {
+            VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
+            VFS_PATH_OPEN_RDONLY if !options.writable && flags != 0
+                && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
+            VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY if options.writable
+                && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
+            _ => None,
+        }
+    }
+
+    pub fn encode(self) -> Word {
+        (self.mode & 0o7777) as Word
+            | ((self.writable as Word) << 12)
+            | ((self.append as Word) << 13)
+            | ((self.nonblocking as Word) << 14)
+            | ((self.sync as Word) << 15)
+    }
+
+    pub fn decode(bits: Word, directory: bool) -> Option<Self> {
+        let maximum = if directory { 0o7777 } else { u16::MAX as Word };
+        (bits <= maximum).then_some(Self {
+            mode: (bits & 0o7777) as u16,
+            writable: bits & (1 << 12) != 0,
+            append: bits & (1 << 13) != 0,
+            nonblocking: bits & (1 << 14) != 0,
+            sync: bits & (1 << 15) != 0,
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +379,14 @@ pub struct PathCredentials {
 }
 
 impl PathCredentials {
+    pub const fn pack(self) -> Word {
+        self.uid as Word | ((self.gid as Word) << 32)
+    }
+
+    pub const fn unpack(ids: Word) -> Self {
+        Self { uid: ids as u32, gid: (ids >> 32) as u32 }
+    }
+
     pub fn offset(descriptor: Word, bytes: Word) -> Option<Word> {
         let offset = descriptor.checked_add(core::mem::size_of::<PathRequest>())?;
         (offset.checked_add(core::mem::size_of::<Self>())? <= bytes).then_some(offset)
@@ -321,6 +421,10 @@ pub const VFS_PATH_ERROR_NO_SPACE: Word = 8;
 pub const VFS_PATH_ERROR_READ_ONLY: Word = 9;
 pub const VFS_PATH_ERROR_UNSUPPORTED: Word = 10;
 pub const VFS_PATH_ERROR_ACCESS: Word = 11;
+pub const VFS_PATH_ERROR_FD_LIMIT: Word = 12;
+pub const VFS_PATH_ERROR_IS_DIRECTORY: Word = 13;
+pub const VFS_PATH_ERROR_NOT_EMPTY: Word = 14;
+pub const VFS_PATH_ERROR_PERMISSION: Word = 15;
 
 pub const VFS_CONTROL_ATTACH_SHARED_MEMORY: Word = 1;
 pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;

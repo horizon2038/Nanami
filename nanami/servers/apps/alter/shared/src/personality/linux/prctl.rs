@@ -1,29 +1,34 @@
 //! Task metadata, without changing executable identity or granting privileges.
 use super::*;
 
-pub(super) fn setid(id: Word) -> Result<Word, i32> {
-    // POSIX/OCI currently expose only uid/gid 0, as for setresid below.
-    // In particular, -1 is not a KEEP value for setuid/setgid.
-    if id as u32 != 0 {
-        return Err(EOPNOTSUPP);
+// The mounted identity is immutable. Accept a no-op, never a transition
+// that would leave the filesystem acting on behalf of the previous user.
+pub(super) fn setid(current: u32, id: Word) -> Result<Word, i32> {
+    if id as u32 == current && current != u32::MAX {
+        return Ok(0);
     }
-    Ok(0)
+    Err(if current == 0 { EOPNOTSUPP } else { EPERM })
 }
 
-pub(super) fn setresid(args: [Word; 6]) -> Result<Word, i32> {
-    // Native POSIX and OCI currently expose only uid/gid 0. Do not pretend a
-    // privilege drop succeeded while VFS would still execute with root rights.
-    if args[..3]
-        .iter()
-        .any(|id| !matches!(*id as u32, 0 | u32::MAX))
-    {
-        return Err(EOPNOTSUPP);
+pub(super) fn setresid(current: u32, args: [Word; 6]) -> Result<Word, i32> {
+    for &id in &args[..3] {
+        if id as u32 != u32::MAX {
+            setid(current, id)?;
+        }
     }
     Ok(0)
 }
 
 pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result<Word, i32> {
     match args[0] as u32 {
+        3 => Ok(runtime.managed_process(pid).ok_or(ESRCH)?.dumpable as Word),
+        4 => {
+            if args[1] > 1 {
+                return Err(EINVAL);
+            }
+            runtime.set_dumpable(pid, args[1] != 0).ok_or(ESRCH)?;
+            Ok(0)
+        }
         36 | 37 => {
             // PR_SET/GET_CHILD_SUBREAPER belongs to the process, not its
             // calling thread. Fork does not inherit it; exec preserves it.
@@ -145,6 +150,16 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
             // PR_GET_NAME always copies TASK_COMM_LEN bytes.
             let name = runtime.managed_process(pid).ok_or(ESRCH)?.comm;
             copyout_owned(runtime, pid, args[1], &name)?;
+            Ok(0)
+        }
+        23 | 24 => {
+            runtime.managed_process(pid).ok_or(ESRCH)?;
+            // PR_CAPBSET_DROP requires CAP_SETPCAP, including when the
+            // requested bit is already absent. Fixed identities have none.
+            if args[0] as u32 == 24 { return Err(EPERM); }
+            // PR_CAPBSET_READ queries the bounding set, not the effective
+            // mask. No capability can be acquired on exec in this model.
+            if args[1] > nanami_uapi::alter::LINUX_CAP_LAST_CAP { return Err(EINVAL); }
             Ok(0)
         }
         38 | 39 => {

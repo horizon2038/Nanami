@@ -1,6 +1,6 @@
 use super::{
     align_up_usize, map_network_error, net, read_shm_u16, read_shm_u32, read_target_memory,
-    write_target_memory, write_u16, write_u32, write_u32_to_target, write_u8, LinuxFileKind,
+    write_u16, write_u32, write_u32_to_target, write_u8, LinuxFileKind,
     Runtime, Word, EAFNOSUPPORT, EBADF, EFAULT, EINVAL, EMSGSIZE, ENOTSOCK, EOPNOTSUPP,
     LINUX_AF_INET, LINUX_AF_NETLINK, LINUX_ARPHRD_ETHER, LINUX_ARPHRD_LOOPBACK,
     LINUX_IFADDRMSG_LEN, LINUX_IFA_ADDRESS, LINUX_IFA_BROADCAST, LINUX_IFA_LABEL, LINUX_IFA_LOCAL,
@@ -80,15 +80,48 @@ pub(super) fn write_sockaddr_nl(
     address: Word,
     address_len: Word,
 ) -> Result<Word, i32> {
+    write_sender(runtime, pid, address, address_len, pid as u32)?;
+    Ok(0)
+}
+
+pub(super) fn write_sender(
+    runtime: &mut Runtime, pid: Word, address: Word, address_len: Word, port: u32,
+) -> Result<(), i32> {
     if address == 0 || address_len == 0 {
         return Err(EFAULT);
     }
     read_target_memory(runtime, pid, address_len, 4)?;
     let available = read_shm_u32(runtime, 0) as Word;
-    write_sockaddr_nl_value(runtime.posix_shm, pid as u32);
-    write_target_memory(runtime, pid, address, available.min(LINUX_SOCKADDR_NL_LEN))?;
-    write_u32_to_target(runtime, pid, address_len, LINUX_SOCKADDR_NL_LEN as u32)?;
-    Ok(0)
+    let mut sender = [0u8; LINUX_SOCKADDR_NL_LEN];
+    write_sockaddr_nl_value(sender.as_mut_ptr() as Word, port);
+    if available != 0 {
+        super::copyout_owned(runtime, pid, address, &sender[..available.min(sender.len())])?;
+    }
+    write_u32_to_target(runtime, pid, address_len, LINUX_SOCKADDR_NL_LEN as u32)
+}
+
+// recvfrom, read and recvmsg consume the same pending route dump. Finish
+// copying the payload before the address or header reuses POSIX scratch.
+pub(super) fn receive(
+    runtime: &mut Runtime, pid: Word, fd: Word, mut file: super::LinuxFile, flags: Word,
+    deliver: impl FnOnce(&mut Runtime, Word) -> Result<Word, i32>,
+) -> Result<Word, i32> {
+    use super::unix::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
+    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    if file.peer_port == 0 {
+        return Err(super::EAGAIN);
+    }
+    let bytes = build_netlink_dump(runtime, pid, file.posix_fd as u16, file.peer_ip)?;
+    let copied = deliver(runtime, bytes)?;
+    if flags & MSG_PEEK == 0 {
+        file.peer_port = 0;
+        if !runtime.set_linux_file(pid, fd, file) {
+            return Err(EBADF);
+        }
+    }
+    Ok(if flags & MSG_TRUNC != 0 { bytes } else { copied })
 }
 
 pub(super) fn write_sockaddr_nl_value(base: Word, nl_pid: u32) {

@@ -1,6 +1,9 @@
 //! Production procfs lookup, enumeration and Linux text formats; only IPC is mocked.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/syscall_filters.rs"]
+mod syscall_filters;
 use std::cell::RefCell;
 thread_local! {
     static PROCESS_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -9,12 +12,14 @@ type Word = usize;
 struct SmpInfo { online_cores: Word }
 fn map_request_error(error: i32) -> i32 { error }
 fn request_nanami_info_smp() -> Result<SmpInfo, i32> { Ok(SmpInfo { online_cores: 4 }) }
+const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EIO: i32 = 5;
 const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
+const EOPNOTSUPP: i32 = 95;
 const LINUX_PAGE_SIZE: usize = 4096;
 const ALTER_LAUNCH_MAX_ARGS: usize = 64;
 const LINUX_EXEC_STRING_MAX: usize = 4096;
@@ -27,6 +32,7 @@ mod arch;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/arch/x86_cpu_info.rs"]
 mod x86_cpu_info;
 mod posix {
+    pub const POSIX_FILE_TYPE_SYMLINK: usize = 7;
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
 }
@@ -101,8 +107,16 @@ mod state {
         pub const TERMINAL_TAG: usize = 1 << 63;
     }
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+#[allow(dead_code)]
+mod user_ids;
 #[derive(Default)]
 struct Root {
+    ns_caps: ns_caps::NamespaceCaps,
+    proc_root: usize,
+    pid_namespace: pid_model::PidNamespace,
+    pub user_ids: crate::user_ids::UserIds,
+    credentials: nanami_uapi::vfs::PathCredentials,
     leader: usize,
 }
 #[derive(Default)]
@@ -120,6 +134,8 @@ struct Mapping {
 }
 #[derive(Default)]
 pub struct Process {
+    no_new_privs: bool,
+    dumpable: bool,
     pid: usize,
     tgid: usize,
     parent_pid: usize,
@@ -151,7 +167,8 @@ impl Process {
         let mut process = Self {
             pid,
             tgid: group,
-            rootfs: Root { leader },
+            dumpable: true,
+            rootfs: Root { leader, ..Root::default() },
             ..Self::default()
         };
         process.image_name[..8].copy_from_slice(b"foo) bar");
@@ -183,6 +200,7 @@ struct Terminal {
     foreground: usize,
 }
 struct Runtime {
+    syscall_filters: syscall_filters::Filters,
     managed: Vec<Process>,
     tasks: Tasks,
     ptys: Ptys,
@@ -198,6 +216,7 @@ impl Runtime {
     fn new() -> Self {
         let mut shm = Box::new([0u8; 4096]);
         Self {
+            syscall_filters: syscall_filters::Filters::new(),
             managed: vec![
                 Process::new(9, 9, 9),
                 Process::new(3, 3, 9),
@@ -277,6 +296,36 @@ fn read(runtime: &mut Runtime, value: usize) -> String {
     let mut bytes = [0u8; 2048];
     let count = procfs::read(runtime, 9, value, 0, &mut bytes).unwrap();
     String::from_utf8(bytes[..count].to_vec()).unwrap()
+}
+
+#[test]
+fn initial_id_maps_belong_to_visible_tasks_and_support_partial_reads() {
+    let mut rt = Runtime::new();
+    let mut inodes = Vec::new();
+    for (name, expected) in [
+        ("uid_map", "         0          0 4294967295\n"),
+        ("gid_map", "         0          0 4294967295\n"),
+        ("setgroups", "allow\n"),
+    ] {
+        let v = entry(&rt, 9, format!("/proc/self/{name}").as_bytes());
+        assert_eq!(entry(&rt, 9, format!("/proc/9/task/9/{name}").as_bytes()), v);
+        assert_eq!(read(&mut rt, v), expected);
+        assert!(procfs::node(v).unwrap().is_regular_file());
+        let (info, size, kind, _, _) = procfs::stat(&rt, 9, v).unwrap();
+        assert_eq!((size, kind), (0, posix::POSIX_FILE_TYPE_REGULAR));
+        assert!(!inodes.contains(&info));
+        inodes.push(info);
+        assert!(procfs::lookup(&rt, 7, format!("/proc/9/{name}").as_bytes()).is_none());
+        assert_eq!(procfs::read(&mut rt, 7, v, 0, &mut [0; 32]), Err(ENOENT));
+        for off in (0..=expected.len()).chain([usize::MAX]) {
+            let mut buf = [0xa5; 5];
+            let bytes = &expected.as_bytes()[off.min(expected.len())..];
+            let n = bytes.len().min(4);
+            assert_eq!(procfs::read(&mut rt, 9, v, off, &mut buf[..4]), Ok(n));
+            assert_eq!(&buf[..n], &bytes[..n]);
+            assert!(buf[n..].iter().all(|&b| b == 0xa5));
+        }
+    }
 }
 
 #[test]
@@ -411,7 +460,9 @@ fn self_visibility_avoids_reloading_the_same_pid_but_checks_unknown_identity() {
 #[test]
 fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
     let mut cases = 0;
-    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm, VirtualNode::ProcStatm, VirtualNode::ProcMaps] {
+    for node in [VirtualNode::ProcStat, VirtualNode::ProcStatus, VirtualNode::ProcComm,
+        VirtualNode::ProcStatm, VirtualNode::ProcMaps, VirtualNode::ProcUidMap,
+        VirtualNode::ProcGidMap, VirtualNode::ProcSetgroups] {
         for caller in [9, 3, 7, 99] {
             for subject in [9, 3, 7, 99] {
                 for offset in [0, 1, 8, 128, 2048, usize::MAX] {
@@ -602,6 +653,31 @@ fn stat_numeric_field_bytes_match_decimal_reference_and_keep_guards() {
 }
 
 #[test]
+fn task_directory_links_follow_visible_group_members_on_each_stat() {
+    let mut r = Runtime::new();
+    let tasks = entry(&r, 8, b"/proc/self/task");
+    assert_eq!(tasks, entry(&r, 9, b"/proc/3/task"));
+    let stat = |r: &Runtime| procfs::stat(r, 9, tasks).unwrap();
+    let (number, size, kind, _, _) = stat(&r);
+    assert_eq!(kind, posix::POSIX_FILE_TYPE_DIRECTORY);
+    assert_eq!(size, 0);
+    assert_eq!((number >> 32) & 0xffff, 0o040555);
+    assert_eq!(number >> 48, 4);
+    assert_eq!(procfs::stat(&r, 7, tasks), Err(ENOENT));
+
+    // Preserve the low inode bits when the same directory gains a TID.
+    r.managed.push(Process::new(10, 3, 9));
+    r.managed.push(Process::new(11, 3, 7));
+    r.managed.push(Process::new(12, 12, 9));
+    assert_eq!(stat(&r).0 >> 48, 5);
+    assert_eq!(stat(&r).0 as u32, number as u32);
+    r.managed.retain(|p| p.pid != 8 && p.pid != 10);
+    assert_eq!(stat(&r).0 >> 48, 3);
+    r.managed.retain(|p| p.pid != 3);
+    assert_eq!(procfs::stat(&r, 9, tasks), Err(ENOENT));
+}
+
+#[test]
 fn task_directories_list_all_and_only_the_groups_threads() {
     let mut runtime = Runtime::new();
     let tasks = entry(&runtime, 9, b"/proc/3/task");
@@ -623,6 +699,42 @@ fn task_directories_list_all_and_only_the_groups_threads() {
     let text = read(&mut runtime, status);
     assert!(text.contains("Tgid:\t3\nPid:\t8\n"));
     assert!(text.contains("Threads:\t2\n"));
+}
+
+#[test]
+fn status_reads_subject_ids_and_current_per_thread_filter_chain() {
+    let mut runtime = Runtime::new();
+    let value = entry(&runtime, 9, b"/proc/3/task/8/status");
+    let self_status = entry(&runtime, 9, b"/proc/self/status");
+    runtime.managed[2].rootfs.credentials = nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 };
+    let before = read(&mut runtime, value);
+    assert!(before.contains("Uid:\t70001\t70001\t70001\t70001\n"));
+    assert!(before.contains("Gid:\t70002\t70002\t70002\t70002\n"));
+    assert!(before.contains("Groups:\t\n"));
+    for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+        assert!(before.contains(&format!("{field}:\t0000000000000000\n")));
+    }
+    assert!(before.contains("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"));
+    runtime.managed[2].no_new_privs = true;
+    for n in 1..=2 {
+        let allow = syscall_filters::Instruction {
+            code: 6, k: syscall_filters::ALLOW, ..Default::default()
+        };
+        runtime.syscall_filters.install(8, vec![allow]).unwrap();
+        let after = read(&mut runtime, value);
+        assert!(after.contains(&format!("NoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t{n}\n")));
+        let mut copy = Vec::new();
+        loop {
+            let mut chunk = [0; 7];
+            let count = procfs::read(&mut runtime, 9, value, copy.len(), &mut chunk).unwrap();
+            if count == 0 { break; }
+            copy.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(copy, after.as_bytes());
+    }
+    let own = read(&mut runtime, self_status);
+    assert!(own.contains("Uid:\t0\t0\t0\t0\n"));
+    assert!(own.contains("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"));
 }
 
 #[test]
@@ -855,3 +967,115 @@ fn fd_directory_resumes_after_holes_and_never_enumerates_a_peer_table() {
     let own = procfs::directory_entry(&r, 3, directory, 0, &mut name).unwrap().unwrap();
     assert_eq!(own.name, b"8");
 }
+
+#[test]
+fn non_dumpable_task_keeps_its_maps_and_executable_private() {
+    let mut r = Runtime::new();
+    let maps = procfs::lookup(&r, 9, b"/proc/3/maps").unwrap();
+    let exe = procfs::lookup(&r, 9, b"/proc/3/exe").unwrap();
+    let comm = procfs::lookup(&r, 9, b"/proc/3/comm").unwrap();
+    assert_eq!(procfs::validate(&r, 9, maps), Ok(()));
+    r.managed[1].dumpable = false;
+    for file in [maps, exe] {
+        assert_eq!(procfs::validate(&r, 3, file), Ok(()));
+        assert_eq!(procfs::validate(&r, 8, file), Ok(()));
+        assert_eq!(procfs::validate(&r, 9, file), Err(EACCES));
+        assert_eq!(procfs::validate(&r, 7, file), Err(ENOENT));
+    }
+    assert!(procfs::stat(&r, 9, maps).is_ok());
+    assert_eq!(procfs::validate(&r, 9, comm), Ok(()));
+    let mut bytes = [0x7f; 64];
+    assert_eq!(procfs::read(&mut r, 9, maps, 0, &mut bytes), Err(EACCES));
+    assert_eq!(bytes, [0x7f; 64]);
+    r.managed[1].dumpable = true;
+    assert_eq!(procfs::validate(&r, 9, maps), Ok(()));
+}
+
+#[test]
+fn watch_limit_matches_the_filesystem_ceiling_and_supports_partial_reads() {
+    let mut runtime = Runtime::new();
+    let mut parent = VirtualNode::Proc;
+    let mut path = b"/proc".to_vec();
+    for name in [b"sys".as_slice(), b"fs", b"inotify", b"max_user_watches"] {
+        assert!(parent.is_directory());
+        path.push(b'/');
+        path.extend_from_slice(name);
+        let child = virtual_fs::lookup(&path, false).unwrap();
+        let entry = (0..virtual_fs::PROC_ROOT_ENTRIES)
+            .filter_map(|index| virtual_fs::directory_entry(parent, index, false))
+            .find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.node.id(), child.id());
+        parent = VirtualNode::from_id(child.id()).unwrap();
+    }
+    assert!(parent.is_regular_file());
+    let expected = format!("{}\n", nanami_uapi::vfs::watch::WATCH_LIMIT);
+    let mut data = [0xaa; 2];
+    for (idx, byte) in expected.bytes().enumerate() {
+        assert_eq!(procfs::read(&mut runtime, 9, parent.id(), idx, &mut data[..1]), Ok(1));
+        assert_eq!(data, [byte, 0xaa]);
+    }
+    assert_eq!(procfs::read(&mut runtime, 9, parent.id(), expected.len(), &mut data), Ok(0));
+}
+
+#[test]
+fn last_capability_index_is_readable_through_the_kernel_directory() {
+    let mut runtime = Runtime::new();
+    let dir = virtual_fs::lookup(b"/proc/sys/kernel", false).unwrap();
+    assert!(dir.is_directory());
+    let ent = virtual_fs::directory_entry(dir, 0, false).unwrap();
+    assert_eq!(ent.name, b"cap_last_cap");
+    let file = virtual_fs::lookup(b"/proc/sys/kernel/cap_last_cap", false).unwrap();
+    assert_eq!(file.id(), ent.node.id());
+    let mut out = [0; 8];
+    let size = procfs::read(&mut runtime, 9, file.id(), 0, &mut out).unwrap();
+    assert_eq!(&out[..size], b"40\n");
+}
+
+#[test]
+fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
+    let mut rt = Runtime::new();
+    let root = procfs::lookup(&rt, 9, b"/proc/self/ns/user").unwrap();
+    let link = procfs::lookup(&rt, 9, b"/proc/3/ns/user").unwrap();
+    let path = procfs::lookup(&rt, 9, b"/proc/3/ns").unwrap();
+    assert!(procfs::lookup(&rt, 7, b"/proc/3/ns/user").is_none());
+    assert!(procfs::lookup(&rt, 9, b"/proc/self/ns/net").is_none());
+    let mut bytes = [0; 32];
+    let len = procfs::directory_path(path, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], b"/proc/3/ns");
+    let entry = procfs::directory_entry(&rt, 9, path, 0, &mut bytes).unwrap().unwrap();
+    assert_eq!((entry.name, entry.resource), (&b"user"[..], link));
+    let pid = procfs::lookup(&rt, 9, b"/proc/3/ns/pid").unwrap();
+    let entry = procfs::directory_entry(&rt, 9, path, 1, &mut bytes).unwrap().unwrap();
+    assert_eq!((entry.name, entry.resource), (&b"pid"[..], pid));
+    assert!(procfs::directory_entry(&rt, 9, path, 2, &mut bytes).unwrap().is_none());
+    let initial = procfs::namespace_inode(&rt, 9, pid).unwrap();
+    rt.managed[1].rootfs.pid_namespace = pid_model::PidNamespace::INITIAL.child(3);
+    let nested = procfs::namespace_inode(&rt, 9, pid).unwrap();
+    assert_ne!(initial, nested);
+    let len = procfs::namespace_link(nested, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], format!("pid:[{nested}]").as_bytes());
+    let original = procfs::namespace_inode(&rt, 9, root).unwrap();
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Ok(original));
+    rt.managed[1].rootfs.user_ids = user_ids::UserIds::INITIAL.child(17, 0, 0);
+    let child = procfs::namespace_inode(&rt, 9, link).unwrap();
+    assert_ne!(child, original);
+    let len = procfs::namespace_link(child, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], format!("user:[{child}]").as_bytes());
+    assert_eq!(procfs::namespace_stat(child).0 & 0xffff_ffff, child);
+    assert_eq!(procfs::stat(&rt, 9, link).unwrap().2, posix::POSIX_FILE_TYPE_SYMLINK);
+    rt.managed[1].dumpable = false;
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));
+    assert_eq!(procfs::namespace_inode(&rt, 8, link), Ok(child));
+    assert_eq!(procfs::namespace_inode(&rt, 7, link), Err(ENOENT));
+    rt.managed[1].dumpable = true;
+    rt.managed[1].rootfs.credentials.uid = 11;
+    assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));
+}
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/namespace_caps.rs"]
+mod ns_caps;

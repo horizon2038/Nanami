@@ -262,6 +262,9 @@ pub(super) const LINUX_SIGCHLD: Word = 17;
 
 pub(super) const LINUX_CLONE_VM: Word = 0x0000_0100;
 
+pub(super) const LINUX_CLONE_FS: Word = 0x0000_0200;
+pub(super) const LINUX_CLONE_FILES: Word = 0x0000_0400;
+
 pub(super) const LINUX_CLONE_PARENT_SETTID: Word = 0x0010_0000;
 
 pub(super) const LINUX_CLONE_SETTLS: Word = 0x0008_0000;
@@ -269,6 +272,7 @@ pub(super) const LINUX_CLONE_SETTLS: Word = 0x0008_0000;
 pub(super) const LINUX_CLONE_CHILD_SETTID: Word = 0x0100_0000;
 
 pub(super) const LINUX_O_CREAT: Word = 0o100;
+pub(super) const LINUX_O_EXCL: Word = 0o200;
 
 pub(super) const LINUX_O_ACCMODE: Word = 0o3;
 
@@ -438,6 +442,8 @@ pub(super) const LINUX_S_IFIFO: Word = 0o010000;
 pub(super) const LINUX_S_IFCHR: Word = 0o020000;
 
 pub(super) const LINUX_S_IFBLK: Word = 0o060000;
+
+pub(super) const LINUX_S_IFREG: Word = 0o100000;
 
 
 pub(super) const POSIX_FILE_TYPE_PIPE: Word = 0xffff_fffe;

@@ -2,14 +2,47 @@ use super::{
     arch, inherit_linux_files, map_request_error, read_register_value,
     write_guest_u32, LinuxSyscallContext, Runtime, Word, EINVAL, EIO, ENOMEM,
     ENOSYS, ESRCH, LINUX_CLONE_CHILD_SETTID, LINUX_CLONE_PARENT_SETTID, LINUX_CLONE_SETTLS,
-    LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
+    LINUX_CLONE_FS, LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
 };
+
+const CLONE_NEWNS: Word = 0x0002_0000;
+const CLONE_NEWCGROUP: Word = 0x0200_0000;
+const CLONE_NEWUTS: Word = 0x0400_0000;
+const CLONE_NEWIPC: Word = 0x0800_0000;
+use super::user_namespace::CLONE_NEWUSER;
+use super::pid_namespace::CLONE_NEWPID;
+const CLONE_NEWNET: Word = 0x4000_0000;
+const UNAVAILABLE_NAMESPACES: Word = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS
+    | CLONE_NEWIPC | CLONE_NEWNET;
 
 pub(super) fn sys_fork(
     runtime: &mut Runtime,
     parent_pid: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
+    // Linux callers probe for configured namespaces using clone. Reject
+    // unavailable namespaces before either VM path creates a child. clone3
+    // arrives here translated, while fork has no flags argument.
+    if context.number == SYS_CLONE && context.args[0] & UNAVAILABLE_NAMESPACES != 0 {
+        return Err(EINVAL);
+    }
+    let new_user = context.number == SYS_CLONE && context.args[0] & CLONE_NEWUSER != 0;
+    if new_user && context.args[0] & (LINUX_CLONE_FS | LINUX_CLONE_VM | 0x10000) != 0 {
+        return Err(EINVAL);
+    }
+    let new_pid = context.number == SYS_CLONE && context.args[0] & CLONE_NEWPID != 0;
+    if new_pid {
+        let flags = context.args[0];
+        if flags & (0x10000 | 0x8000) != 0 { return Err(EINVAL); } // THREAD or PARENT
+        let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
+        if !new_user && !parent.rootfs.ns_caps.can_create_pid_namespace() {
+            return Err(super::EPERM);
+        }
+        if context.args[0] & LINUX_CLONE_VM != 0 { return Err(super::EOPNOTSUPP); }
+        if parent.rootfs.pid_namespace.depth >= crate::common::context::PidNamespace::MAX_DEPTH {
+            return Err(super::ENOSPC);
+        }
+    }
     if context.number == SYS_CLONE && (context.args[0] & LINUX_CLONE_VM) != 0 {
         return super::threads::clone_vm(runtime, parent_pid, context);
     }
@@ -17,7 +50,8 @@ pub(super) fn sys_fork(
         return Err(EINVAL);
     }
     if context.number == SYS_CLONE {
-        let allowed = 0xff
+        let allowed = 0xff | CLONE_NEWUSER | CLONE_NEWPID
+            | LINUX_CLONE_FS
             | LINUX_CLONE_PARENT_SETTID
             | LINUX_CLONE_CHILD_SETTID
             | LINUX_CLONE_SETTLS
@@ -29,6 +63,9 @@ pub(super) fn sys_fork(
             return Err(EINVAL);
         }
     }
+    let user_ids = if new_user {
+        Some(super::user_namespace::create(runtime, parent_pid)?)
+    } else { None };
     // Keep the consumed parent values at the original snapshot point. The
     // image name must remain owned across process construction and mutation.
     let (parent_pcb, parent_fs_base, parent_owner_pid, parent_terminal_id,
@@ -36,14 +73,14 @@ pub(super) fn sys_fork(
         parent_trace_enabled, parent_diagnostics_enabled, parent_graphics_enabled,
         parent_framebuffer_size, parent_graphics_session, parent_personality,
         parent_terminal_canonical, parent_terminal_echo, parent_terminal_termios, parent_tgid,
-        parent_has_tracked_image) = {
+        parent_fs_group, parent_has_tracked_image) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
         (parent.pcb, parent.fs_base, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.program_break, parent.mapped_break,
          parent.trace_enabled, parent.diagnostics_enabled, parent.graphics_enabled,
          parent.framebuffer_size, parent.graphics_session, parent.personality,
          parent.terminal_canonical, parent.terminal_echo, parent.terminal_termios, parent.tgid,
-         parent.rootfs.root_len != 0)
+         parent.fs_group, parent.rootfs.root_len != 0)
     };
     let image_name =
         ::core::str::from_utf8(&parent_image_name[..parent_image_name_len]).map_err(|_| EINVAL)?;
@@ -153,6 +190,9 @@ pub(super) fn sys_fork(
     // for a running peer and resume it before files/VMA/TID setup completes.
     if let Some(child) = runtime.managed_process_mut(child_pid) {
         child.rootfs.prepared = true;
+        if new_pid {
+            child.rootfs.pid_namespace = child.rootfs.pid_namespace.child(child_pid);
+        }
     }
     if let Err(error) = write_clone_tid_pointers(
         runtime,
@@ -199,6 +239,11 @@ pub(super) fn sys_fork(
             runtime.remove_process(child_pid);
             return Err(ESRCH);
         };
+        // The child already inherited the rooted context, cwd and umask.
+        // Join future cwd and umask changes without borrowing a VM or FD table.
+        if context.number == SYS_CLONE && context.args[0] & LINUX_CLONE_FS != 0 {
+            child.fs_group = parent_fs_group;
+        }
         child.program_break = parent_program_break;
         child.mapped_break = parent_mapped_break;
         child.fs_base = child_fs_base;
@@ -211,6 +256,10 @@ pub(super) fn sys_fork(
         child.terminal_canonical = parent_terminal_canonical;
         child.terminal_echo = parent_terminal_echo;
         child.terminal_termios = parent_terminal_termios;
+        if let Some(ids) = user_ids {
+            child.rootfs.user_ids = ids;
+            child.rootfs.ns_caps = crate::common::context::NamespaceCaps::OWNER;
+        }
         child.parent_pid = parent_tgid;
     }
     runtime.inherit_signals(parent_pid, child_pid);
@@ -322,7 +371,8 @@ pub(super) fn write_clone_tid_pointers(
         write_guest_u32(runtime, parent_pid, parent_tid, child_pid as u32)?;
     }
     if write_child_tid {
-        write_guest_u32(runtime, child_pid, child_tid, child_pid as u32)?;
+        let tid = super::pid_namespace::tid(runtime, child_pid)?;
+        write_guest_u32(runtime, child_pid, child_tid, tid as u32)?;
     }
     Ok(())
 }

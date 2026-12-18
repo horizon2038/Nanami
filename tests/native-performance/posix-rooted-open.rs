@@ -30,6 +30,9 @@ mod vfs {
             let request = unsafe { ((state.shm + offset) as *const PathRequest).read_unaligned() };
             state.requests.push(request);
             let descriptor = state.descriptor;
+            if PathCreate::opens_file(request.operation) {
+                return Ok((descriptor, state.kind));
+            }
             let base = state.shm + request.output_offset;
             let prefix = if request.operation == VFS_PATH_OPEN_READONLY { std::mem::size_of::<PathOpenResult>() } else { 0 };
             unsafe {
@@ -63,6 +66,11 @@ mod vfs {
         let (bytes, kind) = vfs_path_request(port, offset)?;
         let (grant,flag) = BACKEND.with(|b| { let b=b.borrow(); (b.grant,b.cursor_flag.unwrap_or(b.grant!=0)) });
         Ok((bytes, kind | (grant << VFS_OPEN_GRANT_TYPE_BITS) | if flag { VFS_OPEN_CURSOR_TYPE_FLAG } else { 0 }))
+    }
+    pub fn vfs_fsetattr_as(_: Word, handle: Word, op: Word, value: Word, caller: PathCredentials)
+        -> Result<(), PathError> {
+        ATTR.with(|a| a.set(Some((handle, op, value, caller))));
+        Err(PathError::Filesystem(VFS_PATH_ERROR_PERMISSION))
     }
     pub fn vfs_fchmod(_: Word, _: Word, _: Word) -> Result<(), PathError> { Ok(()) }
     pub fn vfs_fchown(_: Word, _: Word, _: Word) -> Result<(), PathError> { unreachable!() }
@@ -460,4 +468,101 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
             assert_eq!(ids, expected);
         });
     }
+}
+
+#[test]
+fn readonly_status_stays_with_the_posix_description() {
+    for dir in [0, POSIX_O_DIRECTORY] {
+        let mut f = Fixture::new();
+        let req = f.request();
+        if dir != 0 { BACKEND.with(|s| s.borrow_mut().kind = VFS_FILE_TYPE_DIRECTORY); }
+        let status = POSIX_O_APPEND | POSIX_O_SYNC | POSIX_O_NONBLOCK;
+        f.client[req.target_offset..req.target_offset + req.target_bytes]
+            .copy_from_slice(&(status | dir).to_le_bytes());
+        assert_eq!(f.handle(16).0, OS_RESPONSE_OK);
+        let fd = output_fd(&f);
+        let open = f.runtime.sessions[0].fds[fd].open_file;
+        assert_eq!(f.runtime.open_files[open].status_flags, status);
+        BACKEND.with(|s| {
+            let s = s.borrow();
+            let target = s.requests[0].target_offset;
+            let options = unsafe { ((s.shm + target) as *const Word).read_unaligned() };
+            assert_eq!(Word::from_le(options), if dir == 0 { 0 } else { VFS_OPEN_DIRECTORY });
+        });
+    }
+}
+
+#[test]
+fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
+    for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
+        (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),
+        (VFS_PATH_OPEN_RDONLY, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),
+        (VFS_PATH_OPEN_WRONLY, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE)] {
+        verify_mutable_open(operation, flags);
+    }
+}
+
+fn verify_mutable_open(operation: Word, flags: Word) {
+    let options = PathCreate { mode: 0o600, append: true, writable: operation != VFS_PATH_OPEN_RDONLY, nonblocking: true, sync: true };
+    for (bits, full) in [(options.encode(), false), (options.encode(), true), (1 << 16, false)] {
+        let mut f = Fixture::new();
+        f.runtime.sessions[0].euid = 70_001;
+        f.runtime.sessions[0].egid = 70_002;
+        if full {
+            f.runtime.open_files.resize(MAX_OPEN_FILES, OpenFile::EMPTY);
+            for file in &mut f.runtime.open_files { file.active = true; }
+        }
+        let req = PathRequest { operation, flags, output_bytes: 0, ..f.request() };
+        f.set_request(req);
+        f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
+        let result = f.handle(16);
+        if full || bits != options.encode() {
+            assert_eq!(result.0, VFS_PATH_RESPONSE_ERROR);
+            assert_eq!(result.1, if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID });
+            BACKEND.with(|b| assert!(b.borrow().requests.is_empty()));
+            continue;
+        }
+        assert_eq!(result, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+        let file = f.runtime.open_files[f.runtime.sessions[0].fds[3].open_file];
+        assert_eq!(file.vfs_handle, 7);
+        let status = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
+        assert_eq!(file.status_flags, if options.writable { status | POSIX_O_WRITABLE } else { status });
+        BACKEND.with(|b| {
+            let state = b.borrow();
+            assert_eq!(state.requests.len(), 1);
+            assert_eq!(state.requests[0].flags, flags | VFS_PATH_WITH_CREDENTIALS);
+            let offset = PathCredentials::offset(0, f.backend.len()).unwrap();
+            let ids = unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() };
+            assert_eq!(ids, PathCredentials { uid: 70_001, gid: 70_002 });
+        });
+    }
+}
+
+thread_local! {
+    static ATTR: std::cell::Cell<Option<(Word,Word,Word,PathCredentials)>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn descriptor_attributes_use_owned_handle_and_effective_session_ids() {
+    let mut f = Fixture::new();
+    assert_eq!(cursor_open(&mut f).0, OS_RESPONSE_OK);
+    let fd = output_fd(&f);
+    let delegated = PathCredentials { uid: 70001, gid: 70002 };
+    let session = PathCredentials { uid: 70003, gid: 70004 };
+    let mut message = ServiceRequest { identifier: 16, code: POSIX_REQUEST_FSETATTR_AS, arg0: fd,
+        arg1: VFS_PATH_CHMOD, arg2: 0o777, arg3: delegated.pack() };
+    for (uid, gid, expected) in [(0, 0, delegated), (session.uid, session.gid, session)] {
+        f.runtime.sessions[0].euid = uid as Word;
+        f.runtime.sessions[0].egid = gid as Word;
+        assert_eq!(namespace::handle_setattr(&mut f.runtime, message),
+            (VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_PERMISSION,0));
+        assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHMOD,0o777,expected)));
+    }
+    message.code = POSIX_REQUEST_FCHOWN;
+    message.arg1 = 0;
+    assert_eq!(namespace::handle_setattr(&mut f.runtime, message).1, VFS_PATH_ERROR_PERMISSION);
+    assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHOWN,0,session)));
+    message.arg0 = Word::MAX;
+    assert_eq!(namespace::handle_setattr(&mut f.runtime, message).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert!(ATTR.with(|a| a.take()).is_none());
 }

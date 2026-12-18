@@ -250,11 +250,17 @@ impl Server {
         }) {
             return Err("a graphics context already owns this rootfs; delete it before restarting".into());
         }
-        let cwd = host_path(&root, &config.cwd).map_err(|e| e.0)?;
-        if files.stat(&cwd)?.2 != vfs::VFS_FILE_TYPE_DIRECTORY {
+        let credentials = vfs::PathCredentials { uid: config.uid, gid: config.gid };
+        let cwd_kind = if credentials == vfs::PathCredentials::default() {
+            let cwd = host_path(&root, &config.cwd).map_err(|e| e.0)?;
+            files.stat(&cwd)?.2
+        } else {
+            files.resolve(&root, &config.cwd, credentials)?.1
+        };
+        if cwd_kind != vfs::VFS_FILE_TYPE_DIRECTORY {
             return Err("process.cwd is not a directory".into());
         }
-        let executable = executable(files, &root, &config)?;
+        let executable = executable(files, &root, &config, credentials)?;
         let terminal = command.get("terminal").and_then(Value::as_u64).unwrap_or(0) as Word;
         let mut container =
             Container::new(id, bundle, config.annotations.clone()).map_err(|e| e.0)?;
@@ -263,6 +269,7 @@ impl Server {
         }
         let pid = self.backend.as_ref().unwrap().prepare(
             &config,
+            credentials,
             &root,
             &executable,
             terminal,
@@ -287,7 +294,9 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing/invalid {field}"))
 }
 
-fn executable(files: &Files, root: &str, config: &Config) -> Result<String, String> {
+fn executable(
+    files: &Files, root: &str, config: &Config, credentials: vfs::PathCredentials,
+) -> Result<String, String> {
     let first = &config.args[0];
     let paths = if first.contains('/') {
         alloc::vec![guest_path(&config.cwd, first).map_err(|e| e.0)?]
@@ -309,7 +318,7 @@ fn executable(files: &Files, root: &str, config: &Config) -> Result<String, Stri
             .collect::<Result<Vec<_>, _>>()?
     };
     for guest in paths {
-        if let Ok((resolved, vfs::VFS_FILE_TYPE_REGULAR)) = files.resolve(root, &guest) {
+        if let Ok((resolved, vfs::VFS_FILE_TYPE_REGULAR)) = files.resolve(root, &guest, credentials) {
             return Ok(resolved);
         }
     }

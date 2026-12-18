@@ -1,11 +1,11 @@
 use super::{
     map_request_error, network_result_action, pump_input_events, read_linux_iovecs,
     result_to_linux_return, sys_evdev_read, sys_framebuffer_read, sys_framebuffer_write,
-    sys_netlink_send, sys_pipe_read, sys_pipe_write, sys_socket_recv, sys_socket_send,
+    sys_netlink_send, sys_pipe_read, sys_pipe_write, sys_recvfrom, sys_socket_send,
     sys_terminal_read, sys_terminal_read_now, sys_terminal_write, sys_virtual_read,
     sys_virtual_write, terminal_bounded_len, terminal_id_for_pid, vectored, EmulationAction,
     LinuxFileKind, LinuxSyscallContext, Runtime, Word, ALTER_IO_OFFSET, EAGAIN, EBADF, EFAULT,
-    EINVAL, EIO, EISDIR, ENOTCONN, EOPNOTSUPP, ESRCH, LINUX_IOV_MAX, LINUX_O_ACCMODE,
+    EINVAL, EIO, EISDIR, ENOTCONN, ESRCH, LINUX_IOV_MAX, LINUX_O_ACCMODE,
     LINUX_O_NONBLOCK, LINUX_O_RDONLY, LINUX_O_WRONLY, LINUX_SOCK_NONBLOCK,
 };
 include!("io_scope_macros.rs");
@@ -52,10 +52,10 @@ pub(super) fn sys_read(
             return sys_pipe_read(runtime, pid, file.posix_fd, user_buffer, len);
         }
         LinuxFileKind::PipeWrite => return Err(EBADF),
-        LinuxFileKind::SocketUdp | LinuxFileKind::SocketTcp | LinuxFileKind::SocketIcmp => {
-            return sys_socket_recv(runtime, pid, fd, user_buffer, len, 0, 0);
+        LinuxFileKind::SocketUdp | LinuxFileKind::SocketTcp | LinuxFileKind::SocketIcmp
+        | LinuxFileKind::SocketNetlink => {
+            return sys_recvfrom(runtime, pid, fd, user_buffer, len, 0, 0, 0);
         }
-        LinuxFileKind::SocketNetlink => return Err(EOPNOTSUPP),
         LinuxFileKind::SocketTcpListener => return Err(ENOTCONN),
         LinuxFileKind::VirtualDirectory => return Err(EISDIR),
         LinuxFileKind::VirtualFile => return sys_virtual_read(runtime, pid, fd, file, user_buffer, len),
@@ -116,6 +116,7 @@ pub(super) fn sys_read_action(
     if matches!(
         file.kind,
         LinuxFileKind::SocketUdp | LinuxFileKind::SocketTcp | LinuxFileKind::SocketIcmp
+        | LinuxFileKind::SocketNetlink
     ) {
         let nonblocking = (file.flags & LINUX_SOCK_NONBLOCK) != 0;
         let result = sys_read(runtime, pid, fd, user_buffer, len);
@@ -210,7 +211,7 @@ pub(super) fn sys_write(
         }
         LinuxFileKind::SocketTcpListener => return Err(ENOTCONN),
         LinuxFileKind::VirtualDirectory => return Err(EISDIR),
-        LinuxFileKind::VirtualFile => return sys_virtual_write(runtime, pid, fd, len),
+        LinuxFileKind::VirtualFile => return sys_virtual_write(runtime, pid, fd, user_buffer, len),
         LinuxFileKind::EvdevKeyboard | LinuxFileKind::EvdevMouse => {
             if super::console::device(file).is_some() {
                 return super::console::write(runtime, pid, file, user_buffer, len);

@@ -7,10 +7,12 @@ const NODE_MASK: Word = 0xffff_ffff;
 const ROOT_ENTRIES: Word = virtual_fs::PROC_ROOT_ENTRIES;
 
 #[cfg(test)]
-static STAT_NUMERIC_FORMATS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static STAT_NUMERIC_FORMATS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn take_stat_numeric_formats() -> usize {
-    STAT_NUMERIC_FORMATS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    STAT_NUMERIC_FORMATS.replace(0)
 }
 
 fn write_stat_field(text: &mut Text<'_>, field: isize) -> fmt::Result {
@@ -20,7 +22,7 @@ fn write_stat_field(text: &mut Text<'_>, field: isize) -> fmt::Result {
         return text.write_str(" 0");
     }
     #[cfg(test)]
-    STAT_NUMERIC_FORMATS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    STAT_NUMERIC_FORMATS.set(STAT_NUMERIC_FORMATS.get() + 1);
     write!(text, " {field}")
 }
 
@@ -74,6 +76,10 @@ pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
 }
 
 pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Word> {
+    if path == b"/" {
+        let root = runtime.managed_process(caller)?.rootfs.proc_root;
+        return (root != 0).then(|| resource(VirtualNode::ProcFdInfo, root));
+    }
     // Directory handles never carry authority to inspect another task.
     if matches!(path, b"/proc/self/fd" | b"/proc/thread-self/fd") {
         runtime.managed_process(caller)?;
@@ -114,10 +120,17 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"cmdline" => VirtualNode::ProcCmdline,
         b"comm" => VirtualNode::ProcComm,
         b"statm" => VirtualNode::ProcStatm,
+        b"uid_map" => VirtualNode::ProcUidMap,
+        b"gid_map" => VirtualNode::ProcGidMap,
+        b"setgroups" => VirtualNode::ProcSetgroups,
+        b"ns" => VirtualNode::ProcNamespaces,
+        b"ns/user" => VirtualNode::ProcUserNamespace,
+        b"ns/pid" => VirtualNode::ProcPidNamespace,
         b"maps" => VirtualNode::ProcMaps,
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
         b"exe" => VirtualNode::ProcSelfExe,
+        b"fdinfo" if subject == caller || subject == runtime.thread_group(caller) => VirtualNode::ProcFdInfo,
         b"fd" if subject == caller || subject == runtime.thread_group(caller) => {
             return Some(VirtualNode::ProcFd.id());
         }
@@ -130,8 +143,21 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
 
 pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(), i32> {
     let subject = value >> 32;
-    if subject != 0 && visible(runtime, caller, subject).is_none() {
-        return Err(ENOENT);
+    // The root directory itself survives the owner, its entries do not.
+    if node(value) == Some(VirtualNode::ProcFdInfo) && subject != 0
+        && runtime.managed_process(caller).is_some_and(|p| p.rootfs.proc_root == subject)
+    {
+        return Ok(());
+    }
+    if subject != 0 {
+        let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
+        // Check on open and again on access, including a descriptor passed
+        // to another process. Alter grants no cross-task tracing override.
+        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe | VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace))
+            && caller != subject && runtime.thread_group(caller) != process.tgid
+        {
+            return Err(EACCES);
+        }
     }
     Ok(())
 }
@@ -142,6 +168,7 @@ pub(super) fn directory_path(value: Word, out: &mut [u8]) -> Option<usize> {
         VirtualNode::ProcProcess => write!(text, "/proc/{}", value >> 32).ok()?,
         VirtualNode::ProcFd => text.write_str("/proc/self/fd").ok()?,
         VirtualNode::ProcTask => write!(text, "/proc/{}/task", value >> 32).ok()?,
+        VirtualNode::ProcNamespaces => write!(text, "/proc/{}/ns", value >> 32).ok()?,
         _ => return None,
     }
     Some(text.used)
@@ -163,6 +190,23 @@ pub(super) fn directory_entry<'a>(
     validate(runtime, caller, value)?;
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
+    if directory == VirtualNode::ProcFdInfo {
+        // Per-FD info files require a live owner. Do not return a fictitious
+        // empty directory, or expose /proc/*/fd entries as substitutes.
+        return if runtime.managed_process(subject).is_some_and(|p| !p.exited) {
+            Err(super::EOPNOTSUPP)
+        } else {
+            Ok(None)
+        };
+    }
+    if directory == VirtualNode::ProcNamespaces {
+        let (name, node) = match cookie {
+            0 => (&b"user"[..], VirtualNode::ProcUserNamespace),
+            1 => (&b"pid"[..], VirtualNode::ProcPidNamespace),
+            _ => return Ok(None),
+        };
+        return Ok(Some(Entry { name, resource: resource(node, subject), next: cookie + 1 }));
+    }
     if directory == VirtualNode::ProcFd {
         // Resume at the next descriptor number, independent of holes and
         // closes. No table snapshot, file pin or capability is exported.
@@ -191,6 +235,10 @@ pub(super) fn directory_entry<'a>(
             (b"maps", VirtualNode::ProcMaps),
             (b"mountinfo", VirtualNode::ProcMountInfo),
             (b"mounts", VirtualNode::ProcMounts),
+            (b"uid_map", VirtualNode::ProcUidMap),
+            (b"gid_map", VirtualNode::ProcGidMap),
+            (b"setgroups", VirtualNode::ProcSetgroups),
+            (b"ns", VirtualNode::ProcNamespaces),
         ];
         if cookie == entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
             return Ok(Some(Entry {
@@ -259,20 +307,74 @@ pub(super) fn directory_entry<'a>(
 }
 
 // proc stat uses zero st_size, unlike an ordinary file's current text length.
+/// Namespace serials are never reused. The nsfs inode fits the packed
+/// stat ABI and can be retained by an open file after the task exits.
+pub(super) fn namespace_inode(runtime: &Runtime, caller: Word, value: Word) -> Result<Word, i32> {
+    const EOVERFLOW: i32 = 75;
+    validate(runtime, caller, value)?;
+    let target = runtime.managed_process(value >> 32).ok_or(ENOENT)?;
+    let reader = runtime.managed_process(caller).ok_or(ESRCH)?;
+    if reader.tgid != target.tgid && reader.rootfs.credentials != target.rootfs.credentials {
+        return Err(EACCES);
+    }
+    // Disjoint odd (user) and even (pid) inode numbers in the packed ABI.
+    let (serial, base) = match node(value) {
+        Some(VirtualNode::ProcUserNamespace) => (target.rootfs.user_ids.serial, u32::MAX),
+        Some(VirtualNode::ProcPidNamespace) => (target.rootfs.pid_namespace.init, u32::MAX - 1),
+        _ => return Err(EINVAL),
+    };
+    (base as Word).checked_sub(serial.checked_mul(2).ok_or(EOVERFLOW)?)
+        .filter(|&inode| inode != 0).ok_or(EOVERFLOW)
+}
+
+pub(super) fn namespace_stat(inode: Word) -> (Word, Word, Word, Word, Word) {
+    (inode | (0o100444 << 32) | (1 << 48), 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)
+}
+
+pub(super) fn namespace_link(inode: Word, target: &mut [u8]) -> Result<usize, i32> {
+    let mut text = Text::new(target);
+    let kind = if inode & 1 == 0 { "pid" } else { "user" };
+    write!(text, "{kind}:[{inode}]").map_err(|_| EIO)?;
+    Ok(text.used)
+}
+
 pub(super) fn stat(
     runtime: &Runtime,
     caller: Word,
     value: Word,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
-    validate(runtime, caller, value)?;
+    // Metadata lookup does not read mappings or follow the executable link.
+    let subject = value >> 32;
+    let retained = node(value) == Some(VirtualNode::ProcFdInfo)
+        && runtime.managed_process(caller).is_some_and(|p| p.rootfs.proc_root == subject);
+    let process = if subject == 0 || retained {
+        None
+    } else {
+        Some(visible(runtime, caller, subject).ok_or(ENOENT)?)
+    };
     let node = node(value).ok_or(ENOENT)?;
     let kind = if node.is_directory() {
         posix::POSIX_FILE_TYPE_DIRECTORY
     } else {
         posix::POSIX_FILE_TYPE_REGULAR
     };
-    // High inode bits carry POSIX mode in metadata.rs; never pack a PID there.
-    let inode = ((value >> 32) * 64 + node.id()) & NODE_MASK;
+    // Leave enough space for the per-process node IDs in the low 32 bits.
+    const STRIDE: Word = 128;
+    const _: () = assert!(VirtualNode::ProcFdInfo.id() < STRIDE);
+    let mut inode = (subject * STRIDE + node.id()) & NODE_MASK;
+    if node.is_namespace() {
+        return Ok((inode, 0, posix::POSIX_FILE_TYPE_SYMLINK, 0, 0));
+    }
+    if node == VirtualNode::ProcTask {
+        // Linux proc_task_getattr counts the two directory links and one
+        // per visible TID. Recompute even for an already-open directory.
+        let group = process.ok_or(ENOENT)?;
+        let threads = runtime.managed.iter().filter(|task| {
+            task.pid != 0 && task.tgid == group.tgid && task.rootfs.leader == group.rootfs.leader
+        }).count();
+        // Same packed mode and link fields as a VFS directory stat.
+        inode |= (0o040555 << 32) | ((2 + threads) << 48);
+    }
     Ok((inode, 0, kind, 0, 0))
 }
 
@@ -303,11 +405,20 @@ fn comm_name(process: &ManagedProcess) -> &str {
     core::str::from_utf8(bytes).unwrap_or("?")
 }
 
+pub(super) fn initial_id_map(node: VirtualNode) -> &'static [u8] {
+    match node {
+        VirtualNode::ProcUidMap | VirtualNode::ProcGidMap => b"         0          0 4294967295\n",
+        VirtualNode::ProcSetgroups => b"allow\n",
+        _ => &[],
+    }
+}
+
 pub(super) fn try_read_current_shm(
     runtime: &mut Runtime, caller: Word, value: Word, offset: Word, len: Word,
 ) -> Option<Result<usize, i32>> {
     if !matches!(node(value), Some(VirtualNode::ProcStat | VirtualNode::ProcStatus
-        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps)) {
+        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps
+        | VirtualNode::ProcUidMap | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups)) {
         return None;
     }
     // These readers inspect process records and format/copy into out;
@@ -336,6 +447,49 @@ pub(super) fn read(
     validate(runtime, caller, value)?;
     let node = node(value).ok_or(EBADF)?;
     let subject = value >> 32;
+    let limit = match node {
+        // All inotify objects use the same filesystem watch table. Its
+        // ceiling is an upper bound for any one user, not remaining slots.
+        VirtualNode::ProcMaxUserWatches => Some(nanami_uapi::vfs::watch::WATCH_LIMIT),
+        VirtualNode::ProcCapLastCap => Some(nanami_uapi::alter::LINUX_CAP_LAST_CAP),
+        _ => None,
+    };
+    if let Some(limit) = limit {
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        writeln!(text, "{limit}").map_err(|_| EIO)?;
+        return Ok(text.used);
+    }
+    if matches!(node, VirtualNode::ProcUidMap | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups) {
+        let root = &visible(runtime, caller, subject).ok_or(ENOENT)?.rootfs;
+        let ns = root.user_ids;
+        if ns.serial == 0 {
+            let bytes = initial_id_map(node);
+            let suffix = &bytes[offset.min(bytes.len())..];
+            let count = suffix.len().min(out.len());
+            out[..count].copy_from_slice(&suffix[..count]);
+            return Ok(count);
+        }
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        if node == VirtualNode::ProcSetgroups {
+            writeln!(text, "{}", if ns.deny_groups { "deny" } else { "allow" }).map_err(|_| EIO)?;
+        } else {
+            // The second column is relative to the immediate parent for
+            // self reads, or to the reader for cross-namespace reads.
+            let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
+            let same = reader.user_ids.serial == ns.serial;
+            let (inside, owner) = if node == VirtualNode::ProcUidMap {
+                (ns.uid, if same { ns.parent_uid }
+                    else { reader.user_ids.user(reader.credentials.uid, root.credentials.uid) })
+            } else {
+                (ns.gid, if same { ns.parent_gid }
+                    else { reader.user_ids.group(reader.credentials.gid, root.credentials.gid) })
+            };
+            if inside != u32::MAX {
+                writeln!(text, "{inside:10} {owner:10}          1").map_err(|_| EIO)?;
+            }
+        }
+        return Ok(text.used);
+    }
     if node == VirtualNode::ProcCpuInfo {
         let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
         let mut text = Window { bytes: out, skip: offset, used: 0 };
@@ -461,22 +615,53 @@ pub(super) fn read(
                 }
                 writeln!(text)
             }
-            VirtualNode::ProcStatus => write!(
-                text,
-                concat!(
-                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
-                    "TracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
-                    "FDSize:\t{}\nGroups:\t0\nThreads:\t{}\nVmSize:\t{} kB\n"
-                ),
-                name,
-                state,
-                process.tgid,
-                process.pid,
-                parent,
-                runtime.fd_table_len(process.pid),
-                threads,
-                virtual_bytes / 1024
-            ),
+            VirtualNode::ProcStatus => {
+                // The rooted task owns the four fixed IDs for each class.
+                // Linux namespace rights are independent of the backing IDs.
+                // A task/ directory can name a peer with its own filters.
+                let ids = process.rootfs.credentials;
+                let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
+                let filters = runtime.syscall_filters.count(process.pid);
+                write!(
+                    text,
+                    concat!(
+                        "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
+                        "TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+                        "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n",
+                        "FDSize:\t{}\nGroups:\t\nThreads:\t{}\nVmSize:\t{} kB\n",
+                        "CapInh:\t0000000000000000\nCapPrm:\t{permitted:016x}\n",
+                        "CapEff:\t{effective:016x}\nCapBnd:\t0000000000000000\n",
+                        "CapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n",
+                        "Seccomp:\t{}\nSeccomp_filters:\t{}\n"
+                    ),
+                    name,
+                    state,
+                    process.tgid,
+                    process.pid,
+                    parent,
+                    runtime.fd_table_len(process.pid),
+                    threads,
+                    virtual_bytes / 1024,
+                    u8::from(process.no_new_privs),
+                    if filters == 0 { 0 } else { 2 },
+                    filters,
+                    permitted = process.rootfs.ns_caps.permitted,
+                    effective = process.rootfs.ns_caps.effective,
+                    uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
+                    gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
+                ).map_err(|_| EIO)?;
+                // This proc mount uses the outer namespace. Only a new
+                // namespace's own reaper has a distinct inner number.
+                let ns = process.rootfs.pid_namespace;
+                for (name, id) in [("NStgid", process.tgid), ("NSpid", process.pid)] {
+                    write!(text, "{name}:").map_err(|_| EIO)?;
+                    for _ in 0..ns.depth {
+                        write!(text, "\t{id}").map_err(|_| EIO)?;
+                    }
+                    writeln!(text, "\t{}", ns.local(id)).map_err(|_| EIO)?;
+                }
+                Ok::<(), core::fmt::Error>(())
+            }
             _ => return Err(EINVAL),
         }
         .map_err(|_| EIO)?;

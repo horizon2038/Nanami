@@ -327,7 +327,7 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
             if len != 28 {
                 return Err(EINVAL);
             }
-            let identity = credentials(runtime.thread_group(pid));
+            let identity = visible_credentials(runtime, pid, credentials(runtime, pid)?)?;
             if read_shm_u32(runtime, offset + 16) != identity.pid
                 || read_shm_u32(runtime, offset + 20) != identity.uid
                 || read_shm_u32(runtime, offset + 24) != identity.gid
@@ -447,7 +447,7 @@ fn send(
         return Err(EAGAIN);
     }
     let count = total.min(available);
-    let sender = credentials(runtime.thread_group(pid));
+    let sender = credentials(runtime, pid)?;
     if option_env!("NANAMI_UNIX_STREAM_APPEND") != Some("0")
         && kind == Kind::Stream && files.is_empty()
     {
@@ -778,6 +778,7 @@ fn receive(
             if cred_space != 0 || !descriptors.is_empty() {
                 let mut control = [0u8; 32 + 16 + RIGHTS_LIMIT * 4];
                 if let Some(id) = sender {
+                    let id = visible_credentials(runtime, pid, id)?;
                     control[..8].copy_from_slice(&(cred_space.min(28) as u64).to_ne_bytes());
                     control[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
                     control[12..16].copy_from_slice(&2u32.to_ne_bytes());

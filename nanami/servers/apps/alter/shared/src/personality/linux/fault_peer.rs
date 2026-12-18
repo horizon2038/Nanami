@@ -30,6 +30,7 @@ mod native {
         runtime: &'a Runtime,
         pid: Word,
         brk: Word,
+        credentials: nanami_client::vfs::PathCredentials,
         files: &'a [LinuxFile],
     }
 
@@ -42,9 +43,8 @@ mod native {
         }
         fn credential(&self, number: Word) -> Option<Word> {
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
-            self.runtime
-                .identity_cache
-                .cached(self.runtime.posix_port, field)
+            identity::local(self.credentials, field)
+                .or_else(|| self.runtime.identity_cache.cached(self.runtime.posix_port, field))
         }
         fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
             let file = *self.files.get(fd).filter(|file| file.is_open())?;
@@ -97,7 +97,11 @@ mod native {
         let Some(task) = runtime.managed_process(pid) else {
             return Ok(());
         };
-        if task.tgid != pid
+        // Another task can complete this namespace's ID maps while this
+        // thread runs. A local immutable snapshot cannot track such changes.
+        if task.rootfs.user_ids.serial != 0
+            || task.rootfs.pid_namespace.init != 0
+            || task.tgid != pid
             || task.vm_group != pid
             || task.trace_enabled
             || task.diagnostics_enabled
@@ -109,6 +113,7 @@ mod native {
             runtime,
             pid,
             brk: task.program_break,
+            credentials: task.rootfs.credentials,
             files: &task.files,
         };
         let matches = call.admits(&current, result as Word);

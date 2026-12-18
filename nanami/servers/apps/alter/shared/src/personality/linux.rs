@@ -360,6 +360,10 @@ pub use arch_syscalls::*;
 mod identity;
 #[path = "linux/credentials.rs"]
 mod credentials;
+#[path = "linux/user_namespace.rs"]
+mod user_namespace;
+#[path = "linux/pid_namespace.rs"]
+mod pid_namespace;
 #[path = "linux/inotify.rs"]
 mod inotify;
 #[path = "linux/pidfd.rs"]
@@ -403,6 +407,10 @@ pub fn dispatch_syscall(
         record_action_result(runtime, native_pid, context.number, action);
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
+    }
+    let mut context = context;
+    if let Err(errno) = pid_namespace::translate(runtime, native_pid, &mut context) {
+        return EmulationAction::Return(-(errno as isize));
     }
     let mut result = match context.number {
         SYS_READ => {
@@ -891,7 +899,7 @@ pub fn dispatch_syscall(
         SYS_TKILL => sys_tgkill(
             runtime,
             native_pid,
-            context.args[0],
+            runtime.thread_group(context.args[0]),
             context.args[0],
             context.args[1],
         ),
@@ -917,7 +925,7 @@ pub fn dispatch_syscall(
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
-        SYS_GETPID => Ok(runtime.thread_group(native_pid)),
+        SYS_GETPID => pid_namespace::tgid(runtime, native_pid),
         SYS_CLONE if context.args[0] & clone3::CLONE_VFORK != 0 => {
             let action = clone3::finish(runtime, native_pid, context, context);
             record_action_result(runtime, native_pid, context.number, action);
@@ -941,7 +949,12 @@ pub fn dispatch_syscall(
             seccomp::set_mode(runtime, native_pid, context.args[1], context.args[2])
         }
         SYS_PRCTL => prctl::prctl(runtime, native_pid, context.args),
-        SYS_SETRESUID | SYS_SETRESGID => prctl::setresid(context.args),
+        SYS_SETRESUID | SYS_SETRESGID => {
+            let field = if context.number == SYS_SETRESUID { IdentityField::RealUser } else { IdentityField::RealGroup };
+            user_namespace::validate_ids(runtime, native_pid, context.number == SYS_SETRESUID, &context.args[..3])
+                .and_then(|_| map_word(identity::visible_for(runtime, native_pid, field)))
+                .and_then(|id| prctl::setresid(id as u32, context.args))
+        }
         SYS_SHMGET => sysv_shm::get(
             runtime,
             native_pid,
@@ -996,10 +1009,7 @@ pub fn dispatch_syscall(
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
-        SYS_GETPPID => runtime
-            .managed_process(native_pid)
-            .map(|process| process.parent_pid.max(1))
-            .ok_or(ESRCH),
+        SYS_GETPPID => pid_namespace::ppid(runtime, native_pid),
         SYS_TIME => sys_time(runtime, native_pid, context.args[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(runtime, native_pid, context.args[0]),
         SYS_GETRUSAGE => resource_usage::get(runtime, native_pid, context.args[0], context.args[1]),
@@ -1042,6 +1052,7 @@ pub fn dispatch_syscall(
         SYS_UNAME => sys_uname(runtime, native_pid, context.args[0]),
         SYS_SYSINFO => sysinfo::sysinfo(runtime, native_pid, context.args[0]),
         SYS_GETCWD => sys_getcwd(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_CHROOT => filesystem::sys_chroot(runtime, native_pid, context.args[0]),
         SYS_CHDIR => sys_chdir(runtime, native_pid, context.args[0]),
         SYS_UMASK => runtime.set_umask(native_pid, context.args[0]).ok_or(ESRCH),
         SYS_MKDIR => sys_mkdir(runtime, native_pid, context.args[0], context.args[1]),
@@ -1105,13 +1116,14 @@ pub fn dispatch_syscall(
             context.args[3],
             context.args[4],
         ),
-        SYS_RENAMEAT => sys_renameat(
+        SYS_RENAMEAT | SYS_RENAMEAT2 => sys_renameat(
             runtime,
             native_pid,
             context.args[0],
             context.args[1],
             context.args[2],
             context.args[3],
+            if context.number == SYS_RENAMEAT2 { context.args[4] as u32 } else { 0 },
         ),
         SYS_READLINKAT => sys_readlinkat(
             runtime,
@@ -1129,6 +1141,7 @@ pub fn dispatch_syscall(
             context.args[2],
             0,
         ),
+        SYS_UNSHARE => user_namespace::unshare(runtime, native_pid, context.args[0]),
         SYS_CLOSE_RANGE => descriptors::close_range(
             runtime, native_pid, context.args[0], context.args[1], context.args[2],
         ),
@@ -1160,19 +1173,25 @@ pub fn dispatch_syscall(
         SYS_OPEN_BY_HANDLE_AT => Err(EPERM), // No CAP_DAC_READ_SEARCH is granted.
         SYS_WAITID => return wait_signals::sys_waitid(runtime, native_pid, context, None),
         SYS_GETGROUPS => credentials::getgroups(context.args[0]),
+        SYS_SETGROUPS if runtime.managed_process(native_pid).is_some_and(|p| p.rootfs.user_ids.serial != 0) => Err(EPERM),
         SYS_SETGROUPS => credentials::setgroups(context.args[0]),
         SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),
-        SYS_SETFSUID => map_word(identity::read(runtime, IdentityField::EffectiveUser)),
-        SYS_SETFSGID => map_word(identity::read(runtime, IdentityField::EffectiveGroup)),
+        SYS_SETFSUID => map_word(identity::visible_for(runtime, native_pid, IdentityField::EffectiveUser)),
+        SYS_SETFSGID => map_word(identity::visible_for(runtime, native_pid, IdentityField::EffectiveGroup)),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == context.number)
                 .map(|(_, field)| *field);
             match field {
-                Some(field) => map_word(identity::read(runtime, field)),
+                Some(field) => map_word(identity::visible_for(runtime, native_pid, field)),
                 None => Err(ENOSYS),
             }
         }
-        SYS_SETUID | SYS_SETGID => prctl::setid(context.args[0]),
+        SYS_SETUID | SYS_SETGID => {
+            let field = if context.number == SYS_SETUID { IdentityField::RealUser } else { IdentityField::RealGroup };
+            user_namespace::validate_ids(runtime, native_pid, context.number == SYS_SETUID, &context.args[..1])
+                .and_then(|_| map_word(identity::visible_for(runtime, native_pid, field)))
+                .and_then(|id| prctl::setid(id as u32, context.args[0]))
+        }
         SYS_GETRESUID => sys_getresid(
             runtime,
             native_pid,
@@ -1196,12 +1215,15 @@ pub fn dispatch_syscall(
         SYS_GETPGID => sys_getpgid(runtime, native_pid, context.args[0]),
         SYS_GETPGRP => runtime
             .process_group(native_pid, 0)
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_SETSID => runtime
             .create_session(native_pid)
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_GETSID => runtime
             .process_session(native_pid, context.args[0])
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_KILL => {
             let result = sys_kill(runtime, native_pid, context.args[0], context.args[1]);
@@ -1215,7 +1237,7 @@ pub fn dispatch_syscall(
             result
         }
         SYS_ARCH_PRCTL => sys_arch_prctl(runtime, native_pid, context.args[0], context.args[1]),
-        SYS_GETTID => Ok(native_pid),
+        SYS_GETTID => pid_namespace::tid(runtime, native_pid),
         SYS_SCHED_YIELD => {
             // The fault reply requeues the caller at its CPU's ready-queue tail.
             // An explicit yield here would yield Alter, not the trapped thread.
@@ -1228,7 +1250,8 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
-        SYS_SET_TID_ADDRESS => futex::set_tid(runtime, native_pid, context.args[0]),
+        SYS_SET_TID_ADDRESS => futex::set_tid(runtime, native_pid, context.args[0])
+            .and_then(|tid| pid_namespace::tid(runtime, tid)),
         SYS_CLOCK_GETTIME => {
             sys_clock_gettime(runtime, native_pid, context.args[0], context.args[1])
         }

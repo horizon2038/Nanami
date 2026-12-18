@@ -57,6 +57,8 @@ impl Runtime {
                     self.managed[i].mappings.release();
                 }
                 self.forget_vm_member(i);
+                // Do not let reuse of the leader PID join an older CLONE_FS group.
+                self.detach_fs_at(i);
                 self.managed[i] = ManagedProcess::EMPTY;
                 return true;
             }
@@ -85,6 +87,11 @@ impl Runtime {
         // The exec caller marks any potential new immutable main aliases next.
         process.vm_private_shared = false;
         process.keep_capabilities = false;
+        // Executables carry no file capabilities. Drop namespace rights
+        // on non-root exec; never re-grant previously dropped rights.
+        if process.rootfs.user_ids.uid != 0 {
+            process.rootfs.ns_caps = super::super::context::NamespaceCaps::NONE;
+        }
         process.fault_route = FaultRoute::Central;
         process.vm_writable_private_shared = false;
         process.program_break = 0;

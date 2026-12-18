@@ -74,11 +74,12 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
         {
             return None;
         }
-        let rootfs = RootfsContext::new(
+        let mut rootfs = RootfsContext::new(
             input.root,
             input.executable,
             input.flags & ALTER_CONTEXT_READONLY != 0,
         )?;
+        rootfs.credentials = input.credentials;
         let launch_offset = offset
             + ALTER_CONTEXT_HEADER_BYTES
             + input.root.len()

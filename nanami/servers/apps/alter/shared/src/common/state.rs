@@ -315,6 +315,7 @@ pub struct ManagedProcess {
     pub tgid: Word,
     pub vm_group: Word,
     pub vm_members: VmMembers,
+    pub dumpable: bool,
     pub vm_private_shared: bool,
     // Readonly snapshots alone cannot alias a logically writable destination.
     // A private COW fork sets this conservatively for every VM peer.
@@ -418,6 +419,7 @@ impl ManagedProcess {
         tgid: 0,
         vm_group: 0,
         vm_members: VmMembers::EMPTY,
+        dumpable: false,
         vm_private_shared: false,
         vm_writable_private_shared: false,
         fs_group: 0,

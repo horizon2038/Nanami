@@ -1885,6 +1885,21 @@ mode. Two iovecs point into the same untouched page of a large shared
 file mapping. The fixture checks the gap between the fields, reads the
 result back through the file, and checks that the socket queue is empty.
 
+## Exclusive creation under the guest root
+
+Build the libc fixture with
+`cc -O2 -Wall -Wextra -Werror tests/alter-linux/rooted-create.c -o rooted-create`.
+Run it in a disposable, writable ext2 directory in the Debian guest.
+Require exit status 0 and `ROOTED-CREATE-PASS`. The test uses relative
+directory FDs, checks umask and owner fields, writes and reads through
+the original description, and checks that a second exclusive open
+cannot truncate a file or follow a live or dangling symlink.
+It renames a temporary file across directories over an open file, checks
+both descriptions and moves a symlink without following its target.
+The test also reopens the file for reading and writing through a symlink,
+checks rejection with O_NOFOLLOW, verifies that truncation through a second
+descriptor is visible to the first and checks the mode on nonexclusive creation.
+
 ## Paired recvmsg on a shared VM
 
 Build with
@@ -1998,6 +2013,31 @@ The USB terminal smoke test also saves an explicitly named file from BusyBox vi,
 shortens an existing file, exits with `:x`, and checks both files byte-for-byte;
 see [USB tests](../usb/README.md#shell-terminal-and-gui-resize).
 
+## Per-thread CPU clock probe
+
+Build `thread-clock.c` with `cc -O2 -pthread -Wall -Wextra -Werror`.
+Run the same binary under Linux and in a Debian bundle. It reports the
+errno from libc, the direct SYS_clock_gettime call and clock_getres for
+CLOCK_THREAD_CPUTIME_ID. Exit 77 means all three reject this clock with
+EINVAL. Record that as unsupported. Only exit 0 and `THREAD-CLOCK-PASS`
+indicate success.
+
+With an available clock, the probe compares the CPU time of a busy worker
+to the CPU time of the thread waiting in pthread_join. It also checks
+the ordering of the libc and syscall samples. Run on a quiet system to
+avoid starving the worker during its 200 ms interval.
+
+## Route socket receive paths
+
+Build `netlink-route.c` with `cc -O2 -Wall -Wextra -Werror` and run it in
+the Debian bundle with the network service available. The same binary can
+run on a Linux host. It requests RTM_GETLINK and RTM_GETADDR on a blocking
+route socket, peeks with both scalar and vectored buffers, checks truncation
+and the sender address, then consumes each dump through recvfrom or read.
+An empty queue must return EAGAIN with MSG_DONTWAIT and stop reporting
+POLLIN. Success prints `NETLINK-ROUTE-PASS`. This test covers solicited
+dumps on one descriptor. It does not exercise multicast notifications.
+
 ## Process inspection
 
 `procfs.c` exercises numeric `/proc` directories, PID-relative `openat`, correct
@@ -2006,6 +2046,40 @@ directory metadata, byte-sized reads and rewind, NUL-terminated command lines,
 and small-buffer directory enumeration. The Tiny Core `--with-tests` fixture
 runs it before stock BusyBox `ps`, checks a real sleeping child's arguments in
 the saved output, then terminates and reaps the child.
+
+Compile `pid-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run
+it in the same non-root bundle. It checks the clone3 TID stores, the
+namespace reaper's PID, parent visibility, pidfd and signal targeting,
+peer credentials, the PID namespace handle and the outer proc mount's
+NSpid line. It also checks orphan adoption and cleanup on reaper exit.
+The current implementation uses Alpha's non-recycled numbers for all
+tasks except each namespace's own init. A new PID namespace requires
+a new owning user namespace in the same clone or CAP_SYS_ADMIN inside an
+existing user namespace. PID namespace reassignment and mounting another
+proc instance are unsupported.
+
+Build `namespace-root.c` with the same flags and run it in the same
+non-root bundle. A short-lived CLONE_FS helper changes the shared root to
+its own `/proc/self/fdinfo` and changes directory to `/`. The fixture checks
+root confinement after the helper exits, retained descriptor access,
+capability drops and inheritance. Success prints `NAMESPACE-ROOT-PASS`.
+
+Only CAP_SYS_CHROOT and CAP_SYS_ADMIN are represented inside a new guest
+user namespace. Neither changes the backing VFS identity. The supported
+chroot target is the caller's proc fdinfo directory. This implementation
+also confines cwd-relative lookup immediately. General disk chroot, live
+fdinfo files and enumeration of a live fdinfo directory are unsupported.
+
+Compile `user-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run it
+by absolute path in a disposable Debian bundle with UID 70001, GID 70002
+and a writable `/tmp`. It checks parent-installed and self-installed
+single-ID maps, nested namespaces, rejected writes, file permissions, peer credentials,
+namespace links and retained namespace handles, and the auxiliary vector
+after exec. A successful run prints
+`USER-NAMESPACE-PASS`. The child retains the original filesystem
+credentials even when its mapped UID is zero. This fixture covers the
+user ID mapping interface only. It does not establish PID, network or
+mount isolation.
 
 ## Tiny Core desktop ABI
 
@@ -2024,6 +2098,15 @@ clone3 structure versions/errors/fork/shared VM with a protected stack guard,
 and System V shared RAM aliases. Shared-memory cases include zero initialization,
 fork coherence, readonly protection, IPC_STAT layout/canaries, deferred RMID,
 partial unmap/replacement/detach and 270 object allocate/remove cycles.
+
+The fstatfs check expects Tiny Core's 1024-byte ext2 blocks by default.
+For a Debian test image built with `--rootfs-block-size 4096`, compile this
+fixture with `-DEXPECTED_EXT2_BLOCK_SIZE=4096`. Both builds check that clone
+and clone3 reject unsupported namespace flags before creating a child.
+They also compare an ordinary child with CLONE_FS children using separate
+address spaces. Only the CLONE_FS children change the parent's working
+directory and umask. Closing a descriptor and writing to private memory
+in the child leave the parent unaffected in all three cases.
 
 The Tiny Core `--with-tests` build includes the fixture and both console and
 desktop probes run it. Desktop verification subsequently uses the unmodified

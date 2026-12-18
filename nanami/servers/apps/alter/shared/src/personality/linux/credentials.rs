@@ -1,5 +1,5 @@
-//! The POSIX connection has fixed credentials, no supplementary groups, and
-//! no Linux capabilities. Queries describe that state; setters cannot grant it.
+//! Fixed backing credentials and task-local Linux namespace rights.
+//! Neither Linux capset nor the guest UID grants native authority.
 use super::guest_memory::copyout_owned;
 use super::*;
 
@@ -44,20 +44,34 @@ pub(super) fn capabilities(
     if target < 0 {
         return Err(EINVAL);
     }
-    if target != 0 && target as Word != pid && target as Word != runtime.thread_group(pid) {
+    let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let namespace = task.rootfs.pid_namespace;
+    if target != 0 && target as Word != namespace.local(pid)
+        && target as Word != namespace.local(task.tgid)
+    {
         return Err(EPERM);
     }
+    let mut caps = task.rootfs.ns_caps;
     if context.number == SYS_CAPGET {
         if data != 0 {
-            copyout_owned(runtime, pid, data, &[0; 24][..bytes])?;
+            if target != 0 && target as Word != namespace.local(pid) {
+                caps = runtime.managed_process(task.tgid).ok_or(ESRCH)?.rootfs.ns_caps;
+            }
+            let mut out = [0; 24];
+            out[..4].copy_from_slice(&caps.effective.to_ne_bytes());
+            out[4..8].copy_from_slice(&caps.permitted.to_ne_bytes());
+            copyout_owned(runtime, pid, data, &out[..bytes])?;
         }
     } else {
+        if target != 0 && target as Word != namespace.local(pid) { return Err(EPERM); }
         read_target_memory(runtime, pid, data, bytes)?;
         let requested =
             unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
-        if requested.iter().any(|byte| *byte != 0) {
-            return Err(EPERM);
-        }
+        if requested[8..].iter().any(|byte| *byte != 0) { return Err(EPERM); }
+        let effective = u32::from_ne_bytes(requested[..4].try_into().unwrap());
+        let permitted = u32::from_ne_bytes(requested[4..8].try_into().unwrap());
+        runtime.managed_process_mut(pid).ok_or(ESRCH)?.rootfs.ns_caps =
+            caps.restrict(effective, permitted).ok_or(EPERM)?;
     }
     Ok(0)
 }

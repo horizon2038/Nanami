@@ -1,6 +1,28 @@
 use super::*;
 
 impl Runtime {
+    // Each member already has the current cwd and umask. Re-key the
+    // remaining members together if the naming task leaves the group.
+    pub fn unshare_fs(&mut self, pid: Word) {
+        if let Some(index) = self.managed_slot(pid) {
+            self.detach_fs_at(index);
+        }
+    }
+
+    pub(super) fn detach_fs_at(&mut self, index: usize) {
+        let pid = self.managed[index].pid;
+        if self.managed[index].fs_group != pid {
+            self.managed[index].fs_group = pid;
+            return;
+        }
+        let mut successor = None;
+        for member in &mut self.managed {
+            if member.pid != 0 && member.pid != pid && member.fs_group == pid {
+                member.fs_group = *successor.get_or_insert(member.pid);
+            }
+        }
+    }
+
     pub fn set_umask(&mut self, pid: Word, mask: Word) -> Option<Word> {
         let process = self.managed_process(pid)?;
         let previous = process.umask;
@@ -21,6 +43,20 @@ impl Runtime {
     pub fn vm_group(&self, pid: Word) -> Word {
         self.managed_process(pid)
             .map_or(pid, |process| process.vm_group)
+    }
+
+    // Dumpability belongs to the address space. A CLONE_VM child may
+    // have its own thread group. The linear fallback also visits unrelated
+    // slots, so check membership before updating any process record.
+    pub fn set_dumpable(&mut self, pid: Word, enabled: bool) -> Option<()> {
+        let group = self.managed_process(pid)?.vm_group;
+        for index in self.vm_member_indices(pid) {
+            let peer = &mut self.managed[index];
+            if peer.pid != 0 && peer.vm_group == group {
+                peer.dumpable = enabled;
+            }
+        }
+        Some(())
     }
 
     pub fn has_live_threads(&self, pid: Word) -> bool {
@@ -67,6 +103,7 @@ impl Runtime {
         let target = &mut self.managed[child_index];
         target.mappings.release();
         target.mappings = source.mappings;
+        target.dumpable = source.dumpable;
         target.vm_private_shared = source.vm_private_shared;
         target.vm_writable_private_shared = source.vm_writable_private_shared;
         if files {
@@ -120,7 +157,10 @@ impl Runtime {
         if borrowed {
             process.mappings = MappingTable::EMPTY;
         }
-        process.fs_group = pid;
+        // Executing an ordinary image installs a fresh VM. The current
+        // launcher does not grant set-ID or file capability transitions.
+        process.dumpable = true;
+        // Replacing the VM leaves an independently shared CLONE_FS group intact.
         true
     }
 }

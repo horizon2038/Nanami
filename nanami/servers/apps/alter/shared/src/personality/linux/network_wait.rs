@@ -82,13 +82,14 @@ pub(super) fn sys_recvfrom_action(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> EmulationAction {
-    let nonblocking = socket_nonblocking(runtime, pid, context.args[0], 0);
+    let nonblocking = socket_nonblocking(runtime, pid, context.args[0], context.args[3] & super::unix::MSG_DONTWAIT);
     let result = sys_recvfrom(
         runtime,
         pid,
         context.args[0],
         context.args[1],
         context.args[2],
+        context.args[3],
         context.args[4],
         context.args[5],
     );
@@ -213,6 +214,7 @@ pub(super) fn retry_network_syscall(
             context.args[0],
             context.args[1],
             context.args[2],
+            context.args[3],
             context.args[4],
             context.args[5],
         ),

@@ -46,6 +46,7 @@ const LINUX_TERMINAL_LINE_MAX: usize = 256;
 const LINUX_FD_MAX: usize = 65_536;
 const LINUX_FD_DEFAULT: usize = 1024;
 mod abi { pub const ALTER_PATH_MAX: usize = 256; pub const SLOT_TIMER_SERVICE: usize = 31; }
+mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 mod context;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +135,7 @@ pub struct ManagedProcess {
     pub tgid: Word,
     pub vm_group: Word,
     pub vm_members: VmMembers,
+    pub dumpable: bool,
     pub vm_private_shared: bool,
     pub vm_writable_private_shared: bool,
     pub fs_group: Word,
@@ -215,6 +217,7 @@ impl ManagedProcess {
         tgid: 0,
         vm_group: 0,
         vm_members: VmMembers::EMPTY,
+        dumpable: false,
         vm_private_shared: false,
         vm_writable_private_shared: false,
         fs_group: 0,
@@ -500,7 +503,9 @@ fn exec_drops_only_the_child_borrowed_mapping_handle_including_exited_peers() {
         assert!(r.detach_exec_mappings(2));
         assert_eq!(r.managed_process(1).unwrap().mappings.address, storage);
         let child = r.managed_process(2).unwrap();
-        assert_eq!((child.mappings.address, child.vm_group, child.fs_group), (0, 2, 2));
+        assert_eq!((child.mappings.address, child.vm_group, child.fs_group), (0, 2, 1));
+        assert!(r.set_umask(2, 0o077).is_some());
+        assert_eq!(r.managed_process(1).unwrap().umask, 0o077);
     }
 }
 #[test]
@@ -621,5 +626,62 @@ fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
             assert!(!fixed.observe(false));
         }
         assert!(original == fixed);
+    }
+}
+
+#[test]
+fn cloned_tasks_inherit_filesystem_ids_without_changing_session_defaults() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    let caller = vfs::PathCredentials { uid: 70_001, gid: 70_002 };
+    r.managed_process_mut(1).unwrap().rootfs.credentials = caller;
+    for (pid, share_files) in [(2, false), (3, true)] {
+        assert!(r.install_managed_child_task(pid, 1, 9, 12, 7, b"child", share_files));
+        assert_eq!(r.managed_process(pid).unwrap().rootfs.credentials, caller);
+        r.remove(pid);
+    }
+    assert_eq!(context::RootfsContext::DEFAULT.credentials, vfs::PathCredentials::default());
+    r.remove(1);
+}
+
+#[test]
+fn dumpability_follows_the_vm_instead_of_thread_or_fs_groups() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    assert!(r.managed_process(1).unwrap().dumpable);
+    assert_eq!(r.set_dumpable(1, false), Some(()));
+    for pid in [2, 3] {
+        assert!(r.install_managed_child_process(pid, 1, 9, pid + 10, 7, b"child"));
+        assert!(!r.managed_process(pid).unwrap().dumpable);
+    }
+    assert!(r.share_task_resources(1, 2, false, false, false));
+    assert_eq!(r.set_dumpable(2, true), Some(()));
+    assert!(r.managed_process(1).unwrap().dumpable);
+    assert!(!r.managed_process(3).unwrap().dumpable);
+    assert_eq!(r.set_dumpable(1, false), Some(()));
+    assert!(!r.managed_process(2).unwrap().dumpable);
+    assert!(r.detach_exec_mappings(2));
+    assert!(r.managed_process(2).unwrap().dumpable);
+    assert!(!r.managed_process(1).unwrap().dumpable);
+}
+
+#[test]
+fn unsharing_fs_keeps_surviving_members_together_even_when_the_naming_task_leaves() {
+    for departing in [1, 2, 3] {
+        let mut r = Runtime::new();
+        parent(&mut r);
+        for pid in 2..=3 {
+            assert!(r.install_managed_child_task(pid, 1, 9, 12, 7, b"child", false));
+            assert!(r.share_task_resources(1, pid, false, true, false));
+        }
+        r.unshare_fs(departing);
+        r.unshare_fs(departing);
+        let remaining = if departing == 1 { 2 } else { 1 };
+        assert_eq!(r.set_umask(remaining, 0o022), Some(0o077));
+        for pid in 1..=3 {
+            let task = r.managed_process(pid).unwrap();
+            assert_eq!(task.umask, if pid == departing { 0o077 } else { 0o022 });
+            assert_eq!(task.vm_group, 1);
+        }
     }
 }

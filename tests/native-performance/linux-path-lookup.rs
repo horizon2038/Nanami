@@ -36,6 +36,10 @@ const EBADF: i32 = 9;
 const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+const EBUSY: i32 = 16;
+const EPERM: i32 = 1;
+const ENOTEMPTY: i32 = 39;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
@@ -50,7 +54,10 @@ const LINUX_O_TMPFILE_BIT: Word = 0x400000;
 const EMFILE: i32 = 24;
 const LINUX_O_ACCMODE: Word = 3;
 const LINUX_O_RDONLY: Word = 0;
+const LINUX_O_WRONLY: Word = 1;
+const LINUX_O_RDWR: Word = 2;
 const LINUX_O_CREAT: Word = 0o100;
+const LINUX_O_EXCL: Word = 0o200;
 const LINUX_O_TRUNC: Word = 0o1000;
 const LINUX_O_APPEND: Word = 0o2000;
 const LINUX_O_NONBLOCK: Word = 0o4000;
@@ -208,6 +215,10 @@ mod vfs {
             }
             if direct && request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
+            }
+            if PathCreate::opens_file(request.operation) {
+                assert!(!direct);
+                return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
             if !matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
                 return Ok((0, 0));
@@ -425,6 +436,8 @@ impl LinuxFile {
     }
 }
 struct Rootfs {
+    proc_root: usize,
+    credentials: PathCredentials,
     readonly: bool,
 }
 struct Process {
@@ -454,7 +467,7 @@ impl Runtime {
         let mut process = Process {
             cwd: [0; LINUX_CWD_MAX],
             cwd_len: 4,
-            rootfs: Rootfs { readonly: false },
+            rootfs: Rootfs { proc_root: 0, readonly: false, credentials: PathCredentials::default() },
         };
         process.cwd[..4].copy_from_slice(b"/lib");
         Self {
@@ -499,6 +512,9 @@ impl Runtime {
         self.cwd_source = path.as_ptr() as Word;
         true
     }
+    fn prepare_linux_file(&mut self, _: Word) -> Option<Word> {
+        (!self.allocation_full).then_some(3)
+    }
     fn allocate_linux_file(&mut self, _: Word, file: LinuxFile, _: Word) -> Option<Word> {
         if self.allocation_full { return None; }
         self.allocated.push(file);
@@ -538,6 +554,9 @@ fn stat_current_path(runtime: &mut Runtime, _: Word, _: Word) -> Result<(Word, W
 }
 fn map_request_error(error: i32) -> i32 {
     error
+}
+fn guest_namespace(r: &Runtime, _: Word) -> Result<(&[u8], PathCredentials), i32> {
+    Ok((b"/test/rootfs", r.process.rootfs.credentials))
 }
 fn guest_root_for_process(_: &Runtime, _: Word) -> Result<&[u8], i32> {
     Ok(b"/test/rootfs")
@@ -602,11 +621,12 @@ mod metadata {
         _: &mut Runtime,
         _: Word,
         resolved: namespace::ResolvedPath,
-    ) -> Result<(Word, Word, Word, Word, Word), i32> {
+        _: bool,
+    ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
         if let Some(metadata) = resolved.metadata {
-            return namespace::decode_metadata(metadata)?.ok_or(ENOENT);
+            return Ok((namespace::decode_metadata(metadata)?.ok_or(ENOENT)?, resolved.attributes));
         }
-        Ok((999, 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0))
+        Ok(((999, 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), None))
     }
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/namespace.rs"]
@@ -936,19 +956,48 @@ fn translated_away_readonly_flags_use_one_request_and_keep_linux_descriptor_stat
 }
 
 #[test]
-fn readonly_status_flags_keep_the_full_legacy_open_and_backend_flags() {
+fn readonly_status_flags_are_forwarded_to_the_descriptor_owner() {
     for (linux, backend) in [(LINUX_O_NONBLOCK, posix::POSIX_O_NONBLOCK),
         (LINUX_O_APPEND, posix::POSIX_O_APPEND), (LINUX_O_SYNC, posix::POSIX_O_SYNC),
-        (LINUX_O_DSYNC, posix::POSIX_O_SYNC), (LINUX_O_CREAT, posix::POSIX_O_CREAT),
-        (LINUX_O_TRUNC, posix::POSIX_O_TRUNC)] {
+        (LINUX_O_DSYNC, posix::POSIX_O_SYNC)] {
         let mut r = Runtime::new();
         let flags = linux | LINUX_O_CLOEXEC | 0o400;
         assert_eq!(opening::sys_open(&mut r, 1, c"value".as_ptr() as Word, flags, 0), Ok(3));
         assert_eq!(r.allocated[0].status, flags);
         PROVIDER.with(|p| {
             let p = p.borrow(); assert_eq!(p.requests.len(), 1);
-            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
-            assert_eq!(p.backend_open_flags, Some(backend));
+            if option_env!("NANAMI_ROOTED_READONLY_OPEN") == Some("0") {
+                assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+                assert_eq!(p.backend_open_flags, Some(backend));
+            } else {
+                assert_eq!(p.requests[0].operation, VFS_PATH_OPEN_READONLY);
+                assert_eq!(&p.captured_target[..p.captured_target_len], &backend.to_le_bytes());
+                assert_eq!(p.legacy_opens, 0);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_non_root_open_cannot_retry_as_the_proxy_user() {
+    for (kind, extra, error) in [
+        (VFS_FILE_TYPE_REGULAR, LINUX_O_NONBLOCK, EMFILE),
+        (VFS_FILE_TYPE_REGULAR, LINUX_O_DIRECTORY, ENOTDIR),
+        (VFS_FILE_TYPE_UNKNOWN, 0, ENOENT),
+    ] {
+        let mut r = Runtime::new();
+        r.process.rootfs.credentials = PathCredentials { uid: 70001, gid: 70002 };
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.opened = VFS_PATH_OPEN_NONE;
+            p.metadata.file_type = kind;
+        });
+        assert_eq!(opening::sys_open(&mut r, 1, c"value".as_ptr() as Word, extra, 0), Err(error));
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests[0].operation, VFS_PATH_OPEN_READONLY);
+            assert_ne!(p.requests[0].flags & VFS_PATH_WITH_CREDENTIALS, 0);
+            assert_eq!(p.legacy_opens, 0);
         });
     }
 }
@@ -963,14 +1012,16 @@ fn translated_away_flags_preserve_virtual_mount_precedence() {
 }
 
 #[test]
-fn production_mutating_opens_retain_the_legacy_path() {
-    for flags in [1, LINUX_O_CREAT, LINUX_O_TRUNC] {
+fn readonly_creation_and_truncation_use_the_rooted_transaction() {
+    for flags in [LINUX_O_CREAT, LINUX_O_TRUNC] {
         let mut runtime = Runtime::new(); let path = b"value\0";
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, flags, 0o600), Ok(3));
         PROVIDER.with(|p| {
             let p = p.borrow();
             assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
-            assert_eq!(p.legacy_opens, 1);
+            assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_RDONLY);
+            assert_eq!(p.requests[1].flags, if flags == LINUX_O_CREAT { VFS_PATH_ALLOW_MISSING } else { VFS_PATH_TRUNCATE });
+            assert_eq!(p.legacy_opens, 0);
         });
     }
 }
@@ -981,8 +1032,16 @@ fn production_open_closes_posix_fd_on_local_descriptor_exhaustion() {
         let mut runtime = Runtime::new(); runtime.allocation_full = true;
         let path = b"value\0";
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, flags, 0), Err(EMFILE));
-        PROVIDER.with(|p| assert_eq!(p.borrow().closed,
-            [if flags == 0 && option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0") { 7 } else { 21 }]));
+        PROVIDER.with(|p| {
+            if flags == LINUX_O_CREAT {
+                // A mutating open preflights the descriptor before submission.
+                assert_eq!(p.borrow().requests.len(), 1);
+                assert!(p.borrow().closed.is_empty());
+            } else {
+                let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
+                assert_eq!(p.borrow().closed, [if fused { 7 } else { 21 }]);
+            }
+        });
     }
 }
 
@@ -1019,10 +1078,10 @@ fn nofollow_open_restores_path_after_stat_without_heap_snapshot() {
         PROVIDER.with(|p| {
             let mut p = p.borrow_mut();
             p.path = path.clone(); p.clobber_nofollow_stat = true;
-            p.requests.reserve(1); p.inputs.reserve(1);
+            p.requests.reserve(2); p.inputs.reserve(2);
         });
         CWD_ALLOCATIONS.with(|count| count.set(Some(0)));
-        let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, 1 | LINUX_O_NOFOLLOW, 0);
+        let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, LINUX_O_WRONLY | LINUX_O_NOFOLLOW, 0);
         counts.push(CWD_ALLOCATIONS.with(|count| count.replace(None).unwrap()));
         assert_eq!(result, Ok(if length == 1 { 33 } else { 3 }));
         assert_eq!(&r.buffer[..length], path.as_slice());
@@ -1031,12 +1090,16 @@ fn nofollow_open_restores_path_after_stat_without_heap_snapshot() {
             assert_eq!(p.nofollow_stat_calls, 1);
             assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
             assert_eq!(p.requests[0].flags, VFS_PATH_ALLOW_MISSING);
-            if length != 1 { assert_eq!(&p.opened_path[..p.opened_path_len], path.as_slice()); }
+            assert_eq!(p.legacy_opens, 0);
+            if length != 1 {
+                assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_WRONLY);
+                assert_eq!(p.inputs[1], path);
+            }
         });
     }
     println!("nofollow open allocations for canonical lengths1/12/127: {counts:?}");
     // Only the transport mock's owned request-input capture remains.
-    assert_eq!(counts, [1, 1, 1]);
+    assert_eq!(counts, [1, 2, 2]);
 }
 
 #[test]
@@ -1052,14 +1115,18 @@ fn nofollow_open_keeps_stat_error_and_symlink_order_after_scratch_overwrite() {
                     p.stat_error = error.then_some(99);
                     if symlink { p.metadata.file_type = VFS_FILE_TYPE_SYMLINK; }
                 });
-                let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, 1 | LINUX_O_NOFOLLOW, 0);
+                let result = opening::sys_open(&mut r, 1, c"/raw".as_ptr() as Word, LINUX_O_WRONLY | LINUX_O_NOFOLLOW, 0);
                 assert_eq!(result, if symlink && !error { Err(ELOOP) } else { Ok(3) });
                 assert_eq!(&r.buffer[..length], path.as_slice());
                 assert!(r.buffer[length..256].iter().all(|byte| *byte == 0xda));
                 PROVIDER.with(|p| {
                     let p = p.borrow(); assert_eq!(p.nofollow_stat_calls, 1);
-                    assert_eq!(p.legacy_opens, usize::from(!(symlink && !error)));
-                    if p.legacy_opens != 0 { assert_eq!(&p.opened_path[..p.opened_path_len], path.as_slice()); }
+                    assert_eq!(p.legacy_opens, 0);
+                    assert_eq!(p.requests.len(), if symlink && !error { 1 } else { 2 });
+                    if p.requests.len() == 2 {
+                        assert_eq!(p.requests[1].operation, VFS_PATH_OPEN_WRONLY);
+                        assert_eq!(p.inputs[1], path);
+                    }
                 });
             }
         }
@@ -1651,4 +1718,220 @@ fn maximum_canonical_reply_and_mismatched_metadata_type_are_validated() {
             Err(EIO)
         );
     }
+}
+
+#[test]
+fn exclusive_create_never_follows_the_leaf_or_retries_a_failed_create() {
+    for (error, expected) in [
+        (None, Ok(3)),
+        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+        (Some(VFS_PATH_ERROR_FD_LIMIT), Err(EMFILE)),
+        (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_CREATE_FILE);
+        });
+        let flags = LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_APPEND | LINUX_O_CLOEXEC | 2;
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            flags, 0o640), expected);
+        assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+        if error.is_none() {
+            assert_eq!(runtime.allocated[0].posix_fd, 21);
+            assert_eq!(runtime.allocated[0].flags, LINUX_FD_CLOEXEC);
+        }
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.requests[1].operation, VFS_PATH_CREATE_FILE);
+            assert_eq!(p.legacy_opens, 0);
+            let options = PathCreate { mode: 0o640, append: true, writable: true, ..Default::default() };
+            assert_eq!(&p.captured_target[..p.captured_target_len], &options.encode().to_le_bytes());
+        });
+    }
+}
+
+#[test]
+fn exclusive_create_preflights_the_guest_fd_before_mutation() {
+    let mut runtime = Runtime::new();
+    runtime.allocation_full = true;
+    assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+        LINUX_O_CREAT | LINUX_O_EXCL, 0o600), Err(EMFILE));
+    PROVIDER.with(|p| assert!(p.borrow().requests.iter().all(|r| r.operation == VFS_PATH_RESOLVE)));
+}
+
+#[test]
+fn writable_open_never_retries_or_requests_a_read_grant() {
+    for (access, op) in [(LINUX_O_RDONLY, VFS_PATH_OPEN_RDONLY), (LINUX_O_RDWR, VFS_PATH_OPEN_RDWR), (LINUX_O_WRONLY, VFS_PATH_OPEN_WRONLY)] {
+        for (error, expected) in [
+            (None, Ok(3)),
+            (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+            (Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+            (Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+            (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+        ] {
+            let mut runtime = Runtime::new();
+            PROVIDER.with(|p| {
+                let mut p = p.borrow_mut();
+                p.error = error;
+                p.error_operation = Some(op);
+            });
+            let flags = access | LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC;
+            assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+                flags, 0o640), expected);
+            assert_eq!(runtime.allocated.len(), usize::from(error.is_none()));
+            PROVIDER.with(|p| {
+                let p = p.borrow();
+                assert_eq!(p.requests.len(), 2);
+                assert_eq!(p.requests[1].operation, op);
+                assert_eq!(p.requests[1].flags, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE);
+                assert_eq!((p.legacy_opens, p.granted_open_calls, p.cursor_open_calls), (0, 0, 0));
+            });
+        }
+    }
+}
+
+#[test]
+fn unlink_and_rmdir_preserve_the_leaf_and_never_retry_a_failed_mutation() {
+    for (directory, error, expected) in [
+        (false, None, Ok(0)),
+        (true, None, Ok(0)),
+        (false, Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+        (false, Some(VFS_PATH_ERROR_IS_DIRECTORY), Err(EISDIR)),
+        (true, Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+        (true, Some(VFS_PATH_ERROR_NOT_DIRECTORY), Err(ENOTDIR)),
+        (false, Some(VFS_PATH_ERROR_IO), Err(EIO)),
+        (false, Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
+        (false, Some(VFS_PATH_ERROR_UNSUPPORTED), Err(EOPNOTSUPP)),
+    ] {
+        let mut runtime = Runtime::new();
+        let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
+        PROVIDER.with_borrow_mut(|p| {
+            p.error = error;
+            p.error_operation = Some(op);
+            p.path = b"/profile/item".to_vec();
+        });
+        let n = runtime.path(if directory { b"item///" } else { b"item" });
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, directory), expected);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].operation, VFS_PATH_RESOLVE);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            assert_eq!(p.inputs[0], b"item");
+            assert_eq!(p.requests[1].operation, op);
+            assert_eq!(p.requests[1].flags, 0);
+            assert_eq!(p.requests[1].directory, VFS_PATH_DIRECTORY_ROOT);
+            assert_eq!(p.inputs[1], b"/profile/item");
+        });
+    }
+}
+
+#[test]
+fn hard_link_checks_distinguish_missing_sources_and_destination_slashes() {
+    use namespace::LinkPath::{Destination, Source};
+    for (path, role, kind, error) in [
+        (c"value", Source { follow: false }, VFS_FILE_TYPE_UNKNOWN, Some(ENOENT)),
+        (c"value", Source { follow: true }, VFS_FILE_TYPE_REGULAR, None),
+        (c"value", Source { follow: false }, VFS_FILE_TYPE_SYMLINK, None),
+        (c"value", Destination, VFS_FILE_TYPE_UNKNOWN, None),
+        (c"value/", Destination, VFS_FILE_TYPE_UNKNOWN, Some(ENOENT)),
+        (c"value/", Destination, VFS_FILE_TYPE_SYMLINK, Some(EEXIST)),
+        (c"value", Destination, VFS_FILE_TYPE_REGULAR, Some(EEXIST)),
+    ] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with_borrow_mut(|p| p.reply_type = Some(kind));
+        let result = namespace::link_path(&mut runtime, 1, 3, path.as_ptr() as Word, role);
+        assert_eq!(result.err(), error);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.inputs[0], b"value");
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL != 0,
+                matches!(role, Source { follow: true }));
+        });
+    }
+}
+
+#[test]
+fn link_and_rename_submit_both_guest_paths_and_preserve_provider_errors() {
+    use namespace::PairMutation;
+    for (op, flags) in [
+        (VFS_PATH_RENAME, 0),
+        (VFS_PATH_RENAME_NOREPLACE, 0),
+        (VFS_PATH_LINK, 0),
+        (VFS_PATH_LINK, VFS_PATH_FOLLOW_FINAL),
+    ] {
+        for (error, expected) in [
+            (None, Ok(0)),
+            (Some(VFS_PATH_ERROR_MISSING), Err(ENOENT)),
+            (Some(VFS_PATH_ERROR_PERMISSION), Err(EPERM)),
+            (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+            (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+            (Some(VFS_PATH_ERROR_NOT_EMPTY), Err(ENOTEMPTY)),
+            (Some(VFS_PATH_ERROR_IO), Err(EIO)),
+        ] {
+            let mut runtime = Runtime::new();
+            let mutation = if op == VFS_PATH_LINK {
+                PairMutation::Link { follow: flags != 0 }
+            } else {
+                PairMutation::Rename { no_replace: op == VFS_PATH_RENAME_NOREPLACE }
+            };
+            let old = b"/tmp/write";
+            let new = b"/profile/preferences";
+            PROVIDER.with_borrow_mut(|p| {
+                p.error = error;
+                p.error_operation = Some(op);
+            });
+            runtime.path(old);
+            runtime.buffer.copy_within(..old.len(), 4096);
+            runtime.path(new);
+            assert_eq!(namespace::mutate_pair(&mut runtime, 1, 4096, old.len(), new.len(), mutation), expected);
+            PROVIDER.with_borrow(|p| {
+                assert_eq!(p.requests.len(), 1);
+                assert_eq!(p.requests[0].operation, op);
+                assert_eq!(p.requests[0].directory, VFS_PATH_DIRECTORY_ROOT);
+                assert_eq!(p.requests[0].flags, flags);
+                assert_eq!(p.inputs[0], old);
+                assert_eq!(&p.captured_target[..p.captured_target_len], new);
+            });
+        }
+    }
+}
+
+#[test]
+fn terminal_dot_components_and_root_are_never_removed() {
+    for (path, error) in [(b"/" as &[u8], EBUSY), (b"item/.", EINVAL), (b"item/../", ENOTEMPTY)] {
+        let mut runtime = Runtime::new();
+        let n = runtime.path(path);
+        assert_eq!(namespace::remove_at(&mut runtime, 1, 3, n, true), Err(error));
+        PROVIDER.with_borrow(|p| assert!(p.requests.iter().all(|q| q.operation == VFS_PATH_RESOLVE)));
+    }
+}
+
+#[test]
+fn rooted_queries_bind_the_callers_ids_and_clear_the_flag_for_the_next_process() {
+    let mut r = Runtime::new();
+    let mut shared = vec![0u8; 65536];
+    PROVIDER.with_borrow_mut(|p| {
+        p.direct_pid = 42;
+        p.direct_shm = shared.as_mut_ptr() as Word;
+    });
+    let ids = PathCredentials { uid: 70_001, gid: 70_002 };
+    for caller in [PathCredentials::default(), ids, PathCredentials::default()] {
+        r.process.rootfs.credentials = caller;
+        let len = r.path(b"/lib/value");
+        namespace::resolve_for_check(&mut r, 1, LINUX_AT_FDCWD, len, true).unwrap();
+        PROVIDER.with_borrow(|p| {
+            let request = p.requests.last().unwrap();
+            assert_eq!(request.flags & VFS_PATH_WITH_CREDENTIALS != 0, caller == ids);
+            if caller == ids {
+                let offset = PathCredentials::offset(0xc000, request.root_offset).unwrap();
+                let supplied = unsafe { ((p.shm + offset) as *const PathCredentials).read_unaligned() };
+                assert_eq!(supplied, ids);
+            }
+        });
+    }
+    PROVIDER.with_borrow(|p| assert_eq!((p.direct_calls, p.proxy_calls), (2, 1)));
 }

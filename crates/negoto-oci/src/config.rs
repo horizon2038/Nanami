@@ -13,6 +13,8 @@ pub const GRAPHICS_ANNOTATION: &str = "io.nanami.graphics";
 pub struct Config {
     pub root: String,
     pub readonly: bool,
+    pub uid: u32,
+    pub gid: u32,
     pub cwd: String,
     pub args: Vec<String>,
     pub env: Vec<String>,
@@ -79,13 +81,15 @@ impl Config {
         boolean(process, "noNewPrivileges", false)?;
         let user = object(required(process, "user")?, "process.user")?;
         fields(user, &["uid", "gid", "additionalGids", "umask"])?;
-        for key in ["uid", "gid"] {
-            if required(user, key)?.as_u64() != Some(0) {
-                return Err(Error(format!(
-                    "process.user.{key}: only uid/gid 0 are supported"
-                )));
-            }
-        }
+        let id = |key| {
+            required(user, key)?
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != u32::MAX)
+                .ok_or_else(|| Error(format!("invalid process.user.{key}")))
+        };
+        let uid = id("uid")?;
+        let gid = id("gid")?;
         empty_array(user, "additionalGids")?;
         if let Some(mask) = user.get("umask") {
             if mask.as_u64() != Some(0o022) {
@@ -193,6 +197,8 @@ impl Config {
         Ok(Self {
             root: root_path.into(),
             readonly: boolean(root, "readonly", false)?,
+            uid,
+            gid,
             cwd,
             args,
             env,
@@ -308,9 +314,30 @@ mod tests {
         let config = Config::parse(&serde_json::to_vec(&minimal()).unwrap()).unwrap();
         assert_eq!(config.args[0], "/bin/busybox");
         assert_eq!(config.cwd, "/work");
+        assert_eq!((config.uid, config.gid), (0, 0));
         assert!(!config.readonly);
         assert_eq!(config.env, ["PATH=/bin"]);
         assert!(!config.graphics());
+    }
+    #[test]
+    fn initial_user_accepts_full_ids_and_rejects_sentinels_and_extra_groups() {
+        let mut json = minimal();
+        json["process"]["user"] = serde_json::json!({"uid":70001, "gid":70002});
+        let parse = |value: &Value| Config::parse(&serde_json::to_vec(value).unwrap());
+        let config = parse(&json).unwrap();
+        assert_eq!((config.uid, config.gid), (70001, 70002));
+        for key in ["uid", "gid"] {
+            for value in serde_json::json!([null, -1, "5", 2.5, 4294967295u64, 4294967296u64])
+                .as_array()
+                .unwrap()
+            {
+                let mut invalid = json.clone();
+                invalid["process"]["user"][key] = value.clone();
+                assert!(parse(&invalid).is_err());
+            }
+        }
+        json["process"]["user"]["additionalGids"] = serde_json::json!([0]);
+        assert!(parse(&json).is_err());
     }
     #[test]
     fn window_local_graphics_requires_an_explicit_valid_annotation() {

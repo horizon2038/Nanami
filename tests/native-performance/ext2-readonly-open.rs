@@ -58,3 +58,123 @@ fn failed_acquisition_does_not_publish_and_full_table_declines_cleanly() {
         &mut output, || Ok(None)).unwrap();
     assert_eq!(&output[..8], &VFS_PATH_OPEN_NONE.to_ne_bytes());
 }
+
+#[path = "../../nanami/servers/core-services/ext2-server/src/rooted_access.rs"]
+mod rooted_access;
+
+#[test]
+fn create_requires_search_and_write_and_inherits_the_parents_setgid() {
+    use rooted_access::permissions;
+    let user = PathCredentials { uid: 70_001, gid: 70_002 };
+    let parent = PathCredentials { uid: 70_003, gid: 70_004 };
+    let inherited = PathCredentials { gid: parent.gid, ..user };
+    for mode in [0o776, 0o775, 0o770] {
+        assert_eq!(permissions(user, mode, parent, 0o600, false), Err(Error::Access));
+    }
+    assert_eq!(permissions(user, 0o577, user, 0o600, false), Err(Error::Access));
+    assert_eq!(permissions(user, 0o770, PathCredentials { gid: user.gid, ..parent }, 0, false), Ok((user, 0)));
+    assert_eq!(permissions(user, 0o2777, parent, 0o700, true), Ok((inherited, 0o2700)));
+    assert_eq!(permissions(user, 0o2777, parent, 0o2700, false), Ok((inherited, 0o700)));
+    assert_eq!(permissions(user, 0o2770, user, 0o2700, false), Ok((user, 0o2700)));
+}
+
+#[test]
+fn creation_options_distinguish_mode_zero_from_an_invalid_payload() {
+    let file = PathCreate { mode: 0o7777, writable: true, append: true, nonblocking: true, sync: true };
+    assert_eq!(PathCreate::decode(file.encode(), false), Some(file));
+    assert_eq!(PathCreate::decode(file.encode(), true), None);
+    assert_eq!(PathCreate::decode(1 << 16, false), None);
+    assert_eq!(PathCreate::decode(0, true), Some(PathCreate::default()));
+}
+
+#[test]
+fn read_write_flags_cannot_modify_a_different_operation() {
+    let options = PathCreate { mode: 0o640, writable: true, ..Default::default() };
+    let bits = options.encode();
+    for flags in [0, VFS_PATH_TRUNCATE, VFS_PATH_ALLOW_MISSING,
+                  VFS_PATH_TRUNCATE | VFS_PATH_ALLOW_MISSING | VFS_PATH_WITH_CREDENTIALS] {
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, bits), Some(options));
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, flags, 0), None);
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_WRONLY, flags, bits), Some(options));
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_WRONLY, flags, 0), None);
+    }
+    for op in [VFS_PATH_MKDIR, VFS_PATH_CREATE_FILE, VFS_PATH_OPEN_READONLY] {
+        assert_eq!(PathCreate::from_request(op, VFS_PATH_TRUNCATE, bits), None);
+    }
+    assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDWR, VFS_PATH_FOLLOW_FINAL, bits), None);
+}
+
+#[test]
+fn readonly_creation_does_not_grant_writes_or_allow_unchecked_truncation() {
+    let options = PathCreate { mode: 0o600, ..Default::default() };
+    for (flags, mask) in [(VFS_PATH_ALLOW_MISSING, 4), (VFS_PATH_TRUNCATE, 6),
+                          (VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE, 6)] {
+        let op = VFS_PATH_OPEN_RDONLY;
+        assert_eq!(PathCreate::existing_access(op, flags), Some(mask));
+        assert_eq!(PathCreate::from_request(op, flags, options.encode()), Some(options));
+        let write = PathCreate { writable: true, ..options };
+        assert_eq!(PathCreate::from_request(op, flags, write.encode()), None);
+    }
+    for flags in [0, VFS_PATH_FOLLOW_FINAL, VFS_PATH_WITH_CREDENTIALS] {
+        assert_eq!(PathCreate::from_request(VFS_PATH_OPEN_RDONLY, flags, options.encode()), None);
+    }
+}
+
+#[test]
+fn removal_checks_parent_write_search_sticky_ownership_and_leaf_kind() {
+    use rooted_access::check_removal;
+    let parent = PathCredentials { uid: 70001, gid: 80001 };
+    let member = PathCredentials { uid: 70002, gid: 80001 };
+    let other = PathCredentials { uid: 70003, gid: 80002 };
+    for bits in [0o750, 0o720, 0o747, 0o700] {
+        assert_eq!(check_removal(member, bits, parent, member.uid, Kind::File, false), Err(Error::Access));
+    }
+    assert_eq!(check_removal(member, 0o770, parent, other.uid, Kind::Symlink, false), Ok(()));
+    assert_eq!(check_removal(other, 0o1777, parent, member.uid, Kind::File, false), Err(Error::Permission));
+    for allowed in [member, parent, PathCredentials { uid: 0, gid: 0 }] {
+        assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, Kind::Directory, true), Ok(()));
+        assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, Kind::Directory, false), Err(Error::IsDirectory));
+        for kind in [Kind::File, Kind::Symlink, Kind::Socket] {
+            assert_eq!(check_removal(allowed, 0o1777, parent, member.uid, kind, true), Err(Error::NotDirectory));
+        }
+    }
+}
+
+#[test]
+fn attributes_require_current_ownership_and_preserve_full_width_ids() {
+    use rooted_access::{chmod, chown};
+    let owner = PathCredentials { uid: 70001, gid: 70002 };
+    let foreign = PathCredentials { uid: 70003, gid: 70004 };
+    let inherited = PathCredentials { gid: foreign.gid, ..owner };
+    let keep = PathCredentials { uid: u32::MAX, gid: u32::MAX };
+    let root = PathCredentials::default();
+    assert_eq!(chmod(foreign, owner, 0o777), Err(Error::Permission));
+    assert_eq!(chmod(owner, owner, 0o2750), Ok(0o2750));
+    assert_eq!(chmod(owner, inherited, 0o2750), Ok(0o750));
+    assert_eq!(chmod(root, inherited, 0o2750), Ok(0o2750));
+    assert_eq!(chown(owner, inherited, keep), Ok(inherited));
+    assert_eq!(chown(owner, inherited, owner), Ok(owner));
+    assert_eq!(chown(owner, owner, inherited), Err(Error::Permission));
+    assert_eq!(chown(foreign, owner, owner), Err(Error::Permission));
+    assert_eq!(chown(owner, owner, PathCredentials { uid: 0, ..keep }), Err(Error::Permission));
+    assert_eq!(chown(root, owner, foreign), Ok(foreign));
+}
+
+#[test]
+fn hard_links_require_destination_access_and_a_linkable_source() {
+    use rooted_access::check_link;
+    let owner = PathCredentials { uid: 70001, gid: 70002 };
+    let other = PathCredentials { uid: 70003, gid: 70004 };
+    let root = PathCredentials::default();
+    for caller in [root, owner, other] {
+        assert_eq!(check_link(caller, 0o1777, root, Kind::Directory, 0o777, owner), Err(Error::Permission));
+    }
+    assert_eq!(check_link(owner, 0o1555, other, Kind::File, 0o600, owner), Err(Error::Access));
+    assert_eq!(check_link(owner, 0o1777, root, Kind::Symlink, 0o777, owner), Ok(()));
+    assert_eq!(check_link(root, 0o500, owner, Kind::File, 0o4000, owner), Ok(()));
+    assert_eq!(check_link(other, 0o1777, root, Kind::File, 0o666, owner), Ok(()));
+    for (kind, mode) in [(Kind::File, 0o644), (Kind::Symlink, 0o777), (Kind::Socket, 0o777),
+                         (Kind::File, 0o4666), (Kind::File, 0o2777)] {
+        assert_eq!(check_link(other, 0o1777, root, kind, mode, owner), Err(Error::Permission));
+    }
+}

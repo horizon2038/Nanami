@@ -60,18 +60,15 @@ def surf(text):
     return _browser_capture(text)[1]
 
 
-def _check_browser_stderr(path):
-    # The X11 observer can finish before a separate WebKit process exits.
-    # Older captures only kept its stdout.
+def _check_log(path, failures):
+    # Older captures only kept the observer's stdout.
     if not path.exists():
         return
-    failures = ("web process terminated: crashed", "networkProcessCrashed()",
-                "malloc():", "free():", "double free or corruption", "Segmentation fault")
     with path.open(errors="replace") as stream:
         for line in stream:
             for marker in failures:
                 if marker in line:
-                    raise ValueError(f"browser-err reports {marker}")
+                    raise ValueError(f"{path.name} reports {marker}")
 
 
 def gpu_profile(modules):
@@ -115,7 +112,14 @@ def _capture(directory, accel, *, fastfetch_gpu=False):
         raise ValueError("empty Fastfetch module list")
     kinds = tuple(item["type"] for item in modules)
     timings = fastfetch((directory / "ff.log").read_text())
-    _check_browser_stderr(directory / "browser-err")
+    # A WebKit process or the guest itself can fail after both X11 paints.
+    # Protection tests can deliberately fault a guest task on a healthy boot.
+    _check_log(directory / "serial.log", ("===== FATAL FAULT HAS ",))
+    _check_log(directory / "browser-err", (
+        "web process terminated: crashed", "networkProcessCrashed()",
+        "malloc():", "free():", "double free or corruption", "Segmentation fault",
+        "g_atomic_rc_box_release_full: assertion 'real_box->magic == G_BOX_MAGIC' failed",
+    ))
     workload, browser = _browser_capture((directory / "browser").read_text())
     timings.update(browser)
     conditions = (kinds, cache, workload)

@@ -822,6 +822,41 @@ impl BlockCache {
     {
         self.check_writable()?;
         let end = first.checked_add(blocks).ok_or(RequestError::InvalidArgument)?;
+        self.submit_extent(port, scratch, device_blocks_per_block, first..end, BlockKind::Data)
+    }
+
+    pub(super) fn ordered_phase(&self) -> Option<BlockKind> {
+        if !self.is_dirty() {
+            return None;
+        }
+        if self.entries.iter().any(|entry| entry.dirty == Some(BlockKind::Data)) {
+            Some(BlockKind::Data)
+        } else {
+            Some(BlockKind::Metadata)
+        }
+    }
+
+    /// Submit all writes for one phase before dispatch can mutate the cache.
+    /// A later store clears both flags. Only the matching FLUSH completion
+    /// can retire this generation, including previously submitted data.
+    pub(super) fn submit_ordered_phase(
+        &mut self, port: Word, scratch: &mut [u8], ratio: usize, kind: BlockKind,
+    ) -> Result<(), RequestError> {
+        self.check_writable()?;
+        if self.ordered_phase() != Some(kind) {
+            return Err(RequestError::InvalidArgument);
+        }
+        self.submit_extent(port, scratch, ratio, 0..usize::MAX, kind)?;
+        for entry in &mut self.entries {
+            entry.background = entry.dirty == Some(kind);
+        }
+        Ok(())
+    }
+
+    fn submit_extent(
+        &mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize,
+        range: core::ops::Range<usize>, kind: BlockKind,
+    ) -> Result<(), RequestError> {
         let capacity = scratch.len() / self.block_size;
         if capacity == 0 {
             return Err(RequestError::InvalidArgument);
@@ -831,13 +866,13 @@ impl BlockCache {
         let result = (|| {
             let mut start = 0;
             let mut count = 0;
-            for (&block, &slot) in self.index.range(first..end) {
+            for (&block, &slot) in self.index.range(range.clone()) {
                 let entry = &self.entries[slot];
-                if entry.dirty != Some(BlockKind::Data) || entry.submitted {
+                if entry.dirty != Some(kind) || entry.submitted {
                     continue;
                 }
                 if count != 0 && (block != start + count || count == capacity) {
-                    self.write_run(port, start, count, BlockKind::Data, device_blocks_per_block)?;
+                    self.write_run(port, start, count, kind, device_blocks_per_block)?;
                     count = 0;
                 }
                 if count == 0 {
@@ -848,7 +883,7 @@ impl BlockCache {
                 count += 1;
             }
             if count != 0 {
-                self.write_run(port, start, count, BlockKind::Data, device_blocks_per_block)?;
+                self.write_run(port, start, count, kind, device_blocks_per_block)?;
             }
             Ok(())
         })();
@@ -857,8 +892,8 @@ impl BlockCache {
             self.error = Some(failure);
             return Err(failure.error);
         }
-        for (_, &slot) in self.index.range(first..end) {
-            if self.entries[slot].dirty == Some(BlockKind::Data) {
+        for (_, &slot) in self.index.range(range) {
+            if self.entries[slot].dirty == Some(kind) {
                 self.entries[slot].submitted = true;
             }
         }

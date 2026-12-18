@@ -57,6 +57,7 @@ struct Ext2Runtime {
     delegated_sessions: [Delegate; 1],
     async_read: async_read::Reads,
     block_port: Word,
+    block_shm: Word,
     block_shm_size: usize,
     block_size: usize,
     block_count: usize,
@@ -95,6 +96,7 @@ struct Device {
     write_bytes: usize,
     wrote: Vec<u8>,
     barriers: usize,
+    ordered: Option<Vec<Word>>,
 }
 
 thread_local! {
@@ -147,8 +149,12 @@ pub mod block {
         panic!("read completion must not flush")
     }
 
-    pub fn block_device_write(_: Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
-        panic!("read completion must not issue writeback")
+    pub fn block_device_write(_: Word, first: Word, count: Word, _: Word) -> Result<Word, RequestError> {
+        DEVICE.with_borrow_mut(|device| {
+            assert_eq!(device.pending, None);
+            device.ordered.as_mut().expect("unexpected synchronous write").push(first);
+            Ok(count * BLOCK)
+        })
     }
 
     pub fn block_device_async_writeback_supported(_: Word) -> Result<bool, RequestError> {
@@ -327,6 +333,7 @@ fn validate_run_in_window(
 struct Fixture {
     runtime: Ext2Runtime,
     _dma: Box<[u8]>,
+    scratch: Box<[u8]>,
     output: Box<[u8]>,
     file_output: Box<[u8]>,
     completion: Box<CompletionPage>,
@@ -351,10 +358,12 @@ impl Fixture {
                 ..Device::default()
             };
         });
+        let mut scratch = vec![0xab; BLOCK].into_boxed_slice();
         let mut runtime = Ext2Runtime {
             delegated_sessions: [Delegate { active: true, owner_pid: POSIX, peer_pid: CONTROLLER }],
             async_read: async_read::Reads::new(),
             block_port: 3,
+            block_shm: scratch.as_mut_ptr() as Word,
             block_shm_size: BLOCK,
             block_size: BLOCK,
             block_count: 256,
@@ -382,6 +391,7 @@ impl Fixture {
         let mut fixture = Self {
             runtime,
             _dma: dma,
+            scratch,
             output: vec![0xa5; BLOCK].into_boxed_slice(),
             file_output,
             completion,
@@ -1086,5 +1096,95 @@ fn cache_grant_is_checked_on_each_ticket_without_disturbing_background_dma() {
             assert_eq!((device.tickets, device.pending), (1, Some(1)));
             assert_eq!(device.notifications, ticket);
         });
+    }
+}
+
+fn ordered_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    DEVICE.with_borrow_mut(|device| {
+        device.writeback = true;
+        device.ordered = Some(Vec::new());
+    });
+    async_read::configure(&mut fixture.runtime);
+    let cache = &mut fixture.runtime.block_cache;
+    cache.store_read_misses(40, &[0x37; BLOCK]);
+    cache.store(30, &[0x55; BLOCK], Some(block_cache::BlockKind::Data));
+    cache.store(4, &[0x77; BLOCK], Some(block_cache::BlockKind::Metadata));
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    assert!(fixture.scratch.iter().all(|&b| b == 0xab));
+    DEVICE.with_borrow(|device| {
+        assert_eq!(device.ordered.as_deref(), Some(&[30][..]));
+        assert_eq!((device.pending, device.barriers), (Some(1), 0));
+    });
+    fixture
+}
+
+fn finish_barrier(fixture: &mut Fixture) {
+    DEVICE.with_borrow_mut(|device| device.ready = true);
+    async_read::completed(&mut fixture.runtime);
+}
+
+#[test]
+fn ordered_cache_reads_complete_during_each_barrier_and_new_metadata_stays_dirty() {
+    let mut fixture = ordered_fixture();
+    for ticket in 1..=2 {
+        fixture.file_output.fill(0xa5);
+        assert_eq!(
+            fixture.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK - 11, 32),
+            (OS_RESPONSE_OK, ticket, 1)
+        );
+        assert_eq!(&fixture.file_output[..11], &[0x37; 11]);
+        assert!(fixture.scratch.iter().all(|&b| b == 0xab));
+        DEVICE.with_borrow(|device| assert_eq!(device.pending, Some(ticket)));
+        if ticket == 2 {
+            fixture.runtime.block_cache.store(4, &[0x88; BLOCK], Some(block_cache::BlockKind::Metadata));
+        }
+        finish_barrier(&mut fixture);
+        assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    }
+    DEVICE.with_borrow(|device| {
+        assert_eq!(device.ordered.as_deref(), Some(&[30, 4][..]));
+        assert_eq!((device.pending, device.barriers), (None, 2));
+    });
+    async_read::periodic_writeback(&mut fixture.runtime).unwrap();
+    finish_barrier(&mut fixture);
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 0);
+}
+
+#[test]
+fn ordered_redirty_during_data_barrier_blocks_metadata_submission() {
+    let mut fixture = ordered_fixture();
+    fixture.runtime.block_cache.store(30, &[0x88; BLOCK], Some(block_cache::BlockKind::Data));
+    finish_barrier(&mut fixture);
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 2);
+    DEVICE.with_borrow(|device| {
+        assert_eq!(device.ordered.as_deref(), Some(&[30][..]));
+        assert_eq!((device.pending, device.barriers), (None, 1));
+    });
+}
+
+#[test]
+fn ordered_sync_drain_does_not_launch_another_async_phase() {
+    let mut fixture = ordered_fixture();
+    async_read::settle_background(&mut fixture.runtime).unwrap();
+    assert_eq!(fixture.runtime.block_cache.dirty_blocks(), 1);
+    DEVICE.with_borrow(|device| assert_eq!((device.pending, device.barriers), (None, 1)));
+}
+
+#[test]
+fn ordered_barrier_failures_keep_unconfirmed_bytes_and_report_the_correct_phase() {
+    use block_cache::BlockKind;
+    for kind in [BlockKind::Data, BlockKind::Metadata] {
+        let mut fixture = ordered_fixture();
+        if kind == BlockKind::Metadata {
+            finish_barrier(&mut fixture);
+        }
+        DEVICE.with_borrow_mut(|device| device.failed = true);
+        assert_eq!(async_read::settle_background(&mut fixture.runtime), Err(RequestError::Transport));
+        let cache = &fixture.runtime.block_cache;
+        let failed = cache.failure().unwrap();
+        assert_eq!((failed.kind, failed.flush), (kind, true));
+        assert_eq!(cache.dirty_blocks(), if kind == BlockKind::Data { 2 } else { 1 });
+        assert_eq!(cache.check_writable(), Err(RequestError::Transport));
     }
 }

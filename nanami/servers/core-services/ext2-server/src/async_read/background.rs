@@ -6,10 +6,12 @@ use crate::block_cache::{BlockKind, WritebackFailure};
 enum Operation {
     Write { first: usize, count: usize },
     Barrier,
+    OrderedBarrier(BlockKind),
 }
 
 pub(super) struct Writeback {
     enabled: bool,
+    drain_on_timer: bool,
     pending: Option<(Word, Operation)>,
 }
 
@@ -17,6 +19,7 @@ impl Writeback {
     pub(super) const fn new() -> Self {
         Self {
             enabled: false,
+            drain_on_timer: false,
             pending: None,
         }
     }
@@ -51,6 +54,10 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     {
         return crate::writeback::after_request(runtime);
     }
+    // Bound deferral if a stream of new data repeatedly postpones metadata.
+    if core::mem::take(&mut runtime.async_read.background.drain_on_timer) {
+        return flush_blocks(runtime);
+    }
     runtime.block_cache.check_writable()?;
     let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
     // Holds the only writable reference until a matching device fence. A
@@ -65,6 +72,12 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
         Ok(Some((first, count))) => reads
             .submit_background(runtime, Operation::Write { first, count })
             .map(|()| true),
+        Ok(None) if cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_BARRIERS") == Some("1") => {
+            match runtime.block_cache.ordered_phase() {
+                Some(kind) => reads.submit_ordered(runtime, kind).map(|()| true),
+                None => Ok(false),
+            }
+        }
         Ok(None) => Ok(false),
         Err(error) => Err(error),
     };
@@ -98,6 +111,20 @@ fn wake() {
 }
 
 impl Reads {
+    fn submit_ordered(
+        &mut self, runtime: &mut Ext2Runtime, kind: BlockKind,
+    ) -> Result<(), RequestError> {
+        // Only dispatch owns this legacy scratch. The async command is a
+        // barrier with no payload and never holds a reference to it.
+        let scratch = unsafe {
+            core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
+        };
+        runtime.block_cache.submit_ordered_phase(
+            runtime.block_port, scratch, runtime.device_blocks_per_block, kind,
+        )?;
+        self.submit_background(runtime, Operation::OrderedBarrier(kind))
+    }
+
     fn submit_background(
         &mut self,
         runtime: &mut Ext2Runtime,
@@ -108,7 +135,7 @@ impl Reads {
                 let ratio = runtime.device_blocks_per_block;
                 block::block_device_submit_write(runtime.block_port, first * ratio, count * ratio)
             }
-            Operation::Barrier => block::block_device_submit_flush(runtime.block_port),
+            Operation::Barrier | Operation::OrderedBarrier(_) => block::block_device_submit_flush(runtime.block_port),
         };
         match submitted {
             Ok((ticket, ready)) => {
@@ -131,7 +158,7 @@ impl Reads {
         };
         let expected = match operation {
             Operation::Write { count, .. } => count * runtime.block_size,
-            Operation::Barrier => 0,
+            Operation::Barrier | Operation::OrderedBarrier(_) => 0,
         };
         let collected = block::block_device_collect_writeback(runtime.block_port, ticket, wait);
         if collected == Ok(None) && !wait {
@@ -169,6 +196,22 @@ impl Reads {
                 }
             }
             Operation::Barrier => runtime.block_cache.finish_background_write(true),
+            Operation::OrderedBarrier(kind) => {
+                runtime.block_cache.finish_background_write(true);
+                if !wait && kind == BlockKind::Data && runtime.block_cache.check_writable().is_ok() {
+                    // Re-evaluate the whole dependency set. New data must be
+                    // durable before submitting even a single metadata block.
+                    match runtime.block_cache.ordered_phase() {
+                        Some(BlockKind::Metadata) => {
+                            if let Err(error) = self.submit_ordered(runtime, BlockKind::Metadata) {
+                                log_request_error("[ext2-server] metadata writeback failed: ", error);
+                            }
+                        }
+                        Some(BlockKind::Data) => self.background.drain_on_timer = true,
+                        None => {}
+                    }
+                }
+            }
         }
     }
 
@@ -181,13 +224,14 @@ impl Reads {
         // No completion proof. Never submit using the same window again,
         // and keep dirty bytes available for readers and error reporting.
         self.failed = true;
-        let (flush, block, blocks) = match operation {
-            Operation::Write { first, count } => (false, first, count),
-            Operation::Barrier => (true, 0, 0),
+        let (kind, flush, block, blocks) = match operation {
+            Operation::Write { first, count } => (BlockKind::Data, false, first, count),
+            Operation::Barrier => (BlockKind::Data, true, 0, 0),
+            Operation::OrderedBarrier(kind) => (kind, true, 0, 0),
         };
         runtime.block_cache.fail_background_write(WritebackFailure {
             error,
-            kind: BlockKind::Data,
+            kind,
             flush,
             block,
             blocks,

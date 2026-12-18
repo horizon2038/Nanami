@@ -159,9 +159,12 @@ this workload with the local HTTP fixture.
 
 Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the
 `browser` file from the same boot. Save Surf and WebKit stderr as
-`browser-err`. When present, the comparison checks it for process crashes
-and allocator errors even if the observer recorded both paints. Older
-captures without this file still work. Keep each boot in a separate directory.
+`browser-err` and the guest serial output as `serial.log`. The tool checks
+these logs for browser crashes, allocator errors, invalid GLib reference
+counted boxes and fatal HAL faults even after both paints succeed. Some
+protection tests deliberately generate guest signals, so check unexpected
+signals separately. Older captures without these logs still work.
+Keep each boot in a separate directory.
 Run the comparison once per accelerator with the same image settings,
 commands and observation conditions in each group.
 

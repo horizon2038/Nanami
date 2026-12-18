@@ -143,10 +143,27 @@ class DesktopLatency(unittest.TestCase):
             for failure in ("malloc(): unaligned tcache chunk detected",
                             "void WebKit::WebLoaderStrategy::networkProcessCrashed()",
                             "web process terminated: crashed", "Segmentation fault",
-                            "free(): invalid pointer", "double free or corruption (out)"):
+                            "free(): invalid pointer", "double free or corruption (out)",
+                            "GLib-CRITICAL: g_atomic_rc_box_release_full: assertion "
+                            "'real_box->magic == G_BOX_MAGIC' failed"):
                 stderr.write_text(warning + failure + "\n")
                 with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, "browser-err"):
                     latency.capture(path, "kvm")
+
+    def test_fatal_guest_fault_invalidates_completed_paints(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / "redirect").write_text("GPU\n")
+            (path / "json").write_text('[{"type":"GPU"}]')
+            (path / "ff.log").write_text(trials())
+            (path / "browser").write_text(BROWSER)
+            serial = path / "serial.log"
+            serial.write_bytes(b"\xff[alter/linux] fatal signal=11 pc=0x401781\r\n")
+            self.assertEqual(latency.capture(path, "kvm")[1]["Surf navigation"], [22])
+            with serial.open("ab") as log:
+                log.write(b"[\x1b[33m HAL\x1b[0m] ===== FATAL FAULT HAS OCCURED =====\r\n")
+            with self.assertRaisesRegex(ValueError, "serial.log reports .*FATAL FAULT"):
+                latency.capture(path, "kvm")
 
     def test_public_and_fixture_paints_cannot_be_pooled(self):
         public = "SURF-PAGE google-home-to-images-en\n" + BROWSER.replace(

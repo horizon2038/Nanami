@@ -590,6 +590,31 @@ impl Alpha {
         self.populate_process_small_pages_inner(range, source, source_pages, preallocated, preregistered, reuse, false, false)
     }
 
+    /// Called only under the supervisor's VM barrier. Prove absence in
+    /// this event, including ownership retained after incomplete cleanup.
+    /// Under pressure, leave the speculative neighbors to demand faults.
+    pub(super) fn try_anonymous_run(
+        &mut self, caller: Word, pid: Word, base: Word, pages: Word,
+    ) -> Result<bool, CapabilityError> {
+        self.processes.authorize_memory_inspection(caller, pid, true)?;
+        if !self.processes.vm_users_sealed(pid)
+            || self.memory.physical_memory_info()?.free_pages / 2 < pages
+            || self.processes.vm_space(pid).is_none_or(|vm|
+                vm.has_uncertain_mappings(base, base + pages * PAGE_SIZE))
+        {
+            return Ok(false);
+        }
+        let (occupied, _) = self.handle_memory_residency_request(OsRequestEvent {
+            identifier: caller, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
+            arg0: pid, arg1: base, arg2: pages,
+            arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE,
+        })?;
+        if occupied != 0 { return Ok(false); }
+        self.invalidate_process_copy_mappings(pid)?;
+        self.map_process_initialized_pages_with_stack_slot(pid, Some(base), pages, None, 3, None)?;
+        Ok(true)
+    }
+
     /// Point-only fresh construction while other VM users may run. Alpha's
     /// authoritative absence proof and publication occur in one non-reentrant
     /// event. Never revoke a possibly published page: a peer may already have

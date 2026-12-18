@@ -23,10 +23,14 @@ and continuation on both supported host architectures.
 
 The x86_64 native fixture in `tests/alter-linux/parked-registers.c` and its
 assembly companion checks general-purpose registers across timerfd-backed
-poll/epoll waits, signal interruption and stop/continue. RCX and R11 are not
-checked because the x86_64 syscall ABI permits their clobbering. This is a
-functional regression, not a timing benchmark. Scheduling delays exist only
-in the test; no polling or fixed wait is added to Alter.
+poll/epoll waits, signal interruption and stop/continue. It also checks 32
+Unix socket poll completions after creating a worker in the same VM.
+Each message and acknowledgement contains its sequence number. The 32
+rounds allow the leader to cross the threshold of 16 eligible wakeups
+for a single CPU placement request. A message can arrive before poll
+parks, so the test checks the syscall result and registers independently
+of whether a move occurs. The x86_64 syscall ABI permits RCX and R11 to
+change. The fixture excludes them and uses delays only to exercise waits.
 
 Inside Linux with GCC and glibc development files:
 
@@ -35,5 +39,6 @@ tests/alter-linux/build-glibc-fixtures.sh /tmp/alter-fixtures
 /tmp/alter-fixtures/bin/parked-registers
 ```
 
-The expected completion marker is `SAVED-POLL-REGISTERS-PASS`. The fixture is
-not added to the standard Debian image.
+Expect `SOCKET-POLL-REGISTERS-PASS rounds=32` followed by
+`SAVED-POLL-REGISTERS-PASS` and exit status zero. The standard Debian
+image excludes this fixture.

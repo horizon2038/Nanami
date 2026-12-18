@@ -1,7 +1,8 @@
 /* Linux ABI functional regression; no timings used as performance results. */
+#include <pthread.h>
+#include <sys/socket.h>
+
 typedef unsigned long word;
-struct timespec { long seconds, nanos; };
-struct itimerspec { struct timespec interval, value; };
 struct pollfd { int fd; short events, revents; };
 struct epoll_event { unsigned int events; word data; } __attribute__((packed));
 extern int timerfd_create(int, int);
@@ -17,7 +18,6 @@ extern int getpid(void);
 extern int kill(int, int);
 extern int waitpid(int, int *, int);
 extern void _exit(int);
-extern int nanosleep(const struct timespec *, struct timespec *);
 extern long syscall(long, ...);
 extern int printf(const char *, ...);
 extern int *__errno_location(void);
@@ -48,6 +48,19 @@ static int child_status(int child) {
     int status = -1;
     return waitpid(child, &status, 0) == child && status == 0;
 }
+enum { SOCKET_ROUNDS = 32 };
+
+/* One message per poll. Acknowledge it before scheduling the next wake. */
+static void *socket_writer(void *arg) {
+    const int fd = *(const int *)arg;
+    for (unsigned char i = 0; i < SOCKET_ROUNDS; ++i) {
+        unsigned char ack;
+        delay();
+        if (write(fd, &i, 1) != 1 || read(fd, &ack, 1) != 1 || ack != i) return arg;
+    }
+    return 0;
+}
+
 int main(void) {
     CHECK(sizeof(struct epoll_event) == 12);
     const int pid = getpid();
@@ -99,6 +112,21 @@ int main(void) {
     CHECK(ready.revents == 1 && child_status(child));
     CHECK(close(descriptors[0]) == 0 && close(descriptors[1]) == 0);
     CHECK(close(timer) == 0 && close(epoll) == 0);
+    int pair[2];
+    pthread_t writer;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(pthread_create(&writer, 0, socket_writer, &pair[1]) == 0);
+    for (unsigned char i = 0; i < SOCKET_ROUNDS; ++i) {
+        unsigned char byte;
+        struct pollfd incoming = {pair[0], 1, 0};
+        CHECK(checked(7, (word)&incoming, 1, 5000, 0xabc, 1));
+        CHECK(incoming.revents == 1 && read(pair[0], &byte, 1) == 1 && byte == i);
+        CHECK(write(pair[0], &byte, 1) == 1);
+    }
+    void *result;
+    CHECK(pthread_join(writer, &result) == 0 && result == 0);
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    printf("SOCKET-POLL-REGISTERS-PASS rounds=%d\n", SOCKET_ROUNDS);
     printf("SAVED-POLL-REGISTERS-PASS\n");
     return 0;
 }

@@ -1141,6 +1141,49 @@ fn cow_batch_fatal_allocation_keeps_old_backing_and_returns_the_reserved_slots()
 }
 
 #[test]
+fn writable_zero_has_one_hot_prefix_even_when_a_huge_leaf_splits_the_request() {
+    let mut a = huge_alpha();
+    let huge = 0x800000;
+    let base = huge - 128 * PAGE_SIZE;
+    let pages = 128 + 512 + 128;
+    let sharing = option_env!("NANAMI_SHARED_WRITABLE_ZERO") != Some("0")
+        && option_env!("NANAMI_SHARED_FILE_ZERO_TAIL") != Some("0")
+        && option_env!("NANAMI_EAGER_FILE_ZERO_TAIL") != Some("1");
+    a.map_process_anonymous_zero_cow(2, Some(base), pages, 3).unwrap();
+    let space = a.processes.memory_context(2).unwrap().address_space;
+    KERNEL.with_borrow(|k| assert!(k.huge.contains(&(space, huge))));
+    let vm = a.processes.vm_space(2).unwrap();
+    for i in 0..pages {
+        let va = base + i * PAGE_SIZE;
+        let cold = sharing && ((16..128).contains(&i) || i >= 128 + 512);
+        assert_eq!(vm.permissions(va), 3);
+        assert_eq!(vm.hardware_permissions(va), if cold { 0 } else { 3 });
+        assert_eq!(vm.private_page_shared(va), cold);
+        assert_eq!(vm.private_page_cow_write(va), cold);
+        assert_eq!(vm.mapping_deferred(va), cold);
+    }
+    release_range(&mut a, base, pages * PAGE_SIZE).unwrap();
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    assert!(a.memory.pages.is_empty());
+}
+
+#[test]
+fn writable_zero_rejects_an_uncertain_tail_before_allocating_the_prefix() {
+    let mut a = huge_alpha();
+    let base = 0x811000;
+    let last = base + 255 * PAGE_SIZE;
+    a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(last);
+    a.memory.allocation_requests.clear();
+    assert_eq!(a.map_process_anonymous_zero_cow(2, Some(base), 256, 3),
+        Err(CapabilityError::Fatal));
+    let vm = a.processes.vm_space(2).unwrap();
+    assert!(vm.mapping_is_uncertain(last));
+    assert_eq!(vm.permissions(last), 0);
+    assert!(!vm.has_backed_pages(base, last + PAGE_SIZE));
+    assert!(a.memory.allocation_requests.is_empty());
+}
+
+#[test]
 fn writable_zero_aliases_keep_hot_prefix_writable_and_isolate_guarded_tail_writes() {
     let shared = option_env!("NANAMI_SHARED_WRITABLE_ZERO") != Some("0")
         && option_env!("NANAMI_SHARED_FILE_ZERO_TAIL") != Some("0")

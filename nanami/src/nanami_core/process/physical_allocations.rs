@@ -161,11 +161,11 @@ struct LookupPartition {
 
 impl AllocationLookup {
     fn hash(pid: usize, base: usize, pages: usize) -> usize {
-        // Neighbouring pages are usually installed and looked up together.
-        // Hash the group into one partition, then permute the low bucket
-        // bits with the lane. Sparse owners using only lane zero still get
-        // all the hash bits. Keep byte offsets for unaligned records.
-        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        // Keep a 64-page VM word in one partition. Consecutive snapshot
+        // and protection probes then visit a compact group of buckets.
+        // XOR preserves the full hash for sparse owners using one lane,
+        // including byte offsets for unaligned records.
+        const LANES: usize = crate::nanami_core::vm_space::FRAME_WORD_PAGES;
         const MASK: usize = (LANES - 1) * super::USER_PAGE_SIZE;
         let lane = (base & MASK) / super::USER_PAGE_SIZE;
         mix((pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
@@ -2647,6 +2647,36 @@ mod tests {
                 assert_eq!(seen, (1 << LANES) - 1);
             }
         }
+    }
+
+    #[test]
+    fn ownership_word_stays_local_through_rehash_and_retirement() {
+        let mut a = PhysicalAllocations::default();
+        let base = 0x1000_0000;
+        for pid in [1, 2] {
+            for page in 0..4096 {
+                a.insert(Active, pid, sample(base + page * 4096, pid * 4096 + page, 1));
+            }
+            assert!(a.index_owner(pid));
+        }
+        for pid in [1, 2] {
+            for word in 0..64 {
+                let start = base + word * 64 * 4096;
+                let group = AllocationLookup::hash(pid, start, 1) >> 6;
+                let mut lanes = 0u64;
+                for lane in 0..64 {
+                    let va = start + lane * 4096;
+                    let hash = AllocationLookup::hash(pid, va, 1);
+                    assert_eq!(hash >> 6, group);
+                    lanes |= 1 << (hash & 63);
+                    let (row, last) = a.take(Active, pid, va, 1).unwrap();
+                    assert_eq!(row.base_page, pid * 4096 + word * 64 + lane);
+                    assert!(last);
+                }
+                assert_eq!(lanes, u64::MAX);
+            }
+        }
+        assert_lookup_integrity(&a, &[1, 2]);
     }
 
     #[test]

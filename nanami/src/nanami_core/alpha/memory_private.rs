@@ -459,6 +459,11 @@ impl Alpha {
         let replacements = if cluster_frame.is_some() {
             self.prepare_private_replacement_batch(pid, &references)?
         } else { Vec::new() };
+        // A fork child that has exec'd can leave thousands of private
+        // parent pages read-only. Only consider neighbors when the original
+        // fault itself can be repaired without replacing its backing.
+        let restore_neighbors = cluster_allowed && cluster_frame.is_none()
+            && self.exclusive_cow_leaf(pid, references[0].allocation);
         // Only this request's owner/root/space identity is reused. Kernel
         // capability calls do not dispatch another Alpha process event.
         let mut memory_context = None;
@@ -468,6 +473,9 @@ impl Alpha {
             self.detach_private_page(pid, reference, &mut memory_context, defer_replacement,
                 populate_replacement, replacements.get(index).copied())?;
         }
+        if restore_neighbors {
+            self.restore_exclusive_neighbors(pid, start, &mut memory_context)?;
+        }
         // Report a completed nonempty detach, not merely an admitted request.
         // Fault repair can use this commit result instead of a prior QUERY.
         #[cfg(not(test))]
@@ -476,6 +484,44 @@ impl Alpha {
                 pid, request.arg1, repaired, absent);
         }
         Ok(1)
+    }
+
+    fn exclusive_cow_leaf(&self, pid: usize, page: ProcessPhysicalAllocation) -> bool {
+        let va = page.base_va;
+        if page.owns_frame_cap || page.page_count != 1 { return false; }
+        let Some(vm) = self.processes.vm_space(pid) else { return false; };
+        vm.private_page_shared(va) && vm.private_page_cow_write(va)
+            && !vm.mapping_is_uncertain(va) && !vm.mapping_deferred(va)
+            && vm.permissions(va) == 3 && vm.hardware_permissions(va) == 1
+            && self.processes.physical_reference_count(page) == 1
+            && vm.find_frame(va).is_some_and(|frame|
+                self.memory.is_pool_frame_descriptor(frame)
+                    && self.memory.physical_frame_descriptor_from_index(page.base_page) == Some(frame))
+    }
+
+    /// Use the fault's existing barrier and invalidated views. This only
+    /// restores logical RW access to present, singly owned pool leaves.
+    /// No memory is allocated or copied and no new mapping is populated.
+    fn restore_exclusive_neighbors(
+        &mut self, pid: usize, fault: usize, context: &mut Option<ProcessMemoryContext>,
+    ) -> Result<(), CapabilityError> {
+        const PAGES: usize = 16;
+        const _: () = assert!(nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES % PAGES == 0);
+        let bytes = PAGES * PAGE_SIZE;
+        let base = align_down(fault, bytes);
+        let Some(end) = base.checked_add(bytes) else { return Ok(()); };
+        let candidates: [_; PAGES] = {
+            let mut pages = self.processes.private_page_reference_walk(pid, base, end);
+            core::array::from_fn(|_| pages.next())
+        };
+        for reference in candidates.into_iter().flatten() {
+            let page = reference.allocation;
+            if page.base_va == fault || !self.exclusive_cow_leaf(pid, page) { continue; }
+            // The sole-owner detach path validates the descriptor again
+            // and retains ownership on any uncertain MAP or UNMAP.
+            self.detach_private_page(pid, reference, context, false, true, None)?;
+        }
+        Ok(())
     }
 
     /// Fuse the existing ordered operations, not their memory semantics. The

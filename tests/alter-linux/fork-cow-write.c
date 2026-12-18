@@ -76,7 +76,8 @@ int test_main(void) {
         for (int i = 0; i < PEERS; ++i) {
             while (peers[i].tid != 0) {
                 unsigned int observed = peers[i].tid;
-                if (observed != 0) { call(202, (word)&peers[i].tid, 128, observed, 0); }
+                /* The kernel wakes clear_child_tid with the shared futex key. */
+                if (observed != 0) { call(202, (word)&peers[i].tid, 0, observed, 0); }
             }
             if (peers[i].result != 1 || call(11, stacks[i], 65536, 0, 0) != 0) {
                 return fail(7);
@@ -97,8 +98,30 @@ int test_main(void) {
             return fail(11);
         }
     }
+    // After reap the parent is the only owner. Touch one interior page
+    // per 16-page group first, then the rest in reverse order. A protected
+    // hole must keep its contents until an explicit write upgrade.
+    const word hole = FIRST + 5;
+    if (call(10, base + hole * PAGE, PAGE, 1, 0) != 0) { return fail(14); }
+    for (word page = 7; page < PAGES; page += 16) {
+        data[page * PAGE + 1] = changed(page);
+    }
+    for (word page = PAGES; page-- > 0;) {
+        if (data[page * PAGE] != original(page)
+            || data[page * PAGE + 1] != (page % 16 == 7 ? changed(page) : 0)) {
+            return fail(15);
+        }
+        if (page != hole) { data[page * PAGE + 1] = changed(page); }
+    }
+    if (call(10, base + hole * PAGE, PAGE, 3, 0) != 0) { return fail(16); }
+    data[hole * PAGE + 1] = changed(hole);
+    for (word page = 0; page < PAGES; ++page) {
+        if (data[page * PAGE] != original(page) || data[page * PAGE + 1] != changed(page)
+            || data[(page + 1) * PAGE - 1] != 0) { return fail(17); }
+    }
     if (call(3, pipe[0], 0, 0, 0) != 0
         || call(11, base, PAGES * PAGE, 0, 0) != 0) { return fail(12); }
-    static const char pass[] = "FORK-COW-WRITE-PASS deferred tail, live readers, parent isolated\n";
+    static const char pass[] = "FORK-COW-WRITE-PASS deferred tail, live readers, parent isolated\n"
+        "FORK-PARENT-PASS after reap, write around readonly hole\n";
     return call(1, 1, (word)pass, sizeof(pass) - 1, 0) == sizeof(pass) - 1 ? 0 : 13;
 }

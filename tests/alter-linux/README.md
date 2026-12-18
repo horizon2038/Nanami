@@ -85,6 +85,8 @@ integer-only static command below; it is not included in the default image.
 `fork-cow-write.c` checks write-first access to a fork child's deferred COW
 tail with three live CLONE_VM readers. It verifies the child's new bytes,
 unchanged neighboring bytes, parent isolation and complete joins/reaping.
+After reap, the parent writes across the former aliases around a read-only page,
+restores that page's write access and checks the original and modified bytes.
 Build it with `threads-x86_64.S` and `signals-x86_64.S` using the same static
 command; it is an optional functional fixture, not a default-image package.
 

@@ -127,7 +127,7 @@ fn repeated_process_initialization_uses_pool_capabilities_without_mapping_churn(
 #[test]
 fn collisions_evict_before_mapping_and_have_a_fixed_space_bound() {
     let mut a = Alpha::new();
-    for page in 1..5000 {
+    for page in 1..=INITIALIZATION_PAGES + 1024 {
         a.map_initialization_page(page).unwrap();
     }
     assert_eq!(a.mappings.len(), INITIALIZATION_PAGES);
@@ -202,7 +202,7 @@ fn cache_metadata_and_alias_addresses_remain_bounded() {
     let mut a = Alpha::new();
     for page in 1..=INITIALIZATION_PAGES {
         let va = a.map_initialization_page(page).unwrap();
-        assert!((0x6700_0000..PROCESS_COPY_TEMP_BASE).contains(&va));
+        assert!((0x6200_0000..0x6600_0000).contains(&va));
         assert!(va + PAGE_SIZE <= PROCESS_COPY_TEMP_BASE);
     }
     assert_eq!(a.mappings.len(), INITIALIZATION_PAGES);
@@ -288,7 +288,12 @@ fn twelve_mib_resident_working_set_avoids_compact_window_remapping() {
     // two colliding ends each remap another 1024 pages on each later pass.
     let expected = if INITIALIZATION_PAGES >= 3072 { (3072, 0) } else { (7168, 5120) };
     assert_eq!((a.maps, a.unmaps), expected);
-    assert!(core::mem::size_of::<memory_init::InitializationWindow>() <= 64 * 1024);
+    let bytes = core::mem::size_of::<memory_init::InitializationWindow>();
+    if memory_init::LARGE {
+        assert_eq!(bytes, 256 * 1024);
+    } else {
+        assert!(bytes <= 64 * 1024);
+    }
     a.initialization_window.assert_consistent();
 }
 
@@ -354,7 +359,7 @@ fn indexed_initialization_keeps_original_map_unmap_and_failure_state_through_chu
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
         let page = 1 + rng as usize % (6 * INITIALIZATION_PAGES);
         let index = page % INITIALIZATION_PAGES; let frame = page + 100_000;
-        let va = 0x6700_0000 + index * PAGE_SIZE;
+        let va = memory_init::BASE + index * PAGE_SIZE;
         a.fail_map = step % 29 == 0; a.fail_unmap = step % 31 == 0;
         let expected = (|| {
             if let Some((old, ready)) = tags[index] {
@@ -373,7 +378,7 @@ fn indexed_initialization_keeps_original_map_unmap_and_failure_state_through_chu
         a.initialization_window.assert_consistent();
         for (slot, tag) in tags.iter().enumerate() {
             if let Some((frame, ready)) = *tag {
-                assert_eq!(a.cached_initialization_frame(frame), ready.then_some(0x6700_0000 + slot * PAGE_SIZE));
+                assert_eq!(a.cached_initialization_frame(frame), ready.then_some(memory_init::BASE + slot * PAGE_SIZE));
             }
         }
     }

@@ -2,7 +2,7 @@ use super::*;
 
 // Separate from the image-staging and zero-fill windows. This is a bounded
 // working-set cache, not a limit on the number of guest pages or processes.
-const COPY_WINDOW_BASE: usize = 0x6600_0000;
+pub(super) const COPY_WINDOW_BASE: usize = 0x6600_0000;
 const COPY_WINDOW_WAYS: usize = 4;
 const COPY_WINDOW_SETS: usize = 512;
 pub(super) const COPY_WINDOW_PAGES: usize = COPY_WINDOW_SETS * COPY_WINDOW_WAYS;

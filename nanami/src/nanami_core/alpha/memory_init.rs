@@ -4,15 +4,19 @@ use super::*;
 // lifetime is the physical pool's lifetime, so process revoke/reap cannot leave
 // a dangling mapping. This caches mappings, NOT page contents: every allocation
 // is still zeroed or filled before it is exposed to its new owner.
-const BASE: usize = 0x6700_0000;
-// Retain both sides of an 8-MiB input/copy working set. This consumes 64 KiB
-// of tags on 64-bit targets, without reserving another byte of payload RAM.
-// The compact layout remains available for memory-constrained configurations.
+// Place the initialization window between the bootstrap heap and the copy cache.
+// On 64-bit targets its 16-byte tags cost 256 KiB. No frame is allocated
+// just to populate a slot. Keep the compact 8 MiB layout available.
+pub(super) const BASE: usize = 0x6200_0000;
 const SMALL: bool = match option_env!("NANAMI_SMALL_INIT_WINDOW") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => false,
 };
-pub(super) const PAGES: usize = if SMALL { 2048 } else { 4096 };
+pub(super) const LARGE: bool = match option_env!("NANAMI_LARGE_INIT_WINDOW") {
+    Some(value) => !SMALL && value.len() == 1 && value.as_bytes()[0] == b'1',
+    None => false,
+};
+pub(super) const PAGES: usize = if SMALL { 2048 } else if LARGE { 16384 } else { 4096 };
 const _: () = assert!(PAGES.is_power_of_two() && PAGES <= u16::MAX as usize);
 const _: () = assert!(BASE + PAGES * PAGE_SIZE <= PROCESS_COPY_TEMP_BASE);
 

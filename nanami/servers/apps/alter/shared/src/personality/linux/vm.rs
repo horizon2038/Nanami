@@ -110,8 +110,15 @@ fn mmap_inner(
         return super::memfd::map_anonymous(runtime, pid, requested_addr, len, _prot, flags);
     }
     if flags & 3 != 2 { return Err(EINVAL); }
-    let demand = cfg!(target_arch = "x86_64") && flags & super::LINUX_MAP_NORESERVE != 0
-        && flags & super::LINUX_MAP_POPULATE == 0;
+    // The executing image already owns slots. A mapping that needs the
+    // entire Frame directory cannot be populated in a single request.
+    // Reserve it before invoking Alpha, preserving explicit population and
+    // locking requests. A failed constructor may already own a prefix.
+    const MAX_EAGER_BYTES: Word =
+        (nanami_uapi::os::OS_PROCESS_FRAME_SLOTS - 1) * LINUX_PAGE_SIZE;
+    let demand = cfg!(target_arch = "x86_64") && flags & super::LINUX_MAP_POPULATE == 0
+        && (flags & super::LINUX_MAP_NORESERVE != 0
+            || (flags & super::LINUX_MAP_LOCKED == 0 && len > MAX_EAGER_BYTES));
     if flags & LINUX_MAP_FIXED != 0 && requested_addr == 0 { return Err(ENOMEM); }
     if requested_addr != 0 && (flags & LINUX_MAP_FIXED) != 0 {
         let fixed_base = requested_addr & !(LINUX_PAGE_SIZE - 1);

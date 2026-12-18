@@ -964,7 +964,10 @@ Debian rootfs. Real Surf also passes its former bmalloc `/dev/urandom` crash.
 
 ## Sparse anonymous reservations
 
-`noreserve.c` reserves 128 GiB with `MAP_PRIVATE | MAP_ANONYMOUS |
+`noreserve.c` first exercises an ordinary private anonymous mapping larger
+than the process Frame directory. It writes both ends, replaces the whole
+mapping at the same address and verifies fresh zero pages at both ends.
+It also reserves 128 GiB with `MAP_PRIVATE | MAP_ANONYMOUS |
 MAP_NORESERVE`, without touching most pages. It checks `mincore` before/after
 access, a high-address zero fault, ordinary mmap placement outside the reserved
 range, whole-range mprotect, denied accesses, fork separation, concurrent

@@ -80,6 +80,9 @@ pub const OS_REQUEST_PROCESS_MEMORY_READ: Word = 0x1017;
 pub const OS_REQUEST_PROCESS_MEMORY_WRITE: Word = 0x1018;
 
 pub const OS_REQUEST_PROCESS_MAP_ANONYMOUS: Word = 0x1019;
+/// Capacity of the process Frame directory, including occupied slots.
+/// Personalities can reserve larger virtual ranges and fault in subsets.
+pub const OS_PROCESS_FRAME_SLOTS: usize = 1 << 19;
 
 pub const OS_REQUEST_PROCESS_SPAWN_FAULT_HANDLER_SUSPENDED: Word = 0x101a;
 

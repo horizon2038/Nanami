@@ -24,6 +24,22 @@ int seal_shared_child(void) {
 }
 
 int test_main(void) {
+    /* An ordinary allocator request can exceed the Frame directory even
+       without MAP_NORESERVE. Exercise both automatic and fixed placement. */
+    const word large = 0x442c46000UL;
+    long initial = linux_call(9, 0, large, 3, PRIVATE_ANON, (word)-1, 0);
+    CHECK(!failed(initial), 90);
+    word last = initial + large - PAGE;
+    CHECK(residency(initial, 0) && residency(last, 0), 91);
+    *(volatile unsigned char *)initial = 73;
+    *(volatile unsigned char *)last = 94;
+    CHECK(*(volatile unsigned char *)initial == 73 && *(volatile unsigned char *)last == 94, 92);
+    CHECK(residency(initial + (1UL << 33), 0), 93);
+    CHECK(linux_call(9, initial, large, 3, PRIVATE_ANON | FIXED, (word)-1, 0) == initial, 94);
+    CHECK(residency(initial, 0) && residency(last, 0), 95);
+    CHECK(*(volatile unsigned char *)initial == 0 && *(volatile unsigned char *)last == 0, 96);
+    CHECK(call(11, initial, large, 0, 0) == 0, 97);
+
     const word size = 128UL << 30;
     long mapped = linux_call(9, 0, size, 3, PRIVATE_ANON | NORESERVE, (word)-1, 0);
     CHECK(!failed(mapped), 10);

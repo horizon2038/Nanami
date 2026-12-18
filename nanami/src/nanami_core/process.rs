@@ -48,13 +48,15 @@ impl IoPortRange {
     pub const EMPTY: Self = Self { min: 0, max: 0 };
 }
 
-/// Only children started under the local-fork policy may return to their
-/// supervisor after being distributed. Never override explicit placement.
+/// Track only children covered by the local-fork policy. Never override
+/// explicit placement or propagate an inherited preference recursively.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForkPlacement {
     Ordinary,
     Local { home: u8 },
     Distributed,
+    Returned,
+    LocalOnExec,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +106,10 @@ pub struct ProcessStatistics {
 }
 
 impl ProcessEntry {
+    pub fn local_on_exec(&self) -> bool {
+        self.fork_placement == ForkPlacement::LocalOnExec && self.memory_owner != self.pid
+    }
+
     /// The first VM peer can take over the CPU being vacated by its
     /// parent. Later peers follow the regular allocation sequence.
     pub fn pending_fork_home(&self) -> Option<Word> {
@@ -440,6 +446,24 @@ impl ProcessManager {
         }
     }
 
+    /// A shared worker keeps its own CPU. If it later starts an independent
+    /// image, it can follow the VM owner's observed supervisor preference.
+    pub fn remember_peer_placement(&mut self, pid: Word) {
+        let Some(peer) = self.entry_by_pid(pid) else { return };
+        if peer.memory_owner == pid || peer.fork_placement != ForkPlacement::Ordinary {
+            return;
+        }
+        let Some(owner) = self.entry_by_pid(peer.memory_owner) else { return };
+        if owner.fork_placement == ForkPlacement::Returned && !owner.exited
+            && !owner.resource_quarantined && owner.reaper_pid == peer.reaper_pid
+            && peer.capabilities_sealed && peer.affinity != owner.affinity
+        {
+            if let Some(peer) = self.entry_mut_by_pid(pid) {
+                peer.fork_placement = ForkPlacement::LocalOnExec;
+            }
+        }
+    }
+
     /// A new VM peer ends temporary placement. Only the PCB affinity changes.
     /// A9N rejects a ready or running target. Keep the original assignment on
     /// failure and never cancel an outstanding fault or resume a parked task.
@@ -472,11 +496,14 @@ impl ProcessManager {
         let entry = self.entry_mut_by_pid(pid)
             .filter(|p| p.reaper_pid == caller && !p.exited && !p.resource_quarantined && p.capabilities_sealed)
             .ok_or(CapabilityError::PermissionDenied)?;
-        if entry.fork_placement == ForkPlacement::Distributed {
-            configure(entry.pcb, cpu)?;
-            entry.affinity = cpu;
-            entry.fork_placement = ForkPlacement::Ordinary;
-        }
+        let next = match entry.fork_placement {
+            ForkPlacement::Distributed => ForkPlacement::Returned,
+            ForkPlacement::LocalOnExec if entry.memory_owner == pid => ForkPlacement::Ordinary,
+            _ => return Ok(()),
+        };
+        configure(entry.pcb, cpu)?;
+        entry.affinity = cpu;
+        entry.fork_placement = next;
         Ok(())
     }
 

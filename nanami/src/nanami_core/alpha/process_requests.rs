@@ -1177,6 +1177,11 @@ impl Alpha {
                 stack_page += 1;
             }
             let stack_done = exec_profile::stamp();
+            // The old alias has been retired and the replacement is still
+            // stopped. Placement failure must never undo a successful exec.
+            if target.local_on_exec() {
+                let _ = self.prefer_supervisor(target.reaper_pid, pid);
+            }
             exec_profile::report(
                 pid,
                 image_pages,

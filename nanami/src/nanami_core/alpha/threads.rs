@@ -9,10 +9,16 @@ impl Alpha {
         if request.arg1 | request.arg2 | request.arg3 != 0 {
             return Err(CapabilityError::InvalidArgument);
         }
+        self.prefer_supervisor(request.identifier, request.arg0)
+    }
+
+    pub(super) fn prefer_supervisor(
+        &mut self, caller: Word, pid: Word,
+    ) -> Result<(), CapabilityError> {
         #[cfg(target_arch = "x86_64")]
-        self.require_receiver_detached(request.arg0)?;
+        self.require_receiver_detached(pid)?;
         self.processes.prefer_supervisor_cpu(
-            request.identifier, request.arg0, super::process_requests::configure_pcb_affinity,
+            caller, pid, super::process_requests::configure_pcb_affinity,
         )
     }
 
@@ -216,6 +222,9 @@ impl Alpha {
         *stage = "vm-clone";
         if shared_vm {
             self.processes.share_address_space(pid, source.pid)?;
+            if self.process_policies.local_child_image(priority, source.capabilities_sealed) {
+                self.processes.remember_peer_placement(pid);
+            }
         } else {
             self.processes.ensure_vm_space_for_pid(pid)?;
             // Walk only backed pages, including retained PROT_NONE backing.

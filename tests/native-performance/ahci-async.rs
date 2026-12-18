@@ -41,6 +41,8 @@ struct Slot {
     waits: Vec<usize>,
     fail_alarm: bool,
     drop_notification: bool,
+    notification_copies: usize,
+    fail_notification_copy: bool,
 }
 
 thread_local! { static SLOT: RefCell<Slot> = RefCell::new(Slot::default()); }
@@ -118,7 +120,10 @@ pub fn request_notification_port_copy(
     badge: Word,
 ) -> Result<(), RequestError> {
     assert_eq!((pid, badge), (42, BLOCK_DEVICE_READ_NOTIFICATION));
-    Ok(())
+    SLOT.with_borrow_mut(|s| {
+        s.notification_copies += 1;
+        if s.fail_notification_copy { Err(RequestError::Transport) } else { Ok(()) }
+    })
 }
 pub mod ipc {
     use super::*;
@@ -215,12 +220,12 @@ struct Fixture {
     reads: async_read::Reads,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn legacy_only() -> Self {
         reset();
         SLOT.with_borrow_mut(|s| *s = Slot::default());
         block_device_attach_dma_read_memory(20, 0).unwrap();
         let (base, legacy) = STATE.with_borrow(|s| s.unwrap());
-        let mut fixture = Self {
+        Self {
             runtime: AhciRuntime {
                 base,
                 commands: command_state::State::new(),
@@ -233,7 +238,10 @@ impl Fixture {
                 device: 0,
                 function: 0,
             }),
-        };
+        }
+    }
+    fn new() -> Self {
+        let mut fixture = Self::legacy_only();
         let reply = fixture.request(
             BLOCK_DEVICE_REQUEST_CONTROL,
             [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 8192, 30, 0],
@@ -418,6 +426,52 @@ fn a_slow_write_spaces_out_probes_without_reissuing_or_waking_the_client_early()
         (OS_RESPONSE_OK, 2 * BLOCK_BYTES, 0)
     );
     SLOT.with_borrow(|s| assert_eq!((s.notifications, s.alarms), (1, 6)));
+}
+
+#[test]
+fn uncertain_notification_registration_cannot_be_replayed_or_upgraded() {
+    let mut f = Fixture::legacy_only();
+    let open = [block::BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH, 30, 0, 0];
+    SLOT.with_borrow_mut(|s| s.fail_notification_copy = true);
+    assert_ne!(f.request(BLOCK_DEVICE_REQUEST_CONTROL, open).0, OS_RESPONSE_OK);
+    SLOT.with_borrow_mut(|s| s.fail_notification_copy = false);
+    assert_eq!(f.request(BLOCK_DEVICE_REQUEST_CONTROL, open).0, OS_RESPONSE_FATAL);
+    let read = [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 4096, 30, 0];
+    assert_eq!(f.request(BLOCK_DEVICE_REQUEST_CONTROL, read).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.request(block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, [0; 4]).0,
+               OS_RESPONSE_INVALID_ARGUMENT);
+    SLOT.with_borrow(|s| assert_eq!((s.notification_copies, s.issued.len()), (1, 0)));
+}
+
+#[test]
+fn flush_notifications_have_no_dma_window_or_transfer_authority() {
+    let mut f = Fixture::legacy_only();
+    let allocations = MACHINE.with_borrow(|m| m.allocations);
+    let control = BLOCK_DEVICE_REQUEST_CONTROL;
+    let open = [block::BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH, 30, 0, 0];
+    assert_eq!(f.request_from(77, control, open).0, OS_RESPONSE_INVALID_ARGUMENT);
+    for slot in [0, 30, 30, 31] {
+        let args = [open[0], slot, 0, 0];
+        let status = if slot == 30 { OS_RESPONSE_OK } else { OS_RESPONSE_INVALID_ARGUMENT };
+        assert_eq!(f.request(control, args), (status, 0, 0));
+    }
+    let read = [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 4096, 30, 0];
+    assert_eq!(f.request(control, read).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.submit().0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.request(block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, [1, 1, 0, 0]).0,
+               OS_RESPONSE_INVALID_ARGUMENT);
+    let flush = block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+    assert_eq!(f.request_from(77, flush, [0; 4]).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+    assert_eq!(f.collect_write(1, false).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    SLOT.with_borrow_mut(|s| s.active = false);
+    f.alarm().unwrap();
+    assert_eq!(f.request_from(77, block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK, [1, 0, 0, 0]).0,
+               OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.collect_write(1, false), (OS_RESPONSE_OK, 0, 0));
+    assert_eq!(f.collect_write(1, false).0, OS_RESPONSE_INVALID_ARGUMENT);
+    MACHINE.with_borrow(|m| assert_eq!(m.allocations, allocations));
+    SLOT.with_borrow(|s| assert_eq!((s.notification_copies, s.notifications), (1, 1)));
 }
 
 #[test]

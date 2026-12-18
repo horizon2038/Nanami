@@ -125,6 +125,8 @@ struct Runtime {
     cached_owner: bool,
     readonly_mapping: state::ReadonlyOrigins,
     anonymous_fault_support: Cell<u8>,
+    anonymous_run_support: core::cell::Cell<Option<bool>>,
+    anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -148,6 +150,7 @@ impl Runtime {
 enum Call {
     Query,
     Fused,
+    Run(Word, Word),
     Suspend(Word),
     Detach,
     Protect,
@@ -171,6 +174,13 @@ struct Backend {
 }
 thread_local! {
     static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
+}
+pub fn request_process_anonymous_run_supported() -> Result<bool, ()> { Ok(true) }
+pub fn request_process_anonymous_run(_: Word, page: Word, last: Word) -> Result<Word, ()> {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.calls.push(Call::Run(page, last));
+        if backend.fail_fused { Err(()) } else { Ok(last) }
+    })
 }
 pub fn request_process_anonymous_fault_supported() -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|backend| {
@@ -296,6 +306,8 @@ fn setup() -> Runtime {
         cached_owner: false,
         readonly_mapping: state::ReadonlyOrigins::new(),
         anonymous_fault_support: Cell::new(0),
+        anonymous_run_support: core::cell::Cell::new(None),
+        anonymous_write_tip: core::cell::Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -1443,4 +1455,49 @@ fn fused_support_cache_is_runtime_local_and_keeps_old_servers_on_legacy_operatio
         assert!(backend.calls.contains(&Call::Fused));
         assert!(!backend.calls.contains(&Call::Detach));
     });
+}
+
+#[test]
+fn adjacent_write_misses_use_one_stopped_vm_request_in_either_direction() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (prev, fault, last) in [(0x12000, 0x13000, 0x1a000), (0x16000, 0x15000, 0x12000),
+        (0x3d000, 0x3e000, 0x3f000)]
+    {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.managed[0].mappings.1[0].size = 0x40000;
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        assert!(private_repaired(&runtime, 1, prev, 6));
+        BACKEND.with_borrow_mut(|b| b.calls.clear());
+        assert!(private_repaired(&runtime, 1, fault, 6));
+        calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+            Call::Run(fault, last), Call::Resume(103), Call::Resume(102)]);
+        assert_eq!(runtime.anonymous_write_tip.get(), Some((1, last)));
+    }
+}
+
+#[test]
+fn run_hints_never_override_mapping_identity_or_replay_a_failed_operation() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for kind in 0..5 {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.managed[0].mappings.1[0].size = 0x10000;
+        runtime.anonymous_write_tip.set(Some((1, 0x12000)));
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        match kind {
+            0 => runtime.anonymous_run_support.set(Some(false)),
+            1 => runtime.anonymous_write_tip.set(Some((2, 0x12000))),
+            2 | 3 => runtime.managed[0].mappings.1.push(Mapping {
+                base: 0x16000, size: 4096, anonymous: kind == 2, prot: if kind == 2 { 1 } else { 3 },
+            }),
+            _ => BACKEND.with_borrow_mut(|b| b.fail_fused = true),
+        }
+        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x13000, 6), Some(kind != 4));
+        let operation = if kind == 4 { Call::Run(0x13000, 0x1a000) } else { Call::Fused };
+        calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+            operation, Call::Resume(103), Call::Resume(102)]);
+    }
 }

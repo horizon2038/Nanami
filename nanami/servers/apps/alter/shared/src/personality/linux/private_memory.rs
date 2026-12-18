@@ -21,6 +21,43 @@ fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
     }
 }
 
+/// A neighboring miss predicts a direction, never permission or backing.
+/// Restrict speculation to one ordinary RW VMA in the invalidated cluster.
+/// Alpha checks the complete interval again for existing ownership.
+fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes: Word) -> Option<Word> {
+    const PAGE: Word = 4096;
+    const AHEAD: Word = 7 * PAGE;
+    let (group, previous) = runtime.anonymous_write_tip.get()?;
+    if group == 0 || group != runtime.vm_group(pid) || page.abs_diff(previous) != PAGE {
+        return None;
+    }
+    let mapping = runtime.mapping_at(pid, page)?;
+    let limit = mapping.base.checked_add(mapping.size)?;
+    if !mapping.anonymous || mapping.prot != 3 || previous < mapping.base || previous >= limit {
+        return None;
+    }
+    let last = if previous < page {
+        page.saturating_add(AHEAD).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
+    } else {
+        page.saturating_sub(AHEAD).max(base).max(mapping.base)
+    };
+    let start = page.min(last);
+    let end = page.max(last).checked_add(PAGE)?;
+    if start == 0 || last == page || (start | end) & (PAGE - 1) != 0
+        || end > limit || start < mapping.base
+        || runtime.managed_process(pid)?.mappings.any_checked_overlap(start, end,
+            |m| !m.anonymous || m.prot != 3)
+    {
+        return None;
+    }
+    let supported = runtime.anonymous_run_support.get().unwrap_or_else(|| {
+        let yes = nanami_runtime::request_process_anonymous_run_supported() == Ok(true);
+        runtime.anonymous_run_support.set(Some(yes));
+        yes
+    });
+    supported.then_some(last)
+}
+
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
     runtime.managed_process(pid).is_some_and(|process| process.vm_writable_private_shared)
 }
@@ -125,12 +162,19 @@ pub(crate) fn materialize_private_write_fault(
     // Invalidate the entire possible cluster, even for a one-byte write.
     const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
+    let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
+    let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
-            nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
+            if let Some(last) = tip {
+                repaired = nanami_runtime::request_process_anonymous_run(pid, page, last)
+                    .map_err(map_request_error)?;
+            } else {
+                nanami_runtime::request_process_anonymous_fault(pid, page).map_err(map_request_error)?;
+            }
             return Ok(true);
         }
         // Both the sole-owner repair and a copied replacement already install
@@ -153,6 +197,9 @@ pub(crate) fn materialize_private_write_fault(
             if anonymous && permissions == 3 {
                 if let Some(process) = runtime.managed_process(pid) {
                     process.mappings.record_anonymous_write(page);
+                    if fused {
+                        runtime.anonymous_write_tip.set(Some((process.vm_group, repaired)));
+                    }
                 }
             }
             if let Some(before) = views {

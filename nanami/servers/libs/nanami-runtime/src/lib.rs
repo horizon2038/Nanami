@@ -20,6 +20,7 @@ mod release_pages;
 mod memory_fresh;
 mod anonymous_fault;
 pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};
+pub use anonymous_fault::{request_process_anonymous_run, request_process_anonymous_run_supported};
 pub use anonymous_fault::{request_process_try_fresh_anonymous_fault,
     request_process_fresh_anonymous_fault_supported};
 pub use memory_fresh::{request_process_memory_fresh_range, request_process_memory_fresh_supported};

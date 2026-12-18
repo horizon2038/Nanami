@@ -261,6 +261,7 @@ impl core::ops::Index<&usize> for TestPages {
 
 #[derive(Default)]
 struct Memory {
+    free_pages: Option<usize>,
     pages: TestPages,
     frames: BTreeMap<usize, usize>,
     next: usize,
@@ -301,7 +302,11 @@ struct LargeRecord {
 }
 struct LargeAllocation { first: usize, large: bool }
 pub(crate) struct LargeMapping { first:usize, base:usize, permissions:usize, small:bool, quarantined:bool }
+struct MemoryInfo { free_pages: usize }
 impl Memory {
+    fn physical_memory_info(&self) -> Result<MemoryInfo, CapabilityError> {
+        Ok(MemoryInfo { free_pages: self.free_pages.unwrap_or(usize::MAX) })
+    }
     fn prepare_reserved_large_frame(&mut self, first: usize) -> Result<Option<LargeAllocation>, CapabilityError> {
         if !self.large_enabled || first & 511 != 0 || !self.pages.large.contains_key(&first)
             || self.large.contains_key(&first) { return Ok(None); }
@@ -5429,4 +5434,83 @@ fn allocation_and_mapping_failures_leave_no_active_partial_extent() {
             .releasable_deferred_physical_allocations_for_pid(2)
             .is_empty(), allocation_failure);
     }
+}
+
+fn run_fault(pid: usize, page: usize, last: usize) -> OsRequestEvent {
+    OsRequestEvent { arg2: last, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_RUN,
+        ..fused_fault(pid, page) }
+}
+
+#[test]
+fn empty_runs_are_zero_before_rw_publication_and_stay_inside_the_admitted_interval() {
+    for (first, last) in [(0x400000, 0x407000), (0x407000, 0x400000)] {
+        let mut a = fresh_range_fixture();
+        a.memory.audit_initialization_maps = true;
+        assert_eq!(a.handle_process_private_write(run_fault(0, 0, 0)),
+            Ok(nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC));
+        assert_eq!(a.handle_process_private_write(run_fault(2, first, last)), Ok(8));
+        assert_eq!(a.memory.attempted_publications.len(), 8);
+        for (va, _, rights, bytes) in &a.memory.attempted_publications {
+            assert!((0x400000..0x408000).contains(va));
+            assert_eq!(*rights, 3);
+            assert!(bytes.iter().all(|&byte| byte == 0));
+        }
+        assert_eq!(transfer_bytes(&a, 2, 0x400000, 8 * PAGE_SIZE), vec![0; 8 * PAGE_SIZE]);
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(vm.find_frame(0x3ff000).is_none());
+        assert!(vm.find_frame(0x408000).is_none());
+    }
+}
+
+#[test]
+fn occupied_or_uncertain_neighbors_and_low_memory_only_repair_the_faulting_page() {
+    for case in 0..3 {
+        let mut a = fresh_range_fixture();
+        match case {
+            0 => a.memory.free_pages = Some(9),
+            1 => a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(0x404000),
+            _ => {
+                a.map_process_initialized_pages_protected(2, Some(0x404000), 1, None, 1).unwrap();
+                let old = a.processes.find_active_physical_allocation_reference(2, 0x404000, 1).unwrap();
+                a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x7f);
+            }
+        }
+        assert_eq!(a.handle_process_private_write(run_fault(2, 0x407000, 0x400000)), Ok(1));
+        let vm = a.processes.vm_space(2).unwrap();
+        assert_eq!(vm.hardware_permissions(0x407000), 3);
+        assert!(vm.find_frame(0x400000).is_none() && vm.find_frame(0x406000).is_none());
+        if case == 1 { assert!(vm.mapping_is_uncertain(0x404000)); }
+        if case == 2 {
+            assert_eq!(vm.hardware_permissions(0x404000), 1);
+            assert_eq!(transfer_bytes(&a, 2, 0x404000, 1), [0x7f]);
+        }
+    }
+}
+
+#[test]
+fn run_preserves_fork_contents_and_only_detaches_the_writing_alias() {
+    let (mut a, original) = readonly_private_pair(128, 3);
+    a.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    let va = 0x400000 + 20 * PAGE_SIZE;
+    assert_eq!(a.handle_process_private_write(run_fault(1, va, va + 7 * PAGE_SIZE)), Ok(1));
+    assert_eq!(transfer_bytes(&a, 1, 0x400000, 128 * PAGE_SIZE), original);
+    let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+    a.memory.pages.get_mut(&child.base_page).unwrap()[0] = 0x91;
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, 128 * PAGE_SIZE), original);
+    assert!(a.processes.vm_space(1).unwrap().private_page_shared(va + PAGE_SIZE));
+}
+
+#[test]
+fn run_rejects_foreign_callers_and_does_not_retry_an_uncertain_map() {
+    let mut a = fresh_range_fixture();
+    assert!(a.handle_process_private_write(run_fault(2, 0x3ff000, 0x401000)).is_err());
+    assert!(a.handle_process_private_write(OsRequestEvent {
+        identifier: 2, ..run_fault(2, 0x400000, 0x407000)
+    }).is_err());
+    assert!(a.processes.vm_space(2).unwrap().find_frame(0x400000).is_none());
+    a.memory.fail_map = Some(2);
+    a.memory.fail_after_map = true;
+    assert!(a.handle_process_private_write(run_fault(2, 0x400000, 0x407000)).is_err());
+    assert!(a.processes.vm_space(2).unwrap().find_frame(0x400000).is_none());
 }

@@ -241,6 +241,11 @@ struct Alpha {
 impl Alpha {
     // This fixture exercises fork/COW backing, not either fused anonymous
     // fault entry. Do not silently emulate success if a test reaches them.
+    fn try_anonymous_run(&mut self, _: usize, _: usize, _: usize, _: usize)
+        -> Result<bool, CapabilityError>
+    {
+        unreachable!("anonymous runs require the anonymous-memory fixture")
+    }
     fn try_populate_fresh_anonymous_page(&mut self, _: usize, _: usize, _: usize)
         -> Result<bool, CapabilityError>
     {

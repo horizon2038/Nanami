@@ -121,6 +121,7 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"setgroups" => VirtualNode::ProcSetgroups,
         b"ns" => VirtualNode::ProcNamespaces,
         b"ns/user" => VirtualNode::ProcUserNamespace,
+        b"ns/pid" => VirtualNode::ProcPidNamespace,
         b"maps" => VirtualNode::ProcMaps,
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
@@ -141,7 +142,7 @@ pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(
         let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
         // Check on open and again on access, including a descriptor passed
         // to another process. Alter grants no cross-task tracing override.
-        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe | VirtualNode::ProcUserNamespace))
+        if !process.dumpable && matches!(node(value), Some(VirtualNode::ProcMaps | VirtualNode::ProcSelfExe | VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace))
             && caller != subject && runtime.thread_group(caller) != process.tgid
         {
             return Err(EACCES);
@@ -179,9 +180,12 @@ pub(super) fn directory_entry<'a>(
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
     if directory == VirtualNode::ProcNamespaces {
-        return Ok((cookie == 0).then_some(Entry {
-            name: b"user", resource: resource(VirtualNode::ProcUserNamespace, subject), next: 1,
-        }));
+        let (name, node) = match cookie {
+            0 => (&b"user"[..], VirtualNode::ProcUserNamespace),
+            1 => (&b"pid"[..], VirtualNode::ProcPidNamespace),
+            _ => return Ok(None),
+        };
+        return Ok(Some(Entry { name, resource: resource(node, subject), next: cookie + 1 }));
     }
     if directory == VirtualNode::ProcFd {
         // Resume at the next descriptor number, independent of holes and
@@ -293,7 +297,13 @@ pub(super) fn namespace_inode(runtime: &Runtime, caller: Word, value: Word) -> R
     if reader.tgid != target.tgid && reader.rootfs.credentials != target.rootfs.credentials {
         return Err(EACCES);
     }
-    (u32::MAX as Word).checked_sub(target.rootfs.user_ids.serial)
+    // Disjoint odd (user) and even (pid) inode numbers in the packed ABI.
+    let (serial, base) = match node(value) {
+        Some(VirtualNode::ProcUserNamespace) => (target.rootfs.user_ids.serial, u32::MAX),
+        Some(VirtualNode::ProcPidNamespace) => (target.rootfs.pid_namespace.init, u32::MAX - 1),
+        _ => return Err(EINVAL),
+    };
+    (base as Word).checked_sub(serial.checked_mul(2).ok_or(EOVERFLOW)?)
         .filter(|&inode| inode != 0).ok_or(EOVERFLOW)
 }
 
@@ -303,7 +313,8 @@ pub(super) fn namespace_stat(inode: Word) -> (Word, Word, Word, Word, Word) {
 
 pub(super) fn namespace_link(inode: Word, target: &mut [u8]) -> Result<usize, i32> {
     let mut text = Text::new(target);
-    write!(text, "user:[{inode}]").map_err(|_| EIO)?;
+    let kind = if inode & 1 == 0 { "pid" } else { "user" };
+    write!(text, "{kind}:[{inode}]").map_err(|_| EIO)?;
     Ok(text.used)
 }
 
@@ -327,9 +338,9 @@ pub(super) fn stat(
     };
     // Leave enough space for the per-process node IDs in the low 32 bits.
     const STRIDE: Word = 128;
-    const _: () = assert!(VirtualNode::ProcUserNamespace.id() < STRIDE);
+    const _: () = assert!(VirtualNode::ProcPidNamespace.id() < STRIDE);
     let mut inode = (subject * STRIDE + node.id()) & NODE_MASK;
-    if node == VirtualNode::ProcUserNamespace {
+    if node.is_namespace() {
         return Ok((inode, 0, posix::POSIX_FILE_TYPE_SYMLINK, 0, 0));
     }
     if node == VirtualNode::ProcTask {
@@ -614,7 +625,18 @@ pub(super) fn read(
                     filters,
                     uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
                     gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
-                )
+                ).map_err(|_| EIO)?;
+                // This proc mount uses the outer namespace. Only a new
+                // namespace's own reaper has a distinct inner number.
+                let ns = process.rootfs.pid_namespace;
+                for (name, id) in [("NStgid", process.tgid), ("NSpid", process.pid)] {
+                    write!(text, "{name}:").map_err(|_| EIO)?;
+                    for _ in 0..ns.depth {
+                        write!(text, "\t{id}").map_err(|_| EIO)?;
+                    }
+                    writeln!(text, "\t{}", ns.local(id)).map_err(|_| EIO)?;
+                }
+                Ok::<(), core::fmt::Error>(())
             }
             _ => return Err(EINVAL),
         }

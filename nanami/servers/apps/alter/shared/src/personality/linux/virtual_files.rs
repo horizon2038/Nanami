@@ -56,7 +56,7 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::ProcUserNamespace) {
+        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace) {
             super::LINUX_DT_LNK
         } else if node.is_directory() {
             LINUX_DT_DIR
@@ -92,7 +92,7 @@ pub(super) fn sys_virtual_read(
     len: Word,
 ) -> Result<Word, i32> {
     let node = super::procfs::node(file.resource).ok_or(EBADF)?;
-    if node == VirtualNode::ProcUserNamespace { return Err(EINVAL); }
+    if node.is_namespace() { return Err(EINVAL); }
     if super::user_namespace::is_map(node) {
         super::user_namespace::check_file(runtime, file, false)?;
     }
@@ -130,7 +130,7 @@ pub(super) fn pread(
 ) -> Result<Word, i32> {
     let resource = file.resource;
     let node = super::procfs::node(resource).ok_or(EBADF)?;
-    if node == VirtualNode::ProcUserNamespace { return Err(super::ESPIPE); }
+    if node.is_namespace() { return Err(super::ESPIPE); }
     if super::user_namespace::is_map(node) {
         super::user_namespace::check_file(runtime, file, false)?;
     }
@@ -370,7 +370,7 @@ fn open_virtual_resource(
         0
     } | (linux_flags & LINUX_O_NONBLOCK);
     let file = match node {
-        VirtualNode::ProcUserNamespace => {
+        VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace => {
             if linux_flags & super::LINUX_O_NOFOLLOW != 0 { return Err(super::ELOOP); }
             // Hold an immutable nsfs identity, independent of PID lifetime
             // and subsequent unshare. There is no POSIX backend for this fd.

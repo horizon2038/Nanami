@@ -85,6 +85,7 @@ impl Channel {
     }
 }
 struct Process {
+    rootfs: Root,
     pid: Word,
     tgid: Word,
     domain: Word,
@@ -126,6 +127,7 @@ impl Runtime {
         Self {
             managed: vec![
                 Process {
+                    rootfs: Root::default(),
                     pid: 1,
                     tgid: 1,
                     domain: 1,
@@ -133,6 +135,7 @@ impl Runtime {
                     files: vec![LinuxFile::EMPTY; LINUX_FD_MAX],
                 },
                 Process {
+                    rootfs: Root::default(),
                     pid: 2,
                     tgid: 2,
                     domain: 1,
@@ -453,3 +456,8 @@ fn pidfd_checks_context_and_survives_reaping_and_process_slot_reuse() {
         Err(ESRCH)
     );
 }
+
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
+#[derive(Clone, Copy, Debug, Default)]
+struct Root { pid_namespace: pid_model::PidNamespace }

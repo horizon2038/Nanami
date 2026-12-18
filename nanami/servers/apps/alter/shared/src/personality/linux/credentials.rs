@@ -44,7 +44,11 @@ pub(super) fn capabilities(
     if target < 0 {
         return Err(EINVAL);
     }
-    if target != 0 && target as Word != pid && target as Word != runtime.thread_group(pid) {
+    let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let namespace = task.rootfs.pid_namespace;
+    if target != 0 && target as Word != namespace.local(pid)
+        && target as Word != namespace.local(task.tgid)
+    {
         return Err(EPERM);
     }
     if context.number == SYS_CAPGET {

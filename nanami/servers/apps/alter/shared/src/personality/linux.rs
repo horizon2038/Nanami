@@ -362,6 +362,8 @@ mod identity;
 mod credentials;
 #[path = "linux/user_namespace.rs"]
 mod user_namespace;
+#[path = "linux/pid_namespace.rs"]
+mod pid_namespace;
 #[path = "linux/inotify.rs"]
 mod inotify;
 #[path = "linux/pidfd.rs"]
@@ -405,6 +407,10 @@ pub fn dispatch_syscall(
         record_action_result(runtime, native_pid, context.number, action);
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
+    }
+    let mut context = context;
+    if let Err(errno) = pid_namespace::translate(runtime, native_pid, &mut context) {
+        return EmulationAction::Return(-(errno as isize));
     }
     let mut result = match context.number {
         SYS_READ => {
@@ -893,7 +899,7 @@ pub fn dispatch_syscall(
         SYS_TKILL => sys_tgkill(
             runtime,
             native_pid,
-            context.args[0],
+            runtime.thread_group(context.args[0]),
             context.args[0],
             context.args[1],
         ),
@@ -919,7 +925,7 @@ pub fn dispatch_syscall(
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
-        SYS_GETPID => Ok(runtime.thread_group(native_pid)),
+        SYS_GETPID => pid_namespace::tgid(runtime, native_pid),
         SYS_CLONE if context.args[0] & clone3::CLONE_VFORK != 0 => {
             let action = clone3::finish(runtime, native_pid, context, context);
             record_action_result(runtime, native_pid, context.number, action);
@@ -1003,10 +1009,7 @@ pub fn dispatch_syscall(
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
-        SYS_GETPPID => runtime
-            .managed_process(native_pid)
-            .map(|process| process.parent_pid.max(1))
-            .ok_or(ESRCH),
+        SYS_GETPPID => pid_namespace::ppid(runtime, native_pid),
         SYS_TIME => sys_time(runtime, native_pid, context.args[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(runtime, native_pid, context.args[0]),
         SYS_GETRUSAGE => resource_usage::get(runtime, native_pid, context.args[0], context.args[1]),
@@ -1211,12 +1214,15 @@ pub fn dispatch_syscall(
         SYS_GETPGID => sys_getpgid(runtime, native_pid, context.args[0]),
         SYS_GETPGRP => runtime
             .process_group(native_pid, 0)
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_SETSID => runtime
             .create_session(native_pid)
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_GETSID => runtime
             .process_session(native_pid, context.args[0])
+            .map(|id| pid_namespace::visible(runtime, native_pid, id))
             .map_err(job_control::errno),
         SYS_KILL => {
             let result = sys_kill(runtime, native_pid, context.args[0], context.args[1]);
@@ -1230,7 +1236,7 @@ pub fn dispatch_syscall(
             result
         }
         SYS_ARCH_PRCTL => sys_arch_prctl(runtime, native_pid, context.args[0], context.args[1]),
-        SYS_GETTID => Ok(native_pid),
+        SYS_GETTID => pid_namespace::tid(runtime, native_pid),
         SYS_SCHED_YIELD => {
             // The fault reply requeues the caller at its CPU's ready-queue tail.
             // An explicit yield here would yield Alter, not the trapped thread.
@@ -1243,7 +1249,8 @@ pub fn dispatch_syscall(
             context.args[1],
             context.args[2],
         ),
-        SYS_SET_TID_ADDRESS => futex::set_tid(runtime, native_pid, context.args[0]),
+        SYS_SET_TID_ADDRESS => futex::set_tid(runtime, native_pid, context.args[0])
+            .and_then(|tid| pid_namespace::tid(runtime, tid)),
         SYS_CLOCK_GETTIME => {
             sys_clock_gettime(runtime, native_pid, context.args[0], context.args[1])
         }

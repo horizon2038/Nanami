@@ -111,6 +111,7 @@ mod state {
 mod user_ids;
 #[derive(Default)]
 struct Root {
+    pid_namespace: pid_model::PidNamespace,
     pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
     leader: usize,
@@ -1040,7 +1041,16 @@ fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
     assert_eq!(&bytes[..len], b"/proc/3/ns");
     let entry = procfs::directory_entry(&rt, 9, path, 0, &mut bytes).unwrap().unwrap();
     assert_eq!((entry.name, entry.resource), (&b"user"[..], link));
-    assert!(procfs::directory_entry(&rt, 9, path, 1, &mut bytes).unwrap().is_none());
+    let pid = procfs::lookup(&rt, 9, b"/proc/3/ns/pid").unwrap();
+    let entry = procfs::directory_entry(&rt, 9, path, 1, &mut bytes).unwrap().unwrap();
+    assert_eq!((entry.name, entry.resource), (&b"pid"[..], pid));
+    assert!(procfs::directory_entry(&rt, 9, path, 2, &mut bytes).unwrap().is_none());
+    let initial = procfs::namespace_inode(&rt, 9, pid).unwrap();
+    rt.managed[1].rootfs.pid_namespace = pid_model::PidNamespace::INITIAL.child(3);
+    let nested = procfs::namespace_inode(&rt, 9, pid).unwrap();
+    assert_ne!(initial, nested);
+    let len = procfs::namespace_link(nested, &mut bytes).unwrap();
+    assert_eq!(&bytes[..len], format!("pid:[{nested}]").as_bytes());
     let original = procfs::namespace_inode(&rt, 9, root).unwrap();
     assert_eq!(procfs::namespace_inode(&rt, 9, link), Ok(original));
     rt.managed[1].rootfs.user_ids = user_ids::UserIds::INITIAL.child(17, 0, 0);
@@ -1058,3 +1068,7 @@ fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
     rt.managed[1].rootfs.credentials.uid = 11;
     assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));
 }
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;

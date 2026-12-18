@@ -3,6 +3,9 @@ use super::abi::ALTER_PATH_MAX;
 #[path = "user_ids.rs"]
 mod user_ids;
 pub use user_ids::UserIds;
+#[path = "pid_namespace.rs"]
+mod pid_namespace;
+pub use pid_namespace::PidNamespace;
 
 #[derive(Clone, Copy)]
 pub struct RootfsContext {
@@ -10,6 +13,7 @@ pub struct RootfsContext {
     /// Filesystem identity of this process tree. Never put this in the
     /// shared POSIX session or a mutable global on the syscall receiver.
     pub user_ids: UserIds,
+    pub pid_namespace: PidNamespace,
     pub credentials: nanami_client::vfs::PathCredentials,
     pub root: [u8; ALTER_PATH_MAX],
     pub root_len: usize,
@@ -23,6 +27,7 @@ impl RootfsContext {
     pub const DEFAULT: Self = Self {
         leader: 0,
         user_ids: UserIds::INITIAL,
+        pid_namespace: PidNamespace::INITIAL,
         credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
         root: [0; ALTER_PATH_MAX],
         root_len: 0,

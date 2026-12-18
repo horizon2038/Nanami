@@ -2007,6 +2007,16 @@ and small-buffer directory enumeration. The Tiny Core `--with-tests` fixture
 runs it before stock BusyBox `ps`, checks a real sleeping child's arguments in
 the saved output, then terminates and reaps the child.
 
+Compile `pid-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run
+it in the same non-root bundle. It checks the clone3 TID stores, the
+namespace reaper's PID, parent visibility, pidfd and signal targeting,
+peer credentials, the PID namespace handle and the outer proc mount's
+NSpid line. It also checks orphan adoption and cleanup on reaper exit.
+The current implementation uses Alpha's non-recycled numbers for all
+tasks except each namespace's own init. New PID namespaces require a
+new owning user namespace in the same clone. PID namespace reassignment
+and mounting another proc instance are unsupported.
+
 Compile `user-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run it
 by absolute path in a disposable Debian bundle with UID 70001, GID 70002
 and a writable `/tmp`. It checks parent-installed and self-installed

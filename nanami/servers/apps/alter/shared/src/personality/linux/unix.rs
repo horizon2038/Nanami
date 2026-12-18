@@ -47,14 +47,29 @@ pub(super) fn file(id: Word, flags: Word) -> LinuxFile {
 // while encoding a result for the receiving namespace.
 pub(super) fn visible_credentials(runtime: &Runtime, pid: Word, mut id: Credentials) -> Result<Credentials, i32> {
     let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    let namespace = root.pid_namespace;
+    if namespace.init != 0 {
+        let lookup = |id| runtime.managed_process(id).map(|p| p.rootfs.pid_namespace);
+        id.pid = if namespace.init == id.pid_init as Word {
+            namespace.local(id.pid as Word) as u32
+        } else if id.pid_init != 0 && lookup(id.pid_init as Word)
+            .is_some_and(|other| namespace.contains(other, lookup))
+        {
+            id.pid
+        } else {
+            0
+        };
+    }
     id.uid = root.user_ids.user(root.credentials.uid, id.uid);
     id.gid = root.user_ids.group(root.credentials.gid, id.gid);
     Ok(id)
 }
 
 pub(super) fn credentials(runtime: &Runtime, pid: Word) -> Result<Credentials, i32> {
-    let ids = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let ids = process.rootfs.credentials;
     Ok(Credentials {
+        pid_init: process.rootfs.pid_namespace.init as u32,
         pid: runtime.thread_group(pid) as u32,
         uid: ids.uid,
         gid: ids.gid,

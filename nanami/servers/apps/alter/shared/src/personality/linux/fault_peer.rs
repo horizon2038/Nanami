@@ -100,6 +100,7 @@ mod native {
         // Another task can complete this namespace's ID maps while this
         // thread runs. A local immutable snapshot cannot track such changes.
         if task.rootfs.user_ids.serial != 0
+            || task.rootfs.pid_namespace.init != 0
             || task.tgid != pid
             || task.vm_group != pid
             || task.trace_enabled

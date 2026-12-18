@@ -13,7 +13,7 @@ fn virtual_stats(kind: u64) -> FilesystemStats {
 
 fn node_stats(node: VirtualNode) -> FilesystemStats {
     let kind = match node {
-        VirtualNode::ProcUserNamespace => 0x6e736673, // NSFS_MAGIC
+        VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace => 0x6e736673, // NSFS_MAGIC
         VirtualNode::Sys
         | VirtualNode::SysClass
         | VirtualNode::SysClassInput

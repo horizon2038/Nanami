@@ -10,10 +10,10 @@ const CLONE_NEWCGROUP: Word = 0x0200_0000;
 const CLONE_NEWUTS: Word = 0x0400_0000;
 const CLONE_NEWIPC: Word = 0x0800_0000;
 use super::user_namespace::CLONE_NEWUSER;
-const CLONE_NEWPID: Word = 0x2000_0000;
+use super::pid_namespace::CLONE_NEWPID;
 const CLONE_NEWNET: Word = 0x4000_0000;
 const UNAVAILABLE_NAMESPACES: Word = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS
-    | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET;
+    | CLONE_NEWIPC | CLONE_NEWNET;
 
 pub(super) fn sys_fork(
     runtime: &mut Runtime,
@@ -30,6 +30,18 @@ pub(super) fn sys_fork(
     if new_user && context.args[0] & (LINUX_CLONE_FS | LINUX_CLONE_VM | 0x10000) != 0 {
         return Err(EINVAL);
     }
+    let new_pid = context.number == SYS_CLONE && context.args[0] & CLONE_NEWPID != 0;
+    if new_pid {
+        let flags = context.args[0];
+        if flags & (0x10000 | 0x8000) != 0 { return Err(EINVAL); } // THREAD or PARENT
+        // Alter currently grants no CAP_SYS_ADMIN in an existing user
+        // namespace. A concurrent NEWUSER creates the owning namespace.
+        if !new_user { return Err(super::EPERM); }
+        let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
+        if parent.rootfs.pid_namespace.depth >= crate::common::context::PidNamespace::MAX_DEPTH {
+            return Err(super::ENOSPC);
+        }
+    }
     if context.number == SYS_CLONE && (context.args[0] & LINUX_CLONE_VM) != 0 {
         return super::threads::clone_vm(runtime, parent_pid, context);
     }
@@ -37,7 +49,7 @@ pub(super) fn sys_fork(
         return Err(EINVAL);
     }
     if context.number == SYS_CLONE {
-        let allowed = 0xff | CLONE_NEWUSER
+        let allowed = 0xff | CLONE_NEWUSER | CLONE_NEWPID
             | LINUX_CLONE_FS
             | LINUX_CLONE_PARENT_SETTID
             | LINUX_CLONE_CHILD_SETTID
@@ -177,6 +189,9 @@ pub(super) fn sys_fork(
     // for a running peer and resume it before files/VMA/TID setup completes.
     if let Some(child) = runtime.managed_process_mut(child_pid) {
         child.rootfs.prepared = true;
+        if new_pid {
+            child.rootfs.pid_namespace = child.rootfs.pid_namespace.child(child_pid);
+        }
     }
     if let Err(error) = write_clone_tid_pointers(
         runtime,
@@ -354,7 +369,8 @@ pub(super) fn write_clone_tid_pointers(
         write_guest_u32(runtime, parent_pid, parent_tid, child_pid as u32)?;
     }
     if write_child_tid {
-        write_guest_u32(runtime, child_pid, child_tid, child_pid as u32)?;
+        let tid = super::pid_namespace::tid(runtime, child_pid)?;
+        write_guest_u32(runtime, child_pid, child_tid, tid as u32)?;
     }
     Ok(())
 }

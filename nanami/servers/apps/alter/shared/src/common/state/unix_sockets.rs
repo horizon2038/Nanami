@@ -33,6 +33,8 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Credentials {
+    // Retain the namespace key independently of a queued sender's lifetime.
+    pub pid_init: u32,
     pub pid: u32,
     pub uid: u32,
     pub gid: u32,

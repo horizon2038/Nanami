@@ -417,8 +417,13 @@ struct Pipe {
     readers: usize,
     writers: usize,
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
+#[derive(Default)]
+struct Root { pid_namespace: pid_model::PidNamespace }
 #[derive(Default)]
 struct Process {
+    rootfs: Root,
     vm_group: Word,
     signal_waiting: bool,
     signal_context: LinuxSyscallContext,

@@ -129,6 +129,7 @@ pub(super) fn sys_getpgid(
 ) -> Result<Word, i32> {
     runtime
         .process_group(current_pid, target_pid)
+        .map(|id| super::pid_namespace::visible(runtime, current_pid, id))
         .map_err(super::job_control::errno)
 }
 
@@ -159,6 +160,7 @@ pub(super) fn sys_kill(
                 && process.pid == process.tgid
                 && !process.exited
                 && process.rootfs.leader == domain
+                && super::pid_namespace::visible(runtime, current_pid, process.pid) != 0
                 && group.is_none_or(|group| process.job.group == group)
                 && (target_pid != Word::MAX || process.pid != current_pid)
             {
@@ -195,7 +197,9 @@ pub(super) fn sys_kill(
             .is_some_and(|p| p.rootfs.leader != 0)
     {
         let target = runtime.managed_process(target_pid).ok_or(ESRCH)?;
-        if target.rootfs.leader != leader {
+        if target.rootfs.leader != leader
+            || super::pid_namespace::visible(runtime, current_pid, target_pid) == 0
+        {
             return Err(ESRCH);
         }
     }
@@ -207,10 +211,14 @@ pub(super) fn sys_kill(
         };
     }
     if runtime.managed_process(target_pid).is_some() {
+        if !super::pid_namespace::accepts(runtime, current_pid, target_pid, signal) {
+            return Ok(0);
+        }
+        let sender = super::pid_namespace::visible(runtime, target_pid, runtime.thread_group(current_pid));
         super::signals_runtime::queue_group(
             runtime,
             target_pid,
-            crate::common::signals::Info::new(signal, 0, current_pid),
+            crate::common::signals::Info::new(signal, 0, sender),
         )?;
         return Ok(0);
     }

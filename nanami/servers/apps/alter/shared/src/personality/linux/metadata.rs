@@ -251,7 +251,7 @@ fn stat_current_path_with_follow(
         return super::pty::stat(runtime, id, false);
     }
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
-        if follow && super::procfs::node(resource) == Some(VirtualNode::ProcUserNamespace) {
+        if follow && super::procfs::node(resource).is_some_and(VirtualNode::is_namespace) {
             let inode = super::procfs::namespace_inode(runtime, pid, resource)?;
             return Ok(super::procfs::namespace_stat(inode));
         }
@@ -382,7 +382,7 @@ pub(super) fn virtual_node_stat(
     pid: Word,
     file: LinuxFile,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
-    if file.kind == LinuxFileKind::VirtualFile && file.resource == VirtualNode::ProcUserNamespace.id() {
+    if file.kind == LinuxFileKind::VirtualFile && VirtualNode::from_id(file.resource).is_some_and(VirtualNode::is_namespace) {
         return Ok(super::procfs::namespace_stat(file.posix_fd));
     }
     if matches!(

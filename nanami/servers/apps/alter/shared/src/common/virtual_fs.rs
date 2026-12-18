@@ -72,11 +72,16 @@ pub enum VirtualNode {
     ProcSetgroups,
     ProcNamespaces,
     ProcUserNamespace,
+    ProcPidNamespace,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
 
 impl VirtualNode {
+    pub const fn is_namespace(self) -> bool {
+        matches!(self, Self::ProcUserNamespace | Self::ProcPidNamespace)
+    }
+
     pub const fn id(self) -> Word {
         self as Word
     }
@@ -150,6 +155,7 @@ impl VirtualNode {
             65 => Some(Self::ProcSetgroups),
             66 => Some(Self::ProcNamespaces),
             67 => Some(Self::ProcUserNamespace),
+            68 => Some(Self::ProcPidNamespace),
             _ => None,
         }
     }
@@ -225,6 +231,7 @@ impl VirtualNode {
                 | Self::ProcGidMap
                 | Self::ProcSetgroups
                 | Self::ProcUserNamespace
+                | Self::ProcPidNamespace
                 | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf

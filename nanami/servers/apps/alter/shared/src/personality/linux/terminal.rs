@@ -243,10 +243,12 @@ pub(super) fn sys_ioctl(
     let request = request as u32 as Word;
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     const NS_GET_NSTYPE: Word = 0xb703;
-    if request == NS_GET_NSTYPE && file.kind == LinuxFileKind::VirtualFile
-        && file.resource == super::VirtualNode::ProcUserNamespace.id()
-    {
-        return Ok(super::user_namespace::CLONE_NEWUSER);
+    if request == NS_GET_NSTYPE && file.kind == LinuxFileKind::VirtualFile {
+        match super::VirtualNode::from_id(file.resource) {
+            Some(super::VirtualNode::ProcUserNamespace) => return Ok(super::user_namespace::CLONE_NEWUSER),
+            Some(super::VirtualNode::ProcPidNamespace) => return Ok(super::pid_namespace::CLONE_NEWPID),
+            _ => {}
+        }
     }
     // FIONBIO changes the open-file status, not tty attributes. libuv also
     // uses it on anonymous pipes before starting a child/RPC channel.

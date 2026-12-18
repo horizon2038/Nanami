@@ -135,7 +135,10 @@ mod state {
     pub use crate::{poll_objects, readiness, unix_sockets};
 }
 use readiness::*;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod pid_model;
 struct Rootfs {
+    pid_namespace: pid_model::PidNamespace,
     pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
     leader: Word,
@@ -195,7 +198,7 @@ impl Runtime {
                     pid,
                     exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
-                    rootfs: Rootfs { leader: 0, credentials: Default::default(), user_ids: Default::default() },
+                    rootfs: Rootfs { pid_namespace: Default::default(), leader: 0, credentials: Default::default(), user_ids: Default::default() },
                     readiness_wait: None,
                 })
                 .collect(),
@@ -3222,3 +3225,17 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn queued_sender_and_peer_credentials_use_the_receivers_pid_namespace() {
+    let mut rt = Runtime::new();
+    let original = credentials(&rt, 10).unwrap();
+    rt.managed[1].rootfs.pid_namespace = pid_model::PidNamespace::INITIAL.child(20);
+    let inside = credentials(&rt, 20).unwrap();
+    assert_eq!(visible_credentials(&rt, 20, inside).unwrap().pid, 1);
+    assert_eq!(visible_credentials(&rt, 20, original).unwrap().pid, 0);
+    assert_eq!(visible_credentials(&rt, 10, inside).unwrap().pid, 20);
+    rt.managed[0].rootfs.pid_namespace = rt.managed[1].rootfs.pid_namespace;
+    rt.managed.pop();
+    assert_eq!(visible_credentials(&rt, 10, inside).unwrap().pid, 1);
+}

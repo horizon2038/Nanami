@@ -196,7 +196,7 @@ pub(super) fn readlink_from_current_path(
     }
     let proc_entry = super::procfs::lookup(runtime, pid, path);
     if let Some(resource) = proc_entry.filter(|&id| {
-        super::procfs::node(id) == Some(super::VirtualNode::ProcUserNamespace)
+        super::procfs::node(id).is_some_and(super::VirtualNode::is_namespace)
     }) {
         if len == 0 { return Err(EINVAL); }
         let inode = super::procfs::namespace_inode(runtime, pid, resource)?;

@@ -171,7 +171,29 @@ pub(crate) fn materialize_private_write_fault(
     let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
     let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    let result = with_vm_quiescence(runtime, pid, || {
+    let mut peers = active_peers(runtime, pid).peekable();
+    // Avoid a STOP/RESUME pair per running sibling only on single-page
+    // misses. Keep the existing multi-page repair for adjacent writes.
+    let fresh = fused && tip.is_none() && architecture_code == 6
+        && runtime.current_fault_pid == pid && peers.peek().is_some()
+        && runtime.fresh_anonymous_support.get().unwrap_or_else(|| {
+            let yes = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);
+            runtime.fresh_anonymous_support.set(Some(yes));
+            yes
+        });
+    let published = if fresh {
+        // Alpha proves absence, initializes the frame and retains ownership
+        // even on uncertain publication. Only an explicit decline is retryable.
+        super::guest_views::invalidate_range(runtime, pid, page, PAGE);
+        runtime.managed_process(pid)?.mappings.invalidate_views();
+        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
+            Ok(done) => done,
+            Err(_) => return Some(false),
+        }
+    } else {
+        false
+    };
+    let repair = || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
@@ -197,7 +219,8 @@ pub(crate) fn materialize_private_write_fault(
             return Ok(true);
         }
         Ok(false)
-    });
+    };
+    let result = if published { Ok(true) } else { stop_during(peers, repair) };
     match result {
         Ok(true) => {
             if anonymous && permissions == 3 {
@@ -215,7 +238,8 @@ pub(crate) fn materialize_private_write_fault(
                 }
             }
             if let Some(before) = views {
-                before.completed_fault(runtime, pid, base, CLUSTER);
+                let (start, bytes) = if published { (page, PAGE) } else { (base, CLUSTER) };
+                before.completed_fault(runtime, pid, start, bytes);
             }
             Some(true)
         }
@@ -408,16 +432,28 @@ pub(super) fn with_vm_quiescence<T>(
     pid: Word,
     operation: impl FnOnce() -> Result<T, i32>,
 ) -> Result<T, i32> {
+    stop_during(active_peers(runtime, pid), operation)
+}
+
+fn active_peers(runtime: &Runtime, pid: Word) -> impl Iterator<Item = (Word, Word)> + '_ {
     let group = runtime.vm_group(pid);
+    runtime.vm_member_indices(pid)
+        .filter(move |&index| active_vm_user(runtime, index, group))
+        .map(|index| {
+            let process = &runtime.managed[index];
+            (process.pid, process.pcb)
+        })
+}
+
+fn stop_during<T>(
+    peers: impl Iterator<Item = (Word, Word)>,
+    operation: impl FnOnce() -> Result<T, i32>,
+) -> Result<T, i32> {
     let mut stopped = peers::StopList::new();
-    for index in runtime.vm_member_indices(pid) {
-        if !active_vm_user(runtime, index, group) {
-            continue;
-        }
-        let process = &runtime.managed[index];
+    for peer in peers {
         // Complete all fallible scratch growth before the first suspension.
         // Allocation failure must not strand an acknowledged stopped peer.
-        stopped.try_push((process.pid, process.pcb))?;
+        stopped.try_push(peer)?;
     }
     let stopped = stopped.as_slice();
     for (index, &(_, pcb)) in stopped.iter().enumerate() {

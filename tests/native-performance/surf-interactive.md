@@ -190,9 +190,16 @@ directory and collect at least two independent boots per accelerator on
 each side. The script groups boots by the QMP result.
 
 ```sh
-python3 tests/native-performance/desktop_latency.py --accel both \
+python3 tests/native-performance/desktop_latency.py --accel both --surf-stages \
     --before before/kvm-* before/tcg-* --after after/kvm-* after/tcg-*
 ```
+
+`--surf-stages` shows the median time from window mapping to the first
+response and from response to first paint. The public Google test also
+reports the interval from first paint to link confirmation. The tool
+subtracts timestamps within each boot before computing medians. These
+intervals include scheduling and network waits. The count of first
+paints under five seconds uses unrounded time from launch.
 
 The final table pairs the changes in elapsed time for each metric. When
 the KVM median falls by at least 5% and TCG stays flat or gets slower,

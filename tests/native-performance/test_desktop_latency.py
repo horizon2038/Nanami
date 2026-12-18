@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -21,6 +23,29 @@ SURF-INTERACTIVE-STATUS=0
 
 
 class DesktopLatency(unittest.TestCase):
+    def test_stages_use_timestamps_from_the_same_boot(self):
+        samples = {"Surf mapped": [2, 1, 4], "Surf responsive": [3, 6, 4],
+                   "Surf first paint": [10, 7, 5], "Surf link ready": [12, 7, 8]}
+        self.assertEqual(latency.surf_stages(samples), {
+            "Surf mapped to responsive": [1, 5, 0],
+            "Surf responsive to first paint": [7, 1, 1],
+            "Surf first paint to link ready": [2, 0, 3],
+        })
+        samples["Surf first paint"].pop()
+        with self.assertRaises(ValueError):
+            latency.surf_stages(samples)
+
+    def test_paint_target_counts_raw_nanoseconds_and_allows_equal_milestones(self):
+        before = {"Surf mapped": [1, 1], "Surf responsive": [1, 1],
+                  "Surf first paint": [4_999_999_999, 5_000_000_000]}
+        after = latency.surf(BROWSER)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            latency.print_surf_stages(before, after)
+        self.assertIn("under 5 s, before\t1/2", output.getvalue())
+        self.assertIn("under 5 s, after\t1/1", output.getvalue())
+        self.assertNotIn("link ready", output.getvalue())
+
     def test_joint_review_uses_unrounded_elapsed_medians(self):
         self.assertEqual(latency.assessment(100, 99, 100, 99), "both faster")
         self.assertEqual(latency.assessment(10000, 9500, 100, 101), "KVM >=5% shorter, review TCG")

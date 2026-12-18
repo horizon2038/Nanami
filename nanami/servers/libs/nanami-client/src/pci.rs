@@ -126,17 +126,65 @@ pub fn probe_bar(port: Word, address: Address, index: Word) -> Result<Bar, Reque
     })
 }
 
-/// Current drivers use INTx. Preserve unrelated capability controls and never
-/// write PCI status RW1C bits while disabling MSI/MSI-X.
+/// Preserve unrelated capability controls and never write PCI status RW1C bits.
 pub fn disable_message_interrupts(port: Word, address: Address) -> Result<(), RequestError> {
-    if read(port, address, 6, 2)? & (1 << 4) == 0 {
-        return Ok(());
+    prepare_message_interrupts(port, address).map(|_| ())
+}
+
+/// One conventional MSI capability on a quiesced PCI function. Only the
+/// function owner may configure it, before enabling device interrupt sources.
+pub struct DisabledMsi {
+    port: Word,
+    address: Address,
+    offset: Word,
+    control: u32,
+}
+
+impl DisabledMsi {
+    /// Select one vector and enable delivery only after programming the entire
+    /// message. On a failed transaction the caller must keep the source masked.
+    pub fn enable_single(self, destination: u32, data: u16) -> Result<(), RequestError> {
+        let Self { port, address, offset, control } = self;
+        let wide = control & (1 << 7) != 0;
+        let masked = control & (1 << 8) != 0;
+        let payload = offset + if wide { 12 } else { 8 };
+        if destination & 3 != 0 || payload + if masked { 12 } else { 4 } > 256 {
+            return Err(RequestError::InvalidArgument);
+        }
+        let command = read(port, address, 4, 2)?;
+        write(port, address, 4, 2, command | (1 << 10))?;
+        write(port, address, offset + 4, 4, destination)?;
+        if wide {
+            write(port, address, offset + 8, 4, 0)?;
+        }
+        write(port, address, payload, 2, data as u32)?;
+        if masked {
+            let mask = read(port, address, payload + 4, 4)?;
+            write(port, address, payload + 4, 4, mask & !1)?;
+        }
+        // Multiple Message Enable = 0, MSI Enable = 1.
+        write(port, address, offset + 2, 2, (control & !0x70) | 1)?;
+        if read(port, address, offset + 2, 2)? & 0x71 != 1 {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
     }
+}
+
+/// Disable MSI and MSI-X in the same walk, including when the caller needs
+/// the INTx fallback. Never return a partially scanned capability list.
+pub fn prepare_message_interrupts(
+    port: Word, address: Address,
+) -> Result<Option<DisabledMsi>, RequestError> {
+    if read(port, address, 6, 2)? & (1 << 4) == 0 {
+        return Ok(None);
+    }
+    let mut msi = None;
     let mut cap = read(port, address, 0x34, 1)? as Word & !3;
     let mut seen = [false; 64];
     for _ in 0..48 {
         if cap == 0 {
-            return Ok(());
+            return Ok(msi);
         }
         if cap < 0x40 || seen[cap / 4] {
             return Err(RequestError::Protocol);
@@ -151,6 +199,9 @@ pub fn disable_message_interrupts(port: Word, address: Address) -> Result<(), Re
         };
         if next != control {
             write(port, address, cap + 2, 2, next as u32)?;
+        }
+        if value as u8 == 5 {
+            msi = Some(DisabledMsi { port, address, offset: cap, control: next as u32 });
         }
         cap = ((value >> 8) as u8 & !3) as Word;
     }

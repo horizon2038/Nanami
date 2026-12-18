@@ -411,6 +411,7 @@ fn spawn_rootfs_linux_image(
                     return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
                 };
                 process.rootfs = context.rootfs;
+                process.rootfs.executable_identity = loaded.identity;
                 process.rootfs.leader = pid;
                 process.cwd[..context.cwd_len].copy_from_slice(&context.cwd[..context.cwd_len]);
                 process.cwd_len = context.cwd_len;

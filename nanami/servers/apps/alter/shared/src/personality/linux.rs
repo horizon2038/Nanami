@@ -335,7 +335,7 @@ use crate::abi::{
 use crate::arch::{self, PLATFORM, STAT_SIZE};
 use crate::common::virtual_fs::{self, VirtualNode};
 use crate::elf::ElfMetadata;
-use crate::loader::{load_linux_elf_image, LoadError};
+use crate::loader::LoadError;
 use crate::personality;
 use crate::process::{
     read_register_value, write_exec_registers, write_register_value,

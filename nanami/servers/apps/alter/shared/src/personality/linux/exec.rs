@@ -1,6 +1,6 @@
 use super::{
     basename_in_bytes, close_cloexec_files, copy_current_path_to_client_shm,
-    current_elf_metadata_from_loaded, load_linux_elf_image, log_execve_load_error, map_load_error,
+    current_elf_metadata_from_loaded, log_execve_load_error, map_load_error,
     preferred_exec_image_base, resolve_path, rewrite_linux_stack, snapshot_exec_strings,
     translate_guest_path_for_vfs, ExecError, OsPersonality, Runtime, Word, ENAMETOOLONG, ENOEXEC,
     ESRCH, LINUX_EXEC_PATH_MAX,
@@ -50,6 +50,19 @@ pub(super) fn sys_execve(
     let mut script_len = path_len;
     let mut depth = 0;
     let loaded = loop {
+        // Keep the requested name for AT_EXECFN, and the actual executable
+        // path for the new image and subsequent readlink / exec operations.
+        let expected = if &exec_path[..path_len] == b"/proc/self/exe" {
+            let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+            if root.proc_root != 0 || root.root_len == 0 || root.executable_identity == 0 {
+                return Err(ExecError::Errno(super::ENOENT));
+            }
+            path_len = root.executable_len;
+            exec_path[..path_len].copy_from_slice(&root.executable[..path_len]);
+            Some(root.executable_identity)
+        } else {
+            None
+        };
         unsafe {
             core::ptr::copy_nonoverlapping(
                 exec_path.as_ptr(),
@@ -59,9 +72,9 @@ pub(super) fn sys_execve(
         }
         let vfs_len = translate_guest_path_for_vfs(runtime, pid, path_len)?;
         copy_current_path_to_client_shm(runtime, vfs_len)?;
-        match load_linux_elf_image(runtime, 0, vfs_len) {
+        match crate::loader::load_checked_linux_elf(runtime, 0, vfs_len, expected) {
             Ok(loaded) => break loaded,
-            Err(super::LoadError::InvalidElf) => {
+            Err(super::LoadError::InvalidElf) if expected.is_none() => {
                 if depth == super::exec_script::MAX_INTERPRETERS {
                     return Err(ExecError::Errno(super::ELOOP));
                 }
@@ -182,15 +195,12 @@ pub(super) fn sys_execve(
         return Err(ExecError::ImageReplaced);
     }
     if rootfs.root_len != 0 {
-        if runtime
+        let context = &mut runtime
             .managed_process_mut(pid)
             .ok_or(ExecError::ImageReplaced)?
-            .rootfs
-            .set_executable(&exec_path[..path_len])
-            .is_none()
-        {
-            return Err(ExecError::ImageReplaced);
-        }
+            .rootfs;
+        context.set_executable(&exec_path[..path_len]).ok_or(ExecError::ImageReplaced)?;
+        context.executable_identity = loaded.identity;
     }
     if let Err(errno) = rewrite_linux_stack(
         runtime,

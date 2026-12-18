@@ -26,6 +26,7 @@ pub enum LoadError {
 }
 
 pub struct LoadedElfImage {
+    pub identity: Word,
     pub address: Word,
     pub size: Word,
     pub metadata: ElfMetadata,
@@ -227,7 +228,7 @@ pub fn load_interpreter_elf_image(
     path: &[u8],
     main_address: Word,
 ) -> Result<LoadedElfImage, LoadError> {
-    load_elf_image(runtime, path, ImageBuffer::Interpreter { main_address })
+    load_elf_image(runtime, path, ImageBuffer::Interpreter { main_address }, None)
 }
 
 pub fn load_linux_elf_image(
@@ -235,8 +236,17 @@ pub fn load_linux_elf_image(
     path_offset: Word,
     path_len: Word,
 ) -> Result<LoadedElfImage, LoadError> {
+    load_checked_linux_elf(runtime, path_offset, path_len, None)
+}
+
+pub(crate) fn load_checked_linux_elf(
+    runtime: &mut Runtime,
+    path_offset: Word,
+    path_len: Word,
+    expected: Option<Word>,
+) -> Result<LoadedElfImage, LoadError> {
     let (path, path_len) = read_client_path(runtime, path_offset, path_len)?;
-    load_elf_image(runtime, &path[..path_len], ImageBuffer::Reusable)
+    load_elf_image(runtime, &path[..path_len], ImageBuffer::Reusable, expected)
 }
 
 pub fn validate_linux_elf(
@@ -290,6 +300,7 @@ fn load_elf_image(
     runtime: &mut Runtime,
     path: &[u8],
     buffer: ImageBuffer,
+    expected: Option<Word>,
 ) -> Result<LoadedElfImage, LoadError> {
     if runtime.posix_shm_size < path.len() as Word
         || runtime.posix_read_buffer_size() <= ALTER_IO_OFFSET as Word
@@ -304,6 +315,11 @@ fn load_elf_image(
         .map_err(map_load_request_error)?;
     let result = (|| {
         let (identity, size) = executable_identity(runtime, fd)?;
+        // Reopening a proc link must never select a replacement file. Check
+        // the opened descriptor before reading bytes or consulting the cache.
+        if expected.is_some_and(|key| key >> 32 == 0 || key != identity) {
+            return Err(LoadError::NotFound);
+        }
         load_opened_image(runtime, fd, identity, size, buffer)
     })();
     let closed = posix::posix_close(runtime.posix_port, fd);
@@ -329,6 +345,7 @@ fn load_opened_image(
             let bytes = unsafe { core::slice::from_raw_parts(file.address as *const u8, size) };
             return parse_elf64_image(bytes)
                 .map(|metadata| LoadedElfImage {
+                    identity,
                     address: file.address,
                     size,
                     metadata,
@@ -337,6 +354,7 @@ fn load_opened_image(
         }
     };
     Ok(LoadedElfImage {
+        identity,
         address: file.address,
         size,
         metadata,

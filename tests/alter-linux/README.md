@@ -1900,6 +1900,14 @@ The test also reopens the file for reading and writing through a symlink,
 checks rejection with O_NOFOLLOW, verifies that truncation through a second
 descriptor is visible to the first and checks the mode on nonexclusive creation.
 
+## Re-exec through procfs
+
+Build with `cc -O2 -Wall -Wextra -Werror tests/alter-linux/exec-self.c -o exec-self`.
+Run the binary in a Debian rootfs as a non-root user. Require exit status
+0 and `EXEC-SELF-PASS`. A forked worker re-executes twice, checking that
+the original executable remains visible through readlink while argv[0]
+and AT_EXECFN retain the names supplied by the caller.
+
 ## Paired recvmsg on a shared VM
 
 Build with

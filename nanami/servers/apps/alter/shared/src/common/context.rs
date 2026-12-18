@@ -25,6 +25,9 @@ pub struct RootfsContext {
     pub root_len: usize,
     pub executable: [u8; ALTER_PATH_MAX],
     pub executable_len: usize,
+    /// Versioned identity from the descriptor used to load this executable.
+    /// Inherited by fork. A pathname alone cannot identify /proc/self/exe.
+    pub executable_identity: usize,
     pub readonly: bool,
     pub prepared: bool,
 }
@@ -41,6 +44,7 @@ impl RootfsContext {
         root_len: 0,
         executable: [0; ALTER_PATH_MAX],
         executable_len: 0,
+        executable_identity: 0,
         readonly: false,
         prepared: false,
     };
@@ -64,6 +68,7 @@ impl RootfsContext {
         }
         self.executable[..path.len()].copy_from_slice(path);
         self.executable_len = path.len();
+        self.executable_identity = 0;
         Some(())
     }
 

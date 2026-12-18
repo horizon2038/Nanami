@@ -786,6 +786,38 @@ fn load(runtime: &mut state::Runtime) -> loader::LoadedElfImage {
     loader::load_linux_elf_image(runtime, 0, 4).unwrap_or_else(|_| panic!("ELF load failed"))
 }
 
+#[test]
+fn reexec_checks_the_opened_identity_and_execute_permission_before_cache_use() {
+    let mut window = vec![0; 65536];
+    let mut runtime = fixture(&mut window);
+    let original = load(&mut runtime).identity;
+    assert_eq!(original, 1 << 32 | 7);
+    let mut reopen = |key| {
+        window[..4].copy_from_slice(b"/elf");
+        loader::load_checked_linux_elf(&mut runtime, 0, 4, Some(key))
+    };
+    assert_eq!(reopen(original).ok().unwrap().identity, original);
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    for (old, now) in [
+        (original, original + 1),
+        (original, original + (1 << 32)),
+        (7, 7),
+    ] {
+        BACKEND.with_borrow_mut(|b| b.identity = now);
+        assert!(matches!(reopen(old), Err(loader::LoadError::NotFound)));
+    }
+    BACKEND.with_borrow_mut(|b| {
+        b.identity = original;
+        b.deny_exec = true;
+    });
+    assert!(matches!(reopen(original), Err(loader::LoadError::PermissionDenied)));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.opens, 6);
+        assert_eq!(b.closes, b.opens);
+        assert_eq!(b.reads, reads);
+    });
+}
+
 fn small_owner_slots(runtime: &mut state::Runtime, start: usize, count: usize) {
     for slot in start..start + count {
         runtime.image_cache.insert(slot, 99 << 32 | (100 + slot), 0x1000000 + slot * 4096,

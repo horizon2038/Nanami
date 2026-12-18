@@ -5,20 +5,36 @@ impl Alpha {
     /// records. Mapping metadata is allocated from the existing reserve.
     pub(super) fn grow_heap(&mut self) -> Result<(), CapabilityError> {
         let allocator = &crate::nanami_utils::heap::GLOBAL_ALLOCATOR;
-        let bytes = allocator.growth_bytes();
-        if bytes == 0 {
-            return Ok(());
-        }
-        let bytes = align_up_checked(bytes, PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+        let plan = allocator.plan_growth(self.prepared_heap_bytes);
+        if plan.map == 0 && !plan.publish { return Ok(()); }
+
+        let bytes = align_up_checked(plan.map, PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
         let start = self.heap_next_va;
         let end = start.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
-        let space = self.processes.alpha_entry().address_space;
-        // Never reuse a range whose failed rollback could retain a leaf.
-        self.heap_next_va = end;
-        self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
-        // The complete range is now initialized, writable, and permanently
-        // owned. Never return its RAM to the process allocator after publishing.
-        if !unsafe { allocator.extend(start, bytes) } {
+        if bytes != 0 {
+            let space = self.processes.alpha_entry().address_space;
+            // Never reuse a range whose failed rollback could retain a leaf.
+            self.heap_next_va = end;
+            if let Err(error) = self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space) {
+                // A gap breaks the contiguous pool. Publish only the fully
+                // initialized prefix, never the failed piece or a future tail.
+                self.publish_heap_prefix(start)?;
+                return Err(error);
+            }
+            self.prepared_heap_bytes += bytes;
+        }
+        if plan.publish { self.publish_heap_prefix(end)?; }
+        Ok(())
+    }
+
+    fn publish_heap_prefix(&mut self, end: usize) -> Result<(), CapabilityError> {
+        let bytes = core::mem::take(&mut self.prepared_heap_bytes);
+        if bytes == 0 { return Ok(()); }
+        let start = end - bytes;
+        // SAFETY: every page in this contiguous range was mapped and zeroed
+        // before counting it. The heap cursor only advances and no page is
+        // given to the physical allocator again.
+        if !unsafe { crate::nanami_utils::heap::GLOBAL_ALLOCATOR.extend(start, bytes) } {
             return Err(CapabilityError::Fatal);
         }
         crate::force_info!("[alpha.heap] expanded bytes={} va={:#x}", bytes, start);

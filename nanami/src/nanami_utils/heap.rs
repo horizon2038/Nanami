@@ -16,6 +16,13 @@ struct HeapState {
     largest: usize,
 }
 
+/// A warm-up step does not make a partial pool visible to TLSF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapGrowth {
+    pub map: usize,
+    pub publish: bool,
+}
+
 pub struct LockedHeapAllocator {
     lock: AtomicBool,
     state: UnsafeCell<HeapState>,
@@ -101,21 +108,38 @@ impl LockedHeapAllocator {
         })
     }
 
-    /// Keep room for metadata growth and allocator overhead before entering a
-    /// request. This is a growth watermark, not a byte or process-count limit.
-    pub fn growth_bytes(&self) -> usize {
+    /// Between messages, prepare the next contiguous TLSF pool a piece at a
+    /// time. The existing low-water mark still forces immediate completion
+    /// after an unusually large allocation. A piece is not an allocation limit.
+    pub fn plan_growth(&self, prepared: usize) -> HeapGrowth {
+        const STEP: usize = 512 * 1024;
         self.with_state(|state| {
             let reserve = state.charged.max(state.largest.saturating_mul(2));
-            if state.mapped.saturating_sub(state.charged) >= reserve {
-                return 0;
-            }
-            let bytes = reserve.max(8 * 1024 * 1024);
-            // TLSF rounds the allocation search up to a size class. A pool
-            // merely a few header bytes larger than the payload can still
-            // occupy the preceding class and be skipped by that search.
-            bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
-                .saturating_add(GRANULARITY * 2)
+            let free = state.mapped.saturating_sub(state.charged);
+            let publish = free < reserve;
+            let target = if publish {
+                // TLSF rounds its search up to a size class. Leave space for
+                // this rounding and both headers even for a large realloc.
+                let bytes = reserve.max(8 * 1024 * 1024);
+                bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
+                    .saturating_add(GRANULARITY * 2)
+            } else {
+                // As usage rises from 3/8 to 1/2 of the heap, the desired
+                // prefix increases from zero to half the heap. Stop preparing
+                // if memory pressure subsides, even if messages keep arriving.
+                let margin = state.mapped / 4;
+                let ahead = margin.saturating_sub(free - reserve).saturating_mul(2);
+                ahead.min(reserve) / STEP * STEP
+            };
+            let remaining = target.saturating_sub(prepared);
+            HeapGrowth { map: if publish { remaining } else { remaining.min(STEP) }, publish }
         })
+    }
+
+    #[cfg(test)]
+    pub fn growth_bytes(&self) -> usize {
+        let step = self.plan_growth(0);
+        if step.publish { step.map } else { 0 }
     }
 
     fn charge(layout: Layout) -> usize {

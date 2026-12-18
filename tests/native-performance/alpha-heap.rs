@@ -137,3 +137,45 @@ fn alpha_parallel_allocate_free_coalesces_without_overlapping_live_blocks() {
         allocator.dealloc(pointer, large);
     }
 }
+
+#[test]
+fn staged_growth_stops_on_relief_and_keeps_a_contiguous_realloc_pool() {
+    const MIB: usize = 1024 * 1024;
+    let base = Region::new(32 * MIB);
+    let allocator = base.allocator();
+    let layout = Layout::from_size_align(MIB, 16).unwrap();
+    let mut live = Vec::new();
+    unsafe {
+        for _ in 0..14 {
+            let p = allocator.alloc(layout);
+            assert!(!p.is_null());
+            live.push(p);
+        }
+        let mut prepared = 0;
+        loop {
+            let step = allocator.plan_growth(prepared);
+            assert!(!step.publish);
+            if step.map == 0 { break; }
+            assert!(step.map <= MIB / 2);
+            prepared += step.map;
+        }
+        assert_eq!(prepared, 8 * MIB);
+        allocator.dealloc(live.pop().unwrap(), layout);
+        assert_eq!(allocator.plan_growth(prepared).map, 0);
+        for _ in 0..4 {
+            let p = allocator.alloc(layout);
+            assert!(!p.is_null());
+            live.push(p);
+        }
+        let step = allocator.plan_growth(prepared);
+        assert!(step.publish);
+        assert_eq!(prepared + step.map, allocator.growth_bytes());
+        let pool = Region::new((prepared + step.map).div_ceil(4096) * 4096);
+        assert!(allocator.extend(pool.pointer as usize, pool.layout.size()));
+        let large = Layout::from_size_align(17 * MIB, 16).unwrap();
+        let p = allocator.alloc(large);
+        assert!(!p.is_null());
+        allocator.dealloc(p, large);
+        for p in live { allocator.dealloc(p, layout); }
+    }
+}

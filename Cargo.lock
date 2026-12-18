@@ -10,9 +10,9 @@ checksum = "b5b2bcf7193dfe7bbda8867b3902351dda144c4f357e151fa64d500b701ded0f"
 
 [[package]]
 name = "a9n_abi"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35b5db0df38ad33248b496e75565c5b8a5507deed3d54de4ae356ae020fcb56f"
+checksum = "3d22b53a9d6cc73e0ae1c9b4f6e0fa22464563d223f99e28fb1fa8ed5766eeb4"
 dependencies = [
  "a9n-types",
  "bitflags 2.13.2",

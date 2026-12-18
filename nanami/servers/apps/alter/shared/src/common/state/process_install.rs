@@ -161,6 +161,8 @@ impl Runtime {
                     sleep_deadline: 0,
                     sleep_context: LinuxSyscallContext::EMPTY,
                     readiness_wait: None,
+                    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                    poll_locality: readiness::PollLocality::new(),
                     mappings: MappingTable::EMPTY,
                 };
                 self.syscall_filters.inherit(parent_pid, pid);

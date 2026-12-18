@@ -160,9 +160,34 @@ def print_joint(kvm, tcg):
         print(label, f"{b / a - 1:+.2%}", f"{d / c - 1:+.2%}", assessment(a, b, c, d), sep="\t")
 
 
+def surf_stages(samples):
+    # Subtract timestamps from the same boot. A difference of medians can
+    # pair observations from different boots, especially for a public URL.
+    milestones = ["Surf mapped", "Surf responsive", "Surf first paint"]
+    if "Surf link ready" in samples:
+        milestones.append("Surf link ready")
+    stages = {}
+    for left, right in zip(milestones, milestones[1:]):
+        label = left + " to " + right.removeprefix("Surf ")
+        stages[label] = [end - start for start, end in zip(samples[left], samples[right], strict=True)]
+    return stages
+
+
+def print_surf_stages(before, after):
+    print("Surf stage\tbefore median (s)\tafter median (s)")
+    original, changed = map(surf_stages, (before, after))
+    for label, elapsed in original.items():
+        print(label, f"{median(elapsed) / 1e9:.3f}", f"{median(changed[label]) / 1e9:.3f}", sep="\t")
+    for name, samples in (("before", before), ("after", after)):
+        paints = samples["Surf first paint"]
+        print(f"Surf first paint under 5 s, {name}\t{sum(t < 5_000_000_000 for t in paints)}/{len(paints)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--accel", choices=("kvm", "tcg", "both"), required=True)
+    parser.add_argument("--surf-stages", action="store_true",
+                        help="show per-boot intervals and count first paints below five seconds")
     for name in ("--before", "--after"):
         parser.add_argument(name, type=Path, nargs="+", required=True)
     args = parser.parse_args()
@@ -172,6 +197,8 @@ def main():
         parser.error(str(error))
     for mode, timings in groups.items():
         print_timings(mode, *timings)
+        if args.surf_stages:
+            print_surf_stages(*timings)
     if args.accel == "both":
         print_joint(**groups)
 

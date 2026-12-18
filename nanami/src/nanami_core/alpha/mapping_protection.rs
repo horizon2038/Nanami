@@ -255,6 +255,18 @@ impl Alpha {
                     } else {
                         self.process_frame_for_page(pid, va)?
                     }
+                } else if supervised && permissions == 3 && end - base == PAGE_SIZE
+                    && self.processes.vm_space(pid).is_some_and(|vm|
+                        !vm.private_page_shared(va) && !vm.has_device_pages(base, end))
+                {
+                    // One unbacked RW page has no other protection edits to
+                    // roll back. Finish copy-window cleanup before publication.
+                    // The constructor checks for uncertain PTEs and zeroes the
+                    // page before installing its only mapping, with final rights.
+                    self.invalidate_process_copy_mappings(pid)?;
+                    return self.map_process_initialized_pages_with_stack_slot(
+                        pid, Some(va), 1, None, permissions, None,
+                    ).map(|_| ());
                 } else {
                     self.map_process_heap_pages_at(pid, va, 1)?;
                     let frame = self

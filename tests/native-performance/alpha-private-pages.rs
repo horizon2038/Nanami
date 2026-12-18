@@ -2272,7 +2272,15 @@ fn fused_fault(pid: usize, page: usize) -> OsRequestEvent {
 #[test]
 fn fused_anonymous_fault_initializes_one_rw_page_without_touching_its_neighbors() {
     let mut a = fresh_range_fixture();
+    a.memory.audit_initialization_maps = true;
+    let before = KERNEL.with_borrow(|k| (k.map_attempts, k.unmaps));
     assert_eq!(a.handle_process_private_write(fused_fault(2, 0x400000)), Ok(1));
+    let publications = &a.memory.attempted_publications;
+    assert_eq!(publications.len(), 1);
+    let (va, _, rights, contents) = &publications[0];
+    assert_eq!((*va, *rights), (0x400000, 3));
+    assert!(contents.iter().all(|&byte| byte == 0));
+    assert_eq!(KERNEL.with_borrow(|k| (k.map_attempts, k.unmaps)), (before.0 + 1, before.1));
     assert_eq!(transfer_bytes(&a, 2, 0x400000, PAGE_SIZE), vec![0; PAGE_SIZE]);
     let vm = a.processes.vm_space(2).unwrap();
     assert_eq!(vm.hardware_permissions(0x400000), 3);

@@ -228,6 +228,26 @@ fn supervise(alpha: &mut Alpha, sealed: bool) {
 }
 
 #[test]
+fn supervised_rw_hole_is_still_empty_if_copy_window_cleanup_fails() {
+    let mut alpha = Alpha::new(1);
+    supervise(&mut alpha, true);
+    let page = VA + PAGE_SIZE;
+    let fault = OsRequestEvent {
+        identifier: 2, arg0: 1, arg1: page, arg2: PAGE_SIZE, arg3: 3,
+    };
+    alpha.fail_invalidation = true;
+    assert_eq!(alpha.handle_mapping_protect_request(fault), Err(CapabilityError::Fatal));
+    assert_eq!(alpha.invalidations, 1);
+    assert!(alpha.processes.vm_space(1).unwrap().find_frame(page).is_none());
+    assert!(alpha.processes.find_active_physical_allocation_reference(1, page, 1).is_none());
+    alpha.fail_invalidation = false;
+    alpha.handle_mapping_protect_request(fault).unwrap();
+    let vm = alpha.processes.vm_space(1).unwrap();
+    assert_eq!(vm.hardware_permissions(page), 3);
+    assert_eq!(vm.hardware_permissions(VA), 1);
+}
+
+#[test]
 fn sparse_protection_of_128_gib_visits_only_backing_and_preserves_holes() {
     for permissions in 0..8 {
         let mut alpha = Alpha::new(3);

@@ -109,6 +109,13 @@ pub mod block {
     use super::*;
     pub use nanami_uapi::block::BLOCK_DEVICE_READ_NOTIFICATION;
 
+    pub fn block_device_open_async_flush(port: Word, slot: Word) -> Result<(), RequestError> {
+        assert_eq!((port, slot), (3, PROCESS_SLOT_NOTIFICATION));
+        DEVICE.with_borrow(|device| {
+            if device.writeback { Ok(()) } else { Err(RequestError::Unsupported) }
+        })
+    }
+
     pub fn block_device_open_async_read(
         _: Word,
         bytes: Word,
@@ -1120,6 +1127,30 @@ fn mixed_periodic_fixture() -> Fixture {
     cache.store(15, &[0x16; BLOCK], Some(Metadata));
     cache.store_read_misses(40, &[0x37; BLOCK]);
     fixture
+}
+
+#[test]
+fn periodic_flush_without_a_transfer_window_fences_both_phases() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let mut fixture = Fixture::new();
+    let rt = &mut fixture.runtime;
+    rt.async_read = async_read::Reads::new();
+    DEVICE.with_borrow_mut(|device| device.writeback = true);
+    async_read::configure_device(rt, false);
+    assert_eq!(async_read::attach(rt, WORKER, 25).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    rt.block_cache.store(30, &[0x62; BLOCK], Some(Data));
+    rt.block_cache.store(15, &[0x63; BLOCK], Some(Metadata));
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.pending, Some(1));
+        assert_eq!(d.periodic_writes, [(30, 0x62)]);
+    });
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.barriers, 2);
+        assert_eq!(d.periodic_writes, [(30, 0x62), (15, 0x63)]);
+    });
 }
 
 #[test]

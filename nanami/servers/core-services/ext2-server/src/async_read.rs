@@ -155,6 +155,16 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
     if !async_reads() && !periodic_barriers() {
         return;
     }
+    configure_device(runtime, async_reads() || super::writeback::file_sync_enabled());
+}
+
+pub(super) fn configure_device(runtime: &mut Ext2Runtime, transfers: bool) {
+    if !transfers {
+        // Ordinary WRITE commands use the existing device window. A FLUSH
+        // carries no payload, so the only new resource is the wakeup port.
+        runtime.async_read.background.open_flush(runtime.block_port);
+        return;
+    }
     let open = |bytes| {
         block::block_device_open_async_read(
             runtime.block_port,

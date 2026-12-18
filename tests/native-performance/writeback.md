@@ -2,11 +2,12 @@
 
 ## Periodic device barriers
 
-Set `NANAMI_EXT2_ASYNC_BARRIERS=1`, `NANAMI_AHCI_ASYNC_READ=1` and
-`NANAMI_AHCI_ASYNC_WRITEBACK=1` to use the device completion port for
-periodic FLUSH commands. The asynchronous read channel for clients remains
-independently selectable. A provider without this facility uses synchronous
-writeback.
+Set `NANAMI_EXT2_ASYNC_BARRIERS=1` and `NANAMI_AHCI_ASYNC_WRITEBACK=1`
+to use the device completion port for periodic FLUSH commands. By default
+only the session owner registers a notification slot. No additional DMA
+window is allocated. Asynchronous reads and per-file asynchronous data
+writeback also require `NANAMI_AHCI_ASYNC_READ=1` for the transfer window.
+A provider without the selected facility uses synchronous writeback.
 
 The ext2 server submits the existing coalesced writes. It returns to dispatch
 with dirty cache entries pinned while the device makes them durable. In a

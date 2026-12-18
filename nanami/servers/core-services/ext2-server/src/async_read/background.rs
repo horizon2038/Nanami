@@ -29,6 +29,22 @@ impl Writeback {
         }
     }
 
+    pub(super) fn open_flush(&mut self, port: Word) {
+        match block::block_device_open_async_flush(port, nanami_runtime::PROCESS_SLOT_NOTIFICATION) {
+            Ok(()) => {
+                self.enabled = true;
+                if !cfg!(test) {
+                    nanami_runtime::println!("[ext2-server] asynchronous FLUSH enabled");
+                }
+            }
+            Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION | OS_RESPONSE_INVALID_ARGUMENT))
+            | Err(RequestError::Unsupported) => {}
+            // Registration may have succeeded at the provider. Do not open
+            // a second session. No disk command has been issued yet.
+            Err(error) => log_request_error("[ext2-server] async FLUSH registration: ", error),
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.pending.is_some()
     }
@@ -54,11 +70,11 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
     runtime.block_cache.check_writable()?;
     let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
-    // Holds the only writable reference until a matching device fence. A
-    // queued source read owns its request but has not used this window yet.
-    let window =
-        unsafe { core::slice::from_raw_parts_mut(reads.window as *mut u8, reads.capacity) };
-    let result = if super::writeback::file_sync_enabled() {
+    let result = if reads.window != 0 && super::writeback::file_sync_enabled() {
+        // A queued read has not acquired this window. The next DMA command
+        // owns its bytes until the corresponding device fence.
+        let window =
+            unsafe { core::slice::from_raw_parts_mut(reads.window as *mut u8, reads.capacity) };
         runtime.block_cache.prepare_background_write(window)
     } else {
         Ok(None)

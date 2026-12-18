@@ -114,22 +114,24 @@ impl LockedHeapAllocator {
     pub fn plan_growth(&self, prepared: usize) -> HeapGrowth {
         const STEP: usize = 512 * 1024;
         self.with_state(|state| {
-            let reserve = state.charged.max(state.largest.saturating_mul(2));
+            let realloc = state.largest.saturating_mul(2);
+            let reserve = state.charged.max(realloc);
             let free = state.mapped.saturating_sub(state.charged);
             let publish = free < reserve;
+            // Keep the same low-water mark. Replenish its shortfall, not a
+            // second copy of every live allocation. A doubling realloc must
+            // still fit in a single new TLSF pool even if old pools fragment.
+            let pool = realloc.max(8 * 1024 * 1024);
             let target = if publish {
-                // TLSF rounds its search up to a size class. Leave space for
-                // this rounding and both headers even for a large realloc.
-                let bytes = reserve.max(8 * 1024 * 1024);
+                let bytes = pool.max(reserve - free);
+                // Round past the size class and both TLSF headers.
                 bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
                     .saturating_add(GRANULARITY * 2)
             } else {
-                // As usage rises from 3/8 to 1/2 of the heap, the desired
-                // prefix increases from zero to half the heap. Stop preparing
-                // if memory pressure subsides, even if messages keep arriving.
-                let margin = state.mapped / 4;
-                let ahead = margin.saturating_sub(free - reserve).saturating_mul(2);
-                ahead.min(reserve) / STEP * STEP
+                // Approach the watermark gradually. Do not map speculative
+                // RAM once the next pool is covered or demand subsides.
+                let ahead = pool.saturating_sub((free - reserve).saturating_mul(2));
+                ahead / STEP * STEP
             };
             let remaining = target.saturating_sub(prepared);
             HeapGrowth { map: if publish { remaining } else { remaining.min(STEP) }, publish }

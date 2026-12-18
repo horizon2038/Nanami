@@ -146,7 +146,7 @@ fn staged_growth_stops_on_relief_and_keeps_a_contiguous_realloc_pool() {
     let layout = Layout::from_size_align(MIB, 16).unwrap();
     let mut live = Vec::new();
     unsafe {
-        for _ in 0..14 {
+        for _ in 0..15 {
             let p = allocator.alloc(layout);
             assert!(!p.is_null());
             live.push(p);
@@ -159,10 +159,10 @@ fn staged_growth_stops_on_relief_and_keeps_a_contiguous_realloc_pool() {
             assert!(step.map <= MIB / 2);
             prepared += step.map;
         }
-        assert_eq!(prepared, 8 * MIB);
+        assert_eq!(prepared, 4 * MIB);
         allocator.dealloc(live.pop().unwrap(), layout);
         assert_eq!(allocator.plan_growth(prepared).map, 0);
-        for _ in 0..4 {
+        for _ in 0..3 {
             let p = allocator.alloc(layout);
             assert!(!p.is_null());
             live.push(p);
@@ -172,7 +172,8 @@ fn staged_growth_stops_on_relief_and_keeps_a_contiguous_realloc_pool() {
         assert_eq!(prepared + step.map, allocator.growth_bytes());
         let pool = Region::new((prepared + step.map).div_ceil(4096) * 4096);
         assert!(allocator.extend(pool.pointer as usize, pool.layout.size()));
-        let large = Layout::from_size_align(17 * MIB, 16).unwrap();
+        assert!(pool.layout.size() < 9 * MIB);
+        let large = Layout::from_size_align(8 * MIB, 16).unwrap();
         let p = allocator.alloc(large);
         assert!(!p.is_null());
         allocator.dealloc(p, large);

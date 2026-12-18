@@ -48,7 +48,8 @@ fn sequential_blocks(
         .min(runtime.block_cache.io_budget_bytes() / 4) / size;
     let limit = limit.min((inode.size as usize).div_ceil(size).saturating_sub(logical))
         .min(runtime.block_count.saturating_sub(block));
-    if logical == 0 || limit <= demand || block == 0 || runtime.block_cache.contains(block)
+    if logical == 0 || limit <= demand || block == 0
+        || runtime.block_cache.contains(block + demand - 1)
         || !runtime.block_cache.contains(block - 1)
     {
         return demand;
@@ -59,11 +60,14 @@ fn sequential_blocks(
     if previous == 0 || previous as usize + 1 != block || count <= demand + 1 {
         return demand;
     }
-    // Even a clean resident block ends this read. In particular we must
-    // neither read past a dirty block nor replace it with stale disk bytes.
+    // A non-aligned read can start in the previous call's last block.
+    // Keep that prefix in cache. Extend only a missing run that already
+    // covers the end of the demand, stopping before any resident suffix.
     let end = block + count - 1;
-    runtime.block_cache.read_gaps(block..end).next()
-        .map_or(demand, |gap| demand.max(gap.len()))
+    match runtime.block_cache.read_gaps(block..end).next() {
+        Some(gap) if gap.start < block + demand => demand.max(gap.end - block),
+        _ => demand,
+    }
 }
 
 pub(super) fn read_file(
@@ -126,7 +130,7 @@ pub(super) fn read_file(
             )
         };
         let block = physical_block as usize;
-        let fetch = if block_offset == 0 && copied == 0 && n == len && n <= 8192 && n % block_size == 0 {
+        let fetch = if copied == 0 && n == len && (block_size..=8192).contains(&n) {
             sequential_blocks(runtime, &inode, logical_block, block, run_blocks)
         } else { run_blocks };
         // Only the requested bytes enter the client window. A definitive

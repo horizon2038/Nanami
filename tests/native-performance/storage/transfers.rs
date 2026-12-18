@@ -884,3 +884,31 @@ fn sequential_read_retries_only_the_demand_after_a_definitive_rejection() {
         assert!(!r.block_cache.contains(102));
     }
 }
+
+#[test]
+fn sequential_unaligned_reads_extend_the_cold_tail_only() {
+    let mut r = runtime((100..132).collect());
+    let file = Ext2Inode { size: (32 * BLOCK_SIZE) as u32 };
+    let mut buf = [0xabu8; 2 * BLOCK_SIZE + 1];
+    let session = ClientSession { shm_local: buf.as_mut_ptr() as Word, shm_size: buf.len() };
+    let n = 2 * BLOCK_SIZE - 1;
+    assert_eq!(read_file(&mut r, session, file, 0, n, 1), Ok(n));
+    // The next read starts at the last byte of the dirty prefix. Another
+    // resident block ends the contiguous device transfer at block 107.
+    r.block_cache.store(101, &[0x35; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    r.block_cache.store(107, &[0x57; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    for offset in [n, n, n * 2, n * 3] {
+        assert_eq!(read_file(&mut r, session, file, offset, n, 1), Ok(n));
+        assert_eq!((buf[0], buf[n + 1]), (0xab, 0xab));
+        for (i, &byte) in buf[1..=n].iter().enumerate() {
+            let expected = match (offset + i) / BLOCK_SIZE {
+                1 => 0x35,
+                7 => 0x57,
+                _ => 0x77,
+            };
+            assert_eq!(byte, expected);
+        }
+    }
+    assert_eq!(r.block_cache.dirty_blocks(), 2);
+    FAKE.with_borrow(|f| assert_eq!(f.reads, [(100, 2), (102, 5)]));
+}

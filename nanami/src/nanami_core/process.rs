@@ -48,6 +48,15 @@ impl IoPortRange {
     pub const EMPTY: Self = Self { min: 0, max: 0 };
 }
 
+/// Only children started under the local-fork policy may return to their
+/// supervisor after being distributed. Never override explicit placement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkPlacement {
+    Ordinary,
+    Local { home: u8 },
+    Distributed,
+}
+
 #[derive(Clone, Copy)]
 pub struct ProcessEntry {
     pub root_types: RootSlotTypes,
@@ -64,8 +73,7 @@ pub struct ProcessEntry {
     pub os_port: CapabilityDescriptor,
     pub os_port_identifier: Word,
     pub affinity: Word,
-    // Original round-robin slot of a fork initially local to its supervisor.
-    fork_home: Option<u8>,
+    fork_placement: ForkPlacement,
     pub platform_information_access: bool,
     pub service_admin: bool,
     pub resource_quarantined: bool,
@@ -99,7 +107,10 @@ impl ProcessEntry {
     /// The first VM peer can take over the CPU being vacated by its
     /// parent. Later peers follow the regular allocation sequence.
     pub fn pending_fork_home(&self) -> Option<Word> {
-        self.fork_home.map(Word::from)
+        match self.fork_placement {
+            ForkPlacement::Local { home } => Some(Word::from(home)),
+            _ => None,
+        }
     }
 
     pub fn has_irq(&self) -> bool {
@@ -252,7 +263,7 @@ impl ProcessManager {
             os_port: alpha_os_port,
             os_port_identifier: 0,
             affinity: 0,
-            fork_home: None,
+            fork_placement: ForkPlacement::Ordinary,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,
@@ -423,7 +434,7 @@ impl ProcessManager {
         if home < self.online_core_count {
             if let Some(entry) = self.entry_mut_by_pid(pid) {
                 if entry.capabilities_sealed && !entry.exited && entry.affinity != home {
-                    entry.fork_home = Some(home as u8);
+                    entry.fork_placement = ForkPlacement::Local { home: home as u8 };
                 }
             }
         }
@@ -441,11 +452,32 @@ impl ProcessManager {
         if entry.exited || entry.resource_quarantined || !entry.capabilities_sealed {
             return;
         }
-        let Some(home) = entry.fork_home else { return };
+        let ForkPlacement::Local { home } = entry.fork_placement else { return };
         if configure(entry.pcb, home as Word).is_ok() {
             entry.affinity = home as Word;
-            entry.fork_home = None;
+            entry.fork_placement = ForkPlacement::Distributed;
         }
+    }
+
+    /// A parked child that repeatedly needs its supervisor can give up its
+    /// distributed placement. A9N refuses a runnable PCB. Never suspend it
+    /// here, or change our record before A9N has accepted the transfer.
+    pub fn prefer_supervisor_cpu(
+        &mut self, caller: Word, pid: Word,
+        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        let cpu = self.find_entry_by_pid(caller)
+            .filter(|p| caller != 0 && !p.exited && !p.resource_quarantined && !p.capabilities_sealed)
+            .ok_or(CapabilityError::PermissionDenied)?.affinity;
+        let entry = self.entry_mut_by_pid(pid)
+            .filter(|p| p.reaper_pid == caller && !p.exited && !p.resource_quarantined && p.capabilities_sealed)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        if entry.fork_placement == ForkPlacement::Distributed {
+            configure(entry.pcb, cpu)?;
+            entry.affinity = cpu;
+            entry.fork_placement = ForkPlacement::Ordinary;
+        }
+        Ok(())
     }
 
     pub fn has_frame_chunk(&self, pid: usize, chunk_index: usize) -> bool {
@@ -1220,7 +1252,7 @@ impl ProcessManager {
             os_port,
             os_port_identifier,
             affinity,
-            fork_home: None,
+            fork_placement: ForkPlacement::Ordinary,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,

@@ -656,6 +656,15 @@ pub fn request_process_seal_capabilities(pid: Word) -> Result<(), RequestError> 
     Ok(())
 }
 
+/// Ask Alpha to consider local placement without disturbing a parked fault.
+pub fn request_process_prefer_supervisor(pid: Word) -> Result<(), RequestError> {
+    let (status, _, _) = call_os_port(OS_REQUEST_PROCESS_PREFER_SUPERVISOR, pid, 0, 0, 0, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(())
+}
+
 pub fn request_process_thread_create(
     source_pid: Word,
     pcb_destination_slot: Word,

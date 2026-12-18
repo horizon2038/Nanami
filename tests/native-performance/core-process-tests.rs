@@ -1454,3 +1454,28 @@ fn repeated_install_reap_and_reuse_preserve_lookup_invariants() {
         }
     }
 }
+
+#[test]
+fn only_a_distributed_fork_can_move_back_to_its_supervisor() {
+    let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 4).unwrap();
+    m.install_process(2, 0, 202, 204, 205, 206, 207, 2, 0, 0, 0x200000, 0x400000).unwrap();
+    m.install_process(3, 2, 203, 214, 215, 216, 217, 3, 0, 0, 0x200000, 0x400000).unwrap();
+    assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), Err(CapabilityError::PermissionDenied));
+    m.seal_capabilities(3).unwrap();
+    m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()).unwrap();
+    m.remember_fork_home(3, 2);
+    m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()).unwrap();
+    assert_eq!(m.find_entry_by_pid(3).unwrap().pending_fork_home(), Some(2));
+    m.finish_fork_placement(3, |_, _| Ok(()));
+    assert_eq!(m.prefer_supervisor_cpu(0, 3, |_, _| unreachable!()), Err(CapabilityError::PermissionDenied));
+    let failure = m.prefer_supervisor_cpu(2, 3, |pcb, cpu| {
+        assert_eq!((pcb, cpu), (215, 0));
+        Err(CapabilityError::InvalidArgument)
+    });
+    assert_eq!(failure, Err(CapabilityError::InvalidArgument));
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+    m.prefer_supervisor_cpu(2, 3, |_, _| Ok(())).unwrap();
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 0);
+    m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()).unwrap();
+    m.finish_fork_placement(3, |_, _| unreachable!());
+}

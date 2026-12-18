@@ -173,6 +173,7 @@ the input on the host. Creation uses an exclusive open.
 cc -O2 -Wall -Wextra -Werror tests/alter-linux/sequential-file.c -o sequential-file
 ./sequential-file --create sequence.bin
 ./sequential-file sequence.bin
+./sequential-file --unaligned sequence.bin
 ```
 
 Install the reader and the sparse input on a private 4 KiB ext2
@@ -183,6 +184,10 @@ and `SEQUENTIAL-FILE-PASS`. The reader alternates 4 KiB and 8 KiB
 requests on two descriptors sharing an offset. It checks every byte,
 the guards around each destination, the short final read, EOF and
 the unchanged cursor after positioned reads.
+
+Run the `--unaligned` variant on a second cold copy of the same input.
+It requests 8191 bytes each time, so the next read typically begins in
+the previous read's last block. Check for `UNALIGNED-FILE-PASS` and exit 0.
 
 To measure device work separately, record the file's physical extents
 before boot and count block reads overlapping them. Report both transfers

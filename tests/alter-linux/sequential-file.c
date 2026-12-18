@@ -37,8 +37,9 @@ static int create(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--create")) return create(argv[2]);
-    CHECK(argc == 2);
-    int fd = open(argv[1], O_RDONLY);
+    int unaligned = argc == 3 && !strcmp(argv[1], "--unaligned");
+    CHECK(argc == 2 || unaligned);
+    int fd = open(argv[argc - 1], O_RDONLY);
     CHECK(fd >= 0);
     int alias = dup(fd);
     CHECK(alias >= 0);
@@ -46,6 +47,7 @@ int main(int argc, char **argv) {
     size_t offset = 0;
     for (size_t i = 0; offset < SIZE; ++i) {
         size_t n = i % 3 ? 2 * PAGE : PAGE;
+        if (unaligned) n = 2 * PAGE - 1;
         size_t expected = SIZE - offset < n ? SIZE - offset : n;
         memset(buf, 0xcd, sizeof(buf));
         CHECK(read(i % 2 ? fd : alias, buf + 1, n) == (ssize_t)expected);
@@ -62,6 +64,6 @@ int main(int argc, char **argv) {
     CHECK(read(fd, buf, PAGE) == 0);
     CHECK(close(alias) == 0);
     CHECK(close(fd) == 0);
-    puts("SEQUENTIAL-FILE-PASS");
+    puts(unaligned ? "UNALIGNED-FILE-PASS" : "SEQUENTIAL-FILE-PASS");
     return 0;
 }

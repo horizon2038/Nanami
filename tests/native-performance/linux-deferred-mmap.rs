@@ -36,7 +36,7 @@ enum LinuxFileKind { Posix, Other }
 #[derive(Clone, Copy)]
 struct LinuxFile { kind: LinuxFileKind, resource: Word, posix_fd: Word }
 impl LinuxFile {
-    fn posix_read_grant(self) -> Word { 7 }
+    fn posix_read_grant(self) -> Word { EFFECTS.with_borrow(|e| if e.no_grant { 0 } else { 7 }) }
 }
 #[derive(Clone, Copy)]
 struct LinuxSyscallContext { args: [Word; 6], number: Word }
@@ -53,7 +53,7 @@ struct Effects {
     closed: Vec<Word>, released: Vec<Word>, resumed: Vec<Word>, killed: Vec<Word>,
     returned: Vec<isize>, fail_piece: bool, fail_timer: bool, fail_dup: bool,
     fail_spawn: bool, fail_notify: bool, fail_copy: bool, worker_dead: bool,
-    actor_dead: bool, accepted_pieces: Vec<(Word, Word)>,
+    no_grant: bool, fail_actor: bool, actor_dead: bool, accepted_pieces: Vec<(Word, Word)>,
     accepted_views: Vec<Word>,
     early_replies: Vec<usize>, fail_reply: bool,
     mailbox: Option<Box<ControlPage>>,
@@ -105,6 +105,7 @@ pub mod read_worker {
     pub(crate) use crate::actor_protocol::{Mailbox, Queue, ReadJob, DONE, HELLO, WAKE_SLOT, WINDOW_BYTES};
     pub fn spawn(owner: usize, provider: usize) -> Result<usize, crate::RequestError> {
         assert_eq!((owner, provider), (502, 503));
+        if crate::EFFECTS.with_borrow(|e| e.fail_actor) { return Err(crate::RequestError::Unsupported); }
         Ok(crate::ACTOR_PID)
     }
 }
@@ -353,7 +354,7 @@ fn mmap_admission_uses_the_single_fill_limit_not_cache_retention() {
     });
 }
 #[test]
-fn both_file_and_mapping_must_exceed_the_synchronous_boundary() {
+fn without_actor_both_file_and_mapping_must_exceed_the_synchronous_boundary() {
     let limit = image_cache::MAX_MAPPING_BYTES;
     for (size, len, queued) in [(limit, limit + 1, false), (limit + 1, limit, false),
         (limit + 1, limit + 1, true), (SIZE, SIZE, true),
@@ -546,10 +547,15 @@ fn source_setup() -> Runtime {
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
-fn actor_setup() -> Runtime {
+fn actor_setup() -> Runtime { actor_setup_for(SIZE) }
+
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn actor_setup_for(size: Word) -> Runtime {
     let mut runtime = source_setup();
+    runtime.file_reader.size = size;
     deferred_mmap::set_read_actor_owner(&mut runtime, 502, 32);
-    assert_eq!(start(&mut runtime, 1), Some(Ok(())));
+    assert_eq!(deferred_mmap::start(&mut runtime, 1,
+        LinuxSyscallContext { number: 9, args: [0, size, 1, 2, 10, 0] }), Some(Ok(())));
     hello(&mut runtime);
     assert_eq!(work(&mut runtime), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
     EFFECTS.with_borrow(|e| assert!(e.source_steps.is_empty()));
@@ -566,6 +572,54 @@ fn actor_done(runtime: &mut Runtime, sender: Word, sequence: Word, bytes: Word) 
         identifier: sender, code: actor_protocol::DONE, arg0: sequence,
         arg1: OS_RESPONSE_OK, arg2: bytes, arg3: runtime.file_reader.identity,
     })
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn medium_cold_source_pipelines_the_exact_tail_without_reserving_guest_ram() {
+    let piece = actor_protocol::WINDOW_BYTES / 2;
+    let mut runtime = actor_setup_for(8 * piece + 17);
+    work(&mut runtime);
+    for sequence in 1..=8 {
+        assert_eq!(actor_done(&mut runtime, ACTOR_PID, sequence, piece), Some(state::ReplyAction::DropReply));
+    }
+    assert!(runtime.managed[0].mmap_waiting);
+    assert_eq!(actor_done(&mut runtime, ACTOR_PID, 9, 17),
+        Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0, 0)));
+    EFFECTS.with_borrow(|e| {
+        assert_eq!(e.accepted_pieces.last(), Some(&(8 * piece, 17)));
+        assert_eq!(e.source_maps, [1]);
+        assert_eq!(e.closed, [11]);
+        assert_eq!(e.resumed, [101]);
+        assert!(e.source_steps.is_empty() && e.reservations.is_empty());
+    });
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn smaller_mappings_stay_synchronous_without_a_whole_versioned_source_and_actor() {
+    let len = 16 * 1024 * 1024;
+    for case in ["partial", "short", "offset", "unversioned", "no grant", "spawn failed"] {
+        let mut runtime = source_setup();
+        runtime.file_reader.size = len;
+        deferred_mmap::set_read_actor_owner(&mut runtime, 502, 32);
+        let mut args = [0, len, 5, 2, 10, 0];
+        match case {
+            "partial" => runtime.file_reader.size += 1,
+            "short" => runtime.file_reader.size -= 1,
+            "offset" => args[5] = LINUX_PAGE_SIZE,
+            "unversioned" => runtime.file_reader.identity = 72,
+            "no grant" => EFFECTS.with_borrow_mut(|e| e.no_grant = true),
+            _ => EFFECTS.with_borrow_mut(|e| e.fail_actor = true),
+        }
+        assert_eq!(deferred_mmap::start(&mut runtime, 1, LinuxSyscallContext { number: 9, args }), None, "{case}");
+        assert!(!runtime.managed[0].mmap_waiting);
+        EFFECTS.with_borrow(|e| {
+            assert_eq!(e.pins, usize::from(case == "spawn failed"));
+            assert_eq!(e.closed.len(), e.pins);
+            assert!(e.reservations.is_empty() && e.accepted_pieces.is_empty());
+        });
+    }
 }
 
 #[test]

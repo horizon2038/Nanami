@@ -112,8 +112,12 @@ QEMU storage device is USB. For a comparison on Linux, choose
 `--accel kvm` or `--accel tcg` explicitly and boot a fresh copy of the
 same test image each time. Look for `queued file I/O capacity=` in the
 Alter log to confirm queue setup. The mmap actor handles eligible large
-private mappings. A cached mapping may need no device reads. Ordinary writes
-can still block POSIX during a filesystem call.
+private mappings. With the actor enabled, cold whole-file mappings of
+16 to 64 MiB can also use it when a read grant and a versioned source
+are available. The next read can start in the other half of the window
+while Alter copies the completed piece. Smaller mappings and partial mappings
+up to 64 MiB keep the ordinary path. A cached mapping may need no device
+reads. Ordinary writes can still block POSIX during a filesystem call.
 
 With these settings, build ext2 and Alter together and set
 `NANAMI_GRANT_CACHED_PREAD=1` when building Alter to enable the optional

@@ -1072,6 +1072,35 @@ fn permanent_heap_batches_cross_table_growth_and_zeroes_only_the_request() {
 }
 
 #[test]
+fn permanent_heap_rollback_crosses_pool_nodes_and_stops_at_the_failed_leaf() {
+    let layout = std::alloc::Layout::from_size_align(2304 * 4096, 1 << 21).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    let (mut memory, _) = boot(30, true);
+    let before = memory.physical_memory_info().unwrap().free_pages;
+    let failed_leaf = 2149;
+    FAKE.with_borrow_mut(|fake| fake.fail_frame_map_at = Some((failed_leaf, true)));
+    assert_eq!(memory.map_permanent_heap(3000, region as usize, layout.size(),
+        &mut HeapVm::default()), Err(CapabilityError::Fatal));
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, before);
+    FAKE.with_borrow(|fake| {
+        let ranges = &fake.heap_ranges;
+        let (maps, unmaps) = ranges.split_at(ranges.partition_point(|r| r.0));
+        assert!(maps.windows(2).any(|pair| pair[0].2 != pair[1].2));
+        assert!(maps.iter().any(|r| r.3 > 0));
+        assert_eq!(maps.len(), unmaps.len());
+        let mut left = failed_leaf;
+        for (&(_, va, node, slot, count), &unmap) in maps.iter().zip(unmaps) {
+            let attempted = count.min(left);
+            assert_eq!(unmap, (false, va, node, slot, attempted));
+            left -= attempted;
+        }
+        assert_eq!(left, 0);
+    });
+    unsafe { std::alloc::dealloc(region, layout); }
+}
+
+#[test]
 fn permanent_heap_failed_fence_rolls_back_all_slots_and_short_cleanup_pins_ram() {
     let layout = std::alloc::Layout::from_size_align(8 * 4096, 1 << 21).unwrap();
     let region = unsafe { std::alloc::alloc(layout) };

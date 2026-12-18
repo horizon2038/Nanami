@@ -12,6 +12,13 @@ pub(super) const SWAP_INITIALIZATION_ROLE: bool = match option_env!("NANAMI_INIT
 };
 
 #[derive(Clone, Copy)]
+enum Publication {
+    Uniform(usize),
+    UnmappedClone,
+    AnonymousCow(usize),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct PageSource {
     pub pid: usize,
     pub address: usize,
@@ -413,15 +420,15 @@ impl Alpha {
         reserved: Option<crate::nanami_core::process::FreshZeroFrameSlot>,
     ) -> Result<usize, CapabilityError> {
         self.map_process_initialized_pages_inner(pid, requested_base, page_count, source,
-            permissions, reserved, None, false)
+            Publication::Uniform(permissions), reserved, None).map(|(base, _)| base)
     }
 
     pub(super) fn map_process_initialized_pages_deferred(
         &mut self, pid: usize, base: usize, page_count: usize,
         source: Option<PageSource>, eager_bytes: usize,
     ) -> Result<usize, CapabilityError> {
-        self.map_process_initialized_pages_inner(pid, Some(base), page_count, source, 1,
-            None, Some(eager_bytes), false)
+        self.map_process_initialized_pages_inner(pid, Some(base), page_count, source,
+            Publication::Uniform(1), None, Some(eager_bytes)).map(|(base, _)| base)
     }
 
     /// Private fork must copy retained PROT_NONE bytes without granting even
@@ -430,15 +437,30 @@ impl Alpha {
         &mut self, pid: usize, base: usize, page_count: usize, source: PageSource,
     ) -> Result<usize, CapabilityError> {
         self.map_process_initialized_pages_inner(pid, Some(base), page_count,
-            Some(source), 0, None, None, true)
+            Some(source), Publication::UnmappedClone, None, None).map(|(base, _)| base)
+    }
+
+    /// Return the number of pages already covered by exclusive huge leaves.
+    pub(super) fn map_anonymous_backing(
+        &mut self, pid: usize, base: Option<usize>, pages: usize, permissions: usize,
+    ) -> Result<(usize, usize), CapabilityError> {
+        self.map_process_initialized_pages_inner(pid, base, pages, None,
+            Publication::AnonymousCow(permissions), None, None)
     }
 
     fn map_process_initialized_pages_inner(
         &mut self, pid: usize, requested_base: Option<usize>, page_count: usize,
-        source: Option<PageSource>, permissions: usize,
+        source: Option<PageSource>, publication: Publication,
         reserved: Option<crate::nanami_core::process::FreshZeroFrameSlot>, eager: Option<usize>,
-        unmapped_clone: bool,
-    ) -> Result<usize, CapabilityError> {
+    ) -> Result<(usize, usize), CapabilityError> {
+        let unmapped_clone = matches!(publication, Publication::UnmappedClone);
+        let (permissions, huge_permissions) = match publication {
+            Publication::Uniform(bits) => (bits, bits),
+            Publication::UnmappedClone => (0, 0),
+            // Only exclusive leaves can receive write permission immediately.
+            Publication::AnonymousCow(bits @ (3 | 7)) => (1, bits),
+            Publication::AnonymousCow(_) => return Err(CapabilityError::InvalidArgument),
+        };
         if (permissions == 0 && !unmapped_clone) || permissions & !7 != 0 {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -568,9 +590,9 @@ impl Alpha {
                 deferred_from = Some(base_va.checked_add(prefix).ok_or(CapabilityError::InvalidArgument)?);
             }
         }
-        self.populate_process_reserved_pages(ProcessPageRange { pid, root: root_node,
+        let huge_pages = self.populate_process_reserved_pages(ProcessPageRange { pid, root: root_node,
             space: address_space, base: base_va, slot: start_slot, pages: page_count,
-            permissions, pool: pool_backing, deferred_from }, source, source_pages.as_ref())?;
+            permissions, pool: pool_backing, deferred_from }, source, source_pages.as_ref(), huge_permissions)?;
         #[cfg(not(test))]
         if option_env!("NANAMI_FILE_ZERO_TAIL_DIAG") == Some("1") && eager.is_none()
             && pool_backing && permissions != 0 && permissions & 2 == 0
@@ -585,7 +607,7 @@ impl Alpha {
             crate::force_info!("[image.zero-tail] pid={} base={:#x} pages={} source-bytes={} pending={} leaves={} huge={}",
                 pid, base_va, page_count, source.map_or(0, |source| source.bytes), pending, leaves, huge);
         }
-        Ok(base_va)
+        Ok((base_va, huge_pages))
     }
 
     pub(super) fn populate_process_small_pages(

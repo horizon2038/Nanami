@@ -17,9 +17,10 @@ impl Alpha {
         {
             return self.map_process_initialized_pages_protected(pid, base, pages, None, permissions);
         }
-        // The ordinary constructor tries genuine huge leaves first. Its small
-        // readonly fallback already owns and initializes every zero alias.
-        let base = self.map_process_initialized_pages_protected(pid, base, pages, None, 1)?;
+        // The constructor reports actual huge coverage after all successful
+        // MAPs. A small fallback anywhere still needs the COW transition.
+        let (base, huge_pages) = self.map_anonymous_backing(pid, base, pages, permissions)?;
+        if huge_pages == pages { return Ok(base); }
         let bytes = pages.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
         let result = (|| {
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;

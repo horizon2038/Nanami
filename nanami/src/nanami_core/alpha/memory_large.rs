@@ -11,19 +11,20 @@ pub(super) const LARGE_PAGE_COUNT: usize = LARGE_PAGE_BYTES / PAGE_SIZE;
 
 impl Alpha {
     pub(super) fn populate_process_reserved_pages(&mut self, range: ProcessPageRange,
-        source: Option<PageSource>, source_pages: Option<&InitializationSource>) -> Result<(), CapabilityError> {
+        source: Option<PageSource>, source_pages: Option<&InitializationSource>,
+        huge_permissions: usize) -> Result<usize, CapabilityError> {
         if !range.pool || range.pages < LARGE_PAGE_COUNT {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, None);
+            return self.populate_process_small_pages(range, source, source_pages, None, false, None).map(|()| 0);
         }
         let Some(first_base) = align_up_checked(range.base, LARGE_PAGE_BYTES) else {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, None);
+            return self.populate_process_small_pages(range, source, source_pages, None, false, None).map(|()| 0);
         };
         let mut prefix = (first_base - range.base) / PAGE_SIZE;
         if !range.pool || prefix > range.pages || range.pages - prefix < LARGE_PAGE_COUNT {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, None);
+            return self.populate_process_small_pages(range, source, source_pages, None, false, None).map(|()| 0);
         }
         if let Some(reuse) = self.processes.take_deferred_physical_allocation(range.pid, range.base, range.pages) {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, Some(reuse));
+            return self.populate_process_small_pages(range, source, source_pages, None, false, Some(reuse)).map(|()| 0);
         }
         self.process_root_slot(range.root)?;
         // A retained small-page table blocks only its own 2-MiB interval.
@@ -34,10 +35,10 @@ impl Alpha {
             prefix += LARGE_PAGE_COUNT;
         }
         if range.pages - prefix < LARGE_PAGE_COUNT {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, None);
+            return self.populate_process_small_pages(range, source, source_pages, None, false, None).map(|()| 0);
         }
         let Some(first) = self.memory.allocate_private_large_frame()? else {
-            return self.populate_process_small_pages(range, source, source_pages, None, false, None);
+            return self.populate_process_small_pages(range, source, source_pages, None, false, None).map(|()| 0);
         };
         let result = (|| {
             // Register the first huge batch before constructing the prefix.
@@ -47,6 +48,7 @@ impl Alpha {
             if prefix != 0 {
                 self.populate_process_small_pages(range.part(0, prefix), source, source_pages, None, false, None)?;
             }
+            let mut huge_pages = 0;
             let mut offset = prefix;
             let mut pending = Some(first);
             while range.pages - offset >= LARGE_PAGE_COUNT {
@@ -76,7 +78,9 @@ impl Alpha {
                 if !registered { self.register_private_large_pages(part, allocation.first)?; }
                 let initializer = initializer_after(source, offset);
                 if allocation.large {
-                    self.populate_process_large_leaf(part, allocation.first, initializer, source_pages)?;
+                    let leaf = ProcessPageRange { permissions: huge_permissions, ..part };
+                    self.populate_process_large_leaf(leaf, allocation.first, initializer, source_pages)?;
+                    huge_pages += LARGE_PAGE_COUNT;
                 } else {
                     self.populate_process_small_pages(part, initializer, source_pages,
                         Some(allocation.first), true, None)?;
@@ -88,7 +92,7 @@ impl Alpha {
                 self.populate_process_small_pages(range.part(offset, range.pages - offset),
                     initializer_after(source, offset), source_pages, None, false, None)?;
             }
-            Ok(())
+            Ok(huge_pages)
         })();
         if let Err(error) = result {
             self.handle_mapping_release_request(OsRequestEvent {
@@ -98,7 +102,7 @@ impl Alpha {
             })?;
             return Err(error);
         }
-        Ok(())
+        result
     }
 
     fn register_private_large_pages(&mut self, range: ProcessPageRange, first: usize)

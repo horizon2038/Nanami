@@ -5309,3 +5309,24 @@ fn allocation_and_mapping_failures_leave_no_active_partial_extent() {
             .is_empty(), allocation_failure);
     }
 }
+
+#[test]
+fn anonymous_exclusive_huge_pages_publish_once_with_final_rights() {
+    for rights in [3, 7] {
+        let mut a = huge_alpha();
+        let base = 0x800000;
+        a.map_process_anonymous_zero_cow(2, Some(base), 1024, rights).unwrap();
+        let space = a.processes.memory_context(2).unwrap().address_space;
+        KERNEL.with_borrow(|k| {
+            assert_eq!(k.map_attempts, 2);
+            for va in [base, base + (1 << 21)] {
+                assert!(k.huge.contains(&(space, va)));
+                assert_eq!(k.ptes[&(space, va)].1, rights);
+            }
+        });
+        assert!(transfer_bytes(&a, 2, base, 1024 * PAGE_SIZE).iter().all(|&x| x == 0));
+        release_range(&mut a, base, 1024 * PAGE_SIZE).unwrap();
+        retire_deferred_pool_pages(&mut a, 2).unwrap();
+        assert!(a.memory.pages.is_empty());
+    }
+}

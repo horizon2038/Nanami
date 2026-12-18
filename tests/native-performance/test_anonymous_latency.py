@@ -29,11 +29,24 @@ class MemoryResults(unittest.TestCase):
         stats = bench.summarize([self.fixture('a', 11), self.fixture('b', 11, 3000)], False)
         self.assertEqual(len(stats['results']), 208)
         first, repeat = [r for r in stats['results'] if r['kib'] == 4 and r['workload'] == 'first']
-        self.assertEqual(first['map_access_ns'], dict(median=40, p95=None))
+        self.assertEqual(first['map_access_ns'], dict(median=40, p95=None, max=60, max_boot=1, max_round=0))
         self.assertEqual(first['map_access_unmap_ns']['median'], 44)
         self.assertEqual(repeat['n'], 20)
         self.assertEqual(repeat['map_access_ns']['p95'], 73.5)
         self.assertEqual(repeat['map_access_tsc_per_page']['median'], 45.5)
+
+    def test_single_stall_is_visible_above_repeat_p95(self):
+        path = self.fixture(rounds=21)
+        data = path.read_text().replace('MEM 2 4 first 1 12 30 4', 'MEM 2 4 first 1 9000 30 4')
+        path.write_text(data)
+        stats = bench.summarize([path], False)
+        case = next(row for row in stats['results'] if row['phase'] == 'repeat'
+                    and row['workload'] == 'first' and row['kib'] == 4)
+        self.assertEqual(case['map_access_ns']['p95'], 30)
+        self.assertEqual(case['map_access_ns']['max'], 4515)
+        self.assertEqual(case['map_access_ns']['max_round'], 2)
+        self.assertEqual(case['map_access_ns']['max_boot'], 0)
+        self.assertEqual(case['unmap_ns']['max'], 2)
 
     def test_reject_partial_or_mismatched_boot(self):
         path = self.fixture()

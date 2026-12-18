@@ -58,16 +58,23 @@ def distribution(data):
 def summarize(paths, file_test):
     boots = []
     groups = defaultdict(list)
-    for path in paths:
+    for boot, path in enumerate(paths):
         meta, samples = parse(path, file_test)
         if boots and meta['rounds'] != boots[0]['rounds']:
             raise ValueError(f'{path} inconsistent round count')
         boots.append(meta)
         for (r, size, kind), row in samples.items():
-            groups['first' if r == 0 else 'repeat', size, kind].append(row)
+            groups['first' if r == 0 else 'repeat', size, kind].append((boot, r, row))
     results = []
     for (phase, size, kind), rows in groups.items():
-        stats = {key: distribution(row[key] for row in rows) for key in rows[0]}
+        stats = {}
+        for key in rows[0][2]:
+            stats[key] = distribution(row[key] for _, _, row in rows)
+            if key.endswith('_ns'):
+                # With 20 observations p95 omits the single slowest request.
+                # Preserve its coordinates for correlation with the guest trace.
+                boot, trial, row = max(rows, key=lambda sample: sample[2][key])
+                stats[key].update(max=round(row[key], 4), max_boot=boot, max_round=trial)
         results.append(dict(phase=phase, kib=size, workload=kind, n=len(rows), **stats))
     return dict(boots=boots, file_fixture=file_test, results=results)
 

@@ -35,7 +35,9 @@ python3 tests/native-performance/anonymous_latency.py --file-fixture boot1.out b
 Omit `--file-fixture` for anonymous-only runs. The tool calibrates each boot
 separately. It groups round zero as first and subsequent rounds as repeat.
 The median and nearest-rank p95 use individual observations. Below 20 samples
-p95 is null. Durations combine intervals from the same observation before
-aggregation. For cow they exclude parent preparation. The throughput divides
+p95 is null. Each duration also records the maximum and its zero-based
+boot and round indices. The boot index follows the order of input files.
+A single long stall can exceed p95 even with 20 samples. Durations combine
+intervals from the same observation before aggregation. For cow they exclude parent preparation. The throughput divides
 mapped capacity by mapping plus access time. A sparse write touches only a
 fraction of this capacity. TSC ticks include descheduling.

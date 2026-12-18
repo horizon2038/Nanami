@@ -189,6 +189,22 @@ impl Counter {
     }
 
     fn nanoseconds(&mut self) -> Option<Word> {
+        // The same continuous source is already approved for the x86 vDSO.
+        // An advancing pair witnesses a live counter without a third MMIO
+        // access to the configuration register. Other providers still require
+        // the explicit enable check on every read.
+        #[cfg(any(target_arch = "x86_64", test))]
+        if self.continuous == Some(true) {
+            let raw = continuous_counter(
+                || unsafe { core::ptr::read_volatile((self.base + 0xf0) as *const u64) },
+                || {
+                    let caps = unsafe { core::ptr::read_volatile(self.base as *const u64) };
+                    caps & (1 << 13) != 0 && caps >> 32 == self.period_fs
+                        && unsafe { core::ptr::read_volatile((self.base + 0x10) as *const u32) } & 1 != 0
+                },
+            )?;
+            return Some(scale_counter(raw, self.period_fs));
+        }
         if unsafe { core::ptr::read_volatile((self.base + 0x10) as *const u32) } & 1 == 0 {
             return None;
         }
@@ -198,6 +214,24 @@ impl Counter {
         self.high = Some((raw >> 32) as u32);
         Some(scale_counter(raw, self.period_fs))
     }
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+pub(super) fn continuous_counter(
+    mut read: impl FnMut() -> u64,
+    enabled: impl FnOnce() -> bool,
+) -> Option<u64> {
+    // Either aligned load may be split into two bus transactions. The high
+    // halves must agree and the second low must have reached the first.
+    // Equal samples need independent evidence that the device is running.
+    for _ in 0..8 {
+        let first = read();
+        let next = read();
+        if first >> 32 == next >> 32 && next >= first {
+            return (next > first || enabled()).then_some(first);
+        }
+    }
+    None
 }
 
 pub(super) fn scale_counter(raw: u64, period_fs: u64) -> Word {

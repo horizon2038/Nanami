@@ -79,6 +79,8 @@ fn frame_page(machine: &Machine, frame: usize) -> usize {
         .expect("unknown Frame capability")
 }
 
+#[path = "snapshot-range.rs"]
+mod snapshot_range;
 mod arch {
     use super::*;
     pub mod node {
@@ -113,6 +115,7 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub use super::super::snapshot_range::map_range;
         use super::*;
         pub fn map(
             space: usize,

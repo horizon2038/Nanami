@@ -69,6 +69,8 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 fn align_down(address: usize, alignment: usize) -> usize {
     address & !(alignment - 1)
 }
+#[path = "snapshot-range.rs"]
+mod snapshot_range;
 mod arch {
     use super::*;
     pub mod node {
@@ -97,6 +99,7 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub use super::super::snapshot_range::map_range;
         use super::*;
         pub fn map(
             space: usize,
@@ -2799,4 +2802,92 @@ fn deferred_unique_page_after_native_source_retirement_detaches_without_mapping_
     let vm=a.processes.vm_space(1).unwrap();assert!(vm.mapping_deferred(va));assert!(!vm.private_page_shared(va));
     assert_eq!(populate(&mut a,va,1),Ok(1));
     assert_eq!(a.byte(1,va),0x31);
+}
+
+fn deferred_snapshot_word(rights: usize) -> (Alpha, usize) {
+    let mut a = Alpha::new();
+    let source = immutable_snapshot(&mut a, 128);
+    let base = 0x1000000;
+    a.map_private_snapshot_with_prefix(
+        4, 1, source, base, 128 * PAGE_SIZE, rights, None, Some(64 * PAGE_SIZE),
+    ).unwrap();
+    snapshot_range::CALLS.with(|calls| calls.set(0));
+    (a, base + 64 * PAGE_SIZE)
+}
+
+#[test]
+fn snapshot_word_maps_once_only_for_an_intact_uniform_alias() {
+    if snapshots::SNAPSHOT_POPULATE_PAGES != 64 { return; }
+    for (rights, access) in [(1, 1), (5, 4)] {
+        let (mut a, base) = deferred_snapshot_word(rights);
+        let space = a.processes.memory_context(1).unwrap().address_space;
+        assert_eq!(populate(&mut a, base, 2), Ok(0));
+        assert_eq!(populate(&mut a, base + 19 * PAGE_SIZE, access), Ok(1));
+        assert_eq!(populate(&mut a, base, access), Ok(1));
+        assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 1);
+        for i in 0..64 {
+            let va = base + i * PAGE_SIZE;
+            let vm = a.processes.vm_space(1).unwrap();
+            assert!(!vm.mapping_deferred(va) && vm.snapshot_page_managed(va));
+            assert_eq!(KERNEL.with_borrow(|k| k.ptes[&(space, va)]), (vm.find_frame(va).unwrap(), rights));
+            assert_eq!(a.byte(1, va), (0x70 + i) as u8);
+        }
+    }
+
+    let (mut a, base) = deferred_snapshot_word(5);
+    let hole = base + 9 * PAGE_SIZE;
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.set_permissions(hole, 0);
+    vm.set_permissions(hole + PAGE_SIZE, 1);
+    assert_eq!(populate(&mut a, base, 4), Ok(1));
+    assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 0);
+    let vm = a.processes.vm_space(1).unwrap();
+    assert_eq!(vm.hardware_permissions(hole), 0);
+    let space = a.processes.memory_context(1).unwrap().address_space;
+    KERNEL.with_borrow(|k| assert!(!k.ptes.contains_key(&(space, hole))));
+    assert_eq!(vm.hardware_permissions(hole + PAGE_SIZE), 1);
+    assert_eq!(vm.hardware_permissions(hole + 2 * PAGE_SIZE), 5);
+}
+
+#[test]
+fn snapshot_word_range_errors_never_retry_or_discard_possible_ptes() {
+    if snapshots::SNAPSHOT_POPULATE_PAGES != 64 { return; }
+    for (done, success) in [(0, false), (17, false), (63, false), (64, false),
+        (0x1040000, false), (11, true)]
+    {
+        let (mut a, base) = deferred_snapshot_word(1);
+        let old = a.processes.find_active_physical_allocation_reference(1, base, 1).unwrap();
+        let owners = a.processes.physical_reference_count(old);
+        snapshot_range::RESULT.with(|result| result.set(Some((done, success))));
+        let partial = !success && done < 64;
+        assert_eq!(populate(&mut a, base, 1), Err(if partial {
+            CapabilityError::IllegalOperation
+        } else { CapabilityError::Fatal }));
+        assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(a.processes.physical_reference_count(old), owners);
+        let vm = a.processes.vm_space(1).unwrap();
+        for index in 0..64 {
+            let va = base + index * PAGE_SIZE;
+            assert_eq!(vm.mapping_is_uncertain(va), !partial || index == done);
+            assert_eq!(vm.mapping_deferred(va), !partial || index >= done);
+            assert!(vm.find_frame(va).is_some());
+        }
+    }
+    for after in [false, true] {
+        let (mut a, base) = deferred_snapshot_word(1);
+        let space = a.processes.memory_context(1).unwrap().address_space;
+        KERNEL.with_borrow_mut(|k| {
+            k.fail_map_at = Some(k.maps.len() + 17);
+            k.fail_map = 1;
+            k.fail_map_after_install = after;
+        });
+        assert_eq!(populate(&mut a, base, 1), Err(CapabilityError::Fatal));
+        let vm = a.processes.vm_space(1).unwrap();
+        for i in 0..64 {
+            let va = base + i * PAGE_SIZE;
+            assert_eq!(vm.mapping_is_uncertain(va), i <= 17);
+            assert_eq!(KERNEL.with_borrow(|k| k.ptes.contains_key(&(space, va))),
+                i < 17 || (i == 17 && after));
+        }
+    }
 }

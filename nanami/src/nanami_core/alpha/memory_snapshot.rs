@@ -317,6 +317,75 @@ impl Alpha {
         Ok(())
     }
 
+    /// Preflight the common intact R/RX alias without a heap allocation.
+    /// No owner or mapping can change during this Alpha dispatch. Decline
+    /// before any kernel call on holes, fragmented backing or duplicates.
+    fn snapshot_word_slots(&self, pid: usize, base: usize, first: usize)
+        -> Option<(Word, CapabilityDescriptor, usize)>
+    {
+        let end = base.checked_add(FRAME_WORD_BYTES)?;
+        let vm = self.processes.vm_space(pid)?;
+        let rights = vm.deferred_snapshot_permissions(base, end)?;
+        let (node, slot) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES)?;
+        let mut seen = 0u64;
+        for reference in self.processes.private_page_reference_walk(pid, base, end) {
+            let page = reference.allocation;
+            let offset = page.base_va.checked_sub(base)?;
+            if offset >= FRAME_WORD_BYTES || offset % PAGE_SIZE != 0 { return None; }
+            let index = offset / PAGE_SIZE;
+            let bit = 1u64 << index;
+            if seen & bit != 0 || page.page_count != 1 || page.owns_frame_cap
+                || page.base_page != first + index
+                || self.processes.physical_reference_count(page) == 0
+            {
+                return None;
+            }
+            seen |= bit;
+        }
+        if seen != u64::MAX { return None; }
+        let mut frames = [0; FRAME_WORD_PAGES];
+        self.memory.read_ready_pool_frames(first, &mut frames).ok()?;
+        let mut expected = frames.iter();
+        let mut matched = true;
+        if !vm.visit_aligned_frame_run(base, end, |frame| {
+            matched &= expected.next() == Some(&frame);
+        }) || !matched || expected.next().is_some() { return None; }
+        Some((rights, node, slot))
+    }
+
+    fn populate_snapshot_word(&mut self, pid: usize, space: CapabilityDescriptor,
+        base: usize, (rights, node, slot): (Word, CapabilityDescriptor, usize),
+    ) -> Result<(), CapabilityError> {
+        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+        // A 64-page aligned word is contained in one leaf table.
+        if !vm.page_tables_ready(base) { self.memory.ensure_page_tables(space, base, vm)?; }
+        let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
+            .ok_or(CapabilityError::Fatal)?;
+        let (status, done) = arch::address_space::map_range(
+            space, base, attr, node, slot, FRAME_WORD_PAGES);
+        if status.is_ok() && done == FRAME_WORD_PAGES {
+            vm.complete_deferred_word(base);
+            return Ok(());
+        }
+        // MR2 can still hold the VA on early rejection. A fatal result can
+        // also mean the range's TLB acknowledgement failed after publication.
+        // Retain ownership and never retry a possibly installed PTE.
+        let failed = status.is_err();
+        let error = status.err().unwrap_or(CapabilityError::Fatal);
+        let confirmed = if done < FRAME_WORD_PAGES && !matches!(error, CapabilityError::Fatal) {
+            done
+        } else { 0 };
+        let attempted = if done < FRAME_WORD_PAGES && failed {
+            done + 1
+        } else { FRAME_WORD_PAGES };
+        for index in 0..attempted {
+            let va = base + index * PAGE_SIZE;
+            if index < confirmed { vm.complete_deferred_mapping(va); }
+            else { vm.mark_mapping_uncertain(va); }
+        }
+        Err(error)
+    }
+
     /// No backing or logical rights change. Cluster only initialized snapshot
     /// pages already owned by this current VM; never map PROT_NONE or uncertain
     /// leaves, and make a possibly published MAP visible to ordinary cleanup.
@@ -355,6 +424,21 @@ impl Alpha {
         const CLUSTER: usize = SNAPSHOT_POPULATE_PAGES * PAGE_SIZE;
         let base = page & !(CLUSTER - 1);
         let end = base.checked_add(CLUSTER).ok_or(CapabilityError::InvalidArgument)?;
+        if SNAPSHOT_POPULATE_PAGES == FRAME_WORD_PAGES && !allocation.owns_frame_cap
+            && required != 2 && vm.private_page_shared(page)
+        {
+            let first = allocation.base_page.checked_sub((page - base) / PAGE_SIZE);
+            if let Some(slots) = first.and_then(|first| self.snapshot_word_slots(pid, base, first)) {
+                self.populate_snapshot_word(pid, context.address_space, base, slots)?;
+                self.processes.note_snapshot_fault(allocation.base_page);
+                #[cfg(not(test))]
+                if option_env!("NANAMI_SNAPSHOT_POPULATE_DIAG") == Some("1") {
+                    crate::force_info!("[snapshot.populate] pid={} page={:#x} mapped={} range=1",
+                        pid, page, FRAME_WORD_PAGES);
+                }
+                return Ok(1);
+            }
+        }
         // No Alpha event can mutate ownership during this synchronous walk.
         // Collect bounded one-page records once instead of restarting the
         // owner's chain for every leaf. Allocation failure or duplicate VAs

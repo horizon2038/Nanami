@@ -136,6 +136,8 @@ struct Kernel {
     huge: std::collections::BTreeSet<(usize, usize)>,
 }
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
+#[path = "snapshot-range.rs"]
+mod snapshot_range;
 mod arch {
     pub mod node {
         pub fn remove(node: usize, slot: usize) -> Result<(), crate::CapabilityError> {
@@ -159,6 +161,7 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub use super::super::snapshot_range::map_range;
         use super::super::*;
         pub fn map(
             space: usize,

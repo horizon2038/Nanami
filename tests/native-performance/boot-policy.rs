@@ -162,11 +162,16 @@ fn fork_locality_is_limited_to_private_sealed_children() {
     for cores in [1, 2, 4, 64] {
         let p = ProcessPolicies::parse(config, cores).unwrap();
         assert_eq!(p.local_fork(4, true, false), cores > 1);
+        assert_eq!(p.local_child_image(4, true), cores > 1);
+        assert!(!p.local_child_image(4, false));
+        assert!(!p.local_child_image(32, true));
         assert!(!p.local_fork(4, true, true));
         assert!(!p.local_fork(4, false, false));
         assert!(!p.local_fork(5, true, false));
         assert!(!p.local_fork(32, true, false));
     }
+    let explicit = ProcessPolicies::parse("@placement 4 1", 4).unwrap();
+    assert!(!explicit.local_child_image(4, true));
     for bad in [
         "@fork-local", "@fork-local 32", "@fork-local 4 0", "@fork-local 4\n@fork-local 4",
         "@placement 4 0\n@fork-local 4", "@fork-local 4\n@placement 4 0",

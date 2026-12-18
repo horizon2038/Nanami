@@ -1506,3 +1506,48 @@ fn distributed_placement_is_bound_to_a_live_child_and_its_reaper() {
     assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), denied);
     assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 1);
 }
+
+#[test]
+fn only_a_private_exec_can_inherit_observed_locality_once() {
+    let mut m = manager();
+    install(&mut m, 4, 200);
+    let child = |m: &mut ProcessManager, pid, reaper| {
+        let slot = 200 + pid * 10;
+        m.install_process(pid, reaper, slot, slot + 1, slot + 2, slot + 3, slot + 4,
+            pid, 2, 0, 0x200000, 0x400000).unwrap();
+        m.seal_capabilities(pid).unwrap();
+    };
+    child(&mut m, 5, 4);
+    m.remember_fork_home(5, 1);
+    m.finish_fork_placement(5, |_, _| Ok(()));
+    child(&mut m, 6, 4);
+    m.share_address_space(6, 5).unwrap();
+    m.remember_peer_placement(6);
+    assert!(!m.find_entry_by_pid(6).unwrap().local_on_exec());
+    m.prefer_supervisor_cpu(4, 5, |_, _| Ok(())).unwrap();
+
+    // A new task may share through a worker. Follow the VM owner and
+    // reject a peer supervised by a different process.
+    child(&mut m, 7, 4);
+    child(&mut m, 8, 1);
+    for pid in [7, 8] {
+        m.share_address_space(pid, 6).unwrap();
+        m.remember_peer_placement(pid);
+        assert_eq!(m.find_entry_by_pid(pid).unwrap().local_on_exec(), pid == 7);
+    }
+    m.prepare_private_exec(7).unwrap();
+    m.prefer_supervisor_cpu(4, 7, |_, _| unreachable!()).unwrap();
+    assert_eq!(m.find_entry_by_pid(7).unwrap().affinity, 2);
+    m.commit_private_exec(7).unwrap();
+    m.prefer_supervisor_cpu(4, 7, |pcb, cpu| {
+        assert_eq!((pcb, cpu), (272, 0));
+        Ok(())
+    }).unwrap();
+    m.prefer_supervisor_cpu(4, 7, |_, _| unreachable!()).unwrap();
+    assert_eq!(m.find_entry_by_pid(7).unwrap().affinity, 0);
+    assert_eq!(m.find_entry_by_pid(6).unwrap().affinity, 2);
+    child(&mut m, 9, 4);
+    m.share_address_space(9, 7).unwrap();
+    m.remember_peer_placement(9);
+    assert!(!m.find_entry_by_pid(9).unwrap().local_on_exec());
+}

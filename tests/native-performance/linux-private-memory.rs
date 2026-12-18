@@ -99,7 +99,7 @@ struct Process {
 struct Mapping { base: Word, size: Word, prot: Word, anonymous: bool }
 struct Mappings(Word, Vec<Mapping>);
 impl Mappings {
-    fn record_anonymous_write(&self, _: Word) {}
+    fn record_anonymous_write(&self, page: Word) { LAST_WRITE.set(page); }
     fn invalidate_views(&self) {
         BACKEND.with_borrow_mut(|backend| backend.calls.push(Call::Invalidate));
     }
@@ -124,7 +124,8 @@ struct Runtime {
     fault_access: bool,
     cached_owner: bool,
     readonly_mapping: state::ReadonlyOrigins,
-    anonymous_fault_support: Cell<u8>,
+    anonymous_fault_support: Cell<Option<bool>>,
+    fresh_anonymous_fault_support: Cell<Option<bool>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -148,6 +149,7 @@ impl Runtime {
 enum Call {
     Query,
     Fused,
+    Fresh,
     Suspend(Word),
     Detach,
     Protect,
@@ -158,6 +160,8 @@ enum Call {
     Release,
 }
 struct Backend {
+    fresh: Option<Result<bool, ()>>,
+    fresh_queries: usize,
     fused_supported: bool,
     support_queries: usize,
     fail_fused: bool,
@@ -170,7 +174,18 @@ struct Backend {
     detach_modes: Vec<Word>,
 }
 thread_local! {
-    static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
+    static LAST_WRITE: Cell<Word> = const { Cell::new(0) };
+    static BACKEND: RefCell<Backend> = const { RefCell::new(Backend { fresh: None, fresh_queries: 0, fused_supported: false, support_queries: 0, fail_fused: false, shared: true, fail_stop: 0, fail_resume: 0, fail_detach: false, fail_protect: false, calls: Vec::new(), detach_modes: Vec::new() }) };
+}
+pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, ()> {
+    BACKEND.with_borrow_mut(|b| { b.fresh_queries += 1; Ok(b.fresh.is_some()) })
+}
+pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Result<bool, ()> {
+    assert_eq!((pid, page), (1, 0x12000));
+    BACKEND.with_borrow_mut(|b| {
+        b.calls.push(Call::Fresh);
+        b.fresh.unwrap()
+    })
 }
 pub fn request_process_anonymous_fault_supported() -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|backend| {
@@ -278,6 +293,7 @@ fn setup() -> Runtime {
     REBASED.with_borrow_mut(Vec::clear);
     BACKEND.with(|backend| {
         *backend.borrow_mut() = Backend {
+            fresh: None, fresh_queries: 0,
             fused_supported: false,
             support_queries: 0,
             fail_fused: false,
@@ -295,7 +311,8 @@ fn setup() -> Runtime {
         fault_access: true,
         cached_owner: false,
         readonly_mapping: state::ReadonlyOrigins::new(),
-        anonymous_fault_support: Cell::new(0),
+        anonymous_fault_support: Cell::new(None),
+        fresh_anonymous_fault_support: Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -1203,6 +1220,7 @@ fn unmarked_readonly_backing_retains_query_stop_ack_and_failed_stop_policy() {
 }
 
 fn anonymous_fault_fixture() -> Runtime {
+    LAST_WRITE.set(0);
     let mut runtime = setup();
     runtime.managed.truncate(3);
     runtime.managed[0].mappings.1.push(Mapping {
@@ -1337,6 +1355,72 @@ fn private_fault_distinguishes_failed_work_from_an_unrelated_fault() {
 }
 
 #[test]
+fn fresh_anonymous_publication_avoids_stops_and_uncertain_failure_never_replays() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for result in [Ok(true), Err(())] {
+        let runtime = anonymous_fault_fixture();
+        BACKEND.with_borrow_mut(|b| b.fresh = Some(result));
+        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6),
+            Some(result.is_ok()));
+        BACKEND.with_borrow(|b| {
+            assert_eq!(b.calls, [Call::Invalidate, Call::Fresh]);
+            assert_eq!((b.fresh_queries, b.support_queries), (1, 0));
+        });
+        assert_eq!(LAST_WRITE.get(), if result.is_ok() { 0x12000 } else { 0 });
+        RANGE_INVALIDATIONS.with_borrow(|v| assert_eq!(v.as_slice(), &[(0x12000, 4096, vec![])]));
+        REBASED.with_borrow(|v| if result.is_ok() {
+            assert_eq!(v.as_slice(), &[(0x12000, 4096)]);
+        } else { assert!(v.is_empty()); });
+    }
+}
+
+#[test]
+fn fresh_fault_records_the_same_write_with_or_without_runnable_peers() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0") { return; }
+    for peers in [false, true] {
+        let mut runtime = anonymous_fault_fixture();
+        if !peers {
+            runtime.managed[1].parked = true;
+            runtime.managed[2].file_io_waiting = true;
+        }
+        BACKEND.with_borrow_mut(|b| b.fresh = Some(Ok(true)));
+        assert!(private_repaired(&runtime, 1, 0x12345, 6));
+        calls(&[Call::Invalidate, Call::Fresh]);
+        assert_eq!(LAST_WRITE.get(), 0x12000);
+    }
+}
+
+#[test]
+fn fresh_fault_requires_a_current_user_fault() {
+    for (current, code) in [(1, 2), (2, 6), (0, 6)] {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.current_fault_pid = current;
+        BACKEND.with_borrow_mut(|b| b.fresh = Some(Err(())));
+        let _ = production::materialize_private_write_fault(&runtime, 1, 0x12345, code);
+        BACKEND.with_borrow(|b| assert_eq!(b.fresh_queries, 0));
+    }
+}
+
+#[test]
+fn only_explicit_fresh_decline_retries_under_the_ordinary_vm_barrier() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") { return; }
+    let runtime = anonymous_fault_fixture();
+    BACKEND.with_borrow_mut(|b| { b.fresh = Some(Ok(false)); b.fused_supported = true; });
+    for _ in 0..2 {
+        assert_eq!(production::materialize_private_write_fault(&runtime, 1, 0x12345, 6), Some(true));
+    }
+    BACKEND.with_borrow(|b| {
+        assert_eq!((b.fresh_queries, b.support_queries), (1, 1));
+        let one = [Call::Invalidate, Call::Fresh, Call::Suspend(102), Call::Suspend(103),
+            Call::Invalidate, Call::Fused, Call::Resume(103), Call::Resume(102)];
+        assert_eq!(b.calls, one.iter().chain(one.iter()).cloned().collect::<Vec<_>>());
+    });
+}
+
+#[test]
 fn fused_anonymous_fault_keeps_the_barrier_and_uses_one_authoritative_mutation() {
     if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
         return;
@@ -1408,6 +1492,7 @@ fn fused_fault_does_not_admit_present_file_or_non_rw_faults() {
         let _ = production::materialize_private_write_fault(&runtime, 1, 0x12345, code);
         BACKEND.with_borrow(|backend| {
             assert_eq!(backend.support_queries, 0);
+            assert_eq!(backend.fresh_queries, 0);
             assert!(!backend.calls.contains(&Call::Fused));
             assert!(backend.calls.contains(&Call::Detach));
         });

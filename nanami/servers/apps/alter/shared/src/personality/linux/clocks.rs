@@ -46,6 +46,21 @@ pub(super) fn sys_sched_getaffinity(
     Ok(LINUX_CPU_MASK_BYTES)
 }
 
+const CLOCK_THREAD_CPUTIME_ID: Word = 3;
+
+#[cfg(target_arch = "x86_64")]
+fn thread_clock(runtime: &Runtime, pid: Word) -> Result<(Word, Word), i32> {
+    let pcb = runtime.managed_process(pid).ok_or(ESRCH)?.pcb;
+    let sample = crate::process::execution_ticks(pcb).map_err(|_| EIO)?.ok_or(EINVAL)?;
+    if sample.1 == 0 { return Err(EIO); }
+    Ok(sample)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn thread_clock(_: &Runtime, _: Word) -> Result<(Word, Word), i32> {
+    Err(EINVAL)
+}
+
 pub(super) fn sys_clock_gettime(
     runtime: &mut Runtime,
     pid: Word,
@@ -61,8 +76,11 @@ pub(super) fn sys_clock_gettime(
             refresh_clock(runtime)?;
             split_ticks(runtime.monotonic_ticks, runtime.monotonic_tick_hz)
         }
-        // No per-process CPU accounting or TAI offset is available. Do not
-        // misrepresent system uptime as process/thread CPU time or TAI.
+        CLOCK_THREAD_CPUTIME_ID => {
+            let (ticks, hz) = thread_clock(runtime, pid)?;
+            split_ticks(ticks, hz)
+        }
+        // Per-process accounting and a TAI offset are still unavailable.
         _ => return Err(EINVAL),
     };
     write_guest_words(runtime, pid, timespec, [seconds, nanoseconds])?;
@@ -75,13 +93,16 @@ pub(super) fn sys_clock_getres(
     clock_id: Word,
     timespec: Word,
 ) -> Result<Word, i32> {
-    match clock_id {
-        0 | 1 | 4 | 5 | 6 | 7 | 8 | 9 => {}
+    let hz = match clock_id {
+        CLOCK_THREAD_CPUTIME_ID => thread_clock(runtime, pid)?.1,
+        0 | 1 | 4 | 5 | 6 | 7 | 8 | 9 => {
+            if timespec == 0 { return Ok(0); }
+            refresh_clock(runtime)?;
+            runtime.monotonic_tick_hz
+        }
         _ => return Err(EINVAL),
-    }
+    };
     if timespec != 0 {
-        refresh_clock(runtime)?;
-        let hz = runtime.monotonic_tick_hz;
         if hz == 0 {
             return Err(EIO);
         }

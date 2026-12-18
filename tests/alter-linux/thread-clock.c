@@ -54,6 +54,8 @@ int main(void) {
         return 4;
     }
     if (ns(a) > ns(b) || ns(b) > stamp(id) || ns(c) <= 0) return 5;
+    printf("thread-clock resolution_ns=%" PRId64 "\n", ns(c));
+    if (syscall(SYS_clock_getres, id, NULL) != 0) return 8;
 
     struct sample sample = {0};
     pthread_t thread;

@@ -143,6 +143,7 @@ impl Runtime {
 }
 #[derive(Default)]
 struct Fake {
+    cpu_samples: [Option<(Word, Word)>; 4],
     ticks: Word,
     hz: Word,
     clock_reads: usize,
@@ -257,6 +258,9 @@ pub mod timer {
 }
 mod process {
     use super::*;
+    pub fn execution_ticks(pcb: Word) -> Result<Option<(Word, Word)>, ()> {
+        FAKE.with_borrow(|fake| fake.cpu_samples.get(pcb).copied().ok_or(()))
+    }
     pub fn write_personality_syscall_return(
         _: Word,
         _: LinuxSyscallContext,
@@ -642,6 +646,35 @@ fn unavailable_cpu_and_tai_clocks_fail_without_timer_ipc() {
         assert_eq!(sys_clock_gettime(&mut runtime, 1, id, 1), Err(EINVAL));
     }
     FAKE.with(|fake| assert_eq!(fake.borrow().clock_reads, 0));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn cpu_samples_follow_the_calling_threads_pcb_without_sampling_uptime() {
+    let mut r = runtime(1_000_000_000);
+    let mut scratch = [0usize; 2];
+    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.managed[0].pcb = 3;
+    FAKE.with_borrow_mut(|fake| {
+        fake.cpu_samples[3] = Some((251, 250));
+        fake.cpu_samples[2] = Some((0, 250));
+        fake.timer_available = false;
+    });
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, 1), Ok(0));
+    assert_eq!(scratch, [1, 4_000_000]);
+    assert_eq!(sys_clock_gettime(&mut r, 2, 3, 1), Ok(0));
+    assert_eq!(scratch, [0, 0]);
+    assert_eq!(sys_clock_getres(&mut r, 1, 3, 1), Ok(0));
+    assert_eq!(scratch, [0, 4_000_000]);
+    assert_eq!(sys_clock_getres(&mut r, 1, 3, 0), Ok(0));
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, 0), Err(EFAULT));
+    assert_eq!(sys_clock_gettime(&mut r, 7, 3, 1), Err(ESRCH));
+    assert_eq!(sys_clock_gettime(&mut r, 4, 3, 1), Err(EIO));
+    FAKE.with_borrow_mut(|fake| fake.cpu_samples[3] = Some((15, 0)));
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, 1), Err(EIO));
+    assert_eq!(sys_clock_getres(&mut r, 1, 3, 0), Err(EIO));
+    assert_eq!(scratch, [0, 4_000_000]);
+    FAKE.with_borrow(|fake| assert_eq!(fake.clock_reads, 0));
 }
 
 #[test]

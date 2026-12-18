@@ -23,6 +23,32 @@ pub const REG_FS_BASE: Word = 21;
 const REGISTER_COUNT_FOR_SYSCALL: Word = 16;
 const REGISTER_COUNT_FOR_FREEBSD_SYSCALL: Word = 18;
 const REGISTER_COUNT_FULL: Word = 22;
+
+/// Read the caller-authorized PCB's cumulative scheduler samples and their
+/// frequency. Older kernels reject the operation without returning a sample.
+#[cfg(target_os = "none")]
+pub fn execution_ticks(pcb: Word) -> Result<Option<(Word, Word)>, ()> {
+    const READ_EXECUTION_TIME: Word = 6;
+    let (success, error, ticks, hz): (Word, Word, Word, Word);
+    // A9N capability call. MR0/1 return status, MR2/3 return ticks and Hz.
+    // This operation uses only register MRs and leaves the IPC buffer intact.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") a9n_abi::KernelCallType::CapabilityCall as isize => _,
+            inout("rdi") pcb => success,
+            inout("rsi") READ_EXECUTION_TIME => error,
+            lateout("rdx") ticks, lateout("r8") hz,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    match a9n_abi::convert_capability_result(success, error) {
+        Ok(()) => Ok(Some((ticks, hz))),
+        Err(CapabilityError::IllegalOperation) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
 const REGISTER_MESSAGE_BASE: Word = 3;
 
 pub fn syscall_context_from_hardware_context(

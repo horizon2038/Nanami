@@ -714,6 +714,15 @@ impl Alpha {
         self.memory.initializing = page;
         Ok(self.memory.pages.get_mut(&page).unwrap().as_mut_ptr() as usize)
     }
+    fn visit_pool_initializers(&mut self, first: usize, frames: &[usize],
+        mut fill: impl FnMut(usize, usize)) -> Result<(), CapabilityError> {
+        // Host test pages are independently allocated, not adjacent aliases.
+        for (i, &frame) in frames.iter().enumerate() {
+            assert_eq!(self.memory.physical_frame_descriptor_from_index(first + i), Some(frame));
+            fill(self.map_initialization_page(first + i)?, 1);
+        }
+        Ok(())
+    }
     fn map_initialization_run(&mut self, page: usize, maximum: usize) -> Result<(usize, usize), CapabilityError> {
         if let Some((first, offset)) = self.memory.pages.large_offset(page) {
             let span = self.memory.pages.large.get_mut(&first).unwrap();

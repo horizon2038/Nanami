@@ -378,3 +378,44 @@ fn indexed_initialization_keeps_original_map_unmap_and_failure_state_through_chu
         }
     }
 }
+
+#[test]
+fn cold_pool_frames_fill_once_per_window_segment_including_the_wrapped_suffix() {
+    let first = INITIALIZATION_PAGES - 3;
+    let frames = (first..first + 64).map(|p| p + 100_000).collect::<Vec<_>>();
+    let mut a = Alpha::new();
+    for _ in 0..2 {
+        let mut spans = Vec::new();
+        a.visit_pool_initializers(first, &frames, |address, count| spans.push((address, count))).unwrap();
+        assert_eq!(spans, [(a.initialization_alias_address(first), 3),
+                           (a.initialization_alias_address(first + 3), 61)]);
+        assert_eq!(a.maps, 64);
+        assert_eq!(a.unmaps, 0);
+        a.initialization_window.assert_consistent();
+    }
+}
+
+#[test]
+fn pool_fill_failure_keeps_pending_alias_out_of_the_confirmed_prefix() {
+    for unmap in [false, true] {
+        let mut a = Alpha::new();
+        let first = INITIALIZATION_PAGES + 1;
+        let frames = (first..first + 8).map(|p| p + 100_000).collect::<Vec<_>>();
+        for p in first..first + 5 { a.map_initialization_page(p).unwrap(); }
+        if unmap { a.map_initialization_page(6).unwrap(); }
+        a.fail_unmap = unmap;
+        a.fail_map = !unmap;
+        let mut spans = Vec::new();
+        assert!(a.visit_pool_initializers(first, &frames, |va, n| spans.push((va, n))).is_err());
+        assert_eq!(spans, [(a.initialization_alias_address(first), 5)]);
+        assert!(a.cached_initialization_page(first + 5).is_none());
+        assert!(a.cached_initialization_page(6).is_none());
+        assert!(a.cached_initialization_page(first + 6).is_none());
+        a.initialization_window.assert_consistent();
+        a.fail_map = false;
+        a.fail_unmap = false;
+        a.visit_pool_initializers(first, &frames, |_, n| assert_eq!(n, 8)).unwrap();
+        assert_eq!(a.unmaps, 1);
+        a.initialization_window.assert_consistent();
+    }
+}

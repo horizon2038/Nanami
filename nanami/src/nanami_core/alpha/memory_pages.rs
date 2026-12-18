@@ -801,7 +801,10 @@ impl Alpha {
                     if index == 0 {
                         let count = (page_count - i).min(FRAME_WORD_PAGES);
                         self.memory.read_ready_pool_frames(page, &mut zero_frames[..count])?;
-                        self.zero_physical_pages(page, count)?;
+                        self.visit_pool_initializers(page, &zero_frames[..count], |address, pages| {
+                            // Each alias in this span is mapped and still unpublished.
+                            unsafe { ptr::write_bytes(address as *mut u8, 0, pages * PAGE_SIZE); }
+                        })?;
                     }
                     zero_frames[index]
                 } else {

@@ -227,13 +227,43 @@ impl Alpha {
             .physical_frame_descriptor_from_index(physical_page)
             .ok_or(CapabilityError::InvalidArgument)?;
         if let Some(span) = self.memory.map_private_large_alias(frame, None)? { return Ok(span); }
+        self.map_pool_initializer(physical_page, frame).map(|va| (va, 1))
+    }
+
+    /// The caller owns every unpublished small frame in descriptor order.
+    /// Complete each physical window segment before wrapping or returning
+    /// an error. A failed MAP can leave a PTE but never joins a ready span.
+    pub(super) fn visit_pool_initializers(
+        &mut self, mut first: usize, mut frames: &[CapabilityDescriptor],
+        mut fill: impl FnMut(usize, usize),
+    ) -> Result<(), CapabilityError> {
+        first.checked_add(frames.len()).ok_or(CapabilityError::InvalidArgument)?;
+        while !frames.is_empty() {
+            let count = frames.len().min(PAGES - first % PAGES);
+            let address = self.initialization_alias_address(first);
+            for (i, &frame) in frames[..count].iter().enumerate() {
+                if let Err(error) = self.map_pool_initializer(first + i, frame) {
+                    if i != 0 { fill(address, i); }
+                    return Err(error);
+                }
+            }
+            fill(address, count);
+            first += count;
+            frames = &frames[count..];
+        }
+        Ok(())
+    }
+
+    fn map_pool_initializer(
+        &mut self, physical_page: usize, frame: CapabilityDescriptor,
+    ) -> Result<usize, CapabilityError> {
         let index = physical_page % PAGES;
         let va = self.initialization_alias_address(physical_page);
         let mapping = self.initialization_window.mappings[index];
         if mapping.state != MappingState::Empty {
             if mapping.state == MappingState::Ready && mapping.frame == frame {
                 self.initialization_window.remember(frame, index);
-                return Ok((va, 1));
+                return Ok(va);
             }
             if mapping.state == MappingState::Ready { self.initialization_window.forget(index); }
             self.initialization_window.mappings[index].state = MappingState::Pending;
@@ -252,6 +282,6 @@ impl Alpha {
         record_mapping(true, true);
         self.initialization_window.mappings[index].state = MappingState::Ready;
         self.initialization_window.remember(frame, index);
-        Ok((va, 1))
+        Ok(va)
     }
 }

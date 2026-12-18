@@ -175,7 +175,11 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     -> Option<Result<(), i32>>
 {
     let [addr, len, prot, flags, fd, offset] = context.args;
-    if runtime.deferred_mmap.disabled || len <= SYNCHRONOUS_LIMIT || addr != 0
+    // A multi-window cold source can stall the receiver even when it fits
+    // the cache. Keep partial and unversioned mappings on their usual path.
+    let actor = option_env!("NANAMI_MMAP_READ_ACTOR") == Some("1");
+    let limit = if actor && offset == 0 { PIECE } else { SYNCHRONOUS_LIMIT };
+    if runtime.deferred_mmap.disabled || len <= limit || addr != 0
         || flags & (LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED) != 0 || flags & 3 != 2
         || !matches!(prot, LINUX_PROT_READ | 5)
         || offset & (LINUX_PAGE_SIZE - 1) != 0 || offset > isize::MAX as Word
@@ -188,13 +192,15 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     }
     let (identity, size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.with_file_reader(file, |r|
         r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))).ok()?;
-    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
+    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= limit {
         return None;
     }
     // Hits use the ordinary immutable alias path without starting a worker or
     // reading the file again. This probe must not promote the LRU twice.
     if runtime.image_cache.contains(identity, size) { return None; }
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
+    let cache_sized = size <= SYNCHRONOUS_LIMIT || len <= SYNCHRONOUS_LIMIT;
+    if cache_sized && file.posix_read_grant() == 0 { return None; }
     let source = if offset == 0 && mapped >= size && identity >> 32 != 0
         && runtime.deferred_mmap.uncertain_sources.is_empty()
         && size <= crate::common::image_cache::MAX_RETAINED_BYTES
@@ -204,6 +210,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         let capacity = size.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
         Some(plan_source(runtime, identity, size, capacity)?)
     } else { None };
+    if cache_sized && source.is_none() { return None; }
     // A private guest-RAM fill reserves a VMA up front, so it remains limited
     // to one parked VM user. A source fill owns NO guest VMA until completion;
     // CLONE_VM peers can run, mmap, fork and exec between its pieces safely.

@@ -1099,3 +1099,37 @@ fn failed_publication_waits_for_the_read_ahead_fence_before_closing() {
         assert!(e.source_maps.is_empty());
     });
 }
+
+#[test]
+#[cfg(all(target_arch = "x86_64", feature = "large-readonly-cache"))]
+fn cache_sized_cold_source_requires_actor_and_full_coverage() {
+    let mut r = source_setup();
+    let bytes = 3 * 1024 * 1024;
+    r.file_reader.size = bytes;
+    deferred_mmap::set_read_actor_owner(&mut r, 502, 32);
+    let call = |length| LinuxSyscallContext { number: 9, args: [0, length, 1, 2, 10, 0] };
+    assert_eq!(deferred_mmap::start(&mut r, 1, call(bytes - 4096)), None);
+    let result = deferred_mmap::start(&mut r, 1, call(bytes));
+    if option_env!("NANAMI_MMAP_READ_ACTOR") != Some("1") {
+        assert_eq!(result, None);
+        return;
+    }
+    assert_eq!(result, Some(Ok(())));
+    hello(&mut r);
+    work(&mut r);
+    assert_eq!(deferred_mmap::request(&mut r, ipc::ServiceRequest {
+        identifier: ACTOR_PID, code: actor_protocol::HELLO, arg0: CHANNEL_TOKEN,
+        arg1: actor_protocol::WINDOW_BYTES, arg2: actor_protocol::WAKE_SLOT, arg3: 0,
+    }), Some(state::ReplyAction::Reply(OS_RESPONSE_OK, 0x17000, 2)));
+    work(&mut r);
+    assert!(r.managed[0].mmap_waiting);
+    EFFECTS.with_borrow(|e| assert!(e.source_steps.is_empty() && e.resumed.is_empty()));
+    actor_done(&mut r, ACTOR_PID, 1, 2 * 1024 * 1024);
+    work(&mut r);
+    actor_done(&mut r, ACTOR_PID, 2, 1024 * 1024);
+    EFFECTS.with_borrow(|e| {
+        assert!(e.source_steps.is_empty());
+        assert_eq!(e.accepted_pieces.len(), 2);
+        assert_eq!(e.resumed, [101]);
+    });
+}

@@ -25,6 +25,21 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
             continue;
         }
         let mut cmd = util::cargo();
+        // The two ends of each notification channel must be enabled together.
+        // Explicit per-service overrides remain available for diagnostics.
+        if args.arch == Arch::X86_64 && std::env::var("NANAMI_ASYNC_FILE_IO").as_deref() == Ok("1") {
+            for flag in [
+                "NANAMI_POSIX_QUEUED_IO", "NANAMI_POSIX_QUEUED_VECTORS",
+                "NANAMI_GRANT_CACHED_PREAD", "NANAMI_MMAP_READ_ACTOR",
+                "NANAMI_EXT2_ASYNC_CHANNEL", "NANAMI_EXT2_BULK_ASYNC_READ",
+                "NANAMI_AHCI_ASYNC_READ", "NANAMI_AHCI_BULK_ASYNC_READ",
+                "NANAMI_AHCI_ASYNC_IRQ",
+            ] {
+                if std::env::var_os(flag).is_none() {
+                    cmd.env(flag, "1");
+                }
+            }
+        }
         if app.binary == "alter-linux" && args.arch == Arch::X86_64 {
             let image = build_receiver(root, app, &target, args)?;
             cmd.env("NANAMI_UTD_IMAGE", image);

@@ -24,3 +24,18 @@ checks and writes, exit and wait. Reuse dirties a mapping before allocating
 another and checks every returned byte outside the timed read. It cannot
 guarantee a particular physical frame is recycled. A 16 MiB virtual stride
 does not prove a collision in a physically indexed initialization window.
+
+Capture only the probe's stdout in each input file. After checking guest exit
+status and CPU placement, aggregate boots of a single build and accelerator.
+
+```sh
+python3 tests/native-performance/anonymous_latency.py --file-fixture boot1.out boot2.out > stats.json
+```
+
+Omit `--file-fixture` for anonymous-only runs. The tool calibrates each boot
+separately. It groups round zero as first and subsequent rounds as repeat.
+The median and nearest-rank p95 use individual observations. Below 20 samples
+p95 is null. Durations combine intervals from the same observation before
+aggregation. For cow they exclude parent preparation. The throughput divides
+mapped capacity by mapping plus access time. A sparse write touches only a
+fraction of this capacity. TSC ticks include descheduling.

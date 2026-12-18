@@ -1,0 +1,53 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+import anonymous_latency as bench
+
+
+class MemoryResults(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+
+    def fixture(self, name='capture', rounds=1, ns=1000):
+        path = self.root / name
+        with path.open('w') as out:
+            for r in range(rounds):
+                for size in bench.SIZES:
+                    pages = size // 4
+                    for work in bench.WORK:
+                        count = dict(map=0, first=1, sparse=(pages + 63) // 64,
+                                     stride16m=(pages + 4095) // 4096).get(work, pages)
+                        print('MEM', r, size, work, count, 10 + r, 30, 4, file=out)
+            print('CAL', 2000, ns, file=out)
+            print('MEMORY-LATENCY-PASS', file=out)
+        return path
+
+    def test_separate_first_and_repeat_with_per_boot_calibration(self):
+        stats = bench.summarize([self.fixture('a', 11), self.fixture('b', 11, 3000)], False)
+        self.assertEqual(len(stats['results']), 208)
+        first, repeat = [r for r in stats['results'] if r['kib'] == 4 and r['workload'] == 'first']
+        self.assertEqual(first['map_access_ns'], dict(median=40, p95=None))
+        self.assertEqual(first['map_access_unmap_ns']['median'], 44)
+        self.assertEqual(repeat['n'], 20)
+        self.assertEqual(repeat['map_access_ns']['p95'], 73.5)
+        self.assertEqual(repeat['map_access_tsc_per_page']['median'], 45.5)
+
+    def test_reject_partial_or_mismatched_boot(self):
+        path = self.fixture()
+        with self.assertRaises(ValueError):
+            bench.parse(path, True)
+        with self.assertRaises(ValueError):
+            bench.summarize([path, self.fixture('second', 2)], False)
+        source = path.read_text()
+        for old, new in [('MEM 0 4 map', 'MEM 0 4 first'), ('4 write 1', '4 write 2'),
+                         ('CAL 2000', 'CAL 0'), ('MEMORY-LATENCY-PASS', '')]:
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                path.write_text(source.replace(old, new, 1))
+                bench.parse(path, False)
+
+
+if __name__ == '__main__':
+    unittest.main()

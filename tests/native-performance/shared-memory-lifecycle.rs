@@ -113,6 +113,20 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub fn map_range(space: usize, va: usize, attr: nun::capability_call::address_space::Attribute,
+            node: usize, offset: usize, count: usize) -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, true, |frame, address| {
+                map(space, frame, address, attr)
+            })
+        }
+
+        pub fn unmap_range(space: usize, va: usize, node: usize, offset: usize, count: usize)
+            -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, false, |frame, address| {
+                unmap(space, frame, address)
+            })
+        }
+
         use super::*;
         pub fn map(
             space: usize,
@@ -241,6 +255,9 @@ impl Memory {
                 .ok_or(CapabilityError::InvalidArgument)?;
         }
         Ok(())
+    }
+    fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
+        self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
     }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> {
         machine(|m| {

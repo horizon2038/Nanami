@@ -79,7 +79,12 @@ pub mod nanami_utils {
 }
 #[path = "../../nanami/src/nanami_core/vm_space.rs"]
 pub mod vm_space;
+#[path = "../../nanami/src/nanami_core/frame_run.rs"]
+pub mod frame_run;
+#[path = "frame-range-calls.rs"]
+mod frame_range_calls;
 pub mod nanami_core {
+    pub use crate::frame_run;
     pub use crate::vm_space;
     pub mod elf_loader {
         #[derive(Clone, Copy)]

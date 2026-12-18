@@ -4,6 +4,7 @@ pub mod capability_space;
 pub mod communication;
 pub mod cpio;
 pub mod elf_loader;
+pub(crate) mod frame_run;
 pub mod kernel_object;
 pub mod memory;
 pub mod physical_allocator;

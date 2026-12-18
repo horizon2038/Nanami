@@ -40,7 +40,12 @@ pub mod nanami_utils {
 }
 #[path = "../../nanami/src/nanami_core/vm_space.rs"]
 pub mod vm_space;
+#[path = "../../nanami/src/nanami_core/frame_run.rs"]
+pub mod frame_run;
+#[path = "frame-range-calls.rs"]
+mod frame_range_calls;
 pub mod nanami_core {
+    pub use crate::frame_run;
     pub use crate::vm_space;
     pub use crate::elf_loader;
     pub mod memory {
@@ -159,6 +164,20 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub fn map_range(space: usize, va: usize, attr: nun::capability_call::address_space::Attribute,
+            node: usize, offset: usize, count: usize) -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, true, |frame, address| {
+                map(space, frame, address, attr)
+            })
+        }
+
+        pub fn unmap_range(space: usize, va: usize, node: usize, offset: usize, count: usize)
+            -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, false, |frame, address| {
+                unmap(space, frame, address)
+            })
+        }
+
         use super::super::*;
         pub fn map(
             space: usize,
@@ -540,6 +559,12 @@ impl Memory {
     fn ensure_alpha_frame_for_allocation(&mut self, page: usize, hint: Option<(usize, usize)>) -> Result<(), CapabilityError> {
         if let Some((first, pages))=hint { assert!(page>=first && page-first<pages); }
         self.ensure_alpha_frame_at_physical_index(page)
+    }
+    fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
+        self.physical_frame_descriptor_from_index(page).map(|frame| {
+            if frame & SLICE_KEY == 0 { crate::frame_range_calls::slot(frame) }
+            else { crate::frame_run::FrameSlot::single(frame) }
+        })
     }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> {
         let huge=self.large.range(..=page).next_back().is_some_and(|(&first,r)|page<first+512 && r.huge);
@@ -1457,6 +1482,7 @@ fn snapshot_population_preserves_reference_counts_and_failed_map_prefix() {
                 (allocation, a.processes.physical_reference_count(allocation))
             }).collect();
             a.processes.skip_range_snapshot = point_lookup;
+            frame_range_calls::RANGE_COUNTS.with(|counts| counts.set((0, 0)));
             KERNEL.with_borrow_mut(|k| k.fail_map_once = Some((k.map_attempts + ordinal, after)));
             assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
                 identifier: 3, code: 0, arg0: 2, arg1: base, arg2: 1, arg3: 0,
@@ -1464,14 +1490,18 @@ fn snapshot_population_preserves_reference_counts_and_failed_map_prefix() {
             for (index, &(allocation, references)) in backing.iter().enumerate() {
                 let va = base + index * PAGE_SIZE;
                 let vm = a.processes.vm_space(2).unwrap();
-                assert_eq!(vm.permissions(va), if index == ordinal - 1 { 0 } else { 1 });
-                assert_eq!(vm.mapping_deferred(va), index >= ordinal - 1);
-                assert_eq!(vm.mapping_is_uncertain(va), index == ordinal - 1);
+                // One range fence covers the entire installed prefix. A fatal
+                // return leaves it and the failing leaf uncertain until cleanup.
+                let uncertain = ordinal <= pages && index < ordinal;
+                assert_eq!(vm.permissions(va), if uncertain { 0 } else { 1 });
+                assert_eq!(vm.mapping_deferred(va), ordinal <= pages);
+                assert_eq!(vm.mapping_is_uncertain(va), uncertain);
                 assert!(a.processes.find_active_physical_allocation_reference(2, va, 1) == Some(allocation));
                 assert_eq!(a.processes.physical_reference_count(allocation), references);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(context.address_space, va)),
                     index < ordinal - 1 || (after && index == ordinal - 1)));
             }
+            assert_eq!(frame_range_calls::RANGE_COUNTS.with(|counts| counts.get()), (1, 0));
             if ordinal <= pages {
                 assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
                     identifier: 3, code: 0, arg0: 2, arg1: base + (ordinal - 1) * PAGE_SIZE, arg2: 1, arg3: 0,

@@ -1,5 +1,20 @@
 //! Checked sparse/extent mapping release with a single ownership snapshot.
 use super::*;
+use crate::nanami_core::frame_run::{FrameRun, FrameSlot};
+
+fn remove_run(vm: &mut crate::nanami_core::vm_space::VmSpace, space: usize, run: FrameRun<()>)
+    -> Result<(), CapabilityError>
+{
+    run.submit(
+        |frame| arch::address_space::unmap(space, frame, run.base),
+        |node, offset, count| arch::address_space::unmap_range(space, run.base, node, offset, count),
+        |va, confirmed| {
+            if confirmed { vm.forget_frame(va); }
+            else { vm.mark_mapping_uncertain(va); }
+        },
+    )
+}
+
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 impl Alpha {
@@ -141,6 +156,7 @@ impl Alpha {
         } else {
             self.processes.vm_space_mut(target_pid)
         };
+        let mut pending = None;
         let mut remaining = spans.iter();
         while let Some(allocation) = remaining.next() {
             // A provably absent, aligned word of file aliases needs no
@@ -164,25 +180,18 @@ impl Alpha {
                     continue;
                 }
                 let frame = if allocation.owns_frame_cap {
-                    process_frame_descriptor(entry.root_node, slot)
+                    FrameSlot::single(process_frame_descriptor(entry.root_node, slot))
                 } else {
-                    self.memory.physical_frame_descriptor_from_index(allocation.base_page + page)
+                    self.memory.physical_frame_slot(allocation.base_page + page)
                         .ok_or(CapabilityError::Fatal)?
                 };
-                if let Err(e) = arch::address_space::unmap(entry.address_space, frame, va) {
-                    if let Some(vm) = vm.as_mut() {
-                        vm.mark_mapping_uncertain(va);
-                    }
-                    info!(
-                        "[map.err] unmap target={:>3} va={:#018x} frame={:#018x} slot={} err={:?}",
-                        target_pid, va, frame, slot, e
-                    );
-                    return Err(e);
-                }
-                if let Some(vm) = vm.as_mut() {
-                    vm.forget_frame(va);
+                if let Some(run) = FrameRun::push(&mut pending, va, frame, ()) {
+                    remove_run(vm.as_mut().ok_or(CapabilityError::Fatal)?, entry.address_space, run)?;
                 }
             }
+        }
+        if let Some(run) = pending {
+            remove_run(vm.as_mut().ok_or(CapabilityError::Fatal)?, entry.address_space, run)?;
         }
 
         if recycle_slots {

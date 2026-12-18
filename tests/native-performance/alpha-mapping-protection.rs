@@ -33,6 +33,13 @@ struct Kernel {
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 mod arch {
     pub mod address_space {
+        pub fn unmap_range(space: usize, va: usize, node: usize, offset: usize, count: usize)
+            -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, false, |frame, address| {
+                unmap(space, frame, address)
+            })
+        }
+
         use super::super::*;
         pub fn map(
             space: usize,
@@ -92,6 +99,9 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 struct Memory;
 impl Memory {
     fn ensure_page_tables(&mut self,_:usize,_:usize,_:&mut vm_space::VmSpace)->Result<(),CapabilityError> {Ok(())}
+    fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
+        self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
+    }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> { Some(1_000_000_000 + page) }
 }
 struct Alpha {

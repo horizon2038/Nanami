@@ -1,5 +1,21 @@
 //! Immutable owned RAM snapshots mapped privately into supervised sealed tasks.
 use super::*;
+use crate::nanami_core::frame_run::FrameRun;
+use nun::capability_call::address_space::Attribute;
+
+fn publish_run(vm: &mut crate::nanami_core::vm_space::VmSpace, space: usize, run: FrameRun<Attribute>)
+    -> Result<(), CapabilityError>
+{
+    run.submit(
+        |frame| arch::address_space::map(space, frame, run.base, run.attributes),
+        |node, offset, count| arch::address_space::map_range(space, run.base, run.attributes, node, offset, count),
+        |va, confirmed| {
+            if confirmed { vm.complete_deferred_mapping(va); }
+            else { vm.mark_mapping_uncertain(va); }
+        },
+    )
+}
+
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 pub(super) const SNAPSHOT_POPULATE_PAGES: usize = match option_env!("NANAMI_SNAPSHOT_POPULATE_WIDE") {
@@ -366,39 +382,61 @@ impl Alpha {
         let mut allocation_index = 0;
         #[cfg(not(test))]
         let mut populated = 0;
+        let mut pending = None;
         for va in (base..end).step_by(PAGE_SIZE) {
-            let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
-            if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) || vm.permissions(va) == 0 {
-                continue;
-            }
-            let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
-            let permissions = vm.permissions(va);
-            let allocation = if let Some(rows) = &allocations {
-                while allocation_index < rows.len() && rows[allocation_index].base_va < va {
-                    allocation_index += 1;
+            // A failed preflight must not discard a previously validated
+            // prefix, including when duplicate owners require point lookups.
+            let prepared = (|| {
+                let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
+                if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) || vm.permissions(va) == 0 {
+                    return Ok(None);
                 }
-                rows.get(allocation_index).filter(|row| row.base_va == va).copied()
-            } else {
-                self.processes.find_active_physical_allocation_reference(pid, va, 1)
+                let frame = vm.find_frame(va).ok_or(CapabilityError::Fatal)?;
+                let permissions = vm.permissions(va);
+                let allocation = if let Some(rows) = &allocations {
+                    while allocation_index < rows.len() && rows[allocation_index].base_va < va {
+                        allocation_index += 1;
+                    }
+                    rows.get(allocation_index).filter(|row| row.base_va == va).copied()
+                } else {
+                    self.processes.find_active_physical_allocation_reference(pid, va, 1)
+                }
+                    .filter(|allocation| !allocation.owns_frame_cap)
+                    .ok_or(CapabilityError::PermissionDenied)?;
+                let slot = self.memory.physical_frame_slot(allocation.base_page)
+                    .filter(|slot| slot.descriptor == frame)
+                    .ok_or(CapabilityError::PermissionDenied)?;
+                if self.processes.physical_reference_count(allocation) == 0 {
+                    return Err(CapabilityError::PermissionDenied);
+                }
+                let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+                if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
+                let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
+                let attributes = Attribute::from_bits(hardware)
+                    .ok_or(CapabilityError::Fatal)?;
+                Ok(Some((slot, attributes)))
+            })();
+            let (slot, attributes) = match prepared {
+                Ok(Some(leaf)) => leaf,
+                stop => {
+                    if let Some(run) = pending.take() {
+                        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+                        publish_run(vm, context.address_space, run)?;
+                    }
+                    stop?;
+                    continue;
+                }
+            };
+            if let Some(run) = FrameRun::push(&mut pending, va, slot, attributes) {
+                let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+                publish_run(vm, context.address_space, run)?;
             }
-                .filter(|allocation| !allocation.owns_frame_cap)
-                .ok_or(CapabilityError::PermissionDenied)?;
-            if self.processes.physical_reference_count(allocation) == 0
-                || self.memory.physical_frame_descriptor_from_index(allocation.base_page) != Some(frame) {
-                return Err(CapabilityError::PermissionDenied);
-            }
-            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
-            if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
-            let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
-            let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)
-                .ok_or(CapabilityError::Fatal)?;
-            if let Err(error) = arch::address_space::map(context.address_space, frame, va, attributes) {
-                vm.mark_mapping_uncertain(va);
-                return Err(error);
-            }
-            vm.complete_deferred_mapping(va);
             #[cfg(not(test))]
             { populated += 1; }
+        }
+        if let Some(run) = pending {
+            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+            publish_run(vm, context.address_space, run)?;
         }
         // Record only the triggering page, after successful population.
         // Neighbouring pages may never be accessed.

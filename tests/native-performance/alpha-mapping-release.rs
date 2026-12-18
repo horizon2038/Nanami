@@ -19,6 +19,13 @@ struct Calls {
 thread_local! { static CALLS: RefCell<Calls> = RefCell::new(Calls::default()); }
 mod arch {
     pub mod address_space {
+        pub fn unmap_range(space: usize, va: usize, node: usize, offset: usize, count: usize)
+            -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, false, |frame, address| {
+                unmap(space, frame, address)
+            })
+        }
+
         pub fn unmap(space: usize, frame: usize, va: usize) -> Result<(), crate::CapabilityError> {
             super::super::CALLS.with(|calls| {
                 let mut calls = calls.borrow_mut();
@@ -37,6 +44,9 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 }
 struct Memory;
 impl Memory {
+    fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
+        self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
+    }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> { Some(1_000_000_000 + page) }
 }
 struct Alpha {
@@ -521,8 +531,10 @@ fn snapshot_batch_release_keeps_unmapped_tail_owned_until_prefix_unmap_ack() {
         }
         a.processes.vm_space_mut(1).unwrap().mark_mapping_uncertain(base + 4 * PAGE_SIZE);
         CALLS.with_borrow_mut(|c| c.fail_at = fail_at);
+        crate::frame_range_calls::RANGE_COUNTS.with(|counts| counts.set((0, 0)));
         assert_eq!(a.release(base, pages * PAGE_SIZE, true),
             if fail_at.is_some() { Err(CapabilityError::Fatal) } else { Ok(()) });
+        assert_eq!(crate::frame_range_calls::RANGE_COUNTS.with(|counts| counts.get()), (0, 1));
         if fail_at.is_some() {
             assert_eq!(a.processes.physical_pages_in_range(1, base, base + pages * PAGE_SIZE).len(), pages);
             assert_eq!(a.processes.deferred_physical_allocations_for_pid(1).count(), 0);

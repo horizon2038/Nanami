@@ -38,7 +38,10 @@ pub mod nanami_utils {
 pub mod kernel_object;
 #[path = "../../nanami/src/nanami_core/physical_allocator.rs"]
 pub mod physical_allocator;
+#[path = "../../nanami/src/nanami_core/frame_run.rs"]
+pub mod frame_run;
 pub mod nanami_core {
+    pub use crate::frame_run;
     pub use crate::{kernel_object, physical_allocator};
     pub mod vm_space {
         pub trait VmTracker {

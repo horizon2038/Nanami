@@ -5585,3 +5585,110 @@ fn shared_zero_batch_retains_unpublished_suffix_on_partial_initialization_failur
         assert!(a.memory.pages.is_empty());
     }
 }
+
+fn retired_fork_prefix(pages: usize) -> (Alpha, Vec<u8>) {
+    let (mut a, original) = readonly_private_pair(64, 3);
+    a.handle_mapping_release_request(OsRequestEvent { identifier: 3, code: 0,
+        arg0: 0x400000, arg1: pages * PAGE_SIZE, arg2: 1, arg3: 0 }).unwrap();
+    retire_deferred_pool_pages(&mut a, 1).unwrap();
+    (a, original)
+}
+
+fn repair_parent(a: &mut Alpha, page: usize) -> Result<usize, CapabilityError> {
+    a.handle_process_private_write(OsRequestEvent {
+        identifier: 3, code: 0, arg0: 2, arg1: 0x400000 + page * PAGE_SIZE, arg2: PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE,
+    })
+}
+
+#[test]
+fn exclusive_fork_repair_preserves_live_aliases_and_stays_in_the_fault_window() {
+    let (mut a, original) = retired_fork_prefix(29);
+    let base = 0x400000;
+    let before: Vec<_> = (0..64).map(|i| a.processes.vm_space(2).unwrap()
+        .find_frame(base + i * PAGE_SIZE).unwrap()).collect();
+    assert_eq!(repair_parent(&mut a, 23), Ok(1));
+    for (i, frame) in before.into_iter().enumerate() {
+        let va = base + i * PAGE_SIZE;
+        let vm = a.processes.vm_space(2).unwrap();
+        assert_eq!(vm.find_frame(va), Some(frame));
+        let restored = (16..29).contains(&i);
+        assert_eq!(vm.hardware_permissions(va), if restored { 3 } else { 1 }, "page {i}");
+        assert_eq!(vm.private_page_shared(va), !restored);
+        assert_eq!(vm.private_page_cow_write(va), !restored);
+    }
+    assert_eq!(transfer_bytes(&a, 2, base, original.len()), original);
+    assert_eq!(transfer_bytes(&a, 1, base + 29 * PAGE_SIZE, 35 * PAGE_SIZE), original[29 * PAGE_SIZE..]);
+}
+
+#[test]
+fn exclusive_fork_repair_does_not_touch_neighbors_on_a_copying_fault() {
+    let (mut a, original) = retired_fork_prefix(29);
+    assert_eq!(repair_parent(&mut a, 29), Ok(1));
+    let vm = a.processes.vm_space(2).unwrap();
+    assert_eq!(vm.hardware_permissions(0x400000 + 28 * PAGE_SIZE), 1);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, original.len()), original);
+}
+
+#[test]
+fn exclusive_fork_repair_skips_readonly_unproven_and_deferred_neighbors() {
+    let (mut a, _) = retired_fork_prefix(32);
+    let base = 0x400000;
+    a.handle_mapping_protect_request(OsRequestEvent { identifier: 3, code: 0,
+        arg0: 2, arg1: base, arg2: PAGE_SIZE, arg3: 1 }).unwrap();
+    a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(base + PAGE_SIZE);
+    assert_eq!(repair_parent(&mut a, 4), Ok(1));
+    let vm = a.processes.vm_space(2).unwrap();
+    assert_eq!(vm.permissions(base), 1);
+    assert_eq!(vm.hardware_permissions(base), 1);
+    assert!(vm.mapping_is_uncertain(base + PAGE_SIZE));
+    assert!(vm.private_page_cow_write(base + PAGE_SIZE));
+    assert_eq!(vm.hardware_permissions(base + 2 * PAGE_SIZE), 3);
+
+    // Reverse the lifetime: a child with a deferred leaf becomes sole owner.
+    let (mut a, original) = readonly_private_pair(128, 3);
+    release_range(&mut a, base, 128 * PAGE_SIZE).unwrap();
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    let va = base + 20 * PAGE_SIZE;
+    assert!(a.processes.vm_space(1).unwrap().mapping_deferred(va + PAGE_SIZE));
+    a.handle_mapping_protect_request(OsRequestEvent { identifier: 3, code: 0, arg0: 1,
+        arg1: va, arg2: PAGE_SIZE, arg3: 3 }).unwrap();
+    a.handle_process_private_write(OsRequestEvent { identifier: 3, code: 0, arg0: 1,
+        arg1: va, arg2: PAGE_SIZE, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE }).unwrap();
+    let vm = a.processes.vm_space(1).unwrap();
+    assert_eq!(vm.hardware_permissions(va), 3);
+    assert!(vm.mapping_deferred(va + PAGE_SIZE));
+    assert_eq!(transfer_bytes(&a, 1, base, original.len()), original);
+}
+
+#[test]
+fn exclusive_fork_repair_restores_failed_leaf_and_keeps_ownership() {
+    for after in [false, true] {
+        let (mut a, original) = retired_fork_prefix(32);
+        let order: Vec<_> = a.processes.private_page_reference_walk(2, 0x400000, 0x410000)
+            .map(|r| r.allocation.base_va).filter(|&va| va != 0x404000).collect();
+        let va = order[1];
+        let owner = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+        let frame = a.processes.vm_space(2).unwrap().find_frame(va).unwrap();
+        // Commit the fault and one neighbor before failing the next MAP.
+        KERNEL.with_borrow_mut(|k| k.fail_map_once = Some((k.map_attempts + 3, after)));
+        assert!(repair_parent(&mut a, 4).is_err());
+        let vm = a.processes.vm_space(2).unwrap();
+        assert_eq!(vm.hardware_permissions(0x404000), 3);
+        assert_eq!(vm.hardware_permissions(order[0]), 3);
+        assert_eq!(vm.hardware_permissions(va), 1);
+        assert!(vm.private_page_cow_write(va) && !vm.mapping_is_uncertain(va));
+        assert_eq!(vm.find_frame(va), Some(frame));
+        assert_eq!(a.processes.physical_reference_count(owner), 1);
+        assert_eq!(transfer_bytes(&a, 2, 0x400000, original.len()), original);
+    }
+    for failure in [UnmapFailure::Before, UnmapFailure::After] {
+        let (mut a, _) = retired_fork_prefix(32);
+        KERNEL.with_borrow_mut(|k| k.fail_unmap = Some(failure));
+        assert!(repair_parent(&mut a, 4).is_err());
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(vm.mapping_is_uncertain(0x400000 + 4 * PAGE_SIZE));
+        assert!(vm.private_page_cow_write(0x400000));
+        KERNEL.with_borrow_mut(|k| k.fail_unmap = None);
+    }
+}

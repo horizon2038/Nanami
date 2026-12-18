@@ -617,6 +617,7 @@ struct Alpha {
     fail_initialization_map: Option<usize>,
     initialization_evictions: usize,
     pinned_copies: Vec<Option<usize>>,
+    transfer_calls: usize,
     lookups: usize,
     replace_on_lookup: Option<(usize, usize, usize, usize)>,
     fail_copy: Option<usize>,
@@ -662,6 +663,7 @@ impl Alpha {
             fail_initialization_map: None,
             initialization_evictions: 0,
             pinned_copies: Vec::new(),
+            transfer_calls: 0,
             lookups: 0,
             replace_on_lookup: None,
             fail_copy: None,
@@ -696,6 +698,7 @@ impl Alpha {
         self.process_frame_for_page(pid, va)
     }
     fn map_process_transfer_frame(&mut self, pid: usize, frame: usize, pinned: Option<usize>) -> Result<usize, CapabilityError> {
+        self.transfer_calls += 1;
         if let Some(address) = self.cached_initialization_frame(frame) {
             return Ok(address);
         }
@@ -5308,4 +5311,34 @@ fn allocation_and_mapping_failures_leave_no_active_partial_extent() {
             .releasable_deferred_physical_allocations_for_pid(2)
             .is_empty(), allocation_failure);
     }
+}
+
+#[test]
+fn zero_detach_requires_a_live_zero_source_and_never_reuses_the_proof() {
+    if option_env!("NANAMI_SHARED_WRITABLE_ZERO") == Some("0")
+        || option_env!("NANAMI_PRIVATE_BATCH_BACKING") == Some("0") { return; }
+    let mut a = huge_alpha();
+    a.memory.large_enabled = false;
+    let base = 0x800000;
+    a.map_process_anonymous_zero_cow(2, Some(base), 256, 3).unwrap();
+    let original = a.processes.find_active_physical_allocation_reference(2, base + 64 * PAGE_SIZE, 1)
+        .unwrap().base_page;
+    for word in 1..=3 {
+        let va = base + word * 64 * PAGE_SIZE;
+        if word == 2 { a.memory.pages.get_mut(&original).unwrap()[PAGE_SIZE - 1] = 0xa7; }
+        if word == 3 { a.initialization_sources.remove(&original); }
+        a.transfer_calls = 0;
+        a.handle_process_private_write(OsRequestEvent { identifier: 3, code: 0, arg0: 2,
+            arg1: va, arg2: PAGE_SIZE,
+            arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE }).unwrap();
+        assert_eq!(a.transfer_calls, if word == 1 { 0 } else { 64 });
+        for i in 0..64 {
+            let bytes = transfer_bytes(&a, 2, va + i * PAGE_SIZE, PAGE_SIZE);
+            assert_eq!(bytes[PAGE_SIZE - 1], if word == 1 { 0 } else { 0xa7 });
+            assert!(bytes[..PAGE_SIZE - 1].iter().all(|&x| x == 0));
+        }
+    }
+    release_range(&mut a, base, 256 * PAGE_SIZE).unwrap();
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    assert!(a.memory.pages.is_empty());
 }

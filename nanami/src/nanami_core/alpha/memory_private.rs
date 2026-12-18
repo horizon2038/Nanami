@@ -3,6 +3,14 @@
 use super::*;
 use crate::nanami_core::process::{PhysicalPageReference, ProcessMemoryContext, ProcessPhysicalAllocation};
 
+/// Valid only during one quiesced detach. An exclusive page never inherits
+/// this classification, even when it retains the original physical frame.
+#[derive(Clone, Copy)]
+enum SharedBacking {
+    CopyOnWrite,
+    Zero(CapabilityDescriptor),
+}
+
 const DEFER_FORK_READONLY: bool = match option_env!("NANAMI_DEFER_FORK_READONLY") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => true,
@@ -404,8 +412,8 @@ impl Alpha {
         if request.arg3 == OS_PRIVATE_WRITE_QUERY {
             return Ok(usize::from(vm.private_range_shared(start, end)));
         }
-        // Repeated writable aliases of one initialized pool Frame are cold
-        // zero backing. Copy a bounded word on first write, under the same VM
+        // Repeated COW aliases of one pool frame can be detached together.
+        // Handle a bounded word on first write, under the same VM
         // barrier. Ordinary fork Frames differ per VA and keep point detach.
         // Current rights, COW markers, uncertainty and exact Frame identity
         // filter every neighbor; this never grants new logical permissions.
@@ -445,6 +453,19 @@ impl Alpha {
         let replacements = if cluster_frame.is_some() {
             self.prepare_private_replacement_batch(pid, &references)?
         } else { Vec::new() };
+        // The barrier covers every selected alias. A repeated descriptor
+        // alone says nothing about the bytes. Inspect one exact Ready alias
+        // once, before any replacement can evict it. Keep no pointer or
+        // content classification across requests, remaps or frame reuse.
+        let backing = match cluster_frame.filter(|_| replacements.len() > 1) {
+            Some(frame) if self.cached_initialization_frame(frame).is_some_and(|address| {
+                // The source is still shared and immutable under COW. The
+                // pool owns the entire mapped page until this read ends.
+                let page = unsafe { core::slice::from_raw_parts(address as *const u8, PAGE_SIZE) };
+                page.iter().all(|&byte| byte == 0)
+            }) => SharedBacking::Zero(frame),
+            _ => SharedBacking::CopyOnWrite,
+        };
         // Only this request's owner/root/space identity is reused. Kernel
         // capability calls do not dispatch another Alpha process event.
         let mut memory_context = None;
@@ -452,7 +473,7 @@ impl Alpha {
             // The selected references are sorted and keep
             // their stable ownership handles across earlier detach commits.
             self.detach_private_page(pid, reference, &mut memory_context, defer_replacement,
-                populate_replacement, replacements.get(index).copied())?;
+                populate_replacement, replacements.get(index).copied(), backing)?;
         }
         // Report a completed nonempty detach, not merely an admitted request.
         // Fault repair can use this commit result instead of a prior QUERY.
@@ -568,6 +589,47 @@ impl Alpha {
         Ok(replacements)
     }
 
+    fn copy_private_page(
+        &mut self, pid: usize, old_physical: usize, physical: usize,
+    ) -> Result<(), CapabilityError> {
+        // Cache the permanent physical-pool capability, not the child slot
+        // which is removed below. Otherwise a later slot reuse could hit a
+        // stale copy-window alias after the initial PID invalidation.
+        let source_frame = self
+            .memory
+            .physical_frame_descriptor_from_index(old_physical)
+            .ok_or(CapabilityError::Fatal)?;
+        let source = self.map_process_transfer_frame(pid, source_frame, None)?;
+        // A ready initializer alias is already a current permanent pool Frame.
+        // Keep it pinned: a direct-slot collision puts the destination in the
+        // separate copy window instead of evicting the source before copying.
+        let collision = source == self.initialization_alias_address(physical);
+        let destination = if collision {
+            let pool_frame = self.memory.physical_frame_descriptor_from_index(physical)
+                .ok_or(CapabilityError::Fatal)?;
+            self.map_process_copy_frame(0, pool_frame, Some(source))?
+        } else {
+            self.map_initialization_page(physical)?
+        };
+        #[cfg(not(test))]
+        if option_env!("NANAMI_INIT_SOURCE_REUSE_DIAG") == Some("1")
+            && self.cached_initialization_frame(source_frame) == Some(source)
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static DIRECT: AtomicU64 = AtomicU64::new(0);
+            static COLLIDING: AtomicU64 = AtomicU64::new(0);
+            let reports = if collision { &COLLIDING } else { &DIRECT };
+            let bit = 1u64 << (pid & 63);
+            if reports.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                crate::force_info!("[private.copy] reused-ready-initializer pid={} collision={}", pid, collision);
+            }
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, PAGE_SIZE);
+        }
+        Ok(())
+    }
+
     fn detach_private_page(
         &mut self,
         pid: usize,
@@ -576,6 +638,7 @@ impl Alpha {
         defer_replacement: bool,
         populate_replacement: bool,
         prepared: Option<ProcessPhysicalAllocation>,
+        backing: SharedBacking,
     ) -> Result<(), CapabilityError> {
         let old = reference.allocation;
         let count = self.processes.physical_reference_count(old);
@@ -698,40 +761,12 @@ impl Alpha {
             self.memory.physical_frame_descriptor_from_index(physical)
                 .ok_or(CapabilityError::Fatal)?
         } else { process_frame_descriptor(root, slot) };
-        // Cache the permanent physical-pool capability, not the child slot
-        // which is removed below. Otherwise a later slot reuse could hit a
-        // stale copy-window alias after the initial PID invalidation.
-        let source_frame = self
-            .memory
-            .physical_frame_descriptor_from_index(old.base_page)
-            .ok_or(CapabilityError::Fatal)?;
-        let source = self.map_process_transfer_frame(pid, source_frame, None)?;
-        // A ready initializer alias is already a current permanent pool Frame.
-        // Keep it pinned: a direct-slot collision puts the destination in the
-        // separate copy window instead of evicting the source before copying.
-        let collision = source == self.initialization_alias_address(physical);
-        let destination = if collision {
-            let pool_frame = self.memory.physical_frame_descriptor_from_index(physical)
-                .ok_or(CapabilityError::Fatal)?;
-            self.map_process_copy_frame(0, pool_frame, Some(source))?
+        if matches!(backing, SharedBacking::Zero(frame) if !old.owns_frame_cap && frame == old_frame) {
+            let destination = self.map_initialization_page(physical)?;
+            // This fresh replacement is owned and has no guest mapping yet.
+            unsafe { ptr::write_bytes(destination as *mut u8, 0, PAGE_SIZE); }
         } else {
-            self.map_initialization_page(physical)?
-        };
-        #[cfg(not(test))]
-        if option_env!("NANAMI_INIT_SOURCE_REUSE_DIAG") == Some("1")
-            && self.cached_initialization_frame(source_frame) == Some(source)
-        {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static DIRECT: AtomicU64 = AtomicU64::new(0);
-            static COLLIDING: AtomicU64 = AtomicU64::new(0);
-            let reports = if collision { &COLLIDING } else { &DIRECT };
-            let bit = 1u64 << (pid & 63);
-            if reports.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-                crate::force_info!("[private.copy] reused-ready-initializer pid={} collision={}", pid, collision);
-            }
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, PAGE_SIZE);
+            self.copy_private_page(pid, old.base_page, physical)?;
         }
         let attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
             .ok_or(CapabilityError::Fatal)?;

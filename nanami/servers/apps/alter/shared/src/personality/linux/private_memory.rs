@@ -6,19 +6,12 @@ use nanami_runtime::{OS_PRIVATE_WRITE_DETACH, OS_PRIVATE_WRITE_QUERY, OS_PRIVATE
 
 // Discover once per native supervisor runtime, not once per guest task. A pure
 // query rejection/lost/malformed reply safely retains the legacy operations.
-fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
-    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
-        return false;
-    }
-    match runtime.anonymous_fault_support.get() {
-        1 => false,
-        2 => true,
-        _ => {
-            let supported = nanami_runtime::request_process_anonymous_fault_supported() == Ok(true);
-            runtime.anonymous_fault_support.set(if supported { 2 } else { 1 });
-            supported
-        }
-    }
+fn supports(cache: &core::cell::Cell<Option<bool>>, query: impl FnOnce() -> bool) -> bool {
+    cache.get().unwrap_or_else(|| {
+        let supported = query();
+        cache.set(Some(supported));
+        supported
+    })
 }
 
 pub(super) fn needs_checked_write_preparation(runtime: &Runtime, pid: Word) -> bool {
@@ -93,7 +86,7 @@ pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
 /// Repair an ordinary present or missing write fault on logically writable
 /// private memory. Alpha is authoritative about sharing; unrelated faults must
 /// keep their signal behavior. DETACH restores Alpha's tracked logical rights
-/// before clearing COW. All VM peers remain stopped and views invalidated.
+/// before clearing COW. Replacement still requires stopped peers and invalidated views.
 pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
 ) -> Option<bool> {
@@ -112,7 +105,7 @@ pub(crate) fn materialize_private_write_fault(
     if permissions & !7 != 0 || permissions & 2 == 0
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return None; }
-    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
+    invalidate_write_origin(runtime, pid);
     // A missing anonymous write often has no shared backing to detach. Keep
     // the same acknowledged barrier across the empty DETACH and initialized
     // population instead of resuming peers only to stop them again. File and
@@ -120,12 +113,44 @@ pub(crate) fn materialize_private_write_fault(
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
-    let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
+    let ordinary_rw = anonymous && permissions == 3 && page != 0;
+    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
+    let completed = |base, bytes| {
+        if ordinary_rw {
+            if let Some(process) = runtime.managed_process(pid) {
+                process.mappings.record_anonymous_write(page);
+            }
+        }
+        if let Some(before) = views {
+            before.completed_fault(runtime, pid, base, bytes);
+        }
+        Some(true)
+    };
+    // A user write to a missing PTE is a candidate, not proof of absence.
+    // Let Alpha check all ownership and publish initialized memory atomically
+    // with respect to other VM operations. This needs no task list scan, even
+    // when a concurrent fault is already waiting at the controller.
+    if ordinary_rw && architecture_code == 6 && runtime.current_fault_pid == pid
+        && option_env!("NANAMI_FRESH_ANONYMOUS_FAULT") != Some("0")
+        && supports(&runtime.fresh_anonymous_fault_support, ||
+            nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true))
+    {
+        super::guest_views::invalidate_range(runtime, pid, page, PAGE);
+        runtime.managed_process(pid)?.mappings.invalidate_views();
+        match nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page) {
+            Ok(true) => return completed(page, PAGE),
+            // Only an explicit decline proves that nothing was published.
+            Ok(false) => {}
+            Err(_) => return Some(false),
+        }
+    }
+    let fused = ordinary_rw && option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") != Some("0")
+        && supports(&runtime.anonymous_fault_support, ||
+            nanami_runtime::request_process_anonymous_fault_supported() == Ok(true));
     // DETACH_POPULATE can repair adjacent aliases of the same zero frame.
     // Invalidate the entire possible cluster, even for a one-byte write.
     const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
-    let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let result = with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
@@ -149,17 +174,7 @@ pub(crate) fn materialize_private_write_fault(
         Ok(false)
     });
     match result {
-        Ok(true) => {
-            if anonymous && permissions == 3 {
-                if let Some(process) = runtime.managed_process(pid) {
-                    process.mappings.record_anonymous_write(page);
-                }
-            }
-            if let Some(before) = views {
-                before.completed_fault(runtime, pid, base, CLUSTER);
-            }
-            Some(true)
-        }
+        Ok(true) => completed(base, CLUSTER),
         Ok(false) => None,
         // An attempted COW/backing transaction is not an unrelated fault.
         // Do not retry it as file/snapshot/anonymous initialization after a

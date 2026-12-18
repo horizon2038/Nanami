@@ -1018,6 +1018,16 @@ impl VmSpace {
         }
     }
 
+    /// Acknowledged MAP of one aligned, fully deferred word. Keep its
+    /// managed bits so a second fault queued by a peer still resolves.
+    pub fn complete_deferred_word(&mut self, base: usize) {
+        debug_assert_eq!(base % FRAME_WORD_BYTES, 0);
+        let bits = self.deferred_snapshots.get_mut(&(base >> 18)).unwrap();
+        debug_assert_eq!(bits[0], u64::MAX);
+        bits[0] = 0;
+        self.remember_page_table_region(base);
+    }
+
     /// Only after a successful leaf MAP and its acknowledgement.
     pub fn complete_deferred_mapping(&mut self, va: usize) {
         self.clear_deferred_pending(va);

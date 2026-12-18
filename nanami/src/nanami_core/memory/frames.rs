@@ -302,6 +302,27 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// A range call needs ordinary adjacent slots in the *same* live Node.
+    /// Physical adjacency alone is insufficient, especially after demotion.
+    pub(crate) fn ready_ram_slots(&self, first: usize, count: usize)
+        -> Option<(CapabilityDescriptor, usize)>
+    {
+        let range = self.frame_range(first)?;
+        if !range.ready || range.failed || range.quarantined || range.device
+            || !range.contains(first.checked_add(count.checked_sub(1)?)?)
+            || self.private_large_frame_key(range, first).is_some()
+        {
+            return None;
+        }
+        let start = first.checked_mul(PAGE_SIZE)?;
+        let bytes = count.checked_mul(PAGE_SIZE)?;
+        start.checked_add(bytes)?;
+        if self.bootstrap_large_heap.is_some_and(|heap| heap.overlaps(start, bytes)) {
+            return None;
+        }
+        Some((range.node?, first - range.base_page))
+    }
+
     /// Fill a destination word from already prepared pool Frames. Each
     /// conversion range has its own node and radix, including at a boundary.
     pub(crate) fn read_ready_pool_frames(

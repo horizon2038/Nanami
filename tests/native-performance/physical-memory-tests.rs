@@ -341,6 +341,7 @@ fn private_large_slices_cannot_be_kernel_capabilities_and_alias_exact_subpages()
     let before = memory.physical_memory_info().unwrap().free_pages;
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
     assert!(allocation.large);
+    assert_eq!(memory.ready_ram_slots(allocation.first, 64), None);
     assert_eq!(allocation.first & 511, 0);
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - 512);
     let first = memory.physical_frame_descriptor_from_index(allocation.first).unwrap();
@@ -1750,6 +1751,7 @@ fn device_frame_pools_are_not_retyped_even_when_firmware_descriptions_overlap_fr
     let (mut memory, _) = boot(28, true);
     let address = 0x200000000;
     let frame = map(&mut memory, address, true);
+    assert_eq!(memory.ready_ram_slots(address / 4096, 1), None);
     let events = FAKE.with_borrow(|fake| fake.heap_events.len());
     assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
     assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), events);
@@ -2329,4 +2331,27 @@ fn partition_exhaustion_is_bounded_and_does_not_fall_back_to_device_authority() 
         assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
         assert_eq!(memory.delegation_records().count(), records);
     }
+}
+
+
+#[test]
+fn ready_ram_slots_resolve_only_one_complete_node() {
+    let (mut memory, _) = boot(40, true);
+    let base = 0x200000000usize;
+    let page = base / 4096;
+    assert_eq!(memory.ready_ram_slots(page, 64), None);
+    map(&mut memory, base, false);
+    let (node, slot) = memory.ready_ram_slots(page + 42, 64).unwrap();
+    let (first, count, radix) = FAKE.with_borrow(|fake| {
+        let (start, pages) = fake.frames[&node];
+        (start / 4096, pages, fake.caps[&node].radix)
+    });
+    assert_eq!(slot, page + 42 - first);
+    for i in 0..64 {
+        assert_eq!(memory.physical_frame_descriptor_from_index(page + 42 + i),
+            Some(make_child_slot_descriptor(node, radix, slot + i)));
+    }
+    assert_eq!(memory.ready_ram_slots(page, 0), None);
+    assert_eq!(memory.ready_ram_slots(page, usize::MAX), None);
+    assert_eq!(memory.ready_ram_slots(first + count - 63, 64), None);
 }

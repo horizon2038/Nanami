@@ -834,6 +834,15 @@ protocolであり、A9NのCapability ABIやIPC fastpathは変更しない。
 | `PROCESS_READ_VIEW` | `0x1032` | target PID, source page VA, caller page VA, reserved=0 | なし |
 | `PROCESS_WRITE_VIEW` | `0x1033` | target PID, source page VA, caller page VA, reserved=0 | なし |
 | `PROCESS_PRIVATE_SNAPSHOT` | `0x1034` | target PID, destination VA, page-rounded bytes, caller側descriptor VA | なし |
+| `PROCESS_PREFER_SUPERVISOR` | `0x1043` | target PID, reserved=0, reserved=0, reserved=0 | なし |
+
+`PROCESS_PREFER_SUPERVISOR` は、停止中の子をreaperと同じCPUで再開するための配置要求。
+生存中の非sealedなreaperが自身のsealedな子に対して使う。Alphaは、一度reaperのCPUに
+置いたfork子をVM共有時に別CPUへ分散した場合に限り、配置を一度だけ戻せる。
+通常の配置や明示的なCPU指定は維持する。成功応答には配置変更が不要な場合も含む。
+x86_64では稼働中または隔離中のfault receiverを伴う対象への要求を拒否する。
+Alphaは子を停止・再開せず、A9Nが配置変更を受け付けた場合にだけ管理情報を更新する。
+要求が失敗しても呼出側は元の配置のまま子を再開できる。
 
 PROTECTのpermissionはbit 0=R、1=W、2=X。0ではleafだけを外し、backingとFrame
 Capabilityは保持する。対象本人またはreaperが要求できる。CASはrobust futexの

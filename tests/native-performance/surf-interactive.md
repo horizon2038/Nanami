@@ -159,9 +159,12 @@ this workload with the local HTTP fixture.
 
 Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the
 `browser` file from the same boot. Save Surf and WebKit stderr as
-`browser-err`. When present, the comparison checks it for process crashes
-and allocator errors even if the observer recorded both paints. Older
-captures without this file still work. Keep each boot in a separate directory.
+`browser-err` and the guest serial output as `serial.log`. The tool checks
+these logs for browser crashes, allocator errors, invalid GLib reference
+counted boxes and fatal HAL faults even after both paints succeed. Some
+protection tests deliberately generate guest signals, so check unexpected
+signals separately. Older captures without these logs still work.
+Keep each boot in a separate directory.
 Run the comparison once per accelerator with the same image settings,
 commands and observation conditions in each group.
 
@@ -190,9 +193,24 @@ directory and collect at least two independent boots per accelerator on
 each side. The script groups boots by the QMP result.
 
 ```sh
-python3 tests/native-performance/desktop_latency.py --accel both \
+python3 tests/native-performance/desktop_latency.py --accel both --surf-stages \
     --before before/kvm-* before/tcg-* --after after/kvm-* after/tcg-*
 ```
+
+`--surf-stages` shows the median time from window mapping to the first
+response and from response to first paint. The public Google test also
+reports the interval from first paint to link confirmation. The tool
+subtracts timestamps within each boot before computing medians. These
+intervals include scheduling and network waits. The count of first
+paints under five seconds uses unrounded time from launch.
+
+Add `--fastfetch-gpu` to compare Fastfetch's GPU module separately. Each
+boot contributes one module time from the JSON `--stat` invocation. The
+tool converts milliseconds to nanoseconds before aggregation and checks
+that the device names, vendors and platform APIs match across captures.
+It rejects missing or failed GPU results. The cold and repeated terminal
+samples remain independent of this extra invocation. A software renderer
+such as llvmpipe measures discovery through Mesa on that configuration.
 
 The final table pairs the changes in elapsed time for each metric. When
 the KVM median falls by at least 5% and TCG stays flat or gets slower,

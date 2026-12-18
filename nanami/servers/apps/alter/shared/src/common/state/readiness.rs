@@ -21,6 +21,25 @@ pub const READY_PIPE_WRITE: Word = 4096;
 // Internal deferred cleanup, never a provider subscription or wire notification.
 pub const READY_UNIX_COLLECT: Word = 8192;
 
+/// A scheduling hint only. An isolated wake does not justify moving a task.
+/// Latch the first request, including a failed attempt, so a hot event loop
+/// never adds one supervisor RPC per completion.
+#[derive(Clone, Copy)]
+pub struct PollLocality(u8);
+
+impl PollLocality {
+    pub const fn new() -> Self { Self(0) }
+
+    pub fn note(&mut self, sources: Word, expired: bool, ready: isize) -> bool {
+        const SAMPLE: u8 = 16;
+        if self.0 >= SAMPLE || expired || ready != 1 || sources & READY_UNIX_READ == 0 {
+            return false;
+        }
+        self.0 += 1;
+        self.0 == SAMPLE
+    }
+}
+
 // Reserve the low 16 bits for general sources. A counter update can only
 // wake readers or free space for writers of that open description. Aliases
 // share its object ID. A bucket collision merely causes an extra live scan.

@@ -1,5 +1,6 @@
 /* Real not-present anonymous writes after fork, with retained COW/shared bytes.
  * Wall times are a bounded native workload, not CPU or whole-browser speed. */
+#include <pthread.h>
 typedef unsigned long word;
 struct stamp { long seconds, nanoseconds; };
 static long call(long number, word a, word b, word c, word d, word e, word f) {
@@ -79,6 +80,42 @@ static int anonymous_run(void) {
     return 0;
 }
 
+/* Race independent first stores on the same page. A second fault may already
+ * be in flight when the first mapping becomes visible. Its repair must keep
+ * the first writer's data, including when the two stores reach different CPUs. */
+enum { pairs = 256, stride = 64 * 4096 };
+static pthread_barrier_t start;
+static volatile unsigned char *fresh;
+static void *writer(void *arg) {
+    word offset = *(word *)arg;
+    for (word i = 0; i < pairs; ++i) {
+        int rc = pthread_barrier_wait(&start);
+        if (rc != 0 && rc != PTHREAD_BARRIER_SERIAL_THREAD) {
+            call(231, 31, 0, 0, 0, 0, 0);
+        }
+        fresh[i * stride + offset] = pattern(i + offset);
+    }
+    return 0;
+}
+static int concurrent_writes(void) {
+    long base = call(9, 0, pairs * stride, 3, 0x4022, (word)-1, 0);
+    if (base < 0) { return 28; }
+    fresh = (void *)base;
+    pthread_t peer;
+    word first = 0, last = 4095;
+    if (pthread_barrier_init(&start, 0, 2) != 0) { return 29; }
+    if (pthread_create(&peer, 0, writer, &last) != 0) { return 30; }
+    writer(&first);
+    if (pthread_join(peer, 0) != 0 || pthread_barrier_destroy(&start) != 0) { return 32; }
+    for (word i = 0; i < pairs; ++i) {
+        volatile unsigned char *p = fresh + i * stride;
+        if (p[0] != pattern(i) || p[last] != pattern(i + last) || p[128] != 0) { return 33; }
+    }
+    if (call(11, base, pairs * stride, 0, 0, 0, 0) != 0) { return 34; }
+    static const char pass[] = "ANONYMOUS-PEERS-PASS pages=256 writers=2\n";
+    return output(pass, sizeof(pass) - 1) ? 0 : 35;
+}
+
 static volatile unsigned char private_byte = 0x47;
 int main(void) {
     /* A real private fork installs the conservative sharing marker. Verify a
@@ -149,6 +186,8 @@ int main(void) {
     }
     if (call(11, sparse, sparse_size, 0, 0, 0, 0) != 0) { return 20; }
     int result = anonymous_run();
+    if (result != 0) { return result; }
+    result = concurrent_writes();
     if (result != 0) { return result; }
     static const char pass[] = "ANONYMOUS-HOLE-PASS writes=3072 sparse=256GiB cow=preserved shared=coherent\n";
     return output(pass, sizeof(pass) - 1) ? 0 : 21;

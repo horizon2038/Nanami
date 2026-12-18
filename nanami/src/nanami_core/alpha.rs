@@ -782,6 +782,9 @@ impl Alpha {
             nanami_uapi::os::OS_REQUEST_PROCESS_THREAD_CREATE => {
                 response_from_detail_result(self.handle_thread_create(request))
             }
+            nanami_uapi::os::OS_REQUEST_PROCESS_PREFER_SUPERVISOR => {
+                response_from_status_result(self.handle_prefer_supervisor(request))
+            }
             nanami_uapi::os::OS_REQUEST_PROCESS_FORK => {
                 response_from_detail_result(self.handle_raw_task_create(request, false))
             }

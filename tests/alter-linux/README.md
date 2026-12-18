@@ -7,7 +7,22 @@
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.
 After timing, it allocates six 1-MiB mappings, writes every page in the first
 four and checks zero padding and fork isolation across all six.
+Two threads then race their first stores to opposite ends of 256 sparse pages.
+Both stores must survive each fault and untouched bytes must remain zero.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
+
+`file-sync-progress.c` alternates fsync and fdatasync on a dirty file. A
+child repeatedly asks the Linux controller for its process group. Build with
+`cc -O2 file-sync-progress.c -o file-sync-progress` and run on a writable
+ext2 test disk. Each line reports the entire sync duration in nanoseconds
+and the number of child calls that started and finished within the middle
+half of that interval. Compare multiple slow syncs with the queue enabled
+and disabled. Short intervals may give the child no time to run. A sampled
+count of 65536 means the recording buffer filled. Exit zero checks file
+contents, successful sync and process group stability independently of timing.
+Run again with `--statx` to measure a warmed descriptor on a different file
+on the same mount. This checks inode, type and size on every call and exposes
+any remaining waits at the filesystem even when the controller can make progress.
 
 `queued-io-peers.c` checks regular-file reads into a private mapping after
 fork. A sibling thread maps, protects and unmaps a separate page. The child

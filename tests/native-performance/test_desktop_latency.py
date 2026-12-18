@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -21,6 +23,29 @@ SURF-INTERACTIVE-STATUS=0
 
 
 class DesktopLatency(unittest.TestCase):
+    def test_stages_use_timestamps_from_the_same_boot(self):
+        samples = {"Surf mapped": [2, 1, 4], "Surf responsive": [3, 6, 4],
+                   "Surf first paint": [10, 7, 5], "Surf link ready": [12, 7, 8]}
+        self.assertEqual(latency.surf_stages(samples), {
+            "Surf mapped to responsive": [1, 5, 0],
+            "Surf responsive to first paint": [7, 1, 1],
+            "Surf first paint to link ready": [2, 0, 3],
+        })
+        samples["Surf first paint"].pop()
+        with self.assertRaises(ValueError):
+            latency.surf_stages(samples)
+
+    def test_paint_target_counts_raw_nanoseconds_and_allows_equal_milestones(self):
+        before = {"Surf mapped": [1, 1], "Surf responsive": [1, 1],
+                  "Surf first paint": [4_999_999_999, 5_000_000_000]}
+        after = latency.surf(BROWSER)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            latency.print_surf_stages(before, after)
+        self.assertIn("under 5 s, before\t1/2", output.getvalue())
+        self.assertIn("under 5 s, after\t1/1", output.getvalue())
+        self.assertNotIn("link ready", output.getvalue())
+
     def test_joint_review_uses_unrounded_elapsed_medians(self):
         self.assertEqual(latency.assessment(100, 99, 100, 99), "both faster")
         self.assertEqual(latency.assessment(10000, 9500, 100, 101), "KVM >=5% shorter, review TCG")
@@ -59,6 +84,37 @@ class DesktopLatency(unittest.TestCase):
             "Fastfetch first": [1], "Fastfetch repeat": [2, 3, 4, 5, 6], "Fastfetch file": [7],
         })
 
+    def test_gpu_profile_rejects_failed_or_unmeasured_devices(self):
+        gpu = {"type": "GPU", "result": [{"name": "llvmpipe"}], "stat": 1.5}
+        for modules in ([], [gpu, gpu], [dict(gpu, error="no renderer")],
+                        [dict(gpu, result=[])], [dict(gpu, result=[{}])]):
+            with self.subTest(modules=modules), self.assertRaises(ValueError):
+                latency.gpu_profile(modules)
+        for stat in (None, True, 0, -1, "3", float("nan"), float("inf"), 1e-9):
+            with self.subTest(stat=stat), self.assertRaises(ValueError):
+                latency.gpu_profile([dict(gpu, stat=stat)])
+
+    def test_gpu_module_time_is_independent_and_requires_the_same_renderer(self):
+        with tempfile.TemporaryDirectory() as root:
+            before, after = Path(root) / "before", Path(root) / "after"
+            device = {"vendor": "Mesa", "name": "llvmpipe", "platformApi": "OpenGL 4.5"}
+            for path, ms in ((before, 101.25), (after, 90)):
+                path.mkdir()
+                (path / "redirect").write_text("GPU\n")
+                (path / "ff.log").write_text(trials())
+                (path / "browser").write_text(BROWSER)
+                (path / "json").write_text(json.dumps([{"type": "GPU", "stat": ms, "result": [device]}]))
+            a, b = latency.comparisons([before], [after], "kvm", fastfetch_gpu=True)["kvm"]
+            self.assertEqual(a["Fastfetch GPU (--stat)"], [101_250_000])
+            self.assertEqual(b["Fastfetch GPU (--stat)"], [90_000_000])
+            self.assertEqual(a["Fastfetch repeat"], b["Fastfetch repeat"])
+            for field in device:
+                gpu = {"type": "GPU", "stat": 1, "result": [{**device, field: "changed"}]}
+                (after / "json").write_text(json.dumps([gpu]))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "different Fastfetch GPU"):
+                    latency.comparisons([before], [after], "kvm", fastfetch_gpu=True)
+                self.assertNotIn("Fastfetch GPU (--stat)", latency.compare([before], [after], "kvm")[0])
+
     def test_failed_partial_duplicate_and_traced_trials_are_rejected(self):
         good = trials()
         for bad in (good.replace("status=0", "status=256", 1), good.replace("trial=4", "trial=3"),
@@ -87,10 +143,27 @@ class DesktopLatency(unittest.TestCase):
             for failure in ("malloc(): unaligned tcache chunk detected",
                             "void WebKit::WebLoaderStrategy::networkProcessCrashed()",
                             "web process terminated: crashed", "Segmentation fault",
-                            "free(): invalid pointer", "double free or corruption (out)"):
+                            "free(): invalid pointer", "double free or corruption (out)",
+                            "GLib-CRITICAL: g_atomic_rc_box_release_full: assertion "
+                            "'real_box->magic == G_BOX_MAGIC' failed"):
                 stderr.write_text(warning + failure + "\n")
                 with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, "browser-err"):
                     latency.capture(path, "kvm")
+
+    def test_fatal_guest_fault_invalidates_completed_paints(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / "redirect").write_text("GPU\n")
+            (path / "json").write_text('[{"type":"GPU"}]')
+            (path / "ff.log").write_text(trials())
+            (path / "browser").write_text(BROWSER)
+            serial = path / "serial.log"
+            serial.write_bytes(b"\xff[alter/linux] fatal signal=11 pc=0x401781\r\n")
+            self.assertEqual(latency.capture(path, "kvm")[1]["Surf navigation"], [22])
+            with serial.open("ab") as log:
+                log.write(b"[\x1b[33m HAL\x1b[0m] ===== FATAL FAULT HAS OCCURED =====\r\n")
+            with self.assertRaisesRegex(ValueError, "serial.log reports .*FATAL FAULT"):
+                latency.capture(path, "kvm")
 
     def test_public_and_fixture_paints_cannot_be_pooled(self):
         public = "SURF-PAGE google-home-to-images-en\n" + BROWSER.replace(

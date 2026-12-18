@@ -448,6 +448,17 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
             .is_ok()
         {
+            // Only move an already parked group leader. Alpha verifies the
+            // original placement policy and excludes active local receivers.
+            #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+            if matches!(wait.context.number, super::SYS_POLL | super::SYS_PPOLL) {
+                let task = &mut runtime.managed[index];
+                if task.tgid == pid && task.fault_route != crate::state::FaultRoute::Local
+                    && task.poll_locality.note(sources & wait.sources, expired, value)
+                {
+                    let _ = nanami_runtime::request_process_prefer_supervisor(pid);
+                }
+            }
             let _ = a9n_abi::arch::process_control_block::resume(pcb);
         }
     }

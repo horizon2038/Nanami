@@ -3,6 +3,19 @@
 use super::*;
 
 impl Alpha {
+    pub(super) fn handle_prefer_supervisor(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<(), CapabilityError> {
+        if request.arg1 | request.arg2 | request.arg3 != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        #[cfg(target_arch = "x86_64")]
+        self.require_receiver_detached(request.arg0)?;
+        self.processes.prefer_supervisor_cpu(
+            request.identifier, request.arg0, super::process_requests::configure_pcb_affinity,
+        )
+    }
+
     pub(super) fn handle_thread_create(
         &mut self,
         request: OsRequestEvent,

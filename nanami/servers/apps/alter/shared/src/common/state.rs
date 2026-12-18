@@ -399,6 +399,8 @@ pub struct ManagedProcess {
     pub sleep_deadline: Word,
     pub sleep_context: LinuxSyscallContext,
     pub readiness_wait: Option<readiness::ReadinessWait>,
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub poll_locality: readiness::PollLocality,
     pub mappings: MappingTable,
 }
 
@@ -486,6 +488,8 @@ impl ManagedProcess {
         sleep_deadline: 0,
         sleep_context: LinuxSyscallContext::EMPTY,
         readiness_wait: None,
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        poll_locality: readiness::PollLocality::new(),
         mappings: MappingTable::EMPTY,
     };
 }

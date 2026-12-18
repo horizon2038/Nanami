@@ -6670,3 +6670,23 @@ fn missing_write_fault_does_not_upgrade_read_only_file_grant() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn unix_poll_placement_hint_excludes_timeouts_and_fires_once_per_task() {
+    let mut task = PollLocality::new();
+    for _ in 0..64 {
+        assert!(!task.note(READY_UNIX_WRITE, false, 1));
+        assert!(!task.note(READY_UNIX_READ, true, 1));
+        assert!(!task.note(READY_UNIX_READ, false, 0));
+        assert!(!task.note(READY_UNIX_READ, false, -4));
+        assert!(!task.note(READY_UNIX_READ, false, 2));
+    }
+    for _ in 0..15 {
+        assert!(!task.note(READY_UNIX_READ, false, 1));
+    }
+    assert!(task.note(READY_UNIX_READ, false, 1));
+    for _ in 0..512 {
+        assert!(!task.note(READY_UNIX_READ, false, 1));
+    }
+    assert!(!PollLocality::new().note(READY_UNIX_READ, false, 1));
+}

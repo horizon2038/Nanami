@@ -122,7 +122,7 @@ impl Reads {
             return (status(error), 0, 0);
         }
         self.enabled = true;
-        if option_env!("NANAMI_AHCI_ASYNC_IRQ") == Some("1") {
+        if cfg!(test) || option_env!("NANAMI_AHCI_ASYNC_IRQ") == Some("1") {
             match enable_irq(runtime, self.pci) {
                 Ok(badge) => {
                     self.irq = Some(badge);
@@ -393,25 +393,42 @@ fn enable_irq(runtime: &AhciRuntime, pci: PciAddress) -> Result<Word, RequestErr
     };
     let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_PCI_CONFIG);
     let address = Address::new(pci.bus, pci.device, pci.function);
-    let route = pci::read(port, address, 0x3c, 2)?;
-    let line = (route & 0xff) as Word;
-    let pin = route >> 8;
-    if !(1..=4).contains(&pin) || line < 3 || line == 255 {
-        return Err(RequestError::Unsupported);
-    }
-    pci::disable_message_interrupts(port, address)?;
-    let badge = nanami_runtime::request_irq_route(
-        IrqRoute::pci(line),
-        None,
-        nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-        SLOT_IRQ,
+    // The firmware INTx line may already belong to another PCI function.
+    // Ask Alpha for a dedicated receiver when this controller supports MSI.
+    // Keep PxIE masked until a real command owns the completion slot.
+    unsafe { mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IE), 0) };
+    let msi = pci::prepare_message_interrupts(port, address)?;
+    let route = if msi.is_some() {
+        IrqRoute { number: nanami_runtime::IRQ_MESSAGE, level: false, low: false }
+    } else {
+        let route = pci::read(port, address, 0x3c, 2)?;
+        let line = (route & 0xff) as Word;
+        let pin = route >> 8;
+        if !(1..=4).contains(&pin) || line < 3 || line == 255 {
+            return Err(RequestError::Unsupported);
+        }
+        IrqRoute::pci(line)
+    };
+    let grant = nanami_runtime::request_irq_receiver(
+        route, None, nanami_runtime::PROCESS_SLOT_NOTIFICATION, SLOT_IRQ,
     )?;
     let interrupt = nanami_runtime::ipc::process_slot_descriptor(SLOT_IRQ);
     nanami_runtime::ipc::interrupt_ack(interrupt)?;
-    let command = pci::read(port, address, 4, 2)?;
-    pci::write(port, address, 4, 2, command & !PCI_INTX_DISABLE)?;
+    if let Some(msi) = msi {
+        use nanami_client::device::{PC99_DEVICE_VECTOR_END, PC99_DEVICE_VECTOR_FIRST};
+        let receiver = grant.receiver;
+        if receiver.target_id >= 255
+            || !(PC99_DEVICE_VECTOR_FIRST..PC99_DEVICE_VECTOR_END).contains(&receiver.receive_id)
+        {
+            return Err(RequestError::Protocol);
+        }
+        let destination = 0xfee0_0000 | ((receiver.target_id as u32) << 12);
+        msi.enable_single(destination, receiver.receive_id as u16)?;
+    } else {
+        let command = pci::read(port, address, 4, 2)?;
+        pci::write(port, address, 4, 2, command & !PCI_INTX_DISABLE)?;
+    }
     unsafe {
-        mmio_write32(runtime.abar, port_offset(runtime.port, PORT_IE), 0);
         mmio_write32(runtime.abar, HBA_IS, 1 << runtime.port);
         mmio_write32(
             runtime.abar,
@@ -419,5 +436,5 @@ fn enable_irq(runtime: &AhciRuntime, pci: PciAddress) -> Result<Word, RequestErr
             mmio_read32(runtime.abar, HBA_GHC) | HBA_GHC_IE,
         );
     }
-    Ok(badge)
+    Ok(grant.badge)
 }

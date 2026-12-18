@@ -125,6 +125,21 @@ the guest. Ordinary reads that advance a shared cursor always use POSIX.
 The [positioned read test](../../tests/native-performance/writeback.md#positioned-reads-through-a-readonly-descriptor)
 checks EOF, mutation and descriptor reuse.
 
+To test periodic ext2 writeback independently of the Alter read actor,
+build with these four options and use an AHCI test disk.
+
+```sh
+export NANAMI_EXT2_ASYNC_BARRIERS=1 NANAMI_AHCI_ASYNC_WRITEBACK=1
+export NANAMI_AHCI_ASYNC_READ=1 NANAMI_AHCI_ASYNC_IRQ=1
+```
+
+Check for `asynchronous data writeback enabled` and `async read interrupt badge=`
+at boot. Reads and writeback share the completion path. With conventional
+MSI, Alpha assigns a dedicated vector and destination CPU. Controllers
+without MSI use the firmware interrupt line. If setup fails, the driver
+checks pending commands on a timer. A badge confirms setup only. Check
+command completion separately when diagnosing delays.
+
 The settings below control separate parts of the build.
 
 | Build setting | Scope |

@@ -651,6 +651,9 @@ struct Fake {
     heap_events: Vec<&'static str>,
     frame_maps: Vec<(usize, usize)>,
     fail_frame_map_at: Option<(usize, bool)>,
+    heap_ranges: Vec<(bool, usize, usize, usize, usize)>,
+    fail_map_fence: bool,
+    short_unmap: bool,
     fail_unmap: bool,
     small_frame_owners: BTreeMap<(usize, usize), usize>,
 }
@@ -812,6 +815,43 @@ pub mod arch {
     }
     pub mod address_space {
         use super::super::*;
+        fn range(
+            mapping: bool, va: usize, node: usize, offset: usize, count: usize,
+            mut issue: impl FnMut(usize, usize) -> CapabilityResult,
+        ) -> (CapabilityResult, usize) {
+            let radix = FAKE.with_borrow_mut(|fake| {
+                let radix = fake.caps[&node].radix;
+                assert!(count != 0 && offset + count <= 1 << radix);
+                assert_eq!(va >> 21, (va + count * 4096 - 1) >> 21);
+                fake.heap_ranges.push((mapping, va, node, offset, count));
+                radix
+            });
+            for i in 0..count {
+                let cap = make_child_slot_descriptor(node, radix, offset + i);
+                if let Err(error) = issue(cap, va + i * 4096) {
+                    return (Err(error), i);
+                }
+            }
+            if mapping && FAKE.with_borrow(|fake| fake.fail_map_fence) {
+                return (Err(CapabilityError::Fatal), count);
+            }
+            let short = !mapping && FAKE.with_borrow(|fake| fake.short_unmap);
+            (Ok(()), count - usize::from(short))
+        }
+
+        pub fn map_range(
+            space: usize, va: usize, attr: capability_call::address_space::Attribute,
+            node: usize, offset: usize, count: usize,
+        ) -> (CapabilityResult, usize) {
+            range(true, va, node, offset, count, |cap, address| map(space, cap, address, attr))
+        }
+
+        pub fn unmap_range(
+            space: usize, va: usize, node: usize, offset: usize, count: usize,
+        ) -> (CapabilityResult, usize) {
+            range(false, va, node, offset, count, |cap, address| unmap(space, cap, address))
+        }
+
         pub fn unmap(space: usize, object: usize, address: usize) -> CapabilityResult {
             FAKE.with_borrow_mut(|fake| {
                 fake.heap_events.push("unmap");
@@ -1000,6 +1040,60 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
         assert_eq!(fake.frame_maps.len(), 3);
         assert!(fake.map_attributes.iter().filter(|&&rights| rights == 3).count() >= 3);
     });
+    unsafe { std::alloc::dealloc(region, layout); }
+}
+
+#[test]
+fn permanent_heap_batches_cross_table_growth_and_zeroes_only_the_request() {
+    let layout = std::alloc::Layout::from_size_align(518 * 4096, 1 << 21).unwrap();
+    let memory_area = unsafe { std::alloc::alloc(layout) };
+    assert!(!memory_area.is_null());
+    unsafe { memory_area.write_bytes(0x5a, layout.size()); }
+    let (mut memory, _) = boot(30, true);
+    let base = memory_area as usize + 4096;
+    memory.map_permanent_heap(3000, base, 516 * 4096, &mut HeapVm::default()).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.frame_maps.len(), 516);
+        let mut cursor = base;
+        for &(mapping, va, _, _, pages) in &fake.heap_ranges {
+            assert!(mapping);
+            assert_eq!(cursor, va);
+            cursor += pages * 4096;
+        }
+        assert_eq!(cursor, base + 516 * 4096);
+        assert!(fake.heap_ranges.len() >= 2);
+        assert!(fake.heap_ranges.iter().any(|r| r.4 > 64));
+    });
+    let bytes = unsafe { core::slice::from_raw_parts(memory_area, layout.size()) };
+    assert!(bytes[..4096].iter().all(|&b| b == 0x5a));
+    assert!(bytes[4096..517 * 4096].iter().all(|&b| b == 0));
+    assert!(bytes[517 * 4096..].iter().all(|&b| b == 0x5a));
+    unsafe { std::alloc::dealloc(memory_area, layout); }
+}
+
+#[test]
+fn permanent_heap_failed_fence_rolls_back_all_slots_and_short_cleanup_pins_ram() {
+    let layout = std::alloc::Layout::from_size_align(8 * 4096, 1 << 21).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    for short in [false, true] {
+        let (mut memory, _) = boot(30, true);
+        let before = memory.physical_memory_info().unwrap().free_pages;
+        FAKE.with_borrow_mut(|fake| {
+            fake.fail_map_fence = true;
+            fake.short_unmap = short;
+        });
+        assert_eq!(memory.map_permanent_heap(3000, region as usize, layout.size(),
+            &mut HeapVm::default()), Err(CapabilityError::Fatal));
+        FAKE.with_borrow(|fake| {
+            let [(true, va, node, slot, n), (false, other, node2, slot2, n2)] =
+                fake.heap_ranges[..] else { panic!("unexpected MAP or UNMAP count") };
+            assert_eq!((va, node, slot, n), (other, node2, slot2, n2));
+            assert_eq!(n, 8);
+        });
+        let retained = if short { 8 } else { 0 };
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - retained);
+    }
     unsafe { std::alloc::dealloc(region, layout); }
 }
 

@@ -50,33 +50,62 @@ impl MemoryManager {
             return Err(CapabilityError::InvalidArgument);
         }
         let base_page = self.allocate_physical_any(bytes)?;
-        let mut mapped = 0;
+        let pages = bytes / PAGE_SIZE;
+        let mut attempted = 0;
         let result = (|| {
-            while mapped < bytes / PAGE_SIZE {
-                let va = start + mapped * PAGE_SIZE;
-                self.ensure_alpha_frame_at_physical_index(base_page + mapped)?;
-                let frame = self.physical_frame_descriptor_from_index(base_page + mapped)
-                    .ok_or(CapabilityError::InvalidArgument)?;
+            while attempted < pages {
+                let va = start + attempted * PAGE_SIZE;
+                let page = base_page + attempted;
+                self.ensure_alpha_frame_at_physical_index(page)?;
+                let (node, offset, count) = self.heap_slots(page, va, pages - attempted)?;
                 self.ensure_page_tables(space, va, vm)?;
-                // A failed MAP can have installed a leaf before reporting its
-                // error. Include the attempted page in acknowledged rollback.
-                mapped += 1;
-                arch::address_space::map(space, frame, va, Attribute::READ | Attribute::WRITE)?;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE); }
+                let (status, done) = arch::address_space::map_range(
+                    space, va, Attribute::READ | Attribute::WRITE, node, offset, count,
+                );
+                // A failure may follow a leaf install, or even a full batch
+                // with a failed shootdown. Never retry a possibly live MAP.
+                if let Err(error) = status {
+                    attempted += done.saturating_add(1).min(count);
+                    return Err(error);
+                }
+                attempted += count;
+                if done != count { return Err(CapabilityError::Fatal); }
+                unsafe { core::ptr::write_bytes(va as *mut u8, 0, count * PAGE_SIZE); }
             }
             Ok(())
         })();
         if result.is_err() {
-            // If any UNMAP fails, retain the complete backing reservation.
-            // Leaking on a fatal capability failure is safer than RAM reuse.
-            for offset in 0..mapped {
-                let frame = self.physical_frame_descriptor_from_index(base_page + offset)
-                    .ok_or(CapabilityError::Fatal)?;
-                arch::address_space::unmap(space, frame, start + offset * PAGE_SIZE)?;
+            // Pool identities remain pinned until every attempted leaf has
+            // an acknowledged UNMAP. A short reply also retains all the RAM.
+            let mut removed = 0;
+            while removed < attempted {
+                let va = start + removed * PAGE_SIZE;
+                let (node, offset, count) = self.heap_slots(base_page + removed, va, attempted - removed)?;
+                let (status, done) = arch::address_space::unmap_range(space, va, node, offset, count);
+                status?;
+                if done != count { return Err(CapabilityError::Fatal); }
+                removed += count;
             }
             self.free_physical(base_page * PAGE_SIZE, bytes)?;
         }
         result
+    }
+
+    /// One run stays within a single 4 KiB leaf table and a single pool
+    /// node. The permanent heap has no concurrent mapping changes.
+    fn heap_slots(&self, page: usize, va: usize, remaining: usize)
+        -> Result<(CapabilityDescriptor, usize, usize), CapabilityError>
+    {
+        let table_pages = 1 << (LARGE_BITS - PAGE_BITS);
+        let limit = remaining.min(table_pages - (va / PAGE_SIZE) % table_pages);
+        let range = self.frame_range(page).ok_or(CapabilityError::InvalidArgument)?;
+        let slots = range.ready_ram_slots(page, limit).ok_or(CapabilityError::InvalidArgument)?;
+        if self.private_large_frame_key(range, page).is_some()
+            || self.bootstrap_large_heap.is_some_and(|heap| heap.overlaps(page * PAGE_SIZE, slots.2 * PAGE_SIZE))
+        {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        Ok(slots)
     }
 
     pub(crate) fn large_bootstrap_heap_eligible(address: usize, pages: usize) -> bool {

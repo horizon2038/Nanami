@@ -25,6 +25,18 @@ pub(super) struct FrameRange {
 }
 
 impl FrameRange {
+    /// Consecutive slots are guaranteed only inside this conversion, even
+    /// when the next physical page is also part of the same allocation.
+    pub(super) fn ready_ram_slots(self, page: usize, limit: usize) -> Option<(usize, usize, usize)> {
+        if !self.ready || self.failed || self.quarantined || self.device
+            || limit == 0 || !self.contains(page)
+        {
+            return None;
+        }
+        let offset = page - self.base_page;
+        Some((self.node?, offset, limit.min(self.page_count - offset)))
+    }
+
     pub(super) fn node(self) -> Option<CapabilityDescriptor> { self.node }
     pub(super) fn base_page(self) -> usize { self.base_page }
     pub(super) fn logical_descriptor(self, page: usize) -> Option<CapabilityDescriptor> {

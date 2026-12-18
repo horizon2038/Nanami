@@ -1998,6 +1998,20 @@ The USB terminal smoke test also saves an explicitly named file from BusyBox vi,
 shortens an existing file, exits with `:x`, and checks both files byte-for-byte;
 see [USB tests](../usb/README.md#shell-terminal-and-gui-resize).
 
+## Per-thread CPU clock probe
+
+Build `thread-clock.c` with `cc -O2 -pthread -Wall -Wextra -Werror`.
+Run the same binary under Linux and in a Debian bundle. It reports the
+errno from libc, the direct SYS_clock_gettime call and clock_getres for
+CLOCK_THREAD_CPUTIME_ID. Exit 77 means all three reject this clock with
+EINVAL. Record that as unsupported. Only exit 0 and `THREAD-CLOCK-PASS`
+indicate success.
+
+With an available clock, the probe compares the CPU time of a busy worker
+to the CPU time of the thread waiting in pthread_join. It also checks
+the ordering of the libc and syscall samples. Run on a quiet system to
+avoid starving the worker during its 200 ms interval.
+
 ## Route socket receive paths
 
 Build `netlink-route.c` with `cc -O2 -Wall -Wextra -Werror` and run it in

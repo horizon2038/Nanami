@@ -33,6 +33,13 @@ struct Kernel {
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 mod arch {
     pub mod address_space {
+        pub fn map_range(space: usize, va: usize, attr: nun::capability_call::address_space::Attribute,
+            node: usize, offset: usize, count: usize) -> (Result<(), crate::CapabilityError>, usize) {
+            crate::frame_range_calls::invoke(node, offset, count, va, true, |frame, address| {
+                map(space, frame, address, attr)
+            })
+        }
+
         pub fn unmap_range(space: usize, va: usize, node: usize, offset: usize, count: usize)
             -> (Result<(), crate::CapabilityError>, usize) {
             crate::frame_range_calls::invoke(node, offset, count, va, false, |frame, address| {
@@ -99,6 +106,10 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 struct Memory;
 impl Memory {
     fn ensure_page_tables(&mut self,_:usize,_:usize,_:&mut vm_space::VmSpace)->Result<(),CapabilityError> {Ok(())}
+    fn resolved_frame_slot(&self, frame: usize) -> crate::frame_run::FrameSlot {
+        if frame >= 1_000_000_000 { crate::frame_range_calls::slot(frame) }
+        else { crate::frame_run::FrameSlot::single(frame) }
+    }
     fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
         self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
     }
@@ -1027,4 +1038,52 @@ fn absent_leaf_is_not_cleanup_evidence_when_table_lookup_or_ack_fails() {
     KERNEL.with(|kernel| kernel.borrow_mut().missing_table = false);
     assert_eq!(alpha.release(), Ok(()));
     assert!(!alpha.owns_page());
+}
+
+#[test]
+fn deferred_pool_protection_batches_then_revokes_and_rolls_back_failed_range() {
+    let base = 0x800000;
+    let pages = 96;
+    let first = 1000;
+    for failure in [None, Some(Failure::Before), Some(Failure::After)] {
+        let mut alpha = Alpha::new(0);
+        alpha.processes.register_pool_page_run(1, base, 500, first, pages).unwrap();
+        let vm = alpha.processes.vm_space_mut(1).unwrap();
+        for i in 0..pages {
+            let va = base + i * PAGE_SIZE;
+            vm.record_frame(va, 1_000_000_000 + first + i).unwrap();
+            vm.set_permissions(va, 1);
+            vm.mark_mapping_deferred(va);
+        }
+        crate::frame_range_calls::RANGE_COUNTS.with(|counts| counts.set((0, 0)));
+        let request = OsRequestEvent {
+            identifier: 1, arg0: 1, arg1: base, arg2: pages * PAGE_SIZE, arg3: 5,
+        };
+        if let Some(kind) = failure {
+            KERNEL.with_borrow_mut(|k| {
+                k.map_failure = Some(kind);
+                k.map_failure_at = Some(32);
+            });
+            assert_eq!(alpha.handle_mapping_protect_request(request), Err(CapabilityError::Fatal));
+            let vm = alpha.processes.vm_space(1).unwrap();
+            for i in 0..pages {
+                let va = base + i * PAGE_SIZE;
+                assert_eq!(vm.permissions(va), 1);
+                assert!(vm.mapping_deferred(va) && !vm.frame_may_be_present(va));
+            }
+            KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+        }
+        alpha.handle_mapping_protect_request(request).unwrap();
+        KERNEL.with_borrow(|k| assert_eq!(k.ptes.len(), pages));
+        alpha.handle_mapping_protect_request(OsRequestEvent { arg3: 0, ..request }).unwrap();
+        KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+        let vm = alpha.processes.vm_space(1).unwrap();
+        for i in 0..pages {
+            let va = base + i * PAGE_SIZE;
+            assert_eq!(vm.permissions(va), 0);
+            assert_eq!(vm.find_frame(va), Some(1_000_000_000 + first + i));
+        }
+        assert_eq!(crate::frame_range_calls::RANGE_COUNTS.with(|counts| counts.get()),
+            (1 + usize::from(failure.is_some()), 1));
+    }
 }

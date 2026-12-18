@@ -353,6 +353,23 @@ impl MemoryManager {
         self.kernel_object_generic
     }
 
+    /// Recover the slot of a live, ordinary pool Frame from the VM snapshot.
+    /// The Alpha directory fixes the Node depth, but each Frame pool chooses
+    /// its own radix. Process, bootstrap and large-page keys stay scalar.
+    pub(crate) fn resolved_frame_slot(&self, frame: CapabilityDescriptor) -> FrameSlot {
+        use crate::nanami_utils::descriptor::descriptor_depth;
+        let Some(node) = self.capability_directory.containing_leaf(frame) else {
+            return FrameSlot::single(frame);
+        };
+        let depth = descriptor_depth(frame);
+        let radix = depth - descriptor_depth(node);
+        if depth > nun::WORD_BITS || radix > PHYSICAL_LEAF_RADIX {
+            return FrameSlot::single(frame);
+        }
+        let offset = (frame >> (nun::WORD_BITS - depth)) & ((1 << radix) - 1);
+        FrameSlot::pooled(frame, node, offset)
+    }
+
     /// Recognize permanent Alpha pool caps in already-resolved Frame metadata.
     /// This checks namespace/lifetime, not validity, rights or memory attributes.
     pub(super) fn is_pool_frame_descriptor(&self, frame: CapabilityDescriptor) -> bool {

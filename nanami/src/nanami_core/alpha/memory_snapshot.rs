@@ -1,6 +1,7 @@
 //! Immutable owned RAM snapshots mapped privately into supervised sealed tasks.
 use super::*;
 use crate::nanami_core::frame_run::FrameRun;
+use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 use nun::capability_call::address_space::Attribute;
 
 fn publish_run(vm: &mut crate::nanami_core::vm_space::VmSpace, space: usize, run: FrameRun<Attribute>)
@@ -15,8 +16,6 @@ fn publish_run(vm: &mut crate::nanami_core::vm_space::VmSpace, space: usize, run
         },
     )
 }
-
-use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 pub(super) const SNAPSHOT_POPULATE_PAGES: usize = match option_env!("NANAMI_SNAPSHOT_POPULATE_WIDE") {
     Some(value) if value.len() == 1 && value.as_bytes()[0] == b'1' => 512,
@@ -278,20 +277,35 @@ impl Alpha {
                     // Record the already-ensured table through the ordinary
                     // tracker once, without evicting/reinserting a warm hint.
                     vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
-                    for (index, &frame) in storage.iter().enumerate() {
-                        let address = va + index * PAGE_SIZE;
-                        if let Err(error) = arch::address_space::map(space, frame, address, attributes) {
-                            // Ownership of the complete source-alias batch was
-                            // already registered. Drop only known-unattempted
-                            // metadata, not references or RAM, and restore the
-                            // exact scalar prefix, including a possible PTE.
-                            for tail in index + 1..FRAME_WORD_PAGES {
+                    let mut mapped = 0;
+                    while mapped < FRAME_WORD_PAGES {
+                        let batch = FrameRun::prefix(
+                            va + mapped * PAGE_SIZE,
+                            self.memory.resolved_frame_slot(storage[mapped]),
+                            attributes,
+                            storage.iter().enumerate().skip(mapped + 1).map(|(i, &frame)| {
+                                (va + i * PAGE_SIZE, self.memory.resolved_frame_slot(frame))
+                            }),
+                        );
+                        let result = batch.submit(
+                            |frame| arch::address_space::map(space, frame, batch.base, attributes),
+                            |node, slot, count| arch::address_space::map_range(
+                                space, batch.base, attributes, node, slot, count),
+                            |address, confirmed| {
+                                mapped += 1;
+                                if !confirmed { vm.mark_mapping_uncertain(address); }
+                            },
+                        );
+                        if let Err(error) = result {
+                            // Every alias is owned. Only drop the unattempted
+                            // tail. The preceding failed fence can cover more
+                            // than one leaf, even with a full completion count.
+                            for tail in mapped..FRAME_WORD_PAGES {
                                 vm.forget_frame(va + tail * PAGE_SIZE);
                             }
-                            for prefix in 0..=index {
+                            for prefix in 0..mapped {
                                 vm.set_permissions(va + prefix * PAGE_SIZE, permissions);
                             }
-                            vm.mark_mapping_uncertain(address);
                             return Err(error);
                         }
                     }

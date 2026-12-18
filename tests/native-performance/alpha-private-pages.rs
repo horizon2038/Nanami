@@ -560,6 +560,10 @@ impl Memory {
         if let Some((first, pages))=hint { assert!(page>=first && page-first<pages); }
         self.ensure_alpha_frame_at_physical_index(page)
     }
+    fn resolved_frame_slot(&self, frame: usize) -> crate::frame_run::FrameSlot {
+        if frame >= 100000 && frame & SLICE_KEY == 0 { crate::frame_range_calls::slot(frame) }
+        else { crate::frame_run::FrameSlot::single(frame) }
+    }
     fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
         self.physical_frame_descriptor_from_index(page).map(|frame| {
             if frame & SLICE_KEY == 0 { crate::frame_range_calls::slot(frame) }

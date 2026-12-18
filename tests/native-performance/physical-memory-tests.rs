@@ -2333,3 +2333,35 @@ fn partition_exhaustion_is_bounded_and_does_not_fall_back_to_device_authority() 
         assert_eq!(memory.delegation_records().count(), records);
     }
 }
+
+#[test]
+fn resolved_frame_range_reconstructs_real_node_and_nonzero_offset() {
+    use frame_run::FrameRun;
+    let (mut memory, _) = boot(40, true);
+    let base = 0x200000000;
+    let _ = map(&mut memory, base, false);
+    let mut pending = None;
+    let mut descriptors = Vec::new();
+    for index in 17..147 {
+        let va = base + index * 4096;
+        let page = va >> 12;
+        memory.ensure_alpha_frame_at_physical_index(page).unwrap();
+        let frame = memory.physical_frame_descriptor_from_index(page).unwrap();
+        descriptors.push(frame);
+        assert!(FrameRun::push(&mut pending, va, memory.resolved_frame_slot(frame), ()).is_none());
+    }
+    pending.unwrap().submit(
+        |_| panic!("expected a physical frame range"),
+        |node, offset, count| {
+            assert_eq!((offset, count), (17, 130));
+            FAKE.with_borrow(|fake| {
+                let radix = fake.caps[&node].radix;
+                for (i, frame) in descriptors.iter().enumerate() {
+                    assert_eq!(*frame, make_child_slot_descriptor(node, radix, offset + i));
+                }
+            });
+            (Ok(()), count)
+        },
+        |_, ok| assert!(ok),
+    ).unwrap();
+}

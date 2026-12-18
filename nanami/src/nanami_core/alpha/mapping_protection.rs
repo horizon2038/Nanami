@@ -1,4 +1,5 @@
 use super::*;
+use crate::nanami_core::frame_run::FrameRun;
 use crate::nanami_core::vm_space::FRAME_WORD_BYTES;
 
 /// Request-local rollback data, not a capability or persistent mapping key.
@@ -288,7 +289,11 @@ impl Alpha {
         let mut confirmed_deferred_pages = 0usize;
         #[cfg(not(test))]
         let mut kept_deferred_pages = 0usize;
-        for (index, &page) in pages.iter().enumerate() {
+        let mut next = 0;
+        while next < pages.len() {
+            let index = next;
+            let page = pages[index];
+            next += 1;
             let (va, frame, old, deferred) = page.fields();
             let Some(frame) = frame else {
                 vm.set_permissions(va, permissions);
@@ -313,6 +318,52 @@ impl Alpha {
                     self.memory.ensure_page_tables(entry.address_space, va, vm)?;
                     vm.record_frame(va, frame).map_err(|_| CapabilityError::Fatal)?;
                 }
+                // Batch one-way transitions only. An active leaf changing
+                // rights still needs an acknowledged removal before its MAP.
+                // Exclude device mappings, unconfirmed PTEs and writable COW.
+                let removing = permissions == 0 && !deferred && old != 0
+                    && vm.hardware_permissions(va) != 0;
+                if next < pages.len() && (confirmed_deferred || removing) && vm.device_page(va).is_none() {
+                    let following = pages[next..].iter().map_while(|page| {
+                        let (addr, frame, rights, absent) = page.fields();
+                        let frame = frame?;
+                        if rights == 0 || absent != deferred || vm.device_page(addr).is_some() {
+                            return None;
+                        }
+                        if removing {
+                            if vm.hardware_permissions(addr) == 0 { return None; }
+                        } else if (keep_deferred && addr - base >= FRAME_WORD_BYTES)
+                            || !vm.page_tables_ready(addr) {
+                            return None;
+                        }
+                        Some((addr, self.memory.resolved_frame_slot(frame)))
+                    });
+                    let run = FrameRun::prefix(va, self.memory.resolved_frame_slot(frame), (), following);
+                    if run.len() > 1 {
+                        let space = entry.address_space;
+                        next = index + run.len();
+                        let attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
+                            .ok_or(CapabilityError::InvalidArgument)?;
+                        #[cfg(not(test))]
+                        if confirmed_deferred { confirmed_deferred_pages += run.len(); }
+                        return run.submit(
+                            |_| unreachable!(),
+                            |node, offset, count| if removing {
+                                arch::address_space::unmap_range(space, va, node, offset, count)
+                            } else {
+                                arch::address_space::map_range(space, va, attributes, node, offset, count)
+                            },
+                            |address, confirmed| {
+                                if !confirmed { vm.mark_mapping_uncertain(address); }
+                                else if removing { vm.confirm_unmapped(address); }
+                                else {
+                                    vm.complete_deferred_mapping(address);
+                                    vm.set_permissions(address, permissions);
+                                }
+                            },
+                        );
+                    }
+                }
                 if confirmed_deferred {
                     #[cfg(not(test))]
                     { confirmed_deferred_pages += 1; }
@@ -322,7 +373,7 @@ impl Alpha {
                 }
             })();
             if let Err(error) = changed {
-                Self::restore_protection_pages(vm, entry.address_space, &pages[..=index])?;
+                Self::restore_protection_pages(vm, entry.address_space, &pages[..next])?;
                 return Err(error);
             }
         }

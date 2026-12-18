@@ -36,6 +36,21 @@ pub(crate) struct FrameRun<A> {
 }
 
 impl<A: PartialEq> FrameRun<A> {
+    fn extend(&mut self, va: usize, slot: FrameSlot) -> bool {
+        let (Some((node, start)), Some((next_node, offset))) = (self.first.location, slot.location)
+        else {
+            return false;
+        };
+        if node != next_node
+            || start + self.count != offset
+            || va.checked_sub(self.base) != Some(self.count * PAGE_SIZE)
+        {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
     pub fn push(
         pending: &mut Option<Self>,
         va: usize,
@@ -43,17 +58,8 @@ impl<A: PartialEq> FrameRun<A> {
         attributes: A,
     ) -> Option<Self> {
         if let Some(run) = pending {
-            if let (Some((node, start)), Some((next_node, offset))) =
-                (run.first.location, slot.location)
-            {
-                if node == next_node
-                    && start + run.count == offset
-                    && run.attributes == attributes
-                    && va.checked_sub(run.base) == Some(run.count * PAGE_SIZE)
-                {
-                    run.count += 1;
-                    return None;
-                }
+            if run.attributes == attributes && run.extend(va, slot) {
+                return None;
             }
         }
         pending.replace(Self {
@@ -62,6 +68,33 @@ impl<A: PartialEq> FrameRun<A> {
             first: slot,
             count: 1,
         })
+    }
+
+    /// Return the contiguous prefix of an already validated descriptor list.
+    pub fn prefix(
+        base: usize,
+        first: FrameSlot,
+        attributes: A,
+        following: impl Iterator<Item = (usize, FrameSlot)>,
+    ) -> Self {
+        let mut run = Self {
+            base,
+            first,
+            attributes,
+            count: 1,
+        };
+        if first.location.is_some() {
+            for (va, slot) in following {
+                if !run.extend(va, slot) {
+                    break;
+                }
+            }
+        }
+        run
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
     }
 
     /// Invoke exactly once. MR2 is a completed prefix, not a fence. A fatal

@@ -153,6 +153,10 @@ impl Memory {
     fn is_pool_frame_descriptor(&self, frame: usize) -> bool { frame >= 1_000_000_000 }
 }
 impl Memory {
+    fn resolved_frame_slot(&self, frame: usize) -> crate::frame_run::FrameSlot {
+        if frame >= 1_000_000_000 { crate::frame_range_calls::slot(frame) }
+        else { crate::frame_run::FrameSlot::single(frame) }
+    }
     fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
         self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
     }
@@ -528,6 +532,19 @@ fn eager_snapshot_marks_the_source_once_and_keeps_all_independent_aliases() {
     }
 }
 
+// A failed shootdown leaves the current word's attempted prefix uncertain.
+// Previous words already completed their own fences. A partial final word is
+// still installed per leaf, so only its failing leaf needs quarantine.
+fn eager_uncertain(page: usize, failed: usize, pages: usize) -> bool {
+    let word = crate::vm_space::FRAME_WORD_PAGES;
+    let start = failed / word * word;
+    if snapshots::EAGER_SNAPSHOT_WORDS && start + word <= pages {
+        (start..=failed).contains(&page)
+    } else {
+        page == failed
+    }
+}
+
 #[test]
 fn snapshot_map_failure_keeps_the_entire_owned_batch_and_never_invents_tail_ptes() {
     for failed in [0, 1, 63, 64, 65] {
@@ -549,7 +566,7 @@ fn snapshot_map_failure_keeps_the_entire_owned_batch_and_never_invents_tail_ptes
                 assert_eq!(a.processes.physical_reference_count(allocation), 2);
                 let vm = a.processes.vm_space(1).unwrap();
                 assert_eq!(vm.find_frame(va).is_some(), page <= failed);
-                assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                assert_eq!(vm.mapping_is_uncertain(va), eager_uncertain(page, failed, pages));
                 assert_eq!(vm.frame_may_be_present(va), page <= failed);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)),
                     page < failed || (page == failed && after_install)));
@@ -779,7 +796,7 @@ fn eager_snapshot_words_keep_scalar_rights_frames_and_mapping_order_with_fewer_p
 }
 
 #[test]
-fn eager_snapshot_word_failures_match_scalar_prefix_and_keep_unattempted_ram_referenced() {
+fn eager_snapshot_word_failures_pin_the_unfenced_prefix_and_keep_unattempted_ram_referenced() {
     for rights in [1, 5] {
         for failed in [0, 1, 31, 32, 63, 64, 65, 127, 128, 129] {
             for after in [false, true] {
@@ -802,9 +819,9 @@ fn eager_snapshot_word_failures_match_scalar_prefix_and_keep_unattempted_ram_ref
                     let vm = a.processes.vm_space(1).unwrap();
                     assert_eq!(vm.find_frame(va).is_some(), page <= failed);
                     assert_eq!(vm.private_page_shared(va), page <= failed);
-                    assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                    assert_eq!(vm.mapping_is_uncertain(va), eager_uncertain(page, failed, pages));
                     assert_eq!(vm.frame_may_be_present(va), page <= failed);
-                    assert_eq!(vm.permissions(va), if page == failed { 0 } else if page < failed { rights } else { 7 });
+                    assert_eq!(vm.permissions(va), if eager_uncertain(page, failed, pages) { 0 } else if page < failed { rights } else { 7 });
                     KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)),
                         page < failed || page == failed && after));
                     assert_eq!(a.byte(4, source + page * PAGE_SIZE), 0x30u8.wrapping_add(page as u8));
@@ -956,7 +973,7 @@ fn contiguous_snapshot_map_failures_keep_every_owner_and_unknown_pte() {
                 assert_eq!(a.processes.physical_reference_count(reference), 2);
                 let vm = a.processes.vm_space(1).unwrap();
                 assert_eq!(vm.find_frame(va).is_some(), page <= failed);
-                assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                assert_eq!(vm.mapping_is_uncertain(va), eager_uncertain(page, failed, 66));
                 assert_eq!(vm.frame_may_be_present(va), page <= failed);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)), page < failed || (page == failed && after)));
             }

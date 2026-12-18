@@ -256,6 +256,10 @@ impl Memory {
         }
         Ok(())
     }
+    fn resolved_frame_slot(&self, frame: usize) -> crate::frame_run::FrameSlot {
+        if frame >= 0x4000_0000 { crate::frame_range_calls::slot(frame) }
+        else { crate::frame_run::FrameSlot::single(frame) }
+    }
     fn physical_frame_slot(&self, page: usize) -> Option<crate::frame_run::FrameSlot> {
         self.physical_frame_descriptor_from_index(page).map(crate::frame_range_calls::slot)
     }

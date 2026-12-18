@@ -28,6 +28,12 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
     const PAGE: Word = 4096;
     const AHEAD: Word = 7 * PAGE;
     let (group, previous) = runtime.anonymous_write_tip.get()?;
+    // A scalar acknowledgement means this window did not admit the run.
+    // Do not ask Alpha to prove absence again at every neighboring fault.
+    // This suppresses speculation only. The scalar request still repairs CoW.
+    if runtime.declined_anonymous_run.get() == Some((group, base)) {
+        return None;
+    }
     if group == 0 || group != runtime.vm_group(pid) || page.abs_diff(previous) != PAGE {
         return None;
     }
@@ -199,6 +205,12 @@ pub(crate) fn materialize_private_write_fault(
                     process.mappings.record_anonymous_write(page);
                     if fused {
                         runtime.anonymous_write_tip.set(Some((process.vm_group, repaired)));
+                        let window = (process.vm_group, base);
+                        if tip.is_some() && repaired == page {
+                            runtime.declined_anonymous_run.set(Some(window));
+                        } else if runtime.declined_anonymous_run.get() != Some(window) {
+                            runtime.declined_anonymous_run.set(None);
+                        }
                     }
                 }
             }

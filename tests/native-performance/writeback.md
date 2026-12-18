@@ -11,8 +11,11 @@ writeback.
 The ext2 server submits the existing coalesced writes. It returns to dispatch
 with dirty cache entries pinned while the device makes them durable. In a
 mixed batch, the data fence must complete before the server submits metadata.
-A conflicting store drains that first fence and submits the old metadata,
-preserving the store's input in the shared scratch window. Stores can replace
+Only stores overlapping unsent metadata from this batch drain that first
+fence. They submit the old metadata while preserving the store's input in
+the shared scratch window. The metadata pass skips later allocations, even
+when adjacent on disk. Rewrites of submitted data and unrelated metadata
+stay dirty for the next batch without waiting for the first fence. Stores can replace
 entries while the last fence is pending. Each replacement drops its old
 selection so the earlier completion cannot clean new bytes.
 

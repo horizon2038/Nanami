@@ -1155,10 +1155,11 @@ fn replacing_metadata_after_submission_survives_the_previous_fence() {
     let rt = &mut fixture.runtime;
     async_read::periodic_writeback(rt).unwrap();
     fixture.scratch.fill(0xce);
-    async_read::before_store(rt).unwrap();
+    async_read::before_store(rt, 14, 2).unwrap();
     assert!(rt.async_read.has_background_write());
-    // Only the first mutation needs the earlier data barrier.
-    async_read::before_store(rt).unwrap();
+    // The overlap at the very end of the run must advance the data fence.
+    DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.pending), (1, Some(2))));
+    async_read::before_store(rt, 15, 1).unwrap();
     assert!(fixture.scratch.iter().all(|&b| b == 0xce));
     rt.block_cache.store(15, &fixture.scratch, Some(block_cache::BlockKind::Metadata));
     async_read::settle_background(rt).unwrap();
@@ -1169,6 +1170,57 @@ fn replacing_metadata_after_submission_survives_the_previous_fence() {
     DEVICE.with_borrow(|device| {
         assert_eq!(device.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16), (15, 0xce)]);
         assert_eq!(device.barriers, 3);
+    });
+}
+
+#[test]
+fn later_allocations_and_rewrites_stay_out_of_the_pending_metadata_pass() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let mut fixture = mixed_periodic_fixture();
+    let rt = &mut fixture.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    // Data already submitted, unrelated allocation metadata, and a range
+    // ending exactly at the pinned row must all leave the first FLUSH pending.
+    async_read::before_store(rt, 30, 1).unwrap();
+    rt.block_cache.store(30, &[0x53; BLOCK], Some(Data));
+    async_read::before_store(rt, 16, 1).unwrap();
+    rt.block_cache.store(16, &[0x54; BLOCK], Some(Metadata));
+    async_read::before_store(rt, 14, 1).unwrap();
+    DEVICE.with_borrow_mut(|d| {
+        assert_eq!((d.barriers, d.pending), (0, Some(1)));
+        d.ready = true;
+    });
+    async_read::completed(rt);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16)]);
+        assert_eq!((d.barriers, d.pending), (1, Some(2)));
+    });
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 2);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes[3..], [(30, 0x53), (16, 0x54)]);
+        assert_eq!(d.barriers, 4);
+    });
+}
+
+#[test]
+fn reusing_a_metadata_block_for_data_preserves_the_earlier_metadata_image() {
+    use block_cache::BlockKind::Data;
+    let mut fixture = mixed_periodic_fixture();
+    let rt = &mut fixture.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::before_store(rt, 15, 1).unwrap();
+    rt.block_cache.store(15, &[0x55; BLOCK], Some(Data));
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes[2..], [(15, 0x16), (15, 0x55)]);
+        assert_eq!(d.barriers, 3);
     });
 }
 
@@ -1225,7 +1277,7 @@ fn data_only_barrier_cannot_retire_later_data_or_pull_in_new_metadata() {
     async_read::configure(rt);
     rt.block_cache.store(30, &[0x51; BLOCK], Some(Data));
     async_read::periodic_writeback(rt).unwrap();
-    async_read::before_store(rt).unwrap();
+    async_read::before_store(rt, 30, 1).unwrap();
     rt.block_cache.store(30, &[0x52; BLOCK], Some(Data));
     rt.block_cache.store(18, &[0x53; BLOCK], Some(Metadata));
     DEVICE.with_borrow_mut(|d| {

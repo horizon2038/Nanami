@@ -946,6 +946,11 @@ impl BlockCache {
 
     pub(super) fn finish_background_write(&mut self, durable: bool) {
         for entry in &mut self.entries {
+            // The data fence releases submitted data only. The selected
+            // metadata remains pinned through its own write and fence.
+            if durable && entry.dirty == Some(BlockKind::Metadata) && !entry.submitted {
+                continue;
+            }
             if core::mem::take(&mut entry.background) && durable && entry.submitted {
                 entry.dirty = None;
                 entry.data_owner = None;
@@ -953,6 +958,14 @@ impl BlockCache {
                 self.dirty_count -= 1;
             }
         }
+    }
+
+    pub(super) fn overlaps_pending_metadata(&self, first: usize, count: usize) -> bool {
+        let Some(end) = first.checked_add(count) else { return true; };
+        self.index.range(first..end).any(|(_, &slot)| {
+            let row = &self.entries[slot];
+            row.background && !row.submitted && row.dirty == Some(BlockKind::Metadata)
+        })
     }
 
     pub(super) fn fail_background_write(&mut self, failure: WritebackFailure) {
@@ -1001,7 +1014,7 @@ impl BlockCache {
         // Persist data before publishing metadata. This is ordered writeback,
         // not a journal: interrupted metadata updates can still require fsck.
         for kind in [BlockKind::Data, BlockKind::Metadata] {
-            let wrote = self.write_kind(port, scratch, device_blocks_per_block, kind)?;
+            let wrote = self.write_kind(port, scratch, device_blocks_per_block, kind, false)?;
             if wrote {
                 nanami_client::block::block_device_flush(port).map_err(|error| WritebackFailure {
                     error,
@@ -1019,13 +1032,16 @@ impl BlockCache {
     /// An earlier range submission still requires a durability barrier.
     fn write_kind(
         &self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize, kind: BlockKind,
+        selected_only: bool,
     ) -> Result<bool, WritebackFailure> {
         let max_blocks = scratch.len() / self.block_size;
         let mut first = 0;
         let mut count = 0;
         let mut wrote = false;
         for (&block, &slot) in &self.index {
-            if self.entries[slot].dirty != Some(kind) {
+            if self.entries[slot].dirty != Some(kind)
+                || (selected_only && !self.entries[slot].background)
+            {
                 continue;
             }
             wrote = true;
@@ -1060,11 +1076,14 @@ impl BlockCache {
         if !self.is_dirty() {
             return Ok(None);
         }
+        // Only a continuation starts at metadata. Never publish newer
+        // allocation metadata before the data it depends on is durable.
+        let continuation = first == BlockKind::Metadata;
         let selected = self.with_writeback_scratch(scratch, |cache, buf| {
-            if cache.write_kind(port, buf, ratio, first)? {
+            if cache.write_kind(port, buf, ratio, first, continuation)? {
                 return Ok(Some(first));
             }
-            if first == BlockKind::Data && cache.write_kind(port, buf, ratio, BlockKind::Metadata)? {
+            if !continuation && cache.write_kind(port, buf, ratio, BlockKind::Metadata, false)? {
                 return Ok(Some(BlockKind::Metadata));
             }
             Ok(None)
@@ -1072,11 +1091,15 @@ impl BlockCache {
         let Some(kind) = selected else { return Ok(None); };
         let mut follow = false;
         for entry in &mut self.entries {
-            debug_assert!(!entry.background);
+            if continuation && !entry.background {
+                continue;
+            }
+            debug_assert_eq!(entry.background, continuation);
             if entry.dirty == Some(kind) {
                 entry.background = true;
                 entry.submitted = true;
             } else if entry.dirty == Some(BlockKind::Metadata) {
+                entry.background = true;
                 follow = true;
             }
         }

@@ -293,7 +293,7 @@ fn cache_write(
 ) -> Result<(), RequestError> {
     validate_run(runtime, block, count)?;
     #[cfg(target_os = "none")]
-    async_read::before_store(runtime)?;
+    async_read::before_store(runtime, block, count)?;
     runtime.block_cache.check_writable()?;
     if !runtime.block_cache.has_room_for(block, count) {
         flush_blocks(runtime)?;

@@ -85,14 +85,16 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
 }
 
-/// Data FLUSH may still own the dependency on the old metadata. Submit
-/// that metadata before changing any cached blocks. Once the last FLUSH
-/// is in flight, fresh stores invalidate only their own background marks.
-pub(crate) fn before_store(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
+/// Only an overwrite of this generation's unsent metadata needs a fence.
+/// Submitted bytes are already owned by the device. Other writes either
+/// invalidate their data mark or belong entirely to the next generation.
+pub(crate) fn before_store(
+    runtime: &mut Ext2Runtime, block: usize, count: usize,
+) -> Result<(), RequestError> {
     if periodic_barriers() && matches!(
         runtime.async_read.background.pending,
         Some((_, Operation::Periodic(PeriodicFence { follow: true, .. })))
-    ) {
+    ) && runtime.block_cache.overlaps_pending_metadata(block, count) {
         drain(runtime, false)?;
     }
     Ok(())

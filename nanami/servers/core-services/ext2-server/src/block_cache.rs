@@ -416,7 +416,6 @@ impl BlockCache {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn contains(&self, block: usize) -> bool {
         self.index.contains_key(&block)
     }

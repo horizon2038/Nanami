@@ -285,6 +285,20 @@ fn get_read_data_run(
     modeled_run(runtime, inode, logical, maximum, true)
 }
 
+mod data_run {
+    use super::*;
+
+    pub(super) fn plan_read_data_run(
+        runtime: &mut Ext2Runtime, _: &Ext2Inode, logical: usize, limit: usize,
+    ) -> Result<Result<(u32, usize), usize>, RequestError> {
+        let mapping = &runtime.mapping[logical..];
+        let first = mapping[0];
+        let count = mapping.iter().take(limit).enumerate()
+            .take_while(|(i, block)| **block as usize == first as usize + i).count();
+        Ok(Ok((first, count)))
+    }
+}
+
 fn modeled_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize, holes: bool,
 ) -> Result<(u32, usize), RequestError> {

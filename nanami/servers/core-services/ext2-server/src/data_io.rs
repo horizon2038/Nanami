@@ -37,6 +37,35 @@ pub(super) fn sync_range(runtime: &mut Ext2Runtime, inode: &Ext2Inode,
     Ok(())
 }
 
+/// Extend a cold sequential read in the same device command. The preceding
+/// block must be resident and contiguous in this file. The planner consults
+/// only the inode and resident pointer tables, never a second device request.
+fn sequential_blocks(
+    runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, block: usize, demand: usize,
+) -> usize {
+    let size = runtime.block_size;
+    let limit = (32 * 1024).min(runtime.block_shm_size)
+        .min(runtime.block_cache.io_budget_bytes() / 4) / size;
+    let limit = limit.min((inode.size as usize).div_ceil(size).saturating_sub(logical))
+        .min(runtime.block_count.saturating_sub(block));
+    if logical == 0 || limit <= demand || block == 0 || runtime.block_cache.contains(block)
+        || !runtime.block_cache.contains(block - 1)
+    {
+        return demand;
+    }
+    let Ok(Ok((previous, count))) =
+        data_run::plan_read_data_run(runtime, inode, logical - 1, limit + 1)
+    else { return demand; };
+    if previous == 0 || previous as usize + 1 != block || count <= demand + 1 {
+        return demand;
+    }
+    // Even a clean resident block ends this read. In particular we must
+    // neither read past a dirty block nor replace it with stale disk bytes.
+    let end = block + count - 1;
+    runtime.block_cache.read_gaps(block..end).next()
+        .map_or(demand, |gap| demand.max(gap.len()))
+}
+
 pub(super) fn read_file(
     runtime: &mut Ext2Runtime,
     session: ClientSession,
@@ -96,8 +125,18 @@ pub(super) fn read_file(
                 n,
             )
         };
-        read_blocks_into(runtime, physical_block as usize, run_blocks, block_offset, output, streaming)
-            .map_err(map_request_error_to_status)?;
+        let block = physical_block as usize;
+        let fetch = if block_offset == 0 && copied == 0 && n == len && n <= 8192 && n % block_size == 0 {
+            sequential_blocks(runtime, &inode, logical_block, block, run_blocks)
+        } else { run_blocks };
+        // Only the requested bytes enter the client window. A definitive
+        // device rejection of a wider range may concern only its suffix.
+        // Do not add a retry on an uncertain transport or protocol failure.
+        match read_blocks_into(runtime, block, fetch, block_offset, output, streaming) {
+            Err(RequestError::Status(_)) if fetch > run_blocks =>
+                read_blocks_into(runtime, block, run_blocks, block_offset, output, streaming),
+            result => result,
+        }.map_err(map_request_error_to_status)?;
         copied += n;
         remaining -= n;
     }

@@ -1,10 +1,10 @@
 use super::{
-    build_netlink_dump, ensure_udp_bound, map_network_error, map_request_error, net, network_ipv4,
+    ensure_udp_bound, map_network_error, map_request_error, net, network_ipv4,
     process_netlink_request, read_linux_iovecs, read_linux_msghdr, read_network_u16_be,
     read_network_u32_be, read_sockaddr_in, read_target_memory_to_network, sys_netlink_send,
     write_linux_ipv4_header, write_sockaddr_nl_value, write_sockaddr_result, write_target_memory,
     write_u32_to_target, LinuxFileKind, RequestError, Runtime, Word, EAGAIN, EBADF, EDESTADDRREQ,
-    EFAULT, EIO, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
+    EFAULT, EIO, EMSGSIZE, ENOTCONN, ENOTSOCK, ICMP_SOCKET_PAYLOAD_MAX,
     LINUX_ICMP_HEADER_LEN, LINUX_IOV_MAX, LINUX_IPPROTO_ICMP, LINUX_IPV4_HEADER_LEN,
     LINUX_SOCKADDR_NL_LEN, NETWORK_PAYLOAD_OFFSET, NETWORK_SEND_RETRIES, TCP_FLAG_ACK,
     TCP_FLAG_PSH, UDP_SOCKET_PAYLOAD_MAX,
@@ -170,18 +170,7 @@ pub(super) fn sys_recvfrom(
     fd: Word,
     buffer: Word,
     len: Word,
-    address: Word,
-    address_len: Word,
-) -> Result<Word, i32> {
-    sys_socket_recv(runtime, pid, fd, buffer, len, address, address_len)
-}
-
-pub(super) fn sys_socket_recv(
-    runtime: &mut Runtime,
-    pid: Word,
-    fd: Word,
-    buffer: Word,
-    len: Word,
+    flags: Word,
     address: Word,
     address_len: Word,
 ) -> Result<Word, i32> {
@@ -191,7 +180,7 @@ pub(super) fn sys_socket_recv(
     let store = |runtime: &Runtime, bytes: &[u8]| {
         super::copyout_owned(runtime, pid, buffer, bytes)
     };
-    socket_recv_payload(runtime, pid, fd, len, address, address_len, store)
+    socket_recv_payload(runtime, pid, fd, len, flags, address, address_len, store)
 }
 
 pub(super) fn socket_recv_payload(
@@ -199,14 +188,15 @@ pub(super) fn socket_recv_payload(
     pid: Word,
     fd: Word,
     len: Word,
+    flags: Word,
     address: Word,
     address_len: Word,
     store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>,
 ) -> Result<Word, i32> {
-    if len == 0 {
+    let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    if len == 0 && file.kind != LinuxFileKind::SocketNetlink {
         return Ok(0);
     }
-    let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let (received, source_offset, peer_ip, peer_port) = match file.kind {
         LinuxFileKind::SocketUdp => {
             file = ensure_udp_bound(runtime, pid, fd, file)?;
@@ -285,7 +275,21 @@ pub(super) fn socket_recv_payload(
             }
             (received + LINUX_IPV4_HEADER_LEN, 0, peer_ip, 0)
         }
-        LinuxFileKind::SocketNetlink => return Err(EOPNOTSUPP),
+        LinuxFileKind::SocketNetlink => {
+            return super::netlink::receive(runtime, pid, fd, file, flags, |runtime, bytes| {
+                let copied = bytes.min(len);
+                if copied != 0 {
+                    let data = unsafe {
+                        core::slice::from_raw_parts(runtime.posix_shm as *const u8, copied)
+                    };
+                    store(runtime, data)?;
+                }
+                if address != 0 {
+                    super::netlink::write_sender(runtime, pid, address, address_len, 0)?;
+                }
+                Ok(copied)
+            });
+        }
         LinuxFileKind::SocketTcpListener => return Err(ENOTCONN),
         _ => return Err(ENOTSOCK),
     };
@@ -354,33 +358,27 @@ pub(super) fn sys_recvmsg(
     let mut bases = [0 as Word; LINUX_IOV_MAX as usize];
     let mut lens = [0 as Word; LINUX_IOV_MAX as usize];
     read_linux_iovecs(runtime, pid, iov, iov_count, &mut bases, &mut lens)?;
-    let response_len = build_netlink_dump(runtime, pid, file.posix_fd as u16, file.peer_ip)?;
-
-    let mut copied = 0;
-    let mut index = 0usize;
-    while index < iov_count as usize && copied < response_len {
-        let chunk = lens[index].min(response_len - copied);
-        if chunk != 0 {
-            super::copyout_from(runtime, pid, bases[index], runtime.posix_shm + copied, chunk)?;
-            copied += chunk;
+    super::netlink::receive(runtime, pid, fd, file, flags, |runtime, bytes| {
+        let mut copied = 0;
+        for i in 0..iov_count {
+            let chunk = lens[i].min(bytes - copied);
+            if chunk != 0 {
+                super::copyout_from(runtime, pid, bases[i], runtime.posix_shm + copied, chunk)?;
+                copied += chunk;
+            }
+            if copied == bytes { break; }
         }
-        index += 1;
-    }
-    if copied < response_len {
-        return Err(EMSGSIZE);
-    }
-
-    if name != 0 && name_len >= LINUX_SOCKADDR_NL_LEN {
-        write_sockaddr_nl_value(runtime.posix_shm, 0);
-        write_target_memory(runtime, pid, name, LINUX_SOCKADDR_NL_LEN)?;
-    }
-    write_u32_to_target(runtime, pid, message + 8, LINUX_SOCKADDR_NL_LEN as u32)?;
-    write_u32_to_target(runtime, pid, message + 48, 0)?;
-
-    let mut updated = file;
-    updated.peer_port = 0;
-    if !runtime.set_linux_file(pid, fd, updated) {
-        return Err(EBADF);
-    }
-    Ok(response_len)
+        let actual = if name != 0 {
+            write_sockaddr_nl_value(runtime.posix_shm, 0);
+            if name_len != 0 {
+                write_target_memory(runtime, pid, name, name_len.min(LINUX_SOCKADDR_NL_LEN))?;
+            }
+            LINUX_SOCKADDR_NL_LEN
+        } else { 0 };
+        write_u32_to_target(runtime, pid, message + 8, actual as u32)?;
+        super::write_guest_words(runtime, pid, message + 40, [0])?;
+        let output_flags = if copied < bytes { super::unix::MSG_TRUNC } else { 0 };
+        write_u32_to_target(runtime, pid, message + 48, output_flags as u32)?;
+        Ok(copied)
+    })
 }

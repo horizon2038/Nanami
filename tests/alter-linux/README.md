@@ -1998,6 +1998,17 @@ The USB terminal smoke test also saves an explicitly named file from BusyBox vi,
 shortens an existing file, exits with `:x`, and checks both files byte-for-byte;
 see [USB tests](../usb/README.md#shell-terminal-and-gui-resize).
 
+## Route socket receive paths
+
+Build `netlink-route.c` with `cc -O2 -Wall -Wextra -Werror` and run it in
+the Debian bundle with the network service available. The same binary can
+run on a Linux host. It requests RTM_GETLINK and RTM_GETADDR on a blocking
+route socket, peeks with both scalar and vectored buffers, checks truncation
+and the sender address, then consumes each dump through recvfrom or read.
+An empty queue must return EAGAIN with MSG_DONTWAIT and stop reporting
+POLLIN. Success prints `NETLINK-ROUTE-PASS`. This test covers solicited
+dumps on one descriptor. It does not exercise multicast notifications.
+
 ## Process inspection
 
 `procfs.c` exercises numeric `/proc` directories, PID-relative `openat`, correct

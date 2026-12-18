@@ -184,7 +184,7 @@ mod socket_io {
         runtime.sent.push(packet);
         Ok(bytes)
     }
-    pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, bytes: Word, _: Word, _: Word,
+    pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, bytes: Word, _: Word, _: Word, _: Word,
         store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>) -> Result<Word, i32> {
         let bytes = bytes.min(runtime.received.len());
         store(runtime, &runtime.received[..bytes])?;

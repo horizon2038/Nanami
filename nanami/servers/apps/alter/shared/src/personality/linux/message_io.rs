@@ -129,6 +129,7 @@ pub(super) fn recv(
         pid,
         fd,
         message.bytes,
+        flags,
         message.name,
         name_len_address,
         |runtime, bytes| {

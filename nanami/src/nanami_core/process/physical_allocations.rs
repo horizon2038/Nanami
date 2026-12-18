@@ -966,8 +966,7 @@ impl PhysicalAllocations {
 
     /// Prefer exact probes only when the bounded query is small relative to
     /// the owner. Large/sparse address spans must not enumerate a huge hole.
-    fn indexed_page_walk(&self, pid: usize, start: usize, end: usize)
-        -> Option<IndexedPageWalk<'_>> {
+    fn indexed_page_count(&self, pid: usize, start: usize, end: usize) -> Option<usize> {
         if start & (super::USER_PAGE_SIZE - 1) != 0 { return None; }
         let count = end.checked_sub(start)?.checked_add(super::USER_PAGE_SIZE - 1)?
             / super::USER_PAGE_SIZE;
@@ -980,6 +979,31 @@ impl PhysicalAllocations {
         // without probing individual empty addresses.
         let count = if self.active.get(pid).is_none_or(|head|
             !self.nodes[head].pages.intersects(start, end)) { 0 } else { count };
+        Some(count)
+    }
+
+    /// A dense snapshot can abandon a tentative prefix at the first hole or
+    /// duplicate. Unlike the general reference walk, it never publishes that
+    /// prefix and therefore needs no second round of probes for uniqueness.
+    pub(super) fn snapshot_pages(
+        &self, pid: usize, start: usize, end: usize,
+    ) -> impl Iterator<Item = Option<ProcessPhysicalAllocation>> + '_ {
+        let mut indexed = if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0") {
+            None
+        } else { self.indexed_page_count(pid, start, end) };
+        let mut linear = self.pages_in_range(pid, start, end);
+        core::iter::from_fn(move || {
+            let Some(remaining) = &mut indexed else { return linear.next().map(Some); };
+            *remaining = remaining.checked_sub(1)?;
+            let va = start + *remaining * super::USER_PAGE_SIZE;
+            Some(self.find_unique(AllocationState::Active, pid, va, 1).ok().flatten())
+        })
+    }
+
+    fn indexed_page_walk(&self, pid: usize, start: usize, end: usize)
+        -> Option<IndexedPageWalk<'_>> {
+        let count = self.indexed_page_count(pid, start, end)?;
+        let lookup = self.lookup.borrow();
         for offset in 0..count {
             let va = start.checked_add(offset.checked_mul(super::USER_PAGE_SIZE)?)?;
             self.unique_position(&lookup, AllocationState::Active, pid, va, 1).ok()?;
@@ -2541,6 +2565,28 @@ mod tests {
         assert!(a.indexed_page_walk(1, 0, usize::MAX).is_none());
         assert!(a.indexed_page_walk(1, 0x10000000, 0x10000000 + 8192 * 4096).is_none());
         assert_range_oracle(&a);
+    }
+
+    #[test]
+    fn dense_snapshot_probes_once_and_declines_a_late_hole_or_duplicate() {
+        let mut a = PhysicalAllocations::default();
+        for page in 0..4096 { a.insert(Active, 1, sample(page * 4096, page + 1, 1)); }
+        assert!(a.index_owner(1));
+        let start = 4096;
+        let end = start + 256 * 4096;
+        a.take_point_visits();
+        let expected: Vec<_> = a.page_reference_walk(1, start, end).map(|r| r.allocation).collect();
+        let visits = a.take_point_visits();
+        let pages: Option<Vec<_>> = a.snapshot_pages(1, start, end).collect();
+        assert!(pages.unwrap() == expected);
+        if option_env!("NANAMI_INDEXED_PAGE_RANGES") == Some("0") { return; }
+        assert!(visits > 0);
+        assert_eq!(a.take_point_visits() * 2, visits);
+        a.insert(Active, 1, sample(start, 80000, 1));
+        assert_eq!(a.snapshot_pages(1, start, end).take_while(Option::is_some).count(), 255);
+        assert_eq!(a.page_references(1, start, end)[0].allocation.base_page, 80000);
+        for _ in 0..2 { a.take(Active, 1, start, 1).unwrap(); }
+        assert!(matches!(a.snapshot_pages(1, start, end).last(), Some(None)));
     }
 
     #[test]

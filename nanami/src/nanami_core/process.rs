@@ -1183,6 +1183,13 @@ impl ProcessManager {
         self.physical_allocations.take_point_visits()
     }
 
+    pub fn snapshot_pages(
+        &self, pid: usize, start: usize, end: usize,
+    ) -> impl Iterator<Item = Option<ProcessPhysicalAllocation>> + '_ {
+        self.physical_allocations.snapshot_pages(self.memory_owner_pid(pid), start, end)
+    }
+
+    #[cfg(test)]
     pub fn private_page_reference_walk(
         &self, pid: usize, start: usize, end: usize,
     ) -> impl Iterator<Item = PhysicalPageReference> + '_ {

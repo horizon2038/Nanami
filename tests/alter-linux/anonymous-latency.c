@@ -101,7 +101,63 @@ static struct result measure(enum work work, size_t bytes, int fd) {
     return (struct result){mapped - start, accessed - access_start, stamp() - freeing, touched};
 }
 
+/* Keep previous mappings live. The single-map workloads release them too
+ * early to exercise placement and write history across adjacent allocations. */
+static int sequence(void) {
+    enum { ROUNDS = 3, COUNT_PER_ROUND = 32, BYTES = 1024 * 1024 };
+    static const unsigned char zero[PAGE];
+    struct sample {
+        uintptr_t base;
+        uint64_t map, write, release;
+    } samples[ROUNDS][COUNT_PER_ROUND];
+    struct timespec begin, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &begin)) fail("clock");
+    uint64_t start = stamp();
+    for (int r = 0; r < ROUNDS; ++r) {
+        struct sample *row = samples[r];
+        for (int i = 0; i < COUNT_PER_ROUND; ++i) {
+            uint64_t a = stamp();
+            unsigned char *p = acquire(BYTES, -1);
+            uint64_t b = stamp();
+            for (size_t j = 0; j < BYTES; j += PAGE)
+                p[j] = (unsigned char)(i + 1);
+            uint64_t c = stamp();
+            row[i] = (struct sample){(uintptr_t)p, b - a, c - b, 0};
+        }
+        for (int i = COUNT_PER_ROUND - 1; i >= 0; --i) {
+            unsigned char *p = (unsigned char *)row[i].base;
+            for (size_t j = 0; j < BYTES; j += PAGE) {
+                if (p[j] != i + 1 || memcmp(p + j + 1, zero, PAGE - 1)) {
+                    fprintf(stderr, "sequence mismatch round %d mapping %d page %zu\n",
+                            r, i, j / PAGE);
+                    return 1;
+                }
+            }
+            /* Dirty untouched bytes before release for the next round. */
+            memset(p, 0xa5, BYTES);
+            uint64_t a = stamp();
+            release(p, BYTES);
+            row[i].release = stamp() - a;
+        }
+    }
+    uint64_t last = stamp();
+    if (clock_gettime(CLOCK_MONOTONIC, &end)) fail("clock");
+    for (int r = 0; r < ROUNDS; ++r) {
+        for (int i = 0; i < COUNT_PER_ROUND; ++i) {
+            struct sample s = samples[r][i];
+            int adjacent = i && s.base == samples[r][i - 1].base + BYTES;
+            printf("SEQ %d %d %d %lu %lu %lu %lu\n", r, i, adjacent,
+                   s.base / PAGE % 64, s.map, s.write, s.release);
+        }
+    }
+    printf("CAL %lu %ld\n", last - start, (end.tv_sec - begin.tv_sec) * 1000000000L
+           + end.tv_nsec - begin.tv_nsec);
+    puts("SEQUENCE-PASS");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--sequence")) return sequence();
     int rounds = argc > 1 ? atoi(argv[1]) : 1;
     if (rounds <= 0 || argc > 3) return 2;
     int fd = -1;

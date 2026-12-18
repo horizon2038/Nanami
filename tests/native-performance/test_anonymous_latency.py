@@ -61,6 +61,26 @@ class MemoryResults(unittest.TestCase):
                 path.write_text(source.replace(old, new, 1))
                 bench.parse(path, False)
 
+    def test_consecutive_maps_preserve_rounds_placement_and_stalls(self):
+        path = self.root / 'sequence'
+        rows = [f'SEQ {r} {i} {int(i > 0)} 7 {1000 if i == 4 else 10} 30 4'
+                for r in range(3) for i in range(32)]
+        source = '\n'.join(rows + ['CAL 20000 10000', 'SEQUENCE-PASS', ''])
+        path.write_text(source)
+        rounds = bench.sequence(path)['rounds']
+        self.assertEqual(len(rounds), 3)
+        for row in rounds:
+            self.assertEqual(sum(row['adjacent']), 31)
+            self.assertEqual(row['map_access_ns'], dict(median=20, p95=20, max=515,
+                                                        max_index=4, total=1135))
+            self.assertEqual(row['map_access_unmap_ns']['total'], 1199)
+        for old, new in [('SEQ 0 1 1 7', 'SEQ 0 1 1 8'), ('SEQ 0 0 0', 'SEQ 0 0 1'),
+                         ('SEQ 2 4', 'SEQ 2 3'), ('SEQ 2 4 1', 'SEQ 2 4 2'),
+                         (' 10 30 4', ' 10 30 -1'), ('SEQUENCE-PASS', 'MEMORY-LATENCY-PASS')]:
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                path.write_text(source.replace(old, new, 1))
+                bench.sequence(path)
+
 
 if __name__ == '__main__':
     unittest.main()

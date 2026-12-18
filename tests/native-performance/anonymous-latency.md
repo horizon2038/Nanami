@@ -41,3 +41,29 @@ A single long stall can exceed p95 even with 20 samples. Durations combine
 intervals from the same observation before aggregation. For cow they exclude parent preparation. The throughput divides
 mapped capacity by mapping plus access time. A sparse write touches only a
 fraction of this capacity. TSC ticks include descheduling.
+
+## Consecutive writable mappings
+
+Run `./anonymous-latency --sequence` separately to exercise the allocator's
+write history across mappings. Each of three rounds keeps 32 anonymous 1 MiB
+allocations live. The probe writes one byte per page immediately after each
+allocation. Before releasing each allocation in reverse order, it checks its
+markers and every remaining byte for zero, then dirties the entire allocation.
+Validation and dirtying fall outside the timed intervals. Subsequent rounds
+can reuse physical pages.
+
+Check exit status zero, 96 SEQ lines, a CAL line and SEQUENCE-PASS. Each SEQ
+line contains the round, allocation index, whether it immediately follows the
+previous allocation at a higher address, page offset modulo 64, then the TSC
+deltas for mapping, writing and unmapping. A placement flag of zero is valid.
+Compare complete rounds and report placement separately. Use a separate
+diagnostic run to count actual range operations.
+
+```sh
+python3 tests/native-performance/anonymous_latency.py --sequence boot1.out boot2.out > sequence.json
+```
+
+Each boot retains all three rounds. The latency total sums the measured
+intervals for 32 allocations. The median, p95 and maximum describe requests
+within the same round, which share allocation history. They do not measure
+the variation across boots.

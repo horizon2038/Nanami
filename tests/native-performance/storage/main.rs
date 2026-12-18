@@ -174,6 +174,7 @@ struct Fake {
     shm_bytes: usize,
     reads: Vec<(usize, usize)>,
     read_error: Option<usize>,
+    reject_range_containing: Option<usize>,
     writes: Vec<(usize, usize)>,
     inode_writes: usize,
     inode_recounts: usize,
@@ -199,6 +200,9 @@ pub mod block {
             assert!(offset + count * BLOCK_SIZE <= fake.shm_bytes);
             fake.reads.push((first, count));
             let bytes = count * BLOCK_SIZE;
+            if fake.reject_range_containing.is_some_and(|block| (first..first + count).contains(&block)) {
+                return Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION));
+            }
             if fake.read_error == Some(first) {
                 unsafe { ptr::write_bytes((fake.shm + offset) as *mut u8, 0xee, bytes.min(3)); }
                 return Err(RequestError::Transport);

@@ -810,3 +810,77 @@ fn delayed_full_write_error_is_not_retried_or_reported_as_sync_success() {
     assert_eq!(flush_blocks(&mut runtime), Err(RequestError::Transport));
     FAKE.with(|fake| assert_eq!(fake.borrow().writes, [(100, 2)]));
 }
+
+#[test]
+fn sequential_read_uses_one_transfer_and_never_exposes_its_suffix() {
+    let mut r = runtime((100..132).collect());
+    let mut buf = [0xabu8; BLOCK_SIZE + 2];
+    let session = ClientSession { shm_local: buf.as_mut_ptr() as Word, shm_size: buf.len() };
+    let file = Ext2Inode { size: (32 * BLOCK_SIZE) as u32 };
+    FAKE.with_borrow_mut(|f| {
+        for block in 0..32 {
+            f.disk[(100 + block) * BLOCK_SIZE..(101 + block) * BLOCK_SIZE].fill(block as u8);
+        }
+    });
+    for i in 0..32 {
+        assert_eq!(read_file(&mut r, session, file, i * BLOCK_SIZE, BLOCK_SIZE, 1), Ok(BLOCK_SIZE));
+        assert_eq!((buf[0], buf[BLOCK_SIZE + 1]), (0xab, 0xab));
+        assert!(buf[1..=BLOCK_SIZE].iter().all(|&b| b == i as u8));
+    }
+    FAKE.with_borrow(|f| assert_eq!(f.reads, [(100, 1), (101, 16), (117, 15)]));
+}
+
+#[test]
+fn sequential_read_stops_at_holes_fragmentation_dirty_blocks_and_eof() {
+    for stop in [0, 300, 104, 105] {
+        let mut mapping: Vec<u32> = (100..116).collect();
+        let mut file = Ext2Inode { size: (16 * BLOCK_SIZE) as u32 };
+        if stop == 105 {
+            file.size = (4 * BLOCK_SIZE - 1) as u32;
+        } else {
+            mapping[4] = stop;
+        }
+        let mut r = runtime(mapping);
+        r.block_cache.store(100, &[1; BLOCK_SIZE], None);
+        if stop == 104 {
+            r.block_cache.store(104, &[9; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+        }
+        let mut buf = [0u8; BLOCK_SIZE];
+        let session = ClientSession { shm_local: buf.as_mut_ptr() as Word, shm_size: buf.len() };
+        assert_eq!(read_file(&mut r, session, file, BLOCK_SIZE, BLOCK_SIZE, 0), Ok(BLOCK_SIZE));
+        assert_eq!(buf, [0x77; BLOCK_SIZE]);
+        if stop == 104 {
+            assert_eq!(read_file(&mut r, session, file, 4 * BLOCK_SIZE, BLOCK_SIZE, 0), Ok(BLOCK_SIZE));
+            assert_eq!(buf, [9; BLOCK_SIZE]);
+            assert_eq!(r.block_cache.dirty_blocks(), 1);
+        }
+        FAKE.with_borrow(|f| assert_eq!(f.reads, [(101, 3)]));
+    }
+}
+
+#[test]
+fn sequential_read_retries_only_the_demand_after_a_definitive_rejection() {
+    for uncertain in [false, true] {
+        let mut r = runtime((100..116).collect());
+        r.block_cache.store(100, &[1; BLOCK_SIZE], None);
+        let file = Ext2Inode { size: (16 * BLOCK_SIZE) as u32 };
+        let mut buf = [0xaau8; BLOCK_SIZE];
+        let session = ClientSession { shm_local: buf.as_mut_ptr() as Word, shm_size: buf.len() };
+        FAKE.with_borrow_mut(|f| {
+            if uncertain { f.read_error = Some(101); }
+            else { f.reject_range_containing = Some(103); }
+        });
+        let result = read_file(&mut r, session, file, BLOCK_SIZE, BLOCK_SIZE, 0);
+        if uncertain {
+            assert!(result.is_err());
+            assert_eq!(buf, [0xaa; BLOCK_SIZE]);
+            FAKE.with_borrow(|f| assert_eq!(f.reads, [(101, 15); BLOCK_READ_RETRY_LIMIT]));
+            assert!(!r.block_cache.contains(101));
+        } else {
+            assert_eq!(result, Ok(BLOCK_SIZE));
+            assert_eq!(buf, [0x77; BLOCK_SIZE]);
+            FAKE.with_borrow(|f| assert_eq!(f.reads, [(101, 15), (101, 1)]));
+        }
+        assert!(!r.block_cache.contains(102));
+    }
+}

@@ -5514,3 +5514,74 @@ fn run_rejects_foreign_callers_and_does_not_retry_an_uncertain_map() {
     assert!(a.handle_process_private_write(run_fault(2, 0x400000, 0x407000)).is_err());
     assert!(a.processes.vm_space(2).unwrap().find_frame(0x400000).is_none());
 }
+
+#[test]
+fn private_write_cluster_preserves_a_changed_source_after_resume() {
+    if option_env!("NANAMI_SHARED_WRITABLE_ZERO") == Some("0")
+        || option_env!("NANAMI_SHARED_FILE_ZERO_TAIL") == Some("0")
+        || option_env!("NANAMI_EAGER_FILE_ZERO_TAIL") == Some("1")
+        || option_env!("NANAMI_PRIVATE_BATCH_BACKING") == Some("0")
+    { return; }
+    let mut a = huge_alpha();
+    a.memory.large_enabled = false;
+    let base = 0x800000;
+    a.map_process_anonymous_zero_cow(2, Some(base), 256, 3).unwrap();
+    let first = base + 64 * PAGE_SIZE;
+    let next = first + 64 * PAGE_SIZE;
+    let old = a.processes.find_active_physical_allocation_reference(2, first, 1).unwrap();
+    let write = |va| OsRequestEvent { identifier: 3, code: 0, arg0: 2, arg1: va, arg2: PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE };
+    a.initialization_sources.clear();
+    a.handle_process_private_write(write(first)).unwrap();
+    assert!(transfer_bytes(&a, 2, first, 64 * PAGE_SIZE).iter().all(|b| *b == 0));
+    // Keep the same descriptor but change the final byte between requests.
+    a.memory.pages.get_mut(&old.base_page).unwrap()[PAGE_SIZE - 1] = 0x93;
+    a.handle_process_private_write(write(next)).unwrap();
+    let changed = transfer_bytes(&a, 2, next, 64 * PAGE_SIZE);
+    for page in changed.chunks_exact(PAGE_SIZE) {
+        assert!(page[..PAGE_SIZE - 1].iter().all(|b| *b == 0));
+        assert_eq!(page[PAGE_SIZE - 1], 0x93);
+    }
+    assert!(transfer_bytes(&a, 2, first, 64 * PAGE_SIZE).iter().all(|b| *b == 0));
+}
+
+#[test]
+fn shared_zero_batch_retains_unpublished_suffix_on_partial_initialization_failure() {
+    if option_env!("NANAMI_SHARED_WRITABLE_ZERO") == Some("0")
+        || option_env!("NANAMI_SHARED_FILE_ZERO_TAIL") == Some("0")
+        || option_env!("NANAMI_EAGER_FILE_ZERO_TAIL") == Some("1")
+        || option_env!("NANAMI_PRIVATE_BATCH_BACKING") == Some("0")
+    { return; }
+    for ordinal in [1, 31, 64] {
+        let mut a = huge_alpha();
+        a.memory.large_enabled = false;
+        let base = 0x800000;
+        a.map_process_anonymous_zero_cow(2, Some(base), 256, 3).unwrap();
+        let first = base + 64 * PAGE_SIZE;
+        let old = a.processes.vm_space(2).unwrap().find_frame(first).unwrap();
+        a.fail_initialization_map = Some(a.memory.next + ordinal);
+        assert_eq!(a.handle_process_private_write(OsRequestEvent {
+            identifier: 3, code: 0, arg0: 2, arg1: first, arg2: PAGE_SIZE,
+            arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE,
+        }), Err(CapabilityError::Fatal));
+        let vm = a.processes.vm_space(2).unwrap();
+        for i in 0..ordinal - 1 {
+            let va = first + i * PAGE_SIZE;
+            assert_ne!(vm.find_frame(va), Some(old));
+            assert_eq!(vm.hardware_permissions(va), 3);
+            assert!(!vm.private_page_shared(va));
+            assert!(transfer_bytes(&a, 2, va, PAGE_SIZE).iter().all(|b| *b == 0));
+        }
+        for i in ordinal - 1..64 {
+            let va = first + i * PAGE_SIZE;
+            assert_eq!(vm.find_frame(va), Some(old));
+            assert_eq!(vm.hardware_permissions(va), 0);
+            assert!(vm.private_page_cow_write(va));
+        }
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 65 - ordinal);
+        a.fail_initialization_map = None;
+        release_range(&mut a, base, 256 * PAGE_SIZE).unwrap();
+        retire_deferred_pool_pages(&mut a, 2).unwrap();
+        assert!(a.memory.pages.is_empty());
+    }
+}

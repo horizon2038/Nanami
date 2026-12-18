@@ -2413,20 +2413,35 @@ fn bootstrap_clone_keeps_frame_and_table_updates_independent() {
 }
 
 #[test]
+fn full_initialization_window_leaves_room_for_copy_and_boot_mappings() {
+    bootstrap_vm_test(|vm| {
+        let wide = option_env!("NANAMI_LARGE_INIT_WINDOW") == Some("1")
+            && option_env!("NANAMI_SMALL_INIT_WINDOW") != Some("1");
+        let (first, pages) = if wide { (0x6200_0000, 16384) } else { (0x6700_0000, 4096) };
+        for i in 0..pages { vm.record_frame(first + i * 4096, i).unwrap(); }
+        for i in 0..2048 { vm.record_frame(0x6600_0000 + i * 4096, pages + i).unwrap(); }
+        vm.record_frame(0x5000_0000, usize::MAX).unwrap();
+        for i in 0..pages { assert_eq!(vm.find_frame(first + i * 4096), Some(i)); }
+        for i in 0..2048 { assert_eq!(vm.forget_frame(0x6600_0000 + i * 4096), Some(pages + i)); }
+        assert_eq!(vm.find_frame(0x5000_0000), Some(usize::MAX));
+    });
+}
+
+#[test]
 fn bootstrap_readiness_stays_local_and_rejects_failed_registration() {
     bootstrap_vm_test(|vm| {
         const REGION: usize = 0x20_0000;
-        for index in 0..(1 << 14) {
+        for index in 0..vm_space::BOOTSTRAP_VM_FRAME_MAPS {
             vm.record_frame(index * REGION, index).unwrap();
         }
-        let last = ((1 << 14) - 1) * REGION;
-        let denied = (1 << 14) * REGION;
+        let last = (vm_space::BOOTSTRAP_VM_FRAME_MAPS - 1) * REGION;
+        let denied = vm_space::BOOTSTRAP_VM_FRAME_MAPS * REGION;
         assert!(vm.page_tables_ready(last));
         assert_eq!(vm.record_frame(denied, 99), Err(()));
         assert!(!vm.page_tables_ready(denied));
         assert!(vm.page_tables_ready(last));
         assert_eq!(vm.find_frame(denied), None);
-        assert_eq!(vm.find_frame(last), Some((1 << 14) - 1));
+        assert_eq!(vm.find_frame(last), Some(vm_space::BOOTSTRAP_VM_FRAME_MAPS - 1));
         let fresh = vm_space::BootstrapVmSpace::new();
         assert!(!fresh.page_tables_ready(last));
         assert!(!fresh.page_tables_ready(usize::MAX & !4095));
@@ -2437,7 +2452,7 @@ fn bootstrap_readiness_stays_local_and_rejects_failed_registration() {
 fn bootstrap_readiness_reuses_eight_regions_without_heap_allocations() {
     bootstrap_vm_test(|vm| {
         const REGION: usize = 0x20_0000;
-        let trees = core::mem::size_of::<static_avl::StaticAvlTree<{ 1 << 14 }>>()
+        let trees = core::mem::size_of::<static_avl::StaticAvlTree<{ vm_space::BOOTSTRAP_VM_FRAME_MAPS }>>()
             + core::mem::size_of::<static_avl::StaticAvlTree<256>>();
         assert!(core::mem::size_of::<vm_space::BootstrapVmSpace>()
             < trees + 9 * core::mem::size_of::<usize>());

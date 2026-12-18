@@ -7,16 +7,10 @@ use super::*;
 // Place the initialization window between the bootstrap heap and the copy cache.
 // On 64-bit targets its 16-byte tags cost 256 KiB. No frame is allocated
 // just to populate a slot. Keep the compact 8 MiB layout available.
-pub(super) const BASE: usize = 0x6200_0000;
-const SMALL: bool = match option_env!("NANAMI_SMALL_INIT_WINDOW") {
-    Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
-    None => false,
-};
-pub(super) const LARGE: bool = match option_env!("NANAMI_LARGE_INIT_WINDOW") {
-    Some(value) => !SMALL && value.len() == 1 && value.as_bytes()[0] == b'1',
-    None => false,
-};
-pub(super) const PAGES: usize = if SMALL { 2048 } else if LARGE { 16384 } else { 4096 };
+#[path = "../initialization_layout.rs"]
+mod layout;
+pub(super) use layout::{LARGE, PAGES};
+pub(super) const BASE: usize = if LARGE { 0x6200_0000 } else { 0x6700_0000 };
 const _: () = assert!(PAGES.is_power_of_two() && PAGES <= u16::MAX as usize);
 const _: () = assert!(BASE + PAGES * PAGE_SIZE <= PROCESS_COPY_TEMP_BASE);
 

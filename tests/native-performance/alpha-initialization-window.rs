@@ -202,7 +202,8 @@ fn cache_metadata_and_alias_addresses_remain_bounded() {
     let mut a = Alpha::new();
     for page in 1..=INITIALIZATION_PAGES {
         let va = a.map_initialization_page(page).unwrap();
-        assert!((0x6200_0000..0x6600_0000).contains(&va));
+        let allowed = if memory_init::LARGE { 0x6200_0000..0x6600_0000 } else { 0x6700_0000..PROCESS_COPY_TEMP_BASE };
+        assert!(allowed.contains(&va));
         assert!(va + PAGE_SIZE <= PROCESS_COPY_TEMP_BASE);
     }
     assert_eq!(a.mappings.len(), INITIALIZATION_PAGES);

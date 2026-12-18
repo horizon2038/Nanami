@@ -32,7 +32,12 @@ static ABSENT_FRAME_WORD_RETIREMENTS: core::sync::atomic::AtomicUsize = core::sy
 
 // Bootstrap mappings are recorded before the alpha heap is available, so this
 // tracker intentionally remains fixed-size and allocation-free.
-const BOOTSTRAP_VM_FRAME_MAPS: usize = 1 << 14;
+// Alpha keeps using this tracker after boot. A full 64 MiB initializer
+// already occupies 16,384 slots before copy aliases, the stack and heap.
+#[path = "initialization_layout.rs"]
+mod init_layout;
+pub(crate) const BOOTSTRAP_VM_FRAME_MAPS: usize =
+    if init_layout::PAGES > 4096 { 1 << 15 } else { 1 << 14 };
 const BOOTSTRAP_VM_PT_MAPS: usize = 256;
 // Alpha alternates between several temporary mapping windows. Remember their
 // completed leaf-table regions without another kernel depth query. This is a

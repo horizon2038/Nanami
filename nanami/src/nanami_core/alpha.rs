@@ -149,7 +149,8 @@ const ALPHA_HEAP_BASE: usize = 0x5800_0000;
 // Initial backing only. Runtime metadata growth is mapped between requests.
 const ALPHA_HEAP_PAGES: usize = 128 * 1024 * 1024 / PAGE_SIZE;
 const _: () = assert!(ALPHA_HEAP_BASE + ALPHA_HEAP_PAGES * PAGE_SIZE <= memory_init::BASE);
-const _: () = assert!(memory_init::BASE + memory_init::PAGES * PAGE_SIZE <= memory_copy::COPY_WINDOW_BASE);
+const _: () = assert!(memory_init::BASE + memory_init::PAGES * PAGE_SIZE <= memory_copy::COPY_WINDOW_BASE
+    || memory_copy::COPY_WINDOW_BASE + memory_copy::COPY_WINDOW_PAGES * PAGE_SIZE <= memory_init::BASE);
 // Keep extensions outside the low stack/heap and process-transfer windows.
 const ALPHA_HEAP_EXTENSION_BASE: usize = 0x0000_2000_0000_0000;
 const PROCESS_DEVICE_SLOT_MIN: usize = 8;

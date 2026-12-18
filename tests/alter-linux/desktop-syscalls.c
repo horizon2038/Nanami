@@ -25,6 +25,10 @@ static void shared_child(void) {
     }
 }
 
+static void vfork_fs_child(void) {
+    if (call(95, 0077, 0, 0, 0) == 0022) shared = 0x5678;
+}
+
 /* A separate VM may share cwd and umask while keeping its own descriptor table. */
 static int clone_fs_checks(void) {
     char saved[4096], current[16];
@@ -289,6 +293,13 @@ int test_main(void) {
     CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0 && shared == 0x1234);
     CHECK(call(157, 3, 0, 0, 0) == 0);
     CHECK(call(157, 4, 1, 0, 0) == 0);
+    /* CLONE_FS is independent of file table sharing. The parent is
+       parked until exit, and must see the child's new umask on return. */
+    long mask = call(95, 0022, 0, 0, 0);
+    args.flags |= 0x4000 | 0x200;
+    child = clone3_child(&args, 88, vfork_fs_child);
+    CHECK(child > 0 && shared == 0x5678 && call(95, mask, 0, 0, 0) == 0077);
+    CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0);
     CHECK(call(11, guarded, STACK_BYTES + 4096, 0, 0) == 0);
     /* vfork with shared file tables is still outside the supported subset. */
     args.flags |= 0x4000 | 0x400;

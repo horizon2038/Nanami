@@ -38,7 +38,7 @@ pub(super) fn clone_vm(
     }
     // posix_spawn needs independent file/signal tables. Other parent threads
     // may keep running: exec detaches only this child's address-space alias.
-    if vfork && flags & (LINUX_CLONE_FS | LINUX_CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0 {
+    if vfork && flags & (LINUX_CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) != 0 {
         return Err(ENOSYS);
     }
     if (thread && (flags & CLONE_SIGHAND == 0 || flags & 0xff != 0))

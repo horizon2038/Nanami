@@ -633,3 +633,31 @@ fn failed_window_fill_never_returns_stale_metadata() {
     assert!(source.read(0, 33).is_err());
     assert_eq!(source.read(99, 1).unwrap(), &[4; 1]);
 }
+
+#[test]
+fn partial_elf_page_skips_payload_zeroing_but_clears_uncovered_bytes() {
+    let base = 0x400000;
+    let mut elf = ElfImage::empty();
+    elf.segment_count = 2;
+    elf.segments[..2].copy_from_slice(&[
+        seg(base + 31, 0, 4000, 4000), seg(base + 33, 4000, 9, 9),
+    ]);
+    let mut page = [0xa5; PAGE_SIZE];
+    fill_image_page(&elf, 4009, base, &mut page, |offset, dst| {
+        let previous = if offset == 0 { 0xa5 } else { 0x42 };
+        assert!(dst.iter().all(|&x| x == previous));
+        dst.fill(if offset == 0 { 0x42 } else { 0x66 });
+        Ok(())
+    }).unwrap();
+    assert!(page[..31].iter().chain(&page[4031..]).all(|&b| b == 0));
+    assert_eq!(&page[33..42], &[0x66; 9]);
+    assert!(page[31..33].iter().chain(&page[42..4031]).all(|&b| b == 0x42));
+
+    page.fill(0xa5);
+    let result = fill_image_page(&elf, 4009, base, &mut page, |_, dst| {
+        dst[0] = 0x11;
+        Err(CapabilityError::InvalidDescriptor)
+    });
+    assert!(result.is_err());
+    assert!(page.iter().all(|&b| b == 0));
+}

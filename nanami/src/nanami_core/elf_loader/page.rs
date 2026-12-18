@@ -29,15 +29,25 @@ pub fn fill_image_page(
             if offset.checked_add(bytes).is_none_or(|end| end > image_bytes) {
                 return Err(CapabilityError::InvalidArgument);
             }
-            if !initialized {
-                if first != page_va || last != page_end { output.fill(0); }
+            let begin = first - page_va;
+            let end = last - page_va;
+            // A successful transfer defines the whole destination slice.
+            // On the first partial load clear only the surrounding gaps;
+            // subsequent overlapping segments retain their ELF load order.
+            if !initialized && (first != page_va || last != page_end) {
+                copy(offset, &mut output[begin..end])?;
+                output[..begin].fill(0);
+                output[end..].fill(0);
                 initialized = true;
+            } else {
+                initialized = true;
+                copy(offset, &mut output[begin..end])?;
             }
-            copy(offset, &mut output[first-page_va..last-page_va])?;
         }
         Ok(page_end)
     })();
-    // Match the original fill rule, including the prefix retained on failure.
+    // No file data or an incomplete first partial transfer: do not leave
+    // any old page contents. A later failure retains the completed prefix.
     if !initialized { output.fill(0); }
     let page_end = result?;
     if let Some(ipc) = elf.ipc_buffer_start {

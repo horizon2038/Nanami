@@ -164,6 +164,31 @@ reads, EOF, unlink and descriptor reuse. Require exit status zero and
 the single line `GRANTED-PREAD-PASS`. Use a separate diagnostic build to
 count actual cache misses. The file contents alone cannot prove a miss.
 
+### Sequential reads across sparse and indirect blocks
+
+Build [sequential-file.c](../alter-linux/sequential-file.c) and generate
+the input on the host. Creation uses an exclusive open.
+
+```sh
+cc -O2 -Wall -Wextra -Werror tests/alter-linux/sequential-file.c -o sequential-file
+./sequential-file --create sequence.bin
+./sequential-file sequence.bin
+```
+
+Install the reader and the sparse input on a private 4 KiB ext2
+volume before boot. Preserve holes at logical blocks 5, 17, 1027–1031
+and 1087. Use a fresh snapshot for each run. Run the same reader in
+the guest with the input path as its sole argument. Check for exit 0
+and `SEQUENTIAL-FILE-PASS`. The reader alternates 4 KiB and 8 KiB
+requests on two descriptors sharing an offset. It checks every byte,
+the guards around each destination, the short final read, EOF and
+the unchanged cursor after positioned reads.
+
+To measure device work separately, record the file's physical extents
+before boot and count block reads overlapping them. Report both transfers
+and bytes. Verify coverage of every allocated data block and exclude
+indirect pointer blocks from the file data extent list.
+
 ### A missing page before cached data
 
 Build [mixed-pread.c](../alter-linux/mixed-pread.c) and run each version

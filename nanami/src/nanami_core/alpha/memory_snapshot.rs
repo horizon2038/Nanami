@@ -188,9 +188,7 @@ impl Alpha {
             ).ok_or(CapabilityError::IllegalOperation)?;
             (root, space, first)
         } else {
-            self.processes.reserve_process_heap_at(
-                target, base, backing.len(), PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
-            )?
+            self.reserve_private_range(target, base, backing.len(), PROCESS_FRAME_TOTAL_PAGES)?
         };
         // Pool aliases own RAM references and reserved slots, but no child
         // Frame caps. Preserve root validation without creating empty nodes.

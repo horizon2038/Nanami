@@ -2,6 +2,24 @@
 use super::*;
 
 impl Alpha {
+    pub(super) fn reclaim_private_slots(
+        &mut self, pid: usize, pages: usize, max_slots: usize,
+    ) -> Result<(), CapabilityError> {
+        let memory = &mut self.memory;
+        self.processes.reclaim_private_slots(pid, pages, max_slots, |allocation| {
+            memory.free_physical(allocation.base_page * PAGE_SIZE, allocation.page_count * PAGE_SIZE)
+        })
+    }
+
+    pub(super) fn reserve_private_range(
+        &mut self, pid: usize, base: usize, pages: usize, max_slots: usize,
+    ) -> Result<(usize, usize, usize), CapabilityError> {
+        // Reservation is local. Only slot exhaustion can trigger reclamation,
+        // before any new Frame, guest mapping or capability is published.
+        self.reclaim_private_slots(pid, pages, max_slots)?;
+        self.processes.reserve_process_heap_at(pid, base, pages, PAGE_SIZE, max_slots)
+    }
+
     pub(super) fn free_deferred_process_allocations(
         &mut self,
         pid: usize,

@@ -538,6 +538,8 @@ fn constructor_owner_metadata_has_no_transient_heap_container() {
 }
 #[path = "../../nanami/src/nanami_core/alpha/mapping_protection.rs"]
 mod mapping_protection;
+#[path = "../../nanami/src/nanami_core/alpha/memory_retirement.rs"]
+mod memory_retirement;
 #[path = "../../nanami/src/nanami_core/alpha/memory_snapshot.rs"]
 mod memory_snapshot;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]

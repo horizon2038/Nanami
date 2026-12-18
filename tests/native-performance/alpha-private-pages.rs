@@ -1001,6 +1001,8 @@ mod memory_zero;
 mod memory_large;
 #[path = "../../nanami/src/nanami_core/alpha/memory_private.rs"]
 mod memory_private;
+#[path = "../../nanami/src/nanami_core/alpha/memory_retirement.rs"]
+mod memory_retirement;
 #[path = "../../nanami/src/nanami_core/alpha/memory_snapshot.rs"]
 mod memory_snapshot;
 #[path = "../../nanami/src/nanami_core/alpha/memory_clone.rs"]
@@ -2099,6 +2101,125 @@ fn huge_alpha() -> Alpha {
     a.processes.seal_capabilities(2).unwrap();
     a.memory.large_enabled=true;
     a
+}
+
+#[test]
+fn exhausted_frame_cursor_reuses_only_acknowledged_unmapped_pool_slots() {
+    for count in [1, 3, 64, 512] {
+        let mut a = huge_alpha();
+        let first = PROCESS_FRAME_TOTAL_PAGES - count;
+        a.processes.reset_runtime_memory_for_exec(2, first, 0x100000, 0x1000000).unwrap();
+        for round in 0..4 {
+            let base = 0x400000 + round * 0x200000;
+            a.map_process_initialized_pages_protected(2, Some(base), count, None, 3).unwrap();
+            let page = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+            assert_eq!(page.start_slot, first);
+            assert_eq!(a.memory.freed_pages, round * count);
+            assert!(a.memory.pages.get(&page.base_page).unwrap().iter().all(|&b| b == 0));
+            a.memory.pages.get_mut(&page.base_page).unwrap().fill(0xa5);
+            assert_eq!(a.reserve_private_range(2, 0xc00000, 1, PROCESS_FRAME_TOTAL_PAGES),
+                Err(CapabilityError::InvalidArgument));
+            release_range(&mut a, base, count * PAGE_SIZE).unwrap();
+        }
+        assert_eq!(a.processes.find_entry_by_pid(2).unwrap().next_frame_slot, PROCESS_FRAME_TOTAL_PAGES);
+    }
+}
+
+#[test]
+fn pressure_retains_unacknowledged_leaves_and_failed_frees() {
+    let mut a = huge_alpha();
+    let base = 0x400000;
+    let limit = PROCESS_FRAME_TOTAL_PAGES;
+    a.processes.reset_runtime_memory_for_exec(2, limit - 2, 0x100000, 0x1000000).unwrap();
+    a.map_process_initialized_pages_protected(2, Some(base), 2, None, 3).unwrap();
+    KERNEL.with_borrow_mut(|k| k.fail_unmap = Some(UnmapFailure::Before));
+    assert!(release_range(&mut a, base, 2 * PAGE_SIZE).is_err());
+    assert!(a.reserve_private_range(2, 0x600000, 2, limit).is_err());
+    assert_eq!(a.memory.freed_pages, 0);
+    KERNEL.with_borrow_mut(|k| k.fail_unmap = None);
+    release_range(&mut a, base, 2 * PAGE_SIZE).unwrap();
+    a.memory.fail_free = true;
+    assert_eq!(a.reserve_private_range(2, 0x600000, 2, limit), Err(CapabilityError::Fatal));
+    assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 2);
+    a.memory.fail_free = false;
+    assert_eq!(a.reserve_private_range(2, 0x600000, 2, limit).unwrap().2, limit - 2);
+    assert_eq!(a.memory.freed_pages, 2);
+}
+
+#[test]
+fn pressure_retires_only_the_unmapped_fork_alias() {
+    let (mut a, original) = readonly_private_pair(4, 1);
+    let base = 0x400000;
+    let limit = a.processes.find_entry_by_pid(2).unwrap().next_frame_slot;
+    release_range(&mut a, base, 4 * PAGE_SIZE).unwrap();
+    let mut pending = a.processes.deferred_physical_allocations_for_pid(2).next().unwrap();
+    pending.base_va = 0x900000;
+    pending.start_slot = limit;
+    pending.base_page = a.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+    a.processes.defer_physical_allocation_for_pid(2, pending);
+    a.reserve_private_range(2, 0x600000, 4, limit).unwrap();
+    assert_eq!(a.memory.freed_pages, 0);
+    assert!(a.processes.deferred_physical_allocations_for_pid(2).eq([pending]));
+    assert_eq!(transfer_bytes(&a, 1, base, 4 * PAGE_SIZE), original);
+}
+
+#[test]
+fn pressure_does_not_consume_quarantined_or_child_cap_slots() {
+    for sealed in [false, true] {
+        let mut a = if sealed { huge_alpha() } else { Alpha::new() };
+        let limit = PROCESS_FRAME_TOTAL_PAGES;
+        a.processes.reset_runtime_memory_for_exec(2, limit - 1, 0x100000, 0x1000000).unwrap();
+        a.map_process_initialized_pages_protected(2, Some(0x400000), 1, None, 3).unwrap();
+        release_range(&mut a, 0x400000, PAGE_SIZE).unwrap();
+        if sealed {
+            a.processes.quarantine_resources(2).unwrap();
+        } else {
+            a.processes.seal_capabilities(2).unwrap();
+        }
+        assert_eq!(a.reserve_private_range(2, 0x600000, 1, limit), Err(CapabilityError::InvalidArgument));
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 1);
+        assert_eq!(a.memory.freed_pages, 0);
+    }
+}
+
+#[test]
+fn same_va_pool_reuse_returns_the_previous_slot_and_clears_dirty_data() {
+    let mut a = huge_alpha();
+    let limit = PROCESS_FRAME_TOTAL_PAGES;
+    a.processes.reset_runtime_memory_for_exec(2, limit - 2, 0x100000, 0x1000000).unwrap();
+    let base = 0x400000;
+    for round in 0..6 {
+        a.map_process_initialized_pages_protected(2, Some(base), 1, None, 3).unwrap();
+        let page = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+        assert_eq!(page.start_slot, limit - 2 + round % 2);
+        assert_eq!(a.memory.freed_pages, 0);
+        let bytes = a.memory.pages.get_mut(&page.base_page).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0));
+        bytes.fill(0xab);
+        release_range(&mut a, base, PAGE_SIZE).unwrap();
+    }
+}
+
+#[test]
+fn cow_can_obtain_a_replacement_after_the_mapping_consumed_the_last_slot() {
+    let mut a = huge_alpha();
+    a.memory.large_enabled = false;
+    let limit = PROCESS_FRAME_TOTAL_PAGES;
+    a.processes.reset_runtime_memory_for_exec(2, limit - 192, 0x100000, 0x1000000).unwrap();
+    a.map_process_initialized_pages_protected(2, Some(0x400000), 64, None, 3).unwrap();
+    release_range(&mut a, 0x400000, PAGE_SIZE * 64).unwrap();
+    let base = a.map_process_anonymous_zero_cow(2, Some(0x600000), 128, 3).unwrap();
+    assert_eq!(a.processes.find_entry_by_pid(2).unwrap().next_frame_slot, limit);
+    let va = base + 64 * PAGE_SIZE;
+    a.handle_process_private_write(OsRequestEvent {
+        identifier: 3, code: 0, arg0: 2, arg1: va, arg2: PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH_POPULATE,
+    }).unwrap();
+    let frame = a.process_frame_for_write(2, va).unwrap();
+    let physical = a.memory.frames[&frame];
+    a.memory.pages.get_mut(&physical).unwrap()[0] = 0x5a;
+    assert_eq!(transfer_bytes(&a, 2, va, 1), [0x5a]);
+    assert_eq!(transfer_bytes(&a, 2, va + PAGE_SIZE, 1), [0]);
 }
 
 fn readonly_private_pair(pages: usize, rights: usize) -> (Alpha, Vec<u8>) {

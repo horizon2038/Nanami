@@ -989,8 +989,14 @@ impl ProcessManager {
         page_count: usize,
     ) -> Option<ProcessPhysicalAllocation> {
         let pid = self.memory_owner_pid(pid);
-        self.physical_allocations
-            .take_unique_deferred(pid, base_va, page_count)
+        let (allocation, unmapped) = self.physical_allocations
+            .take_unique_deferred_with_state(pid, base_va, page_count)?;
+        // Remapping this backing uses a newly reserved slot. The old
+        // pool slot has no child capability and no longer owns a reference.
+        if unmapped && !allocation.owns_frame_cap {
+            self.recycle_private_frame_slots(pid, allocation.start_slot, allocation.page_count);
+        }
+        Some(allocation)
     }
 
     pub fn releasable_deferred_physical_allocations_for_pid(

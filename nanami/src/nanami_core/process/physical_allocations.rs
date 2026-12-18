@@ -57,6 +57,9 @@ struct Node {
     lookup_next: core::cell::Cell<Link>,
     owner: usize,
     state: AllocationState,
+    // Set only by the post-UNMAP transition. Prepared CoW replacements,
+    // failed publications and teardown records also use the deferred chain.
+    unmapped: bool,
     // Inclusive bounds of one-page VAs in this active suffix at insertion.
     // Active chains only gain nodes at the head. Unlink/retirement can leave
     // these bounds conservatively wide; backing replacement preserves VA.
@@ -706,7 +709,7 @@ impl PhysicalAllocations {
         allocation: ProcessPhysicalAllocation, previous: Option<usize>,
     ) -> usize {
         let mut node = Node { allocation, next: Link::new(previous), previous: Link::new(None), pages: PageBounds::EMPTY,
-            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state };
+            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state, unmapped: false };
         if matches!(state, AllocationState::Active) {
             if let Some(next) = previous { node.pages = nodes[next].pages; }
             if allocation.page_count == 1 { node.pages.include(allocation.base_va); }
@@ -1057,14 +1060,19 @@ impl PhysicalAllocations {
         Some(self.recycle(index))
     }
 
-    pub(super) fn take_unique_deferred(
-        &mut self,
-        pid: usize,
-        base_va: usize,
-        page_count: usize,
+    #[cfg(test)]
+    fn take_unique_deferred(
+        &mut self, pid: usize, base_va: usize, page_count: usize,
     ) -> Option<ProcessPhysicalAllocation> {
+        self.take_unique_deferred_with_state(pid, base_va, page_count).map(|(a, _)| a)
+    }
+
+    pub(super) fn take_unique_deferred_with_state(
+        &mut self, pid: usize, base_va: usize, page_count: usize,
+    ) -> Option<(ProcessPhysicalAllocation, bool)> {
         let index = self.detach(AllocationState::Deferred, pid, base_va, page_count, true)?;
-        Some(self.recycle(index).0)
+        let unmapped = self.nodes[index].unmapped;
+        Some((self.recycle(index).0, unmapped))
     }
 
     /// Keep both list position and RAM reference until release succeeds.
@@ -1108,6 +1116,7 @@ impl PhysicalAllocations {
             self.nodes[next].previous = Link::new(Some(index));
         }
         self.nodes[index].state = AllocationState::Deferred;
+        self.nodes[index].unmapped = true;
         self.deferred.insert(pid, index);
     }
 
@@ -1213,6 +1222,7 @@ impl PhysicalAllocations {
                     self.nodes[deferred].previous = Link::new(Some(index));
                 }
                 self.nodes[index].state = AllocationState::Deferred;
+                self.nodes[index].unmapped = true;
                 deferred = Some(index);
                 remaining -= 1;
                 if remaining == 0 { break; }
@@ -1402,6 +1412,27 @@ impl PhysicalAllocations {
 
     fn key(allocation: ProcessPhysicalAllocation) -> (usize, usize) {
         (allocation.base_page, allocation.page_count)
+    }
+
+    /// Walk only this owner's deferred chain. A failed release leaves its
+    /// reference linked and counted. Earlier successful releases stay committed.
+    pub(super) fn reclaim_unmapped_pool<E>(
+        &mut self, pid: usize,
+        mut release: impl FnMut(ProcessPhysicalAllocation, bool) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let mut next = self.deferred.get(pid);
+        while let Some(index) = next {
+            let node = &self.nodes[index];
+            next = node.next.get();
+            let allocation = node.allocation;
+            if !node.unmapped || allocation.owns_frame_cap { continue; }
+            let reference = self.references.entry(Self::key(allocation));
+            let enough = release(allocation, reference.count == 1)?;
+            self.unlink(index);
+            self.recycle_reference(index, reference);
+            if enough { break; }
+        }
+        Ok(())
     }
 
     /// Retire successful references once, retaining the failed record and suffix.
@@ -1818,7 +1849,7 @@ mod tests {
         fn old_insert(a: &mut PhysicalAllocations, state: AllocationState, pid: usize, allocation: ProcessPhysicalAllocation) {
             a.references.increment(PhysicalAllocations::key(allocation));
             let mut node=Node { allocation,next:Link::new(a.heads(state).get(pid)),previous:Link::new(None),pages:PageBounds::EMPTY,
-                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state };
+                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state,unmapped:false };
             if matches!(state,AllocationState::Active) {
                 if let Some(next)=node.next.get() { node.pages=a.nodes[next].pages; }
                 if allocation.page_count==1 { node.pages.include(allocation.base_va); }

@@ -207,13 +207,7 @@ impl Alpha {
             let run = &pages[begin..end];
             let base = run[0].0;
             if share {
-                let (root, space, first) = self.processes.reserve_process_heap_at(
-                    target,
-                    base,
-                    run.len(),
-                    PAGE_SIZE,
-                    PROCESS_FRAME_TOTAL_PAGES,
-                )?;
+                let (root, space, first) = self.reserve_private_range(target, base, run.len(), PROCESS_FRAME_TOTAL_PAGES)?;
                 self.process_root_slot(root)?;
                 // Complete every source WRITE revocation before acquiring the
                 // child's batch of references, not just before its first MAP.
@@ -442,6 +436,10 @@ impl Alpha {
         });
         if references.len() != pages.len() { return Err(CapabilityError::Fatal); }
         self.invalidate_process_copy_mappings(pid)?;
+        // Reclaim before counting aliases or preparing replacements. Dropping
+        // an unmapped alias can make the current backing exclusive again.
+        let needed = if cluster_frame.is_some() { references.len() } else { 1 };
+        self.reclaim_private_slots(pid, needed, PROCESS_FRAME_TOTAL_PAGES)?;
         let replacements = if cluster_frame.is_some() {
             self.prepare_private_replacement_batch(pid, &references)?
         } else { Vec::new() };

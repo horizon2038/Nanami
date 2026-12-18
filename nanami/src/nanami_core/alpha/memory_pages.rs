@@ -533,13 +533,7 @@ impl Alpha {
             if vm.has_backed_pages(base, end) {
                 return Err(CapabilityError::InvalidArgument);
             }
-            let (root, space, slot) = self.processes.reserve_process_heap_at(
-                pid,
-                base,
-                page_count,
-                PAGE_SIZE,
-                PROCESS_FRAME_TOTAL_PAGES,
-            )?;
+            let (root, space, slot) = self.reserve_private_range(pid, base, page_count, PROCESS_FRAME_TOTAL_PAGES)?;
             (root, space, base, slot)
         } else {
             // A 2-MiB request placed after a small allocation otherwise has
@@ -611,9 +605,7 @@ impl Alpha {
         if occupied != 0 || !self.processes.vm_users_sealed(pid) {
             return Ok(false);
         }
-        let (root, space, slot) = self.processes.reserve_process_heap_at(
-            pid, base, 1, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
-        )?;
+        let (root, space, slot) = self.reserve_private_range(pid, base, 1, PROCESS_FRAME_TOTAL_PAGES)?;
         self.populate_process_small_pages_inner(ProcessPageRange {
             pid, root, space, base, slot, pages: 1, permissions: 3,
             pool: true, deferred_from: None,

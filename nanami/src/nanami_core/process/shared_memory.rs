@@ -168,6 +168,35 @@ impl ProcessManager {
         Ok((entry.root_node, entry.address_space, entry.next_frame_slot))
     }
 
+    /// Avoid walking the deferred list while the cursor or an existing
+    /// hole can satisfy the request. Only sealed owners can reclaim RAM.
+    pub(crate) fn reclaim_private_slots(
+        &mut self, pid: usize, pages: usize, limit: usize,
+        mut free: impl FnMut(ProcessPhysicalAllocation) -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        let entry = self.memory_entry_ref(pid).ok_or(CapabilityError::InvalidArgument)?;
+        if !entry.capabilities_sealed || pages == 0 || pages > limit
+            || entry.next_frame_slot.checked_add(pages).is_some_and(|end| end <= limit)
+        {
+            return Ok(());
+        }
+        let pid = entry.pid;
+        if self.shared_memory.get(&pid).is_some_and(|space| space.slots.find(pages).is_some()) {
+            return Ok(());
+        }
+        if !self.vm_users_sealed(pid) || self.entries.iter().any(|entry|
+            entry.used && entry.memory_owner == pid && entry.resource_quarantined)
+        {
+            return Ok(());
+        }
+        let slots = &mut self.shared_memory.entry(pid).or_default().slots;
+        self.physical_allocations.reclaim_unmapped_pool(pid, |allocation, last| {
+            if last { free(allocation)?; }
+            slots.insert(allocation.start_slot, allocation.page_count);
+            Ok(slots.find(pages).is_some())
+        })
+    }
+
     /// Only after the old leaf, temporary aliases, capability and physical
     /// ownership record have been removed. This does not free virtual space.
     pub fn recycle_private_frame_slot(&mut self, pid: usize, slot: usize) {

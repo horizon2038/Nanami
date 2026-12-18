@@ -12,6 +12,9 @@ pub const HELLO: Word = 0xb1f0;
 pub const WORK: Word = 0xb1f1;
 const WAKE_SLOT: Word = 34; // 20..33 are services; managed PCB slots start at 40.
 const PIECE: Word = 2 * 1024 * 1024;
+// Amortize worker setup across multiple reads. Smaller mappings stay on
+// the ordinary mmap path, as do partial mappings below the yield threshold.
+const PIPELINE_MIN: Word = 8 * PIECE;
 // Retaining more old snapshots must not turn an uncached file population
 // back into one long, blocking event-loop dispatch.
 const SYNCHRONOUS_LIMIT: Word = crate::common::image_cache::MAX_MAPPING_BYTES;
@@ -40,6 +43,13 @@ impl Controller {
             #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
             source_reader: source_actor::State::new(),
         }
+    }
+
+    fn can_pipeline(&self) -> bool {
+        #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+        { self.source_reader.available() }
+        #[cfg(not(any(test, all(target_os = "none", target_arch = "x86_64"))))]
+        { false }
     }
 
     fn has_work(&self) -> bool {
@@ -175,7 +185,9 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
     -> Option<Result<(), i32>>
 {
     let [addr, len, prot, flags, fd, offset] = context.args;
-    if runtime.deferred_mmap.disabled || len <= SYNCHRONOUS_LIMIT || addr != 0
+    let pipeline_only = len <= SYNCHRONOUS_LIMIT;
+    if runtime.deferred_mmap.disabled || addr != 0
+        || pipeline_only && (len < PIPELINE_MIN || offset != 0 || !runtime.deferred_mmap.can_pipeline())
         || flags & (LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED) != 0 || flags & 3 != 2
         || !matches!(prot, LINUX_PROT_READ | 5)
         || offset & (LINUX_PAGE_SIZE - 1) != 0 || offset > isize::MAX as Word
@@ -183,12 +195,16 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         return None;
     }
     let file = runtime.linux_file(pid, fd)?;
-    if file.kind != LinuxFileKind::Posix || file.resource & LINUX_O_ACCMODE == LINUX_O_WRONLY {
+    if file.kind != LinuxFileKind::Posix || file.resource & LINUX_O_ACCMODE == LINUX_O_WRONLY
+        || pipeline_only && file.posix_read_grant() == 0
+    {
         return None;
     }
     let (identity, size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.with_file_reader(file, |r|
         r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))).ok()?;
-    if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
+    if kind != posix::POSIX_FILE_TYPE_REGULAR
+        || size < PIPELINE_MIN || !pipeline_only && size <= SYNCHRONOUS_LIMIT
+    {
         return None;
     }
     // Hits use the ordinary immutable alias path without starting a worker or
@@ -204,6 +220,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         let capacity = size.checked_add(LINUX_PAGE_SIZE - 1)? & !(LINUX_PAGE_SIZE - 1);
         Some(plan_source(runtime, identity, size, capacity)?)
     } else { None };
+    if pipeline_only && source.is_none() { return None; }
     // A private guest-RAM fill reserves a VMA up front, so it remains limited
     // to one parked VM user. A source fill owns NO guest VMA until completion;
     // CLONE_VM peers can run, mmap, fork and exec between its pieces safely.
@@ -233,8 +250,13 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         Err(_) => return None,
     };
     #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
-    if source.is_some() && file.posix_read_grant() != 0 {
-        source_actor::start(runtime);
+    if source.is_some() {
+        let ready = file.posix_read_grant() != 0 && source_actor::start(runtime);
+        if pipeline_only && !ready {
+            // No descriptor was published and no guest mapping was reserved.
+            descriptors::release_file_description(runtime, file);
+            return None;
+        }
     }
     let result = (|| {
         let (pcb, group) = runtime.managed_process(pid).map(|p| (p.pcb, p.vm_group)).ok_or(ESRCH)?;

@@ -50,21 +50,24 @@ impl State {
         self.service_port = service_port;
     }
 
+    pub(super) fn available(&self) -> bool {
+        (cfg!(test) || option_env!("NANAMI_MMAP_READ_ACTOR") == Some("1"))
+            && self.owner != 0 && self.service_port != 0 && !self.failed
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         debug_assert!(self.failed || self.active.is_some() == self.queue.pending().is_some());
         self.active.is_some()
     }
 }
 
-pub(super) fn start(runtime: &mut Runtime) {
+pub(super) fn start(runtime: &mut Runtime) -> bool {
     let state = &mut runtime.deferred_mmap.source_reader;
-    if (!cfg!(test) && option_env!("NANAMI_MMAP_READ_ACTOR") != Some("1"))
-        || state.owner == 0
-        || state.service_port == 0
-        || state.pid != 0
-        || state.failed
-    {
-        return;
+    if !state.available() {
+        return false;
+    }
+    if state.pid != 0 {
+        return true;
     }
     let result = (|| {
         let (port, provider) = runtime
@@ -84,6 +87,7 @@ pub(super) fn start(runtime: &mut Runtime) {
         }
         Err::<_, RequestError>(_) => state.failed = true,
     }
+    state.pid != 0
 }
 
 pub(super) fn submit(runtime: &mut Runtime, job: Job, notify: bool) -> Result<(), Job> {

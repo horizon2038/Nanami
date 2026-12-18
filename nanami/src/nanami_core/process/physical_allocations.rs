@@ -2626,6 +2626,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in host timing of indexed ownership walks across a large working set"]
+    fn indexed_snapshot_working_set() {
+        use std::{hint::black_box, time::Instant};
+        const PAGES: usize = 32 * 1024;
+        const START: usize = 0x1000_0000;
+        const OWNERS: usize = 4;
+        let mut a = PhysicalAllocations::default();
+        let begin = Instant::now();
+        for pid in 1..=OWNERS {
+            for page in 0..PAGES {
+                a.insert(Active, pid, sample(START + page * 4096, page + 1, 1));
+            }
+            assert!(a.index_owner(pid));
+        }
+        println!("build ns={}", begin.elapsed().as_nanos());
+        // Visit every aligned cluster in a different order from insertion.
+        // Check point and range costs separately, including the 64-page
+        // window used to populate deferred snapshot mappings.
+        for span in [1, 64, 512] {
+            let count = PAGES / span;
+            let mut sum = 0usize;
+            a.take_point_visits();
+            let begin = Instant::now();
+            for turn in 0..count {
+                let start = START + ((turn * 157) % count) * span * 4096;
+                for pid in 1..=OWNERS {
+                    let start = black_box(start);
+                    if span == 1 {
+                        sum += a.find(Active, pid, start, 1).unwrap().base_page;
+                    } else {
+                        for row in a.page_reference_walk(pid, start, start + span * 4096) {
+                            sum += row.allocation.base_page;
+                        }
+                    }
+                }
+            }
+            println!("span={span} ns={} probes={}", begin.elapsed().as_nanos(), a.take_point_visits());
+            assert_eq!(sum, OWNERS * (PAGES * (PAGES + 1) / 2));
+        }
+    }
+
+    #[test]
     #[ignore = "opt-in host metadata microbenchmark, not native or hardware latency"]
     fn indexed_range_query_benchmark() {
         use std::{hint::black_box, time::Instant};

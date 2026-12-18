@@ -76,6 +76,10 @@ pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
 }
 
 pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Word> {
+    if path == b"/" {
+        let root = runtime.managed_process(caller)?.rootfs.proc_root;
+        return (root != 0).then(|| resource(VirtualNode::ProcFdInfo, root));
+    }
     // Directory handles never carry authority to inspect another task.
     if matches!(path, b"/proc/self/fd" | b"/proc/thread-self/fd") {
         runtime.managed_process(caller)?;
@@ -126,6 +130,7 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         b"mountinfo" => VirtualNode::ProcMountInfo,
         b"mounts" => VirtualNode::ProcMounts,
         b"exe" => VirtualNode::ProcSelfExe,
+        b"fdinfo" if subject == caller || subject == runtime.thread_group(caller) => VirtualNode::ProcFdInfo,
         b"fd" if subject == caller || subject == runtime.thread_group(caller) => {
             return Some(VirtualNode::ProcFd.id());
         }
@@ -138,6 +143,12 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
 
 pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(), i32> {
     let subject = value >> 32;
+    // The root directory itself survives the owner, its entries do not.
+    if node(value) == Some(VirtualNode::ProcFdInfo) && subject != 0
+        && runtime.managed_process(caller).is_some_and(|p| p.rootfs.proc_root == subject)
+    {
+        return Ok(());
+    }
     if subject != 0 {
         let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
         // Check on open and again on access, including a descriptor passed
@@ -179,6 +190,15 @@ pub(super) fn directory_entry<'a>(
     validate(runtime, caller, value)?;
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
+    if directory == VirtualNode::ProcFdInfo {
+        // Per-FD info files require a live owner. Do not return a fictitious
+        // empty directory, or expose /proc/*/fd entries as substitutes.
+        return if runtime.managed_process(subject).is_some_and(|p| !p.exited) {
+            Err(super::EOPNOTSUPP)
+        } else {
+            Ok(None)
+        };
+    }
     if directory == VirtualNode::ProcNamespaces {
         let (name, node) = match cookie {
             0 => (&b"user"[..], VirtualNode::ProcUserNamespace),
@@ -325,7 +345,9 @@ pub(super) fn stat(
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     // Metadata lookup does not read mappings or follow the executable link.
     let subject = value >> 32;
-    let process = if subject == 0 {
+    let retained = node(value) == Some(VirtualNode::ProcFdInfo)
+        && runtime.managed_process(caller).is_some_and(|p| p.rootfs.proc_root == subject);
+    let process = if subject == 0 || retained {
         None
     } else {
         Some(visible(runtime, caller, subject).ok_or(ENOENT)?)
@@ -338,7 +360,7 @@ pub(super) fn stat(
     };
     // Leave enough space for the per-process node IDs in the low 32 bits.
     const STRIDE: Word = 128;
-    const _: () = assert!(VirtualNode::ProcPidNamespace.id() < STRIDE);
+    const _: () = assert!(VirtualNode::ProcFdInfo.id() < STRIDE);
     let mut inode = (subject * STRIDE + node.id()) & NODE_MASK;
     if node.is_namespace() {
         return Ok((inode, 0, posix::POSIX_FILE_TYPE_SYMLINK, 0, 0));
@@ -595,7 +617,7 @@ pub(super) fn read(
             }
             VirtualNode::ProcStatus => {
                 // The rooted task owns the four fixed IDs for each class.
-                // No supplementary groups or capability sets are granted.
+                // Linux namespace rights are independent of the backing IDs.
                 // A task/ directory can name a peer with its own filters.
                 let ids = process.rootfs.credentials;
                 let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
@@ -607,8 +629,8 @@ pub(super) fn read(
                         "TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
                         "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n",
                         "FDSize:\t{}\nGroups:\t\nThreads:\t{}\nVmSize:\t{} kB\n",
-                        "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n",
-                        "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n",
+                        "CapInh:\t0000000000000000\nCapPrm:\t{permitted:016x}\n",
+                        "CapEff:\t{effective:016x}\nCapBnd:\t0000000000000000\n",
                         "CapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n",
                         "Seccomp:\t{}\nSeccomp_filters:\t{}\n"
                     ),
@@ -623,6 +645,8 @@ pub(super) fn read(
                     u8::from(process.no_new_privs),
                     if filters == 0 { 0 } else { 2 },
                     filters,
+                    permitted = process.rootfs.ns_caps.permitted,
+                    effective = process.rootfs.ns_caps.effective,
                     uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
                     gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
                 ).map_err(|_| EIO)?;

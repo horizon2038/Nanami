@@ -30,7 +30,7 @@ pub(super) fn sys_virtual_getdents(
         let entry = if matches!(
             directory,
             VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
-                | VirtualNode::ProcNamespaces
+                | VirtualNode::ProcNamespaces | VirtualNode::ProcFdInfo
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {

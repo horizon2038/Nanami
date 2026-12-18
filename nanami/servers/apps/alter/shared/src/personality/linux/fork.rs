@@ -34,10 +34,11 @@ pub(super) fn sys_fork(
     if new_pid {
         let flags = context.args[0];
         if flags & (0x10000 | 0x8000) != 0 { return Err(EINVAL); } // THREAD or PARENT
-        // Alter currently grants no CAP_SYS_ADMIN in an existing user
-        // namespace. A concurrent NEWUSER creates the owning namespace.
-        if !new_user { return Err(super::EPERM); }
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
+        if !new_user && !parent.rootfs.ns_caps.can_create_pid_namespace() {
+            return Err(super::EPERM);
+        }
+        if context.args[0] & LINUX_CLONE_VM != 0 { return Err(super::EOPNOTSUPP); }
         if parent.rootfs.pid_namespace.depth >= crate::common::context::PidNamespace::MAX_DEPTH {
             return Err(super::ENOSPC);
         }
@@ -257,6 +258,7 @@ pub(super) fn sys_fork(
         child.terminal_termios = parent_terminal_termios;
         if let Some(ids) = user_ids {
             child.rootfs.user_ids = ids;
+            child.rootfs.ns_caps = crate::common::context::NamespaceCaps::OWNER;
         }
         child.parent_pid = parent_tgid;
     }

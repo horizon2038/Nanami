@@ -8,6 +8,32 @@ use super::{
     LINUX_S_IFREG, LINUX_S_IFSOCK,
 };
 
+// The only supported chroot target is the calling task's own proc
+// fdinfo directory. It cannot contain subdirectories or symlink entries.
+// Retain its identity across task exit and CLONE_FS leader changes.
+pub(super) fn sys_chroot(runtime: &mut Runtime, pid: Word, ptr: Word) -> Result<Word, i32> {
+    let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+    if !task.rootfs.ns_caps.can_chroot() { return Err(super::EPERM); }
+    let group = task.fs_group;
+    if task.rootfs.proc_root != 0 { return Err(super::EOPNOTSUPP); }
+    let len = read_c_string(runtime, pid, ptr)?;
+    let len = super::resolve_current_shm_path(runtime, pid, len)?;
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let resource = super::procfs::lookup(runtime, pid, path).ok_or(super::EOPNOTSUPP)?;
+    if super::procfs::node(resource) != Some(super::VirtualNode::ProcFdInfo) {
+        return Err(super::EOPNOTSUPP);
+    }
+    super::procfs::validate(runtime, pid, resource)?;
+    let owner = resource >> 32;
+    if owner != runtime.thread_group(pid) { return Err(super::EPERM); }
+    for member in &mut runtime.managed {
+        if member.pid != 0 && member.fs_group == group {
+            member.rootfs.proc_root = owner;
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_chdir(runtime: &mut Runtime, pid: Word, path_ptr: Word) -> Result<Word, i32> {
     let bytes = read_c_string(runtime, pid, path_ptr)?;
     super::path_checks::chdir(runtime, pid, bytes)

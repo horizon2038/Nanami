@@ -38,6 +38,7 @@ pub(super) fn translate_guest_path_at(
 
     let base = runtime.posix_shm + offset;
     let rootfs = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    if rootfs.proc_root != 0 { return Err(super::ENOENT); }
     if rootfs.root_len != 0 {
         if is_linux_virtual_path(base, len) {
             return Ok(len);
@@ -173,6 +174,7 @@ pub(super) fn guest_namespace(
 ) -> Result<(&[u8], nanami_client::vfs::PathCredentials), i32> {
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
     let fs = &process.rootfs;
+    if fs.proc_root != 0 { return Err(super::ENOENT); }
     let root = if fs.root_len == 0 {
         personality::root(process.personality)
     } else {

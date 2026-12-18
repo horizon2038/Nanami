@@ -24,7 +24,7 @@ pub(super) fn validate_ids(
 
 pub(super) fn create(runtime: &Runtime, pid: Word) -> Result<UserIds, i32> {
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
-    if process.rootfs.root_len == 0 {
+    if process.rootfs.root_len == 0 || process.rootfs.proc_root != 0 {
         return Err(EPERM);
     }
     let parent = process.rootfs.user_ids;
@@ -51,7 +51,9 @@ pub(super) fn unshare(runtime: &mut Runtime, pid: Word, flags: Word) -> Result<W
     // NEWUSER implies CLONE_FS. The common path checks remaining flags
     // and completes any fallible FD detachment before the identity changes.
     fd_range::unshare(runtime, pid, (flags & !CLONE_NEWUSER) | LINUX_CLONE_FS)?;
-    runtime.managed_process_mut(pid).ok_or(ESRCH)?.rootfs.user_ids = child;
+    let root = &mut runtime.managed_process_mut(pid).ok_or(ESRCH)?.rootfs;
+    root.user_ids = child;
+    root.ns_caps = crate::common::context::NamespaceCaps::OWNER;
     Ok(0)
 }
 

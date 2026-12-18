@@ -21,6 +21,7 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         VirtualNode::DevPts | VirtualNode::DevPtmx => 0x1cd1,
         VirtualNode::Proc
         | VirtualNode::ProcNamespaces
+        | VirtualNode::ProcFdInfo
         | VirtualNode::ProcSelf
         | VirtualNode::ProcSelfExe
         | VirtualNode::ProcVersion

@@ -19,6 +19,7 @@ const EIO: i32 = 5;
 const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
+const EOPNOTSUPP: i32 = 95;
 const LINUX_PAGE_SIZE: usize = 4096;
 const ALTER_LAUNCH_MAX_ARGS: usize = 64;
 const LINUX_EXEC_STRING_MAX: usize = 4096;
@@ -111,6 +112,8 @@ mod state {
 mod user_ids;
 #[derive(Default)]
 struct Root {
+    ns_caps: ns_caps::NamespaceCaps,
+    proc_root: usize,
     pid_namespace: pid_model::PidNamespace,
     pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
@@ -1072,3 +1075,7 @@ fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
 #[allow(dead_code)]
 #[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
 mod pid_model;
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/namespace_caps.rs"]
+mod ns_caps;

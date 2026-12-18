@@ -494,6 +494,38 @@ fn resolve_inner(
     }
     let mut path = [0u8; LINUX_CWD_MAX];
     let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let root = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root;
+    if root != 0 {
+        let from_root = if input[0] == b'/' || is_at_fdcwd(dirfd) {
+            true
+        } else {
+            // Existing proc handles remain usable for relative lookups.
+            // Never reinterpret them as the original filesystem root.
+            let dir = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
+            if dir.kind != LinuxFileKind::VirtualDirectory { return Err(ENOTDIR); }
+            let node = super::procfs::node(dir.resource).ok_or(ENOTDIR)?;
+            if node == VirtualNode::ProcFdInfo && dir.resource >> 32 == root {
+                true
+            } else {
+                if node != VirtualNode::Proc || input.split(|b| *b == b'/').any(|c| c == b"..") {
+                    return Err(ENOENT);
+                }
+                false
+            }
+        };
+        if from_root {
+            // This virtual directory has no subdirectories. Never normalize
+            // missing/.. into success, or fall through to a VFS mount.
+            if !input.split(|b| *b == b'/').all(|c| matches!(c, b"" | b"." | b"..")) {
+                return Err(ENOENT);
+            }
+            unsafe { (runtime.posix_shm as *mut u8).write(b'/'); }
+            return Ok(ResolvedPath {
+                bytes: 1, metadata: None, attributes: None, file_type: VFS_FILE_TYPE_DIRECTORY,
+                opened: None, read_grant: 0, read_cursor: false,
+            });
+        }
+    }
     let mut directory = VFS_PATH_DIRECTORY_ROOT;
     let mut proc_directory = [0u8; 64];
     let (prefix, prefix_bytes) = if input[0] == b'/' {
@@ -662,6 +694,9 @@ pub(super) fn fchdir(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word,
         *(runtime.posix_shm as *mut u8) = b'.';
     }
     let bytes = resolve_at(runtime, pid, fd, 1, true)?;
+    if bytes != 1 && runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root != 0 {
+        return Err(ENOENT);
+    }
     // set_cwd only copies into process records; it does not mutate SHM or do I/O.
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
     if !runtime.set_cwd(pid, path) {

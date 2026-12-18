@@ -123,6 +123,7 @@ pub const SYS_KILL: Word = 62;
 pub const SYS_UNAME: Word = 63;
 pub const SYS_FCNTL: Word = 72;
 pub const SYS_GETCWD: Word = 79;
+pub const SYS_CHROOT: Word = 161;
 pub const SYS_CHDIR: Word = 80;
 pub const SYS_RENAME: Word = 82;
 pub const SYS_MKDIR: Word = 83;

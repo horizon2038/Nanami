@@ -436,6 +436,7 @@ impl LinuxFile {
     }
 }
 struct Rootfs {
+    proc_root: usize,
     credentials: PathCredentials,
     readonly: bool,
 }
@@ -466,7 +467,7 @@ impl Runtime {
         let mut process = Process {
             cwd: [0; LINUX_CWD_MAX],
             cwd_len: 4,
-            rootfs: Rootfs { readonly: false, credentials: PathCredentials::default() },
+            rootfs: Rootfs { proc_root: 0, readonly: false, credentials: PathCredentials::default() },
         };
         process.cwd[..4].copy_from_slice(b"/lib");
         Self {

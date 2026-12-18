@@ -1052,6 +1052,7 @@ pub fn dispatch_syscall(
         SYS_UNAME => sys_uname(runtime, native_pid, context.args[0]),
         SYS_SYSINFO => sysinfo::sysinfo(runtime, native_pid, context.args[0]),
         SYS_GETCWD => sys_getcwd(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_CHROOT => filesystem::sys_chroot(runtime, native_pid, context.args[0]),
         SYS_CHDIR => sys_chdir(runtime, native_pid, context.args[0]),
         SYS_UMASK => runtime.set_umask(native_pid, context.args[0]).ok_or(ESRCH),
         SYS_MKDIR => sys_mkdir(runtime, native_pid, context.args[0], context.args[1]),

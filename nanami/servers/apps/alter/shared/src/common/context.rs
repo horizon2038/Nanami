@@ -6,6 +6,9 @@ pub use user_ids::UserIds;
 #[path = "pid_namespace.rs"]
 mod pid_namespace;
 pub use pid_namespace::PidNamespace;
+#[path = "namespace_caps.rs"]
+mod namespace_caps;
+pub use namespace_caps::NamespaceCaps;
 
 #[derive(Clone, Copy)]
 pub struct RootfsContext {
@@ -14,6 +17,9 @@ pub struct RootfsContext {
     /// shared POSIX session or a mutable global on the syscall receiver.
     pub user_ids: UserIds,
     pub pid_namespace: PidNamespace,
+    pub ns_caps: NamespaceCaps,
+    // Rooted at a virtual proc directory owned by this non-recycled task.
+    pub proc_root: usize,
     pub credentials: nanami_client::vfs::PathCredentials,
     pub root: [u8; ALTER_PATH_MAX],
     pub root_len: usize,
@@ -28,6 +34,8 @@ impl RootfsContext {
         leader: 0,
         user_ids: UserIds::INITIAL,
         pid_namespace: PidNamespace::INITIAL,
+        ns_caps: NamespaceCaps::NONE,
+        proc_root: 0,
         credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
         root: [0; ALTER_PATH_MAX],
         root_len: 0,

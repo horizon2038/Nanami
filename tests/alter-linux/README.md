@@ -2013,9 +2013,22 @@ namespace reaper's PID, parent visibility, pidfd and signal targeting,
 peer credentials, the PID namespace handle and the outer proc mount's
 NSpid line. It also checks orphan adoption and cleanup on reaper exit.
 The current implementation uses Alpha's non-recycled numbers for all
-tasks except each namespace's own init. New PID namespaces require a
-new owning user namespace in the same clone. PID namespace reassignment
-and mounting another proc instance are unsupported.
+tasks except each namespace's own init. A new PID namespace requires
+a new owning user namespace in the same clone or CAP_SYS_ADMIN inside an
+existing user namespace. PID namespace reassignment and mounting another
+proc instance are unsupported.
+
+Build `namespace-root.c` with the same flags and run it in the same
+non-root bundle. A short-lived CLONE_FS helper changes the shared root to
+its own `/proc/self/fdinfo` and changes directory to `/`. The fixture checks
+root confinement after the helper exits, retained descriptor access,
+capability drops and inheritance. Success prints `NAMESPACE-ROOT-PASS`.
+
+Only CAP_SYS_CHROOT and CAP_SYS_ADMIN are represented inside a new guest
+user namespace. Neither changes the backing VFS identity. The supported
+chroot target is the caller's proc fdinfo directory. This implementation
+also confines cwd-relative lookup immediately. General disk chroot, live
+fdinfo files and enumeration of a live fdinfo directory are unsupported.
 
 Compile `user-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run it
 by absolute path in a disposable Debian bundle with UID 70001, GID 70002

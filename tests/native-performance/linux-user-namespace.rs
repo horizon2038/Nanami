@@ -7,7 +7,7 @@ mod constants;
 use constants::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
 mod user_ids;
-mod common { pub mod context { pub use crate::user_ids::UserIds; } }
+mod common { pub mod context { pub use crate::{user_ids::UserIds, ns_caps::NamespaceCaps}; } }
 use user_ids::UserIds;
 use nanami_uapi::vfs::PathCredentials;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,14 +21,21 @@ impl LinuxFile {
     }
 }
 #[derive(Clone, Copy)]
-struct Root { credentials: PathCredentials, user_ids: UserIds, root_len: usize, leader: usize }
+struct Root {
+    ns_caps: ns_caps::NamespaceCaps,
+    proc_root: usize,
+    credentials: PathCredentials,
+    user_ids: UserIds,
+    root_len: usize,
+    leader: usize,
+}
 #[derive(Clone, Copy)]
 struct Process { pid: Word, rootfs: Root }
 struct Runtime { managed: Vec<Process>, data: Vec<u8>, threaded: bool, fd_ok: bool }
 impl Runtime {
     fn new() -> Self {
         let rootfs = Root { credentials: PathCredentials { uid: 70001, gid: 70002 },
-            user_ids: UserIds::INITIAL, root_len: 12, leader: 1 };
+            user_ids: UserIds::INITIAL, root_len: 12, leader: 1, proc_root: 0, ns_caps: Default::default() };
         Self { managed: (1..=4).map(|pid| Process { pid, rootfs }).collect(),
             data: vec![], threaded: false, fd_ok: true }
     }
@@ -168,3 +175,7 @@ fn nested_maps_use_immediate_parent_and_preserve_the_setgroups_denial() {
     assert_eq!(unshare(&mut rt, 2, CLONE_NEWUSER), Err(ENOSPC));
     assert_eq!(rt.managed[1].rootfs.user_ids, before.user_ids);
 }
+
+#[allow(dead_code)]
+#[path = "../../nanami/servers/apps/alter/shared/src/common/namespace_caps.rs"]
+mod ns_caps;

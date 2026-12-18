@@ -14,6 +14,7 @@ pub const SYS_LINKAT: Word = 37;
 pub const SYS_RENAMEAT: Word = 38;
 pub const SYS_RENAMEAT2: Word = 276;
 pub const SYS_FACCESSAT: Word = 48;
+pub const SYS_CHROOT: Word = 51;
 pub const SYS_CHDIR: Word = 49;
 pub const SYS_FCHDIR: Word = 50;
 pub const SYS_FCHOWNAT: Word = 54;

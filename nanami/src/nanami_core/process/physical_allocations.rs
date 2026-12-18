@@ -161,8 +161,15 @@ struct LookupPartition {
 
 impl AllocationLookup {
     fn hash(pid: usize, base: usize, pages: usize) -> usize {
+        // Neighbouring pages are usually installed and looked up together.
+        // Hash the group into one partition, then permute the low bucket
+        // bits with the lane. Sparse owners using only lane zero still get
+        // all the hash bits. Keep byte offsets for unaligned records.
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        const MASK: usize = (LANES - 1) * super::USER_PAGE_SIZE;
+        let lane = (base & MASK) / super::USER_PAGE_SIZE;
         mix((pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (base as u64).rotate_left(17) ^ (pages as u64).rotate_left(41))
+            ^ ((base & !MASK) as u64).rotate_left(17) ^ (pages as u64).rotate_left(41)) ^ lane
     }
 
     fn partition(hash: usize) -> usize {
@@ -2623,6 +2630,23 @@ mod tests {
         assert!(a.lookup.borrow().owners.get(2).is_some());
         assert_eq!(walk.count(), 255);
         assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn adjacent_pages_share_a_bucket_group_without_sharing_a_key() {
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        for pid in [1, 23, usize::MAX] {
+            for base in [0, 0x1000_0000, usize::MAX & !(LANES * 4096 - 1)] {
+                let first = AllocationLookup::hash(pid, base, 1);
+                let mut seen = 0usize;
+                for page in 0..LANES {
+                    let key = AllocationLookup::hash(pid, base + page * 4096, 1);
+                    assert_eq!(key / LANES, first / LANES);
+                    seen |= 1 << (key % LANES);
+                }
+                assert_eq!(seen, (1 << LANES) - 1);
+            }
+        }
     }
 
     #[test]

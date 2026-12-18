@@ -7,6 +7,8 @@
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.
 After timing, it allocates six 1-MiB mappings, writes every page in the first
 four and checks zero padding and fork isolation across all six.
+Two threads then race their first stores to opposite ends of 256 sparse pages.
+Both stores must survive each fault and untouched bytes must remain zero.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
 
 `file-sync-progress.c` alternates fsync and fdatasync on a dirty file. A

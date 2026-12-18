@@ -1457,7 +1457,7 @@ fn repeated_install_reap_and_reuse_preserve_lookup_invariants() {
 
 #[test]
 fn only_a_distributed_fork_can_move_back_to_its_supervisor() {
-    let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 4).unwrap();
+    let mut m = manager();
     m.install_process(2, 0, 202, 204, 205, 206, 207, 2, 0, 0, 0x200000, 0x400000).unwrap();
     m.install_process(3, 2, 203, 214, 215, 216, 217, 3, 0, 0, 0x200000, 0x400000).unwrap();
     assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), Err(CapabilityError::PermissionDenied));
@@ -1478,4 +1478,31 @@ fn only_a_distributed_fork_can_move_back_to_its_supervisor() {
     assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 0);
     m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()).unwrap();
     m.finish_fork_placement(3, |_, _| unreachable!());
+}
+
+#[test]
+fn distributed_placement_is_bound_to_a_live_child_and_its_reaper() {
+    let mut m = manager();
+    install(&mut m, 2, 202);
+    install(&mut m, 4, 224);
+    let child = |m: &mut ProcessManager| {
+        m.install_process(3, 2, 213, 214, 215, 216, 217, 3, 2, 0, 0x200000, 0x400000).unwrap();
+        m.seal_capabilities(3).unwrap();
+    };
+    let denied = Err(CapabilityError::PermissionDenied);
+    child(&mut m);
+    m.remember_fork_home(3, 1);
+    m.finish_fork_placement(3, |_, _| Ok(()));
+    assert_eq!(m.prefer_supervisor_cpu(4, 3, |_, _| unreachable!()), denied);
+    m.mark_exited(3, 1, 0).unwrap();
+    assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), denied);
+    m.reap_process(3, true).unwrap();
+
+    child(&mut m);
+    m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()).unwrap();
+    m.remember_fork_home(3, 1);
+    m.finish_fork_placement(3, |_, _| Ok(()));
+    m.quarantine_resources(3).unwrap();
+    assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), denied);
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 1);
 }

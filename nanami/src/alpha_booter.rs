@@ -18,14 +18,8 @@ pub fn boot(init: &InitInfo) -> ! {
         env!("CARGO_MANIFEST_DIR"),
         "/servers/initramfs.cpio"
     ));
-    let mut configuration = None;
-    crate::nanami_core::cpio::for_each_newc_entry(archive, |entry| {
-        if entry.name == "./nanami/boot-list" {
-            configuration = Some(entry.data);
-        }
-        Ok(())
-    })
-    .expect("invalid boot archive");
+    let payload = crate::nanami_core::cpio::boot_payload(archive)
+        .expect("invalid boot archive or missing Alpha boot inputs");
     crate::force_info!("[boot] Alpha Booter preparing independent Alpha");
     let prepared = crate::nanami_core::alpha_launch::prepare(
         &mut environment,
@@ -36,9 +30,9 @@ pub fn boot(init: &InitInfo) -> ! {
             control: 1313,
         },
         crate::nanami_core::alpha_launch::Inputs {
-            image: include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/alpha.elf")),
+            image: payload.image,
             archive,
-            configuration: configuration.expect("missing external boot configuration"),
+            configuration: payload.configuration,
             retire_launcher: true,
         },
         &mut crate::nanami_core::alpha_launch::NativeWriter,

@@ -113,3 +113,30 @@ fn parse_hex_u32(slice: &[u8]) -> Result<u32, CapabilityError> {
     }
     Ok(out)
 }
+
+/// The first and subsequent Alpha launches use the same archived ELF.
+/// Only the two exact paths emitted by the image builder are authoritative.
+pub struct BootPayload<'a> {
+    pub image: &'a [u8],
+    pub configuration: &'a [u8],
+}
+
+pub fn boot_payload(archive: &[u8]) -> Result<BootPayload<'_>, CapabilityError> {
+    let mut image = None;
+    let mut configuration = None;
+    for_each_newc_entry(archive, |entry| {
+        let slot = match entry.name {
+            "./nanami/alpha" => &mut image,
+            "./nanami/boot-list" => &mut configuration,
+            _ => return Ok(()),
+        };
+        if slot.replace(entry.data).is_some() {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        Ok(())
+    })?;
+    Ok(BootPayload {
+        image: image.ok_or(CapabilityError::InvalidArgument)?,
+        configuration: configuration.ok_or(CapabilityError::InvalidArgument)?,
+    })
+}

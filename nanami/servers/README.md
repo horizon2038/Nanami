@@ -121,11 +121,11 @@ cargo xtask run
 `servers` builds all native components and the initramfs; `rootfs` packages
 previously built applications using the reusable `crates/ext2-image` library.
 The complete `build` task also builds `nanami`'s `alpha` executable using its
-own boot linker script, then stages it as the ignored `nanami/alpha.elf` input
-to the init Booter build. Use `cargo xtask build` to regenerate both phases;
-building servers alone does not update an already embedded Alpha executable.
-The complete image also packages the common Alpha ELF as `./nanami/alpha` for
-externally configured child launches. `--boot-list PATH` supplies First Alpha's
+own boot linker script and stages it as the ignored `nanami/alpha.elf`.
+The init Booter and externally configured child launches both read the single
+`./nanami/alpha` entry in the complete boot archive. Use `cargo xtask build`
+to generate that archive and the boot image. The standalone `servers` task
+only generates the service archive. `--boot-list PATH` supplies First Alpha's
 configuration, and repeatable `--boot-module PATH` adds regular files under
 `./modules/<basename>`; duplicate names and wrong-architecture ELF modules are
 rejected. Explicit module paths are not restricted to `bin/`, and ambiguous bare

@@ -9,13 +9,9 @@ mod cpio;
 mod policy;
 use policy::{ComponentSpec, ProcessPolicies, ProcessPolicy};
 
-#[test]
-fn intel_graphics_short_spawn_name_preserves_resolved_archive_policy() {
+fn boot_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, data) in [
-        ("./bin/intel-graphics-server", b"elf".as_slice()),
-        ("TRAILER!!!", b"".as_slice()),
-    ] {
+    for (name, data) in entries.iter().copied().chain([("TRAILER!!!", b"".as_slice())]) {
         archive.extend_from_slice(b"070701");
         for value in [
             1,
@@ -40,6 +36,33 @@ fn intel_graphics_short_spawn_name_preserves_resolved_archive_policy() {
         archive.extend_from_slice(data);
         archive.resize((archive.len() + 3) & !3, 0);
     }
+    archive
+}
+
+#[test]
+fn first_alpha_borrows_the_child_image_and_requires_unique_boot_inputs() {
+    let image = ("./nanami/alpha", b"alpha".as_slice());
+    let config = ("./nanami/boot-list", b"boot".as_slice());
+    let other = ("./modules/alpha", b"module".as_slice());
+    let archive = boot_archive(&[config, other, image]);
+    let first = cpio::boot_payload(&archive).unwrap();
+    let child = cpio::find_image(&archive, image.0).unwrap();
+    assert!(core::ptr::eq(first.image, child.data));
+    assert_eq!(first.image, image.1);
+    assert_eq!(first.configuration, config.1);
+    for invalid in [
+        &[image, other][..],
+        &[config, other],
+        &[image, image, config],
+        &[config, image, config],
+    ] {
+        assert!(cpio::boot_payload(&boot_archive(invalid)).is_err());
+    }
+}
+
+#[test]
+fn intel_graphics_short_spawn_name_preserves_resolved_archive_policy() {
+    let archive = boot_archive(&[("./bin/intel-graphics-server", b"elf")]);
     let name = "intel-graphics-server";
     assert!(name.len() <= 24);
     let entry = cpio::find_image(&archive, name).unwrap();

@@ -781,3 +781,22 @@ fn cached_successor_wakes_the_posix_cursor_owner_to_release_its_pin() {
         )
     });
 }
+
+#[test]
+fn idle_queue_parks_fsync_until_provider_completion_and_keeps_the_original_fd() {
+    for number in [SYS_FSYNC, SYS_FDATASYNC] {
+        let (mut r, p) = setup();
+        r.park(1, number, 0);
+        assert_eq!(p.mailbox.operation.load(Relaxed), posix::POSIX_REQUEST_FSYNC);
+        assert_eq!(p.mailbox.fd.load(Relaxed), BACKEND);
+        assert!(r.queued_file_io.delay_close(BACKEND));
+        r.fd = BACKEND + 1;
+        queued_io::drive(&mut r);
+        assert!(r.results.is_empty());
+        p.posix(1, OS_RESPONSE_OK, 0);
+        queued_io::drive(&mut r);
+        queued_io::drive(&mut r);
+        assert_eq!(r.results, [(1, 0)]);
+        assert_eq!(r.closed, [BACKEND]);
+    }
+}

@@ -222,11 +222,9 @@ pub(super) fn start(
         SYS_WRITE | SYS_WRITEV => posix::POSIX_REQUEST_WRITE,
         SYS_PWRITE64 => posix::POSIX_REQUEST_PWRITE,
         SYS_LSEEK if !runtime.queued_file_io.jobs.is_empty() => posix::POSIX_REQUEST_SEEK,
-        // Keep synchronization behind admitted transfers. An idle queue does
-        // not need to interpose its mailbox before the existing sync route.
-        SYS_FSYNC | SYS_FDATASYNC if !runtime.queued_file_io.jobs.is_empty() => {
-            posix::POSIX_REQUEST_FSYNC
-        }
+        // Even the first fsync may wait for writeback and a device barrier.
+        // Only the calling task should wait for the provider's acknowledgement.
+        SYS_FSYNC | SYS_FDATASYNC => posix::POSIX_REQUEST_FSYNC,
         _ => return None,
     };
     let [fd, buffer, requested, offset, ..] = context.args;

@@ -1060,6 +1060,39 @@ impl PhysicalAllocations {
         Some(self.recycle(index))
     }
 
+    /// Move a just-unmapped private page back to the active chain. The
+    /// lookup key and physical reference are unchanged. Decline before
+    /// unlinking if a new owner-index entry cannot be reserved.
+    pub(super) fn reactivate_pool_page(
+        &mut self, pid: usize, va: usize, reserved_slots: usize,
+    ) -> Option<ProcessPhysicalAllocation> {
+        let index = self.deferred.get(pid)?;
+        let node = &self.nodes[index];
+        let page = node.allocation;
+        if !node.unmapped || page.owns_frame_cap || page.base_va != va
+            || page.page_count != 1 || page.start_slot >= reserved_slots
+            || self.count(page) != 1
+        {
+            return None;
+        }
+        let head = self.active.get(pid);
+        if head.is_none() { self.active.try_reserve(1).ok()?; }
+        self.unlink(index);
+        let mut bounds = PageBounds::EMPTY;
+        if let Some(previous) = head {
+            bounds = self.nodes[previous].pages;
+            self.nodes[previous].previous = Link::new(Some(index));
+        }
+        bounds.include(va);
+        let node = &mut self.nodes[index];
+        node.next = Link::new(head);
+        node.state = AllocationState::Active;
+        node.unmapped = false;
+        node.pages = bounds;
+        self.active.insert(pid, index);
+        Some(page)
+    }
+
     #[cfg(test)]
     fn take_unique_deferred(
         &mut self, pid: usize, base_va: usize, page_count: usize,

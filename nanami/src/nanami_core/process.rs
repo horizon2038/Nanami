@@ -982,6 +982,24 @@ impl ProcessManager {
         self.physical_allocations.try_retire_pages(pid, start, end, pages, release)
     }
 
+    /// Reuse an existing pool slot only for a fixed, aligned mapping away
+    /// from the automatic heap cursor. The caller has checked VM absence.
+    pub(crate) fn reactivate_pool_page(
+        &mut self, pid: usize, base: usize,
+    ) -> Option<ProcessPhysicalAllocation> {
+        let owner = self.memory_entry_ref(pid)?;
+        if !owner.capabilities_sealed || owner.resource_quarantined || owner.exited
+            || base == 0 || base & (USER_PAGE_SIZE - 1) != 0
+            || (base..base.checked_add(USER_PAGE_SIZE)?).contains(&owner.user_heap_next_va)
+        {
+            return None;
+        }
+        let id = owner.pid;
+        let page = self.physical_allocations.reactivate_pool_page(id, base, owner.next_frame_slot)?;
+        self.exclude_shared_virtual_range(id, base, 1);
+        Some(page)
+    }
+
     pub fn take_deferred_physical_allocation(
         &mut self,
         pid: usize,

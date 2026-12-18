@@ -2183,21 +2183,56 @@ fn pressure_does_not_consume_quarantined_or_child_cap_slots() {
 }
 
 #[test]
-fn same_va_pool_reuse_returns_the_previous_slot_and_clears_dirty_data() {
+fn same_va_pool_reuse_preserves_the_original_slot_and_clears_dirty_data() {
     let mut a = huge_alpha();
     let limit = PROCESS_FRAME_TOTAL_PAGES;
     a.processes.reset_runtime_memory_for_exec(2, limit - 2, 0x100000, 0x1000000).unwrap();
     let base = 0x400000;
-    for round in 0..6 {
+    for _ in 0..6 {
         a.map_process_initialized_pages_protected(2, Some(base), 1, None, 3).unwrap();
         let page = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
-        assert_eq!(page.start_slot, limit - 2 + round % 2);
+        assert_eq!(page.start_slot, limit - 2);
+        assert_eq!(a.processes.find_entry_by_pid(2).unwrap().next_frame_slot, limit - 1);
         assert_eq!(a.memory.freed_pages, 0);
         let bytes = a.memory.pages.get_mut(&page.base_page).unwrap();
         assert!(bytes.iter().all(|&b| b == 0));
         bytes.fill(0xab);
         release_range(&mut a, base, PAGE_SIZE).unwrap();
     }
+}
+
+#[test]
+fn reactivating_a_dirty_pool_page_keeps_ownership_through_failed_initialization() {
+    let mut a = huge_alpha();
+    let base = 0x400000;
+    a.map_process_initialized_pages_protected(2, Some(base), 1, None, 3).unwrap();
+    let old = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+    a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x6d);
+    release_range(&mut a, base, PAGE_SIZE).unwrap();
+    a.fail_initialization_map = Some(old.base_page);
+    assert_eq!(a.map_process_initialized_pages_protected(2, Some(base), 1, None, 3),
+        Err(CapabilityError::Fatal));
+    assert_eq!(a.processes.physical_reference_count(old), 1);
+    assert!(a.processes.deferred_physical_allocations_for_pid(2).eq([old]));
+    assert!(!a.processes.vm_space(2).unwrap().has_backed_pages(base, base + PAGE_SIZE));
+    a.fail_initialization_map = None;
+    a.map_process_initialized_pages_protected(2, Some(base), 1, None, 1).unwrap();
+    assert_eq!(transfer_bytes(&a, 2, base, PAGE_SIZE), vec![0; PAGE_SIZE]);
+    assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(base), 1);
+    assert!(a.processes.find_active_physical_allocation_reference(2, base, 1) == Some(old));
+}
+
+#[test]
+fn same_va_remap_cannot_reactivate_the_fork_peers_backing() {
+    let (mut a, original) = readonly_private_pair(1, 1);
+    let base = 0x400000;
+    release_range(&mut a, base, PAGE_SIZE).unwrap();
+    a.map_process_initialized_pages_protected(2, Some(base), 1, None, 3).unwrap();
+    let child = a.processes.find_active_physical_allocation_reference(1, base, 1).unwrap();
+    let parent = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+    assert_ne!(parent.base_page, child.base_page);
+    a.memory.pages.get_mut(&parent.base_page).unwrap().fill(0x67);
+    assert_eq!(transfer_bytes(&a, 1, base, PAGE_SIZE), original);
 }
 
 #[test]

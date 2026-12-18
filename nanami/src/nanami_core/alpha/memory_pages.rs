@@ -533,6 +533,20 @@ impl Alpha {
             if vm.has_backed_pages(base, end) {
                 return Err(CapabilityError::InvalidArgument);
             }
+            if pool_backing && page_count == 1 && source.is_none() {
+                let context = self.processes.memory_context(pid).ok_or(CapabilityError::InvalidArgument)?;
+                self.process_root_slot(context.root_node)?;
+                if let Some(page) = self.processes.reactivate_pool_page(pid, base) {
+                    // The prior slot and RAM ownership survive. Always run
+                    // the normal initializer and its publication rollback.
+                    self.populate_process_small_pages(ProcessPageRange {
+                        pid, root: context.root_node, space: context.address_space,
+                        base, slot: page.start_slot, pages: 1, permissions,
+                        pool: true, deferred_from: None,
+                    }, None, None, Some(page.base_page), true, None)?;
+                    return Ok(base);
+                }
+            }
             let (root, space, slot) = self.reserve_private_range(pid, base, page_count, PROCESS_FRAME_TOTAL_PAGES)?;
             (root, space, base, slot)
         } else {

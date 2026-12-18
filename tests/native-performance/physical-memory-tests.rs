@@ -826,6 +826,19 @@ pub mod arch {
                 Ok(())
             })
         }
+        pub fn map_range(
+            space: usize, base: usize, attr: capability_call::address_space::Attribute,
+            node: usize, slot: usize, count: usize,
+        ) -> (CapabilityResult, usize) {
+            let radix = FAKE.with_borrow(|fake| fake.caps[&node].radix);
+            for i in 0..count {
+                let frame = make_child_slot_descriptor(node, radix, slot + i);
+                if let Err(error) = map(space, frame, base + i * 4096, attr) {
+                    return (Err(error), i);
+                }
+            }
+            (Ok(()), count)
+        }
         pub fn map(
             address_space: usize,
             object: usize,

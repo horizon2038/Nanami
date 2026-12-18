@@ -638,6 +638,42 @@ impl Alpha {
         Ok(true)
     }
 
+    /// Publish one aligned word of newly owned RW pages. No page in this
+    /// word is visible until all bytes have been initialized. A missing slot
+    /// run is the only fallback and is detected before any MAP is attempted.
+    fn try_fresh_zero_word(
+        &mut self, range: ProcessPageRange, first: usize,
+        attributes: nun::capability_call::address_space::Attribute,
+    ) -> Result<bool, CapabilityError> {
+        let Some((node, slot)) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES) else {
+            return Ok(false);
+        };
+        let mut frames = [0; FRAME_WORD_PAGES];
+        self.memory.read_ready_pool_frames(first, &mut frames)?;
+        self.zero_physical_pages(first, FRAME_WORD_PAGES)?;
+        let base = range.base;
+        let vm = self.processes.vm_space_mut(range.pid).ok_or(CapabilityError::Fatal)?;
+        if !vm.page_tables_ready(base) {
+            self.memory.ensure_page_tables(range.space, base, vm)?;
+        }
+        // Reject device pages, existing backing and uncertain leaves. The
+        // entire word starts with absent PTEs and zero recorded rights.
+        vm.record_pending_small_frame_word(base, &frames).map_err(|_| CapabilityError::Fatal)?;
+        vm.record_frame(base, frames[0]).map_err(|_| CapabilityError::Fatal)?;
+        let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, FRAME_WORD_PAGES);
+        if let Err(failure) = super::memory_snapshot::WordMapError::check(mapped) {
+            for index in 0..failure.confirmed {
+                vm.set_permissions(base + index * PAGE_SIZE, range.permissions);
+            }
+            for index in failure.confirmed..failure.attempted {
+                vm.mark_mapping_uncertain(base + index * PAGE_SIZE);
+            }
+            return Err(failure.error);
+        }
+        vm.set_permission_words(base, base + FRAME_WORD_BYTES, range.permissions);
+        Ok(true)
+    }
+
     fn populate_process_small_pages_inner(
         &mut self, range: ProcessPageRange, source: Option<PageSource>, source_pages: Option<&InitializationSource>,
         preallocated: Option<usize>, preregistered: bool,
@@ -751,8 +787,29 @@ impl Alpha {
             let deferred_words = deferred_from
                 .and_then(|first| align_up_checked(first.max(base_va), FRAME_WORD_BYTES))
                 .unwrap_or(end)..align_down(end, FRAME_WORD_BYTES);
+            // Preserve the small-frame allocation ceiling on bounded faults.
+            // Reused pages, fixed backing and partially initialized file tails
+            // retain their original publication and rollback contracts.
+            let zero_run = fresh_batch.filter(|_| pool_backing && registered_batch
+                && !preregistered && !bounded && !retain_published && preallocated.is_none()
+                && permissions == 3 && deferred_from.is_none() && source.is_none_or(|s| s.bytes == 0)
+                && page_count >= FRAME_WORD_PAGES
+                && align_up_checked(base_va, FRAME_WORD_BYTES).is_some_and(|va| va <= end - FRAME_WORD_BYTES));
+            if let Some(first) = zero_run {
+                self.memory.ensure_alpha_frames_for_allocation(first, page_count)?;
+            }
             let mut deferred_frames = [0; FRAME_WORD_PAGES];
-            for i in 0..page_count {
+            let mut pages = 0..page_count;
+            while let Some(i) = pages.next() {
+                if let Some(first) = zero_run {
+                    if (base_va + i * PAGE_SIZE) % FRAME_WORD_BYTES == 0
+                        && page_count - i >= FRAME_WORD_PAGES
+                        && self.try_fresh_zero_word(range.part(i, FRAME_WORD_PAGES), first + i, attributes)?
+                    {
+                        pages.start += FRAME_WORD_PAGES - 1;
+                        continue;
+                    }
+                }
                 let slot = start_slot + i;
                 let va = base_va + i * PAGE_SIZE;
                 let node =

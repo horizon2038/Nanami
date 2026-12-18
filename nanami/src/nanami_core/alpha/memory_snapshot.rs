@@ -12,6 +12,34 @@ pub(super) const EAGER_SNAPSHOT_WORDS: bool = match option_env!("NANAMI_EAGER_SN
     None => true,
 };
 
+/// Only the acknowledged prefix is known present. The remainder of the
+/// attempted interval requires an UNMAP acknowledgement before retirement.
+pub(super) struct WordMapError {
+    pub(super) error: CapabilityError,
+    pub(super) confirmed: usize,
+    pub(super) attempted: usize,
+}
+
+impl WordMapError {
+    pub(super) fn check((status, done): (Result<(), CapabilityError>, usize)) -> Result<(), Self> {
+        if status.is_ok() && done == FRAME_WORD_PAGES {
+            return Ok(());
+        }
+        // MR2 can still hold the VA on early rejection. A fatal result can
+        // also mean the range's TLB acknowledgement failed after publication.
+        // Retain ownership and never retry a possibly installed PTE.
+        let failed = status.is_err();
+        let error = status.err().unwrap_or(CapabilityError::Fatal);
+        let confirmed = if done < FRAME_WORD_PAGES && !matches!(error, CapabilityError::Fatal) {
+            done
+        } else { 0 };
+        let attempted = if done < FRAME_WORD_PAGES && failed {
+            done + 1
+        } else { FRAME_WORD_PAGES };
+        Err(WordMapError { error, confirmed, attempted })
+    }
+}
+
 // Request-local admission only. Construct once, consume before aliasing; no
 // source mutation or reentrant dispatch occurs during target conflict checks.
 struct SnapshotSourceAdmission {
@@ -361,23 +389,12 @@ impl Alpha {
         if !vm.page_tables_ready(base) { self.memory.ensure_page_tables(space, base, vm)?; }
         let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
             .ok_or(CapabilityError::Fatal)?;
-        let (status, done) = arch::address_space::map_range(
-            space, base, attr, node, slot, FRAME_WORD_PAGES);
-        if status.is_ok() && done == FRAME_WORD_PAGES {
+        let Err(WordMapError { error, confirmed, attempted }) =
+            WordMapError::check(arch::address_space::map_range(
+                space, base, attr, node, slot, FRAME_WORD_PAGES)) else {
             vm.complete_deferred_word(base);
             return Ok(());
-        }
-        // MR2 can still hold the VA on early rejection. A fatal result can
-        // also mean the range's TLB acknowledgement failed after publication.
-        // Retain ownership and never retry a possibly installed PTE.
-        let failed = status.is_err();
-        let error = status.err().unwrap_or(CapabilityError::Fatal);
-        let confirmed = if done < FRAME_WORD_PAGES && !matches!(error, CapabilityError::Fatal) {
-            done
-        } else { 0 };
-        let attempted = if done < FRAME_WORD_PAGES && failed {
-            done + 1
-        } else { FRAME_WORD_PAGES };
+        };
         for index in 0..attempted {
             let va = base + index * PAGE_SIZE;
             if index < confirmed { vm.complete_deferred_mapping(va); }

@@ -577,6 +577,23 @@ impl Memory {
         if !vm.frame_mapping_allowed(va, frame, attribute.bits()) {
             return Err(CapabilityError::PermissionDenied);
         }
+        self.publish_frame(space, frame, va, attribute)?;
+        vm.record_frame(va, frame).unwrap();
+        Ok(())
+    }
+
+    fn map_initialized_frames(
+        &mut self, space: usize, base: usize, attr: capability_call::address_space::Attribute,
+        node: usize, slot: usize, count: usize,
+    ) -> (Result<(), CapabilityError>, usize) {
+        snapshot_range::map_with(base, slot, count, |i| {
+            self.publish_frame(space, node + slot + i, base + i * PAGE_SIZE, attr)
+        })
+    }
+
+    fn publish_frame(
+        &mut self, space: usize, frame: usize, va: usize, attribute: capability_call::address_space::Attribute,
+    ) -> Result<(), CapabilityError> {
         let fails = self.fail_map == Some(self.published.len());
         if fails && !self.fail_after_map {
             return Err(CapabilityError::Fatal);
@@ -602,7 +619,6 @@ impl Memory {
         if fails || self.fail_frame_record {
             return Err(CapabilityError::Fatal);
         }
-        vm.record_frame(va, frame).unwrap();
         Ok(())
     }
 
@@ -1852,6 +1868,60 @@ fn shared_zero_tail_keeps_genuine_huge_leaf_before_fallback_aliases() {
     release_range(&mut a, base, 1023 * PAGE_SIZE).unwrap();
     retire_deferred_pool_pages(&mut a, 2).unwrap();
     assert!(a.memory.pages.is_empty());
+}
+
+#[test]
+fn fresh_rw_words_keep_both_edges_and_publish_only_zeroed_bytes() {
+    let mut a = fresh_range_fixture();
+    snapshot_range::CALLS.set(0);
+    let base = 0x400000 - PAGE_SIZE;
+    let source = memory_pages::PageSource { pid: 1, address: 0, bytes: 0 };
+    a.map_process_initialized_pages_protected(2, Some(base), 130, Some(source), 3).unwrap();
+    let batched = option_env!("NANAMI_SCALAR_POOL_REGISTRATION") != Some("1");
+    assert_eq!(snapshot_range::CALLS.get(), if batched { 2 } else { 0 });
+    assert_eq!(a.memory.published.len(), 130);
+    for (i, (va, bytes)) in a.memory.published.iter().enumerate() {
+        assert_eq!(*va, base + i * PAGE_SIZE);
+        assert!(bytes.iter().all(|&v| v == 0));
+    }
+    let vm = a.processes.vm_space(2).unwrap();
+    KERNEL.with_borrow(|k| {
+        assert_eq!(k.ptes.len(), 130);
+        for (&(_, va), &(frame, rights)) in &k.ptes {
+            assert_eq!(vm.find_frame(va), Some(frame));
+            assert_eq!(rights, 3);
+            assert!(vm.frame_may_be_present(va));
+        }
+    });
+}
+
+#[test]
+fn fresh_rw_word_errors_never_retry_or_free_unacknowledged_frames() {
+    if option_env!("NANAMI_SCALAR_POOL_REGISTRATION") == Some("1") { return; }
+    for report in [(0, false), (17, false), (63, false), (64, false), (9, true), (65, false)] {
+        for failure in [None, Some(UnmapFailure::Before), Some(UnmapFailure::After)] {
+            let mut a = fresh_range_fixture();
+            let base = 0x400000;
+            snapshot_range::CALLS.set(0);
+            snapshot_range::RESULT.set(Some(report));
+            KERNEL.with_borrow_mut(|k| k.fail_unmap = failure);
+            assert!(a.map_process_initialized_pages_protected(2, Some(base), 128, None, 3).is_err());
+            assert_eq!(snapshot_range::CALLS.get(), 1);
+            assert_eq!(a.memory.published.len(), if report.1 { 64 } else { report.0.min(64) });
+            let active = a.processes.releasable_physical_allocations_for_pid(2);
+            if failure.is_none() {
+                assert!(active.is_empty());
+                KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+            } else {
+                assert_eq!(active.len(), 128);
+                assert!(a.processes.vm_space(2).unwrap().mapping_is_uncertain(base));
+                for page in active {
+                    assert!(a.memory.pages.contains_key(&page.base_page));
+                    assert_eq!(a.processes.physical_reference_count(page), 1);
+                }
+            }
+        }
+    }
 }
 
 #[test]

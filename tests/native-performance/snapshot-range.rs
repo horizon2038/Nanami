@@ -24,6 +24,14 @@ impl Memory {
 pub fn map_range(
     space: usize, va: usize, attr: Attribute, node: usize, slot: usize, count: usize,
 ) -> (Result<(), CapabilityError>, usize) {
+    map_with(va, slot, count, |i| {
+        arch::address_space::map(space, node + slot + i, va + 4096 * i, attr)
+    })
+}
+
+pub(super) fn map_with(
+    va: usize, slot: usize, count: usize, mut publish: impl FnMut(usize) -> Result<(), CapabilityError>,
+) -> (Result<(), CapabilityError>, usize) {
     assert_eq!(count, 64);
     assert_eq!(va % (count * 4096), 0);
     assert!(slot + count <= 2048);
@@ -33,7 +41,7 @@ pub fn map_range(
         if report == Some((i, false)) {
             return (Err(CapabilityError::IllegalOperation), i);
         }
-        if let Err(error) = arch::address_space::map(space, node + slot + i, va + 4096 * i, attr) {
+        if let Err(error) = publish(i) {
             return (Err(error), i);
         }
     }

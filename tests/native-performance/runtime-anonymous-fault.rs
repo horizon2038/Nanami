@@ -99,3 +99,40 @@ fn fresh_invalid_pages_never_issue_requests() {
     }
     CALLS.with_borrow(|calls| assert!(calls.is_empty()));
 }
+
+#[test]
+fn run_discovery_and_completion_require_version_and_exact_count_without_replay() {
+    for magic in [OS_PRIVATE_WRITE_ANONYMOUS_MAGIC, OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC] {
+        REPLY.with_borrow_mut(|value| *value = Ok((OS_RESPONSE_OK, magic, 0)));
+        assert_eq!(production::request_process_anonymous_run_supported().is_ok(),
+            magic == OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC);
+    }
+    for (page, last) in [(0x10000, 0x17000), (0x17000, 0x10000)] {
+        for (reply, expected) in [
+            (Ok((OS_RESPONSE_OK, 8, 0)), Ok(last)),
+            (Ok((OS_RESPONSE_OK, 1, 0)), Ok(page)),
+            (Ok((OS_RESPONSE_OK, 7, 0)), Err(RequestError::Protocol)),
+            (Ok((OS_RESPONSE_OK, 8, 1)), Err(RequestError::Protocol)),
+            (Err(RequestError::Protocol), Err(RequestError::Protocol)),
+            (Ok((3, 0, 0)), Err(RequestError::Status(3))),
+        ] {
+            CALLS.with_borrow_mut(Vec::clear);
+            REPLY.with_borrow_mut(|value| *value = reply);
+            assert_eq!(production::request_process_anonymous_run(7, page, last), expected);
+            CALLS.with_borrow(|calls| assert_eq!(*calls,
+                [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, page, last, OS_PRIVATE_WRITE_ANONYMOUS_RUN, 5)]));
+        }
+    }
+}
+
+#[test]
+fn invalid_run_addresses_and_cross_cluster_hints_never_reach_alpha() {
+    CALLS.with_borrow_mut(Vec::clear);
+    for (page, last) in [(0, 4096), (4096, 4096), (4096, 8193), (0x3f000, 0x40000),
+        (Word::MAX - 8191, Word::MAX - 4095)]
+    {
+        assert_eq!(production::request_process_anonymous_run(7, page, last),
+            Err(RequestError::InvalidArgument));
+    }
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+}

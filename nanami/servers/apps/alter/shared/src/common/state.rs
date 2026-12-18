@@ -637,6 +637,9 @@ pub struct Runtime {
     pub readonly_mapping: ReadonlyOrigins,
     // Optional Alpha protocol support belongs to this supervisor's lifetime.
     pub anonymous_fault_support: core::cell::Cell<u8>,
+    pub anonymous_run_support: core::cell::Cell<Option<bool>>,
+    pub anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
+    pub declined_anonymous_run: core::cell::Cell<Option<(Word, Word)>>,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
@@ -751,6 +754,9 @@ impl Runtime {
             image_cache: alloc::boxed::Box::new(super::image_cache::ImageCache::new()),
             readonly_mapping: ReadonlyOrigins::new(),
             anonymous_fault_support: core::cell::Cell::new(0),
+            anonymous_run_support: core::cell::Cell::new(None),
+            anonymous_write_tip: core::cell::Cell::new(None),
+            declined_anonymous_run: core::cell::Cell::new(None),
             trapped_faults: 0,
             trace_ever_enabled: false,
             syscall_filters: syscall_filters::Filters::new(),

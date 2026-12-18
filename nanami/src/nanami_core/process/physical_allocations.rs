@@ -161,8 +161,15 @@ struct LookupPartition {
 
 impl AllocationLookup {
     fn hash(pid: usize, base: usize, pages: usize) -> usize {
+        // Neighbouring pages are usually installed and looked up together.
+        // Hash the group into one partition, then permute the low bucket
+        // bits with the lane. Sparse owners using only lane zero still get
+        // all the hash bits. Keep byte offsets for unaligned records.
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        const MASK: usize = (LANES - 1) * super::USER_PAGE_SIZE;
+        let lane = (base & MASK) / super::USER_PAGE_SIZE;
         mix((pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (base as u64).rotate_left(17) ^ (pages as u64).rotate_left(41))
+            ^ ((base & !MASK) as u64).rotate_left(17) ^ (pages as u64).rotate_left(41)) ^ lane
     }
 
     fn partition(hash: usize) -> usize {
@@ -2623,6 +2630,65 @@ mod tests {
         assert!(a.lookup.borrow().owners.get(2).is_some());
         assert_eq!(walk.count(), 255);
         assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn adjacent_pages_share_a_bucket_group_without_sharing_a_key() {
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        for pid in [1, 23, usize::MAX] {
+            for base in [0, 0x1000_0000, usize::MAX & !(LANES * 4096 - 1)] {
+                let first = AllocationLookup::hash(pid, base, 1);
+                let mut seen = 0usize;
+                for page in 0..LANES {
+                    let key = AllocationLookup::hash(pid, base + page * 4096, 1);
+                    assert_eq!(key / LANES, first / LANES);
+                    seen |= 1 << (key % LANES);
+                }
+                assert_eq!(seen, (1 << LANES) - 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in host timing of indexed ownership walks across a large working set"]
+    fn indexed_snapshot_working_set() {
+        use std::{hint::black_box, time::Instant};
+        const PAGES: usize = 32 * 1024;
+        const START: usize = 0x1000_0000;
+        const OWNERS: usize = 4;
+        let mut a = PhysicalAllocations::default();
+        let begin = Instant::now();
+        for pid in 1..=OWNERS {
+            for page in 0..PAGES {
+                a.insert(Active, pid, sample(START + page * 4096, page + 1, 1));
+            }
+            assert!(a.index_owner(pid));
+        }
+        println!("build ns={}", begin.elapsed().as_nanos());
+        // Visit every aligned cluster in a different order from insertion.
+        // Check point and range costs separately, including the 64-page
+        // window used to populate deferred snapshot mappings.
+        for span in [1, 64, 512] {
+            let count = PAGES / span;
+            let mut sum = 0usize;
+            a.take_point_visits();
+            let begin = Instant::now();
+            for turn in 0..count {
+                let start = START + ((turn * 157) % count) * span * 4096;
+                for pid in 1..=OWNERS {
+                    let start = black_box(start);
+                    if span == 1 {
+                        sum += a.find(Active, pid, start, 1).unwrap().base_page;
+                    } else {
+                        for row in a.page_reference_walk(pid, start, start + span * 4096) {
+                            sum += row.allocation.base_page;
+                        }
+                    }
+                }
+            }
+            println!("span={span} ns={} probes={}", begin.elapsed().as_nanos(), a.take_point_visits());
+            assert_eq!(sum, OWNERS * (PAGES * (PAGES + 1) / 2));
+        }
     }
 
     #[test]

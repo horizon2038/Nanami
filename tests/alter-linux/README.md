@@ -1921,6 +1921,14 @@ before acknowledging each pair. Across 256 rounds the receiver rotates
 through eight locations and crosses page boundaries with the header,
 the payload, both or neither.
 
+Run `./paired-recvmsg --heap` separately and require
+`PAIRED-RECVMSG-HEAP-PASS`. Keep the dynamic libc link for this test.
+The main thread allocates the first receive buffer of each pair. The
+worker verifies and frees it, then allocates the second buffer. The main
+thread checks the second payload and its guards before freeing it. The
+header still rotates through the eight locations. This checks cross-thread
+buffer reuse independently of the original page-boundary test.
+
 ## POSIX record locks
 
 Build the x86-64 fixtures from the repository root and run each binary in a

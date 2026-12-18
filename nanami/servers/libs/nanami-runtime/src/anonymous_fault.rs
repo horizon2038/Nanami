@@ -35,6 +35,32 @@ pub fn request_process_anonymous_fault(pid: Word, page: Word) -> Result<(), Requ
     Ok(())
 }
 
+pub fn request_process_anonymous_run_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_ANONYMOUS_RUN, OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC};
+    let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        0, 0, 0, OS_PRIVATE_WRITE_ANONYMOUS_RUN, 5)?;
+    if status != OS_RESPONSE_OK { return Ok(false); }
+    if magic != OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(true)
+}
+
+/// The supervisor holds the VM barrier and has invalidated the cluster.
+/// Return the last repaired page in access order, including scalar repairs.
+pub fn request_process_anonymous_run(pid: Word, page: Word, last: Word) -> Result<Word, RequestError> {
+    use nanami_uapi::os::{anonymous_fault_run, OS_PRIVATE_WRITE_ANONYMOUS_RUN};
+    let (_, pages) = anonymous_fault_run(page, last).ok_or(RequestError::InvalidArgument)?;
+    if pid == 0 { return Err(RequestError::InvalidArgument); }
+    let (status, count, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        pid, page, last, OS_PRIVATE_WRITE_ANONYMOUS_RUN, 5)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if reserved != 0 { return Err(RequestError::Protocol); }
+    if count == pages { return Ok(last); }
+    if count == 1 { return Ok(page); }
+    Err(RequestError::Protocol)
+}
+
 /// Pure discovery; no stopped-VM requirement. Only an exact versioned reply
 /// enables the operation. Rejection by an older Alpha changes no guest memory.
 pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, RequestError> {

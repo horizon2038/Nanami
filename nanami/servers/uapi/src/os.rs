@@ -329,6 +329,25 @@ pub const OS_PRIVATE_WRITE_ANONYMOUS_MAGIC: Word = 0x4146_0001;
 /// All-zero range arguments query support: (MAGIC, 0), without a guest target.
 pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS: Word = 5;
 pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC: Word = 0x4650_0001;
+/// Anonymous RW write fault with stopped VM users. arg1 is the faulting
+/// page and arg2 the inclusive end of a forward or reverse run. Both are
+/// within the same invalidated cluster and admitted anonymous mapping.
+/// Success reports either the entire fresh run or one ordinary fault repair.
+/// Errors, including malformed success, never authorize replay.
+pub const OS_PRIVATE_WRITE_ANONYMOUS_RUN: Word = 6;
+pub const OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC: Word = 0x4152_0001;
+
+pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
+    let base = page.min(last);
+    let high = page.max(last);
+    if base == 0 || base == high || (base | high) & 4095 != 0
+        || base / OS_PRIVATE_WRITE_POPULATE_WINDOW != high / OS_PRIVATE_WRITE_POPULATE_WINDOW
+    {
+        return None;
+    }
+    Some((base, (high.checked_add(4096)? - base) / 4096))
+}
+
 /// A one-page POPULATE may also repair matching COW aliases inside this aligned
 /// window, but must not change any page outside it. Supervisors must invalidate
 /// the whole window, not just the faulting page, before issuing that request.

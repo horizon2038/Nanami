@@ -5309,3 +5309,20 @@ fn allocation_and_mapping_failures_leave_no_active_partial_extent() {
             .is_empty(), allocation_failure);
     }
 }
+
+#[test]
+fn fresh_pool_zero_batches_publish_no_part_of_a_failed_word() {
+    if option_env!("NANAMI_SCALAR_POOL_REGISTRATION") == Some("1") { return; }
+    for index in [0, 1, 63, 64, 65, 127, 128] {
+        let mut a = huge_alpha();
+        a.memory.large_enabled = false;
+        a.fail_initialization_map = Some(a.memory.next + 1 + index);
+        let result = a.map_process_initialized_pages_protected(2, Some(0x800000), 129, None, 3);
+        assert_eq!(result, Err(CapabilityError::Fatal));
+        assert_eq!(a.memory.published.len(), index / 64 * 64);
+        assert!(a.memory.published.iter().all(|(_, bytes)| bytes.iter().all(|&b| b == 0)));
+        assert!(a.processes.releasable_physical_allocations_for_pid(2).is_empty());
+        retire_deferred_pool_pages(&mut a, 2).unwrap();
+        assert!(a.memory.pages.is_empty());
+    }
+}

@@ -727,6 +727,17 @@ impl Alpha {
                     registered_batch = true;
                 }
             }
+            // Only ordinary, newly claimed pool pages can be prepared ahead
+            // of the first leaf. Retained mappings and bounded COW prefixes
+            // have different publication or conversion constraints.
+            let zero_run = fresh_batch.filter(|_| {
+                pool_backing && registered_batch && preallocated.is_none()
+                    && !bounded && !retain_published && source.is_none_or(|s| s.bytes == 0)
+            });
+            if let Some(first) = zero_run {
+                self.memory.ensure_alpha_frames_for_allocation(first, page_count)?;
+            }
+            let mut zero_frames = [0; FRAME_WORD_PAGES];
             let frame_hint = fresh_batch.and_then(|first| if bounded {
                 self.memory.small_allocation_frame_hint(first, page_count)
             } else { self.memory.allocation_frame_hint(first, page_count) });
@@ -761,7 +772,9 @@ impl Alpha {
                         self.processes.register_physical_allocation(pid, va, slot, page, 1)?;
                     }
                     if !registered_batch { fresh_claimed = i + 1; }
-                    self.memory.ensure_alpha_frame_for_allocation(page, frame_hint)?;
+                    if zero_run.is_none() {
+                        self.memory.ensure_alpha_frame_for_allocation(page, frame_hint)?;
+                    }
                     if !pool_backing {
                         let frame = self.memory.physical_frame_descriptor_from_index(page)
                             .ok_or(CapabilityError::InvalidArgument)?;
@@ -783,20 +796,30 @@ impl Alpha {
                         .register_physical_allocation(pid, va, slot, page, 1)?;
                     page
                 };
-                let (swapped, prepared) = if SWAP_INITIALIZATION_ROLE {
-                    self.try_swapped_initialization_destination(page, source, i * PAGE_SIZE, source_pages)?
+                let frame = if zero_run.is_some() {
+                    let index = i % FRAME_WORD_PAGES;
+                    if index == 0 {
+                        let count = (page_count - i).min(FRAME_WORD_PAGES);
+                        self.memory.read_ready_pool_frames(page, &mut zero_frames[..count])?;
+                        self.zero_physical_pages(page, count)?;
+                    }
+                    zero_frames[index]
                 } else {
-                    (None, None)
+                    let (swapped, prepared) = if SWAP_INITIALIZATION_ROLE {
+                        self.try_swapped_initialization_destination(page, source, i * PAGE_SIZE, source_pages)?
+                    } else {
+                        (None, None)
+                    };
+                    let destination = match swapped {
+                        Some(address) => address,
+                        None => self.map_initialization_page(page)?,
+                    };
+                    self.initialize_process_page(destination, source, i * PAGE_SIZE, source_pages, prepared)?;
+                    if pool_backing {
+                        self.memory.physical_frame_descriptor_from_index(page)
+                            .ok_or(CapabilityError::Fatal)?
+                    } else { process_frame_descriptor(root_node, slot) }
                 };
-                let destination = match swapped {
-                    Some(address) => address,
-                    None => self.map_initialization_page(page)?,
-                };
-                self.initialize_process_page(destination, source, i * PAGE_SIZE, source_pages, prepared)?;
-                let frame = if pool_backing {
-                    self.memory.physical_frame_descriptor_from_index(page)
-                        .ok_or(CapabilityError::Fatal)?
-                } else { process_frame_descriptor(root_node, slot) };
                 if deferred_words.contains(&va) {
                     let word = align_down(va, FRAME_WORD_BYTES);
                     let index = (va - word) / PAGE_SIZE;

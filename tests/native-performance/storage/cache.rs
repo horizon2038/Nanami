@@ -1098,6 +1098,48 @@ fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other()
 }
 
 #[test]
+fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
+    const WINDOW: usize = 96 * BLOCK_SIZE;
+    // Exercise the original CLOCK, both sides of the split threshold and
+    // the mount's normal ratio. The reference bytes never depend on cache
+    // residency, read planning or writeback timing.
+    for windows in [0, 1, 2, 3, 8] {
+        let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
+        rt.block_cache.reserve_short_reads(windows * WINDOW);
+        let mut expected = FAKE.with_borrow_mut(|fake| {
+            for (index, byte) in fake.disk.iter_mut().enumerate() {
+                *byte = (index ^ (index >> 10) ^ (index >> 18)) as u8;
+            }
+            fake.durable.copy_from_slice(&fake.disk);
+            fake.disk.clone()
+        });
+        let mut output = vec![0; WINDOW];
+        let mut seed = 42u32;
+        for step in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let blocks = [1, 8, 63, 64, 65, 96][step % 6];
+            let block = 1 + seed as usize % (rt.block_count - blocks);
+            let bytes = blocks * BLOCK_SIZE;
+            let start = block * BLOCK_SIZE;
+            if step % 5 == 0 {
+                rt.scratch[..bytes].fill((seed >> 24) as u8);
+                expected[start..start + bytes].copy_from_slice(&rt.scratch[..bytes]);
+                block_io::overwrite_file_blocks(&mut rt, 42, block, blocks).unwrap();
+            } else {
+                let offset = (seed >> 16) as usize % (BLOCK_SIZE / 2);
+                let len = bytes - offset - 13;
+                block_io::read_blocks_into(&mut rt, block, blocks, offset, &mut output[..len],
+                    step % 3 == 0).unwrap();
+                assert!(output[..len] == expected[start + offset..start + offset + len],
+                    "windows={windows} step={step}");
+            }
+        }
+        block_io::flush_blocks(&mut rt).unwrap();
+        FAKE.with_borrow(|fake| assert!(fake.durable == expected, "windows={windows}"));
+    }
+}
+
+#[test]
 fn one_window_reserve_handles_a_fully_dirty_bulk_ring() {
     let window = 64 * BLOCK_SIZE;
     let mut rt = runtime_with_window(vec![], window, window);

@@ -982,6 +982,15 @@ impl ProcessManager {
         self.physical_allocations.try_retire_pages(pid, start, end, pages, release)
     }
 
+    pub(crate) fn take_unmapped_pool_run<T>(
+        &mut self, pid: usize, pages: usize, ready: impl FnOnce(usize) -> Option<T>,
+    ) -> Option<T> {
+        let owner = self.memory_owner_pid(pid);
+        let (slot, backing) = self.physical_allocations.take_unmapped_pool_run(owner, pages, ready)?;
+        self.recycle_private_frame_slots(pid, slot, pages);
+        Some(backing)
+    }
+
     pub fn take_deferred_physical_allocation(
         &mut self,
         pid: usize,

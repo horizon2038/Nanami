@@ -358,6 +358,26 @@ impl Memory {
         self.update_large_keys(first,true);
         Ok(Some(LargeAllocation {first,large:true}))
     }
+    fn reusable_private_large_frame(&self, first: usize) -> Option<LargeAllocation> {
+        let record = self.large.get(&first)?;
+        (record.huge && !record.present && !record.quarantined && record.mapping.is_none())
+            .then_some(LargeAllocation { first, large: true })
+    }
+    fn detach_private_large_frame(&mut self, first: usize) -> Result<(), CapabilityError> {
+        let record = self.large.get_mut(&first).unwrap();
+        assert!(record.huge && !record.present && !record.quarantined);
+        assert!(record.mapping.take().is_some());
+        Ok(())
+    }
+    fn demote_detached(&mut self, page: usize) -> Result<(), CapabilityError> {
+        if let Some((&first, _)) = self.large.range(..=page).next_back()
+            .filter(|&(first, record)| page < first + 512 && record.huge && record.mapping.is_none())
+        {
+            self.demote_private_large_pool(first)?;
+            self.large.remove(&first);
+        }
+        Ok(())
+    }
     fn update_large_keys(&mut self,first:usize,huge:bool) {
         for page in first..first+512 {
             self.frames.remove(&(page+100000));
@@ -524,6 +544,7 @@ impl Memory {
             return Err(CapabilityError::IllegalOperation);
         }
         for page in address / PAGE_SIZE..(address + bytes) / PAGE_SIZE {
+            self.demote_detached(page)?;
             assert!(self.pages.remove(&page));
             self.frames.remove(&(page + 100000));
             self.frames.remove(&((page + 100000)|SLICE_KEY));
@@ -532,6 +553,7 @@ impl Memory {
         Ok(())
     }
     fn ensure_alpha_frame_at_physical_index(&mut self, page: usize) -> Result<(), CapabilityError> {
+        self.demote_detached(page)?;
         if self.large.range(..=page).next_back().is_some_and(|(&first,r)|page<first+512 && r.huge) {
             return Err(CapabilityError::IllegalOperation);
         }
@@ -3607,14 +3629,69 @@ fn huge_private_partial_release_can_remap_a_zero_page_and_full_release_skips_sma
             let mut expected:Vec<_>=(0..1<<21).map(|i|(i%239) as u8).collect();
             expected[0xff000..0x100000].fill(0);
             assert_eq!(transfer_bytes(&a,2,0x400000,1<<21),expected);
+            assert!(a.memory.large.is_empty());
         } else {
             release_range(&mut a,0x400000,1<<21).unwrap();
             assert!(a.memory.published.is_empty());
             KERNEL.with_borrow(|k| {assert_eq!(k.unmaps,1);assert!(k.ptes.is_empty());});
             assert!(a.processes.physical_pages_in_range(2,0x400000,0x600000).is_empty());
+            assert_eq!(a.memory.large.len(), 1);
+            assert_eq!(a.memory.demotions, 0);
+            retire_deferred_pool_pages(&mut a, 2).unwrap();
+            assert!(a.memory.large.is_empty());
         }
-        assert!(a.memory.large.is_empty());
     }
+}
+
+#[test]
+fn whole_release_recycles_dirty_large_ram_across_addresses_and_rechecks_all_bytes() {
+    let mut a = huge_alpha();
+    let mut prior = None;
+    for round in 0..5 {
+        let base = 0x400000 + round * (1 << 21);
+        a.map_process_anonymous_zero_cow(2, Some(base), 512, 3).unwrap();
+        let pages = a.processes.physical_pages_in_range(2, base, base + (1 << 21));
+        assert_eq!(pages.len(), 512);
+        let first = pages[0].base_page;
+        assert_eq!(*prior.get_or_insert(first), first);
+        assert_eq!(a.memory.large.len(), 1);
+        assert_eq!(a.memory.demotions, 0);
+        assert!(a.processes.deferred_physical_allocations_for_pid(2).next().is_none());
+        assert!(transfer_bytes(&a, 2, base, 1 << 21).iter().all(|&b| b == 0));
+        for (i, page) in pages.iter().enumerate() {
+            assert_eq!(page.base_page, first + i);
+            assert_eq!(a.processes.physical_reference_count(*page), 1);
+            a.memory.pages.get_mut(&page.base_page).unwrap().fill(0x40 + round as u8);
+        }
+        a.handle_mapping_release_request(OsRequestEvent {
+            identifier: 3, code: 0, arg0: base, arg1: 1 << 21, arg2: 2,
+            arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+        }).unwrap();
+        assert!(a.processes.vm_space(2).unwrap().find_frame(base).is_none());
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 512);
+        assert!(a.memory.reusable_private_large_frame(first).is_some());
+    }
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    assert_eq!(a.memory.freed_pages, 512);
+    assert!(a.memory.large.is_empty());
+}
+
+#[test]
+fn partial_reuse_after_whole_release_demotes_once_and_cannot_take_remaining_slices() {
+    let mut a = huge_alpha();
+    let base = 0x400000;
+    a.map_process_initialized_pages_protected(2, Some(base), 512, None, 3).unwrap();
+    let first = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap().base_page;
+    a.memory.pages.get_mut(&(first + 17)).unwrap().fill(0xff);
+    release_range(&mut a, base, 1 << 21).unwrap();
+    let small = base + 17 * PAGE_SIZE;
+    a.map_process_initialized_pages_protected(2, Some(small), 1, None, 3).unwrap();
+    assert_eq!(a.memory.demotions, 1);
+    assert_eq!(transfer_bytes(&a, 2, small, PAGE_SIZE), vec![0; PAGE_SIZE]);
+    a.memory.pages.get_mut(&(first + 17)).unwrap().fill(0x7a);
+    a.map_process_initialized_pages_protected(2, Some(0xa00000), 512, None, 3).unwrap();
+    assert_eq!(transfer_bytes(&a, 2, small, PAGE_SIZE), vec![0x7a; PAGE_SIZE]);
+    assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 511);
 }
 
 #[test]

@@ -9,6 +9,13 @@ use crate::nanami_core::vm_space::FRAME_WORD_PAGES;
 pub(super) const LARGE_PAGE_BYTES: usize = 1 << 21;
 pub(super) const LARGE_PAGE_COUNT: usize = LARGE_PAGE_BYTES / PAGE_SIZE;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitMode {
+    Remap,
+    Discard,
+    DeferWhole,
+}
+
 impl Alpha {
     pub(super) fn populate_process_reserved_pages(&mut self, range: ProcessPageRange,
         source: Option<PageSource>, source_pages: Option<&InitializationSource>) -> Result<(), CapabilityError> {
@@ -36,7 +43,16 @@ impl Alpha {
         if range.pages - prefix < LARGE_PAGE_COUNT {
             return self.populate_process_small_pages(range, source, source_pages, None, false, None);
         }
-        let Some(first) = self.memory.allocate_private_large_frame()? else {
+        // The VM cursor advances even if the previous mapping was released.
+        // Reuse exclusive RAM independently of its old VA. Initialization
+        // below still overwrites every byte before the first guest MAP.
+        let reused = self.processes.take_unmapped_pool_run(range.pid, LARGE_PAGE_COUNT,
+            |first| self.memory.reusable_private_large_frame(first));
+        let first = if let Some(frame) = reused {
+            frame
+        } else if let Some(frame) = self.memory.allocate_private_large_frame()? {
+            frame
+        } else {
             return self.populate_process_small_pages(range, source, source_pages, None, false, None);
         };
         let result = (|| {
@@ -182,7 +198,23 @@ impl Alpha {
             };
             let Some(mapping) = mapping else { break; };
             let discard = discard_covered && start <= mapping.base && mapping.base + LARGE_PAGE_BYTES <= end;
-            self.split_private_large_mapping(pid, context.address_space, mapping, discard, None)?;
+            let retain = discard && start == mapping.base && end == start + LARGE_PAGE_BYTES
+                && self.memory.private_large_protection(context.address_space, start).is_some()
+                && self.processes.vm_users_sealed(pid)
+                && self.processes.vm_space(pid).is_some_and(|vm| {
+                    vm.backed_range_with_permissions(start, end, mapping.permissions)
+                        && !vm.has_uncertain_mappings(start, end)
+                        && !vm.has_deferred_mappings(start, end)
+                        && !vm.private_range_shared(start, end)
+                });
+            let mode = if retain {
+                SplitMode::DeferWhole
+            } else if discard {
+                SplitMode::Discard
+            } else {
+                SplitMode::Remap
+            };
+            self.split_private_large_mapping(pid, context.address_space, mapping, mode, None)?;
         }
         Ok(())
     }
@@ -216,7 +248,7 @@ impl Alpha {
         while let Some(mapping) = self.memory.private_large_mapping_requiring_split(space, start, end, |base, _| {
             leaves.binary_search_by_key(&base, |leaf| leaf.range.start).is_ok()
         }) {
-            self.split_private_large_mapping(pid, space, mapping, false, None)?;
+            self.split_private_large_mapping(pid, space, mapping, SplitMode::Remap, None)?;
         }
         Ok(leaves)
     }
@@ -240,7 +272,7 @@ impl Alpha {
             }) {
                 let mapping = self.memory.private_large_protection(space, leaf.range.start)
                     .ok_or(CapabilityError::Fatal)?;
-                self.split_private_large_mapping(pid, space, mapping, false, Some((range.clone(), permissions)))?;
+                self.split_private_large_mapping(pid, space, mapping, SplitMode::Remap, Some((range.clone(), permissions)))?;
             }
             Ok(())
         })();
@@ -275,7 +307,7 @@ impl Alpha {
     }
 
     fn split_private_large_mapping(&mut self, pid: usize, space: usize,
-        mapping: crate::nanami_core::memory::PrivateLargeMapping, discard: bool,
+        mapping: crate::nanami_core::memory::PrivateLargeMapping, mode: SplitMode,
         protection: Option<(core::ops::Range<usize>, usize)>) -> Result<(), CapabilityError> {
         if mapping.quarantined { return Err(CapabilityError::Fatal); }
         let result = (|| {
@@ -289,6 +321,12 @@ impl Alpha {
                     let va = mapping.base + page * PAGE_SIZE;
                     vm.confirm_unmapped(va);
                 }
+            }
+            if mode == SplitMode::DeferWhole {
+                // The regular release transaction forgets the slices and
+                // defers their owners. A later 4K request or final release
+                // can still demote this unmapped Frame on demand.
+                return self.memory.detach_private_large_frame(mapping.first);
             }
             self.memory.demote_private_large_pool(mapping.first)?;
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
@@ -305,7 +343,7 @@ impl Alpha {
                 vm.confirm_unmapped(va);
             }
             vm.invalidate_page_table_region(mapping.base);
-            if !discard && (mapping.permissions != 0 || protection.as_ref().is_some_and(|(_, rights)| *rights != 0)) {
+            if mode == SplitMode::Remap && (mapping.permissions != 0 || protection.as_ref().is_some_and(|(_, rights)| *rights != 0)) {
                 self.memory.ensure_private_large_split_table(mapping.first, vm)?;
                 for page in 0..LARGE_PAGE_COUNT {
                     let va = mapping.base + page * PAGE_SIZE;

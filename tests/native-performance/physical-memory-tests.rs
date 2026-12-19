@@ -366,6 +366,45 @@ fn private_large_slices_cannot_be_kernel_capabilities_and_alias_exact_subpages()
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+fn retained_large_ram_requires_unmap_ack_and_demotes_on_a_small_request() {
+    for small in [false, true] {
+        let (mut memory, _) = boot(30, true);
+        let before = memory.physical_memory_info().unwrap().free_pages;
+        let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+        let key = memory.physical_frame_descriptor_from_index(first).unwrap();
+        memory.map_private_large_alias(key, None).unwrap();
+        memory.map_private_large_frame(first, 500, 0x20000000, 3).unwrap();
+        assert!(memory.detach_private_large_frame(first).is_err());
+        FAKE.with_borrow_mut(|f| f.fail_unmap = true);
+        assert!(memory.unmap_private_large_frame(first).is_err());
+        assert!(memory.detach_private_large_frame(first).is_err());
+        assert!(memory.reusable_private_large_frame(first).is_none());
+        FAKE.with_borrow_mut(|f| f.fail_unmap = false);
+        memory.unmap_private_large_frame(first).unwrap();
+        assert!(memory.reusable_private_large_frame(first).is_none());
+        assert!(memory.detach_private_large_frame(first + 1).is_err());
+        memory.detach_private_large_frame(first).unwrap();
+        assert_eq!(memory.reusable_private_large_frame(first).unwrap().first, first);
+        assert!(memory.reusable_private_large_frame(first + 1).is_none());
+        assert!(memory.private_large_mapping(500, 0, usize::MAX).is_none());
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - 512);
+        if small {
+            memory.ensure_alpha_frame_at_physical_index(first + 37).unwrap();
+            assert!(memory.reusable_private_large_frame(first).is_none());
+            assert!(descriptor::descriptor_depth(memory.physical_frame_descriptor_from_index(first + 37).unwrap()) <= WORD_BITS);
+        } else {
+            memory.map_private_large_frame(first, 500, 0x40000000, 1).unwrap();
+            assert!(memory.reusable_private_large_frame(first).is_none());
+            memory.unmap_private_large_frame(first).unwrap();
+            memory.detach_private_large_frame(first).unwrap();
+        }
+        memory.free_physical(first * 4096, 2 << 20).unwrap();
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, before);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn private_large_demotes_same_ram_only_after_guest_and_alias_unmap_ack() {
     let (mut memory, _) = boot(30, true);
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();

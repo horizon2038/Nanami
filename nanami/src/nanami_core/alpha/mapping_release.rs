@@ -105,8 +105,6 @@ impl Alpha {
                 return Err(CapabilityError::InvalidArgument);
             }
         }
-        self.split_private_large_mappings(target_pid, base_va, end_va, true)?;
-        self.invalidate_process_copy_mappings(target_pid)?;
         let spans = if let Some(ref allocation) = exact_allocation {
             core::slice::from_ref(allocation)
         } else {
@@ -133,6 +131,10 @@ impl Alpha {
             // this owner-index capacity. Commit must not allocate after them.
             self.processes.prepare_physical_deferral(target_pid)?;
         }
+        // A whole large leaf may stay intact after its UNMAP. Finish all
+        // fallible preparation before detaching it from the address space.
+        self.invalidate_process_copy_mappings(target_pid)?;
+        self.split_private_large_mappings(target_pid, base_va, end_va, true)?;
         // Synchronous UNMAP cannot dispatch a process event. Keep one borrow
         // of the current VM for presence checks, success and error metadata.
         // Empty sparse releases retain their no-update-lookup path.

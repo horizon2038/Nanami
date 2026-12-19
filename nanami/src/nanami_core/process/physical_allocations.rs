@@ -1082,6 +1082,46 @@ impl PhysicalAllocations {
         Some((self.recycle(index).0, unmapped))
     }
 
+    /// Whole releases prepend the pages in increasing address order. Check
+    /// only the newest run and leave a partial or shared run untouched.
+    pub(super) fn take_unmapped_pool_run<T>(
+        &mut self, pid: usize, pages: usize, ready: impl FnOnce(usize) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        let head = self.deferred.get(pid)?;
+        let first = self.nodes[head].allocation;
+        if pages == 0 || first.page_count != 1 || first.owns_frame_cap { return None; }
+        let backing = ready(first.base_page)?;
+        let mut next = Some(head);
+        for i in 0..pages {
+            let node = &self.nodes[next?];
+            let allocation = node.allocation;
+            if !node.unmapped || node.owner != pid || node.state != AllocationState::Deferred
+                || allocation.owns_frame_cap || allocation.page_count != 1
+                || allocation.base_page != first.base_page.checked_add(i)?
+                || allocation.start_slot != first.start_slot.checked_add(i)?
+                || allocation.base_va != first.base_va.checked_add(i.checked_mul(super::USER_PAGE_SIZE)?)?
+                || self.count(allocation) != 1
+            {
+                return None;
+            }
+            next = node.next.get();
+        }
+        // No dispatch or fallible operation between preflight and commit.
+        if let Some(rest) = next {
+            self.nodes[rest].previous = Link::new(None);
+            self.deferred.insert(pid, rest);
+        } else {
+            self.deferred.remove(pid);
+        }
+        let mut current = Some(head);
+        while current != next {
+            let index = current.unwrap();
+            current = self.nodes[index].next.get();
+            self.recycle(index);
+        }
+        Some((first.start_slot, backing))
+    }
+
     /// Keep both list position and RAM reference until release succeeds.
     pub(super) fn try_take<E>(
         &mut self, state: AllocationState, pid: usize, base: usize, pages: usize,
@@ -1618,6 +1658,51 @@ impl<K: Key> Index<K> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unmapped_pool_run_preflights_the_entire_deferred_prefix() {
+        use super::*;
+        let page = |i: usize| ProcessPhysicalAllocation {
+            base_va: 0x400000 + i * 4096, base_page: 512 + i,
+            start_slot: 1024 + i, page_count: 1, owns_frame_cap: false,
+        };
+        for case in 0..6 {
+            let mut a = PhysicalAllocations::default();
+            let mut pages: Vec<_> = (0..512).map(page).collect();
+            match case {
+                0 => pages[511].owns_frame_cap = true,
+                1 => pages[511].start_slot += 1,
+                2 => pages[511].base_page += 1,
+                3 => a.insert(AllocationState::Active, 2, page(511)),
+                4 => pages[511].base_va += 4096,
+                _ => {}
+            }
+            a.insert(AllocationState::Deferred, 1, page(800));
+            a.insert_many(AllocationState::Active, 1, pages.iter().copied());
+            for entry in pages.iter().rev() {
+                assert!(a.defer(1, entry.base_va, 1).is_some());
+            }
+            assert!(a.index_owner(1));
+            let before: Vec<_> = a.for_pid(AllocationState::Deferred, 1).collect();
+            assert!(a.take_unmapped_pool_run(1, 512, |_| None::<usize>).is_none());
+            assert!(a.take_unmapped_pool_run(1, 513, Some).is_none());
+            assert!(a.for_pid(AllocationState::Deferred, 1).eq(before.iter().copied()));
+            if case < 5 {
+                assert!(a.take_unmapped_pool_run(1, 512, Some).is_none());
+                assert!(a.for_pid(AllocationState::Deferred, 1).eq(before));
+                assert_eq!(a.count(pages[511]), if case == 3 { 2 } else { 1 });
+            } else {
+                assert_eq!(a.take_unmapped_pool_run(1, 512, Some), Some((1024, 512)));
+                for entry in pages {
+                    assert_eq!(a.count(entry), 0);
+                    assert!(a.position(AllocationState::Deferred, 1, entry.base_va, 1).is_none());
+                }
+                // Deferred ownership alone does not certify a completed UNMAP.
+                assert!(a.take_unmapped_pool_run(1, 1, Some).is_none());
+                assert!(a.take(AllocationState::Deferred, 1, page(800).base_va, 1).unwrap().1);
+            }
+        }
+    }
+
     #[test]
     fn repeated_shared_process_retirement_reuses_all_ownership_storage() {
         use super::*;

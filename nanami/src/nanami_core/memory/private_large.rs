@@ -95,6 +95,29 @@ impl MemoryManager {
         self.demote_private_large_pool(record.first)?;
         Ok(true)
     }
+
+    /// The caller holds all 4K ownership references until release commits.
+    /// Keep the existing Frame type, but never retain a guest translation.
+    pub(crate) fn detach_private_large_frame(&mut self, first: usize) -> CapabilityResult {
+        let node = self.frame_range(first).and_then(|r| r.node()).ok_or(CapabilityError::Fatal)?;
+        let record = self.private_large.records.get_mut(&node).ok_or(CapabilityError::Fatal)?;
+        let mapping = record.mapping.ok_or(CapabilityError::Fatal)?;
+        if record.first != first || !record.huge || record.failed || record.quarantined
+            || mapping.table.is_some() || mapping.state != MappingState::Unmapped
+        {
+            return Err(CapabilityError::IllegalOperation);
+        }
+        record.mapping = None;
+        Ok(())
+    }
+
+    /// This only checks the backing. The process owner must still prove
+    /// exclusive ownership of every slice before the Frame can be reused.
+    pub(crate) fn reusable_private_large_frame(&self, first: usize) -> Option<PrivateLargeAllocation> {
+        let record = self.private_large.records.get(&self.frame_range(first)?.node()?)?;
+        (record.first == first && record.huge && !record.failed && !record.quarantined
+            && record.mapping.is_none()).then_some(PrivateLargeAllocation { first, large: true })
+    }
     pub(super) fn private_large_frame_key(&self, range: FrameRange, page: usize) -> Option<usize> {
         let record = self.private_large.records.get(&range.node()?)?;
         (record.huge && !record.failed).then(|| range.logical_descriptor(page).map(|key| key | SLICE)).flatten()

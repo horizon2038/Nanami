@@ -1,5 +1,11 @@
 #![allow(dead_code)]
+extern crate self as nun;
 use std::collections::BTreeMap;
+pub const WORD_BITS: usize = usize::BITS as usize;
+pub const BYTE_BITS: usize = 8;
+#[path = "../../nanami/src/nanami_utils/descriptor.rs"]
+pub mod descriptor;
+pub mod nanami_utils { pub use crate::descriptor; }
 
 type CapabilityDescriptor = usize;
 const PAGE_SIZE: usize = 4096;
@@ -524,4 +530,33 @@ fn namespace_origin_not_numeric_magnitude_controls_alias_lifetime() {
     a.invalidate_process_copy_mappings(2).unwrap();
     assert_eq!(a.mappings.get(&permanent), Some(&(POOL_FRAME + 1)));
     assert!(!a.mappings.contains_key(&transient));
+}
+
+#[test]
+fn sequential_node_slots_keep_locality_across_four_independent_owners() {
+    use descriptor::{make_child_slot_descriptor, make_root_slot_descriptor};
+    let mut a = Alpha::new();
+    let node = make_root_slot_descriptor(12, 19);
+    let frame = |i| make_child_slot_descriptor(node, 9, i);
+    let mut aliases = Vec::new();
+    for pid in 1..=4 {
+        let run: Vec<_> = (0..512)
+            .map(|i| a.map_process_copy_frame(pid, frame(i), None).unwrap())
+            .collect();
+        // One wrap at the end of the way is allowed.
+        assert!(run.windows(2).filter(|w| w[0] + PAGE_SIZE != w[1]).count() <= 1);
+        aliases.push(run);
+    }
+    for (pid, run) in (1..=4).zip(aliases) {
+        for (slot, va) in run.into_iter().enumerate() {
+            assert_eq!(a.map_process_copy_frame(pid, frame(slot), None).unwrap(), va);
+            assert_eq!(a.mappings[&va], frame(slot));
+        }
+    }
+    assert_eq!((a.maps, a.unmaps), (2048, 0));
+    for pid in 1..=4 {
+        a.invalidate_process_copy_mappings(pid).unwrap();
+        a.copy_window.assert_consistent();
+    }
+    assert!(a.mappings.is_empty());
 }

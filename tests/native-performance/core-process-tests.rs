@@ -74,8 +74,12 @@ macro_rules! error {
 pub mod avl;
 #[path = "../../nanami/src/nanami_utils/static_avl.rs"]
 pub mod static_avl;
+pub const WORD_BITS: usize = usize::BITS as usize;
+pub const BYTE_BITS: usize = 8;
+#[path = "../../nanami/src/nanami_utils/descriptor.rs"]
+pub mod descriptor;
 pub mod nanami_utils {
-    pub use crate::{avl, static_avl};
+    pub use crate::{avl, descriptor, static_avl};
 }
 #[path = "../../nanami/src/nanami_core/vm_space.rs"]
 pub mod vm_space;

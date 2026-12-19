@@ -1,4 +1,5 @@
 use super::*;
+use crate::nanami_utils::descriptor::descriptor_depth;
 
 // Separate from the image-staging and zero-fill windows. This is a bounded
 // working-set cache, not a limit on the number of guest pages or processes.
@@ -59,14 +60,33 @@ impl CopyWindow {
         }
     }
 
+    // Adjacent slots in a frame node should use adjacent sets. Mix the
+    // higher path bits and owner once per 512-slot group. This is only a
+    // placement hint. All lookups still require the full current descriptor.
     fn set(pid: usize, frame: CapabilityDescriptor) -> usize {
-        let mut hash = (frame as u64).wrapping_add((pid as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        let shift = (usize::BITS as usize).saturating_sub(descriptor_depth(frame));
+        let path = frame >> shift;
+        let mask = COPY_WINDOW_SETS - 1;
+        let group = frame & !(mask << shift);
+        let mut hash = (group as u64).wrapping_add((pid as u64).wrapping_mul(0x9e3779b97f4a7c15));
         hash ^= hash >> 30;
         hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
         hash ^= hash >> 27;
         hash = hash.wrapping_mul(0x94d049bb133111eb);
         hash ^= hash >> 31;
-        (hash as usize) & (COPY_WINDOW_SETS - 1)
+        path.wrapping_add(hash as usize) & mask
+    }
+
+    // Lay out each way as a run of pages. Keep indices in VA order for
+    // pinned destinations and deterministic cleanup after a partial failure.
+    fn index(set: usize, way: usize) -> usize {
+        set + way * COPY_WINDOW_SETS
+    }
+
+    fn lookup(&self, set: usize, pid: usize, frame: CapabilityDescriptor) -> Option<usize> {
+        (0..COPY_WINDOW_WAYS).map(|way| Self::index(set, way)).find(|&slot| {
+            self.mappings[slot].is_some_and(|m| m.ready && m.pid == pid && m.frame == frame)
+        })
     }
 }
 
@@ -75,11 +95,8 @@ impl Alpha {
     /// inference, miss mapping, eviction or use of an uncertain copy slot.
     pub(super) fn cached_pool_copy_frame(&self, frame: CapabilityDescriptor) -> Option<usize> {
         if !self.memory.is_pool_frame_descriptor(frame) { return None; }
-        let first = CopyWindow::set(POOL_OWNER, frame) * COPY_WINDOW_WAYS;
-        self.copy_window.mappings[first..first + COPY_WINDOW_WAYS].iter()
-            .position(|entry| entry.is_some_and(|mapping|
-                mapping.ready && mapping.pid == POOL_OWNER && mapping.frame == frame))
-            .map(|way| COPY_WINDOW_BASE + (first + way) * PAGE_SIZE)
+        self.copy_window.lookup(CopyWindow::set(POOL_OWNER, frame), POOL_OWNER, frame)
+            .map(|slot| COPY_WINDOW_BASE + slot * PAGE_SIZE)
     }
 
     // Resolve both transfer Frames before calling. Consume the returned alias
@@ -117,23 +134,18 @@ impl Alpha {
             self.processes.memory_owner_pid(pid)
         };
         let set = CopyWindow::set(pid, frame);
-        let first = set * COPY_WINDOW_WAYS;
-        let entries = &self.copy_window.mappings[first..first + COPY_WINDOW_WAYS];
-        if let Some(way) = entries
-            .iter()
-            .position(|entry| entry.is_some_and(|m| m.ready && m.pid == pid && m.frame == frame))
-        {
-            return Ok(COPY_WINDOW_BASE + (first + way) * PAGE_SIZE);
+        if let Some(index) = self.copy_window.lookup(set, pid, frame) {
+            return Ok(COPY_WINDOW_BASE + index * PAGE_SIZE);
         }
 
-        let mut way = entries
-            .iter()
-            .position(|m| m.is_none_or(|m| !m.ready))
+        let mut way = (0..COPY_WINDOW_WAYS)
+            .find(|&way| self.copy_window.mappings[CopyWindow::index(set, way)]
+                .is_none_or(|m| !m.ready))
             .unwrap_or(self.copy_window.next[set] as usize);
-        if pinned_va == Some(COPY_WINDOW_BASE + (first + way) * PAGE_SIZE) {
+        if pinned_va == Some(COPY_WINDOW_BASE + CopyWindow::index(set, way) * PAGE_SIZE) {
             way = (way + 1) % COPY_WINDOW_WAYS;
         }
-        let index = first + way;
+        let index = CopyWindow::index(set, way);
         self.unmap_process_copy_slot(index)?;
         let va = COPY_WINDOW_BASE + index * PAGE_SIZE;
         // MAP can fail after installing a PTE. Retain the descriptor for

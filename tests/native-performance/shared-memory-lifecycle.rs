@@ -245,11 +245,12 @@ impl Memory {
         }
         Ok(())
     }
+    fn ready_slot_descriptor(&self, page: usize) -> Option<usize> {
+        machine(|m| m.pool_frames.contains_key(&pool_frame(page))).then_some(pool_frame(page))
+    }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> {
-        machine(|m| {
-            m.descriptor_lookups += 1;
-            m.pool_frames.contains_key(&pool_frame(page))
-        }).then_some(pool_frame(page))
+        machine(|m| m.descriptor_lookups += 1);
+        self.ready_slot_descriptor(page)
     }
     fn map_frame_strict(
         &mut self,

@@ -10,13 +10,15 @@ std::thread_local! {
 
 impl Memory {
     pub(super) fn ready_ram_slots(&self, first: usize, count: usize) -> Option<(usize, usize)> {
-        let frame = self.physical_frame_descriptor_from_index(first)?;
+        // Inspect the synthetic node without converting Frames or counting
+        // scalar lookups. Production checks the ready range once.
+        let frame = self.ready_slot_descriptor(first)?;
         let slot = frame % 2048;
         if slot + count > 2048 || !self.is_pool_frame_descriptor(frame) {
             return None;
         }
         (1..count)
-            .all(|i| self.physical_frame_descriptor_from_index(first + i) == Some(frame + i))
+            .all(|i| self.ready_slot_descriptor(first + i) == Some(frame + i))
             .then_some((frame - slot, slot))
     }
 }

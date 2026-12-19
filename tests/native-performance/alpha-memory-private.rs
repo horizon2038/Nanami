@@ -149,6 +149,12 @@ impl Memory {
     fn is_pool_frame_descriptor(&self, frame: usize) -> bool { frame >= 1_000_000_000 }
 }
 impl Memory {
+    fn ready_slot_descriptor(&self, physical: usize) -> Option<usize> {
+        let frame = 1_000_000_000 + physical;
+        KERNEL.with_borrow(|k| (k.unready_pool != Some(physical)
+            && k.physical.contains_key(&physical)
+            && k.caps.get(&frame) == Some(&physical)).then_some(frame))
+    }
     fn physical_frame_descriptor_from_index(&self, physical: usize) -> Option<usize> {
         KERNEL.with(|kernel| {
             let mut kernel = kernel.borrow_mut();
@@ -745,6 +751,7 @@ fn eager_snapshot_words_keep_scalar_rights_frames_and_mapping_order_with_fewer_p
                 let base = 0x1000000 + shift * PAGE_SIZE;
                 let before = KERNEL.with_borrow(|k| (k.maps.len(), k.allocations, k.copies, k.pool_word_reads));
                 vm_space::VmSpace::take_frame_point_records();
+                snapshot_range::CALLS.with(|calls| calls.set(0));
                 a.map_process_private_snapshot(4, 1, source, base, pages * PAGE_SIZE, rights).unwrap();
                 let points = vm_space::VmSpace::take_frame_point_records();
                 let first = base.div_ceil(vm_space::FRAME_WORD_BYTES) * vm_space::FRAME_WORD_BYTES;
@@ -752,6 +759,7 @@ fn eager_snapshot_words_keep_scalar_rights_frames_and_mapping_order_with_fewer_p
                     (base + pages * PAGE_SIZE).saturating_sub(first) / vm_space::FRAME_WORD_BYTES
                 } else { 0 };
                 assert_eq!(points, pages - words * (vm_space::FRAME_WORD_PAGES - 1));
+                assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), words);
                 if shift == 0 && rights == 5 {
                     println!("EAGER-SNAPSHOT-WORDS pages={pages} words={words} point-records={points} maps={pages} copies=0");
                 }
@@ -789,6 +797,8 @@ fn eager_snapshot_word_failures_match_scalar_prefix_and_keep_unattempted_ram_ref
                 let base = 0x1000000;
                 let before = KERNEL.with_borrow(|k| (k.maps.len(), k.allocations, k.copies));
                 KERNEL.with_borrow_mut(|k| {
+                    // Exercise the scalar fallback after a partial descriptor read.
+                    k.reject_pool_word = true;
                     k.fail_map = 1;
                     k.fail_map_at = Some(before.0 + failed);
                     k.fail_map_after_install = after;
@@ -810,6 +820,90 @@ fn eager_snapshot_word_failures_match_scalar_prefix_and_keep_unattempted_ram_ref
                     assert_eq!(a.byte(4, source + page * PAGE_SIZE), 0x30u8.wrapping_add(page as u8));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn eager_snapshot_skips_a_word_crossing_nodes_then_batches_the_next() {
+    let mut a = Alpha::new();
+    // Start at the last slot. The first 64 frames span two nodes.
+    let first = 2047 - 1_000_000_000 % 2048;
+    KERNEL.with_borrow_mut(|k| { k.physical.insert(first - 1, Box::new([0; PAGE_SIZE])); });
+    let source = immutable_snapshot(&mut a, 128);
+    let base = 0x1000000;
+    snapshot_range::CALLS.with(|calls| calls.set(0));
+    a.map_process_private_snapshot(4, 1, source, base, 128 * PAGE_SIZE, 5).unwrap();
+    assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), snapshots::EAGER_SNAPSHOT_WORDS as usize);
+    for i in 0..128 {
+        let va = base + i * PAGE_SIZE;
+        assert_eq!(a.byte(1, va), 0x30 + i as u8);
+        assert_eq!(KERNEL.with_borrow(|k| k.ptes[&(501, va)]), (1_000_000_000 + first + i, 5));
+    }
+}
+
+#[test]
+fn eager_snapshot_ranges_keep_uncertain_ptes_and_never_retry() {
+    if !snapshots::EAGER_SNAPSHOT_WORDS { return; }
+    for rights in [1, 5] {
+        for failed in [0, 1, 31, 32, 63, 64, 65, 127] {
+            for after in [false, true] {
+                let mut a = Alpha::new();
+                let source = immutable_snapshot(&mut a, 130);
+                let base = 0x1000000;
+                snapshot_range::CALLS.with(|calls| calls.set(0));
+                let before = KERNEL.with_borrow_mut(|k| {
+                    k.fail_map = 1;
+                    k.fail_map_at = Some(k.maps.len() + failed);
+                    k.fail_map_after_install = after;
+                    k.maps.len()
+                });
+                assert_eq!(a.map_process_private_snapshot(4, 1, source, base, 130 * PAGE_SIZE, rights),
+                    Err(CapabilityError::Fatal));
+                let word = failed / 64;
+                assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), word + 1);
+                assert_eq!(KERNEL.with_borrow(|k| k.maps.len()), before + failed + 1);
+                for i in 0..130 {
+                    let va = base + i * PAGE_SIZE;
+                    let allocation = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+                    assert_eq!(a.processes.physical_reference_count(allocation), 2);
+                    let vm = a.processes.vm_space(1).unwrap();
+                    assert_eq!(vm.find_frame(va).is_some(), i <= failed);
+                    assert_eq!(vm.private_page_shared(va), i <= failed);
+                    let uncertain = i / 64 == word && i <= failed;
+                    assert_eq!(vm.mapping_is_uncertain(va), uncertain);
+                    assert_eq!(vm.frame_may_be_present(va), i <= failed);
+                    assert_eq!(vm.permissions(va), if uncertain { 0 } else if i < failed { rights } else { 7 });
+                    assert_eq!(KERNEL.with_borrow(|k| k.ptes.contains_key(&(501, va))),
+                        i < failed || i == failed && after);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eager_snapshot_ranges_distinguish_short_replies_from_confirmed_prefixes() {
+    if !snapshots::EAGER_SNAPSHOT_WORDS { return; }
+    for (done, success) in [(0, false), (19, false), (63, false), (64, false),
+        (0x1000000, false), (11, true)]
+    {
+        let mut a = Alpha::new();
+        let base = 0x1000000;
+        let source = immutable_snapshot(&mut a, 64);
+        snapshot_range::CALLS.with(|calls| calls.set(0));
+        snapshot_range::RESULT.with(|reply| reply.set(Some((done, success))));
+        let partial = !success && done < 64;
+        assert_eq!(a.map_process_private_snapshot(4, 1, source, base, 64 * PAGE_SIZE, 5),
+            Err(if partial { CapabilityError::IllegalOperation } else { CapabilityError::Fatal }));
+        assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 1);
+        let vm = a.processes.vm_space(1).unwrap();
+        for i in 0..64 {
+            let va = base + i * PAGE_SIZE;
+            assert_eq!(vm.mapping_is_uncertain(va), !partial || i == done);
+            assert_eq!(vm.permissions(va), if !partial || i == done { 0 } else if i < done { 5 } else { 7 });
+            assert_eq!(vm.frame_may_be_present(va), !partial || i <= done);
+            assert_eq!(KERNEL.with_borrow(|k| k.ptes.contains_key(&(501, va))), !partial || i < done);
         }
     }
 }
@@ -956,7 +1050,10 @@ fn contiguous_snapshot_map_failures_keep_every_owner_and_unknown_pte() {
                 assert_eq!(a.processes.physical_reference_count(reference), 2);
                 let vm = a.processes.vm_space(1).unwrap();
                 assert_eq!(vm.find_frame(va).is_some(), page <= failed);
-                assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                // A fatal range reply does not certify the prefix's TLB
+                // state. The last two pages are always scalar.
+                let range = snapshots::EAGER_SNAPSHOT_WORDS && failed < 64;
+                assert_eq!(vm.mapping_is_uncertain(va), if range { page <= failed } else { page == failed });
                 assert_eq!(vm.frame_may_be_present(va), page <= failed);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)), page < failed || (page == failed && after)));
             }

@@ -288,22 +288,36 @@ impl Alpha {
                     // Record the already-ensured table through the ordinary
                     // tracker once, without evicting/reinserting a warm hint.
                     vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
-                    for (index, &frame) in storage.iter().enumerate() {
-                        let address = va + index * PAGE_SIZE;
-                        if let Err(error) = arch::address_space::map(space, frame, address, attributes) {
-                            // Ownership of the complete source-alias batch was
-                            // already registered. Drop only known-unattempted
-                            // metadata, not references or RAM, and restore the
-                            // exact scalar prefix, including a possible PTE.
-                            for tail in index + 1..FRAME_WORD_PAGES {
-                                vm.forget_frame(va + tail * PAGE_SIZE);
-                            }
-                            for prefix in 0..=index {
-                                vm.set_permissions(va + prefix * PAGE_SIZE, permissions);
-                            }
-                            vm.mark_mapping_uncertain(address);
-                            return Err(error);
+                    // Physical adjacency can span two capability nodes. Only
+                    // use a range when the descriptors came from one ready
+                    // pool run. Decide before installing the first PTE.
+                    let slots = match &backing {
+                        SnapshotBacking::Contiguous { first, .. } if collected =>
+                            self.memory.ready_ram_slots(first + offset, FRAME_WORD_PAGES),
+                        _ => None,
+                    };
+                    let result = if let Some((node, slot)) = slots {
+                        WordMapError::check(arch::address_space::map_range(
+                            space, va, attributes, node, slot, FRAME_WORD_PAGES))
+                    } else {
+                        storage.iter().enumerate().try_for_each(|(i, &frame)| {
+                            arch::address_space::map(space, frame, va + i * PAGE_SIZE, attributes)
+                                .map_err(|error| WordMapError { error, confirmed: i, attempted: i + 1 })
+                        })
+                    };
+                    if let Err(failure) = result {
+                        // Keep every alias referenced for rollback. A failed
+                        // range can leave more than one PTE uncertain.
+                        for i in failure.attempted..FRAME_WORD_PAGES {
+                            vm.forget_frame(va + i * PAGE_SIZE);
                         }
+                        for i in 0..failure.confirmed {
+                            vm.set_permissions(va + i * PAGE_SIZE, permissions);
+                        }
+                        for i in failure.confirmed..failure.attempted {
+                            vm.mark_mapping_uncertain(va + i * PAGE_SIZE);
+                        }
+                        return Err(failure.error);
                     }
                     vm.set_permission_words(va, va + FRAME_WORD_BYTES, permissions);
                     if option_env!("NANAMI_EAGER_SNAPSHOT_DIAG") == Some("1") {

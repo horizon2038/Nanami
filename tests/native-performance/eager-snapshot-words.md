@@ -1,5 +1,26 @@
 # Batch eager readonly-snapshot bookkeeping
 
+## Range publication
+
+For a complete aligned 64-page R or RX word, Alpha now uses one
+`map_range` when the immutable backing is contiguous and its ready RAM
+slots belong to one capability node. A node boundary, unavailable bulk
+descriptors, or fragmented backing keeps the per-page MAP loop. Both
+paths establish the table and record the pending backing before publication.
+Longer mappings continue through subsequent words and partial tails.
+
+Only an acknowledged prefix receives logical permissions. An ordinary
+partial failure leaves the failing page uncertain. A fatal reply can
+invalidate the acknowledgement for the entire attempted prefix. An
+inconsistent length can leave all 64 leaves uncertain. Alias references
+remain owned for cleanup in each case. No failed range is replayed.
+
+The `core-process` tests count range calls separately from the individual
+PTEs in the simulated kernel. They exercise both rights, a node boundary,
+before- and after-install errors, and malformed completion counts.
+
+## Original bookkeeping change and its measurements
+
 Nanami's userland Alpha already records deferred immutable source backing in
 64-page words. Eager private R/RX snapshots now use the same existing word
 structures instead of repeating Frame insertion, sharing-bit updates and

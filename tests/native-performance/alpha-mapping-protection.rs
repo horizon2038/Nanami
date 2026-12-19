@@ -33,6 +33,8 @@ struct Kernel {
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 mod arch {
     pub mod address_space {
+        pub fn unmap_range(_: usize, _: usize, _: usize, _: usize, _: usize)
+            -> (Result<(), crate::CapabilityError>, usize) { unreachable!() }
         use super::super::*;
         pub fn map(
             space: usize,
@@ -91,6 +93,7 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 }
 struct Memory;
 impl Memory {
+    fn ready_ram_slots(&self, _: usize, _: usize) -> Option<(usize, usize)> { None }
     fn ensure_page_tables(&mut self,_:usize,_:usize,_:&mut vm_space::VmSpace)->Result<(),CapabilityError> {Ok(())}
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> { Some(1_000_000_000 + page) }
 }
@@ -216,6 +219,8 @@ impl Alpha {
 }
 #[path = "../../nanami/src/nanami_core/alpha/mapping_protection.rs"]
 mod protection;
+#[path = "../../nanami/src/nanami_core/alpha/range_status.rs"]
+mod range_status;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod release;
 

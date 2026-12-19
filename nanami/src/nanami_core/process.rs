@@ -1116,6 +1116,9 @@ impl ProcessManager {
         end_va: usize,
     ) -> Vec<ProcessPhysicalAllocation> {
         let pid = self.memory_owner_pid(pid);
+        if let Some(pages) = self.physical_allocations.recent_page_snapshot(pid, base_va, end_va) {
+            return pages;
+        }
         if let Some(pages) = self.physical_allocations.small_indexed_pages(pid, base_va, end_va, usize::MAX) {
             return pages;
         }

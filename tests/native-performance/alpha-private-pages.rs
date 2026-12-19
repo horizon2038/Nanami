@@ -138,6 +138,8 @@ struct Kernel {
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 #[path = "snapshot-range.rs"]
 mod snapshot_range;
+#[path = "unmap-range.rs"]
+mod unmap_range_model;
 mod arch {
     pub mod node {
         pub fn remove(node: usize, slot: usize) -> Result<(), crate::CapabilityError> {
@@ -162,6 +164,7 @@ mod arch {
     }
     pub mod address_space {
         pub use super::super::snapshot_range::map_range;
+        pub use super::super::unmap_range_model::unmap_range;
         use super::super::*;
         pub fn map(
             space: usize,
@@ -855,6 +858,8 @@ mod mapping_protection;
 mod device_views;
 #[path = "alpha-device-views.rs"]
 mod device_view_tests;
+#[path = "../../nanami/src/nanami_core/alpha/range_status.rs"]
+mod range_status;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod mapping_release;
 #[path = "../../nanami/src/nanami_core/alpha/memory_pages.rs"]
@@ -1915,6 +1920,63 @@ fn fresh_rw_words_keep_both_edges_and_publish_only_zeroed_bytes() {
             assert!(vm.frame_may_be_present(va));
         }
     });
+}
+
+fn sparse_release_rw(a: &mut Alpha, base: usize, pages: usize) -> Result<(), CapabilityError> {
+    a.handle_mapping_release_request(OsRequestEvent {
+        identifier: 3, code: 0, arg0: base, arg1: pages * PAGE_SIZE, arg2: 2,
+        arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+    })
+}
+
+#[test]
+fn release_dense_private_words_does_not_cross_edges_or_uncertain_pages() {
+    if option_env!("NANAMI_SCALAR_POOL_REGISTRATION") == Some("1") { return; }
+    for uncertain in [false, true] {
+        let mut a = fresh_range_fixture();
+        let base = 0x400000 - PAGE_SIZE;
+        a.map_process_initialized_pages_protected(2, Some(base), 130, None, 3).unwrap();
+        if uncertain {
+            a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(base + 2 * PAGE_SIZE);
+        }
+        unmap_range_model::CALLS.set(0);
+        sparse_release_rw(&mut a, base, 130).unwrap();
+        assert_eq!(unmap_range_model::CALLS.get(), if uncertain { 1 } else { 2 });
+        let vm = a.processes.vm_space(2).unwrap();
+        for i in 0..130 {
+            assert_eq!(vm.find_frame(base + i * PAGE_SIZE), None);
+            assert!(!vm.mapping_is_uncertain(base + i * PAGE_SIZE));
+        }
+        KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 130);
+    }
+}
+
+#[test]
+fn release_failure_retains_all_references_and_never_replays_a_possible_unmap() {
+    if option_env!("NANAMI_SCALAR_POOL_REGISTRATION") == Some("1") { return; }
+    for (done, success) in [(17, false), (64, false), (32, true), (0x400000, false)] {
+        let mut a = fresh_range_fixture();
+        let base = 0x400000;
+        a.map_process_initialized_pages_protected(2, Some(base), 128, None, 3).unwrap();
+        unmap_range_model::CALLS.set(0);
+        unmap_range_model::RESULT.set(Some((done, success)));
+        assert!(sparse_release_rw(&mut a, base, 128).is_err());
+        assert_eq!(unmap_range_model::CALLS.get(), 1);
+        let partial = done == 17;
+        KERNEL.with_borrow(|k| assert_eq!(k.unmaps, if partial { 17 } else { 64 }));
+        let vm = a.processes.vm_space(2).unwrap();
+        for i in 0..128 {
+            let va = base + i * PAGE_SIZE;
+            assert_eq!(vm.find_frame(va).is_none(), partial && i < done);
+            assert_eq!(vm.mapping_is_uncertain(va), if partial { i == done } else { i < 64 });
+            assert!(a.processes.find_active_physical_allocation_reference(2, va, 1).is_some());
+        }
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 0);
+        sparse_release_rw(&mut a, base, 128).unwrap();
+        KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+        assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 128);
+    }
 }
 
 #[test]

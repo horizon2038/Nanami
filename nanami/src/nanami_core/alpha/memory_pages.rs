@@ -661,7 +661,7 @@ impl Alpha {
         vm.record_pending_small_frame_word(base, &frames).map_err(|_| CapabilityError::Fatal)?;
         vm.record_frame(base, frames[0]).map_err(|_| CapabilityError::Fatal)?;
         let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, FRAME_WORD_PAGES);
-        if let Err(failure) = super::memory_snapshot::WordMapError::check(mapped) {
+        if let Err(failure) = super::range_status::RangeFailure::check(mapped) {
             for index in 0..failure.confirmed {
                 vm.set_permissions(base + index * PAGE_SIZE, range.permissions);
             }

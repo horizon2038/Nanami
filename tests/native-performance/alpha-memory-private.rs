@@ -494,6 +494,8 @@ impl Alpha {
 mod production;
 #[path = "../../nanami/src/nanami_core/alpha/memory_retirement.rs"]
 mod memory_retirement;
+#[path = "../../nanami/src/nanami_core/alpha/range_status.rs"]
+mod range_status;
 #[path = "../../nanami/src/nanami_core/alpha/memory_snapshot.rs"]
 mod snapshots;
 

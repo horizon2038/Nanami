@@ -272,9 +272,10 @@ impl AllocationLookup {
         }
     }
 
-    fn remove(&mut self, nodes: &Nodes, index: usize) {
+    // Unlink just the bucket entry. A rekey of a single aligned page
+    // preserves the owner count, extent count and alignment.
+    fn remove_raw(&mut self, nodes: &Nodes, index: usize) {
         let node = &nodes[index];
-        let Some(count) = self.owners.get(node.owner) else { return; };
         let hash = Self::hash(node.owner, node.allocation.base_va, node.allocation.page_count);
         let table = &mut self.partitions[Self::partition(hash)];
         let bucket = hash & (table.buckets.len() - 1);
@@ -290,27 +291,33 @@ impl AllocationLookup {
                 }
                 nodes[index].lookup_next.set(Link::new(None));
                 table.len -= 1;
-                if node_is_unaligned(node) {
-                    let unaligned = self.unaligned.get(node.owner).unwrap();
-                    if unaligned == 1 { self.unaligned.remove(node.owner); }
-                    else { self.unaligned.insert(node.owner, unaligned - 1); }
-                }
-                if node.allocation.page_count != 1 {
-                    let extents = self.extents.get(node.owner).unwrap();
-                    if extents == 1 {
-                        self.extents.remove(node.owner);
-                    } else {
-                        self.extents.insert(node.owner, extents - 1);
-                    }
-                }
-                if count == 1 { self.owners.remove(node.owner); }
-                else { self.owners.insert(node.owner, count - 1); }
                 return;
             }
             previous = Some(found);
             next = following.get();
         }
         panic!("missing physical lookup record");
+    }
+
+    fn remove(&mut self, nodes: &Nodes, index: usize) {
+        let node = &nodes[index];
+        let Some(count) = self.owners.get(node.owner) else { return; };
+        self.remove_raw(nodes, index);
+        if node_is_unaligned(node) {
+            let unaligned = self.unaligned.get(node.owner).unwrap();
+            if unaligned == 1 { self.unaligned.remove(node.owner); }
+            else { self.unaligned.insert(node.owner, unaligned - 1); }
+        }
+        if node.allocation.page_count != 1 {
+            let extents = self.extents.get(node.owner).unwrap();
+            if extents == 1 {
+                self.extents.remove(node.owner);
+            } else {
+                self.extents.insert(node.owner, extents - 1);
+            }
+        }
+        if count == 1 { self.owners.remove(node.owner); }
+        else { self.owners.insert(node.owner, count - 1); }
     }
 }
 
@@ -998,6 +1005,38 @@ impl PhysicalAllocations {
         Some(IndexedPageWalk { allocations: self, pid, start, remaining: count })
     }
 
+    /// Large anonymous faults prepend freshly backed pages. If the newest
+    /// references cover the entire query in descending order, the remaining
+    /// suffix bounds can prove there are no duplicates or other pages to
+    /// collect. Abort on the first unrelated record, even for sparse spans.
+    pub(super) fn recent_page_snapshot(
+        &self, pid: usize, start: usize, end: usize,
+    ) -> Option<Vec<ProcessPhysicalAllocation>> {
+        let bytes = end.checked_sub(start)?;
+        if bytes <= SMALL_INDEXED_RANGE_PAGES * super::USER_PAGE_SIZE
+            || bytes > 512 * super::USER_PAGE_SIZE
+            || (start | end) % super::USER_PAGE_SIZE != 0
+        { return None; }
+        let mut next = self.active.get(pid);
+        let mut previous = end;
+        let mut pages = Vec::new();
+        while let Some(index) = next {
+            let node = &self.nodes[index];
+            if !node.pages.intersects(start, end) { break; }
+            let page = node.allocation;
+            if !Self::page_in_range(page, start, previous) { return None; }
+            if pages.is_empty() && page.base_va == end - super::USER_PAGE_SIZE {
+                pages.try_reserve_exact(bytes / super::USER_PAGE_SIZE).ok()?;
+            }
+            pages.try_reserve(1).ok()?;
+            pages.push(page);
+            previous = page.base_va;
+            next = node.next.get();
+        }
+        pages.reverse();
+        Some(pages)
+    }
+
     /// Collect an address-ordered snapshot without scanning unrelated records.
     /// No new persistent index is built. Ambiguity, excessive query cost or an
     /// optional output allocation failure retains the original complete walk.
@@ -1093,7 +1132,7 @@ impl PhysicalAllocations {
         let first = self.nodes[head].allocation;
         if pages == 0 || first.page_count != 1 || first.owns_frame_cap { return None; }
         let backing = ready(first.base_page)?;
-        if base % super::USER_PAGE_SIZE != 0 { return None; }
+        if (base | first.base_va) % super::USER_PAGE_SIZE != 0 { return None; }
         base.checked_add(pages.checked_mul(super::USER_PAGE_SIZE)?)?;
         slot.checked_add(pages)?;
         if PAGE_WORD_COUNTS && !self.references.pages.exclusive_words(first.base_page, pages) {
@@ -1129,10 +1168,10 @@ impl PhysicalAllocations {
         let mut active = self.active.get(pid);
         let mut bounds = active.map_or(PageBounds::EMPTY, |i| self.nodes[i].pages);
         let lookup = self.lookup.get_mut();
-        let indexed = lookup.owners.get(pid).is_some();
+        let mut indexed = lookup.owners.get(pid).is_some();
         for i in 0..pages {
             let index = current.unwrap();
-            if indexed { lookup.remove(&self.nodes, index); }
+            if indexed { lookup.remove_raw(&self.nodes, index); }
             if let Some(old) = active { self.nodes[old].previous = Link::new(Some(index)); }
             let node = &mut self.nodes[index];
             current = node.next.get();
@@ -1144,7 +1183,10 @@ impl PhysicalAllocations {
             node.allocation.start_slot = slot + i;
             bounds.include(node.allocation.base_va);
             node.pages = bounds;
-            if indexed { lookup.insert(&self.nodes, index); }
+            if indexed && lookup.insert_raw(&self.nodes, index).is_err() {
+                lookup.drop_owner(&self.nodes, pid);
+                indexed = false;
+            }
             active = Some(index);
         }
         self.active.insert(pid, active.unwrap());
@@ -1254,7 +1296,18 @@ impl PhysicalAllocations {
         pages: &[ProcessPhysicalAllocation],
     ) -> bool {
         if pages.is_empty() { return true; }
-        if let Some(positions) = self.indexed_page_positions(pid, start, end, pages) {
+        // A matching list prefix provides the exact references in removal
+        // order. Recheck after the UNMAP fence, before changing either list.
+        let mut next = self.active.get(pid);
+        let prefix = pages.len() > SMALL_INDEXED_RANGE_PAGES && pages.len() <= 512
+            && pages.iter().rev().all(|&page| {
+                let Some(index) = next else { return false; };
+                let node = &self.nodes[index];
+                next = node.next.get();
+                node.allocation == page && Self::page_in_range(page, start, end)
+            });
+        if let Some(positions) = (!prefix).then(||
+            self.indexed_page_positions(pid, start, end, pages)).flatten() {
             if self.deferred.get(pid).is_none() && self.deferred.try_reserve(1).is_err() {
                 return false;
             }
@@ -1270,7 +1323,7 @@ impl PhysicalAllocations {
             }
             return true;
         }
-        if !self.page_prefix_matches(pid, start, end, pages) { return false; }
+        if !prefix && !self.page_prefix_matches(pid, start, end, pages) { return false; }
         let selected = |allocation| Self::page_in_range(allocation, start, end);
         // The only potentially new PID-index entry is reserved before edits.
         if self.deferred.get(pid).is_none() && self.deferred.try_reserve(1).is_err() {
@@ -1736,6 +1789,37 @@ mod tests {
                 assert!(a.rebind_unmapped_pool_run(1, 1, 0xc00000, 2048, Some).is_none());
                 assert!(a.take(AllocationState::Deferred, 1, page(800).base_va, 1).unwrap().1);
             }
+        }
+    }
+
+    #[test]
+    fn rebind_keeps_all_references_when_the_optional_index_cannot_grow() {
+        use super::*;
+        let page = |i| ProcessPhysicalAllocation {
+            base_va: 0x400000 + i * 4096, start_slot: 1024 + i,
+            base_page: 512 + i, page_count: 1, owns_frame_cap: false,
+        };
+        let mut a = PhysicalAllocations::default();
+        a.insert_many(AllocationState::Active, 1, (0..512).map(page));
+        let mut base = 0x400000;
+        assert!(a.index_owner(1));
+        a.lookup.get_mut().fail_growth = true;
+        for _ in 0..32 {
+            let rows = a.recent_page_snapshot(1, base, base + 512 * 4096).unwrap();
+            assert!(a.try_defer_pages(1, base, base + 512 * 4096, &rows));
+            base += 512 * 4096;
+            assert!(a.rebind_unmapped_pool_run(1, 512, base, 1024, Some).is_some());
+            assert_lookup_integrity(&a, &[1]);
+            if a.lookup.borrow().owners.get(1).is_none() { break; }
+        }
+        assert!(!a.lookup.borrow().fail_growth);
+        assert!(a.lookup.borrow().owners.get(1).is_none());
+        assert!(a.index_owner(1));
+        assert_lookup_integrity(&a, &[1]);
+        for i in 0..512 {
+            let index = a.position(AllocationState::Active, 1, base + i * 4096, 1).unwrap();
+            assert_eq!(a.nodes[index].allocation.base_page, 512 + i);
+            assert_eq!(a.count(page(i)), 1);
         }
     }
 
@@ -3389,6 +3473,33 @@ mod tests {
                 assert!(batch.for_pid(state, 1).next().is_none());
                 for page in batch.for_pid(Active, 2) { assert!(batch.count(page) > 0); }
             }
+        }
+    }
+
+    #[test]
+    fn recent_snapshot_proves_the_end_of_sparse_and_dense_prefixes() {
+        let base = 0x400000;
+        let end = base + 512 * 4096;
+        for stride in [1, 2, 64, 512] {
+            let mut a = PhysicalAllocations::default();
+            a.insert(Active, 1, sample(0x1000, 1, 1));
+            let pages: Vec<_> = (0..512).step_by(stride)
+                .map(|i| sample(base + 4096 * i, 10000 + i, 1)).collect();
+            a.insert_many(Active, 1, pages.iter().copied());
+            assert!(a.index_owner(1));
+            assert!(a.recent_page_snapshot(1, base, end).unwrap() == pages);
+            assert!(a.try_defer_pages(1, base, end, &pages));
+            assert!(a.for_pid(AllocationState::Deferred, 1).eq(pages.iter().copied()));
+            assert!(a.recent_page_snapshot(1, base, end).unwrap().is_empty());
+            assert_lookup_integrity(&a, &[1]);
+        }
+        for stray in [base, base + 7, base + 2 * 4096, end] {
+            let mut a = PhysicalAllocations::default();
+            a.insert(Active, 1, sample(base, 45, 1));
+            a.insert(Active, 1, sample(stray, 46, 1));
+            a.insert(Active, 1, sample(base + 4096, 47, 1));
+            assert!(a.recent_page_snapshot(1, base, end).is_none());
+            assert_eq!(a.for_pid(Active, 1).count(), 3);
         }
     }
 

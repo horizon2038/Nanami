@@ -1,6 +1,20 @@
 //! Checked sparse/extent mapping release with a single ownership snapshot.
 use super::*;
+use super::range_status::RangeFailure;
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
+
+/// Match the dense anonymous words published by try_fresh_zero_word. The
+/// sampled allocations are current for the entirety of this Alpha dispatch.
+fn contiguous_pool_word(
+    pages: &[crate::nanami_core::process::ProcessPhysicalAllocation],
+) -> bool {
+    let Some(first) = pages.first() else { return false; };
+    pages.len() >= FRAME_WORD_PAGES && pages[..FRAME_WORD_PAGES].iter().enumerate().all(|(i, p)| {
+        !p.owns_frame_cap && p.page_count == 1
+            && first.base_va.checked_add(i * PAGE_SIZE) == Some(p.base_va)
+            && first.base_page.checked_add(i) == Some(p.base_page)
+    })
+}
 
 impl Alpha {
     pub(super) fn handle_mapping_release_request(
@@ -143,6 +157,8 @@ impl Alpha {
         } else {
             self.processes.vm_space_mut(target_pid)
         };
+        let batch = allow_holes && !recycle_slots && exact_allocation.is_none()
+            && page_count >= FRAME_WORD_PAGES && spans.len() == page_count;
         let mut remaining = spans.iter();
         while let Some(allocation) = remaining.next() {
             // A provably absent, aligned word of file aliases needs no
@@ -152,6 +168,31 @@ impl Alpha {
                 && end_va - allocation.base_va >= FRAME_WORD_BYTES
                 && vm.as_mut().is_some_and(|vm| vm.try_forget_absent_frame_word(allocation.base_va))
             {
+                let _ = remaining.nth(FRAME_WORD_PAGES - 2);
+                continue;
+            }
+            let va = allocation.base_va;
+            let word = if batch && va & (FRAME_WORD_BYTES - 1) == 0
+                && end_va - va >= FRAME_WORD_BYTES
+                && contiguous_pool_word(&spans[spans.len() - remaining.len() - 1..])
+                && vm.as_ref().is_some_and(|vm| vm.present_private_frame_word(va))
+            {
+                self.memory.ready_ram_slots(allocation.base_page, FRAME_WORD_PAGES)
+            } else { None };
+            if let (Some((node, slot)), Some(vm)) = (word, vm.as_mut()) {
+                let ack = arch::address_space::unmap_range(
+                    entry.address_space, va, node, slot, FRAME_WORD_PAGES,
+                );
+                if let Err(failure) = RangeFailure::check(ack) {
+                    // No retries. Keep every reference active until a later
+                    // cleanup has fenced the whole request, including holes.
+                    for i in 0..failure.confirmed { vm.forget_frame(va + i * PAGE_SIZE); }
+                    for i in failure.confirmed..failure.attempted {
+                        vm.mark_mapping_uncertain(va + i * PAGE_SIZE);
+                    }
+                    return Err(failure.error);
+                }
+                vm.forget_dense_frame_word(va);
                 let _ = remaining.nth(FRAME_WORD_PAGES - 2);
                 continue;
             }

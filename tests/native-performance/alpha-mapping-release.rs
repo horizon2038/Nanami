@@ -19,6 +19,8 @@ struct Calls {
 thread_local! { static CALLS: RefCell<Calls> = RefCell::new(Calls::default()); }
 mod arch {
     pub mod address_space {
+        pub fn unmap_range(_: usize, _: usize, _: usize, _: usize, _: usize)
+            -> (Result<(), crate::CapabilityError>, usize) { unreachable!() }
         pub fn unmap(space: usize, frame: usize, va: usize) -> Result<(), crate::CapabilityError> {
             super::super::CALLS.with(|calls| {
                 let mut calls = calls.borrow_mut();
@@ -37,6 +39,7 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 }
 struct Memory;
 impl Memory {
+    fn ready_ram_slots(&self, _: usize, _: usize) -> Option<(usize, usize)> { None }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> { Some(1_000_000_000 + page) }
 }
 struct Alpha {
@@ -91,6 +94,8 @@ impl Alpha {
         self.handle_mapping_release_request(request(base, bytes, sparse))
     }
 }
+#[path = "../../nanami/src/nanami_core/alpha/range_status.rs"]
+mod range_status;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod production;
 fn request(base: usize, bytes: usize, sparse: bool) -> OsRequestEvent {

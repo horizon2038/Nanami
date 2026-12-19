@@ -893,14 +893,37 @@ impl VmSpace {
         if backing.present & !(zero | deferred) != 0 {
             return false;
         }
+        self.forget_dense_frame_word(base);
+        #[cfg(test)]
+        ABSENT_FRAME_WORD_RETIREMENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// A complete dense private RW word with no scalar exceptions. The caller
+    /// still has to check ownership, pool slots and the UNMAP acknowledgement.
+    pub fn present_private_frame_word(&self, base: usize) -> bool {
+        let Some(end) = base.checked_add(FRAME_WORD_BYTES) else { return false; };
+        let word = base >> 18;
+        base & (FRAME_WORD_BYTES - 1) == 0
+            && self.frame_by_va.dense.get(&word).is_some_and(|row| row.present == u64::MAX)
+            && !self.shared_private.contains_key(&word)
+            && !self.private_cow_write.contains_key(&word)
+            && !self.deferred_snapshots.contains_key(&word)
+            && !self.has_uncertain_mappings(base, end) && !self.has_device_pages(base, end)
+            && !self.permissions.exceptional.range(base..end).any(|(&va, _)| va & 4095 == 0)
+            && !self.frame_by_va.sparse.range(base..end).any(|(&va, _)| va & 4095 == 0)
+            && self.permissions.aligned_range_is(base, end, 3)
+    }
+
+    /// Only after a whole-word absence proof or confirmed removal of the
+    /// entire checked private word, without intervening VM edits.
+    pub fn forget_dense_frame_word(&mut self, base: usize) {
+        let word = base >> 18;
         self.permissions.remove_word(word);
         self.shared_private.remove(&word);
         self.private_cow_write.remove(&word);
         self.deferred_snapshots.remove(&word);
         self.frame_by_va.dense.remove(&word);
-        #[cfg(test)]
-        ABSENT_FRAME_WORD_RETIREMENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        true
     }
 
     #[cfg(test)]

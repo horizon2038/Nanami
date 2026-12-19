@@ -81,6 +81,8 @@ fn frame_page(machine: &Machine, frame: usize) -> usize {
 
 #[path = "snapshot-range.rs"]
 mod snapshot_range;
+#[path = "unmap-range.rs"]
+mod unmap_range_model;
 mod arch {
     use super::*;
     pub mod node {
@@ -116,6 +118,7 @@ mod arch {
     }
     pub mod address_space {
         pub use super::super::snapshot_range::map_range;
+        pub use super::super::unmap_range_model::unmap_range;
         use super::*;
         pub fn map(
             space: usize,
@@ -545,6 +548,8 @@ mod mapping_protection;
 mod memory_retirement;
 #[path = "../../nanami/src/nanami_core/alpha/memory_snapshot.rs"]
 mod memory_snapshot;
+#[path = "../../nanami/src/nanami_core/alpha/range_status.rs"]
+mod range_status;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]
 mod mapping_release;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release_pages.rs"]

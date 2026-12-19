@@ -12,6 +12,7 @@ mod exec_space;
 mod irq_receive;
 mod mapping_protection;
 mod mapping_release;
+mod range_status;
 mod mapping_release_pages;
 mod memory_clone;
 mod memory_copy;

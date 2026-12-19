@@ -15,7 +15,7 @@ mod background;
 pub(super) use background::{before_store, periodic_writeback, settle_background};
 
 fn periodic_barriers() -> bool {
-    cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_BARRIERS") == Some("1")
+    cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_BARRIERS") != Some("0")
 }
 
 pub(super) fn async_writeback() -> bool {

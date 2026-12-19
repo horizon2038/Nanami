@@ -2,18 +2,21 @@
 
 ## Periodic device barriers
 
-Set `NANAMI_EXT2_ASYNC_BARRIERS=1` and `NANAMI_AHCI_ASYNC_WRITEBACK=1`
-to use the device completion port for periodic FLUSH commands. By default
-only the session owner registers a notification slot. No additional DMA
-window is allocated. Asynchronous reads and per-file asynchronous data
-writeback also require `NANAMI_AHCI_ASYNC_READ=1` for the transfer window.
-A provider without the selected facility uses synchronous writeback.
+Periodic FLUSH commands use the device completion port by default. The
+block session owner registers a notification slot without allocating a DMA
+window. Set `NANAMI_EXT2_ASYNC_BARRIERS=0` to disable the periodic path or
+`NANAMI_AHCI_ASYNC_WRITEBACK=0` to disable it on the device. Unsupported
+providers use synchronous writeback. Experimental transfers on an additional
+window still need the explicit asynchronous read and writeback options.
 
-The ext2 server submits the existing coalesced writes. It returns to dispatch
-with dirty cache entries pinned while the device makes them durable. In a
-mixed batch, the data fence must complete before the server submits metadata.
-Only stores overlapping unsent metadata from this batch drain that first
-fence. They submit the old metadata while preserving the store's input in
+The ext2 server submits coalesced writes. It returns to dispatch with dirty
+rows pinned while the device makes them durable. In a mixed batch, the data
+fence must complete before metadata submission. A store overlapping unsent
+metadata saves its original bytes once, even across repeated overwrites.
+The server merges saved bytes with pinned metadata in block order. Saved
+versions use at most one transfer window of payload. On allocation failure
+or insufficient space the server drains the data fence and submits the
+old metadata before modifying the cache. It preserves the store's input in
 the shared scratch window. The metadata pass skips later allocations, even
 when adjacent on disk. Rewrites of submitted data and unrelated metadata
 stay dirty for the next batch without waiting for the first fence. Stores can replace

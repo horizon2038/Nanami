@@ -17,6 +17,39 @@ pub(super) struct PeriodicFence {
     pub follow: bool,
 }
 
+/// Old versions of metadata overwritten between the data submit and fence.
+/// The current dirty row keeps the block in the cache index. Only the
+/// writeback walk can see the old version. Keep at most one transfer window.
+#[derive(Default)]
+struct SavedMetadata {
+    // Sorted by disk block for the ordered writeback pass.
+    offsets: Vec<(usize, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl SavedMetadata {
+    fn preserve(&mut self, block: usize, contents: &[u8], limit: usize) -> bool {
+        let Err(at) = self.offsets.binary_search_by_key(&block, |&(key, _)| key) else {
+            return true;
+        };
+        let offset = self.bytes.len();
+        if contents.len() > limit.saturating_sub(offset)
+            || self.offsets.try_reserve(1).is_err()
+            || self.bytes.try_reserve(contents.len()).is_err()
+        {
+            return false;
+        }
+        self.bytes.extend_from_slice(contents);
+        self.offsets.insert(at, (block, offset));
+        true
+    }
+
+    fn clear(&mut self) {
+        self.offsets.clear();
+        self.bytes.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WritebackFailure {
     pub error: RequestError,
@@ -92,6 +125,7 @@ pub(super) struct BlockCache {
     entries: Vec<Entry>,
     data: Vec<u8>,
     scratch_backup: Vec<u8>,
+    saved_metadata: SavedMetadata,
     block_size: usize,
     // Both CLOCK rings use one index. An overwrite of a cached block
     // stays in its original slot, regardless of which ring admitted it.
@@ -342,6 +376,7 @@ impl BlockCache {
             entries: vec![Entry::default(); capacity],
             data: vec![0; capacity * block_size],
             scratch_backup: vec![0; transfer_bytes],
+            saved_metadata: SavedMetadata::default(),
             block_size,
             io_slots: capacity,
             hand: 0,
@@ -960,12 +995,29 @@ impl BlockCache {
         }
     }
 
-    pub(super) fn overlaps_pending_metadata(&self, first: usize, count: usize) -> bool {
-        let Some(end) = first.checked_add(count) else { return true; };
-        self.index.range(first..end).any(|(_, &slot)| {
+    /// Called before any store in the run. If storage runs out, the caller
+    /// can still drain the original generation before changing the cache.
+    pub(super) fn preserve_pending_metadata(&mut self, first: usize, count: usize) -> bool {
+        let Some(end) = first.checked_add(count) else { return false; };
+        for (&block, &slot) in self.index.range(first..end) {
             let row = &self.entries[slot];
-            row.background && !row.submitted && row.dirty == Some(BlockKind::Metadata)
-        })
+            if row.background && !row.submitted && row.dirty == Some(BlockKind::Metadata) {
+                let start = slot * self.block_size;
+                if !self.saved_metadata.preserve(
+                    block, &self.data[start..start + self.block_size], self.scratch_backup.len(),
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn finish_periodic(&mut self, kind: BlockKind) {
+        self.finish_background_write(true);
+        if kind == BlockKind::Metadata {
+            self.saved_metadata.clear();
+        }
     }
 
     pub(super) fn fail_background_write(&mut self, failure: WritebackFailure) {
@@ -1038,16 +1090,27 @@ impl BlockCache {
         let mut first = 0;
         let mut count = 0;
         let mut wrote = false;
+        let mut saved = self.saved_metadata.offsets.iter().copied().peekable();
         for (&block, &slot) in &self.index {
-            if self.entries[slot].dirty != Some(kind)
-                || (selected_only && !self.entries[slot].background)
-            {
-                continue;
-            }
+            let entry = &self.entries[slot];
+            let old = if selected_only {
+                saved.next_if(|&(key, _)| key == block)
+            } else {
+                None
+            };
+            let contents = if let Some((_, offset)) = old {
+                &self.saved_metadata.bytes[offset..offset + self.block_size]
+            } else {
+                if entry.dirty != Some(kind) || (selected_only && !entry.background) {
+                    continue;
+                }
+                if kind == BlockKind::Data && entry.submitted {
+                    wrote = true;
+                    continue;
+                }
+                &self.data[slot * self.block_size..(slot + 1) * self.block_size]
+            };
             wrote = true;
-            if kind == BlockKind::Data && self.entries[slot].submitted {
-                continue;
-            }
             if count != 0 && (block != first + count || count == max_blocks) {
                 self.write_run(port, first, count, kind, device_blocks_per_block)?;
                 count = 0;
@@ -1055,10 +1118,13 @@ impl BlockCache {
             if count == 0 {
                 first = block;
             }
-            scratch[count * self.block_size..(count + 1) * self.block_size].copy_from_slice(
-                &self.data[slot * self.block_size..(slot + 1) * self.block_size],
-            );
+            scratch[count * self.block_size..(count + 1) * self.block_size].copy_from_slice(contents);
             count += 1;
+        }
+        if selected_only && saved.peek().is_some() {
+            return Err(WritebackFailure {
+                error: RequestError::Protocol, kind, flush: false, block: saved.peek().unwrap().0, blocks: 1,
+            });
         }
         if count != 0 {
             self.write_run(port, first, count, kind, device_blocks_per_block)?;

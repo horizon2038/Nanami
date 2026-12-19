@@ -1188,7 +1188,12 @@ fn replacing_metadata_after_submission_survives_the_previous_fence() {
     fixture.scratch.fill(0xce);
     async_read::before_store(rt, 14, 2).unwrap();
     assert!(rt.async_read.has_background_write());
-    // The overlap at the very end of the run must advance the data fence.
+    // The overlap at the very end of the run saves the old bytes.
+    DEVICE.with_borrow_mut(|d| {
+        assert_eq!((d.barriers, d.pending), (0, Some(1)));
+        d.ready = true;
+    });
+    async_read::completed(rt);
     DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.pending), (1, Some(2))));
     async_read::before_store(rt, 15, 1).unwrap();
     assert!(fixture.scratch.iter().all(|&b| b == 0xce));
@@ -1202,6 +1207,78 @@ fn replacing_metadata_after_submission_survives_the_previous_fence() {
         assert_eq!(device.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16), (15, 0xce)]);
         assert_eq!(device.barriers, 3);
     });
+}
+
+#[test]
+fn periodic_conflict_preserves_the_first_version_and_keeps_reads_live() {
+    use block_cache::BlockKind::Metadata;
+    let mut f = mixed_periodic_fixture();
+    async_read::periodic_writeback(&mut f.runtime).unwrap();
+    for value in [0x75, 0x76, 0x77] {
+        async_read::before_store(&mut f.runtime, 15, 1).unwrap();
+        f.runtime.block_cache.store(15, &[value; BLOCK], Some(Metadata));
+        let mut data = [0; BLOCK];
+        assert!(f.runtime.block_cache.load_range(15, 0, &mut data));
+        assert_eq!(data, [value; BLOCK]);
+        DEVICE.with_borrow(|d| {
+            assert_eq!((d.barriers, d.pending), (0, Some(1)));
+            assert_eq!(d.periodic_writes.len(), 2);
+        });
+    }
+    async_read::settle_background(&mut f.runtime).unwrap();
+    assert_eq!(f.runtime.block_cache.dirty_blocks(), 1);
+    async_read::periodic_writeback(&mut f.runtime).unwrap();
+    async_read::settle_background(&mut f.runtime).unwrap();
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes[2..], [(15, 0x16), (15, 0x77)]);
+        assert_eq!(d.barriers, 3);
+    });
+}
+
+#[test]
+fn full_metadata_snapshot_drains_before_the_next_overwrite_and_preserves_scratch() {
+    use block_cache::BlockKind::Metadata;
+    let mut f = mixed_periodic_fixture();
+    let rt = &mut f.runtime;
+    rt.block_cache.store(14, &[0x14; BLOCK], Some(Metadata));
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::before_store(rt, 15, 1).unwrap();
+    rt.block_cache.store(15, &[0xaa; BLOCK], Some(Metadata));
+    DEVICE.with_borrow(|d| assert_eq!(d.pending, Some(1)));
+    f.scratch.fill(0xbb);
+    // One block of snapshot space. Draining must combine the still-pinned
+    // first block with the saved second block in physical order.
+    async_read::before_store(rt, 14, 1).unwrap();
+    assert!(f.scratch.iter().all(|&b| b == 0xbb));
+    DEVICE.with_borrow(|d| {
+        assert_eq!((d.barriers, d.pending), (1, Some(2)));
+        assert_eq!(d.periodic_writes[2..], [(14, 0x14), (15, 0x16)]);
+    });
+    rt.block_cache.store(14, &f.scratch, Some(Metadata));
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 2);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.periodic_writes[4..], [(14, 0xbb), (15, 0xaa)]));
+}
+
+#[test]
+fn saved_metadata_write_failure_retains_newer_bytes_and_blocks_replay() {
+    let mut f = mixed_periodic_fixture();
+    let rt = &mut f.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::before_store(rt, 15, 1).unwrap();
+    rt.block_cache.store(15, &[0x88; BLOCK], Some(block_cache::BlockKind::Metadata));
+    DEVICE.with_borrow_mut(|d| d.fail_write = Some(15));
+    assert_eq!(async_read::settle_background(rt), Err(RequestError::Transport));
+    let failure = rt.block_cache.failure().unwrap();
+    assert_eq!((failure.kind, failure.block), (block_cache::BlockKind::Metadata, 15));
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    let mut data = [0; BLOCK];
+    assert!(rt.block_cache.load_range(15, 0, &mut data));
+    assert_eq!(data, [0x88; BLOCK]);
+    assert_eq!(async_read::periodic_writeback(rt), Err(RequestError::Transport));
+    DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.periodic_writes.len()), (1, 2)));
 }
 
 #[test]

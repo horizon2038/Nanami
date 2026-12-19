@@ -101,16 +101,15 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
 }
 
-/// Only an overwrite of this generation's unsent metadata needs a fence.
-/// Submitted bytes are already owned by the device. Other writes either
-/// invalidate their data mark or belong entirely to the next generation.
+/// The device already owns submitted data. Preserve unsent metadata only
+/// on a conflicting store. If that fails, drain before modifying any row.
 pub(crate) fn before_store(
     runtime: &mut Ext2Runtime, block: usize, count: usize,
 ) -> Result<(), RequestError> {
     if periodic_barriers() && matches!(
         runtime.async_read.background.pending,
         Some((_, Operation::Periodic(PeriodicFence { follow: true, .. })))
-    ) && runtime.block_cache.overlaps_pending_metadata(block, count) {
+    ) && !runtime.block_cache.preserve_pending_metadata(block, count) {
         drain(runtime, false)?;
     }
     Ok(())
@@ -231,7 +230,7 @@ impl Reads {
             }
             Operation::Barrier => runtime.block_cache.finish_background_write(true),
             Operation::Periodic(fence) => {
-                runtime.block_cache.finish_background_write(true);
+                runtime.block_cache.finish_periodic(fence.kind);
                 if fence.follow {
                     if let Err(error) = self.submit_periodic(runtime, BlockKind::Metadata) {
                         // Both submission paths retain the failure in the cache.

@@ -99,7 +99,7 @@ impl Reads {
         let flush_only = request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH;
         let (bytes, slot) = if flush_only {
             if runtime.flush_command == 0
-                || (!cfg!(test) && option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") != Some("1"))
+                || (!cfg!(test) && option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("0"))
             {
                 return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
             }
@@ -196,7 +196,8 @@ impl Reads {
         {
             return Ok(Some(self.open(request, legacy, runtime)));
         }
-        let writeback_enabled = (cfg!(test) || option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1"))
+        let writeback_enabled = (cfg!(test) || matches!(self.channel, Some(Channel::FlushOnly(_)))
+            || option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1"))
             && self.enabled && runtime.flush_command != 0;
         if request.code == BLOCK_DEVICE_REQUEST_CONTROL
             && request.arg0 == BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK

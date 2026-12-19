@@ -130,6 +130,7 @@ pub(super) struct BlockCache {
     // Both CLOCK rings use one index. An overwrite of a cached block
     // stays in its original slot, regardless of which ring admitted it.
     io_slots: usize,
+    short_slots: usize,
     hand: usize,
     bulk_hand: usize,
     dirty_count: usize,
@@ -183,9 +184,8 @@ impl BlockCache {
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
     /// Optionally isolate short reads and metadata from large sequential
-    /// fills. The original transfer-sized ring remains available for bulk
-    /// reads. New writes can always use the first ring, even when every
-    /// slot in the second ring is dirty.
+    /// fills. Keep room for the entire dirty budget in the first ring,
+    /// even when an overwrite pins an entry in the second ring.
     pub(super) fn reserve_short_reads(&mut self, bytes: usize) {
         let slots = bytes / self.block_size;
         if slots < self.io_slots || self.entries.len() != self.io_slots {
@@ -200,7 +200,11 @@ impl BlockCache {
         }
         self.entries.resize(self.io_slots + slots, Entry::default());
         self.data.resize(self.entries.len() * self.block_size, 0);
-        self.bulk_hand = slots;
+        // A cyclic read just larger than one window otherwise evicts its
+        // own beginning on every pass. Give bulk reads a second window
+        // only when two full windows remain for short reads and writes.
+        self.short_slots = if slots >= 3 * self.io_slots { slots - self.io_slots } else { slots };
+        self.bulk_hand = self.short_slots;
     }
 
     pub(super) fn write_generation(&self) -> usize {
@@ -379,6 +383,7 @@ impl BlockCache {
             saved_metadata: SavedMetadata::default(),
             block_size,
             io_slots: capacity,
+            short_slots: 0,
             hand: 0,
             bulk_hand: 0,
             dirty_count: 0,
@@ -666,8 +671,7 @@ impl BlockCache {
         // a synchronous flush in the middle of that allocation. All dirty
         // blocks count against the short ring, even overwrites resident in
         // the bulk ring. Thus a new write always has an evictable slot.
-        let short_slots = self.entries.len() - self.io_slots;
-        let limit = short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        let limit = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
         let available = limit - self.dirty_count;
         if count <= available {
             return true;
@@ -794,7 +798,7 @@ impl BlockCache {
                 assert!(dirty.is_none());
                 return None;
             }
-            let split = self.entries.len() - self.io_slots;
+            let split = self.short_slots;
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())
             } else if bulk {

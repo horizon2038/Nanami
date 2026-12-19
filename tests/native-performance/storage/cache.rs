@@ -1064,6 +1064,40 @@ fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
 }
 
 #[test]
+fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other() {
+    let window = 128 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    // Include a resident mount block before splitting the replacement rings.
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    rt.block_cache.reserve_short_reads(3 * window);
+    assert_eq!(rt.block_cache.io_budget_bytes(), window);
+    for b in [64, 192, 320] {
+        FAKE.with_borrow_mut(|fake| {
+            fake.disk[b * BLOCK_SIZE..(b + 64) * BLOCK_SIZE].fill((b / 64) as u8);
+        });
+        block_io::read_blocks(&mut rt, b, 64).unwrap();
+    }
+    FAKE.with_borrow_mut(|fake| fake.reads.clear());
+    for b in [64, 192, 320] {
+        block_io::read_blocks(&mut rt, b, 64).unwrap();
+        assert!(rt.scratch[..64 * BLOCK_SIZE].iter().all(|&v| v == (b / 64) as u8));
+    }
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.reads.is_empty()));
+
+    // Dirty overwrites stay pinned even while both bulk windows turn over.
+    rt.block_cache.store(65, &[42; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    for b in [448, 576, 704] {
+        block_io::read_blocks(&mut rt, b, 128).unwrap();
+    }
+    assert!(rt.block_cache.contains(1));
+    assert!(rt.block_cache.load(65, &mut rt.scratch[..BLOCK_SIZE]));
+    assert_eq!(&rt.scratch[..BLOCK_SIZE], &[42; BLOCK_SIZE]);
+    rt.block_cache.flush(1, &mut rt.scratch, 1).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(&fake.durable[65 * BLOCK_SIZE..66 * BLOCK_SIZE], &[42; BLOCK_SIZE]));
+}
+
+#[test]
 fn one_window_reserve_handles_a_fully_dirty_bulk_ring() {
     let window = 64 * BLOCK_SIZE;
     let mut rt = runtime_with_window(vec![], window, window);

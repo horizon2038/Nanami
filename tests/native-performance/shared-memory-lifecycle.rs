@@ -79,6 +79,8 @@ fn frame_page(machine: &Machine, frame: usize) -> usize {
         .expect("unknown Frame capability")
 }
 
+#[path = "snapshot-range.rs"]
+mod snapshot_range;
 mod arch {
     use super::*;
     pub mod node {
@@ -113,6 +115,7 @@ mod arch {
         }
     }
     pub mod address_space {
+        pub use super::super::snapshot_range::map_range;
         use super::*;
         pub fn map(
             space: usize,
@@ -538,6 +541,8 @@ fn constructor_owner_metadata_has_no_transient_heap_container() {
 }
 #[path = "../../nanami/src/nanami_core/alpha/mapping_protection.rs"]
 mod mapping_protection;
+#[path = "../../nanami/src/nanami_core/alpha/memory_retirement.rs"]
+mod memory_retirement;
 #[path = "../../nanami/src/nanami_core/alpha/memory_snapshot.rs"]
 mod memory_snapshot;
 #[path = "../../nanami/src/nanami_core/alpha/mapping_release.rs"]

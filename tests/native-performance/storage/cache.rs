@@ -1043,10 +1043,16 @@ fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
     assert!(rt.block_cache.contains(1));
     assert!(!rt.block_cache.contains(64));
     assert!(rt.block_cache.contains(192));
-    FAKE.with_borrow_mut(|fake| fake.events.clear());
+    FAKE.with_borrow_mut(|fake| {
+        fake.events.clear();
+        fake.reads.clear();
+    });
     block_io::read_blocks(&mut rt, 1, 1).unwrap();
     block_io::read_blocks(&mut rt, 192, 64).unwrap();
-    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+    FAKE.with_borrow(|fake| {
+        assert!(fake.events.is_empty());
+        assert!(fake.reads.is_empty());
+    });
 
     // A small overwrite targets the one indexed copy in the bulk ring.
     rt.block_cache.store(193, &[42; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
@@ -1055,6 +1061,82 @@ fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
     assert_eq!(&rt.scratch[..BLOCK_SIZE], &[42; BLOCK_SIZE]);
     rt.block_cache.flush(1, &mut rt.scratch, 1).unwrap();
     FAKE.with_borrow(|fake| assert_eq!(&fake.durable[193 * BLOCK_SIZE..194 * BLOCK_SIZE], &[42; BLOCK_SIZE]));
+}
+
+#[test]
+fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other() {
+    let window = 128 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    // Include a resident mount block before splitting the replacement rings.
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    rt.block_cache.reserve_short_reads(3 * window);
+    assert_eq!(rt.block_cache.io_budget_bytes(), window);
+    for b in [64, 192, 320] {
+        FAKE.with_borrow_mut(|fake| {
+            fake.disk[b * BLOCK_SIZE..(b + 64) * BLOCK_SIZE].fill((b / 64) as u8);
+        });
+        block_io::read_blocks(&mut rt, b, 64).unwrap();
+    }
+    FAKE.with_borrow_mut(|fake| fake.reads.clear());
+    for b in [64, 192, 320] {
+        block_io::read_blocks(&mut rt, b, 64).unwrap();
+        assert!(rt.scratch[..64 * BLOCK_SIZE].iter().all(|&v| v == (b / 64) as u8));
+    }
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.reads.is_empty()));
+
+    // Dirty overwrites stay pinned even while both bulk windows turn over.
+    rt.block_cache.store(65, &[42; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    for b in [448, 576, 704] {
+        block_io::read_blocks(&mut rt, b, 128).unwrap();
+    }
+    assert!(rt.block_cache.contains(1));
+    assert!(rt.block_cache.load(65, &mut rt.scratch[..BLOCK_SIZE]));
+    assert_eq!(&rt.scratch[..BLOCK_SIZE], &[42; BLOCK_SIZE]);
+    rt.block_cache.flush(1, &mut rt.scratch, 1).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(&fake.durable[65 * BLOCK_SIZE..66 * BLOCK_SIZE], &[42; BLOCK_SIZE]));
+}
+
+#[test]
+fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
+    const WINDOW: usize = 96 * BLOCK_SIZE;
+    // Exercise the original CLOCK, both sides of the split threshold and
+    // the mount's normal ratio. The reference bytes never depend on cache
+    // residency, read planning or writeback timing.
+    for windows in [0, 1, 2, 3, 8] {
+        let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
+        rt.block_cache.reserve_short_reads(windows * WINDOW);
+        let mut expected = FAKE.with_borrow_mut(|fake| {
+            for (index, byte) in fake.disk.iter_mut().enumerate() {
+                *byte = (index ^ (index >> 10) ^ (index >> 18)) as u8;
+            }
+            fake.durable.copy_from_slice(&fake.disk);
+            fake.disk.clone()
+        });
+        let mut output = vec![0; WINDOW];
+        let mut seed = 42u32;
+        for step in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let blocks = [1, 8, 63, 64, 65, 96][step % 6];
+            let block = 1 + seed as usize % (rt.block_count - blocks);
+            let bytes = blocks * BLOCK_SIZE;
+            let start = block * BLOCK_SIZE;
+            if step % 5 == 0 {
+                rt.scratch[..bytes].fill((seed >> 24) as u8);
+                expected[start..start + bytes].copy_from_slice(&rt.scratch[..bytes]);
+                block_io::overwrite_file_blocks(&mut rt, 42, block, blocks).unwrap();
+            } else {
+                let offset = (seed >> 16) as usize % (BLOCK_SIZE / 2);
+                let len = bytes - offset - 13;
+                block_io::read_blocks_into(&mut rt, block, blocks, offset, &mut output[..len],
+                    step % 3 == 0).unwrap();
+                assert!(output[..len] == expected[start + offset..start + offset + len],
+                    "windows={windows} step={step}");
+            }
+        }
+        block_io::flush_blocks(&mut rt).unwrap();
+        FAKE.with_borrow(|fake| assert!(fake.durable == expected, "windows={windows}"));
+    }
 }
 
 #[test]

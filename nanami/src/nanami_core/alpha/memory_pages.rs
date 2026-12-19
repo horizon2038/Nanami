@@ -533,13 +533,7 @@ impl Alpha {
             if vm.has_backed_pages(base, end) {
                 return Err(CapabilityError::InvalidArgument);
             }
-            let (root, space, slot) = self.processes.reserve_process_heap_at(
-                pid,
-                base,
-                page_count,
-                PAGE_SIZE,
-                PROCESS_FRAME_TOTAL_PAGES,
-            )?;
+            let (root, space, slot) = self.reserve_private_range(pid, base, page_count, PROCESS_FRAME_TOTAL_PAGES)?;
             (root, space, base, slot)
         } else {
             // A 2-MiB request placed after a small allocation otherwise has
@@ -596,6 +590,31 @@ impl Alpha {
         self.populate_process_small_pages_inner(range, source, source_pages, preallocated, preregistered, reuse, false, false)
     }
 
+    /// Called only under the supervisor's VM barrier. Prove absence in
+    /// this event, including ownership retained after incomplete cleanup.
+    /// Under pressure, leave the speculative neighbors to demand faults.
+    pub(super) fn try_anonymous_run(
+        &mut self, caller: Word, pid: Word, base: Word, pages: Word,
+    ) -> Result<bool, CapabilityError> {
+        self.processes.authorize_memory_inspection(caller, pid, true)?;
+        if !self.processes.vm_users_sealed(pid)
+            || self.memory.physical_memory_info()?.free_pages / 2 < pages
+            || self.processes.vm_space(pid).is_none_or(|vm|
+                vm.has_uncertain_mappings(base, base + pages * PAGE_SIZE))
+        {
+            return Ok(false);
+        }
+        let (occupied, _) = self.handle_memory_residency_request(OsRequestEvent {
+            identifier: caller, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
+            arg0: pid, arg1: base, arg2: pages,
+            arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE,
+        })?;
+        if occupied != 0 { return Ok(false); }
+        self.invalidate_process_copy_mappings(pid)?;
+        self.map_process_initialized_pages_with_stack_slot(pid, Some(base), pages, None, 3, None)?;
+        Ok(true)
+    }
+
     /// Point-only fresh construction while other VM users may run. Alpha's
     /// authoritative absence proof and publication occur in one non-reentrant
     /// event. Never revoke a possibly published page: a peer may already have
@@ -611,13 +630,47 @@ impl Alpha {
         if occupied != 0 || !self.processes.vm_users_sealed(pid) {
             return Ok(false);
         }
-        let (root, space, slot) = self.processes.reserve_process_heap_at(
-            pid, base, 1, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
-        )?;
+        let (root, space, slot) = self.reserve_private_range(pid, base, 1, PROCESS_FRAME_TOTAL_PAGES)?;
         self.populate_process_small_pages_inner(ProcessPageRange {
             pid, root, space, base, slot, pages: 1, permissions: 3,
             pool: true, deferred_from: None,
         }, None, None, None, false, None, false, true)?;
+        Ok(true)
+    }
+
+    /// Publish one aligned word of newly owned RW pages. No page in this
+    /// word is visible until all bytes have been initialized. A missing slot
+    /// run is the only fallback and is detected before any MAP is attempted.
+    fn try_fresh_zero_word(
+        &mut self, range: ProcessPageRange, first: usize,
+        attributes: nun::capability_call::address_space::Attribute,
+    ) -> Result<bool, CapabilityError> {
+        let Some((node, slot)) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES) else {
+            return Ok(false);
+        };
+        let mut frames = [0; FRAME_WORD_PAGES];
+        self.memory.read_ready_pool_frames(first, &mut frames)?;
+        self.zero_physical_pages(first, FRAME_WORD_PAGES)?;
+        let base = range.base;
+        let vm = self.processes.vm_space_mut(range.pid).ok_or(CapabilityError::Fatal)?;
+        if !vm.page_tables_ready(base) {
+            self.memory.ensure_page_tables(range.space, base, vm)?;
+        }
+        // Reject device pages, existing backing and uncertain leaves. The
+        // entire word starts with absent PTEs and zero recorded rights.
+        vm.record_pending_small_frame_word(base, &frames).map_err(|_| CapabilityError::Fatal)?;
+        vm.record_frame(base, frames[0]).map_err(|_| CapabilityError::Fatal)?;
+        let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, FRAME_WORD_PAGES);
+        if let Err(failure) = super::memory_snapshot::WordMapError::check(mapped) {
+            for index in 0..failure.confirmed {
+                vm.set_permissions(base + index * PAGE_SIZE, range.permissions);
+            }
+            for index in failure.confirmed..failure.attempted {
+                vm.mark_mapping_uncertain(base + index * PAGE_SIZE);
+            }
+            return Err(failure.error);
+        }
+        vm.set_permission_words(base, base + FRAME_WORD_BYTES, range.permissions);
         Ok(true)
     }
 
@@ -734,8 +787,29 @@ impl Alpha {
             let deferred_words = deferred_from
                 .and_then(|first| align_up_checked(first.max(base_va), FRAME_WORD_BYTES))
                 .unwrap_or(end)..align_down(end, FRAME_WORD_BYTES);
+            // Preserve the small-frame allocation ceiling on bounded faults.
+            // Reused pages, fixed backing and partially initialized file tails
+            // retain their original publication and rollback contracts.
+            let zero_run = fresh_batch.filter(|_| pool_backing && registered_batch
+                && !preregistered && !bounded && !retain_published && preallocated.is_none()
+                && permissions == 3 && deferred_from.is_none() && source.is_none_or(|s| s.bytes == 0)
+                && page_count >= FRAME_WORD_PAGES
+                && align_up_checked(base_va, FRAME_WORD_BYTES).is_some_and(|va| va <= end - FRAME_WORD_BYTES));
+            if let Some(first) = zero_run {
+                self.memory.ensure_alpha_frames_for_allocation(first, page_count)?;
+            }
             let mut deferred_frames = [0; FRAME_WORD_PAGES];
-            for i in 0..page_count {
+            let mut pages = 0..page_count;
+            while let Some(i) = pages.next() {
+                if let Some(first) = zero_run {
+                    if (base_va + i * PAGE_SIZE) % FRAME_WORD_BYTES == 0
+                        && page_count - i >= FRAME_WORD_PAGES
+                        && self.try_fresh_zero_word(range.part(i, FRAME_WORD_PAGES), first + i, attributes)?
+                    {
+                        pages.start += FRAME_WORD_PAGES - 1;
+                        continue;
+                    }
+                }
                 let slot = start_slot + i;
                 let va = base_va + i * PAGE_SIZE;
                 let node =

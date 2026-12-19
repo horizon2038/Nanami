@@ -57,6 +57,9 @@ struct Node {
     lookup_next: core::cell::Cell<Link>,
     owner: usize,
     state: AllocationState,
+    // Set only by the post-UNMAP transition. Prepared CoW replacements,
+    // failed publications and teardown records also use the deferred chain.
+    unmapped: bool,
     // Inclusive bounds of one-page VAs in this active suffix at insertion.
     // Active chains only gain nodes at the head. Unlink/retirement can leave
     // these bounds conservatively wide; backing replacement preserves VA.
@@ -158,8 +161,15 @@ struct LookupPartition {
 
 impl AllocationLookup {
     fn hash(pid: usize, base: usize, pages: usize) -> usize {
+        // Neighbouring pages are usually installed and looked up together.
+        // Hash the group into one partition, then permute the low bucket
+        // bits with the lane. Sparse owners using only lane zero still get
+        // all the hash bits. Keep byte offsets for unaligned records.
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        const MASK: usize = (LANES - 1) * super::USER_PAGE_SIZE;
+        let lane = (base & MASK) / super::USER_PAGE_SIZE;
         mix((pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (base as u64).rotate_left(17) ^ (pages as u64).rotate_left(41))
+            ^ ((base & !MASK) as u64).rotate_left(17) ^ (pages as u64).rotate_left(41)) ^ lane
     }
 
     fn partition(hash: usize) -> usize {
@@ -706,7 +716,7 @@ impl PhysicalAllocations {
         allocation: ProcessPhysicalAllocation, previous: Option<usize>,
     ) -> usize {
         let mut node = Node { allocation, next: Link::new(previous), previous: Link::new(None), pages: PageBounds::EMPTY,
-            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state };
+            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state, unmapped: false };
         if matches!(state, AllocationState::Active) {
             if let Some(next) = previous { node.pages = nodes[next].pages; }
             if allocation.page_count == 1 { node.pages.include(allocation.base_va); }
@@ -1057,14 +1067,19 @@ impl PhysicalAllocations {
         Some(self.recycle(index))
     }
 
-    pub(super) fn take_unique_deferred(
-        &mut self,
-        pid: usize,
-        base_va: usize,
-        page_count: usize,
+    #[cfg(test)]
+    fn take_unique_deferred(
+        &mut self, pid: usize, base_va: usize, page_count: usize,
     ) -> Option<ProcessPhysicalAllocation> {
+        self.take_unique_deferred_with_state(pid, base_va, page_count).map(|(a, _)| a)
+    }
+
+    pub(super) fn take_unique_deferred_with_state(
+        &mut self, pid: usize, base_va: usize, page_count: usize,
+    ) -> Option<(ProcessPhysicalAllocation, bool)> {
         let index = self.detach(AllocationState::Deferred, pid, base_va, page_count, true)?;
-        Some(self.recycle(index).0)
+        let unmapped = self.nodes[index].unmapped;
+        Some((self.recycle(index).0, unmapped))
     }
 
     /// Keep both list position and RAM reference until release succeeds.
@@ -1108,6 +1123,7 @@ impl PhysicalAllocations {
             self.nodes[next].previous = Link::new(Some(index));
         }
         self.nodes[index].state = AllocationState::Deferred;
+        self.nodes[index].unmapped = true;
         self.deferred.insert(pid, index);
     }
 
@@ -1213,6 +1229,7 @@ impl PhysicalAllocations {
                     self.nodes[deferred].previous = Link::new(Some(index));
                 }
                 self.nodes[index].state = AllocationState::Deferred;
+                self.nodes[index].unmapped = true;
                 deferred = Some(index);
                 remaining -= 1;
                 if remaining == 0 { break; }
@@ -1402,6 +1419,27 @@ impl PhysicalAllocations {
 
     fn key(allocation: ProcessPhysicalAllocation) -> (usize, usize) {
         (allocation.base_page, allocation.page_count)
+    }
+
+    /// Walk only this owner's deferred chain. A failed release leaves its
+    /// reference linked and counted. Earlier successful releases stay committed.
+    pub(super) fn reclaim_unmapped_pool<E>(
+        &mut self, pid: usize,
+        mut release: impl FnMut(ProcessPhysicalAllocation, bool) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let mut next = self.deferred.get(pid);
+        while let Some(index) = next {
+            let node = &self.nodes[index];
+            next = node.next.get();
+            let allocation = node.allocation;
+            if !node.unmapped || allocation.owns_frame_cap { continue; }
+            let reference = self.references.entry(Self::key(allocation));
+            let enough = release(allocation, reference.count == 1)?;
+            self.unlink(index);
+            self.recycle_reference(index, reference);
+            if enough { break; }
+        }
+        Ok(())
     }
 
     /// Retire successful references once, retaining the failed record and suffix.
@@ -1818,7 +1856,7 @@ mod tests {
         fn old_insert(a: &mut PhysicalAllocations, state: AllocationState, pid: usize, allocation: ProcessPhysicalAllocation) {
             a.references.increment(PhysicalAllocations::key(allocation));
             let mut node=Node { allocation,next:Link::new(a.heads(state).get(pid)),previous:Link::new(None),pages:PageBounds::EMPTY,
-                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state };
+                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state,unmapped:false };
             if matches!(state,AllocationState::Active) {
                 if let Some(next)=node.next.get() { node.pages=a.nodes[next].pages; }
                 if allocation.page_count==1 { node.pages.include(allocation.base_va); }
@@ -2592,6 +2630,65 @@ mod tests {
         assert!(a.lookup.borrow().owners.get(2).is_some());
         assert_eq!(walk.count(), 255);
         assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn adjacent_pages_share_a_bucket_group_without_sharing_a_key() {
+        const LANES: usize = 64 / core::mem::size_of::<Link>();
+        for pid in [1, 23, usize::MAX] {
+            for base in [0, 0x1000_0000, usize::MAX & !(LANES * 4096 - 1)] {
+                let first = AllocationLookup::hash(pid, base, 1);
+                let mut seen = 0usize;
+                for page in 0..LANES {
+                    let key = AllocationLookup::hash(pid, base + page * 4096, 1);
+                    assert_eq!(key / LANES, first / LANES);
+                    seen |= 1 << (key % LANES);
+                }
+                assert_eq!(seen, (1 << LANES) - 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in host timing of indexed ownership walks across a large working set"]
+    fn indexed_snapshot_working_set() {
+        use std::{hint::black_box, time::Instant};
+        const PAGES: usize = 32 * 1024;
+        const START: usize = 0x1000_0000;
+        const OWNERS: usize = 4;
+        let mut a = PhysicalAllocations::default();
+        let begin = Instant::now();
+        for pid in 1..=OWNERS {
+            for page in 0..PAGES {
+                a.insert(Active, pid, sample(START + page * 4096, page + 1, 1));
+            }
+            assert!(a.index_owner(pid));
+        }
+        println!("build ns={}", begin.elapsed().as_nanos());
+        // Visit every aligned cluster in a different order from insertion.
+        // Check point and range costs separately, including the 64-page
+        // window used to populate deferred snapshot mappings.
+        for span in [1, 64, 512] {
+            let count = PAGES / span;
+            let mut sum = 0usize;
+            a.take_point_visits();
+            let begin = Instant::now();
+            for turn in 0..count {
+                let start = START + ((turn * 157) % count) * span * 4096;
+                for pid in 1..=OWNERS {
+                    let start = black_box(start);
+                    if span == 1 {
+                        sum += a.find(Active, pid, start, 1).unwrap().base_page;
+                    } else {
+                        for row in a.page_reference_walk(pid, start, start + span * 4096) {
+                            sum += row.allocation.base_page;
+                        }
+                    }
+                }
+            }
+            println!("span={span} ns={} probes={}", begin.elapsed().as_nanos(), a.take_point_visits());
+            assert_eq!(sum, OWNERS * (PAGES * (PAGES + 1) / 2));
+        }
     }
 
     #[test]

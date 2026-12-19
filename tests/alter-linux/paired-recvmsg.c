@@ -24,6 +24,17 @@ static int channel, ready;
 static size_t page;
 static unsigned char *region;
 static _Atomic unsigned delivered, checked;
+// In heap mode the main thread supplies the first destination and the worker
+// supplies the second. Each is freed by the other thread. The delivered and
+// checked counters publish the pointer and the bytes in opposite directions.
+static int heap;
+static unsigned char *handoff;
+
+static unsigned char *allocate_buffer(void) {
+    unsigned char *p = malloc(BYTES + 2);
+    CHECK(p != NULL);
+    return p + 1;
+}
 
 static void fill(unsigned char *p, unsigned seq) {
     for (unsigned i = 0; i < BYTES; ++i)
@@ -57,6 +68,10 @@ static void *receiver(void *unused) {
             struct pollfd p = {channel, POLLIN, 0};
             CHECK(poll(&p, 1, 10000) == 1 && (p.revents & POLLIN));
             CHECK(atomic_load(&checked) == round);
+            if (heap) {
+                out = i == 0 ? handoff : allocate_buffer();
+                vec.iov_base = out;
+            }
             memset(out - 1, 0xa5, BYTES + 2);
             *msg = (struct msghdr){.msg_iov = &vec, .msg_iovlen = 1, .msg_flags = -1};
             CHECK(recvmsg(channel, msg, MSG_DONTWAIT) == BYTES);
@@ -66,8 +81,10 @@ static void *receiver(void *unused) {
             fill(expected, 2 * round + i);
             CHECK(memcmp(out, expected, BYTES) == 0);
             CHECK(out[-1] == 0xa5 && out[BYTES] == 0xa5);
+            if (heap && i == 0) free(out - 1);
         }
         CHECK(recvmsg(channel, msg, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        if (heap) handoff = out;
         atomic_store(&delivered, round + 1);
         CHECK(eventfd_write(ready, 1) == 0);
         // The main thread acknowledges the pair only after checking the bytes.
@@ -75,7 +92,9 @@ static void *receiver(void *unused) {
     return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    CHECK(argc == 1 || (argc == 2 && strcmp(argv[1], "--heap") == 0));
+    heap = argc == 2;
     alarm(90);
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
@@ -96,6 +115,7 @@ int main(void) {
     region = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     CHECK(region != MAP_FAILED);
     memset(region, 0x77, length);
+    if (heap) handoff = allocate_buffer();
     pthread_t worker;
     CHECK(pthread_create(&worker, NULL, receiver, NULL) == 0);
     for (unsigned round = 0; round < ROUNDS; ++round) {
@@ -105,7 +125,13 @@ int main(void) {
         unsigned char expected[BYTES];
         fill(expected, 2 * round + 1);
         unsigned char *base = region + (round % SLOTS) * STRIDE * page;
-        CHECK(memcmp(base + 3 * page + ((round & 2) ? page - 24 : 64), expected, BYTES) == 0);
+        unsigned char *out = heap ? handoff : base + 3 * page + ((round & 2) ? page - 24 : 64);
+        CHECK(memcmp(out, expected, BYTES) == 0);
+        CHECK(out[-1] == 0xa5 && out[BYTES] == 0xa5);
+        if (heap) {
+            free(out - 1);
+            if (round + 1 < ROUNDS) handoff = allocate_buffer();
+        }
         atomic_store(&checked, round + 1);
         CHECK(write(channel, &round, sizeof(round)) == sizeof(round));
     }
@@ -113,6 +139,6 @@ int main(void) {
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(munmap(region, length) == 0 && close(channel) == 0 && close(ready) == 0);
-    puts("PAIRED-RECVMSG-PASS");
+    puts(heap ? "PAIRED-RECVMSG-HEAP-PASS" : "PAIRED-RECVMSG-PASS");
     return 0;
 }

@@ -298,6 +298,15 @@ impl MemoryManager {
         self.map_frame_strict_with_attribute(address_space, frame_descriptor, virtual_address, Attribute::ALL, vm_space)
     }
 
+    /// The owner has initialized a contiguous RAM run and reserved all VM
+    /// records. Report partial progress to its publication transaction.
+    pub(crate) fn map_initialized_frames(
+        &mut self, space: CapabilityDescriptor, base: usize, attr: Attribute,
+        node: CapabilityDescriptor, slot: usize, count: usize,
+    ) -> (CapabilityResult, usize) {
+        arch::address_space::map_range(space, base, attr, node, slot, count)
+    }
+
     pub fn map_frame_strict_with_attribute(
         &mut self,
         address_space: CapabilityDescriptor,

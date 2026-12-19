@@ -1195,6 +1195,12 @@ impl ProcessManager {
         self.physical_allocations.page_reference_walk(self.memory_owner_pid(pid), start, end)
     }
 
+    pub(crate) fn snapshot_run(&self, pid: usize, start: usize, end: usize)
+        -> Option<impl Iterator<Item = ProcessPhysicalAllocation> + '_>
+    {
+        self.physical_allocations.snapshot_run(self.memory_owner_pid(pid), start, end)
+    }
+
     /// Request-local capacity hint for a source already checked as fully
     /// backed. Collection and all caller-side ownership validation still run.
     pub fn private_page_references_reserved(

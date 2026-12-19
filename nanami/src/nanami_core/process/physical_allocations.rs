@@ -16,6 +16,7 @@ pub(super) struct PhysicalAllocations {
     deferred: Index<usize>,
     references: ReferenceCounts,
     lookup: core::cell::RefCell<AllocationLookup>,
+    splits: SplitRuns,
     nodes: Nodes,
     free: Option<usize>,
     #[cfg(test)]
@@ -24,6 +25,48 @@ pub(super) struct PhysicalAllocations {
     point_visits: core::cell::Cell<usize>,
     #[cfg(test)]
     unlink_visits: core::cell::Cell<usize>,
+}
+
+// Splitting an extent prepends consecutive pages, highest VA first. Remember
+// where that walk starts, never a Frame or a permission. Keep just one source
+// owner hot. An eviction only costs another ordinary indexed walk.
+#[derive(Default)]
+struct SplitRuns {
+    owner: usize,
+    next: usize,
+    runs: [Option<SplitRun>; 32],
+}
+
+#[derive(Clone, Copy)]
+struct SplitRun {
+    start: usize,
+    end: usize,
+    head: usize,
+}
+
+impl SplitRuns {
+    fn invalidate(&mut self, start: usize, end: usize) {
+        for slot in &mut self.runs {
+            if slot.is_some_and(|run| start < run.end && end > run.start) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn split(&mut self, pid: usize, extent: ProcessPhysicalAllocation, head: usize) {
+        let start = extent.base_va;
+        let end = start + extent.page_count * super::USER_PAGE_SIZE;
+        if self.owner == pid {
+            self.invalidate(start, end);
+        }
+        if extent.owns_frame_cap || extent.page_count < NODES_PER_CHUNK { return; }
+        if self.owner != pid {
+            self.owner = pid;
+            self.runs.fill(None);
+        }
+        self.runs[self.next] = Some(SplitRun { start, end, head });
+        self.next = (self.next + 1) % self.runs.len();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -562,7 +605,9 @@ impl PhysicalAllocations {
                 lookup.insert(nodes, index);
                 head = Some(index);
             }
-            head.unwrap()
+            let head = head.unwrap();
+            self.splits.split(pid, allocation, head);
+            head
         });
         Ok(())
     }
@@ -635,6 +680,36 @@ impl PhysicalAllocations {
             .map(move |(index, allocation)| PhysicalPageReference { allocation, owner: pid, index })
     }
 
+    /// Only for a consumer that checks every descending VA and retries a
+    /// broken chain through the normal newest-record collector. Active records
+    /// can only be prepended by insert_many or split_unique_extent. Both drop
+    /// overlapping hints, so no newer key can hide ahead of this run.
+    pub(super) fn snapshot_run(&self, pid: usize, start: usize, end: usize)
+        -> Option<impl Iterator<Item = ProcessPhysicalAllocation> + '_>
+    {
+        if self.splits.owner != pid || start >= end { return None; }
+        let run = self.splits.runs.iter().flatten()
+            .find(|run| run.end == end && run.start <= start)?;
+        // A detached/recycled head is not proof of ownership. Require the
+        // live index to identify it uniquely, including after owner reuse.
+        let lookup = self.lookup.borrow();
+        if lookup.owners.get(pid).is_none() || lookup.unaligned.get(pid).is_some() {
+            return None;
+        }
+        let last = end.checked_sub(super::USER_PAGE_SIZE)?;
+        let head = self.unique_position(&lookup, AllocationState::Active, pid, last, 1).ok()??;
+        if head != run.head { return None; }
+        let mut next = Some(head);
+        let count = (end - start) / super::USER_PAGE_SIZE;
+        Some(core::iter::from_fn(move || {
+            let node = &self.nodes[next?];
+            if node.state != AllocationState::Active || node.owner != pid
+                || node.allocation.page_count != 1 { return None; }
+            next = node.next.get();
+            Some(node.allocation)
+        }).take(count))
+    }
+
     pub(super) fn replace_backing(
         &mut self,
         reference: PhysicalPageReference,
@@ -688,6 +763,16 @@ impl PhysicalAllocations {
         mut allocations: impl Iterator<Item = ProcessPhysicalAllocation>,
     ) {
         let Some(first) = allocations.next() else { return; };
+        let mut allocations = allocations.peekable();
+        if state == AllocationState::Active && self.splits.owner == pid {
+            // The generic iterator need not be ordered. A single new extent
+            // cannot shadow a one-page key until it is itself split.
+            if allocations.peek().is_some() {
+                self.splits.runs.fill(None);
+            } else if first.page_count == 1 {
+                self.splits.invalidate(first.base_va, first.base_va.saturating_add(1));
+            }
+        }
         let heads = match state {
             AllocationState::Active => &mut self.active,
             AllocationState::Deferred => &mut self.deferred,
@@ -2477,6 +2562,47 @@ mod tests {
         a.insert(Active, 9, sample(0, 999999, 1));
         assert_eq!(a.find(Active, 9, 0, 1).unwrap().base_page, 999999);
         assert!(a.find(Active, 9, 4096, 1).is_none());
+    }
+
+    #[test]
+    fn split_run_hints_follow_overlays_batches_and_owner_retirement() {
+        let start = 0x400000;
+        let end = start + 1280 * 4096;
+        for case in 0..4 {
+            let mut a = PhysicalAllocations::default();
+            let mut extent = sample(start, 100000, 1280);
+            extent.owns_frame_cap = false;
+            if case == 3 {
+                a.insert(Active, 1, sample(start + 1, 90000, 1));
+            }
+            a.insert(Active, 1, extent);
+            a.split_unique_extent(1, extent).unwrap();
+            assert!(a.index_owner(1));
+            if case != 3 {
+                assert_eq!(a.snapshot_run(1, start, end).unwrap().count(), 1280);
+            }
+            let middle = start + 32 * 4096;
+            match case {
+                0 => {
+                    let overlay = sample(middle, 200000, 3);
+                    a.insert(Active, 1, overlay);
+                    assert!(a.snapshot_run(1, start, end).is_some());
+                    a.split_unique_extent(1, overlay).unwrap();
+                }
+                1 => a.insert_many(Active, 1,
+                    [sample(end, 200001, 1), sample(middle, 200000, 1)].into_iter()),
+                2 => {
+                    a.defer_all(1);
+                    assert!(a.snapshot_run(1, start, end).is_none());
+                    a.insert(Active, 1, sample(middle, 200000, 1));
+                }
+                _ => {}
+            }
+            assert!(a.snapshot_run(1, start, end).is_none());
+            if case != 3 {
+                assert_eq!(a.find(Active, 1, middle, 1).unwrap().base_page, 200000);
+            }
+        }
     }
 
     #[test]

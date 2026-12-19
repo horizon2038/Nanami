@@ -607,15 +607,27 @@ impl Alpha {
     fn contiguous_snapshot_source(
         &self, admitted: &SnapshotSourceAdmission,
     ) -> Result<Option<usize>, CapabilityError> {
+        if let Some(run) = self.processes.snapshot_run(admitted.caller, admitted.source, admitted.end) {
+            return self.validate_snapshot_run(admitted, run);
+        }
+        let pages = self.processes.private_page_reference_walk(
+            admitted.caller, admitted.source, admitted.end,
+        ).map(|reference| reference.allocation);
+        self.validate_snapshot_run(admitted, pages)
+    }
+
+    fn validate_snapshot_run(
+        &self, admitted: &SnapshotSourceAdmission,
+        pages: impl Iterator<Item = crate::nanami_core::process::ProcessPhysicalAllocation>,
+    ) -> Result<Option<usize>, CapabilityError> {
         let mut next = admitted.end;
         let mut first = None;
         let mut valid = true;
         let mut frames = self.processes.vm_space(admitted.caller).map(|vm| vm.snapshot_page_cursor());
-        for reference in self.processes.private_page_reference_walk(admitted.caller, admitted.source, admitted.end) {
+        for page in pages {
             let Some(va) = next.checked_sub(PAGE_SIZE).filter(|va| *va >= admitted.source) else {
                 return Ok(None);
             };
-            let page = reference.allocation;
             if page.base_va != va || page.owns_frame_cap { return Ok(None); }
             let offset = (va - admitted.source) / PAGE_SIZE;
             let Some(base) = page.base_page.checked_sub(offset) else { return Ok(None); };

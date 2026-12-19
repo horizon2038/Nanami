@@ -650,6 +650,55 @@ fn immutable_snapshot(a: &mut Alpha, pages: usize) -> usize {
 }
 
 #[test]
+fn immutable_snapshot_run_uses_one_live_head_and_rechecks_every_frame() {
+    let mut a = Alpha::new();
+    let pages = 1280;
+    let source = immutable_snapshot(&mut a, pages);
+    let end = source + pages * PAGE_SIZE;
+    a.check_private_snapshot_source(4, source, end - source).unwrap();
+    // Reaching the oldest page activates the ordinary exact ownership index.
+    let first = a.processes.find_active_physical_allocation_reference(4, source, 1).unwrap();
+    assert!(a.processes.snapshot_run(4, source, end).is_some());
+    assert!(a.processes.snapshot_run(4, source, end - PAGE_SIZE).is_none());
+    assert!(a.processes.snapshot_run(1, source, end).is_none());
+    a.processes.take_physical_page_point_visits();
+    let before = KERNEL.with_borrow(|k| k.frame_reads);
+    let suffix = source + 7 * PAGE_SIZE;
+    assert_eq!(a.test_snapshot_backing(4, suffix, end - suffix), Ok((true, pages - 7)));
+    assert!(a.processes.take_physical_page_point_visits() < 16);
+    assert_eq!(KERNEL.with_borrow(|k| k.frame_reads) - before, pages - 7);
+    KERNEL.with_borrow_mut(|k| k.unready_pool = Some(first.base_page + 45));
+    assert_eq!(a.test_snapshot_backing(4, source, end - source), Err(CapabilityError::PermissionDenied));
+    KERNEL.with_borrow_mut(|k| k.unready_pool = None);
+    // A duplicate in the middle must supersede the old page even if the
+    // highest VA, its allocation, and both neighbours are still identical.
+    let va = source + 45 * PAGE_SIZE;
+    a.processes.register_pool_allocation(4, va, first.start_slot, first.base_page + 45, 1).unwrap();
+    assert!(a.processes.snapshot_run(4, source, end).is_none());
+    assert_eq!(a.test_snapshot_backing(4, source, end - source), Err(CapabilityError::PermissionDenied));
+    a.processes.register_pool_allocation(4, va, first.start_slot + 45, first.base_page + 45, 1).unwrap();
+    assert_eq!(a.test_snapshot_backing(4, source, end - source), Ok((false, pages)));
+}
+
+#[test]
+fn immutable_snapshot_run_never_fills_a_hole_from_a_recycled_node() {
+    for removed in [0, 770, 1279] {
+        let mut a = Alpha::new();
+        let source = immutable_snapshot(&mut a, 1280);
+        let end = source + 1280 * PAGE_SIZE;
+        a.check_private_snapshot_source(4, source, end - source).unwrap();
+        let first = a.processes.find_active_physical_allocation_reference(4, source, 1).unwrap();
+        assert!(a.processes.snapshot_run(4, source, end).is_some());
+        let va = source + removed * PAGE_SIZE;
+        a.processes.release_physical_allocation_reference(4, va, 1).unwrap();
+        a.processes.register_pool_allocation(1, va, first.start_slot + removed,
+            first.base_page + removed, 1).unwrap();
+        assert_eq!(a.test_snapshot_backing(4, source, end - source), Err(CapabilityError::PermissionDenied));
+        assert!(!a.processes.vm_space(1).unwrap().has_backed_pages(source, end));
+    }
+}
+
+#[test]
 fn snapshot_source_cursor_keeps_per_page_pool_validation_and_observes_replacements() {
     let mut a = Alpha::new();
     let pages = 1024;

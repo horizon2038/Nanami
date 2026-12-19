@@ -162,6 +162,9 @@ fn call_port(_: Word, code: Word, a: Word, b: Word, c: Word, d: Word, words: u8)
         && MACHINE.with_borrow(|machine| machine.unsupported)
     { return Ok((OS_RESPONSE_INVALID_ARGUMENT, 0, 0)); }
     match (code, a, b, c, d) {
+        (block::BLOCK_DEVICE_REQUEST_CONTROL, block::BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH, 30, 0, 0) => {
+            return Ok((OS_RESPONSE_OK, 0, 0));
+        }
         (block::BLOCK_DEVICE_REQUEST_CONTROL, block::BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK, 0, 0, 0) => {
             return Ok((OS_RESPONSE_OK, 0, 0));
         }
@@ -184,6 +187,7 @@ fn call_port(_: Word, code: Word, a: Word, b: Word, c: Word, d: Word, words: u8)
 #[test]
 fn writeback_query_tickets_and_blocking_fence_match_the_wire_arguments() {
     reset();
+    assert_eq!(block::block_device_open_async_flush(20, 30), Ok(()));
     assert_eq!(block::block_device_async_writeback_supported(20), Ok(true));
     assert_eq!(block::block_device_submit_write(20, 9, 3), Ok((2, false)));
     assert_eq!(block::block_device_collect_writeback(20, 2, false), Ok(None));

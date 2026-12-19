@@ -1,5 +1,37 @@
 # ext2 dirty buffers and durable synchronization
 
+## Periodic device barriers
+
+Periodic FLUSH commands use the device completion port by default. The
+block session owner registers a notification slot without allocating a DMA
+window. Set `NANAMI_EXT2_ASYNC_BARRIERS=0` to disable the periodic path or
+`NANAMI_AHCI_ASYNC_WRITEBACK=0` to disable it on the device. Unsupported
+providers use synchronous writeback. Experimental transfers on an additional
+window still need the explicit asynchronous read and writeback options.
+
+The ext2 server submits coalesced writes. It returns to dispatch with dirty
+rows pinned while the device makes them durable. In a mixed batch, the data
+fence must complete before metadata submission. A store overlapping unsent
+metadata saves its original bytes once, even across repeated overwrites.
+The server merges saved bytes with pinned metadata in block order. Saved
+versions use at most one transfer window of payload. On allocation failure
+or insufficient space the server drains the data fence and submits the
+old metadata before modifying the cache. It preserves the store's input in
+the shared scratch window. The metadata pass skips later allocations, even
+when adjacent on disk. Rewrites of submitted data and unrelated metadata
+stay dirty for the next batch without waiting for the first fence. Stores can replace
+entries while the last fence is pending. Each replacement drops its old
+selection so the earlier completion cannot clean new bytes.
+
+Explicit sync, freeze, pressure and range submission drain pending barriers.
+A failed write or fence latches an error with its data or metadata stage.
+Cache misses that require the same device can still wait.
+
+Run `cargo test --manifest-path tests/native-performance/Cargo.toml --test ext2-async-read`
+to exercise the controller with held device completions. The tests cover cache
+hits during each fence, scratch preservation, overwrites and failures in both
+passes.
+
 ## Contract
 
 Regular writes now update ext2's dirty buffers, not the storage medium before

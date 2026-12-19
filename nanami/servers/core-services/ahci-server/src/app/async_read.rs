@@ -1,4 +1,4 @@
-//! One outstanding asynchronous device command with an independent client window.
+//! One outstanding asynchronous device command. Only data transfers need DMA.
 use super::*;
 use nanami_client::{block::*, timer};
 
@@ -36,11 +36,36 @@ impl Job {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Channel {
+    Transfers(ClientSession),
+    FlushOnly(Word),
+}
+
+impl Channel {
+    fn owned_by(self, pid: Word) -> bool {
+        match self {
+            Self::Transfers(session) => session.owned_by(pid),
+            Self::FlushOnly(owner) => owner == pid,
+        }
+    }
+
+    fn open_reply(self) -> (Word, Word, Word) {
+        match self {
+            Self::Transfers(session) => {
+                let (window, bytes, _) = session.dma_window();
+                (nanami_runtime::OS_RESPONSE_OK, window, bytes)
+            }
+            Self::FlushOnly(_) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+        }
+    }
+}
+
 pub(super) struct Reads {
     pci: PciAddress,
     irq: Option<Word>,
     irq_usable: bool,
-    window: ClientSession,
+    channel: Option<Channel>,
     notification_slot: Word,
     requested_bytes: Word,
     enabled: bool,
@@ -55,7 +80,7 @@ impl Reads {
             pci,
             irq: None,
             irq_usable: false,
-            window: ClientSession::EMPTY,
+            channel: None,
             notification_slot: 0,
             requested_bytes: 0,
             enabled: false,
@@ -71,26 +96,38 @@ impl Reads {
         legacy: &ClientSession,
         runtime: &AhciRuntime,
     ) -> (Word, Word, Word) {
-        if option_env!("NANAMI_AHCI_ASYNC_READ") != Some("1") && !cfg!(test) {
+        let flush_only = request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH;
+        let (bytes, slot) = if flush_only {
+            if runtime.flush_command == 0
+                || (!cfg!(test) && option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("0"))
+            {
+                return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            }
+            if request.arg2 != 0 {
+                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+            }
+            (0, request.arg1)
+        } else if option_env!("NANAMI_AHCI_ASYNC_READ") != Some("1") && !cfg!(test) {
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
-        }
+        } else {
+            (request.arg1, request.arg2)
+        };
         if !legacy.owned_by(request.identifier)
             || request.arg1 == 0
             || request.arg3 != 0
-            || request.arg2 == 0
+            || slot == 0
         {
             return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
         }
-        let (window, bytes, _) = self.window.dma_window();
-        if window != 0 {
-            if !self.window.owned_by(request.identifier)
-                || request.arg1 != self.requested_bytes
-                || request.arg2 != self.notification_slot
+        if let Some(channel) = self.channel {
+            if !channel.owned_by(request.identifier)
+                || bytes != self.requested_bytes
+                || slot != self.notification_slot
             {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             }
             return if self.enabled {
-                (nanami_runtime::OS_RESPONSE_OK, window, bytes)
+                channel.open_reply()
             } else {
                 (nanami_runtime::OS_RESPONSE_FATAL, 0, 0)
             };
@@ -98,27 +135,33 @@ impl Reads {
         if nanami_client::registry::connect_timer_service(SLOT_TIMER).is_err() {
             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
         }
-        // The exported read window is a separate DMA allocation. Its bound
-        // can use the full PRD even with a smaller private command buffer.
-        let available = if option_env!("NANAMI_AHCI_BULK_ASYNC_READ") == Some("1") {
-            DMA_PRD_BYTES
+        let channel = if flush_only {
+            Channel::FlushOnly(request.identifier)
         } else {
-            runtime.dma_data_bytes
+            // The exported read window may use a full PRD even with a smaller
+            // private command buffer.
+            let available = if option_env!("NANAMI_AHCI_BULK_ASYNC_READ") == Some("1") {
+                DMA_PRD_BYTES
+            } else {
+                runtime.dma_data_bytes
+            };
+            let mut window = ClientSession::EMPTY;
+            if let Err(error) = session::attach_dma_memory(request, &mut window, available) {
+                return (status(error), 0, 0);
+            }
+            Channel::Transfers(window)
         };
-        let (window, bytes) = match session::attach_dma_memory(request, &mut self.window, available) {
-            Ok(mapping) => mapping,
-            Err(error) => return (status(error), 0, 0),
-        };
-        self.notification_slot = request.arg2;
-        self.requested_bytes = request.arg1;
+        self.channel = Some(channel);
+        self.notification_slot = slot;
+        self.requested_bytes = bytes;
         if let Err(error) = nanami_runtime::request_notification_port_copy(
             request.identifier,
-            request.arg2,
+            slot,
             SLOT_CLIENT_NOTIFY,
             BLOCK_DEVICE_READ_NOTIFICATION,
         ) {
             // A capability copy with an uncertain result cannot be retried.
-            // Keep the window and leave this asynchronous session disabled.
+            // Retain the binding and leave this asynchronous session disabled.
             return (status(error), 0, 0);
         }
         self.enabled = true;
@@ -138,7 +181,7 @@ impl Reads {
             }
             self.irq_usable = self.irq.is_some();
         }
-        (nanami_runtime::OS_RESPONSE_OK, window, bytes)
+        channel.open_reply()
     }
 
     pub(super) fn request(
@@ -148,16 +191,19 @@ impl Reads {
         runtime: &AhciRuntime,
     ) -> Result<Option<(Word, Word, Word)>, RequestError> {
         if request.code == BLOCK_DEVICE_REQUEST_CONTROL
-            && request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ
+            && matches!(request.arg0,
+                BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ | BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH)
         {
             return Ok(Some(self.open(request, legacy, runtime)));
         }
-        let writeback_enabled = (cfg!(test) || option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1"))
+        let writeback_enabled = (cfg!(test) || matches!(self.channel, Some(Channel::FlushOnly(_)))
+            || option_env!("NANAMI_AHCI_ASYNC_WRITEBACK") == Some("1"))
             && self.enabled && runtime.flush_command != 0;
         if request.code == BLOCK_DEVICE_REQUEST_CONTROL
             && request.arg0 == BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK
         {
-            let supported = writeback_enabled && self.window.owned_by(request.identifier)
+            let supported = writeback_enabled
+                && matches!(self.channel, Some(Channel::Transfers(s)) if s.owned_by(request.identifier))
                 && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0;
             let status = if supported {
                 nanami_runtime::OS_RESPONSE_OK
@@ -175,7 +221,13 @@ impl Reads {
         ) && !writeback {
             return Ok(None);
         }
-        if !self.enabled || !self.window.owned_by(request.identifier) || request.arg3 != 0
+        let authorized = self.channel.is_some_and(|channel| {
+            channel.owned_by(request.identifier)
+                && (matches!(channel, Channel::Transfers(_))
+                    || matches!(request.code,
+                        BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH | BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK))
+        });
+        if !self.enabled || !authorized || request.arg3 != 0
             || writeback && !writeback_enabled
         {
             return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
@@ -195,7 +247,10 @@ impl Reads {
             }
             (0, prepare_command(runtime, runtime.flush_command, 0, 0, 0, false))
         } else {
-            let (_, capacity, physical) = self.window.dma_window();
+            let Some(Channel::Transfers(window)) = self.channel else {
+                return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
+            };
+            let (_, capacity, physical) = window.dma_window();
             let Some(bytes) = transfer_bytes(request.arg1, request.arg2, capacity, capacity) else {
                 return Ok(Some((nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0)));
             };

@@ -459,7 +459,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     runtime.writeback.armed = false;
-                    let result = if option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1") {
+                    let result = if async_read::async_writeback() {
                         async_read::periodic_writeback(&mut runtime)
                     } else {
                         flush_blocks(&mut runtime)

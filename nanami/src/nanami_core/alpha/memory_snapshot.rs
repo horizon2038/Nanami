@@ -22,7 +22,11 @@ pub(super) struct WordMapError {
 
 impl WordMapError {
     pub(super) fn check((status, done): (Result<(), CapabilityError>, usize)) -> Result<(), Self> {
-        if status.is_ok() && done == FRAME_WORD_PAGES {
+        Self::check_count((status, done), FRAME_WORD_PAGES)
+    }
+
+    fn check_count((status, done): (Result<(), CapabilityError>, usize), count: usize) -> Result<(), Self> {
+        if status.is_ok() && done == count {
             return Ok(());
         }
         // MR2 can still hold the VA on early rejection. A fatal result can
@@ -30,12 +34,12 @@ impl WordMapError {
         // Retain ownership and never retry a possibly installed PTE.
         let failed = status.is_err();
         let error = status.err().unwrap_or(CapabilityError::Fatal);
-        let confirmed = if done < FRAME_WORD_PAGES && !matches!(error, CapabilityError::Fatal) {
+        let confirmed = if done < count && !matches!(error, CapabilityError::Fatal) {
             done
         } else { 0 };
-        let attempted = if done < FRAME_WORD_PAGES && failed {
+        let attempted = if done < count && failed {
             done + 1
-        } else { FRAME_WORD_PAGES };
+        } else { count };
         Err(WordMapError { error, confirmed, attempted })
     }
 }
@@ -348,13 +352,15 @@ impl Alpha {
     /// Preflight the common intact R/RX alias without a heap allocation.
     /// No owner or mapping can change during this Alpha dispatch. Decline
     /// before any kernel call on holes, fragmented backing or duplicates.
-    fn snapshot_word_slots(&self, pid: usize, base: usize, first: usize)
+    fn snapshot_word_slots(&self, pid: usize, base: usize, first: usize, count: usize)
         -> Option<(Word, CapabilityDescriptor, usize)>
     {
-        let end = base.checked_add(FRAME_WORD_BYTES)?;
+        if !(2..=FRAME_WORD_PAGES).contains(&count) { return None; }
+        let end = base.checked_add(count * PAGE_SIZE)?;
+        if base / FRAME_WORD_BYTES != (end - 1) / FRAME_WORD_BYTES { return None; }
         let vm = self.processes.vm_space(pid)?;
         let rights = vm.deferred_snapshot_permissions(base, end)?;
-        let (node, slot) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES)?;
+        let (node, slot) = self.memory.ready_ram_slots(first, count)?;
         let mut seen = 0u64;
         for reference in self.processes.private_page_reference_walk(pid, base, end) {
             let page = reference.allocation;
@@ -370,9 +376,10 @@ impl Alpha {
             }
             seen |= bit;
         }
-        if seen != u64::MAX { return None; }
-        let mut frames = [0; FRAME_WORD_PAGES];
-        self.memory.read_ready_pool_frames(first, &mut frames).ok()?;
+        if seen.count_ones() as usize != count { return None; }
+        let mut storage = [0; FRAME_WORD_PAGES];
+        let frames = &mut storage[..count];
+        self.memory.read_ready_pool_frames(first, frames).ok()?;
         let mut expected = frames.iter();
         let mut matched = true;
         if !vm.visit_aligned_frame_run(base, end, |frame| {
@@ -382,7 +389,7 @@ impl Alpha {
     }
 
     fn populate_snapshot_word(&mut self, pid: usize, space: CapabilityDescriptor,
-        base: usize, (rights, node, slot): (Word, CapabilityDescriptor, usize),
+        base: usize, count: usize, (rights, node, slot): (Word, CapabilityDescriptor, usize),
     ) -> Result<(), CapabilityError> {
         let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
         // A 64-page aligned word is contained in one leaf table.
@@ -390,9 +397,13 @@ impl Alpha {
         let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
             .ok_or(CapabilityError::Fatal)?;
         let Err(WordMapError { error, confirmed, attempted }) =
-            WordMapError::check(arch::address_space::map_range(
-                space, base, attr, node, slot, FRAME_WORD_PAGES)) else {
-            vm.complete_deferred_word(base);
+            WordMapError::check_count(arch::address_space::map_range(
+                space, base, attr, node, slot, count), count) else {
+            if count == FRAME_WORD_PAGES {
+                vm.complete_deferred_word(base);
+            } else {
+                for i in 0..count { vm.complete_deferred_mapping(base + i * PAGE_SIZE); }
+            }
             return Ok(());
         };
         for index in 0..attempted {
@@ -411,8 +422,16 @@ impl Alpha {
         let pid = request.arg0;
         let page = request.arg1;
         let required = request.arg2;
+        if pid == 0 && page == 0 && required == 0 && request.arg3 == nanami_uapi::os::OS_SNAPSHOT_WINDOW {
+            self.processes.authorize_memory_inspection(request.identifier, request.identifier, false)?;
+            return Ok(nanami_uapi::os::OS_SNAPSHOT_WINDOW);
+        }
         if page == 0 || page & (PAGE_SIZE - 1) != 0 || !matches!(required, 1 | 2 | 4)
-            || request.arg3 != 0 { return Err(CapabilityError::InvalidArgument); }
+        { return Err(CapabilityError::InvalidArgument); }
+        let bounds = if request.arg3 == 0 { None } else {
+            Some(nanami_uapi::os::snapshot_window_bounds(page, request.arg3)
+                .ok_or(CapabilityError::InvalidArgument)?)
+        };
         self.processes.find_entry_by_pid(pid).filter(|entry| entry.capabilities_sealed
             && entry.reaper_pid == request.identifier && request.identifier != 0
             && request.identifier != pid && !entry.exited && !entry.resource_quarantined)
@@ -439,19 +458,22 @@ impl Alpha {
         // Fault dumps now default OFF; avoid registering an entire 2 MiB on
         // each first access. The wide opt-out retains the previous window.
         const CLUSTER: usize = SNAPSHOT_POPULATE_PAGES * PAGE_SIZE;
-        let base = page & !(CLUSTER - 1);
-        let end = base.checked_add(CLUSTER).ok_or(CapabilityError::InvalidArgument)?;
-        if SNAPSHOT_POPULATE_PAGES == FRAME_WORD_PAGES && !allocation.owns_frame_cap
+        let (base, end) = if let Some(bounds) = bounds { bounds } else {
+            let base = page & !(CLUSTER - 1);
+            (base, base.checked_add(CLUSTER).ok_or(CapabilityError::InvalidArgument)?)
+        };
+        let count = (end - base) / PAGE_SIZE;
+        if count <= FRAME_WORD_PAGES && !allocation.owns_frame_cap
             && required != 2 && vm.private_page_shared(page)
         {
             let first = allocation.base_page.checked_sub((page - base) / PAGE_SIZE);
-            if let Some(slots) = first.and_then(|first| self.snapshot_word_slots(pid, base, first)) {
-                self.populate_snapshot_word(pid, context.address_space, base, slots)?;
+            if let Some(slots) = first.and_then(|first| self.snapshot_word_slots(pid, base, first, count)) {
+                self.populate_snapshot_word(pid, context.address_space, base, count, slots)?;
                 self.processes.note_snapshot_fault(allocation.base_page);
                 #[cfg(not(test))]
                 if option_env!("NANAMI_SNAPSHOT_POPULATE_DIAG") == Some("1") {
                     crate::force_info!("[snapshot.populate] pid={} page={:#x} mapped={} range=1",
-                        pid, page, FRAME_WORD_PAGES);
+                        pid, page, count);
                 }
                 return Ok(1);
             }

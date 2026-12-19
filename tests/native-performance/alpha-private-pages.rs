@@ -5842,3 +5842,69 @@ fn exclusive_fork_repair_restores_failed_leaf_and_keeps_ownership() {
         KERNEL.with_borrow_mut(|k| k.fail_unmap = None);
     }
 }
+
+fn large_fault_request(page: Word, access: Word) -> OsRequestEvent {
+    OsRequestEvent { arg2: access, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_LARGE_FAULT,
+        ..fused_fault(2, page) }
+}
+
+#[test]
+fn large_fault_cold_read_shares_one_zero_frame_and_write_cannot_change_a_neighbor() {
+    let mut a = fresh_range_fixture();
+    a.memory.large_enabled = true;
+    let page = 0x5ff000;
+    assert_eq!(a.handle_process_private_write(large_fault_request(page, 1)), Ok(1));
+    let pages = a.processes.physical_pages_in_range(2, 0x400000, 0x600000);
+    assert_eq!(pages.len(), 512);
+    assert!(pages.iter().all(|p| p.base_page == pages[0].base_page));
+    assert_eq!(a.processes.physical_reference_count(pages[0]), 512);
+    let vm = a.processes.vm_space(2).unwrap();
+    assert_eq!(vm.permissions(page), 3);
+    assert_eq!(vm.hardware_permissions(page), 1);
+    assert!(vm.private_page_cow_write(page));
+    assert!(vm.mapping_deferred(0x400000));
+    assert_eq!(a.handle_process_private_write(large_fault_request(page, 2)), Ok(0));
+    assert_eq!(a.handle_process_private_write(fused_fault(2, page)), Ok(1));
+    let written = a.processes.find_active_physical_allocation_reference(2, page, 1).unwrap();
+    assert_ne!(written.base_page, pages[0].base_page);
+    assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(page), 3);
+    a.memory.pages.get_mut(&written.base_page).unwrap().fill(0x79);
+    assert_eq!(transfer_bytes(&a, 2, 0x400000, PAGE_SIZE), vec![0; PAGE_SIZE]);
+    assert_eq!(transfer_bytes(&a, 2, page - PAGE_SIZE, PAGE_SIZE), vec![0; PAGE_SIZE]);
+}
+
+#[test]
+fn large_fault_checks_the_entire_interval_including_copyout_and_stale_ownership() {
+    for case in 0..6 {
+        let mut a = fresh_range_fixture();
+        a.memory.large_enabled = true;
+        let page = 0x5ff000;
+        let mut q = large_fault_request(0x400000, if matches!(case, 0 | 1 | 4) { 1 } else { 2 });
+        match case {
+            0 | 1 => {
+                a.map_process_initialized_pages_protected(2, Some(page), 1, None, 3).unwrap();
+                let last = a.processes.find_active_physical_allocation_reference(2, page, 1).unwrap();
+                a.memory.pages.get_mut(&last.base_page).unwrap().fill(0x71);
+                if case == 1 { release_range(&mut a, page, PAGE_SIZE).unwrap(); }
+            }
+            2 => a.memory.free_pages = Some(512),
+            3 => q.identifier = 2,
+            4 => a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(page),
+            _ => {}
+        }
+        let result = a.handle_process_private_write(q);
+        match case {
+            0 | 1 => assert_eq!(result, Ok(0)),
+            3 | 4 => assert!(result.is_err()),
+            _ => {
+                assert_eq!(result, Ok(1));
+                assert!(a.memory.large.is_empty());
+                assert!(a.processes.vm_space(2).unwrap().find_frame(page).is_none());
+                assert_eq!(transfer_bytes(&a, 2, 0x400000, PAGE_SIZE), vec![0; PAGE_SIZE]);
+                continue;
+            }
+        }
+        assert!(a.processes.vm_space(2).unwrap().find_frame(0x400000).is_none());
+        if case == 0 { assert_eq!(transfer_bytes(&a, 2, page, PAGE_SIZE), vec![0x71; PAGE_SIZE]); }
+    }
+}

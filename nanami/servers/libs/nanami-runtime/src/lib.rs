@@ -19,6 +19,7 @@ pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_s
 mod release_pages;
 mod memory_fresh;
 mod anonymous_fault;
+pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_run, request_process_anonymous_run_supported};
 pub use anonymous_fault::{request_process_try_fresh_anonymous_fault,
@@ -831,8 +832,35 @@ pub fn request_process_populate_snapshot(pid: Word, page: Word, required: Word)
     if pid == 0 || page == 0 || page & 4095 != 0 || !matches!(required, 1 | 2 | 4) {
         return Err(RequestError::InvalidArgument);
     }
+    populate_snapshot(pid, page, required, 0)
+}
+
+/// Limit fault-around to the current VMA. Only the pure probe may fall back
+/// to legacy operation. Never replay a request after a possible publication.
+pub fn request_process_populate_snapshot_window(
+    pid: Word, page: Word, required: Word, start: Word, end: Word,
+) -> Result<bool, RequestError> {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    use nanami_uapi::os::{snapshot_window, OS_SNAPSHOT_WINDOW};
+    static SUPPORT: AtomicU8 = AtomicU8::new(0);
+    if pid == 0 || !matches!(required, 1 | 2 | 4) { return Err(RequestError::InvalidArgument); }
+    let window = snapshot_window(page, start, end).ok_or(RequestError::InvalidArgument)?;
+    let mut support = SUPPORT.load(Ordering::Relaxed);
+    if support == 0 {
+        let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
+            0, 0, 0, OS_SNAPSHOT_WINDOW, 5)?;
+        support = if status != OS_RESPONSE_OK { 1 }
+            else if magic == OS_SNAPSHOT_WINDOW && reserved == 0 { 2 }
+            else { return Err(RequestError::Protocol); };
+        SUPPORT.store(support, Ordering::Relaxed);
+    }
+    populate_snapshot(pid, page, required, if support == 2 { window } else { 0 })
+}
+
+fn populate_snapshot(pid: Word, page: Word, required: Word, window: Word)
+    -> Result<bool, RequestError> {
     let (status, populated, _) = call_os_port(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
-        pid, page, required, 0, 4)?;
+        pid, page, required, window, if window == 0 { 4 } else { 5 })?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
     if populated > 1 { return Err(RequestError::Protocol); }
     Ok(populated != 0)

@@ -186,8 +186,26 @@ pub const OS_REQUEST_MEMORY_SOURCE_CREATE: Word = 0x1036;
 /// older Alpha versions reject it. Clients must negotiate before beginning.
 pub const OS_MEMORY_SOURCE_STREAM_BEGIN: Word = Word::MAX;
 /// Populate initialized deferred snapshot backing, including a bounded cluster.
-/// (supervised PID, page VA, required R/W/X bit, 0) -> populated/already-present.
+/// (supervised PID, page VA, required R/W/X bit, window) -> populated/already-present.
+/// Zero window retains legacy clustering. A pure all-zero probe with the
+/// version tag as window returns the tag without touching guest memory.
 pub const OS_REQUEST_PROCESS_POPULATE_SNAPSHOT: Word = 0x1037;
+pub const OS_SNAPSHOT_WINDOW: Word = 0x534e_1000;
+
+/// Pages on each side of a fault, confined to the same aligned 64-page
+/// window (and therefore the same leaf page table). Bounds are exclusive.
+pub fn snapshot_window(page: Word, start: Word, end: Word) -> Option<Word> {
+    if start == 0 || (page | start | end) & 4095 != 0 || start > page || page >= end
+        || start >> 18 != (end - 1) >> 18
+    { return None; }
+    Some(OS_SNAPSHOT_WINDOW | ((page - start) >> 12) | ((((end - page) >> 12) - 1) << 6))
+}
+
+pub fn snapshot_window_bounds(page: Word, window: Word) -> Option<(Word, Word)> {
+    let start = page.checked_sub((window & 63) << 12)?;
+    let end = page.checked_add((((window >> 6) & 63) + 1) << 12)?;
+    (snapshot_window(page, start, end)? == window).then_some((start, end))
+}
 /// Borrow a bounded vector of READ_VIEW/WRITE_VIEW pages. Arguments:
 /// (supervised PID, OsPageViewEntry array VA, count, 0). Header errors install
 /// no views. Otherwise OK returns (completed prefix count, first failure status),
@@ -336,6 +354,13 @@ pub const OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC: Word = 0x4650_0001;
 /// Errors, including malformed success, never authorize replay.
 pub const OS_PRIVATE_WRITE_ANONYMOUS_RUN: Word = 6;
 pub const OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC: Word = 0x4152_0001;
+
+/// First data fault in one aligned 2 MiB interval of an anonymous RW VMA.
+/// The supervisor has quiesced VM peers and invalidated the entire interval.
+/// arg1 is the faulting page, arg2 is READ (1) or WRITE (2). Only a valid
+/// success with detail0=0 declines before mutation. All-zero args probe support.
+pub const OS_PRIVATE_WRITE_LARGE_FAULT: Word = 7;
+pub const OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC: Word = 0x4c46_0001;
 
 pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
     let base = page.min(last);

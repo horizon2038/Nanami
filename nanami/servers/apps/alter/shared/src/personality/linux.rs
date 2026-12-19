@@ -13,6 +13,9 @@ use vfork::sys_vfork;
 #[path = "linux/anonymous_fault.rs"]
 mod anonymous_fault;
 pub(crate) use anonymous_fault::materialize_anonymous_fault;
+#[path = "linux/large_fault.rs"]
+mod large_fault;
+pub(crate) use large_fault::try_large_fault;
 #[path = "linux/snapshot_fault.rs"]
 mod snapshot_fault;
 pub(crate) use snapshot_fault::materialize_snapshot_fault;

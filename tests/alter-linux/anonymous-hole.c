@@ -117,7 +117,52 @@ static int concurrent_writes(void) {
 }
 
 static volatile unsigned char private_byte = 0x47;
+/* Time the entire lifetime separately from the untouched mmap benchmark.
+ * Plain MAP_PRIVATE | MAP_ANONYMOUS must also support copyout into a hole. */
+static int ordinary_mapping(void) {
+    const word size = 2 * 1024 * 1024;
+    for (word step = 64; step; step /= 64) {
+        for (word round = 0; round < 3; ++round) {
+            word start = now();
+            long address = call(9, 0, size, 3, 0x22, (word)-1, 0);
+            if (!start || address < 0) { return 0; }
+            volatile unsigned char *bytes = (void *)address;
+            for (word page = 0; page < size / 4096; page += step) {
+                bytes[page * 4096] = pattern(page);
+                if (bytes[page * 4096 + 4095]) { return 0; }
+            }
+            for (word page = 0; page < size / 4096; page += step) {
+                if (bytes[page * 4096] != pattern(page)) { return 0; }
+            }
+            if (call(11, address, size, 0, 0, 0, 0)) { return 0; }
+            word end = now();
+            if (end < start || !metric(step == 1 ? "PRIVATE-DENSE-NS=" : "PRIVATE-SPARSE-NS=",
+                                       end - start)) { return 0; }
+        }
+    }
+    long base = call(9, 0, size, 3, 0x22, (word)-1, 0);
+    if (base < 0) { return 0; }
+    volatile unsigned char *p = (void *)base;
+    /* The uname output spans two untouched pages. */
+    if (call(63, base + 4095, 0, 0, 0, 0, 0) || !p[4095] || !p[4096]
+        || p[4094] || p[8191] || p[size - 1]) { return 0; }
+    if (call(10, base + 8192, 4096, 1, 0, 0, 0) || p[8192]
+        || call(10, base + 8192, 4096, 3, 0, 0, 0)) { return 0; }
+    p[8192] = 0x91;
+    long child = call(57, 0, 0, 0, 0, 0, 0);
+    if (child < 0) { return 0; }
+    if (child == 0) {
+        p[8192] = 1;
+        p[size / 2] = 2;
+        call(60, p[8192] == 1 && p[size / 2] == 2 ? 0 : 3, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    return wait_child(child) && p[8192] == 0x91 && p[size / 2] == 0
+        && call(11, base, size, 0, 0, 0, 0) == 0;
+}
+
 int main(void) {
+    if (!ordinary_mapping()) { return 45; }
     /* A real private fork installs the conservative sharing marker. Verify a
      * present COW write still detaches before testing genuinely empty pages. */
     long child = call(57, 0, 0, 0, 0, 0, 0);

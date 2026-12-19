@@ -9,7 +9,8 @@ thread_local! {
     static POPULATE: Cell<Result<bool, ()>> = const { Cell::new(Ok(true)) };
 }
 fn record(call: &'static str) { CALLS.with_borrow_mut(|calls| calls.push(call)); }
-pub fn request_process_populate_snapshot(pid: Word, page: Word, required: Word) -> Result<bool, ()> {
+pub fn request_process_populate_snapshot_window(pid: Word, page: Word, required: Word, start: Word, end: Word) -> Result<bool, ()> {
+    assert_eq!((start, end), (page, page + 4096));
     record("populate");
     REQUESTS.with_borrow_mut(|rows| rows.push((pid, page, required)));
     POPULATE.with(Cell::get)
@@ -25,7 +26,9 @@ mod state {
         pub stack: bool,
         pub file: Option<bool>,
     }
+    pub struct Mapping { pub base: usize, pub size: usize }
     impl Runtime {
+        pub fn mapping_at(&self, _: usize, _: usize) -> Option<Mapping> { None }
         pub fn mapping_prot(&self, pid: usize, page: usize, bytes: usize) -> Option<usize> {
             assert_eq!((pid, page, bytes), (7, 0x800000, 4096));
             self.rights
@@ -38,6 +41,7 @@ mod state {
 use state::{OsPersonality, Runtime};
 mod linux {
     use super::*;
+    pub fn try_large_fault(_: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> { None }
     pub fn bus_fault(r: &Runtime, _: Word, _: Word) -> bool { record("bus"); r.bus }
     pub fn materialize_private_write_fault(r: &Runtime, _: Word, _: Word, _: Word) -> Option<bool> {
         record("cow"); r.cow

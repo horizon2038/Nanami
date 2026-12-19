@@ -1107,7 +1107,7 @@ impl Alpha {
             }))
     }
 
-    fn populate_shared_zero_pages(&mut self, range: ProcessPageRange) -> Result<(), CapabilityError> {
+    pub(super) fn populate_shared_zero_pages(&mut self, range: ProcessPageRange) -> Result<(), CapabilityError> {
         let first = self.memory.allocate_physical_any(PAGE_SIZE)?;
         // Claim every alias before fallible conversion/initialization. A failed
         // physical free retains the sole allocation for ordinary rollback.

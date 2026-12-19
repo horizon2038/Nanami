@@ -32,8 +32,10 @@ pub fn map_range(
 pub(super) fn map_with(
     va: usize, slot: usize, count: usize, mut publish: impl FnMut(usize) -> Result<(), CapabilityError>,
 ) -> (Result<(), CapabilityError>, usize) {
-    assert_eq!(count, 64);
-    assert_eq!(va % (count * 4096), 0);
+    assert!((2..=64).contains(&count));
+    assert_eq!(va % 4096, 0);
+    assert_eq!(va >> 18, (va + count * 4096 - 1) >> 18);
+    assert_eq!(va >> 21, (va + count * 4096 - 1) >> 21);
     assert!(slot + count <= 2048);
     CALLS.with(|calls| calls.set(calls.get() + 1));
     let report = RESULT.with(|result| result.take());

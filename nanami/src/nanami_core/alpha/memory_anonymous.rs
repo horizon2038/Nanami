@@ -2,6 +2,66 @@
 use super::*;
 
 impl Alpha {
+    /// The supervisor stopped all VM users and checked both VMA bounds and
+    /// access. Prove absence again here, including retained RAM after failed
+    /// cleanup and earlier copyout into any page of this interval.
+    pub(super) fn try_large_anonymous_fault(&mut self, request: OsRequestEvent)
+        -> Result<bool, CapabilityError> {
+        use super::memory_large::{LARGE_PAGE_BYTES, LARGE_PAGE_COUNT};
+        let pid = request.arg0;
+        let page = request.arg1;
+        let base = page & !(LARGE_PAGE_BYTES - 1);
+        if base == 0 || page & (PAGE_SIZE - 1) != 0 || !matches!(request.arg2, 1 | 2)
+            || base.checked_add(LARGE_PAGE_BYTES).is_none()
+        { return Err(CapabilityError::InvalidArgument); }
+        self.processes.authorize_memory_inspection(request.identifier, pid, true)?;
+        if !self.processes.vm_users_sealed(pid) { return Ok(false); }
+        let end = base + LARGE_PAGE_BYTES;
+        if request.arg2 == 2 {
+            // Avoid touching 2 MiB of cold physical RAM on a one-byte write.
+            // Only speculate on a whole leaf when a recently unmapped one
+            // is available. Its ownership is still revalidated on transfer.
+            let owner = self.processes.memory_owner_pid(pid);
+            let warm = self.processes.deferred_physical_allocations_for_pid(owner).next()
+                .is_some_and(|p| self.memory.reusable_private_large_frame(p.base_page).is_some());
+            if !warm || self.memory.physical_memory_info()?.free_pages / 2 < LARGE_PAGE_COUNT {
+                return self.try_populate_fresh_anonymous_page(request.identifier, pid, page);
+            }
+            if !self.fresh_memory_range(pid, base, end)? { return Ok(false); }
+            self.invalidate_process_copy_mappings(pid)?;
+            self.map_process_initialized_pages_protected(pid, Some(base), LARGE_PAGE_COUNT, None, 3)?;
+            return Ok(true);
+        }
+        if !self.fresh_memory_range(pid, base, end)? { return Ok(false); }
+        // A cold read needs one zero Frame. Record logical write access
+        // under COW before any read-only PTE can be installed. The normal
+        // fault path detaches on guest writes and supervisor copyout.
+        self.invalidate_process_copy_mappings(pid)?;
+        let (root, space, slot) = self.reserve_private_range(pid, base, LARGE_PAGE_COUNT, PROCESS_FRAME_TOTAL_PAGES)?;
+        let result = (|| {
+            self.process_root_slot(root)?;
+            self.populate_shared_zero_pages(super::memory_pages::ProcessPageRange {
+                pid, root, space, slot, base, pages: LARGE_PAGE_COUNT, permissions: 1,
+                pool: true, deferred_from: Some(base),
+            })?;
+            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+            for va in (base..end).step_by(PAGE_SIZE) { vm.mark_private_page_cow_write(va, true); }
+            vm.set_permission_words(base, end, 3);
+            if self.handle_populate_snapshot(OsRequestEvent { arg3: 0, ..request })? != 1 {
+                return Err(CapabilityError::Fatal);
+            }
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.handle_mapping_release_request(OsRequestEvent {
+                identifier: pid, code: nanami_uapi::os::OS_REQUEST_MAPPING_RELEASE,
+                arg0: base, arg1: LARGE_PAGE_BYTES, arg2: pid,
+                arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+            })?;
+        }
+        result
+    }
+
     /// The supervisor holds every VM peer stopped and has revoked its views.
     /// This flag never applies to native callers or initialized file payloads.
     pub(super) fn map_process_anonymous_zero_cow(

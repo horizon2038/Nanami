@@ -315,6 +315,19 @@ impl PageCounts {
         (word.present & (1u64 << offset) != 0).then_some(word.counts[offset])
     }
 
+    /// Prove every PFN is live and exclusive. Full 64-page groups require
+    /// one index probe each, with no writes to the counts or locality hints.
+    pub(super) fn exclusive_words(&self, first: usize, pages: usize) -> bool {
+        if first % PAGES != 0 || pages % PAGES != 0 || pages == 0
+            || first.checked_add(pages).is_none()
+        { return false; }
+        (first / PAGES..(first + pages) / PAGES).all(|key| {
+            let Some(slot) = self.find(key) else { return false; };
+            let word = self.word(slot);
+            word.present == u64::MAX && word.counts == [1; PAGES]
+        })
+    }
+
     pub(super) fn note_fault(&mut self, page: usize) {
         if let Some(slot) = self.find(page / PAGES) {
             let word = self.word_mut(slot);

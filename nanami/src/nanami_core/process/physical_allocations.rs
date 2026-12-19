@@ -782,11 +782,12 @@ impl PhysicalAllocations {
             return None;
         }
         let count = (end - start) / super::USER_PAGE_SIZE;
-        if count > SMALL_INDEXED_RANGE_PAGES {
-            return None;
-        }
+        // A large first touch also checks retained ownership. Bound work
+        // to the 512 requested pages once the owner outgrows that range.
+        if count > 512 { return None; }
         let lookup = self.lookup.borrow();
-        lookup.owners.get(pid)?;
+        let rows = lookup.owners.get(pid)?;
+        if count > SMALL_INDEXED_RANGE_PAGES && count > rows / 2 { return None; }
         if lookup.unaligned.get(pid).is_some() || lookup.extents.get(pid).is_some() {
             return None;
         }
@@ -1084,13 +1085,20 @@ impl PhysicalAllocations {
 
     /// Whole releases prepend the pages in increasing address order. Check
     /// only the newest run and leave a partial or shared run untouched.
-    pub(super) fn take_unmapped_pool_run<T>(
-        &mut self, pid: usize, pages: usize, ready: impl FnOnce(usize) -> Option<T>,
+    pub(super) fn rebind_unmapped_pool_run<T>(
+        &mut self, pid: usize, pages: usize, base: usize, slot: usize,
+        ready: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
         let head = self.deferred.get(pid)?;
         let first = self.nodes[head].allocation;
         if pages == 0 || first.page_count != 1 || first.owns_frame_cap { return None; }
         let backing = ready(first.base_page)?;
+        if base % super::USER_PAGE_SIZE != 0 { return None; }
+        base.checked_add(pages.checked_mul(super::USER_PAGE_SIZE)?)?;
+        slot.checked_add(pages)?;
+        if PAGE_WORD_COUNTS && !self.references.pages.exclusive_words(first.base_page, pages) {
+            return None;
+        }
         let mut next = Some(head);
         for i in 0..pages {
             let node = &self.nodes[next?];
@@ -1100,13 +1108,17 @@ impl PhysicalAllocations {
                 || allocation.base_page != first.base_page.checked_add(i)?
                 || allocation.start_slot != first.start_slot.checked_add(i)?
                 || allocation.base_va != first.base_va.checked_add(i.checked_mul(super::USER_PAGE_SIZE)?)?
-                || self.count(allocation) != 1
+                || (!PAGE_WORD_COUNTS && self.count(allocation) != 1)
             {
                 return None;
             }
             next = node.next.get();
         }
-        // No dispatch or fallible operation between preflight and commit.
+        if self.active.get(pid).is_none() { self.active.try_reserve(1).ok()?; }
+        // Move the nodes to the active list in the same order as a fresh
+        // insertion. Physical references stay live throughout the transfer.
+        // Only the optional VA index needs rekeying. It can drop its own
+        // acceleration on allocation failure without affecting ownership.
         if let Some(rest) = next {
             self.nodes[rest].previous = Link::new(None);
             self.deferred.insert(pid, rest);
@@ -1114,11 +1126,28 @@ impl PhysicalAllocations {
             self.deferred.remove(pid);
         }
         let mut current = Some(head);
-        while current != next {
+        let mut active = self.active.get(pid);
+        let mut bounds = active.map_or(PageBounds::EMPTY, |i| self.nodes[i].pages);
+        let lookup = self.lookup.get_mut();
+        let indexed = lookup.owners.get(pid).is_some();
+        for i in 0..pages {
             let index = current.unwrap();
-            current = self.nodes[index].next.get();
-            self.recycle(index);
+            if indexed { lookup.remove(&self.nodes, index); }
+            if let Some(old) = active { self.nodes[old].previous = Link::new(Some(index)); }
+            let node = &mut self.nodes[index];
+            current = node.next.get();
+            node.previous = Link::new(None);
+            node.next = Link::new(active);
+            node.state = AllocationState::Active;
+            node.unmapped = false;
+            node.allocation.base_va = base + i * super::USER_PAGE_SIZE;
+            node.allocation.start_slot = slot + i;
+            bounds.include(node.allocation.base_va);
+            node.pages = bounds;
+            if indexed { lookup.insert(&self.nodes, index); }
+            active = Some(index);
         }
+        self.active.insert(pid, active.unwrap());
         Some((first.start_slot, backing))
     }
 
@@ -1683,21 +1712,28 @@ mod tests {
             }
             assert!(a.index_owner(1));
             let before: Vec<_> = a.for_pid(AllocationState::Deferred, 1).collect();
-            assert!(a.take_unmapped_pool_run(1, 512, |_| None::<usize>).is_none());
-            assert!(a.take_unmapped_pool_run(1, 513, Some).is_none());
+            assert!(a.rebind_unmapped_pool_run(1, 512, 0xc00000, 2048, |_| None::<usize>).is_none());
+            assert!(a.rebind_unmapped_pool_run(1, 513, 0xc00000, 2048, Some).is_none());
             assert!(a.for_pid(AllocationState::Deferred, 1).eq(before.iter().copied()));
             if case < 5 {
-                assert!(a.take_unmapped_pool_run(1, 512, Some).is_none());
+                assert!(a.rebind_unmapped_pool_run(1, 512, 0xc00000, 2048, Some).is_none());
                 assert!(a.for_pid(AllocationState::Deferred, 1).eq(before));
                 assert_eq!(a.count(pages[511]), if case == 3 { 2 } else { 1 });
             } else {
-                assert_eq!(a.take_unmapped_pool_run(1, 512, Some), Some((1024, 512)));
-                for entry in pages {
-                    assert_eq!(a.count(entry), 0);
+                assert_eq!(a.rebind_unmapped_pool_run(1, 512, 0xc00000, 2048, Some), Some((1024, 512)));
+                for (i, entry) in pages.into_iter().enumerate() {
+                    assert_eq!(a.count(entry), 1);
                     assert!(a.position(AllocationState::Deferred, 1, entry.base_va, 1).is_none());
+                    let va = 0xc00000 + i * 4096;
+                    let index = a.position(AllocationState::Active, 1, va, 1).unwrap();
+                    assert!(a.nodes[index].allocation == ProcessPhysicalAllocation {
+                        base_va: va, start_slot: 2048 + i, ..entry
+                    });
+                    assert!(a.linked(index));
                 }
+                assert_lookup_integrity(&a, &[1]);
                 // Deferred ownership alone does not certify a completed UNMAP.
-                assert!(a.take_unmapped_pool_run(1, 1, Some).is_none());
+                assert!(a.rebind_unmapped_pool_run(1, 1, 0xc00000, 2048, Some).is_none());
                 assert!(a.take(AllocationState::Deferred, 1, page(800).base_va, 1).unwrap().1);
             }
         }

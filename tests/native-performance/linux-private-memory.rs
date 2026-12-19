@@ -1143,7 +1143,8 @@ fn x86_fault_codes_do_not_modify_memory_or_issue_requests_on_arm() {
 }
 
 thread_local! {static POPULATE: std::cell::Cell<Result<bool,()>> = const {std::cell::Cell::new(Ok(true))};}
-pub fn request_process_populate_snapshot(_: Word, page: Word, required: Word) -> Result<bool,()> {
+pub fn request_process_populate_snapshot_window(_: Word, page: Word, required: Word, start: Word, end: Word) -> Result<bool,()> {
+    assert_eq!((start, end), (page, page + 4096));
     assert_eq!(page,0x401000);assert!(matches!(required,1|2|4));
     BACKEND.with_borrow_mut(|b| b.calls.push(Call::Write));POPULATE.with(|p|p.get())
 }

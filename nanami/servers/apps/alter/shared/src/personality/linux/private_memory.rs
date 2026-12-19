@@ -26,7 +26,6 @@ fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
 /// Alpha checks the complete interval again for existing ownership.
 fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes: Word) -> Option<Word> {
     const PAGE: Word = 4096;
-    const AHEAD: Word = 7 * PAGE;
     let (group, previous) = runtime.anonymous_write_tip.get()?;
     // A scalar acknowledgement means this window did not admit the run.
     // Do not ask Alpha to prove absence again at every neighboring fault.
@@ -42,10 +41,14 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
     if !mapping.anonymous || mapping.prot != 3 || previous < mapping.base || previous >= limit {
         return None;
     }
+    // A confirmed adjacent write in a large reservation can fill the
+    // remaining part of this 64-page cluster. A first or sparse fault still
+    // needs only the single page. Never cross the VMA or cluster boundary.
+    let ahead = if mapping.size >= 1 << 21 { bytes - PAGE } else { 7 * PAGE };
     let last = if previous < page {
-        page.saturating_add(AHEAD).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
+        page.saturating_add(ahead).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
     } else {
-        page.saturating_sub(AHEAD).max(base).max(mapping.base)
+        page.saturating_sub(ahead).max(base).max(mapping.base)
     };
     let start = page.min(last);
     let end = page.max(last).checked_add(PAGE)?;

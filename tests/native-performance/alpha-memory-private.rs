@@ -244,6 +244,9 @@ struct Alpha {
 impl Alpha {
     // This fixture exercises fork/COW backing, not either fused anonymous
     // fault entry. Do not silently emulate success if a test reaches them.
+    fn try_large_anonymous_fault(&mut self, _: OsRequestEvent) -> Result<bool, CapabilityError> {
+        unreachable!("large faults require the anonymous-memory fixture")
+    }
     fn try_anonymous_run(&mut self, _: usize, _: usize, _: usize, _: usize)
         -> Result<bool, CapabilityError>
     {
@@ -2888,6 +2891,60 @@ fn snapshot_word_range_errors_never_retry_or_discard_possible_ptes() {
             assert_eq!(vm.mapping_is_uncertain(va), i <= 17);
             assert_eq!(KERNEL.with_borrow(|k| k.ptes.contains_key(&(space, va))),
                 i < 17 || (i == 17 && after));
+        }
+    }
+}
+
+#[test]
+fn snapshot_fault_around_clips_to_one_vma_even_with_identical_adjacent_rights() {
+    for (start, count) in [(0, 8), (3, 19), (20, 39), (63, 1), (0, 64)] {
+        let (mut a, base) = deferred_snapshot_word(5);
+        let page = base + (start + count / 2) * PAGE_SIZE;
+        let lo = base + start * PAGE_SIZE;
+        let hi = lo + count * PAGE_SIZE;
+        let window = nanami_uapi::os::snapshot_window(page, lo, hi).unwrap();
+        let initial = KERNEL.with_borrow(|k| k.maps.len());
+        let result = a.handle_populate_snapshot(OsRequestEvent {
+            identifier: 4, code: 0, arg0: 1, arg1: page, arg2: 4, arg3: window,
+        });
+        assert_eq!(result, Ok(1));
+        assert_eq!(KERNEL.with_borrow(|k| k.maps.len()) - initial, count);
+        assert_eq!(snapshot_range::CALLS.get(), usize::from(count > 1));
+        let vm = a.processes.vm_space(1).unwrap();
+        for i in 0..64 {
+            let va = base + i * PAGE_SIZE;
+            assert_eq!(vm.mapping_deferred(va), !(lo..hi).contains(&va));
+        }
+    }
+}
+
+#[test]
+fn clipped_range_validates_bounds_and_preserves_uncertain_prefix_without_retry() {
+    use nanami_uapi::os::{snapshot_window, OS_SNAPSHOT_WINDOW};
+    for (done, success) in [(0, false), (11, false), (19, false), (19, true), (1, true), (64, true)] {
+        let (mut a, base) = deferred_snapshot_word(1);
+        let page = base + 10 * PAGE_SIZE;
+        let lo = base + 2 * PAGE_SIZE;
+        let hi = lo + 19 * PAGE_SIZE;
+        let call = |window| OsRequestEvent {
+            identifier: 4, code: 0, arg0: 1, arg1: page, arg2: 1, arg3: window,
+        };
+        for bad in [OS_SNAPSHOT_WINDOW | 11, OS_SNAPSHOT_WINDOW | (54 << 6), usize::MAX] {
+            assert!(a.handle_populate_snapshot(call(bad)).is_err());
+        }
+        assert_eq!(snapshot_range::CALLS.get(), 0);
+        snapshot_range::RESULT.set(Some((done, success)));
+        let result = a.handle_populate_snapshot(call(snapshot_window(page, lo, hi).unwrap()));
+        let full = success && done == 19;
+        assert_eq!(result.is_ok(), full);
+        assert_eq!(snapshot_range::CALLS.get(), 1);
+        let vm = a.processes.vm_space(1).unwrap();
+        for i in 0..64 {
+            let va = base + i * PAGE_SIZE;
+            let inside = (lo..hi).contains(&va);
+            let partial = !success && done < 19;
+            assert_eq!(vm.mapping_is_uncertain(va), inside && !full && (!partial || i == done + 2));
+            assert_eq!(vm.mapping_deferred(va), !(inside && (full || partial && i < done + 2)));
         }
     }
 }

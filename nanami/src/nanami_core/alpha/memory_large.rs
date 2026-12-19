@@ -46,8 +46,11 @@ impl Alpha {
         // The VM cursor advances even if the previous mapping was released.
         // Reuse exclusive RAM independently of its old VA. Initialization
         // below still overwrites every byte before the first guest MAP.
-        let reused = self.processes.take_unmapped_pool_run(range.pid, LARGE_PAGE_COUNT,
+        let first_range = range.part(prefix, LARGE_PAGE_COUNT);
+        let reused = self.processes.rebind_unmapped_pool_run(
+            range.pid, LARGE_PAGE_COUNT, first_range.base, first_range.slot,
             |first| self.memory.reusable_private_large_frame(first));
+        let registered = reused.is_some();
         let first = if let Some(frame) = reused {
             frame
         } else if let Some(frame) = self.memory.allocate_private_large_frame()? {
@@ -58,8 +61,7 @@ impl Alpha {
         let result = (|| {
             // Register the first huge batch before constructing the prefix.
             // A failure there must not lose this still-unpublished ownership.
-            let first_range = range.part(prefix, LARGE_PAGE_COUNT);
-            self.register_private_large_pages(first_range, first.first)?;
+            if !registered { self.register_private_large_pages(first_range, first.first)?; }
             if prefix != 0 {
                 self.populate_process_small_pages(range.part(0, prefix), source, source_pages, None, false, None)?;
             }

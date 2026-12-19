@@ -3,6 +3,31 @@ use super::{call_os_port, RequestError, Word, OS_REQUEST_PROCESS_PRIVATE_WRITE,
     OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, OS_PRIVATE_WRITE_ANONYMOUS_MAGIC,
     OS_PRIVATE_WRITE_FRESH_ANONYMOUS, OS_PRIVATE_WRITE_FRESH_ANONYMOUS_MAGIC, OS_RESPONSE_OK};
 
+pub fn request_process_large_fault_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_LARGE_FAULT, OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC};
+    let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        0, 0, 0, OS_PRIVATE_WRITE_LARGE_FAULT, 5)?;
+    if status != OS_RESPONSE_OK { return Ok(false); }
+    if magic != OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(true)
+}
+
+/// Caller validated and invalidated the complete 2 MiB anonymous RW interval
+/// with all VM users stopped. Only Ok(false) permits a different repair.
+pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result<bool, RequestError> {
+    const LARGE: Word = 1 << 21;
+    if pid == 0 || page < LARGE || page & 4095 != 0
+        || (page & !(LARGE - 1)).checked_add(LARGE).is_none()
+    { return Err(RequestError::InvalidArgument); }
+    let (status, mapped, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        pid, page, if write { 2 } else { 1 }, nanami_uapi::os::OS_PRIVATE_WRITE_LARGE_FAULT, 5)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if mapped > 1 || reserved != 0 { return Err(RequestError::Protocol); }
+    Ok(mapped == 1)
+}
+
 /// Discover support before any mutating request. Cache only for the current
 /// native supervisor/Alpha lifetime. A malformed success proves no support.
 pub fn request_process_anonymous_fault_supported() -> Result<bool, RequestError> {

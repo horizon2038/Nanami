@@ -149,8 +149,20 @@ fn mmap_inner(
             })?;
         return Ok(requested_addr);
     }
-    if _prot == LINUX_PROT_NONE || demand {
-        let (base, _mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
+    let large = super::anonymous_mapping::reserve_on_fault(len, _prot, flags)
+        && runtime.large_fault_support.get().unwrap_or_else(|| {
+            let supported = nanami_runtime::request_process_large_fault_supported() == Ok(true);
+            runtime.large_fault_support.set(Some(supported));
+            supported
+        });
+    if _prot == LINUX_PROT_NONE || demand || large {
+        let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
+        if large {
+            // A read-first fault may acquire shared zero aliases. Make
+            // checked write preparation conservative for every VM peer.
+            super::private_memory::mark_shared(runtime, pid);
+            runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_first_touch(base, base + mapped);
+        }
         return Ok(base);
     }
 

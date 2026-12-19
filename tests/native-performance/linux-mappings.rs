@@ -539,6 +539,7 @@ struct Runtime {
     process: ManagedProcess,
     child: ManagedProcess,
     read_window: read_window::ReadWindow,
+    anonymous_write_tip: Cell<Option<(Word, Word)>>,
 }
 impl Runtime {
     fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
@@ -554,8 +555,10 @@ impl Runtime {
                 vm_group: 2,
             },
             read_window: read_window::ReadWindow::new(),
+            anonymous_write_tip: Cell::new(None),
         }
     }
+    fn vm_group(&self, pid: Word) -> Word { self.managed_process(pid).unwrap().vm_group }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         match pid {
             1 => Some(&self.process),
@@ -602,6 +605,11 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
     Ok(DEMAND_RESIDENCY.with(Cell::get))
 }
 mod guest_views {
+    pub(super) fn invalidate_range(_: &super::Runtime, _: super::Word, base: usize, size: usize) {
+        assert!(super::STACK_QUIESCED.get());
+        assert_eq!(base % size, 0);
+        assert_eq!(size, 1 << 21);
+    }
     pub(super) fn invalidate(runtime: &super::Runtime, pid: super::Word) {
         if let Some(process) = runtime.managed_process(pid) { process.mappings.invalidate_views(); }
     }
@@ -1824,4 +1832,43 @@ fn dense_anonymous_write_history_is_shared_bounded_and_reset_on_layout_change() 
     table.remove(4);
     assert!(!table.plan_anonymous(base + 5 * len, len, 3).populate());
     table.release();
+}
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/large_fault.rs"]
+mod large_fault;
+thread_local! {
+    static LARGE_REPLY: Cell<Result<bool, ()>> = const { Cell::new(Ok(true)) };
+    static LARGE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result<bool, ()> {
+    assert!(STACK_QUIESCED.get());
+    assert_eq!((pid, page, write), (1, 0x201000, true));
+    LARGE_CALLS.set(LARGE_CALLS.get() + 1);
+    LARGE_REPLY.get()
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn large_first_touch_only_retries_a_proven_decline_and_discards_stale_hints() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for (reply, expected) in [(Ok(true), Some(true)), (Ok(false), None), (Err(()), Some(false))] {
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, 3 * N, 3));
+        let table = r.process.mappings;
+        r.child.mappings = table;
+        table.remember_first_touch(N, 4 * N);
+        LARGE_REPLY.set(reply);
+        LARGE_CALLS.set(0);
+        for (address, code) in [(N - 1, 6), (4 * N, 6), (N, 7), (N, 20)] {
+            assert_eq!(try_large_fault(&r, 1, address, code), None);
+        }
+        assert_eq!(try_large_fault(&r, 1, N + 4123, 6), expected);
+        assert_eq!(try_large_fault(&r, 2, N + 4096, 4), None);
+        assert_eq!(LARGE_CALLS.get(), 1);
+        assert_eq!(r.anonymous_write_tip.get(), (reply == Ok(true)).then_some((1, N + 4096)));
+        assert!(!STACK_QUIESCED.get());
+        assert!(r.remove_mapping(1, 3 * N, N));
+        assert!(r.add_anonymous_mapping(1, 3 * N, N, 3));
+        assert!(!table.take_first_touch(3 * N, N));
+    }
 }

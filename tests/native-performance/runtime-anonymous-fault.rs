@@ -136,3 +136,22 @@ fn invalid_run_addresses_and_cross_cluster_hints_never_reach_alpha() {
     }
     CALLS.with_borrow(|calls| assert!(calls.is_empty()));
 }
+
+#[test]
+fn large_fault_only_declines_on_an_explicit_unmodified_reply() {
+    REPLY.with_borrow_mut(|r| *r = Ok((OS_RESPONSE_OK, OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC, 0)));
+    assert_eq!(production::request_process_large_fault_supported(), Ok(true));
+    for (reply, expected) in [
+        (Ok((OS_RESPONSE_OK, 0, 0)), Ok(false)),
+        (Ok((OS_RESPONSE_OK, 1, 0)), Ok(true)),
+        (Ok((OS_RESPONSE_OK, 2, 0)), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, 0, 1)), Err(RequestError::Protocol)),
+        (Err(RequestError::Protocol), Err(RequestError::Protocol)),
+    ] {
+        REPLY.with_borrow_mut(|r| *r = reply);
+        CALLS.with_borrow_mut(Vec::clear);
+        assert_eq!(production::request_process_large_fault(7, 0x201000, false), expected);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x201000, 1, OS_PRIVATE_WRITE_LARGE_FAULT, 5)]));
+    }
+}

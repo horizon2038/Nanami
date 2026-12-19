@@ -2700,7 +2700,8 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     a.map_private_snapshot_with_prefix(4,1,source,base,pages*PAGE_SIZE,1,None,Some(16*PAGE_SIZE)).unwrap();
     a.processes.take_physical_page_range_visits();
     a.processes.take_physical_page_point_visits();
-    let before = KERNEL.with_borrow(|k| (k.maps.len(),k.allocations,k.frame_reads));
+    let before = KERNEL.with_borrow(|k| (k.maps.len(), k.allocations, k.frame_reads, k.pool_word_reads));
+    snapshot_range::CALLS.with(|calls| calls.set(0));
     assert_eq!(populate(&mut a,base+256*PAGE_SIZE,1),Ok(1));
     let point = a.processes.take_physical_page_point_visits();
     let range = a.processes.take_physical_page_range_visits();
@@ -2708,7 +2709,15 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     let start = (256 / cluster) * cluster;
     let end = (start + cluster).min(pages);
     let mapped = (start..end).filter(|&page|page>=16).count();
-    assert_eq!(KERNEL.with_borrow(|k| (k.maps.len()-before.0,k.allocations,k.frame_reads-before.2)),(mapped,before.1,mapped+1));
+    // The first page is resolved individually. A complete aligned word
+    // uses one bulk lookup plus the ready-node check for the range call.
+    let words = usize::from(cluster == vm_space::FRAME_WORD_PAGES);
+    assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), words);
+    KERNEL.with_borrow(|k| {
+        assert_eq!((k.maps.len() - before.0, k.allocations), (mapped, before.1));
+        assert_eq!(k.pool_word_reads - before.3, words);
+        assert_eq!(k.frame_reads - before.2, mapped + 1 - words * vm_space::FRAME_WORD_PAGES);
+    });
     assert!(point <= pages && range <= pages + 1);
     assert!(point + range < 377976);
     for page in 0..pages {

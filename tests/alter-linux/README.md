@@ -24,6 +24,17 @@ Run again with `--statx` to measure a warmed descriptor on a different file
 on the same mount. This checks inode, type and size on every call and exposes
 any remaining waits at the filesystem even when the controller can make progress.
 
+`ext2-bulk-read.c` checks cached data across large reads and a partial
+overwrite spanning two 4 KiB blocks. Build it with
+`cc -O2 -Wall -Wextra -Werror ext2-bulk-read.c -o ext2-bulk-read`.
+Run `./ext2-bulk-read /tmp/bulk.dat` on a disposable ext2 guest with
+at least 12 MiB free and an unused output path. The program verifies
+five passes over 325 blocks, reads beyond the cache capacity, then
+checks the full file and EOF after fsync and reopen. Expect exit 0 and
+`BULK-READ-PASS`. After syncing and stopping the guest, extract the file
+from the snapshot and compare it with the output of the same program
+on the host. Both files are deliberately left for this comparison.
+
 `queued-io-peers.c` checks regular-file reads into a private mapping after
 fork. A sibling thread maps, protects and unmaps a separate page. The child
 checks the bytes and file position for read, pread and readv. The parent

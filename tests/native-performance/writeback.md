@@ -130,6 +130,31 @@ Alter's virtual root overlay), and 2-MiB pressure across indirect blocks. Offlin
 This does not simulate a physical USB controller's volatile cache or power loss.
 Actual hardware latency and power-loss behavior still require hardware tests.
 
+### Growing a file during periodic writeback
+
+Compile [periodic-metadata.c](../alter-linux/periodic-metadata.c) with
+`gcc -O2 -static -Wall -Wextra -Werror tests/alter-linux/periodic-metadata.c -o periodic-metadata`.
+Install it on a disposable Debian image with 4 KiB ext2 blocks. Run
+`periodic-metadata /tmp/periodic-output` on that filesystem after the
+application benchmarks. The path must be new. The test leaves the output
+on disk for offline verification.
+
+Each step appends one page, overwrites the first page, and checks both
+writes. The file grows past the direct blocks into an indirect block.
+The test calls fdatasync halfway, fsync at the end and reads the whole
+file through a new descriptor. Require exit zero and
+`PERIODIC-METADATA-PASS pages=640`. After sync and VM shutdown, extract
+the file from the stopped snapshot with debugfs. Its length must be
+2,621,440 bytes and its SHA-256 must be
+`f03c2b95bf5764935fd0539b20bdb8423d8696149cb0475b97042d2dfc609044`.
+
+The sleep between updates allows periodic writeback to run. Whether an
+overwrite actually overlaps a data barrier depends on device timing.
+The host tests in [ext2-async-read.rs](ext2-async-read.rs) force this
+ordering, including a full metadata buffer and a failed barrier. The
+offline check covers final contents after sync. It cannot establish
+power-loss durability at intermediate steps.
+
 ### Cached reads during periodic writeback
 
 Use [resident.c](../alter-linux/resident.c) on a **disposable Debian guest

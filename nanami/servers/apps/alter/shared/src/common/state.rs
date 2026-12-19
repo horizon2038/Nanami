@@ -635,6 +635,7 @@ pub struct Runtime {
     pub readonly_mapping: ReadonlyOrigins,
     // Optional Alpha protocol support belongs to this supervisor's lifetime.
     pub anonymous_fault_support: core::cell::Cell<u8>,
+    pub zero_tail_support: core::cell::Cell<Option<bool>>,
     pub large_fault_support: core::cell::Cell<Option<bool>>,
     pub anonymous_run_support: core::cell::Cell<Option<bool>>,
     pub anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
@@ -755,6 +756,7 @@ impl Runtime {
             image_cache: alloc::boxed::Box::new(super::image_cache::ImageCache::new()),
             readonly_mapping: ReadonlyOrigins::new(),
             anonymous_fault_support: core::cell::Cell::new(0),
+            zero_tail_support: core::cell::Cell::new(None),
             large_fault_support: core::cell::Cell::new(None),
             anonymous_run_support: core::cell::Cell::new(None),
             anonymous_write_tip: core::cell::Cell::new(None),

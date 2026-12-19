@@ -2100,6 +2100,32 @@ python3 tests/negoto/qemu-smoke.py \
 Use a new output directory; rebuilding a disk replaces its guest data. The
 QEMU smoke runner uses a private snapshot and does not modify the input image.
 
+## Anonymous mapping, first access and release
+
+Build the x86-64 Linux guest probe in this directory with
+`cc -std=c11 -O2 -static -Wall -Wextra -Werror -o anonymous-policy anonymous-policy.c`.
+Run it in each guest on the same pinned CPU. Require exit status zero, 672
+`POLICY` rows, one `POLICY-CAL` row and the final `POLICY-PASS` marker.
+
+Each row reports the round, size in KiB, operation, MAP_NORESERVE flag (0 or
+1), starting page number modulo 512 and three tick counts for mmap, access
+and munmap. All mappings are anonymous private RW. The access field covers
+no touch (`none`), a one-byte read (`read`), a one-byte write (`first`) or one
+write per page (`dense`). Read-back checks run outside the three intervals.
+The probe rotates the order of sizes, operations and flags over 12 rounds.
+
+Multiply each tick count by elapsed nanoseconds divided by elapsed ticks
+(the second and first numbers on the calibration row). Sum the three times
+within each row before taking a median. Compare per-boot medians across
+independent boots. Keep the raw mmap and full lifetime measurements separate.
+
+Build `anonymous-read-ahead.c` with the same flags. Run it separately after
+timing and require `READ-AHEAD-PASS`. It uses mincore after each of four
+reads at one-page and 64-page intervals, then checks zero isolation after
+writes and a partial mprotect. Record the offset of the starting page within
+its 2 MiB interval. The resident count includes shared aliases with deferred
+PTEs on Alter and does not measure the number of distinct physical frames.
+
 ## Debian desktop memory and socket timings
 
 Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.

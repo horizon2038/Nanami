@@ -5,10 +5,19 @@ use super::{call_os_port, RequestError, Word, OS_REQUEST_PROCESS_PRIVATE_WRITE,
 
 pub fn request_process_large_fault_supported() -> Result<bool, RequestError> {
     use nanami_uapi::os::{OS_PRIVATE_WRITE_LARGE_FAULT, OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC};
+    fault_supported(OS_PRIVATE_WRITE_LARGE_FAULT, OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC)
+}
+
+pub fn request_process_zero_tail_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_ZERO_TAIL, OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC};
+    fault_supported(OS_PRIVATE_WRITE_ZERO_TAIL, OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC)
+}
+
+fn fault_supported(operation: Word, expected: Word) -> Result<bool, RequestError> {
     let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
-        0, 0, 0, OS_PRIVATE_WRITE_LARGE_FAULT, 5)?;
+        0, 0, 0, operation, 5)?;
     if status != OS_RESPONSE_OK { return Ok(false); }
-    if magic != OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC || reserved != 0 {
+    if magic != expected || reserved != 0 {
         return Err(RequestError::Protocol);
     }
     Ok(true)
@@ -17,12 +26,23 @@ pub fn request_process_large_fault_supported() -> Result<bool, RequestError> {
 /// Caller validated and invalidated the complete 2 MiB anonymous RW interval
 /// with all VM users stopped. Only Ok(false) permits a different repair.
 pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result<bool, RequestError> {
+    first_touch(pid, page, if write { 2 } else { 1 }, nanami_uapi::os::OS_PRIVATE_WRITE_LARGE_FAULT)
+}
+
+/// The tail from page through the end of this 2 MiB interval must lie inside one checked anonymous RW VMA.
+/// The caller invalidates it under the same barrier as a large first touch.
+pub fn request_process_zero_tail(pid: Word, page: Word) -> Result<bool, RequestError> {
+    first_touch(pid, page, 1,
+        nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL)
+}
+
+fn first_touch(pid: Word, page: Word, rights: Word, operation: Word) -> Result<bool, RequestError> {
     const LARGE: Word = 1 << 21;
     if pid == 0 || page < LARGE || page & 4095 != 0
         || (page & !(LARGE - 1)).checked_add(LARGE).is_none()
     { return Err(RequestError::InvalidArgument); }
     let (status, mapped, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
-        pid, page, if write { 2 } else { 1 }, nanami_uapi::os::OS_PRIVATE_WRITE_LARGE_FAULT, 5)?;
+        pid, page, rights, operation, 5)?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
     if mapped > 1 || reserved != 0 { return Err(RequestError::Protocol); }
     Ok(mapped == 1)

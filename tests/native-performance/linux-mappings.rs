@@ -539,6 +539,7 @@ struct Runtime {
     process: ManagedProcess,
     child: ManagedProcess,
     read_window: read_window::ReadWindow,
+    zero_tail_support: Cell<Option<bool>>,
     anonymous_write_tip: Cell<Option<(Word, Word)>>,
 }
 impl Runtime {
@@ -555,6 +556,7 @@ impl Runtime {
                 vm_group: 2,
             },
             read_window: read_window::ReadWindow::new(),
+            zero_tail_support: Cell::new(None),
             anonymous_write_tip: Cell::new(None),
         }
     }
@@ -607,8 +609,8 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
 mod guest_views {
     pub(super) fn invalidate_range(_: &super::Runtime, _: super::Word, base: usize, size: usize) {
         assert!(super::STACK_QUIESCED.get());
-        assert_eq!(base % size, 0);
-        assert_eq!(size, 1 << 21);
+        assert_eq!((base + size) % (1 << 21), 0);
+        assert_eq!(size, super::EXPECTED_INVALIDATION.get());
     }
     pub(super) fn invalidate(runtime: &super::Runtime, pid: super::Word) {
         if let Some(process) = runtime.managed_process(pid) { process.mappings.invalidate_views(); }
@@ -1842,7 +1844,8 @@ thread_local! {
 }
 pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result<bool, ()> {
     assert!(STACK_QUIESCED.get());
-    assert_eq!((pid, page, write), (1, 0x201000, true));
+    assert_eq!((pid, page), (1, 0x201000));
+    assert_eq!(write, EXPECT_WRITE.get());
     LARGE_CALLS.set(LARGE_CALLS.get() + 1);
     LARGE_REPLY.get()
 }
@@ -1871,4 +1874,68 @@ fn large_first_touch_only_retries_a_proven_decline_and_discards_stale_hints() {
         assert!(r.add_anonymous_mapping(1, 3 * N, N, 3));
         assert!(!table.take_first_touch(3 * N, N));
     }
+}
+
+thread_local! {
+    static EXPECTED_INVALIDATION: Cell<usize> = const { Cell::new(1 << 21) };
+    static EXPECT_WRITE: Cell<bool> = const { Cell::new(true) };
+}
+pub fn request_process_zero_tail_supported() -> Result<bool, ()> { Ok(true) }
+pub fn request_process_zero_tail(pid: Word, page: Word) -> Result<bool, ()> {
+    assert!(STACK_QUIESCED.get());
+    assert_eq!(pid, 1);
+    assert_eq!(page, 0x201000);
+    LARGE_CALLS.set(LARGE_CALLS.get() + 1);
+    LARGE_REPLY.get()
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn adjacent_reads_consume_the_tail_once_even_on_uncertain_replies() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for (reply, expected) in [(Ok(true), Some(true)), (Ok(false), None), (Err(()), Some(false))] {
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, N, 3));
+        let table = r.process.mappings;
+        table.remember_first_touch(N, 2 * N);
+        LARGE_REPLY.set(reply);
+        LARGE_CALLS.set(0);
+        EXPECTED_INVALIDATION.set(N - 4096);
+        assert_eq!(try_large_fault(&r, 1, N + 17, 4), None);
+        assert_eq!(try_large_fault(&r, 1, N, 4), None);
+        assert_eq!(LARGE_CALLS.get(), 0);
+        assert_eq!(try_large_fault(&r, 1, N + 4123, 4), expected);
+        assert_eq!(try_large_fault(&r, 1, N + 4123, 4), None);
+        assert_eq!(LARGE_CALLS.get(), 1);
+        assert_eq!(r.anonymous_write_tip.get(), None);
+        assert!(!STACK_QUIESCED.get());
+        EXPECTED_INVALIDATION.set(N);
+        EXPECT_WRITE.set(false);
+        r.zero_tail_support.set(Some(false));
+        table.remember_first_touch(N, 2 * N);
+        assert_eq!(try_large_fault(&r, 1, N + 4123, 4), expected);
+        assert_eq!(LARGE_CALLS.get(), 2);
+        EXPECT_WRITE.set(true);
+        r.process.mappings.release();
+    }
+}
+
+#[test]
+fn read_ahead_requires_adjacent_faults_and_expires_with_the_mapping() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 2 * n, 3));
+    let table = r.process.mappings;
+    table.remember_first_touch(n, 3*n);
+    assert!(!table.take_read_ahead(n, n));
+    assert!(!table.take_read_ahead(n+8192, n-8192));
+    assert!(!table.take_read_ahead(n+4096, n-4096));
+    assert!(table.take_read_ahead(n+12288, n-12288));
+    assert!(table.take_read_ahead(2*n, n));
+    assert!(!table.take_read_ahead(3*n, n));
+    table.remember_first_touch(n, 3*n);
+    assert!(!table.take_read_ahead(n, n));
+    assert!(r.remove_mapping(1, 2*n, n));
+    assert!(!table.take_read_ahead(n+4096, n-4096));
+    r.process.mappings.release();
 }

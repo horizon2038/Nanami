@@ -362,6 +362,13 @@ pub const OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC: Word = 0x4152_0001;
 pub const OS_PRIVATE_WRITE_LARGE_FAULT: Word = 7;
 pub const OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC: Word = 0x4c46_0001;
 
+/// Sequential read in a fresh anonymous RW range. The supervisor has checked
+/// and invalidated [arg1, end of its aligned 2 MiB interval) with VM users stopped.
+/// arg1 is the faulting page and arg2 must be READ (1). As for LARGE_FAULT,
+/// only an explicit successful zero reply allows a fallback before mutation.
+pub const OS_PRIVATE_WRITE_ZERO_TAIL: Word = 8;
+pub const OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC: Word = 0x5a54_0001;
+
 pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
     let base = page.min(last);
     let high = page.max(last);

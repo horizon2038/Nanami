@@ -19,6 +19,7 @@ pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_s
 mod release_pages;
 mod memory_fresh;
 mod anonymous_fault;
+pub use anonymous_fault::{request_process_zero_tail, request_process_zero_tail_supported};
 pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_run, request_process_anonymous_run_supported};

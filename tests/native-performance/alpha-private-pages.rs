@@ -1329,7 +1329,7 @@ fn writable_zero_failed_final_map_retires_all_aliases_after_acknowledged_cleanup
 }
 
 #[test]
-fn zero_cluster_fault_never_changes_readonly_none_uncertain_or_different_frame_neighbors() {
+fn zero_tail_fault_never_changes_readonly_none_uncertain_or_different_frame_neighbors() {
     if option_env!("NANAMI_SHARED_WRITABLE_ZERO")==Some("0") {return;}
     let mut a=huge_alpha();a.memory.large_enabled=false;let base=0x800000;
     a.map_process_anonymous_zero_cow(2,Some(base),256,3).unwrap();
@@ -1407,7 +1407,7 @@ fn populated_write_fault_never_changes_pages_outside_its_contract_window() {
 }
 
 #[test]
-fn absent_zero_cluster_map_failures_keep_backing_until_all_required_unmap_acks() {
+fn absent_zero_tail_map_failures_keep_backing_until_all_required_unmap_acks() {
     if option_env!("NANAMI_SHARED_WRITABLE_ZERO")==Some("0") {return;}
     for after in [false,true] {for fail_unmap in [false,true] {
         let mut a=huge_alpha();a.memory.large_enabled=false;let base=0x800000;
@@ -5969,4 +5969,81 @@ fn large_fault_checks_the_entire_interval_including_copyout_and_stale_ownership(
         assert!(a.processes.vm_space(2).unwrap().find_frame(0x400000).is_none());
         if case == 0 { assert_eq!(transfer_bytes(&a, 2, page, PAGE_SIZE), vec![0x71; PAGE_SIZE]); }
     }
+}
+
+fn zero_read_request(page: Word) -> OsRequestEvent {
+    OsRequestEvent { arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL, ..large_fault_request(page, 1) }
+}
+
+#[test]
+fn sequential_read_limits_zero_aliases_and_writable_cow_to_the_tail() {
+    let mut a = fresh_range_fixture();
+    a.memory.large_enabled = true;
+    let base = 0x5c1000;
+    let page = base;
+    let q = zero_read_request(page);
+    assert_eq!(a.handle_process_private_write(OsRequestEvent {arg0:0, arg1:0, arg2:0, ..q}),
+        Ok(nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC));
+    assert_eq!(a.handle_process_private_write(OsRequestEvent {arg2:2, ..q}), Err(CapabilityError::InvalidArgument));
+    assert_eq!(a.handle_process_private_write(q), Ok(1));
+    let pages = a.processes.physical_pages_in_range(2, 0x400000, 0x600000);
+    assert_eq!(pages.len(), 63);
+    assert_eq!(a.processes.physical_reference_count(pages[0]), 63);
+    let vm = a.processes.vm_space(2).unwrap();
+    for p in &pages {
+        assert!((base..0x600000).contains(&p.base_va));
+        assert_eq!(p.base_page, pages[0].base_page);
+        assert!(vm.private_page_cow_write(p.base_va));
+        assert_eq!(vm.hardware_permissions(p.base_va), 1);
+    }
+    assert!(vm.find_frame(base - PAGE_SIZE).is_none());
+    assert!(vm.find_frame(0x600000).is_none());
+    assert_eq!(a.handle_process_private_write(zero_read_request(base)), Ok(0));
+    assert_eq!(a.handle_process_private_write(zero_read_request(base - PAGE_SIZE)), Ok(0));
+    assert_eq!(a.handle_process_private_write(fused_fault(2, page)), Ok(1));
+    let written = a.processes.find_active_physical_allocation_reference(2, page, 1).unwrap();
+    a.memory.pages.get_mut(&written.base_page).unwrap().fill(0x79);
+    assert_eq!(transfer_bytes(&a, 2, base + PAGE_SIZE, PAGE_SIZE), vec![0; PAGE_SIZE]);
+    assert!(a.processes.vm_space(2).unwrap().find_frame(base - PAGE_SIZE).is_none());
+}
+
+#[test]
+fn cold_read_declines_retained_backing_and_preserves_neighbors_on_failed_publication() {
+    for mode in 0..5 {
+        let mut a = fresh_range_fixture();
+        let base = 0x401000;
+        let addr = if mode >= 3 { base - PAGE_SIZE } else { base + 63 * PAGE_SIZE };
+        a.map_process_initialized_pages_protected(2, Some(addr), 1, None, 3).unwrap();
+        let old = a.processes.find_active_physical_allocation_reference(2, addr, 1).unwrap();
+        a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x5c);
+        match mode {
+            1 => release_range(&mut a, addr, PAGE_SIZE).unwrap(),
+            2 => a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(addr),
+            3 | 4 => KERNEL.with_borrow_mut(|k| k.fail_map_once = Some((k.map_attempts + 3, mode == 4))),
+            _ => {}
+        }
+        let result = a.handle_process_private_write(zero_read_request(base));
+        if mode < 2 { assert_eq!(result, Ok(0)); } else { assert!(result.is_err(), "mode {mode}: {result:?}"); }
+        if mode == 0 || mode >= 3 {
+            assert_eq!(transfer_bytes(&a, 2, addr, PAGE_SIZE), vec![0x5c; PAGE_SIZE]);
+        }
+    }
+}
+
+#[test]
+fn zero_tail_keeps_the_prefix_and_defers_later_pte_windows() {
+    let mut a = fresh_range_fixture();
+    let base = 0x400000;
+    a.map_process_initialized_pages_protected(2, Some(base), 1, None, 1).unwrap();
+    let old = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+    a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x4d);
+    assert_eq!(a.handle_process_private_write(zero_read_request(base + PAGE_SIZE)), Ok(1));
+    let vm = a.processes.vm_space(2).unwrap();
+    assert_eq!(vm.permissions(base), 1);
+    assert_eq!(vm.permissions(base + PAGE_SIZE), 3);
+    assert_eq!(vm.hardware_permissions(base + PAGE_SIZE), 1);
+    assert!(!vm.mapping_deferred(base + PAGE_SIZE));
+    assert!(vm.mapping_deferred(base + 64 * PAGE_SIZE));
+    assert!(vm.find_frame(0x600000).is_none());
+    assert_eq!(transfer_bytes(&a, 2, base, PAGE_SIZE), vec![0x4d; PAGE_SIZE]);
 }

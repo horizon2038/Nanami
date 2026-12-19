@@ -155,3 +155,30 @@ fn large_fault_only_declines_on_an_explicit_unmodified_reply() {
             [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x201000, 1, OS_PRIVATE_WRITE_LARGE_FAULT, 5)]));
     }
 }
+
+#[test]
+fn zero_tail_requires_its_own_version_and_an_unambiguous_reply() {
+    for magic in [OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC, OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC] {
+        REPLY.with_borrow_mut(|r| *r = Ok((OS_RESPONSE_OK, magic, 0)));
+        assert_eq!(production::request_process_zero_tail_supported(),
+            if magic == OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC { Ok(true) } else { Err(RequestError::Protocol) });
+    }
+    CALLS.with_borrow_mut(Vec::clear);
+    for (pid, page) in [(0, 0x40000), (1, 0x1000), (1, 0x40001), (1, Word::MAX - 4095)] {
+        assert_eq!(production::request_process_zero_tail(pid, page), Err(RequestError::InvalidArgument));
+    }
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+    for (reply, expected) in [
+        (Ok((OS_RESPONSE_OK, 0, 0)), Ok(false)),
+        (Ok((OS_RESPONSE_OK, 1, 0)), Ok(true)),
+        (Ok((OS_RESPONSE_OK, 2, 0)), Err(RequestError::Protocol)),
+        (Ok((OS_RESPONSE_OK, 0, 1)), Err(RequestError::Protocol)),
+        (Err(RequestError::Protocol), Err(RequestError::Protocol)),
+    ] {
+        REPLY.with_borrow_mut(|r| *r = reply);
+        CALLS.with_borrow_mut(Vec::clear);
+        assert_eq!(production::request_process_zero_tail(7, 0x241000), expected);
+        CALLS.with_borrow(|calls| assert_eq!(*calls,
+            [(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, 0x241000, 1, OS_PRIVATE_WRITE_ZERO_TAIL, 5)]));
+    }
+}

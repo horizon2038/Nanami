@@ -89,7 +89,7 @@ struct Storage {
     reservation_cursor: Cell<Word>,
     // The most recent reservation eligible for a large first-touch mapping.
     // Shared by VM peers. It never certifies that physical backing is absent.
-    first_touch: Cell<Option<(Word, Word)>>,
+    first_touch: Cell<Option<(Word, Word, bool)>>,
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
     denied: Vec<[Word; 3]>,
@@ -307,7 +307,7 @@ impl MappingTable {
 
     pub fn remember_first_touch(&self, base: Word, end: Word) {
         if self.address != 0 && base < end {
-            unsafe { (*(self.address as *const Storage)).first_touch.set(Some((base, end))) }
+            unsafe { (*(self.address as *const Storage)).first_touch.set(Some((base, end, false))) }
         }
     }
 
@@ -316,11 +316,25 @@ impl MappingTable {
     pub fn take_first_touch(&self, base: Word, bytes: Word) -> bool {
         if self.address == 0 { return false; }
         let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
-        let Some((start, end)) = pending.get() else { return false; };
+        let Some((start, end, _)) = pending.get() else { return false; };
         if base < start || base >= end || bytes > end - base { return false; }
         let next = base + bytes;
-        pending.set((next < end).then_some((next, end)));
+        pending.set((next < end).then_some((next, end, false)));
         true
+    }
+
+    /// Consume an isolated read one page at a time. Only an adjacent
+    /// fault may propose the remainder of the same page table. Shared
+    /// mapping tables own the cursor and layout edits clear it.
+    pub fn take_read_ahead(&self, page: Word, bytes: Word) -> bool {
+        if self.address == 0 || bytes < 4096 { return false; }
+        let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
+        let Some((start, end, after_read)) = pending.get() else { return false; };
+        if page < start || page >= end || end - page < 4096 { return false; }
+        let adjacent = after_read && page == start && bytes <= end - page;
+        let next = page + if adjacent { bytes } else { 4096 };
+        pending.set((next < end).then_some((next, end, true)));
+        adjacent
     }
 
     /// Optional acceleration only; callers keep their existing unordered

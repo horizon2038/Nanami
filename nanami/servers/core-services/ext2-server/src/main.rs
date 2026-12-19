@@ -1233,7 +1233,9 @@ fn create_node(
     if is_directory {
         let block = alloc_block(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         inode.block[0] = block as u32;
-        read_block(runtime, block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        // The new directory replaces every byte, including both records' padding.
+        // Validate the scratch window without fetching the block's old contents.
+        validate_run(runtime, block, 1).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         unsafe {
             ptr::write_bytes(runtime.block_shm as *mut u8, 0, runtime.block_size);
         }

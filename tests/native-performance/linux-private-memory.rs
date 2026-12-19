@@ -127,6 +127,7 @@ struct Runtime {
     anonymous_fault_support: Cell<u8>,
     anonymous_run_support: core::cell::Cell<Option<bool>>,
     anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
+    anonymous_write_history: [core::cell::Cell<(Word, Word, u64)>; 64],
     declined_anonymous_run: core::cell::Cell<Option<(Word, Word)>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
@@ -311,6 +312,7 @@ fn setup() -> Runtime {
         anonymous_fault_support: Cell::new(0),
         anonymous_run_support: core::cell::Cell::new(None),
         anonymous_write_tip: core::cell::Cell::new(None),
+        anonymous_write_history: [const { Cell::new((0, 0, 0)) }; 64],
         declined_anonymous_run: core::cell::Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
@@ -1531,5 +1533,47 @@ fn a_declined_run_suppresses_only_speculation_in_the_current_window() {
         calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
             expected, Call::Resume(103), Call::Resume(102)]);
         assert_eq!(runtime.anonymous_write_tip.get(), Some((1, page)));
+    }
+}
+
+#[test]
+fn anonymous_runs_end_before_a_recent_store_in_either_direction() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (seed, start, next, op) in [
+        (0x47000, 0x40000, 0x41000, Call::Run(0x41000, 0x46000)),
+        (0x48000, 0x4f000, 0x4e000, Call::Run(0x4e000, 0x49000)),
+        (0x42000, 0x40000, 0x41000, Call::Fused),
+        (0x7d000, 0x7f000, 0x7e000, Call::Fused),
+        (0x45000, 0x3f000, 0x40000, Call::Run(0x40000, 0x44000)),
+        (0x7b000, 0x80000, 0x7f000, Call::Run(0x7f000, 0x7c000)),
+    ] {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.managed[0].mappings.1[0].size = 1 << 21;
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        for page in [seed, start] { assert!(private_repaired(&runtime, 1, page, 6)); }
+        BACKEND.with_borrow_mut(|b| b.calls.clear());
+        assert!(private_repaired(&runtime, 1, next, 6));
+        calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+            op, Call::Resume(103), Call::Resume(102)]);
+    }
+}
+
+#[test]
+fn unrelated_or_superseded_write_history_cannot_suppress_faults() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (group, base, history) in [(2, 0x40000, 4), (1, 0x1040000, 4), (1, 0x40000, 6)] {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.managed[0].mappings.1[0].size = 1 << 21;
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        runtime.anonymous_write_tip.set(Some((1, 0x40000)));
+        runtime.anonymous_write_history[1].set((group, base, history));
+        assert!(private_repaired(&runtime, 1, 0x41000, 6));
+        calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+            Call::Run(0x41000, 0x7f000), Call::Resume(103), Call::Resume(102)]);
+        assert_eq!(runtime.anonymous_write_history[1].get(), (1, 0x40000, u64::MAX - 1));
     }
 }

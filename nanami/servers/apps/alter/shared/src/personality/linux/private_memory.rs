@@ -21,6 +21,31 @@ fn fused_anonymous_fault_supported(runtime: &Runtime) -> bool {
     }
 }
 
+const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+const _: () = assert!(nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES == u64::BITS as Word);
+
+// Bound the proposal before the nearest previous store. Stale bits can
+// shorten a hint but cannot suppress the fault or authorize a mapping.
+// A miss on a previously repaired page suggests VA reuse. Forget the row.
+fn recent_writes(runtime: &Runtime, group: Word, base: Word, page: Word) -> u64 {
+    let history = &runtime.anonymous_write_history;
+    let (owner, cluster, bits) = history[base / CLUSTER % history.len()].get();
+    if (group, base) == (owner, cluster) && bits & (1 << ((page - base) / 4096)) == 0 {
+        bits
+    } else {
+        0
+    }
+}
+
+fn remember_run(runtime: &Runtime, group: Word, base: Word, page: Word, last: Word) {
+    let start = (page.min(last) - base) / 4096;
+    let end = (page.max(last) - base) / 4096;
+    let written = (u64::MAX << start) & (u64::MAX >> (63 - end));
+    let bits = recent_writes(runtime, group, base, page) | written;
+    let history = &runtime.anonymous_write_history;
+    history[base / CLUSTER % history.len()].set((group, base, bits));
+}
+
 /// A neighboring miss predicts a direction, never permission or backing.
 /// Restrict speculation to one ordinary RW VMA in the invalidated cluster.
 /// Alpha checks the complete interval again for existing ownership.
@@ -44,7 +69,16 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
     // A confirmed adjacent write in a large reservation can fill the
     // remaining part of this 64-page cluster. A first or sparse fault still
     // needs only the single page. Never cross the VMA or cluster boundary.
-    let ahead = if mapping.size >= 1 << 21 { bytes - PAGE } else { 7 * PAGE };
+    let ahead = if mapping.size >= 1 << 21 {
+        let bits = recent_writes(runtime, group, base, page);
+        let index = (page - base) / PAGE;
+        let gap = if previous < page {
+            (bits >> index).trailing_zeros()
+        } else {
+            (bits << (63 - index)).leading_zeros()
+        };
+        gap.saturating_sub(1) as Word * PAGE
+    } else { 7 * PAGE };
     let last = if previous < page {
         page.saturating_add(ahead).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
     } else {
@@ -169,7 +203,6 @@ pub(crate) fn materialize_private_write_fault(
     let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
     // DETACH_POPULATE can repair adjacent aliases of the same zero frame.
     // Invalidate the entire possible cluster, even for a one-byte write.
-    const CLUSTER: Word = nanami_uapi::os::OS_PRIVATE_WRITE_CLUSTER_PAGES * PAGE;
     let base = page & !(CLUSTER - 1);
     let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
     let mut repaired = page;
@@ -208,6 +241,7 @@ pub(crate) fn materialize_private_write_fault(
                     process.mappings.record_anonymous_write(page);
                     if fused {
                         runtime.anonymous_write_tip.set(Some((process.vm_group, repaired)));
+                        remember_run(runtime, process.vm_group, base, page, repaired);
                         let window = (process.vm_group, base);
                         if tip.is_some() && repaired == page {
                             runtime.declined_anonymous_run.set(Some(window));

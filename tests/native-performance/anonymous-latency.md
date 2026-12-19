@@ -67,3 +67,29 @@ Each boot retains all three rounds. The latency total sums the measured
 intervals for 32 allocations. The median, p95 and maximum describe requests
 within the same round, which share allocation history. They do not measure
 the variation across boots.
+
+## Sequential writes between dirty pages
+
+Build the additional x86-64 probe and run it in a fresh guest with the same
+placement as the syscall suite.
+
+```sh
+gcc -O2 -std=c11 -Wall -Wextra -Werror -static \
+    tests/alter-linux/anonymous-fragments.c -o anonymous-fragments
+./anonymous-fragments
+```
+
+Each allocation reserves 4 MiB with MAP_PRIVATE, MAP_ANONYMOUS and
+MAP_NORESERVE. The probe marks the first and last bytes of every eighth,
+sixteenth, thirty-second or sixty-fourth page. It then times one store per
+remaining page using CLOCK_MONOTONIC. Forward scans put the dirty page at
+the end of each group and reverse scans at the beginning. The probe rotates
+stride and direction order. Allocation, seeding, verification and release
+are outside the timed interval. The initial fork checks private byte isolation.
+
+Require exit status zero, 24 FRAG lines and FRAGMENT-PASS. Each line gives
+a zero-based round, stride in pages, forward nanoseconds and reverse
+nanoseconds. For each stride, take the median of both directions over all
+six rounds in each boot. For the overall workload use all 48 observations
+per boot. Report the median across boots and retain each boot's results.
+The number of timed stores depends on stride, so compare matching strides.

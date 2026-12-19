@@ -351,9 +351,7 @@ fn with_private_write_inner<T>(
             // Also applies to ordinary copyout: without a runnable peer or
             // cached view, DETACH itself can answer an empty preparation.
             // Never skip the authoritative operation or its VM barrier.
-            let group = runtime.vm_group(pid);
-            runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
-                || super::guest_views::has_cached_owner(runtime, pid)
+            has_active_peer(runtime, pid) || super::guest_views::has_cached_owner(runtime, pid)
         }
     };
     if shared && query && matches!(preparation, Preparation::Checked) {
@@ -431,6 +429,11 @@ pub(super) fn with_vm_quiescence<T>(
     let result = operation();
     resume(stopped);
     result
+}
+
+pub(super) fn has_active_peer(runtime: &Runtime, pid: Word) -> bool {
+    let group = runtime.vm_group(pid);
+    runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
 }
 
 fn active_vm_user(runtime: &Runtime, index: usize, group: Word) -> bool {

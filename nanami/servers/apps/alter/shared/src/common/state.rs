@@ -636,6 +636,7 @@ pub struct Runtime {
     // Optional Alpha protocol support belongs to this supervisor's lifetime.
     pub anonymous_fault_support: core::cell::Cell<u8>,
     pub anonymous_run_support: core::cell::Cell<Option<bool>>,
+    pub fresh_range_support: core::cell::Cell<Option<bool>>,
     pub anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
     pub declined_anonymous_run: core::cell::Cell<Option<(Word, Word)>>,
     pub trapped_faults: Word,
@@ -753,6 +754,7 @@ impl Runtime {
             readonly_mapping: ReadonlyOrigins::new(),
             anonymous_fault_support: core::cell::Cell::new(0),
             anonymous_run_support: core::cell::Cell::new(None),
+            fresh_range_support: core::cell::Cell::new(None),
             anonymous_write_tip: core::cell::Cell::new(None),
             declined_anonymous_run: core::cell::Cell::new(None),
             trapped_faults: 0,

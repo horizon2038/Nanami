@@ -1,6 +1,24 @@
 //! Memory advice never silently substitutes a hint for a content-changing call.
 use super::*;
 
+/// A positive absence proof completes DONTNEED at the instant of the
+/// supervisor's query. Nothing is unmapped or constructed afterwards.
+/// A concurrent first write can therefore keep the page it materializes.
+/// Never infer absence from mincore, which misses retained ownership.
+fn already_empty(runtime: &Runtime, pid: Word, address: Word, mapped: Word) -> bool {
+    let pages = mapped / LINUX_PAGE_SIZE;
+    // Spend at most one range query, and only if it can save a VM stop.
+    if pages > nanami_runtime::OS_MEMORY_RESIDENCY_PAGES || !private_memory::has_active_peer(runtime, pid) {
+        return false;
+    }
+    let supported = runtime.fresh_range_support.get().unwrap_or_else(|| {
+        let yes = nanami_runtime::request_process_memory_fresh_supported() == Ok(true);
+        runtime.fresh_range_support.set(Some(yes));
+        yes
+    });
+    supported && nanami_runtime::request_process_memory_fresh_range(pid, address, pages) == Ok(true)
+}
+
 pub(super) fn advise(runtime: &Runtime, pid: Word, address: Word, bytes: Word, advice: Word)
     -> Result<Word, i32>
 {
@@ -37,6 +55,9 @@ pub(super) fn advise(runtime: &Runtime, pid: Word, address: Word, bytes: Word, a
     }
     if advice != LINUX_MADV_DONTNEED {
         // FREE may retain bytes until pressure; the remaining operations are hints.
+        return Ok(0);
+    }
+    if already_empty(runtime, pid, address, mapped) {
         return Ok(0);
     }
     // Keep logical VMAs/rights but retire this owner's resident backing. A

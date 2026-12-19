@@ -37,6 +37,9 @@ pub fn take_timer_inspections() -> usize {
 pub struct EventCounter {
     pub value: u64,
     pub semaphore: bool,
+    // Sticky only for this open description. A removed edge watch can
+    // cause an extra lookup, but an unwatched counter never scans epolls.
+    pub edge_registered: bool,
     pub nonblocking: bool,
 }
 

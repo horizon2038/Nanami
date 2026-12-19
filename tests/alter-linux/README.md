@@ -2100,6 +2100,15 @@ python3 tests/negoto/qemu-smoke.py \
 Use a new output directory; rebuilding a disk replaces its guest data. The
 QEMU smoke runner uses a private snapshot and does not modify the input image.
 
+## Simultaneous epoll events
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o epoll-pair epoll-pair.c`.
+Run in a Linux guest with 4 KiB pages. Each of 256 rounds makes a UNIX
+stream and an event counter readable together. Two packed records straddle
+a page boundary in fresh memory. Check both cookies in either order, drain
+both descriptors and verify that the next poll is empty. Require 512 events
+each in level, one-shot and edge modes and the final `EPOLL-PAIR-PASS`.
+
 ## Anonymous mapping, first access and release
 
 Build the x86-64 Linux guest probe in this directory with

@@ -3701,6 +3701,63 @@ fn eventfd_counter_semaphore_overflow_and_invalid_copy_are_transactional() {
 }
 
 #[test]
+fn eventfd_edges_match_linux_counter_wakeups_and_recheck_both_directions() {
+    // Register an empty semaphore, write twice without draining it,
+    // pause, write zero, read twice, pause. Sample once per step.
+    for (mask, expected) in [
+        (1, [0, 1, 1, 0, 1, 0, 0, 0]),
+        (4, [4, 0, 0, 0, 0, 4, 4, 0]),
+        (5, [4, 5, 5, 0, 5, 5, 4, 0]),
+        (320, [0; 8]),
+    ] {
+        let mut r = runtime();
+        let fd = eventfd::create(&mut r, 1, 0, 1 | LINUX_O_NONBLOCK).unwrap();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        watch(&mut r, ep, fd, 1, (1 << 31) | mask, 42).unwrap();
+        let mut out = [0u8; TEST_EVENT_BYTES];
+        let ctx = epoll_context(ep, &mut out, 0);
+        for (step, bits) in expected.into_iter().enumerate() {
+            match step {
+                1 | 2 => assert_eq!(counter_write(&mut r, fd, 1), Ok(8)),
+                4 => assert_eq!(counter_write(&mut r, fd, 0), Ok(8)),
+                5 | 6 => assert_eq!(counter_read(&mut r, fd), Ok(1)),
+                _ => {}
+            }
+            let result = sys_poll_action(&mut r, 1, ctx);
+            assert_eq!(result, EmulationAction::Return(isize::from(bits != 0)), "mask {mask}, step {step}");
+            if bits != 0 {
+                assert_eq!(&out[..4], &(bits as u32).to_le_bytes());
+                assert_eq!(&out[TEST_EVENT_BYTES - 8..], &42u64.to_le_bytes());
+            }
+            assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(0));
+        }
+    }
+}
+
+#[test]
+fn eventfd_edges_retain_failed_copyout_and_oneshot_rearms_after_mod() {
+    let mut r = runtime();
+    let fd = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let flags = (1 << 31) | (1 << 30) | LINUX_POLLIN as u32;
+    watch(&mut r, ep, fd, 1, flags, 4).unwrap();
+    let mut out = [0; TEST_EVENT_BYTES];
+    let ctx = epoll_context(ep, &mut out, 0);
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(0));
+    assert_eq!(counter_write(&mut r, fd, 1), Ok(8));
+    r.copy_error = true;
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(-(EFAULT as isize)));
+    r.copy_error = false;
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(1));
+    assert_eq!(counter_write(&mut r, fd, 2), Ok(8));
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(0));
+    watch(&mut r, ep, fd, 3, flags, 5).unwrap();
+    assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(1));
+    assert_eq!(&out[TEST_EVENT_BYTES - 8..], &5u64.to_le_bytes());
+    assert_eq!(counter_read(&mut r, fd), Ok(3));
+}
+
+#[test]
 fn epoll_delivers_packed_user_data_and_level_triggering_without_consuming_counter() {
     let mut r = runtime();
     let fd = eventfd::create(&mut r, 1, 0, 0).unwrap();
@@ -4177,7 +4234,7 @@ fn timer_expiry_bound_skips_repeated_checks_and_keeps_consumed_counts_clear() {
             if slot % 4 == 0 {
                 timers.push(objects.insert(Object::Timer(Timer { clock: 1, deadline: Some(50), interval: 10, expirations: 0, nonblocking: false })).unwrap());
             } else {
-                objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap();
+                objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false })).unwrap();
             }
         }
         assert_eq!(objects.timer_deadline(), Some(50));
@@ -4202,7 +4259,7 @@ fn timer_expiry_bound_matches_linear_scan_across_mutations_and_backwards_time() 
     fn timer(deadline: Word, interval: Word) -> Timer { Timer { clock: 1, deadline: Some(deadline), interval, expirations: 0, nonblocking: false } }
     let mut objects = Objects::new();
     let a = objects.insert(Object::Timer(timer(10, 5))).unwrap();
-    let b = objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap();
+    let b = objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false })).unwrap();
     let c = objects.insert(Object::Timer(timer(20, 0))).unwrap();
     let mut rows = vec![(a, Some(timer(10, 5))), (b, None), (c, Some(timer(20, 0)))];
     assert!(!objects.clear_timer_expirations(b));
@@ -4239,7 +4296,7 @@ fn timer_expiry_bound_matches_linear_scan_across_mutations_and_backwards_time() 
 #[test]
 fn poll_timer_membership_tracks_creation_and_swap_churn_without_rebuilds() {
     use poll_objects::{EventCounter, Object, Objects, Timer, OBJECT_LIMIT};
-    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) }
+    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) }
     let mut counts = Vec::new();
     let mut objects = Objects::new();
     poll_objects::take_timer_inspections();
@@ -4278,7 +4335,7 @@ fn epoll_membership_skips_non_epoll_objects_without_rescanning_on_warm_queries()
     let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 77, ..LinuxFile::EMPTY };
     for epolls in [0usize, 2] {
         let mut objects = Objects::new();
-        for _ in 0..OBJECT_LIMIT - epolls { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap(); }
+        for _ in 0..OBJECT_LIMIT - epolls { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false })).unwrap(); }
         for _ in 0..epolls { objects.insert(Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: 0, events: 1, data: 3, armed: false, pending: 0 }], cursor: 0, source_mask: Cell::new(None) })).unwrap(); }
         let absent = LinuxFile { resource: 78, ..file };
         poll_objects::take_epoll_inspections();
@@ -4306,7 +4363,7 @@ fn epoll_membership_matches_linear_lookup_after_variant_changes_swaps_and_insert
     let mut objects = Objects::new(); let mut ids = Vec::new(); let mut seed = 0x59a7e21u64;
     for step in 0..1000 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let make = || if seed & 1 == 0 { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) }
+        let make = || if seed & 1 == 0 { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) }
             else { Object::Epoll(Epoll { watches: vec![Watch { fd: 4, file, terminal: seed as usize % 3, events: 1, data: seed, armed: seed & 2 != 0, pending: 0 }], cursor: 0, source_mask: Cell::new(None) }) };
         if step % 3 == 0 && !ids.is_empty() { let i = seed as usize % ids.len(); objects.remove(ids.swap_remove(i)); }
         else if step % 3 == 1 && !ids.is_empty() { *objects.get_mut(ids[seed as usize % ids.len()]).unwrap() = make(); }
@@ -4328,7 +4385,7 @@ fn indexed_watch_removal_keeps_terminal_identity_disabled_watches_and_source_mas
     let file = LinuxFile { kind: LinuxFileKind::Terminal, posix_fd: 11, resource: 77, ..LinuxFile::EMPTY };
     let other = LinuxFile { kind: LinuxFileKind::SocketUnix, ..file };
     let mut objects = Objects::new();
-    for _ in 0..100 { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false })).unwrap(); }
+    for _ in 0..100 { objects.insert(Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false })).unwrap(); }
     let mut ids = Vec::new();
     for i in 0..4 {
         let watches = vec![Watch { fd: 4, file, terminal: if i % 2 == 0 { 7 } else { 8 }, events: 1, data: 10, armed: false, pending: 0 },
@@ -4351,7 +4408,7 @@ fn indexed_watch_removal_keeps_terminal_identity_disabled_watches_and_source_mas
 #[test]
 fn poll_timer_membership_stays_invalid_across_structural_changes_after_generic_mutation() {
     use poll_objects::{EventCounter, Object, Objects, Timer};
-    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) }
+    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) }
     fn timer(deadline: Word) -> Object { Object::Timer(Timer { clock: 1, deadline: Some(deadline), interval: 0, expirations: 0, nonblocking: false }) }
     for replace_with_timer in [false, true] {
         let mut objects = Objects::new();
@@ -4387,7 +4444,7 @@ fn poll_typed_counter_updates_keep_timer_membership_warm() {
         for slot in 0..OBJECT_LIMIT {
             let object = if has_timer && slot == OBJECT_LIMIT - 1 {
                 Object::Timer(Timer { clock: 1, deadline: Some(10000), interval: 0, expirations: 0, nonblocking: false })
-            } else { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) };
+            } else { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) };
             let id = objects.insert(object).unwrap();
             if slot == 0 { first = id; }
         }
@@ -4410,7 +4467,7 @@ fn poll_typed_accessors_reject_wrong_kinds_and_keep_live_timer_values() {
     use poll_objects::*;
     let mut objects = Objects::new();
     let variants = [
-        Object::Counter(EventCounter { value: 1, semaphore: false, nonblocking: false }),
+        Object::Counter(EventCounter { value: 1, semaphore: false, edge_registered: false, nonblocking: false }),
         Object::Timer(Timer { clock: 1, deadline: Some(100), interval: 0, expirations: 0, nonblocking: false }),
         Object::Signals(SignalFd { mask: 0, nonblocking: false }),
         Object::Memory(MemoryFile { sysv: None, anonymous: false, retirement_uncertain: false, backing: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
@@ -4457,7 +4514,7 @@ fn poll_timer_index_skips_non_timer_objects_after_warmup() {
         for slot in 0..OBJECT_LIMIT {
             let object = if has_timer && slot == OBJECT_LIMIT - 1 {
                 Object::Timer(Timer { clock: 1, deadline: Some(10000), interval: 0, expirations: 0, nonblocking: false })
-            } else { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) };
+            } else { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) };
             objects.insert(object).unwrap();
         }
         assert_eq!(objects.timer_deadline(), if has_timer { Some(10000) } else { None });
@@ -4479,7 +4536,7 @@ fn poll_timer_index_matches_linear_state_after_kind_changes_and_swap_removal() {
     enum Model { Counter(u64), Timer(Timer) }
     fn object(model: Model) -> Object {
         match model {
-            Model::Counter(value) => Object::Counter(EventCounter { value, semaphore: false, nonblocking: false }),
+            Model::Counter(value) => Object::Counter(EventCounter { value, semaphore: false, edge_registered: false, nonblocking: false }),
             Model::Timer(timer) => Object::Timer(timer),
         }
     }
@@ -4530,7 +4587,7 @@ fn poll_timer_index_matches_linear_state_after_kind_changes_and_swap_removal() {
 fn poll_object_slot_hints_preserve_identity_and_order_through_collisions() {
     use poll_objects::{EventCounter, Object, Objects, OBJECT_LIMIT};
     fn counter(value: u64) -> Object {
-        Object::Counter(EventCounter { value, semaphore: false, nonblocking: false })
+        Object::Counter(EventCounter { value, semaphore: false, edge_registered: false, nonblocking: false })
     }
     let mut objects = Objects::new();
     let mut oracle = Vec::new();
@@ -5746,7 +5803,7 @@ fn memfd_forget_process_only_queries_vm_group_for_memory_cleanup() {
         for pid in 2..=256 { r.managed.push(Process { pid, vm_group: 9, ..Process::default() }); }
         if mode == 1 {
             r.poll_objects.insert(poll_objects::Object::Counter(poll_objects::EventCounter {
-                value: 0, semaphore: false, nonblocking: false,
+                value: 0, semaphore: false, edge_registered: false, nonblocking: false,
             })).unwrap();
         }
         let id = if mode == 2 {
@@ -5812,7 +5869,7 @@ fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm
     })).unwrap();
     for _ in 6..poll_objects::OBJECT_LIMIT {
         objects.insert(Object::Counter(poll_objects::EventCounter {
-            value: 0, semaphore: false, nonblocking: false,
+            value: 0, semaphore: false, edge_registered: false, nonblocking: false,
         })).unwrap();
     }
     let query = |objects: &mut Objects, now| {
@@ -5847,7 +5904,7 @@ fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm
 #[test]
 fn ring_membership_skips_unrelated_objects_and_tracks_moved_and_mutated_pins() {
     use poll_objects::{EventCounter, Object, Objects, IoUring, OBJECT_LIMIT};
-    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, nonblocking: false }) }
+    fn counter() -> Object { Object::Counter(EventCounter { value: 0, semaphore: false, edge_registered: false, nonblocking: false }) }
     fn ring(memory: Word, sqes: Word) -> Object { Object::Ring(IoUring {
         memory, sqes, entries: 1, cq_entries: 1, cq_offset: 0, ring_bytes: 4096,
         sqe_bytes: 4096, array: false, head: 0, tail: 0, cancel_next: false,
@@ -5929,7 +5986,7 @@ fn memfd_collection_without_rings_does_not_scan_other_objects() {
     let (mut r, id, _) = collectible_memfd(0);
     for _ in 1..poll_objects::OBJECT_LIMIT {
         r.poll_objects.insert(poll_objects::Object::Counter(poll_objects::EventCounter {
-            value: 0, semaphore: false, nonblocking: false,
+            value: 0, semaphore: false, edge_registered: false, nonblocking: false,
         })).unwrap();
     }
     // The fixture initializes memory via generic get_mut, so the first
@@ -5958,7 +6015,7 @@ fn memfd_collection_skips_global_ring_scan_for_retained_or_missing_memory() {
         }
         for _ in 1..poll_objects::OBJECT_LIMIT {
             r.poll_objects.insert(poll_objects::Object::Counter(poll_objects::EventCounter {
-                value: 0, semaphore: false, nonblocking: false,
+                value: 0, semaphore: false, edge_registered: false, nonblocking: false,
             })).unwrap();
         }
         memfd::take_collect_ring_inspections();

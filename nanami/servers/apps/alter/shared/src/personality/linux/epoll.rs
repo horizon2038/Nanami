@@ -90,7 +90,8 @@ pub(super) fn control(
         // Other providers remain level-triggered until they publish real
         // edge events. Exclusive wakeups are not implemented.
         if events & (1 << 28) != 0
-            || (events & EDGE != 0 && !super::unix::supports_edge(runtime, file)) {
+            || (events & EDGE != 0 && file.kind != LinuxFileKind::EventFd
+                && !super::unix::supports_edge(runtime, file)) {
             return Err(EOPNOTSUPP);
         }
         let offset = EVENT_BYTES - 8;
@@ -137,6 +138,11 @@ pub(super) fn control(
         _ => return Err(ENOENT),
     }
     epoll.source_mask.set(None);
+    if events & EDGE != 0 && file.kind == LinuxFileKind::EventFd {
+        if let Some(counter) = runtime.poll_objects.counter_mut(file.resource) {
+            counter.edge_registered = true;
+        }
+    }
     runtime.readiness_changes |= READY_OBJECT;
     Ok(0)
 }
@@ -272,6 +278,16 @@ fn watch_events(
     let mask = watch.events | LINUX_POLLERR as u32 | LINUX_POLLHUP as u32;
     let available = available as u16 as u32 & mask;
     if watch.events & EDGE != 0 {
+        if watch.file.kind == LinuxFileKind::EventFd {
+            // A matching counter wakeup queues the description once.
+            // Report its whole current IN/OUT mask, including a still
+            // writable counter on an IN wakeup. Keep it queued if
+            // copying the event to the caller fails.
+            if watch.pending == 0 { return Ok(0); }
+            let ready = available & (LINUX_POLLIN | LINUX_POLLOUT) as u32;
+            object_mut(runtime, id)?.watches[index].pending = ready;
+            return Ok(ready);
+        }
         let ready = available & watch.pending;
         if quiet_edges && ready != watch.pending {
             // Stream readiness is supervisor-local, and every send/capacity/

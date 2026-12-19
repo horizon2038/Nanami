@@ -48,6 +48,7 @@ pub(super) fn create(
         Object::Counter(EventCounter {
             value: value as u32 as u64,
             semaphore: flags & SEMAPHORE != 0,
+            edge_registered: false,
             nonblocking: flags & LINUX_O_NONBLOCK != 0,
         }),
         flags,
@@ -77,6 +78,9 @@ pub(super) fn read(
     };
     counter.value -= value;
     // Even a non-full counter may have a blocked multi-unit write.
+    if counter.edge_registered {
+        runtime.poll_objects.notify_file(file, LINUX_POLLOUT as u32);
+    }
     runtime.readiness_changes |= counter_writable(file.resource);
     Ok(8)
 }
@@ -104,6 +108,9 @@ pub(super) fn write(
         .checked_add(value)
         .filter(|value| *value != u64::MAX)
         .ok_or(EAGAIN)?;
+    if counter.edge_registered {
+        runtime.poll_objects.notify_file(file, LINUX_POLLIN as u32);
+    }
     runtime.readiness_changes |= counter_readable(file.resource);
     Ok(8)
 }

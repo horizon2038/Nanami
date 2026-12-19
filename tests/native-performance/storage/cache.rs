@@ -1043,10 +1043,16 @@ fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
     assert!(rt.block_cache.contains(1));
     assert!(!rt.block_cache.contains(64));
     assert!(rt.block_cache.contains(192));
-    FAKE.with_borrow_mut(|fake| fake.events.clear());
+    FAKE.with_borrow_mut(|fake| {
+        fake.events.clear();
+        fake.reads.clear();
+    });
     block_io::read_blocks(&mut rt, 1, 1).unwrap();
     block_io::read_blocks(&mut rt, 192, 64).unwrap();
-    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+    FAKE.with_borrow(|fake| {
+        assert!(fake.events.is_empty());
+        assert!(fake.reads.is_empty());
+    });
 
     // A small overwrite targets the one indexed copy in the bulk ring.
     rt.block_cache.store(193, &[42; BLOCK_SIZE], Some(block_cache::BlockKind::Data));

@@ -90,6 +90,13 @@ restores that page's write access and checks the original and modified bytes.
 Build it with `threads-x86_64.S` and `signals-x86_64.S` using the same static
 command; it is an optional functional fixture, not a default-image package.
 
+`discard-peers.c` checks repeated MADV_DONTNEED with a live CLONE_VM peer.
+It verifies an empty PROT_NONE reservation with mincore, writes at both ends
+from the peer and discards the same rounded 64-page interval again. Both
+neighbors must survive. A final 65-page discard checks the larger range.
+Build with `threads-x86_64.S` and `signals-x86_64.S` using the static command
+below.
+
 [Coalesced source construction](../native-performance/coalesced-file-sources.md)
 records `source-cohort.c`: four cold 96-MiB mappers, cancellation, per-piece /
 per-version byte patterns, independent R/RX aliases and private writes.

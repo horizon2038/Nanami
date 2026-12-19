@@ -131,6 +131,7 @@ The settings below control separate parts of the build.
 | --- | --- |
 | `NANAMI_READ_ACTOR_PRIORITY_8=1` | Use priority 8 for the mmap read actor. Its default priority is 4. |
 | `NANAMI_EXT2_FILE_FSYNC=1` | Skip writeback when ext2 can prove the requested file is already durable. Dirty dependencies can still cause a full flush. |
+| `NANAMI_EXT2_ASYNC_BARRIERS=1` | With `NANAMI_AHCI_ASYNC_WRITEBACK=1`, allow cached operations during periodic data and metadata FLUSH commands. The notification-only session needs no additional DMA window. Enable `NANAMI_AHCI_ASYNC_READ=1` as well when using asynchronous data transfers. |
 | `NANAMI_EXT2_ASYNC_WRITEBACK=1` and `NANAMI_AHCI_ASYNC_WRITEBACK=1` | With file fsync and the asynchronous device window enabled, submit eligible periodic data writeback separately from completion. |
 | `NANAMI_MEMFD_PAGE_BATCH=1` | Request independent pages in batches for eligible memfd allocations. |
 | `NANAMI_HONOKA_FBDEV_TIMER=1` | Let Honoka schedule checks of visible legacy framebuffer windows. Enable it for both Alter and Honoka. |

@@ -10,6 +10,13 @@ pub(super) enum BlockKind {
     Metadata,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PeriodicFence {
+    pub kind: BlockKind,
+    // Metadata from the same snapshot still needs submission after this fence.
+    pub follow: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WritebackFailure {
     pub error: RequestError,
@@ -939,6 +946,11 @@ impl BlockCache {
 
     pub(super) fn finish_background_write(&mut self, durable: bool) {
         for entry in &mut self.entries {
+            // The data fence releases submitted data only. The selected
+            // metadata remains pinned through its own write and fence.
+            if durable && entry.dirty == Some(BlockKind::Metadata) && !entry.submitted {
+                continue;
+            }
             if core::mem::take(&mut entry.background) && durable && entry.submitted {
                 entry.dirty = None;
                 entry.data_owner = None;
@@ -946,6 +958,14 @@ impl BlockCache {
                 self.dirty_count -= 1;
             }
         }
+    }
+
+    pub(super) fn overlaps_pending_metadata(&self, first: usize, count: usize) -> bool {
+        let Some(end) = first.checked_add(count) else { return true; };
+        self.index.range(first..end).any(|(_, &slot)| {
+            let row = &self.entries[slot];
+            row.background && !row.submitted && row.dirty == Some(BlockKind::Metadata)
+        })
     }
 
     pub(super) fn fail_background_write(&mut self, failure: WritebackFailure) {
@@ -957,62 +977,44 @@ impl BlockCache {
         if !self.is_dirty() {
             return Ok(());
         }
-        // Pressure writeback may interrupt an allocation with staged metadata
+        self.with_writeback_scratch(scratch, |cache, buf| {
+            cache.flush_dirty(port, buf, device_blocks_per_block)
+        })?;
+        for entry in &mut self.entries {
+            entry.dirty = None;
+            entry.data_owner = None;
+            entry.submitted = false;
+            entry.background = false;
+        }
+        self.dirty_count = 0;
+        Ok(())
+    }
+
+    fn with_writeback_scratch<T>(
+        &mut self,
+        scratch: &mut [u8],
+        submit: impl FnOnce(&Self, &mut [u8]) -> Result<T, WritebackFailure>,
+    ) -> Result<T, RequestError> {
+        // Pressure or a pending data fence can interrupt a store with metadata
         // or payload in the shared buffer. Preserve it even on failure.
         assert_eq!(self.scratch_backup.len(), scratch.len());
         // Every batch starts at scratch[0] and contains at most all dirty
         // blocks. The unused tail cannot be touched by either writeback pass.
         let bytes = self.dirty_count.min(scratch.len() / self.block_size) * self.block_size;
         self.scratch_backup[..bytes].copy_from_slice(&scratch[..bytes]);
-        let result = self.flush_dirty(port, scratch, device_blocks_per_block);
+        let result = submit(self, scratch);
         scratch[..bytes].copy_from_slice(&self.scratch_backup[..bytes]);
-        match result {
-            Ok(()) => {
-                for entry in &mut self.entries {
-                    entry.dirty = None;
-                    entry.data_owner = None;
-                    entry.submitted = false;
-                    entry.background = false;
-                }
-                self.dirty_count = 0;
-            }
-            Err(failure) => self.error = Some(failure),
-        }
-        result.map_err(|failure| failure.error)
+        result.map_err(|failure| {
+            self.error = Some(failure);
+            failure.error
+        })
     }
 
     fn flush_dirty(&self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), WritebackFailure> {
-        let max_blocks = scratch.len() / self.block_size;
         // Persist data before publishing metadata. This is ordered writeback,
         // not a journal: interrupted metadata updates can still require fsck.
         for kind in [BlockKind::Data, BlockKind::Metadata] {
-            let mut first = 0;
-            let mut count = 0;
-            let mut wrote = false;
-            for (&block, &slot) in &self.index {
-                if self.entries[slot].dirty != Some(kind) {
-                    continue;
-                }
-                wrote = true;
-                if kind == BlockKind::Data && self.entries[slot].submitted {
-                    continue;
-                }
-                if count != 0 && (block != first + count || count == max_blocks) {
-                    self.write_run(port, first, count, kind, device_blocks_per_block)?;
-                    count = 0;
-                }
-                if count == 0 {
-                    first = block;
-                }
-                scratch[count * self.block_size..(count + 1) * self.block_size].copy_from_slice(
-                    &self.data[slot * self.block_size..(slot + 1) * self.block_size],
-                );
-                count += 1;
-                wrote = true;
-            }
-            if count != 0 {
-                self.write_run(port, first, count, kind, device_blocks_per_block)?;
-            }
+            let wrote = self.write_kind(port, scratch, device_blocks_per_block, kind, false)?;
             if wrote {
                 nanami_client::block::block_device_flush(port).map_err(|error| WritebackFailure {
                     error,
@@ -1024,6 +1026,84 @@ impl BlockCache {
             }
         }
         Ok(())
+    }
+
+    /// Submit one class of dirty blocks using the same coalescing as fsync.
+    /// An earlier range submission still requires a durability barrier.
+    fn write_kind(
+        &self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize, kind: BlockKind,
+        selected_only: bool,
+    ) -> Result<bool, WritebackFailure> {
+        let max_blocks = scratch.len() / self.block_size;
+        let mut first = 0;
+        let mut count = 0;
+        let mut wrote = false;
+        for (&block, &slot) in &self.index {
+            if self.entries[slot].dirty != Some(kind)
+                || (selected_only && !self.entries[slot].background)
+            {
+                continue;
+            }
+            wrote = true;
+            if kind == BlockKind::Data && self.entries[slot].submitted {
+                continue;
+            }
+            if count != 0 && (block != first + count || count == max_blocks) {
+                self.write_run(port, first, count, kind, device_blocks_per_block)?;
+                count = 0;
+            }
+            if count == 0 {
+                first = block;
+            }
+            scratch[count * self.block_size..(count + 1) * self.block_size].copy_from_slice(
+                &self.data[slot * self.block_size..(slot + 1) * self.block_size],
+            );
+            count += 1;
+        }
+        if count != 0 {
+            self.write_run(port, first, count, kind, device_blocks_per_block)?;
+        }
+        Ok(wrote)
+    }
+
+    /// Return the pending fence, if any. Dirty rows stay resident. Any store
+    /// after submission clears that row's background mark, so completing an
+    /// old fence cannot retire a newer generation of the same block.
+    pub(super) fn submit_periodic(
+        &mut self, port: Word, scratch: &mut [u8], ratio: usize, first: BlockKind,
+    ) -> Result<Option<PeriodicFence>, RequestError> {
+        self.check_writable()?;
+        if !self.is_dirty() {
+            return Ok(None);
+        }
+        // Only a continuation starts at metadata. Never publish newer
+        // allocation metadata before the data it depends on is durable.
+        let continuation = first == BlockKind::Metadata;
+        let selected = self.with_writeback_scratch(scratch, |cache, buf| {
+            if cache.write_kind(port, buf, ratio, first, continuation)? {
+                return Ok(Some(first));
+            }
+            if !continuation && cache.write_kind(port, buf, ratio, BlockKind::Metadata, false)? {
+                return Ok(Some(BlockKind::Metadata));
+            }
+            Ok(None)
+        })?;
+        let Some(kind) = selected else { return Ok(None); };
+        let mut follow = false;
+        for entry in &mut self.entries {
+            if continuation && !entry.background {
+                continue;
+            }
+            debug_assert_eq!(entry.background, continuation);
+            if entry.dirty == Some(kind) {
+                entry.background = true;
+                entry.submitted = true;
+            } else if entry.dirty == Some(BlockKind::Metadata) {
+                entry.background = true;
+                follow = true;
+            }
+        }
+        Ok(Some(PeriodicFence { kind, follow }))
     }
 
     fn write_run(

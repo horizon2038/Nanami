@@ -34,6 +34,9 @@ pub const BLOCK_DEVICE_CONTROL_ATTACH_DMA_READ_MEMORY: Word = 3;
 pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ: Word = 4;
 /// Check whether an opened asynchronous window also allows writeback.
 pub const BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK: Word = 5;
+/// Register the legacy session owner's notification slot (arg1) for FLUSH
+/// tickets only. No DMA mapping is created or returned.
+pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH: Word = 6;
 
 pub const BLOCK_DEVICE_DEFAULT_SHM_BYTES: Word = 0x10000;
 pub const BLOCK_DEVICE_BLOCK_SIZE: Word = 1024;

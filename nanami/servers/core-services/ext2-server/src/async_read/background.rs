@@ -1,11 +1,12 @@
 //! A periodic writeback snapshot shares the device window with source reads.
 use super::*;
-use crate::block_cache::{BlockKind, WritebackFailure};
+use crate::block_cache::{BlockKind, PeriodicFence, WritebackFailure};
 
 #[derive(Clone, Copy)]
 enum Operation {
     Write { first: usize, count: usize },
     Barrier,
+    Periodic(PeriodicFence),
 }
 
 pub(super) struct Writeback {
@@ -25,6 +26,22 @@ impl Writeback {
         self.enabled = block::block_device_async_writeback_supported(port) == Ok(true);
         if self.enabled && !cfg!(test) {
             nanami_runtime::println!("[ext2-server] asynchronous data writeback enabled");
+        }
+    }
+
+    pub(super) fn open_flush(&mut self, port: Word) {
+        match block::block_device_open_async_flush(port, nanami_runtime::PROCESS_SLOT_NOTIFICATION) {
+            Ok(()) => {
+                self.enabled = true;
+                if !cfg!(test) {
+                    nanami_runtime::println!("[ext2-server] asynchronous FLUSH enabled");
+                }
+            }
+            Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION | OS_RESPONSE_INVALID_ARGUMENT))
+            | Err(RequestError::Unsupported) => {}
+            // Registration may have succeeded at the provider. Do not open
+            // a second session. No disk command has been issued yet.
+            Err(error) => log_request_error("[ext2-server] async FLUSH registration: ", error),
         }
     }
 
@@ -53,11 +70,15 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
     runtime.block_cache.check_writable()?;
     let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
-    // Holds the only writable reference until a matching device fence. A
-    // queued source read owns its request but has not used this window yet.
-    let window =
-        unsafe { core::slice::from_raw_parts_mut(reads.window as *mut u8, reads.capacity) };
-    let result = runtime.block_cache.prepare_background_write(window);
+    let result = if reads.window != 0 && super::writeback::file_sync_enabled() {
+        // A queued read has not acquired this window. The next DMA command
+        // owns its bytes until the corresponding device fence.
+        let window =
+            unsafe { core::slice::from_raw_parts_mut(reads.window as *mut u8, reads.capacity) };
+        runtime.block_cache.prepare_background_write(window)
+    } else {
+        Ok(None)
+    };
     let pending = match result {
         Ok(Some((_, 0))) => reads
             .submit_background(runtime, Operation::Barrier)
@@ -65,6 +86,8 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
         Ok(Some((first, count))) => reads
             .submit_background(runtime, Operation::Write { first, count })
             .map(|()| true),
+        Ok(None) if periodic_barriers() && runtime.block_cache.is_dirty() =>
+            reads.submit_periodic(runtime, BlockKind::Data).map(|()| true),
         Ok(None) => Ok(false),
         Err(error) => Err(error),
     };
@@ -78,16 +101,36 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
 }
 
-/// Pressure, freeze, and explicit sync retain their synchronous semantics.
-/// Drain only the command in flight before handing the cache to that path.
+/// Only an overwrite of this generation's unsent metadata needs a fence.
+/// Submitted bytes are already owned by the device. Other writes either
+/// invalidate their data mark or belong entirely to the next generation.
+pub(crate) fn before_store(
+    runtime: &mut Ext2Runtime, block: usize, count: usize,
+) -> Result<(), RequestError> {
+    if periodic_barriers() && matches!(
+        runtime.async_read.background.pending,
+        Some((_, Operation::Periodic(PeriodicFence { follow: true, .. })))
+    ) && runtime.block_cache.overlaps_pending_metadata(block, count) {
+        drain(runtime, false)?;
+    }
+    Ok(())
+}
+
+/// Pressure, freeze, range submission and explicit sync require the last
+/// fence too. Each pass belongs to one snapshot, so draining is bounded.
 pub(crate) fn settle_background(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
+    drain(runtime, true)
+}
+
+fn drain(runtime: &mut Ext2Runtime, through_final: bool) -> Result<(), RequestError> {
     if runtime.async_read.has_background_write() {
         let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
         reads.finish_background_io(runtime, true);
+        if through_final && reads.has_background_write() {
+            reads.finish_background_io(runtime, true);
+        }
         runtime.async_read = reads;
-        // A source or ordinary read may have queued behind the write. Drive
-        // it from dispatch, after this caller releases its synchronous scratch.
-        nanami_runtime::ipc::preserve_interrupted_notification(block::BLOCK_DEVICE_READ_NOTIFICATION);
+        // Resume queued reads only after this caller releases its scratch.
         wake();
     }
     runtime.block_cache.check_writable()
@@ -98,6 +141,24 @@ fn wake() {
 }
 
 impl Reads {
+    fn submit_periodic(
+        &mut self,
+        runtime: &mut Ext2Runtime,
+        first: BlockKind,
+    ) -> Result<(), RequestError> {
+        // The synchronous WRITE path owns the normal scratch. FLUSH carries
+        // no data and uses a ticket on the separate asynchronous session.
+        let scratch = unsafe {
+            core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
+        };
+        if let Some(fence) = runtime.block_cache.submit_periodic(
+            runtime.block_port, scratch, runtime.device_blocks_per_block, first,
+        )? {
+            self.submit_background(runtime, Operation::Periodic(fence))?;
+        }
+        Ok(())
+    }
+
     fn submit_background(
         &mut self,
         runtime: &mut Ext2Runtime,
@@ -108,7 +169,7 @@ impl Reads {
                 let ratio = runtime.device_blocks_per_block;
                 block::block_device_submit_write(runtime.block_port, first * ratio, count * ratio)
             }
-            Operation::Barrier => block::block_device_submit_flush(runtime.block_port),
+            Operation::Barrier | Operation::Periodic(_) => block::block_device_submit_flush(runtime.block_port),
         };
         match submitted {
             Ok((ticket, ready)) => {
@@ -131,7 +192,7 @@ impl Reads {
         };
         let expected = match operation {
             Operation::Write { count, .. } => count * runtime.block_size,
-            Operation::Barrier => 0,
+            Operation::Barrier | Operation::Periodic(_) => 0,
         };
         let collected = block::block_device_collect_writeback(runtime.block_port, ticket, wait);
         if collected == Ok(None) && !wait {
@@ -169,6 +230,15 @@ impl Reads {
                 }
             }
             Operation::Barrier => runtime.block_cache.finish_background_write(true),
+            Operation::Periodic(fence) => {
+                runtime.block_cache.finish_background_write(true);
+                if fence.follow {
+                    if let Err(error) = self.submit_periodic(runtime, BlockKind::Metadata) {
+                        // Both submission paths retain the failure in the cache.
+                        log_request_error("[ext2-server] metadata writeback failed: ", error);
+                    }
+                }
+            }
         }
     }
 
@@ -183,11 +253,14 @@ impl Reads {
         self.failed = true;
         let (flush, block, blocks) = match operation {
             Operation::Write { first, count } => (false, first, count),
-            Operation::Barrier => (true, 0, 0),
+            Operation::Barrier | Operation::Periodic(_) => (true, 0, 0),
         };
         runtime.block_cache.fail_background_write(WritebackFailure {
             error,
-            kind: BlockKind::Data,
+            kind: match operation {
+                Operation::Periodic(fence) => fence.kind,
+                _ => BlockKind::Data,
+            },
             flush,
             block,
             blocks,

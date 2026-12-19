@@ -130,6 +130,24 @@ pub fn block_device_open_async_read(
     Ok((window, capacity))
 }
 
+/// Bind notifications without granting access to an asynchronous DMA window.
+pub fn block_device_open_async_flush(
+    service_port: CapabilityDescriptor,
+    notification_slot: Word,
+) -> Result<(), RequestError> {
+    let (status, window, bytes) = call_port(
+        service_port, BLOCK_DEVICE_REQUEST_CONTROL, BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH,
+        notification_slot, 0, 0, 3,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if window != 0 || bytes != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(())
+}
+
 pub fn block_device_submit_read(
     service_port: CapabilityDescriptor,
     block_index: Word,

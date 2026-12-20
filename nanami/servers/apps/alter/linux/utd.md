@@ -23,6 +23,8 @@ VM barriers stop local receivers before resuming the guest through the
 controller. Signal delivery, group exit, filter synchronization and
 explicit mapping requests that reach the receiver range also revoke
 affected routes. A newly allocated task slot always starts centrally.
+The shared VM owner retains the page tables even when a short-lived
+peer installs the first receiver. Each peer owns its temporary RX frame.
 
 On a dedicated test guest, build `tests/alter-linux/utd-shared.c` with
 `gcc -O2 -pthread -static -no-pie`. Run it once with no arguments and
@@ -31,6 +33,15 @@ temporary address range with a fixed mapping. Check for exit status zero
 and `UTD-SHARED-PASS` after both runs. Use the separate
 [concurrent benchmark](../../../../../tests/native-performance/syscall-latency.md)
 for timings.
+
+Also build `tests/alter-linux/utd-clone-vm.c` with the same flags.
+Run it repeatedly on 1 and 4 vCPUs and check for exit status zero and
+`UTD-CLONE-VM-PASS` each time. It forks while a separate thread group
+shares the VM, reaps both children, and exercises the parent's private
+receiver again. Run with no argument for normal scheduling, then with
+`owner-first` and `peer-first` to control which task first issues a run
+of identity calls. Both orders must work even when a new fork reuses
+resources released by the previous peer.
 
 ## Private address spaces
 

@@ -222,10 +222,15 @@ impl Alpha {
                 }
             }
         }
+        // PageTables::release is keyed by descriptor, even when two
+        // descriptors refer to the same address space. A peer may be
+        // reaped while the owner still uses this table and its ready hint.
+        let space = self.processes.memory_context(pid)
+            .ok_or(CapabilityError::InvalidArgument)?.address_space;
         let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
         for va in (base..end).step_by(PAGE_SIZE) {
             if !vm.page_tables_ready(va) {
-                self.memory.ensure_page_tables(task.address_space, va, vm)?;
+                self.memory.ensure_page_tables(space, va, vm)?;
             }
         }
         // A transport failure may leave a PTE installed. Never reuse the

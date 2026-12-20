@@ -24,6 +24,7 @@ struct OsRequestEvent {
 enum Call {
     Create(Word),
     Copy(Word, Word, Word),
+    PrepareTables(Word, Word),
     Map(Word, Word, Word),
     Affinity(Word, Word),
     Configure(Word, Word, Word, Word, Word),
@@ -68,8 +69,8 @@ struct Alpha {
 }
 struct Memory;
 impl Memory {
-    fn ensure_page_tables(&mut self, _: Word, _: Word, _: &mut vm_space::VmSpace) -> ResultCode {
-        Ok(())
+    fn ensure_page_tables(&mut self, space: Word, va: Word, _: &mut vm_space::VmSpace) -> ResultCode {
+        call(Call::PrepareTables(space, va))
     }
 }
 impl Alpha {
@@ -485,6 +486,27 @@ fn shared_vm_exposes_one_rx_page_and_keeps_the_ipc_frame_and_stack_private() {
     ]);
     assert_eq!(a.handle_fault_receiver(req), Ok(0));
     assert!(calls().is_empty());
+}
+
+#[test]
+fn first_receiver_in_a_vm_peer_allocates_tables_for_the_surviving_owner() {
+    let (mut a, mut req) = setup();
+    a.processes.install_process(2, 9, 202, 110, 111, 112, 113, 2, 3, 0, 4096, 8192).unwrap();
+    a.processes.ensure_vm_space_for_pid(2).unwrap();
+    a.processes.seal_capabilities(2).unwrap();
+    a.processes.share_address_space(1, 2).unwrap();
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+    req.arg3 = PAGE_SIZE;
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    let ops = calls();
+    // Reaping task 1 retires tables keyed by 102. Its RX frame and PCB
+    // are temporary, but task 2 must retain the shared page table.
+    assert!(ops.contains(&Call::PrepareTables(112, req.arg1)), "{ops:?}");
+    assert!(!ops.contains(&Call::PrepareTables(102, req.arg1)));
+    assert!(ops.contains(&Call::Map(102, slot(26), req.arg1)));
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER;
+    assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+    assert!(calls().ends_with(&[Call::Unmap(102, req.arg1)]));
 }
 
 #[test]

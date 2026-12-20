@@ -690,6 +690,24 @@ log for `[alter.utd.peer]` at `entry=0x7ffffe803000` and then
 A functional pass alone cannot prove that the guest
 used the same-address-space peer.
 
+For shared address spaces on x86-64, build both checks statically.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -pthread -static -no-pie utd-shared.c -o utd-shared
+cc -O2 -Wall -Wextra -Werror -static -no-pie utd-clone-vm.c -o utd-clone-vm
+```
+
+Run `utd-shared`, `utd-shared window` and `utd-clone-vm` in both launch modes.
+Only use `window` inside a disposable test guest. It reserves 192 pages
+starting at `0x7ffffe800000` with MAP_FIXED while sibling threads issue
+identity queries. Check for exit status zero, two `UTD-SHARED-PASS` lines
+and one `UTD-CLONE-VM-PASS` line. The first test uses four pthreads with
+one TGID and separate TIDs. The second test uses CLONE_VM with separate
+TGIDs and forks while the other group is active. It checks that the VM
+peers see each other's writes and that the fork child's writes remain
+private. Run the [throughput benchmark](../native-performance/syscall-latency.md)
+separately from the functional checks and instruction traces.
+
 `debian-performance.c` times three complete samples of 2,048 getpid calls,
 16 fork/wait operations and 16 fork/exec/wait operations using Debian's real
 `/usr/bin/true`. Each result/status is checked. Install it with a guest basename

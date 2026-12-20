@@ -1,0 +1,83 @@
+/* A CLONE_VM process is a separate group. Fork while the other group
+ * is still issuing identity calls in the shared VM. */
+#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum { STACK = 128 * 1024, ROUNDS = 4 };
+static atomic_int ready, done;
+static long original;
+static volatile unsigned char *page;
+
+static int match(long pid) {
+    return syscall(SYS_getpid) == pid && syscall(SYS_gettid) == pid;
+}
+
+static int peer(void *unused) {
+    (void)unused;
+    long id = syscall(SYS_gettid);
+    if (id <= 0 || id == original) return 41;
+    for (int i = 0; i < 96; ++i)
+        if (!match(id)) return 42;
+    page[0] = 73;
+    atomic_store(&ready, (int)id);
+    while (!atomic_load(&done))
+        if (!match(id)) return 43;
+    if (page[0] != 73) return 44;
+    page[0] = 27;
+    return 0;
+}
+
+static int one(void *stack) {
+    atomic_store(&ready, 0);
+    atomic_store(&done, 0);
+    page[0] = 10;
+    int sibling = clone(peer, (char *)stack + STACK, CLONE_VM | SIGCHLD, NULL);
+    if (sibling <= 0 || sibling == original) return 31;
+    for (int i = 0; i < 1000000 && !atomic_load(&ready); ++i)
+        if (!match(original)) return 32;
+    if (atomic_load(&ready) != sibling || page[0] != 73) return 33;
+    for (int i = 0; i < 128; ++i)
+        if (!match(original)) return 34;
+    pid_t child = fork();
+    if (child < 0) return 35;
+    if (!child) {
+        long pid = syscall(SYS_getpid);
+        if (pid <= 0 || pid == sibling || pid == original || page[0] != 73) _exit(51);
+        for (int i = 0; i < 128; ++i)
+            if (!match(pid)) _exit(52);
+        page[0] = 92;
+        _exit(page[0] == 92 ? 0 : 53);
+    }
+    int status = -1;
+    if (waitpid(child, &status, 0) != child || status || page[0] != 73) return 36;
+    atomic_store(&done, 1);
+    if (waitpid(sibling, &status, 0) != sibling || status || page[0] != 27) return 37;
+    for (int i = 0; i < 128; ++i)
+        if (!match(original)) return 38;
+    return 0;
+}
+
+int main(void) {
+    original = syscall(SYS_getpid);
+    void *stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (original <= 0 || stack == MAP_FAILED || page == MAP_FAILED) return 21;
+    for (int i = 0; i < ROUNDS; ++i) {
+        int result = one(stack);
+        if (result) {
+            atomic_store(&done, 1);
+            return result;
+        }
+    }
+    if (munmap(stack, STACK) || munmap((void *)page, 4096)) return 22;
+    puts("UTD-CLONE-VM-PASS");
+    return 0;
+}

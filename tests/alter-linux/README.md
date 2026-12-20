@@ -2124,6 +2124,15 @@ mappings through mmap, mprotect, mremap and brk. Read-only and shared
 mappings remain usable. Also check that munmap releases the charge before
 the next private mapping. Require `DATA-LIMIT-PASS`.
 
+## Passing process memory statistics over a UNIX socket
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o proc-rights proc-rights.c`.
+Run on Linux and in the guest. After fork the parent opens its own
+`statm` and `status`, sends both in one SCM_RIGHTS message and closes them.
+The child waits for confirmation of the close before reading either file.
+It checks read-only access, close-on-exec, a positive page count and the
+parent's PID in the status record. Require `PROC-RIGHTS-PASS`.
+
 ## Poll on a one-way UNIX socket pair
 
 Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o unix-half-close unix-half-close.c`.

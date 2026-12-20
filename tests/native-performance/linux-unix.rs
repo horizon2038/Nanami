@@ -21,10 +21,23 @@ use constants::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
 mod numbers;
 use numbers::*;
-enum VirtualNode { DevNull, DevZero }
-impl VirtualNode {
-    fn from_id(id: usize) -> Option<Self> {
-        match id { 4 => Some(Self::DevNull), 5 => Some(Self::DevZero), _ => None }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/virtual_fs.rs"]
+mod virtual_fs;
+use virtual_fs::VirtualNode;
+mod arch {
+    pub const PROC_VERSION: &[u8] = b"";
+}
+mod procfs {
+    use super::*;
+
+    pub(super) fn node(resource: Word) -> Option<VirtualNode> {
+        VirtualNode::from_id(resource as u32 as Word)
+    }
+
+    pub(super) fn validate(runtime: &Runtime, caller: Word, resource: Word) -> Result<(), i32> {
+        let caller = runtime.managed_process(caller).ok_or(ENOENT)?;
+        let target = runtime.managed_process(resource >> 32).ok_or(ENOENT)?;
+        (caller.rootfs.leader == target.rootfs.leader).then_some(()).ok_or(ENOENT)
     }
 }
 
@@ -1718,6 +1731,51 @@ fn stateless_null_and_zero_devices_are_transferable_but_process_relative_views_a
         }, 0).unwrap();
         let expected = if node == 13 { -(EOPNOTSUPP as isize) } else { 1 };
         assert_eq!(send_rights(&mut runtime, sender, &[fd as i32], b"x"), EmulationAction::Return(expected));
+    }
+}
+#[test]
+fn proc_sample_rights_require_a_bound_visible_pid_and_keep_the_target() {
+    let mut r = Runtime::new();
+    let [sender, receiver] = pair(&mut r, 1);
+    let mut open = |pid: Word, node: VirtualNode| {
+        r.allocate_linux_file(10, LinuxFile {
+            kind: LinuxFileKind::VirtualFile,
+            resource: (pid << 32) | node.id(),
+            ..LinuxFile::EMPTY
+        }, 0).unwrap() as i32
+    };
+    let files = [open(20, VirtualNode::ProcStatm), open(20, VirtualNode::ProcStatus)];
+    let invalid = [
+        open(0, VirtualNode::ProcStatm), open(0, VirtualNode::ProcStatus),
+        open(20, VirtualNode::ProcMaps), open(20, VirtualNode::DevNull),
+        open(30, VirtualNode::ProcStatus),
+    ];
+    for fd in invalid {
+        assert_eq!(send_rights(&mut r, sender, &[files[0], fd], b"x"),
+            EmulationAction::Return(-(EOPNOTSUPP as isize)));
+    }
+    r.managed_process_mut(20).unwrap().rootfs.leader = 1;
+    assert_eq!(send_rights(&mut r, sender, &files, b"x"),
+        EmulationAction::Return(-(EOPNOTSUPP as isize)));
+    r.managed_process_mut(20).unwrap().rootfs.leader = 0;
+    assert_eq!(send_rights(&mut r, sender, &files, b"p"), EmulationAction::Return(1));
+    for fd in files {
+        close_linux_fd(&mut r, 10, fd as Word).unwrap();
+    }
+    let mut payload = [0; 1];
+    let mut control = [0; 24];
+    let mut iov = [Iov { pointer: payload.as_mut_ptr() as Word, len: payload.len() }];
+    let mut message = header(&mut iov, &mut control);
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG,
+        [receiver as Word, &mut message as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+        EmulationAction::Return(1));
+    assert_eq!(payload, *b"p");
+    for (bytes, node) in control[16..].chunks_exact(4).zip([VirtualNode::ProcStatm, VirtualNode::ProcStatus]) {
+        let fd = i32::from_ne_bytes(bytes.try_into().unwrap()) as Word;
+        let file = r.linux_file(10, fd).unwrap();
+        assert_eq!(file.kind, LinuxFileKind::VirtualFile);
+        assert_eq!(file.resource, (20 << 32) | node.id());
+        assert_eq!(file.flags & LINUX_FD_CLOEXEC, LINUX_FD_CLOEXEC);
     }
 }
 fn create_socket(r: &mut Runtime, pid: Word, kind: Word) -> Word {

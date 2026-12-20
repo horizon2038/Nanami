@@ -298,6 +298,18 @@ fn gather_payload(this: &Socket, output: &mut [u8]) -> Result<(), i32> {
     Err(EAGAIN)
 }
 
+fn transferable_virtual_file(runtime: &Runtime, pid: Word, resource: Word) -> bool {
+    match super::procfs::node(resource) {
+        Some(VirtualNode::DevNull | VirtualNode::DevZero) => resource >> 32 == 0,
+        // These read-only files bind the target at open. Keep the full
+        // resource so procfs rechecks visibility for the reader on each read.
+        Some(VirtualNode::ProcStatm | VirtualNode::ProcStatus) => {
+            resource >> 32 != 0 && super::procfs::validate(runtime, pid, resource).is_ok()
+        }
+        _ => false,
+    }
+}
+
 fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<LinuxFile>, i32> {
     let mut files = Vec::new();
     if message.control_len == 0 {
@@ -347,7 +359,7 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
                 // mutable bind/status metadata in the descriptor itself.
                 if !file.has_posix_backend()
                     && !(file.kind == LinuxFileKind::VirtualFile
-                        && matches!(VirtualNode::from_id(file.resource), Some(VirtualNode::DevNull | VirtualNode::DevZero)))
+                        && transferable_virtual_file(runtime, pid, file.resource))
                     && !matches!(
                         file.kind,
                         LinuxFileKind::PipeRead

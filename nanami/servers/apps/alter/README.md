@@ -24,11 +24,18 @@ changes it. The option is Linux-only.
 
 In UtD, A9N can route a fault to a **second thread in the same guest
 address space**. Both threads use the same top-level page table. After
-eight consecutive eligible calls by the sole thread of a VM, the receiver
-can answer further calls with a fault IPC and reply. Tracing, profiling,
-pending signals and VM sharing suppress activation.
+eight consecutive eligible calls by a guest thread, its receiver can
+answer further calls with a fault IPC and reply. Tracing, profiling,
+active syscall filters and pending signals suppress activation.
 
-Alter finds three adjacent free pages below the vDSO or in the private
+In a shared VM each thread can have a separate stackless receiver on
+the same CPU as that thread. A single RX page holds code, thread ID,
+thread group ID and cached POSIX session credentials. This path handles
+`getpid`, `gettid`, `getuid`, `getgid`, `geteuid` and `getegid`.
+Uncached values and other calls return to Alter. Siblings can run
+concurrently. The IPC frame and stack stay outside the guest mappings.
+
+For a sole VM user, Alter finds three free pages below the vDSO or in the private
 mapping range. It respects PROT_NONE reservations. Alpha checks all three
 pages against resident, lazy, device and shared mappings. Only an explicit
 occupancy response permits trying a different address.
@@ -41,9 +48,10 @@ occupancy response permits trying a different address.
 
 The receiver uses a separate capability root with a private fault port and
 an identified callback to Alter. The guest retains its sealed root. Alter's
-management stack, heap and capabilities stay in the controller. The guest
-can read the entire reservation and write the stack. No guest pointer is
-taken as a trusted Rust reference. The guest is blocked during a local call.
+management stack, heap and capabilities stay in the controller. The sole
+VM user can read the entire reservation and write the stack. No guest
+pointer is taken as a trusted Rust reference. The calling thread is
+blocked during a local call.
 
 A [shared Rust dispatcher](linux/utd.md) handles stable queries and selected
 virtual-device operations. The controller checks eligibility against its

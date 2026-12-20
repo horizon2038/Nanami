@@ -452,3 +452,54 @@ fn receiver_output_requires_an_exclusive_writable_translation() {
         assert_eq!(calls().is_empty(), !allowed);
     }
 }
+
+#[test]
+fn shared_vm_exposes_one_rx_page_and_keeps_the_ipc_frame_and_stack_private() {
+    let (mut a, mut req) = setup();
+    install(&mut a.processes, 2, 202);
+    a.processes.share_address_space(2, 1).unwrap();
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+    assert_eq!(a.handle_fault_receiver(stop(req)), Err(CapabilityError::InvalidArgument));
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::InvalidArgument));
+    req.arg3 = PAGE_SIZE;
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+    a.processes.seal_capabilities(2).unwrap();
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    let operations = calls();
+    assert_eq!(operations.iter().filter(|c| matches!(c, Call::Map(..))).count(), 1);
+    assert!(operations.contains(&Call::Map(102, slot(26), 0x8000)));
+    assert!(operations.contains(&Call::Affinity(slot(23), 2)));
+    assert!(a.require_receiver_detached(1).is_err());
+    assert_eq!(a.handle_fault_receiver(req), Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED));
+    assert!(calls().is_empty());
+
+    // The ordinary control message stops both PCBs, then removes only code.
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER;
+    assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+    assert_eq!(calls(), [
+        Call::Stop(101), Call::Stop(slot(23)),
+        Call::Configure(101, 0, 0, 0, slot(22)),
+        Call::Configure(slot(23), slot(28), 0, 0, 0),
+        Call::Unmap(102, 0x8000),
+    ]);
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn scalar_reservations_are_checked_across_distinct_caps_for_the_same_vm() {
+    let (mut a, mut req) = setup();
+    a.processes.install_process(2, 9, 202, 110, 111, 112, 113, 2, 3, 0, 4096, 8192).unwrap();
+    a.processes.share_address_space(2, 1).unwrap();
+    a.processes.seal_capabilities(2).unwrap();
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+    req.arg3 = PAGE_SIZE;
+    assert_eq!(a.handle_fault_receiver(req), Ok(1));
+    calls();
+    req.arg0 = 2;
+    assert_eq!(a.handle_fault_receiver(req), Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED));
+    req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+}

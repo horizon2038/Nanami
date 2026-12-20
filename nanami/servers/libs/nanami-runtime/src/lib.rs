@@ -1227,6 +1227,15 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
 }
 
+/// A stackless peer reads only the immutable image and the IPC registers.
+pub fn request_process_scalar_receiver(
+    pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
+) -> Result<FaultReceiverState, RequestError> {
+    if pid == 0 || base == 0 { return Err(RequestError::InvalidArgument); }
+    fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR,
+        pid, base, image.as_ptr() as Word, image.len())
+}
+
 /// Validate a resident target page in the same transaction as installation.
 /// The supervisor must keep this VM exclusive until the receiver is detached.
 pub fn request_process_fault_receiver_with_page(
@@ -1249,7 +1258,8 @@ fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3:
         // Older Alpha rejects an unknown request before installing a peer.
         // Never retry the installation without the page check.
         (nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT, 0)
-            if code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE =>
+            if matches!(code, nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
+                | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR) =>
             Ok(FaultReceiverState::Inactive),
         (OS_RESPONSE_OK, 0) => Ok(FaultReceiverState::Inactive),
         (OS_RESPONSE_OK, 1) if base != 0 => Ok(FaultReceiverState::Active),

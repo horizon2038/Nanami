@@ -25,7 +25,7 @@ pub(super) enum Receiver {
     Unavailable,
     Quarantined,
     Idle,
-    Running(Word),
+    Running { base: Word, pages: usize },
 }
 
 fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
@@ -53,7 +53,7 @@ impl Alpha {
     // handback first, including when a previous detach failed partway.
     pub(super) fn require_receiver_detached(&self, pid: Word) -> Result<(), CapabilityError> {
         if self.receivers.iter().any(|(owner, state)| {
-            *owner == pid && matches!(state, Receiver::Running(_) | Receiver::Quarantined)
+            *owner == pid && matches!(state, Receiver::Running { .. } | Receiver::Quarantined)
         }) {
             return Err(CapabilityError::IllegalOperation);
         }
@@ -105,16 +105,24 @@ impl Alpha {
                     && p.pid != p.reaper_pid
             })
             .ok_or(CapabilityError::PermissionDenied)?;
+        let scalar = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+        // Keep the IPC buffer private to A9N. A running VM sibling must
+        // never be able to modify a receiver's stack or inspect its frame.
+        let layout = if scalar { &LAYOUT[..1] } else { &LAYOUT[..] };
+        let bytes = layout.len() * PAGE_SIZE;
         let check_page = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
         let (base, source) = (request.arg1, request.arg2);
         let len = if check_page { PAGE_SIZE } else { request.arg3 };
+        if scalar && len != PAGE_SIZE {
+            return Err(CapabilityError::InvalidArgument);
+        }
         if (base, source, len) == (0, 0, 0) {
             arch::process_control_block::suspend(task.pcb)?;
             self.stop_receiver(&task)?;
             return Ok(0);
         }
         if base == 0
-            || base > (1usize << 47) - WINDOW
+            || base > (1usize << 47) - bytes
             || base % PAGE_SIZE != 0
             || source == 0
             || !(1..=PAGE_SIZE).contains(&len)
@@ -122,7 +130,23 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if task.memory_owner != pid || self.processes.has_memory_peers(pid) {
+        if scalar {
+            if !self.processes.vm_users_sealed(pid) {
+                return Ok(0);
+            }
+            // Receiver frames are deliberately absent from the guest RAM
+            // index. Siblings reference the same VM through different caps.
+            for &(other, state) in &self.receivers {
+                if self.processes.memory_owner_pid(other) != task.memory_owner { continue; }
+                match state {
+                    Receiver::Quarantined => return Ok(0),
+                    Receiver::Running { base: start, pages }
+                        if start < base + bytes && base < start + pages * PAGE_SIZE =>
+                            return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED),
+                    _ => {}
+                }
+            }
+        } else if task.memory_owner != pid || self.processes.has_memory_peers(pid) {
             return Ok(0);
         }
         // The supervisor checked its VMAs. It cannot see every resident
@@ -151,14 +175,14 @@ impl Alpha {
                 return Ok(0);
             }
         }
-        let end = base + WINDOW;
+        let end = base + bytes;
         if (base..end).step_by(PAGE_SIZE).any(|va|
             vm.find_frame(va).is_some() || vm.mapping_is_uncertain(va))
             || vm.has_device_pages(base, end)
-            || self.processes.lazy_mapping_overlaps(pid, base, end)
+            || self.processes.lazy_mapping_overlaps(task.memory_owner, base, end)
             || self
                 .processes
-                .shared_memory_overlapping_range(pid, base, WINDOW)
+                .shared_memory_overlapping_range(task.memory_owner, base, bytes)
                 .is_some()
         {
             // No changes have been attempted. Only this response permits
@@ -169,7 +193,7 @@ impl Alpha {
         let first = index.is_none();
         let index = match index {
             Some(i) => match self.receivers[i].1 {
-                Receiver::Running(_) | Receiver::Quarantined => {
+                Receiver::Running { .. } | Receiver::Quarantined => {
                     return Err(CapabilityError::IllegalOperation);
                 }
                 Receiver::Unavailable => return Ok(0),
@@ -207,13 +231,13 @@ impl Alpha {
         // A transport failure may leave a PTE installed. Never reuse the
         // reservation or run either thread on an incomplete installation.
         self.receivers[index].1 = Receiver::Quarantined;
-        for (offset, (cap, rights)) in LAYOUT.into_iter().enumerate() {
+        for (offset, &(cap, rights)) in layout.iter().enumerate() {
             let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
                 .ok_or(CapabilityError::InvalidArgument)?;
             arch::address_space::map(task.address_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
         }
         // From here on failure requires a stop or tear-down, never a retry.
-        self.receivers[index].1 = Receiver::Running(base);
+        self.receivers[index].1 = Receiver::Running { base, pages: layout.len() };
         // Reapply affinity on every arm. The guest may have moved while
         // detached. A failed configure must not route faults or start the PCB.
         let config = ConfigurationInfo::new(
@@ -244,7 +268,7 @@ impl Alpha {
         let Some((_, state)) = self.receivers.iter_mut().find(|(id, _)| *id == task.pid) else {
             return Ok(());
         };
-        let Receiver::Running(base) = *state else {
+        let Receiver::Running { base, pages } = *state else {
             return Ok(());
         };
         let pcb = slot(task, PCB);
@@ -267,7 +291,7 @@ impl Alpha {
             0,
             0,
         )?;
-        for (offset, (cap, _)) in LAYOUT.into_iter().enumerate().rev() {
+        for (offset, &(cap, _)) in LAYOUT[..pages].iter().enumerate().rev() {
             arch::address_space::unmap(task.address_space, slot(task, cap), base + offset * PAGE_SIZE)?;
         }
         *state = Receiver::Idle;

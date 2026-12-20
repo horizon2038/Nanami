@@ -328,7 +328,6 @@ pub struct ManagedProcess {
     pub nofile: [Word; 2],
     pub data_limit: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
-    pub fault_route: FaultRoute,
     pub parent_pid: Word,
     // Guest process-tree policy belongs to Alter, never the native Kernel.
     // Subreaper state is per thread group and is not inherited by fork.
@@ -430,7 +429,6 @@ impl ManagedProcess {
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         data_limit: [Word::MAX; 2],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
-        fault_route: FaultRoute::Central,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -658,6 +656,9 @@ pub struct Runtime {
     pub syscall_filters: syscall_filters::Filters,
     pub signals_pending: bool,
     pub managed: alloc::vec::Vec<ManagedProcess>,
+    // Stable PCB slots. VM quiescence can detach a peer while holding
+    // only a shared reference to the supervisor.
+    pub fault_routes: [core::cell::Cell<FaultRoute>; crate::abi::ALTER_MANAGED_PROCESS_MAX],
     process_index: process_index::ProcessIndex,
     pub pipes: alloc::vec::Vec<LinuxPipe>,
     pub poll_objects: poll_objects::Objects,
@@ -779,6 +780,7 @@ impl Runtime {
             syscall_filters: syscall_filters::Filters::new(),
             signals_pending: false,
             managed: task_slots::new(),
+            fault_routes: [const { core::cell::Cell::new(FaultRoute::Central) }; crate::abi::ALTER_MANAGED_PROCESS_MAX],
             process_index: process_index::ProcessIndex::new(),
             pipes: alloc::vec::Vec::new(),
             poll_objects: poll_objects::Objects::new(),

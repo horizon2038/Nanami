@@ -407,6 +407,12 @@ pub fn dispatch_syscall(
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if fault_peer::touches_window(context.number, context.args)
+        && fault_peer::detach_peers(runtime, native_pid).is_err()
+    {
+        return EmulationAction::Return(-(EIO as isize));
+    }
     let mut result = match context.number {
         SYS_READ => {
             let mut action = sys_read_action(

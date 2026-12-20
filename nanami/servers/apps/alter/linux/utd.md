@@ -1,7 +1,40 @@
 # Under the Desk Linux dispatch
 
-The guest and its receiver run with the same page-table root. During a
-local run the supervisor reserves three adjacent pages in a hole in that
+The guest and its receiver run with the same page-table root.
+
+## Shared address spaces
+
+Each eligible thread gets its own receiver PCB, fault port and RX page.
+The program reads the syscall number from the fault registers. Its
+snapshot stores the Linux thread group ID for getpid and the native task
+ID for gettid. These can differ even when both threads use the same VM.
+Credential slots come from the immutable POSIX session cache. An
+uninitialized slot or a syscall outside this set returns the pending
+fault to the controller before producing a result.
+
+The shared path never enters the Rust dispatcher. It requires no stack,
+IPC buffer mapping or access to guest arguments. Alter selects a page
+by managed task slot below the vDSO and checks the guest reservations.
+Alpha requires sealed VM users and checks the owner's mappings and active
+receiver windows before mapping the RX page. An unavailable page leaves
+the task with the controller. The private path remains exclusive.
+
+VM barriers stop local receivers before resuming the guest through the
+controller. Signal delivery, group exit, filter synchronization and
+explicit mapping requests that reach the receiver range also revoke
+affected routes. A newly allocated task slot always starts centrally.
+
+On a dedicated test guest, build `tests/alter-linux/utd-shared.c` with
+`gcc -O2 -pthread -static -no-pie`. Run it once with no arguments and
+once with `window` in each launch mode. The second case replaces the
+temporary address range with a fixed mapping. Check for exit status zero
+and `UTD-SHARED-PASS` after both runs. Use the separate
+[concurrent benchmark](../../../../../tests/native-performance/syscall-latency.md)
+for timings.
+
+## Private address spaces
+
+During a local run the supervisor reserves three adjacent pages in a hole in that
 guest's VM. The first page contains a position-independent Rust image and a
 read-only value snapshot. The second page exposes this receiver's own A9N
 fault context read-only. The third is a non-executable stack. These addresses
@@ -71,7 +104,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 
 | Placement | Calls | Constraint or next useful split |
 |---|---|---|
-| Local | `getpid` `gettid` | The only VM user must be its thread-group leader. |
+| Local | `getpid` `gettid` | A shared VM uses per-thread snapshots of both IDs. A sole leader uses its own PID for both. |
 | Local | `getuid` `getgid` `geteuid` `getegid` | Snapshot only values already confirmed by the same immutable POSIX session. Cold fields return to Alter. |
 | Local | `getgroups` | Valid counts return zero supplementary groups. Invalid counts take the normal error path. |
 | Local | `sched_get_priority_min` `sched_get_priority_max` `sched_getscheduler` | Use common policy limits and the current task's normal scheduler. Queries for other tasks require lookup. |

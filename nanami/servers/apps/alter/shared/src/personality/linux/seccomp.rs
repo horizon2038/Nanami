@@ -61,8 +61,10 @@ fn install(runtime: &mut Runtime, pid: Word, program: Word, sync: bool) -> Resul
         p.pid != 0 && !p.exited && p.tgid == group && p.pid != pid
     };
     if sync {
-        for peer in runtime.managed.iter().filter(|p| peers(p)) {
-            if peer.fault_route == FaultRoute::Local
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        super::fault_peer::detach_peers(runtime, pid)?;
+        for (index, peer) in runtime.managed.iter().enumerate().filter(|(_, p)| peers(p)) {
+            if runtime.fault_routes[index].get() == FaultRoute::Local
                 || !runtime.syscall_filters.can_sync(pid, peer.pid)
             {
                 return Ok(peer.pid);

@@ -90,16 +90,13 @@ mod native {
             // The original lookup already supplied the route. Only a broken
             // run of eligible calls needs an update to the task record.
             if matches!(route, Route::Counting(_)) {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+                runtime.fault_routes[runtime.managed_slot(pid).ok_or(())?].set(Route::Central);
             }
             return Ok(());
         };
-        let Some(task) = runtime.managed_process(pid) else {
-            return Ok(());
-        };
-        if task.tgid != pid
-            || task.vm_group != pid
-            || task.trace_enabled
+        let slot = runtime.managed_slot(pid).ok_or(())?;
+        let task = &runtime.managed[slot];
+        if task.trace_enabled
             || task.diagnostics_enabled
             || task.exited
         {
@@ -111,12 +108,27 @@ mod native {
             brk: task.program_break,
             files: &task.files,
         };
-        let matches = call.admits(&current, result as Word);
+        let shared = task.tgid != pid || task.vm_group != pid
+            || runtime.vm_member_indices(pid).count() != 1;
         let mut next = route;
-        if !next.observe(matches) || runtime.vm_member_indices(pid).count() != 1 {
-            if next != route {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = next;
+        let matches = if shared {
+            match number {
+                SYS_GETPID => task.tgid == result as Word,
+                SYS_GETTID => pid == result as Word,
+                _ => local::CREDENTIALS.contains(&number) && call.admits(&current, result as Word),
             }
+        } else {
+            call.admits(&current, result as Word)
+        };
+        if !next.observe(matches) {
+            if next != route { runtime.fault_routes[slot].set(next); }
+            return Ok(());
+        }
+        if shared {
+            let state = local::ThreadSnapshot::capture(task.tgid, &current);
+            let installed = state.result(number) == Some(result as Word)
+                && install_thread(runtime, slot, state)?;
+            runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
             return Ok(());
         }
         // CLONE_FILES is independent of CLONE_VM. An external sharer can
@@ -128,13 +140,13 @@ mod native {
         };
         let mut state = local::Snapshot::capture(&Current { files, ..current });
         if !call.admits(&state, result as Word) {
-            runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+            runtime.fault_routes[slot].set(Route::Central);
             return Ok(());
         }
         if call.writes_memory(result as Word) {
             if let local::Call::Stat(fd) = call {
                 let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
-                    runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+                    runtime.fault_routes[slot].set(Route::Central);
                     return Ok(());
                 };
                 state.set_stat(fd, |words| {
@@ -147,7 +159,7 @@ mod native {
                 runtime.memory_access_allowed(pid, page, local::PAGE, 2)
                     && runtime.write_window.resident(pid, task.mappings.generation(), page)
             }) {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+                runtime.fault_routes[slot].set(Route::Central);
                 return Ok(());
             }
             // Future local writes can target any aligned span of this page.
@@ -161,18 +173,37 @@ mod native {
                 || !(runtime.read_window.resident(pid, generation, page)
                     || runtime.write_window.resident(pid, generation, page))
             {
-                runtime.managed_process_mut(pid).ok_or(())?.fault_route = Route::Central;
+                runtime.fault_routes[slot].set(Route::Central);
                 return Ok(());
             }
             state.authorize_input(page);
         }
         let installed = install_snapshot(runtime, pid, state)?;
-        runtime.managed_process_mut(pid).ok_or(())?.fault_route = if installed {
-            Route::Local
-        } else {
-            Route::Disabled
-        };
+        runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
         Ok(())
+    }
+
+    #[inline(never)]
+    fn install_thread(runtime: &Runtime, slot: usize, state: local::ThreadSnapshot) -> Result<bool, ()> {
+        let task = &runtime.managed[slot];
+        // PCB slots remain unique until reap. Use one slot per RX page
+        // above the automatic mmap range. Respect even PROT_NONE holes.
+        let base = PREFERRED + slot * local::PAGE;
+        if base + local::PAGE > END
+            || task.mappings.any_checked_overlap(base, base + local::PAGE, |_| true)
+        {
+            return Ok(false);
+        }
+        let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
+        image[..CODE.len()].copy_from_slice(CODE);
+        // The suffix contains only fully initialized words, no guest pointers.
+        unsafe {
+            image.as_mut_ptr().add(local::THREAD_OFFSET)
+                .cast::<local::ThreadSnapshot>().write_unaligned(state);
+        }
+        let result = nanami_runtime::request_process_scalar_receiver(task.pid, base, &image)
+            .map_err(|_| ())?;
+        Ok(result == nanami_runtime::FaultReceiverState::Active)
     }
 
     #[inline(never)]
@@ -244,15 +275,49 @@ fn install(runtime: &Runtime, pid: Word,
     Ok(false)
 }
 
-pub fn suspend(runtime: &mut Runtime, pid: Word, pcb: Word) -> Result<(), ()> {
-    if let Some(task) = runtime.managed_process_mut(pid) {
-        if task.fault_route == Route::Local {
+pub fn suspend(runtime: &Runtime, pid: Word, pcb: Word) -> Result<(), ()> {
+    if let Some(index) = runtime.managed_slot(pid) {
+        if runtime.fault_routes[index].get() == Route::Local {
             nanami_runtime::request_process_fault_receiver(pid, None).map_err(|_| ())?;
-            task.fault_route = Route::Central;
+            runtime.fault_routes[index].set(Route::Central);
             return Ok(());
         }
     }
     a9n_abi::arch::process_control_block::suspend(pcb).map_err(|_| ())
+}
+
+/// Local code is outside ordinary VMAs. Revoke shared responders before
+/// allowing a sibling to claim their addresses or synchronize task policy.
+/// The controller serializes faults. A resumed task's next request must
+/// pass through it, including a previously unhandled syscall.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(super) fn detach_peers(runtime: &Runtime, pid: Word) -> Result<(), i32> {
+    let group = runtime.vm_group(pid);
+    for index in runtime.vm_member_indices(pid) {
+        let peer = &runtime.managed[index];
+        if peer.pid == 0 || peer.pid == pid || peer.exited || peer.vm_group != group
+            || runtime.fault_routes[index].get() != Route::Local
+        {
+            continue;
+        }
+        suspend(runtime, peer.pid, peer.pcb).map_err(|_| super::EIO)?;
+        if a9n_abi::arch::process_control_block::resume(peer.pcb).is_err() {
+            let _ = nanami_runtime::request_process_kill(peer.pid, 11);
+            return Err(super::EIO);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(super) fn touches_window(number: Word, args: [Word; 6]) -> bool {
+    let overlaps = |start: Word, len: Word| start < END && start.saturating_add(len) > PREFERRED;
+    match number {
+        SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT => overlaps(args[0], args[1]),
+        SYS_MREMAP => overlaps(args[0], args[1].max(args[2])) || overlaps(args[4], args[2]),
+        SYS_BRK => args[0] > PREFERRED,
+        _ => false,
+    }
 }
 
 pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAction> {
@@ -263,8 +328,9 @@ pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAc
         return None;
     }
     let pid = request.identifier ^ FAULT_RECEIVER_BADGE;
-    let task = runtime.managed_process(pid)?;
-    if task.fault_route != Route::Local || task.exited {
+    let index = runtime.managed_slot(pid)?;
+    let task = &runtime.managed[index];
+    if runtime.fault_routes[index].get() != Route::Local || task.exited {
         return None;
     }
     let pcb = task.pcb;

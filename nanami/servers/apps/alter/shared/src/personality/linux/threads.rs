@@ -177,7 +177,7 @@ pub fn exit_peers(runtime: &mut Runtime, pid: Word, status: Word) {
         .map(|process| (process.pid, process.pcb))
         .collect();
     for (tid, pcb) in peers {
-        if a9n_abi::arch::process_control_block::suspend(pcb).is_err() {
+        if super::fault_peer::suspend(runtime, tid, pcb).is_err() {
             continue;
         }
         runtime.mark_process_exited(tid, status);

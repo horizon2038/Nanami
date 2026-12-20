@@ -88,6 +88,7 @@ impl Runtime {
             if self.managed[i].pid == 0 {
                 let mut stored_name = [0; ALTER_IMAGE_NAME_MAX];
                 stored_name[..image_name.len()].copy_from_slice(image_name);
+                self.fault_routes[i].set(FaultRoute::Central);
                 self.managed[i] = ManagedProcess {
                     vm_private_shared: false,
                     vm_writable_private_shared: false,
@@ -100,7 +101,6 @@ impl Runtime {
                     nofile,
                     data_limit,
                     mode,
-                    fault_route: FaultRoute::Central,
                     parent_pid,
                     child_subreaper: false,
                     orphaned: false,

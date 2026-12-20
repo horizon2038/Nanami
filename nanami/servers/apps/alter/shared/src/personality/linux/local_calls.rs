@@ -231,6 +231,45 @@ const _: () = assert!(core::mem::size_of::<Snapshot>() == (9 + STAT_WORDS) * 8 +
 pub const CREDENTIALS: [Word; 4] = [SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID];
 pub const GETFD: Word = 1;
 
+/// Independent of the private-VM snapshot. A zero TID selects the
+/// private dispatcher. Normal images leave this entire suffix zero.
+#[cfg(target_arch = "x86_64")]
+pub const THREAD_OFFSET: usize = 3968;
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub struct ThreadSnapshot {
+    pub tid: Word,
+    pub tgid: Word,
+    pub credentials: [Word; SYS_GETEGID - SYS_GETUID + 1],
+}
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(IMAGE_OFFSET + core::mem::size_of::<Snapshot>() <= THREAD_OFFSET);
+    assert!(THREAD_OFFSET + core::mem::size_of::<ThreadSnapshot>() <= PAGE);
+};
+
+#[cfg(target_arch = "x86_64")]
+impl ThreadSnapshot {
+    pub fn capture(tgid: Word, view: &impl View) -> Self {
+        let mut credentials = [UNKNOWN; SYS_GETEGID - SYS_GETUID + 1];
+        for nr in CREDENTIALS {
+            credentials[nr - SYS_GETUID] = view.credential(nr).unwrap_or(UNKNOWN);
+        }
+        Self { tid: view.pid(), tgid, credentials }
+    }
+
+    pub fn result(&self, number: Word) -> Option<Word> {
+        match number {
+            SYS_GETPID => Some(self.tgid),
+            SYS_GETTID => Some(self.tid),
+            _ => self.credentials.get(number.checked_sub(SYS_GETUID)?)
+                .copied().filter(|&value| value != UNKNOWN),
+        }
+    }
+}
+
 impl Snapshot {
     pub fn capture(view: &impl View) -> Self {
         Self {

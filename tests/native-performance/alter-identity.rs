@@ -402,3 +402,17 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
     assert_eq!(out.0[0], 1);
     assert_eq!(&out.0[1..16], &[0; 15]);
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values() {
+    let ids = local::ThreadSnapshot::capture(13, &Guest { shared_files: true });
+    assert_eq!(ids.result(SYS_GETPID), Some(13));
+    assert_eq!(ids.result(SYS_GETTID), Some(42));
+    assert_eq!(ids.result(SYS_GETUID), Some(0));
+    assert_eq!(ids.result(SYS_GETEGID), Some(1337));
+    for nr in [0, SYS_GETGID, SYS_GETEUID, SYS_GETUID+1, SYS_GETUID+3, SYS_GETUID+4,
+               SYS_GETEGID+1, SYS_BRK, SYS_WRITE, SYS_FCNTL, SYS_UNAME, Word::MAX] {
+        assert_eq!(ids.result(nr), None, "nr {nr}");
+    }
+}

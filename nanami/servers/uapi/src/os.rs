@@ -277,6 +277,9 @@ pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE: Word = 0x1042;
 /// Hint from a supervisor about a parked child (arg0 = pid). Only a child
 /// distributed by the local-fork policy can move. No CPU number is accepted.
 pub const OS_REQUEST_PROCESS_PREFER_SUPERVISOR: Word = 0x1043;
+/// Stackless receiver for a sealed shared VM. Only one RX page is published.
+/// arg0 = thread ID, arg1 = address, arg2 = supervisor image, arg3 = image size.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR: Word = 0x1044;
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;

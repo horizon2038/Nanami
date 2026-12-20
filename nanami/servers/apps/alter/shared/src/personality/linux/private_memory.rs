@@ -460,7 +460,13 @@ pub(super) fn with_vm_quiescence<T>(
     for (index, &(_, pcb)) in stopped.iter().enumerate() {
         // An unaccepted fault may be cancelled/replayed: emulation has not run.
         // Do not resume a failed stop whose remote state is not acknowledged.
-        if a9n_abi::arch::process_control_block::suspend(pcb).is_err() {
+        // Stop a local responder as well. A queued local reply must not
+        // resume a task while the supervisor is changing its translations.
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let result = super::fault_peer::suspend(runtime, stopped[index].0, pcb);
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let result = a9n_abi::arch::process_control_block::suspend(pcb);
+        if result.is_err() {
             resume(&stopped[..index]);
             return Err(EIO);
         }

@@ -57,6 +57,7 @@ impl Runtime {
                     self.managed[i].mappings.release();
                 }
                 self.forget_vm_member(i);
+                self.fault_routes[i].set(FaultRoute::Central);
                 self.managed[i] = ManagedProcess::EMPTY;
                 return true;
             }
@@ -78,14 +79,15 @@ impl Runtime {
         if self.managed_process(pid).is_some() && self.syscall_scope.retire(pid) {
             nanami_runtime::println!("[syscall.scope.abort] owner={} reason=exec", pid);
         }
-        let Some(process) = self.managed_process_mut(pid) else {
+        let Some(index) = self.managed_slot(pid) else {
             return false;
         };
+        self.fault_routes[index].set(FaultRoute::Central);
+        let process = &mut self.managed[index];
         // EXEC_MEMORY has replaced the VM; no old private-fork alias survives.
         // The exec caller marks any potential new immutable main aliases next.
         process.vm_private_shared = false;
         process.keep_capabilities = false;
-        process.fault_route = FaultRoute::Central;
         process.vm_writable_private_shared = false;
         process.program_break = 0;
         process.argument_vector = 0;
@@ -176,10 +178,11 @@ impl Runtime {
 
     pub fn process_for_fault_identifier(&self, identifier: Word) -> Option<FaultProcess> {
         if identifier != 0 {
-            let process = self.managed_process(identifier)?;
+            let index = self.managed_slot(identifier)?;
+            let process = &self.managed[index];
             return Some(FaultProcess {
                 mode: process.mode,
-                fault_route: process.fault_route,
+                fault_route: self.fault_routes[index].get(),
                 pid: process.pid,
                 pcb: process.pcb,
                 personality: process.personality,
@@ -197,7 +200,7 @@ impl Runtime {
             if entry.pid != 0 && entry.pcb != 0 {
                 found = Some(FaultProcess {
                     mode: entry.mode,
-                    fault_route: entry.fault_route,
+                    fault_route: self.fault_routes[i].get(),
                     pid: entry.pid,
                     pcb: entry.pcb,
                     personality: entry.personality,
@@ -218,7 +221,7 @@ impl Runtime {
             .map(|index| crate::abi::ALTER_MANAGED_PCB_SLOT_BASE + index)
     }
 
-    pub(super) fn managed_slot(&self, pid: Word) -> Option<usize> {
+    pub(crate) fn managed_slot(&self, pid: Word) -> Option<usize> {
         self.process_index.find(&self.managed, pid, |p| (p.pcb != 0).then_some(p.pid))
     }
 

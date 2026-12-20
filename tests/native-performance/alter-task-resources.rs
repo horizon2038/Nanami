@@ -141,7 +141,6 @@ pub struct ManagedProcess {
     pub nofile: [Word; 2],
     pub data_limit: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
-    pub fault_route: FaultRoute,
     pub parent_pid: Word,
     pub child_subreaper: bool,
     pub orphaned: bool,
@@ -223,7 +222,6 @@ impl ManagedProcess {
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         data_limit: [Word::MAX; 2],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
-        fault_route: FaultRoute::Central,
         parent_pid: 0,
         child_subreaper: false,
         orphaned: false,
@@ -290,9 +288,9 @@ impl ManagedProcess {
 }
 
 
-struct Runtime { syscall_filters: syscall_filters::Filters, managed: [ManagedProcess;16], timer_port: Word, clock_reader: timer::MonotonicReader }
+struct Runtime { fault_routes: [core::cell::Cell<FaultRoute>; 16], syscall_filters: syscall_filters::Filters, managed: [ManagedProcess;16], timer_port: Word, clock_reader: timer::MonotonicReader }
 impl Runtime {
-    fn new() -> Self { Self { syscall_filters: syscall_filters::Filters::new(), managed: [ManagedProcess::EMPTY;16], timer_port: 0, clock_reader: Default::default() } }
+    fn new() -> Self { Self { fault_routes: [const { core::cell::Cell::new(FaultRoute::Central) }; 16], syscall_filters: syscall_filters::Filters::new(), managed: [ManagedProcess::EMPTY;16], timer_port: 0, clock_reader: Default::default() } }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         self.managed.iter().find(|p| pid != 0 && p.pid == pid)
     }
@@ -637,4 +635,12 @@ fn data_limits_are_inherited_but_not_shared_by_fork() {
     assert_eq!(runtime.managed_process(2).unwrap().data_limit, [4096, 8192]);
     assert!(runtime.install_managed_process(3, 9, 13, 7, b"other"));
     assert_eq!(runtime.managed_process(3).unwrap().data_limit, [Word::MAX; 2]);
+}
+
+#[test]
+fn a_new_guest_cannot_inherit_a_reused_pcb_slots_local_route() {
+    let mut r = Runtime::new();
+    r.fault_routes[0].set(FaultRoute::Local);
+    assert!(r.install_managed_process(4, 9, 14, 7, b"fresh"));
+    assert!(r.fault_routes[0].get() == FaultRoute::Central);
 }

@@ -453,7 +453,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]
             if matches!(wait.context.number, super::SYS_POLL | super::SYS_PPOLL) {
                 let task = &mut runtime.managed[index];
-                if task.tgid == pid && task.fault_route != crate::state::FaultRoute::Local
+                if task.tgid == pid && runtime.fault_routes[index].get() != crate::state::FaultRoute::Local
                     && task.poll_locality.note(sources & wait.sources, expired, value)
                 {
                     let _ = nanami_runtime::request_process_prefer_supervisor(pid);

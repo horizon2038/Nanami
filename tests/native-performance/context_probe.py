@@ -67,7 +67,7 @@ def boot(directory, image, names, args):
            '-machine', 'hpet=on,i8042=off,memory-backend=ram',
            '-object', f'memory-backend-file,id=ram,size=4G,share=on,mem-path={ram}',
            '-accel', args.accel, '-cpu', 'host' if args.accel == 'kvm' else 'max',
-           '-smp', '4,sockets=1,cores=4,threads=1', '-S', '-m', '4G',
+           '-smp', f'{len(args.cpus)},sockets=1,cores={len(args.cpus)},threads=1', '-S', '-m', '4G',
            '-display', 'none', '-nic', 'none', '-serial', 'none', '-no-reboot',
            '-qmp', f'unix:{sock},server=on,wait=off', '-kernel', image]
     with ram.open('x+b') as backing:
@@ -97,11 +97,13 @@ def main():
     parser.add_argument('--accel', choices=('kvm', 'tcg'), default='kvm')
     parser.add_argument('--iterations', type=int, default=8192)
     parser.add_argument('--samples', type=int, default=5)
-    parser.add_argument('--cpus', type=int, nargs=4, default=[8, 10, 12, 14])
+    parser.add_argument('--cpus', type=int, nargs='+', default=[8, 10, 12, 14])
     parser.add_argument('--helper', type=int, default=2)
     args = parser.parse_args()
-    if min(*args.cpus, args.helper) < 0 or len(set([*args.cpus, args.helper])) != 5:
-        parser.error('choose five distinct host CPUs')
+    if len(args.cpus) not in (1, 4):
+        parser.error('choose one or four vCPU pins')
+    if min(*args.cpus, args.helper) < 0 or len({*args.cpus, args.helper}) != len(args.cpus) + 1:
+        parser.error('choose distinct nonnegative host CPUs for the helper and all vCPUs')
     if not 1 <= args.iterations < 2**32 or args.samples < 1:
         parser.error('invalid iteration or sample count')
     asm = Path(__file__).with_suffix('.asm')
@@ -123,15 +125,23 @@ def main():
                       for key in records[0]} for name, records in data.items()}
     if args.accel == 'kvm' and (summary['cpuid_0']['exits'] < 1 or summary['empty']['exits'] >= 1):
         raise RuntimeError('exit calibration failed')
-    paired = {}
-    for prefix in ('roundtrip', 'roundtrip_dirty'):
-        delta = [(on['tsc'] - off['tsc']) / args.iterations
-                 for on, off in zip(data[prefix + '_fpu'], data[prefix + '_control'])]
-        paired[prefix] = dict(delta_ticks=delta, median_ticks=median(delta))
+    def difference(left, right):
+        delta = [(a['tsc'] - b['tsc']) / args.iterations
+                 for a, b in zip(data[left], data[right], strict=True)]
+        result = dict(delta_ticks=delta, median_ticks=median(delta))
         if rate:
-            paired[prefix]['median_ns'] = median(delta) * 1e9 / rate
+            result['median_ns'] = median(delta) * 1e9 / rate
+        return result
+
+    paired = {}
+    savings = {}
+    for prefix in ('roundtrip', 'roundtrip_dirty'):
+        paired[prefix] = difference(prefix + '_fpu', prefix + '_control')
+        savings[prefix] = {case: difference(prefix + '_fpu', prefix + '_' + case)
+                           for case in ('ts', 'ts_mov', 'guest', 'discard')}
     print(json.dumps(dict(vars(args), sha256=digest, samples_by_case=data,
                           kvm_tsc_hz=rate, fpu_roundtrip=paired,
+                          savings_vs_full_fpu=savings,
                           median_per_iteration=summary), indent=2))
 
 

@@ -256,12 +256,14 @@ Old captures without UART observation omit this field.
 
 ### Isolating x86 context costs
 
-The freestanding multiboot probe runs only on the boot vCPU of a four-vCPU
+The freestanding multiboot probe runs only on the boot vCPU of a one- or four-vCPU
 VM. It requires NASM, QEMU and x86-64 with FSGSBASE, AVX and XSAVEOPT.
-Run it from a writable work directory. Use the same five distinct host CPU
-IDs as the syscall runs. The last four are assigned in vCPU order.
+Run it from a writable work directory. Use the same distinct host CPU
+IDs as the syscall runs. Supply one or four pins in vCPU order.
 
 ```sh
+python3 tests/native-performance/context_probe.py --accel kvm --helper 2 --cpus 8
+python3 tests/native-performance/context_probe.py --accel tcg --helper 2 --cpus 8
 python3 tests/native-performance/context_probe.py --accel kvm --helper 2 --cpus 8 10 12 14
 python3 tests/native-performance/context_probe.py --accel tcg --helper 2 --cpus 8 10 12 14
 ```
@@ -281,16 +283,32 @@ a write of FS base and the inactive GS base, and a CR3 comparison. It
 omits scheduling, IPC and all OS code. Use it to isolate instructions on
 a particular host. Confirm their effect separately in the actual guest.
 
-The four `roundtrip_*` cases use two TLS switches and two CR3 checks per
-iteration. Each FPU case saves one context and restores the other in
-both directions with XCR0 set to 7 (x87, SSE, AVX). The matched control
-omits those saves and restores. The two images have different YMM0
-values. The guest checks both values after the timed interval. In the
-`dirty` pair, one extra vector load writes YMM0 before each round trip,
-including in the control. The peer never uses vector instructions.
+The `roundtrip_*` cases use two TLS switches and two CR3 checks per
+iteration with XCR0 set to 7 (x87, SSE, AVX). The two images have
+different YMM0 values. The guest checks both after the timed interval.
+The `dirty` variants write YMM0 with an extra vector load before each
+round trip, including in the control. The peer never uses vector instructions.
 
-`fpu_roundtrip` contains per-pass differences in ticks per round trip
-and their median. When QMP reports the KVM TSC frequency, the probe
+| Suffix | Operations during one guest → peer → guest round trip |
+| --- | --- |
+| `control` | Keep only TLS switches and CR3 checks. |
+| `fpu` | Save and restore both ways using XSAVEOPT and XRSTOR. |
+| `ts` | Set CR0.TS on entry and clear it with CLTS on return. |
+| `ts_mov` | Set CR0.TS on entry and write the original CR0 on return. |
+| `guest` | Save and restore the guest around the `ts` sequence. |
+| `discard` | Restore the initial peer image on entry and skip saving it on return. Save and restore the guest normally. |
+
+The probe runs with interrupts disabled. It does not exercise #NM,
+migration, or preemption. The discard case models a receiver that has
+finished its request and will start each new request with fresh state.
+An interrupted receiver may still have live registers. The separate
+`read_cr0`, `write_same_cr0` (read then write), `clts_clear` (TS already
+clear), `ts_clts` and `ts_mov` loops isolate the control register costs.
+
+`fpu_roundtrip` contains per-pass differences between `fpu` and `control`
+in ticks per round trip and their median. `savings_vs_full_fpu` subtracts
+each alternative from `fpu` in the same pass. Positive values indicate
+shorter round trips. When QMP reports the KVM TSC frequency, the probe
 also gives the median in ns. Each difference includes two context
 transfers. These are instruction costs in a standalone VM. The probe
 does not run an IPC or measure the time saved by changing a kernel.

@@ -140,6 +140,31 @@ wait_for_request:
     jne halt
 %endmacro
 
+; CR0.TS starts clear. Each timed case restores it before returning.
+; Separate read, read/write of the same value, and CLTS on a clear bit.
+begin_case read_cr0
+    mov rax, cr0
+    finish
+begin_case write_same_cr0
+    mov rax, cr0
+    mov cr0, rax
+    finish
+begin_case clts_clear
+    clts
+    finish
+begin_case ts_mov
+    mov rbx, cr0
+    mov rax, rbx
+    or rax, 8
+    mov cr0, rax
+    mov cr0, rbx
+    finish
+begin_case ts_clts
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+    clts
+    finish
 begin_case empty
     finish
 begin_case cpuid_0
@@ -195,9 +220,59 @@ begin_case sample_tsc
     finish
 ; One iteration is a full guest -> peer -> guest round trip. The
 ; controls keep both TLS switches and both CR3 checks.
+; This guest has interrupts disabled. No FP/SIMD instruction executes
+; while TS is set. Neither the peer nor the controls take a #NM.
+%macro enter_integer_peer 0
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+    switch_side 0, SAVE, PEER
+    clts
+%endmacro
+%macro guest_only 0
+    mov eax, 7
+    xor edx, edx
+    xsaveopt64 [SAVE]
+    enter_integer_peer
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [SAVE]
+    switch_side 0, PEER, SAVE
+%endmacro
+%macro roundtrip_restore_cr0 0
+    mov rbx, cr0
+    mov rax, rbx
+    or rax, 8
+    mov cr0, rax
+    switch_side 0, SAVE, PEER
+    mov cr0, rbx
+    switch_side 0, PEER, SAVE
+%endmacro
+; The peer starts with its own initial image. Model an explicit end of
+; its work where no live peer state is needed after the next receive.
+%macro roundtrip_discard_peer 0
+    switch_side 1, SAVE, PEER
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [SAVE]
+    switch_side 0, PEER, SAVE
+%endmacro
 begin_case roundtrip_control
     switch_side 0, SAVE, PEER
     switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_ts
+    enter_integer_peer
+    switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_guest
+    guest_only
+    finish
+begin_case roundtrip_ts_mov
+    roundtrip_restore_cr0
+    finish
+begin_case roundtrip_discard
+    roundtrip_discard_peer
     finish
 begin_case roundtrip_fpu
     switch_side 1, SAVE, PEER
@@ -207,6 +282,23 @@ begin_case roundtrip_dirty_control
     vmovaps ymm0, [guest_vector]
     switch_side 0, SAVE, PEER
     switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_dirty_ts
+    vmovaps ymm0, [guest_vector]
+    enter_integer_peer
+    switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_dirty_guest
+    vmovaps ymm0, [guest_vector]
+    guest_only
+    finish
+begin_case roundtrip_dirty_ts_mov
+    vmovaps ymm0, [guest_vector]
+    roundtrip_restore_cr0
+    finish
+begin_case roundtrip_dirty_discard
+    vmovaps ymm0, [guest_vector]
+    roundtrip_discard_peer
     finish
 begin_case roundtrip_dirty_fpu
     vmovaps ymm0, [guest_vector]
@@ -251,9 +343,11 @@ halt:
 
 align 8
 cases:
+    dq read_cr0, write_same_cr0, clts_clear, ts_mov, ts_clts
     dq empty, cpuid_0, read_cr3, read_cr4, reload_cr3, read_gs, write_fs
     dq swap_gs_pair, rdmsr_kernel_gs, wrmsr_kernel_gs, xgetbv_0, fpu, same_root, sample_tsc
-    dq roundtrip_control, roundtrip_fpu, roundtrip_dirty_control, roundtrip_dirty_fpu
+    dq roundtrip_control, roundtrip_ts, roundtrip_guest, roundtrip_ts_mov, roundtrip_discard, roundtrip_fpu
+    dq roundtrip_dirty_control, roundtrip_dirty_ts, roundtrip_dirty_guest, roundtrip_dirty_ts_mov, roundtrip_dirty_discard, roundtrip_dirty_fpu
 cases_end:
 align 32
 guest_vector:

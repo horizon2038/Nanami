@@ -8,6 +8,54 @@ import unittest
 from unittest.mock import patch
 
 import compare_syscalls as bench
+from syscall_latency import kvm_tsc_hz
+
+
+class VirtualClock(unittest.TestCase):
+    def test_qmp_requires_one_rate_for_all_vcpus(self):
+        def query(rates):
+            def call(command, **args):
+                if command == 'query-cpus-fast':
+                    return [{'qom-path': f'/vm/{i}'} for i in range(len(rates))]
+                self.assertEqual((command, args['property']), ('qom-get', 'tsc-frequency'))
+                return rates[int(args['path'].split('/')[-1])]
+            return kvm_tsc_hz(call)
+        self.assertEqual(query([3_200_000_000] * 4), 3_200_000_000)
+        for rates in ([], [0], [None], [True], [1000, 2000], [1000, 1000.0]):
+            self.assertIsNone(query(rates))
+
+    def test_mixed_clocks_use_qmp_only_for_kvm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meta, out = root / 'meta', root / 'out'
+            meta.write_text(json.dumps({'qemu': {'kvm_tsc_hz': 3_200_000_000}}))
+            args = ['compare_syscalls', '--metadata', str(meta), '--output', str(out)]
+            for mode in ('kvm', 'tcg'):
+                for system in ('linux', 'isolated', 'utd'):
+                    args.append('--' + mode + '-' + system)
+                    kernel = 'Linux' if system == 'linux' else 'Nanami Alter/Linux'
+                    for boot in range(2):
+                        path = root / f'{mode}-{system}-{boot}'
+                        args.append(str(path))
+                        path.write_text(
+                            f'{path.name}\nCOUNTER ticks=3000 ns=1000 warmup=48 kernel={kernel} release=1\n'
+                            'ROW timer_floor 1 96 96 96 96 96 96\n'
+                            + ''.join(f'ROW case{i} 1 1984 1984 1984 1984 1984 1984\n' for i in range(30))
+                            + 'SYSCALL-LATENCY-PASS\n')
+            with patch.object(sys, 'argv', args):
+                bench.main()
+            result = json.loads(out.read_text())
+            for system in ('linux', 'isolated', 'utd'):
+                self.assertEqual(result['comparisons']['kvm']['case0']['median_ns'][system], 620)
+                self.assertEqual(result['comparisons']['tcg']['case0']['median_ns'][system], 661.333)
+            run = result['boots']['kvm']['utd'][0]
+            self.assertEqual(run['guest_tsc_ticks_per_ns'], 3)
+            self.assertEqual(run['samples']['case0']['tsc_ticks']['median'], 1984)
+            self.assertEqual(run['samples']['case0']['guest_ns']['median'], 661.333)
+            self.assertIsNone(run['samples']['case0']['ns']['p99'])
+            for bad in (0, -1, True, 3.2, '3200000000'):
+                with self.assertRaisesRegex(ValueError, 'KVM TSC'):
+                    bench.parse(path, kvm_tsc_hz=bad)
 
 
 class PhysicalComparison(unittest.TestCase):

@@ -92,6 +92,15 @@ def pinned_vm(control, cpus, accel):
                     raise RuntimeError('lost vCPU affinity')
 
 
+def kvm_tsc_hz(call):
+    """Read the configured virtual TSC frequency before resuming a pinned KVM guest."""
+    rates = [call('qom-get', path=cpu['qom-path'], property='tsc-frequency')
+             for cpu in call('query-cpus-fast')]
+    if not rates or any(type(rate) is not int or rate <= 0 or rate != rates[0] for rate in rates):
+        return None
+    return rates[0]
+
+
 def boot(args):
     out = args.out.resolve()
     out.mkdir()
@@ -127,6 +136,12 @@ def boot(args):
                                     helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
                                     executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
                                     initrd_sha256=sha(ramdisk))
+                    if args.accel == 'kvm' and not args.throughput:
+                        try:
+                            manifest['kvm_tsc_hz'] = kvm_tsc_hz(call)
+                        except RuntimeError:
+                            # Some QEMU builds do not expose tsc-frequency via QOM.
+                            manifest['kvm_tsc_hz'] = None
                     if args.throughput:
                         del manifest['guest_cpu']
                         manifest['worker_cpus'] = list(range(len(args.cpus)))

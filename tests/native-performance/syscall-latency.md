@@ -56,8 +56,20 @@ the socket or mapping, and child reaping happen outside the interval.
 `fork_parent` ends on return to the parent. The mmap cases exclude first
 touch. `timer_floor` measures an empty bracket. No floor is subtracted.
 
-TSC measurements include preemption and guest scheduling. The conversion
-to nanoseconds uses the guest monotonic clock over the entire run.
+TSC measurements include preemption and guest scheduling. By default the
+conversion to nanoseconds uses the guest monotonic clock over the entire run.
+Check the calibration against the virtual TSC rate. A change in the clock
+ratio can move the apparent syscall latency and empty bracket together.
+
+On KVM the Linux launcher records `kvm_tsc_hz` in each manifest. Use
+`syscall_latency.kvm_tsc_hz(call)` with a QMP command function in the
+Nanami launcher while the VM is paused. If every vCPU in every KVM boot
+reports the same positive frequency, supply this integer in Hz as
+`metadata.json` field `qemu.kvm_tsc_hz`. The comparison then uses that
+rate for KVM, and retains the guest calibration, `guest_ns` and raw
+`tsc_ticks` for each case. TCG and physical runs keep their own calibration.
+If the virtual rate is unavailable or inconsistent, omit the field.
+
 Median and tail values use nearest ranks within a boot. The comparison
 uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect

@@ -7,7 +7,7 @@ import re
 from statistics import median
 
 
-def parse(path, *, physical=False):
+def parse(path, *, physical=False, kvm_tsc_hz=None):
     raw = path.read_bytes()
     text = raw.decode(errors='replace').replace('\r', '')
     headers = re.findall(r'^COUNTER ticks=(\d+) ns=(\d+) warmup=(\d+) kernel=([^\n]+) release=(\S+)$',
@@ -17,7 +17,12 @@ def parse(path, *, physical=False):
     ticks, ns, warm, kernel, release = headers[0]
     if not int(ticks) or not int(ns) or int(warm) != 48:
         raise ValueError(f'invalid calibration or warmup in {path}')
-    frequency = int(ticks) / int(ns)
+    guest_frequency = int(ticks) / int(ns)
+    frequency = guest_frequency
+    if kvm_tsc_hz is not None:
+        if physical or type(kvm_tsc_hz) is not int or kvm_tsc_hz <= 0:
+            raise ValueError('expected a positive integer KVM TSC frequency in Hz for VM captures')
+        frequency = kvm_tsc_hz / 1_000_000_000
     samples = {}
     for line in text.splitlines():
         if not line.startswith('ROW '):
@@ -29,8 +34,11 @@ def parse(path, *, physical=False):
             raise ValueError(f'invalid {name} in {path}')
         counts = dict(min=low, median=p50, p95=p95, p99=p99 if n >= 1000 else None,
                       max=high, mean=round(total / n, 3))
-        durations = {k: None if v is None else round(v / frequency, 3) for k, v in counts.items()}
-        samples[name] = dict(n=n, tsc_ticks=counts, ns=durations)
+        def durations(rate):
+            return {k: None if v is None else round(v / rate, 3) for k, v in counts.items()}
+        samples[name] = dict(n=n, tsc_ticks=counts, ns=durations(frequency))
+        if kvm_tsc_hz is not None:
+            samples[name]['guest_ns'] = durations(guest_frequency)
     if len(samples) != 31 or 'timer_floor' not in samples:
         raise ValueError(f'missing benchmark rows in {path}')
     placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
@@ -41,6 +49,8 @@ def parse(path, *, physical=False):
                   placement_checks=int(placement[0][1]) if placement else 0,
                   warmup_per_case=int(warm), calibration_ticks=int(ticks), calibration_ns=int(ns),
                   tsc_ticks_per_ns=round(frequency, 8), samples=samples)
+    if kvm_tsc_hz is not None:
+        result.update(kvm_tsc_hz=kvm_tsc_hz, guest_tsc_ticks_per_ns=round(guest_frequency, 8))
     if physical:
         ids = re.findall(r'^PHYSICAL vendor=([0-9a-f]{24}) signature=([0-9a-f]{8}) '
                          r'topology=([0-9a-f]{8})$', text, re.MULTILINE)
@@ -96,7 +106,13 @@ def main():
                               exclusions='Preparation, result checks, cleanup and printing are outside each sample.'),
                   comparisons={}, boots={})
     seen = set()
-    guest_cpu = result['metadata'].get('qemu', {}).get('guest_benchmark_cpu')
+    qemu = result['metadata'].get('qemu', {})
+    guest_cpu = qemu.get('guest_benchmark_cpu')
+    kvm_tsc_hz = qemu.get('kvm_tsc_hz')
+    if kvm_tsc_hz is not None:
+        result['method']['calibration'] = (
+            'KVM uses the verified virtual TSC frequency in metadata.qemu.kvm_tsc_hz. '
+            'guest_ns retains the per-boot CLOCK_MONOTONIC conversion. TCG uses the guest clock.')
     if args.bare_metal:
         hardware = result['metadata'].get('bare_metal', {})
         guest_cpu = hardware.get('apic_id')
@@ -115,7 +131,8 @@ def main():
                 parser.error('missing --' + (prefix + system).replace('_', '-'))
             runs = []
             for path in paths:
-                capture = parse(path, physical=args.bare_metal)
+                capture = parse(path, physical=args.bare_metal,
+                                kvm_tsc_hz=kvm_tsc_hz if mode == 'kvm' else None)
                 if capture['capture_sha256'] in seen:
                     raise ValueError(f'repeated capture in {path}')
                 seen.add(capture['capture_sha256'])

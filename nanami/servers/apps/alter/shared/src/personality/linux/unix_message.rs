@@ -397,6 +397,10 @@ fn send(
     if this.listening {
         return Err(ENOTCONN);
     }
+    if this.reset_pending && kind == Kind::SeqPacket {
+        runtime.unix_sockets.get_mut(file.resource).ok_or(EBADF)?.reset_pending = false;
+        return Err(ECONNRESET);
+    }
     if this.write_closed {
         return Err(EPIPE);
     }
@@ -570,6 +574,10 @@ fn receive(
     let datagram = this.kind != Kind::Stream;
     if capacity == 0 && !datagram {
         return empty_receive(runtime, pid, message);
+    }
+    if this.reset_pending && this.packets.is_empty() {
+        runtime.unix_sockets.get_mut(file.resource).ok_or(EBADF)?.reset_pending = false;
+        return Err(ECONNRESET);
     }
     if this.read_closed {
         return empty_receive(runtime, pid, message);

@@ -14,6 +14,7 @@ pub(super) const MSG_TRUNC: Word = 0x20;
 pub(super) const MSG_DONTWAIT: Word = 0x40;
 pub(super) const MSG_NOSIGNAL: Word = 0x4000;
 pub(super) const MSG_CMSG_CLOEXEC: Word = 0x4000_0000;
+pub(super) const ECONNRESET: i32 = 104;
 pub(super) const ECONNREFUSED: i32 = 111;
 pub(super) const EISCONN: i32 = 106;
 pub(super) const EPROTOTYPE: i32 = 91;
@@ -470,9 +471,9 @@ pub(super) fn readiness(runtime: &Runtime, id: Word) -> Result<i16, i32> {
         });
     }
     let peer = this.peer.and_then(|id| runtime.unix_sockets.get(id));
-    let eof = this.read_closed
-        || (this.kind != Kind::Datagram
-            && (peer.is_none() || peer.is_some_and(|p| p.write_closed)));
+    let connected = this.kind != Kind::Datagram && this.peer.is_some();
+    let eof = this.read_closed || (connected && peer.is_none_or(|p| p.write_closed));
+    let send_closed = this.write_closed || (connected && peer.is_none_or(|p| p.read_closed));
     let mut ready = 0;
     if !this.packets.is_empty() || eof {
         ready |= LINUX_POLLIN | LINUX_POLLRDNORM;
@@ -480,30 +481,21 @@ pub(super) fn readiness(runtime: &Runtime, id: Word) -> Result<i16, i32> {
     if eof {
         ready |= LINUX_POLLRDHUP;
     }
-    if this.write_closed || peer.is_none_or(|p| p.read_closed) {
-        if this.peer.is_some() {
-            ready |= LINUX_POLLOUT | LINUX_POLLERR;
-        }
-    } else if let Some(peer) = peer {
-        if peer.queued_bytes < peer.receive_limit.min(this.send_limit)
-            && peer.queued_rights < crate::state::unix_sockets::RIGHTS_LIMIT
-            && peer.packets.len() < crate::state::unix_sockets::QUEUE_MESSAGES
-        {
-            ready |= LINUX_POLLOUT | LINUX_POLLWRNORM;
-        }
-    }
-    if this.kind == Kind::Datagram && this.peer.is_none() {
+    // A disabled send direction completes writes immediately with EPIPE.
+    // Reporting POLLERR here would also wake a read-only poll on an empty
+    // one-way channel, even while the peer can still send.
+    if this.write_closed || peer.is_none_or(|p| {
+        p.read_closed || (p.queued_bytes < p.receive_limit.min(this.send_limit)
+            && p.queued_rights < crate::state::unix_sockets::RIGHTS_LIMIT
+            && p.packets.len() < crate::state::unix_sockets::QUEUE_MESSAGES)
+    }) {
         ready |= LINUX_POLLOUT | LINUX_POLLWRNORM;
     }
-    if this.kind != Kind::Datagram
-        && (peer.is_none()
-            || (eof && this.write_closed)
-            || peer.is_some_and(|peer| peer.read_closed && peer.write_closed))
-    {
+    if (eof && send_closed) || (this.kind != Kind::Datagram && this.peer.is_none()) {
         ready |= LINUX_POLLHUP;
     }
-    if this.read_closed && this.write_closed {
-        ready |= LINUX_POLLHUP;
+    if this.reset_pending {
+        ready |= LINUX_POLLERR;
     }
     Ok(ready)
 }
@@ -561,7 +553,10 @@ fn option(
                 Kind::Datagram => 2,
                 Kind::SeqPacket => 5,
             },
-            SO_ERROR => 0, // Connect completion is synchronous locally.
+            SO_ERROR => {
+                let pending = &mut runtime.unix_sockets.get_mut(id).ok_or(EBADF)?.reset_pending;
+                if core::mem::take(pending) { ECONNRESET as u32 } else { 0 }
+            }
             SO_SNDBUF => socket.send_limit as u32,
             SO_RCVBUF => socket.receive_limit as u32,
             SO_PASSCRED => u32::from(socket.passcred),
@@ -777,6 +772,13 @@ pub(super) fn collect(runtime: &mut Runtime) {
     let mut cursor = 0;
     while let Some(socket) = runtime.unix_sockets.take_unmarked_from(&mut cursor) {
         if let Some(peer) = socket.peer {
+            // Closing with unread input resets the surviving endpoint. Its
+            // error is consumed once by receive or SO_ERROR, across all FDs.
+            if socket.kind != Kind::Datagram && !socket.packets.is_empty() {
+                if let Some(other) = runtime.unix_sockets.get_mut(peer) {
+                    other.reset_pending = true;
+                }
+            }
             notify_edge(runtime, peer, LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLHUP | LINUX_POLLERR);
         }
         super::epoll::forget_closed(runtime, 0, file(socket.id, 0));

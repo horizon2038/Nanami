@@ -2109,6 +2109,17 @@ a page boundary in fresh memory. Check both cookies in either order, drain
 both descriptors and verify that the next poll is empty. Require 512 events
 each in level, one-shot and edge modes and the final `EPOLL-PAIR-PASS`.
 
+## Poll on a one-way UNIX socket pair
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o unix-half-close unix-half-close.c`.
+Run on Linux and in the guest. The sender shuts down reads and the receiver
+shuts down writes. Polling for input on the receiver and on a separate pipe
+must stay quiet until data arrives. Check the pipe hangup independently,
+and check that an attempt to send on the receiver still fails with EPIPE.
+Test sequenced packets, streams and datagrams. For sequenced packets and
+streams also check that a peer closing with unread data raises POLLERR
+until SO_ERROR consumes ECONNRESET. Require `UNIX-HALF-CLOSE-PASS`.
+
 ## TCP epoll registrations across connect and FD reuse
 
 Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o epoll-tcp epoll-tcp.c`.

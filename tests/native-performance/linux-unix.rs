@@ -1007,6 +1007,106 @@ fn unix_payload_notifications_identify_receivers_and_only_stream_capacity_has_on
 }
 
 #[test]
+fn unix_one_way_channel_stays_quiet_until_data_arrives() {
+    for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET, LINUX_SOCK_DGRAM] {
+        let mut r = Runtime::new();
+        let [tx, rx] = pair(&mut r, kind | LINUX_SOCK_NONBLOCK);
+        let id = r.linux_file(10, rx as Word).unwrap().resource;
+        let read_interest = LINUX_POLLIN | LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLRDHUP;
+        assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [tx as Word, 0, 0, 0, 0, 0]),
+            EmulationAction::Return(0));
+        assert_eq!(unix::readiness(&r, id).unwrap() & read_interest, 0);
+        assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [rx as Word, 1, 0, 0, 0, 0]),
+            EmulationAction::Return(0));
+        assert_eq!(unix::readiness(&r, id).unwrap(), LINUX_POLLOUT | LINUX_POLLWRNORM);
+        assert_eq!(send(&mut r, tx, b"x"), EmulationAction::Return(1));
+        assert_eq!(unix::readiness(&r, id).unwrap() & read_interest, LINUX_POLLIN);
+        let mut byte = [0];
+        assert_eq!(receive(&mut r, rx, &mut byte), EmulationAction::Return(1));
+        assert_eq!(byte, *b"x");
+        assert_eq!(unix::readiness(&r, id).unwrap() & read_interest, 0);
+        assert_eq!(call(&mut r, 10, SYS_SENDTO, [rx as Word, b"x".as_ptr() as Word, 1,
+            MSG_NOSIGNAL, 0, 0]), EmulationAction::Return(-(EPIPE as isize)));
+    }
+}
+
+#[test]
+fn unix_poll_distinguishes_half_close_from_full_hangup() {
+    let write = LINUX_POLLOUT | LINUX_POLLWRNORM;
+    let read = LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDHUP;
+    for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET, LINUX_SOCK_DGRAM] {
+        for how in 0..=3 {
+            let mut r = Runtime::new();
+            let [a, b] = pair(&mut r, kind | LINUX_SOCK_NONBLOCK);
+            let peer = r.linux_file(10, b as Word).unwrap().resource;
+            if how == 3 {
+                close_linux_fd(&mut r, 10, a as Word).unwrap();
+            } else {
+                assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [a as Word, how, 0, 0, 0, 0]),
+                    EmulationAction::Return(0));
+            }
+            let expected = if kind == LINUX_SOCK_DGRAM || how == 0 {
+                write
+            } else if how == 1 {
+                write | read
+            } else {
+                write | read | LINUX_POLLHUP
+            };
+            assert_eq!(unix::readiness(&r, peer).unwrap(), expected, "kind={kind} how={how}");
+            if kind != LINUX_SOCK_DGRAM && how < 2 {
+                assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [b as Word, how, 0, 0, 0, 0]),
+                    EmulationAction::Return(0));
+                assert_eq!(unix::readiness(&r, peer).unwrap(), write | read | LINUX_POLLHUP);
+            }
+        }
+    }
+}
+
+#[test]
+fn unix_poll_reports_unread_peer_close_until_reset_is_consumed() {
+    for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET] {
+        for via_option in [false, true] {
+            let mut r = Runtime::new();
+            let [a, b] = pair(&mut r, kind | LINUX_SOCK_NONBLOCK);
+            let id = r.linux_file(10, b as Word).unwrap().resource;
+            assert_eq!(send(&mut r, b, b"pending"), EmulationAction::Return(7));
+            close_linux_fd(&mut r, 10, a as Word).unwrap();
+            let ready = unix::readiness(&r, id).unwrap();
+            assert_eq!(ready & (LINUX_POLLERR | LINUX_POLLHUP), LINUX_POLLERR | LINUX_POLLHUP);
+            if via_option {
+                let mut error = 0i32;
+                let mut len = 4u32;
+                assert_eq!(call(&mut r, 10, SYS_GETSOCKOPT,
+                    [b as Word, LINUX_SOL_SOCKET, 4, &mut error as *mut _ as Word,
+                     &mut len as *mut _ as Word, 0]), EmulationAction::Return(0));
+                assert_eq!(error, 104);
+            } else {
+                assert_eq!(receive(&mut r, b, &mut [0]), EmulationAction::Return(-104));
+            }
+            assert_eq!(unix::readiness(&r, id).unwrap(), ready & !LINUX_POLLERR);
+            assert_eq!(receive(&mut r, b, &mut [0]), EmulationAction::Return(0));
+        }
+    }
+}
+
+#[test]
+fn unix_seqpacket_send_consumes_reset_while_stream_send_keeps_it_pending() {
+    for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET] {
+        let mut r = Runtime::new();
+        let [a, b] = pair(&mut r, kind | LINUX_SOCK_NONBLOCK);
+        let file = r.linux_file(10, b as Word).unwrap();
+        assert_eq!(send(&mut r, b, b"pending"), EmulationAction::Return(7));
+        close_linux_fd(&mut r, 10, a as Word).unwrap();
+        let result = call(&mut r, 10, SYS_SENDTO, [b as Word, b"z".as_ptr() as Word, 1,
+            MSG_NOSIGNAL, 0, 0]);
+        let error = if kind == SOCK_SEQPACKET { 104 } else { EPIPE };
+        assert_eq!(result, EmulationAction::Return(-(error as isize)));
+        let ready = unix::readiness(&r, file.resource).unwrap();
+        assert_eq!(ready & LINUX_POLLERR != 0, kind == LINUX_SOCK_STREAM);
+    }
+}
+
+#[test]
 fn quiet_stream_edges_publish_read_half_close_for_shutdown_and_last_peer_close() {
     use poll_objects::{Epoll, Object, Watch, EPOLL_EDGE};
     for how in [0, 1, 2, 3] {

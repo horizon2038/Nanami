@@ -1,0 +1,55 @@
+import unittest
+
+from syscall_throughput import parse, REPEATS, ROUNDS
+
+
+def stream(workers=4):
+    yield f'TEAM-CAL {workers} 100000 50000'
+    for r in range(ROUNDS):
+        for j, (case, count) in enumerate(REPEATS.items()):
+            for worker in range(workers):
+                start = (r * len(REPEATS) + j) * 1000 + 100 * worker
+                end = start + (500 if r else 700)
+                yield f'TEAM {case} {r} {worker} {worker} {count} {start} {end}'
+    yield 'TEAM-PASS'
+
+
+class Throughput(unittest.TestCase):
+    def test_wall_time_includes_skew_and_excludes_first_round_outlier_from_median(self):
+        text = 'Linux boot\n' + '\n'.join(stream())
+        trial = parse(text, 4, 4)['cases']['unix64']
+        self.assertEqual(trial['median_ops_per_second'], 512e9 / 400)
+        batch = trial['rounds'][1]
+        self.assertEqual(batch['elapsed_ns'], 400)
+        self.assertEqual(batch['start_skew_ns'], 150)
+        self.assertEqual(batch['common_interval_ns'], 100)
+
+    def test_single_and_colocated(self):
+        solo = parse('\n'.join(stream(1)), 1, 1)
+        self.assertEqual(solo['cases']['getpid']['median_ops_per_second'], 2048e9 / 250)
+        colocated = []
+        for line in stream():
+            fields = line.split()
+            if fields[0] == 'TEAM':
+                fields[4] = '0'
+            colocated.append(' '.join(fields))
+        self.assertEqual(parse('\n'.join(colocated), 1, 4)['workers'], 4)
+
+    def test_invalid(self):
+        lines = list(stream())
+        for text in (lines[1:], lines[:-1], lines[:1] + lines[2:],
+                     lines[:2] + lines[1:], lines + lines):
+            with self.assertRaises(ValueError):
+                parse('\n'.join(text), 4, 4)
+        for index, value in enumerate(('BAD', 'unsupported', '7', '4', '4', '0', '700', '100001')):
+            row = lines[1].split()
+            row[index] = value
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                parse('\n'.join(lines[:1] + [' '.join(row)] + lines[2:]), 4, 4)
+        for cpus, workers in [(1, 4), (4, 1)]:
+            with self.assertRaises(ValueError):
+                parse('\n'.join(lines), cpus, workers)
+
+
+if __name__ == '__main__':
+    unittest.main()

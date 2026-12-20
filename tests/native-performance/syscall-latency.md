@@ -20,7 +20,12 @@ for TCG. Collect at least two fresh boots for each system and accelerator.
 
 The launcher starts Linux paused, pins each vCPU thread by its QMP thread
 ID and resumes the VM. Linux init sets its own affinity to the requested
-guest CPU. Use one socket, four cores and one thread per core on both VMs.
+guest CPU. Use one socket and one thread per core on both VMs. Run the
+whole matrix twice, once with `--cpus 8` and once with `--cpus 8 10 12 14`.
+Set the matching Nanami guest topology with
+`-smp 1,sockets=1,cores=1,threads=1` or `-smp 4,sockets=1,cores=4,threads=1`.
+Use the same disk image and record each core count in a separate JSON.
+Both tests measure latency on one application thread, even on four cores.
 The executable checks the APIC ID before and after each case, outside the
 timed interval. Keep vCPU assignments identical across runs.
 
@@ -57,6 +62,44 @@ Median and tail values use nearest ranks within a boot. The comparison
 uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect
 individual boots and the timer floor before interpreting small differences.
+
+## Concurrent throughput
+
+Run on x86-64 guests with synchronized TSCs, one socket, no SMT and APIC
+IDs numbered from zero. Use ordinary placement on Nanami for this test.
+The reference guest pins worker i to CPU i. Compare one and four vCPUs
+using the same host assignments as the latency test.
+
+```sh
+gcc -O2 -std=gnu11 -Wall -Wextra -Werror -static -no-pie -pthread \
+    tests/alter-linux/syscall-throughput.c -o syscall-throughput
+python3 tests/native-performance/syscall_latency.py --kernel "$KERNEL" \
+    --throughput --accel kvm --cpus 8 10 12 14 --helpers 2 \
+    --executable syscall-throughput --fixture latency.dat --out linux-team-kvm-4
+```
+
+Install that ELF in the Debian bundle. Run `/usr/local/bin/syscall-throughput auto`
+on each fresh boot and save stdout and the exit status. Check exit status zero.
+Use arguments `1` and `4` in separate invocations to vary the number of
+workers independently of the number of cores. Inspect the APIC IDs in the
+output since several workers may share a CPU. To parse one four-worker log
+from a four-core VM, run the following command.
+
+```sh
+python3 tests/native-performance/syscall_throughput.py --cpus 4 --workers 4 stdout
+```
+
+Each worker uses its own socket pair and operates in the same address space.
+One operation is a raw getpid, a 64-byte writev and recvmsg pair, or a
+private 4 KiB mmap and munmap pair. The write variant stores one byte,
+reads it back and checks the last byte for zero before unmapping.
+Workers synchronize before each batch. The program checks the APIC ID at
+both ends and rejects a mismatch. The reported rate divides the total
+operations by the interval from the earliest start to the latest finish.
+This includes scheduling gaps between workers. The common interval measures
+overlap of elapsed time, including preemption. It cannot establish CPU
+utilization. Two warmup rounds precede seven measured rounds with rotating
+case order. Compare medians per boot and retain the individual samples.
 
 ## Separate physical boots
 

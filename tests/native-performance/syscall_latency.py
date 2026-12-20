@@ -127,6 +127,9 @@ def boot(args):
                                     helpers=args.helpers, memory_mib=4096, kernel_sha256=sha(kernel),
                                     executable_sha256=sha(args.executable), fixture_sha256=sha(args.fixture),
                                     initrd_sha256=sha(ramdisk))
+                    if args.throughput:
+                        del manifest['guest_cpu']
+                        manifest['worker_cpus'] = list(range(len(args.cpus)))
                     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
                     stats = None
                     if args.kvm_stats:
@@ -138,7 +141,16 @@ def boot(args):
                             stats.poll()
                         if serial.exists():
                             text = serial.read_text(errors='replace')
-                            if 'SYSCALL-LATENCY-PASS\n' in text:
+                            if args.throughput and 'TEAM-PASS\n' in text:
+                                from syscall_throughput import parse
+                                result = parse(text, len(args.cpus), len(args.cpus))
+                                for case in result['cases'].values():
+                                    for batch in case['rounds']:
+                                        if [s['apic'] for s in batch['samples']] != manifest['worker_cpus']:
+                                            raise RuntimeError('worker placement changed')
+                                (out / 'throughput.json').write_text(json.dumps(result, indent=2) + '\n')
+                                return
+                            if not args.throughput and 'SYSCALL-LATENCY-PASS\n' in text:
                                 if f'PLACEMENT apic={args.guest_cpu} checks=62\n' not in text:
                                     raise RuntimeError('guest placement was not verified')
                                 if stats:
@@ -164,8 +176,12 @@ if __name__ == '__main__':
     parser.add_argument('--cpus', type=int, nargs='+', required=True)
     parser.add_argument('--guest-cpu', type=int, default=0)
     parser.add_argument('--helpers', required=True, help='taskset CPU list for emulator threads')
-    parser.add_argument('--kvm-stats', action='store_true', help='diagnostic BENCH_KVM_STATS executable only')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--kvm-stats', action='store_true', help='diagnostic BENCH_KVM_STATS executable only')
+    mode.add_argument('--throughput', action='store_true', help='run syscall-throughput with one worker per vCPU')
     args = parser.parse_args()
+    if args.throughput and (len(args.cpus) not in (1, 4) or args.guest_cpu != 0):
+        parser.error('throughput requires 1 or 4 vCPUs and uses all guest CPUs')
     if args.kvm_stats and args.accel != 'kvm':
         parser.error('--kvm-stats requires --accel kvm')
     boot(args)

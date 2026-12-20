@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SUITE = "trixie"
+DEFAULT_MIRROR = "https://deb.debian.org/debian"
 PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "dbus-x11", "xserver-xorg-input-evdev", "iputils-ping", "ca-certificates", "curl",
             "openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",
@@ -44,9 +45,14 @@ exec "$@"
 
 
 def bootstrap_command(archive, mirror, mode="auto"):
+    # An explicit mirror suppresses mmdebstrap's automatic security source.
+    # Keep custom mirrors (including snapshots) self-contained.
+    sources = [mirror]
+    if mirror.rstrip("/") == DEFAULT_MIRROR:
+        sources.append(f"deb {DEFAULT_MIRROR}-security {SUITE}-security main")
     return ["mmdebstrap", f"--mode={mode}", "--architectures=amd64", "--variant=minbase",
             "--aptopt=Apt::Install-Recommends=false", "--include=" + ",".join(PACKAGES),
-            SUITE, str(archive), mirror]
+            SUITE, str(archive), *sources]
 
 
 def bootstrap_backend(backend):
@@ -384,7 +390,7 @@ def main():
     parser.add_argument("--bootstrap-backend", choices=["auto", "native", "docker"], default="auto")
     parser.add_argument("--docker-image", default=DOCKER_IMAGE, help="amd64 Debian image used for Docker bootstrap")
     parser.add_argument("--rootfs-tar", type=Path, default=HERE / "downloads/trixie-amd64.tar")
-    parser.add_argument("--mirror", default="https://deb.debian.org/debian")
+    parser.add_argument("--mirror", default=DEFAULT_MIRROR)
     parser.add_argument("--mode", choices=["auto", "unshare", "root"], default="auto")
     parser.add_argument("--print-bootstrap-command", action="store_true")
     parser.add_argument("--output", type=Path, default=HERE / "build")

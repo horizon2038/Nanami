@@ -161,9 +161,19 @@ class DebianBuild(unittest.TestCase):
     def test_bootstrap_selects_trixie_amd64_and_requested_packages(self):
         command = build.bootstrap_command(Path("rootfs.tar"), "https://deb.debian.org/debian")
         self.assertIn("--architectures=amd64", command)
-        self.assertEqual(command[-3:], ["trixie", "rootfs.tar", "https://deb.debian.org/debian"])
+        self.assertEqual(command[-4:], ["trixie", "rootfs.tar", "https://deb.debian.org/debian",
+                                       "deb https://deb.debian.org/debian-security trixie-security main"])
         for package in ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal", "dbus-x11"]:
             self.assertIn(package, build.PACKAGES)
+
+    def test_security_updates_follow_the_default_mirror_only(self):
+        mirror = "https://deb.debian.org/debian/"
+        security = "deb https://deb.debian.org/debian-security trixie-security main"
+        self.assertEqual(build.docker_bootstrap_command(mirror)[-4:], ["trixie", "-", mirror, security])
+        snapshot = "https://snapshot.debian.org/archive/debian/20261001T000000Z/"
+        command = build.bootstrap_command("rootfs.tar", snapshot)
+        self.assertEqual(command[-3:], ["trixie", "rootfs.tar", snapshot])
+        self.assertNotIn(security, command)
 
     def test_bootstrap_includes_network_clients_without_enabling_remote_servers(self):
         packages = ["openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",

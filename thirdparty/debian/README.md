@@ -24,6 +24,27 @@ Surf can load a website directly with `surf https://example.com`. Starting
 needs `dmenu` and `xprop` (`apt install suckless-tools x11-utils`); these are
 optional and are not added to the default image.
 
+The default bootstrap includes Debian's `trixie-security` source. Run
+`apt-get update` before installing Surf so APT can select matching WebKitGTK
+and JavaScriptCore updates. On the software-only Xorg profile, WebKitGTK
+2.52.6 can dereference a missing backing store during page navigation.
+[Debian's 2.54.3 build](https://sources.debian.org/src/webkit2gtk/2.54.3-1~deb13u1/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.cpp/#L265)
+creates the store even when GTK cannot initialize GL.
+
+For an existing guest built with only the default `trixie main` source,
+add the following line to `/etc/apt/sources.list` if absent.
+
+```text
+deb https://deb.debian.org/debian-security trixie-security main
+```
+
+Close Surf, then run these commands inside Debian to update an existing install.
+
+```sh
+apt-get update && apt-get install --only-upgrade libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0
+dpkg-query -W surf libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0
+```
+
 ## Build on macOS
 
 Start Docker Desktop, then run from the Nanami repository:
@@ -77,16 +98,17 @@ python3 thirdparty/debian/build.py --print-bootstrap-command
 sudo mmdebstrap --architectures=amd64 --variant=minbase \
   --aptopt=Apt::Install-Recommends=false \
   --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget \
-  trixie /tmp/trixie-amd64.tar https://deb.debian.org/debian
+  trixie /tmp/trixie-amd64.tar https://deb.debian.org/debian \
+  'deb https://deb.debian.org/debian-security trixie-security main'
 ```
 
 An arm64 Linux build host needs amd64 binfmt/QEMU user emulation for package
 configuration, or can use `--bootstrap-backend docker` with an engine providing
 amd64 emulation. Alternatively, an archive generated elsewhere can still be
 copied to the Mac and imported. The archive retains dpkg's package
-database, and the import manifest records its SHA-256. A live trixie mirror is
-not a fixed package snapshot; use `--mirror` with a Debian snapshot mirror when
-exact package versions must be reproducible.
+database, and the import manifest records its SHA-256. For reproducible
+package versions, use `--mirror` with a Debian snapshot. Custom mirrors and
+imported archives retain their own source lists.
 
 ## Optional I/O and display settings
 

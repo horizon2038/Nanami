@@ -2124,6 +2124,15 @@ keeps the old registration alive. Closing the last duplicate must remove
 the watch. Run with duplication before and after connect, preserving the
 individual close-on-exec flags. Require exit status zero and `EPOLL-TCP-PASS`.
 
+## Growing a shared file mapping
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o shared-file-growth shared-file-growth.c`.
+Run in a guest with 4 KiB pages and a writable /tmp. The probe maps the
+second page read-only, extends the file with pwrite before touching the
+mapping and closes the descriptor. After mremap it checks the last byte of
+the file and the zero padding in the same page. Exit status 77 identifies
+an unexpected SIGBUS. Require status zero and `SHARED-GROW-PASS`.
+
 ## Anonymous mapping, first access and release
 
 Build the x86-64 Linux guest probe in this directory with

@@ -61,6 +61,7 @@ thread_local! {
     static VM_GROUP_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMFD_SYNCS: std::cell::RefCell<(Vec<Word>, Option<usize>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
     static SPARSE_RELEASE_TRACE: std::cell::RefCell<Option<(Vec<(Word, Word, Word)>, Option<usize>)>> = const { std::cell::RefCell::new(None) };
+    static REMAP_FILE_SIZE: std::cell::Cell<Option<Word>> = const { std::cell::Cell::new(None) };
     static FILE_PAGE_READS: std::cell::RefCell<Option<Vec<Word>>> = const { std::cell::RefCell::new(None) };
     static KILLED_FILE_VMS: std::cell::RefCell<Vec<Word>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -116,6 +117,13 @@ pub mod vfs {
     pub use nanami_uapi::vfs::watch;
 }
 pub mod posix {
+    pub fn posix_fstat(_: usize, fd: usize)
+        -> Result<(usize, usize, usize, usize, usize), super::RequestError>
+    {
+        assert_eq!(fd, 77, "use the retained backing descriptor");
+        super::REMAP_FILE_SIZE.take().map(|size| (1, size, 1, 0, 0))
+            .ok_or(super::RequestError::Transport)
+    }
     pub fn posix_fsync(_: usize, fd: usize) -> Result<(), super::RequestError> {
         super::MEMFD_SYNCS.with(|trace| {
             let mut trace = trace.borrow_mut();
@@ -6317,6 +6325,43 @@ fn shared_file_fixture() -> (Runtime, Word, Word) {
     assert!(r.poll_objects.memory_mut(id).unwrap().pages.get_mut().is_empty());
     FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
     (r, id, base)
+}
+
+#[test]
+fn shared_file_remap_rechecks_growth_before_first_fault_and_preserves_eof() {
+    let mut r = runtime();
+    FILE_PAGE_READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
+    let page = LINUX_PAGE_SIZE;
+    let file = LinuxFile { kind: LinuxFileKind::Posix, posix_fd: 3, ..LinuxFile::EMPTY };
+    let base = memfd::map_shared_file(&mut r, 1, 0, page, 1, 1, file, 2 * page, page).unwrap();
+    // Two growths before the first page lease, as in Chromium's SQLite pager.
+    REMAP_FILE_SIZE.set(Some(2 * page + 36));
+    let first = memfd::remap(&mut r, 1, base, page, 2 * page, LINUX_MREMAP_MAYMOVE, 0, 1)
+        .unwrap().unwrap();
+    assert!(!memfd::bus_fault(&r, 1, first + page + 35));
+    assert!(!memfd::bus_fault(&r, 1, first + 2 * page - 1));
+    REMAP_FILE_SIZE.set(Some(4 * page));
+    let next = memfd::remap(&mut r, 1, first, 2 * page, 4 * page, LINUX_MREMAP_MAYMOVE, 0, 1)
+        .unwrap().unwrap();
+    FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
+    assert!(!memfd::bus_fault(&r, 1, next + 2 * page));
+    assert!(memfd::bus_fault(&r, 1, next + 3 * page));
+    assert!(memfd::materialize_file_fault(&r, 1, next + 2 * page, 4));
+    assert!(!memfd::materialize_file_fault(&r, 1, next + 3 * page, 4));
+    FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[3 * page]));
+    sys_munmap(&mut r, 1, next, 4 * page).unwrap();
+}
+
+#[test]
+fn shared_file_remap_stat_failure_keeps_the_source_mapping() {
+    let (mut r, id, base) = shared_file_fixture();
+    let old = 128 * 1024 * 1024;
+    REMAP_FILE_SIZE.set(None);
+    assert_eq!(memfd::remap(&mut r, 1, base, old, old + LINUX_PAGE_SIZE,
+        LINUX_MREMAP_MAYMOVE, 0, 1), Err(EIO));
+    assert_eq!(memfd::mapping_at(&r, 1, base).unwrap().0, id);
+    assert!(memfd::materialize_file_fault(&r, 1, base + old - 1, 4));
+    sys_munmap(&mut r, 1, base, old).unwrap();
 }
 
 #[test]

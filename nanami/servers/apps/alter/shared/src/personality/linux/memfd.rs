@@ -882,6 +882,16 @@ pub(super) fn remap(
         resource: id,
         ..LinuxFile::EMPTY
     };
+    // A lazy MAP_SHARED view can grow with the file before its first
+    // page lease. Check the retained FD before replacing either mapping.
+    // Keep the actual EOF for SIGBUS, even if the new VMA extends past it.
+    if new_size > old_size {
+        if let Some(fd) = object(runtime, id)?.backing {
+            let (_, size, _, _, _) = posix::posix_fstat(runtime.posix_port, fd)
+                .map_err(map_request_error)?;
+            object_mut(runtime, id)?.size = size;
+        }
+    }
     if object(runtime, id)?.anonymous && offset + new_size > object(runtime, id)?.size {
         truncate(runtime, file, offset + new_size)?;
     }

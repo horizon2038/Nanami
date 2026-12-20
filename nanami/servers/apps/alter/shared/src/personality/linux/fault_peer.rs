@@ -219,6 +219,7 @@ mod native {
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
         let page = state.required_page();
+        let thread = local::ThreadSnapshot::private(&state);
         image[..CODE.len()].copy_from_slice(CODE);
         // Snapshot is repr(C), fully initialized and has no padding.
         unsafe {
@@ -227,6 +228,8 @@ mod native {
                 .add(local::IMAGE_OFFSET)
                 .cast::<local::Snapshot>()
                 .write_unaligned(state);
+            image.as_mut_ptr().add(local::THREAD_OFFSET)
+                .cast::<local::ThreadSnapshot>().write_unaligned(thread);
         }
         install(runtime, pid, &image, page)
     }

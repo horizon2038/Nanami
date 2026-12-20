@@ -36,16 +36,19 @@ This path handles `getpid`, `gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`,
 a parent, group or session. Other calls and uncached values return to Alter.
 Siblings can run concurrently. The IPC frame and stack stay outside the guest mappings.
 
-For a sole VM user, Alter finds three free pages below the vDSO or in the private
+For a sole VM user, the same register-only entry answers the eight identity
+queries from an immutable copy of the admitted values. A flag on the RX page
+allows only this private receiver to call Rust for other queries.
+Alter finds three free pages below the vDSO or in the private
 mapping range. It respects PROT_NONE reservations. Alpha checks all three
 pages against resident, lazy, device and shared mappings. Only an explicit
 occupancy response permits trying a different address.
 
 | Offset | Access | Contents visible to both threads |
 | --- | --- | --- |
-| 0 | RX | Position-independent Rust code and an immutable snapshot of task values |
+| 0 | RX | Position-independent entry, Rust dispatcher and immutable task values |
 | 4096 | R | The receiver's fault IPC frame with the guest's register arguments |
-| 8192 | RW | A non-executable stack. Each invocation resets the stack pointer. |
+| 8192 | RW | A non-executable stack. Each call to Rust resets the stack pointer. |
 
 The receiver uses a separate capability root with a private fault port and
 an identified callback to Alter. The guest retains its sealed root. Alter's

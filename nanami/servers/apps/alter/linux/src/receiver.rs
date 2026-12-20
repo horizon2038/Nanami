@@ -32,6 +32,7 @@ core::arch::global_asm!(
     tid = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, tid),
     tgid = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, tgid),
     ids = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, identities),
+    private = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, private_dispatch),
     getpid = const SYS_GETPID,
     gettid = const SYS_GETTID,
     first_id = const SYS_GETUID,

@@ -1,6 +1,12 @@
 # Under the Desk Linux dispatch
 
-The guest and its receiver run with the same page-table root.
+The guest and its receiver run with the same page-table root. Both kinds of
+receiver start in the same assembly entry. The last 128 bytes of the RX page
+are reserved for the thread snapshot. For a private VM the controller
+derives this snapshot from the values it already admitted for the Rust
+dispatcher. For a shared VM it records the calling thread's TID and TGID
+separately. Empty credential slots and holes in the syscall number range
+return the unresolved fault to the controller.
 
 ## Shared address spaces
 
@@ -94,11 +100,13 @@ still use a receiver on the guest thread's CPU.
 ## Private address spaces
 
 During a local run the supervisor reserves three adjacent pages in a hole in that
-guest's VM. The first page contains a position-independent Rust image and a
+guest's VM. The first page contains the entry, a position-independent Rust image and a
 read-only value snapshot. The second page exposes this receiver's own A9N
 fault context read-only. The third is a non-executable stack. These addresses
-are temporary, per VM, and visible to the guest. The receiver starts every
-call with a fresh stack pointer and uses no guest-supplied pointer as a Rust
+are temporary, per VM, and visible to the guest. The eight identity queries
+need only the RX page. For other numbers, the entry checks the private
+dispatch flag in the RX page before accessing the other two pages.
+The receiver starts each Rust call with a fresh stack pointer and uses no guest-supplied pointer as a Rust
 reference. No writable state survives a reply as an input to the next call.
 
 The receiver owns no descriptor table, scheduler, signals or memory manager.

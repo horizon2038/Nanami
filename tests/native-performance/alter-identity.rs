@@ -411,6 +411,7 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
 #[test]
 fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values() {
     let ids = local::ThreadSnapshot::capture(13, &Guest { shared_files: true });
+    assert_eq!(ids.private_dispatch, 0);
     assert_eq!(ids.result(SYS_GETPID), Some(13));
     assert_eq!(ids.result(SYS_GETTID), Some(42));
     assert_eq!(ids.result(SYS_GETUID), Some(0));
@@ -420,5 +421,17 @@ fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values()
     for nr in [0, SYS_GETGID, SYS_GETEUID, SYS_GETUID+1, SYS_GETUID+3, SYS_GETUID+4,
                SYS_GETEGID+1, SYS_GETPGID, SYS_GETPGRP+1, SYS_BRK, SYS_WRITE, SYS_FCNTL, SYS_UNAME, Word::MAX] {
         assert_eq!(ids.result(nr), None, "nr {nr}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn private_register_replies_match_the_admitted_snapshot_and_decline_gaps() {
+    let state = local::Snapshot::capture(&Guest { shared_files: false });
+    let ids = local::ThreadSnapshot::private(&state);
+    assert_eq!(ids.private_dispatch, 1);
+    for nr in [SYS_GETPID, SYS_GETTID].into_iter().chain(SYS_GETUID..=SYS_GETPGRP) {
+        let expected = local::Call::decode(nr, [0; 3]).and_then(|call| call.resolve(&state));
+        assert_eq!(ids.result(nr), expected, "syscall {nr}");
     }
 }

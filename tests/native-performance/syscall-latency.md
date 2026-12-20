@@ -266,3 +266,40 @@ The `same_root` case combines an XSAVEOPT/XRSTOR pair using one save area,
 a write of FS base and the inactive GS base, and a CR3 comparison. It
 omits scheduling, IPC and all OS code. Use it to isolate instructions on
 a particular host. Confirm their effect separately in the actual guest.
+
+## Raw entry cost
+
+Build a static x86-64 guest and run it in a fresh process with stable
+credentials, parent and group. Keep the guest CPU fixed. Save the output
+from every boot, including the calibration line.
+
+```sh
+gcc -O2 -Wall -Wextra -Werror -static -no-pie \
+    tests/alter-linux/utd-entry.c -o utd-entry
+./utd-entry
+```
+
+The empty case has the same register constraints as a raw call. Each of
+five rounds rotates the case order. After 64 warmup calls per case it
+measures 2,048 individual intervals and 16 batches of 128 calls. Each
+batch uses only two timestamps. The comparison with the reference value
+is outside the individual interval. Inside the batch an accumulator checks
+all replies. Compare batches and individual intervals separately. Neither
+has the empty cost subtracted.
+
+Require exit status zero, 40 FLOOR rows and FLOOR-PASS. FLOOR-CAL gives the
+initial APIC ID, TSC delta, monotonic elapsed ns and diagnostic flag. Divide
+elapsed ns by TSC delta for ns per tick. Each FLOOR row starts with case
+and round, followed by four triplets of p10, p50 and p95 ticks. The first
+triplet covers the full individual call. The other triplets are zero in
+normal builds. The last two fields are the median batch ticks and the batch
+size. Divide the former by the latter for ticks per call. The reported
+p50 is the upper middle sample. Compare the median across rounds per boot.
+
+UTD_TRACE_PAGE is exclusively for an instrumented private test guest.
+When compiled with that address and run with the argument `split`, the
+guest expects the receiver to record the low 32 bits of the TSC on entry
+and before reply in the first two words of that test page. The remaining
+triplets measure delivery, receiver execution and return. They include
+the diagnostic timestamps and fences. Do not add their percentiles or
+use these timings as normal throughput measurements.

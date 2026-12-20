@@ -235,8 +235,8 @@ pub const IDENTITIES: [Word; 6] = [
 ];
 pub const GETFD: Word = 1;
 
-/// Independent of the private-VM snapshot. A zero TID selects the
-/// private dispatcher. Normal images leave this entire suffix zero.
+/// All receivers have a register-only entry. Only the private image
+/// also has a validated IPC frame and stack for the Rust dispatcher.
 #[cfg(target_arch = "x86_64")]
 pub const THREAD_OFFSET: usize = 3968;
 
@@ -247,6 +247,7 @@ pub struct ThreadSnapshot {
     pub tgid: Word,
     // Indexed by syscall number in the stackless entry. Keep holes UNKNOWN.
     pub identities: [Word; SYS_GETPGRP - SYS_GETUID + 1],
+    pub private_dispatch: Word,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -262,7 +263,13 @@ impl ThreadSnapshot {
         for nr in IDENTITIES {
             identities[nr - SYS_GETUID] = view.identity(nr).unwrap_or(UNKNOWN);
         }
-        Self { tid: view.pid(), tgid, identities }
+        Self { tid: view.pid(), tgid, identities, private_dispatch: 0 }
+    }
+
+    pub fn private(snapshot: &Snapshot) -> Self {
+        // A sole leader has equal TID and TGID. Read the already captured
+        // values so both entry paths agree even for cold credential slots.
+        Self { private_dispatch: 1, ..Self::capture(snapshot.pid, snapshot) }
     }
 
     pub fn result(&self, number: Word) -> Option<Word> {

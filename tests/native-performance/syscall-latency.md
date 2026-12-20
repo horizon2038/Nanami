@@ -267,7 +267,9 @@ python3 tests/native-performance/context_probe.py --accel tcg --helper 2 --cpus 
 ```
 
 Each case runs once to warm up, followed by five measured batches of
-8192 iterations. The guest reads the TSC around each loop. It exchanges
+8192 iterations by default. The probe reverses case order on alternate
+passes. Use `--samples 10` for five passes in each direction.
+The guest reads the TSC around each loop. It exchanges
 batch numbers through shared RAM so there is no serial or port I/O for
 markers. The host reads the KVM exit counter before releasing the guest
 and after observing completion. This interval can include host scheduling
@@ -278,6 +280,20 @@ The `same_root` case combines an XSAVEOPT/XRSTOR pair using one save area,
 a write of FS base and the inactive GS base, and a CR3 comparison. It
 omits scheduling, IPC and all OS code. Use it to isolate instructions on
 a particular host. Confirm their effect separately in the actual guest.
+
+The four `roundtrip_*` cases use two TLS switches and two CR3 checks per
+iteration. Each FPU case saves one context and restores the other in
+both directions with XCR0 set to 7 (x87, SSE, AVX). The matched control
+omits those saves and restores. The two images have different YMM0
+values. The guest checks both values after the timed interval. In the
+`dirty` pair, one extra vector load writes YMM0 before each round trip,
+including in the control. The peer never uses vector instructions.
+
+`fpu_roundtrip` contains per-pass differences in ticks per round trip
+and their median. When QMP reports the KVM TSC frequency, the probe
+also gives the median in ns. Each difference includes two context
+transfers. These are instruction costs in a standalone VM. The probe
+does not run an IPC or measure the time saved by changing a kernel.
 
 ## Raw entry cost
 

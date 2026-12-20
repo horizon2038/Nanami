@@ -6,6 +6,9 @@ org 0x100000
 %define FLAGS 0x10000
 %define PML4 0x110000
 %define SAVE 0x114000
+%define PEER 0x115000
+%define INITIAL 0x116000
+%define CHECK 0x117000
 %define MAIL 0x118000
 
 dd MAGIC, FLAGS, -(MAGIC + FLAGS)
@@ -16,7 +19,7 @@ boot:
     cld
     mov edi, PML4
     xor eax, eax
-    mov ecx, 0x5000 / 4
+    mov ecx, (MAIL - PML4) / 4
     rep stosd
     mov dword [PML4], PML4 + 0x1003
     mov dword [PML4 + 0x1000], PML4 + 0x2003
@@ -56,6 +59,9 @@ long_mode:
     xor edx, edx
     xsetbv
     fninit
+    vzeroall
+    xsave64 [INITIAL]
+    xsave64 [PEER]
     xsave64 [SAVE]
     mov eax, 1
     cpuid
@@ -75,6 +81,18 @@ wait_for_request:
     mov r13d, [MAIL + 12]
     test r13d, r13d
     jz halt
+    ; Set up outside the interval. The two images have different YMM0
+    ; values. Restoring SAVE associates XSAVEOPT with the correct area.
+    cmp r12, roundtrip_control
+    jb .timed
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [INITIAL]
+    xsave64 [PEER]
+    vmovaps ymm0, [guest_vector]
+    xsave64 [SAVE]
+    xrstor64 [SAVE]
+.timed:
     lfence
     rdtsc
     shl rdx, 32
@@ -106,6 +124,20 @@ wait_for_request:
     xor eax, eax
     xor edx, edx
     wrmsr
+%endmacro
+%macro switch_side 3
+    %if %1
+        mov eax, 7
+        xor edx, edx
+        xsaveopt64 [%2]
+        xrstor64 [%3]
+    %endif
+    xor eax, eax
+    wrfsbase rax
+    set_gs
+    mov rax, cr3
+    cmp rax, PML4
+    jne halt
 %endmacro
 
 begin_case empty
@@ -161,6 +193,26 @@ begin_case same_root
 begin_case sample_tsc
     rdtsc
     finish
+; One iteration is a full guest -> peer -> guest round trip. The
+; controls keep both TLS switches and both CR3 checks.
+begin_case roundtrip_control
+    switch_side 0, SAVE, PEER
+    switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_fpu
+    switch_side 1, SAVE, PEER
+    switch_side 1, PEER, SAVE
+    finish
+begin_case roundtrip_dirty_control
+    vmovaps ymm0, [guest_vector]
+    switch_side 0, SAVE, PEER
+    switch_side 0, PEER, SAVE
+    finish
+begin_case roundtrip_dirty_fpu
+    vmovaps ymm0, [guest_vector]
+    switch_side 1, SAVE, PEER
+    switch_side 1, PEER, SAVE
+    finish
 
 finished:
     lfence
@@ -169,6 +221,28 @@ finished:
     or rax, rdx
     sub rax, r14
     mov [MAIL + 16], rax
+    cmp r12, roundtrip_control
+    jb .ack
+    ; Validate both halves of YMM0 after stopping the counter.
+    vmovaps [CHECK], ymm0
+    mov esi, CHECK
+    mov edi, guest_vector
+    mov ecx, 4
+    repe cmpsq
+    jne halt
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [PEER]
+    vmovaps [CHECK], ymm0
+    mov edi, CHECK
+    mov ecx, 4
+    xor eax, eax
+    repe scasq
+    jne halt
+    mov eax, 7
+    xrstor64 [INITIAL]
+    xsave64 [SAVE]
+.ack:
     mov [MAIL], r15d
     jmp wait_for_request
 halt:
@@ -179,5 +253,9 @@ align 8
 cases:
     dq empty, cpuid_0, read_cr3, read_cr4, reload_cr3, read_gs, write_fs
     dq swap_gs_pair, rdmsr_kernel_gs, wrmsr_kernel_gs, xgetbv_0, fpu, same_root, sample_tsc
+    dq roundtrip_control, roundtrip_fpu, roundtrip_dirty_control, roundtrip_dirty_fpu
 cases_end:
+align 32
+guest_vector:
+    dq 0x0123456789abcdef, 0xfedcba9876543210, 0x13579bdf2468ace0, 0xdeadbeefcafebabe
 file_end:

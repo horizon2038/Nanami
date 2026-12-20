@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from syscall_latency import pinned_vm
+from syscall_latency import kvm_tsc_hz, pinned_vm
 
 
 def exits(call, bsp):
@@ -42,7 +42,10 @@ def measure(vm, call, mem, names, args):
     samples = {name: [] for name in names}
     sequence = 0
     for trial in range(args.samples + 1):
-        for index, name in enumerate(names):
+        # Alternate order so neither member of a matched pair always runs first.
+        order = range(len(names))
+        for index in (reversed(order) if trial % 2 else order):
+            name = names[index]
             sequence += 1
             struct.pack_into('<II', mem, 8, index, args.iterations)
             if args.accel == 'kvm':
@@ -73,6 +76,12 @@ def boot(directory, image, names, args):
             try:
                 wait(vm, sock.exists, 'QMP')
                 with pinned_vm(sock, args.cpus, args.accel) as call:
+                    rate = None
+                    if args.accel == 'kvm':
+                        try:
+                            rate = kvm_tsc_hz(call)
+                        except RuntimeError:
+                            pass
                     data = measure(vm, call, mailbox, names, args)
                 if os.sched_getaffinity(vm.pid) != {args.helper}:
                     raise RuntimeError('emulator affinity changed')
@@ -80,7 +89,7 @@ def boot(directory, image, names, args):
                 if vm.poll() is None:
                     vm.terminate()
                     vm.wait(timeout=10)
-    return data
+    return data, rate
 
 
 def main():
@@ -109,12 +118,20 @@ def main():
         image = Path(tmp) / 'probe.bin'
         subprocess.run(['nasm', '-f', 'bin', '-o', image, asm], check=True)
         digest = hashlib.sha256(image.read_bytes()).hexdigest()
-        data = boot(Path(tmp), image, names, args)
+        data, rate = boot(Path(tmp), image, names, args)
     summary = {name: {key: median(x[key] for x in records) / args.iterations
                       for key in records[0]} for name, records in data.items()}
     if args.accel == 'kvm' and (summary['cpuid_0']['exits'] < 1 or summary['empty']['exits'] >= 1):
         raise RuntimeError('exit calibration failed')
+    paired = {}
+    for prefix in ('roundtrip', 'roundtrip_dirty'):
+        delta = [(on['tsc'] - off['tsc']) / args.iterations
+                 for on, off in zip(data[prefix + '_fpu'], data[prefix + '_control'])]
+        paired[prefix] = dict(delta_ticks=delta, median_ticks=median(delta))
+        if rate:
+            paired[prefix]['median_ns'] = median(delta) * 1e9 / rate
     print(json.dumps(dict(vars(args), sha256=digest, samples_by_case=data,
+                          kvm_tsc_hz=rate, fpu_roundtrip=paired,
                           median_per_iteration=summary), indent=2))
 
 

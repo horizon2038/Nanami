@@ -7,7 +7,15 @@ const LINUX_PROT_READ:Word=1;
 const LINUX_PROT_WRITE:Word=2;
 #[derive(Clone,Copy,Debug,PartialEq)]
 struct Mapping {base:Word,size:Word,prot:Word}
-struct Process {program_break:Word,mapped_break:Word,mappings:Vec<Mapping>}
+trait LimitCheck {
+    fn permits_data_growth(&self, limit: [Word; 2], growth: Word) -> bool;
+}
+impl LimitCheck for Vec<Mapping> {
+    fn permits_data_growth(&self, limit: [Word; 2], growth: Word) -> bool {
+        limit[0] == Word::MAX || self.iter().map(|m|m.size).sum::<Word>() + growth <= limit[0]
+    }
+}
+struct Process {data_limit:[Word;2],program_break:Word,mapped_break:Word,mappings:Vec<Mapping>}
 struct Runtime {
     process:Process,exists:bool,syncs:usize,
     results:VecDeque<Result<(Word,Word),i32>>,
@@ -15,7 +23,7 @@ struct Runtime {
 }
 impl Runtime {
     fn new()->Self {
-        Self {process:Process {program_break:0x100025,mapped_break:0x101000,
+        Self {process:Process {data_limit:[Word::MAX;2],program_break:0x100025,mapped_break:0x101000,
             mappings:vec![Mapping {base:0x100000,size:4096,prot:3}]},exists:true,syncs:0,
             results:VecDeque::new(),allocations:Vec::new(),fixed:Vec::new()}
     }
@@ -32,8 +40,10 @@ fn map_anonymous_tracked(r:&mut Runtime,_:Word,len:Word,prot:Word)->Result<(Word
 fn map_anonymous_at_tracked(r:&mut Runtime,pid:Word,base:Word,len:Word,prot:Word)->Result<(Word,Word),i32> {
     r.fixed.push(base);let answer=map_anonymous_tracked(r,pid,len,prot)?;assert_eq!(answer.0,base);Ok(answer)
 }
-#[path="../../nanami/servers/apps/alter/shared/src/personality/linux/program_break.rs"]
-mod production;
+mod production {
+    use super::LimitCheck;
+    include!("../../nanami/servers/apps/alter/shared/src/personality/linux/program_break.rs");
+}
 
 #[test]
 fn occupied_growth_does_not_allocate_zero_protect_or_publish_a_region() {
@@ -90,4 +100,23 @@ fn initialization_query_shrink_and_allocation_failure_keep_existing_behavior() {
     assert_eq!(production::sys_brk(&mut r,1,0x500010),Ok(0x500080));
     assert_eq!(r.process.program_break,0x500080);assert_eq!(r.process.mapped_break,0x501000);
     r.exists=false;assert_eq!(production::sys_brk(&mut r,1,0),Err(ESRCH));
+}
+
+#[test]
+fn denied_data_growth_preserves_the_break_without_an_alpha_request() {
+    let mut r = Runtime::new();
+    r.process.data_limit = [8191, 8192];
+    assert_eq!(production::sys_brk(&mut r, 1, 0x101001), Ok(0x100025));
+    assert!(r.allocations.is_empty());
+    assert_eq!(r.syncs, 0);
+    r.process.data_limit = [8192; 2];
+    r.results.push_back(Ok((0x101000, 4096)));
+    assert_eq!(production::sys_brk(&mut r, 1, 0x101001), Ok(0x101001));
+}
+
+#[test]
+fn overflow_is_rejected_even_under_an_unlimited_break() {
+    let mut r = Runtime::new();
+    assert_eq!(production::sys_brk(&mut r, 1, Word::MAX), Ok(0x100025));
+    assert!(r.allocations.is_empty());
 }

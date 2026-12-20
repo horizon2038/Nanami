@@ -329,14 +329,14 @@ pub struct ProcessMapping {
     base: Word,
     size: Word,
     prot: Word,
-    anonymous: bool,
+    data_exempt: bool, anonymous: bool,
 }
 impl ProcessMapping {
     const EMPTY: Self = Self {
         base: 0,
         size: 0,
         prot: 0,
-        anonymous: false,
+        data_exempt: false, anonymous: false,
     };
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]
@@ -1206,7 +1206,7 @@ fn reserve_none_mapping(
     runtime: &mut Runtime,
     pid: Word,
     bytes: Word,
-    _anonymous: bool,
+    shared: bool,
 ) -> Result<(Word, Word), i32> {
     let base = runtime
         .managed_process(pid)
@@ -1217,7 +1217,7 @@ fn reserve_none_mapping(
         .map(|mapping| mapping.base + mapping.size)
         .max()
         .unwrap_or(0x80000000);
-    assert!(runtime.add_mapping(pid, base, bytes, 0));
+    assert!(runtime.add_file_mapping(pid, base, bytes, 0, shared));
     Ok((base, bytes))
 }
 fn sys_mmap(

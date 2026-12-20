@@ -60,18 +60,23 @@ impl Runtime {
             true
         });
         if invalid { return false; }
-        self.add_anonymous_mapping(pid, base, size, prot)
+        self.add_mapping_kind(pid, ProcessMapping { base, size, prot, anonymous: true, data_exempt: true })
     }
 
     pub fn add_mapping(&mut self, pid: Word, base: Word, size: Word, prot: Word) -> bool {
-        self.add_mapping_kind(pid, base, size, prot, false)
+        self.add_file_mapping(pid, base, size, prot, false)
+    }
+
+    pub fn add_file_mapping(&mut self, pid: Word, base: Word, size: Word, prot: Word, shared: bool) -> bool {
+        self.add_mapping_kind(pid, ProcessMapping { base, size, prot, anonymous: false, data_exempt: shared })
     }
 
     pub fn add_anonymous_mapping(&mut self, pid: Word, base: Word, size: Word, prot: Word) -> bool {
-        self.add_mapping_kind(pid, base, size, prot, true)
+        self.add_mapping_kind(pid, ProcessMapping { base, size, prot, anonymous: true, data_exempt: false })
     }
 
-    fn add_mapping_kind(&mut self, pid: Word, base: Word, size: Word, prot: Word, anonymous: bool) -> bool {
+    fn add_mapping_kind(&mut self, pid: Word, entry: ProcessMapping) -> bool {
+        let ProcessMapping { base, size, prot, anonymous, data_exempt } = entry;
         if base == 0 || size == 0 {
             return false;
         }
@@ -87,11 +92,11 @@ impl Runtime {
         };
         let old_layout = process.mappings.layout_generation();
         let edit_end = new_end;
-        if process.mappings.indexed_merge_needed(base, new_end, prot, anonymous) == Some(false) {
+        if process.mappings.indexed_merge_needed(base, new_end, entry) == Some(false) {
             // No original same-kind range can start a merge, so retain would
             // remove nothing and cannot expand this extent. Preserve push's
             // ordinary capacity, index and generation publication behavior.
-            if !process.mappings.push(ProcessMapping { base, size, prot, anonymous }) {
+            if !process.mappings.push(entry) {
                 return false;
             }
             let new_layout = process.mappings.layout_generation();
@@ -100,7 +105,7 @@ impl Runtime {
         }
         if process.mappings.len() == process.mappings.capacity() {
             let merges = process.mappings.iter().any(|mapping| {
-                mapping.prot == prot && mapping.anonymous == anonymous
+                mapping.prot == prot && mapping.anonymous == anonymous && mapping.data_exempt == data_exempt
                     && ranges_touch_or_overlap(base, new_end, mapping.base, mapping.base.saturating_add(mapping.size))
             });
             if !merges && !process.mappings.reserve(process.mappings.len() + 1) {
@@ -112,7 +117,7 @@ impl Runtime {
             // An overflowing entry used to stop the walk after any earlier
             // removals. Keep that entry and all later entries unchanged.
             if invalid { return true; }
-            if mapping.base != 0 && mapping.prot == prot && mapping.anonymous == anonymous {
+            if mapping.base != 0 && mapping.prot == prot && mapping.anonymous == anonymous && mapping.data_exempt == data_exempt {
                 let Some(mapping_end) = mapping.base.checked_add(mapping.size) else {
                     invalid = true;
                     return true;
@@ -129,8 +134,7 @@ impl Runtime {
         if !process.mappings.push(ProcessMapping {
             base: new_base,
             size: new_end - new_base,
-            prot,
-            anonymous,
+            ..entry
         }) {
             return false;
         }
@@ -226,18 +230,18 @@ impl Runtime {
         let Some(mapping) = self.mapping_at(pid, base) else {
             return false;
         };
-        let first = mapping.anonymous;
+        let first = mapping;
         let Some(process) = self.managed_process(pid) else {
             return false;
         };
         // The capacity check above rejected overflowing extents. Inspect
         // only intersecting VMAs when the disjoint address index is valid.
         let uniform = !process.mappings.any_checked_overlap(base, end, |mapping| {
-            mapping.anonymous != first
+            mapping.anonymous != first.anonymous || mapping.data_exempt != first.data_exempt
         });
         if uniform {
             return self.remove_mapping_validated(pid, base, end)
-                && self.add_mapping_kind(pid, base, size, prot, first);
+                && self.add_mapping_kind(pid, ProcessMapping { base, size, prot, ..first });
         }
         let mut cursor = base;
         while cursor < end {
@@ -246,7 +250,7 @@ impl Runtime {
             };
             let next = end.min(mapping.base + mapping.size);
             if !self.remove_mapping_validated(pid, cursor, next)
-                || !self.add_mapping_kind(pid, cursor, next - cursor, prot, mapping.anonymous)
+                || !self.add_mapping_kind(pid, ProcessMapping { base: cursor, size: next - cursor, prot, ..mapping })
             {
                 return false;
             }
@@ -346,10 +350,11 @@ fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool 
         if mapping_end <= base || mapping.base >= end { required += 1; }
         else {
             overlaps += 1;
-            if kind.is_some_and(|previous| previous != mapping.anonymous) {
+            let current = (mapping.anonymous, mapping.data_exempt);
+            if kind.is_some_and(|previous| previous != current) {
                 mixed = true;
             }
-            kind = Some(mapping.anonymous);
+            kind = Some(current);
             required += usize::from(mapping.base < base);
             required += usize::from(mapping_end > end);
         }
@@ -530,8 +535,7 @@ fn remove_mapping_fragment(process: &mut ManagedProcess, i: usize, base: Word, e
             ProcessMapping {
                 base: mapping.base,
                 size: left_size,
-                prot: mapping.prot,
-                anonymous: mapping.anonymous,
+                ..mapping
             },
         )
     {
@@ -543,8 +547,7 @@ fn remove_mapping_fragment(process: &mut ManagedProcess, i: usize, base: Word, e
             ProcessMapping {
                 base: end,
                 size: right_size,
-                prot: mapping.prot,
-                anonymous: mapping.anonymous,
+                ..mapping
             },
         )
     {

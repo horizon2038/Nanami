@@ -54,11 +54,12 @@ pub(super) fn sys_getrlimit(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
+    const RLIMIT_DATA: Word = 2;
     const RLIMIT_STACK: Word = 3;
     const RLIMIT_NOFILE: Word = 7;
     const RLIMIT_COUNT: Word = 16;
     let task = runtime.managed_process(pid).ok_or(ESRCH)?;
-    let (tgid, nofile) = (task.tgid, task.nofile);
+    let (tgid, nofile, data_limit) = (task.tgid, task.nofile, task.data_limit);
     let (resource, update, out) = if context.number == SYS_PRLIMIT64 {
         let target = context.args[0];
         if target != 0 && target != pid && target != tgid
@@ -78,6 +79,7 @@ pub(super) fn sys_getrlimit(
         return Err(EINVAL);
     }
     let old = match resource {
+        RLIMIT_DATA => data_limit,
         RLIMIT_STACK => [super::LINUX_STACK_BYTES; 2],
         RLIMIT_NOFILE => nofile,
         _ => [Word::MAX; 2],
@@ -85,13 +87,17 @@ pub(super) fn sys_getrlimit(
     if update != 0 {
         let new = super::read_guest_words::<2>(runtime, pid, update)?;
         if new[0] > new[1] { return Err(EINVAL); }
-        if resource == RLIMIT_NOFILE {
+        if matches!(resource, RLIMIT_NOFILE | RLIMIT_DATA) {
             // No guest authority to raise a hard limit. Linux associates
             // limits with the thread group, independently of CLONE_FILES.
             if new[1] > old[1] { return Err(super::EPERM); }
             for peer in &mut runtime.managed {
                 if peer.pid != 0 && peer.tgid == tgid {
-                    peer.nofile = new;
+                    if resource == RLIMIT_DATA {
+                        peer.data_limit = new;
+                    } else {
+                        peer.nofile = new;
+                    }
                 }
             }
         } else if new != old {

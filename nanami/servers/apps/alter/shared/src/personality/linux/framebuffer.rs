@@ -141,7 +141,7 @@ pub(super) fn ensure_framebuffer_mapping(
     let framebuffer = shared;
     let framebuffer_bytes = bytes;
     let mapped = align_up_word(framebuffer_bytes, LINUX_PAGE_SIZE);
-    if !runtime.add_mapping(pid, framebuffer, mapped, prot) {
+    if !runtime.add_file_mapping(pid, framebuffer, mapped, prot, true) {
         let _ = nanami_runtime::request_process_mapping_release(pid, shared, bytes);
         let _ = honoka::honoka_detach_logical_framebuffer(session.honoka_port, session.window_id);
         return Err(ENOMEM);

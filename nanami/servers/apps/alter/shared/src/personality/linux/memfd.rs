@@ -597,12 +597,12 @@ pub(super) fn map(
             0,
         )?
     } else {
-        mmap_stage!(runtime, MemfdReserve, reserve_none_mapping(runtime, pid, bytes, false))?.0
+        mmap_stage!(runtime, MemfdReserve, reserve_none_mapping(runtime, pid, bytes, shared))?.0
     };
     // A fixed memfd reservation was made through anonymous mmap, but remains
     // file/shared backing. Never admit it to anonymous MADV_DONTNEED.
     if flags & LINUX_MAP_FIXED != 0 && (!runtime.remove_mapping(pid, base, bytes)
-        || !runtime.add_mapping(pid, base, bytes, LINUX_PROT_NONE)) {
+        || !runtime.add_file_mapping(pid, base, bytes, LINUX_PROT_NONE, shared)) {
         return Err(ENOMEM);
     }
     if !mmap_stage!(runtime, MemfdMetadata, runtime.protect_mapping(pid, base, bytes, prot)) {

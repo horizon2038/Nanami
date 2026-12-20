@@ -298,6 +298,9 @@ pub struct ProcessMapping {
     pub prot: Word,
     /// Proven private anonymous backing, not a file, shared mapping or device.
     pub anonymous: bool,
+    /// Initial stack and shared VMAs never contribute to RLIMIT_DATA,
+    /// including after a split or a change of permissions.
+    pub data_exempt: bool,
 }
 
 impl ProcessMapping {
@@ -306,6 +309,7 @@ impl ProcessMapping {
         size: 0,
         prot: 0,
         anonymous: false,
+        data_exempt: false,
     };
 }
 
@@ -322,6 +326,7 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub nofile: [Word; 2],
+    pub data_limit: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
     pub fault_route: FaultRoute,
     pub parent_pid: Word,
@@ -423,6 +428,7 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
+        data_limit: [Word::MAX; 2],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
         fault_route: FaultRoute::Central,
         parent_pid: 0,

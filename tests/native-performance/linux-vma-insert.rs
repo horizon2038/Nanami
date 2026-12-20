@@ -19,7 +19,7 @@ fn reference_add(entries: &mut Vec<ProcessMapping>, mut base: Word, size: Word,
         }
         index += 1;
     }
-    entries.push(ProcessMapping { base, size: end - base, prot, anonymous });
+    entries.push(ProcessMapping { base, size: end - base, prot, data_exempt: false, anonymous });
     true
 }
 
@@ -30,7 +30,7 @@ fn add(runtime: &mut Runtime, base: Word, size: Word, prot: Word, anonymous: boo
 
 fn row(index: usize) -> ProcessMapping {
     ProcessMapping { base: 0x10000 + index * 0x4000, size: 4096,
-        prot: index % 8, anonymous: index % 3 == 0 }
+        prot: index % 8, data_exempt: false, anonymous: index % 3 == 0 }
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn indexed_insertion_matches_legacy_at_touch_overlap_gap_and_word_boundaries() {
             expected.push(mapping);
         }
         // A valid extent ending at Word::MAX is still indexable.
-        let tail = ProcessMapping { base: Word::MAX - 4096, size: 4096, prot: 3, anonymous: true };
+        let tail = ProcessMapping { base: Word::MAX - 4096, size: 4096, prot: 3, data_exempt: false, anonymous: true };
         assert!(runtime.process.mappings.push(tail)); expected.push(tail);
         let alias = runtime.process.mappings;
         let selected = row(case % 256);
@@ -82,8 +82,8 @@ fn indexed_positive_keeps_order_dependent_coalescing_and_malformed_error_prefixe
         let mut runtime = Runtime::new();
         let mut expected = Vec::new();
         for mapping in [
-            ProcessMapping { base: 0x1000, size: 4096, prot: 3, anonymous: false },
-            ProcessMapping { base: 0x2000, size: 4096, prot: 3, anonymous: false },
+            ProcessMapping { base: 0x1000, size: 4096, prot: 3, data_exempt: false, anonymous: false },
+            ProcessMapping { base: 0x2000, size: 4096, prot: 3, data_exempt: false, anonymous: false },
         ] {
             assert!(runtime.process.mappings.push(mapping)); expected.push(mapping);
         }
@@ -92,7 +92,7 @@ fn indexed_positive_keeps_order_dependent_coalescing_and_malformed_error_prefixe
             assert!(runtime.process.mappings.push(mapping)); expected.push(mapping);
         }
         if bad {
-            let mapping = ProcessMapping { base: Word::MAX - 10, size: 100, prot: 3, anonymous: false };
+            let mapping = ProcessMapping { base: Word::MAX - 10, size: 100, prot: 3, data_exempt: false, anonymous: false };
             assert!(runtime.process.mappings.push(mapping)); expected.push(mapping);
         }
         let result = reference_add(&mut expected, 0x3000, 4096, 3, false);

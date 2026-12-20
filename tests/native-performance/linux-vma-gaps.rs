@@ -3,7 +3,7 @@ use super::*;
 const P: Word = 4096;
 
 fn row(page: Word, pages: Word) -> ProcessMapping {
-    ProcessMapping { base: page * P, size: pages * P, prot: 3, anonymous: true }
+    ProcessMapping { base: page * P, size: pages * P, prot: 3, data_exempt: false, anonymous: true }
 }
 
 fn placement(table: &MappingTable, base: Word, bytes: Word, limit: Word, cursor: Word) -> Option<Word> {

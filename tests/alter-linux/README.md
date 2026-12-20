@@ -2109,6 +2109,21 @@ a page boundary in fresh memory. Check both cookies in either order, drain
 both descriptors and verify that the next poll is empty. Require 512 events
 each in level, one-shot and edge modes and the final `EPOLL-PAIR-PASS`.
 
+## Private writable memory and RLIMIT_DATA
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o data-limit data-limit.c`.
+Run the binary by path on Linux and in Debian with a hard data limit of
+at least 8 GiB. The test lowers this limit for its own process. Check that
+prlimit returns the old limits, fork and exec retain the new limits, and
+an unprivileged child cannot raise its hard limit. The parent must retain
+its original hard limit after the child exits.
+
+The test reserves 2 MiB without touching all its pages. A limit reduction
+must preserve existing bytes while denying growth of private writable
+mappings through mmap, mprotect, mremap and brk. Read-only and shared
+mappings remain usable. Also check that munmap releases the charge before
+the next private mapping. Require `DATA-LIMIT-PASS`.
+
 ## Poll on a one-way UNIX socket pair
 
 Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o unix-half-close unix-half-close.c`.

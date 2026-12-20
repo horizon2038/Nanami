@@ -139,6 +139,7 @@ pub struct ManagedProcess {
     pub fs_group: Word,
     pub umask: Word,
     pub nofile: [Word; 2],
+    pub data_limit: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
     pub fault_route: FaultRoute,
     pub parent_pid: Word,
@@ -220,6 +221,7 @@ impl ManagedProcess {
         fs_group: 0,
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
+        data_limit: [Word::MAX; 2],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
         fault_route: FaultRoute::Central,
         parent_pid: 0,
@@ -622,4 +624,17 @@ fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
         }
         assert!(original == fixed);
     }
+}
+
+#[test]
+fn data_limits_are_inherited_but_not_shared_by_fork() {
+    let mut runtime = Runtime::new();
+    parent(&mut runtime);
+    assert_eq!(runtime.managed_process(1).unwrap().data_limit, [Word::MAX; 2]);
+    runtime.managed_process_mut(1).unwrap().data_limit = [4096, 8192];
+    assert!(runtime.install_managed_child_process(2, 1, 9, 12, 7, b"child"));
+    runtime.managed_process_mut(1).unwrap().data_limit = [4096, 4096];
+    assert_eq!(runtime.managed_process(2).unwrap().data_limit, [4096, 8192]);
+    assert!(runtime.install_managed_process(3, 9, 13, 7, b"other"));
+    assert_eq!(runtime.managed_process(3).unwrap().data_limit, [Word::MAX; 2]);
 }

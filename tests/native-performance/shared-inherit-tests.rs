@@ -104,7 +104,7 @@ fn shared_inherit_respects_first_match_rights_in_overlapping_legacy_vmas() {
     let (mut r, _, base, _) = inherit_memfd_fixture(40, 37, true, 0);
     r.managed[1].mappings.clear();
     for (index, pages, prot) in [(5, 2, 0), (19, 3, 5), (0, 40, 3)] {
-        assert!(r.managed[1].mappings.push(ProcessMapping { base: base + index * LINUX_PAGE_SIZE,
+        assert!(r.managed[1].mappings.push(ProcessMapping { data_exempt: true, base: base + index * LINUX_PAGE_SIZE,
             size: pages * LINUX_PAGE_SIZE, prot, anonymous: false }));
     }
     let desired: Vec<_> = (0..37).map(|index| r.mapping_at(2, base + index * LINUX_PAGE_SIZE).unwrap().prot).collect();

@@ -177,6 +177,12 @@ pub(super) fn sys_execve(
     if !crate::common::dynamic::track(runtime, pid, &loaded.metadata, interpreter.as_ref(), initial_permissions) {
         return Err(ExecError::ImageReplaced);
     }
+    // The replacement VM now contains the actual writable ELF segments
+    // and interpreter. Enforce the inherited limit before entering it.
+    let task = runtime.managed_process(pid).ok_or(ExecError::ImageReplaced)?;
+    if !task.mappings.within_data_limit(task.data_limit, 0) {
+        return Err(ExecError::ImageReplaced);
+    }
     let (base, base_len) = basename_in_bytes(&exec_path, path_len);
     if !runtime.set_process_image_name(pid, &exec_path[base..base + base_len]) {
         return Err(ExecError::ImageReplaced);

@@ -169,14 +169,14 @@ pub struct ProcessMapping {
     base: Word,
     size: Word,
     prot: Word,
-    anonymous: bool,
+    data_exempt: bool, anonymous: bool,
 }
 impl ProcessMapping {
     const EMPTY: Self = Self {
         base: 0,
         size: 0,
         prot: 0,
-        anonymous: false,
+        data_exempt: false, anonymous: false,
     };
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/mapping_table.rs"]

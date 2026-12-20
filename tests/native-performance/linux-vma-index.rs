@@ -29,7 +29,7 @@ fn indexed_edit_capacity_matches_legacy_counts_without_copies_or_allocation() {
         let mut table = MappingTable::EMPTY;
         for index in (0..count).rev() {
             assert!(table.push(ProcessMapping { base: 0x10000 + index * 0x3000,
-                size: 0x2000, prot: index % 8, anonymous: index & 1 != 0 }));
+                size: 0x2000, prot: index % 8, data_exempt: false, anonymous: index & 1 != 0 }));
         }
         let alias = table;
         let allocations = ALLOCATION_CALLS.with(Cell::get);
@@ -58,9 +58,9 @@ fn indexed_edit_capacity_matches_legacy_counts_without_copies_or_allocation() {
         for (base, end) in [(0, 0), (0x2000, 0x1000), (Word::MAX, Word::MAX)] {
             assert_eq!(alias.indexed_edit_capacity(base, end, false), None);
         }
-        for bad in [ProcessMapping { base: Word::MAX - 4096, size: 0, prot: 3, anonymous: false },
-            ProcessMapping { base: 0x10000, size: 0x1000, prot: 3, anonymous: false },
-            ProcessMapping { base: Word::MAX - 2, size: 4, prot: 3, anonymous: false }]
+        for bad in [ProcessMapping { base: Word::MAX - 4096, size: 0, prot: 3, data_exempt: false, anonymous: false },
+            ProcessMapping { base: 0x10000, size: 0x1000, prot: 3, data_exempt: false, anonymous: false },
+            ProcessMapping { base: Word::MAX - 2, size: 4, prot: 3, data_exempt: false, anonymous: false }]
         {
             assert!(table.push(bad));
             assert_eq!(alias.indexed_edit_capacity(base, base + 1, true), None);
@@ -87,7 +87,7 @@ fn row(page: usize) -> ProcessMapping {
         base: 0x1000 + page * 0x2000,
         size: 4096,
         prot: page & 7,
-        anonymous: page & 1 != 0,
+        data_exempt: false, anonymous: page & 1 != 0,
     }
 }
 fn reference_at(table: &MappingTable, address: Word) -> Option<ProcessMapping> {
@@ -142,7 +142,7 @@ fn indexed_permission_proofs_bound_holes_and_survive_alias_mutations() {
     let mut table = MappingTable::EMPTY;
     for index in (0..512).rev() {
         assert!(table.push(ProcessMapping { base: 0x10000 + index * 0x3000,
-            size: 0x2000, prot: index % 8, anonymous: false }));
+            size: 0x2000, prot: index % 8, data_exempt: false, anonymous: false }));
     }
     let alias = table;
     let allocations = ALLOCATION_CALLS.with(Cell::get);
@@ -172,7 +172,7 @@ fn indexed_permission_proofs_bound_holes_and_survive_alias_mutations() {
     assert!(alias.access_allowed(hole, hole + 16, 7));
     let mut fork = MappingTable::EMPTY;
     assert!(fork.initialize_from(table));
-    assert!(table.push(ProcessMapping { base: hole, size: 4096, prot: 0, anonymous: false }));
+    assert!(table.push(ProcessMapping { base: hole, size: 4096, prot: 0, data_exempt: false, anonymous: false }));
     assert!(!alias.access_allowed(hole, hole + 16, 7));
     assert!(fork.access_allowed(hole, hole + 16, 7));
     table.remove(table.len() - 1);
@@ -188,7 +188,7 @@ fn sparse_denials_keep_broad_permission_proofs_without_address_searches() {
     let mut table = MappingTable::EMPTY;
     for index in 0..256 {
         assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
-            size: 4096, prot: 3, anonymous: false }));
+            size: 4096, prot: 3, data_exempt: false, anonymous: false }));
     }
     MappingTable::take_access_entry_visits();
     MappingTable::take_address_probes();
@@ -199,7 +199,7 @@ fn sparse_denials_keep_broad_permission_proofs_without_address_searches() {
     assert_eq!(MappingTable::take_access_entry_visits(), 0);
     assert_eq!(MappingTable::take_address_probes(), 0);
     // Sparse forbidden neighbors still delimit the broad proof exactly.
-    assert!(table.push(ProcessMapping { base: 0x4000, size: 4096, prot: 0, anonymous: false }));
+    assert!(table.push(ProcessMapping { base: 0x4000, size: 4096, prot: 0, data_exempt: false, anonymous: false }));
     assert!(table.access_allowed(0x10000, 0x10010, 3));
     assert_eq!(MappingTable::take_access_entry_visits(), 1);
     assert_eq!(MappingTable::take_address_probes(), 0);
@@ -227,7 +227,7 @@ fn permission_query_plan_tracks_push_remove_compaction_clear_and_fork() {
     let mut table = MappingTable::EMPTY;
     for index in 0..256 {
         assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
-            size: 4096, prot: index % 8, anonymous: false }));
+            size: 4096, prot: index % 8, data_exempt: false, anonymous: false }));
     }
     let alias = table;
     for step in 0..128 {
@@ -243,7 +243,7 @@ fn permission_query_plan_tracks_push_remove_compaction_clear_and_fork() {
     table.clear();
     for index in 0..128 {
         assert!(table.push(ProcessMapping { base: 0x10000 + index * 8192,
-            size: 4096, prot: if index < 3 { 0 } else { 7 }, anonymous: false }));
+            size: 4096, prot: if index < 3 { 0 } else { 7 }, data_exempt: false, anonymous: false }));
     }
     check(&alias);
     check(&fork);
@@ -300,20 +300,20 @@ fn overlapping_and_invalid_ranges_fall_back_and_removal_recovers_the_index() {
             base: 0x1001,
             size: 0x8000,
             prot: 7,
-            anonymous: false,
+            data_exempt: false, anonymous: false,
         },
         row(17),
         ProcessMapping {
             base: Word::MAX - 100,
             size: 200,
             prot: 3,
-            anonymous: true,
+            data_exempt: false, anonymous: true,
         },
         ProcessMapping {
             base: 0x900000,
             size: 0,
             prot: 0,
-            anonymous: false,
+            data_exempt: false, anonymous: false,
         },
     ] {
         assert!(table.push(mapping));
@@ -331,7 +331,7 @@ fn overlapping_and_invalid_ranges_fall_back_and_removal_recovers_the_index() {
         base: Word::MAX - 100,
         size: 100,
         prot: 1,
-        anonymous: false
+        data_exempt: false, anonymous: false
     }));
     assert!(table.indexed_at(Word::MAX - 1).is_some());
     check(&table, 0);
@@ -424,14 +424,14 @@ fn backing_range_predicates_include_a_huge_predecessor_and_preserve_degenerate_f
     let mut table = MappingTable::EMPTY;
     for page in 0..256 {
         assert!(table.push(ProcessMapping { base: 0x400000 + page * (4 << 20),
-            size: 2 << 20, prot: page & 7, anonymous: false }));
+            size: 2 << 20, prot: page & 7, data_exempt: false, anonymous: false }));
     }
     let base = table[127].base + 4096;
     assert!(table.any_checked_overlap(base, base + 4096, |mapping| mapping.size >= 1 << 21));
     assert!(!table.any_checked_overlap(base + (2 << 20), base + (2 << 20) + 4096, |_| true));
-    for mapping in [ProcessMapping { base: 1, size: 1 << 30, prot: 0, anonymous: false },
-        ProcessMapping { base: base + 17, size: 0, prot: 0, anonymous: false },
-        ProcessMapping { base: Word::MAX - 1, size: 4, prot: 0, anonymous: false }]
+    for mapping in [ProcessMapping { base: 1, size: 1 << 30, prot: 0, data_exempt: false, anonymous: false },
+        ProcessMapping { base: base + 17, size: 0, prot: 0, data_exempt: false, anonymous: false },
+        ProcessMapping { base: Word::MAX - 1, size: 4, prot: 0, data_exempt: false, anonymous: false }]
     {
         assert!(table.push(mapping));
         for (start, end) in [(base, base + 4096), (Word::MAX - 1, Word::MAX), (base + 18, base)] {
@@ -452,7 +452,7 @@ fn large_coverage_walk_uses_one_search_then_adjacent_entries_without_bitmap_allo
             base: 0x1000 + ((index * 197) % 4096) * 4096,
             size: 4096,
             prot: 3,
-            anonymous: false,
+            data_exempt: false, anonymous: false,
         }));
     }
     let allocations = ALLOCATION_CALLS.with(Cell::get);
@@ -477,7 +477,7 @@ fn large_coverage_preserves_legacy_overlap_and_overflow_error_order() {
                     base: Word::MAX - 2,
                     size: 4,
                     prot: 1,
-                    anonymous: false,
+                    data_exempt: false, anonymous: false,
                 }));
             }
             if slot < 256 {
@@ -485,7 +485,7 @@ fn large_coverage_preserves_legacy_overlap_and_overflow_error_order() {
                     base: 0x1000 + ((slot * 197) % 256) * 4096,
                     size: 4096,
                     prot: slot % 8,
-                    anonymous: false,
+                    data_exempt: false, anonymous: false,
                 }));
             }
         }
@@ -495,7 +495,7 @@ fn large_coverage_preserves_legacy_overlap_and_overflow_error_order() {
                     base: 0x1800,
                     size: 8 * 4096,
                     prot: 7,
-                    anonymous: false,
+                    data_exempt: false, anonymous: false,
                 }));
             }
             for query in 0..64 {
@@ -529,13 +529,13 @@ fn bulk_removal_of_bad_entries_restores_the_index_without_reordering_or_allocati
         base: Word::MAX - 2,
         size: 4,
         prot: 99,
-        anonymous: false
+        data_exempt: false, anonymous: false
     }));
     assert!(table.push(ProcessMapping {
         base: 0x1001,
         size: 0x7000,
         prot: 99,
-        anonymous: true
+        data_exempt: false, anonymous: true
     }));
     assert!(table.indexed_at(0x1000).is_none());
     let expected: Vec<_> = table

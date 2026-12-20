@@ -79,7 +79,14 @@ impl AnonymousWrites {
     }
 }
 
+fn data_charge(mapping: ProcessMapping) -> u128 {
+    if mapping.prot & 2 != 0 && !mapping.data_exempt { mapping.size as u128 } else { 0 }
+}
+
 struct Storage {
+    // The active prefix owns virtual bytes, regardless of resident backing.
+    // A wide sum also permits exact removal of overlapping legacy entries.
+    data_bytes: u128,
     anonymous_writes: Cell<AnonymousWrites>,
     addresses: AddressIndex,
     generation: Cell<Word>,
@@ -125,6 +132,40 @@ pub struct MappingTable {
 
 impl MappingTable {
     pub const EMPTY: Self = Self { address: 0 };
+
+    pub fn data_bytes(&self) -> u128 {
+        if self.address == 0 { return 0; }
+        unsafe { (*(self.address as *const Storage)).data_bytes }
+    }
+
+    /// Like Linux may_expand_vm, a zero soft data limit allows mappings
+    /// up to the hard limit. A reduction never revokes existing pages.
+    pub fn within_data_limit(&self, [soft, hard]: [Word; 2], additional: Word) -> bool {
+        let limit = if soft == 0 { hard } else { soft };
+        limit == Word::MAX || self.data_bytes() + additional as u128 <= limit as u128
+    }
+
+    pub fn permits_data_growth(&self, limit: [Word; 2], growth: Word) -> bool {
+        growth == 0 || self.within_data_limit(limit, growth)
+    }
+
+    /// Count only pages getting a new data charge. On the common path
+    /// there is room even if every page is new, so no VMA walk is needed.
+    pub fn permits_data_range(&self, limit: [Word; 2], base: Word, size: Word, replace: bool) -> bool {
+        if self.permits_data_growth(limit, size) { return true; }
+        let Some(end) = base.checked_add(size) else { return false; };
+        let mut growth = size;
+        self.any_checked_overlap(base, end, |mapping| {
+            // A fixed private mmap replaces any prior shared or stack
+            // exemption. In contrast, mprotect keeps the old VMA class.
+            if data_charge(mapping) != 0 || (!replace && mapping.data_exempt) {
+                let covered = end.min(mapping.base + mapping.size) - base.max(mapping.base);
+                growth = growth.saturating_sub(covered);
+            }
+            false
+        });
+        self.permits_data_growth(limit, growth)
+    }
 
     pub fn has_page_lock(&self, base: Word, end: Word) -> bool {
         if self.address == 0 || base >= end { return false; }
@@ -179,10 +220,10 @@ impl MappingTable {
             overlaps += 1;
             fragments += usize::from(mapping.base < base)
                 + usize::from(mapping.base + mapping.size > end);
-            kinds |= 1 << u8::from(mapping.anonymous);
+            kinds |= 1 << (u8::from(mapping.anonymous) + 2 * u8::from(mapping.data_exempt));
             false
         })?;
-        let replacement = if !protection { 0 } else if kinds == 3 { overlaps } else { 1 };
+        let replacement = if !protection { 0 } else if kinds.count_ones() > 1 { overlaps } else { 1 };
         Some(storage.entries.len() - overlaps + fragments + replacement)
     }
 
@@ -223,7 +264,7 @@ impl MappingTable {
     /// Only a negative indexed result may bypass legacy insertion-order
     /// coalescing. Inclusive touch at either end can trigger its expansion.
     pub(super) fn indexed_merge_needed(
-        &self, base: Word, end: Word, prot: Word, anonymous: bool,
+        &self, base: Word, end: Word, entry: ProcessMapping,
     ) -> Option<bool> {
         if option_env!("NANAMI_INDEXED_VMA_INSERT") == Some("0")
             || self.address == 0 || base == 0 || base >= end
@@ -233,7 +274,8 @@ impl MappingTable {
         let storage = unsafe { &*(self.address as *const Storage) };
         let needed = storage.addresses.any_checked_overlap(
             &storage.entries, base - 1, end.saturating_add(1),
-            &mut |mapping| mapping.prot == prot && mapping.anonymous == anonymous,
+            &mut |mapping| mapping.prot == entry.prot && mapping.anonymous == entry.anonymous
+                && mapping.data_exempt == entry.data_exempt,
         );
         #[cfg(not(test))]
         Self::record_insert_query(needed, storage.entries.len());
@@ -513,6 +555,7 @@ impl MappingTable {
             let generation = next_generation();
             unsafe {
                 storage.write(Storage {
+                    data_bytes: 0,
                     anonymous_writes: Cell::new(AnonymousWrites::default()),
                     addresses: AddressIndex::new(),
                     generation: Cell::new(generation),
@@ -593,6 +636,7 @@ impl MappingTable {
         let storage = unsafe { &mut *(self.address as *mut Storage) };
         storage.entries.extend_from_slice(entries);
         let original = unsafe { &*(source.address as *const Storage) };
+        storage.data_bytes = original.data_bytes;
         storage.addresses.initialize_from(&original.addresses, &storage.entries);
         storage.reservation_cursor.set(source.reservation_cursor());
         for (index, mapping) in entries.iter().enumerate() {
@@ -617,6 +661,7 @@ impl MappingTable {
         let index = storage.entries.len();
         storage.addresses.pushed(&storage.entries, mapping);
         storage.entries.push(mapping);
+        storage.data_bytes += data_charge(mapping);
         for bit in 0..3 {
             if mapping.prot & (1 << bit) == 0 {
                 storage.denied[index / MASK_BITS][bit] |= 1 << (index % MASK_BITS);
@@ -637,6 +682,7 @@ impl MappingTable {
         // Preserve the relative order of overlapping legacy metadata. Only the
         // active prefix moves; empty capacity is never scanned or copied.
         let removed = storage.entries.remove(index);
+        storage.data_bytes -= data_charge(removed);
         let first = index / MASK_BITS;
         let lower = (1usize << (index % MASK_BITS)) - 1;
         for bit in 0..3 {
@@ -688,8 +734,9 @@ impl MappingTable {
                     ENTRY_MOVES.set(ENTRY_MOVES.get() + 1);
                 }
                 write += 1;
-            } else if indexed {
-                storage.addresses.compact_slot(mapping.base, read, usize::MAX);
+            } else {
+                storage.data_bytes -= data_charge(mapping);
+                if indexed { storage.addresses.compact_slot(mapping.base, read, usize::MAX); }
             }
         }
         if write == storage.entries.len() { return; }
@@ -715,6 +762,7 @@ impl MappingTable {
                 let storage = &mut *(self.address as *mut Storage);
                 storage.locked.clear();
                 storage.entries.clear();
+                storage.data_bytes = 0;
                 storage.addresses.clear();
                 storage.denied.fill([0; 3]);
                 storage.denied_counts = [0; 3];

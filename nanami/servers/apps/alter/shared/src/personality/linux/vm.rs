@@ -19,6 +19,27 @@ pub(super) fn sys_mmap(
     fd: Word,
     offset: Word,
 ) -> Result<Word, i32> {
+    if flags & 3 == 2 && prot & LINUX_PROT_WRITE != 0 && prot & !LINUX_PROT_ALL == 0 {
+        let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+        if task.data_limit[0] != Word::MAX {
+            let size = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
+            let allowed = if flags & LINUX_MAP_FIXED != 0 {
+                task.mappings.permits_data_range(task.data_limit, requested_addr, size, true)
+            } else {
+                task.mappings.permits_data_growth(task.data_limit, size)
+            };
+            if !allowed { return Err(ENOMEM); }
+        }
+    }
+    map_with_views(runtime, pid, requested_addr, len, prot, flags, fd, offset)
+}
+
+// The caller has already checked the net growth. A moving mremap keeps
+// the source alive until the destination has been populated successfully.
+fn map_with_views(
+    runtime: &mut Runtime, pid: Word, requested_addr: Word, len: Word,
+    prot: Word, flags: Word, fd: Word, offset: Word,
+) -> Result<Word, i32> {
     // Only private anonymous/ordinary-file mmap confines all target backing
     // changes to its returned extent. Shared/device mappings retain global
     // invalidation. A failed request may have changed a prefix: never rebase.
@@ -156,7 +177,7 @@ fn mmap_inner(
             supported
         });
     if _prot == LINUX_PROT_NONE || demand || large {
-        let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, true, _prot))?;
+        let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, Reservation::Anonymous(_prot)))?;
         if large {
             // A read-first fault may acquire shared zero aliases. Make
             // checked write preparation conservative for every VM peer.
@@ -466,6 +487,17 @@ pub(super) fn sys_msync(
 pub(super) fn sys_mprotect(
     runtime: &mut Runtime, pid: Word, addr: Word, len: Word, prot: Word,
 ) -> Result<Word, i32> {
+    if prot & LINUX_PROT_WRITE != 0 && prot & !LINUX_PROT_ALL == 0
+        && addr != 0 && addr & (LINUX_PAGE_SIZE - 1) == 0
+    {
+        let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+        if task.data_limit[0] != Word::MAX {
+            let size = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
+            if !task.mappings.permits_data_range(task.data_limit, addr, size, false) {
+                return Err(ENOMEM);
+            }
+        }
+    }
     super::memory_protection::protect(runtime, pid, addr, len, prot)
 }
 
@@ -489,13 +521,18 @@ pub(super) fn reserve_none_mapping(
     runtime: &mut Runtime,
     pid: Word,
     len: Word,
-    anonymous: bool,
+    shared: bool,
 ) -> Result<(Word, Word), i32> {
-    reserve_mapping(runtime, pid, len, anonymous, LINUX_PROT_NONE)
+    reserve_mapping(runtime, pid, len, Reservation::File { shared })
+}
+
+enum Reservation {
+    Anonymous(Word),
+    File { shared: bool },
 }
 
 fn reserve_mapping(
-    runtime: &mut Runtime, pid: Word, len: Word, anonymous: bool, prot: Word,
+    runtime: &mut Runtime, pid: Word, len: Word, kind: Reservation,
 ) -> Result<(Word, Word), i32> {
     let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
@@ -507,10 +544,9 @@ fn reserve_mapping(
         process.mappings.reservation_cursor(),
         |start, alignment| process.mappings.indexed_gap(start, mapped, LINUX_VIRTUAL_RESERVATION_LIMIT, alignment),
     ).ok_or(ENOMEM)?;
-    let added = if anonymous {
-        runtime.add_anonymous_mapping(pid, base, mapped, prot)
-    } else {
-        runtime.add_mapping(pid, base, mapped, LINUX_PROT_NONE)
+    let added = match kind {
+        Reservation::Anonymous(prot) => runtime.add_anonymous_mapping(pid, base, mapped, prot),
+        Reservation::File { shared } => runtime.add_file_mapping(pid, base, mapped, LINUX_PROT_NONE, shared),
     };
     if !added {
         return Err(ENOMEM);
@@ -593,12 +629,30 @@ pub(super) fn sys_mremap(
     if runtime.managed_process(pid).ok_or(ESRCH)?.mappings.has_page_lock(old_addr, old_end) {
         return Err(EAGAIN);
     }
+    let extra = new_mapped.saturating_sub(old_mapped);
+    if prot & LINUX_PROT_WRITE != 0 {
+        let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+        if task.data_limit[0] != Word::MAX {
+            let original = runtime.mapping_at(pid, old_addr).ok_or(EINVAL)?;
+            if task.mappings.any_checked_overlap(old_addr, old_end, |entry| {
+                entry.data_exempt != original.data_exempt
+            }) { return Err(EINVAL); }
+            // Shared memfd remaps retain their exemption. The anonymous
+            // move path constructs private pages and needs a full charge
+            // if the source came from the initial stack.
+            let growth = if original.data_exempt {
+                if super::memfd::mapping_at(runtime, pid, old_addr).is_some_and(|(_, m)| m.shared) {
+                    0
+                } else { new_mapped }
+            } else { extra };
+            if !task.mappings.permits_data_growth(task.data_limit, growth) { return Err(ENOMEM); }
+        }
+    }
     if let Some(target) = super::memfd::remap(
         runtime, pid, old_addr, old_mapped, new_mapped, flags, new_addr, prot,
     )? {
         return Ok(target);
     }
-    let extra = new_mapped.saturating_sub(old_mapped);
     if (flags & LINUX_MREMAP_FIXED) == 0 && extra != 0 {
         if let Ok((base, granted)) = super::private_memory::with_mapping_mutation(
             runtime, pid, old_end, extra, true, ||
@@ -622,7 +676,7 @@ pub(super) fn sys_mremap(
     }
 
     let target = if (flags & LINUX_MREMAP_FIXED) != 0 {
-        sys_mmap(
+        map_with_views(
             runtime,
             pid,
             new_addr,
@@ -633,7 +687,7 @@ pub(super) fn sys_mremap(
             0,
         )?
     } else {
-        sys_mmap(
+        map_with_views(
             runtime,
             pid,
             0,

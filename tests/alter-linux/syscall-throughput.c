@@ -16,14 +16,20 @@
 #include <unistd.h>
 
 enum { MAX_WORKERS = 4, WARM = 2, SAMPLES = 7 };
-enum operation { PID_CALL, UNIX_PAIR, MAP_EMPTY, MAP_WRITE, OPERATIONS };
-static const char *const names[] = {"getpid", "unix64", "map_release", "map_write_release"};
-static const unsigned reps[] = {2048, 128, 128, 128};
+enum operation { PID_CALL, UNIX_PAIR, MAP_EMPTY, MAP_WRITE, PARENT, GROUP, MIXED, OPERATIONS };
+static const char *const names[] = {"getpid", "unix64", "map_release", "map_write_release",
+                                    "getppid", "getpgrp", "family_mix"};
+static const unsigned reps[] = {2048, 128, 128, 128, 2048, 2048, 2048};
+static const enum operation standard[] = {PID_CALL, UNIX_PAIR, MAP_EMPTY, MAP_WRITE};
+static const enum operation family[] = {PID_CALL, PARENT, GROUP, MIXED};
+static const enum operation *cases = standard;
+enum { CASES = sizeof(standard) / sizeof(*standard) };
+_Static_assert(sizeof(standard) == sizeof(family), "suite size");
 static unsigned workers;
 static int linux_init;
 static int track_placement;
 static pthread_barrier_t barrier;
-static long process;
+static long process, parent, group;
 
 struct record {
     uint64_t start, end;
@@ -69,8 +75,8 @@ static void *run(void *arg) {
     struct iovec send = {input, sizeof(input)}, receive = {output, sizeof(output)};
     struct msghdr message = {.msg_iov = &receive, .msg_iovlen = 1};
     for (unsigned round = 0; round < WARM + SAMPLES; ++round) {
-        for (unsigned j = 0; j < OPERATIONS; ++j) {
-            unsigned op = (j + round) % OPERATIONS;
+        for (unsigned j = 0; j < CASES; ++j) {
+            unsigned op = cases[(j + round) % CASES];
             struct record *r = &results[id][round < WARM ? 0 : round-WARM][op];
             sync_workers();
             r->before = apic();
@@ -78,6 +84,13 @@ static void *run(void *arg) {
             for (unsigned i = 0; i < reps[op]; ++i) {
                 if (op == PID_CALL) {
                     if (syscall(SYS_getpid) != process) _exit(24);
+                } else if (op == PARENT) {
+                    if (syscall(SYS_getppid) != parent) _exit(30);
+                } else if (op == GROUP) {
+                    if (syscall(SYS_getpgrp) != group) _exit(31);
+                } else if (op == MIXED) {
+                    if ((i & 1) ? syscall(SYS_getppid) != parent : syscall(SYS_getpgrp) != group)
+                        _exit(32);
                 } else if (op == UNIX_PAIR) {
                     input[63] = (unsigned char)(i + id);
                     if (writev(fds[0], &send, 1) != 64 ||
@@ -109,6 +122,13 @@ static void *run(void *arg) {
 int main(int argc, char **argv) {
     process = syscall(SYS_getpid);
     linux_init = process == 1 && argc == 1;
+    if (argc >= 3 && !strcmp(argv[argc-1], "--family")) {
+        cases = family;
+        parent = syscall(SYS_getppid);
+        group = syscall(SYS_getpgrp);
+        if (parent <= 0 || group <= 0) return 8;
+        --argc;
+    }
     if (argc == 3 && !strcmp(argv[2], "--track-placement")) {
         track_placement = 1;
         --argc;
@@ -140,15 +160,16 @@ int main(int argc, char **argv) {
     printf("%s %u %lu %lu\n", track_placement ? "TEAM-TRACK-CAL" : "TEAM-CAL",
            workers, last-first, b-a);
     for (unsigned round = 0; round < SAMPLES; ++round) {
-        for (unsigned j = 0; j < OPERATIONS; ++j) {
+        for (unsigned j = 0; j < CASES; ++j) {
+            unsigned op = cases[j];
             for (unsigned i = 0; i < workers; ++i) {
-                const struct record *r = &results[i][round][j];
+                const struct record *r = &results[i][round][op];
                 if (track_placement)
-                    printf("TEAM-TRACK %s %u %u %u %u %u %lu %lu\n", names[j], round, i,
-                           r->before, r->after, reps[j], r->start-first, r->end-first);
+                    printf("TEAM-TRACK %s %u %u %u %u %u %lu %lu\n", names[op], round, i,
+                           r->before, r->after, reps[op], r->start-first, r->end-first);
                 else
-                    printf("TEAM %s %u %u %u %u %lu %lu\n", names[j], round, i,
-                           r->before, reps[j], r->start-first, r->end-first);
+                    printf("TEAM %s %u %u %u %u %lu %lu\n", names[op], round, i,
+                           r->before, reps[op], r->start-first, r->end-first);
             }
         }
     }

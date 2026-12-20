@@ -9,6 +9,7 @@ pub enum JobControlError {
     ExecutedChild,
     NoTerminal,
     NoSpace,
+    ReceiverFailure,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,16 +103,16 @@ impl Runtime {
         if target > i32::MAX as Word {
             return Err(JobControlError::NoProcess);
         }
-        let target = if target == 0 { caller } else { target };
+        let current = self.managed_process(caller).ok_or(JobControlError::NoProcess)?;
+        let target = if target == 0 { current.tgid } else { target };
         let group = if group == 0 { target } else { group };
-        let current = self
-            .managed_process(caller)
-            .ok_or(JobControlError::NoProcess)?;
         let process = self.visible_job_process(caller, target)?;
-        if target != caller && process.parent_pid != caller {
+        if target != process.tgid
+            || (target != current.tgid && process.parent_pid != current.tgid)
+        {
             return Err(JobControlError::NoProcess);
         }
-        if target != caller && process.job.executed {
+        if target != current.tgid && process.job.executed {
             return Err(JobControlError::ExecutedChild);
         }
         if process.job.session != current.job.session || process.job.session == target {
@@ -127,25 +128,43 @@ impl Runtime {
         {
             return Err(JobControlError::Permission);
         }
-        self.managed_process_mut(target).unwrap().job.group = group;
+        if process.job.group != group {
+            self.update_job_group(caller, target, group, false)?;
+        }
         Ok(())
     }
 
     pub fn create_session(&mut self, pid: Word) -> Result<Word, JobControlError> {
-        self.managed_process(pid)
-            .ok_or(JobControlError::NoProcess)?;
-        if self
-            .managed
-            .iter()
-            .any(|process| process.pid != 0 && process.job.group == pid)
-        {
+        let leader = self.managed_process(pid).ok_or(JobControlError::NoProcess)?.tgid;
+        if self.managed.iter().any(|p| p.pid != 0 && p.job.group == leader) {
             return Err(JobControlError::Permission);
         }
-        let job = &mut self.managed_process_mut(pid).unwrap().job;
-        job.session = pid;
-        job.group = pid;
-        job.controlling_terminal = 0;
-        Ok(pid)
+        self.update_job_group(pid, leader, leader, true)?;
+        Ok(leader)
+    }
+
+    fn update_job_group(
+        &mut self, caller: Word, tgid: Word, group: Word, new_session: bool,
+    ) -> Result<(), JobControlError> {
+        // Only the caller has already handed back its fault. Stop every
+        // other local route before changing any row. A failed detachment
+        // leaves the whole group on its original values. CLONE_VM peers
+        // with a different TGID retain their own group and receivers.
+        for task in &self.managed {
+            if task.pid != 0 && task.tgid == tgid && task.pid != caller && !task.exited {
+                self.detach_local_receiver(task.pid).map_err(|_| JobControlError::ReceiverFailure)?;
+            }
+        }
+        for task in &mut self.managed {
+            if task.pid != 0 && task.tgid == tgid {
+                task.job.group = group;
+                if new_session {
+                    task.job.session = tgid;
+                    task.job.controlling_terminal = 0;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn claim_controlling_terminal(

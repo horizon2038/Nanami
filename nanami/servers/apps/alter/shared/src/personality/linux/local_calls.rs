@@ -75,7 +75,7 @@ impl Descriptor {
 
 pub trait View {
     fn pid(&self) -> Word;
-    fn credential(&self, number: Word) -> Option<Word>;
+    fn identity(&self, number: Word) -> Option<Word>;
     fn program_break(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
 }
@@ -85,7 +85,7 @@ pub trait View {
 #[derive(Clone, Copy)]
 pub enum Call {
     TaskId,
-    Credential(Word),
+    Identity(Word),
     ProgramBreak,
     Constant(Word),
     DescriptorFlags(Word),
@@ -107,7 +107,8 @@ impl Call {
     pub fn decode(number: Word, [a, b, c]: [Word; 3]) -> Option<Self> {
         match number {
             SYS_GETPID | SYS_GETTID => Some(Self::TaskId),
-            SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => Some(Self::Credential(number)),
+            SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID
+            | SYS_GETPPID | SYS_GETPGRP => Some(Self::Identity(number)),
             SYS_BRK if a == 0 => Some(Self::ProgramBreak),
             SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Constant(0)),
             SYS_SCHED_GETSCHEDULER if a == 0 => Some(Self::Constant(0)),
@@ -148,7 +149,7 @@ impl Call {
             Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_)
             | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
             Self::TaskId => Some(view.pid()),
-            Self::Credential(nr) => view.credential(nr),
+            Self::Identity(nr) => view.identity(nr),
             Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
             Self::Constant(value) => Some(value),
             Self::DescriptorFlags(fd) => Some(Word::from(
@@ -167,7 +168,7 @@ impl Call {
         match self {
             Self::Uname | Self::Priority => result == 0,
             Self::Affinity => result == WORD,
-            Self::ResIds(number) => result == 0 && view.credential(number).is_some(),
+            Self::ResIds(number) => result == 0 && view.identity(number).is_some(),
             Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
             Self::Read(fd) if result != 0 =>
                 view.descriptor(fd).is_some_and(|d| d.0 & Descriptor::ZERO != 0),
@@ -218,7 +219,7 @@ impl Call {
 pub struct Snapshot {
     pid: Word,
     brk: Word,
-    ids: [Word; 4],
+    ids: [Word; IDENTITIES.len()],
     // Guest VA only. This is never an alias in the controller's address space.
     input_page: Word,
     output_page: Word,
@@ -226,9 +227,12 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (9 + STAT_WORDS) * 8 + FD_COUNT);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (5 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
 
-pub const CREDENTIALS: [Word; 4] = [SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID];
+// Parent and group changes revoke affected receivers before publication.
+pub const IDENTITIES: [Word; 6] = [
+    SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID, SYS_GETPPID, SYS_GETPGRP,
+];
 pub const GETFD: Word = 1;
 
 /// Independent of the private-VM snapshot. A zero TID selects the
@@ -241,7 +245,8 @@ pub const THREAD_OFFSET: usize = 3968;
 pub struct ThreadSnapshot {
     pub tid: Word,
     pub tgid: Word,
-    pub credentials: [Word; SYS_GETEGID - SYS_GETUID + 1],
+    // Indexed by syscall number in the stackless entry. Keep holes UNKNOWN.
+    pub identities: [Word; SYS_GETPGRP - SYS_GETUID + 1],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -253,18 +258,18 @@ const _: () = {
 #[cfg(target_arch = "x86_64")]
 impl ThreadSnapshot {
     pub fn capture(tgid: Word, view: &impl View) -> Self {
-        let mut credentials = [UNKNOWN; SYS_GETEGID - SYS_GETUID + 1];
-        for nr in CREDENTIALS {
-            credentials[nr - SYS_GETUID] = view.credential(nr).unwrap_or(UNKNOWN);
+        let mut identities = [UNKNOWN; SYS_GETPGRP - SYS_GETUID + 1];
+        for nr in IDENTITIES {
+            identities[nr - SYS_GETUID] = view.identity(nr).unwrap_or(UNKNOWN);
         }
-        Self { tid: view.pid(), tgid, credentials }
+        Self { tid: view.pid(), tgid, identities }
     }
 
     pub fn result(&self, number: Word) -> Option<Word> {
         match number {
             SYS_GETPID => Some(self.tgid),
             SYS_GETTID => Some(self.tid),
-            _ => self.credentials.get(number.checked_sub(SYS_GETUID)?)
+            _ => self.identities.get(number.checked_sub(SYS_GETUID)?)
                 .copied().filter(|&value| value != UNKNOWN),
         }
     }
@@ -275,7 +280,7 @@ impl Snapshot {
         Self {
             pid: view.pid(),
             brk: view.program_break(),
-            ids: CREDENTIALS.map(|nr| view.credential(nr).unwrap_or(UNKNOWN)),
+            ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
             input_page: 0,
             output_page: 0,
             stat_fd: UNKNOWN,
@@ -352,7 +357,7 @@ impl Snapshot {
                 return Some(WORD);
             }
             Call::ResIds(number) => {
-                let value = (self.credential(number)? as u32).to_ne_bytes();
+                let value = (self.identity(number)? as u32).to_ne_bytes();
                 for address in args { memory.store_bytes(address, &value); }
             }
             _ => return call.resolve(self),
@@ -382,8 +387,8 @@ impl View for Snapshot {
     fn program_break(&self) -> Word {
         self.brk
     }
-    fn credential(&self, number: Word) -> Option<Word> {
-        let index = CREDENTIALS.iter().position(|&nr| nr == number)?;
+    fn identity(&self, number: Word) -> Option<Word> {
+        let index = IDENTITIES.iter().position(|&nr| nr == number)?;
         self.ids.get(index).copied().filter(|&v| v != UNKNOWN)
     }
     fn descriptor(&self, fd: Word) -> Option<Descriptor> {

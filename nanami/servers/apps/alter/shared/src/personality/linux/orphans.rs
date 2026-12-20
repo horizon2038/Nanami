@@ -38,10 +38,16 @@ pub(super) fn reparent_children(runtime: &mut Runtime, parent: Word) {
     // slot, never swap-removes or installs a new task. Borrow only a row's
     // changed fields, not the full cwd/rootfs/terminal buffers on every step.
     for index in 0..runtime.managed.len() {
-        let process = &mut runtime.managed[index];
+        let process = &runtime.managed[index];
         if process.pid == 0 || process.pid == parent || process.parent_pid != parent
             || process.rootfs.leader != scope || process.personality != OsPersonality::Linux
         { continue; }
+        if !process.exited && runtime.detach_local_receiver(process.pid).is_err() {
+            // Adoption cannot be rolled back. Never let a stale receiver
+            // continue serving the former parent's PID.
+            let _ = nanami_runtime::request_process_kill(process.pid, 11);
+        }
+        let process = &mut runtime.managed[index];
         process.parent_pid = adopter;
         process.orphaned = adopter == 0;
         // Live child groups notify their new parent at final group exit.

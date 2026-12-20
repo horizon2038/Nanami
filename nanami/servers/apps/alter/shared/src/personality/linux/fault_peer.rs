@@ -30,6 +30,8 @@ mod native {
         runtime: &'a Runtime,
         pid: Word,
         brk: Word,
+        parent: Word,
+        group: Word,
         files: &'a [LinuxFile],
     }
 
@@ -40,7 +42,12 @@ mod native {
         fn program_break(&self) -> Word {
             self.brk
         }
-        fn credential(&self, number: Word) -> Option<Word> {
+        fn identity(&self, number: Word) -> Option<Word> {
+            match number {
+                SYS_GETPPID => return Some(self.parent.max(1)),
+                SYS_GETPGRP => return Some(self.group),
+                _ => {}
+            }
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
             self.runtime
                 .identity_cache
@@ -106,6 +113,8 @@ mod native {
             runtime,
             pid,
             brk: task.program_break,
+            parent: task.parent_pid,
+            group: task.job.group,
             files: &task.files,
         };
         let shared = task.tgid != pid || task.vm_group != pid
@@ -115,7 +124,7 @@ mod native {
             match number {
                 SYS_GETPID => task.tgid == result as Word,
                 SYS_GETTID => pid == result as Word,
-                _ => local::CREDENTIALS.contains(&number) && call.admits(&current, result as Word),
+                _ => local::IDENTITIES.contains(&number) && call.admits(&current, result as Word),
             }
         } else {
             call.admits(&current, result as Word)
@@ -238,9 +247,10 @@ pub fn place(
     }
     let short = match *action {
         EmulationAction::Return(value) if value >= 0 => match number {
-            // Family and job-control values can change in another task.
-            // Keep their live lookups at Alter even on a long run.
-            SYS_GETPPID | SYS_GETSID | SYS_GETPGID | SYS_GETPGRP | SYS_GETPRIORITY => true,
+            // Local replies should stay on the guest CPU. Retain the
+            // placement hint when no receiver is available.
+            SYS_GETPPID | SYS_GETPGRP => runtime.fault_routes[slot].get() == Route::Disabled,
+            SYS_GETSID | SYS_GETPGID | SYS_GETPRIORITY => true,
             SYS_MMAP => args[3] & LINUX_MAP_ANONYMOUS != 0 && args[1] <= 16 * LINUX_PAGE_SIZE,
             SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE,
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_SENDMSG | SYS_RECVMSG
@@ -317,6 +327,24 @@ pub fn suspend(runtime: &Runtime, pid: Word, pcb: Word) -> Result<(), ()> {
     a9n_abi::arch::process_control_block::suspend(pcb).map_err(|_| ())
 }
 
+impl Runtime {
+    /// A parent can change a child's process group or exit while the
+    /// child runs entirely on a local receiver. Return that task to Alter
+    /// before publishing a new value. Alter serializes the next fault with
+    /// this update, even if the resumed task immediately retries its call.
+    pub(crate) fn detach_local_receiver(&self, pid: Word) -> Result<(), ()> {
+        let index = self.managed_slot(pid).ok_or(())?;
+        let task = &self.managed[index];
+        if task.exited || self.fault_routes[index].get() != Route::Local {
+            return Ok(());
+        }
+        suspend(self, pid, task.pcb)?;
+        a9n_abi::arch::process_control_block::resume(task.pcb).map_err(|_| {
+            let _ = nanami_runtime::request_process_kill(pid, 11);
+        })
+    }
+}
+
 /// Local code is outside ordinary VMAs. Revoke shared responders before
 /// allowing a sibling to claim their addresses or synchronize task policy.
 /// The controller serializes faults. A resumed task's next request must
@@ -331,11 +359,7 @@ pub(super) fn detach_peers(runtime: &Runtime, pid: Word) -> Result<(), i32> {
         {
             continue;
         }
-        suspend(runtime, peer.pid, peer.pcb).map_err(|_| super::EIO)?;
-        if a9n_abi::arch::process_control_block::resume(peer.pcb).is_err() {
-            let _ = nanami_runtime::request_process_kill(peer.pid, 11);
-            return Err(super::EIO);
-        }
+        runtime.detach_local_receiver(peer.pid).map_err(|_| super::EIO)?;
     }
     Ok(())
 }

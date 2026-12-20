@@ -1,14 +1,14 @@
 import unittest
 
-from syscall_throughput import parse, REPEATS, ROUNDS
+from syscall_throughput import parse, FAMILY_REPEATS, REPEATS, ROUNDS
 
 
-def stream(workers=4):
+def stream(workers=4, cases=REPEATS):
     yield f'TEAM-CAL {workers} 100000 50000'
     for r in range(ROUNDS):
-        for j, (case, count) in enumerate(REPEATS.items()):
+        for j, (case, count) in enumerate(cases.items()):
             for worker in range(workers):
-                start = (r * len(REPEATS) + j) * 1000 + 100 * worker
+                start = (r * len(cases) + j) * 1000 + 100 * worker
                 end = start + (500 if r else 700)
                 yield f'TEAM {case} {r} {worker} {worker} {count} {start} {end}'
     yield 'TEAM-PASS'
@@ -52,6 +52,16 @@ class Throughput(unittest.TestCase):
                           tracked[1].replace(' 0 2048 ', ' 4 2048 ')):
             with self.assertRaises(ValueError):
                 parse('\n'.join(tracked[:1] + [malformed] + tracked[2:]), 4, 4)
+
+    def test_family_batches_require_a_complete_matching_suite(self):
+        text = '\n'.join(stream(cases=FAMILY_REPEATS))
+        cases = parse(text, 4, 4, family=True)['cases']
+        self.assertEqual(set(cases), {'getpid', 'getppid', 'getpgrp', 'family_mix'})
+        self.assertEqual(cases['family_mix']['median_ops_per_second'], 8192e9 / 400)
+        with self.assertRaises(ValueError):
+            parse(text, 4, 4)
+        with self.assertRaises(ValueError):
+            parse(text.replace('getppid', 'getpid', 1), 4, 4, family=True)
 
     def test_invalid(self):
         lines = list(stream())

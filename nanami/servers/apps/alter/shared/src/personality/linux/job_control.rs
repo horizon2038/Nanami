@@ -13,6 +13,7 @@ pub(super) fn errno(error: JobControlError) -> i32 {
         JobControlError::ExecutedChild => EACCES,
         JobControlError::NoTerminal => ENOTTY,
         JobControlError::NoSpace => ENOMEM,
+        JobControlError::ReceiverFailure => super::EIO,
     }
 }
 

@@ -6,10 +6,11 @@ from pathlib import Path
 from statistics import median
 
 REPEATS = dict(getpid=2048, unix64=128, map_release=128, map_write_release=128)
+FAMILY_REPEATS = dict(getpid=2048, getppid=2048, getpgrp=2048, family_mix=2048)
 ROUNDS = 7
 
 
-def parse(text, cpus, workers):
+def parse(text, cpus, workers, *, family=False):
     """Read one boot. The TSC must be synchronized across the guest CPUs."""
     if cpus not in (1, 4) or workers not in (1, 4):
         raise ValueError('expected one or four CPUs and workers')
@@ -20,7 +21,8 @@ def parse(text, cpus, workers):
     count, ticks, ns = map(int, records[0][1:])
     if count != workers or min(ticks, ns) <= 0:
         raise ValueError('invalid calibration')
-    batches = {(case, r): {} for case in REPEATS for r in range(ROUNDS)}
+    repeats = FAMILY_REPEATS if family else REPEATS
+    batches = {(case, r): {} for case in repeats for r in range(ROUNDS)}
     for row in records[1:-1]:
         marker, case, *fields = row
         if track:
@@ -30,7 +32,7 @@ def parse(text, cpus, workers):
             after = cpu
         batch = batches.get((case, r))
         if (marker != ('TEAM-TRACK' if track else 'TEAM') or batch is None or not 0 <= worker < workers
-                or worker in batch or not 0 <= cpu < cpus or not 0 <= after < cpus or reps != REPEATS[case]
+                or worker in batch or not 0 <= cpu < cpus or not 0 <= after < cpus or reps != repeats[case]
                 or not 0 <= start < end <= ticks):
             raise ValueError(f'invalid sample {row}')
         batch[worker] = dict(apic=cpu, start=start, end=end)
@@ -38,7 +40,7 @@ def parse(text, cpus, workers):
             batch[worker]['apic_after'] = after
 
     cases = {}
-    for case, reps in REPEATS.items():
+    for case, reps in repeats.items():
         rounds = []
         for r in range(ROUNDS):
             batch = batches[case, r]
@@ -62,5 +64,6 @@ if __name__ == '__main__':
     parser.add_argument('log', type=Path)
     parser.add_argument('--cpus', type=int, required=True)
     parser.add_argument('--workers', type=int, required=True)
+    parser.add_argument('--family', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(parse(args.log.read_text(), args.cpus, args.workers), indent=2))
+    print(json.dumps(parse(args.log.read_text(), args.cpus, args.workers, family=args.family), indent=2))

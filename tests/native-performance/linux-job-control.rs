@@ -22,6 +22,7 @@ struct Rootfs {
 struct ManagedProcess {
     pid: Word,
     parent_pid: Word,
+    tgid: Word,
     job: ProcessJobControl,
     rootfs: Rootfs,
     terminal_id: Word,
@@ -33,6 +34,8 @@ struct Runtime {
     posix_shm: Word,
     scratch: Box<[u8; 8]>,
     fail_memory: bool,
+    fail_revoke: Option<Word>,
+    revoked: std::cell::RefCell<Vec<(Word, Word)>>,
 }
 impl Runtime {
     fn new() -> Self {
@@ -44,7 +47,13 @@ impl Runtime {
             posix_shm,
             scratch,
             fail_memory: false,
+            fail_revoke: None,
+            revoked: std::cell::RefCell::new(Vec::new()),
         }
+    }
+    fn detach_local_receiver(&self, pid: Word) -> Result<(), ()> {
+        self.revoked.borrow_mut().push((pid, self.managed_process(pid).unwrap().job.group));
+        if self.fail_revoke == Some(pid) { Err(()) } else { Ok(()) }
     }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         self.managed.iter().find(|process| process.pid == pid)
@@ -59,6 +68,7 @@ impl Runtime {
         self.managed.push(ManagedProcess {
             pid,
             parent_pid: parent,
+            tgid: pid,
             terminal_id: terminal,
             exited: false,
             rootfs: Rootfs { leader },
@@ -98,6 +108,58 @@ fn write_u32_to_target(
 }
 fn ioctl(runtime: &mut Runtime, pid: Word, request: Word, argument: Word) -> Result<Word, i32> {
     ioctl_policy::terminal_ioctl(runtime, pid, request, argument).unwrap()
+}
+
+#[test]
+fn external_group_changes_require_handback_before_mutation() {
+    let mut r = Runtime::new();
+    r.add(10, 0, 1);
+    r.add(11, 10, 1);
+    r.add(12, 10, 1);
+    r.fail_revoke = Some(11);
+    assert_eq!(r.set_process_group(10, 11, 10), Ok(()));
+    assert_eq!(r.set_process_group(10, 11, 99), Err(JobControlError::Permission));
+    assert_eq!(r.set_process_group(12, 11, 0), Err(JobControlError::NoProcess));
+    assert!(r.revoked.borrow().is_empty());
+    let failure = r.set_process_group(10, 11, 0).unwrap_err();
+    assert_eq!(ioctl_policy::errno(failure), EIO);
+    assert_eq!(r.process_group(11, 0), Ok(10));
+    r.fail_revoke = None;
+    assert_eq!(r.set_process_group(10, 11, 0), Ok(()));
+    assert_eq!(r.process_group(11, 0), Ok(11));
+    assert_eq!(r.set_process_group(11, 0, 10), Ok(()));
+    assert_eq!(*r.revoked.borrow(), [(11, 10), (11, 10)]);
+}
+
+#[test]
+fn a_group_or_session_change_is_atomic_across_live_threads() {
+    let mut r = Runtime::new();
+    r.add(10, 0, 1);
+    for pid in [11, 12, 13, 14, 15] { r.add(pid, 10, 1); }
+    for pid in [12, 13] { r.managed_process_mut(pid).unwrap().tgid = 11; }
+    r.managed_process_mut(15).unwrap().tgid = 10;
+    r.fail_revoke = Some(13);
+    assert_eq!(r.set_process_group(15, 11, 0), Err(JobControlError::ReceiverFailure));
+    assert_eq!(r.create_session(12), Err(JobControlError::ReceiverFailure));
+    for pid in [11, 12, 13] {
+        assert_eq!(r.process_group(pid, 0), Ok(10));
+        assert_eq!(r.process_session(pid, 0), Ok(10));
+    }
+    r.fail_revoke = None;
+    r.revoked.borrow_mut().clear();
+    assert_eq!(r.set_process_group(15, 11, 0), Ok(()));
+    assert_eq!(r.set_process_group(12, 0, 10), Ok(()));
+    assert_eq!(r.create_session(12), Ok(11));
+    assert_eq!(*r.revoked.borrow(), [
+        (11, 10), (12, 10), (13, 10), (11, 11), (13, 11), (11, 10), (13, 10),
+    ]);
+    for pid in [11, 12, 13] {
+        assert_eq!(r.process_group(pid, 0), Ok(11));
+        assert_eq!(r.process_session(pid, 0), Ok(11));
+        assert_eq!(r.managed_process(pid).unwrap().job.controlling_terminal, 0);
+    }
+    assert_eq!(r.process_group(14, 0), Ok(10));
+    assert_eq!(r.process_session(14, 0), Ok(10));
 }
 
 #[test]

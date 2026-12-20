@@ -14,11 +14,12 @@
 enum { STACK = 128 * 1024, ROUNDS = 4 };
 static atomic_int ready, done, owner_warm;
 static enum { RACING, OWNER_FIRST, PEER_FIRST } order;
-static long original;
+static long original, parent, group;
 static volatile unsigned char *page;
 
-static int match(long pid) {
-    return syscall(SYS_getpid) == pid && syscall(SYS_gettid) == pid;
+static int match(long pid, long ppid, long pgrp) {
+    return syscall(SYS_getpid) == pid && syscall(SYS_gettid) == pid &&
+           syscall(SYS_getppid) == ppid && syscall(SYS_getpgrp) == pgrp;
 }
 
 /* Keep the waiting task out of the identity path until the other task
@@ -34,12 +35,15 @@ static int peer(void *unused) {
     if (order == OWNER_FIRST && !await_warmup(&owner_warm)) return 45;
     long id = syscall(SYS_gettid);
     if (id <= 0 || id == original) return 41;
+    /* Same VM, different parent and process group. The owner's receiver
+     * must keep returning its own inherited job state across this change. */
+    if (syscall(SYS_setpgid, 0, 0)) return 46;
     for (int i = 0; i < 96; ++i)
-        if (!match(id)) return 42;
+        if (!match(id, original, id)) return 42;
     page[0] = 73;
     atomic_store(&ready, (int)id);
     while (!atomic_load(&done))
-        if (!match(id)) return 43;
+        if (!match(id, original, id)) return 43;
     if (page[0] != 73) return 44;
     page[0] = 27;
     return 0;
@@ -54,22 +58,22 @@ static int one(void *stack) {
     if (sibling <= 0 || sibling == original) return 31;
     if (order == OWNER_FIRST) {
         for (int i = 0; i < 96; ++i)
-            if (!match(original)) return 32;
+            if (!match(original, parent, group)) return 32;
         atomic_store(&owner_warm, 1);
     }
     if (order == PEER_FIRST && !await_warmup(&ready)) return 39;
     for (int i = 0; i < 1000000 && !atomic_load(&ready); ++i)
-        if (!match(original)) return 32;
+        if (!match(original, parent, group)) return 32;
     if (atomic_load(&ready) != sibling || page[0] != 73) return 33;
     for (int i = 0; i < 128; ++i)
-        if (!match(original)) return 34;
+        if (!match(original, parent, group)) return 34;
     pid_t child = fork();
     if (child < 0) return 35;
     if (!child) {
         long pid = syscall(SYS_getpid);
         if (pid <= 0 || pid == sibling || pid == original || page[0] != 73) _exit(51);
         for (int i = 0; i < 128; ++i)
-            if (!match(pid)) _exit(52);
+            if (!match(pid, original, group)) _exit(52);
         page[0] = 92;
         _exit(page[0] == 92 ? 0 : 53);
     }
@@ -78,7 +82,7 @@ static int one(void *stack) {
     atomic_store(&done, 1);
     if (waitpid(sibling, &status, 0) != sibling || status || page[0] != 27) return 37;
     for (int i = 0; i < 128; ++i)
-        if (!match(original)) return 38;
+        if (!match(original, parent, group)) return 38;
     return 0;
 }
 
@@ -87,6 +91,8 @@ int main(int argc, char **argv) {
     else if (argc == 2 && !strcmp(argv[1], "peer-first")) order = PEER_FIRST;
     else if (argc != 1) return 20;
     original = syscall(SYS_getpid);
+    parent = syscall(SYS_getppid);
+    group = syscall(SYS_getpgrp);
     void *stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

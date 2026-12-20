@@ -212,8 +212,10 @@ struct Guest {
 impl local::View for Guest {
     fn pid(&self) -> Word { 42 }
     fn program_break(&self) -> Word { 0x40000 }
-    fn credential(&self, number: Word) -> Option<Word> {
+    fn identity(&self, number: Word) -> Option<Word> {
         match number {
+            SYS_GETPPID => Some(21),
+            SYS_GETPGRP => Some(19),
             SYS_GETUID => Some(0),
             SYS_GETEGID => Some(1337),
             _ => None,
@@ -243,7 +245,9 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_GETGID, [0; 3], None),
         (SYS_GETGROUPS, [Word::MAX, 0, 0], None),
         (SYS_GETGROUPS, [0; 3], Some(0)),
-        (SYS_GETPPID, [0; 3], None),
+        (SYS_GETPPID, [0; 3], Some(21)),
+        (SYS_GETPGRP, [0; 3], Some(19)),
+        (SYS_GETPGID, [0; 3], None),
         (SYS_BRK, [0; 3], Some(0x40000)),
         (SYS_BRK, [0x40001, 0, 0], None),
         (SYS_SCHED_GETSCHEDULER, [0; 3], Some(0)),
@@ -410,9 +414,11 @@ fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values()
     assert_eq!(ids.result(SYS_GETPID), Some(13));
     assert_eq!(ids.result(SYS_GETTID), Some(42));
     assert_eq!(ids.result(SYS_GETUID), Some(0));
+    assert_eq!(ids.result(SYS_GETPPID), Some(21));
+    assert_eq!(ids.result(SYS_GETPGRP), Some(19));
     assert_eq!(ids.result(SYS_GETEGID), Some(1337));
     for nr in [0, SYS_GETGID, SYS_GETEUID, SYS_GETUID+1, SYS_GETUID+3, SYS_GETUID+4,
-               SYS_GETEGID+1, SYS_BRK, SYS_WRITE, SYS_FCNTL, SYS_UNAME, Word::MAX] {
+               SYS_GETEGID+1, SYS_GETPGID, SYS_GETPGRP+1, SYS_BRK, SYS_WRITE, SYS_FCNTL, SYS_UNAME, Word::MAX] {
         assert_eq!(ids.result(nr), None, "nr {nr}");
     }
 }

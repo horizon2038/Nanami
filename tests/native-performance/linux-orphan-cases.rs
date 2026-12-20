@@ -27,6 +27,33 @@ fn exit(r: &mut Runtime, pid: Word, status: Word) {
 }
 
 #[test]
+fn adoption_revokes_each_live_thread_before_the_parent_changes() {
+    let mut r = Runtime::new();
+    add(&mut r, 20, 10, 20, 0);
+    add(&mut r, 30, 20, 30, 0);
+    add(&mut r, 31, 20, 30, 0);
+    add(&mut r, 32, 10, 32, 0);
+    exit(&mut r, 20, 7);
+    BACKEND.with_borrow(|b| assert_eq!(b.revocations, [(30, 20), (31, 20)]));
+    for pid in [30, 31] {
+        assert_eq!(r.managed_process(pid).unwrap().parent_pid, 0);
+    }
+}
+
+#[test]
+fn a_failed_orphan_handback_stops_the_stale_receiver() {
+    let mut r = Runtime::new();
+    add(&mut r, 20, 10, 20, 0);
+    add(&mut r, 30, 20, 30, 0);
+    BACKEND.with_borrow_mut(|b| b.fail_suspend = true);
+    exit(&mut r, 20, 7);
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.revocations, [(30, 20)]);
+        assert!(b.calls.contains(&"kill"));
+    });
+}
+
+#[test]
 fn live_orphans_are_adopted_then_reaped_without_losing_supervised_roots() {
     let mut r = Runtime::new();
     add(&mut r, 20, 10, 20, 0);

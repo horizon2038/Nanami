@@ -107,6 +107,22 @@ overlap of elapsed time, including preemption. It cannot establish CPU
 utilization. Two warmup rounds precede seven measured rounds with rotating
 case order. Compare medians per boot and retain the individual samples.
 
+### Concurrent identity queries
+
+For the family and job-control suite, run the following for each worker
+count and pass `--family` to the parser as well.
+
+```sh
+/usr/local/bin/syscall-throughput 4 --track-placement --family >stdout
+python3 tests/native-performance/syscall_throughput.py --cpus 4 --workers 4 --family stdout
+```
+
+Each worker makes 2,048 raw calls per batch. The cases are getpid, getppid,
+getpgrp and alternating getpgrp/getppid. The mixed case counts individual
+calls. Keep the parent and process group stable throughout. The benchmark
+checks each reply against IDs read before starting the workers. Use
+`tests/alter-linux/utd-family.c` separately to test changes during a run.
+
 ## Separate physical boots
 
 Boot Linux and both Alter modes directly on the same x86-64 machine. Use a

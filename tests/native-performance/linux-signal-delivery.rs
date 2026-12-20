@@ -246,6 +246,12 @@ impl Runtime {
         };
         runtime
     }
+    fn detach_local_receiver(&self, pid: Word) -> Result<(), ()> {
+        BACKEND.with_borrow_mut(|b| {
+            b.revocations.push((pid, self.managed_process(pid).unwrap().parent_pid));
+            if b.fail_suspend { Err(()) } else { Ok(()) }
+        })
+    }
     fn managed_process(&self, pid: Word) -> Option<&ManagedProcess> {
         self.managed.iter().find(|p| pid != 0 && p.pid == pid)
     }
@@ -282,6 +288,7 @@ impl Drop for Runtime {
     }
 }
 struct Backend {
+    revocations: Vec<(Word, Word)>,
     registers: HardwareContext,
     stopped: bool,
     fail_suspend: bool,
@@ -307,6 +314,7 @@ impl Backend {
         registers[signal_frame::PC] = 0x4000;
         registers[signal_frame::SP] = 0x800000;
         Self {
+            revocations: Vec::new(),
             registers,
             stopped: false,
             fail_suspend: false,

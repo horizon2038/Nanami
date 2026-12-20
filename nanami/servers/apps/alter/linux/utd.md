@@ -8,7 +8,8 @@ Each eligible thread gets its own receiver PCB, fault port and RX page.
 The program reads the syscall number from the fault registers. Its
 snapshot stores the Linux thread group ID for getpid and the native task
 ID for gettid. These can differ even when both threads use the same VM.
-Credential slots come from the immutable POSIX session cache. An
+The snapshot also contains the parent ID for getppid and the process
+group ID for getpgrp. Credential slots come from the POSIX session cache. An
 uninitialized slot or a syscall outside this set returns the pending
 fault to the controller before producing a result.
 
@@ -36,24 +37,48 @@ for timings.
 
 Also build `tests/alter-linux/utd-clone-vm.c` with the same flags.
 Run it repeatedly on 1 and 4 vCPUs and check for exit status zero and
-`UTD-CLONE-VM-PASS` each time. It forks while a separate thread group
-shares the VM, reaps both children, and exercises the parent's private
+`UTD-CLONE-VM-PASS` each time. It forks while another process shares
+the VM in its own process group. The peers check distinct getppid and
+getpgrp results. The owner reaps both children and exercises the parent's private
 receiver again. Run with no argument for normal scheduling, then with
 `owner-first` and `peer-first` to control which task first issues a run
 of identity calls. Both orders must work even when a new fork reuses
 resources released by the previous peer.
 
+## Changes to parent, process group and session
+
+Both the private and shared paths use the same identity values. Before
+adoption Alter detaches each live child's receiver, including each thread
+of a child process. An orphan without a subreaper sees PID 1. If the
+receiver cannot be detached during adoption, Alter requests termination
+of the affected task.
+
+For setpgid and setsid the calling task already handed back its fault.
+Alter revokes other live receivers in the target thread group before
+changing any row. A failed handback returns EIO and preserves the old
+group and session. The controller serializes incoming faults with this
+update, so a resumed task cannot install a fresh snapshot until the
+update finishes. Another process sharing only the VM keeps its own IDs.
+
+Build `tests/alter-linux/utd-family.c` with the same flags as above. Run
+with arguments `1` and `4` separately. Look for `UTD-FAMILY-PASS` in both
+cases. A parent changes its child's process group, then exits. Its own
+parent is a subreaper. After adoption a worker restores the old group and
+creates a session. The child threads keep issuing identity calls while
+waiting for each change, using shared memory for synchronization.
+
 ## Temporary placement for calls handled by Alter
 
 With the x86-64 `@fork-local` policy, a distributed fork or a worker
 sharing its VM can request temporary placement on the supervisor CPU.
-The controller continues to handle these calls. In particular, parent
-and job-control queries always read current process state.
+The controller handles calls that require live state, including queries
+about another task. Local identity calls stay on the guest CPU.
 
 Alter counts consecutive successful short calls per task. Eligible calls
-include family and job-control queries, anonymous mappings and unmaps up
+include getpgid, getsid, getpriority, anonymous mappings and unmaps up
 to 16 pages, and UNIX socket transfers of 1 to 4096 bytes. After eight
-calls it asks Alpha to move the fault-blocked task. A different operation,
+calls it asks Alpha to move the fault-blocked task. When the task's
+receiver is disabled, getppid and getpgrp also count. A different operation,
 a blocked or failed call, or a gap exceeding 2^23 supervisor TSC ticks
 requests the original CPU back. This is checked on syscall dispatch.
 User code that continues computing without another syscall can stay on
@@ -146,7 +171,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
-| Controller | `getppid` `getpgid` `getpgrp` `getsid` `getpriority` `getrusage` `sysinfo` | Parent, process group, accounting and other live tasks can change independently. A local view would need revocation. |
+| Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
+| Controller | `getpgid` `getsid` `getpriority` `getrusage` `sysinfo` | Consult live tasks and accounting state. |
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs must be cached. Scheduling queries are for self only, with an aligned word-sized mask for affinity. |
 | Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |

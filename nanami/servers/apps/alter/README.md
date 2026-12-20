@@ -30,10 +30,11 @@ active syscall filters and pending signals suppress activation.
 
 In a shared VM each thread can have a separate stackless receiver on
 the same CPU as that thread. A single RX page holds code, thread ID,
-thread group ID and cached POSIX session credentials. This path handles
-`getpid`, `gettid`, `getuid`, `getgid`, `geteuid` and `getegid`.
-Uncached values and other calls return to Alter. Siblings can run
-concurrently. The IPC frame and stack stay outside the guest mappings.
+thread group ID, parent ID, process group ID and cached POSIX credentials.
+This path handles `getpid`, `gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`,
+`geteuid` and `getegid`. Alter revokes affected receivers before updating
+a parent, group or session. Other calls and uncached values return to Alter.
+Siblings can run concurrently. The IPC frame and stack stay outside the guest mappings.
 
 For a sole VM user, Alter finds three free pages below the vDSO or in the private
 mapping range. It respects PROT_NONE reservations. Alpha checks all three

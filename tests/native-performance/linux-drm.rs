@@ -37,6 +37,8 @@ mod common {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxFileKind {
+    SocketTcp,
+    SocketTcpListener,
     Empty,
     Terminal,
     MemoryFile,

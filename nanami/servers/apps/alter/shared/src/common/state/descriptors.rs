@@ -49,6 +49,35 @@ impl Runtime {
         true
     }
 
+    /// Publish bind, listen and connect transitions to existing TCP aliases.
+    /// CLONE_FILES already shares the slot. A socket newer than every dup or
+    /// fork copy cannot have another slot, so the common case is one store.
+    pub fn update_socket_file(&mut self, pid: Word, fd: Word, file: LinuxFile) -> bool {
+        if !self.set_linux_file(pid, fd, file) {
+            return false;
+        }
+        if !matches!(file.kind, LinuxFileKind::SocketTcp | LinuxFileKind::SocketTcpListener)
+            || file.resource == 0 || file.resource > self.highest_duplicated_tcp
+        {
+            return true;
+        }
+        for process in &mut self.managed {
+            if process.pid == 0 { continue; }
+            for index in 0..process.files.len() {
+                let other = process.files[index];
+                if poll_objects::same_description(other, file)
+                    && (other.kind != file.kind || other.posix_fd != file.posix_fd
+                        || other.local_port != file.local_port || other.peer_ip != file.peer_ip
+                        || other.peer_port != file.peer_port)
+                {
+                    // Keep per-FD flags and avoid invalidating unrelated tables.
+                    process.files[index] = LinuxFile { flags: other.flags, ..file };
+                }
+            }
+        }
+        true
+    }
+
     pub fn clear_linux_file(&mut self, pid: Word, fd: Word) -> Option<LinuxFile> {
         if fd as usize >= LINUX_FD_MAX {
             return None;

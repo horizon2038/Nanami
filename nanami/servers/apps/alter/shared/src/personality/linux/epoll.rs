@@ -241,7 +241,7 @@ fn watch_events(
                 && (file.kind != LinuxFileKind::Terminal
                     || runtime.terminal_id(pid) == Some(watch.terminal))
         });
-        let owner = current.map(|_| (pid, watch.fd)).or_else(|| {
+        let owner = current.map(|file| (pid, watch.fd, file)).or_else(|| {
             runtime.managed.iter().find_map(|process| {
                 if process.pid == 0
                     || (watch.file.kind == LinuxFileKind::Terminal
@@ -252,11 +252,12 @@ fn watch_events(
                 process
                     .files
                     .iter()
-                    .position(|file| super::eventfd::same_file(*file, watch.file))
-                    .map(|fd| (process.pid, fd))
+                    .enumerate()
+                    .find(|(_, file)| super::eventfd::same_file(**file, watch.file))
+                    .map(|(fd, file)| (process.pid, fd, *file))
             })
         });
-        let Some((owner, fd)) = owner else {
+        let Some((owner, fd, file)) = owner else {
             return Ok(0);
         };
         super::readiness::fd_readiness(
@@ -270,7 +271,8 @@ fn watch_events(
                 owner
             },
             fd,
-            watch.file,
+            // The registered snapshot can predate bind, connect or listen.
+            file,
             watch.events as i16,
             input_pumped,
         )?

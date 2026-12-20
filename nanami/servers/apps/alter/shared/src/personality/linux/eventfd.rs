@@ -152,7 +152,7 @@ pub(super) fn set_nonblocking(
 }
 
 pub(super) fn same_file(left: LinuxFile, right: LinuxFile) -> bool {
-    left.kind == right.kind && left.posix_fd == right.posix_fd && left.resource == right.resource
+    crate::state::poll_objects::same_description(left, right)
 }
 
 pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {

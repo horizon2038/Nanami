@@ -2109,6 +2109,21 @@ a page boundary in fresh memory. Check both cookies in either order, drain
 both descriptors and verify that the next poll is empty. Require 512 events
 each in level, one-shot and edge modes and the final `EPOLL-PAIR-PASS`.
 
+## TCP epoll registrations across connect and FD reuse
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o epoll-tcp epoll-tcp.c`.
+Run `./epoll-tcp 10.0.2.2 18086` from a QEMU user-network guest with a TCP
+listener on the host loopback port 18086. A host run uses `127.0.0.1`.
+The listener must accept two connections and leave each open until the
+client closes it. The probe sends no payload.
+
+Register for writable events before a nonblocking connect. Check the peer,
+the original cookie, duplicate registration, modification and removal.
+Reuse the registered FD number for an unrelated socket while a duplicate
+keeps the old registration alive. Closing the last duplicate must remove
+the watch. Run with duplication before and after connect, preserving the
+individual close-on-exec flags. Require exit status zero and `EPOLL-TCP-PASS`.
+
 ## Anonymous mapping, first access and release
 
 Build the x86-64 Linux guest probe in this directory with

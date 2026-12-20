@@ -444,8 +444,12 @@ pub(super) fn duplicate_linux_file(
             pipe.writers = pipe.writers.saturating_add(1);
             Ok(file)
         }
+        LinuxFileKind::SocketTcp => {
+            // dup, fork and file-table unsharing all copy descriptors here.
+            runtime.highest_duplicated_tcp = runtime.highest_duplicated_tcp.max(file.resource);
+            Ok(file)
+        }
         LinuxFileKind::SocketUdp
-        | LinuxFileKind::SocketTcp
         | LinuxFileKind::SocketTcpListener
         | LinuxFileKind::SocketIcmp
         | LinuxFileKind::SocketNetlink => Ok(file),

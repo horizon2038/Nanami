@@ -38,7 +38,7 @@ mod readiness_tests {
     struct LinuxFile { kind: LinuxFileKind, posix_fd: Word, peer_ip: u32, peer_port: u16, local_port: u16 }
     struct Runtime { network_port: Word, saved: Option<LinuxFile>, tcp_receive: tcp_receive::TcpReceive }
     impl Runtime {
-        fn set_linux_file(&mut self, _: Word, _: Word, file: LinuxFile) -> bool {
+        fn update_socket_file(&mut self, _: Word, _: Word, file: LinuxFile) -> bool {
             self.saved = Some(file);
             true
         }

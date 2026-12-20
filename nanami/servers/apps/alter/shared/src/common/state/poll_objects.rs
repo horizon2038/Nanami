@@ -555,9 +555,20 @@ impl Objects {
     }
 }
 
+/// TCP connect fills in posix_fd and listen changes the kind. Neither
+/// operation replaces the socket held by dup, fork or epoll.
+pub fn same_description(left: LinuxFile, right: LinuxFile) -> bool {
+    use super::LinuxFileKind::{SocketTcp, SocketTcpListener};
+    if left.resource != right.resource {
+        return false;
+    }
+    if left.resource != 0 && matches!(left.kind, SocketTcp | SocketTcpListener) {
+        return matches!(right.kind, SocketTcp | SocketTcpListener);
+    }
+    left.kind == right.kind && left.posix_fd == right.posix_fd
+}
+
 fn watch_matches_file(watch: &Watch, file: LinuxFile, terminal: Word) -> bool {
-    watch.file.kind == file.kind
-        && watch.file.posix_fd == file.posix_fd
-        && watch.file.resource == file.resource
+    same_description(watch.file, file)
         && (file.kind != super::LinuxFileKind::Terminal || watch.terminal == terminal)
 }

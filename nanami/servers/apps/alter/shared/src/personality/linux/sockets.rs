@@ -36,6 +36,16 @@ pub(super) fn ensure_network(runtime: &mut Runtime) -> Result<(), i32> {
     Ok(())
 }
 
+// The network server assigns connection IDs after connect. A socket already
+// has an open file description when created, even before bind or connect.
+fn install_socket(runtime: &mut Runtime, pid: Word, mut file: LinuxFile) -> Result<Word, i32> {
+    if file.kind == LinuxFileKind::SocketTcp {
+        file.resource = runtime.next_tcp_description;
+        runtime.next_tcp_description = file.resource.checked_add(1).ok_or(EMFILE)?;
+    }
+    runtime.allocate_linux_file(pid, file, 0).ok_or(EMFILE)
+}
+
 pub(super) fn sys_socket(
     runtime: &mut Runtime,
     pid: Word,
@@ -78,7 +88,7 @@ pub(super) fn sys_socket(
         }
         _ => return Err(EAFNOSUPPORT),
     };
-    runtime.allocate_linux_file(pid, file, 0).ok_or(EMFILE)
+    install_socket(runtime, pid, file)
 }
 
 pub(super) fn sys_connect(
@@ -107,7 +117,7 @@ pub(super) fn sys_connect(
         if file.local_port == 0 {
             file.local_port = allocate_ephemeral_port(runtime)?;
         }
-        if !runtime.set_linux_file(pid, fd, file) {
+        if !runtime.update_socket_file(pid, fd, file) {
             return Err(EBADF);
         }
         match net::net_service_tcp_connect(
@@ -118,7 +128,7 @@ pub(super) fn sys_connect(
         ) {
             Ok(connection_id) if connection_id != 0 => {
                 file.posix_fd = connection_id;
-                if !runtime.set_linux_file(pid, fd, file) {
+                if !runtime.update_socket_file(pid, fd, file) {
                     return Err(EBADF);
                 }
                 return Ok(0);
@@ -175,7 +185,7 @@ pub(super) fn sys_bind(
         bind_network_port(runtime, net::NET_SERVICE_CONTROL_UDP_BIND, port)?;
     }
     file.local_port = port;
-    if !runtime.set_linux_file(pid, fd, file) {
+    if !runtime.update_socket_file(pid, fd, file) {
         return Err(EBADF);
     }
     Ok(0)
@@ -194,7 +204,7 @@ pub(super) fn sys_listen(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<W
     }
     bind_network_port(runtime, net::NET_SERVICE_CONTROL_TCP_BIND, file.local_port)?;
     file.kind = LinuxFileKind::SocketTcpListener;
-    if !runtime.set_linux_file(pid, fd, file) {
+    if !runtime.update_socket_file(pid, fd, file) {
         return Err(EBADF);
     }
     Ok(0)
@@ -234,9 +244,7 @@ pub(super) fn sys_accept(
     accepted.local_port = listener.local_port;
     accepted.peer_ip = peer_ip;
     accepted.peer_port = peer_port;
-    let new_fd = runtime
-        .allocate_linux_file(pid, accepted, 0)
-        .ok_or(EMFILE)?;
+    let new_fd = install_socket(runtime, pid, accepted)?;
     if let Err(errno) =
         write_sockaddr_result(runtime, pid, address, address_len, peer_ip, peer_port)
     {
@@ -498,9 +506,8 @@ pub(super) fn socket_file_still_open(runtime: &Runtime, file: LinuxFile) -> bool
             process.pid != 0
                 && process.files.iter().any(|candidate| {
                     candidate.is_open()
-                        && candidate.kind == file.kind
-                        && candidate.posix_fd == file.posix_fd
                         && candidate.local_port == file.local_port
+                        && super::eventfd::same_file(*candidate, file)
                 })
         })
 }

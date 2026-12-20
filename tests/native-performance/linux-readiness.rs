@@ -494,6 +494,7 @@ struct Runtime {
     terminal_ready: bool,
     network_ready: i16,
     network_queries: usize,
+    last_network_id: Word,
     managed: Vec<Process>,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
@@ -625,7 +626,8 @@ fn terminal_readable(r: &mut Runtime, _: Word) -> Result<bool, i32> {
     r.scratch.fill(0xcd); // Services may overwrite scratch while checking readiness.
     Ok(r.terminal_ready)
 }
-fn socket_readiness(r: &mut Runtime, _: Word, _: Word, _: LinuxFile) -> Result<i16, i32> {
+fn socket_readiness(r: &mut Runtime, _: Word, _: Word, file: LinuxFile) -> Result<i16, i32> {
+    r.last_network_id = file.posix_fd;
     r.network_queries += 1;
     Ok(r.network_ready)
 }
@@ -1373,6 +1375,7 @@ fn runtime() -> Runtime {
         terminal_ready: false,
         network_ready: 0,
         network_queries: 0,
+        last_network_id: 0,
         install_wait_on_pump: None,
         record_locks: record_locks::Table::default(),
         readiness_waiters: readiness_state::WaiterSlots::new(),
@@ -2874,6 +2877,77 @@ fn epoll_context(epfd: Word, output: &mut [u8], timeout: i32) -> LinuxSyscallCon
             0,
         ],
     }
+}
+
+#[test]
+fn epoll_tcp_registration_survives_connect_and_removes_the_original_cookie() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let tcp = LinuxFile { kind: LinuxFileKind::SocketTcp, resource: 501, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, tcp, 0).unwrap();
+    let out = LINUX_POLLOUT as u32;
+    watch(&mut r, ep, fd, 1, out, 41).unwrap();
+    // Completing a nonblocking connect assigns the backend connection ID.
+    let connected = LinuxFile { posix_fd: 77, ..tcp };
+    r.files[fd] = connected;
+    r.managed[0].files[fd] = connected;
+    assert_eq!(watch(&mut r, ep, fd, 1, out, 99), Err(EEXIST));
+    r.network_ready = LINUX_POLLOUT;
+    let mut bytes = [0; TEST_EVENT_BYTES * 2];
+    let ctx = epoll_context(ep, &mut bytes, 0);
+    assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(1));
+    assert_eq!(r.last_network_id, 77);
+    assert_eq!(&bytes[TEST_EVENT_BYTES - 8..TEST_EVENT_BYTES], &41u64.to_le_bytes());
+    watch(&mut r, ep, fd, 3, out, 42).unwrap();
+    assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(1));
+    assert_eq!(&bytes[TEST_EVENT_BYTES - 8..TEST_EVENT_BYTES], &42u64.to_le_bytes());
+    watch(&mut r, ep, fd, 2, 0, 0).unwrap();
+    assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(0));
+}
+
+#[test]
+fn epoll_tcp_listener_retains_identity_across_listen() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let tcp = LinuxFile { kind: LinuxFileKind::SocketTcp, resource: 504, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, tcp, 0).unwrap();
+    watch(&mut r, ep, fd, 1, LINUX_POLLIN as u32, 44).unwrap();
+    let listener = LinuxFile { kind: LinuxFileKind::SocketTcpListener, ..tcp };
+    r.files[fd] = listener;
+    r.managed[0].files[fd] = listener;
+    let udp = LinuxFile { kind: LinuxFileKind::SocketUdp, ..tcp };
+    assert!(!r.poll_objects.has_file_watch(udp, 0));
+    assert!(r.poll_objects.has_file_watch(listener, 0));
+    watch(&mut r, ep, fd, 2, 0, 0).unwrap();
+    assert!(!r.poll_objects.has_file_watch(tcp, 0));
+}
+
+#[test]
+fn epoll_tcp_close_keeps_alias_but_does_not_retarget_a_reused_fd() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let tcp = LinuxFile { kind: LinuxFileKind::SocketTcp, resource: 502, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, tcp, 0).unwrap();
+    watch(&mut r, ep, fd, 1, LINUX_POLLOUT as u32, 43).unwrap();
+    let connected = LinuxFile { posix_fd: 78, ..tcp };
+    let alias = r.allocate_linux_file(1, connected, 0).unwrap();
+    r.files[fd] = LinuxFile::EMPTY;
+    r.managed[0].files[fd] = LinuxFile::EMPTY;
+    epoll::forget_closed(&mut r, 1, connected);
+    let other = LinuxFile { resource: 503, ..tcp };
+    assert_eq!(r.allocate_linux_file(1, other, 0), Some(fd));
+    assert_eq!(watch(&mut r, ep, fd, 2, 0, 0), Err(ENOENT));
+    r.network_ready = LINUX_POLLOUT;
+    let mut bytes = [0; TEST_EVENT_BYTES];
+    let ctx = epoll_context(ep, &mut bytes, 0);
+    assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(1));
+    assert_eq!(r.last_network_id, 78);
+    assert_eq!(&bytes[TEST_EVENT_BYTES - 8..], &43u64.to_le_bytes());
+    r.files[alias] = LinuxFile::EMPTY;
+    r.managed[0].files[alias] = LinuxFile::EMPTY;
+    epoll::forget_closed(&mut r, 1, connected);
+    assert!(!r.poll_objects.has_file_watch(tcp, 0));
+    assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(0));
 }
 
 #[test]

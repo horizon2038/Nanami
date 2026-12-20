@@ -27,7 +27,7 @@ pub(super) fn socket_readiness(
             return Ok(0);
         }
         file.posix_fd = id;
-        if !runtime.set_linux_file(pid, fd, file) {
+        if !runtime.update_socket_file(pid, fd, file) {
             return Err(EBADF);
         }
     }

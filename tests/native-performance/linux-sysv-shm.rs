@@ -46,6 +46,8 @@ const LINUX_VIRTUAL_RESERVATION_BASE: Word = 0x100000000;
 const LINUX_VIRTUAL_RESERVATION_LIMIT: Word = 0x400000000000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinuxFileKind {
+    SocketTcp,
+    SocketTcpListener,
     Empty,
     MemoryFile,
     Terminal,

@@ -316,3 +316,50 @@ fn invalid_interrupt_pin_never_enables_irq() {
         assert_eq!(usb::prepare(0x600).unwrap().0.irq, None);
     }
 }
+
+#[test]
+fn single_msi_uses_the_declared_width_and_preserves_unrelated_bits() {
+    for wide in [false, true] {
+        for mask in [false, true] {
+            let control = 0x0037 | (u32::from(wide) << 7) | (u32::from(mask) << 8);
+            let offset: usize = 0x48;
+            let data = offset + if wide { 12 } else { 8 };
+            PCI.with_borrow_mut(|state| {
+                *state = FakePci::default();
+                state.config[1] &= !(1 << 10);
+                state.config[0x34 / 4] = offset as u32;
+                state.config[offset / 4] = (control << 16) | 5;
+                state.config[offset / 4 + 2] = u32::MAX;
+                state.config[data / 4] = 0xabc0_ffff;
+                state.config[data / 4 + 1] = 0x55;
+            });
+            let msi = pci_client::prepare_message_interrupts(16, pci::Address::new(0, 6, 0))
+                .unwrap().unwrap();
+            msi.enable_single(0xfee0_3000, 0x46).unwrap();
+            PCI.with_borrow(|state| {
+                assert_eq!(state.config[1], 0x10_0406);
+                assert_eq!(state.config[0x4c / 4], 0xfee0_3000);
+                if wide {
+                    assert_eq!(state.config[0x50 / 4], 0);
+                }
+                assert_eq!(state.config[data / 4], 0xabc0_0046);
+                assert_eq!(state.config[data / 4 + 1], if mask { 0x54 } else { 0x55 });
+                assert_eq!(state.writes.first(), Some(&(0x4a, 2, control & !1)));
+                assert_eq!(state.writes.last(), Some(&(0x4a, 2, control & !0x70)));
+            });
+        }
+    }
+}
+
+#[test]
+fn truncated_msi_never_programs_a_message_or_masks_intx() {
+    PCI.with_borrow_mut(|state| {
+        *state = FakePci::default();
+        state.config[0x34 / 4] = 0xf4;
+        state.config[0xf4 / 4] = 0x0080_0005;
+    });
+    let msi = pci_client::prepare_message_interrupts(16, pci::Address::new(0, 6, 0))
+        .unwrap().unwrap();
+    assert_eq!(msi.enable_single(0xfee0_3000, 0x46), Err(RequestError::InvalidArgument));
+    PCI.with_borrow(|state| assert!(state.writes.is_empty()));
+}

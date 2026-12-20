@@ -32,6 +32,10 @@ pub const PROCESS_SLOT_NOTIFICATION: Word = 17;
 #[derive(Default)]
 struct Slot {
     active: bool,
+    msi: bool,
+    ack_count: usize,
+    irq_enabled: bool,
+    message: Option<(u32, u16)>,
     error: bool,
     issued: Vec<(Word, Word, Word)>,
     expect_write: bool,
@@ -104,14 +108,17 @@ fn wait_command(_: &AhciRuntime, bytes: usize) -> Result<(), RequestError> {
     });
     Ok(())
 }
-fn port_offset(_: usize, _: usize) -> usize {
-    unreachable!()
+fn port_offset(_: usize, reg: usize) -> usize {
+    0x100 + reg
 }
-unsafe fn mmio_write32(_: Word, _: usize, _: u32) {
-    unreachable!()
+unsafe fn mmio_write32(_: Word, offset: usize, value: u32) {
+    if offset == 0x114 {
+        SLOT.with_borrow_mut(|s| s.irq_enabled = value != 0);
+    }
 }
-unsafe fn mmio_read32(_: Word, _: usize) -> u32 {
-    unreachable!()
+unsafe fn mmio_read32(_: Word, offset: usize) -> u32 {
+    assert_eq!(offset, HBA_GHC);
+    0
 }
 pub fn request_notification_port_copy(
     pid: Word,
@@ -140,8 +147,10 @@ pub mod ipc {
             }
         })
     }
-    pub fn interrupt_ack(_: Word) -> Result<(), RequestError> {
-        unreachable!()
+    pub fn interrupt_ack(slot: Word) -> Result<(), RequestError> {
+        assert_eq!(slot, 24);
+        SLOT.with_borrow_mut(|s| s.ack_count += 1);
+        Ok(())
     }
 }
 pub mod timer {
@@ -192,25 +201,37 @@ pub mod pci {
     pub fn write(_: Word, _: Address, _: u16, _: u8, _: u32) -> Result<(), RequestError> {
         unreachable!()
     }
-    pub fn disable_message_interrupts(_: Word, _: Address) -> Result<(), RequestError> {
-        unreachable!()
-    }
-}
-pub mod device {
-    pub struct IrqRoute;
-    impl IrqRoute {
-        pub fn pci(_: usize) -> Self {
-            Self
+    pub struct DisabledMsi;
+    impl DisabledMsi {
+        pub fn enable_single(self, destination: u32, data: u16) -> Result<(), RequestError> {
+            SLOT.with_borrow_mut(|s| {
+                assert_eq!(s.ack_count, 1);
+                assert!(!s.irq_enabled);
+                s.message = Some((destination, data));
+            });
+            Ok(())
         }
     }
+    pub fn prepare_message_interrupts(_: Word, _: Address) -> Result<Option<DisabledMsi>, RequestError> {
+        Ok(SLOT.with_borrow(|s| s.msi.then_some(DisabledMsi)))
+    }
 }
-pub fn request_irq_route(
-    _: device::IrqRoute,
-    _: Option<Word>,
-    _: Word,
-    _: Word,
-) -> Result<Word, RequestError> {
-    unreachable!()
+pub use nanami_uapi::device;
+pub const IRQ_MESSAGE: Word = device::IRQ_MESSAGE_REQUEST;
+pub struct Grant {
+    pub badge: Word,
+    pub receiver: device::IrqReceiver,
+}
+const BADGE: Word = 1 << 32;
+pub fn request_irq_receiver(
+    route: device::IrqRoute, cpu: Option<Word>, notify: Word, slot: Word,
+) -> Result<Grant, RequestError> {
+    assert_eq!(route, device::IrqRoute { number: IRQ_MESSAGE, level: false, low: false });
+    assert_eq!((cpu, notify, slot), (None, PROCESS_SLOT_NOTIFICATION, 24));
+    Ok(Grant {
+        badge: BADGE,
+        receiver: device::IrqReceiver { target_id: 3, receive_id: 0x46 },
+    })
 }
 
 type Reply = (Word, Word, Word);
@@ -241,13 +262,24 @@ impl Fixture {
         }
     }
     fn new() -> Self {
+        Self::with_msi(false)
+    }
+    fn with_msi(msi: bool) -> Self {
         let mut fixture = Self::legacy_only();
+        SLOT.with_borrow_mut(|s| s.msi = msi);
         let reply = fixture.request(
             BLOCK_DEVICE_REQUEST_CONTROL,
             [BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ, 8192, 30, 0],
         );
         assert_eq!((reply.0, reply.2), (OS_RESPONSE_OK, 8192));
         assert_ne!(reply.1, fixture.legacy.dma_window().0);
+        fixture
+    }
+    fn flush_only_msi() -> Self {
+        let mut fixture = Self::legacy_only();
+        SLOT.with_borrow_mut(|s| s.msi = true);
+        let open = [block::BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH, 30, 0, 0];
+        assert_eq!(fixture.request(BLOCK_DEVICE_REQUEST_CONTROL, open), (OS_RESPONSE_OK, 0, 0));
         fixture
     }
     fn request(&mut self, code: Word, args: [Word; 4]) -> Reply {
@@ -600,4 +632,92 @@ fn losing_a_backed_off_alarm_does_not_release_the_write_before_recovery() {
             assert_eq!(s.issued.len(), 1);
         });
     }
+}
+
+#[test]
+fn msi_flush_uses_granted_receiver_and_notifies_once_with_a_coalesced_watchdog() {
+    let mut f = Fixture::with_msi(true);
+    let flush = block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+    SLOT.with_borrow_mut(|s| {
+        assert_eq!(s.message, Some((0xfee0_3000, 0x46)));
+        assert!(s.irq_enabled);
+        assert_eq!(s.delays, [8]);
+        s.active = false;
+    });
+    f.reads.woke(&f.runtime, BADGE | timer::TIMER_NOTIFICATION_IDENTIFIER_BIT).unwrap();
+    f.reads.woke(&f.runtime, BADGE).unwrap();
+    assert_eq!(f.collect_write(1, false), (OS_RESPONSE_OK, 0, 0));
+    assert_eq!(f.collect_write(1, false).0, OS_RESPONSE_INVALID_ARGUMENT);
+    SLOT.with_borrow(|s| {
+        assert_eq!(s.notifications, 1);
+        assert_eq!(s.ack_count, 3);
+        assert!(!s.irq_enabled);
+    });
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 2, 0));
+    SLOT.with_borrow(|s| assert_eq!(s.delays, [8, 8]));
+}
+
+#[test]
+fn flush_only_missed_msi_falls_back_to_short_polls_and_ignores_late_irq() {
+    let mut f = Fixture::flush_only_msi();
+    let flush = block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+    SLOT.with_borrow_mut(|s| {
+        assert!(s.irq_enabled);
+        assert_eq!(s.delays, [8]);
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    assert_eq!(f.collect_write(1, false), (OS_RESPONSE_OK, 0, 0));
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 2, 0));
+    f.reads.woke(&f.runtime, BADGE).unwrap();
+    assert_eq!(f.collect_write(2, false).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    SLOT.with_borrow_mut(|s| {
+        assert!(!s.irq_enabled);
+        assert_eq!(s.delays, [8, 1]);
+        assert_eq!(s.notifications, 1);
+        s.active = false;
+    });
+    f.alarm().unwrap();
+    assert_eq!(f.collect_write(2, false), (OS_RESPONSE_OK, 0, 0));
+    SLOT.with_borrow(|s| assert_eq!(s.notifications, 2));
+}
+
+#[test]
+fn flush_only_msi_checks_the_error_bit_even_after_command_issue_clears() {
+    let mut f = Fixture::flush_only_msi();
+    assert_eq!(f.request(block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+    SLOT.with_borrow_mut(|s| {
+        s.active = false;
+        s.error = true;
+    });
+    f.reads.woke(&f.runtime, BADGE).unwrap();
+    f.alarm().unwrap();
+    assert_eq!(f.collect_write(1, false), (OS_RESPONSE_FATAL, 0, 0));
+    assert_eq!(f.collect_write(1, false).0, OS_RESPONSE_INVALID_ARGUMENT);
+    SLOT.with_borrow(|s| {
+        assert!(!s.irq_enabled);
+        assert_eq!(s.notifications, 1);
+    });
+    MACHINE.with_borrow(|m| assert_eq!(m.recoveries, 1));
+}
+
+#[test]
+fn late_msi_does_not_complete_the_next_command_or_duplicate_a_fence() {
+    let mut f = Fixture::with_msi(true);
+    let flush = block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 1, 0));
+    assert_eq!(f.collect_write(1, true), (OS_RESPONSE_OK, 0, 0));
+    assert_eq!(f.request(flush, [0; 4]), (OS_RESPONSE_OK, 2, 0));
+    f.reads.woke(&f.runtime, BADGE).unwrap();
+    assert_eq!(f.collect_write(2, false).0, BLOCK_DEVICE_RESPONSE_PENDING);
+    SLOT.with_borrow_mut(|s| {
+        assert!(s.irq_enabled);
+        assert_eq!(s.notifications, 1);
+        s.active = false;
+    });
+    f.reads.woke(&f.runtime, BADGE).unwrap();
+    assert_eq!(f.collect_write(2, false), (OS_RESPONSE_OK, 0, 0));
+    SLOT.with_borrow(|s| assert_eq!(s.notifications, 2));
 }

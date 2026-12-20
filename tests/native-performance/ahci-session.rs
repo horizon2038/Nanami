@@ -400,5 +400,5 @@ fn full_window_read_matches_legacy_bytes_with_no_post_dma_staging_copy() {
 
 #[path = "ahci-async.rs"]
 mod async_tests;
-use async_tests::{device, ipc, pci, registry, request_irq_route, request_notification_port_copy,
+use async_tests::{device, ipc, pci, registry, request_irq_receiver, request_notification_port_copy, IRQ_MESSAGE,
     timer, PROCESS_SLOT_NOTIFICATION};

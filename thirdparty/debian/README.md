@@ -125,6 +125,15 @@ This mode can increase the caller's wait under load. Leave the variable
 unset for the default synchronous path. See the
 [file sync progress test](../../tests/alter-linux/README.md) for a comparison.
 
+On x86_64 with `--storage ahci`, optionally build the AHCI server with
+`NANAMI_AHCI_ASYNC_IRQ=1` to wake it when a device flush completes. This
+also works with the sync-only queue above, without an asynchronous read
+window. The driver requests a dedicated MSI vector from Alpha when the
+controller supports MSI. Otherwise it tries the firmware INTx line.
+If setup fails or the watchdog detects a missed completion, the driver
+polls on a timer. In either case it checks command and error status before
+reporting completion. Leave this option unset for timer polling.
+
 For x86_64 guests using the AHCI driver, the following options let Alter
 park a caller while POSIX and ext2 handle eligible reads. The driver reports
 DMA completion to ext2. An interrupt can wake the driver, with a timer as

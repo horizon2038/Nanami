@@ -39,3 +39,30 @@ Each METER row contains the interval ID, then four groups of five counts in vCPU
 Each run begins with four ID 5 intervals of 128 getpid calls each. Then for round r from 0 to 13, iterate the four sizes starting at r modulo 4 and wrapping around. Within each size iterate the five workloads starting at r modulo 5. IDs 1, 2 and 3 mark mapping, access and release. ID 4 follows all 20 cases and covers fork, exec, the pipe transfer and wait. Discard rounds 0 and 1.
 
 RAM rows give source, pages, workload, pages backed after mmap and after access, then system free pages consumed relative to before mmap at the end of mapping, access and release. A retained frame may stay allocated in Alpha after munmap. A shared frame can appear in more than one backed range. Global free-page changes also contain allocations by other services.
+
+## Repeated 4 KiB allocations
+
+Build and run the separate x86-64 Debian workload on a fixed guest CPU.
+
+```sh
+gcc -O2 -Wall -Wextra -Werror -fPIE -pie tests/alter-linux/vm-repeat.c -o vm-repeat
+./vm-repeat
+```
+
+Each burst maps and unmaps 256 private anonymous read/write pages one at a
+time. Compare ordinary flags with MAP_NORESERVE. Two unused bursts warm
+both modes. Four measured rounds rotate the workload order and vary the
+first mode. Each mode sees the same deterministic sequence. The cases leave
+the page untouched, write every page, sample writes at probabilities 1/8
+and 1/2, or read every page. A write checks its value and a touched page
+must still end in a zero byte.
+
+REPEAT-CAL gives the initial APIC ID, elapsed TSC ticks and elapsed
+CLOCK_MONOTONIC nanoseconds. Each REPEAT row gives the round, pattern,
+mode, count, summed ticks for mmap, access and munmap, then the median
+and p95 ticks for complete operations. Sum the three stage totals and
+divide by the count to retain rare first faults in the mean. Multiply
+ticks by elapsed nanoseconds divided by elapsed ticks for time in ns.
+Require 40 rows, REPEAT-PASS and status zero. The APIC check covers
+both endpoints. Timing includes fences, the access branch and checks,
+with no subtraction of an empty interval.

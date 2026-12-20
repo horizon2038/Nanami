@@ -94,9 +94,14 @@ impl Alpha {
         // Validate the complete range before changing any PTE or allocation reference.
         let mut allocations = Vec::new();
         if exact_allocation.is_none() {
-            allocations = self
-                .processes
-                .physical_pages_in_range(target_pid, base_va, end_va);
+            // The range snapshot collects only aligned single-page keys.
+            // For a single page the exact lookup already ruled out its only
+            // candidate. Still check all backing, including unaligned keys.
+            if page_count > 1 {
+                allocations = self
+                    .processes
+                    .physical_pages_in_range(target_pid, base_va, end_va);
+            }
             if !allow_holes && allocations.len() != page_count {
                 return Err(CapabilityError::InvalidArgument);
             }

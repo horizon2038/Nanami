@@ -16,6 +16,8 @@ pub(super) struct PhysicalAllocations {
     deferred: Index<usize>,
     references: ReferenceCounts,
     lookup: core::cell::RefCell<AllocationLookup>,
+    // A hint for when to build the optional index, never a cached result.
+    page_miss_work: core::cell::Cell<(usize, usize)>,
     nodes: Nodes,
     free: Option<usize>,
     #[cfg(test)]
@@ -131,6 +133,8 @@ impl core::ops::IndexMut<usize> for Nodes {
 // Activate optional buckets only after an expensive ownership walk. This is
 // a work threshold, not a limit on process mappings or physical allocations.
 const LOOKUP_SCAN_THRESHOLD: usize = 1024;
+// Amortize indexing over several complete walks for a medium-sized owner.
+const PAGE_MISS_WORK_THRESHOLD: usize = 4 * LOOKUP_SCAN_THRESHOLD;
 // Bound request-local probe work, not ownership, mapping or result counts.
 const SMALL_INDEXED_RANGE_PAGES: usize = 64;
 
@@ -950,6 +954,22 @@ impl PhysicalAllocations {
             inspected += 1;
             if inspected == LOOKUP_SCAN_THRESHOLD && next.is_some() && self.index_owner(pid) {
                 return self.find_indexed(state, pid, base, pages);
+            }
+        }
+        // Releasing untouched reservations can repeatedly miss just below
+        // the single-walk threshold. Charge only complete active page misses.
+        // Switching owners or reusing a PID can only change when we index.
+        if state == AllocationState::Active && pages == 1
+            && inspected > SMALL_INDEXED_RANGE_PAGES && inspected <= LOOKUP_SCAN_THRESHOLD
+        {
+            let (owner, work) = self.page_miss_work.get();
+            let work = if owner == pid { work + inspected } else { inspected };
+            if work >= PAGE_MISS_WORK_THRESHOLD {
+                self.page_miss_work.set((pid, 0));
+                // The completed walk is authoritative even if allocation fails.
+                self.index_owner(pid);
+            } else {
+                self.page_miss_work.set((pid, work));
             }
         }
         None
@@ -2562,6 +2582,43 @@ mod tests {
             assert!(a.lookup.borrow().partitions.iter().all(|partition| partition.buckets.is_empty()));
             assert_lookup_integrity(&a, &[1]);
         }
+    }
+
+    #[test]
+    fn repeated_page_misses_amortize_indexing_without_caching_absence() {
+        let mut a = PhysicalAllocations::default();
+        let missing = 0x800000;
+        for i in 0..512 { a.insert(Active, 1, sample(i * 4096, i + 1, 1)); }
+        for _ in 1..PAGE_MISS_WORK_THRESHOLD / 512 {
+            assert!(a.find(Active, 1, missing, 1).is_none());
+            assert!(a.lookup.borrow().owners.get(1).is_none());
+        }
+        a.lookup.get_mut().fail_growth = true;
+        assert!(a.find(Active, 1, missing, 1).is_none());
+        assert!(!a.lookup.borrow().fail_growth);
+        assert_lookup_integrity(&a, &[1]);
+        a.take_point_visits();
+        for i in 0..256 {
+            assert!(a.find(Active, 1, missing + i * 4096, 1).is_none());
+        }
+        let visits = a.take_point_visits();
+        assert!(visits < 8192);
+        {
+            let lookup = a.lookup.borrow();
+            let buckets: usize = lookup.partitions.iter().map(|p| p.buckets.capacity()).sum();
+            let slots = lookup.owners.slots.capacity() + lookup.unaligned.slots.capacity()
+                + lookup.extents.slots.capacity();
+            let bytes = buckets * core::mem::size_of::<Link>()
+                + slots * core::mem::size_of::<Option<(usize, usize)>>();
+            println!("PAGE-MISSES rows=512 queries=256 visits={visits} index-capacity-bytes={bytes}");
+        }
+        let page = sample(missing, 8888, 1);
+        a.insert(Active, 1, page);
+        assert!(a.find(Active, 1, missing, 1) == Some(page));
+        assert!(a.defer(1, missing, 1) == Some(page));
+        assert!(a.find(Active, 1, missing, 1).is_none());
+        assert!(a.find(AllocationState::Deferred, 1, missing, 1) == Some(page));
+        assert_lookup_integrity(&a, &[1]);
     }
 
     #[test]

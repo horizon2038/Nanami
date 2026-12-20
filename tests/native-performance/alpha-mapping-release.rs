@@ -212,6 +212,33 @@ fn sparse_release_walks_backing_not_a_terabyte_of_unpopulated_addresses() {
 }
 
 #[test]
+fn single_page_hole_needs_one_ownership_lookup_and_independent_backing_checks() {
+    let mut alpha = Alpha::new();
+    alpha.page(0x1000, 1, 3);
+    alpha.page(0x3000, 3, 3);
+    alpha.processes.take_physical_page_range_visits();
+    alpha.processes.take_physical_page_point_visits();
+    assert_eq!(alpha.release(0x2000, 1, true), Ok(()));
+    assert_eq!(alpha.processes.take_physical_page_point_visits(), 2);
+    assert_eq!(alpha.processes.take_physical_page_range_visits(), 0);
+    assert_eq!(alpha.invalidations, 1);
+    assert_eq!(alpha.release(0x2000, PAGE_SIZE, false), Err(CapabilityError::InvalidArgument));
+    alpha.fail_invalidation = true;
+    assert_eq!(alpha.release(0x2000, PAGE_SIZE, true), Err(CapabilityError::Fatal));
+    alpha.fail_invalidation = false;
+    for va in [0x2fff, 0x2000] {
+        let vm = alpha.processes.vm_space_mut(1).unwrap();
+        vm.record_frame(va, 999).unwrap();
+        vm.set_permissions(va, 0);
+        assert_eq!(alpha.release(0x2000, PAGE_SIZE, true), Err(CapabilityError::InvalidArgument));
+        alpha.processes.vm_space_mut(1).unwrap().forget_frame(va);
+    }
+    assert_eq!(alpha.invalidations, 2);
+    assert_eq!(alpha.processes.releasable_physical_allocations_for_pid(1).len(), 2);
+    CALLS.with(|calls| assert!(calls.borrow().unmaps.is_empty()));
+}
+
+#[test]
 fn canonical_ram_reservations_reject_partial_and_crossing_releases_before_unmap() {
     for canonical in [false, true] {
         let mut alpha = Alpha::new();

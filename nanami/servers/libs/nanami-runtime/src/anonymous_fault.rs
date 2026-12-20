@@ -120,7 +120,8 @@ pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, Request
     Ok(true)
 }
 
-/// Only after the supervisor admits this anonymous RW missing write fault.
+/// Only after the supervisor admits a missing data fault in anonymous RW
+/// memory and confirms both read and write access to the entire page.
 /// True completes initialization; false proves no mutation and permits the
 /// ordinary stopped-VM path. Errors prove neither completion nor nonmutation.
 pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Result<bool, RequestError> {

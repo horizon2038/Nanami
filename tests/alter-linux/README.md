@@ -2135,6 +2135,12 @@ writes and a partial mprotect. Record the offset of the starting page within
 its 2 MiB interval. The resident count includes shared aliases with deferred
 PTEs on Alter and does not measure the number of distinct physical frames.
 
+Build `anonymous-first-access.c` with the same flags and run it after the
+timed tests. Require `FIRST-ACCESS-PASS`. It fills a page through a pipe
+read before the first pair of adjacent loads, then checks data after another
+pipe read and a child's private writes. The starting offsets include a pair
+that crosses a 64-page window and the last two pages of the mapping.
+
 ## Debian desktop memory and socket timings
 
 Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.

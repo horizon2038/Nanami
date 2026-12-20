@@ -323,18 +323,19 @@ impl MappingTable {
         true
     }
 
-    /// Consume an isolated read one page at a time. Only an adjacent
-    /// fault may propose the remainder of the same page table. Shared
-    /// mapping tables own the cursor and layout edits clear it.
-    pub fn take_read_ahead(&self, page: Word, bytes: Word) -> bool {
-        if self.address == 0 || bytes < 4096 { return false; }
+    /// Return the length of the consumed first-touch hint. An isolated
+    /// read proposes just one page, an adjacent read may propose the
+    /// rest of the leaf. Alpha still checks for backing added by a peer.
+    pub fn take_read_extent(&self, page: Word, bytes: Word) -> Option<Word> {
+        if self.address == 0 || bytes < 4096 { return None; }
         let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
-        let Some((start, end, after_read)) = pending.get() else { return false; };
-        if page < start || page >= end || end - page < 4096 { return false; }
+        let (start, end, after_read) = pending.get()?;
+        if page < start || page >= end || end - page < 4096 { return None; }
         let adjacent = after_read && page == start && bytes <= end - page;
-        let next = page + if adjacent { bytes } else { 4096 };
+        let len = if adjacent { bytes } else { 4096 };
+        let next = page + len;
         pending.set((next < end).then_some((next, end, true)));
-        adjacent
+        Some(len)
     }
 
     /// Optional acceleration only; callers keep their existing unordered

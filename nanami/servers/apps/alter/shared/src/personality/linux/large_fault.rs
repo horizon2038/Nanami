@@ -13,16 +13,15 @@ pub(crate) fn try_large_fault(
     let table = runtime.managed_process(pid)?.mappings;
     let write = code & 2 != 0;
     let page = address & !4095;
-    let tail = !write && runtime.zero_tail_support.get().unwrap_or_else(|| {
+    let read_hint = !write && runtime.zero_tail_support.get().unwrap_or_else(|| {
         let supported = nanami_runtime::request_process_zero_tail_supported() == Ok(true);
         runtime.zero_tail_support.set(Some(supported));
         supported
     });
     let aligned = page & !(LARGE_PAGE - 1);
-    let (base, bytes) = if tail {
-        let bytes = LARGE_PAGE - (page - aligned);
-        if aligned == 0 || !table.take_read_ahead(page, bytes) { return None; }
-        (page, bytes)
+    let (base, bytes) = if read_hint {
+        if aligned == 0 { return None; }
+        (page, table.take_read_extent(page, LARGE_PAGE - (page - aligned))?)
     } else {
         if !table.take_first_touch(aligned, LARGE_PAGE) { return None; }
         (aligned, LARGE_PAGE)
@@ -33,12 +32,22 @@ pub(crate) fn try_large_fault(
         || end > mapping.base.checked_add(mapping.size)?
         || !runtime.memory_access_allowed(pid, base, bytes, 3)
     { return None; }
+    // A fresh RW page has the same final rights on a read as on a write.
+    // Alpha proves absence even for a queued fault racing a peer or copyout.
+    let single = bytes == 4096;
+    if single && !runtime.fresh_page_support.get().unwrap_or_else(|| {
+        let supported = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);
+        runtime.fresh_page_support.set(Some(supported));
+        supported
+    }) { return None; }
     let result = private_memory::with_vm_quiescence(runtime, pid, || {
         guest_views::invalidate_range(runtime, pid, base, bytes);
         table.invalidate_views();
         // Only an explicit pre-mutation decline permits the normal handler.
         // Never replay a possibly committed construction after a lost reply.
-        let reply = if tail {
+        let reply = if single {
+            nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page)
+        } else if read_hint {
             nanami_runtime::request_process_zero_tail(pid, page)
         } else {
             nanami_runtime::request_process_large_fault(pid, page, write)

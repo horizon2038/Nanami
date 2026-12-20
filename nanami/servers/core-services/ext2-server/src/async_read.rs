@@ -300,6 +300,9 @@ pub(super) fn handles(code: Word) -> bool {
     matches!(
         code,
         vfs::VFS_REQUEST_FILE_READ_NOTIFY
+            | vfs::VFS_REQUEST_FILE_SYNC_NOTIFY
+            | vfs::VFS_REQUEST_FILE_SYNC_SUBMIT
+            | vfs::VFS_REQUEST_FILE_SYNC_COLLECT
             | vfs::VFS_REQUEST_ATTACH_CACHED_READ
             | vfs::VFS_REQUEST_FILE_READ_SUBMIT
             | vfs::VFS_REQUEST_FILE_READ_COLLECT
@@ -311,6 +314,9 @@ pub(super) fn file_request(
     request: ServiceRequest,
 ) -> Option<(Word, Word, Word)> {
     match request.code {
+        vfs::VFS_REQUEST_FILE_SYNC_NOTIFY
+        | vfs::VFS_REQUEST_FILE_SYNC_SUBMIT
+        | vfs::VFS_REQUEST_FILE_SYNC_COLLECT => Some(background::sync_request(runtime, request)),
         vfs::VFS_REQUEST_ATTACH_CACHED_READ => Some(cached::attach(runtime, request)),
         vfs::VFS_REQUEST_FILE_READ_NOTIFY => {
             if request.arg0 == 0

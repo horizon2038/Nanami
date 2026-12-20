@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
         _exit(result);
     }
     static unsigned char payload[65536];
-    uint64_t duration[ROUNDS];
+    uint64_t duration[ROUNDS], longest_gap[ROUNDS];
     unsigned hits[ROUNDS] = {0}, total[ROUNDS];
     for (int i = 0; i < ROUNDS; i++) {
         payload[0] = i + 1;
@@ -108,11 +108,18 @@ int main(int argc, char **argv) {
         if (end < start) return 6;
         duration[i] = end - start;
         total[i] = s->count;
+        // Include the edges. If the controller blocks for the entire sync,
+        // the probe may only return after the parent has already resumed.
+        uint64_t previous = start, gap = 0;
         for (unsigned j = 0; j < total[i]; j++) {
             struct sample x = s->samples[j];
-            if (x.after < x.before) return 7;
+            if (x.after < x.before || x.before < previous) return 7;
             if (x.before > start + duration[i]/4 && x.after < end - duration[i]/4) hits[i]++;
+            if (x.after >= end) break;
+            if (x.after - previous > gap) gap = x.after - previous;
+            previous = x.after;
         }
+        longest_gap[i] = end - previous > gap ? end - previous : gap;
         unsigned char check;
         if (pread(file, &check, 1, 0) != 1 || check != payload[0]) return 8;
         atomic_store(&s->command, i * 3 + 3);
@@ -121,6 +128,7 @@ int main(int argc, char **argv) {
     if (waitpid(child, &status, 0) != child || status || close(file)) return 9;
     if (reader >= 0 && close(reader)) return 14;
     for (int i = 0; i < ROUNDS; i++)
-        printf("%s ns=%" PRIu64 " middle=%u sampled=%u\n", i % 2 ? "fdatasync" : "fsync", duration[i], hits[i], total[i]);
+        printf("%s ns=%" PRIu64 " middle=%u sampled=%u gap_ns=%" PRIu64 "\n",
+               i % 2 ? "fdatasync" : "fsync", duration[i], hits[i], total[i], longest_gap[i]);
     return 0;
 }

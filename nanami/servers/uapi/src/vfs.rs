@@ -116,6 +116,14 @@ pub const VFS_REQUEST_FILE_READ_NOTIFY: Word = 0x9132;
 pub const VFS_REQUEST_FILE_READ_SUBMIT: Word = 0x9133;
 /// Consume a completed positioned read. Only the submitting owner may collect.
 pub const VFS_REQUEST_FILE_READ_COLLECT: Word = 0x9134;
+/// Optional single-outstanding fsync. NOTIFY registers a completion port.
+/// SUBMIT takes a handle and returns zero for a synchronous completion or
+/// a nonzero ticket. Only COLLECT determines the final result of a ticket.
+pub const VFS_REQUEST_FILE_SYNC_NOTIFY: Word = 0x9139;
+pub const VFS_REQUEST_FILE_SYNC_SUBMIT: Word = 0x913a;
+pub const VFS_REQUEST_FILE_SYNC_COLLECT: Word = 0x913b;
+pub const VFS_RESPONSE_FILE_SYNC_PENDING: Word = 0x913b_0001;
+pub const VFS_FILE_SYNC_NOTIFICATION: Word = 1 << 22;
 /// A single positioned read from the resident cache. Only an attached
 /// delegate can supply a live readonly grant. The second page holds data.
 pub const VFS_REQUEST_ATTACH_CACHED_READ: Word = 0x9136;

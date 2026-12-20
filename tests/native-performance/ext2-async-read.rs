@@ -327,6 +327,11 @@ mod writeback {
     use super::*;
 
     pub(super) fn file_sync_enabled() -> bool { true }
+    pub(super) fn prepare_sync(rt: &mut Ext2Runtime, owner: Word, fd: Option<Word>) -> Result<bool, Word> {
+        let file = rt.handles.get(fd.unwrap()).ok_or(OS_RESPONSE_INVALID_DESCRIPTOR)?;
+        if !file.active || file.owner_pid != owner { return Err(OS_RESPONSE_INVALID_DESCRIPTOR); }
+        Ok(rt.block_cache.is_dirty())
+    }
     pub(super) fn after_request(_: &mut Ext2Runtime) -> Result<(), RequestError> { Ok(()) }
 }
 
@@ -1402,4 +1407,62 @@ fn data_only_barrier_cannot_retire_later_data_or_pull_in_new_metadata() {
         assert_eq!(d.periodic_writes, [(30, 0x51), (30, 0x52), (18, 0x53)]);
         assert_eq!(d.barriers, 3);
     });
+}
+
+#[test]
+fn explicit_sync_acknowledges_only_after_both_fences_and_keeps_new_writes_dirty() {
+    use vfs::*;
+    let mut f = mixed_periodic_fixture();
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_NOTIFY, 21, 0, 0).0, OS_RESPONSE_OK);
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 1, 0, 0).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    let (status, ticket, _) = f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0);
+    assert_eq!(status, OS_RESPONSE_OK);
+    assert_ne!(ticket, 0);
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket+1, 0, 0).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0),
+        (VFS_RESPONSE_FILE_SYNC_PENDING, ticket, 0));
+    async_read::before_store(&mut f.runtime, 15, 1).unwrap();
+    f.runtime.block_cache.store(15, &[0x97; BLOCK], Some(block_cache::BlockKind::Metadata));
+    DEVICE.with_borrow_mut(|d| d.ready = true);
+    async_read::completed(&mut f.runtime);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.barriers, 1);
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16)]);
+    });
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0).0, VFS_RESPONSE_FILE_SYNC_PENDING);
+    // The cached read must make progress even with the final fence outstanding.
+    assert_eq!(f.file(VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK-11, 32).0, OS_RESPONSE_OK);
+    assert_eq!(&f.file_output[..11], &[0x37; 11]);
+    DEVICE.with_borrow_mut(|d| d.ready = true);
+    // Lost wakeup. The collector can drive a completed device ticket itself.
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0), (OS_RESPONSE_OK, ticket, 0));
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.runtime.block_cache.dirty_blocks(), 1);
+    DEVICE.with_borrow(|d| assert_eq!(d.barriers, 2));
+}
+
+#[test]
+fn explicit_sync_drain_and_failure_publish_a_terminal_status_once() {
+    use vfs::*;
+    for fail_at in [0, 1, 2] {
+        let mut f = mixed_periodic_fixture();
+        assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0).0, OS_RESPONSE_PERMISSION_DENIED);
+        assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_NOTIFY, 21, 0, 0).0, OS_RESPONSE_OK);
+        let ticket = f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0).1;
+        if fail_at == 2 {
+            DEVICE.with_borrow_mut(|d| d.ready = true);
+            async_read::completed(&mut f.runtime);
+        }
+        DEVICE.with_borrow_mut(|d| d.failed = fail_at != 0);
+        assert_eq!(async_read::settle_background(&mut f.runtime).is_ok(), fail_at == 0);
+        let status = if fail_at == 0 { OS_RESPONSE_OK } else { OS_RESPONSE_FATAL };
+        assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0), (status, ticket, 0));
+        assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0).0, OS_RESPONSE_INVALID_ARGUMENT);
+        assert_eq!(f.runtime.block_cache.is_dirty(), fail_at != 0);
+        if fail_at == 0 {
+            assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0), (OS_RESPONSE_OK, 0, 0));
+        }
+        DEVICE.with_borrow(|d| assert_eq!(d.notifications, 1));
+    }
 }

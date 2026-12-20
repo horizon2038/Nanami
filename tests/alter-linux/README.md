@@ -18,11 +18,22 @@ ext2 test disk. Each line reports the entire sync duration in nanoseconds
 and the number of child calls that started and finished within the middle
 half of that interval. Compare multiple slow syncs with the queue enabled
 and disabled. Short intervals may give the child no time to run. A sampled
-count of 65536 means the recording buffer filled. Exit zero checks file
+count of 65536 means the recording buffer filled. `gap_ns` is the longest
+interval within the sync without a recorded probe completion, including
+both edges. It includes scheduling delay and the cost of reading the clock.
+Discard saturated samples when comparing gaps. Exit zero checks file
 contents, successful sync and process group stability independently of timing.
 Run again with `--statx` to measure a warmed descriptor on a different file
 on the same mount. This checks inode, type and size on every call and exposes
 any remaining waits at the filesystem even when the controller can make progress.
+
+Build both Alter/Linux and POSIX with `NANAMI_POSIX_QUEUED_IO=sync` to
+park only fsync and fdatasync callers. This experimental mode shares one
+control page and leaves reads and writes on their existing paths. It can
+increase sync latency under load, so compare both duration and gap against
+an unset variable. If ext2 cannot register asynchronous completions, POSIX
+performs the sync synchronously. The separate `=1` transfer mode retains
+its usual queue ordering.
 
 `ext2-bulk-read.c` checks cached data across large reads and a partial
 overwrite spanning two 4 KiB blocks. Build it with

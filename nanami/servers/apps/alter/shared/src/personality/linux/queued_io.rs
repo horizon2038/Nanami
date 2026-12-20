@@ -117,25 +117,29 @@ impl Controller {
     }
 }
 
+pub fn enabled() -> bool {
+    matches!(option_env!("NANAMI_POSIX_QUEUED_IO"), Some("1" | "sync"))
+}
+
 pub fn connect(runtime: &mut Runtime, provider: Word) {
-    if option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1") || provider == 0 {
+    if !enabled() || provider == 0 || runtime.posix_direct_shm == 0 {
         return;
     }
-    let Some(suffix) = runtime
-        .posix_direct_shm_size
-        .checked_sub(POSIX_FILE_IO_CAPACITY)
-    else {
+    let transfers = option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1");
+    let reserved = if transfers { POSIX_FILE_IO_CAPACITY } else { 0 };
+    let Some(suffix) = runtime.posix_direct_shm_size.checked_sub(reserved) else {
         return;
     };
     let Some(data) = runtime.posix_direct_shm.checked_add(suffix) else {
         return;
     };
     let initialize = || {
-        let attachment = posix::posix_attach_file_io(
-            runtime.posix_port,
-            nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-            suffix,
-        )?;
+        let slot = nanami_runtime::PROCESS_SLOT_NOTIFICATION;
+        let attachment = if transfers {
+            posix::posix_attach_file_io(runtime.posix_port, slot, suffix)?
+        } else {
+            (posix::posix_attach_file_sync(runtime.posix_port, slot)?, 0, false)
+        };
         nanami_runtime::request_notification_port_copy(
             provider,
             nanami_runtime::PROCESS_SLOT_NOTIFICATION,
@@ -152,7 +156,7 @@ pub fn connect(runtime: &mut Runtime, provider: Word) {
             runtime.rooted_grants = runtime.rooted_grants.min(1);
         }
         runtime.queued_file_io.mailbox = mailbox;
-        runtime.queued_file_io.data = data;
+        runtime.queued_file_io.data = if transfers { data } else { 0 };
         runtime.queued_file_io.capacity = capacity;
         runtime.queued_file_io.provider = provider;
         runtime.queued_file_io.async_cursor = async_cursor;
@@ -209,7 +213,8 @@ pub(super) fn start(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> Option<EmulationAction> {
-    if !runtime.queued_file_io.enabled {
+    let sync = matches!(context.number, SYS_FSYNC | SYS_FDATASYNC);
+    if !runtime.queued_file_io.enabled || (!sync && runtime.queued_file_io.capacity == 0) {
         return None;
     }
     let vectored = matches!(context.number, SYS_READV | SYS_WRITEV);
@@ -222,9 +227,11 @@ pub(super) fn start(
         SYS_WRITE | SYS_WRITEV => posix::POSIX_REQUEST_WRITE,
         SYS_PWRITE64 => posix::POSIX_REQUEST_PWRITE,
         SYS_LSEEK if !runtime.queued_file_io.jobs.is_empty() => posix::POSIX_REQUEST_SEEK,
-        // Keep synchronization behind admitted transfers. An idle queue does
-        // not need to interpose its mailbox before the existing sync route.
-        SYS_FSYNC | SYS_FDATASYNC if !runtime.queued_file_io.jobs.is_empty() => {
+        // Always park syncs on a control-only channel. On the transfer
+        // channel only queue them when they must follow earlier jobs.
+        SYS_FSYNC | SYS_FDATASYNC
+            if runtime.queued_file_io.capacity == 0 || !runtime.queued_file_io.jobs.is_empty() =>
+        {
             posix::POSIX_REQUEST_FSYNC
         }
         _ => return None,
@@ -340,7 +347,7 @@ fn import_iovecs(
 
 pub fn drive(runtime: &mut Runtime) {
     let mailbox = runtime.queued_file_io.mailbox;
-    if mailbox == 0 {
+    if mailbox == 0 || runtime.queued_file_io.jobs.is_empty() {
         return;
     }
     let header = unsafe { &*(mailbox as *const FileIoMailbox) };
@@ -368,7 +375,9 @@ pub fn drive(runtime: &mut Runtime) {
             return;
         }
         let bytes = bytes.load(Relaxed);
-        if status == nanami_runtime::OS_RESPONSE_OK && inflight.bytes != 0 && bytes > inflight.bytes {
+        if (io.jobs.front().is_some_and(|job| job.operation == posix::POSIX_REQUEST_FSYNC) && bytes != 0)
+            || (status == nanami_runtime::OS_RESPONSE_OK && inflight.bytes != 0 && bytes > inflight.bytes)
+        {
             fail_provider(runtime);
             return;
         }

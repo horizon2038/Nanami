@@ -19,6 +19,10 @@ struct Peer {
     reads: Vec<(Word, Word, Word)>,
     probes: usize,
     fail_probe: bool,
+    async_sync: bool,
+    sync_handles: Vec<Word>,
+    lose_submit_reply: bool,
+    sync_result: Option<(Word, Word)>,
 }
 
 thread_local! {
@@ -46,6 +50,24 @@ pub(crate) fn wire(
 ) -> Result<(Word, Word, Word), RequestError> {
     assert_eq!(port, 23);
     PEER.with_borrow_mut(|peer| match code {
+        vfs::VFS_REQUEST_FILE_SYNC_NOTIFY => {
+            assert_eq!((args, words), ([PROCESS_SLOT_NOTIFICATION, 0, 0, 0], 2));
+            Ok((if peer.async_sync { OS_RESPONSE_OK } else { OS_RESPONSE_INVALID_ARGUMENT }, 0, 0))
+        }
+        vfs::VFS_REQUEST_FILE_SYNC_SUBMIT => {
+            assert!(peer.async_sync);
+            assert_eq!((args[1..].to_vec(), words), (vec![0; 3], 2));
+            peer.sync_handles.push(args[0]);
+            if peer.lose_submit_reply {
+                return Err(RequestError::Transport);
+            }
+            Ok((OS_RESPONSE_OK, TICKET, 0))
+        }
+        vfs::VFS_REQUEST_FILE_SYNC_COLLECT => {
+            assert_eq!((args, words), ([TICKET, 0, 0, 0], 2));
+            let (status, id) = peer.sync_result.unwrap_or((vfs::VFS_RESPONSE_FILE_SYNC_PENDING, TICKET));
+            Ok((status, id, 0))
+        }
         vfs::VFS_REQUEST_FILE_READ_NOTIFY => {
             assert_eq!((args, words), ([PROCESS_SLOT_NOTIFICATION, 0, 0, 0], 2));
             Ok((
@@ -320,6 +342,102 @@ fn queued_fsync_waits_for_consumption_and_uses_the_requested_description() {
         assert_eq!(b.calls.len(), 2);
         assert_eq!((b.calls[0].code, b.calls[0].handle), (vfs::VFS_REQUEST_FSYNC, HANDLE));
         assert_eq!((b.calls[1].code, b.calls[1].handle), (vfs::VFS_REQUEST_FSYNC, OTHER));
+    });
+}
+
+#[test]
+fn sync_completion_requires_the_matching_vfs_ticket_and_never_resubmits() {
+    for (status, ticket, expected) in [
+        (OS_RESPONSE_OK, TICKET, OS_RESPONSE_OK),
+        (OS_RESPONSE_FATAL, TICKET, OS_RESPONSE_FATAL),
+        (OS_RESPONSE_OK, TICKET + 1, OS_RESPONSE_FATAL),
+    ] {
+        let mut f = Fixture::new();
+        PEER.with_borrow_mut(|p| p.async_sync = true);
+        f.endpoint = Endpoint::new();
+        let mut req = request(POSIX_REQUEST_ATTACH_FILE_IO, 8, 0, POSIX_FILE_SYNC_PROTOCOL);
+        req.arg3 = 0;
+        assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+            ReplyAction::Reply(OS_RESPONSE_OK, _, 0)));
+        let m = &f.mailbox.0;
+        m.operation.store(POSIX_REQUEST_FSYNC, Relaxed);
+        m.fd.store(3, Relaxed);
+        m.ticket.store(1, Release);
+        f.endpoint.work(&mut f.runtime);
+        f.endpoint.work(&mut f.runtime);
+        f.endpoint.complete_sync(&f.runtime);
+        assert_eq!(f.result().0, 0);
+        f.reuse_fd();
+        PEER.with_borrow_mut(|p| p.sync_result = Some((status, ticket)));
+        f.endpoint.work(&mut f.runtime);
+        f.endpoint.complete_sync(&f.runtime);
+        assert_eq!(f.result(), (1, expected, 0));
+        PEER.with_borrow(|p| assert_eq!(p.sync_handles, [HANDLE]));
+    }
+}
+
+#[test]
+fn uncertain_sync_reply_fails_once_and_later_syncs_use_the_regular_path() {
+    for lost_submit in [false, true] {
+        let mut f = Fixture::new();
+        PEER.with_borrow_mut(|p| {
+            p.async_sync = true;
+            p.lose_submit_reply = lost_submit;
+            p.sync_result = Some((OS_RESPONSE_OK, TICKET + 1));
+        });
+        f.endpoint = Endpoint::new();
+        let mut req = request(POSIX_REQUEST_ATTACH_FILE_IO, 8, 0, POSIX_FILE_SYNC_PROTOCOL);
+        req.arg3 = 0;
+        assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+            ReplyAction::Reply(OS_RESPONSE_OK, _, 0)));
+        let m = &f.mailbox.0;
+        m.operation.store(POSIX_REQUEST_FSYNC, Relaxed);
+        m.fd.store(3, Relaxed);
+        m.ticket.store(1, Release);
+        f.endpoint.work(&mut f.runtime);
+        f.endpoint.complete_sync(&f.runtime);
+        f.endpoint.work(&mut f.runtime);
+        assert_eq!(f.result(), (1, OS_RESPONSE_FATAL, 0));
+        BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
+        m.ticket.store(2, Release);
+        f.endpoint.work(&mut f.runtime);
+        f.endpoint.complete_sync(&f.runtime);
+        assert_eq!(f.result(), (2, OS_RESPONSE_OK, 0));
+        PEER.with_borrow(|p| assert_eq!(p.sync_handles, [HANDLE]));
+        BACKEND.with_borrow(|b| {
+            assert_eq!(b.calls.len(), 1);
+            assert_eq!((b.calls[0].code, b.calls[0].handle), (vfs::VFS_REQUEST_FSYNC, HANDLE));
+        });
+    }
+}
+
+#[test]
+fn control_only_queue_needs_no_data_suffix_and_rejects_non_sync_operations() {
+    let mut f = Fixture::new();
+    f.endpoint = Endpoint::new();
+    f.runtime.sessions[0].direct_io_size = SUFFIX;
+    let mut req = request(POSIX_REQUEST_ATTACH_FILE_IO, 8, SUFFIX, POSIX_FILE_SYNC_PROTOCOL);
+    req.arg3 = 0;
+    assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+        ReplyAction::Reply(OS_RESPONSE_INVALID_ARGUMENT, _, _)));
+    req.arg1 = 0;
+    assert!(matches!(f.endpoint.attach(&mut f.runtime, req),
+        ReplyAction::Reply(OS_RESPONSE_OK, _, 0)));
+    for (ticket, op) in [(1, POSIX_REQUEST_WRITE), (2, POSIX_REQUEST_SEEK),
+                         (3, POSIX_REQUEST_READ), (4, POSIX_REQUEST_FSYNC)] {
+        f.submit(ticket, op, 3);
+        assert_eq!(f.result(), (ticket, OS_RESPONSE_INVALID_ARGUMENT, 0));
+    }
+    let m = &f.mailbox.0;
+    m.length.store(0, Relaxed);
+    m.offset.store(0, Relaxed);
+    m.ticket.store(5, Release);
+    f.endpoint.work(&mut f.runtime);
+    f.endpoint.work(&mut f.runtime);
+    assert_eq!(f.result(), (5, OS_RESPONSE_OK, 0));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.calls.len(), 1);
+        assert_eq!(b.calls[0].code, vfs::VFS_REQUEST_FSYNC);
     });
 }
 

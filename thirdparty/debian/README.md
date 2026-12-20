@@ -116,6 +116,15 @@ These are compile-time options. Set them in the build shell before running
 the image recipe below. Rebuild the participating services together. Use a
 fresh output directory for experiments and keep the original disk intact.
 
+To experiment with concurrent file synchronization on x86_64, build both
+Alter and POSIX with `NANAMI_POSIX_QUEUED_IO=sync`. A single control page
+lets Alter park fsync and fdatasync callers without reserving a transfer
+window. POSIX can serve other requests while ext2 completes device barriers.
+If ext2 declines completion registration, POSIX handles the sync directly.
+This mode can increase the caller's wait under load. Leave the variable
+unset for the default synchronous path. See the
+[file sync progress test](../../tests/alter-linux/README.md) for a comparison.
+
 For x86_64 guests using the AHCI driver, the following options let Alter
 park a caller while POSIX and ext2 handle eligible reads. The driver reports
 DMA completion to ext2. An interrupt can wake the driver, with a timer as

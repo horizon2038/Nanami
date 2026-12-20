@@ -1,6 +1,13 @@
-//! A periodic writeback snapshot shares the device window with source reads.
+//! Periodic and explicit writeback share the device window with source reads.
 use super::*;
 use crate::block_cache::{BlockKind, PeriodicFence, WritebackFailure};
+
+const SLOT_SYNC_NOTIFY: Word = 28;
+
+struct Sync {
+    ticket: Word,
+    status: Option<Word>,
+}
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -12,6 +19,8 @@ enum Operation {
 pub(super) struct Writeback {
     enabled: bool,
     pending: Option<(Word, Operation)>,
+    peer: Option<(Word, Word)>,
+    sync: Option<Sync>,
 }
 
 impl Writeback {
@@ -19,6 +28,8 @@ impl Writeback {
         Self {
             enabled: false,
             pending: None,
+            peer: None,
+            sync: None,
         }
     }
 
@@ -48,6 +59,90 @@ impl Writeback {
     pub(super) fn active(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+pub(super) fn sync_request(
+    runtime: &mut Ext2Runtime, request: ServiceRequest,
+) -> (Word, Word, Word) {
+    let owner = request.identifier;
+    if request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0
+        || find_session(runtime, owner).is_none()
+    {
+        return response(OS_RESPONSE_INVALID_ARGUMENT);
+    }
+    let reads = &mut runtime.async_read;
+    let background = &mut reads.background;
+    if request.code == vfs::VFS_REQUEST_FILE_SYNC_NOTIFY {
+        if !periodic_barriers() || !background.enabled || reads.failed || request.arg0 == 0 {
+            return response(OS_RESPONSE_ILLEGAL_OPERATION);
+        }
+        if let Some(peer) = background.peer {
+            return response(if peer == (owner, request.arg0) {
+                OS_RESPONSE_OK
+            } else {
+                OS_RESPONSE_ILLEGAL_OPERATION
+            });
+        }
+        if let Err(e) = nanami_runtime::request_notification_port_copy(
+            owner, request.arg0, SLOT_SYNC_NOTIFY, vfs::VFS_FILE_SYNC_NOTIFICATION,
+        ) {
+            return response(map_request_error_to_status(e));
+        }
+        background.peer = Some((owner, request.arg0));
+        return response(OS_RESPONSE_OK);
+    }
+    if !background.peer.is_some_and(|(pid, _)| pid == owner) {
+        return response(OS_RESPONSE_PERMISSION_DENIED);
+    }
+    if request.code == vfs::VFS_REQUEST_FILE_SYNC_COLLECT {
+        let ticket = request.arg0;
+        let Some(sync) = background.sync.as_ref().filter(|s| s.ticket == ticket) else {
+            return response(OS_RESPONSE_INVALID_ARGUMENT);
+        };
+        if sync.status.is_none() {
+            // A watchdog probe also recovers a lost device notification.
+            completed(runtime);
+        }
+        let background = &mut runtime.async_read.background;
+        let Some(status) = background.sync.as_ref().and_then(|s| s.status) else {
+            return (vfs::VFS_RESPONSE_FILE_SYNC_PENDING, ticket, 0);
+        };
+        background.sync = None;
+        return (status, ticket, 0);
+    }
+    if background.sync.is_some() {
+        return response(OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    let ticket = reads.next_ticket;
+    let Some(next) = ticket.checked_add(1) else {
+        return response(OS_RESPONSE_FATAL);
+    };
+    match crate::writeback::prepare_sync(runtime, owner, Some(request.arg0)) {
+        Err(status) => return response(status),
+        Ok(false) => return response(OS_RESPONSE_OK),
+        Ok(true) => {}
+    }
+    // A periodic snapshot may predate the last write to this file. Drain it
+    // before selecting this generation. Never join an older device fence.
+    if let Err(e) = settle_background(runtime) {
+        return response(map_request_error_to_status(e));
+    }
+    let reads = &runtime.async_read;
+    if reads.failed || reads.active.is_some() {
+        return response(flush_blocks(runtime).map_or_else(map_request_error_to_status, |()| OS_RESPONSE_OK));
+    }
+    let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
+    let result = reads.submit_periodic(runtime, BlockKind::Data);
+    runtime.async_read = reads;
+    if let Err(e) = result {
+        return response(map_request_error_to_status(e));
+    }
+    if !runtime.async_read.has_background_write() {
+        return response(OS_RESPONSE_OK);
+    }
+    runtime.async_read.next_ticket = next;
+    runtime.async_read.background.sync = Some(Sync { ticket, status: None });
+    (OS_RESPONSE_OK, ticket, 0)
 }
 
 pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
@@ -186,6 +281,23 @@ impl Reads {
     }
 
     pub(super) fn finish_background_io(&mut self, runtime: &mut Ext2Runtime, wait: bool) {
+        self.advance_writeback(runtime, wait);
+        // Both notification processing and a synchronous drain can finish
+        // the last fence. A data completion alone may have started metadata.
+        if self.background.active() {
+            return;
+        }
+        if let Some(sync) = self.background.sync.as_mut().filter(|s| s.status.is_none()) {
+            sync.status = Some(runtime.block_cache.check_writable()
+                .map_or_else(map_request_error_to_status, |()| OS_RESPONSE_OK));
+            let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SYNC_NOTIFY);
+            if let Err(e) = nanami_runtime::ipc::notification_notify(port) {
+                log_request_error("[ext2-server] sync completion notification failed: ", e);
+            }
+        }
+    }
+
+    fn advance_writeback(&mut self, runtime: &mut Ext2Runtime, wait: bool) {
         let Some((ticket, operation)) = self.background.pending else {
             return;
         };

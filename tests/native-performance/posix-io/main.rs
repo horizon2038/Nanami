@@ -168,7 +168,9 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
-    if matches!(code, vfs::VFS_REQUEST_FILE_READ_NOTIFY | vfs::VFS_REQUEST_FILE_READ_SUBMIT
+    if matches!(code, vfs::VFS_REQUEST_FILE_SYNC_NOTIFY | vfs::VFS_REQUEST_FILE_SYNC_SUBMIT
+        | vfs::VFS_REQUEST_FILE_SYNC_COLLECT
+        | vfs::VFS_REQUEST_FILE_READ_NOTIFY | vfs::VFS_REQUEST_FILE_READ_SUBMIT
         | vfs::VFS_REQUEST_FILE_READ_COLLECT)
     {
         return server::queue_tests::wire(_port, code, [fd, buffer, len, offset], words);

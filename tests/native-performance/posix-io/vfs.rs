@@ -12,7 +12,7 @@ mod truncate;
 pub use truncate::*;
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/sync.rs"]
 mod sync;
-pub use sync::vfs_sync_range;
+pub use sync::{vfs_sync_range, vfs_file_sync_notify, vfs_file_sync_submit, vfs_file_sync_collect};
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/service.rs"]
 mod service;
 pub use service::{vfs_close, vfs_file_read_collect, vfs_file_read_notify, vfs_file_read_submit};

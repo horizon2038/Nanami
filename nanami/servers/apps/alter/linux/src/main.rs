@@ -390,7 +390,7 @@ fn append_decimal(out: &mut [u8], pos: usize, value: Word) -> usize {
 fn connect_posix_service() -> (Word, Word) {
     let mut tries = 0usize;
     loop {
-        let registration = if option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1") {
+        let registration = if linux::queued_io::enabled() {
             nanami_client::registry::connect_service_with_pid(
                 nanami_client::registry::POSIX_SERVICE, SLOT_POSIX_SERVICE,
             )

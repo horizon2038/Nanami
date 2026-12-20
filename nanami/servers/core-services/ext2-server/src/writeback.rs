@@ -166,20 +166,18 @@ pub(super) fn after_request(runtime: &mut Ext2Runtime) -> Result<(), RequestErro
     flush_blocks(runtime)
 }
 
-pub(super) fn handle_sync(
-    request: ServiceRequest,
-    runtime: &mut Ext2Runtime,
-) -> (Word, Word, Word) {
-    if find_session(runtime, request.identifier).is_none() {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+/// Validate the descriptor and copy any outstanding mapped writes before
+/// selecting a writeback generation. Both sync paths use the same scope.
+pub(super) fn prepare_sync(
+    runtime: &mut Ext2Runtime, owner: Word, fd: Option<Word>,
+) -> Result<bool, Word> {
+    if find_session(runtime, owner).is_none() {
+        return Err(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
     }
-    let inode = if request.code == nanami_client::vfs::VFS_REQUEST_FSYNC {
-        let Some(handle) = runtime.handles.get(request.arg0) else {
-            return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-        };
-        if !handle.active || handle.owner_pid != request.identifier {
-            return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-        }
+    let inode = if let Some(fd) = fd {
+        let handle = runtime.handles.get(fd)
+            .filter(|h| h.active && h.owner_pid == owner)
+            .ok_or(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?;
         if file_sync_enabled() && handle.mode & EXT2_S_IFMT == EXT2_S_IFREG {
             NonZeroU32::new(handle.inode)
         } else {
@@ -188,16 +186,25 @@ pub(super) fn handle_sync(
     } else {
         None
     };
-    if let Err(error) = mapped_pages::submit(runtime, inode.map(NonZeroU32::get), 0, usize::MAX) {
-        return (map_request_error_to_status(error), 0, 0);
-    }
-    let result = match inode {
+    mapped_pages::submit(runtime, inode.map(NonZeroU32::get), 0, usize::MAX)
+        .map_err(map_request_error_to_status)?;
+    match inode {
         Some(inode) => runtime.block_cache.file_already_durable(inode)
-            .and_then(|durable| if durable { Ok(()) } else { flush_blocks(runtime) }),
-        None => flush_blocks(runtime),
-    };
-    match result {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(error) => (map_request_error_to_status(error), 0, 0),
+            .map(|durable| !durable).map_err(map_request_error_to_status),
+        None => Ok(true),
     }
+}
+
+pub(super) fn handle_sync(
+    request: ServiceRequest,
+    runtime: &mut Ext2Runtime,
+) -> (Word, Word, Word) {
+    let fd = (request.code == nanami_client::vfs::VFS_REQUEST_FSYNC).then_some(request.arg0);
+    let status = match prepare_sync(runtime, request.identifier, fd) {
+        Err(status) => status,
+        Ok(false) => nanami_runtime::OS_RESPONSE_OK,
+        Ok(true) => flush_blocks(runtime)
+            .map_or_else(map_request_error_to_status, |()| nanami_runtime::OS_RESPONSE_OK),
+    };
+    (status, 0, 0)
 }

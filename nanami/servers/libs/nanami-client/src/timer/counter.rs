@@ -70,6 +70,42 @@ impl MonotonicReader {
             period_fs: counter.period_fs })
     }
 
+    /// A validated continuous HPET has a fixed nanosecond timebase. Its
+    /// advertised frequency is metadata, independent of the current count.
+    pub fn continuous_tick_hz(&self, provider: Word) -> Option<Word> {
+        (provider != 0 && provider == self.provider
+            && self.counter.as_ref()?.continuous == Some(true)).then_some(1_000_000_000)
+    }
+
+    /// Read a user clock query with the same split-load checks as the vDSO.
+    /// Alarm and scheduler work continues to use sample() independently.
+    pub fn sample_query(&mut self, provider: Word) -> Result<(Word, Word), RequestError> {
+        let Some(hz) = self.continuous_tick_hz(provider) else {
+            return self.sample(provider);
+        };
+        if let Some(counter) = &mut self.counter {
+            let raw = continuous_counter(
+                || unsafe { core::ptr::read_volatile((counter.base + 0xf0) as *const u64) },
+                || {
+                    let caps = unsafe { core::ptr::read_volatile(counter.base as *const u64) };
+                    caps & (1 << 13) != 0 && caps >> 32 == counter.period_fs
+                        && unsafe { core::ptr::read_volatile((counter.base + 0x10) as *const u32) } & 1 != 0
+                },
+            );
+            if let Some(raw) = raw {
+                let now = scale_counter(raw, counter.period_fs);
+                if now >= self.last {
+                    counter.high = Some((raw >> 32) as u32);
+                    self.last = now;
+                    return Ok((now, hz));
+                }
+            }
+        }
+        // An incoherent or reset source must also lose its frequency hint.
+        self.counter = None;
+        self.rpc(provider)
+    }
+
     pub fn sample(&mut self, provider: Word) -> Result<(Word, Word), RequestError> {
         if provider == 0 {
             return Err(RequestError::InvalidArgument);
@@ -198,6 +234,23 @@ impl Counter {
         self.high = Some((raw >> 32) as u32);
         Some(scale_counter(raw, self.period_fs))
     }
+}
+
+pub(super) fn continuous_counter(
+    mut read: impl FnMut() -> u64,
+    enabled: impl FnOnce() -> bool,
+) -> Option<u64> {
+    // Either aligned load may be split into two bus transactions. The high
+    // halves must agree and the second low must have reached the first.
+    // Equal samples need independent evidence that the device is running.
+    for _ in 0..8 {
+        let first = read();
+        let next = read();
+        if first >> 32 == next >> 32 && next >= first {
+            return (next > first || enabled()).then_some(first);
+        }
+    }
+    None
 }
 
 pub(super) fn scale_counter(raw: u64, period_fs: u64) -> Word {

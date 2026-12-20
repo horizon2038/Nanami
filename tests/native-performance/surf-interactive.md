@@ -126,6 +126,18 @@ clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
 
 ### Public HTTPS measurement
 
+Record the packages inside the actual benchmark snapshot before comparing
+two builds. A previously prepared image can still contain WebKitGTK 2.52.6
+even after the Debian build configuration has changed. On the software
+Xorg profile this version can crash in `AcceleratedBackingStore::update`
+after first paint. See the [Debian update instructions](../../thirdparty/debian/README.md).
+Keep any failed boots in the original series. If the packages change,
+rerun both builds with the same updated libraries as a separate series.
+
+```sh
+dpkg-query -W surf libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0
+```
+
 Use the same stock Surf, Fastfetch run and observer on a fresh, signed-out
 desktop snapshot with Internet access. Use a 24-bit TrueColor 800×600 Surf
 client at scale 1, with no other window covering it. Run this command once

@@ -146,6 +146,7 @@ struct Fake {
     ticks: Word,
     hz: Word,
     clock_reads: usize,
+    continuous_hz: Option<Word>,
     clock_error: bool,
     alarm_error: bool,
     alarms: Vec<Option<Word>>,
@@ -223,6 +224,13 @@ pub mod timer {
     #[derive(Default)]
     pub struct MonotonicReader;
     impl MonotonicReader {
+        pub fn continuous_tick_hz(&self, port: Word) -> Option<Word> {
+            if port == 0 { return None; }
+            FAKE.with_borrow(|f| f.continuous_hz)
+        }
+        pub fn sample_query(&mut self, port: Word) -> Result<(Word, Word), i32> {
+            self.sample(port)
+        }
         pub fn sample(&mut self, port: Word) -> Result<(Word, Word), i32> {
             timer_service_monotonic_ticks(port)
         }
@@ -834,6 +842,23 @@ fn zero_sleep_is_immediate_and_arm_error_does_not_park_guest() {
     });
     assert_eq!(sleep(&mut runtime, 1, 1), EmulationAction::Return(-5));
     assert!(!runtime.managed[0].sleep_waiting);
+}
+
+#[test]
+fn continuous_resolution_uses_metadata_but_time_still_samples_the_clock() {
+    let mut runtime = runtime(1_000_000_000);
+    let mut scratch = [0u64; 2];
+    runtime.posix_shm = scratch.as_mut_ptr() as Word;
+    let mut ts = [0u64; 2];
+    let pointer = ts.as_mut_ptr() as Word;
+    FAKE.with_borrow_mut(|f| f.continuous_hz = Some(f.hz));
+    assert_eq!(sys_clock_getres(&mut runtime, 1, 1, pointer), Ok(0));
+    assert_eq!(scratch, [0, 1]);
+    let reads = FAKE.with_borrow(|f| f.clock_reads);
+    let local = option_env!("NANAMI_ALTER_LOCAL_CLOCK").map_or(cfg!(target_arch = "x86_64"), |v| v == "1");
+    assert_eq!(reads, usize::from(!local));
+    assert_eq!(sys_clock_gettime(&mut runtime, 1, 1, pointer), Ok(0));
+    FAKE.with_borrow(|f| assert_eq!(f.clock_reads, reads + 1));
 }
 
 #[test]

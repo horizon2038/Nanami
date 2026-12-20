@@ -92,6 +92,71 @@ mod counter;
 use counter::MonotonicReader;
 
 #[test]
+fn advancing_continuous_counter_reads_twice_and_returns_the_first_sample() {
+    let mut values = [0x1_ffff_fffe, 0x1_ffff_ffff].into_iter();
+    assert_eq!(counter::continuous_counter(|| values.next().unwrap(), || panic!("extra MMIO")),
+               Some(0x1_ffff_fffe));
+    assert_eq!(values.next(), None);
+    for live in [true, false] {
+        assert_eq!(counter::continuous_counter(|| 73, || live), live.then_some(73));
+    }
+}
+
+#[test]
+fn continuous_counter_rejects_split_rollover_and_limits_retries() {
+    for torn in [[0xffff_ffff, 0x1_0000_0001], [0x1_ffff_ffff, 0x1_0000_0001],
+                 [0x1_0000_0001, 0x2_0000_0002]] {
+        let mut samples = torn.into_iter().chain([0x2_0000_0003, 0x2_0000_0004]);
+        assert_eq!(counter::continuous_counter(|| samples.next().unwrap(), || panic!("extra MMIO")),
+                   Some(0x2_0000_0003));
+    }
+    let mut count = 0u64;
+    assert_eq!(counter::continuous_counter(|| { count += 1; count << 32 }, || true), None);
+    assert_eq!(count, 16);
+}
+
+#[test]
+fn resolution_hint_requires_provider_match_and_query_shares_monotonic_history() {
+    let mut page = fixture();
+    let mut reader = MonotonicReader::new();
+    assert_eq!(reader.sample(7), Ok((11000, 1_000_000_000)));
+    assert_eq!(reader.continuous_tick_hz(7), None);
+    assert!(reader.continuous_hpet_source().is_some());
+    assert_eq!(reader.continuous_tick_hz(7), Some(1_000_000_000));
+    assert_eq!(reader.continuous_tick_hz(0), None);
+    assert_eq!(reader.continuous_tick_hz(8), None);
+    page.0[0xf0 / 8] = 1200;
+    assert_eq!(reader.sample_query(7), Ok((12000, 1_000_000_000)));
+    FAKE.with_borrow(|f| assert_eq!(f.reads, 2));
+    page.0[0xf0 / 8] = 1199;
+    assert_eq!(reader.sample(7), Ok((13000, 1_000_000_000)));
+    assert_eq!(reader.continuous_tick_hz(7), None);
+}
+
+#[test]
+fn stationary_continuous_source_revalidates_hardware_and_retires_invalid_alias() {
+    for failure in ["disabled", "period", "width", "reset"] {
+        let mut page = fixture();
+        let mut reader = MonotonicReader::new();
+        assert_eq!(reader.sample_query(7), Ok((11000, 1_000_000_000)));
+        assert!(reader.continuous_hpet_source().is_some());
+        page.0[0xf0 / 8] = 1200;
+        assert_eq!(reader.sample_query(7), Ok((12000, 1_000_000_000)));
+        match failure {
+            "disabled" => page.0[0x10 / 8] = 0,
+            "period" => page.0[0] += 1 << 32,
+            "width" => page.0[0] &= !(1 << 13),
+            _ => page.0[0xf0 / 8] = 100,
+        }
+        assert_eq!(reader.sample_query(7), Ok((13000, 1_000_000_000)));
+        assert!(!reader.uses_local_counter());
+        assert_eq!(reader.continuous_tick_hz(7), None);
+        assert_eq!(reader.sample_query(7), Ok((14000, 1_000_000_000)));
+        FAKE.with_borrow(|f| assert_eq!(f.releases.len(), 1));
+    }
+}
+
+#[test]
 fn guest_source_requires_matching_explicit_continuity_and_retries_transport_errors() {
     for reply in [Ok((0x1000, 10_000_000)), Ok((0x2000, 10_000_000)),
         Ok((0x1000, 10_000_001)), Err(RequestError::Status(2)), Err(RequestError::Transport)] {

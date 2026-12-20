@@ -38,10 +38,18 @@ Both initial-launch and exec stacks publish `AT_SYSINFO_EHDR` only after a
 successful installation. FreeBSD and AArch64 retain their previous paths.
 The image is one initialized RX RAM page, containing ELF64 ET_DYN headers,
 PT_LOAD/PT_DYNAMIC, section headers, dynamic strings/symbols, SysV hash,
-version definition/symbol version and `linux-vdso.so.1` soname. The three
-entry points `__vdso_clock_gettime`, `__vdso_time` and `__vdso_gettimeofday`
-share the `LINUX_2.6` version and a single counter reader. The image needs
-neither relocations nor TLS.
+version definition/symbol version and `linux-vdso.so.1` soname. All four
+entries use `LINUX_2.6`. The three time readers `__vdso_clock_gettime`,
+`__vdso_time` and `__vdso_gettimeofday` share one counter reader.
+The image needs neither relocations nor TLS.
+
+`__vdso_clock_getres` uses the timebase checked at installation. IDs
+0, 1, 4, 5, 6, 7, 8 and 9 accept a null result or store {0, 1} without
+reading HPET or consulting the RTC. This preserves the resolution reported
+by syscall 229 for a nanosecond backend. The physical HPET increment can
+be larger. All other IDs, including both CPU clocks, take syscall 229.
+An unverified or non-nanosecond clock keeps the normal syscall interface.
+
 The source page is separately mapped with the typed **readonly UC device**
 API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
@@ -62,6 +70,14 @@ the counter must have reached that low again by the second low read.
 In both cases the first assembled value occurred during the call. The
 code makes up to eight attempts and computes nanoseconds with a full-width
 integer multiply/divide. The monotonic family uses clock IDs 1/4/6/7/9.
+
+Direct monotonic-family syscall queries can use the same two-load test
+after continuity negotiation. The native reader shares its last observed
+time with the regular alarm and scheduler path. An incoherent pair after
+eight attempts, a failed liveness check or a backward sample retires
+the mapping and its resolution hint before querying the timer service.
+A frequency hint is valid only for the same provider. Alarm processing
+and sleep deadlines continue to use the regular sampling path.
 
 For wall time the supervisor publishes the same fixed RTC epoch and
 nanosecond origin it uses in `realtime.rs`. The pair is available at exec
@@ -123,6 +139,15 @@ samples per path using LFENCE and RDTSC. Median, p95 and p99 are in TSC
 ticks, including the timestamp overhead and scheduling delays. Pin the
 guest and host CPUs separately. The initial and final APIC ID check alone
 cannot detect a migration followed by a return to the original CPU.
+
+Use `compare` to measure `clock_getres` via syscall 229, glibc and the
+versioned symbol when available. Use `resolution` to require that symbol.
+Both modes first compare clock IDs -1 through 11 with null and non-null
+destinations, including return codes and untouched outputs on failure.
+Each path runs 48 warmups and 2,048 measured calls with rotating order.
+`RES-CAL` records the TSC and nanosecond interval around the loop.
+Convert a `RES-TSC` value to ns by multiplying by that interval's ns/ticks.
+No measurement overhead is subtracted.
 
 The following historical measurements cover the original
 monotonic implementation on four-CPU/4-GiB x86_64

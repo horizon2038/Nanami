@@ -662,8 +662,12 @@ by the Alter server, or new Kernel operation.
 uses `clock_gettime` instead.
 
 `clock_getres` reports the timer backend's resolution for the implemented
-clocks and accepts a NULL result pointer. It does not fabricate CPU-clock
-accounting for unsupported clock IDs.
+clocks and accepts a NULL result pointer. The x86_64 vDSO exports
+`__vdso_clock_getres@LINUX_2.6` with the verified continuous nanosecond
+timebase. For IDs 0, 1 and 4 through 9 the vDSO and the direct syscall
+can report 1 ns without reading the current counter. Other providers
+retain the frequency query. Process and thread CPU clocks remain
+unsupported. See the [clock tests](../../../../../tests/native-performance/guest-vdso.md).
 
 `clock_nanosleep` supports relative and absolute waits against `CLOCK_REALTIME`,
 `CLOCK_MONOTONIC`, and `CLOCK_BOOTTIME`, sharing the existing one-shot alarm and

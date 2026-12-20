@@ -1,18 +1,20 @@
 //! Small relocation-free ELF64 DSO. All offsets are checked by parser tests.
 pub const PAGE: usize = 4096;
-pub const CODE: usize = 576;
+pub const CODE: usize = 640;
 const DYNAMIC: usize = 176;
 const SYMBOLS: usize = 336;
-const HASH: usize = SYMBOLS + 4 * 24;
-const VERSIONS: usize = HASH + 7 * 4;
-const DEFINITION: usize = VERSIONS + 4 * 2;
+const SYMBOL_COUNT: usize = 5; // STN_UNDEF and four public functions
+const HASH: usize = SYMBOLS + SYMBOL_COUNT * 24;
+const VERSIONS: usize = HASH + (3 + SYMBOL_COUNT) * 4;
+const DEFINITION: usize = (VERSIONS + SYMBOL_COUNT * 2).next_multiple_of(4);
 const STRINGS: usize = DEFINITION + 28;
-const NAMES: &[u8] = b"\0__vdso_clock_gettime\0LINUX_2.6\0linux-vdso.so.1\0__vdso_time\0__vdso_gettimeofday\0";
+const NAMES: &[u8] = b"\0__vdso_clock_gettime\0LINUX_2.6\0linux-vdso.so.1\0__vdso_time\0__vdso_gettimeofday\0__vdso_clock_getres\0";
 
 #[cfg(target_arch = "x86_64")]
-fn instructions() -> (&'static [u8], usize, usize) {
+fn instructions() -> (&'static [u8], usize, usize, usize) {
     let time: usize;
     let timeval: usize;
+    let resolution: usize;
     let start: usize;
     let end: usize;
     // Skip the literal body when obtaining its bytes. Internal RIP references
@@ -20,11 +22,12 @@ fn instructions() -> (&'static [u8], usize, usize) {
     unsafe {
         core::arch::asm!("jmp 29f", ".balign 8", "28:", include_str!("clock-x86_64.S"), "27:",
             "29:", "lea {start}, [rip + 28b]", "lea {end}, [rip + 27b]",
-            "lea {time}, [rip + 30b]", "lea {timeval}, [rip + 31b]",
+            "lea {time}, [rip + 30b]", "lea {timeval}, [rip + 31b]", "lea {resolution}, [rip + 44b]",
             start = out(reg) start, end = out(reg) end,
-            time = out(reg) time, timeval = out(reg) timeval,
+            time = out(reg) time, timeval = out(reg) timeval, resolution = out(reg) resolution,
             options(nostack, preserves_flags));
-        (core::slice::from_raw_parts(start as *const u8, end - start), time - start, timeval - start)
+        (core::slice::from_raw_parts(start as *const u8, end - start), time - start, timeval - start,
+            resolution - start)
     }
 }
 
@@ -33,7 +36,7 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
     { let _ = (page, counter, period, anchor); false }
     #[cfg(target_arch = "x86_64")]
     {
-        let (code, time, timeval) = instructions();
+        let (code, time, timeval, resolution) = instructions();
         if code.len() < 32 || CODE + code.len() > 2048 || STRINGS + NAMES.len() > CODE
             || period == 0 || period > 100_000_000 {
             return false;
@@ -60,9 +63,10 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
             (0x6ffffffc, DEFINITION), (0x6ffffffd, 1), (0, 0)].into_iter().enumerate() {
             u64_at(page, DYNAMIC + i * 16, tag); u64_at(page, DYNAMIC + i * 16 + 8, value as u64);
         }
-        // Each public entry shares the counter reader and the fallback tail.
+        // The first three entries share the counter reader and fallback tail.
         for (index, (name, start, stop)) in [
-            (1, 0, time), (48, time, timeval), (60, timeval, code.len() - 32),
+            (1, 0, time), (48, time, timeval), (60, timeval, resolution),
+            (80, resolution, code.len() - 32),
         ].into_iter().enumerate() {
             let at = SYMBOLS + 24 * (index + 1);
             u32_at(page, at, name);
@@ -72,8 +76,8 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
             u64_at(page, at + 16, (stop - start) as u64);
             u16_at(page, VERSIONS + 2 * (index + 1), 2);
         }
-        // One SysV bucket chaining indices 1 -> 2 -> 3 -> STN_UNDEF.
-        for (i, value) in [1, 4, 1, 0, 2, 3, 0].into_iter().enumerate() {
+        // One SysV bucket chaining indices 1 -> 2 -> 3 -> 4 -> STN_UNDEF.
+        for (i, value) in [1, SYMBOL_COUNT as u32, 1, 0, 2, 3, 4, 0].into_iter().enumerate() {
             u32_at(page, HASH + i * 4, value);
         }
         u16_at(page, DEFINITION, 1); u16_at(page, DEFINITION + 4, 2);
@@ -93,11 +97,11 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
         let mut name = 1;
         for (i, (kind, flags, offset, bytes, link, info, alignment, entry)) in [
             (1, 6, CODE, code.len(), 0, 0, 1, 0),
-            (11, 2, SYMBOLS, 96, 3, 1, 8, 24),
+            (11, 2, SYMBOLS, SYMBOL_COUNT * 24, 3, 1, 8, 24),
             (3, 2, STRINGS, NAMES.len(), 0, 0, 1, 0),
-            (5, 2, HASH, 28, 2, 0, 4, 4),
+            (5, 2, HASH, VERSIONS - HASH, 2, 0, 4, 4),
             (6, 2, DYNAMIC, 160, 3, 0, 8, 16),
-            (0x6fffffff, 2, VERSIONS, 8, 2, 0, 2, 2),
+            (0x6fffffff, 2, VERSIONS, SYMBOL_COUNT * 2, 2, 0, 2, 2),
             (0x6ffffffd, 2, DEFINITION, 28, 3, 1, 4, 0),
             (3, 0, name_base, section_names.len(), 0, 0, 1, 0),
         ].into_iter().enumerate() {

@@ -131,6 +131,28 @@
     mov eax, 96
     syscall
     ret
+44: // clock_getres(clockid_t, struct timespec *optional)
+    endbr64
+    // Same IDs as sys_clock_getres. Reject negative and large values
+    // before BT, which masks its bit index on register operands.
+    cmp edi, 9
+    ja 45f
+    mov eax, 0x3f3
+    bt eax, edi
+    jnc 45f
+    // This image requires a continuous source in nanosecond units.
+    // Querying its advertised resolution needs no counter sample.
+    xor eax, eax
+    test rsi, rsi
+    jz 46f
+    mov qword ptr [rsi], rax
+    mov qword ptr [rsi + 8], 1
+46:
+    ret
+45:
+    mov eax, 229
+    syscall
+    ret
     .balign 8
 38: .quad 0
 39: .quad 0

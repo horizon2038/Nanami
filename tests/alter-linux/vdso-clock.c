@@ -6,6 +6,7 @@ static word nanos(struct timespec value);
 static word stamp(void);
 extern int printf(const char *, ...);
 extern int clock_gettime(int, struct timespec *);
+extern int clock_getres(int, struct timespec *);
 extern long syscall(long, ...);
 extern word getauxval(word);
 extern void *dlopen(const char *, int);
@@ -38,6 +39,61 @@ static unsigned apic_id(void) {
 }
 static int trap_clock(int id, struct timespec *value) {
     return (int)syscall(228, id, value);
+}
+static int trap_res(int id, struct timespec *value) {
+    return (int)syscall(229, id, value);
+}
+
+static int check_resolution(void *handle, int require_symbol) {
+    typedef int (*read_res)(int, struct timespec *);
+    read_res direct = dlvsym(handle, "__vdso_clock_getres", "LINUX_2.6");
+    if (require_symbol && !direct) return 45;
+    const read_res paths[] = {trap_res, clock_getres, direct};
+    const char *names[] = {"syscall", "glibc", "vdso"};
+    int count = direct ? 3 : 2;
+    for (int id = -1; id <= 11; ++id) {
+        for (int empty = 0; empty < 2; ++empty) {
+            struct timespec reference = {-1, -1};
+            int rc = trap_res(id, empty ? 0 : &reference);
+            int expected = rc ? -*__errno_location() : 0;
+            for (int j = 1; j < count; ++j) {
+                struct timespec value = {-1, -1};
+                int status = paths[j](id, empty ? 0 : &value);
+                if (j == 1 && status) status = -*__errno_location();
+                if (status != expected || value.sec != reference.sec ||
+                    value.nsec != reference.nsec) return 46;
+            }
+        }
+    }
+    enum { WARM = 48, N = 2048 };
+    static word ticks[3][N];
+    unsigned cpu = apic_id();
+    struct timespec reference;
+    if (trap_res(1, &reference)) return 47;
+    word before = stamp(), first = tsc();
+    for (int i = -WARM; i < N; ++i) {
+        for (int p = 0; p < count; ++p) {
+            int j = (i + WARM + p) % count;
+            struct timespec value = {-1, -1};
+            word start = tsc();
+            int rc = paths[j](1, &value);
+            word end = tsc();
+            if (rc || value.sec != reference.sec || value.nsec != reference.nsec ||
+                end <= start) return 48;
+            if (i >= 0) ticks[j][i] = end - start;
+        }
+    }
+    word last = tsc(), after = stamp();
+    if (cpu != apic_id() || last <= first || after <= before) return 49;
+    printf("RES-CAL ticks=%lu ns=%lu symbol=%d\n", last-first, after-before, !!direct);
+    for (int j = 0; j < count; ++j) {
+        word *v = ticks[j];
+        qsort(v, N, sizeof(*v), compare_ticks);
+        printf("RES-TSC path=%s apic=%u n=%d median=%lu p95=%lu p99=%lu\n",
+               names[j], cpu, N, v[N/2-1] + (v[N/2]-v[N/2-1])/2,
+               v[(N*95+99)/100-1], v[(N*99+99)/100-1]);
+    }
+    return 0;
 }
 static int clock_latency(int (*direct)(int, struct timespec *)) {
     enum { WARM = 48, COUNT = 2048 };
@@ -193,6 +249,9 @@ int test_main(int argc, char **argv) {
     if (!direct) { return 5; }
 #if defined(__x86_64__)
     if (argc > 1 && argv[1][0] == 'b') { return clock_latency(direct); }
+    if (argc > 1 && (argv[1][0] == 'r' || argv[1][0] == 'c')) {
+        return check_resolution(handle, argv[1][0] == 'r');
+    }
 #endif
     word *info = clock_info(elf, (void *)direct);
     if (!info || !info[0] || !info[1]) { return 17; }

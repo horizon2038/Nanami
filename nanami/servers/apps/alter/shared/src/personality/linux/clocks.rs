@@ -4,6 +4,11 @@ use super::{
     LINUX_CPU_MASK_BYTES, LINUX_PAGE_SIZE,
 };
 
+const LOCAL: bool = match option_env!("NANAMI_ALTER_LOCAL_CLOCK") {
+    Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
+    None => cfg!(target_arch = "x86_64"),
+};
+
 pub(super) fn sys_time(runtime: &mut Runtime, pid: Word, tloc: Word) -> Result<Word, i32> {
     let (seconds, _) = super::realtime::realtime(runtime)?;
     if tloc != 0 {
@@ -58,7 +63,7 @@ pub(super) fn sys_clock_gettime(
     let (seconds, nanoseconds) = match clock_id {
         0 | 5 | 8 => super::realtime::realtime(runtime)?,
         1 | 4 | 6 | 7 | 9 => {
-            refresh_clock(runtime)?;
+            refresh_clock_for(runtime, true)?;
             split_ticks(runtime.monotonic_ticks, runtime.monotonic_tick_hz)
         }
         // No per-process CPU accounting or TAI offset is available. Do not
@@ -80,8 +85,15 @@ pub(super) fn sys_clock_getres(
         _ => return Err(EINVAL),
     }
     if timespec != 0 {
-        refresh_clock(runtime)?;
-        let hz = runtime.monotonic_tick_hz;
+        // The advertised timebase of a continuous source is immutable.
+        // Other providers can change frequency and must be queried afresh.
+        let hz = match runtime.clock_reader.continuous_tick_hz(runtime.timer_port) {
+            Some(hz) if LOCAL => hz,
+            _ => {
+                refresh_clock(runtime)?;
+                runtime.monotonic_tick_hz
+            }
+        };
         if hz == 0 {
             return Err(EIO);
         }
@@ -219,6 +231,10 @@ pub(super) fn sleep_deadline(
 }
 
 pub(super) fn refresh_clock(runtime: &mut Runtime) -> Result<(), i32> {
+    refresh_clock_for(runtime, false)
+}
+
+fn refresh_clock_for(runtime: &mut Runtime, query: bool) -> Result<(), i32> {
     if runtime.timer_port == 0 {
         // Initial absence is not a permanent failure: policy can start/import
         // the provider later. Never substitute a clock or call descriptor zero.
@@ -227,11 +243,9 @@ pub(super) fn refresh_clock(runtime: &mut Runtime) -> Result<(), i32> {
         runtime.timer_port =
             nanami_runtime::ipc::process_slot_descriptor(crate::abi::SLOT_TIMER_SERVICE);
     }
-    const LOCAL: bool = match option_env!("NANAMI_ALTER_LOCAL_CLOCK") {
-        Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
-        None => cfg!(target_arch = "x86_64"),
-    };
-    let sample = if LOCAL {
+    let sample = if LOCAL && query {
+        runtime.clock_reader.sample_query(runtime.timer_port)
+    } else if LOCAL {
         runtime.clock_reader.sample(runtime.timer_port)
     } else {
         nanami_client::timer::timer_service_monotonic_ticks(runtime.timer_port)

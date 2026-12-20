@@ -50,9 +50,10 @@ fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocation
     assert_eq!((u16_at(&page,version),u16_at(&page,version+4),u16_at(&page,version+6)),(1,2,1));
     assert_eq!(string(u32_at(&page,version+u32_at(&page,version+12) as usize) as usize),b"LINUX_2.6");
     let hash=tags[&4];
-    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,4,1));
-    assert_eq!((u32_at(&page,hash+16),u32_at(&page,hash+20),u32_at(&page,hash+24)),(2,3,0));
-    for (index,name) in [(2, b"__vdso_time".as_slice()), (3, b"__vdso_gettimeofday".as_slice())] {
+    assert_eq!((u32_at(&page,hash),u32_at(&page,hash+4),u32_at(&page,hash+8)),(1,5,1));
+    assert_eq!((u32_at(&page,hash+16),u32_at(&page,hash+20),u32_at(&page,hash+24),u32_at(&page,hash+28)),(2,3,4,0));
+    for (index,name) in [(2, b"__vdso_time".as_slice()), (3, b"__vdso_gettimeofday".as_slice()),
+                         (4, b"__vdso_clock_getres".as_slice())] {
         let at=tags[&6]+index*24;
         assert_eq!(string(u32_at(&page,at) as usize),name);
         assert_eq!(page[at+4],0x12);
@@ -198,6 +199,18 @@ fn wall_clock_exports_share_the_origin_and_fall_back_on_unavailable_samples() {
             let clock: extern "C" fn(i32, &mut [u64; 2]) -> i32 = core::mem::transmute(p.add(entry(1)));
             let seconds: extern "C" fn(*mut u64) -> u64 = core::mem::transmute(p.add(entry(2)));
             let timeval: extern "C" fn(&mut [u64; 2], usize) -> i32 = core::mem::transmute(p.add(entry(3)));
+            let resolution: extern "C" fn(i32, *mut u64) -> i32 = core::mem::transmute(p.add(entry(4)));
+            for id in [0, 1, 4, 5, 6, 7, 8, 9] {
+                let mut out = [u64::MAX; 2];
+                assert_eq!(resolution(id, out.as_mut_ptr()), 0);
+                assert_eq!(out, [0, 1]);
+                assert_eq!(resolution(id, core::ptr::null_mut()), 0);
+            }
+            for id in [-1, 32, 12345] {
+                let mut out = [u64::MAX; 2];
+                assert_eq!(resolution(id, out.as_mut_ptr()), -22);
+                assert_eq!(out, [u64::MAX; 2]);
+            }
             for (raw, enabled) in [(11, 1), (110_000_000, 1), (110_000_001, 1), (123_456_789, 1), (123_456_789, 0)] {
                 regs[0xf0 / 8] = raw;
                 regs[2] = enabled;

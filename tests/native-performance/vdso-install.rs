@@ -12,9 +12,9 @@ pub mod registry {
 }
 #[derive(Clone, Copy)]
 struct Source { page: usize, offset: usize, period_fs: u64 }
-struct Clock { source: Option<Source> }
+struct Clock { hz: usize, source: Option<Source> }
 impl Clock {
-    fn sample(&mut self, _: usize) -> Result<(usize, usize), RequestError> { Ok((0,1_000_000_000)) }
+    fn sample(&mut self, _: usize) -> Result<(usize, usize), RequestError> { Ok((0,self.hz)) }
     fn continuous_hpet_source(&mut self) -> Option<Source> { self.source }
 }
 mod state {
@@ -60,7 +60,7 @@ pub fn request_process_map_initialized_protected_at(pid: usize, base: usize, map
 mod production;
 fn runtime() -> state::Runtime {
     FAKE.with_borrow_mut(|f| *f=Fake::default());
-    state::Runtime { timer_port:0,clock_reader:Clock {source:Some(Source {page:0x500000,offset:0x100,period_fs:10_000_000})},
+    state::Runtime { timer_port:0,clock_reader:Clock {hz:1_000_000_000,source:Some(Source {page:0x500000,offset:0x100,period_fs:10_000_000})},
         realtime_anchor:Some((1_700_000_000,500)),monotonic_tick_hz:1_000_000_000,
         vdso_supported:None,mappings:vec![] }
 }
@@ -83,6 +83,9 @@ fn install_maps_typed_device_then_fully_initialized_rx_code_and_negotiates_once(
 #[cfg(target_arch="x86_64")]
 #[test]
 fn missing_counter_or_old_protocol_has_no_guest_effect_and_transient_query_is_retryable() {
+    let mut r=runtime();r.clock_reader.hz=250;
+    assert_eq!(production::install(&mut r,77,state::OsPersonality::Linux),Ok(0));
+    FAKE.with_borrow(|f|assert!(f.calls.is_empty()));
     let mut r=runtime();r.clock_reader.source=None;
     assert_eq!(production::install(&mut r,77,state::OsPersonality::Linux),Ok(0));
     FAKE.with_borrow(|f|assert!(f.calls.is_empty()));

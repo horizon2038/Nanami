@@ -668,6 +668,17 @@ pub fn request_process_prefer_supervisor(pid: Word) -> Result<(), RequestError> 
     Ok(())
 }
 
+/// Placement hints never resume or suspend the target.
+pub fn request_process_burst_placement(pid: Word, local: bool) -> Result<bool, RequestError> {
+    let (status, active, _) = call_os_port(
+        nanami_uapi::os::OS_REQUEST_PROCESS_BURST_PLACEMENT, pid, Word::from(local), 0, 0, 5,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(active == 1)
+}
+
 pub fn request_process_thread_create(
     source_pid: Word,
     pcb_destination_slot: Word,

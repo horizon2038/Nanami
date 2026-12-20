@@ -1506,3 +1506,54 @@ fn distributed_placement_is_bound_to_a_live_child_and_its_reaper() {
     assert_eq!(m.prefer_supervisor_cpu(2, 3, |_, _| unreachable!()), denied);
     assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 1);
 }
+
+#[test]
+fn temporary_worker_locality_restores_only_its_assigned_cpu() {
+    let mut m = manager();
+    install(&mut m, 4, 224);
+    install(&mut m, 2, 222);
+    m.install_process(3, 4, 213, 214, 215, 216, 217, 3, 2, 0, 0x200000, 0x400000).unwrap();
+    let denied = Err(CapabilityError::PermissionDenied);
+    m.remember_worker_placement(3);
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), denied);
+    m.seal_capabilities(3).unwrap();
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), Ok(false));
+    m.remember_worker_placement(3);
+    assert_eq!(m.burst_placement(2, 3, true, |_, _| unreachable!()), denied);
+    let fail = CapabilityError::InvalidArgument;
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| Err(fail)), Err(fail));
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+    for _ in 0..2 {
+        assert_eq!(m.burst_placement(4, 3, true, |pcb, cpu| {
+            assert_eq!((pcb, cpu), (215, 0));
+            Ok(())
+        }), Ok(true));
+        assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), Ok(true));
+        assert_eq!(m.burst_placement(4, 3, false, |_, _| Err(fail)), Err(fail));
+        assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 0);
+        assert_eq!(m.burst_placement(4, 3, false, |pcb, cpu| {
+            assert_eq!((pcb, cpu), (215, 2));
+            Ok(())
+        }), Ok(false));
+        assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+        m.prefer_supervisor_cpu(4, 3, |_, _| unreachable!()).unwrap();
+    }
+    m.mark_exited(3, 0, 0).unwrap();
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), denied);
+}
+
+#[test]
+fn temporary_locality_preserves_a_fork_leaders_poll_policy() {
+    let mut m = manager();
+    install(&mut m, 4, 224);
+    m.install_process(3, 4, 213, 214, 215, 216, 217, 3, 0, 0, 0x200000, 0x400000).unwrap();
+    m.seal_capabilities(3).unwrap();
+    m.remember_fork_home(3, 2);
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), Ok(false));
+    m.finish_fork_placement(3, |_, _| Ok(()));
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| Ok(())), Ok(true));
+    assert_eq!(m.burst_placement(4, 3, false, |_, _| Ok(())), Ok(false));
+    m.prefer_supervisor_cpu(4, 3, |_, _| Ok(())).unwrap();
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 0);
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), Ok(false));
+}

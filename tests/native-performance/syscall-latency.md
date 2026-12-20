@@ -78,9 +78,10 @@ python3 tests/native-performance/syscall_latency.py --kernel "$KERNEL" \
     --executable syscall-throughput --fixture latency.dat --out linux-team-kvm-4
 ```
 
-Install that ELF in the Debian bundle. Run `/usr/local/bin/syscall-throughput auto`
+Install that ELF in the Debian bundle. Run
+`/usr/local/bin/syscall-throughput auto --track-placement`
 on each fresh boot and save stdout and the exit status. Check exit status zero.
-Use arguments `1` and `4` in separate invocations to vary the number of
+Replace `auto` with `1` and `4` in separate invocations to vary the number of
 workers independently of the number of cores. Inspect the APIC IDs in the
 output since several workers may share a CPU. To parse one four-worker log
 from a four-core VM, run the following command.
@@ -94,7 +95,12 @@ One operation is a raw getpid, a 64-byte writev and recvmsg pair, or a
 private 4 KiB mmap and munmap pair. The write variant stores one byte,
 reads it back and checks the last byte for zero before unmapping.
 Workers synchronize before each batch. The program checks the APIC ID at
-both ends and rejects a mismatch. The reported rate divides the total
+both ends. By default a mismatch fails the run. With `--track-placement`
+it emits `TEAM-TRACK-CAL` and `TEAM-TRACK` records with both CPU IDs. Use
+that mode on both sides of a comparison when a change in placement is
+expected. Check `apic` and `apic_after` for each worker. Equal endpoints
+cannot exclude a round trip between samples. Linux init continues to use
+the strict check. The reported rate divides the total
 operations by the interval from the earliest start to the latest finish.
 This includes scheduling gaps between workers. The common interval measures
 overlap of elapsed time, including preemption. It cannot establish CPU

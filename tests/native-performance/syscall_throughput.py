@@ -14,21 +14,28 @@ def parse(text, cpus, workers):
     if cpus not in (1, 4) or workers not in (1, 4):
         raise ValueError('expected one or four CPUs and workers')
     records = [line.split() for line in text.splitlines() if line.startswith('TEAM')]
-    if not records or records[0][0] != 'TEAM-CAL' or records[-1] != ['TEAM-PASS']:
+    if not records or records[0][0] not in ('TEAM-CAL', 'TEAM-TRACK-CAL') or records[-1] != ['TEAM-PASS']:
         raise ValueError('incomplete run')
+    track = records[0][0] == 'TEAM-TRACK-CAL'
     count, ticks, ns = map(int, records[0][1:])
     if count != workers or min(ticks, ns) <= 0:
         raise ValueError('invalid calibration')
     batches = {(case, r): {} for case in REPEATS for r in range(ROUNDS)}
     for row in records[1:-1]:
         marker, case, *fields = row
-        r, worker, cpu, reps, start, end = map(int, fields)
+        if track:
+            r, worker, cpu, after, reps, start, end = map(int, fields)
+        else:
+            r, worker, cpu, reps, start, end = map(int, fields)
+            after = cpu
         batch = batches.get((case, r))
-        if (marker != 'TEAM' or batch is None or not 0 <= worker < workers
-                or worker in batch or not 0 <= cpu < cpus or reps != REPEATS[case]
+        if (marker != ('TEAM-TRACK' if track else 'TEAM') or batch is None or not 0 <= worker < workers
+                or worker in batch or not 0 <= cpu < cpus or not 0 <= after < cpus or reps != REPEATS[case]
                 or not 0 <= start < end <= ticks):
             raise ValueError(f'invalid sample {row}')
         batch[worker] = dict(apic=cpu, start=start, end=end)
+        if track:
+            batch[worker]['apic_after'] = after
 
     cases = {}
     for case, reps in REPEATS.items():

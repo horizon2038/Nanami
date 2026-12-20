@@ -280,6 +280,9 @@ pub const OS_REQUEST_PROCESS_PREFER_SUPERVISOR: Word = 0x1043;
 /// Stackless receiver for a sealed shared VM. Only one RX page is published.
 /// arg0 = thread ID, arg1 = address, arg2 = supervisor image, arg3 = image size.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR: Word = 0x1044;
+/// Request temporary locality for a parked task (arg0). arg1 = 1 selects
+/// its supervisor, 0 restores the assigned CPU. Returns 1 while temporary.
+pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;

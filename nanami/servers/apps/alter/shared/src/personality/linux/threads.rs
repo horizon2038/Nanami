@@ -83,6 +83,12 @@ pub(super) fn clone_vm(
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
     let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
         .map_err(map_request_error)?;
+    // Alpha may have distributed the parent, including a vfork parent
+    // that parks until exec or exit. Reconsider a previously refused hint.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if let Some(parent) = runtime.managed_process_mut(parent_pid) {
+        parent.burst.peer_created();
+    }
     let pcb = nanami_runtime::ipc::process_slot_descriptor(slot);
     let result = (|| {
         let fs_base = if options.set_tls {

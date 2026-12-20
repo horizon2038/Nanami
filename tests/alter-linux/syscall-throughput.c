@@ -21,6 +21,7 @@ static const char *const names[] = {"getpid", "unix64", "map_release", "map_writ
 static const unsigned reps[] = {2048, 128, 128, 128};
 static unsigned workers;
 static int linux_init;
+static int track_placement;
 static pthread_barrier_t barrier;
 static long process;
 
@@ -96,7 +97,7 @@ static void *run(void *arg) {
             }
             r->end = ticks();
             r->after = apic();
-            if (r->before != r->after || r->end <= r->start) _exit(29);
+            if (r->end <= r->start || (!track_placement && r->before != r->after)) _exit(29);
         }
     }
     sync_workers();
@@ -108,6 +109,10 @@ static void *run(void *arg) {
 int main(int argc, char **argv) {
     process = syscall(SYS_getpid);
     linux_init = process == 1 && argc == 1;
+    if (argc == 3 && !strcmp(argv[2], "--track-placement")) {
+        track_placement = 1;
+        --argc;
+    }
     if (linux_init) {
         cpu_set_t set;
         if (sched_getaffinity(0, sizeof(set), &set)) return 2;
@@ -132,13 +137,18 @@ int main(int argc, char **argv) {
         if (pthread_join(threads[i], NULL)) return 6;
     uint64_t last = ticks(), b = now();
     if (pthread_barrier_destroy(&barrier) || last <= first || b <= a) return 7;
-    printf("TEAM-CAL %u %lu %lu\n", workers, last-first, b-a);
+    printf("%s %u %lu %lu\n", track_placement ? "TEAM-TRACK-CAL" : "TEAM-CAL",
+           workers, last-first, b-a);
     for (unsigned round = 0; round < SAMPLES; ++round) {
         for (unsigned j = 0; j < OPERATIONS; ++j) {
             for (unsigned i = 0; i < workers; ++i) {
                 const struct record *r = &results[i][round][j];
-                printf("TEAM %s %u %u %u %u %lu %lu\n", names[j], round, i,
-                       r->before, reps[j], r->start-first, r->end-first);
+                if (track_placement)
+                    printf("TEAM-TRACK %s %u %u %u %u %u %lu %lu\n", names[j], round, i,
+                           r->before, r->after, reps[j], r->start-first, r->end-first);
+                else
+                    printf("TEAM %s %u %u %u %u %lu %lu\n", names[j], round, i,
+                           r->before, reps[j], r->start-first, r->end-first);
             }
         }
     }

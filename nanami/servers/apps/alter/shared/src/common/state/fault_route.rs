@@ -22,3 +22,56 @@ impl FaultRoute {
         false
     }
 }
+
+/// Admission uses timestamps from the supervisor only. A gap or an
+/// unrelated operation ends the run. Failed hints never fail a syscall.
+#[derive(Clone, Copy)]
+pub enum Burst {
+    Idle,
+    Counting { count: u8, last: u64 },
+    Local { last: u64 },
+    Unavailable,
+}
+
+impl Burst {
+    const SAMPLE: u8 = 8;
+    // Local TSC ticks are a scheduling hint only. Allow short gaps while
+    // concurrent workers take turns in the same dispatcher.
+    const GAP: u64 = 1 << 23;
+
+    pub const fn new() -> Self { Self::Idle }
+
+    pub fn unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
+
+    pub fn peer_created(&mut self) {
+        if self.unavailable() { *self = Self::Idle; }
+    }
+
+    pub fn observe(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {
+        let close = |last| stamp.is_some_and(|t| t.wrapping_sub(last) <= Self::GAP);
+        *self = match (*self, stamp) {
+            (Self::Unavailable, _) => return,
+            (Self::Local { last }, Some(t)) if close(last) => Self::Local { last: t },
+            (Self::Local { .. }, _) => {
+                // Retain the return destination on a failed transfer.
+                if request(false) != Some(false) { return; }
+                Self::Idle
+            }
+            (_, None) => Self::Idle,
+            (Self::Counting { count, last }, Some(t)) if close(last) => {
+                if count < Self::SAMPLE - 1 {
+                    Self::Counting { count: count + 1, last: t }
+                } else {
+                    match request(true) {
+                        Some(true) => Self::Local { last: t },
+                        Some(false) => Self::Unavailable,
+                        None => Self::Idle,
+                    }
+                }
+            }
+            (_, Some(t)) => Self::Counting { count: 1, last: t },
+        };
+    }
+}

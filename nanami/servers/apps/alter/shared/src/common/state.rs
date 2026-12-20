@@ -404,6 +404,8 @@ pub struct ManagedProcess {
     pub readiness_wait: Option<readiness::ReadinessWait>,
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub poll_locality: readiness::PollLocality,
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub burst: fault_route::Burst,
     pub mappings: MappingTable,
 }
 
@@ -411,6 +413,8 @@ pub struct ManagedProcess {
 pub struct FaultProcess {
     pub mode: nanami_uapi::alter::ExecutionMode,
     pub fault_route: FaultRoute,
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub slot: usize,
     pub pid: Word,
     pub pcb: Word,
     pub personality: OsPersonality,
@@ -492,6 +496,8 @@ impl ManagedProcess {
         readiness_wait: None,
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         poll_locality: readiness::PollLocality::new(),
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        burst: fault_route::Burst::new(),
         mappings: MappingTable::EMPTY,
     };
 }

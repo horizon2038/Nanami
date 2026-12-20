@@ -158,6 +158,12 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             runtime, pid, pcb, context, fault.hardware_context, fast_context, value,
         ),
     };
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if fast_context && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
+        && process.personality == crate::state::OsPersonality::Linux
+    {
+        crate::linux::fault_peer::place(runtime, process.slot, pid, context.number, context.args, &action);
+    }
     #[cfg(feature = "syscall-scope")]
     {
         let provider = runtime.timer_port;

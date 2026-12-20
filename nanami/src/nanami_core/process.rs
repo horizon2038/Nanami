@@ -48,13 +48,15 @@ impl IoPortRange {
     pub const EMPTY: Self = Self { min: 0, max: 0 };
 }
 
-/// Only children started under the local-fork policy may return to their
-/// supervisor after being distributed. Never override explicit placement.
+/// Temporary placement is available only to supervised tasks started
+/// with the local-fork policy. Explicit CPU assignments never participate.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForkPlacement {
     Ordinary,
     Local { home: u8 },
     Distributed,
+    Worker,
+    Burst { home: u8, worker: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -459,6 +461,53 @@ impl ProcessManager {
         }
     }
 
+    /// Only Alpha's shared task creation path can opt a worker in.
+    pub fn remember_worker_placement(&mut self, pid: Word) {
+        if let Some(entry) = self.entry_mut_by_pid(pid) {
+            if entry.fork_placement == ForkPlacement::Ordinary && entry.capabilities_sealed
+                && !entry.exited && !entry.resource_quarantined
+            {
+                entry.fork_placement = ForkPlacement::Worker;
+            }
+        }
+    }
+
+    fn supervised_for_placement(
+        &mut self, caller: Word, pid: Word,
+    ) -> Result<(Word, &mut ProcessEntry), CapabilityError> {
+        let cpu = self.entry_by_pid(caller)
+            .filter(|p| caller != 0 && !p.exited && !p.resource_quarantined && !p.capabilities_sealed)
+            .ok_or(CapabilityError::PermissionDenied)?.affinity;
+        let entry = self.entry_mut_by_pid(pid)
+            .filter(|p| p.reaper_pid == caller && !p.exited && !p.resource_quarantined && p.capabilities_sealed)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        Ok((cpu, entry))
+    }
+
+    /// A bounded choice between two CPUs already assigned by Alpha. The
+    /// supervisor cannot select a CPU or move someone else's task. Keep
+    /// both the affinity and the return destination on a failed configure.
+    pub fn burst_placement(
+        &mut self, caller: Word, pid: Word, local: bool,
+        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
+    ) -> Result<bool, CapabilityError> {
+        let (cpu, entry) = self.supervised_for_placement(caller, pid)?;
+        use ForkPlacement::*;
+        let (target, next) = match (entry.fork_placement, local) {
+            (place @ (Distributed | Worker), true) if entry.affinity != cpu => {
+                let home = u8::try_from(entry.affinity).map_err(|_| CapabilityError::InvalidArgument)?;
+                (cpu, Burst { home, worker: place == Worker })
+            }
+            (Burst { home, worker }, false) => (Word::from(home), if worker { Worker } else { Distributed }),
+            (Burst { .. }, true) => return Ok(true),
+            _ => return Ok(false),
+        };
+        configure(entry.pcb, target)?;
+        entry.affinity = target;
+        entry.fork_placement = next;
+        Ok(local)
+    }
+
     /// A parked child that repeatedly needs its supervisor can give up its
     /// distributed placement. A9N refuses a runnable PCB. Never suspend it
     /// here, or change our record before A9N has accepted the transfer.
@@ -466,12 +515,7 @@ impl ProcessManager {
         &mut self, caller: Word, pid: Word,
         configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
     ) -> Result<(), CapabilityError> {
-        let cpu = self.find_entry_by_pid(caller)
-            .filter(|p| caller != 0 && !p.exited && !p.resource_quarantined && !p.capabilities_sealed)
-            .ok_or(CapabilityError::PermissionDenied)?.affinity;
-        let entry = self.entry_mut_by_pid(pid)
-            .filter(|p| p.reaper_pid == caller && !p.exited && !p.resource_quarantined && p.capabilities_sealed)
-            .ok_or(CapabilityError::PermissionDenied)?;
+        let (cpu, entry) = self.supervised_for_placement(caller, pid)?;
         if entry.fork_placement == ForkPlacement::Distributed {
             configure(entry.pcb, cpu)?;
             entry.affinity = cpu;

@@ -223,6 +223,37 @@ mod native {
     }
 }
 
+/// Repeated in-memory I/O and short mapping calls return straight to the
+/// same supervisor. Only move a fault-blocked guest, before a local receiver
+/// is armed. A blocking call, unrelated work or error releases the hint.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn place(
+    runtime: &mut Runtime, slot: usize, pid: Word, number: Word, args: [Word; 6],
+    action: &super::EmulationAction,
+) {
+    use super::{EmulationAction, LinuxFileKind, LINUX_MAP_ANONYMOUS, LINUX_PAGE_SIZE};
+    let task = &mut runtime.managed[slot];
+    if task.pid != pid || task.exited || task.burst.unavailable() {
+        return;
+    }
+    let short = match *action {
+        EmulationAction::Return(value) if value >= 0 => match number {
+            // Family and job-control values can change in another task.
+            // Keep their live lookups at Alter even on a long run.
+            SYS_GETPPID | SYS_GETSID | SYS_GETPGID | SYS_GETPGRP | SYS_GETPRIORITY => true,
+            SYS_MMAP => args[3] & LINUX_MAP_ANONYMOUS != 0 && args[1] <= 16 * LINUX_PAGE_SIZE,
+            SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE,
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_SENDMSG | SYS_RECVMSG
+            | SYS_SENDTO | SYS_RECVFROM => value > 0 && value as Word <= LINUX_PAGE_SIZE
+                && task.files.get(args[0]).is_some_and(|f| f.kind == LinuxFileKind::SocketUnix),
+            _ => false,
+        },
+        _ => false,
+    };
+    let stamp = if short { nanami_runtime::diagnostics::local_stamp() } else { None };
+    task.burst.observe(stamp, |local| nanami_runtime::request_process_burst_placement(pid, local).ok());
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use native::observe;
 

@@ -167,7 +167,11 @@ impl<'a> ProcessPolicies<'a> {
     }
 
     pub fn local_fork(&self, priority: Word, sealed: bool, shared_vm: bool) -> bool {
-        self.cores > 1 && sealed && !shared_vm && priority <= 31
+        !shared_vm && self.locality_enabled(priority, sealed)
+    }
+
+    pub fn locality_enabled(&self, priority: Word, sealed: bool) -> bool {
+        self.cores > 1 && sealed && priority <= 31
             && self.local_forks & (1 << priority) != 0
     }
 

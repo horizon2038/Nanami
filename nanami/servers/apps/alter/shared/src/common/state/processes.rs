@@ -183,6 +183,8 @@ impl Runtime {
             return Some(FaultProcess {
                 mode: process.mode,
                 fault_route: self.fault_routes[index].get(),
+                #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                slot: index,
                 pid: process.pid,
                 pcb: process.pcb,
                 personality: process.personality,
@@ -201,6 +203,8 @@ impl Runtime {
                 found = Some(FaultProcess {
                     mode: entry.mode,
                     fault_route: self.fault_routes[i].get(),
+                    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                    slot: i,
                     pid: entry.pid,
                     pcb: entry.pcb,
                     personality: entry.personality,

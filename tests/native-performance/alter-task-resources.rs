@@ -644,3 +644,51 @@ fn a_new_guest_cannot_inherit_a_reused_pcb_slots_local_route() {
     assert!(r.install_managed_process(4, 9, 14, 7, b"fresh"));
     assert!(r.fault_routes[0].get() == FaultRoute::Central);
 }
+
+#[test]
+fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
+    let mut run = fault_route::Burst::new();
+    let mut hints = Vec::new();
+    let mut observe = |stamp| run.observe(stamp, |local| { hints.push(local); Some(local) });
+    for n in 0..7 { observe(Some(n)); }
+    observe(None);
+    for n in 10..17 { observe(Some(n)); }
+    for n in 0..16 { observe(Some((1 << 30) + n)); }
+    observe(None);
+    observe(None);
+    for n in 0..8 { observe(Some(n)); }
+    observe(Some(1 << 30));
+    observe(Some(0));
+    assert_eq!(hints, [true, false, true, false]);
+}
+
+#[test]
+fn failed_transfer_does_not_forget_the_return_destination() {
+    let mut run = fault_route::Burst::new();
+    for n in 0..7 { run.observe(Some(n), |_| unreachable!()); }
+    run.observe(Some(7), |local| { assert!(local); Some(true) });
+    run.observe(None, |local| { assert!(!local); None });
+    let mut restored = false;
+    run.observe(None, |local| { assert!(!local); restored = true; Some(false) });
+    assert!(restored);
+    run.observe(None, |_| unreachable!());
+}
+
+#[test]
+fn unavailable_placement_is_not_polled_on_every_batch() {
+    let mut run = fault_route::Burst::new();
+    let mut requested = 0;
+    for n in 0..1024 {
+        run.observe(Some(n), |local| { assert!(local); requested += 1; Some(false) });
+    }
+    assert_eq!(requested, 1);
+    assert!(run.unavailable());
+    run.observe(None, |_| unreachable!());
+    run.peer_created();
+    for n in 0..8 {
+        run.observe(Some(n), |local| { assert!(local); requested += 1; Some(true) });
+    }
+    assert_eq!(requested, 2);
+    run.peer_created();
+    run.observe(None, |local| { assert!(!local); Some(false) });
+}

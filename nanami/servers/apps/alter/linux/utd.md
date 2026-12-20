@@ -43,6 +43,29 @@ receiver again. Run with no argument for normal scheduling, then with
 of identity calls. Both orders must work even when a new fork reuses
 resources released by the previous peer.
 
+## Temporary placement for calls handled by Alter
+
+With the x86-64 `@fork-local` policy, a distributed fork or a worker
+sharing its VM can request temporary placement on the supervisor CPU.
+The controller continues to handle these calls. In particular, parent
+and job-control queries always read current process state.
+
+Alter counts consecutive successful short calls per task. Eligible calls
+include family and job-control queries, anonymous mappings and unmaps up
+to 16 pages, and UNIX socket transfers of 1 to 4096 bytes. After eight
+calls it asks Alpha to move the fault-blocked task. A different operation,
+a blocked or failed call, or a gap exceeding 2^23 supervisor TSC ticks
+requests the original CPU back. This is checked on syscall dispatch.
+User code that continues computing without another syscall can stay on
+the supervisor CPU during that time.
+
+Alpha chooses both destinations. It checks the live supervisor and sealed
+task, requires a detached receiver and keeps the original CPU until PCB
+configuration succeeds. Explicit placement takes precedence. A refusal
+leaves the syscall result intact. A task without an eligible destination
+skips further requests until it creates a VM peer. Local identity replies
+still use a receiver on the guest thread's CPU.
+
 ## Private address spaces
 
 During a local run the supervisor reserves three adjacent pages in a hole in that

@@ -35,6 +35,24 @@ class Throughput(unittest.TestCase):
             colocated.append(' '.join(fields))
         self.assertEqual(parse('\n'.join(colocated), 1, 4)['workers'], 4)
 
+    def test_tracked_batches_require_both_endpoints_and_include_migration_time(self):
+        lines = list(stream())
+        tracked = [lines[0].replace('TEAM-CAL', 'TEAM-TRACK-CAL')]
+        for line in lines[1:-1]:
+            fields = line.split()
+            fields[0] = 'TEAM-TRACK'
+            fields.insert(5, '0')
+            tracked.append(' '.join(fields))
+        tracked.append(lines[-1])
+        case = parse('\n'.join(tracked), 4, 4)['cases']['unix64']
+        self.assertEqual(case['median_ops_per_second'], 512e9 / 400)
+        worker = case['rounds'][0]['samples'][3]
+        self.assertEqual((worker['apic'], worker['apic_after']), (3, 0))
+        for malformed in (lines[1], tracked[1].replace('TEAM-TRACK', 'TEAM'),
+                          tracked[1].replace(' 0 2048 ', ' 4 2048 ')):
+            with self.assertRaises(ValueError):
+                parse('\n'.join(tracked[:1] + [malformed] + tracked[2:]), 4, 4)
+
     def test_invalid(self):
         lines = list(stream())
         for text in (lines[1:], lines[:-1], lines[:1] + lines[2:],

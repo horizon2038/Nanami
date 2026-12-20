@@ -16,6 +16,20 @@ impl Alpha {
         )
     }
 
+    pub(super) fn handle_burst_placement(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<Word, CapabilityError> {
+        if request.arg1 > 1 || request.arg2 | request.arg3 != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        #[cfg(target_arch = "x86_64")]
+        self.require_receiver_detached(request.arg0)?;
+        self.processes.burst_placement(
+            request.identifier, request.arg0, request.arg1 != 0,
+            super::process_requests::configure_pcb_affinity,
+        ).map(Word::from)
+    }
+
     pub(super) fn handle_thread_create(
         &mut self,
         request: OsRequestEvent,
@@ -254,6 +268,11 @@ impl Alpha {
             self.processes.remember_fork_home(pid, home);
         }
         if shared_vm {
+            if caller.affinity == 0 && affinity != 0
+                && self.process_policies.locality_enabled(priority, source.capabilities_sealed)
+            {
+                self.processes.remember_worker_placement(pid);
+            }
             self.processes.finish_fork_placement(
                 source.pid, super::process_requests::configure_pcb_affinity,
             );

@@ -633,3 +633,31 @@ fn failed_window_fill_never_returns_stale_metadata() {
     assert!(source.read(0, 33).is_err());
     assert_eq!(source.read(99, 1).unwrap(), &[4; 1]);
 }
+
+#[test]
+#[ignore = "requires NANAMI_SPAWN_ELF artifact, counts the actual metadata reader traffic"]
+fn large_immutable_elf_metadata_work() {
+    use elf_loader::{parse_elf64, parse_elf64_reader, staging::Window};
+    let data = std::fs::read(std::env::var("NANAMI_SPAWN_ELF").unwrap()).unwrap();
+    let expected = parse_elf64(&data).unwrap();
+    let mut bytes = 0;
+    let mut fills = 0;
+    let mut frames = 0;
+    let mut storage = [0; PAGE_SIZE];
+    let actual = parse_elf64_reader(&mut Window::new(&mut storage, data.len(), |pos: usize, dst: &mut [u8]| {
+        bytes += dst.len();
+        fills += 1;
+        frames += (pos % PAGE_SIZE + dst.len()).div_ceil(PAGE_SIZE);
+        dst.copy_from_slice(&data[pos..pos+dst.len()]);
+        Ok(())
+    })).unwrap();
+    assert_eq!(actual.entry_point, expected.entry_point);
+    assert_eq!(actual.ipc_buffer_start, expected.ipc_buffer_start);
+    assert_eq!(actual.segment_count, expected.segment_count);
+    for (x, y) in actual.segments.iter().zip(&expected.segments) {
+        assert_eq!((x.offset, x.virtual_address, x.file_size, x.memory_size),
+                   (y.offset, y.virtual_address, y.file_size, y.memory_size));
+    }
+    assert_eq!(actual.segment_permissions, expected.segment_permissions);
+    println!("ELF-METADATA bytes={} fills={fills} copied={bytes} frame-lookups={frames}", data.len());
+}

@@ -961,6 +961,7 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<(usize, usize), CapabilityError> {
+        let entry = exec_profile::stamp();
         let caller_pid = request.identifier;
         let target_pid = request.arg0;
         let image_vaddr = request.arg1;
@@ -997,6 +998,7 @@ impl Alpha {
                     self.check_private_snapshot_source(*caller, *source, bytes & !(PAGE_SIZE - 1)).is_ok()
                 })
             });
+        let mut detail = exec_profile::Image::admitted(entry);
         if size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES && snapshot_source.is_some() {
             use crate::nanami_core::elf_loader::{parse_elf64_reader, staging::Window};
             // The caller is a different, live owner with a validated read-only
@@ -1004,16 +1006,18 @@ impl Alpha {
             let mut scratch = [0u8; PAGE_SIZE];
             let mut image = Window::new(&mut scratch, size_bytes, |offset, bytes: &mut [u8]| {
                 let source = image_vaddr.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
+                detail.refill(bytes.len());
                 self.copy_process_memory_into(caller_pid, source, bytes)
             });
             let elf = parse_elf64_reader(&mut image)?;
             if elf.ipc_buffer_start.is_none() {
+                detail.parsed();
                 let source = PageSource { pid: caller_pid, address: image_vaddr, bytes: size_bytes };
                 let (base, pages) = stack_population::layout(true, USER_STACK_BASE, USER_STACK_PAGES);
                 let final_permissions = elf.initial_permissions_complete(
                     PAGE_SIZE, base..base + pages * PAGE_SIZE);
                 return self.replace_process_image_from_memory(
-                    target_pid, target, &[], elf, priority, snapshot_source, Some(source),
+                    target_pid, target, &[], elf, priority, snapshot_source, Some(source), detail,
                 ).map(|entry| (entry, if final_permissions {
                     nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS
                 } else { 0 }));
@@ -1053,12 +1057,13 @@ impl Alpha {
             let elf = parse_elf64(buffer)?;
             (buffer as &[u8], elf)
         };
+        detail.parsed();
         let final_permissions = target.capabilities_sealed
             && elf.initial_permissions_complete(PAGE_SIZE,
                 USER_STACK_BASE..USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE);
         self.replace_process_image_from_memory(
             target_pid, target, image_bytes, elf, priority,
-            snapshot_source.filter(|_| elf.ipc_buffer_start.is_none()), None,
+            snapshot_source.filter(|_| elf.ipc_buffer_start.is_none()), None, detail,
         ).map(|entry| (entry, if final_permissions { nanami_uapi::os::OS_PROCESS_IMAGE_FINAL_PERMISSIONS } else { 0 }))
     }
 
@@ -1071,6 +1076,7 @@ impl Alpha {
         _priority: Word,
         image_source: Option<(usize, usize)>,
         private_source: Option<PageSource>,
+        mut detail: exec_profile::Image,
     ) -> Result<usize, CapabilityError> {
         if self.managed_buffers.has_mapping(pid)
             || self.communication.bindings.has_provider_authority(pid)
@@ -1138,7 +1144,6 @@ impl Alpha {
                 image: image_bytes,
                 elf,
             };
-            let mut detail = exec_profile::Image::default();
             let plan = exec_profile::stamp();
             let mut image_page = 0usize;
             while image_page < image_pages {

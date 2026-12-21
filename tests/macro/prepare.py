@@ -21,7 +21,9 @@ def boot_images(work):
             'ext2-server':src/'nanami/servers/target/x86_64-unknown-a9n/release/ext2_server'}
 
 
-def prepare(inputs,revision,builds,*,alpha_exec=False):
+def prepare(inputs,revision,builds,*,alpha_exec=False,alpha_scope_hz=None):
+    if alpha_scope_hz and not alpha_exec:
+        raise ValueError('paired diagnostics need a disposable Alpha build')
     inputs.mkdir(parents=True,exist_ok=True)
     builds.mkdir(parents=True,exist_ok=True)
     rev = sp.check_output(['git','rev-parse','--verify',revision+'^{commit}'],cwd=ROOT,text=True).strip()
@@ -43,7 +45,7 @@ def prepare(inputs,revision,builds,*,alpha_exec=False):
             for name,path in boot_images(stage).items():
                 shutil.copyfile(path,stage/name)
             sp.run([HERE/'profile.sh',stage],check=True)
-            sp.run([HERE/'scope.sh',stage],check=True)
+            sp.run([HERE/'scope.sh',stage]+([str(alpha_scope_hz)] if alpha_scope_hz else []),check=True)
             bundle = Path(temp)/'bundle'
             bundle.mkdir()
             for name in ARTIFACTS:

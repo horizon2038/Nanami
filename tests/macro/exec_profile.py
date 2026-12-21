@@ -9,6 +9,7 @@ FIELDS = {
     'reap': ('refs','invalidate','revoke','remove','tables','ram','deferred','references','arena','entry'),
 }
 IMAGE_DETAIL = ('aliases','runs','private','alias-ticks','private-ticks')
+STAGING = ('admission','stage','prepare','window-fills','window-bytes')
 HEADER = re.compile(r'\[(exec|exec\.drop|reap)\.profile\] (.*)')
 
 
@@ -30,6 +31,9 @@ def decode(lines,hz):
             raise ValueError('truncated Alpha record')
         detail = name=='exec' and len(pairs)>len(fields)+2
         keys = fields + IMAGE_DETAIL if detail else fields
+        staged = detail and len(pairs)>len(keys)+2
+        if staged:
+            keys += STAGING
         values = {}
         for key,pair in zip(('pid',*keys),pairs[:-1],strict=True):
             label,number = pair.split('=')
@@ -39,8 +43,14 @@ def decode(lines,hz):
         if not values['pid'] or (name=='exec' and not values['image-pages']):
             raise ValueError('invalid Alpha identity or size')
         ns = {k:round(values[k]*1_000_000_000/hz) for k in fields[1:]}
+        if staged:
+            ns.update({k:round(values[k]*1_000_000_000/hz) for k in STAGING[:3]})
+            if not values['window-fills'] <= values['window-bytes'] <= 4096*values['window-fills']:
+                raise ValueError('impossible metadata window traffic')
         records.append(dict(event=name,pid=values['pid'],size=values[fields[0]],
                             unit=fields[0],elapsed_ns=ns))
+        if staged:
+            records[-1]['window'] = dict(fills=values['window-fills'],bytes=values['window-bytes'])
         if detail:
             if (values['aliases']+values['private']>values['image-pages'] or
                     values['runs']>values['aliases'] or

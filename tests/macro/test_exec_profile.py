@@ -34,3 +34,13 @@ class ExecProfile(unittest.TestCase):
                         ('alias-ticks=80','alias-ticks=170'),('aliases=80 ','')]:
             with self.assertRaises(ValueError):
                 decode([row.replace(old,new)],2_000_000_000)
+
+    def test_staging_ticks_and_request_local_bytes(self):
+        row = ROW.replace('counter-ticks', 'aliases=80 runs=3 private=14 alias-ticks=80 private-ticks=450 '
+                          'admission=14 stage=1200 prepare=16 window-fills=2 window-bytes=8192 counter-ticks')
+        d = decode([row],2_000_000_000)
+        self.assertEqual(d['totals_ns']['exec']['stage'],600)
+        self.assertEqual(d['records'][0]['window'],dict(fills=2,bytes=8192))
+        for old,new in [('8192','8193'),('8192','1'),('stage=1200 ',''),('prepare=16','stage=16')]:
+            with self.assertRaises(ValueError):
+                decode([row.replace(old,new)],1_000_000_000)

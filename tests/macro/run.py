@@ -235,9 +235,10 @@ def execute(opts):
                 doc['metadata']['profile']['env'] = json.loads(trace.read_bytes())
         if opts.phase=='profile' and opts.blocks_only:
             doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
-            if alpha_exec:
-                doc['metadata']['profile'].update(env={'NANAMI_EXEC_PROFILE':'1'},
-                    observer='Alpha exec/reap counter deltas and QMP counters. Serial output during execution.')
+        if alpha_exec:
+            profile = doc['metadata']['profile']
+            profile.setdefault('env',{})['NANAMI_EXEC_PROFILE'] = '1'
+            profile['observer'] += '. Alpha exec/reap counter deltas with serial output during execution.'
         meta = doc['metadata']
         ext2 = None
         if opts.ext2_from:
@@ -342,14 +343,14 @@ if __name__=='__main__':
     opts = p.parse_args()
     if opts.alpha_exec_profile:
         if (opts.phase!='profile' or opts.accel!='kvm' or opts.base or opts.alter_only or
-                opts.ext2_from or opts.scope or opts.blocks_only or opts.negoto or opts.place):
-            p.error('--alpha-exec-profile requires --phase profile, a fresh KVM build and no other observers')
-        opts.blocks_only = True
+                opts.ext2_from or opts.blocks_only or opts.negoto or opts.place):
+            p.error('--alpha-exec-profile requires --phase profile, a fresh KVM build and no external replacements')
+        opts.blocks_only = not opts.scope
     if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not (opts.blocks_only or opts.scope))):
         p.error('--alter-only supports a normal or --scope server on an unchanged base')
-    if opts.scope_tsc_hz is not None and not (opts.scope and opts.alter_only and opts.accel=='kvm'
+    if opts.scope_tsc_hz is not None and not (opts.scope and (opts.alter_only or opts.alpha_exec_profile) and opts.accel=='kvm'
                                                and 0<opts.scope_tsc_hz<2**56):
-        p.error('--scope-tsc-hz requires a positive KVM frequency with --scope --alter-only')
+        p.error('--scope-tsc-hz requires a positive KVM frequency with --scope and --alter-only or --alpha-exec-profile')
     if opts.place and (opts.phase!='profile' or opts.vcpus!=4):
         p.error('--place is only available for a four-vCPU profile')
     if opts.scope and (opts.phase!='profile' or opts.blocks_only):
@@ -363,7 +364,8 @@ if __name__=='__main__':
             # Keep a diagnostic Alpha outside the normal image cache.
             builds = Path(tmp)/'builds' if opts.alpha_exec_profile else M/'builds'
             opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',builds,
-                                alpha_exec=opts.alpha_exec_profile)
+                                alpha_exec=opts.alpha_exec_profile,
+                                alpha_scope_hz=opts.scope_tsc_hz if opts.alpha_exec_profile else None)
         if opts.alter_only:
             (M/'builds').mkdir(parents=True,exist_ok=True)
             opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp),opts.scope,opts.scope_tsc_hz)

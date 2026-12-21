@@ -162,6 +162,7 @@ def intervals(doc,micro=None):
             calls = sum(g['calls'] for g in groups['syscall'].values()) if 'syscall' in groups else None
             yield dict(system=b['system'],pair=b['pair'],index=t['index'],workload=t['workload'],
                        elapsed_ns=ns,block=io,host_elapsed_ns=s.get('host_elapsed_ns'),
+                       host_threads=s.get('host_threads'),
                        flush_fraction=None if s.get('scope') else io['flush_total_time_ns']/ns,
                        dispatch_span_ns=dispatch_span if calls else None,
                        calls=calls,calls_per_s=calls*1e9/dispatch_span if calls else None,

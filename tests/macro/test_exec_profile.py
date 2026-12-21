@@ -24,3 +24,13 @@ class ExecProfile(unittest.TestCase):
                 decode([bad],3_000_000_000)
         with self.assertRaises(ValueError):
             decode([ROW],None)
+
+    def test_private_and_alias_intervals_are_subsets_of_image_construction(self):
+        row = ROW.replace('counter-ticks', 'aliases=80 runs=3 private=14 alias-ticks=80 private-ticks=450 counter-ticks')
+        d = decode([row],2_000_000_000)
+        self.assertEqual(d['records'][0]['image']['private_ns'],225)
+        self.assertEqual(d['totals_ns']['exec']['image'],300)
+        for old,new in [('private=14','private=16'),('runs=3','runs=0'),
+                        ('alias-ticks=80','alias-ticks=170'),('aliases=80 ','')]:
+            with self.assertRaises(ValueError):
+                decode([row.replace(old,new)],2_000_000_000)

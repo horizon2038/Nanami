@@ -1138,6 +1138,7 @@ impl Alpha {
                 image: image_bytes,
                 elf,
             };
+            let mut detail = exec_profile::Image::default();
             let plan = exec_profile::stamp();
             let mut image_page = 0usize;
             while image_page < image_pages {
@@ -1156,13 +1157,16 @@ impl Alpha {
                         // Source eligibility was checked before replacing the
                         // image. Commit revalidates ownership; any error is fatal
                         // to this exec, never a copy fallback after aliases exist.
+                        let start = exec_profile::stamp();
                         self.map_process_private_snapshot_in_slots(
                             caller, pid, source + offset, image_va, pages * PAGE_SIZE, permissions, Some(image_page),
                         )?;
+                        detail.alias_range(pages, start);
                         image_page += pages;
                         continue;
                     }
                 }
+                let start = exec_profile::stamp();
                 self.materialize_exec_image_page(
                     pid,
                     target.root_node,
@@ -1176,6 +1180,7 @@ impl Alpha {
                     source_pages.as_ref(),
                     None,
                 )?;
+                detail.private_page(start);
                 image_page += 1;
             }
             #[cfg(not(test))]
@@ -1211,6 +1216,7 @@ impl Alpha {
                 pid,
                 image_pages,
                 [begin, dropped, space, plan, image_done, stack_done],
+                detail,
             );
             info!(
                 "[proc] exec memory pid={:>3} image=[{:#018x}..{:#018x}) pages={} entry={:#018x}",

@@ -8,6 +8,7 @@ FIELDS = {
     'exec.drop': ('refs','reset','unmap','remove','ram','deferred'),
     'reap': ('refs','invalidate','revoke','remove','tables','ram','deferred','references','arena','entry'),
 }
+IMAGE_DETAIL = ('aliases','runs','private','alias-ticks','private-ticks')
 HEADER = re.compile(r'\[(exec|exec\.drop|reap)\.profile\] (.*)')
 
 
@@ -27,8 +28,10 @@ def decode(lines,hz):
         pairs = body.split()
         if not pairs or pairs[-1]!='counter-ticks=true':
             raise ValueError('truncated Alpha record')
+        detail = name=='exec' and len(pairs)>len(fields)+2
+        keys = fields + IMAGE_DETAIL if detail else fields
         values = {}
-        for key,pair in zip(('pid',*fields),pairs[:-1],strict=True):
+        for key,pair in zip(('pid',*keys),pairs[:-1],strict=True):
             label,number = pair.split('=')
             if key!=label or not re.fullmatch('[0-9]+',number) or int(number)>=2**64:
                 raise ValueError('corrupt Alpha record')
@@ -38,6 +41,15 @@ def decode(lines,hz):
         ns = {k:round(values[k]*1_000_000_000/hz) for k in fields[1:]}
         records.append(dict(event=name,pid=values['pid'],size=values[fields[0]],
                             unit=fields[0],elapsed_ns=ns))
+        if detail:
+            if (values['aliases']+values['private']>values['image-pages'] or
+                    values['runs']>values['aliases'] or
+                    bool(values['runs'])!=bool(values['aliases']) or
+                    values['alias-ticks']+values['private-ticks']>values['image']):
+                raise ValueError('inconsistent image components')
+            records[-1]['image'] = dict(aliases=values['aliases'],ranges=values['runs'],
+                private=values['private'],alias_ns=round(values['alias-ticks']*1e9/hz),
+                private_ns=round(values['private-ticks']*1e9/hz))
         for k,v in ns.items():
             totals[name][k] += v
     return dict(records=records,totals_ns=totals,

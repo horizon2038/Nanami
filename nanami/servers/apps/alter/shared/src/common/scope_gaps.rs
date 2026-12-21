@@ -44,6 +44,10 @@ pub(crate) struct Wait {
     pub events: i16,
     // 0 other, 1 pipe reader, 2 pipe writer. Never retain a guest pointer.
     pub pipe_end: u8,
+    // The peer port identifies the service without retaining IP addresses
+    // or packet contents. A zero transport denotes a non-Internet FD.
+    pub transport: u8,
+    pub peer_port: u16,
     pub pipe_id: usize,
     pub readers: usize,
     pub writers: usize,

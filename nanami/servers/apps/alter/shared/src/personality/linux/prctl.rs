@@ -122,10 +122,10 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         nanami_runtime::println!("[alter.scope-waits] epoch={} min_ns={} rows={} truncated={}",
                             summary.epoch, crate::common::scope_gaps::LONG_GAP_NS, gaps.waits.len(), gaps.truncated);
                         for (w, bin) in &gaps.waits {
-                            nanami_runtime::println!("[alter.scope-wait] epoch={} pid={} parent={} syscall={} deadline={} count={} fd={} events={} pipe={} end={} readers={} writers={} bytes={} samples={} ns={}",
+                            nanami_runtime::println!("[alter.scope-wait] epoch={} pid={} parent={} syscall={} deadline={} count={} fd={} events={} pipe={} end={} transport={} peer_port={} readers={} writers={} bytes={} samples={} ns={}",
                                 summary.epoch, w.pid, w.parent, w.number.map_or(-1, |n| n as isize),
                                 w.deadline, w.count, w.fd.unwrap_or(-1), w.events, w.pipe_id, w.pipe_end,
-                                w.readers, w.writers, w.bytes, bin.calls, bin.ns);
+                                w.transport, w.peer_port, w.readers, w.writers, w.bytes, bin.calls, bin.ns);
                         }
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];

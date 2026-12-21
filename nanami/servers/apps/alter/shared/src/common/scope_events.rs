@@ -95,6 +95,14 @@ fn parked_tasks(runtime: &mut Runtime, ns: u64) {
         for entry in &wait.entries[..wait.count.min(4)] {
             let mut observed = Wait { fd: Some(entry.fd), events: entry.events, ..row };
             if let Some(file) = runtime.linux_file(task.pid, entry.fd as usize) {
+                observed.transport = match file.kind {
+                    LinuxFileKind::SocketTcp => 6,
+                    LinuxFileKind::SocketUdp => 17,
+                    _ => 0,
+                };
+                if observed.transport != 0 {
+                    observed.peer_port = file.peer_port;
+                }
                 observed.pipe_end = match file.kind {
                     LinuxFileKind::PipeRead => 1,
                     LinuxFileKind::PipeWrite => 2,

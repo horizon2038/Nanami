@@ -807,7 +807,8 @@ fn long_receive_snapshots_are_bounded_and_reset_without_mixing_epochs() {
     gaps.observe_wait(key, LONG_GAP_NS);
     gaps.observe_wait(key, 2 * LONG_GAP_NS);
     gaps.observe_wait(Wait { bytes: 1, ..key }, LONG_GAP_NS);
-    assert_eq!(gaps.waits.len(), 2);
+    gaps.observe_wait(Wait { transport: 17, peer_port: 53, ..key }, LONG_GAP_NS);
+    assert_eq!(gaps.waits.len(), 3);
     assert_eq!((gaps.waits[0].1.calls, gaps.waits[0].1.ns), (2, 3 * LONG_GAP_NS));
     for pid in 100..300 {
         gaps.observe_wait(Wait { pid, ..key }, LONG_GAP_NS);

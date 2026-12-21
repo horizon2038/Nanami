@@ -93,8 +93,8 @@ const EXT2_DOUBLE_INDIRECT_INDEX: usize = 13;
 const EXT2_INODE_BLOCK_POINTERS: usize = 15;
 // Payload budget, independent of filesystem block size; allocated on the heap.
 const EXT2_BLOCK_CACHE_BUDGET: usize = 1024 * 1024;
-// Optional clean-read headroom, allocated once after discovering the
-// filesystem block size. This does not raise the dirty block limit.
+// Optional cache space shared by short reads and ordered writeback.
+// Allocate once after discovering the filesystem block size.
 const EXT2_SHORT_READ_BYTES: usize = 8 * 1024 * 1024;
 const EXT2_INODE_CACHE_ENTRIES: usize = 64;
 // Compact names permit four times the previous short-name working set with

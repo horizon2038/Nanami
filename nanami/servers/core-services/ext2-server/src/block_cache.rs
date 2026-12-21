@@ -179,7 +179,7 @@ impl ReadPlan {
 }
 
 impl BlockCache {
-    /// Preserve write pressure, inode prefetch and the streaming threshold
+    /// Preserve transfer size, inode prefetch and the streaming threshold
     /// independently of how much extra space was available at mount.
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
@@ -666,12 +666,12 @@ impl BlockCache {
         if end <= block {
             return true;
         }
-        // A transfer-sized allocation also dirties its bitmap, indirect
-        // blocks and inode. Leave room for a second window before forcing
-        // a synchronous flush in the middle of that allocation. All dirty
-        // blocks count against the short ring, even overwrites resident in
-        // the bulk ring. Thus a new write always has an evictable slot.
-        let limit = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        // Keep the original one/two-window allowance on small caches. On
+        // larger ones, batch writes in the existing short ring while leaving
+        // one I/O window available for clean reads. Charge dirty overwrites
+        // in the bulk ring too, so a new store always has an evictable slot.
+        let minimum = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        let limit = self.short_slots.saturating_sub(self.io_slots).max(minimum);
         let available = limit - self.dirty_count;
         if count <= available {
             return true;

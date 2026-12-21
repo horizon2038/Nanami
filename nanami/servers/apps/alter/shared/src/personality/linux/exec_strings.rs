@@ -1,18 +1,68 @@
 use super::{
-    map_request_error, Runtime, Word, ALTER_LAUNCH_MAX_ARGS, ALTER_LAUNCH_MAX_ENVS, EFAULT,
-    ENAMETOOLONG, ENOMEM, LINUX_EXEC_SNAPSHOT_ALLOCATION_BYTES, LINUX_EXEC_SNAPSHOT_BYTES,
+    map_request_error, Runtime, Word, ALTER_LAUNCH_MAX_ARGS, E2BIG, EFAULT,
+    ENOMEM, LINUX_EXEC_STACK_BYTES, LINUX_EXEC_SNAPSHOT_ALLOCATION_BYTES, LINUX_EXEC_SNAPSHOT_BYTES,
     LINUX_EXEC_STRING_MAX, LINUX_PAGE_SIZE,
 };
+
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
+use core::mem::size_of;
+
+// An empty string still consumes a full aligned word and one table entry.
+// The exact limit also includes the auxiliary vector and string payloads.
+const MAX_WORDS: usize = LINUX_EXEC_STACK_BYTES / (2 * size_of::<Word>());
+
+pub(super) enum ExecWords {
+    Inline([Word; ALTER_LAUNCH_MAX_ARGS]),
+    Large(Vec<Word>),
+}
+
+impl ExecWords {
+    pub(super) fn new() -> Self {
+        Self::Inline([0; ALTER_LAUNCH_MAX_ARGS])
+    }
+
+    pub(super) fn ensure_len(&mut self, len: usize) -> Result<(), i32> {
+        if len > MAX_WORDS { return Err(E2BIG); }
+        if len <= self.len() { return Ok(()); }
+        let mut words = Vec::new();
+        words.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        words.extend_from_slice(self);
+        words.resize(len, 0);
+        *self = Self::Large(words);
+        Ok(())
+    }
+}
+
+impl Deref for ExecWords {
+    type Target = [Word];
+
+    fn deref(&self) -> &[Word] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Large(words) => words,
+        }
+    }
+}
+
+impl DerefMut for ExecWords {
+    fn deref_mut(&mut self) -> &mut [Word] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Large(words) => words,
+        }
+    }
+}
 
 pub(super) struct ExecStringSnapshot {
     pub(super) buffer: Word,
     pub(super) used: usize,
     pub(super) argc: usize,
     pub(super) envc: usize,
-    pub(super) argv_offsets: [usize; ALTER_LAUNCH_MAX_ARGS],
-    pub(super) argv_lens: [usize; ALTER_LAUNCH_MAX_ARGS],
-    pub(super) env_offsets: [usize; ALTER_LAUNCH_MAX_ENVS],
-    pub(super) env_lens: [usize; ALTER_LAUNCH_MAX_ENVS],
+    pub(super) argv_offsets: ExecWords,
+    pub(super) argv_lens: ExecWords,
+    pub(super) env_offsets: ExecWords,
+    pub(super) env_lens: ExecWords,
 }
 
 pub(super) struct ExecGuestPage<'a> {
@@ -98,46 +148,31 @@ pub(super) fn snapshot_exec_strings(
 
     let mut guest_page =
         ExecGuestPage::new(runtime, runtime.exec_snapshot_buffer + LINUX_EXEC_SNAPSHOT_BYTES as Word);
-    let (argv, argc) = read_guest_pointer_array_args(&mut guest_page, pid, argv_ptr)?;
-    let (envp, envc) = read_guest_pointer_array_envs(&mut guest_page, pid, envp_ptr)?;
-
+    let (argv_offsets, argc) = read_vector(&mut guest_page, pid, argv_ptr)?;
+    let (env_offsets, envc) = read_vector(&mut guest_page, pid, envp_ptr)?;
+    if argc.max(1) + envc > MAX_WORDS { return Err(E2BIG); }
     let mut snapshot = ExecStringSnapshot {
         buffer: runtime.exec_snapshot_buffer,
         used: 0,
         argc,
         envc,
-        argv_offsets: [0; ALTER_LAUNCH_MAX_ARGS],
-        argv_lens: [0; ALTER_LAUNCH_MAX_ARGS],
-        env_offsets: [0; ALTER_LAUNCH_MAX_ENVS],
-        env_lens: [0; ALTER_LAUNCH_MAX_ENVS],
+        argv_offsets,
+        argv_lens: ExecWords::new(),
+        env_offsets,
+        env_lens: ExecWords::new(),
     };
-    let mut i = 0usize;
-    while i < argc {
-        let (offset, len) = snapshot_guest_string(
-            &mut guest_page,
-            pid,
-            runtime.exec_snapshot_buffer,
-            snapshot.used,
-            argv[i],
-        )?;
-        snapshot.argv_offsets[i] = offset;
-        snapshot.argv_lens[i] = len;
-        snapshot.used = offset + len;
-        i += 1;
-    }
-    i = 0;
-    while i < envc {
-        let (offset, len) = snapshot_guest_string(
-            &mut guest_page,
-            pid,
-            runtime.exec_snapshot_buffer,
-            snapshot.used,
-            envp[i],
-        )?;
-        snapshot.env_offsets[i] = offset;
-        snapshot.env_lens[i] = len;
-        snapshot.used = offset + len;
-        i += 1;
+    // Decode pointers once, then reuse those slots for private byte offsets.
+    for (count, offsets, lengths) in [
+        (argc, &mut snapshot.argv_offsets, &mut snapshot.argv_lens),
+        (envc, &mut snapshot.env_offsets, &mut snapshot.env_lens),
+    ] {
+        lengths.ensure_len(count)?;
+        for (address, len) in offsets[..count].iter_mut().zip(lengths.iter_mut()) {
+            (*address, *len) = snapshot_guest_string(
+                &mut guest_page, pid, snapshot.buffer, snapshot.used, *address,
+            )?;
+            snapshot.used += *len;
+        }
     }
     Ok(snapshot)
 }
@@ -171,7 +206,7 @@ pub(super) fn snapshot_guest_string(
             .checked_add(copied)
             .and_then(|value| value.checked_add(chunk))
             .filter(|end| *end <= LINUX_EXEC_SNAPSHOT_BYTES)
-            .ok_or(ENOMEM)?;
+            .ok_or(E2BIG)?;
         unsafe {
             ::core::ptr::copy_nonoverlapping(
                 page.as_ptr(),
@@ -184,27 +219,23 @@ pub(super) fn snapshot_guest_string(
             return Ok((offset, end - offset));
         }
     }
-    Err(ENAMETOOLONG)
+    Err(E2BIG)
 }
 
-pub(super) fn read_guest_pointer_array_args(
-    guest_page: &mut ExecGuestPage,
-    pid: Word,
-    array_ptr: Word,
-) -> Result<([Word; ALTER_LAUNCH_MAX_ARGS], usize), i32> {
-    let mut out = [0; ALTER_LAUNCH_MAX_ARGS];
-    let count = read_guest_pointer_array(guest_page, pid, array_ptr, &mut out)?;
-    Ok((out, count))
-}
-
-pub(super) fn read_guest_pointer_array_envs(
-    guest_page: &mut ExecGuestPage,
-    pid: Word,
-    array_ptr: Word,
-) -> Result<([Word; ALTER_LAUNCH_MAX_ENVS], usize), i32> {
-    let mut out = [0; ALTER_LAUNCH_MAX_ENVS];
-    let count = read_guest_pointer_array(guest_page, pid, array_ptr, &mut out)?;
-    Ok((out, count))
+pub(super) fn read_vector(
+    page: &mut ExecGuestPage, pid: Word, base: Word,
+) -> Result<(ExecWords, usize), i32> {
+    let mut out = ExecWords::new();
+    let mut count = 0;
+    loop {
+        let address = base.checked_add(count * size_of::<Word>()).ok_or(EFAULT)?;
+        count += read_guest_pointer_array(page, pid, address, &mut out[count..])?;
+        if count < out.len() { return Ok((out, count)); }
+        // A full batch is not a terminator. The next word must be readable,
+        // even if it starts in a new page. MAX_WORDS cannot fit with auxv.
+        if count == MAX_WORDS { return Err(E2BIG); }
+        out.ensure_len((count * 2).min(MAX_WORDS))?;
+    }
 }
 
 pub(super) fn read_guest_pointer_array(

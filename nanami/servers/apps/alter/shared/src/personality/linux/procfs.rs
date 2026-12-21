@@ -581,12 +581,19 @@ fn cmdline(
     // Keep both the pointer snapshot and the live string samples private.
     // cmdline may target a different process and must not overwrite POSIX SHM.
     let mut pointers = [[0u8; size_of::<Word>()]; ALTER_LAUNCH_MAX_ARGS];
-    let argc = process.argument_count.min(pointers.len());
-    copyin_bytes(runtime, subject, process.argument_vector, pointers[..argc].as_flattened_mut())
-        .map_err(|_| EIO)?;
+    let (vector, argc) = (process.argument_vector, process.argument_count);
     let mut sample = [0u8; 128];
     let mut used = 0;
-    for &pointer in &pointers[..argc] {
+    for index in 0..argc {
+        let slot = index % pointers.len();
+        if slot == 0 {
+            let count = (argc - index).min(pointers.len());
+            let offset = index.checked_mul(size_of::<Word>()).ok_or(EIO)?;
+            let address = vector.checked_add(offset).ok_or(EIO)?;
+            copyin_bytes(runtime, subject, address, pointers[..count].as_flattened_mut())
+                .map_err(|_| EIO)?;
+        }
+        let pointer = pointers[slot];
         let mut cursor = Word::from_ne_bytes(pointer);
         let mut remaining = LINUX_EXEC_STRING_MAX;
         while remaining != 0 {

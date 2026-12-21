@@ -114,6 +114,7 @@ pub(super) fn sys_execve(
             }
         }
     };
+    super::exec_stack::validate_stack(&snapshot, execfn_len)?;
     let personality = runtime
         .managed_process(pid)
         .map(|process| process.personality)

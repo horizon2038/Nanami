@@ -1,6 +1,7 @@
 //! Actual exec pointer decoder versus the former per-word checked-copy model.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate alloc;
 type Word = usize;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/nul_scan.rs"]
 pub mod nul_scan;
@@ -39,7 +40,7 @@ fn copyin_owned(_: &Runtime, pid: Word, page: Word, output: &mut [core::mem::May
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/exec_strings.rs"]
 mod production;
-use production::ExecStringSnapshot;
+use production::{ExecStringSnapshot, ExecWords};
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/exec_script.rs"]
 mod exec_script;
 
@@ -66,8 +67,8 @@ fn shebang_argv_replaces_arg0_keeps_environment_and_supports_nested_scripts() {
     buffer[..13].copy_from_slice(b"oldARGK=VALUE");
     let mut snapshot = ExecStringSnapshot {
         buffer: buffer.as_mut_ptr() as usize, used: 13, argc: 2, envc: 1,
-        argv_offsets: [0; ALTER_LAUNCH_MAX_ARGS], argv_lens: [0; ALTER_LAUNCH_MAX_ARGS],
-        env_offsets: [0; ALTER_LAUNCH_MAX_ENVS], env_lens: [0; ALTER_LAUNCH_MAX_ENVS],
+        argv_offsets: ExecWords::new(), argv_lens: ExecWords::new(),
+        env_offsets: ExecWords::new(), env_lens: ExecWords::new(),
     };
     snapshot.argv_offsets[1] = 3; snapshot.argv_lens[..2].copy_from_slice(&[3, 3]);
     snapshot.env_offsets[0] = 6; snapshot.env_lens[0] = 7;
@@ -78,6 +79,11 @@ fn shebang_argv_replaces_arg0_keeps_environment_and_supports_nested_scripts() {
     assert_eq!(&buffer[snapshot.env_offsets[0]..][..snapshot.env_lens[0]], b"K=VALUE");
     let before = snapshot.used;
     snapshot.argc = ALTER_LAUNCH_MAX_ARGS;
+    exec_script::prepend(&mut snapshot, &exec_script::parse(b"#!/bin/sh\n").unwrap(), b"script").unwrap();
+    assert_eq!(snapshot.argc, 65);
+    assert!(snapshot.used > before);
+    let before = snapshot.used;
+    snapshot.argc = LINUX_EXEC_STACK_BYTES / 16;
     assert_eq!(exec_script::prepend(&mut snapshot, &exec_script::parse(b"#!/bin/sh\n").unwrap(), b"script"), Err(E2BIG));
     assert_eq!(snapshot.used, before);
 }
@@ -168,7 +174,7 @@ fn exec_string_search_keeps_nul_length_page_reads_and_initialized_output_prefix(
             let mut page=production::ExecGuestPage {runtime:&Runtime { exec_snapshot_buffer: 0, exec_snapshot_buffer_size: 0 },buffer:page_bytes.as_mut_ptr() as Word,pid:0,page:0,valid:false};
             let mut output=vec![0xa5u8;LINUX_EXEC_SNAPSHOT_BYTES];
             let result=production::snapshot_guest_string(&mut page,7,output.as_mut_ptr() as Word,13,base+offset);
-            assert_eq!(result,if len==4096 {Err(ENAMETOOLONG)} else {Ok((13,len))});
+            assert_eq!(result,if len==4096 {Err(E2BIG)} else {Ok((13,len))});
             assert!(output[..13].iter().chain(&output[13+len..]).all(|b|*b==0xa5));
             assert!(output[13..13+len].iter().all(|b|*b==0x81));
             let last=(offset+len.min(4095))/LINUX_PAGE_SIZE;
@@ -197,4 +203,57 @@ fn failed_page_change_must_reload_the_previous_pointer_array() {
     assert!(!page.valid);
     assert_eq!(production::read_guest_pointer_array(&mut page, 7, base, &mut output), Ok(0));
     MEMORY.with(|m| assert_eq!(m.borrow().calls, [(7, base), (7, second), (7, base)]));
+}
+
+#[test]
+fn long_exec_vectors_preserve_every_argument_and_environment_entry() {
+    let base = 0x10000;
+    let mut bytes = vec![0; LINUX_EXEC_SNAPSHOT_ALLOCATION_BYTES];
+    let mut runtime = Runtime { exec_snapshot_buffer: bytes.as_mut_ptr() as Word,
+                                exec_snapshot_buffer_size: bytes.len() };
+    for count in [0, 1, 63, 64, 65, 128, 257, 513] {
+        let mut memory = Memory::default();
+        let mut data = vec![0; LINUX_PAGE_SIZE * 8];
+        let argv = 4093;
+        let envp = 3 * LINUX_PAGE_SIZE + 511;
+        for i in 0..count {
+            let start = 5 * LINUX_PAGE_SIZE + 8 * i;
+            let value = format!("a{i}");
+            data[start..start+value.len()].copy_from_slice(value.as_bytes());
+            data[argv+i*8..argv+i*8+8].copy_from_slice(&(base+start).to_ne_bytes());
+            data[envp+i*8..envp+i*8+8].copy_from_slice(&(base+start+1).to_ne_bytes());
+        }
+        for (i, page) in data.chunks(LINUX_PAGE_SIZE).enumerate() {
+            memory.pages.insert(base + i * LINUX_PAGE_SIZE, page.to_vec());
+        }
+        MEMORY.with(|m| *m.borrow_mut() = memory);
+        let result = production::snapshot_exec_strings(&mut runtime, 7, base+argv, base+envp);
+        if count == 513 {
+            assert!(matches!(result, Err(E2BIG)));
+            continue;
+        }
+        let saved = result.unwrap();
+        assert_eq!((saved.argc, saved.envc), (count, count));
+        for i in 0..count {
+            let at = saved.argv_offsets[i];
+            assert_eq!(&bytes[at..at+saved.argv_lens[i]],format!("a{i}").as_bytes());
+            let at = saved.env_offsets[i];
+            assert_eq!(&bytes[at..at+saved.env_lens[i]],i.to_string().as_bytes());
+        }
+    }
+}
+
+#[test]
+fn full_pointer_batch_requires_a_readable_terminator() {
+    let base = 0x10000;
+    let mut memory = Memory::default();
+    memory.pages.insert(base, vec![1; LINUX_PAGE_SIZE]);
+    MEMORY.with(|m| *m.borrow_mut() = memory);
+    let mut bytes = vec![0; LINUX_EXEC_SNAPSHOT_ALLOCATION_BYTES];
+    let mut runtime = Runtime { exec_snapshot_buffer: bytes.as_mut_ptr() as Word,
+                                exec_snapshot_buffer_size: bytes.len() };
+    let address = base + LINUX_PAGE_SIZE - 64 * size_of::<Word>();
+    let result = production::snapshot_exec_strings(&mut runtime, 7, address, 0);
+    assert!(matches!(result, Err(EFAULT)));
+    MEMORY.with(|m| assert_eq!(m.borrow().calls, [(7,base), (7,base+LINUX_PAGE_SIZE)]));
 }

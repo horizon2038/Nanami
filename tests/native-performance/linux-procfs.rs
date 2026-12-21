@@ -780,6 +780,13 @@ fn cmdline_preserves_nul_separators_live_arguments_and_offsets() {
     assert_eq!(procfs::read(&mut runtime, 9, value, 4, &mut text), Ok(2));
     assert_eq!(&text[..2], b"c\0");
     assert!(runtime._shm.iter().all(|byte| *byte == 0x5a));
+    let mut many = [a.as_ptr() as usize; 257];
+    many[256] = b.as_ptr() as usize;
+    register(unsafe { std::slice::from_raw_parts(many.as_ptr().cast(), std::mem::size_of_val(&many)) });
+    runtime.managed[0].argument_vector = many.as_ptr() as usize;
+    runtime.managed[0].argument_count = many.len();
+    assert_eq!(procfs::read(&mut runtime, 9, value, 255 * 3, &mut text), Ok(6));
+    assert_eq!(&text, b"sh\0-c\0");
     runtime.managed[0].argument_vector = 0;
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Err(EIO));
     runtime.managed[0].exited = true;

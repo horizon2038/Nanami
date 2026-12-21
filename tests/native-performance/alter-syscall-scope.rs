@@ -835,3 +835,29 @@ fn macro_clock_identifies_the_precise_rate_and_preserves_fractional_cycles() {
         assert!(std::panic::catch_unwind(|| controller::scope_clock(Some(invalid))).is_err());
     }
 }
+
+#[test]
+fn exec_and_scalar_writes_partition_io_without_changing_dispatch_totals() {
+    let mut observer = Controller::monotonic();
+    observer.command(1, b"nscope.time", || Some(100)).unwrap();
+    let phases = [
+        (IoPhase::ExecStrings, "exec-strings"), (IoPhase::ExecImage, "exec-image"),
+        (IoPhase::ExecInterpreter, "exec-interpreter"),
+        (IoPhase::ExecReplaceShareable, "exec-replace-shareable"),
+        (IoPhase::ExecReplacePrivate, "exec-replace-private"),
+        (IoPhase::ExecInstall, "exec-install"), (IoPhase::ExecTrack, "exec-track"),
+        (IoPhase::ExecStack, "exec-stack"), (IoPhase::WriteCopy, "write-copy"),
+        (IoPhase::WritePosix, "write-posix"),
+    ];
+    let mut now = 100;
+    for (phase, name) in phases {
+        assert_eq!(controller::IO_PHASE_NAMES[phase as usize], name);
+        let sample = observer.io_sample(|| Some(now));
+        now += 1;
+        observer.record_io(sample, phase, || Some(now)).unwrap();
+    }
+    assert!(matches!(observer.command(1, b"nscope.stop", || Some(now)).unwrap(),
+                     Command::Stopped(summary) if summary.valid));
+    assert_eq!(observer.io_totals().unwrap().iter().map(|r| r.ticks).sum::<u64>(), 10);
+    assert!(observer.totals().unwrap().iter().all(|r| *r == Total::default()));
+}

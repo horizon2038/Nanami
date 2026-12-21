@@ -57,19 +57,23 @@ pub(crate) const SHARED_PHASE_NAMES: [&str; 4] = [
     "single-page", "backing-pages", "alias-pages", "publish-rights",
 ];
 
-/// Independent, nonoverlapping open/read and DRM transfer leaves. Read bodies
+/// Independent, nonoverlapping exec, scalar write, open/read and DRM transfer leaves. Read bodies
 /// include provider waits/copyout, never time parked after return. DRM copying
 /// and publishing exclude one another; publishing is not native scanout time.
 #[derive(Clone, Copy)]
 pub(crate) enum IoPhase {
     OpenPath, OpenResolve, OpenInstall, OpenVirtual, OpenProvider,
     ReadPosix, ReadPosixCursor, ReadUnix, ReadPipe, ReadNetwork, ReadVirtual, ReadTerminal, ReadResource,
+    WriteCopy, WritePosix, ExecStrings, ExecImage, ExecInterpreter,
+    ExecReplaceShareable, ExecReplacePrivate, ExecInstall, ExecTrack, ExecStack,
     DrmClips, DrmSurface, DrmCopy, DrmPublish,
 }
-pub(crate) const IO_PHASE_NAMES: [&str; 17] = [
+pub(crate) const IO_PHASE_NAMES: [&str; 27] = [
     "open-path", "open-resolve", "open-install", "open-virtual", "open-provider",
     "read-posix", "read-posix-cursor", "read-unix", "read-pipe", "read-network", "read-virtual",
     "read-terminal", "read-resource",
+    "write-copy", "write-posix", "exec-strings", "exec-image", "exec-interpreter",
+    "exec-replace-shareable", "exec-replace-private", "exec-install", "exec-track", "exec-stack",
     "drm-clips", "drm-surface", "drm-copy", "drm-publish",
 ];
 

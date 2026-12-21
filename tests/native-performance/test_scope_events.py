@@ -105,6 +105,10 @@ class EventScopeTest(unittest.TestCase):
 
     def test_io_phases_are_complete_and_independent_of_outer_and_mapping_totals(self):
         packet, serial = fixture()
+        legacy = serial + ''.join(f'[alter.scope-io] epoch=7 phase={name} calls=1 ns=1\n'
+                                  for name in scope_events.BASE_IO_PHASES)
+        self.assertEqual(scope_events.decode(packet, legacy)['io_phases']['measured_leaf_ns'],
+                         len(scope_events.BASE_IO_PHASES))
         for name in scope_events.IO_PHASES:
             serial += f'[alter.scope-io] epoch=7 phase={name} calls=1 ns=1\n'
         result = scope_events.decode(packet, serial)

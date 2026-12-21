@@ -1,4 +1,4 @@
-//! Diagnostic open/read intervals, independent of nested mapping/event ledgers.
+//! Diagnostic I/O and exec intervals, independent of nested mapping/event ledgers.
 use super::{scope_controller::nanoseconds, state::{LinuxFile, LinuxFileKind, Runtime}, syscall_scope::Sample};
 pub(crate) use super::scope_controller::IoPhase;
 

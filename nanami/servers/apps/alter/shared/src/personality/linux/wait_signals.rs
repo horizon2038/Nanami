@@ -215,7 +215,7 @@ fn wake_child(runtime: &mut Runtime, child_pid: Word, vfork_only: bool) {
             }
             if write_syscall_return(pcb, context, value).is_ok() {
                 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                if vfork && pid == child.parent_pid && !child.exited {
+                if runtime.loader_placement && vfork && pid == child.parent_pid && !child.exited {
                     if let Some(task) = runtime.managed_process_mut(child_pid) {
                         task.burst.after_vfork_exec();
                     }

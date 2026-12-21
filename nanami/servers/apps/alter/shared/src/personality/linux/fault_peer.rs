@@ -254,8 +254,11 @@ pub fn place(
             // placement hint when no receiver is available.
             SYS_GETPPID | SYS_GETPGRP => runtime.fault_routes[slot].get() == Route::Disabled,
             SYS_GETSID | SYS_GETPGID | SYS_GETPRIORITY => true,
-            SYS_MMAP => args[3] & LINUX_MAP_ANONYMOUS != 0 && args[1] <= 16 * LINUX_PAGE_SIZE,
-            SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE,
+            // A demand reservation and its untouched release cost one VMA
+            // edit even for a large range. Keep the size limit for other work.
+            SYS_MMAP => args[3] & LINUX_MAP_ANONYMOUS != 0
+                && (args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap()),
+            SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap(),
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_SENDMSG | SYS_RECVMSG
             | SYS_SENDTO | SYS_RECVFROM => value > 0 && value as Word <= LINUX_PAGE_SIZE
                 && task.files.get(args[0]).is_some_and(|f| f.kind == LinuxFileKind::SocketUnix),

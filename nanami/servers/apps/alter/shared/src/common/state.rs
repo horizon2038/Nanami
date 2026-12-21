@@ -576,6 +576,8 @@ pub struct Runtime {
     pub write_window: page_window::WriteWindow,
     /// Accepted fault whose reply has not yet been sent. Not a runnable task.
     pub current_fault_pid: Word,
+    #[cfg(target_arch = "x86_64")]
+    pub reservation: fault_route::Reservation,
     pub ptys: pty::Ptys,
     pub terminal_controls: [TerminalControl; ALTER_CONTROL_CLIENT_MAX],
     pub clients: [clients::ClientMemory; ALTER_CONTROL_CLIENT_MAX],
@@ -703,6 +705,8 @@ impl Runtime {
             wait_shape: super::wait_shape::Trace::new(),
             write_window: page_window::WriteWindow::new(),
             current_fault_pid: 0,
+            #[cfg(target_arch = "x86_64")]
+            reservation: fault_route::Reservation::default(),
             terminal_controls: [TerminalControl::EMPTY; ALTER_CONTROL_CLIENT_MAX],
             ptys: pty::Ptys::new(),
             clients: [clients::ClientMemory::EMPTY; ALTER_CONTROL_CLIENT_MAX],

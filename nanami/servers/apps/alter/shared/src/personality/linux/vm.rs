@@ -190,6 +190,13 @@ fn mmap_inner(
             super::private_memory::mark_shared(runtime, pid);
             runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_first_touch(base, base + mapped);
         }
+        #[cfg(target_arch = "x86_64")]
+        if deferred {
+            // Only this branch has just reserved a fresh gap without publishing
+            // backing. MAP_FIXED, file mappings and eager allocations never arm it.
+            let generation = exclusive_generation(runtime, pid);
+            runtime.reservation.reserved(pid, base, mapped, generation);
+        }
         return Ok(base);
     }
 
@@ -403,11 +410,52 @@ const STREAMED_FINAL_PERMISSIONS: bool = FINAL_PERMISSIONS
         None => true,
     };
 
+/// No other task may populate the reservation while the controller waits.
+/// A fresh mmap leaves the caller on the central fault route. Any first touch
+/// therefore delivers an event here before the next guest syscall.
+#[cfg(target_arch = "x86_64")]
+fn exclusive_generation(runtime: &Runtime, pid: Word) -> Word {
+    use crate::state::{OsPersonality, VmMembers};
+    if pid == 0 || runtime.current_fault_pid != pid || runtime.signals_pending {
+        return 0;
+    }
+    let Some(slot) = runtime.managed_slot(pid) else { return 0; };
+    let task = &runtime.managed[slot];
+    if task.exited || task.vm_group == 0 || task.vm_members != VmMembers::singleton(slot)
+        || task.personality != OsPersonality::Linux
+        || task.mode != nanami_uapi::alter::ExecutionMode::UnderTheDesk
+        || task.mmap_waiting || task.file_io_waiting || task.trace_enabled || task.diagnostics_enabled
+    {
+        return 0;
+    }
+    task.mappings.generation()
+}
+
+pub(super) fn guest_munmap(
+    runtime: &mut Runtime, pid: Word, addr: Word, len: Word,
+) -> Result<Word, i32> {
+    #[cfg(target_arch = "x86_64")]
+    let untouched = {
+        let generation = exclusive_generation(runtime, pid);
+        runtime.reservation.take_release(pid, addr, len, generation)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let untouched = false;
+    unmap(runtime, pid, addr, len, untouched)
+}
+
 pub(super) fn sys_munmap(
     runtime: &mut Runtime,
     pid: Word,
     addr: Word,
     len: Word,
+) -> Result<Word, i32> {
+    // Internal rollback, remap and MAP_FIXED always reconcile with Alpha.
+    unmap(runtime, pid, addr, len, false)
+}
+
+fn unmap(
+    runtime: &mut Runtime, pid: Word, addr: Word, len: Word, untouched: bool,
 ) -> Result<Word, i32> {
     if (addr & (LINUX_PAGE_SIZE - 1)) != 0 {
         return Err(EINVAL);
@@ -436,7 +484,9 @@ pub(super) fn sys_munmap(
     while let Some(mapping) = runtime.next_mapping(pid, cursor, end) {
         let start = cursor.max(mapping.base);
         let next = end.min(mapping.base.checked_add(mapping.size).ok_or(EINVAL)?);
-        release_present_mapping_pages(runtime, pid, start, next - start)?;
+        if !untouched || start != addr || next != end || !mapping.anonymous {
+            release_present_mapping_pages(runtime, pid, start, next - start)?;
+        }
         if !runtime.remove_mapping(pid, start, next - start) {
             return Err(ENOMEM);
         }

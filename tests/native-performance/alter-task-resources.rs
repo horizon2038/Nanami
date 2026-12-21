@@ -668,6 +668,51 @@ fn a_new_guest_cannot_inherit_a_reused_pcb_slots_local_route() {
 }
 
 #[test]
+fn untouched_reservation_is_valid_only_for_the_next_controller_event() {
+    let mut record = fault_route::Reservation::default();
+    assert!(!record.cheap());
+    for len in [4096, 2 << 20] {
+        record.reserved(42, 0x400000, len, 9);
+        assert!(record.cheap());
+        assert!(!record.take_release(42, 0x400000, len, 9)); // nested operation
+        record.begin_event();
+        assert!(!record.cheap());
+        assert!(record.take_release(42, 0x400000, len, 9));
+        assert!(record.cheap());
+        record.begin_event();
+        assert!(!record.take_release(42, 0x400000, len, 9));
+        record.reserved(42, 0x400000, len, 10);
+        record.begin_event(); // page fault, signal, fork, copyout or another client
+        record.begin_event();
+        assert!(!record.take_release(42, 0x400000, len, 10));
+    }
+}
+
+#[test]
+fn release_needs_the_original_task_range_and_nonzero_backing_generation() {
+    for (pid, base, bytes, generation) in [
+        (43, 0x400000, 8192, 9),
+        (42, 0x401000, 8192, 9),
+        (42, 0x400000, 4096, 9),
+        (42, 0x400000, 12288, 9),
+        (42, 0x400000, 8192, 0),
+        (42, 0x400000, 8192, 10),
+    ] {
+        let mut record = fault_route::Reservation::default();
+        record.reserved(42, 0x400000, 8192, 9);
+        record.begin_event();
+        assert!(!record.take_release(pid, base, bytes, generation));
+        assert!(!record.cheap());
+        assert!(!record.take_release(42, 0x400000, 8192, 9));
+    }
+    let mut shared = fault_route::Reservation::default();
+    shared.reserved(42, 0x400000, 8192, 0);
+    assert!(shared.cheap());
+    shared.begin_event();
+    assert!(!shared.take_release(42, 0x400000, 8192, 0));
+}
+
+#[test]
 fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
     let mut run = fault_route::Burst::new();
     let mut hints = Vec::new();

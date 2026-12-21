@@ -8,6 +8,42 @@ pub enum FaultRoute {
     Disabled,
 }
 
+/// One controller-wide record, never copied to a child or a VM peer. Only the
+/// very next event may return an untouched, private, unbacked reservation.
+/// Generation zero still describes cheap work, but cannot authorize a release.
+#[derive(Default)]
+pub struct Reservation {
+    current: bool,
+    range: Option<(usize, usize, usize, usize)>,
+}
+
+impl Reservation {
+    pub fn begin_event(&mut self) {
+        if !self.current {
+            self.range = None;
+        }
+        self.current = false;
+    }
+
+    pub fn reserved(&mut self, pid: usize, base: usize, bytes: usize, generation: usize) {
+        self.current = true;
+        self.range = (generation != 0).then_some((pid, base, bytes, generation));
+    }
+
+    pub fn take_release(&mut self, pid: usize, base: usize, bytes: usize, generation: usize) -> bool {
+        if self.current || self.range.take() != Some((pid, base, bytes, generation)) {
+            return false;
+        }
+        self.current = true;
+        true
+    }
+
+    /// Placement hint for the operation just completed, not evidence about PTEs.
+    pub fn cheap(&self) -> bool {
+        self.current
+    }
+}
+
 impl FaultRoute {
     // Routing changes cost more than a single call. Do not install a receiver
     // on an isolated query or alternate between resolvers for mixed traffic.

@@ -82,7 +82,9 @@ about another task. Local identity calls stay on the guest CPU.
 
 Alter counts consecutive successful short calls per task. Eligible calls
 include getpgid, getsid, getpriority, anonymous mappings and unmaps up
-to 16 pages, and UNIX socket transfers of 1 to 4096 bytes. After eight
+to 16 pages, and UNIX socket transfers of 1 to 4096 bytes. A private
+anonymous mmap that the pager automatically defers also counts at any
+size, as does the immediate release described below. After eight
 calls it asks Alpha to move the fault-blocked task. When the task's
 receiver is disabled, getppid and getpgrp also count. A different operation,
 a blocked or failed call, or a gap exceeding 2^23 supervisor TSC ticks
@@ -96,6 +98,29 @@ configuration succeeds. Explicit placement takes precedence. A refusal
 leaves the syscall result intact. A task without an eligible destination
 skips further requests until it creates a VM peer. Local identity replies
 still use a receiver on the guest thread's CPU.
+
+## Untouched anonymous reservations
+
+The controller remembers one newly deferred range until the next event.
+Only an exclusive UtD task can omit the release request to Alpha. Its
+next event must be a guest munmap for the same PID, exact page-rounded
+range and nonzero mapping generation. The controller still validates
+the request and removes the VMA. A page fault, copyout syscall, fork,
+notification or unrelated event consumes the opportunity. Shared VMs,
+partial unmaps, internal rollback and fixed replacements use the usual
+release path. The placement hint alone cannot authorize a release.
+
+The receiver cannot commit a VMA change from its read-only snapshot.
+Its stack is visible to the guest and discarded between requests. Local
+allocation would require a preauthorized address range and a trusted
+record of allocations outside guest-writable memory. The controller
+would need to reconcile that record before handling faults, resource
+limits, fork, VM sharing and overlapping mappings.
+
+Build `tests/alter-linux/reservation-lifetime.c` with
+`gcc -O2 -pthread -static -no-pie`. Check for exit status zero and
+`RESERVATION-LIFETIME-PASS` on 1 and 4 vCPUs. It checks reuse after a
+write or copyout, partial release, fork and access by a VM peer.
 
 ## Private address spaces
 

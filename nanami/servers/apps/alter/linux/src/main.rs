@@ -168,6 +168,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             ServiceEvent::Fault { .. } => common::scope_events::EventKind::OtherFault,
         };
 
+        // Count every event, including notifications, handbacks and page faults.
+        // A guest access must expire the reservation before it can acquire RAM.
+        #[cfg(target_arch = "x86_64")]
+        runtime.reservation.begin_event();
         runtime.current_fault_pid = 0;
         let mut fault_pid = 0;
         pending = match event {

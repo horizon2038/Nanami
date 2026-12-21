@@ -210,7 +210,7 @@ Explicit `--linux-bin` / `--freebsd-bin` files still use the legacy `/bin`
 location and basename naming. `--linux-rootfs-dir` adds a tree directly under
 `/alter/linux`. Neither tree importer follows host symlink targets; special
 files and conflicting destinations are rejected. The
-[Tiny Core port recipe](../../thirdparty/tinycore/README.md) builds a private
+[Tiny Core port recipe](../thirdparty/tinycore/README.md) builds a private
 distribution rootfs and loads its explicit console or Xfbdev/FLWM/wbar desktop init
 profile through Negoto/Alter, without replacing the Nanami session or changing
 the Kernel. The desktop uses `io.nanami.graphics="true"` in its OCI annotations
@@ -264,7 +264,7 @@ for a health check or an authorization grant. Imports expose only the named
 managed stateless-control Service. They do not grant parent memory/device APIs
 or make local PIDs meaningful in another domain. See the
 [child-domain contract](architecture.md#explicit-service-imports) and
-[test configurations](../../tests/alpha/guest/child.conf).
+[test configurations](../tests/alpha/guest/child.conf).
 
 ## Connecting to a Service
 
@@ -347,7 +347,7 @@ management notification and, for profile 3, work notification. The helpers bind
 notifications and return `ProviderEvent::Request`, `Event` or `Retired` from
 `receive()`. Reply to each accepted request with `Receiver::reply` before the
 next receive. On `Retired`, unregister with `retire_provider(receiver.id)` and
-exit. See the [Provider fixture](../../tests/alpha/guest/provider.rs) for the
+exit. See the [Provider fixture](../tests/alpha/guest/provider.rs) for the
 sequential lifecycle; its test-only rendezvous is not a general discovery API.
 
 An authorized manager uses `publish(name, provider)`, obtains `binding_state`,
@@ -370,7 +370,7 @@ counts are not. On resource-rescan hints a Provider enumerates
 
 The x86_64 C++ SDK exposes `connect_managed_service`, `close_managed_session`,
 `create_session_buffer`, `session_buffer` and `connect_session_event` in
-[`nanami.hpp`](../servers/uapi/include/nanami/nanami.hpp). Cross-domain imports
+[`nanami.hpp`](../nanami/servers/uapi/include/nanami/nanami.hpp). Cross-domain imports
 currently accept profile 1 only. Private heaps, legacy subscriptions and device
 DMA do not become migratable by selecting a managed profile.
 
@@ -439,7 +439,7 @@ has its own termios, process group, Ctrl-C handling and window size. Leave
 Terminal-mode with `Ctrl-\ Ctrl-N`; `exit` ends the shell. The builder adds
 `sh` aliases for BusyBox only if an explicit shell is absent. Existing images
 need an explicit rootfs rebuild to acquire those aliases. See the
-[syscall reference](../servers/apps/alter/linux/linux-supported-syscalls.md#unix98-pseudoterminals)
+[syscall reference](../nanami/servers/apps/alter/linux/linux-supported-syscalls.md#unix98-pseudoterminals)
 for supported operations and limits. Negoto's OCI console allocation remains
 a separate interface; this does not enable its `terminal: true` profile.
 
@@ -458,7 +458,7 @@ bundle; it does not pull registry images or unpack OCI layers.
 The default system manifest starts `/bin/negoto serve` as `negoto-service`.
 State persists across CLI invocations for the service's lifetime, not across
 reboots. The checked-in x86_64 BusyBox sample is at
-[`samples/negoto/bundles/busybox/config.json`](../../samples/negoto/bundles/busybox/config.json).
+[`samples/negoto/bundles/busybox/config.json`](../samples/negoto/bundles/busybox/config.json).
 It starts `/bin/busybox sh -i` with a readonly rootfs. `process.terminal` stays
 false: the invoking Nanami Shell's terminal is used without allocating a PTY.
 Alter implements `TIOCGPGRP`, `TIOCSPGRP` and `TIOCGSID` using tracked session

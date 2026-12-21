@@ -119,7 +119,7 @@ igb-class (including I211) queue-zero backends through the unchanged
 `net-device` SHM/batch/notification protocol. Only one selected interface is
 published. Firmware INTx is preferred; unresolved/busy IRQs use a bounded
 timer-driven RX fallback without modifying Kernel interrupt routing.
-See the [Intel NIC guide](../servers/core-services/intel-net/README.md) for the
+See the [Intel NIC guide](../nanami/servers/core-services/intel-net/README.md) for the
 binding table, multi-NIC selection, DMA lifetime, test commands and physical
 validation boundaries.
 

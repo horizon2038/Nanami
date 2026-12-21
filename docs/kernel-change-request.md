@@ -29,11 +29,11 @@ not be used as descriptions of the corrected kernel.
   enumeration is needed for ordinary Port revoke.
 
 The current implementation is in
-[`capability_node.cpp`](../../spencer/A9N/src/kernel/capability/capability_node.cpp),
-[`capability_node_reclamation.cpp`](../../spencer/A9N/src/kernel/capability/capability_node_reclamation.cpp),
-[`capability_component.hpp`](../../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp),
-[`process_control_block.cpp`](../../spencer/A9N/src/kernel/capability/process_control_block.cpp)
-and [`ipc_port.cpp`](../../spencer/A9N/src/kernel/capability/ipc_port.cpp).
+[`capability_node.cpp`](../spencer/A9N/src/kernel/capability/capability_node.cpp),
+[`capability_node_reclamation.cpp`](../spencer/A9N/src/kernel/capability/capability_node_reclamation.cpp),
+[`capability_component.hpp`](../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp),
+[`process_control_block.cpp`](../spencer/A9N/src/kernel/capability/process_control_block.cpp)
+and [`ipc_port.cpp`](../spencer/A9N/src/kernel/capability/ipc_port.cpp).
 Node cleanup and object teardown are distinct responsibilities; no separate
 pre-revoke callback is required. Capability slots remain eight machine words.
 
@@ -80,7 +80,7 @@ python3 tests/alpha/boot-smoke.py --arch aarch64 --image out/probe-arm.img \
 ```
 
 The probe's assertions are in
-[`tests/alpha/capabilities/src/main.rs`](../../tests/alpha/capabilities/src/main.rs).
+[`tests/alpha/capabilities/src/main.rs`](../tests/alpha/capabilities/src/main.rs).
 The current runner requires both `CAPABILITY-PROBE-PASS` and
 `CAPABILITY-PROBE-DONE`. It asserts peer-alias preservation, weak-alias deletion,
 Node member drainage, 32 Generic-reuse iterations and 16 synchronous process
@@ -135,11 +135,11 @@ REVOKE and DEMOTE. `capability_slot::try_remove_and_init` imposed the same test,
 including when invoked during ancestor reclamation. The corresponding current
 source locations are:
 
-- [`capability_node.cpp`](../../spencer/A9N/src/kernel/capability/capability_node.cpp):
+- [`capability_node.cpp`](../spencer/A9N/src/kernel/capability/capability_node.cpp):
   `operation_remove`, `operation_revoke`, `operation_demote`.
-- [`capability_component.hpp`](../../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp):
+- [`capability_component.hpp`](../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp):
   slot identity and peer-alias operations.
-- [`capability_node_reclamation.cpp`](../../spencer/A9N/src/kernel/capability/capability_node_reclamation.cpp):
+- [`capability_node_reclamation.cpp`](../spencer/A9N/src/kernel/capability/capability_node_reclamation.cpp):
   current `try_remove_and_init` delegation and Node-owned cleanup.
 
 ### Alternatives Considered at the Time
@@ -186,9 +186,9 @@ triggered use-after-free experiment.
 
 At that revision, `capability_node::revoke` removed only members satisfying
 `slot.is_same_slot(self)`. Ordinary endpoint members did not match the Node.
-See [`capability_node.cpp`](../../spencer/A9N/src/kernel/capability/capability_node.cpp),
+See [`capability_node.cpp`](../spencer/A9N/src/kernel/capability/capability_node.cpp),
 and `is_same_slot` in
-[`capability_component.hpp`](../../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp).
+[`capability_component.hpp`](../spencer/A9N/src/kernel/include/kernel/capability/capability_component.hpp).
 Those symbol names describe the historical baseline; current identity checks
 use `is_same_object` and do not limit Node drainage to matching members.
 
@@ -263,7 +263,7 @@ release path merely because a task is marked exited or REVOKE returned success.
 
 Verified handoff evidence is summarized in
 [Architecture migration gates](architecture.md#architecture-migration-gates)
-and the [native regression harness](../../tests/native-performance/README.md).
+and the [native regression harness](../tests/native-performance/README.md).
 At that handoff the native suite passed 699 tests (7 timing tests ignored);
 135 selected AddressSanitizer tests passed (1 timing test ignored), xtask passed
 24 tests, and the C++ wire test passed AddressSanitizer/UBSan. Event/permission,

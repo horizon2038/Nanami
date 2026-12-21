@@ -524,7 +524,7 @@ FILL / COPY / PRESENTはそのbackendの操作完了を待って返す同期操�
 
 Honokaは既に選択されたdisplay endpointのcapability flagを確認し、その同じendpoint上でGPU protocolを使う。service名を別々に解決して、表示と描画が異なるproviderになってよいわけではない。
 
-詳しいlayout / packing / failure時のpin規則は[GPU specification](../docs/gpu.md)を参照する。
+詳しいlayout / packing / failure時のpin規則は[GPU specification](gpu.md)を参照する。
 
 ### 9.7 Negoto / Alter: opaque byte payloadにも複数形式がある
 
@@ -697,25 +697,25 @@ IDLでFault handlingを対象に含めるなら、Normal RPC、Notification、Fa
 
 | 分野 | UAPI | 主な通信形態 |
 | --- | --- | --- |
-| Alpha OS | [os.rs](../servers/uapi/src/os.rs) | mapping、grant、Process管理、名前解決 |
-| Managed Service | [service.rs](../servers/uapi/src/service.rs)、[alpha.rs](../servers/uapi/src/alpha.rs) | Session / Binding / buffer / event / import |
-| Driver Manager | [device.rs](../servers/uapi/src/device.rs) | platform / device metadata、driver準備 |
-| PCI | [pci.rs](../servers/uapi/src/pci.rs) | scalar / packed record、名前chunk |
-| USB | [usb.rs](../servers/uapi/src/usb.rs) | scalar情報。block / inputは別interface |
-| block | [block.rs](../servers/uapi/src/block.rs) | 共有transfer buffer、read / write / flush |
-| VFS | [vfs.rs](../servers/uapi/src/vfs.rs) | 共有領域内offset、handle、delegated領域 |
-| network / net-device | [net.rs](../servers/uapi/src/net.rs) | 共有buffer、batch record、readiness通知 |
-| Timer | [timer.rs](../servers/uapi/src/timer.rs) | 予約ACKと後続Notification |
-| RTC | [rtc.rs](../servers/uapi/src/rtc.rs) | packed scalar reply |
-| display / GPU | [gfx.rs](../servers/uapi/src/gfx.rs)、[gpu.rs](../servers/uapi/src/gpu.rs) | shared surface、同期command、capability query |
-| Input | [input.rs](../servers/uapi/src/input.rs) | 同期fallback、共有ring、Notification |
-| Honoka | [gfx/honoka.rs](../servers/uapi/src/gfx/honoka.rs) | window handle、surface、damage ring、input、mailbox |
-| Terminal | [terminal.rs](../servers/uapi/src/terminal.rs) | 共有transfer bufferとinput / output通知 |
-| POSIX | [posix.rs](../servers/uapi/src/posix.rs) | 共有buffer、fd / Process管理、delegated direct I/O |
-| Exec | [exec.rs](../servers/uapi/src/exec.rs) | path / argv / env payload、Process管理 |
-| Alter | [alter.rs](../servers/uapi/src/alter.rs) | context record、legacy launch、Fault IPC |
-| Negoto | [negoto.rs](../servers/uapi/src/negoto.rs) | in/out JSON共有buffer |
-| Power / ACPI | [power.rs](../servers/uapi/src/power.rs) | S5 request、PCI INTx routeのscalar query |
+| Alpha OS | [os.rs](../nanami/servers/uapi/src/os.rs) | mapping、grant、Process管理、名前解決 |
+| Managed Service | [service.rs](../nanami/servers/uapi/src/service.rs)、[alpha.rs](../nanami/servers/uapi/src/alpha.rs) | Session / Binding / buffer / event / import |
+| Driver Manager | [device.rs](../nanami/servers/uapi/src/device.rs) | platform / device metadata、driver準備 |
+| PCI | [pci.rs](../nanami/servers/uapi/src/pci.rs) | scalar / packed record、名前chunk |
+| USB | [usb.rs](../nanami/servers/uapi/src/usb.rs) | scalar情報。block / inputは別interface |
+| block | [block.rs](../nanami/servers/uapi/src/block.rs) | 共有transfer buffer、read / write / flush |
+| VFS | [vfs.rs](../nanami/servers/uapi/src/vfs.rs) | 共有領域内offset、handle、delegated領域 |
+| network / net-device | [net.rs](../nanami/servers/uapi/src/net.rs) | 共有buffer、batch record、readiness通知 |
+| Timer | [timer.rs](../nanami/servers/uapi/src/timer.rs) | 予約ACKと後続Notification |
+| RTC | [rtc.rs](../nanami/servers/uapi/src/rtc.rs) | packed scalar reply |
+| display / GPU | [gfx.rs](../nanami/servers/uapi/src/gfx.rs)、[gpu.rs](../nanami/servers/uapi/src/gpu.rs) | shared surface、同期command、capability query |
+| Input | [input.rs](../nanami/servers/uapi/src/input.rs) | 同期fallback、共有ring、Notification |
+| Honoka | [gfx/honoka.rs](../nanami/servers/uapi/src/gfx/honoka.rs) | window handle、surface、damage ring、input、mailbox |
+| Terminal | [terminal.rs](../nanami/servers/uapi/src/terminal.rs) | 共有transfer bufferとinput / output通知 |
+| POSIX | [posix.rs](../nanami/servers/uapi/src/posix.rs) | 共有buffer、fd / Process管理、delegated direct I/O |
+| Exec | [exec.rs](../nanami/servers/uapi/src/exec.rs) | path / argv / env payload、Process管理 |
+| Alter | [alter.rs](../nanami/servers/uapi/src/alter.rs) | context record、legacy launch、Fault IPC |
+| Negoto | [negoto.rs](../nanami/servers/uapi/src/negoto.rs) | in/out JSON共有buffer |
+| Power / ACPI | [power.rs](../nanami/servers/uapi/src/power.rs) | S5 request、PCI INTx routeのscalar query |
 
 一つのserverが複数interfaceを同じendpointで受ける場合がある。例えばUSB serverはUSB情報とblock-deviceの要求を扱い、display backendはlegacy displayとGPUを扱う。IDL上のinterfaceとProcess / endpointの個数を一対一と固定しない。
 
@@ -792,27 +792,27 @@ Disconnected
 
 本書の共通仕様は、主に以下のコードを照合した。
 
-- [Rust call helper / Alpha requests](../servers/libs/nanami-runtime/src/lib.rs)
-- [Rust event decoder / reply loop](../servers/libs/nanami-runtime/src/ipc/service.rs)
-- [Notification binding / deferred badges](../servers/libs/nanami-runtime/src/ipc/ports.rs)
-- [Native descriptor / TLS](../servers/libs/nanami-runtime/src/ipc/tls.rs)
-- [C++ binding](../servers/libs/nanami-runtime/cpp/src/nanami/nanami.cpp)
-- [Alpha legacy grant / connect](../src/nanami_core/alpha/control_requests.rs)
-- [Alpha shared mapping](../src/nanami_core/alpha/shared_memory.rs)
-- [Managed binding state machine](../src/nanami_core/communication/bindings.rs)
-- [Managed buffer / event ownership](../src/nanami_core/communication/buffers.rs)、[events.rs](../src/nanami_core/communication/events.rs)
-- [Managed buffer mapping effects](../src/nanami_core/alpha/service_buffers.rs)、[event effects](../src/nanami_core/alpha/service_events.rs)
-- [Managed sequential receiver](../servers/libs/nanami-runtime/src/service.rs)
-- [Input queue](../servers/libs/nanami-client/src/input/service.rs)
-- [Honoka surface / resize mailbox](../servers/libs/nanami-client/src/gfx/honoka/client.rs)
-- [UI damage producer](../servers/libs/nanami-ui/src/window.rs)
-- [Honoka damage consumer](../servers/apps/honoka/src/app/compositor.rs)
-- [Timer reservation / notification](../servers/core-services/timer-server/src/timers.rs)
-- [A9N IPC Port](../../spencer/A9N/src/kernel/capability/ipc_port.cpp)、[MessageInfo / opcodes](../../spencer/A9N/src/kernel/include/kernel/capability/ipc_port.hpp)
-- [A9N Notification](../../spencer/A9N/src/kernel/capability/notification_port.cpp)、[OR accumulation](../../spencer/A9N/src/kernel/include/kernel/ipc/notification.hpp)
-- [A9N Fault wire](../../spencer/A9N/src/kernel/include/kernel/interrupt/fault.hpp)
+- [Rust call helper / Alpha requests](../nanami/servers/libs/nanami-runtime/src/lib.rs)
+- [Rust event decoder / reply loop](../nanami/servers/libs/nanami-runtime/src/ipc/service.rs)
+- [Notification binding / deferred badges](../nanami/servers/libs/nanami-runtime/src/ipc/ports.rs)
+- [Native descriptor / TLS](../nanami/servers/libs/nanami-runtime/src/ipc/tls.rs)
+- [C++ binding](../nanami/servers/libs/nanami-runtime/cpp/src/nanami/nanami.cpp)
+- [Alpha legacy grant / connect](../nanami/src/nanami_core/alpha/control_requests.rs)
+- [Alpha shared mapping](../nanami/src/nanami_core/alpha/shared_memory.rs)
+- [Managed binding state machine](../nanami/src/nanami_core/communication/bindings.rs)
+- [Managed buffer / event ownership](../nanami/src/nanami_core/communication/buffers.rs)、[events.rs](../nanami/src/nanami_core/communication/events.rs)
+- [Managed buffer mapping effects](../nanami/src/nanami_core/alpha/service_buffers.rs)、[event effects](../nanami/src/nanami_core/alpha/service_events.rs)
+- [Managed sequential receiver](../nanami/servers/libs/nanami-runtime/src/service.rs)
+- [Input queue](../nanami/servers/libs/nanami-client/src/input/service.rs)
+- [Honoka surface / resize mailbox](../nanami/servers/libs/nanami-client/src/gfx/honoka/client.rs)
+- [UI damage producer](../nanami/servers/libs/nanami-ui/src/window.rs)
+- [Honoka damage consumer](../nanami/servers/apps/honoka/src/app/compositor.rs)
+- [Timer reservation / notification](../nanami/servers/core-services/timer-server/src/timers.rs)
+- [A9N IPC Port](../spencer/A9N/src/kernel/capability/ipc_port.cpp)、[MessageInfo / opcodes](../spencer/A9N/src/kernel/include/kernel/capability/ipc_port.hpp)
+- [A9N Notification](../spencer/A9N/src/kernel/capability/notification_port.cpp)、[OR accumulation](../spencer/A9N/src/kernel/include/kernel/ipc/notification.hpp)
+- [A9N Fault wire](../spencer/A9N/src/kernel/include/kernel/interrupt/fault.hpp)
 
-補足の設計・検証記録は[Architecture](../docs/architecture.md)と[GPU](../docs/gpu.md)にある。テストの主な入口は[tests/alpha](../../tests/alpha)、[tests/native-performance](../../tests/native-performance)、[tests/alter-linux](../../tests/alter-linux)である。
+補足の設計・検証記録は[Architecture](architecture.md)と[GPU](gpu.md)にある。テストの主な入口は[tests/alpha](../tests/alpha)、[tests/native-performance](../tests/native-performance)、[tests/alter-linux](../tests/alter-linux)である。
 
 ## 16. Alter VM / namespace拡張
 

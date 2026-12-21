@@ -68,7 +68,7 @@ VBT-aware active-output discovery and monitor EDID over GMBUS/I2C-over-AUX.
 Honoka submits one vblank flip per composed frame on this backend. Monitor
 detailed-timing queries are read-only, not an implemented modesetting API.
 Other display configurations use `fb-server`. See
-[device drivers](../docs/device-drivers.md) for the protocol, ownership rules,
+[device drivers](../../docs/device-drivers.md) for the protocol, ownership rules,
 supported modes and validation limits.
 
 The display providers also implement `gpu-service`, the common synchronous
@@ -77,7 +77,7 @@ buffer/fill/copy/present protocol in `nanami-uapi::gpu`, with typed wrappers in
 PPGTT/Execlists BCS context after a scratch self-test; the framebuffer provider
 implements CPU fallback with zero hardware flags. Honoka accelerates large
 opaque fills, background copies and native presentation while keeping CPU
-text/alpha/cursor rendering. See [GPU service](../docs/gpu.md) for wire details,
+text/alpha/cursor rendering. See [GPU service](../../docs/gpu.md) for wire details,
 failure ownership and model-versus-hardware validation boundaries.
 
 `virtio-gpu-server` is a third provider for modern PCI `1af4:1050` displays.
@@ -161,7 +161,7 @@ prepares a compatible successor, quiesces, waits for acknowledgement, then
 commits. Existing handles keep the same endpoint; ordinary requests do not
 traverse Alpha. Legacy connect rejects managed names rather than granting RW
 client authority. See the
-[managed lifecycle](../docs/architecture.md#managed-services-and-cooperative-receiver-exchange)
+[managed lifecycle](../../docs/architecture.md#managed-services-and-cooperative-receiver-exchange)
 for commit/failure behavior, supported scope, limits and quarantined reclamation.
 C++ clients have `connect_managed_service` returning `ServiceConnection` and
 `close_managed_session`; the endpoint can be used by compatible stateless protocol
@@ -173,7 +173,7 @@ Clients keep using `service::connect` / `connect_managed_service` in that child'
 namespace. An imported connection's local SessionId is a close handle; the
 upstream Provider observes the separately scoped shared import Session badge.
 No PID-based shared-memory or notification API is implicitly forwarded.
-See [Explicit Service Imports](../docs/architecture.md#explicit-service-imports)
+See [Explicit Service Imports](../../docs/architecture.md#explicit-service-imports)
 for authority, accounting and reclamation limits. Rebuild the common Alpha ELF
 and Booter together for AlphaEnvironment ABI version 2.
 
@@ -187,7 +187,7 @@ requires whole-Service quiescence before closing, and its backing/quota stays
 charged. C++ clients use `create_session_buffer` / `session_buffer` with
 `SessionBuffer` outputs. Imports, legacy Notification subscriptions, DMA and private
 application-state migration are not part of this profile. See
-[Opaque Managed Session Buffers](../docs/architecture.md#opaque-managed-session-buffers).
+[Opaque Managed Session Buffers](../../docs/architecture.md#opaque-managed-session-buffers).
 
 `Receiver::register_buffered_events(interface, receiver, management, event)`
 opts into profile 3: the same local buffers plus a stable pending-work
@@ -196,9 +196,9 @@ WRITE-only client handle. Work NOTIFYs go directly to the current Provider;
 Alpha neither proxies events nor interprets queue cursors. The runtime/Alpha
 withdraw old visible and PCB-held event aliases before data/control handover,
 then seed a rescan before activating the successor. See
-[Managed pending-work Events](../docs/architecture.md#managed-pending-work-events-and-retained-queue-state).
+[Managed pending-work Events](../../docs/architecture.md#managed-pending-work-events-and-retained-queue-state).
 
 ## Adding a Component
 
-See the [Application Guide](../docs/application.md) for entry code, Cargo
+See the [Application Guide](../../docs/application.md) for entry code, Cargo
 layout, startup manifests and verification.

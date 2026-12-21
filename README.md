@@ -30,10 +30,10 @@ See `cargo xtask build --help` and `cargo xtask run --help` for options.
 
 ## Documentation
 
-- [Architecture](nanami/docs/architecture.md) · [Applications](nanami/docs/application.md)
+- [Documentation index](docs/README.md) · [Releases and prebuilt images](docs/releases.md)
+- [Architecture](docs/architecture.md) · [Applications](docs/application.md)
 - [Debian / Xfce](thirdparty/debian/README.md) · [Tiny Core](thirdparty/tinycore/README.md)
 - [Alter/Linux](nanami/servers/apps/alter/linux/linux-supported-syscalls.md) · [Alter/FreeBSD](nanami/servers/apps/alter/freebsd/freebsd-supported-syscalls.md)
-- [Releases and prebuilt images](nanami/docs/releases.md)
 
 ## License
 

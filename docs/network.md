@@ -123,7 +123,7 @@ Intel multi-port providers now resolve PCI bridge INTx swizzling before using
 ACPI root routing. Routable ports use interrupt-driven RX even when several
 NICs exist; unavailable/shared routes retain a 2-ms fallback. I211/igb uses
 EITR[0], while legacy devices use ITR, with a 32.768-us moderation interval.
-See the [Intel provider documentation](../servers/core-services/intel-net/README.md).
+See the [Intel provider documentation](../nanami/servers/core-services/intel-net/README.md).
 
 A full TX ring returns retryable backpressure. TCP_SEND reports an accepted
 prefix if a later segment cannot be submitted; HTTP advances by exactly that
@@ -187,7 +187,7 @@ a `NANAMI_NET_PROFILE=1` build and is disabled in ordinary builds. Use separate
 instrumented and uninstrumented runs when measuring throughput.
 
 Host and QEMU regression commands are documented in
-[network tests](../../tests/network/README.md). Virtual throughput is not a
+[network tests](../tests/network/README.md). Virtual throughput is not a
 measurement of the physical I219/I211 system; repeat the same request count,
 concurrency and keep-alive policy on that system to compare the reported
 approximately 50 rps. The existing stack's outgoing TCP retransmission and
@@ -227,4 +227,4 @@ TCP retransmission and a successful HTTPS `apt update`. Before loss recovery,
 the same condition produces APT's `Could not wait for server fd - select
 (11: Resource temporarily unavailable)` error. That message can report a
 socket's earlier `EAGAIN` after a select timeout; it does not by itself prove
-that select returned `EAGAIN`. See the [Debian desktop check](../../thirdparty/debian/README.md).
+that select returned `EAGAIN`. See the [Debian desktop check](../thirdparty/debian/README.md).

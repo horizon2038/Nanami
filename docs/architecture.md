@@ -1099,7 +1099,7 @@ Abstract names use their exact byte length and the prepared execution context's
 namespace; pathname resolution follows the guest root/cwd. No native UNIX socket
 service or cross-Alter-instance transport is implied. Supported flags, ancillary
 types, limits and Wayland prerequisites are documented in the
-[Linux syscall list](../servers/apps/alter/linux/linux-supported-syscalls.md#unix-domain-sockets).
+[Linux syscall list](../nanami/servers/apps/alter/linux/linux-supported-syscalls.md#unix-domain-sockets).
 
 ## Build Integration
 
@@ -1116,9 +1116,9 @@ Nanami delegates final image construction to SPENCER:
 
 ABI definitions are centralized in the dependency-free `nanami-uapi` crate.
 `nanami-runtime` provides execution/IPC/allocation; `nanami-client` contains
-typed service operations. See [user-space libraries](../servers/README.md).
+typed service operations. See [user-space libraries](../nanami/servers/README.md).
 
-See the repository [README](../../README.md) for supported commands and runtime
+See the repository [README](../README.md) for supported commands and runtime
 options.
 
 ## Architecture Migration Gates

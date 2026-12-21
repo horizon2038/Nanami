@@ -23,4 +23,4 @@ TCG alone does not expose this failure. See the STAR register description in the
 [AMD64 Architecture Programmer's Manual, Volume 2](https://docs.amd.com/api/khub/documents/sD1_QL~h4Afq2_tvzxqqSQ/content).
 
 The `--expect-*` modes require images built with the corresponding optional
-domain fixtures; see `nanami/docs/kernel-change-request.md` for those workflows.
+domain fixtures; see [kernel change requests](../../docs/kernel-change-request.md) for those workflows.

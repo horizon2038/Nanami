@@ -101,7 +101,7 @@ jobs:
           cp spencer/A9N/LICENSE "$artifact_dir/LICENSE-A9N"
           cp spencer/Nun/LICENSE "$artifact_dir/LICENSE-Nun"
           cp spencer/a9nloader-rs/LICENSE "$artifact_dir/LICENSE-A9NLoader"
-          cp nanami/docs/releases.md "$artifact_dir/README.md"
+          cp docs/releases.md "$artifact_dir/README.md"
           {
             git rev-parse HEAD
             git submodule status --recursive

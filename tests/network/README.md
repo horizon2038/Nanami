@@ -252,7 +252,7 @@ threads; it is a correctness test, not an HTTP throughput result.
 ## IPv4 settings and file-backed HTTP (2026-11-14)
 
 Current commands and persistence semantics are described in
-[IPv4 configuration and HTTP serving](../../nanami/docs/network.md).
+[IPv4 configuration and HTTP serving](../../docs/network.md).
 DHCP now advances without blocking the service loop; it does not sleep for
 address announcements or assign a configured fallback address on failure.
 Invalid/missing lease masks leave the address unconfigured. These changes

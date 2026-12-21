@@ -482,7 +482,10 @@ pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
         VirtualNode::ProcMountInfo => Some(mount_info(false)),
         VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
-        VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n"),
+        // The ABI publishes "nanami" as its UTS nodename. Keep a distinct
+        // loopback address so canonical lookups also preserve "localhost".
+        // An /etc/hosts supplied by the root filesystem still wins.
+        VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n127.0.1.1 nanami\n"),
         VirtualNode::SysDrmDev => Some(b"226:0\n"),
         VirtualNode::SysDrmUevent => Some(b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"),
         _ => None,

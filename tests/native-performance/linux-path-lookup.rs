@@ -1681,3 +1681,31 @@ fn only_mkdir_can_create_the_last_directory_before_trailing_slashes() {
     assert_eq!(namespace::resolve_for_mkdir(&mut runtime, 1, 7, bytes), Err(EBADF));
     PROVIDER.with(|p| assert!(p.borrow().requests.is_empty()));
 }
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
+mod fixed_abi;
+
+#[test]
+fn default_hosts_resolves_the_uts_name_without_replacing_localhost() {
+    let name = fixed_abi::UTS[65..130].split(|b| *b == 0).next().unwrap();
+    assert!(!name.is_empty());
+    let node = virtual_fs::fallback_file(b"/etc/hosts").unwrap();
+    let text = std::str::from_utf8(virtual_fs::static_file(node).unwrap()).unwrap();
+    let records: Vec<_> = text.lines().map(|line| {
+        let (address, name) = line.split_once(' ').unwrap();
+        (address.parse::<std::net::Ipv4Addr>().unwrap(), name.as_bytes())
+    }).collect();
+    assert!(records.contains(&(std::net::Ipv4Addr::LOCALHOST, b"localhost")));
+    assert!(records.iter().any(|(address, host)| address.is_loopback() && *host == name));
+}
+
+#[test]
+fn rootfs_hosts_and_resolver_configuration_take_precedence_over_defaults() {
+    for path in [c"/etc/hosts", c"/etc/resolv.conf"] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with_borrow_mut(|p| p.path = path.to_bytes().to_vec());
+        assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, 0, 0), Ok(3));
+        let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
+        assert_eq!(runtime.allocated[0].posix_fd, if fused { 7 } else { 21 });
+    }
+}

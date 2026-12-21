@@ -98,6 +98,7 @@ def compatible(a,b):
     left,right = a['metadata'],b['metadata']
     return (all(a['environment'][k]==b['environment'][k] for k in env)
             and all(left['debian'][k]==right['debian'][k] for k in db)
+            and left.get('launcher')==right.get('launcher')
             and left['linux']==right['linux'] and left['plan_sha256']==right['plan_sha256']
             and a['workloads']==b['workloads'] and a['events']==b['events']
             and left['submodules']==right['submodules'] and a['method']==b['method'])

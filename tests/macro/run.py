@@ -148,6 +148,10 @@ def execute(opts):
         check(inputs/'vmlinuz',meta['linux']['kernel'])
         check(inputs/'initrd',meta['linux']['initrd'])
         changes = {'/alter/linux/debian/rootfs/etc/macro-plan':run/'plan'}
+        if opts.negoto:
+            changes['/bin/negoto'] = opts.negoto.resolve()
+            doc['metadata']['launcher'] = dict(commit=read('git','rev-parse',opts.negoto_rev+'^{commit}'),
+                                                sha256=sha(opts.negoto))
         if opts.phase=='profile' and not opts.blocks_only:
             changes['/bin/alter-linux'] = work/'alter-profile'
             doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},
@@ -211,6 +215,8 @@ def execute(opts):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,default=M/'base')
+    p.add_argument('--negoto',type=Path,help='use the same replacement launcher in both arms')
+    p.add_argument('--negoto-rev',default='HEAD')
     p.add_argument('--ext2-from',type=Path,help='replace only the boot archive ext2 server from another build')
     p.add_argument('--inputs',type=Path,default=M/'inputs')
     p.add_argument('--vcpus',type=int,choices=(1,4),default=1)

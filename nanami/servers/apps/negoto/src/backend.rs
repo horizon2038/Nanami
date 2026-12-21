@@ -9,8 +9,14 @@ pub struct Backend {
     bytes: Word,
 }
 impl Backend {
-    pub fn connect() -> Result<Self, String> {
-        registry::connect_service("alter-linux", 25).map_err(|e| format!("Alter/Linux: {e}"))?;
+    pub fn connect() -> Result<Option<Self>, String> {
+        match registry::connect_service("alter-linux", 25) {
+            Ok(()) => {}
+            Err(nanami_runtime::RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Alter/Linux: {e}")),
+        }
         let port = ipc::process_slot_descriptor(25);
         let (status, shm, bytes) = nanami_runtime::call_service_port(
             port,
@@ -25,7 +31,7 @@ impl Backend {
         if status != OS_RESPONSE_OK {
             return Err(format!("Alter memory: status {status}"));
         }
-        Ok(Self { port, shm, bytes })
+        Ok(Some(Self { port, shm, bytes }))
     }
     pub fn call(&self, code: Word, first: Word, second: Word) -> Result<(Word, Word), String> {
         let (status, value, detail) =

@@ -117,7 +117,11 @@ impl Server {
             serde_json::from_slice::<Value>(&snapshot).map_err(|e| format!("command JSON: {e}"));
         let result = command.and_then(|command| self.command(command));
         let (status, response) = match result {
-            Ok(value) => (OS_RESPONSE_OK, value),
+            Ok(Some(value)) => (OS_RESPONSE_OK, value),
+            Ok(None) => (
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+                json!({"error":"Alter/Linux is not registered","backendPending":true}),
+            ),
             Err(message) => (
                 nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
                 json!({"error":message}),
@@ -138,7 +142,7 @@ impl Server {
         (status, response.len(), 0)
     }
 
-    fn command(&mut self, command: Value) -> Result<Value, String> {
+    fn command(&mut self, command: Value) -> Result<Option<Value>, String> {
         let operation = text(&command, "operation")?;
         let id = text(&command, "id")?;
         if !valid_id(id) {
@@ -147,6 +151,10 @@ impl Server {
         if operation == "create" {
             return self.create(id, &command);
         }
+        self.existing(operation, id, &command).map(Some)
+    }
+
+    fn existing(&mut self, operation: &str, id: &str, command: &Value) -> Result<Value, String> {
         let index = self
             .containers
             .iter()
@@ -201,7 +209,7 @@ impl Server {
         }
     }
 
-    fn create(&mut self, id: &str, command: &Value) -> Result<Value, String> {
+    fn create(&mut self, id: &str, command: &Value) -> Result<Option<Value>, String> {
         if self.containers.iter().any(|entry| entry.container.id == id) {
             return Err("container ID already exists".into());
         }
@@ -259,7 +267,12 @@ impl Server {
         let mut container =
             Container::new(id, bundle, config.annotations.clone()).map_err(|e| e.0)?;
         if self.backend.is_none() {
-            self.backend = Some(Backend::connect()?);
+            self.backend = Backend::connect()?;
+            if self.backend.is_none() {
+                // No context or container has been created. Let the client
+                // wait without blocking the management service.
+                return Ok(None);
+            }
         }
         let pid = self.backend.as_ref().unwrap().prepare(
             &config,
@@ -276,7 +289,7 @@ impl Server {
             root_inode,
             graphics: config.graphics(),
         });
-        Ok(json!({}))
+        Ok(Some(json!({})))
     }
 }
 

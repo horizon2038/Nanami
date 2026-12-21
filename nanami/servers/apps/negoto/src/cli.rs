@@ -73,16 +73,17 @@ pub fn run(out: &mut Output) -> Result<(), String> {
     if resolution.is_some() && !matches!(operation, "create" | "run") {
         return Err("--resolution is only available for create/run".into());
     }
-    let mut client = Client::connect()?;
+    let timer_port = if operation == "run" {
+        registry::connect_timer_service(26)
+            .map_err(|e| format!("run needs timer-service: {e}"))?;
+        Some(ipc::process_slot_descriptor(26))
+    } else {
+        None
+    };
+    let mut wait = StartupWait { timer_port, remaining: 100 };
+    let mut client = Client::connect(&mut wait)?;
     let result = (|| {
         let command = |operation: &str| json!({"operation":operation,"id":id});
-        let timer_port = if operation == "run" {
-            registry::connect_timer_service(26)
-                .map_err(|e| format!("run needs timer-service: {e}"))?;
-            Some(ipc::process_slot_descriptor(26))
-        } else {
-            None
-        };
         match operation {
             "create" | "run" => {
                 let bundle = bundle.as_ref().ok_or("create/run requires --bundle")?;
@@ -93,7 +94,17 @@ pub fn run(out: &mut Output) -> Result<(), String> {
                 if let Some(mode) = mode {
                     create["mode"] = json!(mode.name());
                 }
-                client.call(&create)?;
+                loop {
+                    let (status, response) = client.request(&create)?;
+                    if status == nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION
+                        && response["backendPending"].as_bool() == Some(true)
+                        && wait.retry()?
+                    {
+                        continue;
+                    }
+                    Client::check(status, response)?;
+                    break;
+                }
                 if operation == "create" {
                     return Ok(());
                 }
@@ -142,15 +153,40 @@ pub fn run(out: &mut Output) -> Result<(), String> {
     detached
 }
 
+// Session start can race service registration on SMP. Only "run" waits,
+// and only before attach or before the backend can have created a context.
+struct StartupWait {
+    timer_port: Option<Word>,
+    remaining: usize,
+}
+impl StartupWait {
+    fn retry(&mut self) -> Result<bool, String> {
+        let Some(port) = self.timer_port else { return Ok(false) };
+        if self.remaining == 0 {
+            return Ok(false);
+        }
+        self.remaining -= 1;
+        timer::timer_service_sleep_milliseconds(port, 10)
+            .map_err(|e| format!("startup wait: {e}"))?;
+        Ok(true)
+    }
+}
+
 struct Client {
     port: Word,
     shm: Word,
     bytes: Word,
 }
 impl Client {
-    fn connect() -> Result<Self, String> {
-        registry::connect_service("negoto-service", 23)
-            .map_err(|e| format!("negoto-service: {e}; start /bin/negoto serve"))?;
+    fn connect(wait: &mut StartupWait) -> Result<Self, String> {
+        loop {
+            match registry::connect_service("negoto-service", 23) {
+                Ok(()) => break,
+                Err(nanami_runtime::RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT))
+                    if wait.retry()? => {}
+                Err(e) => return Err(format!("negoto-service: {e}; start /bin/negoto serve")),
+            }
+        }
         let port = ipc::process_slot_descriptor(23);
         let (status, shm, bytes) =
             nanami_runtime::call_service_port(port, NEGOTO_REQUEST_ATTACH, 0, 0, 0, 0, 1)
@@ -161,6 +197,10 @@ impl Client {
         Ok(Self { port, shm, bytes })
     }
     fn call(&mut self, command: &Value) -> Result<Value, String> {
+        let (status, value) = self.request(command)?;
+        Self::check(status, value)
+    }
+    fn request(&mut self, command: &Value) -> Result<(Word, Value), String> {
         let bytes = serde_json::to_vec(command).map_err(|e| format!("command: {e}"))?;
         if bytes.len() > self.bytes || bytes.len() > NEGOTO_COMMAND_MAX_BYTES {
             return Err("command exceeds 1 KiB".into());
@@ -184,6 +224,9 @@ impl Client {
         let bytes = unsafe { core::slice::from_raw_parts(self.shm as *const u8, len) };
         let value: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("response JSON: {e}"))?;
+        Ok((status, value))
+    }
+    fn check(status: Word, value: Value) -> Result<Value, String> {
         if status != OS_RESPONSE_OK {
             return Err(value["error"]
                 .as_str()

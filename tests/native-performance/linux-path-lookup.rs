@@ -257,9 +257,11 @@ fn granted_rooted_open_retains_the_token_with_the_owned_linux_file() {
     let mut r=Runtime::new();r.rooted_grants=1;
     PROVIDER.with(|p|p.borrow_mut().grant=71);
     assert_eq!(opening::sys_openat(&mut r,1,LINUX_AT_FDCWD,c"value".as_ptr() as Word,LINUX_O_CLOEXEC,0),Ok(3));
-    assert_eq!(r.allocated[0].grant,71);
-    assert_eq!(r.allocated[0].posix_fd,7);
+    let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
+    assert_eq!(r.allocated[0].grant, if fused { 71 } else { 0 });
+    assert_eq!(r.allocated[0].posix_fd, if fused { 7 } else { 21 });
     assert_eq!(r.allocated[0].flags,LINUX_FD_CLOEXEC);
+    PROVIDER.with_borrow(|p| assert_eq!(p.granted_open_calls, usize::from(fused)));
 }
 
 #[test]
@@ -283,8 +285,12 @@ fn cursor_open_records_only_a_negotiated_regular_file_and_preserves_the_opaque_t
     let mut r=Runtime::new();r.rooted_grants=2;
     PROVIDER.with(|p|p.borrow_mut().grant=71);
     assert_eq!(opening::sys_openat(&mut r,1,LINUX_AT_FDCWD,c"value".as_ptr() as Word,LINUX_O_CLOEXEC,0),Ok(3));
-    assert_eq!((r.allocated[0].grant,r.allocated[0].cursor,r.allocated[0].flags),(71,true,LINUX_FD_CLOEXEC));
-    PROVIDER.with(|p| {let p=p.borrow();assert_eq!((p.cursor_open_calls,p.granted_open_calls),(1,0));});
+    let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
+    let file = &r.allocated[0];
+    assert_eq!((file.grant, file.cursor, file.flags),
+        (if fused { 71 } else { 0 }, fused, LINUX_FD_CLOEXEC));
+    PROVIDER.with_borrow(|p| assert_eq!((p.cursor_open_calls, p.granted_open_calls),
+        (usize::from(fused), 0)));
 }
 
 #[test]
@@ -316,9 +322,18 @@ fn malformed_cursor_replies_are_closed_before_allocating_a_guest_descriptor() {
     for (grant,kind) in [(0,VFS_FILE_TYPE_REGULAR|VFS_OPEN_CURSOR_TYPE_FLAG),(71,VFS_FILE_TYPE_DIRECTORY)] {
         let mut r=Runtime::new();r.rooted_grants=2;
         PROVIDER.with(|p| {let mut p=p.borrow_mut();p.grant=grant;p.reply_type=Some(kind);});
-        assert_eq!(opening::sys_openat(&mut r,1,LINUX_AT_FDCWD,c"value".as_ptr() as Word,0,0),Err(EIO));
-        assert!(r.allocated.is_empty());
-        PROVIDER.with(|p|assert_eq!(p.borrow().closed,[7]));
+        let result = opening::sys_openat(&mut r, 1, LINUX_AT_FDCWD, c"value".as_ptr() as Word, 0, 0);
+        if option_env!("NANAMI_ROOTED_READONLY_OPEN") == Some("0") {
+            // The legacy path sends no cursor request. The injected bad
+            // cursor reply cannot be consumed or create a grant.
+            assert_eq!(result, Ok(3));
+            assert_eq!((r.allocated[0].posix_fd, r.allocated[0].grant), (21, 0));
+            PROVIDER.with_borrow(|p| assert_eq!((p.cursor_open_calls, p.closed.len()), (0, 0)));
+        } else {
+            assert_eq!(result, Err(EIO));
+            assert!(r.allocated.is_empty());
+            PROVIDER.with_borrow(|p| assert_eq!(p.closed, [7]));
+        }
     }
 }
 struct Provider {

@@ -14,6 +14,7 @@ import subprocess as sp
 import tempfile
 import time
 import sys
+from cleanup import prune
 from images import patch
 from machine import boot
 from reference import ROOT, HERE, sha, check
@@ -130,6 +131,7 @@ def execute(opts):
     # Convert immutable plan tuples to their JSON array representation.
     doc = json.loads(json.dumps(doc,allow_nan=False))
     (run/'owner').write_text('nanami-debian-macro-v1 '+run_id+'\n')
+    doc["metadata"]["pruned_runs"] = prune(trial_root,BENCH)
     save(path,doc)
     print(path,flush=True)
     image = run/'common.img'
@@ -174,6 +176,7 @@ def execute(opts):
         save(path,doc)
         if json.loads(path.read_text())==doc:
             image.unlink(missing_ok=True)
+        doc["metadata"]["pruned_runs"] += prune(trial_root,BENCH)
         doc['metadata']['free_space_after'] = shutil.disk_usage(run).free
         save(path,doc)
     return doc

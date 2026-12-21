@@ -18,6 +18,7 @@ from analyze import analyze
 from cleanup import prune
 from images import patch
 from machine import boot
+from prepare import boot_images, prepare, prune_builds
 from reference import ROOT, HERE, sha, check
 from workloads import asdict, cases, plan, ENV
 
@@ -86,13 +87,6 @@ def validate(boot_record,events):
     boot_record['trials'] = list(by_trial.values())
 
 
-def boot_images(work):
-    src = work/'src'
-    return {'kernel':src/'spencer/out/x86_64-pc99-release/a9n/kernel.elf',
-            'alpha':src/'out/alpha-target/alpha-x86_64-unknown-a9n/release/alpha',
-            'ext2-server':src/'nanami/servers/target/x86_64-unknown-a9n/release/ext2_server'}
-
-
 def execute(opts):
     BENCH.mkdir(exist_ok=True)
     work = opts.base.resolve()
@@ -121,6 +115,8 @@ def execute(opts):
         rustc=read('rustc','-Vv'),clang=read('clang','--version'),gcc=read('gcc','--version'),
         build='SMP release profile, --skip-cpp --no-linux-bins --no-freebsd-bins --rootfs-block-size 4096 --size-mib 1536',
         debian=data,linux=json.loads((inputs/'linux.json').read_text()),label=opts.label)
+    if (work/"build.json").is_file():
+        meta["build_bundle"] = json.loads((work/"build.json").read_bytes())
     env = dict(os=platform.platform(),kernel=platform.release(),cpu=read('lscpu','-J'),
         physical_memory_bytes=os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE'),
         qemu=read('qemu-system-x86_64','--version').splitlines()[0],accel=opts.accel,
@@ -207,6 +203,7 @@ def execute(opts):
         if json.loads(path.read_text())==doc:
             image.unlink(missing_ok=True)
         doc["metadata"]["pruned_runs"] += prune(trial_root,BENCH)
+        doc["metadata"]["pruned_builds"] = prune_builds(M/"builds",BENCH,[work,opts.ext2_from])
         doc['metadata']['free_space_after'] = shutil.disk_usage(run).free
         save(path,doc)
     return doc
@@ -214,7 +211,10 @@ def execute(opts):
 
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--base',type=Path,default=M/'base')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--base',type=Path)
+    source.add_argument('--prepare',metavar='REV',help='provision missing inputs and build a committed revision')
+    p.add_argument('--independent',action='store_true',help='use fresh boots per workload and continue on guest timeouts')
     p.add_argument('--negoto',type=Path,help='use the same replacement launcher in both arms')
     p.add_argument('--negoto-rev',default='HEAD')
     p.add_argument('--ext2-from',type=Path,help='replace only the boot archive ext2 server from another build')
@@ -235,6 +235,14 @@ if __name__=='__main__':
     BENCH.mkdir(exist_ok=True)
     with (BENCH/'.running').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
+            raise RuntimeError('QEMU is already in use')
+        opts.base = (prepare(opts.inputs.resolve(),opts.prepare,M/'builds')
+                     if opts.prepare else opts.base or M/'base')
         os.sched_setaffinity(0,{0,4})
-        result = execute(opts)
-        sys.exit(0 if result['status']=='completed' else 2)
+        groups = [[k] for k in (opts.workloads or cases())] if opts.independent else [opts.workloads]
+        status = 0
+        for opts.workloads in groups:
+            if execute(opts)['status']!='completed':
+                status = 2
+        sys.exit(status)

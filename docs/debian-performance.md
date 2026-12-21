@@ -392,3 +392,64 @@ execve calls. Their inclusive diagnostic dispatch times were 451.18 and
 384.00 ms. The compiler driver alone spent 264.52 ms across 132 access
 calls. Check slow dispatch rows and concurrent device flushes before
 inferring that every path lookup is expensive.
+
+### Local repository clone and host name lookup
+
+In `20261221T211913Z`, Git polled a connected UDP socket on port 53
+during 196 long receive intervals totaling 9.963 s. Its helper process
+was reading an empty pipe during those same intervals. Counting both
+waits would double the estimate. The Debian image uses `files dns` for
+host lookup and has no hosts file. The default Alter/Linux file resolved
+localhost but omitted its own UTS name. Revision `ec8dddf` adds the name
+on 127.0.1.1 in that fallback only. A file supplied by the root filesystem
+still takes precedence. Two diagnostic runs in `20261221T212648Z` had no
+receive intervals of 10 ms or longer during clone.
+
+The independent timing experiment compares `07966cb` and `ec8dddf`.
+Git cloned 256 files from a local repository with hard links disabled.
+Every trial checked the concatenated content digest and the commit ID.
+The four-vCPU KVM trials ran in baseline, candidate, candidate, baseline
+order, with two boots per run, one discarded warmup and two timed
+commands per boot. See `20261221T213241Z-git-nodename.json` for the
+source run IDs. Times are medians of boot medians in ms, lower is better.
+
+| vCPUs | Command | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | git clone | 107.31 | 103.63 | 10814.01 | 701.46 |
+| 4 | git status | 18.30 | 18.85 | 27.93 | 26.48 |
+| 1 | git clone | 101.42 | 104.90 | 10493.27 | 583.71 |
+
+On four vCPUs the slowest candidate boot median (798.05 ms) was below
+the fastest baseline (10661.54 ms). The git status ranges overlap. On
+one vCPU the smaller comparison used two boots per arm in a single order
+(`20261221T213535Z`, `20261221T213717Z`). The median ratio of host to
+guest elapsed time for the new Alter/Linux clone was 1.001 there.
+The two guests use the same Git binary, repository and resolver policy,
+but obtain their host names, routes and missing configuration files from
+different OS facilities. The 93.5% reduction on four vCPUs measures the
+cost of avoiding an external resolver timeout in this environment.
+At 6.77 times Linux, the remaining local clone cost warrants profiling.
+
+### Reducing instrumentation overhead on KVM
+
+The original timer observer repeatedly recorded about 50 microseconds
+even for short mmap bookkeeping stages. To measure dispatch without a
+timer service request at every boundary, use the virtual TSC frequency
+from a previous KVM boot on the same host. The following example uses
+the frequency seen in `20261221T212648Z`. Set `base` to an existing
+unmodified build directory for `df0be9d`.
+
+```sh
+python3 -B tests/macro/run.py --base "$base" --alter-only d172281 \
+  --phase profile --scope --scope-tsc-hz 3194099000 --vcpus 4 \
+  --boots 1 --iterations 2 --warmup 0 \
+  --workloads git-clone git-status build-j4-pipe shell-exec
+```
+
+The controller uses fenced reads and scales each stamp to nanoseconds
+with integer arithmetic. The clock word carries the rate above its low
+byte (3). Each boot checks every vCPU's virtual frequency through QMP.
+The controller rejects overlapping or reversed intervals. The host also
+checks that the scope encloses the guest agent's own fenced interval.
+Omitting the flag retains the service clock (2). Neither diagnostic path
+is used to produce the performance comparisons above.

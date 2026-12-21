@@ -30,3 +30,19 @@ class Balanced(unittest.TestCase):
         b[0]['metadata']['binaries']['other'] = 2
         with self.assertRaises(ValueError):
             pool(a,b)
+
+    @patch('pool.compatible',return_value=True)
+    def test_filesystem_donor(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for d in a+b:
+            m = d['metadata']
+            m.pop('alter_build')
+            m['binaries'] = {'alter-linux':0,'ext2-server':m['commit']}
+            if m['commit']:
+                m['ext2_build'] = dict(commit=1,sha256=1,base_sha256=0)
+            else:
+                m.pop('base_commit')
+        self.assertEqual(pool(a,b)['workloads']['cmd'][ALTER]['time_ratio'],.5)
+        b[1]['metadata']['ext2_build']['base_sha256'] = 1
+        with self.assertRaises(ValueError):
+            pool(a,b)

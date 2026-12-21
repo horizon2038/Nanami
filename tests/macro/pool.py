@@ -1,4 +1,4 @@
-"""Pool matched, order-balanced trials of a single Alter/Linux replacement."""
+"""Pool matched, order-balanced trials of one user-space service replacement."""
 import argparse
 import json
 from pathlib import Path
@@ -14,6 +14,8 @@ def check_runs(arms):
     first = arms[0][0]
     base = first['metadata']
     profile = base['phase']=='profile'
+    ext2 = 'ext2_build' in arms[1][0]['metadata']
+    service = 'ext2-server' if ext2 else 'alter-linux'
     signatures = set()
     ids = set()
     order = []
@@ -34,13 +36,22 @@ def check_runs(arms):
             if not compatible(first,doc) or first['environment']!=doc['environment']:
                 raise ValueError('environment, applications or plans differ')
             def fixed(m):
-                return ([m[k] for k in ('base_commit','firmware','runner_dependencies','build')],
-                        m['alter_build']['receiver_sha256'],
-                        {k:v for k,v in m['binaries'].items() if k!='alter-linux'},
+                return (m.get('base_commit',m['commit']),
+                        [m[k] for k in ('firmware','runner_dependencies','build')],
+                        m.get('alter_build',{}).get('receiver_sha256'),
+                        {k:v for k,v in m['binaries'].items() if k!=service},
                         [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')])
-            if (fixed(base)!=fixed(meta) or meta['alter_build']['commit']!=revision or
-                    meta['alter_build']['sha256']!=meta['binaries']['alter-linux']):
+            if fixed(base)!=fixed(meta):
                 raise ValueError('unmatched guest or measurement code')
+            if ext2 and index==0:
+                if 'ext2_build' in meta or meta['binaries'][service]!=base['binaries'][service]:
+                    raise ValueError('expected an unchanged filesystem control')
+            else:
+                build = meta['ext2_build' if ext2 else 'alter_build']
+                if build['commit']!=revision or build['sha256']!=meta['binaries'][service]:
+                    raise ValueError('service does not match selected build')
+                if ext2 and build['base_sha256']!=base['binaries'][service]:
+                    raise ValueError('unmatched original filesystem service')
             if not all(b['status']=='completed' and b['affinity_verified'] for b in doc['boots']):
                 raise ValueError('incomplete boot')
             if not all(v[LINUX]['complete'] and v[ALTER]['complete'] and (profile or v['eligible'])

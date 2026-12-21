@@ -1,4 +1,4 @@
-"""Compare two isolated Alter builds, alternating their order across plans."""
+"""Compare isolated Alter or ext2 builds, alternating their order across plans."""
 import argparse
 import fcntl
 import json
@@ -27,10 +27,16 @@ def plan(words):
 
 
 def verify_pair(a,b):
-    if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:
-        raise ValueError('the embedded receiver also changed')
+    service = 'ext2-server' if 'ext2_build' in b['metadata'] else 'alter-linux'
+    if service=='alter-linux':
+        if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:
+            raise ValueError('the embedded receiver also changed')
+    else:
+        if (a['metadata']['binaries'][service]!=b['metadata']['ext2_build']['base_sha256'] or
+                b['metadata']['binaries'][service]!=b['metadata']['ext2_build']['sha256']):
+            raise ValueError('unexpected filesystem binary')
     def rest(d):
-        return {k:v for k,v in d['metadata']['binaries'].items() if k!='alter-linux'}
+        return {k:v for k,v in d['metadata']['binaries'].items() if k!=service}
     if rest(a)!=rest(b):
         raise ValueError('unrelated binary changed')
     return compare(b,a)
@@ -38,19 +44,27 @@ def verify_pair(a,b):
 
 def run(args,work):
     opts = dict(base=args.base,inputs=M/'inputs',timeout=args.timeout,place=False,
-                scope=False,negoto=None,ext2_from=None,blocks_only=args.blocks_only)
+                scope=False,negoto=None,blocks_only=args.blocks_only)
     manifest = json.loads((args.base/'build.json').read_bytes())
     if manifest['owner']!='nanami-debian-macro-v1' or manifest['commit']!=(args.base/'revision').read_text().strip():
         raise ValueError('not a prepared image')
     for name,digest in manifest['files'].items():
         check(args.base/name,digest)
     servers = {}
-    for key,revision in [('baseline',args.before),('candidate',args.after)]:
-        folder = work/key
-        folder.mkdir()
-        servers[key] = build_alter(args.base,revision,folder)
-    if servers['candidate'][1]['receiver_sha256']!=servers['baseline'][1]['receiver_sha256']:
-        raise ValueError('the embedded receiver also changed')
+    if args.ext2_from:
+        if manifest['commit']!=args.before or (args.ext2_from/'revision').read_text().strip()!=args.after:
+            raise ValueError('ext2 image revision mismatch')
+        files = read('git','diff','--name-only',args.before,args.after,'--','nanami','spencer').splitlines()
+        if not files or not all(f.startswith('nanami/servers/core-services/ext2-server/') for f in files):
+            raise ValueError('expected a change limited to the ext2 server')
+        servers = dict(baseline=(None,None),candidate=(None,args.ext2_from))
+    else:
+        for key,revision in [('baseline',args.before),('candidate',args.after)]:
+            folder = work/key
+            folder.mkdir()
+            servers[key] = build_alter(args.base,revision,folder),None
+        if servers['candidate'][0][1]['receiver_sha256']!=servers['baseline'][0][1]['receiver_sha256']:
+            raise ValueError('the embedded receiver also changed')
     os.sched_setaffinity(0,{0,4})
     status = 0
     for index,configuration in enumerate(args.plans):
@@ -62,7 +76,7 @@ def run(args,work):
             phase = 'profile' if args.blocks_only else key
             label = f"{args.label} ({key}, plan {index+1}, order {', '.join(order)})"
             result = execute(argparse.Namespace(**opts,**configuration,phase=phase,label=label,
-                                                alter_only=servers[key]))
+                                                alter_only=servers[key][0],ext2_from=servers[key][1]))
             results[key] = result
             if result['status']!='completed':
                 status = 2
@@ -82,6 +96,7 @@ def run(args,work):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,required=True)
+    p.add_argument('--ext2-from',type=Path,help='compare base with the ext2 service from this build')
     p.add_argument('--before',required=True)
     p.add_argument('--after',required=True)
     p.add_argument('--reverse',action='store_true',help='start with the candidate')

@@ -12,6 +12,7 @@ import subprocess as sp
 import tarfile
 import tempfile
 
+from newc import replace_ext2
 from reference import ROOT, HERE, CC, sha
 
 DEBIAN = runpy.run_path(str(ROOT/'thirdparty/debian/build.py'))
@@ -114,15 +115,8 @@ def patch(base, dst, files, boot_images=None, ext2=None, place=False):
             head = placement_diagnostic(head)
         binaries = {}
         if ext2:
-            # The service comes from the boot newc archive. Restrict this
-            # controlled contrast to equal-size ELFs with one exact match.
             boot_images = dict(boot_images)
-            old = boot_images['ext2-server'].read_bytes()
-            new = ext2.read_bytes()
-            if (len(old)!=len(new) or not new.startswith(b'\x7fELF') or
-                    head.count(old)!=1 or b'./bin/ext2-server\0'+old not in head):
-                raise ValueError('need a unique, equal-size ext2 boot member')
-            head = head.replace(old,new,1)
+            head = replace_ext2(head,boot_images['ext2-server'].read_bytes(),ext2.read_bytes())
             boot_images['ext2-server'] = ext2
         for name,path in (boot_images or {}).items():
             data = path.read_bytes()

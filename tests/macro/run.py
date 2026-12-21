@@ -222,11 +222,17 @@ def execute(opts):
             target = (other/'revision').read_text().strip()
             ext2 = boot_images(other)['ext2-server']
             meta.update(base_commit=rev,commit=target,controlled_replacement='boot archive ext2-server only')
+            info = dict(commit=target,sha256=sha(ext2),bytes=ext2.stat().st_size,
+                        base_sha256=sha(boot_images(work)['ext2-server']))
+            if (other/'source.json').exists():
+                src = json.loads((other/'source.json').read_bytes())
+                if src['commit']!=target or src['sha256']!=info['sha256']:
+                    raise ValueError('ext2 donor does not match build record')
+                info['source'] = src
+            meta['ext2_build'] = info
             doc['optimization'].update(target='ext2-server',
                 files=read('git','diff','--name-only',rev,target,'--','nanami/servers/core-services/ext2-server').splitlines(),
-                purpose='Batch ordered writeback in the short ring using existing storage.',
-                hypothesis='Fewer mid-write data and metadata fences even with final fdatasync.',
-                expectation='About ten device flushes for 24 MiB instead of 26 to 28, subject to periodic writeback.')
+                purpose=read('git','show','-s','--format=%s',target),hypothesis=opts.label)
         if opts.place:
             meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'

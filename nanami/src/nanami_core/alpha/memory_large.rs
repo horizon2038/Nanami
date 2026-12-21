@@ -347,15 +347,29 @@ impl Alpha {
             vm.invalidate_page_table_region(mapping.base);
             if mode == SplitMode::Remap && (mapping.permissions != 0 || protection.as_ref().is_some_and(|(_, rights)| *rights != 0)) {
                 self.memory.ensure_private_large_split_table(mapping.first, vm)?;
-                for page in 0..LARGE_PAGE_COUNT {
+                let rights_at = |va| match &protection {
+                    Some((range, rights)) if range.contains(&va) => *rights,
+                    _ => mapping.permissions,
+                };
+                let mut pages = 0..LARGE_PAGE_COUNT;
+                while let Some(page) = pages.next() {
                     let va = mapping.base + page * PAGE_SIZE;
-                    let permissions = match &protection {
-                        Some((range, rights)) if range.contains(&va) => *rights,
-                        _ => mapping.permissions,
-                    };
+                    let permissions = rights_at(va);
                     if permissions == 0 { continue; }
                     let attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
                         .ok_or(CapabilityError::Fatal)?;
+                    let available = (page..LARGE_PAGE_COUNT.min(page + 64))
+                        .take_while(|i| rights_at(mapping.base + i * PAGE_SIZE) == permissions).count();
+                    if let Some((node, slot, count)) = super::range_status::map_prefix(va, available,
+                        |n| self.memory.ready_ram_slots(mapping.first + page, n))
+                    {
+                        let ack = self.memory.map_initialized_frames(space, va, attributes, node, slot, count);
+                        // A failed split restores (or quarantines) the entire PT.
+                        super::range_status::RangeFailure::check_count(ack, count).map_err(|f| f.error)?;
+                        for i in 0..count { vm.set_permissions(va + i * PAGE_SIZE, permissions); }
+                        pages.start += count - 1;
+                        continue;
+                    }
                     let frame = self.memory.physical_frame_descriptor_from_index(mapping.first + page)
                         .ok_or(CapabilityError::Fatal)?;
                     if let Err(error) = self.memory.map_frame_strict_with_attribute(space, frame, va, attributes, vm) {

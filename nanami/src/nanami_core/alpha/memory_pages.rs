@@ -52,6 +52,7 @@ pub(super) struct PreinstallPoolBatch {
     root: CapabilityDescriptor,
     base: usize,
     first: usize,
+    first_slot: usize,
     count: usize,
     claimed: usize,
 }
@@ -261,7 +262,7 @@ impl Alpha {
     }
 
     pub(super) fn prepare_preinstall_pool_batch(
-        &mut self, pid: usize, root: CapabilityDescriptor, base: usize, count: usize,
+        &mut self, pid: usize, root: CapabilityDescriptor, base: usize, count: usize, first_slot: usize,
     ) -> Result<Option<PreinstallPoolBatch>, CapabilityError> {
         if count < 2 {
             return Ok(None);
@@ -269,12 +270,12 @@ impl Alpha {
         let bytes = count.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
         if pid == 0 || self.processes.find_entry_by_pid(pid).is_some()
             || self.processes.memory_owner_pid(pid) != pid
-            || base & (PAGE_SIZE - 1) != 0 || count > PROCESS_FRAME_TOTAL_PAGES
+            || base & (PAGE_SIZE - 1) != 0 || first_slot.checked_add(count).is_none_or(|end| end > PROCESS_FRAME_TOTAL_PAGES)
             || base.checked_add(bytes).is_none()
         { return Err(CapabilityError::InvalidArgument); }
         self.process_root_slot(root)?;
         match self.memory.allocate_physical_any(bytes) {
-            Ok(first) => Ok(Some(PreinstallPoolBatch { pid, root, base, first, count, claimed: 0 })),
+            Ok(first) => Ok(Some(PreinstallPoolBatch { pid, root, base, first, first_slot, count, claimed: 0 })),
             Err(CapabilityError::InvalidArgument) => Ok(None),
             Err(error) => Err(error),
         }
@@ -286,7 +287,7 @@ impl Alpha {
     ) -> Result<(usize, CapabilityDescriptor), CapabilityError> {
         if pid == 0 || self.processes.find_entry_by_pid(pid).is_some()
             || self.processes.memory_owner_pid(pid) != pid
-            || pid != batch.pid || root != batch.root || slot != batch.claimed
+            || pid != batch.pid || root != batch.root || slot != batch.first_slot + batch.claimed
             || batch.claimed >= batch.count || va != batch.base + batch.claimed * PAGE_SIZE
         { return Err(CapabilityError::InvalidArgument); }
         self.process_root_slot(root)?;
@@ -799,6 +800,9 @@ impl Alpha {
                 self.memory.ensure_alpha_frames_for_allocation(first, page_count)?;
             }
             let mut deferred_frames = [0; FRAME_WORD_PAGES];
+            // Deferred and eager runs are disjoint. Reuse the scratch word
+            // while initializing all bytes of the next eager MAP_RANGE.
+            let mut pending = None;
             let mut pages = 0..page_count;
             while let Some(i) = pages.next() {
                 if let Some(first) = zero_run {
@@ -904,6 +908,33 @@ impl Alpha {
                     // zero-rights backing proves no new page-table presence.
                     if permissions == 0 && !tables_ready { vm.invalidate_page_table_region(va); }
                     continue;
+                }
+                if !retain_published && page_count >= 3 {
+                    if pending.is_none() {
+                        let available = (page_count - i).min(
+                            deferred_from.unwrap_or(end).saturating_sub(va) / PAGE_SIZE);
+                        let slots = super::range_status::map_prefix(va, available, |n| {
+                            if !pool_backing {
+                                (within + n <= PROCESS_FRAME_CHUNK_PAGES).then_some((node, within))
+                            } else if fresh_batch.is_some() || reuse_allocation.is_some() {
+                                self.memory.ready_ram_slots(page, n)
+                            } else { None }
+                        });
+                        pending = slots.map(|slots| (i, slots));
+                    }
+                    if let Some((first, (node, slot, count))) = pending {
+                        deferred_frames[i - first] = frame;
+                        if i + 1 < first + count { continue; }
+                        let base = base_va + first * PAGE_SIZE;
+                        if !vm.page_tables_ready(base) {
+                            self.memory.ensure_page_tables(address_space, base, vm)?;
+                        }
+                        super::range_status::publish_new_frames(vm, base, &deferred_frames[..count],
+                            permissions, &mut 0, || self.memory.map_initialized_frames(
+                                address_space, base, attributes, node, slot, count))?;
+                        pending = None;
+                        continue;
+                    }
                 }
                 if retain_published {
                     // Retained failure metadata must never inherit reservation

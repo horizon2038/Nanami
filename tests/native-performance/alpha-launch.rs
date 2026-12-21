@@ -385,6 +385,16 @@ pub mod arch {
                     .unwrap_or(0))
             })
         }
+        pub fn map_range(space: Word, base: Word, attr: capability_call::address_space::Attribute,
+            node: Word, slot: Word, count: Word) -> (Result<(), CapabilityError>, Word) {
+            assert!((3..=64).contains(&count));
+            assert_eq!(base >> 21, (base + count * 4096 - 1) >> 21);
+            for i in 0..count {
+                let frame = crate::nanami_utils::descriptor::make_child_slot_descriptor(node, 14, slot + i);
+                if let Err(e) = map(space, frame, base + i * 4096, attr) { return (Err(e), i); }
+            }
+            (Ok(()), count)
+        }
         pub fn map(
             address_space: Word,
             frame: Word,

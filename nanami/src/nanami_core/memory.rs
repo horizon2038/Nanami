@@ -353,6 +353,27 @@ impl MemoryManager {
         self.kernel_object_generic
     }
 
+    /// Decode the slot sequence of an already owned pool Frame. The caller
+    /// must compare *every* descriptor with live VM records and exclude device
+    /// and large leaves. Namespace membership alone does not prove ownership.
+    pub(crate) fn pool_slot_sequence(&self, frame: CapabilityDescriptor)
+        -> Option<(usize, usize, usize, usize)>
+    {
+        use crate::nanami_utils::descriptor::descriptor_depth;
+        if private_large::is_slice_key(frame) { return None; }
+        let node = self.capability_directory.containing_leaf(frame)
+            .or_else(|| self.bootstrap_frames.filter(|r| r.contains_descriptor(frame))?.node())
+            .or_else(|| self.bootstrap_prefix_frames.filter(|r| r.contains_descriptor(frame))?.node())?;
+        let depth = descriptor_depth(frame);
+        let radix = depth.checked_sub(descriptor_depth(node))?;
+        if radix == 0 || depth > nun::WORD_BITS { return None; }
+        let shift = nun::WORD_BITS - depth;
+        let slots = 1usize << radix;
+        let slot = (frame >> shift) & (slots - 1);
+        (make_child_slot_descriptor(node, radix, slot) == frame)
+            .then_some((node, slot, 1 << shift, slots - slot))
+    }
+
     /// Recognize permanent Alpha pool caps in already-resolved Frame metadata.
     /// This checks namespace/lifetime, not validity, rights or memory attributes.
     pub(super) fn is_pool_frame_descriptor(&self, frame: CapabilityDescriptor) -> bool {

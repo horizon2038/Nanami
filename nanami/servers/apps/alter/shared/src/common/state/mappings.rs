@@ -151,6 +151,19 @@ impl Runtime {
         let Some(end) = base.checked_add(size) else {
             return false;
         };
+        // Recheck the live table after any IPC. An isolated whole entry
+        // needs neither a second coverage walk nor space for fragments.
+        let Some(process) = self.managed_process_mut(pid) else {
+            return false;
+        };
+        if let Some(slot) = whole_mapping_slot(&process.mappings, base, end) {
+            let old_layout = process.mappings.layout_generation();
+            process.mappings.remove(slot);
+            process.mappings.set_page_lock(base, end, false);
+            let new_layout = process.mappings.layout_generation();
+            self.file_io_mapping_changed(old_layout, new_layout, base, end);
+            return true;
+        }
         if !self.has_mapping(pid, base, size) || !self.can_remove_mapping(pid, base, size) {
             return false;
         }
@@ -363,6 +376,26 @@ fn protection_capacity(process: &ManagedProcess, base: Word, end: Word) -> bool 
         required += overlaps - 1;
     }
     process.mappings.reserve(required)
+}
+
+fn whole_mapping_slot(mappings: &MappingTable, base: Word, end: Word) -> Option<usize> {
+    if let Some(found) = mappings.indexed_at(base) {
+        let (slot, entry) = found?;
+        return (entry.base == base && entry.size == end - base).then_some(slot);
+    }
+    // Small tables have no index. A fresh mmap is usually the last entry.
+    // Prove isolation in a single pass, retaining ordered fallback for
+    // overlaps and the original preflight error for any overflowing extent.
+    let (last, others) = mappings.split_last()?;
+    if last.base != base || last.size != end - base {
+        return None;
+    }
+    for mapping in others {
+        if mapping.base == 0 { continue; }
+        let limit = mapping.base.checked_add(mapping.size)?;
+        if mapping.base < end && limit > base { return None; }
+    }
+    Some(others.len())
 }
 
 fn first_covering_mapping(mappings: &MappingTable, address: Word) -> Option<(usize, ProcessMapping, Word)> {

@@ -9,14 +9,17 @@ std::thread_local! {
 }
 
 impl Memory {
+    pub(super) fn pool_slot_sequence(&self, frame: usize) -> Option<(usize,usize,usize,usize)> {
+        self.is_pool_frame_descriptor(frame).then_some((frame & !2047, frame % 2048, 1, 2048 - frame % 2048))
+    }
     pub(super) fn ready_ram_slots(&self, first: usize, count: usize) -> Option<(usize, usize)> {
-        let frame = self.physical_frame_descriptor_from_index(first)?;
+        let frame = self.slot_descriptor(first)?;
         let slot = frame % 2048;
         if slot + count > 2048 || !self.is_pool_frame_descriptor(frame) {
             return None;
         }
         (1..count)
-            .all(|i| self.physical_frame_descriptor_from_index(first + i) == Some(frame + i))
+            .all(|i| self.slot_descriptor(first + i) == Some(frame + i))
             .then_some((frame - slot, slot))
     }
 }
@@ -25,14 +28,14 @@ pub fn map_range(
     space: usize, va: usize, attr: Attribute, node: usize, slot: usize, count: usize,
 ) -> (Result<(), CapabilityError>, usize) {
     map_with(va, slot, count, |i| {
-        arch::address_space::map(space, node + slot + i, va + 4096 * i, attr)
+        arch::address_space::map(space, super::range_frame(node, slot + i), va + 4096 * i, attr)
     })
 }
 
 pub(super) fn map_with(
     va: usize, slot: usize, count: usize, mut publish: impl FnMut(usize) -> Result<(), CapabilityError>,
 ) -> (Result<(), CapabilityError>, usize) {
-    assert!((2..=64).contains(&count));
+    assert!((3..=64).contains(&count));
     assert_eq!(va % 4096, 0);
     assert_eq!(va >> 18, (va + count * 4096 - 1) >> 18);
     assert_eq!(va >> 21, (va + count * 4096 - 1) >> 21);

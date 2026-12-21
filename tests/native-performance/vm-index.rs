@@ -932,6 +932,27 @@ fn packed_frame_snapshot_reserves_once_without_changing_collected_metadata() {
 }
 
 #[test]
+fn fork_snapshot_skips_reservations_and_preserves_backed_rights() {
+    let mut vm = VmSpace::new();
+    vm.set_permission_words(0, 4096 * 4096, 3);
+    for page in [1, 2, 61, 64, 129, 2049, 4095, 8192] {
+        let va = page * 4096;
+        vm.prepare_frame_word(va, 64);
+        vm.record_frame(va, page).unwrap();
+    }
+    vm.set_permissions(4096, 0);
+    vm.set_permissions(2 * 4096, 5);
+    vm.mark_mapping_uncertain(64 * 4096);
+    vm.mark_mapping_deferred(129 * 4096);
+    vm.record_frame(4097, 17).unwrap();
+    vm.set_permissions(4097, 4);
+    let pages = vm.fork_backed_pages();
+    assert_eq!(pages, vm.backed_pages(0, usize::MAX));
+    assert_eq!(pages.len(), 9);
+    assert_eq!(pages.last(), Some(&(8192 * 4096, 7)));
+}
+
+#[test]
 fn packed_snapshot_count_handles_edges_holes_empty_words_and_scalar_rows() {
     let mut vm = VmSpace::new();
     let top = usize::MAX & !4095;

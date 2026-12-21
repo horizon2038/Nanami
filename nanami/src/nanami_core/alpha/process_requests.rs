@@ -376,7 +376,7 @@ impl Alpha {
         // raw images instead allocate only their LOAD pages; retain original
         // VA-relative Frame slot numbers and stack/heap reservation positions.
         let mut image_batch = if !has_image_holes && prepared_pool && (image_source.is_some() || image_plan.is_some()) {
-            spawn_try!(self.prepare_preinstall_pool_batch(pid, child_root, image_base, image_pages))
+            spawn_try!(self.prepare_preinstall_pool_batch(pid, child_root, image_base, image_pages, 0))
         } else { None };
         let image_result = (|| -> Result<(), CapabilityError> {
             let mut image_page = 0usize;
@@ -389,6 +389,22 @@ impl Alpha {
                 let permissions = if raw_fault_process && preinstall_image_permissions {
                     elf.spawn_page_permissions(image_va, PAGE_SIZE)
                 } else { 7 };
+                if let Some(batch) = image_batch.as_mut() {
+                    let limit = (image_pages - image_page)
+                        .min(crate::nanami_core::vm_space::FRAME_WORD_PAGES);
+                    let mut count = 1;
+                    while count < limit && (!(raw_fault_process && preinstall_image_permissions)
+                        || elf.spawn_page_permissions(image_va + count * PAGE_SIZE, PAGE_SIZE) == permissions)
+                    { count += 1; }
+                    if count >= 3 && permissions != 0 {
+                        self.materialize_preinstall_run(pid, child_root, child_address_space, image_va,
+                            image_page, count, permissions, batch,
+                            &ProcessLazyMappingKind::Image { image: image_bytes, elf },
+                            image_source, image_source_pages.as_ref())?;
+                        image_page += count;
+                        continue;
+                    }
+                }
                 if image_source.is_some() {
                     self.materialize_exec_image_page(
                         pid, child_root, child_address_space,
@@ -431,6 +447,12 @@ impl Alpha {
         };
         spawn_stage = "stack-pages";
         let mut stack_page = stack_population::first_page(raw_fault_process, stack_pages);
+        if prepared_pool && spawn_try!(self.try_startup_stack_run(
+            pid, child_root, child_address_space, stack_base + stack_page * PAGE_SIZE,
+            stack_pages - stack_page, Some(stack_population::initial_permissions(true)),
+        )) {
+            stack_page = stack_pages;
+        }
         while stack_page < stack_pages {
             let stack_va = stack_base + stack_page * PAGE_SIZE;
             spawn_try!(self.materialize_lazy_page_with_permissions(
@@ -1167,6 +1189,12 @@ impl Alpha {
             let mut stack_page = stack_population::exec_first_page(
                 target.capabilities_sealed, elf.ipc_buffer_start.is_some(), stack_pages,
             );
+            if raw_stack && self.try_startup_stack_run(
+                pid, target.root_node, target.address_space, stack_base + stack_page * PAGE_SIZE,
+                stack_pages - stack_page, None,
+            )? {
+                stack_page = stack_pages;
+            }
             while stack_page < stack_pages {
                 let stack_va = stack_base + stack_page * PAGE_SIZE;
                 self.materialize_lazy_page_with_permissions(

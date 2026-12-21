@@ -59,7 +59,9 @@ pub(super) fn materialize_stopped(
             nanami_runtime::println!("[alter/linux] anonymous fault failed pid={} page={:#x} prot={:#x} error={:?}",
                 pid, page, permissions, _error);
             super::EIO
-        })
+        })?;
+    process.mappings.record_single_page_fault(page);
+    Ok(())
 }
 
 /// Pure supervisor copies do not produce a guest CPU page fault. On a failed

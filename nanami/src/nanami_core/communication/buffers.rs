@@ -30,6 +30,10 @@ pub trait Effects {
     fn allocate(&mut self, pages: usize) -> Result<Word, CapabilityError>;
     fn reserve(&mut self, owner: Word, pages: usize) -> Result<Word, CapabilityError>;
     fn zero(&mut self, physical: Word) -> Result<(), CapabilityError>;
+    /// Optional multi-leaf transaction. Advance the rollback cursor for
+    /// every owned slot, including possibly installed leaves on failure.
+    fn map_run(&mut self, _mapping: &mut Mapping, _physical: Word, _pages: usize)
+        -> Result<bool, CapabilityError> { Ok(false) }
     fn map(&mut self, owner: Word, address: Word, physical: Word) -> Result<(), MapError>;
     fn unmap(&mut self, owner: Word, address: Word, physical: Word) -> Result<(), CapabilityError>;
     fn receiver(
@@ -65,7 +69,12 @@ fn map(
     pages: usize,
     effects: &mut impl Effects,
 ) -> Result<(), CapabilityError> {
-    for page in 0..pages {
+    while mapping.installed < pages {
+        let page = mapping.installed;
+        if pages - page >= 3 && effects.map_run(mapping, physical, pages)? {
+            if !(page + 3..=pages).contains(&mapping.installed) { return Err(CapabilityError::Fatal); }
+            continue;
+        }
         let result = effects.map(
             mapping.owner,
             mapping.address + page * PAGE,

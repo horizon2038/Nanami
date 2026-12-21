@@ -60,6 +60,27 @@ impl Effects for NativeEffects<'_> {
         self.frame(physical)?;
         self.alpha.zero_physical_pages(physical, 1)
     }
+    fn map_run(
+        &mut self, mapping: &mut crate::nanami_core::communication::buffers::Mapping,
+        physical: Word, pages: usize,
+    ) -> Result<bool, CapabilityError> {
+        let offset = mapping.installed;
+        let va = mapping.address + offset * PAGE_SIZE;
+        let Some((node, slot, count)) = super::range_status::map_prefix(va, pages - offset,
+            |n| self.alpha.memory.ready_ram_slots(physical + offset, n)) else { return Ok(false); };
+        let space = self.alpha.processes.find_entry_by_pid(mapping.owner)
+            .filter(|entry| !entry.exited).ok_or(CapabilityError::InvalidArgument)?.address_space;
+        let vm = self.alpha.processes.vm_space_mut(mapping.owner).ok_or(CapabilityError::InvalidArgument)?;
+        let mut frames = [0; 16];
+        let frames = frames.get_mut(..count).ok_or(CapabilityError::InvalidArgument)?;
+        self.alpha.memory.read_ready_pool_frames(physical + offset, frames)?;
+        if !vm.page_tables_ready(va) { self.alpha.memory.ensure_page_tables(space, va, vm)?; }
+        let attr = nun::capability_call::address_space::Attribute::READ
+            | nun::capability_call::address_space::Attribute::WRITE;
+        super::range_status::publish_new_frames(vm, va, frames, 3, &mut mapping.installed,
+            || self.alpha.memory.map_initialized_frames(space, va, attr, node, slot, count))?;
+        Ok(true)
+    }
     fn map(&mut self, owner: Word, address: Word, physical: Word) -> Result<(), MapError> {
         let frame = self.frame(physical).map_err(MapError::NotInstalled)?;
         let entry = self

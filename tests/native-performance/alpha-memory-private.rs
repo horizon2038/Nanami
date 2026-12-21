@@ -71,6 +71,17 @@ fn align_down(address: usize, alignment: usize) -> usize {
 }
 #[path = "snapshot-range.rs"]
 mod snapshot_range;
+#[path = "unmap-range.rs"]
+mod unmap_range_model;
+fn range_frame(node: usize, slot: usize) -> usize {
+    if node < 1_000_000 { node * PROCESS_FRAME_CHUNK_PAGES + slot } else { node + slot }
+}
+impl Memory {
+    fn slot_descriptor(&self, page: usize) -> Option<usize> {
+        KERNEL.with_borrow(|k| (k.physical.contains_key(&page)
+            && k.unready_pool != Some(page)).then_some(1_000_000_000 + page))
+    }
+}
 mod arch {
     use super::*;
     pub mod node {
@@ -100,6 +111,7 @@ mod arch {
     }
     pub mod address_space {
         pub use super::super::snapshot_range::map_range;
+        pub use super::super::unmap_range_model::unmap_range;
         use super::*;
         pub fn map(
             space: usize,
@@ -554,7 +566,9 @@ fn snapshot_map_failure_keeps_the_entire_owned_batch_and_never_invents_tail_ptes
                 assert_eq!(a.processes.physical_reference_count(allocation), 2);
                 let vm = a.processes.vm_space(1).unwrap();
                 assert_eq!(vm.find_frame(va).is_some(), page <= failed);
-                assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                // Fatal may follow a failed range TLB acknowledgement.
+                let uncertain = page == failed || (failed < 64 && page < failed && page / 64 == failed / 64);
+                assert_eq!(vm.mapping_is_uncertain(va), uncertain);
                 assert_eq!(vm.frame_may_be_present(va), page <= failed);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)),
                     page < failed || (page == failed && after_install)));
@@ -708,10 +722,8 @@ fn contiguous_immutable_sources_skip_the_reference_vector_and_keep_private_bytes
             // 17-page prefix leaves 46 pages before the next word. For all
             // these sizes the trailing partial word has at most two pages.
             let full = pages.saturating_sub(63) / 64;
-            let (runs, batched) = if eager.is_some() && pages >= 63 {
-                (1 + full, 46 + full * 64)
-            } else if eager.is_none() && snapshots::EAGER_SNAPSHOT_WORDS {
-                (full, full * 64)
+            let (runs, batched) = if pages >= 63 {
+                (1 + usize::from(eager.is_some()) + full, 63 + full * 64)
             } else { (0, 0) };
             KERNEL.with_borrow(|k| {
                 assert_eq!(k.pool_word_reads - reads_before.1, runs);
@@ -762,7 +774,14 @@ fn eager_snapshot_words_keep_scalar_rights_frames_and_mapping_order_with_fewer_p
                 }
                 KERNEL.with_borrow(|k| {
                     assert_eq!((k.maps.len() - before.0, k.allocations, k.copies), (pages, before.1, before.2));
-                    assert_eq!(k.pool_word_reads - before.3, words);
+                    let mut offset = 0;
+                    let mut runs = 0;
+                    while offset < pages {
+                        let count = (pages - offset).min(64 - (shift + offset) % 64);
+                        runs += usize::from(count >= 3);
+                        offset += count;
+                    }
+                    assert_eq!(k.pool_word_reads - before.3, runs);
                     for (page, &(space, address, attributes)) in k.maps[before.0..].iter().enumerate() {
                         assert_eq!((space, address, attributes), (501, base + page * PAGE_SIZE, rights));
                     }
@@ -807,9 +826,11 @@ fn eager_snapshot_word_failures_match_scalar_prefix_and_keep_unattempted_ram_ref
                     let vm = a.processes.vm_space(1).unwrap();
                     assert_eq!(vm.find_frame(va).is_some(), page <= failed);
                     assert_eq!(vm.private_page_shared(va), page <= failed);
-                    assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                    // Fatal may follow a failed range TLB acknowledgement.
+                    let uncertain = page == failed || (failed < 128 && page < failed && page / 64 == failed / 64);
+                    assert_eq!(vm.mapping_is_uncertain(va), uncertain);
                     assert_eq!(vm.frame_may_be_present(va), page <= failed);
-                    assert_eq!(vm.permissions(va), if page == failed { 0 } else if page < failed { rights } else { 7 });
+                    assert_eq!(vm.permissions(va), if uncertain { 0 } else if page < failed { rights } else { 7 });
                     KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)),
                         page < failed || page == failed && after));
                     assert_eq!(a.byte(4, source + page * PAGE_SIZE), 0x30u8.wrapping_add(page as u8));
@@ -920,8 +941,7 @@ fn deferred_contiguous_snapshot_word_fallback_replaces_partial_results_and_keeps
                 None, eager).unwrap();
             KERNEL.with_borrow(|k| {
                 // The deferred suffix has three runs of 47, 64 and 19 pages.
-                let (runs, batched) = if eager.is_some() { (3, 130) }
-                    else if snapshots::EAGER_SNAPSHOT_WORDS { (1, 64) } else { (0, 0) };
+                let (runs, batched) = if eager.is_some() { (4, 146) } else { (3, 146) };
                 assert_eq!(k.pool_word_reads - before.1, runs);
                 let scalar = 2 * pages - if reject { 0 } else { batched };
                 assert_eq!(k.frame_reads - before.0, scalar);
@@ -961,7 +981,9 @@ fn contiguous_snapshot_map_failures_keep_every_owner_and_unknown_pte() {
                 assert_eq!(a.processes.physical_reference_count(reference), 2);
                 let vm = a.processes.vm_space(1).unwrap();
                 assert_eq!(vm.find_frame(va).is_some(), page <= failed);
-                assert_eq!(vm.mapping_is_uncertain(va), page == failed);
+                // Fatal may follow a failed range TLB acknowledgement.
+                let uncertain = page == failed || (failed < 64 && page < failed && page / 64 == failed / 64);
+                assert_eq!(vm.mapping_is_uncertain(va), uncertain);
                 assert_eq!(vm.frame_may_be_present(va), page <= failed);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(501, va)), page < failed || (page == failed && after)));
             }
@@ -1667,7 +1689,9 @@ fn readonly_fork_pool_aliases_skip_caps_and_nodes_and_detach_without_old_cap_rem
     a.clone_process_vm_shared_readonly(1, 2).unwrap();
     let mutable_vm=a.processes.take_mutable_vm_lookups();
     let immutable_vm=a.processes.take_immutable_vm_lookups();
-    assert_eq!((mutable_vm,immutable_vm),(1028,1));
+    // Two initial checks, one parent marker update for the entire run,
+    // then one child publication per alternating R/RX block.
+    assert_eq!((mutable_vm, immutable_vm), (2 + 1 + 513, 1));
     println!("FORK-VM-BORROW pages=513 mutable-vm-lookups={mutable_vm} immutable-vm-lookups={immutable_vm}");
     assert!(a.frame_chunk_requests.is_empty());
     assert_eq!(KERNEL.with(|kernel| (kernel.borrow().allocations, kernel.borrow().copies)), before);
@@ -1948,6 +1972,63 @@ fn failed_retarget_or_cap_removal_never_exposes_writable_peer_backing() {
             }
             assert_eq!(kernel.physical.len(), 2);
         });
+    }
+}
+
+#[test]
+fn fork_alias_batches_split_at_rights_and_frame_words_before_deferring() {
+    let mut a = Alpha::new();
+    let base = (512 - 8) * PAGE_SIZE;
+    for i in 0..256 {
+        // Each 128-page group has a rights change inside its eager prefix.
+        let rights = match i {
+            0..=3 => 1,
+            4..=127 => 5,
+            128..=131 => 7,
+            _ => 3,
+        };
+        a.page(1, base + i * PAGE_SIZE, i as u8, rights);
+    }
+    snapshot_range::CALLS.with(|v| v.set(0));
+    a.clone_process_vm_private_cow(1, 2).unwrap();
+    // Two prefixes, each split 4 + 4 + 8 across permissions and a word boundary.
+    // Parent WRITE revocation adds runs of 4, 4, 64 and 56 pages.
+    assert_eq!(snapshot_range::CALLS.with(|v| v.get()), 10);
+    let vm = a.processes.vm_space(2).unwrap();
+    for i in 0..256 {
+        let va = base + i * PAGE_SIZE;
+        let rights = a.processes.vm_space(1).unwrap().permissions(va);
+        let deferred = i % 128 >= 16;
+        assert_eq!(vm.permissions(va), rights);
+        assert_eq!(vm.private_page_cow_write(va), i >= 128);
+        assert!(vm.private_page_shared(va));
+        assert_eq!(vm.mapping_deferred(va), deferred);
+        assert_eq!(vm.snapshot_page_managed(va), deferred);
+        let pte = KERNEL.with_borrow(|k| k.ptes.get(&(502, va)).copied());
+        assert_eq!(pte, (!deferred).then(|| (vm.find_frame(va).unwrap(), rights & !2)));
+    }
+}
+
+#[test]
+fn fork_range_failure_keeps_the_attempted_prefix_and_all_aliases_for_rollback() {
+    for (done, success, attempted, confirmed) in
+        [(0, false, 1, 0), (3, false, 4, 3), (3, true, 8, 0), (8, false, 8, 0)]
+    {
+        let mut a = Alpha::new();
+        for i in 0..8 { a.page(1, (i + 1) * PAGE_SIZE, i as u8, 1); }
+        snapshot_range::CALLS.with(|v| v.set(0));
+        snapshot_range::RESULT.with(|v| v.set(Some((done, success))));
+        assert!(a.clone_process_vm_private_cow(1, 2).is_err());
+        assert_eq!(snapshot_range::CALLS.with(|v| v.get()), 1);
+        let vm = a.processes.vm_space(2).unwrap();
+        for i in 0..8 {
+            let va = (i + 1) * PAGE_SIZE;
+            let allocation = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(allocation), 2);
+            assert!(a.processes.vm_space(1).unwrap().private_page_shared(va));
+            assert_eq!(vm.find_frame(va).is_some(), i < attempted);
+            assert_eq!(vm.mapping_is_uncertain(va), (confirmed..attempted).contains(&i));
+        }
     }
 }
 
@@ -2616,7 +2697,7 @@ fn deferred_population_ownership_walk_work_and_mapping_results() {
     let start = (256 / cluster) * cluster;
     let end = (start + cluster).min(pages);
     let mapped = (start..end).filter(|&page|page>=16).count();
-    assert_eq!(KERNEL.with_borrow(|k| (k.maps.len()-before.0,k.allocations,k.frame_reads-before.2)),(mapped,before.1,mapped+1));
+    assert_eq!(KERNEL.with_borrow(|k| (k.maps.len()-before.0,k.allocations,k.frame_reads-before.2)),(mapped,before.1,if mapped == 64 { 1 } else { mapped + 1 }));
     assert!(point <= pages && range <= pages + 1);
     assert!(point + range < 377976);
     for page in 0..pages {
@@ -2821,7 +2902,7 @@ fn deferred_snapshot_word(rights: usize) -> (Alpha, usize) {
 }
 
 #[test]
-fn snapshot_word_maps_once_only_for_an_intact_uniform_alias() {
+fn snapshot_word_batches_around_permission_changes_and_holes() {
     if snapshots::SNAPSHOT_POPULATE_PAGES != 64 { return; }
     for (rights, access) in [(1, 1), (5, 4)] {
         let (mut a, base) = deferred_snapshot_word(rights);
@@ -2845,7 +2926,7 @@ fn snapshot_word_maps_once_only_for_an_intact_uniform_alias() {
     vm.set_permissions(hole, 0);
     vm.set_permissions(hole + PAGE_SIZE, 1);
     assert_eq!(populate(&mut a, base, 4), Ok(1));
-    assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 0);
+    assert_eq!(snapshot_range::CALLS.with(|calls| calls.get()), 2);
     let vm = a.processes.vm_space(1).unwrap();
     assert_eq!(vm.hardware_permissions(hole), 0);
     let space = a.processes.memory_context(1).unwrap().address_space;
@@ -2899,7 +2980,7 @@ fn snapshot_word_range_errors_never_retry_or_discard_possible_ptes() {
 
 #[test]
 fn snapshot_fault_around_clips_to_one_vma_even_with_identical_adjacent_rights() {
-    for (start, count) in [(0, 8), (3, 19), (20, 39), (63, 1), (0, 64)] {
+    for (start, count) in [(4, 2), (4, 3), (0, 8), (3, 19), (20, 39), (63, 1), (0, 64)] {
         let (mut a, base) = deferred_snapshot_word(5);
         let page = base + (start + count / 2) * PAGE_SIZE;
         let lo = base + start * PAGE_SIZE;
@@ -2911,7 +2992,7 @@ fn snapshot_fault_around_clips_to_one_vma_even_with_identical_adjacent_rights() 
         });
         assert_eq!(result, Ok(1));
         assert_eq!(KERNEL.with_borrow(|k| k.maps.len()) - initial, count);
-        assert_eq!(snapshot_range::CALLS.get(), usize::from(count > 1));
+        assert_eq!(snapshot_range::CALLS.get(), usize::from(count >= 3));
         let vm = a.processes.vm_space(1).unwrap();
         for i in 0..64 {
             let va = base + i * PAGE_SIZE;

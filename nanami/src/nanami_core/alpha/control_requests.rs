@@ -486,31 +486,9 @@ impl Alpha {
             i += 1;
         }
 
-        let memory = &mut self.memory;
-        let processes = &mut self.processes;
-        let mut j = 0usize;
-        while j < page_count {
-            let peer_frame = process_frame_descriptor(peer_root, peer_start_slot + j);
-            let peer_page_va = peer_base_va + j * PAGE_SIZE;
-            let peer_vm = processes
-                .vm_space_mut(peer_pid)
-                .ok_or(CapabilityError::InvalidArgument)?;
-            if let Err(e) = memory.map_frame_with_attribute(
-                peer_as,
-                peer_frame,
-                peer_page_va,
-                nun::capability_call::address_space::Attribute::ALL
-                    | nun::capability_call::address_space::Attribute::BUFFERED,
-                peer_vm,
-            ) {
-                info!(
-                    "[fb-shm.err] map frame j={} va={:#018x} frame={:#018x} as={:#018x} err={:?}",
-                    j, peer_page_va, peer_frame, peer_as, e
-                );
-                return Err(e);
-            }
-            j += 1;
-        }
+        self.map_copied_frames(peer_pid, peer_root, peer_as, peer_base_va, peer_start_slot, page_count,
+            nun::capability_call::address_space::Attribute::ALL
+                | nun::capability_call::address_space::Attribute::BUFFERED)?;
 
         let peer_va = peer_base_va.saturating_add(offset);
         info!(

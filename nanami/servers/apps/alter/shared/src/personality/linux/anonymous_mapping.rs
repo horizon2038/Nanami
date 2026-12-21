@@ -1,12 +1,12 @@
 //! Fresh anonymous backing can be zeroed with its final permissions.
 use super::{map_request_error, sys_munmap, Runtime, Word, ENOMEM, LINUX_PAGE_SIZE};
 
-/// Only defer ordinary private RW mappings large enough for a huge leaf.
-/// Smaller allocations keep the existing zero-COW and eager prefix policy.
+/// A single page can be sampled for immediate use. Intermediate sizes keep
+/// the existing zero-COW and eager prefix policy.
 pub(super) fn reserve_on_fault(len: Word, prot: Word, flags: Word) -> bool {
     const PRIVATE: Word = 2;
     cfg!(target_arch = "x86_64")
-        && len >= super::large_fault::LARGE_PAGE
+        && ((1..=LINUX_PAGE_SIZE).contains(&len) || len >= super::large_fault::LARGE_PAGE)
         && prot == (super::LINUX_PROT_READ | super::LINUX_PROT_WRITE)
         && flags == (PRIVATE | super::LINUX_MAP_ANONYMOUS)
 }

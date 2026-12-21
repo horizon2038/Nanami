@@ -27,14 +27,30 @@ struct Kernel {
     map_failure_at: Option<usize>,
     unmap_failure: Option<Failure>,
     missing_table: bool,
+    ranges: Vec<usize>,
     maps: usize,
     unmaps: usize,
 }
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
+#[path = "unmap-range.rs"]
+mod unmap_range_model;
+fn range_frame(node: usize, slot: usize) -> usize {
+    node + slot
+}
 mod arch {
     pub mod address_space {
-        pub fn unmap_range(_: usize, _: usize, _: usize, _: usize, _: usize)
-            -> (Result<(), crate::CapabilityError>, usize) { unreachable!() }
+        pub use super::super::unmap_range_model::unmap_range;
+        pub fn map_range(space: usize, va: usize, attribute: capability_call::address_space::Attribute,
+            node: usize, slot: usize, count: usize) -> (Result<(), CapabilityError>, usize) {
+            assert!((3..=64).contains(&count));
+            KERNEL.with_borrow_mut(|k| k.ranges.push(count));
+            for i in 0..count {
+                if let Err(error) = map(space, node + slot + i, va + i * PAGE_SIZE, attribute) {
+                    return (Err(error), i);
+                }
+            }
+            (Ok(()), count)
+        }
         use super::super::*;
         pub fn map(
             space: usize,
@@ -93,6 +109,9 @@ fn process_frame_descriptor(root: usize, slot: usize) -> usize {
 }
 struct Memory;
 impl Memory {
+    fn pool_slot_sequence(&self, frame: usize) -> Option<(usize,usize,usize,usize)> {
+        (frame >= 1_000_000_000).then_some((frame & !2047, frame & 2047, 1, 2048 - frame % 2048))
+    }
     fn ready_ram_slots(&self, _: usize, _: usize) -> Option<(usize, usize)> { None }
     fn ensure_page_tables(&mut self,_:usize,_:usize,_:&mut vm_space::VmSpace)->Result<(),CapabilityError> {Ok(())}
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> { Some(1_000_000_000 + page) }
@@ -1022,4 +1041,42 @@ fn absent_leaf_is_not_cleanup_evidence_when_table_lookup_or_ack_fails() {
     KERNEL.with(|kernel| kernel.borrow_mut().missing_table = false);
     assert_eq!(alpha.release(), Ok(()));
     assert!(!alpha.owns_page());
+}
+
+#[test]
+fn pool_protection_batches_only_three_or_more_and_restores_failed_ranges() {
+    let base = 0x1000000;
+    for pages in [1, 2, 3, 8, 66] {
+        for fail in [None, Some(Failure::Before), Some(Failure::After)] {
+            let mut a = Alpha::new(0);
+            let space = a.processes.memory_context(1).unwrap().address_space;
+            let vm = a.processes.vm_space_mut(1).unwrap();
+            for i in 0..pages {
+                let va = base + i * PAGE_SIZE;
+                let frame = 1_000_000_000 + i;
+                vm.record_frame(va, frame).unwrap();
+                vm.set_permissions(va, 3);
+                KERNEL.with_borrow_mut(|k| { k.ptes.insert((space, va), (frame, 3)); });
+            }
+            KERNEL.with_borrow_mut(|k| {
+                k.map_failure = fail;
+                k.map_failure_at = Some(pages / 2);
+            });
+            let r = a.handle_mapping_protect_request(OsRequestEvent {
+                identifier: 1, arg0: 1, arg1: base, arg2: pages * PAGE_SIZE, arg3: 1,
+            });
+            assert_eq!(r.is_err(), fail.is_some());
+            let expected = if fail.is_some() { 3 } else { 1 };
+            let vm = a.processes.vm_space(1).unwrap();
+            KERNEL.with_borrow(|k| {
+                assert_eq!(k.ranges, if pages < 3 { vec![] } else { vec![pages.min(64)] });
+                for i in 0..pages {
+                    let va = base + i * PAGE_SIZE;
+                    assert!(!vm.mapping_is_uncertain(va));
+                    assert_eq!(vm.hardware_permissions(va), expected);
+                    assert_eq!(k.ptes[&(space, va)], (1_000_000_000 + i, expected));
+                }
+            });
+        }
+    }
 }

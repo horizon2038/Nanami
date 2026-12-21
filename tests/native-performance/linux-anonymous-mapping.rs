@@ -56,13 +56,14 @@ fn sys_munmap(_: &mut Runtime, _: Word, base: Word, bytes: Word) -> Result<Word,
 mod production;
 
 #[test]
-fn only_plain_large_private_rw_can_replace_zero_aliases_with_a_reservation() {
+fn only_plain_single_page_or_large_private_rw_maps_can_use_automatic_demand() {
     let threshold = large_fault::LARGE_PAGE;
     for flags in [0x21, 0x22, 0x32, 0x2022, 0x8022, 0x20022, 0x40022] {
         for prot in 0..8 {
-            for len in [128 * LINUX_PAGE_SIZE, threshold - 1, threshold, threshold + 1, 4 << 20] {
+            for len in [0, 1, 4095, 4096, 4097, 128 * LINUX_PAGE_SIZE, threshold - 1, threshold, threshold + 1, 4 << 20] {
                 assert_eq!(production::reserve_on_fault(len, prot, flags),
-                    cfg!(target_arch = "x86_64") && flags == 0x22 && prot == 3 && len >= threshold);
+                    cfg!(target_arch = "x86_64") && flags == 0x22 && prot == 3
+                        && ((1..=4096).contains(&len) || len >= threshold));
             }
         }
     }

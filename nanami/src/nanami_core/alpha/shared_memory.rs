@@ -406,8 +406,12 @@ impl Alpha {
                 .processes
                 .vm_space_mut(peer_pid)
                 .ok_or(CapabilityError::InvalidArgument)?;
-            for page in 0..pages {
+            while peer.mapped < pages {
+                let page = peer.mapped;
                 let va = peer.reservation.base_va + page * PAGE_SIZE;
+                if Self::try_shared_run(&mut self.memory, vm, &mut peer, allocation.base_page,
+                    pages, nun::capability_call::address_space::Attribute::ALL)?
+                { continue; }
                 if vm.find_frame(va).is_some() {
                     return Err(CapabilityError::IllegalOperation);
                 }
@@ -713,6 +717,9 @@ impl Alpha {
                     mapping.mapped += FRAME_WORD_PAGES;
                     continue;
                 }
+                if !mapping.reservation.immutable_source()
+                    && Self::try_shared_run(&mut self.memory, vm, mapping, base_page, pages, attributes)?
+                { continue; }
                 let frame = self
                     .memory
                     .physical_frame_descriptor_from_index(base_page + page)
@@ -750,6 +757,25 @@ impl Alpha {
             }
         }
         Ok(())
+    }
+
+    fn try_shared_run(
+        memory: &mut MemoryManager, vm: &mut crate::nanami_core::vm_space::VmSpace,
+        mapping: &mut SharedMapping, physical: usize, pages: usize,
+        attr: nun::capability_call::address_space::Attribute,
+    ) -> Result<bool, CapabilityError> {
+        let page = mapping.mapped;
+        let base = mapping.reservation.base_va + page * PAGE_SIZE;
+        let Some((node, slot, count)) = super::range_status::map_prefix(base, pages - page,
+            |n| memory.ready_ram_slots(physical + page, n)) else { return Ok(false); };
+        let mut frames = [0; FRAME_WORD_PAGES];
+        memory.read_ready_pool_frames(physical + page, &mut frames[..count])?;
+        let space = mapping.entry.address_space;
+        if !vm.page_tables_ready(base) { memory.ensure_page_tables(space, base, vm)?; }
+        vm.prepare_frame_word(base, count);
+        super::range_status::publish_new_frames(vm, base, &frames[..count], attr.bits(),
+            &mut mapping.mapped, || memory.map_initialized_frames(space, base, attr, node, slot, count))?;
+        Ok(true)
     }
 
     pub(super) fn release_shared_memory(

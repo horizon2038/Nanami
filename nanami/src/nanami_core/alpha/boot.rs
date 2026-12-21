@@ -94,24 +94,7 @@ impl Alpha {
         let frames = memory.prepare_bootstrap_heap_frames(generic_idx, base_address, reserved_pages, true)?;
         let heap = frames.slice_pages(0, ALPHA_HEAP_PAGES).ok_or(CapabilityError::InvalidArgument)?;
 
-        let mut j = 0usize;
-        while j < heap.leaves() {
-            let frame = heap.frame(j)
-                .ok_or(CapabilityError::InvalidArgument)?;
-            let va = ALPHA_HEAP_BASE + j * heap.leaf_bytes();
-            if let Err(e) = memory.map_bootstrap_heap_frame(alpha_address_space, frame, va,
-                heap.leaf_bits(), alpha_vm_space) {
-                info!(
-                    "[heap.err] map idx={:>3} page={} va={:#018x} frame={:#018x} err={:?}",
-                    generic_idx, j, va, frame, e
-                );
-                return Err(e);
-            }
-            unsafe {
-                ptr::write_bytes(va as *mut u8, 0, heap.leaf_bytes());
-            }
-            j += 1;
-        }
+        memory.map_bootstrap_run(alpha_address_space, ALPHA_HEAP_BASE, heap, alpha_vm_space)?;
         nun::println!("[alpha.heap] leaf-bytes={} leaves={} bytes={}",
             heap.leaf_bytes(), heap.leaves(), ALPHA_HEAP_PAGES * PAGE_SIZE);
 
@@ -122,12 +105,7 @@ impl Alpha {
         if let Some(frames) = self.memory.bootstrap_stack_frames(ALPHA_HEAP_PAGES, ALPHA_RUNTIME_STACK_PAGES) {
             let alpha_as = self.processes.alpha_entry().address_space;
             let vm = self.processes.alpha_vm_space_mut();
-            for i in 0..frames.leaves() {
-                let frame = frames.frame(i).ok_or(CapabilityError::InvalidArgument)?;
-                let va = ALPHA_RUNTIME_STACK_BASE + i * frames.leaf_bytes();
-                self.memory.map_bootstrap_heap_frame(alpha_as, frame, va, frames.leaf_bits(), vm)?;
-                unsafe { ptr::write_bytes(va as *mut u8, 0, frames.leaf_bytes()); }
-            }
+            self.memory.map_bootstrap_run(alpha_as, ALPHA_RUNTIME_STACK_BASE, frames, vm)?;
             nun::println!("[alpha.stack] leaf-bytes={} leaves={} bytes={}",
                 frames.leaf_bytes(), frames.leaves(), ALPHA_RUNTIME_STACK_PAGES * PAGE_SIZE);
             return Ok((ALPHA_RUNTIME_STACK_BASE + ALPHA_RUNTIME_STACK_PAGES * PAGE_SIZE - 16) & !0xFusize);
@@ -157,16 +135,8 @@ impl Alpha {
         let processes = &mut self.processes;
         let alpha_as = processes.alpha_entry().address_space;
         let vm_space = processes.alpha_vm_space_mut();
-        let mut i = 0usize;
-        while i < ALPHA_RUNTIME_STACK_PAGES {
-            let frame = make_child_slot_descriptor(stack_node, ALPHA_RUNTIME_STACK_NODE_RADIX, i);
-            let va = ALPHA_RUNTIME_STACK_BASE + i * PAGE_SIZE;
-            memory.map_frame(alpha_as, frame, va, vm_space)?;
-            unsafe {
-                ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE);
-            }
-            i += 1;
-        }
+        memory.map_bootstrap_slots(alpha_as, ALPHA_RUNTIME_STACK_BASE, stack_node,
+            ALPHA_RUNTIME_STACK_NODE_RADIX, 0, ALPHA_RUNTIME_STACK_PAGES, 12, vm_space)?;
 
         Ok((ALPHA_RUNTIME_STACK_BASE + ALPHA_RUNTIME_STACK_PAGES * PAGE_SIZE - 16) & !0xFusize)
     }

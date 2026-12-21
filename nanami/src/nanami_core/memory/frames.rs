@@ -302,6 +302,14 @@ impl MemoryManager {
         Ok(())
     }
 
+    pub(crate) fn ready_ram_prefix(&self, first: usize, limit: usize)
+        -> Option<(CapabilityDescriptor, usize, usize)> {
+        let range = self.frame_range(first)?;
+        let count = limit.min(range.page_count - (first - range.base_page));
+        if count < 3 { return None; }
+        self.ready_ram_slots(first, count).map(|(node, slot)| (node, slot, count))
+    }
+
     /// A range call needs ordinary adjacent slots in the *same* live Node.
     /// Physical adjacency alone is insufficient, especially after demotion.
     pub(crate) fn ready_ram_slots(&self, first: usize, count: usize)

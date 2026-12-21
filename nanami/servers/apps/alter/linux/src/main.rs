@@ -329,15 +329,12 @@ pub fn cleanup_exited_processes(runtime: &mut Runtime) -> usize {
 }
 
 fn notify_terminal_process_exit(runtime: &mut Runtime, pid: Word, status: Word) {
-    let Some(process) = runtime.managed_process(pid) else {
+    if runtime.terminal_port == 0 || runtime.terminal_shm == 0 {
+        return;
+    }
+    let Some(terminal_id) = runtime.terminal_exit_target(pid) else {
         return;
     };
-    if process.pid != process.tgid || runtime.has_live_threads(pid) {
-        return;
-    }
-    if runtime.terminal_port == 0 || runtime.terminal_shm == 0 || process.terminal_id == 0 {
-        return;
-    }
 
     let mut message = [0u8; 40];
     let mut pos = 0usize;
@@ -351,7 +348,7 @@ fn notify_terminal_process_exit(runtime: &mut Runtime, pid: Word, status: Word) 
     }
     let _ = nanami_client::terminal::terminal_write_output(
         runtime.terminal_port,
-        process.terminal_id,
+        terminal_id,
         0,
         pos as Word,
     );

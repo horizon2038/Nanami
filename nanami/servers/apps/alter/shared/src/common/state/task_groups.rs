@@ -30,6 +30,22 @@ impl Runtime {
             .any(|other| other.pid != pid && other.pid != 0 && !other.exited && other.tgid == group)
     }
 
+    /// Only a task launched by the native side owns an exit notification.
+    /// Forked children inherit the terminal for I/O, but report to wait/SIGCHLD.
+    /// Implicit adoption by Alter also sets parent_pid to zero.
+    pub fn terminal_exit_target(&self, pid: Word) -> Option<Word> {
+        let process = self.managed_process(pid)?;
+        if process.parent_pid != 0
+            || process.orphaned
+            || process.pid != process.tgid
+            || process.terminal_id == 0
+            || self.has_live_threads(pid)
+        {
+            return None;
+        }
+        Some(process.terminal_id)
+    }
+
     pub fn files_shared_with_live_task(&self, pid: Word) -> bool {
         let Some(process) = self.managed_process(pid) else {
             return false;

@@ -117,7 +117,7 @@ pub mod timer {
         pub local: Option<(usize, usize)>,
     }
     impl MonotonicReader {
-        pub fn sample(&mut self, port: usize) -> Result<(usize, usize), ()> {
+        pub fn sample_query(&mut self, port: usize) -> Result<(usize, usize), ()> {
             if let Some(sample) = self.local {
                 return Ok(sample);
             }
@@ -431,6 +431,28 @@ fn thread_liveness_does_not_assume_that_tgid_members_still_share_one_vm_after_ex
     assert_vm_members(&runtime);
     runtime.remove(1);
     runtime.remove(2);
+}
+
+#[test]
+fn terminal_exit_only_wakes_the_native_launcher_after_the_last_thread() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    assert_eq!(r.terminal_exit_target(99), None);
+    assert!(r.install_managed_child_process(2, 1, 9, 12, 7, b"child"));
+    assert_eq!(r.terminal_exit_target(2), None);
+    let child = r.managed_process_mut(2).unwrap();
+    child.parent_pid = 0;
+    child.orphaned = true;
+    assert_eq!(r.terminal_exit_target(2), None);
+    assert!(r.install_managed_child_process(3, 1, 9, 13, 7, b"thread"));
+    assert!(r.share_task_resources(1, 3, false, false, true));
+    r.managed_process_mut(1).unwrap().exited = true;
+    assert_eq!(r.terminal_exit_target(1), None);
+    assert_eq!(r.terminal_exit_target(3), None);
+    r.managed_process_mut(3).unwrap().exited = true;
+    assert_eq!(r.terminal_exit_target(1), Some(7));
+    r.managed_process_mut(1).unwrap().terminal_id = 0;
+    assert_eq!(r.terminal_exit_target(1), None);
 }
 
 #[test]

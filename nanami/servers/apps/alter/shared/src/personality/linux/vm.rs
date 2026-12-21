@@ -170,15 +170,21 @@ fn mmap_inner(
             })?;
         return Ok(requested_addr);
     }
-    let large = super::anonymous_mapping::reserve_on_fault(len, _prot, flags)
-        && runtime.large_fault_support.get().unwrap_or_else(|| {
-            let supported = nanami_runtime::request_process_large_fault_supported() == Ok(true);
-            runtime.large_fault_support.set(Some(supported));
-            supported
-        });
-    if _prot == LINUX_PROT_NONE || demand || large {
+    let deferred = super::anonymous_mapping::reserve_on_fault(len, _prot, flags)
+        && if len <= LINUX_PAGE_SIZE {
+            !runtime.managed_process(pid).ok_or(ESRCH)?.mappings.take_single_page_prefault()
+        } else {
+            runtime.large_fault_support.get().unwrap_or_else(|| {
+                let supported = nanami_runtime::request_process_large_fault_supported() == Ok(true);
+                runtime.large_fault_support.set(Some(supported));
+                supported
+            })
+        };
+    if _prot == LINUX_PROT_NONE || demand || deferred {
         let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, Reservation::Anonymous(_prot)))?;
-        if large {
+        if deferred && mapped == LINUX_PAGE_SIZE {
+            runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_single_page(base);
+        } else if deferred {
             // A read-first fault may acquire shared zero aliases. Make
             // checked write preparation conservative for every VM peer.
             super::private_memory::mark_shared(runtime, pid);

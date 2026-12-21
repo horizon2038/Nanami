@@ -109,6 +109,12 @@ impl Alpha {
             // retained PROT_NONE backing, must have a validated reference.
             if allow_holes
                 && self.processes.vm_space_mut(target_pid).is_some_and(|vm| {
+                    // With no matching references, any backing is an error.
+                    // Check both dense and sparse keys (including unaligned
+                    // ones) without building an ordered merge of the two.
+                    if allocations.is_empty() {
+                        return vm.has_backed_pages(base_va, end_va);
+                    }
                     let mut index = 0;
                     !vm.all_backed_pages(base_va, end_va, |va| {
                         // Both sequences ascend by VA, including unaligned

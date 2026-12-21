@@ -288,7 +288,9 @@ impl Alpha {
         let mut confirmed_deferred_pages = 0usize;
         #[cfg(not(test))]
         let mut kept_deferred_pages = 0usize;
+        let mut next = 0;
         for (index, &page) in pages.iter().enumerate() {
+            if index < next { continue; }
             let (va, frame, old, deferred) = page.fields();
             let Some(frame) = frame else {
                 vm.set_permissions(va, permissions);
@@ -306,6 +308,49 @@ impl Alpha {
                 #[cfg(not(test))]
                 { kept_deferred_pages += 1; }
                 continue;
+            }
+            // The rollback snapshot contains the exact live descriptors.
+            // Avoid any owner-list scan or temporary frame allocation.
+            if permissions != 0 && pages.len() - index >= 3 && (old != permissions || deferred) {
+                if let Some((node, slot, stride, left)) = self.memory.pool_slot_sequence(frame) {
+                    let present = !deferred && old != 0;
+                    let cow = vm.private_page_cow_write(va);
+                    let limit = left.min((FRAME_WORD_BYTES - va % FRAME_WORD_BYTES) / PAGE_SIZE);
+                    let count = pages[index..].iter().take(limit).enumerate().take_while(|&(i, p)| {
+                        let (addr, candidate, previous, pending) = p.fields();
+                        addr == va + i * PAGE_SIZE && candidate == Some(frame + i * stride)
+                            && pending == deferred && previous == old
+                            && !(confirmed_deferred && keep_deferred && addr - base >= FRAME_WORD_BYTES)
+                            && !vm.mapping_is_uncertain(addr) && vm.device_page(addr).is_none()
+                            && vm.private_page_cow_write(addr) == cow
+                            && (permissions & 2 == 0 || !vm.private_page_shared(addr)
+                                || (cow && permissions & 1 != 0))
+                    }).count();
+                    if count >= 3 {
+                        let result = (|| {
+                            if !present && !vm.page_tables_ready(va) {
+                                self.memory.ensure_page_tables(entry.address_space, va, vm)?;
+                            }
+                            let hardware = if cow { permissions & !2 } else { permissions };
+                            let attr = nun::capability_call::address_space::Attribute::from_bits(hardware)
+                                .ok_or(CapabilityError::InvalidArgument)?;
+                            if present {
+                                let ack = arch::address_space::unmap_range(entry.address_space, va, node, slot, count);
+                                super::range_status::commit_existing(vm, va, count, 0, ack)?;
+                            }
+                            let ack = arch::address_space::map_range(entry.address_space, va, attr, node, slot, count);
+                            super::range_status::commit_existing(vm, va, count, permissions, ack)
+                        })();
+                        if let Err(error) = result {
+                            Self::restore_protection_pages(vm, entry.address_space, &pages[..index + count])?;
+                            return Err(error);
+                        }
+                        #[cfg(not(test))]
+                        if confirmed_deferred { confirmed_deferred_pages += count; }
+                        next = index + count;
+                        continue;
+                    }
+                }
             }
             let changed = (|| {
                 if (confirmed_deferred || source_backing || vm.snapshot_page_managed(va) || vm.hardware_permissions(va) == 0)

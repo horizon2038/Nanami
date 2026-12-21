@@ -100,6 +100,7 @@ struct Mapping { base: Word, size: Word, prot: Word, anonymous: bool }
 struct Mappings(Word, Vec<Mapping>);
 impl Mappings {
     fn record_anonymous_write(&self, _: Word) {}
+    fn record_single_page_fault(&self, _: Word) {}
     fn invalidate_views(&self) {
         BACKEND.with_borrow_mut(|backend| backend.calls.push(Call::Invalidate));
     }

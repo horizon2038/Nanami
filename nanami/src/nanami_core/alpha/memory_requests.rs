@@ -140,24 +140,46 @@ impl Alpha {
             i += 1;
         }
 
-        let memory = &mut self.memory;
-        let processes = &mut self.processes;
-        let vm = processes
-            .vm_space_mut(pid)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        let mut j = 0usize;
-        while j < page_count {
-            let frame = process_frame_descriptor(root_node, start_slot + j);
-            let va = base_va + j * PAGE_SIZE;
-            memory.map_frame(address_space, frame, va, vm)?;
-            j += 1;
-        }
+        self.map_copied_frames(pid, root_node, address_space, base_va, start_slot, page_count,
+            nun::capability_call::address_space::Attribute::ALL)?;
 
         info!(
             "[dma] granted pid={:>3} size={:#x} paddr={:#018x} vaddr={:#018x}",
             pid, mapped_size, base_paddr, base_va
         );
         Ok((base_paddr, base_va))
+    }
+
+    /// DMA and framebuffer grants already copied every 4 KiB cap into
+    /// process nodes. A node boundary, not physical adjacency, limits the run.
+    pub(super) fn map_copied_frames(
+        &mut self, pid: usize, root: usize, space: usize, base: usize, start: usize, pages: usize,
+        attr: nun::capability_call::address_space::Attribute,
+    ) -> Result<(), CapabilityError> {
+        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+        let mut offset = 0;
+        while offset < pages {
+            let va = base + offset * PAGE_SIZE;
+            let slot = start + offset;
+            let within = slot % PROCESS_FRAME_CHUNK_PAGES;
+            let count = (pages - offset).min(PROCESS_FRAME_CHUNK_PAGES - within);
+            if let Some((node, first, count)) = super::range_status::map_prefix(va, count, |_| {
+                Some((process_frame_chunk_descriptor(root, slot / PROCESS_FRAME_CHUNK_PAGES), within))
+            }) {
+                if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(space, va, vm)?; }
+                let mut frames = [0; crate::nanami_core::vm_space::FRAME_WORD_PAGES];
+                for (i, frame) in frames[..count].iter_mut().enumerate() {
+                    *frame = process_frame_descriptor(root, slot + i);
+                }
+                vm.prepare_frame_word(va, count);
+                super::range_status::publish_new_frames(vm, va, &frames[..count], attr.bits(),
+                    &mut offset, || self.memory.map_initialized_frames(space, va, attr, node, first, count))?;
+            } else {
+                self.memory.map_frame_with_attribute(space, process_frame_descriptor(root, slot), va, attr, vm)?;
+                offset += 1;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn handle_initial_framebuffer_information_request(

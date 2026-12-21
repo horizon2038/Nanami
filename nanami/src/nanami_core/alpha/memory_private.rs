@@ -1,6 +1,8 @@
 //! Opt-in private fork aliases. Writable leaves use COW; all detachments require
 //! supervisor VM quiescence and revoked writable views.
 use super::*;
+use super::range_status::{map_prefix, RangeFailure};
+use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 use crate::nanami_core::process::{PhysicalPageReference, ProcessMemoryContext, ProcessPhysicalAllocation};
 
 const DEFER_FORK_READONLY: bool = match option_env!("NANAMI_DEFER_FORK_READONLY") {
@@ -70,7 +72,7 @@ impl Alpha {
         }
         let source_memory = self
             .processes
-            .memory_entry(source)
+            .memory_context(source)
             .ok_or(CapabilityError::InvalidArgument)?;
         self.processes
             .memory_entry(target)
@@ -83,7 +85,7 @@ impl Alpha {
         if vm.has_uncertain_mappings(0, usize::MAX) {
             return Err(CapabilityError::Fatal);
         }
-        let pages = vm.backed_pages(0, usize::MAX);
+        let pages = vm.fork_backed_pages();
         let devices = vm.device_page_snapshot(0, usize::MAX);
         if devices.iter().any(|(va, page)| vm.find_frame(*va) != Some(page.frame)
             || vm.mapping_deferred(*va)) { return Err(CapabilityError::Fatal); }
@@ -132,7 +134,9 @@ impl Alpha {
         } else { Vec::new() };
         // Eligibility only reads metadata. Keep the current owner VM borrowed
         // for this pass; publication below still obtains mutable VMs per use.
-        let source_vm = if has_candidates { self.processes.vm_space(source) } else { None };
+        let mut source_pages = if has_candidates {
+            self.processes.vm_space(source).map(|vm| vm.snapshot_page_cursor())
+        } else { None };
         let mut reference_index = 0;
         let mut shared_count = 0;
         for &(va, permissions) in candidates {
@@ -151,15 +155,13 @@ impl Alpha {
             let eligible = if let Some(index) = candidate {
                 let allocation = references[index].allocation;
                 let count = self.processes.physical_reference_count(allocation);
-                let vm = source_vm.ok_or(CapabilityError::InvalidArgument)?;
-                let known_private_alias = vm.private_page_shared(va);
-                let frame = vm.find_frame(va);
+                let cursor = source_pages.as_mut().ok_or(CapabilityError::InvalidArgument)?;
                 let expected = if allocation.owns_frame_cap {
                     Some(process_frame_descriptor(source_memory.root_node, allocation.start_slot))
                 } else { self.memory.physical_frame_descriptor_from_index(allocation.base_page) };
-                count != 0
-                    && (known_private_alias || count == 1)
-                    && expected.is_some() && frame == expected
+                // Fork accepts only the descriptor selected by ownership,
+                // even if there is also a pool alias for the same page.
+                expected.is_some_and(|frame| cursor.page_matches(va, frame, frame, count))
                     && self
                         .processes
                         .shared_memory_reservation(source, va, 1)
@@ -213,13 +215,23 @@ impl Alpha {
                 // child's batch of references, not just before its first MAP.
                 // A failed downgrade restores that leaf through the old path;
                 // already-downgraded sole-owner pages remain safe COW pages.
-                for &(va, permissions) in run {
+                let mut next = 0;
+                for (index, &(va, permissions)) in run.iter().enumerate() {
+                    if index < next { continue; }
                     if permissions & 2 != 0 && !self.processes.vm_space(source)
                         .is_some_and(|vm| vm.private_page_cow_write(va))
                     {
                         let deferred = self.processes.vm_space(source)
                             .ok_or(CapabilityError::Fatal)?.mapping_deferred(va);
                         if !deferred {
+                            if run.len() - index >= 3 {
+                                let length = self.downgrade_fork_prefix(source, &source_memory, &run[index..],
+                                    &references[shared_cursor + index..shared_cursor + run.len()])?;
+                                if length != 0 {
+                                    next = index + length;
+                                    continue;
+                                }
+                            }
                             let frame = self.process_frame_for_page(source, va)?;
                             let old_attributes = nun::capability_call::address_space::Attribute::from_bits(permissions)
                                 .ok_or(CapabilityError::Fatal)?;
@@ -235,9 +247,9 @@ impl Alpha {
                         let vm = self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?;
                         vm.mark_private_page_cow_write(va, true);
                     }
-                    self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?
-                        .mark_private_page_shared(va, true);
                 }
+                self.processes.vm_space_mut(source).ok_or(CapabilityError::Fatal)?
+                    .mark_private_range_shared(base, base + run.len() * PAGE_SIZE);
                 // Retain every alias before publishing any child leaf. Failed
                 // construction leaves this reserved run owned by spawn rollback.
                 // Per-page references remain independent; only the owner-head
@@ -255,64 +267,27 @@ impl Alpha {
                     3 | 7 if DEFER_FORK_WRITABLE => 2,
                     _ => 0,
                 };
-                let mut deferred_start = 0;
-                let mut deferred_end = 0;
-                for (offset, &(va, permissions)) in run.iter().enumerate() {
-                    if writable_cow && offset >= deferred_end {
-                        deferred_start = offset;
-                        deferred_end = offset;
-                        let kind = deferred_kind(permissions);
-                        if kind != 0 {
-                            while deferred_end < run.len() && deferred_kind(run[deferred_end].1) == kind {
-                                deferred_end += 1;
-                            }
+                // Preserve the eager prefix across R/RX boundaries. Only
+                // split by exact rights and frame word after selecting it.
+                let mut offset = 0;
+                for group in run.chunk_by(|a, b| deferred_kind(a.1) == deferred_kind(b.1)) {
+                    let eager = if writable_cow && group.len() >= 128 && deferred_kind(group[0].1) != 0 {
+                        16
+                    } else { group.len() };
+                    let (head, tail) = group.split_at(eager);
+                    for (part, deferred) in [(head, false), (tail, true)] {
+                        for block in part.chunk_by(|a, b| a.1 == b.1 && a.0 / FRAME_WORD_BYTES == b.0 / FRAME_WORD_BYTES) {
+                            let first = shared_cursor + offset;
+                            self.publish_fork_aliases(target, space, block[0].0, block[0].1,
+                                &references[first..first + block.len()], deferred)?;
+                            offset += block.len();
                         }
                     }
-                    // A fork child often immediately execs. Keep all owned
-                    // initialized backing, but avoid registering the unused
-                    // tail of large readonly or writable COW runs. The existing
-                    // snapshot resolver populates at most 2 MiB, stripping WRITE
-                    // from COW pages; a later write uses the normal detach path.
-                    // Parent WRITE revocation still precedes every child alias.
-                    // Eager stack/data copies and the allocator prefix stay eager.
-                    let deferred = writable_cow && deferred_end - deferred_start >= 128
-                        && offset >= deferred_start + 16 && offset < deferred_end;
-                    let allocation = references[shared_cursor + offset].allocation;
-                    let cow_write = permissions & 2 != 0;
-                    let frame = self.memory.physical_frame_descriptor_from_index(allocation.base_page)
-                        .ok_or(CapabilityError::Fatal)?;
-                    let vm = self
-                        .processes
-                        .vm_space_mut(target)
-                        .ok_or(CapabilityError::Fatal)?;
-                    vm.mark_private_page_shared(va, true);
-                    if cow_write { vm.mark_private_page_cow_write(va, true); }
-                    vm.set_permissions(va, permissions);
-                    if deferred {
-                        vm.mark_mapping_deferred(va);
-                        if offset == 0 || (va >> 12) & 63 == 0 {
-                            vm.prepare_frame_word(va, run.len() - offset);
-                        }
-                        vm.record_frame(va, frame).map_err(|_| CapabilityError::Fatal)?;
-                        #[cfg(not(test))]
-                        {
-                            deferred_pages += 1;
-                            deferred_writable_pages += usize::from(cow_write);
-                        }
-                        continue;
+                    #[cfg(not(test))]
+                    {
+                        deferred_pages += tail.len();
+                        if group[0].1 & 2 != 0 { deferred_writable_pages += tail.len(); }
                     }
-                    if !vm.page_tables_ready(va) {
-                        self.memory.ensure_page_tables(space, va, vm)?;
-                    }
-                    if offset == 0 || (va >> 12) & 63 == 0 { vm.prepare_frame_word(va, run.len() - offset); }
-                    let attributes =
-                        nun::capability_call::address_space::Attribute::from_bits(vm.hardware_permissions(va))
-                            .ok_or(CapabilityError::InvalidArgument)?;
-                    let mapped = arch::address_space::map(space, frame, va, attributes);
-                    // Retain possible post-MAP side effects for root rollback.
-                    vm.record_frame(va, frame)
-                        .map_err(|_| CapabilityError::Fatal)?;
-                    mapped?;
                 }
             } else {
                 let permissions = run[0].1;
@@ -334,6 +309,131 @@ impl Alpha {
                 source, target, pages.len(), shared_count, deferred_pages, pages.len() - shared_count);
             crate::force_info!("[fork.writable] source={} target={} deferred={}",
                 source, target, deferred_writable_pages);
+        }
+        Ok(())
+    }
+
+    /// The snapshot cursor already matched each parent descriptor to its
+    /// owner. Revoke WRITE on an intact present prefix before retaining any
+    /// child references. Keep process cap nodes distinct from pool nodes.
+    fn downgrade_fork_prefix(
+        &mut self, pid: usize, context: &ProcessMemoryContext, pages: &[(usize, usize)],
+        aliases: &[PhysicalPageReference],
+    ) -> Result<usize, CapabilityError> {
+        let (base, rights) = pages[0];
+        let first = aliases[0].allocation;
+        let vm = self.processes.vm_space(pid).ok_or(CapabilityError::Fatal)?;
+        let limit = (FRAME_WORD_BYTES - base % FRAME_WORD_BYTES) / PAGE_SIZE;
+        let len = pages.iter().zip(aliases).take(limit).enumerate().take_while(|&(i, (&(va, p), r))| {
+            let a = r.allocation;
+            p == rights && a.owns_frame_cap == first.owns_frame_cap
+                && (if a.owns_frame_cap { a.start_slot == first.start_slot + i }
+                    else { a.base_page == first.base_page + i })
+                && !vm.mapping_deferred(va) && !vm.private_page_cow_write(va)
+                && !vm.mapping_is_uncertain(va)
+        }).count();
+        let Some((node, slot, count)) = map_prefix(base, len, |n| {
+            if first.owns_frame_cap {
+                let slot = first.start_slot % PROCESS_FRAME_CHUNK_PAGES;
+                (slot + n <= PROCESS_FRAME_CHUNK_PAGES).then(|| (process_frame_chunk_descriptor(
+                    context.root_node, first.start_slot / PROCESS_FRAME_CHUNK_PAGES), slot))
+            } else { self.memory.ready_ram_slots(first.base_page, n) }
+        }) else { return Ok(0); };
+        let space = context.address_space;
+        let attr = nun::capability_call::address_space::Attribute::from_bits(rights & !2)
+            .ok_or(CapabilityError::Fatal)?;
+        let old = nun::capability_call::address_space::Attribute::from_bits(rights)
+            .ok_or(CapabilityError::Fatal)?;
+        let changed = RangeFailure::check_count(arch::address_space::unmap_range(
+            space, base, node, slot, count), count).map_err(|f| (f.error, f.attempted))
+            .and_then(|_| RangeFailure::check_count(arch::address_space::map_range(
+                space, base, attr, node, slot, count), count).map_err(|f| (f.error, count)));
+        if let Err((mut error, affected)) = changed {
+            // Once UNMAP succeeded, even the unattempted MAP suffix needs its
+            // original PTE restored. Try every leaf, retaining uncertain RAM.
+            for i in 0..affected {
+                let va = base + i * PAGE_SIZE;
+                let frame = self.processes.vm_space(pid).and_then(|vm| vm.find_frame(va))
+                    .ok_or(CapabilityError::Fatal)?;
+                if self.restore_private_leaf(pid, space, va, frame, frame, old).is_err() {
+                    error = CapabilityError::Fatal;
+                }
+            }
+            return Err(error);
+        }
+        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
+        for i in 0..count { vm.mark_private_page_cow_write(base + i * PAGE_SIZE, true); }
+        Ok(count)
+    }
+
+    /// The child is still suspended. The caller has downgraded the source
+    /// and retained this entire VA-contiguous block of RAM aliases. A block
+    /// has one set of logical rights and fits in a single leaf table.
+    fn publish_fork_aliases(
+        &mut self, target: usize, space: CapabilityDescriptor, base: usize, permissions: usize,
+        aliases: &[PhysicalPageReference], deferred: bool,
+    ) -> Result<(), CapabilityError> {
+        let mut storage = [0; FRAME_WORD_PAGES];
+        let frames = &mut storage[..aliases.len()];
+        let first = aliases[0].allocation.base_page;
+        let contiguous = aliases.iter().enumerate()
+            .all(|(i, row)| row.allocation.base_page == first + i);
+        if !contiguous || self.memory.read_ready_pool_frames(first, frames).is_err() {
+            for (frame, row) in frames.iter_mut().zip(aliases) {
+                *frame = self.memory.physical_frame_descriptor_from_index(row.allocation.base_page)
+                    .ok_or(CapabilityError::Fatal)?;
+            }
+        }
+        let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
+        if deferred {
+            return vm.record_deferred_fork_run(base, frames, permissions).map_err(|_| CapabilityError::Fatal);
+        }
+        if !vm.page_tables_ready(base) {
+            self.memory.ensure_page_tables(space, base, vm)?;
+        }
+        let attr = nun::capability_call::address_space::Attribute::from_bits(permissions & !2)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        vm.prepare_frame_word(base, frames.len());
+        let mut record = |i: usize, frame| {
+            let va = base + i * PAGE_SIZE;
+            if permissions & 2 != 0 {
+                vm.mark_private_page_cow_write(va, true);
+            } else {
+                vm.mark_private_page_shared(va, true);
+            }
+            vm.set_permissions(va, permissions);
+            vm.record_frame(va, frame).map_err(|_| CapabilityError::Fatal)
+        };
+        let mut offset = 0;
+        while offset < frames.len() {
+            let va = base + offset * PAGE_SIZE;
+            let start = aliases[offset].allocation.base_page;
+            let mut len = 1;
+            while offset + len < frames.len() && aliases[offset + len].allocation.base_page == start + len {
+                len += 1;
+            }
+            if let Some((node, slot, count)) = map_prefix(va, len, |n| self.memory.ready_ram_slots(start, n)) {
+                let ack = arch::address_space::map_range(space, va, attr, node, slot, count);
+                let result = RangeFailure::check_count(ack, count);
+                let attempted = result.as_ref().err().map_or(count, |failure| failure.attempted);
+                for i in offset..offset + attempted { record(i, frames[i])?; }
+                if let Err(failure) = result {
+                    // Never retry a partial MAP. Rollback retains every reference.
+                    for i in failure.confirmed..failure.attempted {
+                        vm.mark_mapping_uncertain(va + i * PAGE_SIZE);
+                    }
+                    return Err(failure.error);
+                }
+                offset += count;
+            } else {
+                let mapped = arch::address_space::map(space, frames[offset], va, attr);
+                record(offset, frames[offset])?;
+                if let Err(error) = mapped {
+                    vm.mark_mapping_uncertain(va);
+                    return Err(error);
+                }
+                offset += 1;
+            }
         }
         Ok(())
     }
@@ -902,6 +1002,15 @@ impl Alpha {
         attributes: nun::capability_call::address_space::Attribute,
         error: CapabilityError,
     ) -> Result<(), CapabilityError> {
+        self.restore_private_leaf(pid, space, va, old, new, attributes)?;
+        Err(error)
+    }
+
+    fn restore_private_leaf(
+        &mut self, pid: usize, space: CapabilityDescriptor, va: usize,
+        old: CapabilityDescriptor, new: CapabilityDescriptor,
+        attributes: nun::capability_call::address_space::Attribute,
+    ) -> Result<(), CapabilityError> {
         // UNMAP may fail because MAP installed nothing. Only a successful strict
         // restoration proves recovery. Never free either backing on failure.
         let _ = arch::address_space::unmap(space, new, va);
@@ -914,6 +1023,6 @@ impl Alpha {
                 .map_err(|_| CapabilityError::Fatal)?;
             return Err(CapabilityError::Fatal);
         }
-        Err(error)
+        Ok(())
     }
 }

@@ -83,6 +83,8 @@ struct Builder<'a> {
     next_frame: usize,
     large_enabled: bool,
     large_frames: usize,
+    // Target VAs, unlike the single temporary alias, are consecutive.
+    pending: Option<(usize, usize, usize)>,
 }
 
 fn invalid<T>() -> Result<T, CapabilityError> {
@@ -247,10 +249,39 @@ impl Builder<'_> {
         fill(temporary, bytes, writer);
         crate::info!("[alpha.launch] unmap temp va={:#x}", temporary);
         arch::address_space::unmap(own_as, frame, temporary)?;
+        if bits == 12 {
+            let slot = self.next_frame - 1;
+            if self.pending.is_some_and(|(base, first, n)| {
+                n == 64 || address != base + n * PAGE || slot != first + n
+                    || address / LARGE_PAGE != base / LARGE_PAGE
+            }) { self.flush_small_frames(address_space)?; }
+            self.pending.get_or_insert((address, slot, 0)).2 += 1;
+            return Ok(());
+        }
+        self.flush_small_frames(address_space)?;
         crate::info!("[alpha.launch] prepare target va={:#x} bits={}", address, bits);
         self.ensure_tables(address_space, address, bits)?;
         crate::info!("[alpha.launch] map target va={:#x} frame={:#x}", address, frame);
         arch::address_space::map(address_space, frame, address, Attribute::ALL)?;
+        Ok(())
+    }
+
+    fn flush_small_frames(&mut self, space: Word) -> Result<(), CapabilityError> {
+        let Some((base, slot, count)) = self.pending.take() else { return Ok(()); };
+        crate::info!("[alpha.launch] prepare target va={:#x} bits=12", base);
+        self.ensure_tables(space, base, 12)?;
+        crate::info!("[alpha.launch] map target va={:#x} slot={} count={}", base, slot, count);
+        if count >= 3 {
+            let (status, done) = arch::address_space::map_range(
+                space, base, Attribute::ALL, self.frames, slot, count);
+            status?;
+            if done != count { return Err(CapabilityError::Fatal); }
+        } else {
+            for i in 0..count {
+                let frame = child(self.frames, FRAME_RADIX, slot + i);
+                arch::address_space::map(space, frame, base + i * PAGE, Attribute::ALL)?;
+            }
+        }
         Ok(())
     }
 
@@ -335,6 +366,7 @@ impl Builder<'_> {
             )?;
             offset += bytes;
         }
+        self.flush_small_frames(address_space)?;
         Ok(MappedInput {
             address,
             bytes: data.len(),
@@ -467,6 +499,7 @@ pub fn prepare(
         next_frame: 0,
         large_enabled: cfg!(target_arch = "x86_64"),
         large_frames: 0,
+        pending: None,
     };
     let pcb = builder.object(
         CapabilityType::ProcessControlBlock,
@@ -556,6 +589,7 @@ pub fn prepare(
         }
         va += bytes;
     }
+    builder.flush_small_frames(address_space)?;
     arch::node::copy(root, 6, ipc_frame)?;
     let image_large = builder.large_frames;
     crate::info!("[alpha.launch] load archive bytes={:#x}", input.archive.len());

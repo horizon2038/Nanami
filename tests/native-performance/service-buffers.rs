@@ -16,6 +16,7 @@ struct Memory {
     contents: BTreeMap<Word, Word>,
     allocations: usize,
     map_calls: usize,
+    ranges: Vec<usize>,
     fail_map: Option<usize>,
     fail_unmap: bool,
     fail_receiver: bool,
@@ -46,6 +47,22 @@ impl Effects for Memory {
     fn zero(&mut self, physical: Word) -> Result<(), CapabilityError> {
         *self.contents.get_mut(&physical).unwrap() = 0;
         Ok(())
+    }
+    fn map_run(&mut self, mapping: &mut buffers::Mapping, physical: Word, pages: usize)
+        -> Result<bool, CapabilityError> {
+        let offset = mapping.installed;
+        self.ranges.push(pages - offset);
+        for i in offset..pages {
+            match self.map(mapping.owner, mapping.address + i * 4096, physical + i) {
+                Ok(()) => mapping.installed += 1,
+                Err(MapError::MaybeInstalled(e)) => {
+                    mapping.installed += 1;
+                    return Err(e);
+                }
+                Err(MapError::NotInstalled(e)) => return Err(e),
+            }
+        }
+        Ok(true)
     }
     fn map(&mut self, owner: Word, address: Word, physical: Word) -> Result<(), MapError> {
         if self.maps.contains_key(&(owner, address)) {
@@ -300,4 +317,20 @@ fn a_client_reaper_cannot_be_installed_as_its_withdrawable_provider() {
     assert!(buffers.install(ServiceId(1), 3, 28, &mut memory).is_err());
     assert!(memory.receivers.is_empty());
     assert!(!memory.maps.keys().any(|key| key.0 == 3));
+}
+
+
+#[test]
+fn range_cursor_rolls_back_both_participants_at_each_failed_leaf() {
+    for count in [1, 2, 3, 16] {
+        for position in 0..=2 * count {
+            let mut memory = Memory { fail_map: Some(position), ..Memory::default() };
+            let mut buffers = Buffers::new();
+            let result = buffers.create(id(1), ServiceId(1), 1, 2, count, &mut memory);
+            assert_eq!(result.is_ok(), position == count * 2);
+            let ranges = if count < 3 { 0 } else if position < count { 1 } else { 2 };
+            assert_eq!(memory.ranges, vec![count; ranges]);
+            assert_eq!(memory.maps.len(), if result.is_ok() { 2 * count } else { 0 });
+        }
+    }
 }

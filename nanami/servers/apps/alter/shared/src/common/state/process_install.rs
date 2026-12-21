@@ -60,7 +60,8 @@ impl Runtime {
                 (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None, 0,
                  [LINUX_FD_DEFAULT, LINUX_FD_MAX], [Word::MAX; 2], nanami_uapi::alter::ExecutionMode::Isolated)
             };
-        // Sample once at creation, not from a stale syscall clock cache.
+        // /proc starttime is a clock query. Use the same checked continuous
+        // counter as clock_gettime, with a fresh service sample on fallback.
         // If the timer is unavailable, proc reports an unknown start time (0).
         if self.timer_port == 0
             && nanami_client::registry::connect_timer_service(crate::abi::SLOT_TIMER_SERVICE)
@@ -70,7 +71,7 @@ impl Runtime {
                 nanami_runtime::ipc::process_slot_descriptor(crate::abi::SLOT_TIMER_SERVICE);
         }
         let started_at = if self.timer_port != 0 {
-            self.clock_reader.sample(self.timer_port)
+            self.clock_reader.sample_query(self.timer_port)
                 .ok()
                 .filter(|(_, hz)| *hz != 0)
                 .map_or(0, |(ticks, hz)| (ticks as u128 * 100 / hz as u128) as Word)

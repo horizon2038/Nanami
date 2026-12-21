@@ -81,8 +81,16 @@ fn frame_page(machine: &Machine, frame: usize) -> usize {
 
 #[path = "snapshot-range.rs"]
 mod snapshot_range;
+impl Memory {
+    fn slot_descriptor(&self, page: usize) -> Option<usize> {
+        machine(|m| m.pool_frames.contains_key(&pool_frame(page))).then_some(pool_frame(page))
+    }
+}
 #[path = "unmap-range.rs"]
 mod unmap_range_model;
+fn range_frame(node: usize, slot: usize) -> usize {
+    node + slot
+}
 mod arch {
     use super::*;
     pub mod node {
@@ -160,6 +168,7 @@ mod arch {
 }
 
 struct Memory;
+type MemoryManager = Memory;
 impl Memory {
     fn map_private_large_alias(&mut self, _: usize, _: Option<usize>) -> Result<Option<(usize, usize)>, CapabilityError> { Ok(None) }
     fn ensure_page_tables(
@@ -254,6 +263,11 @@ impl Memory {
             m.pool_frames.contains_key(&pool_frame(page))
         }).then_some(pool_frame(page))
     }
+    fn map_initialized_frames(&mut self, space: usize, base: usize, attr: a9n_abi::capability_call::address_space::Attribute,
+        node: usize, slot: usize, count: usize) -> (Result<(), CapabilityError>, usize) {
+        snapshot_range::map_with(base, slot, count, |i| self.publish(space, node + slot + i,
+            base + i * PAGE_SIZE, attr))
+    }
     fn map_frame_strict(
         &mut self,
         space: usize,
@@ -268,6 +282,13 @@ impl Memory {
         &mut self, space: usize, frame: usize, va: usize,
         attributes: a9n_abi::capability_call::address_space::Attribute,
         vm: &mut vm_space::VmSpace,
+    ) -> Result<(), CapabilityError> {
+        self.publish(space, frame, va, attributes)?;
+        vm.record_frame(va, frame).unwrap();
+        Ok(())
+    }
+    fn publish(&mut self, space: usize, frame: usize, va: usize,
+        attributes: a9n_abi::capability_call::address_space::Attribute,
     ) -> Result<(), CapabilityError> {
         machine(|m| {
             if space != 0 { m.user_map_calls += 1; }
@@ -284,11 +305,7 @@ impl Memory {
             if attributes.bits() != 7 { m.permissions.insert((space, va), attributes.bits()); }
             // Fail AFTER installing the PTE, as a TLB update error could do.
             operation(m)
-        })?;
-        vm.record_frame(va, frame).unwrap();
-        // Like production Memory, record only the Frame. The constructor must
-        // record its logical rights separately from hardware leaf attributes.
-        Ok(())
+        })
     }
 }
 

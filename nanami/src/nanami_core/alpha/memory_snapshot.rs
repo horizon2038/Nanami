@@ -1,6 +1,6 @@
 //! Immutable owned RAM snapshots mapped privately into supervised sealed tasks.
 use super::*;
-use super::range_status::RangeFailure;
+use super::range_status::{map_prefix, RangeFailure};
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 
 pub(super) const SNAPSHOT_POPULATE_PAGES: usize = match option_env!("NANAMI_SNAPSHOT_POPULATE_WIDE") {
@@ -226,7 +226,59 @@ impl Alpha {
             let deferred = in_tail && !warm;
             let eager_word = warm || (EAGER_SNAPSHOT_WORDS && eager.is_none_or(|prefix|
                 (offset + FRAME_WORD_PAGES) <= prefix / PAGE_SIZE));
-            if (deferred && run >= 16) || (eager_word && run == FRAME_WORD_PAGES) {
+            // A clipped eager prefix can end inside a word. A newly
+            // retained alias must never make its deferred neighbours live.
+            let eager_pages = if warm { run } else {
+                run.min(eager.map_or(page_count, |prefix| prefix / PAGE_SIZE).saturating_sub(offset))
+            };
+            let slots = if eager_pages >= 3 {
+                let start = backing.physical_page(offset);
+                let mut len = 1;
+                while len < eager_pages && backing.physical_page(offset + len) == start + len { len += 1; }
+                map_prefix(va, len, |n| self.memory.ready_ram_slots(start, n))
+            } else { None };
+            if let Some((node, slot, count)) = slots {
+                let mut storage = [0; FRAME_WORD_PAGES];
+                let frames = &mut storage[..count];
+                let start = backing.physical_page(offset);
+                if self.memory.read_ready_pool_frames(start, frames).is_err() {
+                    for (i, frame) in frames.iter_mut().enumerate() {
+                        *frame = self.memory.physical_frame_descriptor_from_index(start + i)
+                            .ok_or(CapabilityError::PermissionDenied)?;
+                    }
+                }
+                let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
+                if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(space, va, vm)?; }
+                let dense = eager_word && count == FRAME_WORD_PAGES;
+                if dense {
+                    vm.record_pending_small_frame_word(va, &storage).map_err(|_| CapabilityError::Fatal)?;
+                    vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
+                }
+                let ack = arch::address_space::map_range(space, va, attributes, node, slot, count);
+                let result = RangeFailure::check_count(ack, count);
+                let attempted = result.as_ref().err().map_or(count, |failure| failure.attempted);
+                if dense {
+                    for i in attempted..count { vm.forget_frame(va + i * PAGE_SIZE); }
+                    eager_words += 1;
+                } else {
+                    for (i, &frame) in storage[..attempted].iter().enumerate() {
+                        vm.record_frame(va + i * PAGE_SIZE, frame).map_err(|_| CapabilityError::Fatal)?;
+                    }
+                }
+                vm.mark_private_range_shared(va, va + attempted * PAGE_SIZE);
+                if attempted == FRAME_WORD_PAGES {
+                    vm.set_permission_words(va, va + FRAME_WORD_BYTES, permissions);
+                } else {
+                    for i in 0..attempted { vm.set_permissions(va + i * PAGE_SIZE, permissions); }
+                }
+                if let Err(failure) = result {
+                    for i in failure.confirmed..attempted { vm.mark_mapping_uncertain(va + i * PAGE_SIZE); }
+                    return Err(failure.error);
+                }
+                offset += count;
+                continue;
+            }
+            if deferred && run >= 16 {
                 let mut storage = [0; FRAME_WORD_PAGES];
                 let frames = &mut storage[..run];
                 // The contiguous plan already checked every source reference.
@@ -245,44 +297,8 @@ impl Alpha {
                     }
                 }
                 let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
-                if deferred {
-                    vm.record_deferred_frame_run(va, frames, true, permissions)
-                        .map_err(|_| CapabilityError::Fatal)?;
-                } else {
-                    // One aligned word cannot cross a 512-page leaf table.
-                    // Resolve its table before recording initialized, absent
-                    // backing. No process event can interleave this request.
-                    if !vm.page_tables_ready(va) {
-                        self.memory.ensure_page_tables(space, va, vm)?;
-                    }
-                    vm.record_pending_small_frame_word(va, &storage)
-                        .map_err(|_| CapabilityError::Fatal)?;
-                    vm.mark_private_range_shared(va, va + FRAME_WORD_BYTES);
-                    // Record the already-ensured table through the ordinary
-                    // tracker once, without evicting/reinserting a warm hint.
-                    vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
-                    for (index, &frame) in storage.iter().enumerate() {
-                        let address = va + index * PAGE_SIZE;
-                        if let Err(error) = arch::address_space::map(space, frame, address, attributes) {
-                            // Ownership of the complete source-alias batch was
-                            // already registered. Drop only known-unattempted
-                            // metadata, not references or RAM, and restore the
-                            // exact scalar prefix, including a possible PTE.
-                            for tail in index + 1..FRAME_WORD_PAGES {
-                                vm.forget_frame(va + tail * PAGE_SIZE);
-                            }
-                            for prefix in 0..=index {
-                                vm.set_permissions(va + prefix * PAGE_SIZE, permissions);
-                            }
-                            vm.mark_mapping_uncertain(address);
-                            return Err(error);
-                        }
-                    }
-                    vm.set_permission_words(va, va + FRAME_WORD_BYTES, permissions);
-                    if option_env!("NANAMI_EAGER_SNAPSHOT_DIAG") == Some("1") {
-                        eager_words += 1;
-                    }
-                }
+                vm.record_deferred_frame_run(va, frames, true, permissions)
+                    .map_err(|_| CapabilityError::Fatal)?;
                 offset += run;
                 continue;
             }
@@ -324,7 +340,7 @@ impl Alpha {
     fn snapshot_word_slots(&self, pid: usize, base: usize, first: usize, count: usize)
         -> Option<(Word, CapabilityDescriptor, usize)>
     {
-        if !(2..=FRAME_WORD_PAGES).contains(&count) { return None; }
+        if !(3..=FRAME_WORD_PAGES).contains(&count) { return None; }
         let end = base.checked_add(count * PAGE_SIZE)?;
         if base / FRAME_WORD_BYTES != (end - 1) / FRAME_WORD_BYTES { return None; }
         let vm = self.processes.vm_space(pid)?;
@@ -456,7 +472,9 @@ impl Alpha {
         let mut allocation_index = 0;
         #[cfg(not(test))]
         let mut populated = 0;
+        let mut next = base;
         for va in (base..end).step_by(PAGE_SIZE) {
+            if va < next { continue; }
             let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
             if !vm.mapping_deferred(va) || vm.mapping_is_uncertain(va) || vm.permissions(va) == 0 {
                 continue;
@@ -477,9 +495,35 @@ impl Alpha {
                 || self.memory.physical_frame_descriptor_from_index(allocation.base_page) != Some(frame) {
                 return Err(CapabilityError::PermissionDenied);
             }
+            let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
+            if let Some(rows) = &allocations {
+                // A hole, a COW boundary or a permission change splits only
+                // this run. Revalidate all neighbouring references and PTEs.
+                let first = allocation.base_page;
+                let mut len = 1;
+                for &row in rows[allocation_index + 1..].iter().take(FRAME_WORD_PAGES - 1) {
+                    let addr = va + len * PAGE_SIZE;
+                    if addr / FRAME_WORD_BYTES != va / FRAME_WORD_BYTES
+                        || row.base_va != addr || row.owns_frame_cap || row.base_page != first + len
+                        || !vm.mapping_deferred(addr) || vm.mapping_is_uncertain(addr)
+                        || vm.permissions(addr) != permissions
+                        || vm.private_page_cow_write(addr) != vm.private_page_cow_write(va)
+                        || self.processes.physical_reference_count(row) == 0
+                        || vm.find_frame(addr).is_none()
+                        || vm.find_frame(addr) != self.memory.physical_frame_descriptor_from_index(row.base_page)
+                    { break; }
+                    len += 1;
+                }
+                if let Some((node, slot, count)) = map_prefix(va, len, |n| self.memory.ready_ram_slots(first, n)) {
+                    self.populate_snapshot_word(pid, context.address_space, va, count, (hardware, node, slot))?;
+                    next = va + count * PAGE_SIZE;
+                    #[cfg(not(test))]
+                    { populated += count; }
+                    continue;
+                }
+            }
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
             if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(context.address_space, va, vm)?; }
-            let hardware = if vm.private_page_cow_write(va) { permissions & !2 } else { permissions };
             let attributes = nun::capability_call::address_space::Attribute::from_bits(hardware)
                 .ok_or(CapabilityError::Fatal)?;
             if let Err(error) = arch::address_space::map(context.address_space, frame, va, attributes) {

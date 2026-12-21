@@ -66,3 +66,22 @@ ticks by elapsed nanoseconds divided by elapsed ticks for time in ns.
 Require 40 rows, REPEAT-PASS and status zero. The APIC check covers
 both endpoints. Timing includes fences, the access branch and checks,
 with no subtraction of an empty interval.
+
+## Single-page placement checks
+
+Run the functional check in its own process after the timed bursts.
+
+```sh
+gcc -O2 -fPIE -pie -Wall -Wextra -Werror tests/alter-linux/anonymous-single-page.c -o anonymous-single-page
+./anonymous-single-page
+```
+
+On x86-64 Alter/Linux with adaptive one-page placement also run
+`./anonymous-single-page adaptive`. Require exit status zero and
+`SINGLE-PAGE-PASS`. The program checks zero initialization, pipe copies
+before CPU access, private fork, protection changes, fixed replacement
+and a move from an untouched source. The adaptive run checks residency
+with mincore before and after access. It also verifies that bursts of
+immediate reads or writes leave some demand samples, that cold bursts
+return to demand allocation and that explicit allocation flags take
+precedence.

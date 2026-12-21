@@ -764,7 +764,23 @@ impl VmSpace {
     pub fn record_deferred_frame_run(
         &mut self, base: usize, frames: &[CapabilityDescriptor], shared: bool, permissions: usize,
     ) -> Result<(), ()> {
-        if !matches!(permissions, 1 | 5) || base & 4095 != 0 || frames.is_empty() || frames.len() > FRAME_WORD_PAGES {
+        if !matches!(permissions, 1 | 5) { return Err(()); }
+        self.insert_deferred_run(base, frames, shared, permissions)
+    }
+
+    /// Only after fork has revoked parent writes and retained all references.
+    /// A writable logical VMA must stay COW even before its first child fault.
+    pub(crate) fn record_deferred_fork_run(
+        &mut self, base: usize, frames: &[CapabilityDescriptor], permissions: usize,
+    ) -> Result<(), ()> {
+        if !matches!(permissions, 1 | 3 | 4 | 5 | 7) { return Err(()); }
+        self.insert_deferred_run(base, frames, true, permissions)
+    }
+
+    fn insert_deferred_run(
+        &mut self, base: usize, frames: &[CapabilityDescriptor], shared: bool, permissions: usize,
+    ) -> Result<(), ()> {
+        if base & 4095 != 0 || frames.is_empty() || frames.len() > FRAME_WORD_PAGES {
             return Err(());
         }
         let end = base.checked_add(frames.len() * 4096).ok_or(())?;
@@ -782,6 +798,9 @@ impl VmSpace {
         bits[1] |= mask;
         if shared {
             *self.shared_private.entry(word).or_default() |= mask;
+            if permissions & 2 != 0 {
+                *self.private_cow_write.entry(word).or_default() |= mask;
+            }
         }
         self.invalidate_page_table_region(base);
         if frames.len() == FRAME_WORD_PAGES {
@@ -1278,6 +1297,18 @@ impl VmSpace {
         }
         self.visit_backed_metadata(start, end, |va, _, rights, uncertain| {
             pages.push((va, if uncertain { 0 } else { rights }));
+        });
+        pages
+    }
+
+    /// Fork snapshots the entire address space. Reservations can have many
+    /// more permission entries than Frames. Visit only actual Frame keys,
+    /// including deferred and PROT_NONE backing, in the usual VA order.
+    pub(crate) fn fork_backed_pages(&self) -> alloc::vec::Vec<(usize, usize)> {
+        let mut pages = alloc::vec::Vec::new();
+        let _ = pages.try_reserve_exact(self.count_backed_aligned_pages(0, usize::MAX));
+        self.frame_by_va.visit_range(0, usize::MAX, |va, _| {
+            pages.push((va, self.permissions(va)));
         });
         pages
     }

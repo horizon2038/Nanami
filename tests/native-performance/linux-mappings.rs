@@ -644,6 +644,64 @@ pub fn request_process_mapping_protect(pid: Word, base: Word, bytes: Word, prot:
 }
 
 #[test]
+fn single_page_prefaults_resample_across_unmaps_and_stop_on_a_cold_reservation() {
+    let mut table = MappingTable::EMPTY;
+    let page = ProcessMapping { base: 0x10000, size: 4096, prot: 3, anonymous: true, data_exempt: false };
+    assert!(!table.take_single_page_prefault());
+    for eager in [1, 3, 7, 15, 31, 31] {
+        assert!(table.push(page));
+        table.remember_single_page(page.base);
+        let peer = table;
+        peer.record_anonymous_write(page.base + 4096);
+        assert!(!table.take_single_page_prefault());
+        peer.record_anonymous_write(page.base);
+        peer.record_anonymous_write(page.base); // A queued second fault is not another sample.
+        let mut fork = MappingTable::EMPTY;
+        assert!(fork.initialize_from(table));
+        assert!(!fork.take_single_page_prefault());
+        fork.release();
+        table.remove(0);
+        for _ in 0..eager {
+            assert!(table.take_single_page_prefault());
+            assert!(table.push(page));
+            table.remove(0);
+        }
+        assert!(!table.take_single_page_prefault());
+    }
+    assert!(table.push(page));
+    table.remember_single_page(page.base);
+    table.remove(0);
+    assert!(table.push(page));
+    table.record_single_page_fault(page.base);
+    assert!(!table.take_single_page_prefault());
+    table.remember_single_page(page.base);
+    table.record_single_page_fault(page.base);
+    assert!(table.take_single_page_prefault());
+    assert!(!table.take_single_page_prefault());
+    table.release();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn single_page_prefaults_learn_only_from_repaired_faults_and_reset_on_clear() {
+    let mut r = Runtime::new();
+    let base = 0x10000;
+    assert!(r.add_anonymous_mapping(1, base, 4096, 3));
+    let mut table = r.process.mappings;
+    table.remember_single_page(base);
+    STACK_PROTECT_FAIL.set(true);
+    assert!(!anonymous_fault::materialize_anonymous_fault(&r, 1, base, 4));
+    STACK_PROTECT_FAIL.set(false);
+    assert!(!table.take_single_page_prefault());
+    assert!(anonymous_fault::materialize_anonymous_fault(&r, 1, base + 4095, 4));
+    assert!(table.take_single_page_prefault());
+    table.remember_single_page(base);
+    assert!(anonymous_fault::materialize_anonymous_fault(&r, 1, base, 6));
+    table.clear();
+    assert!(!table.take_single_page_prefault());
+}
+
+#[test]
 fn anonymous_reservations_fault_high_pages_and_do_not_fault_files_or_denied_rights() {
     let mut runtime = Runtime::new();
     let base = 1usize << 32;
@@ -1781,6 +1839,49 @@ fn permission_publication_preserves_mixed_origins_and_ignores_touching_neighbors
             assert_eq!((mapping.prot, mapping.anonymous), (prot, anonymous));
         }
     }
+}
+
+#[test]
+fn whole_unmap_updates_shared_views_locks_and_charges_but_not_a_fork() {
+    const PAGE: usize = 4096;
+    for (count, remove) in [(16, 16), (160, 75)] {
+        let mut r = Runtime::new();
+        for i in 1..=count {
+            assert!(r.add_anonymous_mapping(1, i * 2 * PAGE, PAGE, 3));
+        }
+        let base = remove * 2 * PAGE;
+        let peer = r.process.mappings;
+        assert!(r.process.mappings.set_page_lock(base - 2 * PAGE, base + PAGE, true));
+        assert!(r.inherit_mappings(1, 2));
+        let old = peer.layout_generation();
+        assert!(r.remove_mapping(1, base, PAGE));
+        assert_ne!(peer.layout_generation(), old);
+        assert_eq!(peer.data_bytes(), ((count - 1) * PAGE) as u128);
+        assert!(peer.has_page_lock(base - 2 * PAGE, base - PAGE));
+        assert!(!peer.has_page_lock(base, base + PAGE));
+        assert!(peer.lookup_address(base).is_none());
+        assert!(r.has_mapping(2, base, PAGE));
+        assert!(!r.remove_mapping(1, base, PAGE));
+        assert!(r.add_anonymous_mapping(1, base, PAGE, 1));
+        assert_eq!(peer.lookup_address(base).unwrap().prot, 1);
+        assert!(!peer.has_page_lock(base, base + PAGE));
+    }
+}
+
+#[test]
+fn exact_tail_cannot_bypass_overflow_or_earlier_overlap() {
+    let mut r = Runtime::new();
+    let last = ProcessMapping { base: 0x2000, size: 4096, prot: 3, anonymous: true, data_exempt: false };
+    assert!(r.process.mappings.push(ProcessMapping { base: Word::MAX, ..last }));
+    assert!(r.process.mappings.push(last));
+    assert!(!r.remove_mapping(1, last.base, last.size));
+    assert_eq!(r.process.mappings.len(), 2);
+    r.process.mappings.clear();
+    assert!(r.process.mappings.push(ProcessMapping { base: 4096, size: 8192, prot: 1, ..last }));
+    assert!(r.process.mappings.push(last));
+    assert!(r.remove_mapping(1, last.base, last.size));
+    assert_eq!(r.mapping_at(1, 4096).unwrap().size, 4096);
+    assert_eq!(r.mapping_at(1, last.base), Some(last));
 }
 
 #[test]

@@ -55,9 +55,22 @@ impl MemoryManager {
             while mapped < bytes / PAGE_SIZE {
                 let va = start + mapped * PAGE_SIZE;
                 self.ensure_alpha_frame_at_physical_index(base_page + mapped)?;
-                let frame = self.physical_frame_descriptor_from_index(base_page + mapped)
-                    .ok_or(CapabilityError::InvalidArgument)?;
                 self.ensure_page_tables(space, va, vm)?;
+                let first = base_page + mapped;
+                let limit = (bytes / PAGE_SIZE - mapped).min(64 - (va / PAGE_SIZE) % 64);
+                if let Some((node, slot, count)) = self.ready_ram_prefix(first, limit) {
+                    let (status, done) = arch::address_space::map_range(
+                        space, va, Attribute::READ | Attribute::WRITE, node, slot, count);
+                    if status.is_err() || done != count {
+                        mapped += if status.is_err() && done < count { done + 1 } else { count };
+                        return Err(status.err().unwrap_or(CapabilityError::Fatal));
+                    }
+                    unsafe { core::ptr::write_bytes(va as *mut u8, 0, count * PAGE_SIZE); }
+                    mapped += count;
+                    continue;
+                }
+                let frame = self.physical_frame_descriptor_from_index(first)
+                    .ok_or(CapabilityError::InvalidArgument)?;
                 // A failed MAP can have installed a leaf before reporting its
                 // error. Include the attempted page in acknowledged rollback.
                 mapped += 1;
@@ -190,6 +203,46 @@ impl MemoryManager {
             }
         };
         frames.slice_pages(heap_pages, pages)
+    }
+
+    pub(crate) fn map_bootstrap_run(
+        &mut self, space: CapabilityDescriptor, base: usize, frames: BootstrapHeapFrames,
+        vm: &mut impl VmTracker,
+    ) -> CapabilityResult {
+        self.map_bootstrap_slots(space, base, frames.node, frames.node_bits, frames.first,
+            frames.leaves, frames.leaf_bits, vm)
+    }
+
+    pub(crate) fn map_bootstrap_slots(
+        &mut self, space: CapabilityDescriptor, base: usize, node: usize, radix: usize,
+        first: usize, leaves: usize, bits: usize, vm: &mut impl VmTracker,
+    ) -> CapabilityResult {
+        let bytes = 1usize << bits;
+        let mut offset = 0;
+        while offset < leaves {
+            let va = base + offset * bytes;
+            let count = (leaves - offset).min(64 - (va / bytes) % 64);
+            let slot = first + offset;
+            if count < 3 {
+                let frame = make_child_slot_descriptor(node, radix, slot);
+                self.map_bootstrap_heap_frame(space, frame, va, bits, vm)?;
+                offset += 1;
+                unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes); }
+                continue;
+            }
+            self.ensure_page_tables_for_leaf(space, va, bits, vm)?;
+            for i in 0..count {
+                let frame = make_child_slot_descriptor(node, radix, slot + i);
+                vm.record_bootstrap_frame(va + i * bytes, frame, bits)
+                    .map_err(|_| CapabilityError::InvalidArgument)?;
+            }
+            let (status, done) = arch::address_space::map_range(space, va, Attribute::ALL, node, slot, count);
+            status?;
+            if done != count { return Err(CapabilityError::Fatal); }
+            unsafe { core::ptr::write_bytes(va as *mut u8, 0, count * bytes); }
+            offset += count;
+        }
+        Ok(())
     }
 
     /// Only permanent Alpha heap/stack use non-4K leaves. Pre-record ownership

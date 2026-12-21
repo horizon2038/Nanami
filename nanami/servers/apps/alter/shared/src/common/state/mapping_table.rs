@@ -83,11 +83,21 @@ fn data_charge(mapping: ProcessMapping) -> u128 {
     if mapping.prot & 2 != 0 && !mapping.data_exempt { mapping.size as u128 } else { 0 }
 }
 
+// One-page anonymous RW mappings often alternate between untouched
+// reservations and bursts of immediate use. This is a placement hint only.
+#[derive(Clone, Copy, Default)]
+struct SinglePageFaults {
+    pending: Option<Word>,
+    interval: u8,
+    remaining: u8,
+}
+
 struct Storage {
     // The active prefix owns virtual bytes, regardless of resident backing.
     // A wide sum also permits exact removal of overlapping legacy entries.
     data_bytes: u128,
     anonymous_writes: Cell<AnonymousWrites>,
+    single_page_faults: Cell<SinglePageFaults>,
     addresses: AddressIndex,
     generation: Cell<Word>,
     layout_generation: Word,
@@ -118,6 +128,11 @@ struct Storage {
 impl Storage {
     fn changed_layout(&mut self) {
         self.anonymous_writes.set(AnonymousWrites::default());
+        // A pending sample which did not fault before the next VMA edit
+        // ends the burst. Never attribute a reused address to an old VMA.
+        if self.single_page_faults.get().pending.is_some() {
+            self.single_page_faults.set(SinglePageFaults::default());
+        }
         let generation = next_generation();
         self.layout_generation = generation;
         self.generation.set(generation);
@@ -335,11 +350,45 @@ impl MappingTable {
     }
 
     pub fn record_anonymous_write(&self, page: Word) {
+        self.record_single_page_fault(page);
         if let Some(cell) = self.write_history() {
             let mut history = cell.get();
             history.record(page);
             cell.set(history);
         }
+    }
+
+    fn single_page_history(&self) -> Option<&Cell<SinglePageFaults>> {
+        (self.address != 0).then(|| unsafe { &(*(self.address as *const Storage)).single_page_faults })
+    }
+
+    /// Count only ordinary single-page allocations. Sample again after
+    /// at most 31 eager pages, even in a long stream of immediate accesses.
+    pub fn take_single_page_prefault(&self) -> bool {
+        let Some(cell) = self.single_page_history() else { return false; };
+        let mut history = cell.get();
+        if history.remaining == 0 { return false; }
+        history.remaining -= 1;
+        cell.set(history);
+        true
+    }
+
+    pub fn remember_single_page(&self, base: Word) {
+        if let Some(cell) = self.single_page_history() {
+            cell.set(SinglePageFaults { pending: Some(base), ..cell.get() });
+        }
+    }
+
+    /// Only a successful fault repair counts. CLONE_VM peers share this
+    /// history. A fork initializes fresh storage with no outstanding sample.
+    pub fn record_single_page_fault(&self, page: Word) {
+        let Some(cell) = self.single_page_history() else { return; };
+        let mut history = cell.get();
+        if history.pending != Some(page) { return; }
+        history.pending = None;
+        history.interval = (history.interval.max(1) * 2).min(32);
+        history.remaining = history.interval - 1;
+        cell.set(history);
     }
 
     pub fn reservation_cursor(&self) -> Word {
@@ -557,6 +606,7 @@ impl MappingTable {
                 storage.write(Storage {
                     data_bytes: 0,
                     anonymous_writes: Cell::new(AnonymousWrites::default()),
+                    single_page_faults: Cell::new(SinglePageFaults::default()),
                     addresses: AddressIndex::new(),
                     generation: Cell::new(generation),
                     layout_generation: generation,
@@ -763,6 +813,7 @@ impl MappingTable {
                 storage.locked.clear();
                 storage.entries.clear();
                 storage.data_bytes = 0;
+                storage.single_page_faults.set(SinglePageFaults::default());
                 storage.addresses.clear();
                 storage.denied.fill([0; 3]);
                 storage.denied_counts = [0; 3];

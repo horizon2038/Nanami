@@ -157,7 +157,8 @@ pub fn start(init: &InitInfo) -> Result<(), CapabilityError> {
 
 impl Bootstrap {
     fn map_into(&mut self, address_space: usize) -> Result<(), CapabilityError> {
-        for page in 0..self.frame_count {
+        let mut page = 0;
+        while page < self.frame_count {
             let address = ADDRESS + page * PAGE_SIZE;
             loop {
                 let depth =
@@ -181,13 +182,18 @@ impl Bootstrap {
                 self.next_table += 1;
                 arch::address_space::map(address_space, table, address, Attribute::ALL)?;
             }
-            let frame = child(slot(self.root_radix, FRAME_NODE_SLOT), FRAME_RADIX, page);
-            arch::address_space::map(
-                address_space,
-                frame,
-                address,
-                Attribute::READ | Attribute::WRITE | Attribute::UNCACHED,
-            )?;
+            let node = slot(self.root_radix, FRAME_NODE_SLOT);
+            let attr = Attribute::READ | Attribute::WRITE | Attribute::UNCACHED;
+            let count = (self.frame_count - page).min(64 - (address / PAGE_SIZE) % 64);
+            if count >= 3 {
+                let (status, done) = arch::address_space::map_range(address_space, address, attr, node, page, count);
+                status?;
+                if done != count { return Err(CapabilityError::Fatal); }
+                page += count;
+            } else {
+                arch::address_space::map(address_space, child(node, FRAME_RADIX, page), address, attr)?;
+                page += 1;
+            }
         }
         Ok(())
     }

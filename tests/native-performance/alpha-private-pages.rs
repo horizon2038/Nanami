@@ -112,6 +112,9 @@ fn align_down(n: usize, alignment: usize) -> usize {
 fn process_frame_descriptor(root: usize, slot: usize) -> usize {
     root * 1000000 + slot
 }
+fn child_frame(node: usize, slot: usize) -> usize {
+    process_frame_descriptor(node / 4096, node % 4096 * PROCESS_FRAME_CHUNK_PAGES + slot)
+}
 fn process_frame_chunk_descriptor(root: usize, chunk: usize) -> usize {
     root * 4096 + chunk
 }
@@ -138,8 +141,16 @@ struct Kernel {
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
 #[path = "snapshot-range.rs"]
 mod snapshot_range;
+impl Memory {
+    fn slot_descriptor(&self, page: usize) -> Option<usize> {
+        self.physical_frame_descriptor_from_index(page)
+    }
+}
 #[path = "unmap-range.rs"]
 mod unmap_range_model;
+fn range_frame(node: usize, slot: usize) -> usize {
+    if node >= 400000 { child_frame(node, slot) } else { node + slot }
+}
 mod arch {
     pub mod node {
         pub fn remove(node: usize, slot: usize) -> Result<(), crate::CapabilityError> {
@@ -504,12 +515,14 @@ impl Memory {
     }
     fn allocate_process_frame(
         &mut self,
+        node: usize,
         _: usize,
-        _: usize,
-        _: usize,
+        slot: usize,
     ) -> Result<usize, CapabilityError> {
         self.child_allocations += 1;
-        self.allocate_physical_any(PAGE_SIZE)
+        let page = self.allocate_physical_any(PAGE_SIZE)?;
+        if node != 0 { self.frames.insert(child_frame(node, slot), page); }
+        Ok(page)
     }
     fn allocate_physical_any(&mut self, bytes: usize) -> Result<usize, CapabilityError> {
         self.allocate_test_pages(bytes, false)
@@ -612,7 +625,18 @@ impl Memory {
         node: usize, slot: usize, count: usize,
     ) -> (Result<(), CapabilityError>, usize) {
         snapshot_range::map_with(base, slot, count, |i| {
-            self.publish_frame(space, node + slot + i, base + i * PAGE_SIZE, attr)
+            let frame = if self.is_pool_frame_descriptor(node + slot + i) {
+                node + slot + i
+            } else {
+                let child = child_frame(node, slot + i);
+                if let Some(source) = KERNEL.with_borrow(|k| k.cap_copy_operations.iter().rev()
+                    .find(|&&(n, s, _)| n == node && s == slot + i).map(|&(_, _, src)| src)) {
+                    self.frames.insert(child, source - 100000);
+                }
+                self.initializing = self.frames[&child];
+                child
+            };
+            self.publish_frame(space, frame, base + i * PAGE_SIZE, attr)
         })
     }
 
@@ -1517,9 +1541,11 @@ fn snapshot_population_preserves_reference_counts_and_failed_map_prefix() {
             for (index, &(allocation, references)) in backing.iter().enumerate() {
                 let va = base + index * PAGE_SIZE;
                 let vm = a.processes.vm_space(2).unwrap();
-                assert_eq!(vm.permissions(va), if index == ordinal - 1 { 0 } else { 1 });
-                assert_eq!(vm.mapping_deferred(va), index >= ordinal - 1);
-                assert_eq!(vm.mapping_is_uncertain(va), index == ordinal - 1);
+                let uncertain = ordinal <= pages && (index == ordinal - 1
+                    || (!point_lookup && index < ordinal && index / 64 == (ordinal - 1) / 64));
+                assert_eq!(vm.permissions(va), if uncertain { 0 } else { 1 });
+                assert_eq!(vm.mapping_deferred(va), uncertain || index >= ordinal - 1);
+                assert_eq!(vm.mapping_is_uncertain(va), uncertain);
                 assert!(a.processes.find_active_physical_allocation_reference(2, va, 1) == Some(allocation));
                 assert_eq!(a.processes.physical_reference_count(allocation), references);
                 KERNEL.with_borrow(|k| assert_eq!(k.ptes.contains_key(&(context.address_space, va)),
@@ -1927,6 +1953,28 @@ fn sparse_release_rw(a: &mut Alpha, base: usize, pages: usize) -> Result<(), Cap
         identifier: 3, code: 0, arg0: base, arg1: pages * PAGE_SIZE, arg2: 2,
         arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
     })
+}
+
+#[test]
+fn empty_sparse_release_checks_every_backing_key_before_mutating() {
+    let base = 0x400000;
+    for pages in [1, 65] {
+        let end = base + pages * PAGE_SIZE;
+        for key in [base, base + 1, end - PAGE_SIZE, end - 1, end] {
+            let mut a = fresh_range_fixture();
+            let vm = a.processes.vm_space_mut(2).unwrap();
+            vm.record_frame(key, 999).unwrap();
+            vm.set_permissions(key, 0);
+            let result = sparse_release_rw(&mut a, base, pages);
+            if key == end {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(CapabilityError::InvalidArgument));
+            }
+            assert_eq!(a.processes.vm_space(2).unwrap().find_frame(key), Some(999));
+            assert_eq!(a.processes.deferred_physical_allocations_for_pid(2).count(), 0);
+        }
+    }
 }
 
 #[test]
@@ -3970,13 +4018,100 @@ fn staged_lazy_image(a: &mut Alpha, image: &'static [u8]) -> (usize, usize, usiz
 }
 
 #[test]
+fn preinstall_stack_batches_only_the_zeroed_tail_at_its_original_slots() {
+    for fail in [None, Some(3)] {
+        let mut a = Alpha::new();
+        a.processes.ensure_vm_space_for_pid(77).unwrap();
+        let base = 0x4000000;
+        let start = base + 96 * PAGE_SIZE;
+        a.processes.register_lazy_mapping(77, base, 128, 41, ProcessLazyMappingKind::Zero).unwrap();
+        snapshot_range::CALLS.set(0);
+        a.memory.fail_map = fail;
+        a.memory.fail_after_map = true;
+        let result = a.try_startup_stack_run(77, 177, 277, start, 32, Some(3));
+        if fail.is_some() { assert!(result.is_err()); } else { assert_eq!(result, Ok(true)); }
+        assert_eq!(snapshot_range::CALLS.get(), 1);
+        let vm = a.processes.vm_space(77).unwrap();
+        assert!(!vm.has_backed_pages(base, start));
+        for i in 0..32 {
+            let va = start + i * PAGE_SIZE;
+            let owner = a.processes.find_active_physical_allocation_reference(77, va, 1).unwrap();
+            assert_eq!(owner.start_slot, 41 + 96 + i);
+            assert!(a.memory.pages[&owner.base_page].iter().all(|v| *v == 0));
+            if fail.is_none() { assert_eq!(vm.permissions(va), 3); }
+            assert_eq!(vm.mapping_is_uncertain(va), fail.is_some_and(|j| i <= j));
+        }
+    }
+}
+
+#[test]
+fn exec_stack_respects_reserved_slots_unequal_rights_and_cold_prefix() {
+    for pages in [64, 128] {
+        let mut a = Alpha::new();
+        a.processes.seal_capabilities(2).unwrap();
+        a.processes.reset_runtime_memory_for_exec(2, 256, 0x100000, 0x1000000).unwrap();
+        a.processes.ensure_vm_space_for_pid(2).unwrap();
+        let root = a.processes.memory_entry(2).unwrap().root_node;
+        let space = a.processes.memory_entry(2).unwrap().address_space;
+        let base = 0x4000000;
+        let start = base + (pages - 32) * PAGE_SIZE;
+        a.processes.register_fresh_stack_mapping(2, root, base, pages, 19).unwrap();
+        snapshot_range::CALLS.set(0);
+        if pages == 64 {
+            assert_eq!(a.try_startup_stack_run(2, root, space, start, 32, None), Ok(false));
+            assert!(a.processes.take_fresh_stack_frame_slot(2, start, PROCESS_FRAME_TOTAL_PAGES).is_some());
+            assert_eq!(snapshot_range::CALLS.get(), 0);
+            continue;
+        }
+        a.processes.vm_space_mut(2).unwrap().set_permissions(start + PAGE_SIZE, 1);
+        assert_eq!(a.try_startup_stack_run(2, root, space, start, 32, None), Ok(false));
+        assert_eq!(snapshot_range::CALLS.get(), 0);
+        let vm = a.processes.vm_space_mut(2).unwrap();
+        for i in 0..32 { vm.set_permissions(start + i * PAGE_SIZE, 3); }
+        assert_eq!(a.try_startup_stack_run(2, root, space, start, 32, None), Ok(true));
+        assert_eq!(snapshot_range::CALLS.get(), 1);
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(!vm.has_backed_pages(base, start));
+        assert!(vm.backed_range_with_permissions(start, start + 32 * PAGE_SIZE, 3));
+        assert_eq!(a.try_startup_stack_run(2, root, space, start, 32, None), Ok(false));
+    }
+}
+
+#[test]
+fn staged_image_ranges_initialize_every_byte_before_first_publication() {
+    let image: &'static [u8] = Box::leak(vec![0xad; 7 * PAGE_SIZE - 23].into_boxed_slice());
+    for fail in [None, Some(3)] {
+        let mut a = Alpha::new();
+        staged_lazy_image(&mut a, image);
+        let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x80000, 7, 0).unwrap().unwrap();
+        let kind = ProcessLazyMappingKind::Image { image, elf: simple_elf(image.len()) };
+        a.memory.fail_map = fail;
+        a.memory.fail_after_map = true;
+        snapshot_range::CALLS.set(0);
+        let r = a.materialize_preinstall_run(77, 177, 277, 0x80000, 0, 7, 5, &mut batch, &kind, None, None);
+        assert_eq!(r.is_err(), fail.is_some());
+        assert_eq!(snapshot_range::CALLS.get(), 1);
+        for i in 0..7 {
+            let va = 0x80000 + i * PAGE_SIZE;
+            let vm = a.processes.vm_space(77).unwrap();
+            let owner = a.processes.find_active_physical_allocation_reference(77, va, 1).unwrap();
+            let data = &a.memory.pages[&owner.base_page];
+            assert_eq!(data[0], 0xad);
+            assert_eq!(data[PAGE_SIZE-1], if i == 6 { 0 } else { 0xad });
+            assert_eq!(vm.mapping_is_uncertain(va), fail.is_some_and(|j| i <= j));
+            assert_eq!(vm.frame_may_be_present(va), fail.is_none_or(|j| i <= j));
+        }
+    }
+}
+
+#[test]
 fn staged_image_batch_keeps_bytes_permissions_and_page_ownership_with_fewer_allocations() {
     let image: &'static [u8] = Box::leak((0..64 * PAGE_SIZE - 37).map(|i| (i % 251) as u8).collect::<Vec<_>>().into_boxed_slice());
     for (batched, fragmented) in [(false, false), (true, false), (true, true)] {
         let mut a = Alpha::new();
         let plan = staged_lazy_image(&mut a, image);
         a.memory.fragmented = fragmented;
-        let mut batch = if batched { a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64).unwrap() } else { None };
+        let mut batch = if batched { a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64, 0).unwrap() } else { None };
         for i in 0..64 {
             let va = 0x80000 + i * PAGE_SIZE;
             let frame = a.materialize_lazy_page_from_plan(77, 177, 277, va, 5, true, plan, batch.as_mut()).unwrap();
@@ -4004,7 +4139,7 @@ fn staged_image_map_failures_preserve_prefix_and_release_unregistered_tail() {
         for after_map in [false, true] {
             let mut a = Alpha::new();
             let plan = staged_lazy_image(&mut a, image);
-            let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64).unwrap().unwrap();
+            let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64, 0).unwrap().unwrap();
             a.memory.fail_map = Some(fail_at);
             a.memory.fail_after_map = after_map;
             for i in 0..=fail_at {
@@ -4029,7 +4164,7 @@ fn staged_image_batch_rejects_zero_plans_without_claiming_any_page() {
         a.processes.ensure_vm_space_for_pid(77).unwrap();
         a.processes.register_lazy_mapping(77, 0x80000, 64, 0, ProcessLazyMappingKind::Zero).unwrap();
         let plan = a.processes.preinstall_lazy_mapping_plan(77, 0x80000, 0xc0000).unwrap();
-        let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64).unwrap().unwrap();
+        let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x80000, 64, 0).unwrap().unwrap();
         assert_eq!(a.materialize_lazy_page_from_plan(77, 177, 277, 0x80000, 7, prepared_pool, plan, Some(&mut batch)), Err(CapabilityError::InvalidArgument));
         a.release_preinstall_pool_batch_tail(batch).unwrap();
         assert_eq!(a.memory.freed_pages, 64);
@@ -4370,7 +4505,8 @@ fn initialized_batch_failure_cases(sealed: bool) {
         else if failure <= 3 {
             [1, 32, 64][failure - 1]
         } else {
-            [1, 32, 64][(failure - 4) / 2]
+            // The entire run must be claimed and initialized before MAP_RANGE.
+            64
         };
         assert_eq!(held.len(), claimed);
         assert_eq!(a.memory.pages.len(), claimed);
@@ -4418,7 +4554,8 @@ fn initialized_batch_retained_failure_cases(sealed: bool) {
             a.memory.fail_free = free_fails;
             KERNEL.with_borrow_mut(|kernel| kernel.fail_unmap = unmap);
             assert!(a.map_process_initialized_pages_protected(2, Some(0x80000), 64, None, 3).is_err());
-            let retained = if free_fails || (sealed && option_env!("NANAMI_SCALAR_POOL_REGISTRATION") != Some("1")) { 64 } else { 32 };
+            // The failed MAP_RANGE follows initialization of all 64 owned frames.
+            let retained = 64;
             let active = a.processes.releasable_physical_allocations_for_pid(2);
             let deferred = a.processes.releasable_deferred_physical_allocations_for_pid(2);
             assert_eq!(a.memory.pages.len(), retained);
@@ -4517,7 +4654,7 @@ fn prepared_image_batch_reduces_allocator_calls_and_keeps_single_page_ownership(
         let mut new = Alpha::new();
         new.memory.fragmented = fragmented;
         let base = 0x100000;
-        let mut batch = new.prepare_preinstall_pool_batch(77, 177, base, 64).unwrap();
+        let mut batch = new.prepare_preinstall_pool_batch(77, 177, base, 64, 0).unwrap();
         for i in 0..64 {
             let expected = old.allocate_preinstall_pool_frame(77, 177, base + i * PAGE_SIZE, i).unwrap();
             let actual = if let Some(batch) = batch.as_mut() {
@@ -4546,7 +4683,7 @@ fn prepared_image_batch_failure_releases_only_unregistered_tail_or_retains_owner
         for fail_free in [false, true] {
             let mut a = Alpha::new();
             let base = 0x100000;
-            let mut batch = a.prepare_preinstall_pool_batch(77, 177, base, 64).unwrap().unwrap();
+            let mut batch = a.prepare_preinstall_pool_batch(77, 177, base, 64, 0).unwrap().unwrap();
             a.memory.fail_ensure = Some(fail_at + 1);
             for i in 0..=fail_at {
                 let result = a.claim_preinstall_pool_frame(77, 177, base + i * PAGE_SIZE, i, &mut batch);
@@ -4567,18 +4704,18 @@ fn prepared_image_batch_failure_releases_only_unregistered_tail_or_retains_owner
 #[test]
 fn prepared_image_batch_declines_small_and_fragmented_requests_but_not_other_errors() {
     let mut a = Alpha::new();
-    assert!(a.prepare_preinstall_pool_batch(77, 177, 0x100000, 1).unwrap().is_none());
+    assert!(a.prepare_preinstall_pool_batch(77, 177, 0x100000, 1, 0).unwrap().is_none());
     assert!(a.memory.allocation_requests.is_empty());
     for (pid, base, count) in [(0, 0x100000, 64), (2, 0x100000, 64), (77, 0x100001, 64), (77, 0x100000, PROCESS_FRAME_TOTAL_PAGES + 1), (77, usize::MAX & !(PAGE_SIZE - 1), 64)] {
-        assert!(a.prepare_preinstall_pool_batch(pid, 177, base, count).is_err());
+        assert!(a.prepare_preinstall_pool_batch(pid, 177, base, count, 0).is_err());
     }
     assert!(a.memory.allocation_requests.is_empty());
     a.memory.fail_allocate = Some(0);
-    assert!(matches!(a.prepare_preinstall_pool_batch(77, 177, 0x100000, 64), Err(CapabilityError::Fatal)));
+    assert!(matches!(a.prepare_preinstall_pool_batch(77, 177, 0x100000, 64, 0), Err(CapabilityError::Fatal)));
     assert_eq!(a.memory.allocation_requests.len(), 1);
     assert!(a.memory.pages.is_empty());
     a.memory.fail_allocate = None;
-    let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x100000, 64).unwrap().unwrap();
+    let mut batch = a.prepare_preinstall_pool_batch(77, 177, 0x100000, 64, 0).unwrap().unwrap();
     assert!(a.claim_preinstall_pool_frame(77, 177, 0x100000 + PAGE_SIZE, 1, &mut batch).is_err());
     assert!(a.claim_preinstall_pool_frame(78, 177, 0x100000, 0, &mut batch).is_err());
     a.release_preinstall_pool_batch_tail(batch).unwrap();

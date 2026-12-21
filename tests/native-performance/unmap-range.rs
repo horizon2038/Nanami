@@ -8,8 +8,8 @@ std::thread_local! {
 pub fn unmap_range(
     space: usize, va: usize, node: usize, slot: usize, count: usize,
 ) -> (Result<(), CapabilityError>, usize) {
-    assert_eq!(count, 64);
-    assert_eq!(va % (64 * 4096), 0);
+    assert!((3..=64).contains(&count));
+    assert_eq!(va >> 18, (va + count * 4096 - 1) >> 18);
     assert!(slot + count <= 2048);
     CALLS.set(CALLS.get() + 1);
     let report = RESULT.take();
@@ -17,7 +17,7 @@ pub fn unmap_range(
         if report == Some((i, false)) {
             return (Err(CapabilityError::IllegalOperation), i);
         }
-        if let Err(error) = arch::address_space::unmap(space, node + slot + i, va + i * 4096) {
+        if let Err(error) = arch::address_space::unmap(space, super::range_frame(node, slot + i), va + i * 4096) {
             return (Err(error), i);
         }
     }

@@ -575,3 +575,80 @@ substantial uncertainty about causality. The TCG one-vCPU write to
 Retain these results for the next paired check. No raw clock_gettime
 calls were counted for the shell or compiler build in the
 `20261221T215438Z` dispatch ledger.
+
+### Local clone on TCG and service isolation
+
+The four-vCPU TCG follow-up in `20261221T223337Z-git-nodename-tcg.json`
+used both orders, two boots per arm, one warmup and two timed commands
+per boot. Local clone on Alter/Linux fell from 14,653.00 to 4,560.80 ms.
+Linux changed from 2,477.85 to 2,379.61 ms. The absolute reduction of
+10.09 seconds is consistent with eliminating the resolver timeout in
+KVM. Status changed from 390.11 to 371.60 ms on Alter/Linux. Linux
+status changed from 133.55 to 83.06 ms, a large control drift that
+precludes a precise estimate for this short command.
+
+For the independent ext2 experiment, putting sort and the 4 MiB write
+before the 24 MiB write produced the following medians in ms. Each arm
+has six boots with four timed commands per boot following a warmup.
+Lower is better. The last column is the percentage change on Linux.
+
+| vCPUs | Workload | Alter/Linux before | Alter/Linux after | Linux change |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | sort | 47.89 | 48.55 | +0.8% |
+| 1 | 4 MiB through fdatasync | 198.29 | 77.82 | −12.5% |
+| 1 | 24 MiB through fdatasync | 789.55 | 591.65 | −23.1% |
+| 4 | sort | 49.29 | 48.97 | −0.3% |
+| 4 | 4 MiB through fdatasync | 179.28 | 117.92 | −8.7% |
+| 4 | 24 MiB through fdatasync | 638.76 | 510.43 | +2.4% |
+
+See `20261221T224655Z-isolated-ordered-one.json` and
+`20261221T224229Z-isolated-ordered-four.json`. The slower sort seen
+after a storage-heavy sequence did not recur. The four-vCPU stream
+medians improved across both workload orders, but individual boot
+times overlap. The one-vCPU Linux control also changed substantially.
+The isolated results alone cannot rule out interference after writeback.
+
+### Separating exec staging from installation
+
+Use a diagnostic build for the paired observations. Substitute the
+TSC rate reported by QMP on the benchmark machine. The example rate is
+specific to these runs. A mismatched rate invalidates the scope.
+
+```sh
+python3 -B tests/macro/run.py --prepare 5a470ca --phase profile \
+  --alpha-exec-profile --scope --scope-tsc-hz 3194099000 \
+  --vcpus 4 --boots 1 --warmup 0 --iterations 3 --timeout 162 \
+  --workloads build-j4-pipe shell-exec
+python3 -B tests/macro/profiles.py "$PROFILE" --output "$NEW_JSON"
+```
+
+In `20261221T220601Z` the entire image installation cost 30.26 and
+23.34 ms across 30 requests in two builds. The interval began after ELF
+parsing. In `20261221T225233Z`, the paired diagnostic, all three builds
+had 30 supervisor requests and 30 successful replacements. Nine large
+images accounted for 554,499 buffer fills and 2,271,189,816 bytes of
+metadata traffic **per build**. The old window repeatedly switched
+between the symbol and string tables. These nine parses took 247.04,
+249.29 and 276.86 ms. All 30 image installations together took 28.75,
+22.55 and 22.51 ms. The 65 replacements per shell command had no
+large-image window fills. Serial logging runs inside the supervisor
+interval and can dominate short calls. Never add the nested service
+intervals to the caller time or use these diagnostic runs for speedups.
+
+The ordinary comparison requires llvm-strip in PATH. The control must
+be a complete release build at the specified revision. Both arms use
+the same stripping operation, verify the ELF entry point, program table
+and every loadable byte, and pad to the two original Alpha slot sizes.
+The initial launch image and the archive member must match. The disk
+layout, Booter code, kernel and all other services remain fixed.
+
+```sh
+base=out/macro/builds/$(git rev-parse 5a470ca)
+python3 -B tests/macro/contrast.py --base "$base" --alpha \
+  --before 5a470ca --after d08bf8e --timeout 160 \
+  --label 'Measure immutable ELF metadata reuse' \
+  --plan kvm 4 3 3 1 build-j4-pipe build-j1 shell-exec pipeline \
+  --plan kvm 4 3 3 1 build-j4-pipe build-j1 shell-exec pipeline \
+  --plan kvm 1 3 3 1 build-j4-pipe build-j1 shell-exec pipeline \
+  --plan kvm 1 3 3 1 build-j4-pipe build-j1 shell-exec pipeline
+```

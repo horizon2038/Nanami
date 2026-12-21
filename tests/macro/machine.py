@@ -26,11 +26,12 @@ def header(stream):
     return line.decode('ascii').rstrip().split()
 
 
-def receive(stream, system, hz, record, limit, timeout, conn):
+def receive(stream, system, hz, record, limit, timeout, conn, serial):
     if header(stream) != ['READY','1']:
         raise ValueError('wrong agent version')
     record['ready_monotonic_ns'] = time.monotonic_ns()
     samples = record['samples']
+    previous = serial.stat().st_size
     for index in range(limit):
         if header(stream) != ['BEGIN',str(index)]:
             raise ValueError(f'expected launch {index}')
@@ -41,6 +42,9 @@ def receive(stream, system, hz, record, limit, timeout, conn):
         row = dict(zip(FIELDS, map(int,numbers),strict=True))
         if mark != 'END' or row['index'] != index:
             raise ValueError('lost timing interval')
+        offset = serial.stat().st_size
+        row['serial_bytes'] = [previous,offset]
+        previous = offset
         row['host_elapsed_ns'] = stop-start
         row['monotonic_ns'] = row['end_ns']-row['start_ns']
         ticks = row['end_ticks'] - row['start_ticks']
@@ -135,7 +139,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                             pass
                     with conn,conn.makefile('rb') as stream:
                         conn.settimeout(timeout)
-                        receive(stream,system,hz,result,count,timeout,conn)
+                        receive(stream,system,hz,result,count,timeout,conn,serial)
                     if os.sched_getaffinity(vm.pid)!={helper}:
                         raise RuntimeError('helper affinity lost')
                     result['blockstats'] = call('query-blockstats')
@@ -155,7 +159,12 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
             result['stop_monotonic_ns'] = time.monotonic_ns()
             if serial.exists():
                 result['serial_sha256'] = sha(serial)
-                lines = serial.read_text(errors='replace').splitlines()
+                payload = serial.read_bytes()
+                lines = payload.decode(errors='replace').splitlines()
+                for event in result['samples']:
+                    start,end = event['serial_bytes']
+                    event['unsupported'] = [s[:400] for s in payload[start:end].decode(errors='replace').splitlines()
+                                            if 'unsupported syscall' in s or 'ENOSYS' in s]
                 result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in
                     ('unimplemented','unsupported syscall','syscall fallback','fatal fault','panic','fatal signal=',
                      'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]

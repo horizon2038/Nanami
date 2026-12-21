@@ -1,0 +1,96 @@
+"""Application commands and independent oracles. The unit of a sample is one command."""
+from dataclasses import asdict, dataclass
+import hashlib
+from images import dataset
+
+ENV = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C', TZ='UTC',
+           HOME='/root', USER='root', TMPDIR='/tmp')
+
+
+@dataclass(frozen=True)
+class Case:
+    category: str
+    package: str
+    command: list
+    amount: int
+    unit: str
+    stdout: str = ''
+    verify: tuple = ()
+    prepare: tuple = ()
+    threads: int = 1
+
+    def series(self):
+        return [*self.prepare, (self.command,self.stdout), *self.verify]
+
+
+def digest(data, path='-'):
+    return hashlib.sha256(data).hexdigest()+'  '+path+'\n'
+
+
+def pipeline(command):
+    return ['/usr/bin/bash','-e','-o','pipefail','-c',command]
+
+
+def cases():
+    data = dataset()
+    n = len(data)
+    ordered = b''.join(sorted(data.splitlines(keepends=True)))
+    def checked(path, expected=data):
+        return (['/usr/bin/sha256sum',path],digest(expected,path))
+    xz = ['/usr/bin/xz','-T1','-3','-kf','/opt/records']
+    zstd = ['/usr/bin/zstd','-q','--single-thread','-3','-f','/opt/records','-o','/tmp/records.zst']
+    count = 64
+    shell = (f'i=0; while [ "$i" -lt {count} ]; do /usr/bin/true || exit 1; '
+             'i=$((i+1)); done; echo "$i"')
+    commands = {
+        'xz-compress': Case('cpu','xz-utils',xz,n,'bytes',
+                         verify=((pipeline('/usr/bin/xz -T1 -dc /opt/records.xz | /usr/bin/sha256sum'), digest(data)),)),
+        'xz-decompress': Case('cpu','xz-utils',['/usr/bin/xz','-T1','-dkf','/tmp/data.xz'],n,'bytes',
+                         prepare=((xz,''),(['/usr/bin/cp','/opt/records.xz','/tmp/data.xz'],'')),
+                         verify=(checked('/tmp/data'),)),
+        'zstd-compress': Case('cpu','zstd',zstd,n,'bytes',
+                         verify=((pipeline('/usr/bin/zstd -qdc /tmp/records.zst | /usr/bin/sha256sum'),digest(data)),)),
+        'zstd-decompress': Case('cpu','zstd',['/usr/bin/zstd','-qdf','--single-thread',
+                            '/tmp/records.zst','-o','/tmp/restored'],n,'bytes',
+                         prepare=((zstd,''),),verify=(checked('/tmp/restored'),)),
+        'sort': Case('memory','coreutils',['/usr/bin/sort','--parallel=1','-S','32M',
+                     '-o','/tmp/sorted','/opt/records'],n,'bytes',verify=(checked('/tmp/sorted',ordered),)),
+        'copy': Case('storage','coreutils',['/usr/bin/cp','--reflink=never','--sparse=never',
+                    '/opt/records','/tmp/copy'],n,'bytes',verify=(checked('/tmp/copy'),)),
+        'write-buffered': Case('storage','coreutils',['/usr/bin/dd','if=/opt/records','of=/tmp/buffered',
+                       'bs=64K','status=none'],n,'bytes',verify=(checked('/tmp/buffered'),)),
+        'write-sync': Case('storage','coreutils',['/usr/bin/dd','if=/opt/records','of=/tmp/persisted',
+                       'bs=64K','conv=fdatasync','status=none'],n,'bytes',verify=(checked('/tmp/persisted'),)),
+        'read-hash': Case('storage','coreutils',['/usr/bin/sha256sum','/opt/records'],n,'bytes',digest(data,'/opt/records')),
+        'shell-exec': Case('process','dash',['/usr/bin/dash','-ec',shell],count,'executions',f'{count}\n'),
+        'pipeline': Case('process','bash',pipeline('cat /opt/records | tr a-f A-F | sha256sum'),
+                         n,'bytes',digest(data.translate(bytes.maketrans(b'abcdef',b'ABCDEF')))),
+        'sqlite-transaction': Case('storage','sqlite3',['/usr/bin/sqlite3','-batch','-bail','/tmp/db',
+            'PRAGMA synchronous=FULL; BEGIN; CREATE TABLE v(i INTEGER PRIMARY KEY, x INTEGER); '
+            'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000) '
+            'INSERT INTO v SELECT i,2*i FROM n; UPDATE v SET x=x+1; COMMIT;'],50000,'rows',
+            prepare=((['/usr/bin/rm','-f','/tmp/db','/tmp/db-journal'],''),),
+            verify=((['/usr/bin/sqlite3','-batch','-bail','/tmp/db',
+                'PRAGMA integrity_check; SELECT count(*),sum(x),min(x),max(x) FROM v;'],
+                'ok\n50000|2500100000|3|100001\n'),))
+    }
+    return commands
+
+
+def plan(selection, warmups, iterations):
+    lines = []
+    events = []
+    for name, case in selection.items():
+        for i in range(-warmups, iterations):
+            for step,(argv,expected) in enumerate(case.series()):
+                if any(any(c in a for c in '\n\t\0') for a in argv):
+                    raise ValueError('invalid argument')
+                line = '\t'.join(argv)
+                if len(line.encode()) >= 8190:
+                    raise ValueError('command line too long')
+                lines.append(line+'\n')
+                phase = ('setup' if step<len(case.prepare) else
+                         'verify' if step>len(case.prepare) else 'timed')
+                events.append(dict(workload=name, iteration=i, warmup=i<0, phase=phase,
+                                   argv=argv,expected_stdout=expected))
+    return ''.join(lines).encode(), events

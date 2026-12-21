@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Run paired Debian macro workloads in isolated snapshots."""
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess as sp
+import tempfile
+import time
+import sys
+from images import patch
+from machine import boot
+from reference import ROOT, HERE, sha, check
+from workloads import asdict, cases, plan, ENV
+
+BENCH = ROOT/'bench'
+M = ROOT/'out/macro'
+SYSTEMS = ['Linux','Alter/Linux']
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def read(*args):
+    return sp.check_output(args,cwd=ROOT,text=True).strip()
+
+
+def save(path,doc):
+    encoded = json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1)+'\n'
+    if json.loads(encoded)!=doc:
+        raise ValueError('JSON failed round trip')
+    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+        f.write(encoded)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,path)
+
+
+def git(repo):
+    def output(*args):
+        return read('git','-C',repo,*args)
+    return dict(sha=output('rev-parse','HEAD'),branch=output('branch','--show-current'),
+                status=output('status','--porcelain=v1'),diff_sha256=hashlib.sha256(
+                sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
+
+
+def validate(boot_record,events):
+    rows = boot_record['samples']
+    for row, event in zip(rows,events):
+        errors = []
+        if row['exit_code']!=0:
+            errors.append('exit')
+        for stream,expected in [('stdout',event['expected_stdout']), ('stderr','')]:
+            capture = row.get(stream)
+            if (not capture or capture['truncated'] or
+                    base64.b64decode(capture['base64'],validate=True)!=expected.encode()):
+                errors.append(stream)
+        if row.get('unsupported'):
+            errors.append('unsupported syscall')
+        if row['elapsed_ns']<=0 or row['monotonic_ns']<=0:
+            errors.append('clock')
+        row['errors'] = errors
+    by_trial = {}
+    for i,event in enumerate(events):
+        key = (event['workload'],event['iteration'])
+        t = by_trial.setdefault(key,dict(workload=key[0],iteration=key[1],
+                                        warmup=key[1]<0,errors=[],events=[]))
+        t['events'].append(i)
+        if i>=len(rows):
+            t['errors'].append(f'missing event {i}')
+            continue
+        t['errors'] += [f"{event['phase']} {reason}" for reason in rows[i]['errors']]
+        if event['phase']=='timed':
+            t.update(index=i,elapsed_ns=rows[i]['elapsed_ns'])
+    for trial in by_trial.values():
+        trial['valid'] = not trial['errors'] and boot_record['status']=='completed'
+    boot_record['trials'] = list(by_trial.values())
+
+
+def execute(opts):
+    BENCH.mkdir(exist_ok=True)
+    work = opts.base.resolve()
+    inputs = opts.inputs.resolve()
+    start = now()
+    run_id = start.strftime('%Y%m%dT%H%M%SZ')
+    path = BENCH/(run_id+'-macro-benchmark.json')
+    trial_root = M/'runs'
+    trial_root.mkdir(exist_ok=True)
+    run = trial_root/run_id
+    run.mkdir()
+    data = json.loads((work/'inventory.json').read_text())
+    cpus = [8,10,12,14][:opts.vcpus]
+    menu = cases()
+    selected = {k:menu[k] for k in opts.workloads} if opts.workloads else menu
+    body, events = plan(selected,opts.warmup,opts.iterations)
+    (run/'plan').write_bytes(body)
+    if path.exists():
+        raise FileExistsError(path)
+    rev = (work/'revision').read_text().strip()
+    meta = dict(run_id=run_id,start=start.isoformat(),phase=opts.phase,commit=rev,
+        git={p:git(ROOT/p) for p in ('.','spencer','spencer/A9N','spencer/Nun','spencer/a9nloader-rs')},
+        submodules=dict(s.split() for s in (work/'submodules').read_text().splitlines()),
+        scripts={p.name:sha(p) for p in sorted(HERE.iterdir()) if p.suffix in ['.sh','.py','.c']},
+        plan_sha256=sha(run/'plan'),free_space_before=shutil.disk_usage(run).free,
+        rustc=read('rustc','-Vv'),clang=read('clang','--version'),gcc=read('gcc','--version'),
+        build='SMP release profile, --skip-cpp --no-linux-bins --no-freebsd-bins --rootfs-block-size 4096 --size-mib 1536',
+        debian=data,linux=json.loads((inputs/'linux.json').read_text()),label=opts.label)
+    env = dict(os=platform.platform(),kernel=platform.release(),cpu=read('lscpu','-J'),
+        physical_memory_bytes=os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE'),
+        qemu=read('qemu-system-x86_64','--version').splitlines()[0],accel=opts.accel,
+        vcpus=opts.vcpus,cpus=cpus,helper=2,ram_mib=4096,
+        disk='same ext2 filesystem on ich9-ahci with a fresh qcow2 overlay per boot, cache=writeback, flush enabled',
+        differences='Linux mounts ext2 through its ext4 driver with noatime and uses chroot. Alter/Linux uses the user-space ext2 server and a Negoto bundle. Guest caches and writeback policies differ. Host page cache is retained.',
+        network='QEMU user network, legacy virtio-net, output sent to loopback:18092 outside the measured interval',
+        mode='headless Negoto --mode utd',env=ENV,cwd='/tmp')
+    doc = dict(schema_version=1,metadata=meta,environment=env,events=events,
+        workloads={name:dict(**asdict(case), version=data['packages'][case.package],
+                             iterations=opts.iterations,warmups=opts.warmup,boots=opts.boots,
+                             timeout_s=opts.timeout,cache='within-boot reuse, no eviction')
+                   for name,case in selected.items()},boots=[],status='running',
+        method='fork through wait4 including exec and child exit. TSC with QMP frequency on KVM, guest monotonic on TCG. Unadjusted host receipt interval for diagnostics. Warmups and verification are excluded. No subtraction.',
+        optimization={'label':opts.label})
+    # Convert immutable plan tuples to their JSON array representation.
+    doc = json.loads(json.dumps(doc,allow_nan=False))
+    (run/'owner').write_text('nanami-debian-macro-v1 '+run_id+'\n')
+    save(path,doc)
+    print(path,flush=True)
+    image = run/'common.img'
+    try:
+        check(work/'disk.img',(work/'hashes').read_text().split()[0])
+        check(inputs/'vmlinuz',meta['linux']['kernel'])
+        check(inputs/'initrd',meta['linux']['initrd'])
+        patch(work/'disk.img',image,{'/alter/linux/debian/rootfs/etc/macro-plan':run/'plan'})
+        meta = doc['metadata']
+        meta['image_sha256'] = sha(image)
+        save(path,doc)
+        for pair in range(opts.boots):
+            order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]
+            for name in order:
+                dest = run/f'boot-{len(doc["boots"]):02}'
+                print(now().isoformat(),name,pair,flush=True)
+                record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
+                              count=len(events),timeout=opts.timeout)
+                record['pair'] = pair
+                doc['boots'].append(record)
+                save(path,doc)
+                validate(record,events)
+                save(path,doc)
+                print(record['status'],record.get('error',''),[(t['workload'],
+                    round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
+                    for t in record['trials'] if not t['warmup']],flush=True)
+        check(image,meta['image_sha256'])
+        doc['status'] = 'completed' if all(t['valid'] for b in doc['boots'] for t in b['trials']) else 'partial'
+    except BaseException as e:
+        doc.update(status='failed',error=repr(e))
+        raise
+    finally:
+        stop = now()
+        doc['metadata'].update(finish=stop.isoformat(),duration_s=(stop-start).total_seconds())
+        save(path,doc)
+        if json.loads(path.read_text())==doc:
+            image.unlink(missing_ok=True)
+        doc['metadata']['free_space_after'] = shutil.disk_usage(run).free
+        save(path,doc)
+    return doc
+
+
+if __name__=='__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--base',type=Path,default=M/'base')
+    p.add_argument('--inputs',type=Path,default=M/'inputs')
+    p.add_argument('--vcpus',type=int,choices=(1,4),default=1)
+    p.add_argument('--accel',choices=('kvm','tcg'),default='kvm')
+    p.add_argument('--phase',choices=('pilot','baseline','profile','candidate','post-merge'),default='pilot')
+    p.add_argument('--workloads',choices=list(cases()),nargs='+')
+    p.add_argument('--boots',type=int,default=2)
+    p.add_argument('--warmup',type=int,default=1)
+    p.add_argument('--iterations',type=int,default=2)
+    p.add_argument('--timeout',type=int,default=120)
+    p.add_argument('--label',default='')
+    opts = p.parse_args()
+    if min(opts.boots,opts.iterations,opts.timeout)<1 or opts.warmup<0:
+        p.error('invalid counts')
+    BENCH.mkdir(exist_ok=True)
+    with (BENCH/'.running').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        os.sched_setaffinity(0,{0,4})
+        result = execute(opts)
+        sys.exit(0 if result['status']=='completed' else 2)

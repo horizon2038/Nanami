@@ -3,6 +3,7 @@ import struct
 import unittest
 
 from machine import scope_packet
+from profiles import breakdown
 
 
 class Scope(unittest.TestCase):
@@ -18,6 +19,23 @@ class Scope(unittest.TestCase):
         self.assertIsNone(scope_packet(io.BytesIO(b'SCOPE 0\n')))
         data = scope_packet(self.packet())
         self.assertEqual(data['syscalls'],{'59':dict(calls=65,elapsed_ns=100)})
+
+    def test_reconcile_caller_rows_with_packet(self):
+        lines = ['[  alter.scope-events] epoch=1 valid=true start=12 end=123 clock=2',
+                 '[ alter.scope-callers] epoch=1 rows=2 version=1',
+                 '[ alter.scope-caller] epoch=1 pid=1 tgid=1 comm=00 image=736800 number=59 counts=0,0,0,0,0,0,64,0,0,0 ns=90',
+                 '[ alter.scope-caller] epoch=1 pid=2 tgid=2 comm=00 image=736800 number=59 counts=0,0,0,0,1,0,0,0,0,0 ns=10']
+        lines.extend(f'[ alter.scope-event] epoch=1 kind=k{i} calls=1 ns=10' for i in range(10))
+        sample = dict(scope=scope_packet(self.packet()),profile=lines)
+        result = breakdown(sample)
+        self.assertEqual(result['scope_ns'],111)
+        self.assertEqual(result['by_image']['sh']['syscalls']['59']['outcomes'],{'resume':64,'error':1})
+        for target,old,new in [(0,'valid=true','valid=false'),(1,'rows=2','rows=3'),
+                              (2,'ns=90','ns=80'),(3,'epoch=1','epoch=2'),(5,'k1','k0')]:
+            mutated = lines.copy()
+            mutated[target] = mutated[target].replace(old,new)
+            with self.assertRaises(ValueError):
+                breakdown(dict(sample,profile=mutated))
 
     def test_reject_invalid_or_unverified_packet(self):
         for mutation in [dict(magic=0),dict(valid=0),dict(clock=1),dict(epoch=0),

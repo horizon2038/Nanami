@@ -6,10 +6,63 @@ import re
 from statistics import median
 
 COUNTERS = re.compile(r'(syscall|stage)=(\S+) calls=(\d+) ticks=(\d+)')
+SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|io|mmap|shared)\] (.*)')
+OUTCOMES = ('positive','zero','again','interrupted','error','park','resume','signal-return','exit','unsupported')
 # Micro comparisons are scale estimates. File sizes, flags and cache state can differ.
 MICRO = {'0':'read_file_832', '3':'close', '5':'fstat', '11':'munmap_4096',
          '17':'pread64_file_4096', '39':'getpid', '63':'uname', '102':'getuid',
          '186':'gettid', '228':'clock_gettime_raw','257':'openat','262':'newfstatat','332':'statx'}
+
+
+def breakdown(sample):
+    """Match the serial side record to the packet and reconcile every syscall."""
+    scope = sample['scope']
+    duration = scope['stop_ns']-scope['start_ns']
+    phases,images,totals = {},{},{}
+    expected,seen,headers = None,0,0
+    for line in sample['profile']:
+        m = SCOPE.fullmatch(line)
+        if not m:
+            continue
+        tag,body = m.groups()
+        f = dict(pair.split('=',1) for pair in body.split())
+        if int(f['epoch'])!=scope['epoch']:
+            raise ValueError('misattributed diagnostic row')
+        if tag=='events':
+            if (f['valid']!='true' or f['clock']!='2' or int(f['start'])!=scope['start_ns']
+                    or int(f['end'])!=scope['stop_ns']):
+                raise ValueError('inconsistent diagnostic interval')
+            headers += 1
+        elif tag=='callers':
+            if f['version']!='1' or expected is not None:
+                raise ValueError('unexpected caller header')
+            expected = int(f['rows'])
+        elif tag=='caller':
+            seen += 1
+            image = bytes.fromhex(f['image']).rstrip(b'\0').decode(errors='backslashreplace')
+            key = str(min(int(f['number']),512))
+            counts = dict(zip(OUTCOMES,map(int,f['counts'].split(',')),strict=True))
+            item = images.setdefault(image,dict(calls=0,elapsed_ns=0,syscalls={}))
+            call = item['syscalls'].setdefault(key,dict(calls=0,elapsed_ns=0,outcomes={}))
+            total = totals.setdefault(key,dict(calls=0,elapsed_ns=0))
+            for target in (total,item,call):
+                target['calls'] += sum(counts.values())
+                target['elapsed_ns'] += int(f['ns'])
+            for outcome,value in counts.items():
+                if value:
+                    bucket = call['outcomes']
+                    bucket[outcome] = bucket.get(outcome,0)+value
+        else:
+            name = f['kind'] if tag=='event' else f['phase']
+            group = phases.setdefault(tag,{})
+            if name in group or not duration:
+                raise ValueError('invalid diagnostic phase')
+            group[name] = dict(calls=int(f['calls']),elapsed_ns=int(f['ns']),
+                               scope_fraction=int(f['ns'])/duration)
+    if (headers!=1 or len(phases.get('event',{}))!=10 or seen!=expected
+            or scope['syscalls']!=totals):
+        raise ValueError('incomplete diagnostic attribution')
+    return dict(scope_ns=duration,by_image=images,phases=phases)
 
 
 def intervals(doc,micro=None):
@@ -46,6 +99,7 @@ def intervals(doc,micro=None):
                         item.update(micro=MICRO[key],
                                     estimated_delta_ns=(cost['utd']-cost['linux'])*item['calls'])
             if s.get('scope'):
+                groups['attribution'] = breakdown(s)
                 groups['syscall'] = {}
                 for key,item in s['scope']['syscalls'].items():
                     totals = dict(**item,elapsed_fraction=item['elapsed_ns']/ns)
@@ -74,7 +128,7 @@ if __name__=='__main__':
     if args.output:
         with args.output.open('x') as f:
             json.dump(dict(run=doc['metadata']['run_id'],micro=args.micro.name if args.micro else None,
-                note='Inclusive diagnostic intervals. Global counters since last process exit can include the supervisor. Micro estimates use different arguments. QEMU aggregates overlap handlers.',
+                note='Inclusive diagnostic intervals. Only event phases are disjoint. I/O, mmap and dispatch can nest. Images are grouped by the recorded executable name at entry. Micro estimates use different arguments. QEMU aggregates overlap handlers.',
                 samples=rows),f,indent=2,allow_nan=False)
     for key in doc['workloads']:
         for system in ('Linux','Alter/Linux'):

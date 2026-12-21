@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from machine import scope_packet
-from profiles import breakdown
+from profiles import breakdown, intervals
 
 
 class Scope(unittest.TestCase):
@@ -29,6 +29,18 @@ class Scope(unittest.TestCase):
         sample = dict(scope=scope_packet(self.packet()),profile=lines)
         result = breakdown(sample)
         self.assertEqual(result['scope_ns'],111)
+        # A slow serial dump can make the host and QMP intervals far longer
+        # than either the command or the enclosing controller ledger.
+        timed = dict(sample,elapsed_ns=90,host_elapsed_ns=1000,disk=dict(flush_total_time_ns=700))
+        trial = dict(valid=True,warmup=False,index=0,workload='x')
+        boot = dict(samples=[timed],trials=[trial],system='Alter/Linux',pair=0)
+        doc = dict(environment={},metadata=dict(phase='profile'),boots=[boot],workloads={'x':dict(amount=1)})
+        record, = intervals(doc)
+        self.assertIsNone(record['flush_fraction'])
+        self.assertEqual(record['block']['flush_total_time_ns'],700)
+        self.assertEqual(record['dispatch_span_ns'],111)
+        self.assertEqual(record['syscall']['59']['elapsed_fraction'],100/111)
+        self.assertEqual(record['calls_per_s'],65e9/111)
         self.assertEqual(result['by_image']['sh']['syscalls']['59']['outcomes'],{'resume':64,'error':1})
         for target,old,new in [(0,'valid=true','valid=false'),(1,'rows=2','rows=3'),
                               (2,'ns=90','ns=80'),(3,'epoch=1','epoch=2'),(5,'k1','k0')]:

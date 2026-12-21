@@ -145,11 +145,13 @@ def intervals(doc,micro=None):
                                     estimated_delta_ns=(cost['utd']-cost['linux'])*item['calls'])
             if doc['metadata'].get('profile',{}).get('env',{}).get('NANAMI_EXEC_PROFILE')=='1' and b['system']=='Alter/Linux':
                 groups['alpha'] = exec_profile.decode(s['profile'],b['tsc_hz'])
+            dispatch_span = ns
             if s.get('scope'):
                 groups['attribution'] = breakdown(s)
+                dispatch_span = groups['attribution']['scope_ns']
                 groups['syscall'] = {}
                 for key,item in s['scope']['syscalls'].items():
-                    totals = dict(**item,elapsed_fraction=item['elapsed_ns']/ns)
+                    totals = dict(**item,elapsed_fraction=item['elapsed_ns']/dispatch_span)
                     if MICRO.get(key) in costs:
                         cost = costs[MICRO[key]]['median_ns']
                         totals.update(micro=MICRO[key],
@@ -157,8 +159,10 @@ def intervals(doc,micro=None):
                     groups['syscall'][key] = totals
             calls = sum(g['calls'] for g in groups['syscall'].values()) if 'syscall' in groups else None
             yield dict(system=b['system'],pair=b['pair'],index=t['index'],workload=t['workload'],
-                       elapsed_ns=ns,block=io,flush_fraction=io['flush_total_time_ns']/ns,
-                       calls=calls,calls_per_s=calls*1e9/ns if calls else None,
+                       elapsed_ns=ns,block=io,host_elapsed_ns=s.get('host_elapsed_ns'),
+                       flush_fraction=None if s.get('scope') else io['flush_total_time_ns']/ns,
+                       dispatch_span_ns=dispatch_span if calls else None,
+                       calls=calls,calls_per_s=calls*1e9/dispatch_span if calls else None,
                        calls_per_unit=calls/doc['workloads'][t['workload']]['amount'] if calls else None,
                        **groups)
 
@@ -175,7 +179,7 @@ if __name__=='__main__':
     if args.output:
         with args.output.open('x') as f:
             json.dump(dict(run=doc['metadata']['run_id'],micro=args.micro.name if args.micro else None,
-                note='Inclusive diagnostic intervals. Only event phases are disjoint. I/O, mmap and dispatch can nest. Images are grouped by the recorded executable name at entry. Micro estimates use different arguments. QEMU aggregates overlap handlers.',
+                note='Inclusive diagnostic intervals. Only event phases are disjoint. I/O, mmap and dispatch can nest. Images are grouped by the recorded executable name at entry. Micro estimates use different arguments. QEMU aggregates overlap handlers. QMP covers host BEGIN through END including the post-command serial report for scoped guests. Scoped dispatch rates and fractions use the controller duration.',
                 samples=rows),f,indent=2,allow_nan=False)
     for key in doc['workloads']:
         for system in ('Linux','Alter/Linux'):
@@ -183,6 +187,7 @@ if __name__=='__main__':
             if not series:
                 continue
             count = median(r['block']['flush_operations'] for r in series)
-            share = median(r['flush_fraction'] for r in series)
+            ratios = [r['flush_fraction'] for r in series]
+            share = 'incl. report' if None in ratios else f'{median(ratios):7.1%}'
             calls = [r['calls'] for r in series if r['calls'] is not None]
-            print(f"{key:20s} {system:12s} {count:4g} flushes  {share:7.1%}  calls {median(calls) if calls else '-'}")
+            print(f"{key:20s} {system:12s} {count:4g} flushes  {share}  calls {median(calls) if calls else '-'}")

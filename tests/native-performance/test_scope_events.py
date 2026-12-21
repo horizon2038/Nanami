@@ -154,6 +154,18 @@ class EventScopeTest(unittest.TestCase):
                        'from=3/99/45553 to=1/17/9\n')
         result = scope_events.decode(packet, serial)['gap_distributions']
         self.assertEqual(result['largest'][0]['from'], [3, 99, 45553])
+        self.assertIsNone(result['fault_endpoints'])
+        extra = ('[alter.scope-turns] epoch=7 rows=1\n'
+                 '[alter.scope-turn] epoch=7 kind=other-syscall bucket=0 calls=1 ns=2\n')
+        groups = scope_events.decode(packet,serial+extra)['gap_distributions']['fault_endpoints']
+        self.assertEqual(groups['other-syscall'],[dict(upper_ns=10000,calls=1,elapsed_ns=2)])
+        self.assertEqual(groups['unpaired'],[])
+        for bad in [extra.replace('epoch=7','epoch=8'),extra.replace('bucket=0','bucket=1'),
+                    extra.replace('ns=2','ns=1'),extra.replace('calls=1','calls=2'),
+                    extra.replace('rows=1','rows=0'),extra.replace('other-syscall','wrong'),
+                    extra.replace('rows=1','rows=2')+extra.splitlines(keepends=True)[1]]:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet,serial+bad)
         for wrong in [serial.replace('upper=10000', 'upper=9999', 1),
                       serial.replace('kind=service-reply-receive ns=2', 'kind=service-reply-receive ns=0', 1),
                       serial.replace('rank=1', 'rank=0'),

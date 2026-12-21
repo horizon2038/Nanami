@@ -265,3 +265,85 @@ change use the same fallback. All required application outputs and data
 volumes were verified. Comparisons against Linux include this difference
 in libc behavior. The runner detects logged unsupported calls, but an empty
 log cannot prove full syscall support.
+
+## Serial process launch and parallel build validation
+
+The placement experiment in `bfafd27` focuses on the period after a vfork
+child has replaced its image. When the parent waits for that child and no
+runnable peer needs the CPU, Alter requests temporary placement through
+Alpha. A gap or the end of a short sequence of loader calls ends the hint.
+The mechanism applies to eligible processes independently of their name.
+The existing placement policy can refuse the request.
+
+For an order-balanced comparison, repeat the same plan twice. Each plan
+boots both guests for each revision. The second plan reverses the order of
+the revisions. The last four numeric arguments after the accelerator give
+vCPUs, boot count, timed repetitions per boot and warmups per boot.
+
+```sh
+base=out/macro/builds/$(git rev-parse df0be9d)
+python3 -B tests/macro/contrast.py --base "$base" \
+  --before df0be9d --after 4fc5a7d --timeout 125 \
+  --label 'Measure temporary placement on SMP' \
+  --plan kvm 4 2 2 1 shell-exec pipeline build-j1 build-j4-pipe \
+  --plan kvm 4 2 2 1 shell-exec pipeline build-j1 build-j4-pipe
+```
+
+Use `tests/macro/pool.py --before A1 A2 --after B1 B2 --output FILE` with
+the paths to the four JSON records. Keep each arm in acquisition order.
+For the sequence A1 B1 B2 A2, the second pair starts with B2. The script
+checks plans, application data, services and order before pooling the
+per-boot medians. Reported times below are medians across boots, in ms.
+Lower is better. Linux is remeasured for both arms. Treat these small
+samples as descriptive.
+
+| 4 vCPU KVM workload | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
+| --- | ---: | ---: | ---: | ---: |
+| 64 serial launches, placement only | 58.79 | 59.38 | 476.18 | 216.66 |
+| 64 serial launches, with compatibility fixes | 55.74 | 56.78 | 433.56 | 219.77 |
+| Three-stage pipeline, with fixes | 12.82 | 12.92 | 45.26 | 44.54 |
+| Make with one job, with fixes | 164.49 | 167.76 | 1373.11 | 1285.24 |
+
+The first comparison uses six boots per arm and three timed samples per
+boot. The pooled record is `20261221T201546Z-pooled.json`. The other rows
+use four boots per arm with two timed samples each, summarized in
+`20261221T204306Z-validated.json`. Both exclude one warmup per boot.
+The latter candidate `d44aa22` also preserves long exec vectors and
+corrects mkdir on slash-terminated paths. The 64 launches still cost 3.87
+times as much as on Linux. The single-vCPU pair `20261221T204451Z` and
+`20261221T204535Z` rose from 102.90 to 114.68 ms. This motivated disabling
+the placement request on a single CPU in `4fc5a7d`.
+
+Storage controls showed considerable variation. In
+`20261221T205004Z-final-storage.json`, the 4 MiB synchronous write rose
+from 48.64 to 128.59 ms on Alter/Linux and 41.22 to 88.41 ms on Linux.
+Sort rose from 54.53 to 63.10 ms while Linux fell from 24.27 to 23.36 ms.
+Retain these runs and repeat with sort first to isolate prior writeback.
+
+### GNU Make jobserver
+
+Older `build-j4` runs produced correct executable output but used a regular
+file in place of the FIFO requested by Make 4.4.1. In the scoped diagnostic
+`20261221T203655Z`, Make saw 546 zero-length reads and 551 positive
+pselect6 results. The regular file stayed readable at EOF. These runs are
+ineligible for timing comparisons, including when the original JSON had
+marked them valid. Recompute summaries with the current analysis tools.
+Original results are preserved.
+
+The default jobserver case now checks FIFO type and token exchange before
+timing. The separate `build-j4-pipe` case selects GNU Make's anonymous pipe
+jobserver on both systems. Keep these cases separate. The `fifo-transfer`
+workload checks duplicate handles and unlink followed by recreation during
+setup. It then transfers the entire input through a FIFO between processes,
+checks the writer exit code and compares the reader's digest.
+
+### HTTP download
+
+`http-download` measures a guest curl client against a memory-resident
+host endpoint on CPU 6 through the QEMU user network. The controller
+checks the response code, content length, digest and request count. In
+the exploratory pair `20261221T203044Z`, 4 MiB took 26.23 and 23.80 ms on
+Linux and 243.23 and 230.20 ms on Alter/Linux. This includes guest file
+output. The server required about 1.53 ms of CPU per request. The separate
+`http-transfer` experiment exercises guest Nginx over loopback. Its failed
+run `20261221T201259Z` supplies no throughput estimate.

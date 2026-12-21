@@ -59,3 +59,55 @@ def applications(Case, pipeline, digest, data):
                                          9,'translation_units',prepare=clean_build,
                                          verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
     return programs
+
+
+def repository_cases(Case,pipeline,digest,data):
+    def setup(line):
+        return pipeline(line),''
+    init = setup('rm -rf repo cloned; git init -q -b first repo; cd repo; '
+                 'git config user.email bench@example.invalid; git config user.name Bench; '
+                 'export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z; '
+                 'mkdir payload; split -d -a 3 -b 16384 /opt/records payload/f; git add payload; '
+                 'git commit -qm first; git checkout -qb second; git rm -qr payload; '
+                 'git commit -qm second; git checkout -q first')
+    def verify(path):
+        return ((pipeline(f'cat {path}/payload/f* | sha256sum'),digest(data)),
+                setup(f'test "$(git -C {path} rev-parse HEAD)" = "$(git -C repo rev-parse first)"'))
+    control = ('Package: macro-records\\nVersion: 1.0\\nArchitecture: all\\n'
+               'Maintainer: Bench <bench@example.invalid>\\nDescription: Debian benchmark input\\n')
+    package = setup("rm -rf unpacked pkg records.deb; mkdir -p pkg/DEBIAN pkg/opt; "
+                    f"printf '{control}' > pkg/DEBIAN/control; "
+                    'cp /opt/records pkg/opt/from-package; '
+                    'SOURCE_DATE_EPOCH=1577836800 dpkg-deb --root-owner-group -Zgzip -z1 --build pkg records.deb >/dev/null')
+    return {
+        'git-status': Case('metadata','git',['/usr/bin/git','-C','repo','status','--porcelain=v1'],
+                           256,'files',prepare=(init,),verify=verify('repo')),
+        'git-checkout': Case('metadata','git',['/usr/bin/git','-C','repo','checkout','-q','first'],256,'files',
+                             prepare=(init,setup('git -C repo checkout -q second')),verify=verify('repo')),
+        'git-clone': Case('mixed','git',['/usr/bin/git','clone','-q','--no-hardlinks','repo','cloned'],
+                          256,'files',prepare=(init,),verify=verify('cloned')),
+        'dpkg-extract': Case('metadata','dpkg',['/usr/bin/dpkg-deb','-x','records.deb','unpacked'],
+                             len(data),'bytes',prepare=(package,),
+                             verify=((['/usr/bin/sha256sum','unpacked/opt/from-package'],
+                                      digest(data,'unpacked/opt/from-package')),)),
+    }
+
+
+def http_case(Case,pipeline,digest,data):
+    # Restrict the server and the client to loopback inside each disposable VM.
+    conf = ('pid /tmp/macro-nginx.pid; error_log /tmp/macro-nginx.log warn; '
+            'worker_processes 1; events { worker_connections 128; } '
+            'http { access_log off; server { listen 127.0.0.1:8180; root /opt; } }')
+    url = 'http://127.0.0.1:8180/records'
+    args = ['/usr/bin/curl','--noproxy','*','--fail','--silent','--show-error','--max-time','30',
+            '--output','download','--write-out','%{http_code} %{size_download}',url]
+    start = (f"rm -f download; printf '%s' '{conf}' > nginx.conf; "
+             'nginx -c /tmp/nginx.conf; '
+             'for i in {1..50}; do '
+             f'if curl -sSfI --noproxy "*" --max-time 1 {url} >/dev/null 2>&1; then exit 0; fi; '
+             'sleep 0.05; done; exit 1')
+    finish = ('nginx -c /tmp/nginx.conf -s quit; '
+              'for i in {1..50}; do test ! -e macro-nginx.pid && exit 0; sleep 0.05; done; exit 1')
+    return Case('network','curl',args,len(data),'bytes',f'200 {len(data)}',
+                prepare=((pipeline(start),''),),
+                verify=((['/usr/bin/sha256sum','download'],digest(data,'download')),(pipeline(finish),'')))

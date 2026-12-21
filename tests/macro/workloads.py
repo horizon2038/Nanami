@@ -2,7 +2,7 @@
 from dataclasses import asdict, dataclass
 import hashlib
 from images import dataset
-from applications import applications
+from applications import applications, repository_cases, http_case
 
 ENV = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C', TZ='UTC',
            HOME='/root', USER='root', TMPDIR='/tmp')
@@ -79,6 +79,8 @@ def cases():
                 'ok\n50000|2500100000|3|100001\n'),))
     }
     commands.update(applications(Case,pipeline,digest,data))
+    commands.update(repository_cases(Case,pipeline,digest,data))
+    commands["http-transfer"] = http_case(Case,pipeline,digest,data)
     return commands
 
 

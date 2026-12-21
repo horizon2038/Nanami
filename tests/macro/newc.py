@@ -67,3 +67,27 @@ def replace_ext2(head,old,new):
     if other(data,entries)!=other(output,updated) or output[start:start+len(new)]!=new:
         raise ValueError('unrelated boot member changed')
     return head[:base]+bytes(output)+head[base+end:]
+
+
+def replace_alpha(head,old,new):
+    """The Booter embeds a separate first Alpha and a copy inside newc."""
+    magic = b'07070100000001'
+    if (head.count(magic)!=1 or not old.startswith(b'\x7fELF') or not new.startswith(b'\x7fELF')
+            or len(new)!=len(old) or head.count(old)!=2):
+        raise ValueError('expected two fixed-size Alpha slots')
+    start = head.index(magic)
+    data = memoryview(head)[start:]
+    entries = list(members(data))
+    end = start+align(entries[-1][3],512)
+    item = next((e for e in entries if e[0]==b'./nanami/alpha'),None)
+    if (not item or data[item[2]:item[3]]!=old or end>len(head)
+            or any(head[start+entries[-1][3]:end])):
+        raise ValueError('unexpected archived Alpha')
+    first,last = head.index(old),head.rindex(old)
+    if not ((first==start+item[2] and last>=end) or
+            (last==start+item[2] and first+len(old)<=start)):
+        raise ValueError('ambiguous Alpha slots')
+    result = head.replace(old,new,2)
+    if result.count(new)!=2:
+        raise ValueError('unexpected Alpha occurrence after replacement')
+    return result

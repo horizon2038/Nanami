@@ -15,7 +15,10 @@ def check_runs(arms):
     base = first['metadata']
     profile = base['phase']=='profile'
     ext2 = 'ext2_build' in arms[1][0]['metadata']
-    service = 'ext2-server' if ext2 else 'alter-linux'
+    alpha = 'alpha_build' in arms[1][0]['metadata']
+    if alpha and (ext2 or 'alpha_build' not in base):
+        raise ValueError('Alpha needs two matched payloads')
+    service = 'alpha' if alpha else ('ext2-server' if ext2 else 'alter-linux')
     signatures = set()
     ids = set()
     order = []
@@ -43,7 +46,15 @@ def check_runs(arms):
                         [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')])
             if fixed(base)!=fixed(meta):
                 raise ValueError('unmatched guest or measurement code')
-            if ext2 and index==0:
+            if alpha:
+                build = meta.get('alpha_build',{})
+                if ('ext2_build' in meta or 'alter_build' in meta or base['base_commit']!=base['commit']
+                        or build.get('commit')!=revision or build.get('sha256')!=meta['binaries'][service]
+                        or build.get('base_sha256')!=base['alpha_build']['full_sha256']
+                        or not build.get('loaded_sha256') or build.get('strip')!=base['alpha_build']['strip']
+                        or build!=runs[0]['metadata']['alpha_build']):
+                    raise ValueError('unmatched Alpha payload')
+            elif ext2 and index==0:
                 if 'ext2_build' in meta or meta['binaries'][service]!=base['binaries'][service]:
                     raise ValueError('expected an unchanged filesystem control')
             else:

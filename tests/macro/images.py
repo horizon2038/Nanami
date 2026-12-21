@@ -12,7 +12,7 @@ import subprocess as sp
 import tarfile
 import tempfile
 
-from newc import replace_ext2
+from newc import replace_alpha, replace_ext2
 from reference import ROOT, HERE, CC, sha
 
 DEBIAN = runpy.run_path(str(ROOT/'thirdparty/debian/build.py'))
@@ -104,7 +104,7 @@ def placement_diagnostic(head):
     return result
 
 
-def patch(base, dst, files, boot_images=None, ext2=None, place=False):
+def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=None):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
@@ -114,6 +114,12 @@ def patch(base, dst, files, boot_images=None, ext2=None, place=False):
         if place:
             head = placement_diagnostic(head)
         binaries = {}
+        if alpha:
+            if ext2 or place:
+                raise ValueError('expected an isolated Alpha replacement')
+            boot_images = dict(boot_images)
+            head = replace_alpha(head,boot_images['alpha'].read_bytes(),alpha.read_bytes())
+            boot_images['alpha'] = alpha
         if ext2:
             boot_images = dict(boot_images)
             head = replace_ext2(head,boot_images['ext2-server'].read_bytes(),ext2.read_bytes())

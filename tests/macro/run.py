@@ -259,10 +259,19 @@ def execute(opts):
             doc['optimization'].update(target='ext2-server',
                 files=read('git','diff','--name-only',rev,target,'--','nanami/servers/core-services/ext2-server').splitlines(),
                 purpose=read('git','show','-s','--format=%s',target),hypothesis=opts.label)
+        alpha = None
+        if getattr(opts,'alpha_only',None):
+            alpha,info = opts.alpha_only
+            check(alpha,info['sha256'])
+            check(boot_images(work)['alpha'],info['base_sha256'])
+            meta.update(base_commit=rev,commit=info['commit'],alpha_build=info,
+                        controlled_replacement='both Alpha copies only, fixed slots and verified PT_LOAD')
+            doc['optimization'].update(target='alpha',files=info['files'],hypothesis=opts.label,
+                purpose=read('git','show','-s','--format=%s',info['commit']))
         if opts.place:
             meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
-        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place)
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),

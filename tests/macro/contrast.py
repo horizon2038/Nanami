@@ -1,4 +1,4 @@
-"""Compare isolated Alter or ext2 builds, alternating their order across plans."""
+"""Compare isolated Alter, Alpha or ext2 builds, alternating their order across plans."""
 import argparse
 import json
 import os
@@ -7,6 +7,7 @@ import tempfile
 
 from run import lock_runner, BENCH, M, build_alter, execute, read, check
 from analyze import compare
+import alpha_payload
 from workloads import cases
 
 
@@ -26,7 +27,17 @@ def plan(words):
 
 def verify_pair(a,b):
     service = 'ext2-server' if 'ext2_build' in b['metadata'] else 'alter-linux'
-    if service=='alter-linux':
+    if 'alpha_build' in b['metadata']:
+        service = 'alpha'
+        base = a['metadata']['alpha_build']
+        for doc in (a,b):
+            m = doc['metadata']
+            build = m['alpha_build']
+            if (build['base_sha256']!=base['full_sha256'] or
+                    build['commit']!=m['commit'] or build['sha256']!=m['binaries'][service]
+                    or build['strip']!=base['strip']):
+                raise ValueError('unexpected Alpha payload')
+    elif service=='alter-linux':
         if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:
             raise ValueError('the embedded receiver also changed')
     else:
@@ -49,7 +60,16 @@ def run(args,work):
     for name,digest in manifest['files'].items():
         check(args.base/name,digest)
     servers = {}
-    if args.ext2_from:
+    payloads = {}
+    if args.alpha:
+        if manifest['commit']!=args.before:
+            raise ValueError('Alpha control must match the prepared image')
+        for key,revision in [('baseline',args.before),('candidate',args.after)]:
+            folder = work/key
+            folder.mkdir()
+            payloads[key] = alpha_payload.build(args.base,revision,folder)
+            servers[key] = None,None
+    elif args.ext2_from:
         if manifest['commit']!=args.before or (args.ext2_from/'revision').read_text().strip()!=args.after:
             raise ValueError('ext2 image revision mismatch')
         files = read('git','diff','--name-only',args.before,args.after,'--','nanami','spencer').splitlines()
@@ -74,7 +94,8 @@ def run(args,work):
             phase = 'profile' if args.blocks_only else key
             label = f"{args.label} ({key}, plan {index+1}, order {', '.join(order)})"
             result = execute(argparse.Namespace(**opts,**configuration,phase=phase,label=label,
-                                                alter_only=servers[key][0],ext2_from=servers[key][1]))
+                                                alter_only=servers[key][0],ext2_from=servers[key][1],
+                                                alpha_only=payloads.get(key)))
             results[key] = result
             if result['status']!='completed':
                 status = 2
@@ -94,7 +115,9 @@ def run(args,work):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,required=True)
-    p.add_argument('--ext2-from',type=Path,help='compare base with the ext2 service from this build')
+    target = p.add_mutually_exclusive_group()
+    target.add_argument('--alpha',action='store_true',help='replace just the Alpha boot member on both arms')
+    target.add_argument('--ext2-from',type=Path,help='compare base with the ext2 service from this build')
     p.add_argument('--before',required=True)
     p.add_argument('--after',required=True)
     p.add_argument('--reverse',action='store_true',help='start with the candidate')

@@ -31,3 +31,32 @@ class BootImage(unittest.TestCase):
                                   (archive(items[:-1]+items[1:]),old,old),(original,old,b'')]:
             with self.assertRaises(ValueError):
                 replace_ext2(head,before,after)
+
+    def test_first_and_archived_alpha_are_replaced_together(self):
+        from newc import replace_alpha
+        old,new = b'\x7fELFalpha',b'\x7fELFother'
+        def make(body):
+            return archive([(b'.',b''),(TARGET,b'keep'),(b'./nanami/alpha',body),(TRAILER,b'')])
+        for layout in (lambda a,b:a+b'gap'+b,lambda a,b:b+b'gap'+a):
+            self.assertEqual(replace_alpha(layout(old,make(old)),old,new),layout(new,make(new)))
+        for data,body in [(make(old),new),(make(new)+old+old,new),(make(old)+old+old,new),
+                          (make(old)+old,new+b'x'),(make(old)+old,b'x'*len(old))]:
+            with self.assertRaises(ValueError):
+                replace_alpha(data,old,body)
+
+    def test_runtime_bytes_and_entry_must_match(self):
+        from alpha_payload import loaded_elf
+        import struct
+        elf = bytearray(160)
+        elf[:7] = b'\x7fELF\x02\x01\x01'
+        struct.pack_into('<QQ',elf,24,4096,64)
+        struct.pack_into('<HH',elf,54,56,1)
+        struct.pack_into('<II6Q',elf,64,1,5,128,4096,4096,16,20,4096)
+        expected = loaded_elf(elf)
+        for i in (24,68,128,143,144):
+            changed = elf.copy()
+            changed[i] ^= 1
+            self.assertEqual(expected==loaded_elf(changed),i==144)
+        for data in (b'',elf[:119],elf[:143]):
+            with self.assertRaises(ValueError):
+                loaded_elf(data)

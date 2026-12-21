@@ -72,3 +72,18 @@ class Balanced(unittest.TestCase):
             path.write_text(json.dumps(b[-1]))
             with self.assertRaises(ValueError):
                 pooled_views(record, Path(tmp))
+
+    @patch('pool.compatible',return_value=True)
+    def test_alpha_pair_rejects_mixed_payloads_and_booters(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for d in a+b:
+            m = d['metadata']
+            m.pop('alter_build')
+            m['binaries'] = {'alter-linux':0,'alpha':m['commit']}
+            m['alpha_build'] = dict(commit=m['commit'],sha256=m['commit'],base_sha256=3,
+                                    full_sha256=3+m['commit'],loaded_sha256='bytes',strip='v1')
+        self.assertEqual(pool(a,b)['workloads']['cmd'][ALTER]['time_ratio'],.5)
+        for key in ('base_sha256','loaded_sha256','strip','sha256','commit'):
+            build = b[1]['metadata']['alpha_build']
+            with patch.dict(build,{key:'changed'}), self.assertRaises(ValueError):
+                pool(a,b)

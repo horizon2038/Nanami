@@ -45,6 +45,15 @@ def intervals(doc,micro=None):
                         cost = costs[MICRO[key]]['median_ns']
                         item.update(micro=MICRO[key],
                                     estimated_delta_ns=(cost['utd']-cost['linux'])*item['calls'])
+            if s.get('scope'):
+                groups['syscall'] = {}
+                for key,item in s['scope']['syscalls'].items():
+                    totals = dict(**item,elapsed_fraction=item['elapsed_ns']/ns)
+                    if MICRO.get(key) in costs:
+                        cost = costs[MICRO[key]]['median_ns']
+                        totals.update(micro=MICRO[key],
+                                      estimated_delta_ns=(cost['utd']-cost['linux'])*item['calls'])
+                    groups['syscall'][key] = totals
             calls = sum(g['calls'] for g in groups['syscall'].values()) if 'syscall' in groups else None
             yield dict(system=b['system'],pair=b['pair'],index=t['index'],workload=t['workload'],
                        elapsed_ns=ns,block=io,flush_fraction=io['flush_total_time_ns']/ns,

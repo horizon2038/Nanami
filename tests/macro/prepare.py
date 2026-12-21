@@ -9,7 +9,7 @@ from reference import HERE, ROOT, check, sha
 from images import overlay
 
 ARTIFACTS = ('disk.img','inventory.json','hashes','revision','submodules','alter-profile',
-             'kernel','alpha','ext2-server','profile-env.json')
+             'kernel','alpha','ext2-server','profile-env.json','alter-scope','measure-scope')
 
 
 def boot_images(work):
@@ -40,6 +40,7 @@ def prepare(inputs,revision,builds):
             for name,path in boot_images(stage).items():
                 shutil.copyfile(path,stage/name)
             sp.run([HERE/'profile.sh',stage],check=True)
+            sp.run([HERE/'scope.sh',stage],check=True)
             bundle = Path(temp)/'bundle'
             bundle.mkdir()
             for name in ARTIFACTS:

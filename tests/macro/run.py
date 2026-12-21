@@ -54,10 +54,20 @@ def git(repo):
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
 
 
-def validate(boot_record,events):
+def validate(boot_record,events,scoped=False):
+    epoch = 0
     rows = boot_record['samples']
     for row, event in zip(rows,events):
         errors = []
+        if scoped:
+            packet = row.get('scope')
+            expect = event['phase']=='timed' and boot_record['system']=='Alter/Linux'
+            if boot_record.get('agent_protocol')!=2 or bool(packet)!=expect:
+                errors.append('missing or unexpected scope')
+            if packet:
+                if packet['epoch']<=epoch or not packet['syscalls']:
+                    errors.append('stale or empty scope')
+                epoch = packet['epoch']
         if row['exit_code']!=0:
             errors.append('exit')
         for stream,expected in [('stdout',event['expected_stdout']), ('stderr','')]:
@@ -103,6 +113,9 @@ def execute(opts):
     menu = cases()
     selected = {k:menu[k] for k in opts.workloads} if opts.workloads else menu
     body, events = plan(selected,opts.warmup,opts.iterations)
+    if opts.scope:
+        body = b''.join((b'@' if event['phase']=='timed' else b'')+line
+                        for event,line in zip(events,body.splitlines(keepends=True),strict=True))
     (run/'plan').write_bytes(body)
     if path.exists():
         raise FileExistsError(path)
@@ -148,7 +161,14 @@ def execute(opts):
             changes['/bin/negoto'] = opts.negoto.resolve()
             doc['metadata']['launcher'] = dict(commit=read('git','rev-parse',opts.negoto_rev+'^{commit}'),
                                                 sha256=sha(opts.negoto))
-        if opts.phase=='profile' and not opts.blocks_only:
+        if opts.scope:
+            changes['/bin/alter-linux'] = work/'alter-scope'
+            changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
+            doc['metadata']['profile'] = dict(observer='owner-checked syscall-scope and QMP blockstats',
+                server_sha256=sha(work/'alter-scope'),agent_sha256=sha(work/'measure-scope'),
+                feature='syscall-scope',env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
+        elif opts.phase=='profile' and not opts.blocks_only:
             changes['/bin/alter-linux'] = work/'alter-profile'
             doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},
                 server_sha256=sha(work/'alter-profile'),observer='QMP counters at host receipt of each BEGIN/END')
@@ -188,7 +208,7 @@ def execute(opts):
                 record['pair'] = pair
                 doc['boots'].append(record)
                 save(path,doc)
-                validate(record,events)
+                validate(record,events,opts.scope)
                 save(path,doc)
                 print(record['status'],record.get('error',''),[(t['workload'],
                     round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
@@ -232,7 +252,10 @@ if __name__=='__main__':
     p.add_argument('--timeout',type=int,default=120)
     p.add_argument('--label',default='')
     p.add_argument('--blocks-only',action='store_true',help='only use QMP counters in a profile run')
+    p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
     opts = p.parse_args()
+    if opts.scope and (opts.phase!='profile' or opts.blocks_only):
+        p.error('--scope requires --phase profile without --blocks-only')
     if min(opts.boots,opts.iterations,opts.timeout)<1 or opts.warmup<0:
         p.error('invalid counts')
     BENCH.mkdir(exist_ok=True)

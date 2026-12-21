@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef MACRO_SCOPE
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -86,6 +89,30 @@ static void transmit(const char *path) {
     send_all(bytes, used);
 }
 
+#ifdef MACRO_SCOPE
+// Diagnostic-only transport for the existing owner-checked Alter ledger.
+// On Linux both PR_SET_NAME calls succeed and there is no ledger.
+static int start_scope(void) {
+    if (prctl(PR_SET_NAME, "nscope.time", 0UL, 0UL, 0UL)) exit(110);
+    int duplicate = prctl(PR_SET_NAME, "nscope.time", 0UL, 0UL, 0UL);
+    if (!duplicate) return 0;
+    if (errno != EINVAL) exit(111);
+    return 1;
+}
+
+static void send_scope(int enabled) {
+    static uint64_t report[8+2*513];
+    if (enabled) {
+        if (prctl(0x4e530001, report, sizeof(report), 0UL, 0UL) != (int)sizeof(report))
+            exit(112);
+        send_all("SCOPE 8272\n", 11);
+        send_all((const char *)report, sizeof(report));
+    } else {
+        send_all("SCOPE 0\n", 8);
+    }
+}
+#endif
+
 static void measure(unsigned seq, char **argv) {
     char message[512];
     const char *out = "/tmp/macro.stdout", *err = "/tmp/macro.stderr";
@@ -97,6 +124,11 @@ static void measure(unsigned seq, char **argv) {
     int status = -1;
     int len = snprintf(message, sizeof(message), "BEGIN %u\n", seq);
     send_all(message, len);
+#ifdef MACRO_SCOPE
+    int selected = argv[0][0] == '@';
+    if (selected) ++argv[0];
+    int enabled = selected && start_scope();
+#endif
     unsigned first = cpu();
     uint64_t start_ns = clock_ns(), start = cycles();
     pid_t child = fork();
@@ -118,6 +150,9 @@ static void measure(unsigned seq, char **argv) {
     }
     uint64_t end = cycles(), stop_ns = clock_ns();
     unsigned last = cpu();
+#ifdef MACRO_SCOPE
+    if (selected && prctl(PR_SET_NAME, "nscope.stop", 0UL, 0UL, 0UL)) exit(113);
+#endif
     len = snprintf(message, sizeof(message),
                    "END %u %d %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                    " %u %u %ld %ld %ld %ld %ld %ld %ld %ld %ld\n",
@@ -131,6 +166,9 @@ static void measure(unsigned seq, char **argv) {
     close(errors);
     transmit(out);
     transmit(err);
+#ifdef MACRO_SCOPE
+    send_scope(enabled);
+#endif
 }
 
 int main(void) {
@@ -141,7 +179,11 @@ int main(void) {
     FILE *plan = fopen("/etc/macro-plan", "re");
     if (!plan || chdir("/tmp")) return 116;
     connect_report();
+#ifdef MACRO_SCOPE
+    send_all("READY 2\n", 8);
+#else
     send_all("READY 1\n", 8);
+#endif
     unsigned seq = 0;
     while (fgets(line, sizeof(line), plan)) {
         char *end = strchr(line, '\n');
@@ -151,7 +193,12 @@ int main(void) {
         size_t argc = 0;
         while (cursor && argc < 63) args[argc++] = strsep(&cursor, "\t");
         args[argc] = NULL;
-        if (cursor || !argc || args[0][0] != '/') return 118;
+        if (cursor || !argc) return 118;
+#ifdef MACRO_SCOPE
+        if (args[0][0] != '/' && strncmp(args[0], "@/", 2)) return 118;
+#else
+        if (args[0][0] != '/') return 118;
+#endif
         measure(seq++, args);
     }
     if (ferror(plan)) return 119;

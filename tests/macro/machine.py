@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -30,9 +31,34 @@ def disk_snapshot(call):
     return next(entry['stats'] for entry in call('query-blockstats') if entry['device']=='disk')
 
 
+def scope_packet(stream):
+    tag, size = header(stream)
+    if tag!='SCOPE' or size not in ('0','8272'):
+        raise ValueError('unexpected scope size')
+    if size=='0':
+        return None
+    packet = stream.read(8272)
+    if len(packet)!=8272:
+        raise EOFError('truncated scope')
+    magic,epoch,mode,start,stop,valid,slots,clock,*data = struct.unpack('<1034Q',packet)
+    if (magic!=0x00315043534e414e or not epoch or mode!=1 or stop<start or
+            valid!=1 or slots!=513 or clock!=2):
+        raise ValueError('invalid scope or timing source')
+    totals = {}
+    for i,(calls,ns) in enumerate(zip(data[::2],data[1::2])):
+        if (not calls and ns) or ns>stop-start:
+            raise ValueError('inconsistent scope totals')
+        if calls:
+            totals[str(i)] = dict(calls=calls,elapsed_ns=ns)
+    return dict(epoch=epoch,start_ns=start,stop_ns=stop,syscalls=totals,
+                packet=base64.b64encode(packet).decode('ascii'))
+
+
 def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_call):
-    if header(stream) != ['READY','1']:
+    ready = header(stream)
+    if ready not in (['READY','1'],['READY','2']):
         raise ValueError('wrong agent version')
+    record['agent_protocol'] = int(ready[1])
     record['ready_monotonic_ns'] = time.monotonic_ns()
     samples = record['samples']
     # The first command can reach the guest kernel before the host reads
@@ -77,6 +103,8 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_ca
                 raise EOFError('short guest output')
             row[name] = dict(size=int(total),truncated=int(used)!=int(total),
                              base64=base64.b64encode(payload).decode('ascii'))
+        if ready[1]=='2':
+            row['scope'] = scope_packet(stream)
     if header(stream) != ['DONE']:
         raise ValueError('guest did not finish')
     record['done_monotonic_ns'] = time.monotonic_ns()

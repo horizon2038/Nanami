@@ -1176,7 +1176,7 @@ pub fn request_process_memory_clone(
 }
 fn read_c_string(runtime: &mut Runtime, pid: Word, pointer: Word) -> Result<Word, i32> {
     let len = unsafe {
-        std::ffi::CStr::from_ptr(pointer as *const i8)
+        std::ffi::CStr::from_ptr(pointer as *const std::ffi::c_char)
             .to_bytes()
             .len()
     };
@@ -6327,6 +6327,15 @@ fn shared_file_fixture() -> (Runtime, Word, Word) {
     (r, id, base)
 }
 
+fn check_first_shared_file_read(r: &Runtime, address: Word) {
+    // Only x86_64 decodes a not-present user read (fault code 4).
+    // Checked copy-in must acquire the page on other architectures and
+    // reuse the existing lease if the CPU fault already supplied it.
+    let cpu_repaired = memfd::materialize_file_fault(r, 1, address, 4);
+    assert_eq!(cpu_repaired, cfg!(target_arch = "x86_64"));
+    assert_eq!(memfd::prepare_read(r, 1, address, 1), Ok(!cpu_repaired));
+}
+
 #[test]
 fn shared_file_remap_rechecks_growth_before_first_fault_and_preserves_eof() {
     let mut r = runtime();
@@ -6346,8 +6355,9 @@ fn shared_file_remap_rechecks_growth_before_first_fault_and_preserves_eof() {
     FILE_PAGE_READS.with(|reads| assert!(reads.borrow().as_ref().unwrap().is_empty()));
     assert!(!memfd::bus_fault(&r, 1, next + 2 * page));
     assert!(memfd::bus_fault(&r, 1, next + 3 * page));
-    assert!(memfd::materialize_file_fault(&r, 1, next + 2 * page, 4));
+    check_first_shared_file_read(&r, next + 2 * page);
     assert!(!memfd::materialize_file_fault(&r, 1, next + 3 * page, 4));
+    assert_eq!(memfd::prepare_read(&r, 1, next + 3 * page, 1), Err(EFAULT));
     FILE_PAGE_READS.with(|reads| assert_eq!(reads.borrow().as_ref().unwrap(), &[3 * page]));
     sys_munmap(&mut r, 1, next, 4 * page).unwrap();
 }
@@ -6360,7 +6370,7 @@ fn shared_file_remap_stat_failure_keeps_the_source_mapping() {
     assert_eq!(memfd::remap(&mut r, 1, base, old, old + LINUX_PAGE_SIZE,
         LINUX_MREMAP_MAYMOVE, 0, 1), Err(EIO));
     assert_eq!(memfd::mapping_at(&r, 1, base).unwrap().0, id);
-    assert!(memfd::materialize_file_fault(&r, 1, base + old - 1, 4));
+    check_first_shared_file_read(&r, base + old - 1);
     sys_munmap(&mut r, 1, base, old).unwrap();
 }
 

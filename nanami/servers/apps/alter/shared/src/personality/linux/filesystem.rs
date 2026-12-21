@@ -23,17 +23,7 @@ pub(super) fn sys_mkdir(
     path_ptr: Word,
     mode: Word,
 ) -> Result<Word, i32> {
-    let len = super::resolve_nofollow(runtime, pid, path_ptr)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    posix::posix_mkdir_mode(
-        runtime.posix_port,
-        0,
-        vfs_len,
-        creation_mode(runtime, pid, mode)?,
-    )
-    .map(|_| 0)
-    .map_err(map_create_request_error)
+    sys_mkdirat(runtime, pid, super::LINUX_AT_FDCWD, path_ptr, mode)
 }
 
 pub(super) fn sys_mkdirat(
@@ -44,7 +34,7 @@ pub(super) fn sys_mkdirat(
     mode: Word,
 ) -> Result<Word, i32> {
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
-    let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
+    let len = super::namespace::resolve_for_mkdir(runtime, pid, dirfd, raw_len)?;
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     posix::posix_mkdir_mode(

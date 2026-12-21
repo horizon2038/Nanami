@@ -1652,3 +1652,32 @@ fn maximum_canonical_reply_and_mismatched_metadata_type_are_validated() {
         );
     }
 }
+
+#[test]
+fn only_mkdir_can_create_the_last_directory_before_trailing_slashes() {
+    for name in [b"branches/".as_slice(), b"branches///", b"x/../branches/", b"x//branches"] {
+        let mut runtime = Runtime::new();
+        let bytes = runtime.path(name);
+        namespace::resolve_for_mkdir(&mut runtime, 1, 3, bytes).unwrap();
+        let bytes = runtime.path(name);
+        namespace::resolve_at(&mut runtime, 1, 3, bytes, false).unwrap();
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            let end = name.iter().rposition(|byte| *byte != b'/').unwrap() + 1;
+            assert_eq!(p.inputs[0], &name[..end]);
+            assert_eq!(p.inputs[1], name);
+            for request in &p.requests {
+                assert_eq!(request.flags & (VFS_PATH_FOLLOW_FINAL | VFS_PATH_ALLOW_MISSING),
+                           VFS_PATH_ALLOW_MISSING);
+                assert_eq!(request.directory, 9);
+            }
+        });
+    }
+    let mut runtime = Runtime::new();
+    assert_eq!(namespace::resolve_for_mkdir(&mut runtime, 1, 3, 0), Err(ENOENT));
+    let bytes = runtime.path(&vec![b'/'; LINUX_CWD_MAX]);
+    assert_eq!(namespace::resolve_for_mkdir(&mut runtime, 1, 3, bytes), Err(ENAMETOOLONG));
+    let bytes = runtime.path(b"dir/");
+    assert_eq!(namespace::resolve_for_mkdir(&mut runtime, 1, 7, bytes), Err(EBADF));
+    PROVIDER.with(|p| assert!(p.borrow().requests.is_empty()));
+}

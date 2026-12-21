@@ -1,0 +1,221 @@
+# Debian application benchmarks
+
+Use [tests/macro](../tests/macro) to run the same Debian 13 amd64 executables on
+Linux and Alter/Linux. Start from a clean Nanami checkout with recursive
+submodules, the pinned Rust toolchain and the [build dependencies](../README.md#build-and-run).
+The runner requires Linux, Python 3.11 or later, QEMU with KVM and TCG, qemu-img,
+a C compiler with static libc, e2fsprogs, procps, mmdebstrap, the Debian archive
+keyring and sufficient free memory for a 4 GiB guest. The reference initramfs
+uses the Ubuntu generic kernel and AHCI modules pinned in
+[reference.py](../tests/macro/reference.py). Configure an apt source providing
+these exact packages or supply the matching files to that script. The bootstrap
+step needs a supported mmdebstrap mode and access to the Debian archive.
+Keep the resulting tar and checksum for future comparisons. A later mirror
+snapshot can change the package versions.
+
+## Run the comparison
+
+From the repository root, use the following command for a fresh build and a
+paired run. A commit identifies the runtime code. The measurement scripts come
+from the working directory and their individual hashes are in each result.
+
+```sh
+python3 -B tests/macro/run.py --prepare HEAD --phase baseline \
+  --vcpus 1 --boots 3 --iterations 3 --warmup 1 --timeout 110 \
+  --workloads stream-sync write-sync copy write-buffered read-hash sort \
+              sqlite-transaction pipeline shell-exec
+```
+
+Repeat with `--vcpus 4`, then with `--accel tcg` for the secondary comparison.
+Increase the timeout for software emulation. Omit `--workloads` to select
+the full menu. Add `--independent` to boot a separate pair per workload.
+This isolates failures and cache history, including after a hung process.
+A timeout applies to guest startup and each command response. The runner
+returns exit code 2 if any planned trial failed its checks.
+
+Use `--prepare <commit> --phase candidate` for a change. Use `--base DIR`
+to select a previously prepared image. To isolate ext2, use the original
+`--base` and supply `--ext2-from DIR` with the candidate build. This checks
+the original newc member and requires an equal-size replacement. The file
+system service starts from the embedded archive before the disk root is mounted.
+For a common launcher fix, pass the same `--negoto FILE --negoto-rev COMMIT`
+in both runs. Profiles use `--phase profile` for handler counters and QEMU
+block statistics, or `--phase profile --blocks-only` to keep the normal server
+and collect only QEMU block counters. With `--phase profile --scope`, the
+supervisor starts the diagnostic ledger before each timed fork and reads
+it after wait4. The per-command packet includes supervisor clock reads.
+The diagnostic server also writes a detailed breakdown to the serial port
+after the guest timer stops. Both instrumentation and the different syscall
+path can be costly. Use this mode to study call counts and event ordering.
+Use the uninstrumented runs to measure elapsed time. For a four-vCPU
+profile, `--place` confines priority 4 to guest CPU 0 to test the effect of
+cross-core placement. It also confines parallel workers, so it is unsuitable
+as the default for applications.
+
+Each run creates a UTC `bench/YYYYmmddTHHMMSSZ-macro-benchmark.json`. The
+file records the plan, validation, raw intervals, matched comparisons and
+guest configuration. Results are checkpointed at each boot. Scratch data
+under `out/macro/runs` is private to that run. The runner checks the result,
+plan, boot data, serial hashes and ownership before pruning older directories.
+It retains two trials, shared inputs, recorded results and failure evidence.
+Build with a committed tree to avoid reusing a previous revision by mistake.
+
+## Interpret the results
+
+- The pinned host logical CPUs are 8 for one vCPU and 8, 10, 12 and 14 for
+  four. QEMU helpers run on 2 and the controller on 0 and 4. QMP and the host
+  scheduler verify vCPU placement before and after each boot. These choices
+  assume a matching host topology. WSL affinity does not reserve Windows CPUs.
+- Linux boots directly and mounts the ext2 partition through its ext4 driver
+  with noatime. Alter/Linux boots via UEFI, runs the user-space ext2 server
+  and starts a headless Negoto bundle. The same partition and AHCI controller
+  are used in separate qcow2 overlays with writeback and flushes enabled.
+  Guest caches and writeback policies differ. The host page cache stays warm.
+  Boot order alternates within a run. Command order is fixed for paired runs.
+- The static supervisor measures fork, execution, exit and wait4. It captures
+  output separately and checks each command's status, stdout and stderr. File
+  checksums and consistency checks run outside the timed interval. Full
+  persistence tests include fdatasync. Buffered commands can leave pending
+  data for a later command. Always evaluate the paired durable cases.
+- KVM uses a fenced TSC and the virtual frequency read from QMP. Guest
+  monotonic and host message arrival intervals are independent cross-checks.
+  TCG uses guest monotonic time. Network latency affects the host cross-check.
+  The Alter/Linux wait4 implementation lacks resource accounting. Its CPU,
+  switch and fault counters are null. Handler diagnostics disable local syscall
+  handling and can include earlier supervisor work. A nested block wait can
+  overlap handler time. Never add the two percentages.
+- Compare the median of per-boot medians and inspect all boot samples. Three
+  boots are exploratory. At least six independent boots are needed for the
+  conservative median interval. A change over 10% triggers review. Host
+  variation, particularly in flush latency, can also move the Linux control.
+  A regression flag alone cannot establish causality.
+
+## Analyze and plot
+
+Set `BEFORE`, `AFTER` and `PROFILE` to the corresponding result files. Choose
+a fresh output path for each export.
+
+```sh
+python3 -B tests/macro/analyze.py "$AFTER" --before "$BEFORE"
+python3 -B tests/macro/profiles.py "$PROFILE" --micro "$SYSCALL_JSON"
+python3 -B tests/macro/plots.py "$AFTER" out/panels --before "$BEFORE"
+python3 -B -m unittest discover -s tests/macro
+```
+
+Include each generated fragment using `\input` with PGFPlots in a two-column
+document. Whiskers on timing bars span the smallest and largest boot median.
+Normalized panels use Linux as 1.0. Category bars use geometric means of time
+ratios. An optional matching `--profile` adds a diagnostic syscall frequency
+plot. Microbenchmark projections use representative syscall arguments and
+remain estimates even when event counts are exact.
+
+The plots command also writes a two-column `report.tex`. Run `pdflatex report.tex`
+from the new directory with PGFPlots, geometry and fancyhdr installed. Supply
+`--single-vcpu FILE` alongside a multi-vCPU result for a speedup panel. This
+compares identical workloads at different guest CPU counts. It does not
+increase the number of application threads. The underlying samples retain
+both the guest CPU count and application command.
+
+## Ordered writeback and read reuse, 22 December 2026
+
+The storage comparison uses Nanami v0.10.0 (`2e7cd334`) with A9N v0.6.1
+(`7b53bfc4`) and Spencer `0299d9d8`. All guest Debian installations came from
+one Debian 13.8 tar with SHA-256
+`806b252db96542f9551c6a7c85124c2b0925b6570c4ea9990d09d9c514464918`.
+The host was a Ryzen 7 2700 under WSL2. KVM used the host CPU model.
+Guest RAM was 4096 MiB. The two treatments used the same original disk
+and changed one ELF in its boot archive. Their ext2 SHA-256 digests were
+`a3904877e5efaf09d6a71f69bf6f8989c9116e8612a4c3a0cd7e869b48bbbea4`
+and `7ba59be3871e10083d504b8929d049ab5fbd90968df491ce917626805fc9a691`.
+
+Each KVM cell below gives milliseconds per command, taking the median of
+three boot medians with one warmup and three measured iterations per boot.
+The Linux control is the one paired with the final run. The 4-vCPU pair also
+uses the same `ddabcc2` Negoto launcher to handle concurrent service
+registration at boot. All commands in this set request a single worker or
+run the same fixed pipeline on each VM size. The placement policy is the
+normal `@fork-local 4`.
+
+| Workload | Linux 1 | Alter/Linux 1 before | After | Linux 4 | Alter/Linux 4 before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| 24 MiB plus fdatasync | 69.07 | 1083.75 | 725.79 | 83.75 | 1032.22 | 640.97 |
+| 4 MiB plus fdatasync | 146.92 | 292.40 | 188.98 | 56.07 | 221.10 | 170.34 |
+| 4 MiB copy | 4.28 | 292.08 | 5.98 | 4.34 | 166.47 | 6.96 |
+| 4 MiB buffered write | 3.84 | 275.16 | 13.59 | 3.83 | 254.19 | 13.06 |
+| SHA-256 read | 5.57 | 8.11 | 8.82 | 5.65 | 9.01 | 9.23 |
+| GNU sort | 23.40 | 295.00 | 55.76 | 23.22 | 266.42 | 60.34 |
+| SQLite transaction | 183.35 | 271.24 | 174.69 | 290.00 | 254.39 | 118.26 |
+| Pipeline | 16.56 | 43.85 | 44.17 | 15.12 | 44.71 | 46.37 |
+| 64 shell launches | 59.84 | 111.78 | 125.27 | 64.13 | 392.09 | 405.77 |
+
+The pressure check in `block_cache.rs` used to call for ordered writeback
+after at most two transfer windows. `block_io::cache_write` then blocked
+the request while ext2 persisted data followed by metadata. QEMU counted
+28, 26 and 26 flushes on three 24 MiB writes. Cumulative flush time was
+87–92% of the respective intervals. Commit `83c72d3` allowed the already
+allocated cache to hold six dirty windows when the optional reserve was
+available. Both barriers and the first-dirty writeback timer remain in
+place. Transfer size, memory budget and the low-memory fallback are unchanged.
+
+This first change caused a regression. The warmed pipeline lost cached input
+and read about 3520 KiB per repetition. The 4-vCPU median rose from 44.71
+to 69.21 ms. A cold-start pipeline on its own also performed 4096 KiB of
+device reads per repetition with both cache policies. The two-window bulk
+ring could evict the beginning of a stream before the next pass reached it.
+Commit `bce6e5d` lets bulk fills use up to half the cache under light write
+pressure. A growing dirty set returns space to the other CLOCK ring. Each
+physical block still has a single index entry. Dirty slots are ineligible
+for eviction on either side of the boundary.
+
+In the same mixed diagnostic plan, warmed pipeline device reads fell to
+636, 4 and 0 KiB. Each 24 MiB write required 12 flushes and each 4 MiB
+durable write required two. The 1-vCPU application sequence took 10.63 s
+before and 6.30 s after, including warmup, validation, final sync and VM
+teardown. The 4-vCPU sequence went from 12.29 to 8.53 s. Median whole-boot
+flush counts fell from 208 to 78 and from 210 to 86, respectively.
+QEMU block statistics include unrelated activity within the VM. Treat these
+counters as supporting evidence, especially around short commands.
+
+The largest buffered gains include coalescing writes to the same output.
+They do not measure persistence. Flush latency varied considerably across
+boots. Repeating the original 1-vCPU baseline yielded 1033.00 ms for 24 MiB,
+120.36 ms for 4 MiB and 80.25 ms for SQLite. The latter two reversed their
+ordering against the candidate. The 1-vCPU shell median rose 12.1% against
+the first baseline and 6.0% against the repeat. Linux rose from 49.90 to
+59.84 ms across the first and final groups. These small groups cannot
+establish a stable direction for shell overhead, 4 MiB sync or SQLite.
+The 4-vCPU 24 MiB boot medians spanned 881–1278 ms before and 387–646 ms
+after. On TCG with one vCPU the same command went from 1902.01 to 1446.01 ms
+over two boots per arm. A separate 5339 ms TCG 4 MiB trial was retained.
+
+| UTC run IDs | Original | Larger batches | Variable CLOCK boundary |
+|---|---|---|---|
+| KVM, one vCPU | `20261221T191848Z` | `20261221T192622Z` | `20261221T193802Z` |
+| KVM, four vCPUs | `20261221T193103Z` | `20261221T193229Z` | `20261221T193912Z` |
+| KVM, one vCPU, QMP diagnostics | `20261221T193602Z` | `20261221T193503Z` | `20261221T193734Z` |
+| TCG, one vCPU | `20261221T194030Z` | — | `20261221T194205Z` |
+
+The repeat baseline is `20261221T193347Z`. The initial 24 MiB pilot
+`20261221T191546Z` produced only 6 MiB on Alter/Linux because dd counted
+short reads. Its checksum failed. All the 24 MiB comparisons above use
+`iflag=fullblock` on both systems and check the entire output. The 4-vCPU
+boot failure in `20261221T192736Z` preceded the launcher fix. None of the
+interrupted, failed or diagnostic trials contribute to the timing table.
+
+### Syscall regression check
+
+The 31-call suite ran twice per system and accelerator at each VM size.
+It pinned the calling thread to guest CPU 0. The following ratios divide
+each Alter/Linux median at `bce6e5d` by the corresponding one at `07421a3`
+and take the geometric mean. Lower is better. The run times identify the
+local `bench/*-syscall-benchmark.json` files on 22 December 2026 in JST.
+
+| vCPUs | Before | After | KVM | TCG |
+|---|---|---|---:|---:|
+| 1 | 03:33:12 | 04:48:00 | 1.0003 | 0.9809 |
+| 4 | 03:37:34 | 04:52:29 | 1.0154 | 0.9756 |
+
+No individual median increased by over 10%. KVM fork latency in the parent
+rose from 228.87 to 238.69 µs with four vCPUs and fell from 229.19 to
+228.98 µs with one. This fixture does not measure the cost of launching
+an executable on a different CPU or the time to reap the child.

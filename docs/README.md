@@ -25,3 +25,4 @@ To boot a published image, start with [Releases and prebuilt images](releases.md
 - [Rust coding guidelines](coding-guideline.md) and [refactoring guidelines](refactor-guideline.md)
 - [Capability reclamation and historical kernel requests](kernel-change-request.md)
 - [Native regression tests](../tests/native-performance/README.md) and [syscall benchmarks](../tests/native-performance/syscall-latency.md)
+- [Debian application benchmarks](debian-performance.md)

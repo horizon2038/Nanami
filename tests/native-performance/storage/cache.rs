@@ -1098,6 +1098,44 @@ fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other()
 }
 
 #[test]
+fn recurring_bulk_reads_borrow_clean_slots_then_yield_to_dirty_pressure() {
+    let window = 64 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    rt.block_cache.reserve_short_reads(8 * window);
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    for block in (64..320).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    FAKE.with_borrow_mut(|fake| fake.reads.clear());
+    for block in (64..320).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    FAKE.with_borrow(|fake| assert!(fake.reads.is_empty()));
+    assert!(rt.block_cache.contains(1));
+
+    // Pin an overwrite in the bulk ring, grow the short ring past the
+    // bulk hand, and force a wrap in the remaining clean slots.
+    rt.scratch.fill(91);
+    block_io::write_blocks(&mut rt, 65, 1).unwrap();
+    for block in (320..640).step_by(64) {
+        rt.scratch.fill(37);
+        block_io::write_blocks(&mut rt, block, 64).unwrap();
+    }
+    assert_eq!(rt.block_cache.dirty_blocks(), 321);
+    for block in (640..896).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    block_io::read_blocks(&mut rt, 65, 1).unwrap();
+    assert!(rt.scratch[..BLOCK_SIZE].iter().all(|&b| b == 91));
+    block_io::flush_blocks(&mut rt).unwrap();
+    block_io::read_blocks(&mut rt, 2, 1).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert!(fake.durable[65 * BLOCK_SIZE..66 * BLOCK_SIZE].iter().all(|&b| b == 91));
+        assert!(fake.durable[320 * BLOCK_SIZE..640 * BLOCK_SIZE].iter().all(|&b| b == 37));
+    });
+}
+
+#[test]
 fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
     const WINDOW: usize = 96 * BLOCK_SIZE;
     // Exercise the original CLOCK, both sides of the split threshold and
@@ -1174,47 +1212,58 @@ fn oversized_read_reserve_keeps_existing_clock_and_geometry() {
 }
 
 #[test]
-fn two_dirty_windows_flush_in_transfer_sized_runs_before_metadata() {
-    let window = 4 * BLOCK_SIZE;
-    for fail in [false, true] {
-        let mut rt = runtime_with_window(vec![], window, window);
-        rt.block_cache.reserve_short_reads(8 * window);
-        assert_eq!(rt.block_cache.io_budget_bytes(), window);
-        rt.scratch.fill(1);
-        block_io::write_inode_table_block(&mut rt, 4).unwrap();
-        rt.scratch.fill(2);
-        block_io::write_blocks(&mut rt, 10, 4).unwrap();
-        rt.scratch.fill(3);
-        block_io::write_blocks(&mut rt, 14, 3).unwrap();
-        assert_eq!(rt.block_cache.dirty_blocks(), 8);
-        assert!(rt.block_cache.has_room_for(12, 4));
-        assert!(!rt.block_cache.has_room_for(14, 4));
-        FAKE.with_borrow_mut(|fake| {
-            assert!(fake.events.is_empty());
-            if fail { fake.flush_error = Some(RequestError::Transport); }
-        });
-
-        // The next write triggers pressure. Preserve its source across
-        // both device windows, even if the data barrier fails.
-        rt.scratch.fill(4);
-        let result = block_io::write_blocks(&mut rt, 17, 1);
-        assert!(rt.scratch.iter().all(|&byte| byte == 4));
-        let mut events = vec![('W', 10, 4), ('W', 14, 3), ('F', 0, 0)];
-        if fail {
-            assert_eq!(result, Err(RequestError::Transport));
-            assert_eq!(rt.block_cache.dirty_blocks(), 8);
-            assert_eq!(block_io::flush_blocks(&mut rt), Err(RequestError::Transport));
-        } else {
-            result.unwrap();
-            events.extend([('W', 4, 1), ('F', 0, 0)]);
-            assert_eq!(rt.block_cache.dirty_blocks(), 1);
-            FAKE.with_borrow(|fake| {
-                for (range, byte) in [(4..5, 1), (10..14, 2), (14..17, 3), (17..18, 0x77)] {
-                    let bytes = &fake.durable[range.start * BLOCK_SIZE..range.end * BLOCK_SIZE];
-                    assert!(bytes.iter().all(|&b| b == byte));
-                }
-            });
+fn dirty_windows_flush_in_transfer_sized_runs_before_metadata() {
+    for (reserved, windows) in [(3, 2), (8, 6)] {
+        for fail in [false, true] {
+            check_pressure_writeback(reserved, windows, fail);
         }
-        FAKE.with_borrow(|fake| assert_eq!(fake.events, events));
     }
+}
+
+fn check_pressure_writeback(reserved: usize, windows: usize, fail: bool) {
+    let window = 4 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    rt.block_cache.reserve_short_reads(reserved * window);
+    assert_eq!(rt.block_cache.io_budget_bytes(), window);
+    rt.scratch.fill(1);
+    block_io::write_inode_table_block(&mut rt, 4).unwrap();
+    let tail = 10 + 4 * (windows - 1);
+    let mut events = Vec::new();
+    for block in (10..tail).step_by(4) {
+        rt.scratch.fill(2);
+        block_io::write_blocks(&mut rt, block, 4).unwrap();
+        events.push(('W', block, 4));
+    }
+    rt.scratch.fill(3);
+    block_io::write_blocks(&mut rt, tail, 3).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 4 * windows);
+    assert!(rt.block_cache.has_room_for(tail - 2, 4));
+    assert!(!rt.block_cache.has_room_for(tail, 4));
+    FAKE.with_borrow_mut(|fake| {
+        assert!(fake.events.is_empty());
+        if fail { fake.flush_error = Some(RequestError::Transport); }
+    });
+
+    // The next write triggers pressure. Preserve its source across all
+    // device windows, even if the data barrier fails.
+    rt.scratch.fill(4);
+    let result = block_io::write_blocks(&mut rt, tail + 3, 1);
+    assert!(rt.scratch.iter().all(|&byte| byte == 4));
+    events.extend([('W', tail, 3), ('F', 0, 0)]);
+    if fail {
+        assert_eq!(result, Err(RequestError::Transport));
+        assert_eq!(rt.block_cache.dirty_blocks(), 4 * windows);
+        assert_eq!(block_io::flush_blocks(&mut rt), Err(RequestError::Transport));
+    } else {
+        result.unwrap();
+        events.extend([('W', 4, 1), ('F', 0, 0)]);
+        assert_eq!(rt.block_cache.dirty_blocks(), 1);
+        FAKE.with_borrow(|fake| {
+            for (range, byte) in [(4..5, 1), (10..tail, 2), (tail..tail + 3, 3), (tail + 3..tail + 4, 0x77)] {
+                let bytes = &fake.durable[range.start * BLOCK_SIZE..range.end * BLOCK_SIZE];
+                assert!(bytes.iter().all(|&b| b == byte));
+            }
+        });
+    }
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, events));
 }

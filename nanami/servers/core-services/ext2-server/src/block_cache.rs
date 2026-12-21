@@ -179,7 +179,7 @@ impl ReadPlan {
 }
 
 impl BlockCache {
-    /// Preserve write pressure, inode prefetch and the streaming threshold
+    /// Preserve transfer size, inode prefetch and the streaming threshold
     /// independently of how much extra space was available at mount.
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
@@ -666,12 +666,12 @@ impl BlockCache {
         if end <= block {
             return true;
         }
-        // A transfer-sized allocation also dirties its bitmap, indirect
-        // blocks and inode. Leave room for a second window before forcing
-        // a synchronous flush in the middle of that allocation. All dirty
-        // blocks count against the short ring, even overwrites resident in
-        // the bulk ring. Thus a new write always has an evictable slot.
-        let limit = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        // Keep the original one/two-window allowance on small caches. On
+        // larger ones, batch writes in the existing short ring while leaving
+        // one I/O window available for clean reads. Charge dirty overwrites
+        // in the bulk ring too, so a new store always has an evictable slot.
+        let minimum = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
+        let limit = self.short_slots.saturating_sub(self.io_slots).max(minimum);
         let available = limit - self.dirty_count;
         if count <= available {
             return true;
@@ -798,7 +798,13 @@ impl BlockCache {
                 assert!(dirty.is_none());
                 return None;
             }
-            let split = self.short_slots;
+            // Let repeated bulk reads use up to half the cache while writes
+            // are idle. Growing pressure returns that space to short reads
+            // and writes. Only victim selection moves, never resident data.
+            // Charge dirty slots on both sides to keep new writes admissible.
+            let split = self.short_slots.min(
+                self.entries.len().div_ceil(2).max(self.dirty_count + self.io_slots),
+            );
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())
             } else if bulk {
@@ -806,6 +812,11 @@ impl BlockCache {
             } else {
                 (&mut self.hand, 0, split)
             };
+            // A change in the dirty count can put either CLOCK hand outside
+            // its current ring, even when the last access was in the other.
+            if *hand < start || *hand >= end {
+                *hand = start;
+            }
             let mut chosen = None;
             for _ in 0..(end - start) * 2 {
                 let slot = *hand;

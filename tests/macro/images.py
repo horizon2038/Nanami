@@ -89,7 +89,7 @@ def overlay(debian, work):
     print('Debian',version,len(inventory['packages']),'packages',len(inventory['files']),'file hashes')
 
 
-def patch(base, dst, files, boot_images=None):
+def patch(base, dst, files, boot_images=None, ext2=None):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
@@ -97,6 +97,17 @@ def patch(base, dst, files, boot_images=None):
         devpath = f'/proc/{os.getpid()}/fd/{dev.fileno()}'
         head = src.read(OFFSET)
         binaries = {}
+        if ext2:
+            # The service comes from the boot newc archive. Restrict this
+            # controlled contrast to equal-size ELFs with one exact match.
+            boot_images = dict(boot_images)
+            old = boot_images['ext2-server'].read_bytes()
+            new = ext2.read_bytes()
+            if (len(old)!=len(new) or not new.startswith(b'\x7fELF') or
+                    head.count(old)!=1 or b'./bin/ext2-server\0'+old not in head):
+                raise ValueError('need a unique, equal-size ext2 boot member')
+            head = head.replace(old,new,1)
+            boot_images['ext2-server'] = ext2
         for name,path in (boot_images or {}).items():
             data = path.read_bytes()
             if not data or data not in head:

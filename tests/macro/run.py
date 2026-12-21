@@ -155,7 +155,20 @@ def execute(opts):
         if opts.phase=='profile' and opts.blocks_only:
             doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
         meta = doc['metadata']
-        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work))
+        ext2 = None
+        if opts.ext2_from:
+            other = opts.ext2_from.resolve()
+            if (work/'submodules').read_bytes()!=(other/'submodules').read_bytes():
+                raise ValueError('ext2 donor uses a different platform')
+            target = (other/'revision').read_text().strip()
+            ext2 = boot_images(other)['ext2-server']
+            meta.update(base_commit=rev,commit=target,controlled_replacement='boot archive ext2-server only')
+            doc['optimization'].update(target='ext2-server',
+                files=read('git','diff','--name-only',rev,target,'--','nanami/servers/core-services/ext2-server').splitlines(),
+                purpose='Batch ordered writeback in the short ring using existing storage.',
+                hypothesis='Fewer mid-write data and metadata fences even with final fdatasync.',
+                expectation='About ten device flushes for 24 MiB instead of 26 to 28, subject to periodic writeback.')
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2)
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),
@@ -198,6 +211,7 @@ def execute(opts):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,default=M/'base')
+    p.add_argument('--ext2-from',type=Path,help='replace only the boot archive ext2 server from another build')
     p.add_argument('--inputs',type=Path,default=M/'inputs')
     p.add_argument('--vcpus',type=int,choices=(1,4),default=1)
     p.add_argument('--accel',choices=('kvm','tcg'),default='kvm')

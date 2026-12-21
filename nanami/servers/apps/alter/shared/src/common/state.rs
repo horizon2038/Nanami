@@ -405,6 +405,8 @@ pub struct ManagedProcess {
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub poll_locality: readiness::PollLocality,
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub deferred_leaf: Word,
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub burst: fault_route::Burst,
     pub mappings: MappingTable,
 }
@@ -496,6 +498,8 @@ impl ManagedProcess {
         readiness_wait: None,
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         poll_locality: readiness::PollLocality::new(),
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        deferred_leaf: 0,
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         burst: fault_route::Burst::new(),
         mappings: MappingTable::EMPTY,

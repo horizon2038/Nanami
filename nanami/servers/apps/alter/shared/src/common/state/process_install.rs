@@ -166,6 +166,8 @@ impl Runtime {
                     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                     poll_locality: readiness::PollLocality::new(),
                     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                    deferred_leaf: 0,
+                    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                     burst: fault_route::Burst::new(),
                     mappings: MappingTable::EMPTY,
                 };

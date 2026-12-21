@@ -248,17 +248,28 @@ pub fn place(
     if task.pid != pid || task.exited || task.burst.unavailable() {
         return;
     }
+    // Peers may interleave between a reservation and its release. Remember
+    // one deferred large leaf per task for placement only. Even a matching
+    // address says nothing about backing or ownership in a shared VM.
+    let previous_leaf = core::mem::take(&mut task.deferred_leaf);
     let short = match *action {
         EmulationAction::Return(value) if value >= 0 => match number {
             // Local replies should stay on the guest CPU. Retain the
             // placement hint when no receiver is available.
             SYS_GETPPID | SYS_GETPGRP => runtime.fault_routes[slot].get() == Route::Disabled,
             SYS_GETSID | SYS_GETPGID | SYS_GETPRIORITY => true,
-            // A demand reservation and its untouched release cost one VMA
-            // edit even for a large range. Keep the size limit for other work.
-            SYS_MMAP => args[3] & LINUX_MAP_ANONYMOUS != 0
-                && (args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap()),
-            SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap(),
+            // Count deferred reservations at any size. A recent one-leaf pair
+            // can also benefit from placement when Alpha must handle release.
+            SYS_MMAP => {
+                if args[1] == super::large_fault::LARGE_PAGE && runtime.reservation.cheap() {
+                    task.deferred_leaf = value as Word;
+                }
+                args[3] & LINUX_MAP_ANONYMOUS != 0
+                    && (args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap())
+            }
+            SYS_MUNMAP => args[1] <= 16 * LINUX_PAGE_SIZE || runtime.reservation.cheap()
+                || (previous_leaf != 0 && args[0] == previous_leaf
+                    && args[1] == super::large_fault::LARGE_PAGE),
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_SENDMSG | SYS_RECVMSG
             | SYS_SENDTO | SYS_RECVFROM => value > 0 && value as Word <= LINUX_PAGE_SIZE
                 && task.files.get(args[0]).is_some_and(|f| f.kind == LinuxFileKind::SocketUnix),

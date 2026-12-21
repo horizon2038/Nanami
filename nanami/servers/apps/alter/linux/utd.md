@@ -92,6 +92,13 @@ requests the original CPU back. This is checked on syscall dispatch.
 User code that continues computing without another syscall can stay on
 the supervisor CPU during that time.
 
+For a deferred mapping of exactly one 2 MiB leaf, the placement policy
+also remembers the returned address per task. A matching munmap on
+that task's next controller syscall counts toward the burst even if a
+peer ran or a page fault occurred between the two calls. This bounds
+the extra work to one leaf. The address is only a scheduling hint.
+Shared or populated ranges still require release through Alpha.
+
 Alpha chooses both destinations. It checks the live supervisor and sealed
 task, requires a detached receiver and keeps the original CPU until PCB
 configuration succeeds. Explicit placement takes precedence. A refusal

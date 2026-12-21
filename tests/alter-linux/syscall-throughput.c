@@ -16,6 +16,11 @@
 #include <unistd.h>
 
 enum { MAX_WORKERS = 4, WARM = 2, SAMPLES = 7 };
+#ifdef TEAM_LARGE_PAGE
+enum { MAP_BYTES = 2 << 20 };
+#else
+enum { MAP_BYTES = 4096 };
+#endif
 enum operation { PID_CALL, UNIX_PAIR, MAP_EMPTY, MAP_WRITE, PARENT, GROUP, MIXED, OPERATIONS };
 static const char *const names[] = {"getpid", "unix64", "map_release", "map_write_release",
                                     "getppid", "getpgrp", "family_mix"};
@@ -97,15 +102,15 @@ static void *run(void *arg) {
                         recvmsg(fds[1], &message, MSG_DONTWAIT) != 64 ||
                         output[63] != input[63]) _exit(25);
                 } else {
-                    void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                    void *p = mmap(NULL, MAP_BYTES, PROT_READ | PROT_WRITE,
                                    MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
                     if (p == MAP_FAILED) _exit(26);
                     if (op == MAP_WRITE) {
                         volatile unsigned char *v = p;
                         v[0] = 42;
-                        if (v[0] != 42 || v[4095]) _exit(27);
+                        if (v[0] != 42 || v[MAP_BYTES - 1]) _exit(27);
                     }
-                    if (munmap(p, 4096)) _exit(28);
+                    if (munmap(p, MAP_BYTES)) _exit(28);
                 }
             }
             r->end = ticks();

@@ -106,6 +106,10 @@ Each worker uses its own socket pair and operates in the same address space.
 One operation is a raw getpid, a 64-byte writev and recvmsg pair, or a
 private 4 KiB mmap and munmap pair. The write variant stores one byte,
 reads it back and checks the last byte for zero before unmapping.
+To exercise one 2 MiB leaf, build a separate copy with
+`-DTEAM_LARGE_PAGE` and give it a distinct output name. Keep its results
+separate from the 4 KiB runs since the record names are identical.
+The write variant still checks only the first and last bytes.
 Workers synchronize before each batch. The program checks the APIC ID at
 both ends. By default a mismatch fails the run. With `--track-placement`
 it emits `TEAM-TRACK-CAL` and `TEAM-TRACK` records with both CPU IDs. Use

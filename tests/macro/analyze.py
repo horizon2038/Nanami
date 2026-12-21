@@ -46,6 +46,15 @@ def distribution(groups):
                 boot_median_ci95=median_interval(medians))
 
 
+def unverified_jobserver(case):
+    # Re-evaluate archived runs as well. The initial default -j4 plan did
+    # not check that mknodat actually produced a FIFO. Its output check alone
+    # could not rule out repeated EOF reads on a regular file.
+    return (case.get('package')=='make' and case.get('threads',1)>1
+            and '--jobserver-style=pipe' not in case.get('command',[])
+            and not any(output=='fifo-ok\n' for _,output in case.get('prepare',[])))
+
+
 def summary(doc):
     result = {}
     unknown = set()
@@ -93,6 +102,9 @@ def summary(doc):
                     and not unknown and doc['metadata']['phase'] != 'profile')
         row['fallback_review'] = dict(unsupported_package=case.get('package') in warned,
                                       unattributed_unsupported=sorted(unknown))
+        if unverified_jobserver(case):
+            eligible = False
+            row['exclusion'] = 'Named FIFO jobserver was not verified. Earlier mknodat created a regular file.'
         row['eligible'] = eligible
         if eligible:
             elapsed = [row[name]['elapsed_ns']['per_boot'] for name in (LINUX,ALTER)]
@@ -215,7 +227,7 @@ if __name__=='__main__':
     print('Workload               Linux ms   Alter/Linux ms   A/L   Change %')
     for key,r in analysis['results'].items():
         if not r['eligible']:
-            print(key, 'diagnostic or incomplete')
+            print(key, r.get('exclusion','diagnostic or incomplete'))
             continue
         times = [r[name]['elapsed_ns']['boots']['median']/1e6 for name in (LINUX,ALTER)]
         delta = (analysis['baseline'] or {}).get('workloads',{}).get(key)

@@ -54,10 +54,19 @@ def applications(Case, pipeline, digest, data):
         'remove-tree': Case('metadata','coreutils',['/usr/bin/rm','-r','tree'],256,'files',
                             prepare=files,verify=(cmd('test ! -e tree'),)),
     }
-    for jobs in (1,4):
-        programs[f'build-j{jobs}'] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}'],
-                                         9,'translation_units',prepare=clean_build,
-                                         verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
+    # GNU Make 4.4 defaults to a named FIFO for its parallel jobserver.
+    # Check type and round trip outside the timed region. A regular file
+    # can otherwise produce correct object files while spinning on EOF.
+    fifo = (pipeline('cd project; mkfifo -m 600 jobs; test -p jobs; '
+                     'exec 3<>jobs; echo token >&3; read -r -t 2 token <&3; '
+                     'test "$token" = token; exec 3>&-; rm jobs; echo fifo-ok'), 'fifo-ok\n')
+    for jobs,style in [(1,''),(4,''),(4,'pipe')]:
+        options = ['--jobserver-style='+style] if style else []
+        name = f'build-j{jobs}' + ('-'+style if style else '')
+        steps = (*clean_build,fifo) if jobs>1 and not style else clean_build
+        programs[name] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}',*options],
+                              9,'translation_units',prepare=steps,
+                              verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
     return programs
 
 

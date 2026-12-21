@@ -54,7 +54,7 @@ def check_runs(arms):
                     raise ValueError('unmatched original filesystem service')
             if not all(b['status']=='completed' and b['affinity_verified'] for b in doc['boots']):
                 raise ValueError('incomplete boot')
-            if not all(v[LINUX]['complete'] and v[ALTER]['complete'] and (profile or v['eligible'])
+            if not all(v[LINUX]['complete'] and v[ALTER]['complete'] and (profile or v['eligible'] or 'exclusion' in v)
                        for v in summary(doc).values()):
                 raise ValueError('incomplete or unsupported workload')
     if len(signatures)!=2:
@@ -90,7 +90,10 @@ def pool(before,after):
     arms = before,after
     profile,order = check_runs(arms)
     rows = {}
+    excluded = {key:v['exclusion'] for key,v in summary(before[0]).items() if 'exclusion' in v}
     for key in before[0]['workloads']:
+        if key in excluded:
+            continue
         row = rows[key] = {}
         for system in (LINUX,ALTER):
             a,b = [measurements(runs,system,key,profile) for runs in arms]
@@ -105,7 +108,7 @@ def pool(before,after):
                 revisions=[arm[0]['metadata']['commit'] for arm in arms],
                 baseline_first=order,diagnostic=profile,
                 method='Median of per-boot medians, equal boot weights. Independent boot median intervals require at least six boots. QMP counters may overlap and include concurrent device activity. Never subtract these times from guest elapsed time.',
-                workloads=rows)
+                workloads=rows,excluded=excluded)
 
 
 if __name__=='__main__':

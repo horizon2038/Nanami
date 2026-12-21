@@ -1,5 +1,21 @@
 # Nanami Releases
 
+## v0.10.0
+
+- Add Under the Desk (UtD) syscall handling on x86_64. Threads sharing a Linux address space can answer identity queries locally.
+- Serve Linux monotonic clock and clock resolution queries through the x86_64 vDSO.
+- Defer physical allocation for private anonymous mappings, release untouched reservations with less IPC, and reduce fork overhead.
+- Reuse cached file pages and map nearby pages on a fault within the same virtual memory area.
+- Overlap ext2 reads with writeback and add optional asynchronous file synchronization across Alter, POSIX and ext2.
+- Improve Linux file locking, process memory reporting, TCP receive handling and recovery from packet loss.
+- Support fullscreen and maximized windows in Honoka and reduce first-login work on Debian Xfce desktops.
+- Expand Nanami disk images and grow a flashed USB filesystem in place on macOS.
+- Add syscall latency and throughput benchmarks with CPU placement checks, plus startup and page navigation tests for Surf.
+- Collect the project guides and messaging protocol under `docs/` with a new documentation index.
+- Update Spencer to use A9N v0.6.1 with `a9n_abi` 0.11.0 and `a9n-types` 0.6.0.
+
+The prebuilt images include native Nanami services and Alter. Debian and other guest programs require a custom rootfs.
+
 ## v0.9.0
 
 - Add Debian trixie console and Xfce guests, including a Docker-based bootstrap on macOS.
@@ -47,8 +63,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.7.2 -F /path/to/release-notes.txt
-git push origin v0.7.2
+git tag -a v0.10.0 -F /path/to/release-notes.txt
+git push origin v0.10.0
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -71,7 +87,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.7.2-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.10.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

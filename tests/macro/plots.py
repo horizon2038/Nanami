@@ -3,9 +3,37 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 from statistics import median
 from analyze import LINUX, ALTER, compatible, summary
+from pool import pool
 from profiles import intervals
+
+
+def pooled_views(record, directory):
+    """Reconcile the aggregate against the source runs before drawing whiskers."""
+    def load(run_id):
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z',run_id):
+            raise ValueError('expected a UTC run ID')
+        doc = json.loads((directory/(run_id+'-macro-benchmark.json')).read_bytes())
+        if doc['metadata']['run_id'] != run_id:
+            raise ValueError('unexpected run ID')
+        return doc
+    arms = [[load(run_id) for run_id in ids] for ids in record['runs']]
+    if record['diagnostic'] or len(arms)!=2 or pool(*arms)!=record:
+        raise ValueError('expected a reproducible uninstrumented aggregate')
+    def view(docs):
+        # Render-only view. Preserve the exact run IDs and never write a
+        # synthetic raw run. Re-index boot pairs once across the whole arm.
+        first = docs[0]
+        names = [doc['metadata']['run_id'] for doc in docs]
+        cases = {k:dict(case,boots=case['boots']*len(docs)) for k,case in first['workloads'].items()}
+        count = next(iter(first['workloads'].values()))['boots']
+        boots = [dict(b,pair=b['pair']+i*count)
+                 for i,doc in enumerate(docs) for b in doc['boots']]
+        return dict(first,metadata=dict(first['metadata'],run_ids=names),
+                    workloads=cases,boots=boots)
+    return tuple(view(arm) for arm in arms)
 
 
 def bar_chart(path, names, series, label, errors=True):
@@ -150,7 +178,8 @@ def booklet(out,after,before,serial):
         for label,doc in [('Before',before),('Measured',after),('Single vCPU',serial)]:
             if doc:
                 record = doc['metadata']
-                print(r'\noindent '+label+r' \texttt{'+record['run_id']+' / '+record['commit'][:9]+r'}\par',file=f)
+                for run_id in record.get('run_ids',[record['run_id']]):
+                    print(r'\noindent '+label+r' \texttt{'+run_id+' / '+record['commit'][:9]+r'}\par',file=f)
         print(r'\medskip',file=f)
         if before:
             print(r'\noindent\footnotesize\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}'
@@ -182,9 +211,16 @@ if __name__=='__main__':
     p.add_argument('run',type=Path)
     p.add_argument('output',type=Path)
     p.add_argument('--before',type=Path)
+    p.add_argument('--pooled',type=Path,metavar='BENCH',
+                   help='read a pool.py result as the run and verify its sources in BENCH')
     p.add_argument('--profile',type=Path)
     p.add_argument('--single-vcpu',type=Path)
     args = p.parse_args()
     def read(path):
         return json.loads(path.read_bytes()) if path else None
-    generate(read(args.run),args.output,read(args.before),read(args.profile),read(args.single_vcpu))
+    before, after = read(args.before),read(args.run)
+    if args.pooled:
+        if before:
+            p.error('a pooled input already contains its control')
+        before, after = pooled_views(after,args.pooled)
+    generate(after,args.output,before,read(args.profile),read(args.single_vcpu))

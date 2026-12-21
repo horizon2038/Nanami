@@ -46,3 +46,29 @@ class Balanced(unittest.TestCase):
         b[1]['metadata']['ext2_build']['base_sha256'] = 1
         with self.assertRaises(ValueError):
             pool(a,b)
+
+    @patch('pool.compatible',return_value=True)
+    def test_pooled_plots_reconcile_every_boot_and_refuse_stale_inputs(self,_):
+        import json
+        from pathlib import Path
+        import tempfile
+        from plots import pooled_views
+        from analyze import summary
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in a+b:
+                meta = doc['metadata']
+                meta['run_id'] = f"20261221T00000{meta['run_id']}Z"
+                path = Path(tmp)/(meta['run_id']+'-macro-benchmark.json')
+                path.write_text(json.dumps(doc))
+            record = pool(a,b)
+            first,last = pooled_views(record, Path(tmp))
+            for doc,value in ((first,400),(last,200)):
+                self.assertEqual([boot['pair'] for boot in doc['boots']], [0,0,1,1])
+                row = summary(doc)['cmd']
+                self.assertTrue(row['eligible'])
+                self.assertEqual(row[ALTER]['elapsed_ns']['per_boot'],[value,value])
+            b[-1]['boots'][-1]['samples'][0]['elapsed_ns'] += 1
+            path.write_text(json.dumps(b[-1]))
+            with self.assertRaises(ValueError):
+                pooled_views(record, Path(tmp))

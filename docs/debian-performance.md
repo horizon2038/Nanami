@@ -297,6 +297,16 @@ per-boot medians. Reported times below are medians across boots, in ms.
 Lower is better. Linux is remeasured for both arms. Treat these small
 samples as descriptive.
 
+For a full order-balanced plot, use the pooled JSON as the input and
+point `--pooled` at the raw result directory. The plotter checks every
+source run and reconstructs the pooled summary before drawing the bars.
+Whiskers span the minimum and maximum boot medians across both orders.
+
+```sh
+python3 -B tests/macro/plots.py bench/figures/20261221T211133Z-smp-single.json \
+  bench/figures/20261221T211133Z-smp-single --pooled bench
+```
+
 | 4 vCPU KVM workload | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
 | --- | ---: | ---: | ---: | ---: |
 | 64 serial launches, placement only | 58.79 | 59.38 | 476.18 | 216.66 |

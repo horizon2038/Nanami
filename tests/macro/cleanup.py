@@ -1,15 +1,49 @@
 """Prune only verified macro-run scratch files, under the benchmark lock."""
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import subprocess as sp
 import sys
+import zlib
 from reference import sha
 
 
 def owned(path):
     return not path.is_symlink() and path.stat().st_uid == os.getuid()
+
+
+def failed_logs(run, result, doc):
+    """Preserve complete interruption evidence even before a boot reached the runner."""
+    dirs = sorted(p for p in run.iterdir() if re.fullmatch('boot-[0-9]+',p.name))
+    files = [run/'owner',run/'plan']
+    if not dirs or len(dirs)<len(doc['boots']) or set(run.iterdir())!=set(dirs+files):
+        return
+    records = {}
+    for i,folder in enumerate(dirs):
+        if not owned(folder) or not folder.is_dir() or folder.name!=f'boot-{i:02}':
+            return
+        parts = [folder/name for name in ('boot.json','serial.log','qemu.log')]
+        if set(folder.iterdir())!=set(parts) or not all(owned(p) and p.is_file() for p in parts):
+            return
+        record = json.loads(parts[0].read_bytes())
+        if record.get('serial_sha256')!=sha(parts[1]):
+            return
+        if i<len(doc['boots']) and record['serial_sha256']!=doc['boots'][i]['serial_sha256']:
+            return
+        for part in parts:
+            records[str(part.relative_to(run))] = base64.b64encode(zlib.compress(part.read_bytes())).decode()
+        files.extend(parts)
+    destination = run.parent.parent/(run.name+'-failure.json')
+    backup = dict(result=result.name,encoding='base64(zlib)',records=records)
+    if not destination.exists():
+        with destination.open('x') as f:
+            json.dump(backup,f,indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+    if owned(destination) and json.loads(destination.read_bytes())==backup:
+        return files,[*dirs,run]
 
 
 def archived(run, bench):
@@ -22,9 +56,11 @@ def archived(run, bench):
         return
     doc = json.loads(result.read_bytes())
     meta = doc['metadata']
-    if (doc['status'] not in ('completed', 'partial') or not meta['finish'] or
+    if (doc['status'] not in ('completed', 'partial', 'failed') or not meta['finish'] or
             meta['run_id'] != run.name or sha(plan) != meta['plan_sha256']):
         return
+    if doc['status']=='failed' or any(b['status']!='completed' for b in doc['boots']):
+        return failed_logs(run,result,doc)
     dirs = [run/f'boot-{i:02}' for i in range(len(doc['boots']))]
     files = [owner, plan]
     if not dirs or set(run.iterdir()) != set(files + dirs):

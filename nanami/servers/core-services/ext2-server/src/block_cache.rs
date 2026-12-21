@@ -798,7 +798,13 @@ impl BlockCache {
                 assert!(dirty.is_none());
                 return None;
             }
-            let split = self.short_slots;
+            // Let repeated bulk reads use up to half the cache while writes
+            // are idle. Growing pressure returns that space to short reads
+            // and writes. Only victim selection moves, never resident data.
+            // Charge dirty slots on both sides to keep new writes admissible.
+            let split = self.short_slots.min(
+                self.entries.len().div_ceil(2).max(self.dirty_count + self.io_slots),
+            );
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())
             } else if bulk {
@@ -806,6 +812,11 @@ impl BlockCache {
             } else {
                 (&mut self.hand, 0, split)
             };
+            // A change in the dirty count can put either CLOCK hand outside
+            // its current ring, even when the last access was in the other.
+            if *hand < start || *hand >= end {
+                *hand = start;
+            }
             let mut chosen = None;
             for _ in 0..(end - start) * 2 {
                 let slot = *hand;

@@ -1098,6 +1098,44 @@ fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other()
 }
 
 #[test]
+fn recurring_bulk_reads_borrow_clean_slots_then_yield_to_dirty_pressure() {
+    let window = 64 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    rt.block_cache.reserve_short_reads(8 * window);
+    block_io::read_blocks(&mut rt, 1, 1).unwrap();
+    for block in (64..320).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    FAKE.with_borrow_mut(|fake| fake.reads.clear());
+    for block in (64..320).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    FAKE.with_borrow(|fake| assert!(fake.reads.is_empty()));
+    assert!(rt.block_cache.contains(1));
+
+    // Pin an overwrite in the bulk ring, grow the short ring past the
+    // bulk hand, and force a wrap in the remaining clean slots.
+    rt.scratch.fill(91);
+    block_io::write_blocks(&mut rt, 65, 1).unwrap();
+    for block in (320..640).step_by(64) {
+        rt.scratch.fill(37);
+        block_io::write_blocks(&mut rt, block, 64).unwrap();
+    }
+    assert_eq!(rt.block_cache.dirty_blocks(), 321);
+    for block in (640..896).step_by(64) {
+        block_io::read_blocks(&mut rt, block, 64).unwrap();
+    }
+    block_io::read_blocks(&mut rt, 65, 1).unwrap();
+    assert!(rt.scratch[..BLOCK_SIZE].iter().all(|&b| b == 91));
+    block_io::flush_blocks(&mut rt).unwrap();
+    block_io::read_blocks(&mut rt, 2, 1).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert!(fake.durable[65 * BLOCK_SIZE..66 * BLOCK_SIZE].iter().all(|&b| b == 91));
+        assert!(fake.durable[320 * BLOCK_SIZE..640 * BLOCK_SIZE].iter().all(|&b| b == 37));
+    });
+}
+
+#[test]
 fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
     const WINDOW: usize = 96 * BLOCK_SIZE;
     // Exercise the original CLOCK, both sides of the split threshold and

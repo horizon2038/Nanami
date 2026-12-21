@@ -155,8 +155,28 @@ def compare(doc,old):
                 deadlines_s=[sorted({c['timeout_s'] for c in d['workloads'].values()}) for d in (old,doc)])
 
 
+def end_to_end(doc):
+    # The guest sends DONE only after sync(). Older records have only the
+    # later timestamp after QEMU termination. Never mix the two endpoints.
+    stop = ('done_monotonic_ns' if all('done_monotonic_ns' in b for b in doc['boots'])
+            else 'stop_monotonic_ns')
+    result = dict(start='READY receipt', end=stop, includes='warmups, setup, checks, reporting and final sync',
+                  device_scope='whole boot through DONE')
+    for name in (LINUX,ALTER):
+        samples = []
+        for b in doc['boots']:
+            if b['system']!=name or b['status']!='completed':
+                continue
+            stats = next(d['stats'] for d in b['blockstats'] if d['device']=='disk')
+            samples.append(dict(elapsed_ns=b[stop]-b['ready_monotonic_ns'],flushes=stats['flush_operations'],
+                                read_bytes=stats['rd_bytes'],written_bytes=stats['wr_bytes'],
+                                flush_total_time_ns=stats['flush_total_time_ns']))
+        result[name] = ({k:describe([s[k] for s in samples]) for k in samples[0]} if samples else {})
+    return result
+
+
 def analyze(doc, bench=None):
-    output = dict(results=summary(doc), directions={'elapsed_ns':'lower','command_latency':'lower',
+    output = dict(results=summary(doc),end_to_end=end_to_end(doc), directions={'elapsed_ns':'lower','command_latency':'lower',
                   'throughput':'higher','overhead_pct':'lower','throughput_degradation_pct':'lower'},
                   estimator='Median of per-boot medians, equal boot weights. Raw sample distributions include all valid timed trials. Suppress comparisons on any error including warmup.',
                   uncertainty='Distribution-free two-sided median interval at coverage >=95% over independent boots from n=6. Sample SD. Linear p95 from n=20 and p99 from n=100.',

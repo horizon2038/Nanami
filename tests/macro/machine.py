@@ -79,6 +79,7 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_ca
                              base64=base64.b64encode(payload).decode('ascii'))
     if header(stream) != ['DONE']:
         raise ValueError('guest did not finish')
+    record['done_monotonic_ns'] = time.monotonic_ns()
 
 
 def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper=2, profile=False):

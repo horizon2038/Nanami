@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from analyze import ALTER, LINUX, compatible, distribution, summary
+from alpha_payload import LAUNCH_SYMBOLS
 
 BLOCK = ('flush_operations','flush_total_time_ns','wr_operations','wr_bytes',
          'wr_total_time_ns','rd_operations','rd_bytes','rd_total_time_ns')
@@ -51,7 +52,7 @@ def check_runs(arms):
                 if ('ext2_build' in meta or 'alter_build' in meta or base['base_commit']!=base['commit']
                         or build.get('commit')!=revision or build.get('sha256')!=meta['binaries'][service]
                         or build.get('base_sha256')!=base['alpha_build']['full_sha256']
-                        or not build.get('loaded_sha256') or build.get('strip')!=base['alpha_build']['strip']
+                        or not build.get('loaded_sha256') or set(build.get('launch_symbols',{}))!=LAUNCH_SYMBOLS
                         or build!=runs[0]['metadata']['alpha_build']):
                     raise ValueError('unmatched Alpha payload')
             elif ext2 and index==0:

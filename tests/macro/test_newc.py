@@ -44,6 +44,19 @@ class BootImage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replace_alpha(data,old,body)
 
+    def test_launch_symbols_are_required_even_outside_load_segments(self):
+        from alpha_payload import launch_symbols
+        from unittest.mock import patch
+        names = ['__ipc_buffer_start','__alpha_environment','__alpha_environment_end','__alpha_stack_end']
+        rows = [f'{name} B {i:x} 0\n' for i,name in enumerate(names,16)]
+        with patch('alpha_payload.sp.check_output') as nm:
+            nm.return_value = ''.join(rows)
+            self.assertEqual(launch_symbols('alpha'),dict(zip(names,range(16,20))))
+            for bad in [[],rows+rows]+[rows[:i]+rows[i+1:] for i in range(len(rows))]:
+                nm.return_value = ''.join(bad)
+                with self.assertRaises(ValueError):
+                    launch_symbols('alpha')
+
     def test_runtime_bytes_and_entry_must_match(self):
         from alpha_payload import loaded_elf
         import struct

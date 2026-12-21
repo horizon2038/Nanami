@@ -35,7 +35,7 @@ def verify_pair(a,b):
             build = m['alpha_build']
             if (build['base_sha256']!=base['full_sha256'] or
                     build['commit']!=m['commit'] or build['sha256']!=m['binaries'][service]
-                    or build['strip']!=base['strip']):
+                    or set(build['launch_symbols'])!=alpha_payload.LAUNCH_SYMBOLS):
                 raise ValueError('unexpected Alpha payload')
     elif service=='alter-linux':
         if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:

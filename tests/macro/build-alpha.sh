@@ -27,4 +27,3 @@ cargo build --locked --manifest-path "$src/nanami/Cargo.toml" --bin alpha --feat
     --target "$src/out/targets/$target.json" -Z json-target-spec -Z build-std=core,alloc,compiler_builtins \
     -Z build-std-features=compiler-builtins-mem --release
 cp "$CARGO_TARGET_DIR/$target/release/alpha" "$out/alpha.full"
-llvm-strip --strip-all -o "$out/alpha" "$out/alpha.full"

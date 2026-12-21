@@ -635,10 +635,13 @@ large-image window fills. Serial logging runs inside the supervisor
 interval and can dominate short calls. Never add the nested service
 intervals to the caller time or use these diagnostic runs for speedups.
 
-The ordinary comparison requires llvm-strip in PATH. The control must
-be a complete release build at the specified revision. Both arms use
-the same stripping operation, verify the ELF entry point, program table
-and every loadable byte, and pad to the two original Alpha slot sizes.
+The ordinary comparison requires llvm-nm in PATH. The control must
+be a complete release build at the specified revision. Both arms keep
+the complete ELF, verify the entry point, program table, loadable bytes
+and four Booter launch symbols, and pad to the original Alpha slot size.
+An oversized replacement requires a full build. The discarded control
+run at 20261221T230852Z demonstrated that retaining just the loadable
+bytes breaks the first Alpha launch. Both panics are in the failure log.
 The initial launch image and the archive member must match. The disk
 layout, Booter code, kernel and all other services remain fixed.
 

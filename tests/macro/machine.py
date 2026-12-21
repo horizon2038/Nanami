@@ -183,7 +183,11 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                             conn,_ = listener.accept()
                             break
                         except socket.timeout:
-                            pass
+                            if serial.exists():
+                                with serial.open('rb') as log:
+                                    log.seek(max(0,serial.stat().st_size-4096))
+                                    if b'[Nanami][ PANIC]' in log.read():
+                                        raise RuntimeError('Nanami panic before agent connection')
                     with conn,conn.makefile('rb') as stream:
                         conn.settimeout(timeout)
                         receive(stream,system,hz,result,count,timeout,conn,serial,call if profile else None)
@@ -217,7 +221,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                                             if 'unsupported syscall' in s or 'ENOSYS' in s]
                 result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in
                     ('unimplemented','unsupported syscall','syscall fallback','fatal fault','panic','fatal signal=',
-                     'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]
+                     'first alpha construction:', 'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]
             (path/'boot.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
             variables.unlink(missing_ok=True)
             overlay.unlink()

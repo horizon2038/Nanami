@@ -520,3 +520,58 @@ execution behind an active benchmark. Each waits on the same file
 descriptor it holds through the run and still checks for a running VM.
 Passing the flag once per scheduled command avoids a race between testing
 the lock and reacquiring it.
+
+### Isolating process placement and the Make jobserver
+
+Putting sort first in the four-vCPU KVM plan gave 49.20 ms before and
+49.70 ms after the placement change. Linux changed from 23.63 to
+23.31 ms. See `20261221T215927Z-isolated-sort.json` for both orders,
+six boots per arm and five timed samples after a warmup per boot.
+The larger increase in the storage campaign did not recur. In the same
+order-balanced experiment, the following 4 MiB write through fdatasync
+changed from 178.34 to 115.24 ms while Linux changed from 78.35 to
+140.19 ms. The wide variation in persistence time limits attribution.
+
+For the named-pipe trial at `1fc7d0a`, the plan checks the file type,
+duplicate descriptors, unlink and reuse of a pathname, the checksum of
+a stream and the result of the linked executable. The first eight
+translation units can compile concurrently. The last command also
+compiles main.c, giving nine compiler invocations. In
+`20261221T222108Z`, both jobservers produced 11 pselect6 calls in Make,
+including four that parked, and two zero-length read results out of
+14 reads per build. The spurious repeated EOF reads in the earlier
+default jobserver trial did not recur. Keep the diagnostic commands
+separate from the timings below.
+
+The two KVM trials used two independent boots each, three timed
+iterations per boot and one warmup. Values are medians of boot
+medians in milliseconds, lower is better.
+
+| Command | Linux, 1 vCPU | Alter/Linux, 1 vCPU | Linux, 4 vCPUs | Alter/Linux, 4 vCPUs |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB FIFO through SHA-256 | 9.01 | 23.01 | 9.05 | 23.47 |
+| make -j4 | 157.50 | 586.80 | 75.11 | 950.66 |
+| make -j4 with pipe jobserver | 157.58 | 591.72 | 74.59 | 972.63 |
+| Pipeline | 15.82 | 43.82 | 13.05 | 45.10 |
+| Shell, 64 launches | 45.60 | 109.30 | 55.58 | 190.17 |
+
+The raw IDs are `20261221T222311Z` and `20261221T222456Z`. The four-vCPU
+build slowdown remains with either jobserver. This is a compatibility
+experiment on the FIFO branch. The earlier placement and resolver
+comparisons retain their original service binaries.
+
+### Checking the 31 syscall cases after placement
+
+Compare the 04:48:00 and 04:52:29 JST controls at `bce6e5d` to the
+07:10:52 and 07:15:22 JST trials at `4fc5a7d` on 22 December. Each
+comparison has two boots per kernel and accelerator. The geometric
+means of candidate over control latency were 1.0031 and 0.9894 in
+KVM and 1.0168 and 1.0247 in TCG, in order of increasing vCPU count.
+The four-vCPU KVM raw clock_gettime median rose from 25.06 to
+30.29 microseconds. The new per-boot medians were 34.36 and 26.21,
+with 34.35 and 27.85 on the alternative IPC path. The two boots leave
+substantial uncertainty about causality. The TCG one-vCPU write to
+/dev/null and the 2 MiB anonymous mapping rose 13.5% and 15.0%.
+Retain these results for the next paired check. No raw clock_gettime
+calls were counted for the shell or compiler build in the
+`20261221T215438Z` dispatch ledger.

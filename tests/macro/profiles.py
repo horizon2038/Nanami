@@ -148,6 +148,8 @@ def intervals(doc,micro=None):
             dispatch_span = ns
             if s.get('scope'):
                 groups['attribution'] = breakdown(s)
+                if 'alpha' in groups:
+                    groups['exec_requests'] = exec_profile.reconcile(groups['alpha'],groups['attribution'])
                 dispatch_span = groups['attribution']['scope_ns']
                 groups['syscall'] = {}
                 for key,item in s['scope']['syscalls'].items():

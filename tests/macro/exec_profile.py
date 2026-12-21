@@ -65,3 +65,26 @@ def decode(lines,hz):
     return dict(records=records,totals_ns=totals,
                 method='Local counter deltas including service waits. Drop can nest in exec. '
                        'Serial output perturbs execution and reap can fall outside the command.')
+
+
+def reconcile(alpha,attribution):
+    """Correlate the supervisor's synchronous RPCs with successful execs."""
+    io = attribution['phases']['io']
+    phases = [io[name] for name in ('exec-replace-shareable','exec-replace-private')]
+    calls = sum(item['calls'] for item in phases)
+    wall = sum(item['elapsed_ns'] for item in phases)
+    records = [r for r in alpha['records'] if r['event']=='exec']
+    if not calls or len(records)!=calls or any('window' not in r for r in records):
+        raise ValueError('incomplete exec request coverage')
+    # exec.drop is nested in unmap. Alias and page initialization are
+    # nested in image. Reap is not part of a replacement request.
+    disjoint = alpha['totals_ns']['exec']
+    if sum(disjoint.values())>wall+len(disjoint)*calls:
+        raise ValueError('Alpha intervals exceed enclosing request time')
+    streamed = [r for r in records if r['window']['fills']]
+    return dict(calls=calls,supervisor_ns=wall,service_ns=dict(disjoint),
+                window=dict(images=len(streamed),fills=sum(r['window']['fills'] for r in streamed),
+                            bytes=sum(r['window']['bytes'] for r in streamed),
+                            stage_ns=sum(r['elapsed_ns']['stage'] for r in streamed)),
+                method='Counts reconciled per timed command. Supervisor time includes serial logging '
+                       'and scheduling. Service intervals can include waits. Never sum across levels.')

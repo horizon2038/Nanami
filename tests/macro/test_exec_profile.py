@@ -44,3 +44,24 @@ class ExecProfile(unittest.TestCase):
         for old,new in [('8192','8193'),('8192','1'),('stage=1200 ',''),('prepare=16','stage=16')]:
             with self.assertRaises(ValueError):
                 decode([row.replace(old,new)],1_000_000_000)
+
+    def test_paired_exec_scope_excludes_nested_events(self):
+        from exec_profile import reconcile
+        row = ROW.replace('counter-ticks', 'aliases=80 runs=3 private=14 alias-ticks=80 private-ticks=450 '
+                          'admission=14 stage=1200 prepare=16 window-fills=2 window-bytes=8192 counter-ticks')
+        nested = '[exec.drop.profile] pid=32 refs=5 reset=4 unmap=10 remove=4 ram=2 deferred=2 counter-ticks=true'
+        alpha = decode([row,nested,row],1_000_000_000)
+        entry = dict(calls=1,elapsed_ns=1874)
+        io = {'exec-replace-shareable':entry,'exec-replace-private':entry.copy()}
+        attribution = dict(phases=dict(io=io))
+        result = reconcile(alpha,attribution)
+        self.assertEqual(result['calls'],2)
+        self.assertEqual(result['window'],dict(images=2,bytes=16384,fills=4,stage_ns=2400))
+        self.assertEqual(result['service_ns']['unmap'],20)
+        self.assertNotIn('ram',result['service_ns'])
+        entry['calls'] = 2
+        with self.assertRaises(ValueError):
+            reconcile(alpha,attribution)
+        entry.update(calls=1,elapsed_ns=1000)
+        with self.assertRaises(ValueError):
+            reconcile(alpha,attribution)

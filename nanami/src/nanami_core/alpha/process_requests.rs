@@ -1004,11 +1004,15 @@ impl Alpha {
             // The caller is a different, live owner with a validated read-only
             // reservation. It stays pinned throughout this serialized request.
             let mut scratch = [0u8; PAGE_SIZE];
-            let mut image = Window::new(&mut scratch, size_bytes, |offset, bytes: &mut [u8]| {
+            // Alpha serializes image staging. Only this reader borrows the
+            // shared scratch until parsing completes. A fresh validity bitmap
+            // prevents any access to bytes from a previous request.
+            let prefix = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_MEMORY_IMAGE_BUFFER) };
+            let mut image = Window::new(&mut scratch, size_bytes, prefix, |offset, bytes: &mut [u8]| {
                 let source = image_vaddr.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
                 detail.refill(bytes.len());
                 self.copy_process_memory_into(caller_pid, source, bytes)
-            });
+            })?;
             let elf = parse_elf64_reader(&mut image)?;
             if elf.ipc_buffer_start.is_none() {
                 detail.parsed();

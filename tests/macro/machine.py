@@ -1,0 +1,165 @@
+"""Two guest boot paths with identical disk, networking and CPU pinning."""
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+from reference import ROOT, HERE, sha
+sys.path.insert(0, str(HERE.parent/'native-performance'))
+from syscall_latency import pinned_vm, kvm_tsc_hz
+
+FIELDS = ('index','wait_status','start_ticks','end_ticks','start_ns','end_ns',
+          'apic_start','apic_end','user_us','system_us','maxrss_kib','minor_faults',
+          'major_faults','voluntary_switches','involuntary_switches','in_blocks','out_blocks')
+
+
+def header(stream):
+    line = stream.readline(1024)
+    if not line.endswith(b'\n'):
+        raise ValueError(f'Incomplete guest message {line[:120]!r}')
+    return line.decode('ascii').rstrip().split()
+
+
+def receive(stream, system, hz, record, limit, timeout, conn):
+    if header(stream) != ['READY','1']:
+        raise ValueError('wrong agent version')
+    record['ready_monotonic_ns'] = time.monotonic_ns()
+    samples = record['samples']
+    for index in range(limit):
+        if header(stream) != ['BEGIN',str(index)]:
+            raise ValueError(f'expected launch {index}')
+        start = time.monotonic_ns()
+        conn.settimeout(timeout)
+        mark, *numbers = header(stream)
+        stop = time.monotonic_ns()
+        row = dict(zip(FIELDS, map(int,numbers),strict=True))
+        if mark != 'END' or row['index'] != index:
+            raise ValueError('lost timing interval')
+        row['host_elapsed_ns'] = stop-start
+        row['monotonic_ns'] = row['end_ns']-row['start_ns']
+        ticks = row['end_ticks'] - row['start_ticks']
+        row['elapsed_ns'] = round(ticks*1e9/hz) if hz else row['monotonic_ns']
+        status = row['wait_status']
+        row['exit_code'] = os.waitstatus_to_exitcode(status) if status >= 0 else None
+        if system == 'Alter/Linux':
+            # wait4 deliberately returns an all-zero rusage on this implementation.
+            for key in FIELDS[8:]:
+                row[key] = None
+        samples.append(row)
+        for name in ('stdout','stderr'):
+            tag,total,used = header(stream)
+            if tag!='FILE' or not 0 <= int(used) <= min(4096,int(total)):
+                raise ValueError('invalid output lengths')
+            payload = stream.read(int(used))
+            if len(payload) != int(used):
+                raise EOFError('short guest output')
+            row[name] = dict(size=int(total),truncated=int(used)!=int(total),
+                             base64=base64.b64encode(payload).decode('ascii'))
+    if header(stream) != ['DONE']:
+        raise ValueError('guest did not finish')
+
+
+def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper=2):
+    if system not in ('Linux','Alter/Linux') or accel not in ('kvm','tcg'):
+        raise ValueError('unsupported guest')
+    if not cpus or helper in cpus or len(set(cpus))!=len(cpus):
+        raise ValueError('invalid CPU assignment')
+    path.mkdir(parents=True)
+    overlay = path/'disk.qcow2'
+    serial = path/'serial.log'
+    firmware = ROOT/'spencer/a9nloader-rs/tools'
+    variables = path/'vars.fd'
+    result = dict(system=system,accel=accel,vcpu_host_affinity=cpus,helper=helper,
+                  samples=[],status='error',timeout_s=timeout,memory_mib=4096)
+    sp.run(['qemu-img','create','-q','-f','qcow2','-F','raw','-b',image,overlay],check=True)
+    with tempfile.TemporaryDirectory(prefix='macro-') as tmp, socket.socket() as listener:
+        sock = Path(tmp)/'qmp'
+        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.bind(('127.0.0.1',18092))
+        listener.listen(1)
+        command = ['qemu-system-x86_64','-machine','hpet=on,i8042=off',
+                   '-cpu','host' if accel=='kvm' else 'max','-accel',accel,
+                   '-smp',f'{len(cpus)},sockets=1,cores={len(cpus)},threads=1',
+                   '-m','4G','-display','none','-no-reboot','-S',
+                   '-qmp',f'unix:{sock},server=on,wait=off','-serial',f'file:{serial}',
+                   '-netdev','user,id=net0',
+                   '-device','virtio-net-pci,netdev=net0,addr=5,disable-legacy=off,disable-modern=on',
+                   '-drive',f'if=none,id=disk,format=qcow2,file={overlay},cache=writeback',
+                   '-device','ich9-ahci,id=ahci,addr=3',
+                   '-device','ide-hd,drive=disk,bus=ahci.0,bootindex=1']
+        if system=='Linux':
+            command += ['-kernel',str(inputs/'vmlinuz'),'-initrd',str(inputs/'initrd'),
+                        '-append','quiet console=ttyS0,115200 rdinit=/init net.ifnames=0 panic=-1']
+        else:
+            shutil.copyfile(firmware/'OVMF_VARS.fd',variables)
+            command += ['-fw_cfg','name=opt/ovmf/X-PciMmio64Mb,string=0',
+                        '-drive',f'if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.fd',
+                        '-drive',f'if=pflash,format=raw,file={variables}']
+        result['command'] = command
+        vm = None
+        try:
+            with (path/'qemu.log').open('wb') as log:
+                vm = sp.Popen(['taskset','-c',str(helper),*command],stderr=log,
+                              stdout=log,stdin=sp.DEVNULL)
+                deadline = time.monotonic()+30
+                while not sock.exists() and time.monotonic()<deadline and vm.poll() is None:
+                    time.sleep(.02)
+                with pinned_vm(sock,cpus,accel) as call:
+                    result['cache'] = next(b['inserted']['cache'] for b in call('query-block')
+                                           if b['device']=='disk')
+                    if not result['cache']['writeback'] or result['cache']['no-flush']:
+                        raise RuntimeError('unexpected disk writeback')
+                    hz = kvm_tsc_hz(call) if accel=='kvm' else None
+                    if accel=='kvm' and not hz:
+                        raise RuntimeError('no KVM TSC frequency')
+                    result['tsc_hz'] = hz
+                    result['boot_monotonic_ns'] = time.monotonic_ns()
+                    call('cont')
+                    deadline = time.monotonic()+timeout
+                    listener.settimeout(.5)
+                    while True:
+                        if vm.poll() is not None:
+                            raise RuntimeError(f'QEMU exited with status {vm.returncode}')
+                        if time.monotonic()>deadline:
+                            raise TimeoutError('boot or agent connection')
+                        try:
+                            conn,_ = listener.accept()
+                            break
+                        except socket.timeout:
+                            pass
+                    with conn,conn.makefile('rb') as stream:
+                        conn.settimeout(timeout)
+                        receive(stream,system,hz,result,count,timeout,conn)
+                    if os.sched_getaffinity(vm.pid)!={helper}:
+                        raise RuntimeError('helper affinity lost')
+                    result['blockstats'] = call('query-blockstats')
+                result['affinity_verified'] = True
+                result['status'] = 'completed'
+        except Exception as exc:
+            result['error'] = repr(exc)
+            result['timeout'] = isinstance(exc,TimeoutError)
+        finally:
+            if vm and vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=30)
+                except sp.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+            result['stop_monotonic_ns'] = time.monotonic_ns()
+            if serial.exists():
+                result['serial_sha256'] = sha(serial)
+                lines = serial.read_text(errors='replace').splitlines()
+                result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in
+                    ('unimplemented','unsupported syscall','syscall fallback','fatal fault','panic','fatal signal=',
+                     'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]
+            (path/'boot.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
+            variables.unlink(missing_ok=True)
+            overlay.unlink()
+    return result

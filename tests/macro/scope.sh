@@ -15,4 +15,5 @@ NANAMI_LINUX_UNSUPPORTED_TRACE=1 cargo build --locked --manifest-path apps/alter
   -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem \
   --features embedded-receiver,syscall-scope --release
 cp "$CARGO_TARGET_DIR/x86_64-unknown-a9n/release/alter-linux" "$dir/alter-scope"
-grep -aqF 'nscope.time' "$dir/alter-scope"
+# The optimizer can inline the short PR_SET_NAME comparison as immediates.
+grep -aqF '[alter.scope-event]' "$dir/alter-scope"

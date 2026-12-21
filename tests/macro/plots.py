@@ -11,22 +11,24 @@ from profiles import intervals
 def bar_chart(path, names, series, label, errors=True):
     if not names:
         return
-    styles = ('fill=white','fill=black!55','pattern=north east lines')
+    styles = ('fill=white','fill=black!55')
+    width = min(15,24 // len(names))
     ticks = ','.join(str(i) for i in range(len(names)))
     labels = ','.join('{'+name.replace('_',r'\_')+'}' for name in names)
     lines = [r'% Bars show boot medians. Whiskers span the minimum to maximum boot median.'
              if errors else r'% Descriptive aggregates. No error bars.',
              r'\begin{tikzpicture}',r'\begin{axis}[',
-             r'width=\columnwidth,height=5.1cm,ybar=0.6pt,bar width=4pt,ymin=0,',
+             r'width=\columnwidth,height=5.1cm,ybar=1pt,ymin=0,',
+             f'bar width={width}pt,',
              r'axis lines*=left,axis on top,ymajorgrids,grid style={black!15},',
              r'tick label style={font=\scriptsize},label style={font=\scriptsize},',
              r'xticklabel style={rotate=27,anchor=east},',
              r'legend style={at={(0.5,1.05)},anchor=south,draw=none,font=\scriptsize},',
              f'legend columns={len(series)},xmin=-0.6,xmax={len(names)-0.4},',
              'xtick={'+ticks+'},xticklabels={'+labels+'},ylabel={'+label+'}]']
-    for (title,values),style in zip(series.items(),styles,strict=False):
+    for (title,values),style in zip(series.items(),styles,strict=True):
         error = ',error bars/.cd,y dir=both,y explicit' if errors else ''
-        lines.append(r'\addplot+[draw=black,'+style+error+'] coordinates {')
+        lines.append(r'\addplot[color=black,draw=black,'+style+error+'] coordinates {')
         for i,key in enumerate(names):
             data = values[key]
             y = median(data)
@@ -40,7 +42,7 @@ def bar_chart(path, names, series, label, errors=True):
         out.write('\n'.join(lines)+'\n')
 
 
-def generate(after,out,before=None,profile=None):
+def generate(after,out,before=None,profile=None,serial=None):
     if before and not compatible(after,before):
         raise ValueError('incomparable plans')
     out.mkdir(exist_ok=False,parents=True)
@@ -70,6 +72,21 @@ def generate(after,out,before=None,profile=None):
               ('throughput',rates,'Rate / Linux (higher is better)',False)]
     if before:
         panels.append(('change',versions,'Alter/Linux time (ms, lower is better)',True))
+    if serial:
+        if (serial['environment']['vcpus']!=1 or after['environment']['vcpus']<=1 or
+            serial['environment']['accel']!=after['environment']['accel'] or
+            serial['metadata']['commit']!=after['metadata']['commit'] or
+            serial['metadata']['debian']!=after['metadata']['debian'] or
+            serial['events']!=after['events']):
+            raise ValueError('supply a matched single-vCPU run')
+        reference = summary(serial)
+        speed = {system:{k:[reference[k][system]['elapsed_ns']['boots']['median'] /
+                            results[k][system]['elapsed_ns']['boots']['median']]
+                         for k in names if reference[k]['eligible']} for system in time}
+        if not all(k in speed[LINUX] for k in names):
+            raise ValueError('missing single-vCPU trials')
+        n = after['environment']['vcpus']
+        panels.append(('vcpus',speed,f'Speedup, 1 to {n} vCPUs (higher is better)',False))
     for prefix,values,label,errors in panels:
         # Separate orders of magnitude while retaining the same control for each workload.
         bands = {}
@@ -82,7 +99,9 @@ def generate(after,out,before=None,profile=None):
                 bar_chart(path,keys[start:start+4],values,label,errors)
     aggregate = {os:{k:[math.exp(sum(math.log(d[w][0]) for w in group)/len(group))]
                      for k,group in categories.items()} for os,d in relative.items()}
-    bar_chart(out/'categories.tex',list(categories),aggregate,'Geomean time / Linux (lower is better)',False)
+    for i in range(0,len(categories),4):
+        bar_chart(out/f'categories-{i//4}.tex',list(categories)[i:i+4],aggregate,
+                  'Geomean time / Linux (lower is better)',False)
     if profile:
         if (after['metadata']['commit']!=profile['metadata']['commit'] or
             any(after['environment'][k]!=profile['environment'][k] for k in ('vcpus','accel'))):
@@ -104,13 +123,68 @@ def generate(after,out,before=None,profile=None):
             print(r'\end{axis}\end{tikzpicture}',file=f)
 
 
+    booklet(out,after,before,serial)
+
+
+def booklet(out,after,before,serial):
+    env,meta = after['environment'],after['metadata']
+    header = f"Debian 13 / {env['accel'].upper()} / {env['vcpus']} vCPU"
+    with (out/'report.tex').open('x') as f:
+        print(r"""\documentclass[twocolumn]{article}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[a4paper,margin=19mm,columnsep=7mm]{geometry}
+\usepackage{fancyhdr}
+\pagestyle{fancy}\fancyhf{}
+\setlength{\headheight}{14pt}
+\fancyfoot[C]{\thepage}
+\fancyhead[L]{Linux and Alter/Linux}
+\raggedbottom
+\begin{document}""",file=f)
+        print(r'\fancyhead[R]{'+header+'}',file=f)
+        print(r'\section*{'+header+'}',file=f)
+        print(r'\noindent\small Each bar represents the median of boot medians. '
+              r'Whiskers show their range. Relative values divide the two medians. '
+              r'Time includes process creation and exit. Buffered writes can defer work. '
+              r'Both sync tests include the final data flush.\par\medskip',file=f)
+        for label,doc in [('Before',before),('Measured',after),('Single vCPU',serial)]:
+            if doc:
+                record = doc['metadata']
+                print(r'\noindent '+label+r' \texttt{'+record['run_id']+' / '+record['commit'][:9]+r'}\par',file=f)
+        print(r'\medskip',file=f)
+        if before:
+            print(r'\noindent\footnotesize\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}'
+                  r'\hline Time (ms) & Linux & Before & After \\ \hline',file=f)
+            first,last = summary(before),summary(after)
+            for key,r in last.items():
+                if not (r['eligible'] and first[key]['eligible']):
+                    continue
+                v = [item[name]['elapsed_ns']['boots']['median']/1e6
+                     for item,name in [(r,LINUX),(first[key],ALTER),(r,ALTER)]]
+                print(key.replace('_',r'\_')+' & '+' & '.join(f'{x:.2f}' for x in v)+r' \\',file=f)
+            print(r'\hline\end{tabular*}\par\medskip\small '
+                  r'Linux is the control paired with After. Before and After refer to Alter/Linux. '
+                  r'Read the two controls in the raw data when evaluating host variation.\par\medskip',file=f)
+        for prefix,title in [('change','Alter/Linux before and after'),('latency','Execution time'),
+                             ('relative','Time relative to Linux'),('throughput','Throughput relative to Linux'),
+                             ('categories','Categories'),('vcpus','Scaling by guest CPU count')]:
+            paths = sorted(out.glob(prefix+'-*.tex'))
+            for i,path in enumerate(paths):
+                print(r'\noindent\begin{minipage}{\columnwidth}',file=f)
+                if i==0:
+                    print(r'\textbf{'+title+r'}\par\bigskip',file=f)
+                print(r'\input{'+path.name+r'}\end{minipage}\par\bigskip',file=f)
+        print(r'\end{document}',file=f)
+
+
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('run',type=Path)
     p.add_argument('output',type=Path)
     p.add_argument('--before',type=Path)
     p.add_argument('--profile',type=Path)
+    p.add_argument('--single-vcpu',type=Path)
     args = p.parse_args()
     def read(path):
         return json.loads(path.read_bytes()) if path else None
-    generate(read(args.run),args.output,read(args.before),read(args.profile))
+    generate(read(args.run),args.output,read(args.before),read(args.profile),read(args.single_vcpu))

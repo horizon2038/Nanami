@@ -99,3 +99,10 @@ Normalized panels use Linux as 1.0. Category bars use geometric means of time
 ratios. An optional matching `--profile` adds a diagnostic syscall frequency
 plot. Microbenchmark projections use representative syscall arguments and
 remain estimates even when event counts are exact.
+
+The plots command also writes a two-column `report.tex`. Run `pdflatex report.tex`
+from the new directory with PGFPlots, geometry and fancyhdr installed. Supply
+`--single-vcpu FILE` alongside a multi-vCPU result for a speedup panel. This
+compares identical workloads at different guest CPU counts. It does not
+increase the number of application threads. The underlying samples retain
+both the guest CPU count and application command.

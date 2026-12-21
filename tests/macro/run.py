@@ -14,6 +14,7 @@ import subprocess as sp
 import tempfile
 import time
 import sys
+from analyze import analyze
 from cleanup import prune
 from images import patch
 from machine import boot
@@ -85,6 +86,13 @@ def validate(boot_record,events):
     boot_record['trials'] = list(by_trial.values())
 
 
+def boot_images(work):
+    src = work/'src'
+    return {'kernel':src/'spencer/out/x86_64-pc99-release/a9n/kernel.elf',
+            'alpha':src/'out/alpha-target/alpha-x86_64-unknown-a9n/release/alpha',
+            'ext2-server':src/'nanami/servers/target/x86_64-unknown-a9n/release/ext2_server'}
+
+
 def execute(opts):
     BENCH.mkdir(exist_ok=True)
     work = opts.base.resolve()
@@ -146,8 +154,12 @@ def execute(opts):
                 server_sha256=sha(work/'alter-profile'),observer='QMP counters at host receipt of each BEGIN/END')
         if opts.phase=='profile' and opts.blocks_only:
             doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
-        patch(work/'disk.img',image,changes)
         meta = doc['metadata']
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work))
+        meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
+                            for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
+        meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),
+                                       'debian/build.py':sha(ROOT/'thirdparty/debian/build.py')}
         meta['image_sha256'] = sha(image)
         save(path,doc)
         for pair in range(opts.boots):
@@ -167,6 +179,7 @@ def execute(opts):
                     for t in record['trials'] if not t['warmup']],flush=True)
         check(image,meta['image_sha256'])
         doc['status'] = 'completed' if all(t['valid'] for b in doc['boots'] for t in b['trials']) else 'partial'
+        doc['analysis'] = analyze(doc,BENCH)
     except BaseException as e:
         doc.update(status='failed',error=repr(e))
         raise

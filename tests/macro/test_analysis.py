@@ -1,0 +1,36 @@
+import unittest
+import analyze
+
+
+class Statistics(unittest.TestCase):
+    def test_intervals(self):
+        self.assertIsNone(analyze.median_interval(list(range(5))))
+        self.assertEqual(analyze.median_interval(list(range(6))),[0,5])
+        self.assertEqual(analyze.median_interval(list(range(12))),[2,9])
+        self.assertIsNone(analyze.describe([1]*99)['p99'])
+        self.assertEqual(analyze.describe([1]*99+[101])['maximum'],101)
+
+    def test_boot_weight(self):
+        dist = analyze.distribution([[1,2,3],[50,51,52],[4,5,600]])
+        self.assertEqual(dist['boots']['median'],5)
+        self.assertEqual(dist['samples']['maximum'],600)
+        self.assertEqual(dist['samples']['n'],9)
+
+    def test_failed_warmup_and_profile_are_ineligible(self):
+        doc = dict(metadata={'phase':'baseline'},workloads={'copy':dict(amount=4,unit='bytes',
+                   boots=1,iterations=1)},boots=[])
+        for system,ns in [(analyze.LINUX,100),(analyze.ALTER,200)]:
+            record = dict(system=system,pair=0,trials=[],samples=[])
+            for index in (0,1):
+                record['trials'].append(dict(index=index,iteration=index-1,workload='copy',
+                                             warmup=index==0,valid=True,errors=[]))
+                elapsed = 777 if not index else ns
+                record['samples'].append(dict(elapsed_ns=elapsed,monotonic_ns=elapsed,host_elapsed_ns=elapsed))
+            doc['boots'].append(record)
+        r = analyze.summary(doc)['copy']['relative']
+        self.assertEqual((r['execution_time'],r['throughput'],r['overhead_pct']),(2,.5,100))
+        doc['metadata']['phase']='profile'
+        self.assertNotIn('relative',analyze.summary(doc)['copy'])
+        doc['metadata']['phase']='baseline'
+        record['trials'][0]['valid']=False
+        self.assertNotIn('relative',analyze.summary(doc)['copy'])

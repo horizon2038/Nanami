@@ -89,26 +89,37 @@ def overlay(debian, work):
     print('Debian',version,len(inventory['packages']),'packages',len(inventory['files']),'file hashes')
 
 
-def patch(base, dst, files):
+def patch(base, dst, files, boot_images=None):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
     with os.fdopen(os.memfd_create('macro-root'),'w+b',buffering=0) as dev, base.open('rb') as src:
         devpath = f'/proc/{os.getpid()}/fd/{dev.fileno()}'
         head = src.read(OFFSET)
+        binaries = {}
+        for name,path in (boot_images or {}).items():
+            data = path.read_bytes()
+            if not data or data not in head:
+                raise ValueError(f'boot image missing {name}')
+            binaries[name] = hashlib.sha256(data).hexdigest()
         for _ in range(SIZE//1048576):
             block = src.read(1048576)
             if len(block)!=1048576 or dev.write(block)!=len(block):
                 raise OSError('short partition')
+        def debug(cmd):
+            return sp.check_output(['debugfs','-w','-R',cmd,devpath],stderr=sp.DEVNULL)
         for guestpath,local in files.items():
             if any(c.isspace() for c in guestpath) or not guestpath.startswith('/'):
                 raise ValueError(guestpath)
-            def debug(cmd):
-                return sp.check_output(['debugfs','-w','-R',cmd,devpath],stderr=sp.DEVNULL)
             debug('rm '+guestpath)
             debug(f'write "{local}" {guestpath}')
             if debug('cat '+guestpath) != local.read_bytes():
                 raise ValueError('disk mismatch for '+guestpath)
+        for name in ('alter-linux','negoto','posix-server','alter'):
+            data = debug('cat /bin/'+name)
+            if not data.startswith(b'\x7fELF'):
+                raise ValueError(f'rootfs missing {name}')
+            binaries[name] = hashlib.sha256(data).hexdigest()
         sp.run(['e2fsck','-fn',devpath],check=True,capture_output=True)
         with dst.open('xb') as result:
             result.write(head)
@@ -117,6 +128,7 @@ def patch(base, dst, files):
             shutil.copyfileobj(src,result,1048576)
     if dst.stat().st_size != base.stat().st_size:
         raise ValueError('changed image geometry')
+    return binaries
 
 
 if __name__ == '__main__':

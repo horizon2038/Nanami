@@ -1,0 +1,174 @@
+"""Recompute boot-level Debian statistics without modifying the recorded runs."""
+import argparse
+import json
+import math
+from pathlib import Path
+from statistics import mean, median, stdev
+
+LINUX = 'Linux'
+ALTER = 'Alter/Linux'
+
+
+def percentile(values, q):
+    data = sorted(values)
+    rank = q * (len(data)-1)
+    left = int(rank)
+    return data[left] + (rank-left)*(data[math.ceil(rank)]-data[left])
+
+
+def median_interval(values):
+    """Conservative exact sign-test interval over independent boot medians."""
+    n = len(values)
+    ordered = sorted(values)
+    tails = 0
+    interval = None
+    for rank in range(n//2):
+        tails += 2 * math.comb(n,rank)
+        if 20*tails > (1 << n):
+            break
+        interval = [ordered[rank], ordered[n-1-rank]]
+    return interval
+
+
+def describe(data):
+    if not data:
+        return None
+    return dict(n=len(data), mean=mean(data), median=median(data), minimum=min(data),
+                maximum=max(data), stdev=stdev(data) if len(data)>1 else None,
+                p50=median(data), p95=percentile(data,.95) if len(data)>=20 else None,
+                p99=percentile(data,.99) if len(data)>=100 else None)
+
+
+def distribution(groups):
+    medians = [median(row) for row in groups]
+    return dict(samples=describe([x for group in groups for x in group]),
+                per_boot=medians, boots=describe(medians),
+                boot_median_ci95=median_interval(medians))
+
+
+def summary(doc):
+    result = {}
+    for key,case in doc['workloads'].items():
+        row = result[key] = {}
+        for system in (LINUX,ALTER):
+            batches, invalid, rate, skew, host = [], [], [], [], []
+            for b in doc['boots']:
+                if b['system'] != system:
+                    continue
+                samples = []
+                for tr in b.get('trials',[]):
+                    if tr['workload'] != key:
+                        continue
+                    if not tr['valid']:
+                        invalid.append(dict(pair=b['pair'],iteration=tr['iteration'],errors=tr['errors']))
+                        continue
+                    if tr['warmup']:
+                        continue
+                    s = b['samples'][tr['index']]
+                    ns = s['elapsed_ns']
+                    samples.append(ns)
+                    skew.append(s['monotonic_ns']/ns)
+                    host.append(s['host_elapsed_ns']/ns)
+                if samples:
+                    batches.append(samples)
+                    rate.append([case['amount']*1e9/x for x in samples])
+            ok = (not invalid and len(batches)==case['boots'] and
+                  all(len(g)==case['iterations'] for g in batches))
+            row[system] = dict(complete=ok, invalid=invalid, elapsed_ns=distribution(batches),
+                               throughput=distribution(rate), throughput_unit=case['unit']+'/s',
+                               monotonic_over_elapsed=describe(skew), host_over_elapsed=describe(host))
+        eligible = all(v['complete'] for v in row.values()) and doc['metadata']['phase'] != 'profile'
+        row['eligible'] = eligible
+        if eligible:
+            elapsed = [row[name]['elapsed_ns']['per_boot'] for name in (LINUX,ALTER)]
+            ratio = median(elapsed[1])/median(elapsed[0])
+            throughput = (row[ALTER]['throughput']['boots']['median'] /
+                          row[LINUX]['throughput']['boots']['median'])
+            paired = [y/x for x,y in zip(*elapsed,strict=True)]
+            row['relative'] = dict(linux=1.0, execution_time=ratio, command_latency=ratio,
+                                   throughput=throughput, overhead_pct=100*(ratio-1),
+                                   throughput_degradation_pct=100*(1-throughput),
+                                   paired_time_ratios=paired,paired_ci95=median_interval(paired))
+    return result
+
+
+def compatible(a,b):
+    env = ('accel','vcpus','cpus','helper','ram_mib','qemu','kernel','disk','mode','env','cwd')
+    db = ('archive_sha256','measure_sha256','input_sha256','config')
+    left,right = a['metadata'],b['metadata']
+    return (all(a['environment'][k]==b['environment'][k] for k in env)
+            and all(left['debian'][k]==right['debian'][k] for k in db)
+            and left['linux']==right['linux'] and left['plan_sha256']==right['plan_sha256']
+            and a['workloads']==b['workloads'] and a['events']==b['events']
+            and left['submodules']==right['submodules'] and a['method']==b['method'])
+
+
+def compare(doc,old):
+    if not compatible(doc,old):
+        raise ValueError('incomparable guests, hardware or plans')
+    start,end = summary(old),summary(doc)
+    rows = {}
+    for key,before in start.items():
+        after = end[key]
+        if not (before['eligible'] and after['eligible']):
+            continue
+        ratios = {}
+        for name in (LINUX,ALTER):
+            a,b = [r[name]['elapsed_ns']['boots'] for r in (before,after)]
+            ratio = b['median']/a['median']
+            ratios[name] = dict(time_ratio=ratio,time_delta_pct=100*(ratio-1),
+                                speedup=1/ratio,
+                                throughput_ratio=after[name]['throughput']['boots']['median'] /
+                                                 before[name]['throughput']['boots']['median'],
+                                ranges_disjoint=b['minimum']>a['maximum'] or a['minimum']>b['maximum'])
+        effect = ratios[ALTER]['time_ratio']
+        rows[key] = dict(systems=ratios, normalized_time_ratio=effect/ratios[LINUX]['time_ratio'],
+                         review_regression=effect>1.10, review_control_drift=abs(ratios[LINUX]['time_ratio']-1)>.10)
+    return dict(run_id=old['metadata']['run_id'],commit=old['metadata']['commit'], workloads=rows)
+
+
+def analyze(doc, bench=None):
+    output = dict(results=summary(doc), directions={'elapsed_ns':'lower','command_latency':'lower',
+                  'throughput':'higher','overhead_pct':'lower','throughput_degradation_pct':'lower'},
+                  estimator='Median of per-boot medians, equal boot weights. Raw sample distributions include all valid timed trials. Suppress comparisons on any error including warmup.',
+                  uncertainty='Distribution-free two-sided median interval at coverage >=95% over independent boots from n=6. Sample SD. Linear p95 from n=20 and p99 from n=100.',
+                  regression_policy='Flag >10% increase in Alter/Linux median for review, and flag >10% Linux drift separately. Flags are not significance tests.',
+                  baseline=None, previous=None)
+    if bench and doc['metadata']['phase'] not in ('pilot','profile'):
+        for p in sorted(bench.glob('*-macro-benchmark.json'),reverse=True):
+            if p.name.split('-')[0] >= doc['metadata']['run_id']:
+                continue
+            old = json.loads(p.read_bytes())
+            if (old.get('schema_version')!=doc['schema_version'] or old.get('status')!='completed'
+                    or old['metadata']['phase'] not in ('baseline','post-merge','candidate')
+                    or not compatible(doc,old)):
+                continue
+            if not output['previous']:
+                output['previous'] = compare(doc,old)
+            if old['metadata']['phase'] in ('baseline','post-merge'):
+                output['baseline'] = compare(doc,old)
+    return output
+
+
+if __name__=='__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('run',type=Path)
+    p.add_argument('--before',type=Path)
+    p.add_argument('--output',type=Path)
+    opts = p.parse_args()
+    current = json.loads(opts.run.read_bytes())
+    analysis = analyze(current,opts.run.parent)
+    if opts.before:
+        analysis['baseline'] = compare(current,json.loads(opts.before.read_bytes()))
+    if opts.output:
+        with opts.output.open('x') as f:
+            json.dump(analysis,f,allow_nan=False,indent=2)
+    print('Workload               Linux ms   Alter/Linux ms   A/L   Change %')
+    for key,r in analysis['results'].items():
+        if not r['eligible']:
+            print(key, 'diagnostic or incomplete')
+            continue
+        times = [r[name]['elapsed_ns']['boots']['median']/1e6 for name in (LINUX,ALTER)]
+        delta = (analysis['baseline'] or {}).get('workloads',{}).get(key)
+        change = f"{delta['systems'][ALTER]['time_delta_pct']:+7.1f}" if delta else ''
+        print(f"{key:22s} {times[0]:9.2f} {times[1]:15.2f} {r['relative']['execution_time']:6.2f} {change}")

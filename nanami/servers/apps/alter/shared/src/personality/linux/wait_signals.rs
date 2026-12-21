@@ -214,6 +214,12 @@ fn wake_child(runtime: &mut Runtime, child_pid: Word, vfork_only: bool) {
                 parent.signal_context = LinuxSyscallContext::EMPTY;
             }
             if write_syscall_return(pcb, context, value).is_ok() {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                if vfork && pid == child.parent_pid && !child.exited {
+                    if let Some(task) = runtime.managed_process_mut(child_pid) {
+                        task.burst.after_vfork_exec();
+                    }
+                }
                 let _ = a9n_abi::arch::process_control_block::resume(pcb);
             }
         }

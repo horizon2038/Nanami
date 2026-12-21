@@ -730,6 +730,65 @@ fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
 }
 
 #[test]
+fn serial_exec_waits_for_a_blocked_parent_and_stops_at_the_first_unrelated_call() {
+    let mut run = fault_route::Burst::new();
+    run.after_vfork_exec();
+    assert!(run.awaiting_parent());
+    for n in 1..5 {
+        run.startup_reply(Some(n), false, |_| unreachable!());
+    }
+    run.startup_reply(Some(5), true, |local| { assert!(local); Some(true) });
+    assert!(run.starting() && !run.awaiting_parent());
+    for n in 6..20 {
+        run.startup_reply(Some(n), true, |_| unreachable!());
+    }
+    run.startup_reply(None, true, |local| { assert!(!local); None });
+    assert!(run.starting());
+    run.startup_reply(None, true, |local| { assert!(!local); Some(false) });
+    assert!(!run.starting());
+}
+
+#[test]
+fn serial_exec_never_moves_an_unwaited_child_or_overwrites_a_local_burst() {
+    let mut run = fault_route::Burst::new();
+    run.after_vfork_exec();
+    for n in 0..8 {
+        run.startup_reply(Some(n), false, |_| unreachable!());
+    }
+    assert!(!run.starting());
+    for n in 0..8 {
+        run.observe(Some(n), |local| { assert!(local); Some(true) });
+    }
+    run.after_vfork_exec();
+    assert!(!run.starting());
+    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.after_vfork_exec();
+    run.startup_reply(Some(1), true, |local| { assert!(local); Some(false) });
+    assert!(run.unavailable());
+}
+
+#[test]
+fn serial_exec_caps_the_number_of_replies_and_releases_on_wakeup_or_gap() {
+    for end in [0, 1, 2] {
+        let mut run = fault_route::Burst::new();
+        run.after_vfork_exec();
+        let mut moves = Vec::new();
+        let mut record = |local| { moves.push(local); Some(local) };
+        run.startup_reply(Some(0), true, &mut record);
+        match end {
+            0 => run.startup_reply(Some(1), false, &mut record),
+            1 => run.startup_reply(Some(1 << 30), true, &mut record),
+            _ => for n in 1..=32 {
+                assert!(run.starting());
+                run.startup_reply(Some(n), true, &mut record);
+            },
+        }
+        assert!(!run.starting());
+        assert_eq!(moves, [true, false]);
+    }
+}
+
+#[test]
 fn failed_transfer_does_not_forget_the_return_destination() {
     let mut run = fault_route::Burst::new();
     for n in 0..7 { run.observe(Some(n), |_| unreachable!()); }

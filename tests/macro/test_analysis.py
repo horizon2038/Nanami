@@ -10,6 +10,17 @@ class Statistics(unittest.TestCase):
         self.assertIsNone(analyze.describe([1]*99)['p99'])
         self.assertEqual(analyze.describe([1]*99+[101])['maximum'],101)
 
+    def test_deadline_only_ignored_for_completed_guests(self):
+        def doc(timeout):
+            return dict(status='completed',workloads={'sort':dict(timeout_s=timeout,threads=1)})
+        before,after = doc(70),doc(80)
+        self.assertTrue(analyze.matching_cases(before,after))
+        after['status']='partial'
+        self.assertFalse(analyze.matching_cases(before,after))
+        after['status']='completed'
+        after['workloads']['sort']['threads']=4
+        self.assertFalse(analyze.matching_cases(before,after))
+
     def test_boot_weight(self):
         dist = analyze.distribution([[1,2,3],[50,51,52],[4,5,600]])
         self.assertEqual(dist['boots']['median'],5)

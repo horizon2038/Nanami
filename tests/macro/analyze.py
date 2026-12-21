@@ -92,6 +92,17 @@ def summary(doc):
     return result
 
 
+def matching_cases(a,b):
+    # The host socket deadline cannot affect a completed guest command.
+    # Keep the full timeout requirement if either arm lost any samples.
+    if a['status']!='completed' or b['status']!='completed':
+        return a['workloads']==b['workloads']
+    def plan(doc):
+        return {name:{k:v for k,v in case.items() if k!='timeout_s'}
+                for name,case in doc['workloads'].items()}
+    return plan(a)==plan(b)
+
+
 def compatible(a,b):
     env = ('accel','vcpus','cpus','helper','ram_mib','qemu','kernel','disk','mode','env','cwd')
     db = ('archive_sha256','measure_sha256','input_sha256','config')
@@ -100,7 +111,7 @@ def compatible(a,b):
             and all(left['debian'][k]==right['debian'][k] for k in db)
             and left.get('launcher')==right.get('launcher')
             and left['linux']==right['linux'] and left['plan_sha256']==right['plan_sha256']
-            and a['workloads']==b['workloads'] and a['events']==b['events']
+            and matching_cases(a,b) and a['events']==b['events']
             and left['submodules']==right['submodules'] and a['method']==b['method'])
 
 
@@ -125,7 +136,8 @@ def compare(doc,old):
         effect = ratios[ALTER]['time_ratio']
         rows[key] = dict(systems=ratios, normalized_time_ratio=effect/ratios[LINUX]['time_ratio'],
                          review_regression=effect>1.10, review_control_drift=abs(ratios[LINUX]['time_ratio']-1)>.10)
-    return dict(run_id=old['metadata']['run_id'],commit=old['metadata']['commit'], workloads=rows)
+    return dict(run_id=old['metadata']['run_id'],commit=old['metadata']['commit'], workloads=rows,
+                deadlines_s=[sorted({c['timeout_s'] for c in d['workloads'].values()}) for d in (old,doc)])
 
 
 def analyze(doc, bench=None):

@@ -30,6 +30,14 @@ M = ROOT/'out/macro'
 SYSTEMS = ['Linux','Alter/Linux']
 
 
+def lock_runner(lock,wait):
+    # Waiting, checking QEMU and starting a run must share one lock acquisition.
+    # A separate 'flock ... true' releases the lock before starting the runner.
+    fcntl.flock(lock,fcntl.LOCK_EX if wait else fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode!=1:
+        raise RuntimeError('QEMU is already in use')
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc)
 
@@ -330,6 +338,7 @@ if __name__=='__main__':
     p.add_argument('--alpha-exec-profile',action='store_true',
                    help='build a disposable KVM Alpha exec and reap diagnostic image')
     p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
+    p.add_argument('--wait-lock',action='store_true',help='queue behind an active benchmark')
     opts = p.parse_args()
     if opts.alpha_exec_profile:
         if (opts.phase!='profile' or opts.accel!='kvm' or opts.base or opts.alter_only or
@@ -349,9 +358,7 @@ if __name__=='__main__':
         p.error('invalid counts')
     BENCH.mkdir(exist_ok=True)
     with (BENCH/'.running').open('a') as lock, tempfile.TemporaryDirectory(prefix='macro-server-') as tmp:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
-            raise RuntimeError('QEMU is already in use')
+        lock_runner(lock,opts.wait_lock)
         if opts.base is None:
             # Keep a diagnostic Alpha outside the normal image cache.
             builds = Path(tmp)/'builds' if opts.alpha_exec_profile else M/'builds'

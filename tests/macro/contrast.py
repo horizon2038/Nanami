@@ -1,13 +1,11 @@
 """Compare isolated Alter or ext2 builds, alternating their order across plans."""
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
-import subprocess as sp
 import tempfile
 
-from run import BENCH, M, build_alter, execute, read, check
+from run import lock_runner, BENCH, M, build_alter, execute, read, check
 from analyze import compare
 from workloads import cases
 
@@ -105,13 +103,12 @@ if __name__=='__main__':
     p.add_argument('--blocks-only',action='store_true')
     p.add_argument('--plan',dest='plans',nargs='+',action='append',required=True,
                    help='ACCEL VCPUS BOOTS ITERATIONS WARMUPS WORKLOAD ...')
+    p.add_argument('--wait-lock',action='store_true',help='queue behind an active benchmark')
     args = p.parse_args()
     args.plans = [plan(raw) for raw in args.plans]
     if args.timeout<1:
         p.error('invalid timeout')
     args.before,args.after = (read('git','rev-parse','--verify',r+'^{commit}') for r in (args.before,args.after))
     with (BENCH/'.running').open('a') as lock, tempfile.TemporaryDirectory(prefix='macro-pair-') as temp:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode!=1:
-            raise RuntimeError('QEMU is already in use')
+        lock_runner(lock,args.wait_lock)
         raise SystemExit(run(args,Path(temp)))

@@ -210,7 +210,7 @@ mod native {
             image.as_mut_ptr().add(local::THREAD_OFFSET)
                 .cast::<local::ThreadSnapshot>().write_unaligned(state);
         }
-        let result = nanami_runtime::request_process_scalar_receiver(task.pid, base, &image)
+        let result = nanami_runtime::request_process_scalar_receiver(task.pid, receiver_base(base), &image)
             .map_err(|_| ())?;
         Ok(result == nanami_runtime::FaultReceiverState::Active)
     }
@@ -274,6 +274,13 @@ pub use native::observe;
 const PREFERRED: Word = 0x0000_7fff_fe80_0000;
 const END: Word = 0x0000_7fff_ff00_0000;
 
+// Only the embedded receiver is built with the soft-float ABI. Keep the
+// flag out of address arithmetic and out of the all-zero detach request.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn receiver_base(base: Word) -> Word {
+    base | nanami_uapi::os::FAULT_RECEIVER_NO_FPU
+}
+
 /// The sole guest thread is blocked at installation. Every VM edit, fork,
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -305,9 +312,9 @@ fn install(runtime: &Runtime, pid: Word,
             };
             let installed = match access {
                 Some((page, writable)) => nanami_runtime::request_process_fault_receiver_with_page(
-                    pid, base, code, page, writable,
+                    pid, receiver_base(base), code, page, writable,
                 ),
-                None => nanami_runtime::request_process_fault_receiver(pid, Some((base, code))),
+                None => nanami_runtime::request_process_fault_receiver(pid, Some((receiver_base(base), code))),
             };
             match installed.map_err(|_| ())? {
                 FaultReceiverState::Active => return Ok(true),

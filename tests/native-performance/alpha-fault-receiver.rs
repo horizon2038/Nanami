@@ -26,6 +26,7 @@ enum Call {
     Copy(Word, Word, Word),
     PrepareTables(Word, Word),
     Map(Word, Word, Word),
+    Fpu(Word, bool),
     Affinity(Word, Word),
     Configure(Word, Word, Word, Word, Word),
     Start(Word),
@@ -158,7 +159,12 @@ mod arch {
             _: Word,
             _: Word,
             affinity: Word,
+            use_fpu: bool,
         ) -> ResultCode {
+            assert_eq!(config.is_use_fpu(), config.is_instruction_pointer());
+            if config.is_use_fpu() {
+                call(Call::Fpu(pcb, use_fpu))?;
+            }
             if config.is_affinity() {
                 call(Call::Affinity(pcb, affinity))?;
             }
@@ -236,6 +242,7 @@ fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
         Call::Map(102, slot(26), 0x8000),
         Call::Map(102, slot(25), 0x9000),
         Call::Map(102, slot(29), 0xa000),
+        Call::Fpu(slot(23), true),
         Call::Affinity(slot(23), 2),
         Call::Configure(slot(23), 102, slot(24), slot(25), 0),
         Call::Configure(101, 0, 0, 0, slot(27)),
@@ -260,6 +267,24 @@ fn exact_guest_space_readonly_ipc_and_detach_before_reuse() {
     );
     assert_eq!(a.handle_fault_receiver(req), Ok(1));
     assert!(!calls().iter().any(|c| matches!(c, Call::Create(_))));
+}
+
+#[test]
+fn receiver_fpu_permission_follows_the_image_on_each_arm() {
+    use nanami_uapi::os::FAULT_RECEIVER_NO_FPU;
+    let (mut a, req) = setup();
+    let flagged_stop = OsRequestEvent { arg1: FAULT_RECEIVER_NO_FPU, ..stop(req) };
+    assert_eq!(a.handle_fault_receiver(flagged_stop), Err(CapabilityError::InvalidArgument));
+    assert!(calls().is_empty());
+    for flag in [FAULT_RECEIVER_NO_FPU, 0, FAULT_RECEIVER_NO_FPU] {
+        let arm = OsRequestEvent { arg1: req.arg1 | flag, ..req };
+        assert_eq!(a.handle_fault_receiver(arm), Ok(1));
+        let sequence = calls();
+        assert!(sequence.contains(&Call::Fpu(slot(23), flag == 0)));
+        assert!(sequence.contains(&Call::Map(102, slot(26), req.arg1)));
+        assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+        assert!(!calls().iter().any(|c| matches!(c, Call::Fpu(..))));
+    }
 }
 
 #[test]
@@ -437,6 +462,7 @@ fn receiver_output_requires_an_exclusive_writable_translation() {
         let (mut a, mut req) = setup();
         let page = 0x18000;
         req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
+        req.arg1 |= nanami_uapi::os::FAULT_RECEIVER_NO_FPU;
         req.arg3 = page | FAULT_RECEIVER_WRITABLE;
         let vm = a.processes.vm_space_mut(1).unwrap();
         if case != 0 { vm.record_frame(page, 17).unwrap(); }
@@ -450,7 +476,9 @@ fn receiver_output_requires_an_exclusive_writable_translation() {
         }
         let allowed = case == 6;
         assert_eq!(a.handle_fault_receiver(req), Ok(usize::from(allowed)));
-        assert_eq!(calls().is_empty(), !allowed);
+        let operations = calls();
+        assert_eq!(operations.is_empty(), !allowed);
+        assert_eq!(operations.contains(&Call::Fpu(slot(23), false)), allowed);
     }
 }
 
@@ -460,6 +488,7 @@ fn shared_vm_exposes_one_rx_page_and_keeps_the_ipc_frame_and_stack_private() {
     install(&mut a.processes, 2, 202);
     a.processes.share_address_space(2, 1).unwrap();
     req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+    req.arg1 |= nanami_uapi::os::FAULT_RECEIVER_NO_FPU;
     assert_eq!(a.handle_fault_receiver(stop(req)), Err(CapabilityError::InvalidArgument));
     assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::InvalidArgument));
     req.arg3 = PAGE_SIZE;
@@ -470,6 +499,7 @@ fn shared_vm_exposes_one_rx_page_and_keeps_the_ipc_frame_and_stack_private() {
     let operations = calls();
     assert_eq!(operations.iter().filter(|c| matches!(c, Call::Map(..))).count(), 1);
     assert!(operations.contains(&Call::Map(102, slot(26), 0x8000)));
+    assert!(operations.contains(&Call::Fpu(slot(23), false)));
     assert!(operations.contains(&Call::Affinity(slot(23), 2)));
     assert!(a.require_receiver_detached(1).is_err());
     assert_eq!(a.handle_fault_receiver(req), Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED));

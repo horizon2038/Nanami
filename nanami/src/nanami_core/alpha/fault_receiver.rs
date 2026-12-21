@@ -30,7 +30,7 @@ pub(super) enum Receiver {
 
 fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
     let config = ConfigurationInfo::new(
-        false, false, false, false, true, false, false, false, false, false,
+        false, false, false, false, true, false, false, false, false, false, false,
     );
     arch::process_control_block::configure(
         task.pcb,
@@ -45,6 +45,7 @@ fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
         0,
         0,
         0,
+        false,
     )
 }
 
@@ -111,12 +112,15 @@ impl Alpha {
         let layout = if scalar { &LAYOUT[..1] } else { &LAYOUT[..] };
         let bytes = layout.len() * PAGE_SIZE;
         let check_page = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
-        let (base, source) = (request.arg1, request.arg2);
+        use nanami_uapi::os::FAULT_RECEIVER_NO_FPU;
+        let use_fpu = request.arg1 & FAULT_RECEIVER_NO_FPU == 0;
+        let base = request.arg1 & !FAULT_RECEIVER_NO_FPU;
+        let source = request.arg2;
         let len = if check_page { PAGE_SIZE } else { request.arg3 };
         if scalar && len != PAGE_SIZE {
             return Err(CapabilityError::InvalidArgument);
         }
-        if (base, source, len) == (0, 0, 0) {
+        if (request.arg1, source, len) == (0, 0, 0) {
             arch::process_control_block::suspend(task.pcb)?;
             self.stop_receiver(&task)?;
             return Ok(0);
@@ -243,10 +247,10 @@ impl Alpha {
         }
         // From here on failure requires a stop or tear-down, never a retry.
         self.receivers[index].1 = Receiver::Running { base, pages: layout.len() };
-        // Reapply affinity on every arm. The guest may have moved while
-        // detached. A failed configure must not route faults or start the PCB.
+        // Reapply affinity and FPU permission on every arm. A reused PCB can
+        // run a different image. A failed configure must not route or start.
         let config = ConfigurationInfo::new(
-            true, first, first, false, false, true, true, false, true, true,
+            true, first, first, false, false, true, true, false, true, true, true,
         );
         arch::process_control_block::configure(
             slot(&task, PCB),
@@ -261,6 +265,7 @@ impl Alpha {
             0,
             4,
             task.affinity,
+            use_fpu,
         )?;
         route(&task, PORT)?;
         arch::process_control_block::resume(slot(&task, PCB))?;
@@ -280,7 +285,7 @@ impl Alpha {
         arch::process_control_block::suspend(pcb)?;
         route(task, PROCESS_SLOT_FAULT_RESOLVER)?;
         let config = ConfigurationInfo::new(
-            true, false, false, false, false, false, false, false, false, false,
+            true, false, false, false, false, false, false, false, false, false, false,
         );
         arch::process_control_block::configure(
             pcb,
@@ -295,6 +300,7 @@ impl Alpha {
             0,
             0,
             0,
+            false,
         )?;
         for (offset, &(cap, _)) in LAYOUT[..pages].iter().enumerate().rev() {
             arch::address_space::unmap(task.address_space, slot(task, cap), base + offset * PAGE_SIZE)?;

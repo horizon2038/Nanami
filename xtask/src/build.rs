@@ -26,7 +26,7 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
         }
         let mut cmd = util::cargo();
         if app.binary == "alter-linux" && args.arch == Arch::X86_64 {
-            let image = build_receiver(root, app, &target, args)?;
+            let image = build_receiver(root, app, args)?;
             cmd.env("NANAMI_UTD_IMAGE", image);
         }
         cmd.current_dir(root.join("nanami/servers"))
@@ -69,7 +69,6 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
 fn build_receiver(
     root: &Path,
     app: &payload::App,
-    target: &Path,
     args: &Common,
 ) -> Result<PathBuf> {
     let linker = app.manifest.with_file_name("src").join("receiver.ld");
@@ -85,11 +84,10 @@ fn build_receiver(
             "--features",
             "receiver-image",
         ])
-        .arg("--target")
-        .arg(target)
+        // The receiver opts out of FPU context switching. Use the soft-float
+        // ABI for the entire image, including core and compiler_builtins.
+        .args(["--target", "x86_64-unknown-none"])
         .args([
-            "-Z",
-            "json-target-spec",
             "-Z",
             "build-std=core,alloc,compiler_builtins",
             "-Z",
@@ -105,12 +103,15 @@ fn build_receiver(
             "-C",
             "opt-level=s",
             "-C",
+            // Keep PIC instructions, but omit ELF dynamic tables in the raw image.
+            "link-arg=--no-pie",
+            "-C",
             "link-arg=--oformat=binary",
             "-C",
         ])
         .arg(format!("link-arg=-T{}", util::path_text(&linker)?));
     util::command(cmd, args.dry_run)?;
-    Ok(dir.join("x86_64-unknown-a9n/release/utd-receiver"))
+    Ok(dir.join("x86_64-unknown-none/release/utd-receiver"))
 }
 
 fn package_boot_archive(

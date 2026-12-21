@@ -461,7 +461,7 @@ pub mod arch {
         use super::super::*;
         pub fn configure(
             pcb: Word,
-            _: capability_call::process_control_block::ConfigurationInfo,
+            config: capability_call::process_control_block::ConfigurationInfo,
             address_space: Word,
             root: Word,
             ipc: Word,
@@ -472,7 +472,9 @@ pub mod arch {
             _: Word,
             priority: Word,
             core: Word,
+            use_fpu: bool,
         ) -> Result<(), CapabilityError> {
+            assert!(config.is_use_fpu() && use_fpu);
             KERNEL.with(|kernel| {
                 let mut k = kernel.borrow_mut();
                 k.operation()?;

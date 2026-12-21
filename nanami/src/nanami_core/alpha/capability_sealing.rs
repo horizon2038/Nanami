@@ -50,10 +50,10 @@ impl Alpha {
         arch::process_control_block::suspend(target.pcb)?;
         let root = self.sealed_capability_root()?;
         let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
-            false, true, false, false, false, false, false, false, false, false,
+            false, true, false, false, false, false, false, false, false, false, false,
         );
         arch::process_control_block::configure(
-            target.pcb, config, 0, root, 0, 0, 0, 0, 0, 0, 0, 0,
+            target.pcb, config, 0, root, 0, 0, 0, 0, 0, 0, 0, 0, false,
         )?;
         self.processes.seal_capabilities(target.pid)
     }

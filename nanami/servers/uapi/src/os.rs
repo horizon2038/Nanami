@@ -266,6 +266,10 @@ pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 /// use the same translations for the image (RX), fault context (R) and stack (RW).
 pub const FAULT_RECEIVER_IMAGE_BYTES: Word = 4096;
 pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
+/// Optional high bit of the installation base (arg1) for all receiver types.
+/// The supervisor guarantees that the receiver image never uses FPU or SIMD.
+/// A stop request must still pass three zero words.
+pub const FAULT_RECEIVER_NO_FPU: Word = 1 << (Word::BITS - 1);
 /// Run a restricted fault receiver in the supervised task's address space.
 /// Passing zero for all three payload words stops both PCBs and restores routing.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER: Word = 0x1041;

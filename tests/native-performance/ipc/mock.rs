@@ -90,7 +90,9 @@ pub mod capability_call {
                 _: bool,
                 _: bool,
                 _: bool,
+                use_fpu: bool,
             ) -> Self {
+                assert!(!use_fpu);
                 Self
             }
         }
@@ -149,6 +151,7 @@ pub mod arch {
             _: Word,
             _: Word,
             _: Word,
+            _: bool,
         ) -> Result<(), CapabilityError> {
             Ok(())
         }

@@ -56,10 +56,10 @@ fn run() -> Result<(), RequestError> {
     let pcb = runtime::ipc::process_slot_descriptor(1);
     for priority in [30, 4] {
         let config = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-            false, false, false, false, false, false, false, false, true, false,
+            false, false, false, false, false, false, false, false, true, false, false,
         );
         a9n_abi::arch::process_control_block::configure(
-            pcb, config, 0, 0, 0, 0, 0, 0, 0, 0, priority, 0,
+            pcb, config, 0, 0, 0, 0, 0, 0, 0, 0, priority, 0, false,
         )
         .expect("native self-PCB priority reconfiguration");
     }
@@ -85,7 +85,7 @@ fn run() -> Result<(), RequestError> {
     // A9N rejects migrating a running self-PCB, but a delegated, stopped child
     // PCB can be assigned any online core, not merely a manifest CPU partition.
     let config = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-        false, false, false, false, false, false, false, false, false, true,
+        false, false, false, false, false, false, false, false, false, true, false,
     );
     a9n_abi::arch::process_control_block::configure(
         runtime::ipc::process_slot_descriptor(40),
@@ -100,6 +100,7 @@ fn run() -> Result<(), RequestError> {
         0,
         0,
         cores - 1,
+        false,
     )
     .expect("stopped child PCB accepts any online affinity");
     assert!(runtime::request_notification_port_copy(1, 40, 34, 1).is_err());

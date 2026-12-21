@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "a9n-types"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b2bcf7193dfe7bbda8867b3902351dda144c4f357e151fa64d500b701ded0f"
+checksum = "a49d4e8fc68441bdc750773df9653a181ed8d5adec27b2a9197ede2988f9eb1b"
 
 [[package]]
 name = "a9n_abi"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d22b53a9d6cc73e0ae1c9b4f6e0fa22464563d223f99e28fb1fa8ed5766eeb4"
+checksum = "69f0534badf0297fa34adc1382ae899b02dd2f5f381dcde3592db9a592e8cb1e"
 dependencies = [
  "a9n-types",
  "bitflags 2.13.2",

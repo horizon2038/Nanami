@@ -60,10 +60,10 @@ impl Alpha {
             0, 1, target.root_node, PROCESS_SLOT_ADDRESS_SPACE as Word,
         )?;
         let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
-            true, false, false, false, false, false, false, false, false, false,
+            true, false, false, false, false, false, false, false, false, false, false,
         );
         arch::process_control_block::configure(
-            target.pcb, config, target.address_space, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            target.pcb, config, target.address_space, 0, 0, 0, 0, 0, 0, 0, 0, 0, false,
         )?;
         // Shared children have no tables under their independent AS descriptor.
         // Private exec releases its old tables after the PCB drops the old AS.

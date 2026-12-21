@@ -48,7 +48,7 @@ pub(super) fn dispatch(
     } // No CAP_SYS_NICE.
     for (pid, pcb, _) in targets {
         let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-            false, false, false, false, false, false, false, false, true, false,
+            false, false, false, false, false, false, false, false, true, false, false,
         );
         a9n_abi::arch::process_control_block::configure(
             pcb,
@@ -63,6 +63,7 @@ pub(super) fn dispatch(
             0,
             native(nice),
             0,
+            false,
         )
         .map_err(|_| EPERM)?;
         runtime.managed_process_mut(pid).ok_or(ESRCH)?.job.nice = nice;

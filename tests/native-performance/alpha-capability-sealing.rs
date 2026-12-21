@@ -93,6 +93,7 @@ mod arch {
             tls: usize,
             priority: usize,
             affinity: usize,
+            _: bool,
         ) -> Result<(), CapabilityError> {
             assert_eq!(config.data, 2); // Only the root-node configuration flag.
             assert_eq!(

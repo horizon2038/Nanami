@@ -700,7 +700,7 @@ pub fn prepare(
         ipc_va
     };
     let config =
-        ConfigurationInfo::new(true, true, true, false, false, true, true, true, true, true);
+        ConfigurationInfo::new(true, true, true, false, false, true, true, true, true, true, true);
     crate::info!("[alpha.launch] configure PCB entry={:#x} stack={:#x}", image.entry_point, stack - 32);
     arch::process_control_block::configure(
         pcb,
@@ -715,6 +715,7 @@ pub fn prepare(
         tls,
         31,
         0,
+        true,
     )?;
     arch::node::copy(own_root, slots.control, pcb)?;
     crate::info!("[alpha.launch] construction complete");

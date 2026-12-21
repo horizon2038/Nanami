@@ -112,11 +112,11 @@ fn continuation_tests(environment: &AlphaEnvironment, source: usize, unit: usize
     // yield can let a same-core worker reach WAIT; yielding never donates
     // CPU time to lower priorities in the fixed-priority scheduler.
     let priority = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-        false, false, false, false, false, false, false, false, true, false,
+        false, false, false, false, false, false, false, false, true, false, false,
     );
     arch::process_control_block::configure(
         environment.capabilities.process_control_block, priority,
-        0, 0, 0, 0, 0, 0, 0, 0, 29, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 29, 0, false,
     ).unwrap();
     arch::generic::convert(source, CapabilityType::IpcPort, 0, 1, root, 102).unwrap();
     arch::ipc_port::identify(endpoint, 0x77).unwrap();
@@ -127,7 +127,7 @@ fn continuation_tests(environment: &AlphaEnvironment, source: usize, unit: usize
         COUNTER.store(0, Ordering::Release);
         arch::generic::convert(unit, CapabilityType::ProcessControlBlock, 0, 1, root, 100).unwrap();
         let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-            true, true, false, false, !native, true, true, false, true, true,
+            true, true, false, false, !native, true, true, false, true, true, true,
         );
         let mut entry = foreign_worker as *const () as usize;
         if native {
@@ -135,7 +135,7 @@ fn continuation_tests(environment: &AlphaEnvironment, source: usize, unit: usize
         }
         arch::process_control_block::configure(
             pcb, configuration, environment.capabilities.address_space,
-            root, 0, 0, endpoint, entry, stack, 0, 29, environment.platform.core_count - 1,
+            root, 0, 0, endpoint, entry, stack, 0, 29, environment.platform.core_count - 1, true,
         ).unwrap();
         arch::process_control_block::resume(pcb).unwrap();
         if native {
@@ -306,11 +306,11 @@ extern "C" fn entry(environment: *const AlphaEnvironment) -> ! {
         arch::generic::convert(unit, CapabilityType::ProcessControlBlock, 0, 1, root, 100).unwrap();
         let stack = core::ptr::addr_of!(WORKER_STACK) as usize + 8192;
         let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-            true, true, false, false, false, true, true, false, true, true,
+            true, true, false, false, false, true, true, false, true, true, true,
         );
         arch::process_control_block::configure(
             slot(radix, 100), configuration, environment.capabilities.address_space,
-            root, 0, 0, 0, worker as *const () as usize, stack, 0, 29, affinity,
+            root, 0, 0, 0, worker as *const () as usize, stack, 0, 29, affinity, true,
         ).unwrap();
         arch::process_control_block::resume(slot(radix, 100)).unwrap();
         arch::notification_port::wait(slot(radix, 101)).unwrap();

@@ -3,6 +3,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(target_feature = "sse")]
+compile_error!("UtD receivers require the x86_64-unknown-none soft-float target");
+
 use a9n_abi::capability_call::ipc_port::OperationType;
 use nanami_runtime::{ipc::process_slot_descriptor, Word};
 

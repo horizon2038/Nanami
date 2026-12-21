@@ -15,7 +15,7 @@ required-features = ["alpha-entry"]
 embedded-graphics = "0.8.1"
 nanami-uapi = { path = "servers/uapi" }
 nun = { path = "../spencer/Nun", features = ["custom-panic-handler"] }
-a9n_abi = "=0.10.0"
+a9n_abi = "=0.11.0"
 crabtime = { version = "1.1.4", default-features = false }
 libm = { version = "0.2", default-features = false }
 rlsf = { version = "=0.2.3", default-features = false }

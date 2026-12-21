@@ -282,8 +282,8 @@ fn configure_current_process_root(
     let pcb = InitSlotOffset::ProcessControlBlock.as_descriptor();
     crate::info!("pcb={:#018x} new_root={:#018x}", pcb, new_root_in_old);
     let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
-        false, true, false, false, false, false, false, false, false, false,
+        false, true, false, false, false, false, false, false, false, false, false,
     );
 
-    arch::process_control_block::configure(pcb, config, 0, new_root_in_old, 0, 0, 0, 0, 0, 0, 0, 0)
+    arch::process_control_block::configure(pcb, config, 0, new_root_in_old, 0, 0, 0, 0, 0, 0, 0, 0, false)
 }

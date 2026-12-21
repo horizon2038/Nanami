@@ -85,7 +85,7 @@ impl Effects for NativeEffects<'_> {
         // never dispatch a Notification opcode against an unverified slot.
         // Also remove the PCB's internal event alias, not only its visible slot.
         let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
-            false, false, false, true, false, false, false, false, false, false,
+            false, false, false, true, false, false, false, false, false, false, false,
         );
         arch::process_control_block::configure(
             entry.pcb,
@@ -104,6 +104,7 @@ impl Effects for NativeEffects<'_> {
             0,
             0,
             0,
+            false,
         )?;
         self.alpha.processes.root_types_mut(owner)?.clear(slot);
         arch::node::remove(entry.root_node, slot)

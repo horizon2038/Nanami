@@ -100,9 +100,10 @@ mod arch {
     }
     pub mod process_control_block {
         use super::*;
-        pub fn configure(pcb: usize, _: capability_call::process_control_block::ConfigurationInfo,
+        pub fn configure(pcb: usize, config: capability_call::process_control_block::ConfigurationInfo,
             space: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize,
-            _: usize, _: usize, _: usize) -> CapabilityResult {
+            _: usize, _: usize, _: usize, _: bool) -> CapabilityResult {
+            assert!(!config.is_use_fpu());
             assert_eq!((pcb, space), (203, 204));
             kernel(Call::Configure, |calls| calls.old_as_reachable = false)
         }

@@ -28,6 +28,7 @@ pub fn bind_current_thread_notification(
         false, // thread_local_base
         false, // priority
         false, // affinity
+        false, // use_fpu
     );
 
     a9n_abi::arch::process_control_block::configure(
@@ -43,6 +44,7 @@ pub fn bind_current_thread_notification(
         0,
         0,
         0,
+        false,
     )
     .map_err(map_capability_error)?;
 

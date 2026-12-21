@@ -44,9 +44,10 @@ mod arch {
     }
     pub mod process_control_block {
         use super::*;
-        pub fn configure(pcb: usize, _: capability_call::process_control_block::ConfigurationInfo,
+        pub fn configure(pcb: usize, config: capability_call::process_control_block::ConfigurationInfo,
             space: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize,
-            _: usize, _: usize, _: usize) -> Result<(), CapabilityError> {
+            _: usize, _: usize, _: usize, _: bool) -> Result<(), CapabilityError> {
+            assert!(!config.is_use_fpu());
             assert_eq!((pcb, space), (204, 205)); call(Call::Configure)
         }
     }

@@ -219,6 +219,7 @@ fn configure_special_registers(
         thread_pointer.is_some(),
         false,
         false,
+        false,
     );
     a9n_abi::arch::process_control_block::configure(
         pcb,
@@ -233,6 +234,7 @@ fn configure_special_registers(
         thread_pointer.unwrap_or(0),
         0,
         0,
+        false,
     )
     .map_err(|_| ())
 }

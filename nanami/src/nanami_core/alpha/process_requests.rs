@@ -474,6 +474,7 @@ impl Alpha {
             has_ipc_buffer, // thread_local_base
             true,           // priority
             false,          // affinity
+            true,           // use_fpu
         );
 
         info!(
@@ -515,6 +516,7 @@ impl Alpha {
             ipc_buffer_tls_base,
             priority,
             0,
+            true,
         ));
         spawn_stage = "affinity";
         let affinity =
@@ -1596,6 +1598,7 @@ pub(super) fn configure_pcb_affinity(
         false, // thread_local_base
         false, // priority
         true,  // affinity
+        false, // use_fpu
     );
-    arch::process_control_block::configure(pcb, config, 0, 0, 0, 0, 0, 0, 0, 0, 0, affinity)
+    arch::process_control_block::configure(pcb, config, 0, 0, 0, 0, 0, 0, 0, 0, 0, affinity, false)
 }

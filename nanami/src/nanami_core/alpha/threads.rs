@@ -177,7 +177,7 @@ impl Alpha {
             root
         };
         let config = nun::capability_call::process_control_block::ConfigurationInfo::new(
-            true, true, false, false, true, false, false, false, true, false,
+            true, true, false, false, true, false, false, false, true, false, true,
         );
         *stage = "pcb-configure";
         arch::process_control_block::configure(
@@ -193,6 +193,7 @@ impl Alpha {
             0,
             priority,
             0,
+            true,
         )?;
         *stage = "affinity";
         // Reserve the ordinary CPU even when the child starts close to its

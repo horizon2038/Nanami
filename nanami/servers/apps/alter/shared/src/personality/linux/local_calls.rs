@@ -365,7 +365,7 @@ impl Snapshot {
             }
             Call::ResIds(number) => {
                 let value = (self.identity(number)? as u32).to_ne_bytes();
-                for address in args { memory.store_bytes(address, &value); }
+                for &address in &args { memory.store_bytes(address, &value); }
             }
             _ => return call.resolve(self),
         }

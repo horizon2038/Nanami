@@ -252,8 +252,8 @@ impl Controller {
     pub(crate) fn record_gap(
         &mut self, sample: Option<Sample>, kind: GapKind, from: Endpoint, to: Endpoint,
         clock: impl FnOnce() -> Option<u64>,
-    ) -> Result<(), Error> {
-        if sample.is_none() { return Ok(()); }
+    ) -> Result<u64, Error> {
+        if sample.is_none() { return Ok(0); }
         let event = match kind {
             GapKind::FaultContinue => EventKind::FaultContinueGap,
             GapKind::ServiceReply => EventKind::ServiceReplyGap,
@@ -266,9 +266,12 @@ impl Controller {
         if timed {
             let ns = self.ledger[1].totals()[event as usize].ticks - before;
             self.gaps.record(kind, ns, from, to);
+            return Ok(ns);
         }
-        Ok(())
+        Ok(0)
     }
+
+    pub(crate) fn gap_observations(&mut self) -> &mut Gaps { &mut self.gaps }
 
     pub(crate) fn gaps(&self) -> &Gaps { &self.gaps }
 

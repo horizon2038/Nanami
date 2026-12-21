@@ -6,7 +6,7 @@ import re
 from statistics import median
 
 COUNTERS = re.compile(r'(syscall|stage)=(\S+) calls=(\d+) ticks=(\d+)')
-SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|io|mmap|shared)\] (.*)')
+SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|io|mmap|shared|waits|wait)\] (.*)')
 OUTCOMES = ('positive','zero','again','interrupted','error','park','resume','signal-return','exit','unsupported')
 # Micro comparisons are scale estimates. File sizes, flags and cache state can differ.
 MICRO = {'0':'read_file_832', '3':'close', '5':'fstat', '11':'munmap_4096',
@@ -19,6 +19,7 @@ def breakdown(sample):
     scope = sample['scope']
     duration = scope['stop_ns']-scope['start_ns']
     phases,images,totals = {},{},{}
+    waits = None
     expected,seen,headers = None,0,0
     for line in sample['profile']:
         m = SCOPE.fullmatch(line)
@@ -33,6 +34,20 @@ def breakdown(sample):
                     or int(f['end'])!=scope['stop_ns']):
                 raise ValueError('inconsistent diagnostic interval')
             headers += 1
+        elif tag=='waits':
+            if waits is not None or f['truncated'] not in ('true','false'):
+                raise ValueError('invalid receive snapshot header')
+            waits = dict(min_ns=int(f['min_ns']),count=int(f['rows']),
+                         truncated=f['truncated']=='true',observations=[],
+                         method='State at end of a long receive interval. Up to four inline FD interests per task. Durations overlap across tasks and descriptors.')
+        elif tag=='wait':
+            if waits is None or f['deadline'] not in ('true','false'):
+                raise ValueError('invalid receive snapshot')
+            row = {k:int(v) for k,v in f.items() if k not in ('epoch','deadline')}
+            if row['samples']<1 or row['ns']<row['samples']*waits['min_ns']:
+                raise ValueError('impossible receive duration')
+            row['deadline'] = f['deadline']=='true'
+            waits['observations'].append(row)
         elif tag=='callers':
             if f['version']!='1' or expected is not None:
                 raise ValueError('unexpected caller header')
@@ -62,7 +77,9 @@ def breakdown(sample):
     if (headers!=1 or len(phases.get('event',{}))!=10 or seen!=expected
             or scope['syscalls']!=totals):
         raise ValueError('incomplete diagnostic attribution')
-    return dict(scope_ns=duration,by_image=images,phases=phases)
+    if waits and (len(waits['observations'])!=waits['count'] or waits['min_ns']<1):
+        raise ValueError('incomplete receive snapshots')
+    return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits)
 
 
 def intervals(doc,micro=None):

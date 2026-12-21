@@ -37,6 +37,16 @@ class Scope(unittest.TestCase):
             with self.assertRaises(ValueError):
                 breakdown(dict(sample,profile=mutated))
 
+        lines += ['[  alter.scope-waits] epoch=1 min_ns=10 rows=1 truncated=false',
+                  '[   alter.scope-wait] epoch=1 pid=3 parent=1 syscall=7 deadline=true count=1 fd=3 events=1 pipe=1 end=1 readers=1 writers=2 bytes=0 samples=2 ns=25']
+        snapshots = breakdown(sample)['receive_snapshots']
+        self.assertFalse(snapshots['truncated'])
+        self.assertEqual(snapshots['observations'][0]['writers'],2)
+        with self.assertRaises(ValueError):
+            breakdown(dict(sample,profile=lines[:-1]))
+        with self.assertRaises(ValueError):
+            breakdown(dict(sample,profile=lines[:-1]+[lines[-1].replace('ns=25','ns=19')]))
+
     def test_reject_invalid_or_unverified_packet(self):
         for mutation in [dict(magic=0),dict(valid=0),dict(clock=1),dict(epoch=0),
                          dict(mode=0),dict(slots=0),dict(end=100),dict(end=0)]:

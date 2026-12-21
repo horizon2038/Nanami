@@ -56,7 +56,7 @@ def git(repo):
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
 
 
-def build_alter(base, revision, directory):
+def build_alter(base, revision, directory, scoped=False):
     """Change one server without rebuilding the disk or any boot service."""
     rev = read('git','rev-parse','--verify',revision+'^{commit}')
     before = (base/'revision').read_text().strip()
@@ -66,8 +66,12 @@ def build_alter(base, revision, directory):
     with tempfile.TemporaryDirectory(dir=M/'builds') as temp:
         stage = Path(temp)/'stage'
         sp.run([HERE/'build-alter.sh',rev,stage],cwd=ROOT,check=True,stdout=sys.stderr)
-        binary = directory/'alter-linux'
-        shutil.copy2(stage/'alter-linux',binary)
+        name = 'alter-scope' if scoped else 'alter-linux'
+        if scoped:
+            sp.run([HERE/'scope.sh',stage],cwd=ROOT,check=True,stdout=sys.stderr)
+            check(stage/'measure-scope',sha(base/'measure-scope'))
+        binary = directory/name
+        shutil.copy2(stage/name,binary)
         receiver = sha(stage/'utd-receiver')
     return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver)
 
@@ -198,10 +202,10 @@ def execute(opts):
             doc['metadata']['launcher'] = dict(commit=read('git','rev-parse',opts.negoto_rev+'^{commit}'),
                                                 sha256=sha(opts.negoto))
         if opts.scope:
-            changes['/bin/alter-linux'] = work/'alter-scope'
+            changes['/bin/alter-linux'] = opts.alter_only[0] if opts.alter_only else work/'alter-scope'
             changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
             doc['metadata']['profile'] = dict(observer='owner-checked syscall-scope and QMP blockstats',
-                server_sha256=sha(work/'alter-scope'),agent_sha256=sha(work/'measure-scope'),
+                server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
                 feature='syscall-scope',env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
                 includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:
@@ -304,8 +308,8 @@ if __name__=='__main__':
     p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
     p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
     opts = p.parse_args()
-    if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not opts.blocks_only)):
-        p.error('--alter-only requires an unchanged base and the normal server')
+    if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not (opts.blocks_only or opts.scope))):
+        p.error('--alter-only supports a normal or --scope server on an unchanged base')
     if opts.place and (opts.phase!='profile' or opts.vcpus!=4):
         p.error('--place is only available for a four-vCPU profile')
     if opts.scope and (opts.phase!='profile' or opts.blocks_only):
@@ -321,7 +325,7 @@ if __name__=='__main__':
             opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',M/'builds')
         if opts.alter_only:
             (M/'builds').mkdir(parents=True,exist_ok=True)
-            opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp))
+            opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp),opts.scope)
         os.sched_setaffinity(0,{0,4})
         groups = [[k] for k in (opts.workloads or cases())] if opts.independent else [opts.workloads]
         status = 0

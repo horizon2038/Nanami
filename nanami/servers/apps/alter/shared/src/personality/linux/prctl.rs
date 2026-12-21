@@ -87,6 +87,17 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                 Hex(&row.identity.image), row.number,
                                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], row.elapsed);
                         }
+                        // Keep caller v1 rows compatible with native observers.
+                        // A tail row refers to the same ordered caller array.
+                        let tails = callers.iter().filter(|row| row.tail.calls != 0).count();
+                        nanami_runtime::println!("[alter.scope-tails] epoch={} rows={} min_ns={}",
+                            summary.epoch, tails, crate::common::scope_callers::SLOW_NS);
+                        for (index, row) in callers.iter().enumerate() {
+                            if row.tail.calls != 0 {
+                                nanami_runtime::println!("[alter.scope-tail] epoch={} index={} calls={} ns={} max_ns={}",
+                                    summary.epoch, index, row.tail.calls, row.tail.elapsed, row.tail.maximum);
+                            }
+                        }
                         if let Some(rows) = runtime.syscall_scope.event_totals() {
                             for (name, row) in crate::common::scope_controller::EVENT_NAMES.iter().zip(rows) {
                                 nanami_runtime::println!("[alter.scope-event] epoch={} kind={} calls={} ns={}",

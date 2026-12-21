@@ -19,11 +19,35 @@ pub(crate) const OUTCOME_NAMES: [&str; 10] = [
     "positive", "zero", "again", "interrupted", "error", "park", "resume", "signal-return", "exit", "unsupported",
 ];
 
+// Diagnostic monotonic scopes already measure the inclusive dispatch
+// interval in nanoseconds. Do not introduce an additional clock read.
+pub(crate) const SLOW_NS: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tail {
+    pub calls: u64,
+    pub elapsed: u64,
+    pub maximum: u64,
+}
+
+impl Tail {
+    fn observe(&mut self, ns: u64) {
+        if ns >= SLOW_NS {
+            // The caller first checks the sum of all durations. Every
+            // admitted tail interval contributes at least SLOW_NS to it.
+            self.calls += 1;
+            self.elapsed += ns;
+            self.maximum = self.maximum.max(ns);
+        }
+    }
+}
+
 pub(crate) struct Row {
     pub identity: Identity,
     pub number: usize,
     pub counts: [u64; OUTCOME_NAMES.len()],
     pub elapsed: u64,
+    pub tail: Tail,
 }
 
 pub(crate) struct Callers {
@@ -68,6 +92,7 @@ impl Callers {
                     (Some(count), Some(ticks)) => {
                         row.counts[outcome as usize] = count;
                         row.elapsed = ticks;
+                        row.tail.observe(elapsed);
                         Ok(())
                     }
                     _ => Err(Error::Overflow),
@@ -76,7 +101,9 @@ impl Callers {
             Err(index) => reserve(&mut self.rows).map(|()| {
                 let mut counts = [0; OUTCOME_NAMES.len()];
                 counts[outcome as usize] = 1;
-                self.rows.insert(index, Row { identity, number, counts, elapsed });
+                let mut tail = Tail::default();
+                tail.observe(elapsed);
+                self.rows.insert(index, Row { identity, number, counts, elapsed, tail });
             }),
         };
         self.failed |= result.is_err();
@@ -116,6 +143,20 @@ mod tests {
     use super::*;
     fn identity(pid: usize) -> Identity {
         Identity { pid, tgid: pid, comm: [0; 16], image: [0; 24] }
+    }
+
+    #[test]
+    fn isolate_long_dispatches_including_the_threshold_and_preserve_totals() {
+        let mut callers = Callers::new();
+        for ns in [SLOW_NS, SLOW_NS - 1, SLOW_NS * 17, 1, SLOW_NS * 2] {
+            callers.record(identity(2), 21, Outcome::Zero, ns).unwrap();
+        }
+        let row = &callers.rows()[0];
+        assert_eq!((row.elapsed, row.counts[Outcome::Zero as usize]), (21 * SLOW_NS, 5));
+        assert_eq!((row.tail.calls, row.tail.elapsed, row.tail.maximum), (3, 20 * SLOW_NS, 17 * SLOW_NS));
+        callers.reset();
+        callers.record(identity(2), 21, Outcome::Error, 0).unwrap();
+        assert_eq!(callers.rows()[0].tail.calls, 0);
     }
 
     #[test]

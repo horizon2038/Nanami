@@ -6,7 +6,7 @@ import re
 from statistics import median
 
 COUNTERS = re.compile(r'(syscall|stage)=(\S+) calls=(\d+) ticks=(\d+)')
-SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|io|mmap|shared|waits|wait)\] (.*)')
+SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|tails|tail|io|mmap|shared|waits|wait)\] (.*)')
 OUTCOMES = ('positive','zero','again','interrupted','error','park','resume','signal-return','exit','unsupported')
 # Micro comparisons are scale estimates. File sizes, flags and cache state can differ.
 MICRO = {'0':'read_file_832', '3':'close', '5':'fstat', '11':'munmap_4096',
@@ -20,6 +20,7 @@ def breakdown(sample):
     duration = scope['stop_ns']-scope['start_ns']
     phases,images,totals = {},{},{}
     waits = None
+    callers,tails = [],None
     expected,seen,headers = None,0,0
     for line in sample['profile']:
         m = SCOPE.fullmatch(line)
@@ -48,6 +49,23 @@ def breakdown(sample):
                 raise ValueError('impossible receive duration')
             row['deadline'] = f['deadline']=='true'
             waits['observations'].append(row)
+        elif tag=='tails':
+            if tails is not None or seen!=expected or not 0<=int(f['rows'])<=seen or int(f['min_ns'])<1:
+                raise ValueError('invalid dispatch tail header')
+            tails = dict(min_ns=int(f['min_ns']), count=int(f['rows']), observations=[])
+        elif tag=='tail':
+            i,n,ns,maximum = (int(f[k]) for k in ('index','calls','ns','max_ns'))
+            if tails is None or not 0<=i<len(callers) or (
+                    tails['observations'] and tails['observations'][-1]['index']>=i):
+                raise ValueError('invalid dispatch tail index')
+            caller = callers[i]
+            threshold = tails['min_ns']
+            rest = caller['elapsed_ns']-ns
+            if (not 1<=n<=caller['calls'] or maximum<threshold
+                    or not maximum+(n-1)*threshold<=ns<=maximum*n
+                    or not 0<=rest<=(caller['calls']-n)*(threshold-1)):
+                raise ValueError('inconsistent dispatch tail')
+            tails['observations'].append(dict(caller,index=i,slow_calls=n,slow_ns=ns,max_ns=maximum))
         elif tag=='callers':
             if f['version']!='1' or expected is not None:
                 raise ValueError('unexpected caller header')
@@ -57,6 +75,8 @@ def breakdown(sample):
             image = bytes.fromhex(f['image']).rstrip(b'\0').decode(errors='backslashreplace')
             key = str(min(int(f['number']),512))
             counts = dict(zip(OUTCOMES,map(int,f['counts'].split(',')),strict=True))
+            callers.append(dict(pid=int(f['pid']),image=image,number=int(f['number']),
+                                calls=sum(counts.values()),elapsed_ns=int(f['ns'])))
             item = images.setdefault(image,dict(calls=0,elapsed_ns=0,syscalls={}))
             call = item['syscalls'].setdefault(key,dict(calls=0,elapsed_ns=0,outcomes={}))
             total = totals.setdefault(key,dict(calls=0,elapsed_ns=0))
@@ -79,7 +99,14 @@ def breakdown(sample):
         raise ValueError('incomplete diagnostic attribution')
     if waits and (len(waits['observations'])!=waits['count'] or waits['min_ns']<1):
         raise ValueError('incomplete receive snapshots')
-    return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits)
+    if tails is not None:
+        included = {row['index'] for row in tails['observations']}
+        if len(included)!=tails['count'] or any(
+                i not in included and row['elapsed_ns']>row['calls']*(tails['min_ns']-1)
+                for i,row in enumerate(callers)):
+            raise ValueError('incomplete dispatch tails')
+    return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,
+                dispatch_tails=tails)
 
 
 def intervals(doc,micro=None):

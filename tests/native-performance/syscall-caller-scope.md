@@ -31,3 +31,13 @@ callers. Their counts and time must not be attributed wholesale to the browser.
 The observer itself changes workload and timing. Normal builds compile out
 the capture and table; retain uninstrumented end-to-end comparisons separately.
 Generated logs and measurements must stay outside Git.
+
+A timed scope also emits an `alter.scope-tails` header and sparse
+`alter.scope-tail` rows after the caller table. Each index refers to one
+caller row in the same epoch. The threshold is inclusive at 1 ms. The
+count, summed duration and longest duration describe a subset of the
+original dispatches. The macro decoder checks these values against each
+caller's totals and rejects missing rows or impossible durations. A long
+dispatch may include a preemption or a synchronous provider wait. For a
+blocked syscall, use the separate receive snapshots to examine the wait
+after dispatch.

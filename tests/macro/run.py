@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run paired Debian macro workloads in isolated snapshots."""
 import argparse
+from contextlib import nullcontext
 import base64
 import datetime as dt
 import fcntl
@@ -16,7 +17,8 @@ import time
 import sys
 from analyze import analyze
 from cleanup import prune
-from images import patch
+from images import dataset, patch
+import network
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
 from reference import ROOT, HERE, sha, check
@@ -73,8 +75,12 @@ def build_alter(base, revision, directory):
 def validate(boot_record,events,scoped=False):
     epoch = 0
     rows = boot_record['samples']
+    downloads = sum(e['workload']=='http-download' and e['phase']=='timed' for e in events)
+    failed_origin = downloads and not network.complete(boot_record['http_origin'],downloads)
     for row, event in zip(rows,events):
         errors = []
+        if failed_origin and event['workload']=='http-download' and event['phase']=='timed':
+            errors.append('incomplete host response or request count mismatch')
         if scoped:
             packet = row.get('scope')
             expect = event['phase']=='timed' and boot_record['system']=='Alter/Linux'
@@ -154,6 +160,13 @@ def execute(opts):
         differences='Linux mounts ext2 through its ext4 driver with noatime and uses chroot. Alter/Linux uses the user-space ext2 server and a Negoto bundle. Guest caches and writeback policies differ. Host page cache is retained.',
         network='QEMU user network, legacy virtio-net, output sent to loopback:18092 outside the measured interval',
         mode='headless Negoto --mode utd',env=ENV,cwd='/tmp')
+    payload = dataset() if 'http-download' in selected else None
+    if payload is not None:
+        env['http_origin'] = dict(url=network.URL,cpu=6,endpoint=list(network.ENDPOINT),
+            input_sha256=hashlib.sha256(payload).hexdigest(),body_bytes=len(payload),
+            method='guest curl via QEMU user network to a dedicated, memory-backed host responder')
+        if env['http_origin']['input_sha256']!=data['input_sha256']:
+            raise ValueError('download input differs from the pinned records')
     doc = dict(schema_version=1,metadata=meta,environment=env,events=events,
         workloads={name:dict(**asdict(case), version=data['packages'][case.package],
                              iterations=opts.iterations,warmups=opts.warmup,boots=opts.boots,
@@ -229,8 +242,11 @@ def execute(opts):
             for name in order:
                 dest = run/f'boot-{len(doc["boots"]):02}'
                 print(now().isoformat(),name,pair,flush=True)
-                record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
-                              count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
+                with (network.origin(payload) if payload is not None else nullcontext()) as origin:
+                    record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
+                                  count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
+                if origin:
+                    record['http_origin'] = origin
                 record['pair'] = pair
                 doc['boots'].append(record)
                 save(path,doc)

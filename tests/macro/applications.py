@@ -106,7 +106,7 @@ def http_case(Case,pipeline,digest,data):
              'for i in {1..50}; do '
              f'if curl -sSfI --noproxy "*" --max-time 1 {url} >/dev/null 2>&1; then exit 0; fi; '
              'sleep 0.05; done; exit 1')
-    finish = ('nginx -c /tmp/nginx.conf -s quit; '
+    finish = ('read -r pid < macro-nginx.pid; [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; kill -QUIT "$pid"; '
               'for i in {1..50}; do test ! -e macro-nginx.pid && exit 0; sleep 0.05; done; exit 1')
     return Case('network','curl',args,len(data),'bytes',f'200 {len(data)}',
                 prepare=((pipeline(start),''),),

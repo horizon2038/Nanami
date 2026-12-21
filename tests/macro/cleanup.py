@@ -75,7 +75,7 @@ def archived(run, bench):
         if boot['status'] != 'completed' or sha(serial) != boot['serial_sha256']:
             return
         stored = json.loads(record.read_bytes())
-        reduced = {k:v for k,v in boot.items() if k not in ('pair','trials')}
+        reduced = {k:v for k,v in boot.items() if k not in ('pair','trials','http_origin')}
         reduced['samples'] = [{k:v for k,v in s.items() if k != 'errors'} for s in boot['samples']]
         if stored != reduced:
             return

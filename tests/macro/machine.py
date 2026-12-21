@@ -212,7 +212,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                     start,end = event['serial_bytes']
                     if profile:
                         event['profile'] = [s for s in payload[start:end].decode(errors='replace').splitlines()
-                                            if 'alter.' in s]
+                                            if any(tag in s for tag in ('alter.', '[exec.profile]', '[exec.drop.profile]', '[reap.profile]'))]
                     event['unsupported'] = [s[:400] for s in payload[start:end].decode(errors='replace').splitlines()
                                             if 'unsupported syscall' in s or 'ENOSYS' in s]
                 result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in

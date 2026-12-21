@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 from statistics import median
+import exec_profile
 
 COUNTERS = re.compile(r'(syscall|stage)=(\S+) calls=(\d+) ticks=(\d+)')
 SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|tails|tail|io|mmap|shared|waits|wait)\] (.*)')
@@ -142,6 +143,8 @@ def intervals(doc,micro=None):
                         cost = costs[MICRO[key]]['median_ns']
                         item.update(micro=MICRO[key],
                                     estimated_delta_ns=(cost['utd']-cost['linux'])*item['calls'])
+            if doc['metadata'].get('profile',{}).get('env',{}).get('NANAMI_EXEC_PROFILE')=='1' and b['system']=='Alter/Linux':
+                groups['alpha'] = exec_profile.decode(s['profile'],b['tsc_hz'])
             if s.get('scope'):
                 groups['attribution'] = breakdown(s)
                 groups['syscall'] = {}

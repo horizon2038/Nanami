@@ -32,6 +32,10 @@ fi
 test "$(cat "$dir/revision")" = "$rev"
 cd "$src"
 export SOURCE_DATE_EPOCH=1797512400 E2FSPROGS_FAKE_TIME=1797299903 CARGO_BUILD_JOBS=5
+unset NANAMI_EXEC_PROFILE
+if [[ ${3:-} == alpha-exec ]]; then
+    export NANAMI_EXEC_PROFILE=1
+fi
 flags=(--skip-cpp --no-linux-bins --no-freebsd-bins --rootfs-block-size 4096 --offline)
 if [ "${3:-}" = prebuild ]; then
     cargo xtask build "${flags[@]}" --size-mib 128 --rootfs "$dir/min.img" --output-image "$dir/min-disk.img"

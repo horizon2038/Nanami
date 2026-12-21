@@ -19,6 +19,7 @@ from analyze import analyze
 from cleanup import prune
 from images import dataset, patch
 import network
+import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
 from reference import ROOT, HERE, sha, check
@@ -131,6 +132,9 @@ def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
 def execute(opts):
     BENCH.mkdir(exist_ok=True)
     work = opts.base.resolve()
+    alpha_exec = getattr(opts,'alpha_exec_profile',False)
+    if (b'[exec.profile]' in boot_images(work)['alpha'].read_bytes()) != alpha_exec:
+        raise ValueError('Alpha observer mismatch')
     inputs = opts.inputs.resolve()
     start = now()
     run_id = start.strftime('%Y%m%dT%H%M%SZ')
@@ -223,6 +227,9 @@ def execute(opts):
                 doc['metadata']['profile']['env'] = json.loads(trace.read_bytes())
         if opts.phase=='profile' and opts.blocks_only:
             doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
+            if alpha_exec:
+                doc['metadata']['profile'].update(env={'NANAMI_EXEC_PROFILE':'1'},
+                    observer='Alpha exec/reap counter deltas and QMP counters. Serial output during execution.')
         meta = doc['metadata']
         ext2 = None
         if opts.ext2_from:
@@ -266,6 +273,13 @@ def execute(opts):
                 record['pair'] = pair
                 doc['boots'].append(record)
                 save(path,doc)
+                if alpha_exec and name=='Alter/Linux' and record['status']=='completed':
+                    for row,event in zip(record['samples'],events):
+                        if event['phase']=='timed':
+                            diagnostic = exec_profile.decode(row['profile'],record['tsc_hz'])
+                            if not diagnostic['totals_ns'].get('exec'):
+                                record.update(status='failed',error='Missing timed Alpha exec sample')
+                                break
                 validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
                 save(path,doc)
                 print(record['status'],record.get('error',''),[(t['workload'],
@@ -284,7 +298,7 @@ def execute(opts):
         if json.loads(path.read_text())==doc:
             image.unlink(missing_ok=True)
         doc["metadata"]["pruned_runs"] += prune(trial_root,BENCH)
-        doc["metadata"]["pruned_builds"] = prune_builds(M/"builds",BENCH,[work,opts.ext2_from])
+        doc["metadata"]["pruned_builds"] = [] if alpha_exec else prune_builds(M/"builds",BENCH,[work,opts.ext2_from])
         doc['metadata']['free_space_after'] = shutil.disk_usage(run).free
         save(path,doc)
     return doc
@@ -313,8 +327,15 @@ if __name__=='__main__':
     p.add_argument('--blocks-only',action='store_true',help='only use QMP counters in a profile run')
     p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
     p.add_argument('--scope-tsc-hz',type=int,help='diagnostic KVM TSC frequency, verified against QMP on every vCPU')
+    p.add_argument('--alpha-exec-profile',action='store_true',
+                   help='build a disposable KVM Alpha exec and reap diagnostic image')
     p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
     opts = p.parse_args()
+    if opts.alpha_exec_profile:
+        if (opts.phase!='profile' or opts.accel!='kvm' or opts.base or opts.alter_only or
+                opts.ext2_from or opts.scope or opts.blocks_only or opts.negoto or opts.place):
+            p.error('--alpha-exec-profile requires --phase profile, a fresh KVM build and no other observers')
+        opts.blocks_only = True
     if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not (opts.blocks_only or opts.scope))):
         p.error('--alter-only supports a normal or --scope server on an unchanged base')
     if opts.scope_tsc_hz is not None and not (opts.scope and opts.alter_only and opts.accel=='kvm'
@@ -332,7 +353,10 @@ if __name__=='__main__':
         if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
             raise RuntimeError('QEMU is already in use')
         if opts.base is None:
-            opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',M/'builds')
+            # Keep a diagnostic Alpha outside the normal image cache.
+            builds = Path(tmp)/'builds' if opts.alpha_exec_profile else M/'builds'
+            opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',builds,
+                                alpha_exec=opts.alpha_exec_profile)
         if opts.alter_only:
             (M/'builds').mkdir(parents=True,exist_ok=True)
             opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp),opts.scope,opts.scope_tsc_hz)

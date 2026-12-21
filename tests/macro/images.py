@@ -89,13 +89,29 @@ def overlay(debian, work):
     print('Debian',version,len(inventory['packages']),'packages',len(inventory['files']),'file hashes')
 
 
-def patch(base, dst, files, boot_images=None, ext2=None):
+def placement_diagnostic(head):
+    """Use the syscall control's priority-4 placement in a diagnostic boot only."""
+    old = b'@fork-local 4\n'
+    new = b'@placement 4 0\n'
+    title = b'# Alpha embedded boot list.'
+    if head.count(old)!=1 or head.count(title)!=1:
+        raise ValueError('cannot identify unique boot-list directives')
+    # Keep the CPIO length constant by taking a space from the comment.
+    result = head.replace(old,new,1).replace(title,title.replace(b'# ',b'#'),1)
+    if len(result)!=len(head):
+        raise ValueError('boot archive geometry changed')
+    return result
+
+
+def patch(base, dst, files, boot_images=None, ext2=None, place=False):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
     with os.fdopen(os.memfd_create('macro-root'),'w+b',buffering=0) as dev, base.open('rb') as src:
         devpath = f'/proc/{os.getpid()}/fd/{dev.fileno()}'
         head = src.read(OFFSET)
+        if place:
+            head = placement_diagnostic(head)
         binaries = {}
         if ext2:
             # The service comes from the boot newc archive. Restrict this

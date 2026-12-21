@@ -191,7 +191,10 @@ def execute(opts):
                 purpose='Batch ordered writeback in the short ring using existing storage.',
                 hypothesis='Fewer mid-write data and metadata fences even with final fdatasync.',
                 expectation='About ten device flushes for 24 MiB instead of 26 to 28, subject to periodic writeback.')
-        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2)
+        if opts.place:
+            meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
+            doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place)
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),
@@ -253,7 +256,10 @@ if __name__=='__main__':
     p.add_argument('--label',default='')
     p.add_argument('--blocks-only',action='store_true',help='only use QMP counters in a profile run')
     p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
+    p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
     opts = p.parse_args()
+    if opts.place and (opts.phase!='profile' or opts.vcpus!=4):
+        p.error('--place is only available for a four-vCPU profile')
     if opts.scope and (opts.phase!='profile' or opts.blocks_only):
         p.error('--scope requires --phase profile without --blocks-only')
     if min(opts.boots,opts.iterations,opts.timeout)<1 or opts.warmup<0:

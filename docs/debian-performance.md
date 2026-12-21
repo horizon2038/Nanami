@@ -710,3 +710,40 @@ do
     --bench bench --output "bench/figures/$id-clocks.json"
 done
 ```
+
+With the observer enabled at `d08bf8e` (run `20261221T233808Z`), the
+three builds retained all 30 exec requests each. Nine large images
+accounted for 4,734 refills and 19,373,148 copied bytes in every build,
+down from 554,499 and 2,271,189,816. Staging those images took 15.43,
+12.63 and 12.43 ms. Image installation for all executables took 29.14,
+21.83 and 21.12 ms. The 65 shell execs still generated no window fills.
+
+The four-vCPU repeat ran without concurrent host builds or test suites.
+It put shell and pipeline before Make -j4, with five timed commands
+after one warmup. The two candidate runs bracketed the two controls.
+The raw IDs on 2026-12-21 UTC end in 232842Z, 232947Z, 233101Z and
+233214Z. See `bench/figures/20261221T233214Z-alpha-quiet-four.json`
+and the companion `-clocks.json`. No timed interval triggered clock
+review. The build improved in both orders. The change for shell
+launches reversed sign, and both arms cover roughly the same range.
+The Linux pipeline also drifted by 10.7%. No speedup is attributed
+to either short control.
+
+| Workload | Linux before (ms) | Linux after (ms) | Alter/Linux before (ms) | Alter/Linux after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 shell launches | 59.83 | 60.45 | 233.08 | 204.48 |
+| Pipeline | 13.33 | 14.76 | 43.92 | 44.32 |
+| Make -j4, pipe jobserver | 76.32 | 76.69 | 1121.16 | 754.14 |
+
+### Guest HTTP compatibility checks
+
+Three four-vCPU diagnostics isolated successive startup failures.
+The dates below are UTC on 2026-12-21. The 231250Z run showed a
+repeated listen error and FIOASYNC returning ENOTTY. At 231454Z,
+`7c076a0` removed the listen failure. At 232709Z, `49013cd` allowed the
+worker to start, then its attempted change to GID 65534 failed with
+EOPNOTSUPP. All three Alter/Linux HTTP transfers failed and supply
+no performance samples. Keep the loopback network and unprivileged
+user experiments separate from the performance changes. A successful
+transfer needs a responding worker, HTTP 200, the full length, matching
+SHA-256 and a clean server shutdown.

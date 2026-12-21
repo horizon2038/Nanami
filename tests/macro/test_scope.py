@@ -47,6 +47,18 @@ class Scope(unittest.TestCase):
         with self.assertRaises(ValueError):
             breakdown(dict(sample,profile=lines[:-1]+[lines[-1].replace('ns=25','ns=19')]))
 
+        lines += ['[ alter.scope-tails] epoch=1 rows=2 min_ns=10',
+                  '[ alter.scope-tail] epoch=1 index=0 calls=2 ns=44 max_ns=34',
+                  '[ alter.scope-tail] epoch=1 index=1 calls=1 ns=10 max_ns=10']
+        tails = breakdown(sample)['dispatch_tails']['observations']
+        self.assertEqual([(r['pid'],r['slow_ns'],r['max_ns']) for r in tails],[(1,44,34),(2,10,10)])
+        for old,new in [('index=1','index=0'),('index=1','index=2'),('max_ns=10','max_ns=8'),
+                        ('ns=10','ns=11'),('calls=1','calls=2')]:
+            with self.assertRaises(ValueError):
+                breakdown(dict(sample,profile=lines[:-1]+[lines[-1].replace(old,new)]))
+        with self.assertRaises(ValueError):
+            breakdown(dict(sample,profile=lines[:-1]))
+
     def test_reject_invalid_or_unverified_packet(self):
         for mutation in [dict(magic=0),dict(valid=0),dict(clock=1),dict(epoch=0),
                          dict(mode=0),dict(slots=0),dict(end=100),dict(end=0)]:

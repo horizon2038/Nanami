@@ -297,6 +297,16 @@ per-boot medians. Reported times below are medians across boots, in ms.
 Lower is better. Linux is remeasured for both arms. Treat these small
 samples as descriptive.
 
+For a full order-balanced plot, use the pooled JSON as the input and
+point `--pooled` at the raw result directory. The plotter checks every
+source run and reconstructs the pooled summary before drawing the bars.
+Whiskers span the minimum and maximum boot medians across both orders.
+
+```sh
+python3 -B tests/macro/plots.py bench/figures/20261221T211133Z-smp-single.json \
+  bench/figures/20261221T211133Z-smp-single --pooled bench
+```
+
 | 4 vCPU KVM workload | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
 | --- | ---: | ---: | ---: | ---: |
 | 64 serial launches, placement only | 58.79 | 59.38 | 476.18 | 216.66 |
@@ -347,3 +357,38 @@ Linux and 243.23 and 230.20 ms on Alter/Linux. This includes guest file
 output. The server required about 1.53 ms of CPU per request. The separate
 `http-transfer` experiment exercises guest Nginx over loopback. Its failed
 run `20261221T201259Z` supplies no throughput estimate.
+
+### Retest with placement restricted to SMP
+
+KVM results for `4fc5a7d` against `df0be9d` come from
+`20261221T211133Z-smp-single.json` and `20261221T211510Z-smp-four.json`.
+Both comparisons ran in candidate, baseline, baseline, candidate order.
+One warmup per boot was excluded. The single-vCPU comparison has six
+boots per arm and five timed repetitions. The four-vCPU comparison has
+four boots per arm and two repetitions. Keep these sample sizes separate.
+Times in the table are ms per command, lower is better. The last column
+divides the Alter/Linux candidate by its own Linux control.
+
+| vCPUs | Command | Linux before | Linux after | Alter/Linux before | Alter/Linux after | Ratio |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Shell, 64 launches | 43.41 | 49.44 | 112.07 | 112.42 | 2.27 |
+| 1 | Pipeline | 15.74 | 15.41 | 43.44 | 44.34 | 2.88 |
+| 4 | Shell, 64 launches | 72.53 | 84.09 | 489.06 | 232.26 | 2.76 |
+| 4 | Pipeline | 19.01 | 20.33 | 46.76 | 46.27 | 2.28 |
+| 4 | Make, one job | 176.12 | 185.73 | 1499.64 | 1376.47 | 7.41 |
+| 4 | Make, four jobs, pipe | 84.04 | 83.19 | 1238.63 | 1169.80 | 14.06 |
+
+The single-vCPU shell showed opposite changes in the two orders. The
+combined change was +0.3%. On four vCPUs, the smallest baseline boot
+median was 459.37 ms and the largest candidate boot median was 281.38 ms.
+The four-vCPU Linux shell median increased by 16.0% across the same trials.
+The four-job build had overlapping ranges. It needs further investigation
+even after the jobserver is validated.
+
+In `20261221T210634Z` the explicit pipe jobserver produced 10 pselect6
+calls in Make, 3 parked. Its 14 reads included two EOF results. The full
+command accounted for 7491 dispatches, including 881 mmap calls and 30
+execve calls. Their inclusive diagnostic dispatch times were 451.18 and
+384.00 ms. The compiler driver alone spent 264.52 ms across 132 access
+calls. Check slow dispatch rows and concurrent device flushes before
+inferring that every path lookup is expensive.

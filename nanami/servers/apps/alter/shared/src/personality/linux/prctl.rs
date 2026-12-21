@@ -75,8 +75,9 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         crate::state::page_window::report_lease_diagnostics("end", pid);
                         // Emitted only after the timed scope stops. Syscall-fault
                         // totals INCLUDE dispatch; do not add both as exclusive time.
-                        nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock=2",
-                            summary.epoch, summary.valid, summary.start, summary.end);
+                        nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock={}",
+                            summary.epoch, summary.valid, summary.start, summary.end,
+                            crate::common::scope_controller::SCOPE_CLOCK);
                         let callers = runtime.syscall_scope.caller_rows();
                         nanami_runtime::println!("[alter.scope-callers] epoch={} rows={} version=1", summary.epoch, callers.len());
                         for row in callers {

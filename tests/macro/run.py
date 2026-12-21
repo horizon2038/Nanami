@@ -56,7 +56,7 @@ def git(repo):
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
 
 
-def build_alter(base, revision, directory, scoped=False):
+def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
     """Change one server without rebuilding the disk or any boot service."""
     rev = read('git','rev-parse','--verify',revision+'^{commit}')
     before = (base/'revision').read_text().strip()
@@ -68,7 +68,10 @@ def build_alter(base, revision, directory, scoped=False):
         sp.run([HERE/'build-alter.sh',rev,stage],cwd=ROOT,check=True,stdout=sys.stderr)
         name = 'alter-scope' if scoped else 'alter-linux'
         if scoped:
-            sp.run([HERE/'scope.sh',stage],cwd=ROOT,check=True,stdout=sys.stderr)
+            cmd = [HERE/'scope.sh',stage]
+            if scope_tsc_hz:
+                cmd.append(str(scope_tsc_hz))
+            sp.run(cmd,cwd=ROOT,check=True,stdout=sys.stderr)
             check(stage/'measure-scope',sha(base/'measure-scope'))
         binary = directory/name
         shutil.copy2(stage/name,binary)
@@ -76,7 +79,7 @@ def build_alter(base, revision, directory, scoped=False):
     return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver)
 
 
-def validate(boot_record,events,scoped=False):
+def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
     epoch = 0
     rows = boot_record['samples']
     downloads = sum(e['workload']=='http-download' and e['phase']=='timed' for e in events)
@@ -94,6 +97,8 @@ def validate(boot_record,events,scoped=False):
                 if packet['epoch']<=epoch or not packet['syscalls']:
                     errors.append('stale or empty scope')
                 epoch = packet['epoch']
+                if packet['clock'] != (scope_tsc_hz<<8 | 3 if scope_tsc_hz else 2):
+                    errors.append('unexpected scope clock')
         if row['exit_code']!=0:
             errors.append('exit')
         for stream,expected in [('stdout',event['expected_stdout']), ('stderr','')]:
@@ -207,6 +212,7 @@ def execute(opts):
             doc['metadata']['profile'] = dict(observer='owner-checked syscall-scope and QMP blockstats',
                 server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
                 feature='syscall-scope',env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                scope_tsc_hz=opts.scope_tsc_hz,
                 includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:
             changes['/bin/alter-linux'] = work/'alter-profile'
@@ -260,7 +266,7 @@ def execute(opts):
                 record['pair'] = pair
                 doc['boots'].append(record)
                 save(path,doc)
-                validate(record,events,opts.scope)
+                validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
                 save(path,doc)
                 print(record['status'],record.get('error',''),[(t['workload'],
                     round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
@@ -306,10 +312,14 @@ if __name__=='__main__':
     p.add_argument('--label',default='')
     p.add_argument('--blocks-only',action='store_true',help='only use QMP counters in a profile run')
     p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
+    p.add_argument('--scope-tsc-hz',type=int,help='diagnostic KVM TSC frequency, verified against QMP on every vCPU')
     p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
     opts = p.parse_args()
     if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not (opts.blocks_only or opts.scope))):
         p.error('--alter-only supports a normal or --scope server on an unchanged base')
+    if opts.scope_tsc_hz is not None and not (opts.scope and opts.alter_only and opts.accel=='kvm'
+                                               and 0<opts.scope_tsc_hz<2**56):
+        p.error('--scope-tsc-hz requires a positive KVM frequency with --scope --alter-only')
     if opts.place and (opts.phase!='profile' or opts.vcpus!=4):
         p.error('--place is only available for a four-vCPU profile')
     if opts.scope and (opts.phase!='profile' or opts.blocks_only):
@@ -325,7 +335,7 @@ if __name__=='__main__':
             opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',M/'builds')
         if opts.alter_only:
             (M/'builds').mkdir(parents=True,exist_ok=True)
-            opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp),opts.scope)
+            opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp),opts.scope,opts.scope_tsc_hz)
         os.sched_setaffinity(0,{0,4})
         groups = [[k] for k in (opts.workloads or cases())] if opts.independent else [opts.workloads]
         status = 0

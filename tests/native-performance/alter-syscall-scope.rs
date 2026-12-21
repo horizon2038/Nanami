@@ -820,3 +820,17 @@ fn long_receive_snapshots_are_bounded_and_reset_without_mixing_epochs() {
     assert!(c.gaps().waits.is_empty());
     assert!(!c.gaps().truncated);
 }
+
+#[test]
+fn macro_clock_identifies_the_precise_rate_and_preserves_fractional_cycles() {
+    assert_eq!(controller::scope_clock(None), controller::MONOTONIC_NANOSECONDS);
+    let source = controller::scope_clock(Some("3194099000"));
+    assert_eq!(source & 255, 3);
+    let rate = source >> 8;
+    assert_eq!(rate, 3_194_099_000);
+    assert_eq!(controller::nanoseconds(rate, rate), Some(1_000_000_000));
+    assert_eq!(controller::nanoseconds(rate + 4, rate), Some(1_000_000_001));
+    for invalid in ["", "0", "3000000.5", "72057594037927936"] {
+        assert!(std::panic::catch_unwind(|| controller::scope_clock(Some(invalid))).is_err());
+    }
+}

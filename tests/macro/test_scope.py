@@ -66,3 +66,14 @@ class Scope(unittest.TestCase):
                 scope_packet(self.packet(**mutation))
         with self.assertRaises(EOFError):
             scope_packet(io.BytesIO(b'SCOPE 8272\n'))
+
+    def test_require_verified_tsc_and_enclosed_agent_interval(self):
+        hz = 3_194_099_000
+        source = hz<<8 | 3
+        data = scope_packet(self.packet(clock=source),hz,(40,390))
+        self.assertEqual(data['clock'],source)
+        self.assertEqual(data['stop_ns']-data['start_ns'],111)
+        for rate,bounds in [(None,(40,390)),(hz+1,(40,390)),(hz,None),
+                            (hz,(30,390)),(hz,(40,400)),(hz,(200,199))]:
+            with self.assertRaises(ValueError):
+                scope_packet(self.packet(clock=source),rate,bounds)

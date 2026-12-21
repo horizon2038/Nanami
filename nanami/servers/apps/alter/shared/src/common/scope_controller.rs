@@ -122,7 +122,36 @@ pub(crate) const REPORT_MAGIC: u64 = 0x0031_5043_534e_414e;
 pub(crate) const REPORT_BYTES: usize = 64 + (SYSCALLS + 1) * 16;
 pub(crate) const MONOTONIC_NANOSECONDS: u64 = 2;
 
-/// Normalize a timer-service sample, never an uncalibrated CPU counter.
+// The low byte identifies the source. Only the macro harness opts in to
+// source 3. It rejects packets unless QMP reports this exact rate on every
+// vCPU and the ledger bounds enclose the guest agent's own fenced reads.
+pub(crate) const fn scope_clock(rate: Option<&str>) -> u64 {
+    match rate {
+        None => MONOTONIC_NANOSECONDS,
+        Some(raw) => match u64::from_str_radix(raw, 10) {
+            Ok(hz) if hz > 0 && hz <= u64::MAX >> 8 => (hz << 8) | 3,
+            _ => panic!("invalid NANAMI_SCOPE_TSC_HZ"),
+        },
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) const SCOPE_CLOCK: u64 = scope_clock(option_env!("NANAMI_SCOPE_TSC_HZ"));
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) const SCOPE_CLOCK: u64 = MONOTONIC_NANOSECONDS;
+
+// All ledgers in an epoch use the same clock. Never fall back between
+// samples. Keep the timer closure lazy in the TSC build.
+#[inline]
+fn stamp(timer: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if SCOPE_CLOCK & 0xff == 3 {
+        return nanoseconds(nanami_runtime::diagnostics::local_stamp()?, SCOPE_CLOCK >> 8);
+    }
+    timer()
+}
+
+/// Normalize a timer-service or calibrated diagnostic counter sample.
 /// Failure invalidates timed records rather than inventing a rate or clamp.
 pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
     if rate == 0 { return None; }
@@ -137,7 +166,7 @@ impl Controller {
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: MONOTONIC_NANOSECONDS, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new() }
+        Self { ledger: Vec::new(), completed: None, clock: SCOPE_CLOCK, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new() }
     }
 
     pub(crate) fn command(
@@ -160,7 +189,7 @@ impl Controller {
                 shared.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
                 shared.push(Ledger::new());
             }
-            let now = clock().ok_or(Error::MissingClock)?;
+            let now = stamp(clock).ok_or(Error::MissingClock)?;
             let epoch = self.ledger[0].start(owner, mode, now)?;
             for index in 1..self.ledger.len() {
                 if let Err(error) = self.ledger[index].start(owner, mode, now) {
@@ -179,7 +208,7 @@ impl Controller {
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
-            let now = clock().ok_or(Error::MissingClock)?;
+            let now = stamp(clock).ok_or(Error::MissingClock)?;
             let mut summary = ledger.stop(owner, now)?;
             for ledger in &mut self.ledger[1..] {
                 let other = ledger.stop(owner, now)?;
@@ -197,7 +226,7 @@ impl Controller {
 
     pub(crate) fn sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledger = self.ledger.first()?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.sample(now)
     }
 
@@ -206,13 +235,13 @@ impl Controller {
     ) -> Result<(), Error> {
         let Some(sample) = sample else { return Ok(()); };
         let ledger = self.ledger.first_mut().ok_or(Error::StaleSample)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.record(sample, number, now)
     }
 
     pub(crate) fn event_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledger = self.ledger.get(1)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.sample(now)
     }
 
@@ -241,7 +270,7 @@ impl Controller {
     ) -> Result<(), Error> {
         let Some(sample) = sample else { return Ok(()); };
         let ledger = self.ledger.get_mut(1).ok_or(Error::StaleSample)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.record(sample, kind as usize, now)
     }
 
@@ -277,7 +306,7 @@ impl Controller {
 
     pub(crate) fn mmap_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledger = self.ledger.get(2)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.sample(now)
     }
 
@@ -286,7 +315,7 @@ impl Controller {
     ) -> Result<(), Error> {
         let Some(sample) = sample else { return Ok(()); };
         let ledger = self.ledger.get_mut(2).ok_or(Error::StaleSample)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.record(sample, phase as usize, now)
     }
 
@@ -297,7 +326,7 @@ impl Controller {
     pub(crate) fn shared_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledgers = self.shared.borrow();
         let ledger = ledgers.first()?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.sample(now)
     }
 
@@ -307,7 +336,7 @@ impl Controller {
         let Some(sample) = sample else { return Ok(()); };
         let mut ledgers = self.shared.borrow_mut();
         let ledger = ledgers.first_mut().ok_or(Error::StaleSample)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.record(sample, phase as usize, now)
     }
 
@@ -317,7 +346,7 @@ impl Controller {
 
     pub(crate) fn io_sample(&self, clock: impl FnOnce() -> Option<u64>) -> Option<Sample> {
         let ledger = self.ledger.get(3)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.sample(now)
     }
 
@@ -326,7 +355,7 @@ impl Controller {
     ) -> Result<(), Error> {
         let Some(sample) = sample else { return Ok(()); };
         let ledger = self.ledger.get_mut(3).ok_or(Error::StaleSample)?;
-        let now = if ledger.needs_clock() { clock() } else { None };
+        let now = if ledger.needs_clock() { stamp(clock) } else { None };
         ledger.record(sample, phase as usize, now)
     }
 
@@ -392,7 +421,7 @@ impl Controller {
         let mode = if summary.mode == Mode::Count { 0 } else { 1 };
         for value in [REPORT_MAGIC, summary.epoch, mode, summary.start, summary.end,
                       u64::from(summary.valid), (SYSCALLS + 1) as u64,
-                      self.clock /* 1: unverified local ticks; 2: monotonic nanoseconds */] {
+                      self.clock] {
             packet.extend_from_slice(&value.to_le_bytes());
         }
         let rows = self.totals().ok_or(Error::Inactive)?;

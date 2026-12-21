@@ -31,7 +31,7 @@ def breakdown(sample):
         if int(f['epoch'])!=scope['epoch']:
             raise ValueError('misattributed diagnostic row')
         if tag=='events':
-            if (f['valid']!='true' or f['clock']!='2' or int(f['start'])!=scope['start_ns']
+            if (f['valid']!='true' or int(f['clock'])!=scope.get('clock',2) or int(f['start'])!=scope['start_ns']
                     or int(f['end'])!=scope['stop_ns']):
                 raise ValueError('inconsistent diagnostic interval')
             headers += 1

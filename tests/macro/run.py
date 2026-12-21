@@ -137,7 +137,14 @@ def execute(opts):
         check(work/'disk.img',(work/'hashes').read_text().split()[0])
         check(inputs/'vmlinuz',meta['linux']['kernel'])
         check(inputs/'initrd',meta['linux']['initrd'])
-        patch(work/'disk.img',image,{'/alter/linux/debian/rootfs/etc/macro-plan':run/'plan'})
+        changes = {'/alter/linux/debian/rootfs/etc/macro-plan':run/'plan'}
+        if opts.phase=='profile' and not opts.blocks_only:
+            changes['/bin/alter-linux'] = work/'alter-profile'
+            doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},
+                server_sha256=sha(work/'alter-profile'),observer='QMP counters at host receipt of each BEGIN/END')
+        if opts.phase=='profile' and opts.blocks_only:
+            doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
+        patch(work/'disk.img',image,changes)
         meta = doc['metadata']
         meta['image_sha256'] = sha(image)
         save(path,doc)
@@ -147,7 +154,7 @@ def execute(opts):
                 dest = run/f'boot-{len(doc["boots"]):02}'
                 print(now().isoformat(),name,pair,flush=True)
                 record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
-                              count=len(events),timeout=opts.timeout)
+                              count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
                 record['pair'] = pair
                 doc['boots'].append(record)
                 save(path,doc)
@@ -185,6 +192,7 @@ if __name__=='__main__':
     p.add_argument('--iterations',type=int,default=2)
     p.add_argument('--timeout',type=int,default=120)
     p.add_argument('--label',default='')
+    p.add_argument('--blocks-only',action='store_true',help='only use QMP counters in a profile run')
     opts = p.parse_args()
     if min(opts.boots,opts.iterations,opts.timeout)<1 or opts.warmup<0:
         p.error('invalid counts')

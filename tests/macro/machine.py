@@ -26,7 +26,11 @@ def header(stream):
     return line.decode('ascii').rstrip().split()
 
 
-def receive(stream, system, hz, record, limit, timeout, conn, serial):
+def disk_snapshot(call):
+    return next(entry['stats'] for entry in call('query-blockstats') if entry['device']=='disk')
+
+
+def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_call):
     if header(stream) != ['READY','1']:
         raise ValueError('wrong agent version')
     record['ready_monotonic_ns'] = time.monotonic_ns()
@@ -36,12 +40,18 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial):
         if header(stream) != ['BEGIN',str(index)]:
             raise ValueError(f'expected launch {index}')
         start = time.monotonic_ns()
+        if profile_call:
+            initial = disk_snapshot(profile_call)
         conn.settimeout(timeout)
         mark, *numbers = header(stream)
         stop = time.monotonic_ns()
         row = dict(zip(FIELDS, map(int,numbers),strict=True))
         if mark != 'END' or row['index'] != index:
             raise ValueError('lost timing interval')
+        if profile_call:
+            final = disk_snapshot(profile_call)
+            row['disk'] = {key:final[key]-value for key,value in initial.items()
+                           if key.endswith(('_operations','_total_time_ns','_bytes')) and type(value)==int}
         offset = serial.stat().st_size
         row['serial_bytes'] = [previous,offset]
         previous = offset
@@ -69,7 +79,7 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial):
         raise ValueError('guest did not finish')
 
 
-def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper=2):
+def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper=2, profile=False):
     if system not in ('Linux','Alter/Linux') or accel not in ('kvm','tcg'):
         raise ValueError('unsupported guest')
     if not cpus or helper in cpus or len(set(cpus))!=len(cpus):
@@ -139,7 +149,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                             pass
                     with conn,conn.makefile('rb') as stream:
                         conn.settimeout(timeout)
-                        receive(stream,system,hz,result,count,timeout,conn,serial)
+                        receive(stream,system,hz,result,count,timeout,conn,serial,call if profile else None)
                     if os.sched_getaffinity(vm.pid)!={helper}:
                         raise RuntimeError('helper affinity lost')
                     result['blockstats'] = call('query-blockstats')
@@ -163,6 +173,9 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                 lines = payload.decode(errors='replace').splitlines()
                 for event in result['samples']:
                     start,end = event['serial_bytes']
+                    if profile:
+                        event['profile'] = [s for s in payload[start:end].decode(errors='replace').splitlines()
+                                            if 'alter.' in s]
                     event['unsupported'] = [s[:400] for s in payload[start:end].decode(errors='replace').splitlines()
                                             if 'unsupported syscall' in s or 'ENOSYS' in s]
                 result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in

@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 import hashlib
 from images import dataset
+from applications import applications
 
 ENV = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C', TZ='UTC',
            HOME='/root', USER='root', TMPDIR='/tmp')
@@ -77,6 +78,7 @@ def cases():
                 'PRAGMA integrity_check; SELECT count(*),sum(x),min(x),max(x) FROM v;'],
                 'ok\n50000|2500100000|3|100001\n'),))
     }
+    commands.update(applications(Case,pipeline,digest,data))
     return commands
 
 

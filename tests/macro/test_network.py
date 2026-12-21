@@ -19,3 +19,18 @@ class Network(unittest.TestCase):
                 self.assertEqual(received.split(b'\r\n\r\n',1)[1],body)
             else:
                 self.assertFalse(received)
+
+    def test_guest_listener_and_readiness_precede_the_only_get(self):
+        from applications import http_case
+        from workloads import Case, digest, pipeline, plan
+        import subprocess
+        case = http_case(Case,pipeline,digest,b'example')
+        _,events = plan({'http-transfer':case},0,1)
+        self.assertEqual([e['phase'] for e in events],['setup','setup','timed','verify','verify'])
+        self.assertIn('nginx -c',events[0]['argv'][-1])
+        self.assertIn('http-check.log',events[1]['argv'][-1])
+        self.assertEqual(events[2]['expected_stdout'],'200 7')
+        self.assertEqual(events[3]['expected_stdout'],digest(b'example','download'))
+        for event in events:
+            if event['argv'][0]=='/usr/bin/bash':
+                subprocess.run(['bash','-n','-c',event['argv'][-1]],check=True)

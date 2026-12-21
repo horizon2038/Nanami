@@ -25,7 +25,7 @@ def applications(Case, pipeline, digest, data):
         return (checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'),
                 (pipeline(f'find {directory} -type f | wc -l'),'256\n'))
     archive = ['/usr/bin/tar','--sort=name','-cf','tree.tar','tree']
-    # Eight translation units for both serial and parallel builds.
+    # Eight objects plus main.c compiled in the link command.
     makefile = ('all: main.c '+ ' '.join(f'f{i}.o' for i in range(8)) +
                 '\n\tgcc -O2 -o result $^\n')
     source = ('#include <stdio.h>\n'+''.join(f'unsigned f{i}(void);\n' for i in range(8))+
@@ -119,13 +119,16 @@ def http_case(Case,pipeline,digest,data):
     url = 'http://127.0.0.1:8180/records'
     args = ['/usr/bin/curl','--noproxy','*','--fail','--silent','--show-error','--max-time','30',
             '--output','download','--write-out','%{http_code} %{size_download}',url]
-    start = (f"rm -f download; printf '%s' '{conf}' > nginx.conf; "
-             'nginx -c /tmp/nginx.conf; '
-             'for i in {1..50}; do '
-             f'if curl -sSfI --noproxy "*" --max-time 1 {url} >/dev/null 2>&1; then exit 0; fi; '
-             'sleep 0.05; done; exit 1')
+    # Keep launch and readiness in separate samples even if the worker
+    # never responds. Retry refusal while it starts, not a connected stall.
+    start = f"rm -f download macro-nginx.log; printf '%s' '{conf}' > nginx.conf; nginx -c /tmp/nginx.conf"
+    ready = ('for i in {1..50}; do '
+             f'if curl -sSfI --noproxy "*" --max-time 2 {url} >/dev/null 2>http-check.log; then exit 0; '
+             'else status=$?; fi; '
+             'if test "$status" != 7; then break; fi; sleep 0.05; done; '
+             'cat http-check.log >&2; tail -n 12 macro-nginx.log >&2; exit "$status"')
     finish = ('read -r pid < macro-nginx.pid; [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; kill -QUIT "$pid"; '
               'for i in {1..50}; do test ! -e macro-nginx.pid && exit 0; sleep 0.05; done; exit 1')
     return Case('network','curl',args,len(data),'bytes',f'200 {len(data)}',
-                prepare=((pipeline(start),''),),
+                prepare=((pipeline(start),''),(pipeline(ready),'')),
                 verify=((['/usr/bin/sha256sum','download'],digest(data,'download')),(pipeline(finish),'')))

@@ -31,6 +31,20 @@ class Balanced(unittest.TestCase):
         with self.assertRaises(ValueError):
             pool(a,b)
 
+    def test_arrival_jitter_keeps_all_timed_rows_and_excludes_warmup(self):
+        from clock_check import compare
+        before,after = self.pair(1,0),self.pair(2,1)
+        boot = after['boots'][1]
+        boot['samples'][0]['host_elapsed_ns'] = 100
+        boot['trials'].append(dict(boot['trials'][0],warmup=True,index=1))
+        result = compare((before,after),ALTER,'cmd')
+        self.assertEqual(result['time_ratio'],dict(elapsed_ns=.5,monotonic_ns=.5,host_elapsed_ns=.25))
+        self.assertEqual(len(result['after']['review']),1)
+        self.assertEqual(result['after']['review'][0]['index'],0)
+        boot['samples'][0]['monotonic_ns'] = 0
+        with self.assertRaises(ValueError):
+            compare((before,after),ALTER,'cmd')
+
     @patch('pool.compatible',return_value=True)
     def test_filesystem_donor(self,_):
         a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]

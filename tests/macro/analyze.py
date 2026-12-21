@@ -48,6 +48,16 @@ def distribution(groups):
 
 def summary(doc):
     result = {}
+    unknown = set()
+    warned = set()
+    for b in doc['boots']:
+        for s in b['samples']:
+            if s.get('unsupported'):
+                target = doc['events'][s['index']]['workload']
+                warned.add(doc['workloads'][target]['package'])
+        if any('unsupported syscall' in line for line in b.get('diagnostics',[])):
+            if not any(s.get('unsupported') for s in b['samples']):
+                unknown.add(b['system'])
     for key,case in doc['workloads'].items():
         row = result[key] = {}
         for system in (LINUX,ALTER):
@@ -77,7 +87,12 @@ def summary(doc):
             row[system] = dict(complete=ok, invalid=invalid, elapsed_ns=distribution(batches),
                                throughput=distribution(rate), throughput_unit=case['unit']+'/s',
                                monotonic_over_elapsed=describe(skew), host_over_elapsed=describe(host))
-        eligible = all(v['complete'] for v in row.values()) and doc['metadata']['phase'] != 'profile'
+        # Normal builds log each unsupported Linux number once per boot.
+        # Suppress repetitions and siblings in the same package as well.
+        eligible = (all(v['complete'] for v in row.values()) and case.get('package') not in warned
+                    and not unknown and doc['metadata']['phase'] != 'profile')
+        row['fallback_review'] = dict(unsupported_package=case.get('package') in warned,
+                                      unattributed_unsupported=sorted(unknown))
         row['eligible'] = eligible
         if eligible:
             elapsed = [row[name]['elapsed_ns']['per_boot'] for name in (LINUX,ALTER)]

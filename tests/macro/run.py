@@ -152,6 +152,9 @@ def execute(opts):
             changes['/bin/alter-linux'] = work/'alter-profile'
             doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},
                 server_sha256=sha(work/'alter-profile'),observer='QMP counters at host receipt of each BEGIN/END')
+            trace = work/'profile-env.json'
+            if trace.exists():
+                doc['metadata']['profile']['env'] = json.loads(trace.read_bytes())
         if opts.phase=='profile' and opts.blocks_only:
             doc['metadata']['profile'] = dict(observer='QMP counters at host receipt of each BEGIN/END')
         meta = doc['metadata']

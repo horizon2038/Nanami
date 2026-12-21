@@ -9,7 +9,7 @@ from reference import HERE, ROOT, check, sha
 from images import overlay
 
 ARTIFACTS = ('disk.img','inventory.json','hashes','revision','submodules','alter-profile',
-             'kernel','alpha','ext2-server')
+             'kernel','alpha','ext2-server','profile-env.json')
 
 
 def boot_images(work):

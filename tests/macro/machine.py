@@ -35,7 +35,9 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_ca
         raise ValueError('wrong agent version')
     record['ready_monotonic_ns'] = time.monotonic_ns()
     samples = record['samples']
-    previous = serial.stat().st_size
+    # The first command can reach the guest kernel before the host reads
+    # READY. Retain the boot prefix so a one-shot ENOSYS log cannot be lost.
+    previous = 0
     for index in range(limit):
         if header(stream) != ['BEGIN',str(index)]:
             raise ValueError(f'expected launch {index}')

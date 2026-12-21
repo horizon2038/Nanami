@@ -453,3 +453,70 @@ The controller rejects overlapping or reversed intervals. The host also
 checks that the scope encloses the guest agent's own fenced interval.
 Omitting the flag retains the service clock (2). Neither diagnostic path
 is used to produce the performance comparisons above.
+
+In `20261221T213913Z`, all eight Alter/Linux scope packets used the
+verified KVM clock. The median guest monotonic duration for each command
+was within 0.14% of the independently scaled TSC duration. The host
+receives END **after** the serial report in this configuration. Host
+durations include that output and QMP counters can include writeback
+during reporting. Use separate `--blocks-only` runs to study disk activity.
+
+| Four-vCPU diagnostic | Guest ms | Exec dispatch ms | mmap dispatch ms |
+| --- | ---: | ---: | ---: |
+| Make with four jobs, pipe, first | 1177.21 | 415.5 | 66.9 |
+| Make with four jobs, pipe, second | 995.22 | 339.5 | 41.1 |
+| Shell, 64 launches, first | 187.78 | 40.3 | 19.7 |
+| Shell, 64 launches, second | 191.48 | 38.8 | 20.5 |
+
+The 30 exec calls per build spent 34–35% of the observed guest time
+inside dispatch. The earlier two timer-based samples inflated even short
+mmap stages. The earlier 265 ms aggregate for access also varied sharply
+between repetitions. In the two corrected local Git clones the single
+longest write took 326.92 and 301.10 ms, respectively. The entire set of
+572 mmap calls took only 34.1 and 35.5 ms. These are observed service
+intervals that include descheduling, separate from the benchmark timings.
+
+### Ext2 metadata under data pressure
+
+The candidate `fc25376` keeps dirty metadata pinned across data-heavy
+cache pressure, retaining the first-dirty timer and explicit sync.
+Only the ext2 boot service changes. Device diagnostics in
+`20261221T203835Z-ordered.json` recorded a median of six flushes through
+fdatasync for a 24 MiB stream, down from twelve. The median number of
+device writes fell from 62 to 39. Small writes and SQLite were slower
+in that diagnostic. The four-vCPU KVM timing comparison
+`20261221T214249Z-ordered-timing.json` uses six boots per arm, three
+timed commands per boot following one warmup, and both orders.
+Times are in ms, lower is better.
+
+| Operation | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
+| --- | ---: | ---: | ---: | ---: |
+| 24 MiB through fdatasync | 161.31 | 85.61 | 791.11 | 497.95 |
+| 4 MiB through fdatasync | 54.19 | 50.53 | 176.11 | 100.24 |
+| Buffered write | 4.01 | 3.98 | 13.69 | 14.42 |
+| Copy | 4.57 | 4.63 | 6.71 | 6.88 |
+| Read and hash | 5.81 | 5.58 | 9.46 | 8.83 |
+| Sort to file | 24.12 | 24.77 | 65.62 | 74.32 |
+| SQLite transaction | 175.36 | 238.79 | 192.76 | 155.53 |
+| Pipeline | 15.57 | 15.94 | 45.22 | 45.25 |
+| Shell, 64 launches | 63.68 | 66.53 | 420.32 | 414.70 |
+| Whole plan through final sync | 3025.63 | 2779.48 | 9108.18 | 7573.43 |
+
+The last row includes warmups, preparation and verification. Median device
+flushes per complete Alter/Linux boot fell from 84 to 65.5. Linux used
+26 for both arms. Linux stream time also fell 46.9% during this experiment.
+On one vCPU in `20261221T214517Z` and `20261221T214628Z` the large
+stream went from 735.42 to 624.29 ms, but the smaller write went from
+101.16 to 188.81 ms. The mixed evidence for the smaller write and the
+four-vCPU sort increase require a test with these commands first.
+
+In TCG on one vCPU (`20261221T214735Z` candidate first,
+`20261221T214836Z` baseline), the same large and small writes changed
+from 1373.42 to 1336.05 ms and from 297.07 to 281.66 ms. Each had two
+boots and two timed samples per boot, with overlapping boot ranges.
+
+Both `run.py` and `contrast.py` accept `--wait-lock` for sequential
+execution behind an active benchmark. Each waits on the same file
+descriptor it holds through the run and still checks for a running VM.
+Passing the flag once per scheduled command avoids a race between testing
+the lock and reacquiring it.

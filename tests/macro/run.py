@@ -54,6 +54,22 @@ def git(repo):
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
 
 
+def build_alter(base, revision, directory):
+    """Change one server without rebuilding the disk or any boot service."""
+    rev = read('git','rev-parse','--verify',revision+'^{commit}')
+    before = (base/'revision').read_text().strip()
+    files = read('git','diff','--name-only',before,rev,'--','nanami','spencer').splitlines()
+    if not all(f.startswith('nanami/servers/apps/alter/') for f in files):
+        raise ValueError('changes outside Alter require a full build')
+    with tempfile.TemporaryDirectory(dir=M/'builds') as temp:
+        stage = Path(temp)/'stage'
+        sp.run([HERE/'build-alter.sh',rev,stage],cwd=ROOT,check=True,stdout=sys.stderr)
+        binary = directory/'alter-linux'
+        shutil.copy2(stage/'alter-linux',binary)
+        receiver = sha(stage/'utd-receiver')
+    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver)
+
+
 def validate(boot_record,events,scoped=False):
     epoch = 0
     rows = boot_record['samples']
@@ -157,6 +173,13 @@ def execute(opts):
         check(inputs/'vmlinuz',meta['linux']['kernel'])
         check(inputs/'initrd',meta['linux']['initrd'])
         changes = {'/alter/linux/debian/rootfs/etc/macro-plan':run/'plan'}
+        if opts.alter_only:
+            server,info = opts.alter_only
+            check(server,info['sha256'])
+            changes['/bin/alter-linux'] = server
+            doc['metadata'].update(base_commit=rev,commit=info['commit'],alter_build=info,
+                                   controlled_replacement='root filesystem alter-linux only')
+            doc['optimization'].update(target='alter-linux',files=info['files'])
         if opts.negoto:
             changes['/bin/negoto'] = opts.negoto.resolve()
             doc['metadata']['launcher'] = dict(commit=read('git','rev-parse',opts.negoto_rev+'^{commit}'),
@@ -244,6 +267,7 @@ if __name__=='__main__':
     p.add_argument('--negoto',type=Path,help='use the same replacement launcher in both arms')
     p.add_argument('--negoto-rev',default='HEAD')
     p.add_argument('--ext2-from',type=Path,help='replace only the boot archive ext2 server from another build')
+    p.add_argument('--alter-only',metavar='REV',help='build and substitute only Alter/Linux at this revision')
     p.add_argument('--inputs',type=Path,default=M/'inputs')
     p.add_argument('--vcpus',type=int,choices=(1,4),default=1)
     p.add_argument('--accel',choices=('kvm','tcg'),default='kvm')
@@ -258,6 +282,8 @@ if __name__=='__main__':
     p.add_argument('--scope',action='store_true',help='collect the per-command Alter syscall ledger after wait4')
     p.add_argument('--place',action='store_true',help='diagnostic priority-4 placement on guest CPU 0')
     opts = p.parse_args()
+    if opts.alter_only and (opts.ext2_from or opts.negoto or (opts.phase=='profile' and not opts.blocks_only)):
+        p.error('--alter-only requires an unchanged base and the normal server')
     if opts.place and (opts.phase!='profile' or opts.vcpus!=4):
         p.error('--place is only available for a four-vCPU profile')
     if opts.scope and (opts.phase!='profile' or opts.blocks_only):
@@ -265,12 +291,15 @@ if __name__=='__main__':
     if min(opts.boots,opts.iterations,opts.timeout)<1 or opts.warmup<0:
         p.error('invalid counts')
     BENCH.mkdir(exist_ok=True)
-    with (BENCH/'.running').open('a') as lock:
+    with (BENCH/'.running').open('a') as lock, tempfile.TemporaryDirectory(prefix='macro-server-') as tmp:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
             raise RuntimeError('QEMU is already in use')
         opts.base = (prepare(opts.inputs.resolve(),opts.prepare,M/'builds')
                      if opts.prepare else opts.base or M/'base')
+        if opts.alter_only:
+            (M/'builds').mkdir(parents=True,exist_ok=True)
+            opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp))
         os.sched_setaffinity(0,{0,4})
         groups = [[k] for k in (opts.workloads or cases())] if opts.independent else [opts.workloads]
         status = 0

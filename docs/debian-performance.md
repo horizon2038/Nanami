@@ -219,3 +219,49 @@ No individual median increased by over 10%. KVM fork latency in the parent
 rose from 228.87 to 238.69 µs with four vCPUs and fell from 229.19 to
 228.98 µs with one. This fixture does not measure the cost of launching
 an executable on a different CPU or the time to reap the child.
+
+### Rebuilt main and process placement
+
+Fresh images from merge `df0be9d` produced KVM runs `20261221T200437Z` and
+`20261221T200551Z`. The rebuilt 24 MiB sync medians were 872.31 ms on one
+vCPU and 790.50 ms on four. Copy took 5.92 and 7.14 ms. Sort took 56.11 and
+72.67 ms. The 64-launch shell took 117.02 and 465.88 ms. The corresponding
+Linux shell times were 51.81 and 66.77 ms. All six boots in each JSON passed.
+On both VM sizes the median guest monotonic and host receipt intervals for
+the shell differed from the calibrated TSC by less than 1%. On one vCPU
+the short copy differed by 5.1% and 9.6%, respectively. On four vCPUs the
+host and TSC copy medians differed by 13.1% on a per-sample ratio basis.
+Use longer commands when investigating small changes in copy cost.
+
+Rebuilding in a different path changes the binary hashes, including those
+of unmodified services. A9N's loadable code and data matched byte for byte.
+The ELF string table includes the build path. Use the same disk and build
+both arms via `--base DIR --alter-only COMMIT` to isolate a change to
+Alter/Linux. The runner archives the selected tree, builds both the UtD
+receiver and the service, and verifies the replacement in the guest image.
+A full-system build remains necessary when other services change.
+
+In the controlled four-vCPU diagnostic, the 64-launch shell took 406.61 ms
+with normal placement (`20261221T195912Z`) and 107.25 ms with priority 4 on
+CPU 0 (`20261221T195839Z`). The pipeline was similar at 43.26 and 43.05 ms.
+These two-boot tests used the ordinary server and block counters. Forcing
+all four-vCPU work onto one CPU can reduce parallelism.
+
+The one-vCPU scope run `20261221T195731Z` counted 2431 dispatches per shell
+command. The supervisor accounted for 14, dash for 561, and 64 executions
+of true for 1856. All 64 vfork calls parked and all 64 execs resumed the
+new image. Dash parked 64 times in wait4. The children issued 512 mmap and
+192 mprotect calls. Multiplying only the matching syscall counts by the
+1-vCPU microbenchmark latency differences gives 2.54 ms for this workload
+and 6.50 ms for the pipeline. This projection omits exec, file-backed mmap
+and cross-core scheduling. The instrumented shell itself took 1.42–1.77 s.
+Do not use its timing proportions to apportion normal execution time.
+
+The caller outcome rows expose a compatibility difference that a normal
+serial log misses. The x86-64 Alter/Linux dispatch table explicitly returns
+ENOSYS for rseq (334). Glibc attempted registration once per dynamic image
+in these profiles. The shell had 65 such errors. Both sides of the storage
+change use the same fallback. All required application outputs and data
+volumes were verified. Comparisons against Linux include this difference
+in libc behavior. The runner detects logged unsupported calls, but an empty
+log cannot prove full syscall support.

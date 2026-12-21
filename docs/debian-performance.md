@@ -655,3 +655,58 @@ python3 -B tests/macro/contrast.py --base "$base" --alpha \
   --plan kvm 1 3 3 1 build-j4-pipe build-j1 shell-exec pipeline \
   --plan kvm 1 3 3 1 build-j4-pipe build-j1 shell-exec pipeline
 ```
+
+### KVM results for the immutable metadata reader
+
+The control at `5a470ca` kept its complete Alpha. The candidate at
+`d08bf8e` needed 72 trailing zero bytes to fit the same two slots. All
+four launch symbols resolved at the same addresses in both versions.
+The host test on Debian's 34,148,896-byte cc1 reduced metadata copies
+from 252,354,424 to 2,152,572 bytes per launch, window refills from
+61,611 to 526 and frame lookups from 123,153 to 527. The existing
+16 MiB scratch area stores only requested pages. Each exec creates a
+fresh presence bitmap after the immutable source check. Distant table
+reads still use the bounded window. No loaded page or required clearing
+operation moves beyond the exec call.
+
+Each cell below is the median of six boot medians in ms. Each boot ran
+one warmup and three timed commands, with output checks on every run.
+The four-vCPU run IDs on 2026-12-21 UTC end in 231628Z, 231743Z,
+231906Z and 232026Z. The one-vCPU IDs end in 232152Z, 232259Z,
+232356Z and 232454Z. Each list is in control, candidate, candidate,
+control order. Host unit tests and compilation overlapped part of the
+four-vCPU run on a different physical core as reported by Linux.
+
+| vCPUs | Workload | Linux before | Linux after | Alter/Linux before | Alter/Linux after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Make -j4, pipe jobserver | 163.39 | 160.45 | 604.12 | 338.85 |
+| 1 | Make -j1 | 162.87 | 161.25 | 580.41 | 322.59 |
+| 1 | 64 shell launches | 53.43 | 49.56 | 120.87 | 123.77 |
+| 1 | Pipeline | 16.47 | 16.37 | 47.30 | 46.57 |
+| 4 | Make -j4, pipe jobserver | 75.97 | 77.97 | 1003.77 | 821.00 |
+| 4 | Make -j1 | 168.55 | 176.69 | 1163.52 | 997.74 |
+| 4 | 64 shell launches | 60.36 | 62.47 | 206.96 | 222.68 |
+| 4 | Pipeline | 15.30 | 15.62 | 45.98 | 47.29 |
+
+For Make -j4 the single-vCPU boot medians span 590–625 ms before and
+329–349 ms after. On four vCPUs the ranges overlap at 928–1240 and
+745–1017 ms. The jobserver uses a pipe in both systems. The four-vCPU
+build still takes over twice as long as the same build with one vCPU on
+Alter/Linux. Linux scales in the other direction. The four-vCPU shell
+median increased by 7.6%, and its Linux control increased by 3.5%.
+
+The host measures the arrival of BEGIN and END over TCP. In one timed
+single-vCPU build it saw 252.13 ms while guest monotonic and TSC gave
+349.32 and 348.84 ms. Retaining every sample and computing the same
+boot medians gave 43.91%, 43.88% and 44.03% less time using TSC,
+monotonic and host arrivals respectively. The four-vCPU figures were
+18.21%, 18.21% and 18.19%. The clock check identifies individual ratios
+over 5% away from unity and keeps them in the statistics.
+
+```sh
+for id in 20261221T231906Z-alpha-elf-four 20261221T232356Z-alpha-elf-one
+do
+  python3 -B tests/macro/clock_check.py "bench/figures/$id.json" \
+    --bench bench --output "bench/figures/$id-clocks.json"
+done
+```

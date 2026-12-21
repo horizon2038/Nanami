@@ -41,7 +41,16 @@ system service starts from the embedded archive before the disk root is mounted.
 For a common launcher fix, pass the same `--negoto FILE --negoto-rev COMMIT`
 in both runs. Profiles use `--phase profile` for handler counters and QEMU
 block statistics, or `--phase profile --blocks-only` to keep the normal server
-and collect only QEMU block counters.
+and collect only QEMU block counters. With `--phase profile --scope`, the
+supervisor starts the diagnostic ledger before each timed fork and reads
+it after wait4. The per-command packet includes supervisor clock reads.
+The diagnostic server also writes a detailed breakdown to the serial port
+after the guest timer stops. Both instrumentation and the different syscall
+path can be costly. Use this mode to study call counts and event ordering.
+Use the uninstrumented runs to measure elapsed time. For a four-vCPU
+profile, `--place` confines priority 4 to guest CPU 0 to test the effect of
+cross-core placement. It also confines parallel workers, so it is unsuitable
+as the default for applications.
 
 Each run creates a UTC `bench/YYYYmmddTHHMMSSZ-macro-benchmark.json`. The
 file records the plan, validation, raw intervals, matched comparisons and
@@ -192,3 +201,21 @@ short reads. Its checksum failed. All the 24 MiB comparisons above use
 `iflag=fullblock` on both systems and check the entire output. The 4-vCPU
 boot failure in `20261221T192736Z` preceded the launcher fix. None of the
 interrupted, failed or diagnostic trials contribute to the timing table.
+
+### Syscall regression check
+
+The 31-call suite ran twice per system and accelerator at each VM size.
+It pinned the calling thread to guest CPU 0. The following ratios divide
+each Alter/Linux median at `bce6e5d` by the corresponding one at `07421a3`
+and take the geometric mean. Lower is better. The run times identify the
+local `bench/*-syscall-benchmark.json` files on 22 December 2026 in JST.
+
+| vCPUs | Before | After | KVM | TCG |
+|---|---|---|---:|---:|
+| 1 | 03:33:12 | 04:48:00 | 1.0003 | 0.9809 |
+| 4 | 03:37:34 | 04:52:29 | 1.0154 | 0.9756 |
+
+No individual median increased by over 10%. KVM fork latency in the parent
+rose from 228.87 to 238.69 µs with four vCPUs and fell from 229.19 to
+228.98 µs with one. This fixture does not measure the cost of launching
+an executable on a different CPU or the time to reap the child.

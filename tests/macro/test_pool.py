@@ -1,0 +1,32 @@
+import unittest
+from unittest.mock import patch
+from pool import ALTER, LINUX, pool
+
+
+class Balanced(unittest.TestCase):
+    def pair(self,number,arm):
+        meta = dict(commit=arm,run_id=str(number),phase='candidate' if arm else 'baseline',
+                    binaries={'alter-linux':arm,'other':1},base_commit=0,firmware={},runner_dependencies={},
+                    alter_build=dict(receiver_sha256='same',commit=arm,sha256=arm),
+                    scripts={k:1 for k in ('machine.py','measure.c','run.py','images.py')},build='same')
+        boots = []
+        for name in (LINUX,ALTER):
+            ns = 100 if name==LINUX else (200 if arm else 400)
+            boots.append(dict(system=name,status='completed',affinity_verified=True,pair=0,
+                trials=[dict(valid=True,warmup=False,workload='cmd',index=0)],
+                samples=[dict(index=0,elapsed_ns=ns,host_elapsed_ns=ns,monotonic_ns=ns)]))
+        return dict(metadata=meta,environment={},status='completed',boots=boots,
+                    workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
+
+    @patch('pool.compatible',return_value=True)
+    def test_weight_and_provenance(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        row = pool(a,b)['workloads']['cmd']
+        self.assertEqual(row[ALTER]['time_delta_pct'],-50)
+        self.assertEqual(row[LINUX]['time_ratio'],1)
+        for left,right in [(a,b[::-1]),(a,b[:1]),(a,[b[0],b[0]]),(a,[b[0],self.pair(5,1)])]:
+            with self.assertRaises(ValueError):
+                pool(left,right)
+        b[0]['metadata']['binaries']['other'] = 2
+        with self.assertRaises(ValueError):
+            pool(a,b)

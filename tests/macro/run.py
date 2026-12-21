@@ -278,7 +278,7 @@ if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     source = p.add_mutually_exclusive_group()
     source.add_argument('--base',type=Path)
-    source.add_argument('--prepare',metavar='REV',help='provision missing inputs and build a committed revision')
+    source.add_argument('--prepare',metavar='REV',help='provision missing inputs and build a committed revision (default HEAD)')
     p.add_argument('--independent',action='store_true',help='use fresh boots per workload and continue on guest timeouts')
     p.add_argument('--negoto',type=Path,help='use the same replacement launcher in both arms')
     p.add_argument('--negoto-rev',default='HEAD')
@@ -311,8 +311,8 @@ if __name__=='__main__':
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
             raise RuntimeError('QEMU is already in use')
-        opts.base = (prepare(opts.inputs.resolve(),opts.prepare,M/'builds')
-                     if opts.prepare else opts.base or M/'base')
+        if opts.base is None:
+            opts.base = prepare(opts.inputs.resolve(),opts.prepare or 'HEAD',M/'builds')
         if opts.alter_only:
             (M/'builds').mkdir(parents=True,exist_ok=True)
             opts.alter_only = build_alter(opts.base,opts.alter_only,Path(tmp))

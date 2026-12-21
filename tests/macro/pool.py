@@ -1,0 +1,118 @@
+"""Pool matched, order-balanced trials of a single Alter/Linux replacement."""
+import argparse
+import json
+from pathlib import Path
+from analyze import ALTER, LINUX, compatible, distribution, summary
+
+BLOCK = ('flush_operations','flush_total_time_ns','wr_operations','wr_bytes',
+         'wr_total_time_ns','rd_operations','rd_bytes','rd_total_time_ns')
+
+
+def check_runs(arms):
+    if len(arms)!=2 or not arms[0] or len(arms[0])!=len(arms[1]):
+        raise ValueError('unequal run counts')
+    first = arms[0][0]
+    base = first['metadata']
+    profile = base['phase']=='profile'
+    signatures = set()
+    ids = set()
+    order = []
+    for index,runs in enumerate(arms):
+        revision = runs[0]['metadata']['commit']
+        signatures.add(revision)
+        for doc in runs:
+            meta = doc['metadata']
+            if meta['run_id'] in ids or meta['commit']!=revision or doc['status']!='completed':
+                raise ValueError('duplicate, mixed or incomplete arm')
+            ids.add(meta['run_id'])
+            if profile:
+                if (meta['phase']!='profile' or meta['profile']!=base['profile']
+                        or 'server_sha256' in meta['profile']):
+                    raise ValueError('expected a matching device-only diagnostic')
+            elif meta['phase']!=('baseline','candidate')[index]:
+                raise ValueError('expected a baseline followed by a candidate comparison')
+            if not compatible(first,doc) or first['environment']!=doc['environment']:
+                raise ValueError('environment, applications or plans differ')
+            def fixed(m):
+                return ([m[k] for k in ('base_commit','firmware','runner_dependencies','build')],
+                        m['alter_build']['receiver_sha256'],
+                        {k:v for k,v in m['binaries'].items() if k!='alter-linux'},
+                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')])
+            if (fixed(base)!=fixed(meta) or meta['alter_build']['commit']!=revision or
+                    meta['alter_build']['sha256']!=meta['binaries']['alter-linux']):
+                raise ValueError('unmatched guest or measurement code')
+            if not all(b['status']=='completed' and b['affinity_verified'] for b in doc['boots']):
+                raise ValueError('incomplete boot')
+            if not all(v[LINUX]['complete'] and v[ALTER]['complete'] and (profile or v['eligible'])
+                       for v in summary(doc).values()):
+                raise ValueError('incomplete or unsupported workload')
+    if len(signatures)!=2:
+        raise ValueError('expected two different revisions')
+    previous = ''
+    for a,b in zip(*arms,strict=True):
+        x,y = a['metadata']['run_id'],b['metadata']['run_id']
+        if min(x,y)<=previous:
+            raise ValueError('pairs must be consecutive and supplied in acquisition order')
+        order.append(x<y)
+        previous = max(x,y)
+    if sum(order)*2!=len(order):
+        raise ValueError('expected equal numbers of baseline-first and candidate-first pairs')
+    return profile,order
+
+
+def measurements(docs,system,key,profile):
+    groups = []
+    for doc in docs:
+        for b in doc['boots']:
+            if b['system']==system:
+                groups.append([b['samples'][t['index']] for t in b['trials']
+                               if t['workload']==key and not t['warmup']])
+    output = {k:distribution([[s[k] for s in g] for g in groups])
+              for k in ('elapsed_ns','host_elapsed_ns')}
+    if profile:
+        for k in BLOCK:
+            output[k] = distribution([[s['disk'][k] for s in g] for g in groups])
+    return output
+
+
+def pool(before,after):
+    arms = before,after
+    profile,order = check_runs(arms)
+    rows = {}
+    for key in before[0]['workloads']:
+        row = rows[key] = {}
+        for system in (LINUX,ALTER):
+            a,b = [measurements(runs,system,key,profile) for runs in arms]
+            item = row[system] = dict(before=a,after=b)
+            if not profile:
+                ratio = b['elapsed_ns']['boots']['median']/a['elapsed_ns']['boots']['median']
+                item.update(time_ratio=ratio,time_delta_pct=100*(ratio-1))
+        if not profile:
+            row.update(review_regression=row[ALTER]['time_ratio']>1.10,
+                       review_control_drift=abs(row[LINUX]['time_ratio']-1)>.10)
+    return dict(runs=[[d['metadata']['run_id'] for d in arm] for arm in arms],
+                revisions=[arm[0]['metadata']['commit'] for arm in arms],
+                baseline_first=order,diagnostic=profile,
+                method='Median of per-boot medians, equal boot weights. Independent boot median intervals require at least six boots. QMP counters may overlap and include concurrent device activity. Never subtract these times from guest elapsed time.',
+                workloads=rows)
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--before',nargs='+',type=Path,required=True)
+    parser.add_argument('--after',nargs='+',type=Path,required=True)
+    parser.add_argument('--output',type=Path,required=True)
+    args = parser.parse_args()
+    result = pool(*[[json.loads(p.read_bytes()) for p in files] for files in (args.before,args.after)])
+    payload = json.dumps(result,allow_nan=False,indent=2)+'\n'
+    with args.output.open('x') as f:
+        f.write(payload)
+    for key,row in result['workloads'].items():
+        def metrics(arm):
+            item = row[ALTER][arm]
+            ms = item['elapsed_ns']['boots']['median']/1e6
+            text = f'{ms:8.2f} ms'
+            if result['diagnostic']:
+                text += f" ({item['flush_total_time_ns']['boots']['median']/1e6:7.2f} ms flush)"
+            return text
+        print(f"{key:20s} {metrics('before')} -> {metrics('after')}")

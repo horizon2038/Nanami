@@ -37,6 +37,15 @@ def applications(Case, pipeline, digest, data):
     setup += '; for i in {0..7}; do echo "unsigned f$i(void) { return $i; }" >f$i.c; done'
     clean_build = (cmd(setup),)
     programs = {
+        'fifo-transfer': Case('process','bash',
+            pipeline('cat /opt/records > channel & writer=$!; sha256sum < channel; wait "$writer"'),
+            n,'bytes',digest(data),
+            prepare=(cmd('rm -f channel; mkfifo -m 600 channel; test -p channel; '
+                         'exec 3<>channel; exec 4>&3; exec 3>&-; rm channel; '
+                         'mkfifo -m 600 channel; test -p channel; exec 5<>channel; '
+                         'echo old >&4; echo new >&5; read -r -t 2 new <&5; '
+                         'read -r -t 2 old <&4; test "$new/$old" = new/old; exec 4>&-; exec 5>&-'),),
+            verify=(cmd('test -p channel; rm channel'),)),
         'openssl-encrypt': Case('cpu','openssl',encrypt,n,'bytes',
                                 verify=((decrypt,''),checked('clear'))),
         'openssl-decrypt': Case('cpu','openssl',decrypt,n,'bytes',

@@ -1072,6 +1072,49 @@ and the Linux pipeline and shell controls drifted by nearly 16%.
 Retain the default policy. Count actual admissions and group receive
 times by the preceding syscall before considering another change.
 
+### Which replies benefited from temporary placement
+
+The follow-up uses a separate diagnostic build per arm. Each guest
+ran one warmup and two timed commands per workload. The diagnostic
+counts all completed syscall dispatches. A same-caller gap runs from
+reply to the next observed syscall fault from that caller, with no
+intervening event. It can include guest execution and scheduling.
+Separate the duration of the preceding syscall from this gap.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --before 7378709 --after 5297d2f --timeout 200 --scope-tsc-hz 3194099000 \
+  --label 'Follow adjacent faults and count seek placement decisions' \
+  --plan kvm 4 1 2 1 build-j1 build-j4-pipe read-hash
+for id in 20261222T011732Z 20261222T011828Z
+do
+  python3 -B tests/macro/syscall_gaps.py "bench/$id-macro-benchmark.json" \
+    --output "bench/figures/$id-syscall-gaps.json"
+done
+```
+
+The following medians give cumulative milliseconds per build. A is
+the control and B includes the seek hint. Keep both observations.
+
+| Parallelism | Prior syscall | Calls | Dispatch A | Same caller A | Same caller B | Other caller A |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| -j1 | lseek | 1116 | 3.36 | 80.39 | 55.06 | 0.00 |
+| -j1 | readlink | 1193 | 7.43 | 81.02 | 84.71 | 0.00 |
+| -j1 | newfstatat | 744 | 6.84 | 72.04 | 52.32 | 0.00 |
+| -j4 pipe | lseek | 1116 | 3.60 | 73.10 | 46.43 | 3.31 |
+| -j4 pipe | readlink | 1193 | 8.03 | 36.64 | 39.01 | 19.40 |
+| -j4 pipe | newfstatat | 732 | 7.48 | 15.80 | 15.81 | 14.43 |
+
+Each B build had 865 eligible seeks and 13 placement requests. Alpha
+accepted and restored all 13. Only 449–455 seeks ran while the hint
+was active, about 41% of observed seeks. The roughly 25 ms reduction
+in adjacent intervals falls below the expected 50–100 ms and did
+not translate to an end-to-end gain in the uninstrumented trial.
+The next independent candidate targets consecutive pathname queries.
+The large same-caller intervals after readlink and newfstatat motivate
+a placement experiment without caching path results or errors.
+
 ### Live Surf crossover and host pressure
 
 Run `20261222T005910Z` used two fresh KVM boots per revision with
@@ -1116,3 +1159,85 @@ and I/O counters just before launching QEMU and after it exits, outside
 the command timer. It keeps missing counters unavailable. The output
 uses microseconds for the raw deltas. The three types of stall can
 overlap.
+
+The reverse BAAB run `20261222T012011Z` had three complete sessions.
+Both runs used the same verified kernel load image and guest payloads
+per arm. The eight attempts give four completions for A and three for
+B. There is no valid paired navigation time for the last B boot.
+
+| Arm | Mapped | Responsive | First paint | Link ready | Navigation | Memory full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 7.572 | 7.741 | 10.894 | 13.561 | 5.589 | 21.04% |
+| A | 7.354 | 7.586 | 22.360 | 28.867 | 7.709 | 11.08% |
+| A | 1.692 | 2.081 | 6.965 | 14.789 | 4.356 | 4.60% |
+| B | 1.626 | 1.984 | 3.969 | 7.028 | failed | 0.81% |
+
+The last row lists only the observed stages before failure. Surf
+exited unsuccessfully after the Google home paint and Images hover.
+The guest logged a fault for PID 158 at PC `0x100f8d630` reading
+`0x57c`. The browser log reports ECHILD for waitid on PID 170 through
+pidfd 13, followed by a WebProcess crash. These records alone do not
+establish the order across logs or the cause of the exit. The later
+faults in the peer suite come from deliberate protection checks.
+Count every attempt and omit the crossover time comparison.
+
+```sh
+python3 -B tests/macro/live_surf.py bench/20261222T{005910,012011}Z-macro-benchmark.json \
+  --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
+  --output bench/figures/20261222T012011Z-session-outcomes.json
+```
+
+The follow-up `20261222T014620Z` used diagnostic Alter `fc1a392`.
+All four browser sessions and peer suites completed. The runner
+misread space-padded exit tags and marked the run partial. The separate
+`exit_trace.py` analysis checked the recorded payloads and the original
+logs, with 428 diagnostic records in each boot. Keep the partial JSON.
+No traced attempt reproduced the failure, so the crash remains open.
+
+All four traced address spaces place the WebKit executable segment at
+`0x100d1e000` with offset `0x71e000`. Assuming the same placement in
+the failed session gives file offset `0x98d630`. Debian debug symbols
+for build ID `c2194b7654be23fe06428cf32121d8e5b0a5c8fb` resolve it to
+`webkitWebViewSetIsWebProcessResponsive` in `WebKitWebView.cpp` line
+5742, inlined into `webkitWebViewWebProcessTerminated` at line 5424.
+The instruction reads one byte at RAX plus 252. The inferred location
+is consistent with a second failure while processing WebProcess
+termination. The original mapping and the cause of that termination
+remain unknown. The offsets, instruction bytes, source URL and hashes
+are in `bench/figures/20261222T012011Z-webview-location.json`.
+
+### Placement during dense pathname probes
+
+Compare `01f8d89` with `e126878`. The change lets short sequences
+of stat, access and readlink replies count toward the existing
+eight-request threshold on SMP. Negative lookups and readlink on a
+non-link can advance the counter. Each call still resolves its path
+and checks permissions. Only Alpha can grant temporary placement.
+
+For KVM with four vCPUs, the first ABBA series starts at
+`20261222T013228Z` and the second BAAB series at `20261222T015731Z`.
+Each side has eight independent boots with one warm-up and three timed
+commands per boot. The table shows changes in the median of boot
+medians. Lower is better. Each series used a separate build of both
+commits. Whole ELF hashes changed inside each revision while the
+embedded receiver stayed identical. These records lack a separate
+digest of the loaded segments. Keep both series visible.
+
+| Workload | ABBA | BAAB | Pooled before (ms) | Pooled after (ms) | Linux control delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial build | −4.77% | −21.9% | 1014.58 | 836.82 | −0.86% |
+| Four jobs, pipe jobserver | −0.33% | −10.7% | 828.85 | 773.30 | +1.36% |
+
+Seven of eight paired boots were faster for the serial build and
+five of eight for four jobs. Timing by guest monotonic clock and
+host arrival agrees with the pooled changes of −17.52% and −6.70%
+within 0.02 percentage points. The pipeline control changed by +11.07%
+and Alter/Linux read and hash time increased by 1.56%. No outlier
+was removed. The separate scope runs `20261222T014206Z` and
+`20261222T014313Z` measured the time after a pathname reply until
+another syscall from the same caller reached the supervisor. This
+sum fell from 141.23 to 90.07 ms on the serial build and from 56.12
+to 45.96 ms on four jobs. The serial pathname dispatch itself went
+from 15.89 to 17.37 ms. These gaps include guest execution and
+scheduling. They explain part of the observed difference and do
+not establish an isolated kernel latency.

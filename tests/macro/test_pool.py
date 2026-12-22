@@ -19,6 +19,47 @@ class Balanced(unittest.TestCase):
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
 
     @patch('pool.compatible',return_value=True)
+    def test_distinct_links_preserve_build_identity_and_missing_load_hashes(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        self.assertNotIn('alter_rebuilds',pool(a,b))
+        m = b[1]['metadata']
+        m['binaries']['alter-linux'] = 2
+        m['alter_build'].update(sha256=2,loaded_sha256='load')
+        builds = pool(a,b)['alter_rebuilds']
+        self.assertEqual(builds['sha256'],[[0,0],[1,2]])
+        self.assertEqual(builds['loaded_sha256'],[[None,None],[None,'load']])
+
+    @patch('pool.compatible',return_value=True)
+    def test_independent_reports_omit_every_boot_of_an_unsupported_package(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for doc in a+b:
+            doc['events'] = [dict(workload=name) for name in ('cmd','other','same-package')]
+            for name in ('other','same-package'):
+                doc['workloads'][name] = dict(doc['workloads']['cmd'],package='other')
+                for boot in doc['boots']:
+                    index = len(boot['samples'])
+                    boot['trials'].append(dict(boot['trials'][0],workload=name,index=index))
+                    boot['samples'].append(dict(boot['samples'][0],index=index))
+        bad = b[1]['boots'][1]
+        bad['samples'][1]['unsupported'] = ['unsupported syscall 444']
+        bad['trials'][1].update(valid=False,iteration=-1,warmup=True,errors=['unsupported syscall'])
+        b[1]['status'] = 'partial'
+        with self.assertRaises(ValueError):
+            pool(a,b)
+        row = pool(a,b,independent=True)
+        self.assertEqual(set(row['workloads']),{'cmd'})
+        self.assertEqual(set(row['excluded']),{'other','same-package'})
+        self.assertEqual(row['independent']['run_status']['3'],'partial')
+        self.assertEqual(row['independent']['invalid']['other']['3']['invalid'][ALTER][0]['iteration'],-1)
+        bad['status'] = 'failed'
+        with self.assertRaises(ValueError):
+            pool(a,b,independent=True)
+        bad['status'] = 'completed'
+        bad['diagnostics'] = bad['samples'][1].pop('unsupported')
+        with self.assertRaises(ValueError):
+            pool(a,b,independent=True)
+
+    @patch('pool.compatible',return_value=True)
     def test_weight_and_provenance(self,_):
         a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
         row = pool(a,b)['workloads']['cmd']

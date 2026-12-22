@@ -63,6 +63,7 @@ def git(repo):
 
 def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
     """Change one server without rebuilding the disk or any boot service."""
+    from alpha_payload import loaded_elf
     rev = read('git','rev-parse','--verify',revision+'^{commit}')
     before = (base/'revision').read_text().strip()
     files = read('git','diff','--name-only',before,rev,'--','nanami','spencer').splitlines()
@@ -81,7 +82,8 @@ def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
         binary = directory/name
         shutil.copy2(stage/name,binary)
         receiver = sha(stage/'utd-receiver')
-    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver)
+    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver,
+                       loaded_sha256=loaded_elf(binary.read_bytes()))
 
 
 def validate(boot_record,events,scoped=False,scope_tsc_hz=None):

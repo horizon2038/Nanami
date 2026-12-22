@@ -52,7 +52,17 @@ profile, `--place` confines priority 4 to guest CPU 0 to test the effect of
 cross-core placement. It also confines parallel workers, so it is unsuitable
 as the default for applications.
 
-Each run creates a UTC `bench/YYYYmmddTHHMMSSZ-macro-benchmark.json`. The
+Each run uses the same host-local ISO 8601 format as the syscall suite,
+including seconds and the UTC offset. A run started at 11:34:43 in Japan
+creates `bench/2026-12-22T11:34:43+09:00-macro-benchmark.json`.
+The run ID and metadata start match the filename. Elapsed intervals
+retain their original precision independently of the displayed timestamp.
+To migrate old UTC filenames, run
+`python3 -B tests/macro/migrate_times.py bench` between measurements.
+This leaves the original JSON in `bench/legacy-utc/` for historical
+figures and publishes a local-time record in `bench/`. Use the top-level
+files only when counting runs. Historical compact IDs in this document
+refer to the original UTC records. The
 file records the plan, validation, raw intervals, matched comparisons and
 guest configuration. Results are checkpointed at each boot. Scratch data
 under `out/macro/runs` is private to that run. The runner checks the result,

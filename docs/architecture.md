@@ -505,6 +505,7 @@ The x86_64 boot list sets two priority-class placement preferences.
 ```text
 @placement 21 0
 @placement 22 0
+@process ./bin/ext2-server placement=21
 ```
 
 CPU 0 hosts the primary Alpha, which handles requests outside the
@@ -516,6 +517,14 @@ buffer spawns and raw fork or thread creation at those priorities.
 Linux guests at priority 4, rendering and disk drivers keep their existing
 placement rules. Requests from a guest running on another CPU still cross
 cores, and competing for CPU 0 may cost more on other workloads.
+
+The x86 boot list gives ext2 the CPU preference of its POSIX and Alter
+clients. The trusted image option `placement=N` selects the CPU rule
+for class N at spawn time. It leaves the PCB priority, fork policy and
+service permissions unchanged. With class 21 on CPU 1, ext2 starts on
+CPU 1 at priority 22 while the RTC service still uses class 22.
+The option is local to that image. A missing class rule or unavailable
+preferred CPU uses the ordinary automatic slot.
 
 An explicit `@process ... affinity=N` wins. Otherwise Alpha consumes the
 normal automatic slot first to preserve the round-robin sequence for other

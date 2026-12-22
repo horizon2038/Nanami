@@ -224,6 +224,25 @@ fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
 }
 
 #[test]
+fn storage_follows_the_broker_preference_without_moving_the_rtc() {
+    let config = include_str!("../../nanami/servers/boot-list")
+        .replace("@placement 21 0", "@placement 21 1");
+    let rules = ProcessPolicies::parse(&config, 4).unwrap();
+    let mut slot = 0;
+    for (path, expected) in [("bin/rtc-server", 0), ("bin/ext2-server", 1)] {
+        let policy = rules.for_image(path);
+        let priority = policy.priority(Some(22)).unwrap();
+        assert_eq!(priority, 22);
+        let cpu = rules.select_affinity(policy.placement_class(priority), policy.affinity, || {
+            slot += 1;
+            slot
+        });
+        assert_eq!(cpu, expected);
+    }
+    assert_eq!(slot, 2);
+}
+
+#[test]
 fn component_labels_do_not_carry_privileges_and_invalid_entries_are_not_ignored() {
     for label in ["arbitrary", "device-manager", "unfamiliar-endpoint"] {
         let line = format!("{label} 17 ./modules/custom");

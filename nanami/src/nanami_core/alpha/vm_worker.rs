@@ -207,7 +207,17 @@ impl Alpha {
         }
         while !self.fresh_memory_range(pid, base, base + count * PAGE_SIZE)? {
             if count == 1 {
-                return Ok(0);
+                // munmap may have kept a deferred RAM reference for reuse.
+                // Retire at most one confirmed, unmapped pool page, then
+                // repeat the complete absence proof, including other aliases.
+                let memory = &mut self.memory;
+                if !self.processes.retire_worker_candidate(pid, base, |frame|
+                    memory.free_physical(frame * PAGE_SIZE, PAGE_SIZE))?
+                    || !self.fresh_memory_range(pid, base, base + PAGE_SIZE)?
+                {
+                    return Ok(0);
+                }
+                break;
             }
             count /= 2;
         }

@@ -62,14 +62,14 @@ impl Alpha {
         }
         // Keep the descriptor on this Alpha's stack. A release can invalidate
         // the descriptor itself, so finish the copy before the first UNMAP.
-        let mut descriptor = [0u8; OS_PAGE_VIEW_VECTOR_MAX * core::mem::size_of::<Word>()];
-        self.copy_process_memory_into(request.identifier, request.arg0,
-            &mut descriptor[..request.arg1 * core::mem::size_of::<Word>()])?;
-        let mut locals = [0; OS_PAGE_VIEW_VECTOR_MAX];
-        for (index, local) in locals[..request.arg1].iter_mut().enumerate() {
-            *local = unsafe { ptr::read_unaligned(descriptor.as_ptr().add(index * core::mem::size_of::<Word>()) as *const Word) };
-        }
-        let locals = &locals[..request.arg1];
+        let mut locals = [0 as Word; OS_PAGE_VIEW_VECTOR_MAX];
+        let locals = &mut locals[..request.arg1];
+        // SAFETY: every bit pattern is a Word. This initialized slice is
+        // exclusively borrowed as bytes until the complete copy returns.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(
+            locals.as_mut_ptr().cast::<u8>(), core::mem::size_of_val(locals),
+        ) };
+        self.copy_process_memory_into(request.identifier, request.arg0, bytes)?;
         for (index, &local) in locals.iter().enumerate() {
             if local == 0 || local & (PAGE_SIZE - 1) != 0 || local.checked_add(PAGE_SIZE).is_none()
                 || locals[..index].contains(&local) {
@@ -105,14 +105,15 @@ impl Alpha {
         }
         // Copy the complete descriptor before installing any caller mapping.
         // The descriptor's own backing may overlap a requested local address.
-        let mut descriptor = [0u8; OS_PAGE_VIEW_VECTOR_MAX * core::mem::size_of::<OsPageViewEntry>()];
-        self.copy_process_memory_into(request.identifier, request.arg1,
-            &mut descriptor[..request.arg2 * core::mem::size_of::<OsPageViewEntry>()])?;
         let mut entries = [OsPageViewEntry::default(); OS_PAGE_VIEW_VECTOR_MAX];
-        for (index, entry) in entries[..request.arg2].iter_mut().enumerate() {
-            *entry = unsafe { ptr::read_unaligned(descriptor.as_ptr().add(index * core::mem::size_of::<OsPageViewEntry>()) as *const OsPageViewEntry) };
-        }
-        let entries = &entries[..request.arg2];
+        let entries = &mut entries[..request.arg2];
+        // SAFETY: repr(C) pairs of Words have no padding or invalid bit
+        // patterns. The exclusive byte borrow ends before reading the pairs.
+        const _: () = assert!(core::mem::size_of::<OsPageViewEntry>() == 2 * core::mem::size_of::<Word>());
+        let bytes = unsafe { core::slice::from_raw_parts_mut(
+            entries.as_mut_ptr().cast::<u8>(), core::mem::size_of_val(entries),
+        ) };
+        self.copy_process_memory_into(request.identifier, request.arg1, bytes)?;
         for (index, entry) in entries.iter().enumerate() {
             if entry.target == 0 || entry.local == 0 || (entry.target | entry.local) & (PAGE_SIZE - 1) != 0
                 || entry.target.checked_add(PAGE_SIZE).is_none() || entry.local.checked_add(PAGE_SIZE).is_none()

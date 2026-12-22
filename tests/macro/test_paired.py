@@ -7,7 +7,7 @@ import unittest
 from analyze import summary
 from audit_boots import audit, replay
 from paired import coverage, plan_matches, SYSTEMS, UNTIMED_DONE
-from run import validate
+from run import initial_checkpoint, validate
 
 
 class Paired(unittest.TestCase):
@@ -70,6 +70,20 @@ class Paired(unittest.TestCase):
         row['stdout'] = dict(truncated=False,base64='WA==',size=1)
         self.assertFalse(replay(self.doc)['valid'])
         self.assertEqual(row['errors'],[])
+
+    def test_scoped_plan_is_auditable_even_before_image_preparation(self):
+        self.doc.update(status='running',boots=[])
+        self.doc['metadata'].update(phase='profile',plan_sha256=hashlib.sha256(b'@cmd\n@cmd\n').hexdigest())
+        self.doc['workloads']['cmd']['command'] = ('cmd',)
+        with self.assertRaisesRegex(ValueError,'plan'):
+            initial_checkpoint(self.doc,False)
+        first = initial_checkpoint(self.doc,True)
+        self.assertEqual(json.loads(json.dumps(first)),first)
+        progress = coverage(first)
+        self.assertTrue(progress['plan_matches'])
+        self.assertFalse(progress['valid'])
+        self.assertEqual(progress['missing'],[[0,'Linux'],[0,'Alter/Linux']])
+        self.assertNotIn('server_sha256',first['metadata']['profile'])
 
     def test_unfinished_first_checkpoint_cannot_silently_leave_the_archive(self):
         ident = '2026-12-22T11:48:24+09:00'

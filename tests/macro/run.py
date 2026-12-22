@@ -159,6 +159,17 @@ def json_arrays(value):
     return value
 
 
+def initial_checkpoint(doc,scoped):
+    # The plan already contains the scope prefix. A reader can inspect the
+    # first checkpoint while the image and observer binaries are being verified.
+    doc = json_arrays(doc)
+    if scoped:
+        doc['metadata']['profile'] = dict(feature='syscall-scope')
+    if not plan_matches(doc):
+        raise ValueError('guest command plan differs from saved workload definitions')
+    return doc
+
+
 def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
     events = doc['events']
     for pair in range(opts.boots):
@@ -257,8 +268,7 @@ def execute(opts):
                    for name,case in selected.items()},boots=[],status='running',
         method='fork through wait4 including exec and child exit. TSC with QMP frequency on KVM, guest monotonic on TCG. Unadjusted host receipt interval for diagnostics. Warmups and verification are excluded. No subtraction.',
         optimization={'label':opts.label})
-    # Convert immutable plan tuples to their JSON array representation.
-    doc = json_arrays(doc)
+    doc = initial_checkpoint(doc,opts.scope)
     (run/'owner').write_text('nanami-debian-macro-v1 '+run_id+'\n')
     doc["metadata"]["pruned_runs"] = prune(trial_root,BENCH)
     save(path,doc)
@@ -283,9 +293,9 @@ def execute(opts):
         if opts.scope:
             changes['/bin/alter-linux'] = opts.alter_only[0] if opts.alter_only else work/'alter-scope'
             changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
-            doc['metadata']['profile'] = dict(observer='owner-checked syscall-scope and QMP blockstats',
+            doc['metadata']['profile'].update(observer='owner-checked syscall-scope and QMP blockstats',
                 server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
-                feature='syscall-scope',env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
                 scope_tsc_hz=opts.scope_tsc_hz,
                 includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:

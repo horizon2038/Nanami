@@ -51,7 +51,14 @@ def applications(Case, pipeline, digest, data):
     setup = 'rm -rf project; mkdir project; cd project; '+emit('Makefile',makefile)+'; '+emit('main.c',source)
     setup += '; for i in {0..7}; do echo "unsigned f$i(void) { return $i; }" >f$i.c; done'
     clean_build = (cmd(setup),)
+    # Check the order of all fixed-width keys as well as total input bytes.
+    lines = data.splitlines()
+    weighted = sum(i * int(line[:5]) for i, line in enumerate(lines, 1))
+    scan = (r'$bytes += length($_); $sum += ++$n * substr($_,0,5); '
+            r'END { print "$n $bytes $sum\n" }')
     programs = {
+        'perl-scan': Case('mixed','perl-base',['/usr/bin/perl','-ne',scan,'/opt/records'],
+                          n,'bytes',f'{len(lines)} {n} {weighted}\n'),
         'fifo-transfer': Case('process','bash',
             pipeline('cat /opt/records > channel & writer=$!; sha256sum < channel; wait "$writer"'),
             n,'bytes',digest(data),

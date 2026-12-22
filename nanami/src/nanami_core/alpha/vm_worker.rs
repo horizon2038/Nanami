@@ -72,13 +72,41 @@ impl Alpha {
     }
 
     pub(super) fn grant_vm_window(&mut self, req: OsRequestEvent) -> Result<Word, CapabilityError> {
+        self.grant_for(req, None)
+    }
+
+    pub(super) fn receiver_pager(&mut self, task: &crate::nanami_core::process::ProcessEntry, page: Word)
+        -> Result<Option<Word>, CapabilityError>
+    {
+        if task.affinity == 0 {
+            return Ok(Some(self.communication.os_port));
+        }
+        let granted = self.grant_for(OsRequestEvent { identifier: task.reaper_pid,
+            code: nanami_uapi::os::OS_REQUEST_VM_WORKER_GRANT,
+            arg0: task.pid, arg1: page, arg2: 0, arg3: 0 }, Some(task.affinity))?;
+        Ok(self.workers.iter().find(|w| granted == 1 && w.cpu == task.affinity)
+            .map(|w| child(w.root, PORT)))
+    }
+
+    pub(super) fn primary_receiver_fault(&mut self, req: OsRequestEvent) -> Result<Word, CapabilityError> {
+        let pid = req.identifier ^ nanami_uapi::os::FAULT_RECEIVER_BADGE;
+        if pid == 0 || req.arg0 == 0 || req.arg1 | req.arg2 | req.arg3 != 0
+            || !self.receivers.iter().any(|(id,state)| *id == pid
+                && matches!(state, fault_receiver::Receiver::Running { pager, .. } if *pager == req.arg0))
+        { return Err(CapabilityError::PermissionDenied); }
+        let task = self.processes.find_entry_by_pid(pid).filter(|t| t.affinity == 0)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        self.try_populate_fresh_anonymous_page(task.reaper_pid, pid, req.arg0).map(Word::from)
+    }
+
+    fn grant_for(&mut self, req: OsRequestEvent, direct_cpu: Option<usize>) -> Result<Word, CapabilityError> {
         let (pid, base) = (req.arg0, req.arg1);
         let mut count = Window::capacity(base);
         if req.arg2 | req.arg3 != 0 || count == 0 { return Ok(0); }
         let caller = self.processes.find_entry_by_pid(req.identifier)
             .filter(|t| t.pid != 0 && !t.exited && !t.capabilities_sealed && !t.resource_quarantined)
             .ok_or(CapabilityError::PermissionDenied)?;
-        let Some(index) = self.workers.iter().position(|w| w.cpu == caller.affinity && !w.disabled)
+        let Some(index) = self.workers.iter().position(|w| w.cpu == direct_cpu.unwrap_or(caller.affinity) && !w.disabled)
             else { return Ok(0); };
         self.processes.authorize_memory_inspection(caller.pid, pid, true)?;
         let task = self.processes.find_entry_by_pid(pid)
@@ -87,7 +115,11 @@ impl Alpha {
             .ok_or(CapabilityError::PermissionDenied)?;
         if !self.processes.vm_users_sealed(pid) { return Ok(0); }
         let owner = self.processes.memory_entry(task.pid).ok_or(CapabilityError::InvalidArgument)?;
-        if base < owner.user_heap_limit_va { return Ok(0); }
+        if base < owner.user_heap_limit_va || self.receivers.iter().any(|(other,state)|
+            matches!(state, fault_receiver::Receiver::Running { .. } | fault_receiver::Receiver::Quarantined)
+                && self.processes.memory_owner_pid(*other) == owner.pid)
+        { return Ok(0); }
+        if direct_cpu.is_some() { count = 1; }
         while !self.fresh_memory_range(pid, base, base + count * PAGE_SIZE)? {
             if count == 1 { return Ok(0); }
             count /= 2;
@@ -107,7 +139,10 @@ impl Alpha {
             return Err(e);
         }
         w.active = Some(Grant { pid, first, pages: count });
-        w.shared.exchange(Window { supervisor: caller.pid, pid, base, count, ..Window::default() });
+        let supervisor = if direct_cpu.is_some() {
+            pid | nanami_uapi::os::FAULT_RECEIVER_BADGE
+        } else { caller.pid };
+        w.shared.exchange(Window { supervisor, pid, base, count, ..Window::default() });
         Ok(1)
     }
 

@@ -373,6 +373,11 @@ impl MappingTable {
         true
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    pub fn pending_single_page(&self) -> Option<Word> {
+        self.single_page_history()?.get().pending
+    }
+
     pub fn remember_single_page(&self, base: Word) {
         if let Some(cell) = self.single_page_history() {
             cell.set(SinglePageFaults { pending: Some(base), ..cell.get() });

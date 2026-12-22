@@ -711,6 +711,9 @@ impl Alpha {
 
         let response = match request.code {
             #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            nanami_uapi::os::VM_RECEIVER_FAULT =>
+                response_from_detail_result(self.primary_receiver_fault(request)),
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
             nanami_uapi::os::OS_REQUEST_VM_WORKER_BIND =>
                 response_from_details_result(self.bind_vm_worker(request)),
             #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
@@ -876,6 +879,7 @@ impl Alpha {
             }
             #[cfg(target_arch = "x86_64")]
             nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER
+            | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_VM
             | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
             | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR => {
                 response_from_detail_result(self.handle_fault_receiver(request))

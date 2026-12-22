@@ -294,6 +294,10 @@ pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
 pub const OS_REQUEST_VM_WORKER_BIND: Word = 0x1046;
 pub const OS_REQUEST_VM_WORKER_GRANT: Word = 0x1047;
 pub const OS_REQUEST_VM_WORKER_PAGE: Word = 0x1048;
+/// Private receiver only. The supervisor has admitted one missing RW page.
+/// The receiver itself may only request a zero page at that address.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_VM: Word = 0x1049;
+pub const VM_RECEIVER_FAULT: Word = 0x104a;
 pub const VM_WORKER_VERSION: Word = 1;
 pub const VM_PAGE_NEW: Word = 1;
 pub const VM_PAGE_RELEASE: Word = 2;

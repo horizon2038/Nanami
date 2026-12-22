@@ -248,6 +248,7 @@ pub struct ThreadSnapshot {
     // Indexed by syscall number in the stackless entry. Keep holes UNKNOWN.
     pub identities: [Word; SYS_GETPGRP - SYS_GETUID + 1],
     pub private_dispatch: Word,
+    pub vm_page: Word,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -263,7 +264,7 @@ impl ThreadSnapshot {
         for nr in IDENTITIES {
             identities[nr - SYS_GETUID] = view.identity(nr).unwrap_or(UNKNOWN);
         }
-        Self { tid: view.pid(), tgid, identities, private_dispatch: 0 }
+        Self { tid: view.pid(), tgid, identities, private_dispatch: 0, vm_page: 0 }
     }
 
     pub fn private(snapshot: &Snapshot) -> Self {

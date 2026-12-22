@@ -1243,6 +1243,13 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
 }
 
+pub fn request_private_vm_receiver(
+    pid: Word, base: Word, image: &[u8; FAULT_RECEIVER_IMAGE_BYTES], page: Word,
+) -> Result<FaultReceiverState, RequestError> {
+    fault_receiver_request(OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, pid, base,
+        image.as_ptr() as Word, page)
+}
+
 /// A stackless peer reads only the immutable image and the IPC registers.
 pub fn request_process_scalar_receiver(
     pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],

@@ -39,7 +39,16 @@ pub(super) extern "C" fn entry() -> ! {
         reply = false;
         if result.is_err() || !info.is_normal() { continue; }
         let buf = arch::ipc_buffer::get_ipc_buffer();
-        let result = if info.message_length() == 5 && info.transfer_count() == 0
+        use nanami_uapi::os::{FAULT_RECEIVER_BADGE, VM_PAGE_NEW, VM_RECEIVER_FAULT};
+        let result = if caller & FAULT_RECEIVER_BADGE != 0 {
+            let va = buf.get_message(5);
+            if info.message_length() != 2 || info.transfer_count() != 0
+                || buf.get_message(4) != VM_RECEIVER_FAULT
+            { Err(CapabilityError::PermissionDenied) } else {
+                shared.try_with(|w| w.apply(&mut Local, caller, caller ^ FAULT_RECEIVER_BADGE,
+                    va, VM_PAGE_NEW, 3)).unwrap_or(Ok(false))
+            }
+        } else if info.message_length() == 5 && info.transfer_count() == 0
             && buf.get_message(4) == OS_REQUEST_VM_WORKER_PAGE
         {
             let (pid, va, op, rights) = (buf.get_message(5), buf.get_message(6),

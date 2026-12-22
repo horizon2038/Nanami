@@ -242,6 +242,27 @@ static int measure(const char *path) {
     CHECK(munmap(page,4096) == 0);
     RUN("munmap_4096", VM, page = mmap(NULL,4096,3,flags,-1,0),
         CALL(munmap,page,4096,0), page != MAP_FAILED && value == 0, (void)0);
+#ifdef BENCH_VM_WORKER
+    /* Keep the standard 31-row series comparable. MAP_NORESERVE disables
+     * the guest's adaptive one-page prefault for the demand-only case. */
+    RUN("first_write_4096", VM, {
+            page = mmap(NULL,4096,3,flags | MAP_NORESERVE,-1,0);
+            CHECK(page != MAP_FAILED);
+        }, (*(volatile char *)page = 42), value == 42 && !((volatile char *)page)[4095],
+        CHECK(munmap(page,4096) == 0));
+    RUN("munmap_dirty_4096", VM, {
+            page = mmap(NULL,4096,3,flags,-1,0);
+            CHECK(page != MAP_FAILED && !*(volatile char *)page);
+            ((volatile char *)page)[4095] = 17;
+        }, CALL(munmap,page,4096,0), value == 0, (void)0);
+    RUN("map_write_unmap_4096", VM, (void)0, ({
+            volatile char *p = (void *)raw(SYS_mmap,0,4096,3,flags,-1,0);
+            CHECK((long)p > 0);
+            *p = 29;
+            CHECK(!p[4095] && *p == 29);
+            CALL(munmap,p,4096,0);
+        }), value == 0, (void)0);
+#endif
     /* Only the parent contributes a sample. Reap the child before the next call. */
     RUN("fork_parent", 64, (void)0, CALL(fork,0,0,0),
         value >= 0, {

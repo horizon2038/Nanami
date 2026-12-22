@@ -17,6 +17,20 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     pub const EMPTY: Self = Self { kind: 0, identifier: 0, detail: 0 };
 }
+// Only compare nonzero fault identifiers on this same service port. The raw
+// identifier zero requires a separate lookup, so never guess its owner here.
+pub(crate) const TURN_NAMES: [&str; 5] = [
+    "same-syscall", "other-syscall", "same-fault", "other-fault", "unpaired",
+];
+fn turn(from: Endpoint, to: Endpoint) -> usize {
+    if from.identifier == 0 || to.identifier == 0
+        || !matches!(from.kind, 1 | 2) || !matches!(to.kind, 1 | 2)
+    {
+        return 4;
+    }
+    let different = usize::from(from.identifier != to.identifier);
+    if from.kind == 1 && to.kind == 1 { different } else { 2 + different }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bin { pub calls: u64, pub ns: u64 }
 impl Bin { const EMPTY: Self = Self { calls: 0, ns: 0 }; }
@@ -59,6 +73,7 @@ const MAX_WAITS: usize = 128;
 
 pub(crate) struct Gaps {
     pub bins: [[Bin; LIMITS_NS.len()]; GAP_NAMES.len()],
+    pub turns: [[Bin; LIMITS_NS.len()]; TURN_NAMES.len()],
     pub maximum_ns: [u64; GAP_NAMES.len()],
     pub valid: bool,
     pub waits: alloc::vec::Vec<(Wait, Bin)>,
@@ -69,6 +84,7 @@ pub(crate) struct Gaps {
 impl Gaps {
     pub const fn new() -> Self {
         Self { bins: [[Bin::EMPTY; LIMITS_NS.len()]; GAP_NAMES.len()],
+            turns: [[Bin::EMPTY; LIMITS_NS.len()]; TURN_NAMES.len()],
             maximum_ns: [0; GAP_NAMES.len()], valid: true,
             waits: alloc::vec::Vec::new(), truncated: false,
             top: [Gap::EMPTY; 16], used: 0 }
@@ -82,6 +98,12 @@ impl Gaps {
             return;
         };
         self.bins[kind as usize][bucket] = Bin { calls, ns: total };
+        if kind == GapKind::FaultContinue {
+            // A subset of the same checked bucket cannot overflow.
+            let bin = &mut self.turns[turn(from, to)][bucket];
+            bin.calls += 1;
+            bin.ns += ns;
+        }
         self.maximum_ns[kind as usize] = self.maximum_ns[kind as usize].max(ns);
         // Most samples are shorter than the retained minimum; no shifting.
         if self.used == self.top.len() && ns <= self.top[self.used - 1].ns { return; }
@@ -109,6 +131,31 @@ impl Gaps {
     }
 
     pub fn top(&self) -> &[Gap] { &self.top[..self.used] }
+}
+
+#[test]
+fn classify_consecutive_faults_without_guessing_the_zero_identifier() {
+    let mut g = Gaps::new();
+    let a = Endpoint { kind: 1, identifier: 7, detail: 42 };
+    let b = Endpoint { identifier: 8, ..a };
+    let page = Endpoint { kind: 2, ..a };
+    let zero = Endpoint { identifier: 0, ..a };
+    for (i,(from,to)) in [(a,a), (a,b), (page,a), (b,page), (zero,zero)].into_iter().enumerate() {
+        for n in [10_000, 10_001, 100_000, 100_001] {
+            g.record(GapKind::FaultContinue, n, from, to);
+        }
+        assert_eq!(g.turns[i][..4], [Bin { calls: 1, ns: 10_000 },
+            Bin { calls: 1, ns: 10_001 }, Bin { calls: 1, ns: 100_000 },
+            Bin { calls: 1, ns: 100_001 }]);
+        assert!(g.turns[i][4..].iter().all(|bin| *bin == Bin::EMPTY));
+    }
+    let prior = g.turns;
+    g.record(GapKind::ServiceReply, 1, a, b);
+    g.record(GapKind::NoReply, 2, b, a);
+    assert_eq!(g.turns, prior);
+    assert_eq!(turn(a, Endpoint { kind: 4, ..b }), 4);
+    assert_eq!(turn(Endpoint { kind: 3, ..b }, a), 4);
+    assert_eq!(turn(a, zero), 4);
 }
 
 #[cfg(test)]

@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 import re
 from statistics import median
+import sys
 import exec_profile
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'native-performance'))
+from scope_events import decode_gaps
 
 COUNTERS = re.compile(r'(syscall|stage)=(\S+) calls=(\d+) ticks=(\d+)')
 SCOPE = re.compile(r'\[\s*alter\.scope-(events|event|callers|caller|tails|tail|io|mmap|shared|waits|wait)\] (.*)')
@@ -106,7 +109,8 @@ def breakdown(sample):
                 i not in included and row['elapsed_ns']>row['calls']*(tails['min_ns']-1)
                 for i,row in enumerate(callers)):
             raise ValueError('incomplete dispatch tails')
-    return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,
+    gaps = decode_gaps('\n'.join(sample['profile']),scope['epoch'],phases['event'])
+    return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,gaps=gaps,
                 dispatch_tails=tails)
 
 
@@ -162,6 +166,7 @@ def intervals(doc,micro=None):
             calls = sum(g['calls'] for g in groups['syscall'].values()) if 'syscall' in groups else None
             yield dict(system=b['system'],pair=b['pair'],index=t['index'],workload=t['workload'],
                        elapsed_ns=ns,block=io,host_elapsed_ns=s.get('host_elapsed_ns'),
+                       host_threads=s.get('host_threads'),
                        flush_fraction=None if s.get('scope') else io['flush_total_time_ns']/ns,
                        dispatch_span_ns=dispatch_span if calls else None,
                        calls=calls,calls_per_s=calls*1e9/dispatch_span if calls else None,

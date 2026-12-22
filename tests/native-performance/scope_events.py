@@ -178,8 +178,34 @@ def decode_graphics(serial, epoch):
                 'All graphics clients of the scoped Alter are included, not one application.'}
 
 
+def decode_turns(serial, epoch, totals):
+    if 'alter.scope-turn' not in serial:
+        return None
+    heads = re.findall(r'\[\s*alter.scope-turns\] epoch=(\d+) rows=(\d+)',serial)
+    rows = re.findall(r'\[\s*alter.scope-turn\] epoch=(\d+) kind=([a-z-]+) bucket=(\d+) calls=(\d+) ns=(\d+)',serial)
+    if heads != [(str(epoch),str(len(rows)))]:
+        raise ValueError('incomplete fault endpoint rows')
+    groups = {k:{} for k in ('same-syscall','other-syscall','same-fault','other-fault','unpaired')}
+    for stamp,kind,b,n,t in rows:
+        index,calls,ns = map(int,(b,n,t))
+        if (stamp!=str(epoch) or kind not in groups or index in groups[kind]
+                or index>=len(LIMITS_NS) or not calls):
+            raise ValueError('invalid fault endpoint bucket')
+        low = 0 if index==0 else LIMITS_NS[index-1]+1
+        if not low*calls<=ns<=LIMITS_NS[index]*calls:
+            raise ValueError('fault endpoint time outside bucket')
+        groups[kind][index] = dict(upper_ns=LIMITS_NS[index],calls=calls,elapsed_ns=ns)
+    for index,total in totals.items():
+        for key in ('calls','elapsed_ns'):
+            if sum(row[index][key] for row in groups.values() if index in row)!=total[key]:
+                raise ValueError('fault endpoint buckets do not reconstruct the receive intervals')
+    return {kind:[rows[i] for i in sorted(rows)] for kind,rows in groups.items()}
+
+
 def decode_gaps(serial, epoch, events):
     if 'alter.scope-gap' not in serial:
+        if 'alter.scope-turn' in serial:
+            raise ValueError('fault endpoints without receive intervals')
         return None
     bins = {kind: {} for kind in GAPS}
     maxima = {}
@@ -230,7 +256,8 @@ def decode_gaps(serial, epoch, events):
     if (len(largest) != min(16, count)
             or (count and largest[0]['elapsed_ns'] != max(maxima.values()))):
         raise ValueError('missing longest gaps')
-    return {'histograms': {kind: [rows[index] for index in range(len(LIMITS_NS))]
+    return {'fault_endpoints':decode_turns(serial,epoch,bins[GAPS[0]]),
+            'histograms': {kind: [rows[index] for index in range(len(LIMITS_NS))]
                            for kind, rows in bins.items()}, 'maximum_ns': maxima, 'largest': largest}
 
 

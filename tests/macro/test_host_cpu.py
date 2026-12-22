@@ -38,8 +38,10 @@ class HostCpu(unittest.TestCase):
             def stats(command):
                 self.assertEqual(command,'query-blockstats')
                 return [dict(device='disk',stats=dict(rd_bytes=0))]
+            serial = Mock()
+            serial.stat.return_value.st_size = 0
             receive(io.BytesIO(frame.encode()),'Linux',3_000_000_000,record,1,10,
-                    Mock(),Mock(),stats if profile else None,{'vcpu0':Mock()})
+                    Mock(),serial,stats if profile else None,{'vcpu0':Mock()})
             return record['samples'][0]
         plain = sample(False)
         self.assertNotIn('host_threads',plain)

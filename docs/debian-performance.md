@@ -341,11 +341,33 @@ samples as descriptive.
 The same command accepts complete SMP images with a
 `nanami-alpha-core-placement` build manifest. Use separate, unprofiled
 baseline and candidate records. The comparison allows a change to
-exactly one of Alpha and ext2. It checks the donor, placement, installed
+one service among Alpha, ext2 and Alter/Linux. The two Alter personalities
+link common code, so the report records both hashes when they change.
+It checks the donor, placement, installed
 components, boot payloads, toolchain and measurement scripts across
 all plans. Regenerating filesystem metadata can change the disk image
 hash. The pooled JSON preserves each build and guest image hash under
 `smp_builds`. Keep diagnostic records in a separate analysis.
+
+Git status, checkout and clone initialize their repository with Git during
+setup. To measure the first Git invocation after boot, run only
+`--workloads git-hash-object --warmup 1 --iterations 3 --boots 2`
+in each plan. It reads the 4 MiB fixture with no repository setup and
+checks the exact Git blob ID. The first command includes loader work and
+input access. The host page cache can be warm. Keep that observation
+separate from the three subsequent calls per boot.
+
+```sh
+python3 -B tests/macro/pool.py --before "$A1" "$A2" --after "$B1" "$B2" \
+  --output blob-pool.json
+python3 -B tests/macro/first_invocation.py blob-pool.json --bench bench \
+  --output blob-first.json
+```
+
+The second command rebuilds the pool from the raw captures, rejects
+setup and mixed workloads, and reports both series in ns. Its first
+series contains one point per guest boot. The warm series uses the
+ordinary summary, which excludes the first command.
 
 For a full order-balanced plot, use the pooled JSON as the input and
 point `--pooled` at the raw result directory. The plotter checks every

@@ -1465,7 +1465,18 @@ corresponding command medians were 66.88 and 242.12 ms. All measured
 commands issued writes and flushes. Device times can overlap. Keep the
 full series for diagnosis only. A host functional test on CPUs 6 and 7
 was finishing during the first Linux boot, which ran on CPUs 8, 10,
-12 and 14. Repeat in the other order with the host test excluded.
+12 and 14.
+
+The repeat at 14:22:54, 14:23:31, 14:24:06 and 14:24:48 JST used ABBA
+without the host test. All 16 guest boots passed replay. On Alter/Linux
+all 64 timed transactions issued 13 writes totalling 616 KiB and five
+flushes each. The command median changed from 67.84 to 68.79 ms and
+the QEMU flush median from 5.01 to 5.10 ms. Linux changed from 181.44
+to 191.25 ms with four flushes per transaction. Including setup,
+verification and sync, the median boot interval increased by 5.93% on
+Alter/Linux and 8.84% on Linux. The two isolated diagnostics disagree
+on the direction and do not establish a placement effect on SQLite.
+See `bench/figures/2026-12-22T14:24:06+09:00-sql-repeat-command-io.json`.
 
 ```sh
 base=bench/figures/2026-12-22T12:15:36+09:00-metadata-repeat-four
@@ -1506,6 +1517,14 @@ evaluate sustained warm hashing. Keep the single pass for commands with
 a larger startup component. Both include file access, computation and
 process lifetime. Host intervals include scheduling and message delivery.
 No constant overhead was subtracted.
+
+The repeat at 14:25:25 JST pinned four vCPUs to 8, 10, 12 and 14.
+The single read gave 5.703 ms on Linux and 9.486 ms on Alter/Linux.
+All 18 Alter/Linux commands exceeded the 5% clock review threshold.
+The host median was 10.625 ms. Sixteen passes took 52.337 and
+68.564 ms respectively, with no flags on either guest. The time
+relative to Linux then ranged from 1.310 to 1.332 across clocks.
+This measures repeated access to one file, not 64 MiB of distinct data.
 
 ### Four-vCPU service swap on 22 December 2026
 

@@ -12,6 +12,7 @@ path = "src/alpha_main.rs"
 required-features = ["alpha-entry"]
 
 [dependencies]
+spin = { version = "=0.9.9", default-features = false, features = ["mutex", "spin_mutex"] }
 embedded-graphics = "0.8.1"
 nanami-uapi = { path = "servers/uapi" }
 nun = { path = "../spencer/Nun", features = ["custom-panic-handler"] }

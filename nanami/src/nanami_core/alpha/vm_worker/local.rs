@@ -3,7 +3,9 @@
 use super::*;
 use nun::MessageInfo;
 
-fn slot(index: usize) -> Word { make_root_slot_descriptor(BITS, index) }
+fn slot(index: usize) -> Word {
+    make_root_slot_descriptor(BITS, index)
+}
 
 struct Local;
 impl window::Leaves for Local {
@@ -12,7 +14,9 @@ impl window::Leaves for Local {
     fn zero(&mut self, index: usize) {
         // The previous UNMAP and shootdown have completed, or this is a
         // fresh pool slot. This alias is in the worker's address space.
-        unsafe { ptr::write_bytes((SCRATCH + index * PAGE_SIZE) as *mut u8, 0, PAGE_SIZE); }
+        unsafe {
+            ptr::write_bytes((SCRATCH + index * PAGE_SIZE) as *mut u8, 0, PAGE_SIZE);
+        }
     }
 
     fn map(&mut self, index: usize, va: usize, rights: usize) -> Result<(), CapabilityError> {
@@ -27,6 +31,11 @@ impl window::Leaves for Local {
 
 pub(super) extern "C" fn entry() -> ! {
     let shared = unsafe { &*(STATE as *const Shared) };
+    let apic = if option_env!("NANAMI_VM_WORKER_TRACE") == Some("1") {
+        core::arch::x86_64::__cpuid(1).ebx as usize >> 24
+    } else {
+        0
+    };
     let mut reply = false;
     loop {
         let mut info = MessageInfo::normal(true, if reply { 3 } else { 0 }, 0);
@@ -37,26 +46,61 @@ pub(super) extern "C" fn entry() -> ! {
             arch::ipc_port::receive(slot(PORT), &mut info, &mut caller)
         };
         reply = false;
-        if result.is_err() || !info.is_normal() { continue; }
+        if result.is_err() || !info.is_normal() {
+            continue;
+        }
         let buf = arch::ipc_buffer::get_ipc_buffer();
         use nanami_uapi::os::{FAULT_RECEIVER_BADGE, VM_PAGE_NEW, VM_RECEIVER_FAULT};
         let result = if caller & FAULT_RECEIVER_BADGE != 0 {
             let va = buf.get_message(5);
-            if info.message_length() != 2 || info.transfer_count() != 0
+            if info.message_length() != 2
+                || info.transfer_count() != 0
                 || buf.get_message(4) != VM_RECEIVER_FAULT
-            { Err(CapabilityError::PermissionDenied) } else {
-                shared.try_with(|w| w.apply(&mut Local, caller, caller ^ FAULT_RECEIVER_BADGE,
-                    va, VM_PAGE_NEW, 3)).unwrap_or(Ok(false))
+            {
+                Err(CapabilityError::PermissionDenied)
+            } else {
+                shared
+                    .try_with(|w| {
+                        w.apic = apic;
+                        w.apply(
+                            &mut Local,
+                            caller,
+                            caller ^ FAULT_RECEIVER_BADGE,
+                            va,
+                            VM_PAGE_NEW,
+                            3,
+                        )
+                    })
+                    .unwrap_or(Ok(false))
             }
-        } else if info.message_length() == 5 && info.transfer_count() == 0
+        } else if info.message_length() == 5
+            && info.transfer_count() == 0
             && buf.get_message(4) == OS_REQUEST_VM_WORKER_PAGE
         {
-            let (pid, va, op, rights) = (buf.get_message(5), buf.get_message(6),
-                buf.get_message(7), buf.get_message(8));
-            shared.try_with(|w| w.apply(&mut Local, caller, pid, va, op, rights)).unwrap_or(Ok(false))
-        } else { Err(CapabilityError::InvalidArgument) };
+            let (pid, va, op, rights) = (
+                buf.get_message(5),
+                buf.get_message(6),
+                buf.get_message(7),
+                buf.get_message(8),
+            );
+            shared
+                .try_with(|w| {
+                    w.apic = apic;
+                    w.apply(&mut Local, caller, pid, va, op, rights)
+                })
+                .unwrap_or(Ok(false))
+        } else {
+            Err(CapabilityError::InvalidArgument)
+        };
         let buf = arch::ipc_buffer::get_ipc_buffer();
-        buf.configure_message(4, if result.is_ok() { OS_RESPONSE_OK } else { OS_RESPONSE_FATAL });
+        buf.configure_message(
+            4,
+            if result.is_ok() {
+                OS_RESPONSE_OK
+            } else {
+                OS_RESPONSE_FATAL
+            },
+        );
         buf.configure_message(5, Word::from(result.unwrap_or(false)));
         buf.configure_message(6, 0);
         reply = true;

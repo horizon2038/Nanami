@@ -11,6 +11,17 @@ fn call_os_port(code: Word, a: Word, b: Word, c: Word, d: Word, words: Word) -> 
     CALLS.with_borrow_mut(|calls| calls.push((code, a, b, c, d, words)));
     REPLY.with_borrow(Clone::clone)
 }
+// No endpoint bound in these transport tests.
+#[allow(dead_code)]
+mod ipc {
+    pub fn process_slot_descriptor(_: usize) -> usize { unreachable!() }
+}
+fn call_port(_: Word, _: Word, _: Word, _: Word, _: Word, _: Word, _: u8) -> Reply {
+    panic!("unbound runtime sent a local request")
+}
+#[allow(dead_code)]
+#[path = "../../nanami/servers/libs/nanami-runtime/src/vm_worker.rs"]
+mod vm_worker;
 #[path = "../../nanami/servers/libs/nanami-runtime/src/anonymous_fault.rs"]
 mod production;
 

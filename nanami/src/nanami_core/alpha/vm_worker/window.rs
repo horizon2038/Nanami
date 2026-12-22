@@ -1,9 +1,8 @@
 //! One shared control page per worker. Each live grant names one address
 //! space, one supervisor and an initially empty interval inside a leaf table.
 //! Frames remain charged to the worker until the primary takes the grant.
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 use nanami_uapi::os::{VM_PAGE_BACKED, VM_PAGE_NEW, VM_PAGE_PROTECT, VM_PAGE_RELEASE};
+use spin::Mutex;
 
 pub const PAGES: usize = 8;
 pub const PAGE: usize = 4096;
@@ -16,6 +15,7 @@ pub struct Window {
     pub count: usize,
     pub rights: [u8; PAGES],
     pub uncertain: u16,
+    pub apic: usize,
     pub maps: usize,
     pub unmaps: usize,
     pub protects: usize,
@@ -38,16 +38,28 @@ impl Window {
 
     /// False always means no effect. Exceptions from an invocation can
     /// include an unacknowledged shootdown. Never reuse that frame locally.
-    pub fn apply<L: Leaves>(&mut self, leaves: &mut L, caller: usize, pid: usize, va: usize,
-        op: usize, rights: usize) -> Result<bool, L::Error>
-    {
-        if caller == 0 || caller != self.supervisor || pid != self.pid || va < self.base
-            || va % PAGE != 0 || self.uncertain != 0
+    pub fn apply<L: Leaves>(
+        &mut self,
+        leaves: &mut L,
+        caller: usize,
+        pid: usize,
+        va: usize,
+        op: usize,
+        rights: usize,
+    ) -> Result<bool, L::Error> {
+        if caller == 0
+            || caller != self.supervisor
+            || pid != self.pid
+            || va < self.base
+            || va % PAGE != 0
+            || self.uncertain != 0
         {
             return Ok(false);
         }
         let i = (va - self.base) / PAGE;
-        if i >= self.count { return Ok(false); }
+        if i >= self.count {
+            return Ok(false);
+        }
         let old = self.rights[i] as usize;
         match (op, rights) {
             (VM_PAGE_NEW, 3) if old == 0 => {}
@@ -56,7 +68,9 @@ impl Window {
             (VM_PAGE_PROTECT | VM_PAGE_BACKED, 1 | 3) if old != 0 => {}
             _ => return Ok(false),
         }
-        if old == rights { return Ok(true); }
+        if old == rights {
+            return Ok(true);
+        }
         self.uncertain |= 1 << i;
         if old != 0 {
             leaves.unmap(i, va)?;
@@ -68,44 +82,38 @@ impl Window {
         }
         self.uncertain &= !(1 << i);
         self.rights[i] = rights as u8;
-        if old == 0 { self.maps += 1; }
-        else if rights == 0 { self.unmaps += 1; }
-        else { self.protects += 1; }
+        if old == 0 {
+            self.maps += 1;
+        } else if rights == 0 {
+            self.unmaps += 1;
+        } else {
+            self.protects += 1;
+        }
         Ok(true)
     }
 }
 
 #[repr(C, align(64))]
 pub struct Shared {
-    locked: AtomicBool,
-    window: UnsafeCell<Window>,
+    window: Mutex<Window>,
 }
 const _: () = assert!(core::mem::size_of::<Shared>() <= PAGE);
 
-// Shared is mapped only by two trusted Alpha PCBs on distinct cores. The
-// critical section never waits for an IPC peer. A worker never spins behind
-// a preempted primary, and the primary takes only a copy under this lock.
-unsafe impl Sync for Shared {}
-
 impl Shared {
     pub fn new() -> Self {
-        Self { locked: AtomicBool::new(false), window: UnsafeCell::new(Window::default()) }
+        Self {
+            window: Mutex::new(Window::default()),
+        }
     }
 
+    // A worker never spins behind a preempted primary. The critical section
+    // covers a single leaf and contains no blocking IPC or allocation.
     pub fn try_with<R>(&self, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
-        self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
-        struct Unlock<'a>(&'a AtomicBool);
-        impl Drop for Unlock<'_> {
-            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
-        }
-        let _unlock = Unlock(&self.locked);
-        Some(f(unsafe { &mut *self.window.get() }))
+        self.window.try_lock().map(|mut state| f(&mut state))
     }
 
+    // The primary moves the grant out before doing any ownership work.
     pub fn exchange(&self, next: Window) -> Window {
-        loop {
-            if let Some(prev) = self.try_with(|w| core::mem::replace(w, next)) { return prev; }
-            core::hint::spin_loop();
-        }
+        core::mem::replace(&mut *self.window.lock(), next)
     }
 }

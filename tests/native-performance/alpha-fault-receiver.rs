@@ -121,6 +121,10 @@ mod arch {
         pub fn copy(root: Word, index: Word, source: Word) -> ResultCode {
             call(Call::Copy(root, index, source))
         }
+        pub fn remove(root: Word, index: Word) -> ResultCode {
+            assert_eq!((root, index), (slot(24), 3));
+            Ok(())
+        }
         pub fn demote(root: Word, index: Word, rights: Word) -> ResultCode {
             assert_eq!((root, index, rights), (slot(24), 2, 3));
             Ok(())

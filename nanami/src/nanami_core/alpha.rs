@@ -543,7 +543,7 @@ impl Alpha {
             // Reconcile local PTEs before inspecting ownership, including
             // fault, fork, copy, exec, exit and asynchronous teardown paths.
             #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
-            self.reconcile_vm_workers();
+            self.reconcile_vm_workers(event);
             if let Err(error) = self.grow_heap() {
                 error!("[alpha.heap] expansion failed: {:?}", error);
             }

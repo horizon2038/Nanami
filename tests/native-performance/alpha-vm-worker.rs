@@ -1,0 +1,179 @@
+#[path = "../../nanami/src/nanami_core/alpha/vm_worker/window.rs"]
+mod window;
+use nanami_uapi::os::*;
+use window::*;
+
+const BASE: usize = 1 << 32;
+
+fn grant() -> Window {
+    Window {
+        supervisor: 17,
+        pid: 42,
+        base: BASE,
+        count: PAGES,
+        ..Window::default()
+    }
+}
+
+#[derive(Default)]
+struct Mock {
+    events: Vec<(usize, usize)>,
+    fail: bool,
+}
+
+impl Leaves for Mock {
+    type Error = ();
+    fn zero(&mut self, i: usize) {
+        self.events.push((i, 8));
+    }
+    fn map(&mut self, i: usize, va: usize, r: usize) -> Result<(), ()> {
+        assert_eq!(va, BASE + PAGE * i);
+        self.events.push((i, r));
+        if self.fail {
+            return Err(());
+        }
+        Ok(())
+    }
+    fn unmap(&mut self, i: usize, va: usize) -> Result<(), ()> {
+        assert_eq!(va, BASE + PAGE * i);
+        self.events.push((i, 0));
+        if self.fail {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn never_cross_a_leaf_table_or_wrap() {
+    assert_eq!(Window::capacity(BASE), PAGES);
+    assert_eq!(Window::capacity(BASE - PAGE), 0);
+    assert_eq!(Window::capacity(BASE + (1 << 21) - PAGE), 1);
+    assert_eq!(Window::capacity((1 << 47) - 2 * PAGE), 2);
+    assert_eq!(Window::capacity(1 << 47), 0);
+    assert_eq!(Window::capacity(usize::MAX & !(PAGE - 1)), 0);
+}
+
+#[test]
+fn rejected_requests_do_not_modify_memory() {
+    let mut w = grant();
+    let mut m = Mock::default();
+    for (caller, pid, va, op, rights) in [
+        (0, 42, BASE, VM_PAGE_NEW, 3),
+        (18, 42, BASE, VM_PAGE_NEW, 3),
+        (17, 41, BASE, VM_PAGE_NEW, 3),
+        (17, 42, BASE + 1, VM_PAGE_NEW, 3),
+        (17, 42, BASE + PAGES * PAGE, VM_PAGE_NEW, 3),
+        (17, 42, BASE - PAGE, VM_PAGE_NEW, 3),
+        (17, 42, BASE, VM_PAGE_BACKED, 3),
+        (17, 42, BASE, VM_PAGE_RELEASE, 0),
+        (17, 42, BASE, VM_PAGE_PROTECT, 7),
+        (17, 42, BASE, VM_PAGE_NEW, 1),
+        (17, 42, BASE, 295, 3),
+    ] {
+        assert_eq!(w.apply(&mut m, caller, pid, va, op, rights), Ok(false));
+    }
+    assert!(m.events.is_empty());
+}
+
+#[test]
+fn zero_new_reuse_and_preserve_across_protection() {
+    let mut w = grant();
+    let mut m = Mock::default();
+    for (op, rights, expected) in [
+        (VM_PAGE_NEW, 3, true),
+        (VM_PAGE_NEW, 3, false),
+        (VM_PAGE_BACKED, 1, true),
+        (VM_PAGE_PROTECT, 3, true),
+        (VM_PAGE_RELEASE, 0, true),
+        (VM_PAGE_NEW, 3, true),
+    ] {
+        assert_eq!(
+            w.apply(&mut m, 17, 42, BASE + 2 * PAGE, op, rights),
+            Ok(expected)
+        );
+    }
+    assert_eq!(
+        m.events,
+        [
+            (2, 8),
+            (2, 3),
+            (2, 0),
+            (2, 1),
+            (2, 0),
+            (2, 3),
+            (2, 0),
+            (2, 8),
+            (2, 3)
+        ]
+    );
+    assert_eq!((w.maps, w.protects, w.unmaps), (2, 2, 1));
+    assert_eq!(w.rights[2], 3);
+}
+
+#[test]
+fn no_reuse_or_retry_after_unconfirmed_publish_or_removal() {
+    for present in [false, true] {
+        let mut w = grant();
+        let mut m = Mock::default();
+        if present {
+            assert_eq!(w.apply(&mut m, 17, 42, BASE, VM_PAGE_NEW, 3), Ok(true));
+        }
+        m.fail = true;
+        let (op, r) = if present {
+            (VM_PAGE_RELEASE, 0)
+        } else {
+            (VM_PAGE_NEW, 3)
+        };
+        assert_eq!(w.apply(&mut m, 17, 42, BASE, op, r), Err(()));
+        assert_eq!(w.uncertain, 1);
+        m.fail = false;
+        m.events.clear();
+        assert_eq!(w.apply(&mut m, 17, 42, BASE, VM_PAGE_NEW, 3), Ok(false));
+        assert!(m.events.is_empty());
+    }
+}
+
+#[test]
+fn handoff_never_exposes_a_partial_transition() {
+    use std::sync::Barrier;
+    let shared = Shared::new();
+    let barrier = Barrier::new(2);
+    shared.exchange(grant());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            shared
+                .try_with(|w| {
+                    w.rights[0] = 3;
+                    barrier.wait();
+                    barrier.wait();
+                    w.rights[1] = 1;
+                })
+                .unwrap()
+        });
+        barrier.wait();
+        assert!(shared.try_with(|_| ()).is_none());
+        barrier.wait();
+        let old = shared.exchange(Window::default());
+        assert_eq!(old.rights[..2], [3, 1]);
+        assert_eq!(shared.try_with(|w| w.pid), Some(0));
+    });
+}
+
+#[test]
+fn contended_core_does_not_block_a_different_core() {
+    let a = Shared::new();
+    let b = Shared::new();
+    a.exchange(grant());
+    b.exchange(grant());
+    a.try_with(|_| {
+        assert!(a.try_with(|_| ()).is_none());
+        assert_eq!(
+            b.try_with(|w| w.apply(&mut Mock::default(), 17, 42, BASE, VM_PAGE_NEW, 3)),
+            Some(Ok(true))
+        );
+    })
+    .unwrap();
+    assert_eq!(b.exchange(Window::default()).maps, 1);
+    assert_eq!(a.exchange(Window::default()).maps, 0);
+}

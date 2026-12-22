@@ -287,6 +287,19 @@ pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR: Word = 0x1044;
 /// Request temporary locality for a parked task (arg0). arg1 = 1 selects
 /// its supervisor, 0 restores the assigned CPU. Returns 1 while temporary.
 pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
+
+/// Optional supervisor VM endpoint. BIND installs a badged local endpoint.
+/// GRANT reserves a checked empty range. PAGE never forwards or retries.
+/// Only an explicit OK with detail0=0 permits the ordinary Alpha path.
+pub const OS_REQUEST_VM_WORKER_BIND: Word = 0x1046;
+pub const OS_REQUEST_VM_WORKER_GRANT: Word = 0x1047;
+pub const OS_REQUEST_VM_WORKER_PAGE: Word = 0x1048;
+pub const VM_WORKER_VERSION: Word = 1;
+pub const VM_PAGE_NEW: Word = 1;
+pub const VM_PAGE_RELEASE: Word = 2;
+pub const VM_PAGE_PROTECT: Word = 3;
+pub const VM_PAGE_BACKED: Word = 4;
+
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;

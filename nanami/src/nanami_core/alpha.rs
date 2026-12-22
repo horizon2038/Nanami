@@ -48,6 +48,8 @@ mod support;
 mod page_fill;
 mod threads;
 mod version_info;
+#[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+mod vm_worker;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "alpha/arch/x86_64.rs"]
@@ -229,6 +231,8 @@ pub struct Alpha {
     sealed_capability_root: Option<CapabilityDescriptor>,
     #[cfg(target_arch = "x86_64")]
     receivers: Vec<(Word, fault_receiver::Receiver)>,
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    workers: Vec<vm_worker::Worker>,
 }
 
 enum FaultDisposition {
@@ -399,10 +403,14 @@ impl Alpha {
             sealed_capability_root: None,
             #[cfg(target_arch = "x86_64")]
             receivers: Vec::new(),
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            workers: Vec::new(),
         })
     }
 
     pub fn start(&mut self) {
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        self.start_vm_workers();
         if crate::nanami_core::process::SAME_CORE_DIAGNOSTIC {
             crate::force_info!(
                 "[smp.diag] all-processes-core=0 kernel-cores={} kernel-smp-unchanged=true",
@@ -532,6 +540,10 @@ impl Alpha {
         };
 
         loop {
+            // Reconcile local PTEs before inspecting ownership, including
+            // fault, fork, copy, exec, exit and asynchronous teardown paths.
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            self.reconcile_vm_workers();
             if let Err(error) = self.grow_heap() {
                 error!("[alpha.heap] expansion failed: {:?}", error);
             }
@@ -698,6 +710,12 @@ impl Alpha {
         );
 
         let response = match request.code {
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            nanami_uapi::os::OS_REQUEST_VM_WORKER_BIND =>
+                response_from_details_result(self.bind_vm_worker(request)),
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            nanami_uapi::os::OS_REQUEST_VM_WORKER_GRANT =>
+                response_from_detail_result(self.grant_vm_window(request)),
             OS_REQUEST_DEBUG_PING => {
                 info!(
                     "[ipc] ping from pid={:>3} token={:#018x}",

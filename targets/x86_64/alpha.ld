@@ -11,6 +11,8 @@ SECTIONS
     . = 0x1000;
     .text ALIGN(0x1000) : { *(.text) *(.text.*) } :text
     .rodata ALIGN(0x1000) : { *(.rodata) *(.rodata.*) } :rodata
+    __alpha_ro = ADDR(.rodata);
+    __alpha_rw = ADDR(.data);
     .data ALIGN(0x1000) : { *(.data) *(.data.*) } :data
     .bss ALIGN(0x1000) : {
         __alpha_environment = .;

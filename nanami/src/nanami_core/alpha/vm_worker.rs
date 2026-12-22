@@ -1,0 +1,181 @@
+//! The primary owns process lifetime, allocation and cross-VM operations.
+//! Workers own disjoint, bounded grants. No pointer into the primary's
+//! Rust heap, root node or capability bookkeeping crosses the boundary.
+use super::*;
+use nanami_uapi::os::{OS_REQUEST_VM_WORKER_PAGE, VM_WORKER_VERSION};
+use nun::capability_call::address_space::Attribute;
+use window::{Shared, Window, PAGES};
+
+mod boot;
+mod local;
+mod window;
+
+const DIRECTORY: usize = 69;
+const BITS: usize = 6;
+const PCB: usize = 1;
+const SPACE: usize = 2;
+const ROOT: usize = 3;
+const CONTROL: usize = 4;
+const IPC: usize = 5;
+const STACK_PAGES: usize = 4;
+
+// Worker CSpace, reached via ROOT in the primary.
+const PORT: usize = 1;
+const TARGET: usize = 2;
+const POOL: usize = 8;
+
+// Same addresses in each *private* worker VM.
+const STATE: usize = 0x400_0000;
+const BUFFER: usize = STATE + PAGE_SIZE;
+const STACK_TOP: usize = BUFFER + (1 + STACK_PAGES) * PAGE_SIZE;
+const SCRATCH: usize = STACK_TOP + PAGE_SIZE;
+const SHARED_BASE: usize = 0x6c00_0000;
+
+pub(super) struct Worker {
+    cpu: Word,
+    root: Word,
+    space: Word,
+    shared: &'static Shared,
+    frames: [Option<Word>; PAGES],
+    active: Option<Grant>,
+    disabled: bool,
+}
+
+struct Grant {
+    pid: Word,
+    first: Word,
+    pages: Word,
+}
+
+fn child(node: Word, index: Word) -> Word {
+    make_child_slot_descriptor(node, BITS, index)
+}
+
+impl Alpha {
+    pub(super) fn bind_vm_worker(&mut self, req: OsRequestEvent) -> Result<(Word, Word), CapabilityError> {
+        if req.arg1 != VM_WORKER_VERSION || req.arg2 | req.arg3 != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let task = self.processes.find_entry_by_pid(req.identifier)
+            .filter(|t| t.pid != 0 && !t.exited && !t.capabilities_sealed && !t.resource_quarantined)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        let Some(w) = self.workers.iter().find(|w| w.cpu == task.affinity && !w.disabled)
+            else { return Ok((0, 0)); };
+        self.validate_legacy_destination(task.pid, req.arg0)?;
+        let cap = make_child_slot_descriptor(task.root_node, PROCESS_ROOT_RADIX, req.arg0);
+        arch::node::copy(task.root_node, req.arg0, child(w.root, PORT))?;
+        arch::ipc_port::identify(cap, task.pid)
+            .and_then(|_| arch::node::demote(task.root_node, req.arg0, IDENTIFIED_IPC_RIGHTS))
+            .inspect_err(|_| { let _ = arch::node::remove(task.root_node, req.arg0); })?;
+        crate::force_info!("[alpha.vm] bind pid={} cpu={}", task.pid, w.cpu);
+        Ok((VM_WORKER_VERSION, w.cpu))
+    }
+
+    pub(super) fn grant_vm_window(&mut self, req: OsRequestEvent) -> Result<Word, CapabilityError> {
+        let (pid, base) = (req.arg0, req.arg1);
+        let mut count = Window::capacity(base);
+        if req.arg2 | req.arg3 != 0 || count == 0 { return Ok(0); }
+        let caller = self.processes.find_entry_by_pid(req.identifier)
+            .filter(|t| t.pid != 0 && !t.exited && !t.capabilities_sealed && !t.resource_quarantined)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        let Some(index) = self.workers.iter().position(|w| w.cpu == caller.affinity && !w.disabled)
+            else { return Ok(0); };
+        self.processes.authorize_memory_inspection(caller.pid, pid, true)?;
+        let task = self.processes.find_entry_by_pid(pid)
+            .filter(|t| t.reaper_pid == caller.pid && t.pid != caller.pid && t.capabilities_sealed
+                && !t.exited && !t.resource_quarantined)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        if !self.processes.vm_users_sealed(pid) { return Ok(0); }
+        let owner = self.processes.memory_entry(task.pid).ok_or(CapabilityError::InvalidArgument)?;
+        if base < owner.user_heap_limit_va { return Ok(0); }
+        while !self.fresh_memory_range(pid, base, base + count * PAGE_SIZE)? {
+            if count == 1 { return Ok(0); }
+            count /= 2;
+        }
+        self.invalidate_process_copy_mappings(pid)?;
+        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+        self.memory.ensure_page_tables(owner.address_space, base, vm)?;
+        let w = &mut self.workers[index];
+        if !w.refill(&mut self.memory, count)? { return Ok(0); }
+        // Slots are owned before the first guest PTE can become visible.
+        // These fixed high addresses cannot advance the native heap cursor.
+        let Ok((_, space, first)) = self.processes.reserve_private_replacement_slots(
+            pid, count, PROCESS_FRAME_TOTAL_PAGES) else { return Ok(0); };
+        if let Err(e) = arch::node::copy(w.root, TARGET, space) {
+            self.processes.recycle_private_frame_slots(pid, first, count);
+            w.disabled = true;
+            return Err(e);
+        }
+        w.active = Some(Grant { pid, first, pages: count });
+        w.shared.exchange(Window { supervisor: caller.pid, pid, base, count, ..Window::default() });
+        Ok(1)
+    }
+
+    pub(super) fn reconcile_vm_workers(&mut self) {
+        for worker in &mut self.workers {
+            if let Some(grant) = worker.active.take() {
+                let window = worker.shared.exchange(Window::default());
+                // A failed ownership handoff must never let a subsequent
+                // dispatch reuse live RAM. No IPC is issued under the lock.
+                worker.reconcile(grant, window, &mut self.memory, &mut self.processes)
+                    .expect("VM worker ownership handoff failed");
+            }
+        }
+    }
+}
+
+impl Worker {
+    fn refill(&mut self, memory: &mut MemoryManager, pages: usize) -> Result<bool, CapabilityError> {
+        let rw = Attribute::READ | Attribute::WRITE;
+        for i in 0..pages {
+            if self.frames[i].is_some() { continue; }
+            let physical = match memory.allocate_process_frame(self.root, BITS, POOL + i) {
+                Ok(frame) => frame,
+                Err(_) => { self.disabled = true; return Ok(false); }
+            };
+            self.frames[i] = Some(physical);
+            if let Err(e) = arch::address_space::map(self.space, child(self.root, POOL + i),
+                SCRATCH + i * PAGE_SIZE, rw)
+            {
+                self.disabled = true;
+                return Err(e);
+            }
+        }
+        Ok(true)
+    }
+
+    fn reconcile(&mut self, grant: Grant, state: Window, memory: &mut MemoryManager,
+        processes: &mut ProcessManager) -> Result<(), CapabilityError>
+    {
+        if state.pid != grant.pid || state.count != grant.pages {
+            return Err(CapabilityError::Fatal);
+        }
+        arch::node::remove(self.root, TARGET)?;
+        let mut first_free = 0;
+        for i in 0..grant.pages {
+            let uncertain = state.uncertain & (1 << i) != 0;
+            if state.rights[i] == 0 && !uncertain { continue; }
+            let va = state.base + i * PAGE_SIZE;
+            let physical = self.frames[i].ok_or(CapabilityError::Fatal)?;
+            let frame = memory.physical_frame_descriptor_from_index(physical)
+                .ok_or(CapabilityError::Fatal)?;
+            // Retire the private initialization alias before giving the
+            // physical reference to the guest's ordinary ownership ledger.
+            arch::address_space::unmap(self.space, child(self.root, POOL + i), SCRATCH + i * PAGE_SIZE)?;
+            arch::node::remove(self.root, POOL + i)?;
+            self.frames[i] = None;
+            processes.register_pool_alias(grant.pid, va, grant.first + first_free, physical)?;
+            first_free += 1;
+            let vm = processes.vm_space_mut(grant.pid).ok_or(CapabilityError::Fatal)?;
+            vm.record_frame(va, frame).map_err(|_| CapabilityError::Fatal)?;
+            vm.set_permissions(va, state.rights[i] as usize);
+            if uncertain { vm.mark_mapping_uncertain(va); }
+        }
+        processes.recycle_private_frame_slots(grant.pid, grant.first + first_free, grant.pages - first_free);
+        if option_env!("NANAMI_VM_WORKER_TRACE") == Some("1") {
+            crate::force_info!("[alpha.vm] cpu={} pid={} map={} unmap={} protect={} kept={}",
+                self.cpu, grant.pid, state.maps, state.unmaps, state.protects, first_free);
+        }
+        Ok(())
+    }
+}

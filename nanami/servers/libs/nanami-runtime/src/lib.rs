@@ -18,6 +18,8 @@ pub use memory_pages::MemoryPageFactory;
 pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
 mod release_pages;
 mod memory_fresh;
+mod vm_worker;
+pub use vm_worker::bind_vm_worker;
 mod anonymous_fault;
 pub use anonymous_fault::{request_process_zero_tail, request_process_zero_tail_supported};
 pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
@@ -950,6 +952,9 @@ pub fn request_process_map_initialized_protected_at(
     if permissions == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if source == 0 && source_bytes == 0 && permissions == 3
+        && vm_worker::page(target_pid, base, mapped_bytes, VM_PAGE_NEW, 3)?
+    { return Ok(()); }
     request_map_initialized(target_pid, base, mapped_bytes, source, source_bytes, Some(permissions))
 }
 
@@ -1479,6 +1484,7 @@ pub fn request_process_mapping_protect(
     if target_pid == 0 || base_vaddr & 4095 != 0 || bytes == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, bytes, VM_PAGE_PROTECT, permissions)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_PROCESS_MAPPING_PROTECT,
         target_pid,
@@ -1500,6 +1506,7 @@ pub fn request_process_mapping_protect_sparse(
     if target_pid == 0 || base_vaddr & 4095 != 0 || bytes == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, bytes, VM_PAGE_BACKED, permissions)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_PROCESS_MAPPING_PROTECT, target_pid, base_vaddr, bytes,
         permissions | OS_MAPPING_PROTECT_BACKED_ONLY, 5,
@@ -1562,6 +1569,7 @@ pub fn request_process_mapping_release_sparse(
     if target_pid == 0 || base_vaddr == 0 || size_bytes == 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, size_bytes, VM_PAGE_RELEASE, 0)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_MAPPING_RELEASE,
         base_vaddr,

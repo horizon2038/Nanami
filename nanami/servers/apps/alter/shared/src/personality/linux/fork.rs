@@ -5,6 +5,16 @@ use super::{
     LINUX_CLONE_VM, LINUX_SIGCHLD, REG_FS_BASE, SYS_CLONE,
 };
 
+// Opt-in, local counter ticks. Do not emit anything until the child is
+// ready and all the intervals have been sampled.
+const PROFILE: bool = matches!(option_env!("NANAMI_FORK_PHASES"), Some(s)
+    if s.len() == 1 && s.as_bytes()[0] == b'1');
+
+#[inline(always)]
+fn stamp() -> u64 {
+    if PROFILE { nanami_runtime::diagnostics::local_stamp().unwrap_or(0) } else { 0 }
+}
+
 pub(super) fn sys_fork(
     runtime: &mut Runtime,
     parent_pid: Word,
@@ -29,6 +39,7 @@ pub(super) fn sys_fork(
             return Err(EINVAL);
         }
     }
+    let entry = stamp();
     // Keep the consumed parent values at the original snapshot point. The
     // image name must remain owned across process construction and mutation.
     let (parent_pcb, parent_fs_base, parent_owner_pid, parent_terminal_id,
@@ -71,6 +82,7 @@ pub(super) fn sys_fork(
     // Legacy named-image launches only track the stack; keep eager fork until
     // their data-page rights can be validated by the write-fault handler too.
     let private_cow = cfg!(target_arch = "x86_64") && parent_has_tracked_image;
+    let snapshot = stamp();
     let created = if private_cow {
         super::private_memory::mark_shared(runtime, parent_pid);
         super::private_memory::with_vm_quiescence(runtime, parent_pid, || {
@@ -91,6 +103,7 @@ pub(super) fn sys_fork(
                 .map_err(map_request_error)
         })
     };
+    let created_at = stamp();
     let child_pid = match created {
         Ok(pid) => pid,
         Err(errno) => {
@@ -129,6 +142,7 @@ pub(super) fn sys_fork(
         discard_spawned_child(child_pid);
         return Err(error);
     }
+    let registers = stamp();
     if !runtime.install_managed_child_process(
         child_pid,
         parent_pid,
@@ -167,6 +181,7 @@ pub(super) fn sys_fork(
         runtime.remove_process(child_pid);
         return Err(error);
     }
+    let installed = stamp();
     if let Err(error) = fork_step(
         "clone files",
         inherit_linux_files(runtime, parent_pid, child_pid),
@@ -175,6 +190,7 @@ pub(super) fn sys_fork(
         runtime.remove_process(child_pid);
         return Err(error);
     }
+    let files = stamp();
     if !runtime.inherit_mappings(parent_pid, child_pid) {
         nanami_runtime::println!(
             "[alter/linux] fork failed stage=track mappings parent={} child={} errno={}",
@@ -237,6 +253,7 @@ pub(super) fn sys_fork(
             }
         }
     }
+    let mapped = stamp();
     if let Err(error) = fork_step(
         "resume child",
         a9n_abi::arch::process_control_block::resume(child_pcb).map_err(|_| EIO),
@@ -249,6 +266,16 @@ pub(super) fn sys_fork(
     }
     if let Some(child) = runtime.managed_process_mut(child_pid) {
         child.rootfs.prepared = false;
+    }
+    if PROFILE {
+        let end = stamp();
+        nanami_runtime::println!(
+            "[alter.fork] parent={} child={} setup={} create={} registers={} install={} files={} mappings={} resume={}",
+            parent_pid, child_pid, snapshot.saturating_sub(entry),
+            created_at.saturating_sub(snapshot), registers.saturating_sub(created_at),
+            installed.saturating_sub(registers), files.saturating_sub(installed),
+            mapped.saturating_sub(files), end.saturating_sub(mapped),
+        );
     }
     Ok(child_pid)
 }

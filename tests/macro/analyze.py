@@ -149,6 +149,11 @@ def compatible(a,b):
     env = ('accel','vcpus','cpus','helper','ram_mib','qemu','kernel','disk','mode','env','cwd')
     db = ('archive_sha256','measure_sha256','input_sha256','config')
     left,right = a['metadata'],b['metadata']
+    # QMP verifies host affinity. A boot-list override can still put the
+    # controller and the workload on different guest CPUs between boots.
+    for section in ('build_bundle', 'profile'):
+        if (left.get(section) or {}).get('placement') != (right.get(section) or {}).get('placement'):
+            return False
     return (all(a['environment'][k]==b['environment'][k] for k in env)
             and all(left['debian'][k]==right['debian'][k] for k in db)
             and a['environment'].get('http_origin')==b['environment'].get('http_origin')

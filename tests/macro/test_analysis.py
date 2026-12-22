@@ -4,6 +4,22 @@ import analyze
 
 
 class Statistics(unittest.TestCase):
+    def test_history_distinguishes_guest_placement_with_identical_host_pins(self):
+        def boot(**extra):
+            env = dict(accel='kvm', vcpus=4, cpus=[8,10,12,14], helper=2, ram_mib=4096,
+                       qemu='qemu', kernel='kernel', disk='disk', mode='headless', env={}, cwd='/tmp')
+            deb = dict(archive_sha256='a', measure_sha256='m', input_sha256='i', config={})
+            meta = dict(debian=deb, linux={}, plan_sha256='p', submodules={}, **extra)
+            return dict(environment=env, metadata=meta, status='completed', workloads={},
+                        method={}, events=[])
+        fixed = boot(build_bundle={'placement':'1'})
+        self.assertTrue(analyze.compatible(fixed, boot(build_bundle={'placement':'1', 'commit':'new'})))
+        for other in ('0', 'default', None):
+            self.assertFalse(analyze.compatible(fixed, boot(build_bundle={'placement':other})))
+        self.assertFalse(analyze.compatible(fixed, boot()))
+        self.assertFalse(analyze.compatible(boot(profile={'placement':'@placement 4 0'}), boot()))
+        self.assertTrue(analyze.compatible(boot(), boot()))
+
     def test_intervals(self):
         self.assertIsNone(analyze.median_interval(list(range(5))))
         self.assertEqual(analyze.median_interval(list(range(6))),[0,5])

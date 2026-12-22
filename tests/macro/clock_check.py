@@ -39,6 +39,34 @@ def compare(arms,system,workload):
     return dict(before=before,after=after,time_ratio=ratios)
 
 
+def single(doc):
+    """Measure sensitivity to command duration without comparing different builds."""
+    from analyze import summary
+    from audit_boots import replay
+    meta = doc['metadata']
+    if (doc['status']!='completed' or meta['phase'] not in ('baseline','candidate','post-merge')
+            or not replay(doc)['valid']):
+        raise ValueError('expected a complete uninstrumented paired run')
+    result = {}
+    for name,stats in summary(doc).items():
+        if not stats['eligible']:
+            raise ValueError(f'ineligible workload {name}')
+        spec = doc['workloads'][name]
+        guests = {s:times(doc,s,name) for s in (LINUX,ALTER)}
+        normalized = {}
+        for clock in CLOCKS:
+            linux,alter = [guests[s]['clocks'][clock]['boots']['median'] for s in (LINUX,ALTER)]
+            normalized[clock] = alter/linux
+        result[name] = dict(amount=spec['amount'],unit=spec['unit'],systems=guests,
+                            normalized_time=normalized)
+    return dict(run_id=meta['run_id'],commit=meta['commit'],accel=doc['environment']['accel'],
+                cpus=doc['environment']['cpus'],workloads=result,
+                method='Durations in ns, lower is better. Divide the Alter/Linux median of boot '
+                       'medians by Linux on each clock independently. Flag commands with either '
+                       'secondary interval more than 5% away from the primary. Keep all timings. '
+                       'Host receipt includes transport and scheduling. Exclude warm-ups.')
+
+
 def check(record,bench):
     # Only inspect the retained workloads below. The render path continues
     # to require complete runs before plotting the entire original plan.
@@ -55,15 +83,23 @@ def check(record,bench):
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('comparison',type=Path)
-    parser.add_argument('--bench',type=Path,required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument('--bench',type=Path,help='source directory for a pooled comparison')
+    modes.add_argument('--single',action='store_true',help='read a single paired macro result')
     parser.add_argument('--output',type=Path,required=True)
     args = parser.parse_args()
     record = json.loads(args.comparison.read_bytes())
-    result = check(record,args.bench)
+    result = single(record) if args.single else check(record,args.bench)
     output = json.dumps(result,allow_nan=False,indent=2)+'\n'
     with args.output.open('x') as f:
         f.write(output)
     for key,row in result['workloads'].items():
+        if args.single:
+            for system,values in row['systems'].items():
+                print(key,system,*(f"{v['boots']['median']/1e6:.3f} ms"
+                                   for v in values['clocks'].values()),
+                      'review',len(values['review']))
+            continue
         for system,values in row.items():
             print(key,system,*(f'{100*(ratio-1):+.2f}%' for ratio in values['time_ratio'].values()),
                   'review',sum(len(values[arm]['review']) for arm in ('before','after')))

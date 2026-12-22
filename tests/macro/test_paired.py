@@ -127,3 +127,22 @@ class Paired(unittest.TestCase):
         self.assertTrue(report['paired'])
         self.assertFalse(report['valid'])
         self.assertTrue(report['boots'][1]['validation_matches'])
+
+    def test_single_run_clock_review_retains_divergent_commands(self):
+        from clock_check import single
+        self.doc['metadata'].update(commit='tested',run_id='run')
+        for boot in self.doc['boots']:
+            boot['samples'][0]['host_elapsed_ns'] = 20
+        self.doc['boots'][1]['samples'][1]['host_elapsed_ns'] = 3
+        row = single(self.doc)['workloads']['cmd']
+        self.assertEqual(row['normalized_time']['elapsed_ns'],1)
+        self.assertEqual(row['normalized_time']['host_elapsed_ns'],3)
+        self.assertEqual(row['systems']['Linux']['review'],[])
+        self.assertEqual(len(row['systems']['Alter/Linux']['review']),1)
+        self.doc['metadata']['phase'] = 'profile'
+        with self.assertRaises(ValueError):
+            single(self.doc)
+        self.doc['metadata']['phase'] = 'baseline'
+        self.doc['boots'].pop()
+        with self.assertRaises(ValueError):
+            single(self.doc)

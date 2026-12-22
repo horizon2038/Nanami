@@ -1472,3 +1472,37 @@ base=bench/figures/2026-12-22T12:15:36+09:00-metadata-repeat-four
 python3 -B tests/macro/plan_costs.py "$base.json" --bench bench \
   --output "$base-recheck.json"
 ```
+
+### Duration sensitivity of warm reads
+
+Use `clock_check.py --single` to compare the primary clock, the guest
+monotonic clock and the host receipt interval on one uninstrumented run.
+It first replays the saved commands and refuses incomplete pairs. The
+review list retains every observation with a secondary clock more than
+5% away from the primary.
+
+```sh
+run=2026-12-22T13:29:23+09:00
+python3 -B tests/macro/clock_check.py --single "bench/$run-macro-benchmark.json" \
+  --output "bench/figures/$run-read-duration-recheck.json"
+```
+
+On revision `659a7e5`, one KVM vCPU on host CPU 8, the same Debian
+`sha256sum` read a warm 4 MiB file once or sixteen times per process.
+Each system ran three boots, one warm-up and six timed commands per
+boot and case. Every digest was checked. The numbers below are medians
+of boot medians in milliseconds. Lower is better.
+
+| Reads per process | System | TSC | Guest monotonic | Host | Flagged commands |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Linux | 5.313 | 5.314 | 5.460 | 3/18 |
+| 1 | Alter/Linux | 8.302 | 8.664 | 9.112 | 14/18 |
+| 16 | Linux | 50.890 | 50.891 | 50.919 | 0/18 |
+| 16 | Alter/Linux | 66.935 | 67.140 | 67.512 | 0/18 |
+
+Across the three clocks, normalized time varied from 1.563 to 1.669 for
+one pass and from 1.315 to 1.326 for sixteen. Use the longer case to
+evaluate sustained warm hashing. Keep the single pass for commands with
+a larger startup component. Both include file access, computation and
+process lifetime. Host intervals include scheduling and message delivery.
+No constant overhead was subtracted.

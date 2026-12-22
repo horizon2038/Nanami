@@ -2070,3 +2070,103 @@ establish an IPI count, a TLB shootdown count or the CPU cost of a syscall.
 
 These rows overlap. Use `tests/macro/syscall_gaps.py` to recompute separate
 dispatch and interval totals. The two scope runs are diagnostics only.
+
+### Uninstrumented fork trials
+
+The table gives ms per command on Alter/Linux, lower is better. Each arm
+includes four boot medians, each with three measured trials following one
+warmup. The reservation and prepopulation experiments share the first
+control but have different final controls. The second experiment includes
+the reservation change. Use the corresponding time order for each
+comparison. The estimates are descriptive, with too few boot medians
+for the runner's exact 95% median interval.
+
+| vCPUs | Experiment | Bash substitutions | Shell launches | Pipeline | Make -j1 | Make -j4 pipe |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Reservation control | 175.07 | 104.83 | 42.33 | 306.27 | 330.12 |
+| 1 | Single reservation walk | 176.20 | 103.02 | 42.09 | 300.36 | 330.44 |
+| 1 | Prepopulation control | 176.63 | 107.87 | 42.84 | 307.26 | 333.81 |
+| 1 | Walk and prepopulation | 171.21 | 114.28 | 43.73 | 305.61 | 335.06 |
+| 4 | Reservation control | 179.32 | 194.16 | 43.52 | 800.82 | 720.96 |
+| 4 | Single reservation walk | 184.02 | 255.20 | 47.13 | 1124.41 | 955.54 |
+| 4 | Prepopulation control | 183.05 | 217.35 | 43.20 | 936.12 | 830.40 |
+| 4 | Walk and prepopulation | 174.48 | 222.57 | 45.85 | 965.02 | 831.38 |
+
+The four-vCPU Bash medians fell by 4.7% for the combined experiment.
+Their per-boot range was 167.1–178.2 ms against 177.9–188.5 ms in the
+control. Shell launches and the pipeline went the other way. The two
+sets of serial build controls alone differed by 16.9%. The private fork
+check occurs once per Make run, which cannot explain the large build
+differences from the cost of that check alone. Neither trial establishes a
+general application improvement.
+
+| vCPUs | Change | First control | First candidate | Second candidate | Last control |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | Walk | 18:33:47 | 18:40:45 | 18:45:50 | 18:49:05 |
+| 1 | Both | 18:33:47 | 18:45:00 | 18:56:07 | 19:01:37 |
+| 4 | Walk | 18:32:48 | 18:35:13 | 18:39:42 | 18:43:58 |
+| 4 | Both | 18:32:48 | 18:42:59 | 18:46:44 | 18:50:55 |
+
+### Measuring parent placement independently
+
+`0f50f4b` separates a sealed vfork caller that parks from a runnable
+thread sharing its VM. An optional flag in the user-space thread creation
+request preserves the caller's initial placement in the waiting case.
+The child receives a normal round-robin assignment. The common VM, PCB
+authorization, wait, exec and exit handling still apply. A concurrent
+thread can still trigger distribution of the parent. The kernel ABI
+and scheduler are unchanged.
+
+Build the detector on amd64 with the following command, then run it
+inside the Debian guest with the normal boot list. A fixed priority-4
+CPU would mask the effect of this experiment.
+
+```sh
+gcc -std=gnu11 -O2 -static -Wall -Wextra -Werror \
+  tests/alter-linux/alpha-vfork-placement.c -o alpha-vfork-placement
+```
+
+Each of 16 fresh private children acts as a parent for two vfork calls.
+The first child reports its virtual APIC ID through its exit status.
+The second runs Debian's `/usr/bin/true`. The detector checks both wait
+statuses and prints the trial number, parent start CPU, first child CPU,
+parent CPU after exit and parent CPU after exec and wait. Setting
+`EXPECT_STABLE_PARENT=1` also requires the three parent samples to agree.
+The observations cover those boundaries only. They do not count migrations
+between samples or locate the child once it has replaced its image.
+
+### Matched file placement comparison
+
+For the isolated tests we kept the `cf5c084` disk fixed and substituted
+the `alter-linux` server from `f42e253` or `cf5c084`. The server in the
+former is byte-identical to that in v0.11.0. The receiver, Alpha,
+A9N, all other system binaries, workload plan and measurement code were
+unchanged. The following invocation builds both servers and reproduces the
+order and workloads on a prepared disk for the candidate revision.
+
+```sh
+python3 -B tests/macro/contrast.py \
+  --base "out/macro/builds/$(git rev-parse cf5c084)" \
+  --before f42e253 --after cf5c084 --timeout 150 \
+  --label 'Short completed file operations on SMP' \
+  --plan kvm 4 2 3 1 shell-exec build-j1 build-j4-pipe \
+  --plan kvm 4 2 3 1 shell-exec build-j1 build-j4-pipe
+```
+
+The four-vCPU series ran at 18:53:43, 18:57:04, 19:02:28 and 19:06:50.
+Each revision had four fresh boots per system. Times are ms per command,
+using the median of boot medians. Lower is better.
+
+| Workload | Linux control | Linux trial | Alter/Linux control | Alter/Linux trial | Alter/Linux change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 serial launches | 66.99 | 75.85 | 228.65 | 216.04 | −5.5% |
+| Make -j1 | 184.16 | 179.53 | 945.79 | 739.69 | −21.8% |
+| Make -j4 pipe | 83.29 | 80.00 | 847.42 | 636.17 | −24.9% |
+
+The serial build comparisons in acquisition order were 945.79 → 741.62
+and 722.24 ← 946.63 ms. The parallel comparisons were 847.42 → 636.17
+and 640.12 ← 770.11 ms. The first control boot overlapped host compilation.
+Linux serial and parallel controls changed by −2.5% and −3.9% overall.
+The serial launch control drifted by +13.2% on Linux. Avoid attributing the
+smaller launch difference to file placement. The pooled record is
+`bench/figures/2026-12-22T19:07:45+09:00-file-bursts-4vcpu.json`.

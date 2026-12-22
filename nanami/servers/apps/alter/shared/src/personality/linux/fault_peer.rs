@@ -281,6 +281,16 @@ pub fn place(
         return;
     }
     let short = match *action {
+        // Path walks often probe several components in succession. A missing
+        // entry or readlink on a non-link is still a completed lookup. Use
+        // only the reply to guide placement. Never reuse a pathname result.
+        EmulationAction::Return(value) if runtime.loader_placement && matches!(number,
+            SYS_READLINK | SYS_READLINKAT | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2
+            | SYS_STAT | SYS_LSTAT | SYS_NEWFSTATAT | SYS_STATX) =>
+                value >= 0 || value == -(super::ENOENT as isize)
+                    || value == -(super::ENOTDIR as isize)
+                    || (matches!(number, SYS_READLINK | SYS_READLINKAT)
+                        && value == -(super::EINVAL as isize)),
         EmulationAction::Return(value) if value >= 0 => match number {
             // Local replies should stay on the guest CPU. Retain the
             // placement hint when no receiver is available.

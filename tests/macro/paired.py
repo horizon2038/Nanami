@@ -1,5 +1,6 @@
 """Check paired guest coverage independently of workload success."""
 from collections import Counter
+import hashlib
 
 
 SYSTEMS = ('Linux','Alter/Linux')
@@ -14,6 +15,37 @@ UNTIMED_DONE = frozenset((
     '9c8902f8cff7df2044cac0423c627f50d8d223f944ff7588ebff8284a02dd5ad',
     '3355ef0f10d778239be5ae36eb72acf28e3f66d870045d1506d5752cd3f10312',
 ))
+
+
+def plan_matches(doc):
+    """Reconstruct the guest command bytes from the saved workload definitions."""
+    meta = doc['metadata']
+    scoped = meta.get('profile',{}).get('feature') == 'syscall-scope'
+    digest = hashlib.sha256()
+    events = iter(doc['events'])
+    # JSON object order can change on export. Use the recorded command
+    # sequence to order the cases, and check that order against the hash.
+    names = dict.fromkeys(e['workload'] for e in doc['events'])
+    if names.keys() != doc['workloads'].keys():
+        return False
+    for name in names:
+        case = doc['workloads'][name]
+        steps = [('setup',*item) for item in case['prepare']]
+        steps.append(('timed',case['command'],case['stdout']))
+        steps.extend(('verify',*item) for item in case['verify'])
+        for iteration in range(-case['warmups'],case['iterations']):
+            for phase,argv,output in steps:
+                event = next(events,None)
+                if (event is None or event['workload'] != name or event['iteration'] != iteration
+                        or event['phase'] != phase or event['argv'] != argv
+                        or event['expected_stdout'] != output):
+                    return False
+                if not argv or any(any(c in arg for c in '\t\n\0') for arg in argv):
+                    return False
+                if scoped and phase == 'timed':
+                    digest.update(b'@')
+                digest.update(('\t'.join(argv)+'\n').encode())
+    return next(events,None) is None and digest.hexdigest() == meta.get('plan_sha256')
 
 
 def coverage(doc, *, require_done=False):
@@ -60,7 +92,8 @@ def coverage(doc, *, require_done=False):
                           affinity_verified=b.get('affinity_verified') is True,
                           samples=len(samples),trials=len(saved),warmups=sum(t['warmup'] for t in saved),
                           invalid_trials=len(invalid),error=b.get('error'),complete=complete))
-    paired = not (missing or unexpected) and all(b['complete'] for b in boots)
+    matches = plan_matches(doc)
+    paired = matches and not (missing or unexpected) and all(b['complete'] for b in boots)
     valid = paired and not any(b['invalid_trials'] for b in boots)
     return dict(expected_pairs=count,events_per_boot=len(events),trials_per_boot=len(trials),
-                missing=missing,unexpected=unexpected,boots=boots,paired=paired,valid=valid)
+                plan_matches=matches,missing=missing,unexpected=unexpected,boots=boots,paired=paired,valid=valid)

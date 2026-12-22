@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -5,16 +6,18 @@ import unittest
 
 from analyze import summary
 from audit_boots import audit, replay
-from paired import coverage, SYSTEMS, UNTIMED_DONE
+from paired import coverage, plan_matches, SYSTEMS, UNTIMED_DONE
 from run import validate
 
 
 class Paired(unittest.TestCase):
     def setUp(self):
-        events = [dict(workload='cmd',iteration=i,warmup=i<0,phase='timed',expected_stdout='')
+        events = [dict(workload='cmd',iteration=i,warmup=i<0,phase='timed',expected_stdout='',argv=['cmd'])
                   for i in (-1,0)]
-        case = dict(amount=1,unit='file',boots=1,iterations=1,warmups=1)
-        self.doc = dict(schema_version=1,metadata=dict(phase='baseline'),workloads={'cmd':case},
+        case = dict(amount=1,unit='file',boots=1,iterations=1,warmups=1,
+                    command=['cmd'],stdout='',prepare=[],verify=[])
+        meta = dict(phase='baseline',plan_sha256=hashlib.sha256(b'cmd\ncmd\n').hexdigest())
+        self.doc = dict(schema_version=1,metadata=meta,workloads={'cmd':case},
                         status='completed',boots=[],events=events,
                         environment=dict(accel='kvm',vcpus=1,cpus=[8],helper=2,ram_mib=4096))
         for name in SYSTEMS:
@@ -30,6 +33,35 @@ class Paired(unittest.TestCase):
                      helper=2,accel='kvm',memory_mib=4096)
             validate(b,events)
             self.doc['boots'].append(b)
+
+    def test_mismatched_command_or_oracle_excludes_even_two_complete_guests(self):
+        event = self.doc['events'][1]
+        for key,value in [('argv',['skip']),('expected_stdout','ok\n')]:
+            with self.subTest(key=key):
+                saved = event[key]
+                event[key] = value
+                self.assertFalse(coverage(self.doc)['plan_matches'])
+                self.assertFalse(summary(self.doc)['cmd']['eligible'])
+                event[key] = saved
+        self.doc['metadata']['plan_sha256'] = '0'*64
+        self.assertFalse(replay(self.doc)['valid'])
+        del self.doc['metadata']['plan_sha256']
+        self.assertFalse(plan_matches(self.doc))
+
+    def test_scope_marks_only_timed_commands_and_checks_setup_and_verify_order(self):
+        case = self.doc['workloads']['cmd']
+        case.update(prepare=[[['rm','old'],'']],verify=[[['check'],'verified\n']])
+        events = []
+        for timed in self.doc['events']:
+            events.extend([dict(timed,phase='setup',argv=['rm','old']),timed,
+                           dict(timed,phase='verify',argv=['check'],expected_stdout='verified\n')])
+        self.doc['events'] = events
+        self.doc['metadata'].update(profile=dict(feature='syscall-scope'),
+            plan_sha256=hashlib.sha256(b'rm\told\n@cmd\ncheck\n'*2).hexdigest())
+        self.assertTrue(plan_matches(self.doc))
+        events.pop()
+        self.assertFalse(plan_matches(self.doc))
+        self.assertFalse(coverage(self.doc)['valid'])
 
     def test_replay_checks_outputs_independently_of_saved_flags(self):
         self.assertTrue(replay(self.doc)['valid'])

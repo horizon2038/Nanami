@@ -167,7 +167,8 @@ def audit(paths):
         except (OSError,EOFError,KeyError,ValueError,TypeError,IndexError) as exc:
             errors.append(dict(file=path.name,error=repr(exc)))
     return dict(method='Chronological snapshot. Paired requires every boot, verified affinity, READY, '
-                'all indexed events and requested trials including warmups. Valid also requires '
+                'all indexed events and requested trials including warmups. Rebuild the plan SHA-256 '
+                'and check the command, phase and output oracle for every event. Valid also requires '
                 'error-free trials and replay of output, exit, clock, unsupported calls and scope validation. '
                 'Older completed boots can lack a separate DONE timestamp. Later runs are independent '
                 'with matching revision, plan, observer and environment. Inventory counts finished '
@@ -178,6 +179,7 @@ def audit(paths):
                 inventory=inventory(runs),
                 counts=dict(status=dict(Counter(r['status'] for r in runs)),
                     paired=sum(r['paired'] for r in runs),valid=sum(r['valid'] for r in runs),
+                    plan_mismatches=sum(not r['plan_matches'] for r in runs),
                     completed_invalid=sum(r['status']=='completed' and not r['valid'] for r in runs),
                     validation_mismatches=sum(not b['validation_matches'] for r in runs for b in r['boots'])),
                 runs=runs,desktop=separate,running=active,checkpoints=checkpoints,errors=errors)
@@ -207,5 +209,6 @@ if __name__=='__main__':
         if not r['paired']:
             print(r['run_id'],r['error'],r['missing'],r['later_runs'])
     if (result['errors'] or result['counts']['completed_invalid'] or result['counts']['validation_mismatches']
+            or result['counts']['plan_mismatches']
             or (opts.require_finished and result['running'])):
         raise SystemExit(2)

@@ -20,7 +20,7 @@ from alpha_payload import loaded_elf
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
-from paired import SYSTEMS, coverage
+from paired import SYSTEMS, coverage, plan_matches
 import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
@@ -315,7 +315,10 @@ def execute(opts):
         if opts.place:
             meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
+        if not plan_matches(doc):
+            raise ValueError('guest command plan differs from saved workload definitions')
         meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
+        check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),

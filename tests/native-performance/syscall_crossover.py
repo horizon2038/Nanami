@@ -44,14 +44,15 @@ def clock(boot, hz):
                 calibration_ns=ns, guest_rate_error_ppm=1e6 * (ticks / ns / rate - 1))
 
 
-def paired(values):
-    if len(values) != len(ORDER) or not all(math.isfinite(x) and x > 0 for x in values):
+def paired(values, order=ORDER):
+    if (order not in (ORDER, ORDER[::-1]) or len(values) != len(order)
+            or not all(math.isfinite(x) and x > 0 for x in values)):
         raise ValueError('missing or invalid boot medians')
     ratios = []
-    for i in range(0, len(ORDER), 2):
-        pair = dict(zip(ORDER[i:i+2], values[i:i+2], strict=True))
+    for i in range(0, len(order), 2):
+        pair = dict(zip(order[i:i+2], values[i:i+2], strict=True))
         ratios.append(pair['b'] / pair['a'])
-    groups = {a: [v for arm, v in zip(ORDER, values, strict=True) if arm == a] for a in 'ab'}
+    groups = {a: [v for arm, v in zip(order, values, strict=True) if arm == a] for a in 'ab'}
     before, after = (median(groups[arm]) for arm in 'ab')
     return (dict(boots_ns=groups, before=before, after=after, ratio=after / before),
             dict(chronological_ns=values, paired_ratios=ratios,
@@ -89,8 +90,32 @@ def verify_source(doc, source):
                 fixed_service_revision=fixed['nanami'],same_alter_binary=identical)
 
 
+def compare_replay(doc, source):
+    """Compare two independently validated runs without pooling their timings."""
+    raw = source.read_bytes()
+    if source.name != doc['repeat_of'] or hashlib.sha256(raw).hexdigest() != doc['repeat_sha256']:
+        raise ValueError('unexpected repeat source')
+    prior = json.loads(raw)
+    first = check(prior)
+    second = check(doc)
+    if (prior['order'] != doc['order'][::-1] or timestamp(prior['finish']) > timestamp(doc['start'])
+            or any(first[k] != second[k] for k in ('host_cpus','controller_cpus','helper_cpu',
+                                                    'revisions','kvm_tsc_hz'))):
+        raise ValueError('expected the reverse order on the same machine')
+    for arm in 'ab':
+        a,b = prior['arms'][arm], doc['arms'][arm]
+        if (any(a[key] != b[key] for key in ('qemu','spencer','A9N','Nun','a9nloader-rs','host',
+                                             'host_cpu','build','backing','placement','loaded'))
+                or a.get('esp_sha256') != b.get('esp_sha256')
+                or a['sha256'].keys() != b['sha256'].keys()
+                or any(v != b['sha256'][k] for k,v in a['sha256'].items() if k != 'guest.img')):
+            raise ValueError('repeat changed a binary, platform or workload')
+    return dict(source=source.name, sha256=doc['repeat_sha256'], identical_binaries=True,
+                order=[prior['order'], doc['order']])
+
+
 def check(doc):
-    if (doc['status'] != 'completed' or doc['accel'] != 'kvm' or doc['order'] != ORDER
+    if (doc['status'] != 'completed' or doc['accel'] != 'kvm' or doc['order'] not in (ORDER, ORDER[::-1])
             or doc['modes'] != MODES or len(doc['boots']) != 2 * len(ORDER)):
         raise ValueError('expected all sixteen boots')
     a, b = (doc['arms'][key] for key in 'ab')
@@ -139,7 +164,7 @@ def check(doc):
     for i, boot in enumerate(doc['boots']):
         index = i // 2
         mode = MODES[(i % 2) ^ (index % 2)]
-        arm = ORDER[index]
+        arm = doc['order'][index]
         image = doc['arms'][arm]['sha256']['guest.img']
         controller = boot['manifest']['affinity']
         args = boot['manifest']['args']
@@ -180,10 +205,10 @@ def check(doc):
         for case in cases:
             if len({s[case]['n'] for s in group}) != 1:
                 raise ValueError('different sample counts')
-            raw[case], rows[case] = paired([s[case]['ns']['median'] for s in group])
+            raw[case], rows[case] = paired([s[case]['ns']['median'] for s in group],doc['order'])
         if raw != doc['measurements'][mode]:
             raise ValueError('stale measurements')
-    return dict(start=doc['start'], revisions=[a['nanami'], b['nanami']], kvm_tsc_hz=hz,
+    return dict(start=doc['start'], order=doc['order'], revisions=[a['nanami'], b['nanami']], kvm_tsc_hz=hz,
                 host_cpus=cpus, controller_cpus=controller, helper_cpu=a['qemu']['helper_host_affinity'],
                 entry_and_load_ranges_match=matching, results=results, clocks=clocks,
                 method='KVM only, no Linux guest in this supplemental crossover. Lower ns is better. '
@@ -196,6 +221,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('--original', type=Path, help='verify the source of a service-only crossover')
+    parser.add_argument('--repeat-of', type=Path, help='verify identical binaries and reversed order')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     raw = args.source.read_bytes()
@@ -203,6 +229,10 @@ if __name__ == '__main__':
     report = check(data)
     if args.original:
         report['original'] = verify_source(data,args.original)
+    if args.repeat_of:
+        report['repeat'] = compare_replay(data,args.repeat_of)
+    elif 'repeat_of' in data:
+        parser.error('--repeat-of is required for a matched repeat')
     report.update(source=args.source.name, source_sha256=hashlib.sha256(raw).hexdigest())
     data = json.dumps(report, allow_nan=False, indent=2)
     if json.loads(data) != report:

@@ -3,12 +3,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from syscall_crossover import MODES, ORDER, check, paired, verify_source
+from syscall_crossover import MODES, ORDER, check, compare_replay, paired, verify_source
 
 
-def fixture():
+def fixture(order=ORDER):
     record = dict(start='2026-12-22T12:00:00+09:00',finish='2026-12-22T12:16:00+09:00',
-                  status='completed',accel='kvm',order=ORDER,modes=MODES,arms={},boots=[],
+                  status='completed',accel='kvm',order=order,modes=MODES,arms={},boots=[],
                   measurements={},entry_and_load_ranges_match={'kernel.elf':True})
     for arm in 'ab':
         info = dict.fromkeys(('spencer','A9N','Nun','a9nloader-rs','placement','build',
@@ -21,7 +21,7 @@ def fixture():
                     sha256=inputs,loaded={'kernel.elf':dict(entry=1,loads=[1],sha256='kernel')})
         record['arms'][arm] = info
     keys = ['timer_floor'] + [str(i) for i in range(30)]
-    for i,arm in enumerate(ORDER):
+    for i,arm in enumerate(order):
         for slot,mode in enumerate(MODES[::1 if i%2==0 else -1]):
             t = 2*i+slot
             median = 1 if arm=='a' else 2
@@ -43,6 +43,25 @@ def fixture():
 
 
 class Crossover(unittest.TestCase):
+    def test_reverse_order_keeps_the_denominator_and_requires_identical_binaries(self):
+        _, row = paired([10,11,12,13,17,18,21,22],ORDER[::-1])
+        self.assertEqual(row['paired_ratios'],[10/11,13/12,18/17,21/22])
+        with self.assertRaises(ValueError):
+            check(fixture('abababab'))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'first.json'
+            source.write_text(json.dumps(fixture()))
+            second = json.loads(json.dumps(fixture(ORDER[::-1])).replace('T12:', 'T13:'))
+            second.update(repeat_of=source.name,repeat_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+            self.assertTrue(compare_replay(second,source)['identical_binaries'])
+            for arm in second['arms'].values():
+                arm['sha256']['latency.dat'] = 'other'
+            with self.assertRaisesRegex(ValueError,'binary'):
+                compare_replay(second,source)
+            source.write_bytes(source.read_bytes()+b'\n')
+            with self.assertRaisesRegex(ValueError,'source'):
+                compare_replay(second,source)
+
     def test_preserves_order_and_all_pairs(self):
         _, row = paired([10,11,12,13,17,18,21,22])
         self.assertEqual(row['paired_ratios'],[11/10,12/13,17/18,22/21])

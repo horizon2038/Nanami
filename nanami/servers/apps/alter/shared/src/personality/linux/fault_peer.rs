@@ -243,7 +243,17 @@ mod native {
             image.as_mut_ptr().add(local::THREAD_OFFSET)
                 .cast::<local::ThreadSnapshot>().write_unaligned(thread);
         }
-        install(runtime, pid, &image, page, admitted)
+        if admitted != 0 {
+            if install(runtime, pid, &image, page, admitted)? {
+                return Ok(true);
+            }
+            // An explicit decline (e.g. no worker on this CPU) must not
+            // permanently disable identity calls. The ordinary receiver
+            // has no pager capability. Clear the matching address first.
+            let offset = local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, vm_page);
+            image[offset..offset + core::mem::size_of::<Word>()].fill(0);
+        }
+        install(runtime, pid, &image, page, 0)
     }
 }
 

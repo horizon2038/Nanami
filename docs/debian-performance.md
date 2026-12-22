@@ -939,3 +939,81 @@ python3 -B tests/macro/plots.py bench/20261222T003925Z-macro-benchmark.json \
   --before bench/20261221T200551Z-macro-benchmark.json \
   --single-vcpu bench/20261222T003328Z-macro-benchmark.json
 ```
+
+### Four-vCPU placement diagnostic
+
+`tests/macro/placement.py` runs default, local, local and default
+in succession. Local substitutes `@placement 4 0` for `@fork-local 4`
+in the boot archive. It confines priority 4 tasks to CPU 0, including
+compute workers, so use it only to diagnose cross-core costs. Linux
+keeps its normal scheduler. The runner verifies matching server,
+firmware, input and plan hashes, checks that each policy reproduces
+its own boot region and keeps the Linux controls separate.
+
+```sh
+python3 -B tests/macro/placement.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --workloads shell-exec build-j1 build-j4-pipe pipeline \
+  --boots 2 --warmup 1 --iterations 3
+```
+
+The four KVM runs were `20261222T004305Z`, `20261222T004358Z`,
+`20261222T004443Z` and `20261222T004525Z`. Each cell is the median
+of four boot medians in ms, lower is better. Each boot contributed
+three timed commands per workload after one warmup. All commands
+passed. No guest tracing was enabled. This profile includes host
+scheduling observations and block counters.
+
+| Workload | Linux A | Linux B | Alter/Linux default (A) | Alter/Linux local (B) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 shell launches | 59.84 | 64.86 | 199.60 | 104.30 |
+| Make -j1 | 165.16 | 169.20 | 928.31 | 308.59 |
+| Make -j4, pipe jobserver | 74.79 | 77.00 | 765.05 | 333.43 |
+| Pipeline | 13.15 | 15.16 | 45.87 | 44.84 |
+
+The four parallel build boot medians on Alter/Linux spanned 671–1057 ms
+for A and 331–336 ms for B. Host vCPU runtime divided by elapsed host
+time fell from 2.28 to 1.09. The sum of runnable delays across vCPU
+threads was 0.57 ms in A and 0.18 ms in B. These counters come from
+`/proc/PID/task/TID/schedstat` in WSL between the host's receipt of
+BEGIN and END. Runtime includes KVM, QEMU and idle polling. The counters
+cannot distinguish application CPU time or Windows scheduling delays.
+The timing difference warrants tracing the supervisor's request and
+reply paths. Retain distributed placement for sustained parallel work.
+
+Additional instrumented boots used the same policies in both orders.
+`d7ef0b9` adds endpoint counters to the diagnostic Alter/Linux binary.
+The TSC rate was checked against QMP on all four vCPUs at each boot.
+The supervisor closes each scope before printing its report. The host
+window also captures that report, so keep host timing from the earlier
+experiment separate.
+
+```sh
+python3 -B tests/macro/placement.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --scope-rev d7ef0b9 --scope-tsc-hz 3194099000 \
+  --workloads build-j4-pipe build-j1 shell-exec \
+  --boots 1 --warmup 1 --iterations 2 --timeout 150
+python3 -B tests/macro/turns.py \
+  bench/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
+  --output bench/figures/20261222T005130Z-turns.json
+```
+
+Each entry below gives default / local in ms. The last two columns
+are subsets of the reply-to-receive column and can overlap. A same-task
+syscall pair has matching nonzero fault identifiers and a syscall at
+both ends. The gap includes application work and any intervening
+scheduling. Each raw histogram reconciles to the full receive interval.
+The summary uses medians of two boot medians per policy.
+
+| Workload | Scope | Fault reply to receive | Same-task syscall pairs | Gaps over 50 through 100 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Make -j4, pipe jobserver | 781.35 / 331.09 | 524.90 / 124.74 | 266.80 / 19.27 | 305.39 / 7.51 |
+| Make -j1 | 835.90 / 312.59 | 601.81 / 118.43 | 457.98 / 36.85 | 379.06 / 8.26 |
+| 64 shell launches | 196.55 / 111.90 | 56.62 / 9.27 | 43.05 / 6.41 | 23.33 / 0.57 |
+
+In the first timed parallel build of `20261222T004737Z`, the linker
+issued 988 of 1116 seeks and 331 of 604 reads. All seek dispatches
+combined took about 4 ms. Reducing service time inside lseek alone
+would have little effect. The next test targets the trips between
+operations. Check timing and output for sequential reads separately.

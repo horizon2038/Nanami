@@ -206,3 +206,41 @@ fn scratch_runs_are_maximal_disjoint_and_cover_only_requested_slots() {
         assert_eq!(covered, mask);
     }
 }
+
+#[test]
+fn cow_authority_never_crosses_the_checked_cluster_or_accepts_a_plain_fault() {
+    let span = VM_RECEIVER_SPAN;
+    let grant = BASE | VM_RECEIVER_COW;
+    assert_eq!(vm_cow_interval(BASE, span), Some(BASE));
+    assert_eq!(vm_cow_interval(BASE + PAGE, span), None);
+    assert_eq!(vm_cow_interval(BASE + PAGE, 2 * span), Some(BASE + span));
+    assert_eq!(vm_cow_interval(usize::MAX - PAGE, span), None);
+    assert_eq!(vm_cow_interval(1 << 47, span), None);
+    for offset in (0..span).step_by(PAGE) {
+        assert!(vm_cow_contains(grant, grant + offset));
+        assert!(!vm_cow_contains(grant, BASE + offset));
+        assert!(!vm_cow_contains(grant, grant + offset + 2));
+    }
+    assert!(!vm_cow_contains(grant, grant - PAGE));
+    assert!(!vm_cow_contains(grant, grant + span));
+    assert!(!vm_cow_contains(BASE, grant));
+    assert!(!vm_cow_contains(grant + PAGE, grant + PAGE));
+    assert!(!vm_cow_contains(1, 1));
+}
+
+#[test]
+fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
+    for (code, words) in [
+        (OS_REQUEST_PROCESS_FORK, 5), (OS_REQUEST_PROCESS_THREAD_CREATE, 5),
+        (OS_REQUEST_PROCESS_PRIVATE_WRITE, 5), (OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5),
+        (OS_REQUEST_PROCESS_PREFER_SUPERVISOR, 5), (OS_REQUEST_PROCESS_BURST_PLACEMENT, 5),
+        (OS_REQUEST_PROCESS_KILL, 3), (OS_REQUEST_PROCESS_REAP, 2),
+        (OS_REQUEST_PROCESS_STATUS, 2), (OS_REQUEST_PROCESS_ALIVE, 2),
+    ] {
+        for n in 0..=6 { assert_eq!(vm_supervisor_request(code, n), n == words); }
+    }
+    for code in [OS_REQUEST_EXIT, OS_REQUEST_PROCESS_EXEC_MEMORY, OS_REQUEST_PROCESS_SPAWN,
+                 OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_PAGE] {
+        for n in 0..=6 { assert!(!vm_supervisor_request(code, n)); }
+    }
+}

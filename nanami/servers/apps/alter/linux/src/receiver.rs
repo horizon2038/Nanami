@@ -31,6 +31,8 @@ core::arch::global_asm!(
     port = const process_slot_descriptor(1),
     callback = const process_slot_descriptor(2),
     pager = const process_slot_descriptor(3),
+    cow_tag = const nanami_uapi::os::VM_RECEIVER_COW,
+    cow_span = const nanami_uapi::os::VM_RECEIVER_SPAN,
     vm_fault = const nanami_uapi::os::VM_RECEIVER_FAULT,
     vm_page = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, vm_page),
     hand_back = const nanami_uapi::os::FAULT_RECEIVER_HAND_BACK,

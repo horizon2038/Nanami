@@ -57,18 +57,33 @@ _start:
     mov r9, rax
     jmp .Lreply
 .Lmemory:
-    // Only user data faults on a not-present leaf. No guest stack, TLS,
-    // PID or capability number is consulted. Leave protection faults alone.
+    // The RX image names either one missing leaf or one CoW interval.
+    // The latter admits only user writes (deferred or read-only PTE).
     cmp r9, 1
-    jne .Lpeer_return
-    and r13, -3
-    cmp r13, 4
     jne .Lpeer_return
     and r12, -4096
     jz .Lpeer_return
-    cmp r12, [rip + .Lpeer_start + {vm_page}]
+    mov r10, [rip + .Lpeer_start + {vm_page}]
+    test r10b, {cow_tag}
+    jnz .Lcow
+    and r13, -3
+    cmp r13, 4
+    jne .Lpeer_return
+    cmp r12, r10
+    jne .Lpeer_return
+    jmp .Lpage
+.Lcow:
+    and r13, -2
+    cmp r13, 6
+    jne .Lpeer_return
+    mov rax, r12
+    and rax, -{cow_span}
+    or rax, {cow_tag}
+    cmp rax, r10
     jne .Lpeer_return
     mov r10, r12
+    or r10, {cow_tag}
+.Lpage:
     mov r9d, {vm_fault}
     mov rax, {kernel_call}
     mov rdi, {pager}

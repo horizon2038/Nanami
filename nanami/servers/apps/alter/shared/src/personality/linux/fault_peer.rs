@@ -229,6 +229,22 @@ mod native {
                 && runtime.memory_access_allowed(pid, va, local::PAGE, 3))
             {
                 thread.vm_page = va;
+            } else if task.vm_writable_private_shared {
+                // The receiver is exclusive until handback. Revoke cached
+                // supervisor aliases over the whole possible repair cluster,
+                // including any adjacent sole-owner or shared-zero leaves.
+                use nanami_uapi::os::{vm_cow_interval, VM_RECEIVER_COW, VM_RECEIVER_SPAN};
+                let candidate = task.mappings.iter().rev().find_map(|v| {
+                    if !v.anonymous || v.prot != 3 { return None; }
+                    vm_cow_interval(v.base, v.size)
+                });
+                if let Some(base) = candidate.filter(|&start|
+                    runtime.memory_access_allowed(pid, start, VM_RECEIVER_SPAN, 3))
+                {
+                    super::super::guest_views::invalidate_range(runtime, pid, base, VM_RECEIVER_SPAN);
+                    private_memory::invalidate_write_origin(runtime, pid);
+                    thread.vm_page = base | VM_RECEIVER_COW;
+                }
             }
         }
         let admitted = thread.vm_page;

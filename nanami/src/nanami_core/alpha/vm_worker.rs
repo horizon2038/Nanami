@@ -120,6 +120,11 @@ impl Alpha {
         if task.affinity == 0 {
             return Ok(Some(self.communication.os_port));
         }
+        if page & nanami_uapi::os::VM_RECEIVER_COW != 0 {
+            return Ok(self.workers.iter()
+                .find(|w| w.cpu == task.affinity && !w.disabled && w.scratch.enabled)
+                .map(|w| make_child_slot_descriptor(w.root, ROOT_BITS, PORT)));
+        }
         let granted = self.grant_for(
             OsRequestEvent {
                 identifier: task.reaper_pid,
@@ -142,6 +147,9 @@ impl Alpha {
         &mut self,
         req: OsRequestEvent,
     ) -> Result<Word, CapabilityError> {
+        if req.arg0 & nanami_uapi::os::VM_RECEIVER_COW != 0 && req.arg1 | req.arg2 | req.arg3 == 0 {
+            return self.repair_receiver_cow(0, req.identifier, req.arg0);
+        }
         let pid = req.identifier ^ nanami_uapi::os::FAULT_RECEIVER_BADGE;
         if pid == 0 || req.arg0 == 0 || req.arg1 | req.arg2 | req.arg3 != 0
             || !self.receivers.iter().any(|(id,state)| *id == pid

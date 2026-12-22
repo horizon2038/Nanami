@@ -78,6 +78,8 @@ pub(super) extern "C" fn entry() -> ! {
                 || buf.get_message(4) != VM_RECEIVER_FAULT
             {
                 Err(CapabilityError::PermissionDenied)
+            } else if va & nanami_uapi::os::VM_RECEIVER_COW != 0 {
+                supervisor::receiver_cow(shared.cpu, caller, va)
             } else {
                 shared
                     .try_with(|w| {

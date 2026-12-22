@@ -195,8 +195,17 @@ impl Alpha {
             return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED);
         }
         let pager = if direct {
+            use nanami_uapi::os::{vm_cow_contains, VM_RECEIVER_COW, VM_RECEIVER_SPAN};
             let page = request.arg3;
-            if page == 0 || page % PAGE_SIZE != 0 || page >= 1 << 47
+            if page & VM_RECEIVER_COW != 0 {
+                let start = page & !VM_RECEIVER_COW;
+                if !vm_cow_contains(page, page) || (start < end && base < start + VM_RECEIVER_SPAN) {
+                    return Err(CapabilityError::InvalidArgument);
+                }
+                if !vm.private_range_shared(start, start + VM_RECEIVER_SPAN) {
+                    return Ok(0);
+                }
+            } else if page == 0 || page % PAGE_SIZE != 0 || page >= 1 << 47
                 || (base..end).contains(&page)
             { return Err(CapabilityError::InvalidArgument); }
             page

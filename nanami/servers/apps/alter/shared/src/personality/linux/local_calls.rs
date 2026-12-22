@@ -3,7 +3,7 @@
 //! None means the original fault must still be pending when control returns.
 use super::*;
 
-pub const IMAGE_OFFSET: usize = 3072;
+pub const IMAGE_OFFSET: usize = 3168;
 pub const UNKNOWN: Word = Word::MAX;
 const FD_COUNT: usize = 512;
 pub const PAGE: Word = 4096;

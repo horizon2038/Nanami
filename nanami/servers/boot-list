@@ -1,6 +1,6 @@
 # Alpha embedded boot list.
 # Component format: <label> <priority> <initramfs-path>
-# Defaults for trusted initramfs images: @process <path> [priority=N] [affinity=N] [platform=0|1]
+# Trusted images: @process <path> [priority=N] [affinity=N] [placement=N] [platform=0|1]
 # Labels do not grant authority. Platform metadata access is explicitly assigned.
 # Preferred CPU for a priority class: @placement <priority> <cpu>.
 # Exact @process affinity wins; absent CPUs retain ordinary round-robin.
@@ -9,6 +9,8 @@
 @fork-local 4
 @placement 21 0
 @placement 22 0
+# VFS serves direct file grants on the POSIX broker's preferred CPU.
+@process ./bin/ext2-server placement=21
 #
 # Keep this list minimal. It must not depend on vfs/rootfs because Alpha reads
 # it from embedded initramfs before any filesystem service exists.

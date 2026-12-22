@@ -12,6 +12,7 @@ const PORT: Word = 271;
 type Response = Result<(Word, Word, Word), RequestError>;
 static CALLS: Mutex<Vec<Word>> = Mutex::new(Vec::new());
 static RESPONSE: Mutex<Response> = Mutex::new(Ok((OS_RESPONSE_OK, 1, 0)));
+static BIND_VERSION: Mutex<Word> = Mutex::new(VM_WORKER_VERSION);
 
 mod ipc {
     pub fn process_slot_descriptor(slot: usize) -> usize {
@@ -26,6 +27,9 @@ fn call_os_port(code: Word, a: Word, b: Word, c: Word, d: Word, words: u8) -> Re
     match code {
         OS_REQUEST_VM_WORKER_BIND => {
             assert_eq!((a, b), (SLOT, VM_WORKER_VERSION));
+            if b != *BIND_VERSION.lock().unwrap() {
+                return Ok((OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+            }
             Ok((OS_RESPONSE_OK, VM_WORKER_VERSION, 1))
         }
         OS_REQUEST_VM_WORKER_GRANT => {
@@ -50,6 +54,11 @@ fn call_port(
         CALLS.lock().unwrap().push(code);
         return RESPONSE.lock().unwrap().clone();
     }
+    if code == OS_REQUEST_MAPPING_RELEASE_VIEWS {
+        assert_eq!((port, pid, va, op, words), (PORT, BASE, 3, 0, 5));
+        CALLS.lock().unwrap().push(code);
+        return RESPONSE.lock().unwrap().clone();
+    }
     assert_eq!(
         (port, code, pid, va, words),
         (PORT, OS_REQUEST_VM_WORKER_PAGE, PID, BASE, 5)
@@ -60,6 +69,13 @@ fn call_port(
 
 #[test]
 fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
+    let revoke = || vm_worker::supervisor(OS_REQUEST_MAPPING_RELEASE_VIEWS, BASE, 3, 0, 0, 5);
+    *BIND_VERSION.lock().unwrap() = 2;
+    vm_worker::bind_vm_worker(SLOT).unwrap();
+    assert_eq!(revoke(), Ok(None));
+    assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_VM_WORKER_BIND]);
+    CALLS.lock().unwrap().clear();
+    *BIND_VERSION.lock().unwrap() = VM_WORKER_VERSION;
     let new = || vm_worker::page(PID, BASE, 4096, VM_PAGE_NEW, 3);
     assert_eq!(new(), Ok(false));
     vm_worker::bind_vm_worker(SLOT).unwrap();
@@ -106,4 +122,14 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
     *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
     assert_eq!(fork(), Err(RequestError::Protocol));
     assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_PROCESS_FORK; 6]);
+    CALLS.lock().unwrap().clear();
+    assert_eq!(revoke(), Err(RequestError::Protocol));
+    *RESPONSE.lock().unwrap() = Ok((VM_WORKER_DECLINED, 0, 0));
+    assert_eq!(revoke(), Ok(None));
+    for response in [(OS_RESPONSE_OK, 0b101, 3), (OS_RESPONSE_FATAL, 0, 0),
+                     (VM_WORKER_DECLINED, 0, 3)] {
+        *RESPONSE.lock().unwrap() = Ok(response);
+        assert_eq!(revoke(), Ok(Some(response)));
+    }
+    assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_MAPPING_RELEASE_VIEWS; 5]);
 }

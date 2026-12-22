@@ -2273,3 +2273,368 @@ APIC observations see the sources indexed in
 The `paired` and `guards` records refer to `bench/figures`. Recompute
 the plots from one of these pooled records with
 `python3 -B tests/macro/plots.py RECORD DIRECTORY --pooled bench`.
+
+## Local Alpha page views during fork
+
+The parent in the raw syscall probe issued 48 warmups followed by 64
+measured forks. In a separate diagnostic build with
+`NANAMI_FORK_PHASES=1`, Alter sampled the local counter just before and
+after each stage and emitted a serial record after the last sample. Use
+the counter frequency from the same KVM boot. The whole syscall timer
+includes serial output in these boots and is unsuitable for latency
+comparisons. This example decodes the CPU 1 control.
+
+```sh
+python3 -B tests/native-performance/fork_phases.py \
+  bench/2026-12-22T19:30:50+09:00-alpha-vm-kvm.json \
+  --parent 23 --warmup 48 --samples 64
+```
+
+The diagnostic images were `5639307` and `8fe82a4`. Both ran on four
+vCPUs. The control used the primary for view acquisition and revocation.
+The candidate sent them to the Alpha on the supervisor's CPU. Before
+cloning a private VM, Alter must stop active peers and revoke cached
+aliases. A write through an old alias could otherwise modify shared
+backing after fork. The new route keeps these operations in order.
+
+| Supervisor and guest | Version | Revoke views, µs | Create child, µs | Install task, µs | All phases, µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU 0 | Control | 10.73 | 184.29 | 52.44 | 266.13 |
+| CPU 0 | Candidate | 8.25 | 170.48 | 36.75 | 231.07 |
+| CPU 1 | Control | 126.79 | 185.59 | 35.49 | 372.02 |
+| CPU 1 | Candidate | 11.06 | 189.43 | 49.50 | 267.80 |
+
+Values are medians in microseconds. Each total sums a single call's
+intervals before taking the median. Lower is better. CPU 1 revocation
+fell by 115.73 µs. Child creation stayed close to 190 µs. The separate
+24-call libc fork probe in `alpha-vm-worker.c` still spent 166.86 µs
+in the TID write on CPU 1, compared with 14.08 µs on CPU 0. The raw
+fork syscall omits this write. The trace identifies the costly interval
+but cannot distinguish rescheduling IPIs from TLB shootdowns.
+
+### Placement controls and full-image measurements
+
+A first screening of `513943d` overlapped compilation and host tests.
+In that series the CPU 1 medians increased by 5.5% for substitution,
+33.8% for shell launches and 18.0% for pipelines. Linux also slowed by
+22.6%, 18.2% and 5.1%. Those records remain separate from the repeated
+experiment below. They use an earlier endpoint version.
+
+The uninstrumented comparison used `472d3ce` (A) and `8fe82a4` (B) in
+A, B, B, A order with no concurrent build or host tests. Each run used
+two Linux and two Alter/Linux boots in opposite order. Each boot
+performed one warmup and three timed trials per workload. The median
+of four boot medians gives each boot equal weight. QMP verified host
+CPU pins 8, 10, 12 and 14 with helpers on CPU 2. The priority-4 guests and
+priority-21 services used guest CPU 1. Priority 22 remained on CPU 0.
+The measurement code came from a clean `8fe82a4` checkout. The A and B
+revisions of that harness are identical. Each arm used its own complete
+Nanami service build with the same A9N v0.6.1 kernel, firmware and Debian
+image donor. Several service hashes changed along with the runtime.
+
+| Workload | Linux A, ms | Linux B, ms | Alter/Linux A, ms | Alter/Linux B, ms | B / Linux B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 70.94 | 705.11 | 463.57 | 6.53 |
+| Shell launches | 59.88 | 66.85 | 611.83 | 443.13 | 6.63 |
+| Pipeline | 14.26 | 16.72 | 257.45 | 179.31 | 10.72 |
+
+Lower elapsed times are better. The reductions in absolute Alter/Linux
+time were 34.3%, 27.6% and 30.4%. Linux drift exceeded 10% on shell launches
+and pipelines. All four candidate Bash boot medians (445 to 517 ms)
+were below the four control medians (683 to 787 ms). View lending and
+revocation also occur outside fork. The raw fork interval alone cannot
+account for all of the elapsed-time difference.
+
+The original JSON automatic history lookup compared different guest
+placements when the host pins matched. For example, the 19:28:58 run
+selected 19:28:07 across CPUs 0 and 1. The analysis here requires matching
+placement for every comparison. Use `907a48d` or later for reanalysis.
+Historical raw captures and their original history fields are preserved.
+
+### Syscall and storage placement checks
+
+The uninstrumented KVM probes ran all 34 latency rows including the
+timer floor and the extra VM cases. Each boot also passed the seven
+guest checks for CoW isolation, shared threads, VM lifetimes and first
+access. The rows below use two boot medians per build for CPU 0 and
+four for CPU 1. The CPU 1 group includes the second crossover in reverse
+order. The first two boots alone gave 332.62 and 288.67 µs for fork.
+
+| vCPUs / CPU | Build | getpid | Raw clock | Anonymous 4 KiB | File 64 KiB | fstat | Fork parent |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | A | 0.411 | 42.24 | 2.304 | 11.20 | 3.81 | 256.93 |
+| 1 / 0 | B | 0.411 | 29.03 | 2.249 | 11.78 | 3.80 | 236.97 |
+| 4 / 0 | A | 0.411 | 28.03 | 2.289 | 11.38 | 3.80 | 234.43 |
+| 4 / 0 | B | 0.411 | 33.85 | 2.234 | 12.01 | 3.77 | 246.15 |
+| 4 / 1 | A | 0.411 | 30.46 | 2.279 | 91.41 | 81.48 | 359.13 |
+| 4 / 1 | B | 0.411 | 40.19 | 2.239 | 134.02 | 120.61 | 279.19 |
+
+Times are in µs. The raw clock bypasses the vDSO. The clock changed in
+opposite directions on one and four vCPUs. CPU 0 fork increased by 5.0%
+on four vCPUs. The CPU 1 file result worsened by 46.6%. The slow boots
+also showed high costs for open, close, stat and reads, including calls
+that never issue a new view request.
+
+To isolate an inter-core dependency, keep the guest, POSIX and Alter
+on CPU 1 and give only the ext2 server an explicit boot-list affinity.
+Both arms of this separate test declare the same image policy entry to
+keep the round-robin cursor consistent. All four boots of each image
+used identical service binaries. The serial startup messages confirmed
+the selected CPU. A used 1, 0, 0, 1 and B used 0, 1, 1, 0.
+
+| ext2 CPU | Build | fstat, µs | openat, µs | File 64 KiB, µs | Fork parent, µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | A | 102.15 | 106.07 | 112.71 | 399.02 |
+| 0 | B | 94.18 | 97.64 | 106.64 | 255.86 |
+| 1 | A | 3.78 | 5.97 | 14.35 | 382.35 |
+| 1 | B | 3.78 | 5.99 | 15.58 | 270.72 |
+
+The large difference between builds on remote storage reversed in this
+experiment. Service locality accounts for most of the cost, but the exact
+source of the between-boot variation remains uncertain. With local ext2,
+file mmap increased by 1.24 µs on CPU 1. The smaller increase on CPU 0
+also warrants investigation. The shipped boot policy still colocates
+these services on CPU 0. The explicit placement experiment changes no
+production affinity or system call semantics.
+
+### Checking the default placement and the descriptor copy
+
+The CPU 1 results above were insufficient to select B. In the default
+four-vCPU configuration the controller still runs on CPU 0. In two
+blocks ordered A B B A and B A A B, each build ran eight independent
+boots of each OS. Alter/Linux shell launches increased from 206.54 to
+233.48 ms, Make -j1 from 667.90 to 781.13 ms and Make -j4 with the
+pipe jobserver from 582.94 to 675.16 ms. Linux changed by +3.5%, +0.5%
+and −2.2% respectively. The analysis, including the unsuccessful runs
+under host load, is indexed by
+`bench/2026-12-22T20:10:41+09:00-alpha-page-views.json`.
+
+To check whether either new binary explained the default-placement
+result, replace a single executable in an otherwise unchanged image.
+Each row below covers two boots per OS. The offsets and sizes of the
+partitions stayed fixed. These are diagnostic measurements.
+
+| Base | Only replacement | Alter/Linux Make -j1, ms | Alter/Linux Make -j4, ms |
+| --- | --- | ---: | ---: |
+| A | Alter/Linux B | 636.99 | 570.63 |
+| B | Alter/Linux A | 860.55 | 741.34 |
+| A | Alpha B | 667.75 | 597.02 |
+| B | Alpha A | 751.13 | 654.61 |
+
+Neither replacement consistently reproduced the slower runs on A or
+removed them on B. The full builds also relink several servers. Even
+with both Alpha and Alter/Linux replaced by the next revision on A,
+the two serial build boot medians were 902 and 637 ms. This variability
+limits causal attribution.
+
+Revision `e8b76f4` (C) removes a redundant copy in the path common to
+both kinds of Alpha. It copies the entire bounded list into an aligned
+array on the executing Alpha's stack before changing a mapping. Mapping
+a page over the caller's descriptor or releasing that page cannot change
+the remaining entries. The permission checks, duplicate detection,
+rollback and per-slot acknowledgements are unchanged. Of the recorded
+executables, only Alpha differs between the full B and C builds.
+
+C ran later than the initial A and B series. The one-vCPU checks and
+the four file workloads pinned to CPU 1 each have two boots per OS per
+build. The table shows medians in ms. A lower time or ratio is better.
+Change refers to Alter/Linux.
+
+| Configuration and workload | Linux A | Linux C | Alter/Linux A | Alter/Linux C | Change | C / Linux C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 vCPU, substitutions | 50.29 | 51.01 | 182.75 | 178.35 | −2.4% | 3.50 |
+| 1 vCPU, launches | 49.53 | 49.01 | 120.93 | 105.17 | −13.0% | 2.15 |
+| 1 vCPU, pipeline | 15.38 | 15.66 | 45.27 | 43.68 | −3.5% | 2.79 |
+| 1 vCPU, Make -j1 | 160.08 | 164.85 | 322.72 | 309.21 | −4.2% | 1.88 |
+| 1 vCPU, Make -j4 pipe | 159.58 | 163.25 | 347.53 | 333.09 | −4.2% | 2.04 |
+| CPU 1, find | 4.47 | 4.50 | 94.11 | 65.17 | −30.8% | 14.49 |
+| CPU 1, git status | 18.16 | 18.59 | 110.19 | 95.09 | −13.7% | 5.11 |
+| CPU 1, read and hash | 5.56 | 5.65 | 43.48 | 36.00 | −17.2% | 6.37 |
+| CPU 1, copy 64 KiB | 3.87 | 3.55 | 46.61 | 39.72 | −14.8% | 11.19 |
+
+The first two uninstrumented syscall boots per configuration passed
+all seven VM checks. The 34 latency rows include the timing floor. On
+CPU 1, raw fork fell from 332.62 to 262.48 µs and fork with 128 resident
+pages from 389.51 to 321.08 µs. A child's first write after the latter
+increased from 16.22 to 17.85 µs. In µs, the C medians were as follows.
+
+| vCPUs / CPU | getpid | Raw clock | Anon 4 KiB | Anon 2 MiB | File 64 KiB | fstat | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 0.411 | 30.106 | 2.269 | 2.284 | 11.371 | 3.782 | 233.966 |
+| 4 / 0 | 0.411 | 28.332 | 2.214 | 2.264 | 11.526 | 3.722 | 234.888 |
+| 4 / 1 | 0.411 | 38.887 | 2.229 | 2.274 | 129.389 | 114.176 | 262.484 |
+
+### Default four-vCPU controls for C
+
+The first eight boot medians per build gave a 7.4% increase in launches,
+6.2% in serial Make and 9.1% in parallel Make on Alter/Linux. A separate
+time check repeated A between and after the final two C runs (C A C A).
+Each such run contains two boots of each OS. The two C runs therefore
+occur in both comparisons. There were twelve distinct A and eight C
+boots per OS in all. The table gives Alter/Linux times in ms, lower is
+better. The combined samples weight each distinct boot once.
+
+| Workload | Later A | Later C | Later change | All A | All C | Combined change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Substitutions | 186.79 | 187.49 | +0.4% | 182.40 | 182.31 | −0.05% |
+| Launches | 260.96 | 247.89 | −5.0% | 209.60 | 221.92 | +5.9% |
+| Pipeline | 45.18 | 45.27 | +0.2% | 44.47 | 44.14 | −0.7% |
+| Make -j1 | 832.86 | 829.65 | −0.4% | 680.17 | 709.31 | +4.3% |
+| Make -j4 pipe | 720.61 | 732.00 | +1.6% | 593.60 | 636.08 | +7.2% |
+
+Across all boots Linux Make changed by +0.5% and −0.6% respectively.
+The same A image became substantially slower over time on Alter/Linux,
+which makes the launch and Make differences sensitive to the period
+used as a control. The later comparison does not reproduce the initial
+slowdown. These runs do not demonstrate a speedup with default placement.
+
+### Supervisor and guest on CPU 1 with C
+
+For each process workload every C boot median was faster than every A
+boot median. Linux drift stayed within 1.6%. Both OSes had four boots
+per build. This comparison used the same controller placement as the
+A versus B experiment above. C ran later, so time drift is possible.
+Times are in ms, lower is better.
+
+| Workload | Linux A | Linux C | Alter/Linux A | Alter/Linux C | Change | C / Linux C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 67.61 | 705.11 | 531.53 | −24.6% | 7.86 |
+| Shell launches | 59.88 | 60.29 | 611.83 | 503.55 | −17.7% | 8.35 |
+| Pipeline | 14.26 | 14.48 | 257.45 | 199.77 | −22.4% | 13.80 |
+
+After the first two microbenchmark boots per build, repeat the CPU 1
+test in orders C A A C then A C C A with the original placement of
+ext2. The comparison below uses medians of boot p50 values in µs.
+The last two columns use only the additional boots.
+
+| Operation | A, six boots | C, six boots | A, four additional | C, four additional |
+| --- | ---: | ---: | ---: | ---: |
+| Raw clock | 26.08 | 33.25 | 26.06 | 30.92 |
+| fstat | 65.94 | 93.42 | 64.16 | 85.72 |
+| File 64 KiB | 75.44 | 104.06 | 75.44 | 95.65 |
+| Fork parent | 331.32 | 262.48 | 325.16 | 263.48 |
+
+In this sample the slowest fork boot on C beat the fastest on A. File
+mmap showed the opposite pattern. The paired file workloads above
+include other work, so their gains cannot rule out that regression.
+The records, raw file references and hashes for C are in
+`bench/2026-12-22T20:29:32+09:00-alpha-view-copy.json`. PGFPlots sources
+are in the directory of the same stem under `bench/figures`.
+
+### File service placement
+
+`sys_file_mmap_inner` obtains a fresh identity and length from
+`file_reader.fstat` before it can reuse a private mapping. The grant
+path checks the open description with the VFS service. The same direct
+endpoint provides the metadata for regular-file fstat. A version check
+cannot be omitted when an inode can change through another handle.
+
+With the guest, Alter and POSIX on CPU 1, give ext2 an absolute affinity
+in the boot list. Keep the rule present on both arms, even for CPU 0.
+The order was A0 A1 C1 C0 C0 C1 A1 A0, where the digit is the ext2 CPU.
+Each row gives the median of two independent boot p50 values in µs.
+The APIC checks and the ext2 startup messages confirmed the CPUs. Where
+the two startup lines interleaved, the record retains both fragments
+and checks their byte order against both expected messages.
+
+| Version | ext2 CPU | fstat | openat | File 64 KiB | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 0 | 99.03 | 102.77 | 110.68 | 425.91 |
+| C | 0 | 88.18 | 93.20 | 99.12 | 257.80 |
+| A | 1 | 3.70 | 6.22 | 14.33 | 336.17 |
+| C | 1 | 3.73 | 5.93 | 14.28 | 258.33 |
+
+The remote difference between A and C reversed. An absolute affinity
+skips an automatic assignment. Even with ext2 still on CPU 0, switching
+from a priority rule to an absolute rule moved system-manager from
+CPU 1 to 3, PCI from 2 to 1 and AHCI from 3 to 2. Keep these measurements
+separate from the preceding series. They isolate the locality effect
+within each version, and do not explain the entire difference between
+the two unmodified boot policies. The source records are indexed in
+`bench/2026-12-22T20:32:39+09:00-alpha-view-placement.json`.
+
+To preserve the automatic sequence, `60a3e92` adds a placement class
+to trusted image policy. `42e7c0e` selects class 21 for ext2 on x86.
+The service still has priority 22. The standard boot list keeps both
+classes on CPU 0. To reproduce the CPU 1 configuration with four vCPUs,
+set `@placement 21 1` and replace `@fork-local 4` with `@placement 4 1`
+in a copy of the boot list. Pass it to `cargo xtask build --boot-list`
+with the same Debian inputs as the control. Leave `@placement 22 0`
+unchanged. This selects the CPU of ext2 independently of the RTC and
+other priority-22 services. No file metadata is cached in the client.
+
+### Service placement and local page views together
+
+D is the uninstrumented build of `42e7c0e`. With the guest and controller
+on CPU 1, ext2 ran there at priority 22. The RTC remained on CPU 0, PCI
+on CPU 2, AHCI on CPU 3 and HPET on CPU 1. Under the ordinary policy
+ext2 remained on CPU 0. The component hashes for D and C agree except
+for Alpha in the boot archive.
+
+The table gives medians of boot medians in ms. Change compares D with
+A (`472d3ce`) on Alter/Linux. The last column divides D by its Linux
+control. Lower is better. The three process workloads each used four
+independent boots per OS and build, the file workloads two. D ran later
+than A and C. The Linux measurements show how much the control varied.
+
+| CPU 1 workload | Linux A | Linux D | Alter/Linux A | Alter/Linux C | Alter/Linux D | Change | D / Linux D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 67.48 | 705.11 | 531.53 | 538.22 | −23.7% | 7.98 |
+| Shell launches | 59.88 | 61.10 | 611.83 | 503.55 | 375.60 | −38.6% | 6.15 |
+| Pipeline | 14.26 | 14.50 | 257.45 | 199.77 | 188.31 | −26.9% | 12.99 |
+| find | 4.47 | 4.37 | 94.11 | 65.17 | 44.97 | −52.2% | 10.29 |
+| git status | 18.16 | 17.95 | 110.19 | 95.09 | 41.80 | −62.1% | 2.33 |
+| Read and hash | 5.56 | 5.26 | 43.48 | 36.00 | 16.49 | −62.1% | 3.13 |
+| Copy 64 KiB | 3.87 | 3.41 | 46.61 | 39.72 | 26.10 | −44.0% | 7.66 |
+
+All three process jobs had four faster boot medians on D than the
+fastest corresponding A boot. The extra CPU placement change alone
+(C to D) reduced launches by 25.4% and git status by 56.0%. Bash
+substitutions increased by 1.3% relative to C. Linux copy time decreased
+by 12% relative to A, so the full copy difference needs a longer control.
+
+For the default four-vCPU policy the table compares four D boots to
+all twelve A boots, in ms. The last column gives the conservative
+sign-test 95% interval for the A median. Four boots do not support the
+corresponding interval for D by this method. These are separate samples,
+and the A interval alone cannot establish equivalence.
+
+| Default workload | Linux A | Linux D | Alter/Linux A | Alter/Linux D | Change | D / Linux D | A interval, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Substitutions | 69.74 | 66.25 | 182.40 | 183.95 | +0.9% | 2.78 | 179.2–187.2 |
+| Launches | 68.23 | 70.39 | 209.60 | 222.63 | +6.2% | 3.16 | 191.2–258.4 |
+| Pipeline | 17.25 | 16.79 | 44.47 | 45.27 | +1.8% | 2.70 | 44.2–45.6 |
+| Make -j1 | 171.77 | 176.32 | 680.17 | 736.40 | +8.3% | 4.18 | 625.6–806.9 |
+| Make -j4 pipe | 79.16 | 78.25 | 593.60 | 629.61 | +6.1% | 8.05 | 567.4–692.2 |
+
+The last four A boots alone would give −11.6% and −12.6% for Make.
+With C between two pairs of D boots, the corresponding differences
+were +3.6% and −0.4%. The D serial boot medians ranged from 580 to
+928 ms. These results warrant tracking default build time separately
+from CPU 1 locality. On one vCPU, all five D jobs changed by −2.6% to
++1.5% relative to A. Linux shell launch time varied by 21.1% there.
+
+The D microbenchmark used two independent uninstrumented boots per
+configuration with reversed order. The table uses median p50 times in µs.
+Every boot passed all seven guest checks. For A, the percentage changes
+here use the first two uninstrumented boots at each placement to match
+the D sample count.
+
+| vCPUs / CPU | getpid | Raw clock | Anon 4 KiB | Anon 2 MiB | File 64 KiB | fstat | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 0.406 | 32.926 | 2.254 | 2.269 | 11.616 | 3.787 | 238.555 |
+| 4 / 0 | 0.411 | 39.197 | 2.214 | 2.264 | 11.656 | 3.752 | 249.250 |
+| 4 / 1 | 0.421 | 32.966 | 2.244 | 2.279 | 15.148 | 3.777 | 264.162 |
+
+CPU 1 fork, file mmap and fstat fell by 20.6%, 81.2% and 94.8%.
+With 128 populated pages CPU 1 fork fell from 389.51 to 284.58 µs.
+The child and parent writes took 16.20 and 17.74 µs. On CPU 0 with
+four vCPUs, fork increased by 6.3% and the raw clock by 39.9%. The raw
+clock also increased on CPU 1 and decreased on one vCPU. This path
+bypasses the vDSO. It needs separate investigation.
+
+The comparison, startup evidence and source hashes are in
+`bench/2026-12-22T20:56:14+09:00-alpha-broker-placement.json`.
+The periodic 31-operation KVM and TCG results at 20:38:16 and 20:42:46
+were built at `0eaa059`, before the new placement rule. They are linked
+as controls and excluded from the D samples.

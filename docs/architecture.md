@@ -152,6 +152,21 @@ TIDs with the same memory owner conflict.
 
 The local Alpha accepts fork, thread creation, placement, process queries,
 kill, reap, private snapshots and CoW through the identified Alter endpoint.
+Version 3 of this endpoint also accepts scalar and vector requests for read
+and write views, and vector release. If the two versions differ, Alter
+keeps using the primary. Only the bound Alter service on the worker's CPU
+can use this interface. A view requires a sealed guest supervised by the
+caller, current RAM backing and the requested permissions. A write view
+also requires private writable backing.
+
+The worker snapshots up to 17 descriptors from the supervisor into its
+own stack before changing mappings. The manager lock covers that copy,
+the ownership checks and any rollback. Release uses the authenticated
+caller's address space, so it can also run after a guest exits. Each bit
+in the reply confirms one release. The supervisor keeps unconfirmed
+slots unavailable. A transport failure never triggers a second execution
+on the primary. The general mapping release API stays on the primary.
+
 The full Linux syscall policy and wait queues remain in Alter. Direct
 guest receivers have no lifecycle authority. ELF spawn, exec and service
 management remain on the primary. The default boot policy still places the
@@ -490,6 +505,7 @@ The x86_64 boot list sets two priority-class placement preferences.
 ```text
 @placement 21 0
 @placement 22 0
+@process ./bin/ext2-server placement=21
 ```
 
 CPU 0 hosts the primary Alpha, which handles requests outside the
@@ -501,6 +517,14 @@ buffer spawns and raw fork or thread creation at those priorities.
 Linux guests at priority 4, rendering and disk drivers keep their existing
 placement rules. Requests from a guest running on another CPU still cross
 cores, and competing for CPU 0 may cost more on other workloads.
+
+The x86 boot list gives ext2 the CPU preference of its POSIX and Alter
+clients. The trusted image option `placement=N` selects the CPU rule
+for class N at spawn time. It leaves the PCB priority, fork policy and
+service permissions unchanged. With class 21 on CPU 1, ext2 starts on
+CPU 1 at priority 22 while the RTC service still uses class 22.
+The option is local to that image. A missing class rule or unavailable
+preferred CPU uses the ordinary automatic slot.
 
 An explicit `@process ... affinity=N` wins. Otherwise Alpha consumes the
 normal automatic slot first to preserve the round-robin sequence for other

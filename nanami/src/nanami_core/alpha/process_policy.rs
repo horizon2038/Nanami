@@ -6,6 +6,8 @@ use nun::{CapabilityError, Word};
 pub(super) struct ProcessPolicy {
     pub priority: Option<Word>,
     pub affinity: Option<Word>,
+    // Select a placement rule independently of the PCB priority.
+    placement: Option<u8>,
     pub platform_information: bool,
     pub service_admin: bool,
 }
@@ -46,6 +48,10 @@ impl<'a> ComponentSpec<'a> {
 }
 
 impl ProcessPolicy {
+    pub fn placement_class(self, priority: Word) -> Word {
+        self.placement.map(Word::from).unwrap_or(priority)
+    }
+
     pub fn priority(self, explicit: Option<Word>) -> Result<Word, CapabilityError> {
         let priority = explicit.or(self.priority).unwrap_or(4);
         if priority > 31 {
@@ -141,6 +147,9 @@ impl<'a> ProcessPolicies<'a> {
                     "affinity" if policy.affinity.is_none() && value < cores => {
                         policy.affinity = Some(value);
                     }
+                    "placement" if policy.placement.is_none() && value <= 31 => {
+                        policy.placement = Some(value as u8);
+                    }
                     "platform" if !platform_seen && value <= 1 => {
                         platform_seen = true;
                         policy.platform_information = value != 0;
@@ -181,7 +190,7 @@ impl<'a> ProcessPolicies<'a> {
     /// keep the same round-robin sequence. An unavailable CPU leaves it intact.
     pub fn select_affinity(
         &self,
-        priority: Word,
+        placement_class: Word,
         requested: Option<Word>,
         automatic: impl FnOnce() -> Word,
     ) -> Word {
@@ -191,7 +200,7 @@ impl<'a> ProcessPolicies<'a> {
         let fallback = automatic();
         self.priority_placements
             .iter()
-            .find(|(key, _)| *key == priority)
+            .find(|(key, _)| *key == placement_class)
             .map(|(_, core)| *core)
             .filter(|core| *core < self.cores)
             .unwrap_or(fallback)

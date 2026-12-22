@@ -316,7 +316,10 @@ pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
 }
 
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-pub const VM_WORKER_VERSION: Word = 2;
+/// Version 3 adds page view acquisition and batched revocation. An older
+/// worker would return a definitive error for those requests. Decline the
+/// optional binding on version mismatch, before any mutation is attempted.
+pub const VM_WORKER_VERSION: Word = 3;
 /// The worker declined before touching any state. No other reply, including
 /// an IPC error, permits replaying a lifecycle operation.
 pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
@@ -328,6 +331,9 @@ pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
         | (OS_REQUEST_PROCESS_KILL, 3)
         | (OS_REQUEST_PROCESS_PREFER_SUPERVISOR | OS_REQUEST_PROCESS_BURST_PLACEMENT
             | OS_REQUEST_PROCESS_THREAD_CREATE | OS_REQUEST_PROCESS_FORK
+            | OS_REQUEST_PROCESS_READ_VIEW | OS_REQUEST_PROCESS_WRITE_VIEW
+            | OS_REQUEST_PROCESS_READ_VIEWS | OS_REQUEST_PROCESS_WRITE_VIEWS
+            | OS_REQUEST_MAPPING_RELEASE_VIEWS
             | OS_REQUEST_PROCESS_PRIVATE_WRITE | OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5))
 }
 pub const VM_PAGE_NEW: Word = 1;

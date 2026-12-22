@@ -176,6 +176,33 @@ fn fork_locality_is_limited_to_private_sealed_children() {
 }
 
 #[test]
+fn image_placement_shares_a_preference_without_inheriting_priority_or_authority() {
+    let config = "@process ./bin/provider priority=22 placement=21\n\
+                  @process ./bin/pinned placement=21 affinity=0\n\
+                  @placement 21 2\n@placement 22 0";
+    let rules = ProcessPolicies::parse(config, 4).unwrap();
+    let service = rules.for_image("/bin/provider");
+    assert_eq!(service.priority(None).unwrap(), 22);
+    let priority = service.priority(Some(18)).unwrap();
+    assert_eq!(priority, 18);
+    assert!(!service.platform_information && !service.service_admin);
+    let mut calls = 0;
+    let selected = rules.select_affinity(service.placement_class(priority), service.affinity, || {
+        calls += 1;
+        3
+    });
+    assert_eq!((selected, calls), (2, 1));
+    let pinned = rules.for_image("bin/pinned");
+    assert_eq!(rules.select_affinity(pinned.placement_class(22), pinned.affinity, || unreachable!()), 0);
+    assert_eq!(rules.for_image("provider").placement_class(22), 22);
+    // A missing CPU or preference must preserve the automatic slot.
+    let small = ProcessPolicies::parse(config, 2).unwrap();
+    assert_eq!(small.select_affinity(service.placement_class(22), None, || 1), 1);
+    let missing = ProcessPolicies::parse("@process ./x placement=31\n@placement 22 0", 4).unwrap();
+    assert_eq!(missing.select_affinity(missing.for_image("x").placement_class(22), None, || 3), 3);
+}
+
+#[test]
 fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
     let config = include_str!("../../nanami/servers/boot-list");
     for cores in [1, 2, 4] {
@@ -194,6 +221,25 @@ fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
     assert_eq!(shipped.select_affinity(23, None, || 3), 3);
     assert_eq!(shipped.select_affinity(24, None, || 1), 1);
     assert_eq!(shipped.select_affinity(4, None, || 1), 1);
+}
+
+#[test]
+fn storage_follows_the_broker_preference_without_moving_the_rtc() {
+    let config = include_str!("../../nanami/servers/boot-list")
+        .replace("@placement 21 0", "@placement 21 1");
+    let rules = ProcessPolicies::parse(&config, 4).unwrap();
+    let mut slot = 0;
+    for (path, expected) in [("bin/rtc-server", 0), ("bin/ext2-server", 1)] {
+        let policy = rules.for_image(path);
+        let priority = policy.priority(Some(22)).unwrap();
+        assert_eq!(priority, 22);
+        let cpu = rules.select_affinity(policy.placement_class(priority), policy.affinity, || {
+            slot += 1;
+            slot
+        });
+        assert_eq!(cpu, expected);
+    }
+    assert_eq!(slot, 2);
 }
 
 #[test]
@@ -256,6 +302,10 @@ fn malformed_duplicate_or_unenforceable_policy_is_rejected() {
         "@process ./image priority=+1",
         "@process ./image priority=",
         "@process ./image affinity=4",
+        "@process ./image placement=",
+        "@process ./image placement=32",
+        "@process ./image placement=+1",
+        "@process ./image placement=1 placement=2",
         "@process ./image affinity=999999999999999999999",
         "@process ./image platform=2",
         "@process ./image platform=1 platform=0",

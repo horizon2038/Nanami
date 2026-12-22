@@ -1267,3 +1267,85 @@ fn check_pressure_writeback(reserved: usize, windows: usize, fail: bool) {
     }
     FAKE.with_borrow(|fake| assert_eq!(fake.events, events));
 }
+
+#[test]
+fn inode_and_directory_hits_outlive_a_scan_but_age_out_without_reuse() {
+    use block_cache::{BlockCache, BlockKind, DirectoryQuery};
+    let mut cache = BlockCache::new(BLOCK_SIZE, 4 * BLOCK_SIZE, BLOCK_SIZE);
+    for b in 0..4 {
+        cache.store(b, &[b as u8; BLOCK_SIZE], (b == 2).then_some(BlockKind::Data));
+    }
+    assert_eq!(cache.load_inode_record::<4>(0, 0), Some(&[0; 4]));
+    assert_eq!(cache.lookup_directory(1, BLOCK_SIZE, &mut DirectoryQuery::new(b"test"),
+        |_| Ok(Some(42)), |_, _| unreachable!()), Some(Ok(Some(42))));
+    // Ordinary record lookups and a full-block read do not downgrade hot metadata.
+    assert_eq!(cache.load_record::<4>(0, 0), Some(&[0; 4]));
+    let mut bytes = [0; BLOCK_SIZE];
+    assert!(cache.load(1, &mut bytes));
+    cache.store_read_miss(4, &[4; BLOCK_SIZE]);
+    assert!(cache.contains(0) && cache.contains(1) && cache.contains(2));
+    assert!(!cache.contains(3));
+    for b in 5..16 {
+        cache.store_read_miss(b, &[b as u8; BLOCK_SIZE]);
+    }
+    assert!(!cache.contains(0) && !cache.contains(1));
+    assert!(cache.load(2, &mut bytes));
+    assert_eq!(bytes, [2; BLOCK_SIZE]);
+    assert_eq!(cache.dirty_blocks(), 1);
+}
+
+#[test]
+fn clock_finds_the_last_clean_victim_even_at_maximum_metadata_credit() {
+    use block_cache::{BlockCache, BlockKind};
+    let mut cache = BlockCache::new(BLOCK_SIZE, 4 * BLOCK_SIZE, BLOCK_SIZE);
+    for b in 0..4 {
+        cache.store(b, &[b as u8; BLOCK_SIZE], (b != 3).then_some(BlockKind::Metadata));
+        assert!(cache.load_inode_record::<4>(b, 0).is_some());
+    }
+    cache.store(4, &[4; BLOCK_SIZE], Some(BlockKind::Data));
+    cache.store_read_miss(5, &[5; BLOCK_SIZE]);
+    assert_eq!(cache.dirty_blocks(), 4);
+    assert!(!cache.contains(3) && !cache.contains(5));
+    for b in [0, 1, 2, 4] {
+        assert_eq!(cache.load_record::<4>(b, 0), Some(&[b as u8; 4]));
+    }
+}
+
+#[test]
+fn short_window_preserves_reused_metadata_across_multiple_dirty_scans() {
+    use block_cache::{BlockCache, BlockKind};
+    let mut cache = BlockCache::new(BLOCK_SIZE, 4 * BLOCK_SIZE, BLOCK_SIZE);
+    for b in 0..4 {
+        cache.store(b, &[b as u8; BLOCK_SIZE], (b == 1).then_some(BlockKind::Data));
+    }
+    for b in [0, 2] {
+        assert!(cache.load_inode_record::<4>(b, 0).is_some());
+    }
+    // Each new block must compete for a single ordinary clean slot.
+    for b in 4..10 {
+        cache.store_read_miss(b, &[b as u8; BLOCK_SIZE]);
+        assert!(cache.contains(0) && cache.contains(1) && cache.contains(2));
+        assert!(cache.contains(b) && !cache.contains(b - 1));
+    }
+    assert_eq!(cache.dirty_blocks(), 1);
+}
+
+#[test]
+fn equal_credit_rotates_and_replacements_start_with_ordinary_credit() {
+    let mut cache = block_cache::BlockCache::new(BLOCK_SIZE, 4 * BLOCK_SIZE, BLOCK_SIZE);
+    for b in 0..4 {
+        cache.store_read_miss(b, &[b as u8; BLOCK_SIZE]);
+    }
+    for first in 0..6 {
+        for b in first..first + 4 {
+            assert!(cache.load_inode_record::<4>(b, 0).is_some());
+        }
+        cache.store_read_miss(first + 4, &[(first + 4) as u8; BLOCK_SIZE]);
+        assert!(!cache.contains(first));
+    }
+    cache.store_read_miss(10, &[10; BLOCK_SIZE]);
+    assert!(!cache.contains(9));
+    for b in [6, 7, 8, 10] {
+        assert_eq!(cache.load_record::<4>(b, 0), Some(&[b as u8; 4]));
+    }
+}

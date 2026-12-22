@@ -3268,3 +3268,240 @@ records the hashes of 101 distinct completed raw records across the
 two experiments and their controls. Use the separate baseline for
 each experiment. The comparison indexes reference overlapping sets
 of raw runs.
+
+## Retaining frequently read filesystem metadata
+
+The Git status trace above found that 19 or 20 of the 28 or 29
+repeated 4 KiB reads came from inode tables and directories. The file
+server uses CLOCK replacement. Keeping six MiB of dirty data in its
+nine MiB cache can leave only one MiB of clean slots in the ring used
+for short reads. The inode and name caches also serve lookups without
+touching the underlying blocks.
+
+Compare A (`42d4c793`) with B (`daa1dfd8`). B gives a cached directory
+lookup or inode table record three chances during a CLOCK scan. Each
+visit to a clean entry consumes one chance. An ordinary access restores
+at least one. New blocks start with one, including speculative reads.
+A dirty entry stays pinned. With a ring full of protected blocks a
+search can take up to four passes. The cache budget, dirty limit,
+writeback rules and handling of lookup failures are unchanged.
+
+### Device counters for Git status
+
+Use the same pinned KVM configuration and Debian inputs as for the
+cursor reads above. Set CASE to `git-status` in the profile command.
+In these runs the boot archive changed only the ext2 server. The Git
+fixture creates a repository before each command and checks the payload
+hash and commit afterwards. The profile ran A B B A on each topology,
+with two independent guest pairs per plan. Each cell compares the
+medians of four boot results per revision. One command result is the
+median of three invocations in a boot after excluding the warmup.
+Whole-boot reads include every phase and final sync. Units are requests
+and decimal MB at QEMU's virtual disk.
+
+| vCPUs | Reads per status A → B | Setup reads A → B | Whole boot A → B | MB read A → B | MB written A → B |
+|---|---:|---:|---:|---:|---:|
+| 1 | 30.5 → 27.5 | 1,741.5 → 1,326 | 2,147.5 → 1,707 | 58.86 → 54.85 | 51.13 → 50.98 |
+| 4 | 29 → 9 | 2,038 → 1,466 | 2,470.5 → 1,883 | 65.32 → 61.72 | 42.44 → 44.82 |
+
+Total read requests fell in all eight pairs. The largest absolute
+reduction came during setup. In the four-vCPU profile, verification
+reads rose from 149.5 to 157. Linux B needed 370 and 349 whole-boot
+reads on one and four vCPUs. The data do not establish the number
+of host storage accesses. The guest and host cache policies differ.
+
+A second block trace on B still found an instance of all 27 blocks
+from the warmup being reread on the next command. Only eight of
+its 28 blocks had been read in that command's setup. A different
+boot had one and three reads on its last two commands. The diagnostic
+files are `2026-12-23T07:04:42+09:00-ext2-git-rereads.json` and
+`2026-12-23T07:04:42+09:00-ext2-git-blocks.json` under `bench/`.
+
+### Checking the recorded runs
+
+`bench/2026-12-23T07:08:45+09:00-ext2-reused-metadata-disk.json`
+lists the raw JSON files by topology and revision. For a given vCPU
+count, use the two A files and two B files in acquisition order
+within each arm. Select fresh output paths. The comparison requires
+matching SMP service bundles, the same measurement code and only
+the QMP counter observer. For independently prepared images, use
+`plan_costs.py --single` on each profile separately.
+
+```sh
+python3 -B tests/macro/pool.py --before "$A1" "$A2" --after "$B1" "$B2" --output "$POOL"
+python3 -B tests/macro/plan_costs.py "$POOL" --bench bench --output "$COSTS"
+```
+
+The command counts are under `workloads.git-status` in the pool. Read
+`boot_rd_operations` and `boot_rd_bytes` in each system's before and
+after metrics for the totals. Profile elapsed times include observer
+overhead. The performance comparisons below use separate boots.
+
+### Performance checks and limitations
+
+The mixed plan used the same 13 commands as the cursor comparison in
+A B B A order. Each arm had four boots per OS and topology. A second
+plan started with Git status, then ran clone, find, the serial build and
+the shell in B A A B order. After observing a shell slowdown of 11.4%
+with the Linux control up 35.4% on four vCPUs, repeat the latter plan
+in A B B A order. The four-vCPU row for that plan retains all eight
+pairs. All times below are medians. Host time spans READY to DONE
+through final sync and excludes guest startup. Disk totals include it.
+
+| Plan | vCPUs | Requests A → B | MB read A → B | MB written A → B | Host seconds A → B |
+|---|---:|---:|---:|---:|---:|
+| Mixed | 1 | 10,034 → 8,108.5 | 195.04 → 178.10 | 157.45 → 154.56 | 14.65 → 14.35 |
+| Mixed | 4 | 10,609 → 8,461.5 | 198.63 → 179.89 | 146.06 → 155.90 | 19.71 → 20.71 |
+| Git first | 1 | 9,265.5 → 8,161.5 | 171.57 → 161.65 | 142.01 → 143.59 | 11.43 → 11.18 |
+| Git first | 4 | 9,385 → 8,056.5 | 175.01 → 165.29 | 139.65 → 141.23 | 15.96 → 15.83 |
+
+Git status in the mixed plan went from 15.43 to 13.29 ms on one vCPU
+and from 20.90 to 20.37 ms on four. In the Git-first plan the four-vCPU
+time fell from 21.36 to 17.22 ms, with all eight pairs faster. The
+serial build rose 6.4% and shell time rose 4.0% in that plan. On the
+mixed plan with four vCPUs, shell time rose 16.0%, the serial and
+parallel builds each rose 16.6%, and host time through sync rose 5.1%.
+All four pairs were slower on all four measures. The guest also took
+longer to reach READY on all four pairs. The data cannot isolate the
+cause of this variation.
+
+On one vCPU the mixed read and hash rose 5.3% and compression rose
+4.9%. Running compression alone gave 71.63 and 71.67 ms. In separate
+profiles after the identical prefix, both revisions needed 38 reads
+on the first measured compression and zero on the next two. Warmup
+included 6 MiB written and two flushes in both arms. Read and hash
+needed 87 reads in warmup and zero on every measured command in both.
+The timing changes cannot be attributed to additional reads in these
+command windows.
+
+The 34-row syscall screen ran twice per topology and placement in each
+arm. All seven probes and 68 CPU checks passed per boot. On one vCPU
+the raw monotonic clock rose 25.9% in the first two pairs. Including
+four more pairs in B A A B and A B B A order gave +15.0%, with five
+pairs slower. The same kernel, clock provider and syscall handler were
+used throughout. The association is unresolved. The three-chance
+policy remains experimental because of the mixed four-vCPU regressions.
+
+`bench/2026-12-23T07:53:28+09:00-ext2-metadata-evaluation.json` lists
+57 distinct raw files, including the extra clock trials, the device
+profiles and the second block trace. Its first eight-pair disk table
+for the Git-first plan covers the initial four pairs on each topology.
+Use the `rgnrepeat` index for the extended four-vCPU measurements.
+
+## Single-pass CLOCK under dirty pressure
+
+Keep A at `42d4c793`. The new candidate C (`1f7765f0`) still gives
+ordinary fills one chance. Reused directory and inode table blocks
+get eight. The extra credit covers multiple scans of a short ring
+with little clean space. This is a heuristic. It can evict other
+clean data earlier. A miss now visits at most one ring in hand order.
+Take the first unreferenced clean slot immediately. If the scan wraps,
+evict the clean entry with the smallest initial credit, breaking ties
+in hand order. Restart after that slot. Dirty entries receive neither
+aging nor eviction. Every replacement resets credit. This uses one
+byte in place of the reference flag and allocates no new data buffers.
+
+A small-cache test pins a dirty block and retains two reused metadata
+blocks while six new reads compete for the last slot. Other tests cover
+eventual eviction without reuse, rotation on equal credit, replacement
+reset and the last clean slot among dirty entries. The test suite passed
+4,066 Rust application and service tests, 70 tool tests and 185 Python
+tests. The same 36 previously ignored Rust cases remain ignored.
+
+### Measurements
+
+Rebuild A and C separately with the same configuration as above.
+The ext2 server SHA-256 prefixes in the boot archives are
+`3a448bca92c4` and `6998a162a8f5`. All other recorded service and kernel
+hashes match. Each guest runs an unmodified Debian 13 application.
+Keep the first command as a warmup, measure the next three and use
+the median for that boot. Run each plan in two independent guests per
+OS and balance the order of both guest systems and service revisions.
+Use the 13-command mixed plan in A C C A order. On four vCPUs repeat
+in C A A C order after observing slower read and hash in the first set.
+Retain both sets. In separate boots run the five-command Git-first
+plan in C A A C order and the Git status QMP profile in A C C A order.
+
+Mixed plan medians follow. Total requests and bytes cover the virtual
+disk from boot through final sync. Total transfer sums reads and writes
+per boot before taking the median. MB are decimal. Host time covers
+READY to DONE through sync. Times and transfer volumes are lower-is-better.
+
+| vCPUs | Pairs | Read requests A → C | MB read A → C | MB written A → C | Total MB A → C | Host seconds A → C |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 4 | 9,966 → 7,561.5 | 194.76 → 185.63 | 156.73 → 152.50 | 352.35 → 337.75 | 14.71 → 14.31 |
+| 4 | 8 | 9,891.5 → 7,993 | 190.93 → 183.39 | 154.18 → 152.58 | 346.68 → 336.30 | 20.15 → 20.37 |
+
+All twelve pairs had fewer reads. Read bytes fell in ten pairs. The
+Linux control in the C series needed 700 reads and 84.72 MB on one
+vCPU, 619.5 reads and 80.75 MB on four. Cache and writeback behavior
+still differ substantially. On four vCPUs time through sync fell in
+four pairs and rose in four, with a median increase of 1.1%.
+
+| Command | 1 vCPU A → C (ms) | C / Linux | 4 vCPU A → C (ms) | C / Linux |
+|---|---:|---:|---:|---:|
+| Git status | 15.89 → 10.32 | 0.56 | 21.18 → 12.01 | 0.66 |
+| Git clone | 483.25 → 427.84 | 4.31 | 668.09 → 654.57 | 6.06 |
+| find | 19.32 → 17.76 | 2.77 | 18.97 → 19.13 | 4.15 |
+| Read and hash | 8.90 → 8.37 | 1.53 | 9.11 → 9.43 | 1.66 |
+| Shell | 112.19 → 111.58 | 2.49 | 212.32 → 224.50 | 3.57 |
+| Serial build | 318.92 → 321.15 | 1.99 | 591.55 → 630.88 | 3.64 |
+
+Status improved in all twelve matched boots. Four-vCPU improvements
+were 47.4% and 40.6% in the two acquisition orders. The conservative
+95% interval for the median paired change was −49.6% to −25.7%.
+The Linux control rose 0.7%. The four-vCPU increase for read and hash
+was 8.5% after four pairs and 3.6% after eight. The 4 and 64 KiB
+copies rose 3.9% and 5.1%. The Linux controls rose 5.0% and 7.1%.
+Shell time rose 5.7% and serial build time rose 6.6% across the pooled
+boots. Each was faster in four pairs. In the individual acquisition
+orders shell changed by +1.8% and −2.4%, serial build by +1.6% and
+−0.7%. Retain these observations when comparing subsequent changes.
+
+In the separate Git-first plan, status fell from 14.93 to 9.74 ms on
+one vCPU and from 21.53 to 11.41 ms on four. All eight pairs improved.
+Time through sync fell 4.0% and 6.7%. On four vCPUs shell and serial
+build fell 4.1% and 2.6%. The strongest evidence concerns status and
+read requests. Neither the build nor the full four-vCPU elapsed time
+shows a consistent improvement across plans. The 13-command results
+retain all clock review flags. For status on four vCPUs, changes by
+guest elapsed time, alternate guest clock and host receipt time were
+−43.3%, −43.1% and −41.4%.
+
+In separate Git status profiles the command median fell from 28 to
+5 reads on one vCPU and from 32 to 5 on four. Whole-boot reads fell
+29.8% and 35.9%. Bytes written rose 1.1% and 10.1% respectively,
+while total bytes read and written fell 1.5% and 1.3%. QMP counts
+can include other activity and cannot distinguish physical host hits
+and misses. A separate one-vCPU block trace matched QMP at every
+command boundary. All six measured status commands used five or seven
+4 KiB reads. None belonged to an inode table or a directory identified
+in the original image. Three came from the first blocks of libc,
+libpcre2 and libz. The rest had no file attribution in that image.
+See `2026-12-23T08:07:31+09:00-ext2-git-blocks.json` under `bench/`.
+
+### Regression screen and raw results
+
+For each revision run all 34 latency cases and seven functional checks
+twice at each of three placements. The guest ran on CPU 0 of one vCPU
+or on CPU 0 or CPU 1 of four. All 68 placement checks passed per boot.
+At those placements parent fork changed by −3.5%, +1.5% and −2.9%.
+On CPU 0 of four the raw monotonic clock rose 15.6% in two pairs.
+Repeating C A A C and A C C A yielded six pairs in all. The clock
+changed by −3.6% across all six, with all getpid medians at 0.411 µs.
+These checks do not establish faster syscall dispatch.
+
+Local results in `bench/` include the following files.
+
+- `2026-12-23T08:54:54+09:00-ext2-clock-pressure-evaluation.json`
+  records the revisions, service hashes and SHA-256 digests of all
+  49 raw files. The QMP and timing plans are separate.
+- `2026-12-23T08:34:18+09:00-ext2-clock-pressure.json` covers the
+  mixed plan and initial syscall screen.
+- `2026-12-23T08:52:43+09:00-ext2-clock-pressure-time.json` covers
+  the five-command plan.
+- `2026-12-23T08:53:33+09:00-ext2-clock-pressure-disk.json` contains
+  the Git status QMP counters. Use the two pool commands above.
+- `2026-12-23T08:54:52+09:00-ext2-clock-pressure-boot-costs.json`
+  retains the matched whole-boot values. The corresponding directory
+  under `bench/figures/` contains PGFPlots and an interactive table.

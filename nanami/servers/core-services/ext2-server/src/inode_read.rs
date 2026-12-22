@@ -10,7 +10,7 @@ pub(super) fn read_inode(runtime: &mut Ext2Runtime, inode_no: u32) -> Result<Ext
         return Ok(inode);
     }
     let (group_index, table_index, block, in_block) = inode_location(runtime, index)?;
-    let inode = if let Some(record) = runtime.block_cache.load_record::<RECORD_BYTES>(block, in_block) {
+    let inode = if let Some(record) = runtime.block_cache.load_inode_record::<RECORD_BYTES>(block, in_block) {
         decode(record)
     } else {
         read_table_block(runtime, group_index, table_index, block)?;
@@ -32,7 +32,7 @@ pub(super) fn read_inode_cached(runtime: &mut Ext2Runtime, inode_no: u32)
         return Ok(Ok(inode));
     }
     let (_, _, block, in_block) = inode_location(runtime, index)?;
-    let Some(record) = runtime.block_cache.load_record::<RECORD_BYTES>(block, in_block) else {
+    let Some(record) = runtime.block_cache.load_inode_record::<RECORD_BYTES>(block, in_block) else {
         return Ok(Err(block));
     };
     let inode = decode(record);

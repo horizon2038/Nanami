@@ -248,8 +248,13 @@ if __name__ == '__main__':
                   'bytes read', metrics['boot_rd_bytes']['median'],
                   'through sync (ms)', round(metrics['through_sync_ns']['median']/1e6, 2))
             continue
-        if args.single:
-            print(system, 'through sync (ms)', round(data['metrics']['through_sync_ns']['median']/1e6, 2))
+        if result['diagnostic']:
+            groups = [data] if args.single else [data[k] for k in ('before','after')]
+            print(system, 'whole boot QMP', ' -> '.join(
+                f"{group['metrics']['boot_rd_operations']['median']} reads, "
+                f"{group['metrics']['boot_rd_bytes']['median']} bytes read, "
+                f"{group['metrics']['boot_wr_bytes']['median']} bytes written"
+                for group in groups))
             continue
         print(system, 'through sync (ms)',
               *[round(data[k]['metrics']['through_sync_ns']['median']/1e6, 2)

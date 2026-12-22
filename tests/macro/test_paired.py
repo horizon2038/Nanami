@@ -16,7 +16,7 @@ class Paired(unittest.TestCase):
         case = dict(amount=1,unit='file',boots=1,iterations=1,warmups=1)
         self.doc = dict(schema_version=1,metadata=dict(phase='baseline'),workloads={'cmd':case},
                         status='completed',boots=[],events=events,
-                        environment=dict(accel='kvm',cpus=[8],helper=2,ram_mib=4096))
+                        environment=dict(accel='kvm',vcpus=1,cpus=[8],helper=2,ram_mib=4096))
         for name in SYSTEMS:
             rows = []
             for i in (0,1):
@@ -60,6 +60,45 @@ class Paired(unittest.TestCase):
                 self.assertEqual(pending['boots'][0]['trials'],expected)
                 self.assertFalse(pending['valid'])
                 first['trials'] = trials
+
+    def test_inventory_separates_missing_guest_from_failed_trial_and_excludes_profiles(self):
+        from audit_boots import inventory
+        def row(ident,eligible):
+            data = replay(self.doc)
+            return dict(run_id=ident,accel='kvm',vcpus=1,status=self.doc['status'],
+                        timed_iterations={'cmd':1},eligible_workloads=['cmd'] if eligible else [],**data)
+        normal = row('ok',True)
+        diagnostic = row('profile',False)
+        b = self.doc['boots'][1]
+        b['samples'][1]['exit_code'] = 1
+        b['samples'][1]['wait_status'] = 256
+        validate(b,self.doc['events'])
+        self.doc['status'] = 'partial'
+        partial = row('partial',False)
+        self.doc['boots'].pop()
+        self.doc['status'] = 'failed'
+        failed = row('failed',False)
+        group, = inventory([normal,diagnostic,partial,failed])
+        self.assertEqual(group['guests']['Linux']['complete'],4)
+        self.assertEqual(group['guests']['Alter/Linux'],
+                         dict(planned=4,recorded=3,ready=3,complete=3,absent=1))
+        self.assertEqual(group['workloads']['cmd'],
+                         dict(plans=4,eligible_runs=['ok'],boot_pairs=1,timed_per_system=1))
+        self.assertEqual(group['status'],dict(completed=2,partial=1,failed=1))
+
+    def test_finished_inventory_rejects_an_inconsistent_vcpu_count(self):
+        ident = '2026-12-22T11:48:24+09:00'
+        self.doc['metadata'].update(run_id=ident,commit='control',finish=ident)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/(ident+'-macro-benchmark.json')
+            path.write_text(json.dumps(self.doc))
+            group, = audit([path])['inventory']
+            self.assertEqual(group['workloads']['cmd']['eligible_runs'],[ident])
+            self.doc['environment']['vcpus'] = 4
+            path.write_text(json.dumps(self.doc))
+            report = audit([path])
+            self.assertEqual(report['inventory'],[])
+            self.assertIn('vCPU count',report['errors'][0]['error'])
 
     def test_linux_only_and_duplicate_pair_are_both_incomplete(self):
         self.doc['boots'].pop()

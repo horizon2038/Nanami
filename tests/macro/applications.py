@@ -1,4 +1,5 @@
 """Additional application plans with independent output checks."""
+import hashlib
 import shlex
 from project_input import mixed_cases
 
@@ -114,7 +115,12 @@ def repository_cases(Case,pipeline,digest,data):
                     f"printf '{control}' > pkg/DEBIAN/control; "
                     'cp /opt/records pkg/opt/from-package; '
                     'SOURCE_DATE_EPOCH=1577836800 dpkg-deb --root-owner-group -Zgzip -z1 --build pkg records.deb >/dev/null')
+    # Unlike the repository fixtures, a single blob needs no Git preparation.
+    # Run this workload alone to observe the first Git invocation in the guest.
+    blob = hashlib.sha1(f'blob {len(data)}\0'.encode() + data, usedforsecurity=False)
     return {
+        'git-hash-object': Case('mixed','git',['/usr/bin/git','hash-object','--no-filters','/opt/records'],
+                                len(data),'bytes',blob.hexdigest()+'\n'),
         'git-status': Case('metadata','git',['/usr/bin/git','-C','repo','status','--porcelain=v1'],
                            256,'files',prepare=(init,),verify=verify('repo')),
         'git-checkout': Case('metadata','git',['/usr/bin/git','-C','repo','checkout','-q','first'],256,'files',

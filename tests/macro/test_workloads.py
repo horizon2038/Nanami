@@ -3,6 +3,26 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_first_git_operation_has_no_repository_setup(self):
+        from images import dataset
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        case = cases()['git-hash-object']
+        _, events = plan({'git-hash-object': case}, 1, 2)
+        self.assertEqual([(e['phase'], e['warmup']) for e in events],
+                         [('timed', True), ('timed', False), ('timed', False)])
+        self.assertEqual(case.amount, len(dataset()))
+        if not Path(case.command[0]).is_file():
+            self.skipTest('requires Git')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records'
+            path.write_bytes(dataset())
+            result = subprocess.check_output([*case.command[:-1], str(path)], cwd=directory)
+            self.assertEqual(result, case.stdout.encode())
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+
     def test_shell_substitution_checks_process_identity_and_parent_state(self):
         import subprocess
         import shutil

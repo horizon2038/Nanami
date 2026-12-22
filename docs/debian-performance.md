@@ -1276,3 +1276,54 @@ between those replies and the next syscall from the same task was
 0.75 and 0.73 ms. This pair does not explain the difference between
 the later Git medians. Repeat those commands before the builds and
 retain all observations.
+
+### Syscall controls for the pathname candidate
+
+The scheduled runs of `270882c` on 22 December 2026 started at
+11:53:58 JST on one vCPU and 11:58:30 JST on four. The previous
+`191d885` runs started at 08:44:22 and 08:48:50. The syscall benchmarks
+pin one measuring thread to guest CPU 0. Two boots per accelerator,
+system and core count each checked CPU placement 62 times over
+30 syscall cases and one empty bracket. The KVM TSC was 3,194,099,000 Hz.
+Both raw and derived files use the start time and offset in their names.
+
+| KVM case | One vCPU before (µs) | After (µs) | Four vCPUs before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.406 | 0.411 | 0.411 |
+| Raw clock_gettime | 27.120 | 29.449 | 30.902 | 32.555 |
+| newfstatat | 4.363 | 4.428 | 4.458 | 4.518 |
+| Anonymous mmap, 4 KiB | 2.244 | 2.279 | 2.249 | 2.274 |
+| Anonymous mmap, 2 MiB | 2.274 | 2.314 | 2.264 | 2.314 |
+| munmap, 4 KiB | 2.304 | 2.364 | 2.304 | 2.364 |
+| fork, parent return | 230.159 | 230.660 | 235.058 | 232.734 |
+
+The table shows median Alter/Linux time across boot medians.
+Lower is better. The clock call bypasses the vDSO and the mappings
+exclude first touch. No case in the primary mode rose by more than
+10% on KVM or TCG. The largest KVM increase was the raw clock query
+(+8.59% and +5.35%). The secondary isolated mode on four vCPUs showed
++10.68% and +13.62% for anonymous mmap. The corresponding 2 MiB boot
+medians were 2.254 and 2.234 µs before, 2.284 and 2.815 µs after.
+On the four-vCPU Linux control, munmap changed from 0.932 and
+0.902 µs to 2.515 and 0.882 µs. Keep both boots. Two observations
+cannot distinguish persistent regressions from run-to-run variation.
+
+The full A9N and ext2 ELF hashes changed across builds. Their entry
+points and all loaded ranges match. Alpha kept its four launch symbols
+and entry address, but the contents of two load ranges differ. The
+comparison measures whole builds. Keep the two syscall trend records
+and the executable manifest in `bench/figures` for independent checks.
+
+```sh
+tools=tests/native-performance
+audit=bench/figures/2026-12-22T11:53:58+09:00-executable-audit.json
+for pair in 08:44:22/11:53:58 08:48:50/11:58:30
+do
+  old=2026-12-22T${pair%/*}+09:00
+  new=2026-12-22T${pair#*/}+09:00
+  python3 -B "$tools/syscall_trend.py" "bench/$old-syscall-benchmark.json" \
+    "bench/$new-syscall-benchmark.json" --audit "$audit" \
+    --output "bench/figures/$new-syscall-recheck.json"
+done
+```

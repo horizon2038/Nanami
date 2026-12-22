@@ -847,3 +847,59 @@ from 32.66 to 30.78 µs, with substantial overlap and the slowest boot
 on B. The original increase did not reproduce. There is insufficient
 evidence for a clock speedup either. See the full distributions in
 `bench/figures/20261222T001227Z-clock-kvm4-crossover.json`.
+
+### Merged application baseline at `659a7e5`
+
+Rebuild the merge with the standard fork policy and use the same
+workload order for the two CPU counts. The UTC run IDs on 2026-12-22
+are 002237Z (four vCPUs) and 002433Z (one). All 224 invocations passed
+validation across eight guest boots, including one warmup per workload
+and three timed repetitions per boot. All QMP readings reported
+3,194,099,000 Hz. The numbers are medians of two boot medians in ms.
+
+| Workload | Linux 1 | Linux 4 | Alter/Linux 1 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 shell launches | 45.88 | 55.15 | 106.83 | 180.25 |
+| Pipeline | 15.62 | 12.47 | 43.36 | 43.30 |
+| Make -j4, pipe jobserver | 158.15 | 77.64 | 342.29 | 683.31 |
+| Local clone | 88.39 | 120.75 | 501.55 | 793.75 |
+| Git status | 18.10 | 18.36 | 22.84 | 27.04 |
+| Sort | 22.35 | 23.69 | 56.48 | 49.98 |
+| 4 MiB synchronous write | 235.49 | 137.41 | 140.92 | 209.40 |
+
+The two Alter/Linux four-vCPU build medians were 684.38 and 682.23 ms.
+The single-vCPU medians were 333.39 and 351.18 ms. Linux was 2.04 times
+as fast with four vCPUs, while Alter/Linux took 2.00 times as long.
+Investigate that difference in diagnostic boots. The combined comparison
+against `20261221T225822Z` reproduces the compiler gain at 27.1% with
+0.4% Linux drift. No other Alter/Linux median grew more than 7%.
+The Linux time for the synchronous write moved by 70.8%. Avoid attributing
+the small change in that workload to the merge.
+
+```sh
+python3 -B tests/macro/plots.py bench/20261222T002237Z-macro-benchmark.json \
+  bench/figures/20261222T002237Z-release \
+  --before bench/20261221T225822Z-macro-benchmark.json \
+  --single-vcpu bench/20261222T002433Z-macro-benchmark.json
+```
+
+### Live browser pilot
+
+The four-vCPU KVM pilot in `20261222T002544Z` used the scheduled
+`191d885` release payload with normal fork placement restored. It shares
+the production sources with `659a7e5`. It used the existing Xfce fixture
+and stock Surf. The test checks the link destination before clicking,
+verifies the window titles and X11 pixels, then checks application and
+peer-test exits. Each row is a fresh boot and a new browser session.
+Times are in seconds. Only the last column starts at the click.
+
+| Boot | Window mapped | Responsive | First paint | Images link ready | Navigation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.296 | 6.544 | 10.415 | 15.898 | 7.758 |
+| 2 | 6.563 | 6.903 | 9.567 | 12.239 | 3.871 |
+| 3 | 1.764 | 2.134 | 4.731 | 11.958 | 4.611 |
+
+All three sessions reached the live Google homepage in English and
+navigated to Google Images. The difference in window mapping time
+accounts for much of the spread in first paint. This pilot has no Linux
+control. Live content, network delays and host scheduling can vary.

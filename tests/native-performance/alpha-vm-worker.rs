@@ -66,6 +66,7 @@ fn rejected_requests_do_not_modify_memory() {
         (17, 42, BASE + PAGES * PAGE, VM_PAGE_NEW, 3),
         (17, 42, BASE - PAGE, VM_PAGE_NEW, 3),
         (17, 42, BASE, VM_PAGE_BACKED, 3),
+        (17, 42, BASE, VM_PAGE_PRIVATE, 0),
         (17, 42, BASE, VM_PAGE_RELEASE, 0),
         (17, 42, BASE, VM_PAGE_PROTECT, 7),
         (17, 42, BASE, VM_PAGE_NEW, 1),
@@ -84,8 +85,10 @@ fn zero_new_reuse_and_preserve_across_protection() {
         (VM_PAGE_NEW, 3, true),
         (VM_PAGE_NEW, 3, false),
         (VM_PAGE_BACKED, 1, true),
+        (VM_PAGE_PRIVATE, 0, true),
         (VM_PAGE_PROTECT, 3, true),
         (VM_PAGE_RELEASE, 0, true),
+        (VM_PAGE_PRIVATE, 0, false),
         (VM_PAGE_NEW, 3, true),
     ] {
         assert_eq!(

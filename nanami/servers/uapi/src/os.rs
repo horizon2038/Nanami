@@ -303,6 +303,8 @@ pub const VM_PAGE_NEW: Word = 1;
 pub const VM_PAGE_RELEASE: Word = 2;
 pub const VM_PAGE_PROTECT: Word = 3;
 pub const VM_PAGE_BACKED: Word = 4;
+/// Test exclusive ownership without populating or changing rights.
+pub const VM_PAGE_PRIVATE: Word = 5;
 
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;

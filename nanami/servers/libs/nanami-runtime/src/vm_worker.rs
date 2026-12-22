@@ -40,7 +40,7 @@ pub(super) fn page(
         || pid == 0
         || va & 4095 != 0
         || !(0x1_0000_0000..(1 << 47)).contains(&va)
-        || (op != VM_PAGE_RELEASE && !matches!(rights, 1 | 3))
+        || (!matches!(op, VM_PAGE_RELEASE | VM_PAGE_PRIVATE) && !matches!(rights, 1 | 3))
     {
         return Ok(false);
     }

@@ -1,7 +1,7 @@
 //! One shared control page per worker. Each live grant names one address
 //! space, one supervisor and an initially empty interval inside a leaf table.
 //! Frames remain charged to the worker until the primary takes the grant.
-use nanami_uapi::os::{VM_PAGE_BACKED, VM_PAGE_NEW, VM_PAGE_PROTECT, VM_PAGE_RELEASE};
+use nanami_uapi::os::{VM_PAGE_BACKED, VM_PAGE_NEW, VM_PAGE_PRIVATE, VM_PAGE_PROTECT, VM_PAGE_RELEASE};
 use spin::Mutex;
 
 pub const PAGES: usize = 8;
@@ -62,6 +62,7 @@ impl Window {
         }
         let old = self.rights[i] as usize;
         match (op, rights) {
+            (VM_PAGE_PRIVATE, 0) => return Ok(old != 0),
             (VM_PAGE_NEW, 3) if old == 0 => {}
             (VM_PAGE_RELEASE, 0) if old != 0 => {}
             (VM_PAGE_PROTECT, 3) => {}

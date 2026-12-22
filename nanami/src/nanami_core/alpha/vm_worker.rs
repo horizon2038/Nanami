@@ -66,6 +66,10 @@ impl Alpha {
                 t.pid != 0 && !t.exited && !t.capabilities_sealed && !t.resource_quarantined
             })
             .ok_or(CapabilityError::PermissionDenied)?;
+        if !self.communication.resolve_service_with_owner("alter-linux")
+            .is_some_and(|(_, pid)| pid == task.pid) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         let Some(w) = self
             .workers
             .iter()
@@ -253,6 +257,12 @@ impl Alpha {
     }
 
     pub(super) fn reconcile_vm_workers(&mut self, event: CommunicationEvent) {
+        use nanami_uapi::os::{OS_REQUEST_PROCESS_ALIVE, OS_REQUEST_PROCESS_STATUS};
+        // Both are read-only queries of the process table. Neither observes a PTE.
+        if matches!(event, CommunicationEvent::OsRequest(r)
+            if matches!(r.code, OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE)) {
+            return;
+        }
         for worker in &mut self.workers {
             if let Some(grant) = worker.active.take() {
                 let window = worker.shared.exchange(Window::default());

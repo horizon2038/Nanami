@@ -766,6 +766,12 @@ pub fn request_process_private_write(
     {
         return Err(RequestError::InvalidArgument);
     }
+    // A current worker leaf has never been shared. Fork and all alias
+    // creation revoke its grant before touching the RAM reference count.
+    if mode != OS_PRIVATE_WRITE_DETACH_POPULATE
+        && vm_worker::page(pid, address, bytes, VM_PAGE_PRIVATE, 0)? {
+        return Ok(false);
+    }
     let (status, needed, _) = call_os_port(
         OS_REQUEST_PROCESS_PRIVATE_WRITE,
         pid,

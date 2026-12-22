@@ -2311,3 +2311,88 @@ fell by 115.73 µs. Child creation stayed close to 190 µs. The separate
 in the TID write on CPU 1, compared with 14.08 µs on CPU 0. The raw
 fork syscall omits this write. The trace identifies the costly interval
 but cannot distinguish rescheduling IPIs from TLB shootdowns.
+
+### Placement controls and full-image measurements
+
+A first screening of `513943d` overlapped compilation and host tests.
+In that series the CPU 1 medians increased by 5.5% for substitution,
+33.8% for shell launches and 18.0% for pipelines. Linux also slowed by
+22.6%, 18.2% and 5.1%. Those records remain separate from the repeated
+experiment below. They use an earlier endpoint version.
+
+The uninstrumented comparison used `472d3ce` (A) and `8fe82a4` (B) in
+A, B, B, A order with no concurrent build or host tests. Each run used
+two Linux and two Alter/Linux boots in opposite order. Each boot
+performed one warmup and three timed trials per workload. The median
+of four boot medians gives each boot equal weight. QMP verified host
+CPU pins 8, 10, 12 and 14 with helpers on CPU 2. The priority-4 guests and
+priority-21 services used guest CPU 1. Priority 22 remained on CPU 0.
+The measurement code came from a clean `8fe82a4` checkout. The A and B
+revisions of that harness are identical. Each arm used its own complete
+Nanami service build with the same A9N v0.6.1 kernel, firmware and Debian
+image donor. Several service hashes changed along with the runtime.
+
+| Workload | Linux A, ms | Linux B, ms | Alter/Linux A, ms | Alter/Linux B, ms | B / Linux B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 70.94 | 705.11 | 463.57 | 6.53 |
+| Shell launches | 59.88 | 66.85 | 611.83 | 443.13 | 6.63 |
+| Pipeline | 14.26 | 16.72 | 257.45 | 179.31 | 10.72 |
+
+Lower elapsed times are better. The reductions in absolute Alter/Linux
+time were 34.3%, 27.6% and 30.4%. Linux drift exceeded 10% on shell launches
+and pipelines. All four candidate Bash boot medians (445 to 517 ms)
+were below the four control medians (683 to 787 ms). View lending and
+revocation also occur outside fork. The raw fork interval alone cannot
+account for all of the elapsed-time difference.
+
+The original JSON automatic history lookup compared different guest
+placements when the host pins matched. For example, the 19:28:58 run
+selected 19:28:07 across CPUs 0 and 1. The analysis here requires matching
+placement for every comparison. Use `907a48d` or later for reanalysis.
+Historical raw captures and their original history fields are preserved.
+
+### Syscall and storage placement checks
+
+The uninstrumented KVM probes ran all 34 latency rows including the
+timer floor and the extra VM cases. Each boot also passed the seven
+guest checks for CoW isolation, shared threads, VM lifetimes and first
+access. The rows below use two boot medians per build for CPU 0 and
+four for CPU 1. The CPU 1 group includes the second crossover in reverse
+order. The first two boots alone gave 332.62 and 288.67 µs for fork.
+
+| vCPUs / CPU | Build | getpid | Raw clock | Anonymous 4 KiB | File 64 KiB | fstat | Fork parent |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | A | 0.411 | 42.24 | 2.304 | 11.20 | 3.81 | 256.93 |
+| 1 / 0 | B | 0.411 | 29.03 | 2.249 | 11.78 | 3.80 | 236.97 |
+| 4 / 0 | A | 0.411 | 28.03 | 2.289 | 11.38 | 3.80 | 234.43 |
+| 4 / 0 | B | 0.411 | 33.85 | 2.234 | 12.01 | 3.77 | 246.15 |
+| 4 / 1 | A | 0.411 | 30.46 | 2.279 | 91.41 | 81.48 | 359.13 |
+| 4 / 1 | B | 0.411 | 40.19 | 2.239 | 134.02 | 120.61 | 279.19 |
+
+Times are in µs. The raw clock bypasses the vDSO. The clock changed in
+opposite directions on one and four vCPUs. CPU 0 fork increased by 5.0%
+on four vCPUs. The CPU 1 file result worsened by 46.6%. The slow boots
+also showed high costs for open, close, stat and reads, including calls
+that never issue a new view request.
+
+To isolate an inter-core dependency, keep the guest, POSIX and Alter
+on CPU 1 and give only the ext2 server an explicit boot-list affinity.
+Both arms of this separate test declare the same image policy entry to
+keep the round-robin cursor consistent. All four boots of each image
+used identical service binaries. The serial startup messages confirmed
+the selected CPU. A used 1, 0, 0, 1 and B used 0, 1, 1, 0.
+
+| ext2 CPU | Build | fstat, µs | openat, µs | File 64 KiB, µs | Fork parent, µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | A | 102.15 | 106.07 | 112.71 | 399.02 |
+| 0 | B | 94.18 | 97.64 | 106.64 | 255.86 |
+| 1 | A | 3.78 | 5.97 | 14.35 | 382.35 |
+| 1 | B | 3.78 | 5.99 | 15.58 | 270.72 |
+
+The large difference between builds on remote storage reversed in this
+experiment. Service locality accounts for most of the cost, but the exact
+source of the between-boot variation remains uncertain. With local ext2,
+file mmap increased by 1.24 µs on CPU 1. The smaller increase on CPU 0
+also warrants investigation. The shipped boot policy still colocates
+these services on CPU 0. The explicit placement experiment changes no
+production affinity or system call semantics.

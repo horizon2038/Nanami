@@ -23,6 +23,7 @@ def check_placement_bundles(arms):
     fixed = ('scripts','plan_sha256','firmware','runner_dependencies','submodules',
              'build','rustc','clang','gcc','linux','debian')
     for runs in arms:
+        components = runs[0]['metadata'].get('build_bundle',{}).get('components')
         for doc in runs:
             meta = doc['metadata']
             if (not placement_bundle(meta) or meta['phase']=='profile'
@@ -30,9 +31,10 @@ def check_placement_bundles(arms):
                     or any(k not in meta or meta[k]!=first.get(k) for k in fixed)):
                 raise ValueError('mixed SMP bundles or measurement code')
             bundle = meta['build_bundle']
-            if (bundle.get('commit')!=meta['commit']
+            if (bundle.get('commit')!=meta['commit'] or not components
+                    or bundle.get('components')!=components
                     or any(not bundle.get(k) or bundle[k]!=original.get(k)
-                           for k in ('deb_disk_donor','components','placement','source'))):
+                           for k in ('deb_disk_donor','placement','source'))):
                 raise ValueError('unmatched SMP donor, placement or components')
             binaries = meta['binaries']
             esp = bundle.get('file_sha256',{})
@@ -45,8 +47,21 @@ def check_placement_bundles(arms):
                 raise ValueError('inconsistent SMP binary hashes')
     left,right = (runs[0]['metadata']['binaries'] for runs in arms)
     changed = {k for k in left if left[k]!=right.get(k)}
-    if left.keys()!=right.keys() or changed not in ({'alpha'},{'ext2-server'}):
-        raise ValueError('expected one Alpha or ext2 replacement')
+    if left.keys()!=right.keys() or changed not in ({'alpha'},{'ext2-server'},{'alter-linux'}):
+        raise ValueError('expected one Alpha, ext2 or Alter/Linux replacement')
+    before,after = (runs[0]['metadata']['build_bundle']['components'] for runs in arms)
+    delta = {k for k in before if before[k]!=after.get(k)}
+    # Both personalities link the shared supervisor code. Keep the sibling
+    # hash visible for review and require identical guest startup lists.
+    if before.keys()!=after.keys():
+        raise ValueError('unexpected SMP components')
+    if changed=={'alter-linux'}:
+        required = delta | {'/nanami/system-list','/nanami/session-list'}
+        if (delta not in ({'/bin/alter-linux'},{'/bin/alter-linux','/bin/alter-freebsd'})
+                or not all(before.get(k) and after.get(k) for k in required)):
+            raise ValueError('unexpected SMP components')
+    elif delta:
+        raise ValueError('unexpected SMP components')
 
 
 def check_overlay(base, meta, arm, index, service):
@@ -171,6 +186,8 @@ def pool(before,after,independent=False):
         provenance['smp_builds'] = [[dict(binaries=d['metadata']['binaries'],
             disk=d['metadata']['build_bundle']['file_sha256']['disk.img'],
             image=d['metadata']['image_sha256']) for d in arm] for arm in arms]
+        left,right = (arm[0]['metadata']['build_bundle']['components'] for arm in arms)
+        provenance['component_changes'] = {k:[left[k],right[k]] for k in left if left[k]!=right[k]}
     if all('alter_build' in doc['metadata'] for arm in arms for doc in arm):
         linked = [[doc['metadata']['alter_build']['sha256'] for doc in arm] for arm in arms]
         if any(len(set(group))>1 for group in linked):

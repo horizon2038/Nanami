@@ -33,6 +33,8 @@ class Balanced(unittest.TestCase):
             files[service] += str(arm)
             esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
             components = {'/bin/'+k:v for k,v in files.items() if k not in esp}
+            components.update({'/nanami/system-list':'system','/nanami/session-list':'session',
+                               '/bin/alter-freebsd':'freebsd'})
             esp['disk.img'] = 'disk'+str(number)
             m.update(binaries=files,plan_sha256='plan',submodules={},rustc='rustc',gcc='gcc',clang='clang',
                      linux='linux',debian='debian',image_sha256='image'+str(number),
@@ -40,12 +42,26 @@ class Balanced(unittest.TestCase):
                          deb_disk_donor='donor',source='full',placement='default',
                          components=components,file_sha256=esp))
             return doc
-        for service in ('alpha','ext2-server'):
+        for service in ('alpha','ext2-server','alter-linux'):
             a = [bundle(i,0,service) for i in (1,4)]
             b = [bundle(i,1,service) for i in (2,3)]
             result = pool(a,b)
             self.assertEqual(result['workloads']['cmd'][ALTER]['time_ratio'],.5)
             self.assertEqual(result['smp_builds'][1][1]['disk'],'disk3')
+            for doc in b:
+                doc['metadata']['build_bundle']['components']['/bin/alter-freebsd'] = 'rebuilt'
+            if service=='alter-linux':
+                self.assertEqual(pool(a,b)['component_changes']['/bin/alter-freebsd'],['freebsd','rebuilt'])
+                for doc in b:
+                    doc['metadata']['build_bundle']['components']['/nanami/system-list'] = 'changed'
+                with self.assertRaisesRegex(ValueError,'unexpected SMP components'):
+                    pool(a,b)
+            else:
+                with self.assertRaisesRegex(ValueError,'unexpected SMP components'):
+                    pool(a,b)
+            for doc in b:
+                doc['metadata']['build_bundle']['components'].update(
+                    {'/bin/alter-freebsd':'freebsd','/nanami/system-list':'system'})
             with self.assertRaisesRegex(ValueError,'mixed SMP'):
                 pool([self.pair(1,0),a[1]],b)
             m = b[1]['metadata']
@@ -59,7 +75,7 @@ class Balanced(unittest.TestCase):
             for doc in b:
                 m = doc['metadata']
                 m['binaries']['kernel'] = m['build_bundle']['file_sha256']['kernel'] = 'new'
-            with self.assertRaisesRegex(ValueError,'one Alpha or ext2'):
+            with self.assertRaisesRegex(ValueError,'one Alpha, ext2 or Alter/Linux'):
                 pool(a,b)
 
     @patch('pool.compatible',return_value=True)

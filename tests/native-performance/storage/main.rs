@@ -26,6 +26,7 @@ pub enum RequestError {
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFREG: u16 = 0x8000;
 const BLOCK_READ_RETRY_LIMIT: usize = 4;
+const EXT2_MAX_DIRECT_BLOCKS: usize = 12;
 const BLOCK_SIZE: usize = 1024;
 const BUFFER_SIZE: usize = 16 * BLOCK_SIZE;
 const SLOT_TIMER_SERVICE: Word = 24;
@@ -174,6 +175,7 @@ struct Fake {
     shm_bytes: usize,
     reads: Vec<(usize, usize)>,
     read_error: Option<usize>,
+    unreadable: Option<usize>,
     writes: Vec<(usize, usize)>,
     inode_writes: usize,
     inode_recounts: usize,
@@ -199,7 +201,7 @@ pub mod block {
             assert!(offset + count * BLOCK_SIZE <= fake.shm_bytes);
             fake.reads.push((first, count));
             let bytes = count * BLOCK_SIZE;
-            if fake.read_error == Some(first) {
+            if fake.read_error == Some(first) || fake.unreadable.is_some_and(|b| (first..first + count).contains(&b)) {
                 unsafe { ptr::write_bytes((fake.shm + offset) as *mut u8, 0xee, bytes.min(3)); }
                 return Err(RequestError::Transport);
             }

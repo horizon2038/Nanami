@@ -36,7 +36,8 @@ returns exit code 2 if any planned trial failed its checks.
 Use `--prepare <commit> --phase candidate` for a change. Use `--base DIR`
 to select a previously prepared image. To isolate ext2, use the original
 `--base` and supply `--ext2-from DIR` with the candidate build. This checks
-the original newc member and requires an equal-size replacement. The file
+the original newc member and keeps the archive size fixed. A larger
+replacement must fit in the available trailing padding. The file
 system service starts from the embedded archive before the disk root is mounted.
 For a common launcher fix, pass the same `--negoto FILE --negoto-rev COMMIT`
 in both runs. Profiles use `--phase profile` for handler counters and QEMU
@@ -69,6 +70,26 @@ under `out/macro/runs` is private to that run. The runner checks the result,
 plan, boot data, serial hashes and ownership before pruning older directories.
 It retains two trials, shared inputs, recorded results and failure evidence.
 Build with a committed tree to avoid reusing a previous revision by mistake.
+
+## Count disk requests in a timing run
+
+Use the final QMP counters already saved in a normal timing JSON. The
+first input is required. Additional paths after `--timing` are repeats
+of the same build, phase, guest configuration and command plan.
+
+```sh
+python3 -B tests/macro/plan_costs.py "$first" --timing "$repeat" \
+  --output "$out"
+```
+
+Run this separately for the baseline and candidate. Compare the medians
+of `boot_rd_operations`, `boot_rd_bytes` and the corresponding write
+metrics in `systems`. These virtual disk counts include startup, setup,
+warmups, verification and sync. Each boot has equal weight. The host
+timer `through_sync_ns` starts at READY and ends at DONE. A zero Linux
+median leaves the corresponding ratio null. To identify individual
+commands, use a separate `--blocks-only` profile and analyze it with
+`plan_costs.py --single`.
 
 ## Check both guest boots
 
@@ -3021,3 +3042,229 @@ standard workload list.
 The combined index `bench/2026-12-23T05:10:01+09:00-alter-exec-evaluation.json`
 links 62 distinct completed raw records and the failed pre-boot attempt.
 The shorter series overlap the longer series. Count each run ID once.
+
+## Sequential cursor reads in ext2
+
+In a four-vCPU profile of the first Perl scan of a 4 MiB file, 518
+read calls occupied 148.65 ms of a 208.52 ms controller interval.
+The POSIX cursor path accounted for 147.90 ms of that read time.
+The service fetched each small cold range synchronously. After the
+change the same call count took 17.64 ms in a 71.20 ms interval.
+These are diagnostic runs with supervisor instrumentation. The times
+overlap and the instrumentation changes dispatch. The comparisons
+below use separate boots with the regular handler.
+
+In `bec11526` ext2 tracks consecutive full reads on the shared open
+description. The first request reads only the requested blocks. The
+window doubles up to 16 requests or 128 KiB. A change of position or
+short read resets the prediction. Positioned reads bypass it. A single
+aligned contiguous request can extend through uncached blocks in its
+current direct array or indirect leaf. It stops at a hole, discontinuity,
+resident block, end of file or device, and respects scratch and cache
+limits. On failure ext2 retries the required range alone. Only requested
+bytes reach the client and advance the shared position. A reader that
+stops early can leave unused prefetched data in cache.
+
+### Reproducing the measurements
+
+Use `9918070f` for A and `bec11526` for B. Only the ext2 server binary
+changed among the measured services. Use the same Debian 13 input and
+KVM settings for both. These runs pinned vCPUs to 8 or 8, 10, 12, 14
+and QEMU helpers to 2. The host page cache was uncontrolled. Each plan
+ran twice per OS in independent guests. Repeat in A B B A order on
+each topology. For Perl timing on four vCPUs also run B A A B. Use
+`baseline` and `candidate` for PHASE, respectively.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --phase "$PHASE" \
+  --vcpus "$N" --accel kvm --warmup 1 --iterations 3 --boots 2 --timeout 150 \
+  --workloads perl-scan
+python3 -B tests/macro/run.py --prepare "$REV" --phase "$PHASE" \
+  --vcpus "$N" --accel kvm --warmup 1 --iterations 3 --boots 2 --timeout 150 \
+  --workloads read-hash copy-4k copy-8k copy-16k copy-64k zstd-compress \
+  git-status git-clone find shell-exec build-j1 build-j4-pipe sqlite-transaction
+python3 -B tests/macro/run.py --prepare "$REV" --phase profile --blocks-only \
+  --vcpus "$N" --accel kvm --warmup 1 --iterations 3 --boots 2 --timeout 150 \
+  --workloads "$CASE"
+```
+
+For the device profiles set CASE to `perl-scan` on both topologies,
+then `copy-8k` on four vCPUs. Run each alone in A B B A order. Use
+`plan_costs.py "$RAW" --single --output "$OUT"` on each profile. The
+warmup counters describe the first timed command, measured counters
+sum the next three, and boot totals include setup, verification and
+final sync. QMP snapshots at host receipt of command markers can
+include concurrent activity and miss early requests. They count
+virtual disk operations. Host physical reads are unknown.
+
+### First command and device activity
+
+The recorded builds replaced the service archive and Nanami executables
+in a common Debian disk. They use the SMP bundle metadata understood
+by `pool.py`. Use `first_invocation.py` with the corresponding Perl pool.
+The `--prepare` commands above build separate images. For those images
+use `plan_costs.py --timing` on each group and inspect the first valid
+Perl trial per boot separately. Do not combine independently prepared
+images with the recorded service replacement runs.
+Each first invocation includes loading Perl and accessing the
+input. Subsequent medians exclude that invocation. Times are medians
+of boot medians in ms. Lower is better. All boots passed the line
+count, byte count and weighted sum checks.
+
+| vCPUs | Pairs | First A | First B | First Linux B | Later A | Later B | Later Linux B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4 | 149.05 | 60.99 | 40.94 | 25.05 | 24.63 | 20.40 |
+| 4 | 8 | 236.04 | 79.51 | 43.51 | 25.94 | 26.42 | 20.60 |
+
+Every matched first command improved. Later four-vCPU medians rose
+1.8% for Alter/Linux and 1.7% for Linux. The first four pairs alone
+gave +5.2% for Alter/Linux. The final three pairs in reverse order
+favored B. No observations were discarded.
+
+For Perl, both topologies went from 555 to 78 first-command reads at
+11,694,080 bytes. Linux B took 41 reads. The next three commands
+issued zero reads. The entire Alter/Linux boot went from 713 to 236
+reads at 22,239,744 bytes. Counting bytes alone would miss this effect.
+
+For a 4 MiB copy in 8 KiB calls, the first copy went from 524 to 47
+reads at 4,317,184 bytes. The three subsequent copies went from 1,548
+reads and 12,632,064 bytes to 30 reads and 3,923,968 bytes in total.
+All 30 came from the second copy in each boot. Linux B took 15 reads
+on the first copy and zero on subsequent copies. Alter/Linux boot
+totals fell from 2,292 to 280 reads and from 37,652,992 to 28,813,824
+bytes with 4,227,072 bytes written in both arms. Host time from READY
+through final sync fell from 1,089.26 to 390.61 ms. These diagnostic
+times include observation overhead, setup and SHA-256 verification.
+
+### Workload order and controls
+
+For the 13-command series, each cell gives the Alter/Linux median
+before and after in ms, followed by the candidate ratio to Linux.
+Lower is better. Each topology has four matched pairs of boots.
+The file copies use GNU dd and check the output with SHA-256.
+
+| Command | 1 vCPU A → B | B / Linux | 4 vCPU A → B | B / Linux |
+|---|---:|---:|---:|---:|
+| read-hash | 8.88 → 8.67 | 1.63 | 9.64 → 9.90 | 1.71 |
+| copy-4k | 229.71 → 22.51 | 4.00 | 407.30 → 22.84 | 3.74 |
+| copy-8k | 116.98 → 15.93 | 3.49 | 211.51 → 16.76 | 3.47 |
+| copy-16k | 63.83 → 12.47 | 3.23 | 114.05 → 13.27 | 3.16 |
+| copy-64k | 12.31 → 10.68 | 3.08 | 11.96 → 11.40 | 3.15 |
+| zstd-compress | 71.84 → 69.50 | 1.24 | 106.97 → 89.26 | 1.52 |
+| git-status | 15.73 → 17.13 | 0.92 | 22.62 → 21.98 | 1.19 |
+| git-clone | 481.74 → 495.00 | 6.63 | 786.79 → 661.06 | 5.68 |
+| find | 18.63 → 19.04 | 2.93 | 20.09 → 18.82 | 4.11 |
+| shell-exec | 117.12 → 120.85 | 2.62 | 250.89 → 204.39 | 3.19 |
+| build-j1 | 320.36 → 331.29 | 2.06 | 711.97 → 573.09 | 3.27 |
+| build-j4-pipe | 341.40 → 344.30 | 2.12 | 615.88 → 519.58 | 6.53 |
+| sqlite-transaction | 60.85 → 61.21 | 0.99 | 65.39 → 63.49 | 0.94 |
+
+The 4, 8 and 16 KiB copies improved in all eight pairs across the
+two topologies. Four-vCPU 8 KiB guest elapsed, alternate guest clock
+and host receipt deltas were −92.1%, −92.1% and −91.7%. All clock
+review flags remain in the data. Including setup, checks and sync,
+the host interval fell from 16.61 to 15.24 s on one vCPU and from
+25.58 to 20.09 s on four. Timing once the copy finishes can depend
+on earlier cache and writeback activity. The broad four-vCPU gains
+after the copy have less support than the copy itself. Linux clone
+time also fell 10.8% on four vCPUs and 28.7% on one.
+
+In the one-vCPU series Git status rose 8.9% and serial build time rose
+3.4%, with all four pairs slower in each case.
+
+As an order check, run `git-status build-j1 shell-exec read-hash find`
+in B A A B order on one vCPU. Here A restored the original measured
+ext2 binary into B's boot archive with `newc.replace_ext2`. The other
+boot members, measured service hashes, Debian image inputs and guest
+commands matched. This diagnostic stays separate from the full builds.
+Across four pairs, status changed by +2.8% (three slower), the build by
++0.6% (one slower), shell by +0.7%, read and hash by −6.4% and find by
++1.7%. The status slowdown warrants further work.
+
+In separate QMP boots the usual status command read 28 blocks, each
+4 KiB, on both revisions. One A command needed no reads and took
+8.58 ms. The sample remains in the diagnostic. A block trace on B
+showed that two successive measured commands in each boot reread
+only blocks previously fetched during setup. Of the 28 or 29 blocks,
+10 belonged to inode tables and 9 or 10 to directories according to
+the donor filesystem. This is a source of repeated reads in both
+revisions. The trace cannot attribute the entire timing difference
+to the cursor policy. See the local results under `bench/` in
+`2026-12-23T06:14:23+09:00-ext2-controls-first.json`,
+`2026-12-23T06:15:17+09:00-ext2-controls-disk.json` and
+`2026-12-23T06:19:41+09:00-ext2-git-blocks.json`.
+
+For the same 13-workload boots QMP reported the following medians.
+Counts start at VM boot and include verification and final sync.
+Each of the eight matched boots reduced both read count and bytes.
+Linux medians on the B side were 700 reads and 84.72 MB on one
+vCPU, 622 reads and 80.71 MB on four. One MB is 1,000,000 bytes.
+
+| vCPUs | Read requests A → B | Read MB A → B | Write MB A → B | READY to DONE |
+|---|---:|---:|---:|---:|
+| 1 | 17,554 → 10,324 | 246.16 → 198.73 | 157.50 → 159.43 | −8.2% |
+| 4 | 17,909 → 10,173 | 245.57 → 191.71 | 171.02 → 153.38 | −21.4% |
+
+The one-vCPU increase in written bytes was 1.2%. The four-vCPU
+decrease was 10.3%. Writeback policy did not change. These totals
+depend on the state of the cache and concurrent work.
+
+Two further 4-vCPU boots per OS traced the 8 KiB commands at QEMU's
+block backend. Byte and operation counts matched QMP at every command
+boundary. All 3,923,968 bytes read by the second copy were in the first
+copy's ranges, starting just after the 12 direct blocks of the input.
+Loading the verifier between the copies included reads of shared libraries.
+In a separate diagnostic, running `sha256sum /dev/null` before the series
+without touching the input reduced the second copy to three reads and
+225,280 bytes in both boots. Running `read-hash` before the series gave
+three reads and 204,800 bytes. These priming runs help isolate cache
+pressure and remain separate from the timing comparisons.
+
+The syscall suite ran twice per revision at each of three placements,
+one vCPU, then CPU 0 and CPU 1 of four. Each boot passed 68 APIC
+observations, 34 rows and seven functional probes, including 24 fork
+trials with 128 populated pages. Parent fork changed by −2.4%, −1.2%
+and +1.9%. The raw clock moved by −14.4% on one vCPU and +8.9% on
+CPU 1 of four. The micro runs are a regression check. They do not
+establish faster syscall dispatch.
+
+The local index `bench/2026-12-23T06:02:00+09:00-ext2-cursor-evaluation.json`
+links 46 distinct raw records including 12 QMP plans. The mixed boot
+counters and PGFPlots share the stem
+`2026-12-23T06:11:25+09:00-ext2-mixed-disk`. The check of repeated
+sectors and verifier priming is indexed in
+`bench/2026-12-23T06:07:09+09:00-ext2-verifier-profile.json`.
+
+### Checking a second cache lookup
+
+A separate experiment compared B to `71986784`, which tries the demand
+lookup before checking how far a cold read can extend. Both revisions
+issued 78 reads in the first Perl invocation and zero in subsequent
+ones. Warm Perl medians fell 3.9% on one vCPU and 1.9% on four.
+The four-vCPU Linux control fell 1.7%. This change also kept the same
+47, 30, 0, 0 request sequence for the 8 KiB copy in two diagnostic boots.
+
+On four vCPUs the mixed plan saw 9,924 versus 10,444 reads and 189.24
+versus 198.15 MB read. Git status rose 9.7%, compression rose 8.8% and
+the time through sync rose 0.5%. The signs of the build and shell
+changes reversed with run order. On one vCPU the time through sync fell
+3.5% and status fell 5.4%, but compression rose from 72.62 to 79.85 ms
+with all four pairs slower. Summing the three measured compression
+commands per boot instead gave 232.15 and 229.59 ms. Retain the primary
+median and both sets of observations. In separate one-vCPU profiles
+after the same copies both versions issued 38 reads on the first
+measured compression and zero on the next two. The warmup included
+6 MiB written and two flushes on both versions.
+
+Standalone compression on one vCPU went from 74.49 to 68.62 ms
+in four matched pairs, with three faster. The isolated result and
+the mixed series disagree. The second lookup experiment has no
+consistent advantage on the broader workload set and remains out
+of the integrated build. The comparison and four diagnostic plans
+are in `bench/2026-12-23T06:50:12+09:00-ext2-zstd-order.json`.
+
+The index `bench/2026-12-23T06:50:13+09:00-ext2-readahead-evaluation.json`
+records the hashes of 101 distinct completed raw records across the
+two experiments and their controls. Use the separate baseline for
+each experiment. The comparison indexes reference overlapping sets
+of raw runs.

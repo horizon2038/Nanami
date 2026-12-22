@@ -118,6 +118,45 @@ def collect(records, system):
     return dict(boots=rows, metrics=metrics)
 
 
+def timing(records):
+    """Report whole-boot disk traffic from one arm of a timing experiment."""
+    from audit_boots import related, replay
+    from analyze import summary
+    if not records:
+        raise ValueError('no timing records')
+    first = records[0]
+    base = first['metadata']
+    ids = []
+    for doc in records:
+        meta = doc['metadata']
+        if (doc['status'] != 'completed' or meta['phase'] == 'profile' or 'profile' in meta
+                or any('disk' in sample for boot in doc['boots'] for sample in boot['samples'])
+                or not replay(doc)['valid'] or not doc['workloads']
+                or not all(row['eligible'] for row in summary(doc).values())
+                or not all(b['affinity_verified'] for b in doc['boots'])):
+            raise ValueError('expected complete, validated timing runs')
+        match = related(first, doc)
+        if (not match or not match['same_binaries'] or match['same_alter_load'] is False
+                or meta['run_id'] in ids or meta['scripts'] != base['scripts']
+                or meta.get('build_bundle', {}).get('components') !=
+                   base.get('build_bundle', {}).get('components')):
+            raise ValueError('duplicate or incompatible timing runs')
+        ids.append(meta['run_id'])
+    systems = {system: collect(records, system) for system in (LINUX, ALTER)}
+    ratios = {}
+    for key in ['through_sync_ns', *('boot_' + k for k in DEVICE_COUNTS)]:
+        linux, alter = (systems[s]['metrics'][key]['median'] for s in (LINUX, ALTER))
+        ratios[key] = alter / linux if linux else None
+    return dict(runs=ids, revision=base['commit'], phase=base['phase'], diagnostic=False,
+                accel=first['environment']['accel'], cpus=first['environment']['cpus'],
+                plan_sha256=base['plan_sha256'], binaries=base['binaries'],
+                method='One observation per boot. Virtual disk totals include startup, '
+                       'setup, warmup, verification and final sync. Host elapsed time spans '
+                       'READY to DONE in ns. Lower is better. Ratios divide the Alter/Linux '
+                       'median by the Linux median and are null for a zero denominator.',
+                systems=systems, relative_to_linux=ratios)
+
+
 def single(doc):
     """Reconcile one paired QMP profile without introducing a second revision."""
     from audit_boots import replay
@@ -188,16 +227,27 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--bench', type=Path, help='resolve original runs for a pool.py comparison')
     mode.add_argument('--single', action='store_true', help='read one paired QMP profile')
+    mode.add_argument('--timing', nargs='*', type=Path, metavar='MORE',
+                      help='read a normal timing run and optional repeats of the same build')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     record = json.loads(args.comparison.read_bytes())
-    result = single(record) if args.single else report(record, args.bench)
+    if args.timing is not None:
+        result = timing([record, *(json.loads(p.read_bytes()) for p in args.timing)])
+    else:
+        result = single(record) if args.single else report(record, args.bench)
     raw = json.dumps(result, indent=2, allow_nan=False)
     if json.loads(raw) != result:
         raise ValueError('invalid report')
     with args.output.open('x') as out:
         out.write(raw + '\n')
     for system, data in result['systems'].items():
+        if args.timing is not None:
+            metrics = data['metrics']
+            print(system, 'reads', metrics['boot_rd_operations']['median'],
+                  'bytes read', metrics['boot_rd_bytes']['median'],
+                  'through sync (ms)', round(metrics['through_sync_ns']['median']/1e6, 2))
+            continue
         if args.single:
             print(system, 'through sync (ms)', round(data['metrics']['through_sync_ns']['median']/1e6, 2))
             continue

@@ -155,6 +155,7 @@ struct FileHandle {
     read_grant: read_grants::Grant,
     /// Present only for a negotiated cursor open; never a per-client mirror.
     cursor: Option<Word>,
+    sequential_reads: u8,
 }
 
 impl FileHandle {
@@ -167,7 +168,7 @@ impl FileHandle {
         size: 0,
         mode: 0,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None,
+        cursor: None, sequential_reads: 0,
     };
 }
 
@@ -1933,7 +1934,7 @@ fn alloc_handle(
         size: inode.size,
         mode: inode.mode,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None,
+        cursor: None, sequential_reads: 0,
     };
     Some(i)
 }

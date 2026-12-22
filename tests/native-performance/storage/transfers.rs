@@ -810,3 +810,54 @@ fn delayed_full_write_error_is_not_retried_or_reported_as_sync_success() {
     assert_eq!(flush_blocks(&mut runtime), Err(RequestError::Transport));
     FAKE.with(|fake| assert_eq!(fake.borrow().writes, [(100, 2)]));
 }
+
+fn window_read(r: &mut Ext2Runtime, logical: usize, size: usize, window: usize) -> Result<Vec<u8>, Word> {
+    let mut guarded = vec![0xab; BLOCK_SIZE + 2];
+    let session = ClientSession { shm_local: guarded.as_mut_ptr() as Word, shm_size: guarded.len() };
+    let n = read_file_with_window(r, session, Ext2Inode { size: size as u32 },
+        logical * BLOCK_SIZE, BLOCK_SIZE, 1, window);
+    assert_eq!((guarded[0], guarded[BLOCK_SIZE + 1]), (0xab, 0xab));
+    let n = n?;
+    assert_eq!(n, BLOCK_SIZE);
+    Ok(guarded[1..=n].to_vec())
+}
+
+#[test]
+fn sequential_windows_respect_direct_indirect_device_and_eof_boundaries() {
+    let mut r = runtime((100..420).collect());
+    for (logical, count) in [(10, 2), (12, 16), (265, 3), (268, 5)] {
+        let eof = 272 * BLOCK_SIZE + 1;
+        assert_eq!(window_read(&mut r, logical, eof, 128 * 1024).unwrap(), vec![0x77; BLOCK_SIZE]);
+        FAKE.with(|f| assert_eq!(f.borrow().reads.last(), Some(&(100 + logical, count))));
+        if logical == 12 {
+            window_read(&mut r, 13, eof, 128 * 1024).unwrap();
+            FAKE.with(|f| assert_eq!(f.borrow().reads.len(), 2));
+        }
+    }
+    let mut r = runtime((100..140).collect());
+    r.block_count = 115;
+    window_read(&mut r, 12, 40 * BLOCK_SIZE, BUFFER_SIZE).unwrap();
+    FAKE.with(|f| assert_eq!(f.borrow().reads, [(112, 3)]));
+}
+
+#[test]
+fn sequential_windows_stop_at_holes_discontinuities_and_resident_dirty_data() {
+    let mut r = runtime(vec![99, 100, 101, 0, 105, 106, 112, 113, 114, 115]);
+    r.block_cache.store(114, &[0x55; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    for index in [1, 3, 4, 6, 8] {
+        let expected = match index { 3 => 0, 8 => 0x55, _ => 0x77 };
+        assert_eq!(window_read(&mut r, index, 10 * BLOCK_SIZE, BUFFER_SIZE).unwrap(), vec![expected; BLOCK_SIZE]);
+    }
+    FAKE.with(|f| assert_eq!(f.borrow().reads, [(100, 2), (105, 2), (112, 2)]));
+}
+
+#[test]
+fn failed_speculative_suffix_does_not_publish_bytes_or_change_demand_errors() {
+    let mut r = runtime((100..124).collect());
+    FAKE.with(|f| f.borrow_mut().unreadable = Some(115));
+    assert_eq!(window_read(&mut r, 12, 24 * BLOCK_SIZE, BUFFER_SIZE).unwrap(), vec![0x77; BLOCK_SIZE]);
+    FAKE.with(|f| assert_eq!(f.borrow().reads.last(), Some(&(112, 1))));
+    assert!(r.block_cache.contains(112));
+    for b in 113..124 { assert!(!r.block_cache.contains(b)); }
+    assert_eq!(window_read(&mut r, 15, 24 * BLOCK_SIZE, BUFFER_SIZE), Err(OS_RESPONSE_FATAL));
+}

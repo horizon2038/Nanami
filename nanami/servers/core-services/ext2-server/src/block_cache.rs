@@ -463,6 +463,13 @@ impl BlockCache {
         }
     }
 
+    /// Bound a speculative read by the first resident block and available
+    /// clean storage. Never copy an older on-disk version over a dirty block.
+    pub(super) fn cold_prefix(&self, block: usize, limit: usize) -> usize {
+        let limit = limit.min(self.entries.len() - self.dirty_count);
+        self.index.range(block..).next().map_or(limit, |(&next, _)| (next - block).min(limit))
+    }
+
     #[cfg(test)]
     pub(super) fn contains(&self, block: usize) -> bool {
         self.index.contains_key(&block)

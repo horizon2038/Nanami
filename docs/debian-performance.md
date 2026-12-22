@@ -1834,3 +1834,99 @@ The first boot digest matched the final JSON exactly. Both Linux and
 both Alter/Linux boots passed all 420 command checks. See the
 `-first-linux-checkpoint.json` and `-checkpoint-replay.json` reports
 at that time in `bench/figures`.
+
+## 2026-12-22 per-core Alpha VM experiment
+
+Compare `777ca96` with `2f32c53` on x86-64. The [worker design](architecture.md#per-core-alpha-vm-workers-on-x86-64)
+uses the same A9N kernel in both builds. The experiment changes the
+priority 4 and 21 placement together in a test copy of the boot list.
+This is a placement study. Production still prefers CPU 0 for the broker.
+The benchmark executable is identical across Linux and the two Alter/Linux
+builds. See the [extended probe](../tests/native-performance/syscall-latency.md).
+The 31 standard rows include the empty timing bracket.
+
+Use the local archive `bench/2026-12-22T16:56:46+09:00-alpha-vm-comparison.json`
+for raw capture names, SHA-256 values, per-boot distributions and macro
+results. This study has a separate suffix because it compares two UtD
+builds against Linux and adds three VM cases. An ordinary syscall trend
+point also needs the isolated configuration and the standard matrix.
+
+### KVM median latency in microseconds
+
+The table gives the median of two fresh boot medians for CPU 1 and a
+single boot median elsewhere. Each boot used 48 warmups followed by 256
+samples per added case, with no timer subtraction. QMP reported one
+virtual TSC frequency per boot. The largest absolute difference from the
+guest calibration across 18 boots was below 0.018%. All 68 guest placement
+checks passed in every boot. Host vCPUs used 8, 10, 12 and 14 in order,
+with CPU 2 reserved for QEMU helpers. Each VM had 4 GiB RAM.
+
+| vCPUs | Guest CPU | First write before → after | Dirty unmap before → after | Full cycle before → after | Linux full cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 7.995 → 7.714 | 5.500 → 5.230 | 12.213 → 11.321 | 5.921 |
+| 4 | 0 | 7.955 → 7.975 | 5.440 → 5.530 | 12.092 → 12.092 | 6.121 |
+| 4 | 1 | 94.745 → 4.213 | 91.198 → 4.233 | 183.418 → 8.020 | 6.116 |
+| 4 | 2 | 100.836 → 4.088 | 98.772 → 4.128 | 200.961 → 8.135 | 5.831 |
+| 4 | 3 | 102.950 → 4.057 | 100.676 → 4.068 | 204.026 → 8.145 | 6.201 |
+
+CPU 1 reservation alone moved from 2.299 to 2.274 µs. Its complete
+cycle went from 152.251 and 214.586 µs to 7.945 and 8.095 µs. The
+difference arises after reservation. The first prototype paid for a
+grant but lost ownership on a private-write check. A deferred RAM
+reference then prevented another grant even after a confirmed unmap.
+Local exclusivity checks and retirement of confirmed pool references
+let the worker retain its grant across cycles. In an instrumented
+application run, 211 of 214 process IDs used just one grant. The
+runtime now skips the first candidate after a change of task. Requiring
+adjacent addresses as well raised CPU 1 mprotect to 64–96 µs in the
+intermediate build. The final two-boot median was 4.629 µs.
+
+Each Alter/Linux boot also ran `alpha-vm-worker`, `anonymous-single-page`,
+`anonymous-first-access`, `utd-clone-vm` and `utd-shared`. These check
+zeroing, protection, fork isolation, partial replacement across page
+tables and shared-VM operation. The message `Capability slot is not configured`
+occurred eight times across the six control boots and eight times across
+the six candidate boots. Its origin remains unresolved. Both sets completed
+all five probes. No final worker reported quarantine.
+
+A separate trace run of the final build at 17:19:55 JST showed one
+grant for the timing process. CPU 1 handled 914 maps, 914 unmaps and
+608 protection changes before one handoff. The separate correctness
+process exercised all 24 badge-restricted direct UtD page faults and
+crossed a leaf-table boundary with 66 eight-page grants and one
+three-page grant. These are worker operation counts. Neither scheduling
+IPIs nor TLB shootdowns were measured directly. Serial diagnostics are
+excluded from the latency comparison.
+
+### Paired Debian applications
+
+The KVM trial used the same Debian 13 partition from build `659a7e5`,
+with the ESP, `/bin` and `/nanami` from each tested revision. Linux and
+Alter/Linux used the same inputs. Each four-vCPU group included two
+paired boots with the system order reversed. Each workload had one warmup
+and two timed commands per boot. Values are medians of per-boot medians
+in milliseconds. The original runtime was run again after the candidate.
+
+| KVM 4 vCPUs, CPU 1 | Before | Per-core workers | Before, repeated |
+| --- | ---: | ---: | ---: |
+| GNU sort | 344.762 | 228.947 | 299.102 |
+| Pipeline | 243.101 | 226.395 | 227.171 |
+| 64 shell launches | 527.709 | 524.460 | 544.845 |
+
+Sort was 23–34% faster across the two controls. The small boot count,
+host variation and different scheduling of other priority-21 processes
+limit attribution. Pipeline and process-launch times overlap the control
+spread. Linux shell timings included individual samples above 240 ms.
+The four-vCPU Alter/Linux QEMU peak RSS samples were 508–513 MiB in the
+candidate and 509 MiB in the repeated control. This is host VmHWM sampled
+every 200 ms across the entire VM. It cannot resolve the 24 KiB of fixed
+control, IPC and stack frames plus at most 32 KiB of pool frames per AP.
+Those bounds exclude page tables, kernel objects and transferred guest RAM.
+
+The single-vCPU KVM smoke pair measured 57.134 → 56.341 ms for sort,
+43.301 → 41.947 ms for the pipeline and 124.150 → 111.456 ms for the shell.
+The one-pair TCG pipeline check took 710.036 → 695.451 ms on one vCPU
+and 1082.412 → 1043.504 ms on four. These checks establish successful
+execution and output validation. File mapping and fork on CPU 1 remain
+expensive at 178.103 and 504.866 µs. No change to production placement
+or release status follows from this subset of workloads.

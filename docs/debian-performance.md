@@ -903,3 +903,39 @@ All three sessions reached the live Google homepage in English and
 navigated to Google Images. The difference in window mapping time
 accounts for much of the spread in first paint. This pilot has no Linux
 control. Live content, network delays and host scheduling can vary.
+
+### Storage and process checks on the rebuilt main
+
+The nine workloads below used the same plan as `20261221T200437Z`
+and `20261221T200551Z` on `df0be9d`. All 432 commands passed across
+both systems and CPU counts, including one warm-up per workload and boot.
+Times are medians in ms over three boot medians with three timed commands
+each. Lower is better. The two new runs are `20261222T003328Z` and
+`20261222T003925Z` on `659a7e5`.
+
+| Workload | Linux 1 | Linux 4 | Alter/Linux 1 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 24 MiB stream with fdatasync | 184.74 | 176.43 | 659.44 | 841.14 |
+| 4 MiB write with fdatasync | 202.42 | 162.44 | 20.57 | 80.70 |
+| Copy | 3.89 | 4.46 | 5.85 | 6.67 |
+| Buffered write | 3.40 | 3.95 | 12.30 | 12.82 |
+| Read and hash | 5.15 | 5.93 | 8.07 | 9.05 |
+| Sort | 22.51 | 24.38 | 55.38 | 60.79 |
+| SQLite transaction | 182.53 | 222.12 | 64.78 | 210.00 |
+| Pipeline | 14.96 | 17.12 | 44.05 | 43.87 |
+| 64 shell launches | 40.90 | 70.96 | 103.83 | 202.07 |
+
+The four-vCPU Alter/Linux shell boot medians fell from
+330.65–497.37 ms to 184.76–242.10 ms. The Linux medians for the
+4 MiB synchronous write shifted from 59.44 to 162.44 ms, while
+Alter/Linux moved from 180.57 to 80.70 ms. The 24 MiB stream moved
+the other way on Alter/Linux, from 790.50 to 841.14 ms. The large
+spread between boots and changes in the control prevent attribution
+of the synchronous I/O differences to this merge.
+
+```sh
+python3 -B tests/macro/plots.py bench/20261222T003925Z-macro-benchmark.json \
+  bench/figures/20261222T003925Z-storage \
+  --before bench/20261221T200551Z-macro-benchmark.json \
+  --single-vcpu bench/20261222T003328Z-macro-benchmark.json
+```

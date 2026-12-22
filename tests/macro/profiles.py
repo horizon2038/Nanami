@@ -18,9 +18,9 @@ MICRO = {'0':'read_file_832', '3':'close', '5':'fstat', '11':'munmap_4096',
          '186':'gettid', '228':'clock_gettime_raw','257':'openat','262':'newfstatat','332':'statx'}
 
 
-PLACEMENT_HEADER = re.compile(r'\[\s*alter\.scope-placements\] epoch=(\d+) rows=(\d+)')
+PLACEMENT_HEADER = re.compile(r'\[\s*alter\.scope-moves\] epoch=(\d+) rows=(\d+)')
 PLACEMENT_ROW = re.compile(
-    r'\[\s*alter\.scope-placement\] epoch=(\d+) number=(\d+) startup=(true|false) '
+    r'\[\s*alter\.scope-move\] epoch=(\d+) number=(\d+) startup=(true|false) '
     r'local=(true|false) accepted=(\d+) declined=(\d+) failed=(\d+)')
 
 
@@ -29,7 +29,12 @@ def placement_replies(lines, epoch):
     expected = None
     rows = {}
     for line in lines:
-        if 'alter.scope-placement' not in line:
+        # The native serial formatter clips tags to twenty characters.
+        # The first pilot used longer tags for both rows and headers.
+        if 'alter.scope-placemen]' in line:
+            tag = 'moves' if ' rows=' in line else 'move'
+            line = line.replace('alter.scope-placemen]', f'alter.scope-{tag}]')
+        if 'alter.scope-move' not in line:
             continue
         header = PLACEMENT_HEADER.fullmatch(line)
         if header:

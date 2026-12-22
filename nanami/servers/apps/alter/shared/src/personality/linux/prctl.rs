@@ -79,9 +79,9 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                             summary.epoch, summary.valid, summary.start, summary.end,
                             crate::common::scope_controller::SCOPE_CLOCK);
                         let placements = runtime.syscall_scope.placements();
-                        nanami_runtime::println!("[alter.scope-placements] epoch={} rows={}", summary.epoch, placements.len());
+                        nanami_runtime::println!("[alter.scope-moves] epoch={} rows={}", summary.epoch, placements.len());
                         for p in placements {
-                            nanami_runtime::println!("[alter.scope-placement] epoch={} number={} startup={} local={} accepted={} declined={} failed={}",
+                            nanami_runtime::println!("[alter.scope-move] epoch={} number={} startup={} local={} accepted={} declined={} failed={}",
                                 summary.epoch, p.number, p.startup, p.local, p.accepted, p.declined, p.failed);
                         }
                         let callers = runtime.syscall_scope.caller_rows();

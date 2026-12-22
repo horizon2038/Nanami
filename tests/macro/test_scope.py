@@ -16,13 +16,18 @@ class Scope(unittest.TestCase):
         return io.BytesIO(b'SCOPE 8272\n'+struct.pack('<1034Q',*header.values(),*totals))
 
     def test_placement_counts_are_bound_to_the_epoch_and_requested_direction(self):
-        header = '[ alter.scope-placements] epoch=3 rows=2'
-        row = ('[alter.scope-placement] epoch=3 number=257 startup=false '
+        header = '[ alter.scope-moves] epoch=3 rows=2'
+        row = ('[alter.scope-move] epoch=3 number=257 startup=false '
                'local=true accepted=2 declined=1 failed=0')
         restore = row.replace('local=true', 'local=false')
         self.assertIsNone(placement_replies([], 3))
         self.assertEqual(placement_replies([header.replace('rows=2', 'rows=0')], 3), [])
         result = placement_replies([header, row, restore], 3)
+        pilot = [x.replace('scope-moves]', 'scope-placemen]').replace(
+            'scope-move]', 'scope-placemen]') for x in [header,row,restore]]
+        self.assertEqual(placement_replies(pilot, 3), result)
+        with self.assertRaises(ValueError):
+            placement_replies(pilot[:-1], 3)
         self.assertTrue(result[0]['local'])
         self.assertFalse(result[1]['local'])
         self.assertEqual(result[1]['declined'], 1)

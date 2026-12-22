@@ -1,9 +1,37 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from pool import ALTER, LINUX, pool
+from boot_variation import readiness,figures
 
 
 class Balanced(unittest.TestCase):
+    def test_readiness_plot_retains_each_boot_and_converts_units(self):
+        points = dict(boot_to_ready_ns=[1_000_000_000,2_000_000_000],
+                      command_median_ns=[5_000_000,500_000_000])
+        rows = {arm:{'build-j1':points} for arm in ('before','after')}
+        with TemporaryDirectory() as root:
+            out = Path(root)/'plots'
+            figures(dict(systems={ALTER:rows,LINUX:rows}),out)
+            for name in ['linux','alter-linux']:
+                text = (out/(name+'-build-j1.tex')).read_text()
+                self.assertEqual(text.count('(1,5)'),2)
+                self.assertEqual(text.count('(2,500)'),2)
+
+    def test_readiness_matches_each_boot_without_changing_samples(self):
+        boots = [dict(boot_monotonic_ns=i,ready_monotonic_ns=2*i) for i in [4,1,3,2]]
+        medians = [10,40,20,30]
+        context = readiness(boots,medians)
+        self.assertEqual(context['boot_to_ready_ns'],[4,1,3,2])
+        self.assertAlmostEqual(context['pearson_r'],-1)
+        self.assertIsNone(readiness(boots,[10]*4)['pearson_r'])
+        self.assertIsNone(readiness(boots[:3],medians[:3])['pearson_r'])
+        self.assertIsNone(readiness([{},{}],[1,2]))
+        for altered in [boots[:3],boots[:3]+[{}],boots[:3]+[dict(boot_monotonic_ns=9,ready_monotonic_ns=8)]]:
+            with self.assertRaises(ValueError):
+                readiness(altered,medians)
+
     def setUp(self):
         # These fixtures start with decoded timings. test_paired exercises
         # raw command replay separately, including stale saved trial indices.
@@ -22,6 +50,61 @@ class Balanced(unittest.TestCase):
                 samples=[dict(index=0,elapsed_ns=ns,host_elapsed_ns=ns,monotonic_ns=ns)]))
         return dict(metadata=meta,environment={},status='completed',boots=boots,
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
+
+    @patch('pool.compatible',return_value=True)
+    def test_full_builds_require_one_changed_service_and_fixed_inputs(self,_):
+        def bundle(number,arm,service):
+            doc = self.pair(number,arm)
+            m = doc['metadata']
+            del m['base_commit'],m['alter_build']
+            files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto')}
+            files[service] += str(arm)
+            esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
+            components = {'/bin/'+k:v for k,v in files.items() if k not in esp}
+            components.update({'/nanami/system-list':'system','/nanami/session-list':'session',
+                               '/bin/alter-freebsd':'freebsd'})
+            esp['disk.img'] = 'disk'+str(number)
+            m.update(binaries=files,plan_sha256='plan',submodules={},rustc='rustc',gcc='gcc',clang='clang',
+                     linux='linux',debian='debian',image_sha256='image'+str(number),
+                     build_bundle=dict(owner='nanami-alpha-core-placement',commit=arm,
+                         deb_disk_donor='donor',source='full',placement='default',
+                         components=components,file_sha256=esp))
+            return doc
+        for service in ('alpha','ext2-server','alter-linux'):
+            a = [bundle(i,0,service) for i in (1,4)]
+            b = [bundle(i,1,service) for i in (2,3)]
+            result = pool(a,b)
+            self.assertEqual(result['workloads']['cmd'][ALTER]['time_ratio'],.5)
+            self.assertEqual(result['smp_builds'][1][1]['disk'],'disk3')
+            for doc in b:
+                doc['metadata']['build_bundle']['components']['/bin/alter-freebsd'] = 'rebuilt'
+            if service=='alter-linux':
+                self.assertEqual(pool(a,b)['component_changes']['/bin/alter-freebsd'],['freebsd','rebuilt'])
+                for doc in b:
+                    doc['metadata']['build_bundle']['components']['/nanami/system-list'] = 'changed'
+                with self.assertRaisesRegex(ValueError,'unexpected SMP components'):
+                    pool(a,b)
+            else:
+                with self.assertRaisesRegex(ValueError,'unexpected SMP components'):
+                    pool(a,b)
+            for doc in b:
+                doc['metadata']['build_bundle']['components'].update(
+                    {'/bin/alter-freebsd':'freebsd','/nanami/system-list':'system'})
+            with self.assertRaisesRegex(ValueError,'mixed SMP'):
+                pool([self.pair(1,0),a[1]],b)
+            m = b[1]['metadata']
+            d = m['build_bundle']
+            for target,key in ((m,'plan_sha256'),(m,'rustc'),(d,'placement'),(d,'commit'),
+                               (d,'deb_disk_donor'),(d['components'],'/bin/other'),
+                               (d['file_sha256'],service),(m['binaries'],'kernel')):
+                with self.subTest(service=service,key=key),patch.dict(target,{key:'different'}):
+                    with self.assertRaises(ValueError):
+                        pool(a,b)
+            for doc in b:
+                m = doc['metadata']
+                m['binaries']['kernel'] = m['build_bundle']['file_sha256']['kernel'] = 'new'
+            with self.assertRaisesRegex(ValueError,'one Alpha, ext2 or Alter/Linux'):
+                pool(a,b)
 
     @patch('pool.compatible',return_value=True)
     def test_reject_changed_validation_logic(self,_):

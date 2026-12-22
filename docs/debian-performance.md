@@ -1546,3 +1546,43 @@ python3 -B tests/native-performance/syscall_crossover.py "$base.json" \
   --original bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover.json \
   --output "$base-recheck.json"
 ```
+
+### Guest coverage by accelerator and CPU count
+
+Run the following between comparisons. Drop `--require-finished` to
+inspect live checkpoints while the guests are running. The audit reads
+saved JSON only and never joins the results of interrupted attempts.
+
+```sh
+python3 -B tests/macro/audit_boots.py --bench bench --require-finished \
+  --output "bench/figures/$(date -Is)-boot-audit.json"
+```
+
+The snapshot `bench/figures/2026-12-22T14:20:58+09:00-boot-audit.json`
+covered 300 finalized paired plans and four separate desktop records.
+All 279 completed plans passed replay, including 178 performance plans,
+89 profiles and 12 pilots. Seventeen other plans completed both guest
+boots but failed workload validation. Four interrupted plans lacked
+complete boot pairs. No completed plan failed replay.
+
+| Accelerator | vCPUs | Planned per system | Linux complete | Alter/Linux complete | Workloads with eligible measurements | Timed commands per system |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KVM | 1 | 171 | 171 | 171 | 25 | 2261 |
+| KVM | 4 | 346 | 341 | 337 | 27 | 3810 |
+| TCG | 1 | 8 | 8 | 8 | 7 | 72 |
+| TCG | 4 | 20 | 20 | 20 | 5 | 72 |
+
+The guest columns include completed boots with invalid workloads.
+Of the nine missing completions on four-vCPU KVM, seven Alter/Linux
+boots have no record and two stopped before READY. The two first-Linux
+save failures account for three absent Alter/Linux boots and one absent
+Linux boot. The earlier two interruptions account for the rest.
+The independent repeats of the save failures at 09:43:05, 09:45:25,
+12:19:27, 13:20:58 and 13:23:36 JST completed seven pairs. They were
+all diagnostic runs. Only the first two used the original binaries.
+
+The last two columns count only eligible workloads in fully replayed
+performance plans. Each entry under `inventory[].workloads` lists the
+source run IDs, pair count and per-system timed command count excluding
+warmups. This is an archive inventory across revisions, configurations
+and workloads. Compare timings only between matched plans.

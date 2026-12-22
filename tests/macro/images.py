@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess as sp
@@ -19,6 +20,7 @@ DEBIAN = runpy.run_path(str(ROOT/'thirdparty/debian/build.py'))
 PREFIX = 'debian/rootfs/'
 OFFSET = 65 * 1024**2
 SIZE = 1536 * 1024**2
+AGENT = '/alter/linux/debian/rootfs/usr/local/bin/measure'
 
 
 def dataset():
@@ -134,12 +136,19 @@ def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=N
             if len(block)!=1048576 or dev.write(block)!=len(block):
                 raise OSError('short partition')
         def debug(cmd):
-            return sp.check_output(['debugfs','-w','-R',cmd,devpath],stderr=sp.DEVNULL)
+            return sp.check_output(['debugfs','-w','-R',cmd,devpath],stderr=sp.DEVNULL,
+                                   env={**os.environ, 'LC_ALL':'C'})
         for guestpath,local in files.items():
             if any(c.isspace() for c in guestpath) or not guestpath.startswith('/'):
                 raise ValueError(guestpath)
             debug('rm '+guestpath)
             debug(f'write "{local}" {guestpath}')
+            # debugfs inherits the staging file's mode, which can lose +x
+            # during copying. Install the same mode as the original images.
+            if guestpath in (AGENT, '/bin/alter-linux', '/bin/negoto'):
+                debug(f'set_inode_field {guestpath} mode 0100755')
+                if not re.search(rb'\bMode:\s+0755\b', debug('stat '+guestpath)):
+                    raise ValueError('missing executable mode for '+guestpath)
             if debug('cat '+guestpath) != local.read_bytes():
                 raise ValueError('disk mismatch for '+guestpath)
         for name in ('alter-linux','negoto','posix-server','alter'):

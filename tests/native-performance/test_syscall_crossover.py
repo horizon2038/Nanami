@@ -1,0 +1,70 @@
+import unittest
+from syscall_crossover import MODES, ORDER, check, paired
+
+
+def fixture():
+    record = dict(start='2026-12-22T12:00:00+09:00',finish='2026-12-22T12:16:00+09:00',
+                  status='completed',accel='kvm',order=ORDER,modes=MODES,arms={},boots=[],
+                  measurements={},entry_and_load_ranges_match={'kernel.elf':True})
+    for arm in 'ab':
+        info = dict.fromkeys(('spencer','A9N','Nun','a9nloader-rs','placement','build',
+                              'backing','host','host_cpu'),'same')
+        inputs = dict.fromkeys(('kernelPeriodic','syscall-latency','latency.dat','boot81',
+                                'launch-81','paper.img'),'fixed')
+        inputs.update({'guest.img':arm,'kernel.elf':'kernel'})
+        info.update(nanami=arm,guest_vcpus=4,boots_per_mode=4,workload_threads=1,
+                    qemu=dict(vcpu_host_affinity=[8,10,12,14],helper_host_affinity=2),
+                    sha256=inputs,loaded={'kernel.elf':dict(entry=1,loads=[1],sha256='kernel')})
+        record['arms'][arm] = info
+    keys = ['timer_floor'] + [str(i) for i in range(30)]
+    for i,arm in enumerate(ORDER):
+        for slot,mode in enumerate(MODES[::1 if i%2==0 else -1]):
+            t = 2*i+slot
+            median = 1 if arm=='a' else 2
+            result = dict(guest_apic_id=0,placement_checks=62,warmup_per_case=48,kvm_tsc_hz=10**9,
+                          kernel='Nanami Alter/Linux',calibration_ticks=40,calibration_ns=40,
+                          tsc_ticks_per_ns=1,guest_tsc_ticks_per_ns=1,
+                          samples={k:dict(n=12,ns={'median':median},tsc_ticks={'median':median}) for k in keys})
+            record['boots'].append(dict(position=i,arm=arm,mode=mode,status='completed',exit=0,
+                start=f'2026-12-22T12:{t:02}:00+09:00',finish=f'2026-12-22T12:{t+1:02}:00+09:00',
+                manifest=dict(image_sha256=arm,kvm_tsc_hz=10**9),result=result))
+    for mode in MODES:
+        record['measurements'][mode] = {k:dict(boots_ns=dict(a=[1]*4,b=[2]*4),
+                                                before=1,after=2,ratio=2) for k in keys}
+    return record
+
+
+class Crossover(unittest.TestCase):
+    def test_preserves_order_and_all_pairs(self):
+        _, row = paired([10,11,12,13,17,18,21,22])
+        self.assertEqual(row['paired_ratios'],[11/10,12/13,17/18,22/21])
+        self.assertEqual(row['faster_pairs'],2)
+        self.assertEqual(check(fixture())['results']['utd']['timer_floor']['delta_pct'],100)
+        self.assertEqual(check(fixture())['clocks'][0]['guest_rate_error_ppm'],0)
+
+    def test_service_swap_requires_the_same_boot_payload(self):
+        doc = fixture()
+        doc['components'] = dict(sha256={'esp.bin':'esp','a-alter-linux':'a','b-alter-linux':'b'})
+        doc['entry_and_load_ranges_match']['alter-linux'] = False
+        for key, arm in doc['arms'].items():
+            arm.update(base_commit='a',esp_sha256='esp',alpha_sha256='alpha')
+            arm['sha256']['alter-linux'] = key
+            arm['loaded']['alter-linux'] = dict(entry=1,loads=[key],sha256=key)
+        check(doc)
+        doc['arms']['b']['esp_sha256'] = 'other'
+        with self.assertRaises(ValueError):
+            check(doc)
+
+    def test_rejects_incomplete_duplicate_wrong_image_and_stale_aggregate(self):
+        for mutate in (lambda d:d['boots'].pop(),
+                       lambda d:d['boots'][3].update(position=0),
+                       lambda d:d['boots'][6]['result'].update(placement_checks=0),
+                       lambda d:d['boots'][2]['result'].update(calibration_ticks=41),
+                       lambda d:d['boots'][7]['result']['samples']['1']['tsc_ticks'].update(median=8),
+                       lambda d:d['boots'][9]['manifest'].update(image_sha256='wrong'),
+                       lambda d:d['boots'][10]['result']['samples'].pop('2'),
+                       lambda d:d['measurements']['isolated']['timer_floor'].update(ratio=0)):
+            doc = fixture()
+            mutate(doc)
+            with self.assertRaises(ValueError):
+                check(doc)

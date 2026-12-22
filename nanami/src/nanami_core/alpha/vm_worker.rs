@@ -66,8 +66,11 @@ impl Alpha {
                 t.pid != 0 && !t.exited && !t.capabilities_sealed && !t.resource_quarantined
             })
             .ok_or(CapabilityError::PermissionDenied)?;
-        if !self.communication.resolve_service_with_owner("alter-linux")
-            .is_some_and(|(_, pid)| pid == task.pid) {
+        if !self
+            .communication
+            .resolve_service_with_owner("alter-linux")
+            .is_some_and(|(_, pid)| pid == task.pid)
+        {
             return Err(CapabilityError::PermissionDenied);
         }
         let Some(w) = self
@@ -211,9 +214,9 @@ impl Alpha {
                 // Retire at most one confirmed, unmapped pool page, then
                 // repeat the complete absence proof, including other aliases.
                 let memory = &mut self.memory;
-                if !self.processes.retire_worker_candidate(pid, base, |frame|
-                    memory.free_physical(frame * PAGE_SIZE, PAGE_SIZE))?
-                    || !self.fresh_memory_range(pid, base, base + PAGE_SIZE)?
+                if !self.processes.retire_worker_candidate(pid, base, |frame| {
+                    memory.free_physical(frame * PAGE_SIZE, PAGE_SIZE)
+                })? || !self.fresh_memory_range(pid, base, base + PAGE_SIZE)?
                 {
                     return Ok(0);
                 }
@@ -270,7 +273,8 @@ impl Alpha {
         use nanami_uapi::os::{OS_REQUEST_PROCESS_ALIVE, OS_REQUEST_PROCESS_STATUS};
         // Both are read-only queries of the process table. Neither observes a PTE.
         if matches!(event, CommunicationEvent::OsRequest(r)
-            if matches!(r.code, OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE)) {
+            if matches!(r.code, OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE))
+        {
             return;
         }
         for worker in &mut self.workers {

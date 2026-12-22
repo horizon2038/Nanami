@@ -879,6 +879,9 @@ pub fn request_process_populate_snapshot_window(
 
 fn populate_snapshot(pid: Word, page: Word, required: Word, window: Word)
     -> Result<bool, RequestError> {
+    // A grant starts without any snapshot or COW backing. A verified
+    // hole inside that grant needs no primary query before first touch.
+    if vm_worker::page(pid, page, 4096, VM_PAGE_EMPTY, 0)? { return Ok(false); }
     let (status, populated, _) = call_os_port(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
         pid, page, required, window, if window == 0 { 4 } else { 5 })?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }

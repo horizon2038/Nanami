@@ -305,6 +305,8 @@ pub const VM_PAGE_PROTECT: Word = 3;
 pub const VM_PAGE_BACKED: Word = 4;
 /// Test exclusive ownership without populating or changing rights.
 pub const VM_PAGE_PRIVATE: Word = 5;
+/// No current backing in a grant that began with an empty VM interval.
+pub const VM_PAGE_EMPTY: Word = 6;
 
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;

@@ -82,7 +82,9 @@ fn zero_new_reuse_and_preserve_across_protection() {
     let mut w = grant();
     let mut m = Mock::default();
     for (op, rights, expected) in [
+        (VM_PAGE_EMPTY, 0, true),
         (VM_PAGE_NEW, 3, true),
+        (VM_PAGE_EMPTY, 0, false),
         (VM_PAGE_NEW, 3, false),
         (VM_PAGE_BACKED, 1, true),
         (VM_PAGE_PRIVATE, 0, true),

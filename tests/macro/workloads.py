@@ -83,6 +83,14 @@ def cases():
                 'PRAGMA integrity_check; SELECT count(*),sum(x),min(x),max(x) FROM v;'],
                 'ok\n50000|2500100000|3|100001\n'),))
     }
+    # Fixed working set and destination lifetime across request sizes.
+    # Remove the old output first so a skipped copy cannot pass verification.
+    dest = '/tmp/records.dd'
+    for kib in (4, 8, 16, 32, 64, 128):
+        commands[f'copy-{kib}k'] = Case(
+            'storage','coreutils',['/usr/bin/dd','if=/opt/records',f'of={dest}',
+                                   f'bs={kib}K','iflag=fullblock','status=none'],
+            n,'bytes',prepare=((['/usr/bin/rm','-f',dest],''),),verify=(checked(dest),))
     commands.update(applications(Case,pipeline,digest,data))
     commands.update(repository_cases(Case,pipeline,digest,data))
     commands["http-transfer"] = http_case(Case,pipeline,digest,data)

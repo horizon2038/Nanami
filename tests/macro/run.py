@@ -44,14 +44,23 @@ def read(*args):
 
 
 def save(path,doc):
-    encoded = json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1)+'\n'
-    if json.loads(encoded)!=doc:
-        raise ValueError('JSON failed round trip')
-    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
-        f.write(encoded)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name,path)
+    encoded = (json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1)+'\n').encode()
+    staged = tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
+    try:
+        with staged:
+            staged.write(encoded)
+            staged.flush()
+            os.fsync(staged.fileno())
+            # Verify the actual checkpoint while the previous one is still
+            # available. A short write or a lossy JSON field must not replace it.
+            staged.seek(0)
+            saved = staged.read()
+            if saved!=encoded or json.loads(saved)!=doc:
+                raise ValueError('JSON failed round trip')
+        os.replace(staged.name,path)
+    except BaseException:
+        Path(staged.name).unlink(missing_ok=True)
+        raise
 
 
 def git(repo):

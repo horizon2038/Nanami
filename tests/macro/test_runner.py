@@ -119,3 +119,17 @@ class Checkpoints(unittest.TestCase):
                 self.paired(lambda *a,**kw: dict(diagnostic=bad))
             self.assertEqual(self.doc['boots'],[])
             self.assertEqual(json.loads(self.path.read_bytes()),self.doc)
+            self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+
+    def test_short_write_or_failed_publish_retains_previous_checkpoint(self):
+        import os
+        from run import save
+        save(self.path,self.doc)
+        previous = self.path.read_bytes()
+        for failure,exc in [(patch('run.os.fsync',side_effect=lambda fd:os.ftruncate(fd,1)),ValueError),
+                            (patch('run.os.replace',side_effect=OSError('publish failed')),OSError)]:
+            with failure,self.assertRaises(exc):
+                self.paired(lambda *a,**kw: dict(system='Linux',samples=[]))
+            self.assertEqual(self.doc['boots'],[])
+            self.assertEqual(self.path.read_bytes(),previous)
+            self.assertEqual(list(self.path.parent.iterdir()),[self.path])

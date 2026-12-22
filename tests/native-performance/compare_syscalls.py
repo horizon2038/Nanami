@@ -7,7 +7,10 @@ import re
 from statistics import median
 
 
-def parse(path, *, physical=False, kvm_tsc_hz=None):
+VM_CASES = {'first_write_4096', 'munmap_dirty_4096', 'map_write_unmap_4096'}
+
+
+def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False):
     raw = path.read_bytes()
     text = raw.decode(errors='replace').replace('\r', '')
     headers = re.findall(r'^COUNTER ticks=(\d+) ns=(\d+) warmup=(\d+) kernel=([^\n]+) release=(\S+)$',
@@ -39,7 +42,10 @@ def parse(path, *, physical=False, kvm_tsc_hz=None):
         samples[name] = dict(n=n, tsc_ticks=counts, ns=durations(frequency))
         if kvm_tsc_hz is not None:
             samples[name]['guest_ns'] = durations(guest_frequency)
-    if len(samples) != 31 or 'timer_floor' not in samples:
+    extra = VM_CASES if vm_worker else set()
+    if (len(samples) != 31 + len(extra) or 'timer_floor' not in samples
+            or VM_CASES.intersection(samples) != extra
+            or any(samples[key]['n'] != 256 for key in extra)):
         raise ValueError(f'missing benchmark rows in {path}')
     placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
     if 'PLACEMENT ' in text and (len(placement) != 1 or int(placement[0][1]) != 2 * len(samples)):
@@ -87,6 +93,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--vm-worker', action='store_true', help='expect the three BENCH_VM_WORKER cases')
     parser.add_argument('--bare-metal', action='store_true',
                         help='compare physical boots only, using --linux, --isolated and --utd')
     systems = ('linux', 'isolated', 'utd')
@@ -105,6 +112,11 @@ def main():
                               units='ns per operation. timer_floor is an empty bracket.',
                               exclusions='Preparation, result checks, cleanup and printing are outside each sample.'),
                   comparisons={}, boots={})
+    if args.vm_worker:
+        result['method'].update(
+            clock='LFENCE/RDTSC/LFENCE around each operation',
+            vm_worker='Includes first write, dirty release and the complete map/write/unmap cycle. '
+                      'Only the complete cycle includes the zero and write checks.')
     seen = set()
     qemu = result['metadata'].get('qemu', {})
     guest_cpu = qemu.get('guest_benchmark_cpu')
@@ -131,7 +143,7 @@ def main():
                 parser.error('missing --' + (prefix + system).replace('_', '-'))
             runs = []
             for path in paths:
-                capture = parse(path, physical=args.bare_metal,
+                capture = parse(path, physical=args.bare_metal, vm_worker=args.vm_worker,
                                 kvm_tsc_hz=kvm_tsc_hz if mode == 'kvm' else None)
                 if capture['capture_sha256'] in seen:
                     raise ValueError(f'repeated capture in {path}')

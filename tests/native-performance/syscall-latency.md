@@ -14,6 +14,20 @@ python3 tests/native-performance/syscall_latency.py --kernel "$KERNEL" \
     --fixture latency.dat --out linux-kvm-1
 ```
 
+For the Alpha VM experiment, add `-DBENCH_VM_WORKER` to the compiler command
+and pass `--vm-worker` to both `syscall_latency.py` and `compare_syscalls.py`.
+Use the same extended executable in every arm. The option adds three rows
+of 256 samples each and raises the placement check count from 62 to 68.
+The ordinary series still has 31 rows including the empty timing bracket.
+
+- `first_write_4096` times the first store after an anonymous
+  `MAP_NORESERVE` reservation. This flag excludes the one-page prefault hint.
+- `munmap_dirty_4096` releases an ordinary anonymous page after a read and
+  a write outside the timed region.
+- `map_write_unmap_4096` includes the ordinary reservation, store, content
+  checks and release. These are separate trials with different setup.
+  Adding the first two medians does not reconstruct the third.
+
 Select CPU IDs appropriate for the host. Match the pinning, 4 GiB memory,
 vCPU count and QEMU CPU model on both systems. Use host for KVM and max
 for TCG. Collect at least two fresh boots for each system and accelerator.

@@ -24,6 +24,25 @@ class VirtualClock(unittest.TestCase):
         for rates in ([], [0], [None], [True], [1000, 2000], [1000, 1000.0]):
             self.assertIsNone(query(rates))
 
+    def test_vm_extension_is_explicit_and_requires_all_three_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'probe'
+            names = ['timer_floor'] + [f'case{i}' for i in range(30)] + sorted(bench.VM_CASES)
+            text = ('PLACEMENT apic=1 checks=68\n'
+                    'COUNTER ticks=3000 ns=1000 warmup=48 kernel=Linux release=1\n'
+                    + ''.join(f'ROW {name} 256 3 3 3 3 3 768\n' for name in names)
+                    + 'SYSCALL-LATENCY-PASS\n')
+            path.write_text(text)
+            result = bench.parse(path, vm_worker=True)
+            self.assertEqual(result['samples']['first_write_4096']['ns']['median'], 1)
+            with self.assertRaises(ValueError):
+                bench.parse(path)
+            for before, after in [('first_write_4096', 'other'), ('checks=68', 'checks=62'),
+                                  ('munmap_dirty_4096 256', 'munmap_dirty_4096 255')]:
+                path.write_text(text.replace(before, after))
+                with self.assertRaises(ValueError):
+                    bench.parse(path, vm_worker=True)
+
     def test_mixed_clocks_use_qmp_only_for_kvm(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

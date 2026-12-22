@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from plan_costs import boot_costs, collect, command_io, single, BLOCK
+from plan_costs import boot_costs, collect, command_io, single, timing, BLOCK
 
 
 class PlanCosts(unittest.TestCase):
@@ -24,6 +24,42 @@ class PlanCosts(unittest.TestCase):
         doc = dict(workloads={'x':dict(boots=2)},boots=[self.boot]*2)
         with self.assertRaisesRegex(ValueError,'duplicated'):
             collect([doc],'Linux')
+
+    @patch('analyze.summary', return_value={'copy': {'eligible': True}})
+    @patch('audit_boots.compatible', return_value=True)
+    @patch('audit_boots.replay', return_value={'valid': True})
+    def test_timing_checks_runs_and_keeps_whole_disk_totals(self, replay, compatible, summary):
+        def run(name, count):
+            def boot(system, reads):
+                stats = dict.fromkeys(BLOCK, 0)
+                stats.update(rd_operations=reads, rd_bytes=4096*reads)
+                return dict(self.boot, system=system, affinity_verified=True,
+                            blockstats=[dict(device='disk', stats=stats)])
+            return dict(metadata=dict(run_id=name, commit='rev', phase='baseline',
+                                      plan_sha256='plan', scripts={}, binaries={'alpha': 'elf'}),
+                        environment=dict(accel='kvm', cpus=[8]), status='completed',
+                        events=self.events, workloads=dict(copy=dict(boots=1)),
+                        boots=[boot('Linux', 2), boot('Alter/Linux', count)])
+
+        first, second = run('a', 4), run('b', 8)
+        result = timing([first, second])
+        self.assertEqual(result['relative_to_linux']['boot_rd_operations'], 3)
+        self.assertIsNone(result['relative_to_linux']['boot_wr_bytes'])
+        rows = result['systems']['Alter/Linux']['boots']
+        self.assertEqual([b['values']['boot_rd_bytes'] for b in rows], [16384, 32768])
+        self.assertEqual([b['run_id'] for b in rows], ['a', 'b'])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            timing([first, first])
+        second['metadata']['binaries']['alpha'] = 'other'
+        with self.assertRaisesRegex(ValueError, 'incompatible'):
+            timing([first, second])
+        for bad in (dict(first, status='partial'),
+                    dict(first, metadata=dict(first['metadata'], phase='profile'))):
+            with self.assertRaisesRegex(ValueError, 'timing runs'):
+                timing([bad])
+        replay.return_value = {'valid': False}
+        with self.assertRaisesRegex(ValueError, 'timing runs'):
+            timing([first])
 
     @patch('audit_boots.replay',return_value={'valid':True})
     def test_single_requires_replay_and_every_window(self,replay):

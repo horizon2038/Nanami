@@ -36,7 +36,8 @@ returns exit code 2 if any planned trial failed its checks.
 Use `--prepare <commit> --phase candidate` for a change. Use `--base DIR`
 to select a previously prepared image. To isolate ext2, use the original
 `--base` and supply `--ext2-from DIR` with the candidate build. This checks
-the original newc member and requires an equal-size replacement. The file
+the original newc member and keeps the archive size fixed. A larger
+replacement must fit in the available trailing padding. The file
 system service starts from the embedded archive before the disk root is mounted.
 For a common launcher fix, pass the same `--negoto FILE --negoto-rev COMMIT`
 in both runs. Profiles use `--phase profile` for handler counters and QEMU
@@ -69,6 +70,26 @@ under `out/macro/runs` is private to that run. The runner checks the result,
 plan, boot data, serial hashes and ownership before pruning older directories.
 It retains two trials, shared inputs, recorded results and failure evidence.
 Build with a committed tree to avoid reusing a previous revision by mistake.
+
+## Count disk requests in a timing run
+
+Use the final QMP counters already saved in a normal timing JSON. The
+first input is required. Additional paths after `--timing` are repeats
+of the same build, phase, guest configuration and command plan.
+
+```sh
+python3 -B tests/macro/plan_costs.py "$first" --timing "$repeat" \
+  --output "$out"
+```
+
+Run this separately for the baseline and candidate. Compare the medians
+of `boot_rd_operations`, `boot_rd_bytes` and the corresponding write
+metrics in `systems`. These virtual disk counts include startup, setup,
+warmups, verification and sync. Each boot has equal weight. The host
+timer `through_sync_ns` starts at READY and ends at DONE. A zero Linux
+median leaves the corresponding ratio null. To identify individual
+commands, use a separate `--blocks-only` profile and analyze it with
+`plan_costs.py --single`.
 
 ## Check both guest boots
 

@@ -5,7 +5,7 @@ impl Alpha {
         &mut self,
         pcb: CapabilityDescriptor,
         requested: Option<Word>,
-        priority: Word,
+        placement_class: Word,
         reserved: Option<Word>,
     ) -> Result<Word, CapabilityError> {
         // The available cores come from the environment. A newly created, suspended
@@ -14,7 +14,7 @@ impl Alpha {
             0
         } else {
             self.process_policies
-                .select_affinity(priority, requested, || {
+                .select_affinity(placement_class, requested, || {
                     reserved.unwrap_or_else(|| self.processes.allocate_affinity())
                 })
         };
@@ -537,8 +537,12 @@ impl Alpha {
             true,
         ));
         spawn_stage = "affinity";
-        let affinity =
-            spawn_try!(self.configure_process_affinity(child_pcb, policy.affinity, priority, None));
+        let affinity = spawn_try!(self.configure_process_affinity(
+            child_pcb,
+            policy.affinity,
+            policy.placement_class(priority),
+            None,
+        ));
 
         spawn_stage = "process-install";
         spawn_try!(self.processes.install_process(

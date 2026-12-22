@@ -2273,3 +2273,41 @@ APIC observations see the sources indexed in
 The `paired` and `guards` records refer to `bench/figures`. Recompute
 the plots from one of these pooled records with
 `python3 -B tests/macro/plots.py RECORD DIRECTORY --pooled bench`.
+
+## Local Alpha page views during fork
+
+The parent in the raw syscall probe issued 48 warmups followed by 64
+measured forks. In a separate diagnostic build with
+`NANAMI_FORK_PHASES=1`, Alter sampled the local counter just before and
+after each stage and emitted a serial record after the last sample. Use
+the counter frequency from the same KVM boot. The whole syscall timer
+includes serial output in these boots and is unsuitable for latency
+comparisons. This example decodes the CPU 1 control.
+
+```sh
+python3 -B tests/native-performance/fork_phases.py \
+  bench/2026-12-22T19:30:50+09:00-alpha-vm-kvm.json \
+  --parent 23 --warmup 48 --samples 64
+```
+
+The diagnostic images were `5639307` and `8fe82a4`. Both ran on four
+vCPUs. The control used the primary for view acquisition and revocation.
+The candidate sent them to the Alpha on the supervisor's CPU. Before
+cloning a private VM, Alter must stop active peers and revoke cached
+aliases. A write through an old alias could otherwise modify shared
+backing after fork. The new route keeps these operations in order.
+
+| Supervisor and guest | Version | Revoke views, µs | Create child, µs | Install task, µs | All phases, µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU 0 | Control | 10.73 | 184.29 | 52.44 | 266.13 |
+| CPU 0 | Candidate | 8.25 | 170.48 | 36.75 | 231.07 |
+| CPU 1 | Control | 126.79 | 185.59 | 35.49 | 372.02 |
+| CPU 1 | Candidate | 11.06 | 189.43 | 49.50 | 267.80 |
+
+Values are medians in microseconds. Each total sums a single call's
+intervals before taking the median. Lower is better. CPU 1 revocation
+fell by 115.73 µs. Child creation stayed close to 190 µs. The separate
+24-call libc fork probe in `alpha-vm-worker.c` still spent 166.86 µs
+in the TID write on CPU 1, compared with 14.08 µs on CPU 0. The raw
+fork syscall omits this write. The trace identifies the costly interval
+but cannot distinguish rescheduling IPIs from TLB shootdowns.

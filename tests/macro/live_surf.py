@@ -49,7 +49,7 @@ def signatures(meta,dirs):
     return result
 
 
-def summarize(records,dirs):
+def summarize(records,dirs,*,outcomes_only=False):
     if not records:
         raise ValueError('missing records')
     base = records[0]
@@ -60,21 +60,43 @@ def summarize(records,dirs):
         current = doc['metadata']
         ident = current['run_id']
         order = current['order']
-        if (ident in ids or doc['status']!='completed' or doc['schema_version']!='desktop-live-2'
+        allowed = ('completed','partial') if outcomes_only else ('completed',)
+        if (ident in ids or doc['status'] not in allowed or doc['schema_version']!='desktop-live-2'
                 or order not in ('abba','baab') or doc['environment']!=base['environment']
                 or doc['workload']!=base['workload'] or any(current[k]!=meta[k] for k in
                     ('control','commit','production_main','builds','fixture'))):
             raise ValueError('incomplete or incompatible crossover')
         ids.append(ident)
+        failed = 0
         for index,(arm,trial) in enumerate(zip(order,doc['boots'],strict=True)):
             payload = current['paired_payloads'][arm]
             if (arm!=trial['arm'] or trial['folder'] in seen
                     or any(payload[k]!=meta['paired_payloads'][arm][k] for k in ('files','esp'))):
                 raise ValueError('out of order, repeated or changed guest')
             seen.add(trial['folder'])
+            if outcomes_only:
+                if trial['status'] not in ('completed','failed'):
+                    raise ValueError('expected a terminal trial status')
+                if trial['status']=='completed':
+                    verify_trial(trial,payload)
+                else:
+                    failed += 1
+                boots.append(dict(run=ident,index=index,arm=arm,status=trial['status'],
+                                  exit=trial.get('exit'),error=trial.get('error'),
+                                  pressure=boot_pressure(trial)))
+                continue
             verify_trial(trial,payload)
             boots.append(dict(run=ident,index=index,arm=arm,elapsed_ns=trial['elapsed_ns'],
                               pressure=boot_pressure(trial)))
+        if outcomes_only and (doc['status']=='partial')!=bool(failed):
+            raise ValueError('inconsistent completion status')
+    if outcomes_only:
+        counts = {arm:{status:sum(b['arm']==arm and b['status']==status for b in boots)
+                       for status in ('completed','failed')} for arm in 'ab'}
+        return dict(runs=ids,boots=boots,loaded_sha256=loaded,counts=counts,
+                    revisions=dict(a=meta['control'],b=meta['commit']),environment=base['environment'],
+                    method='Include every attempted session. Check guest outputs for completed '
+                           'sessions. Do not compute time ratios from incomplete crossovers.')
     stats = {}
     for stage in boots[0]['elapsed_ns']:
         group = {arm:describe([b['elapsed_ns'][stage] for b in boots if b['arm']==arm]) for arm in 'ab'}
@@ -90,13 +112,17 @@ if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('records',nargs='+',type=Path)
     p.add_argument('--payloads',nargs=2,required=True,type=Path)
+    p.add_argument('--outcomes-only',action='store_true',help='count failed sessions without comparing times')
     p.add_argument('--output',type=Path,required=True)
     args = p.parse_args()
-    data = summarize([json.loads(f.read_bytes()) for f in args.records],args.payloads)
+    data = summarize([json.loads(f.read_bytes()) for f in args.records],args.payloads,
+                     outcomes_only=args.outcomes_only)
     result = json.dumps(data,indent=2,allow_nan=False)
     if json.loads(result)!=data:
         raise ValueError('invalid live comparison')
     with args.output.open('x') as f:
         f.write(result+'\n')
-    for key,values in data['summary'].items():
+    if args.outcomes_only:
+        print(data['counts'])
+    for key,values in data.get('summary',{}).items():
         print(key,*[round(values[arm]['median']/1e9,3) for arm in 'ab'])

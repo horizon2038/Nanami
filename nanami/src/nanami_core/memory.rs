@@ -163,13 +163,17 @@ impl MemoryManager {
         // CSpaces alias this node, never a COPY of either Generic slot.
         #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
         let (kernel_object_generic, initial_frame_leaf_pool) = if environment.platform.core_count > 1 {
+            // The physical allocator registers the remaining extent in pages.
+            // Leave its first byte page-aligned, even with only two Generics.
+            const BITS: usize = 6;
+            const _: () = assert!(kernel_object::node_memory_size_bits(BITS) >= PAGE_BITS);
             let node = create_root_node_from_initial_generic(
-                resources, root_descriptor, root_radix, bootstrap_generic_index, 1,
+                resources, root_descriptor, root_radix, bootstrap_generic_index, BITS,
                 &[SUPERVISOR_POOLS], &mut initial_generic_consumed_bytes,
             )?.descriptor;
             arch::node::movec(node, 0, kernel_object_generic)?;
             arch::node::movec(node, 1, initial_frame_leaf_pool)?;
-            (make_child_slot_descriptor(node, 1, 0), make_child_slot_descriptor(node, 1, 1))
+            (make_child_slot_descriptor(node, BITS, 0), make_child_slot_descriptor(node, BITS, 1))
         } else { (kernel_object_generic, initial_frame_leaf_pool) };
         crate::info!("memory: create page-table pool node");
         let page_table_pool_node = create_root_node(

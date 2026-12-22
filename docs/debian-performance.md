@@ -2638,3 +2638,170 @@ The comparison, startup evidence and source hashes are in
 The periodic 31-operation KVM and TCG results at 20:38:16 and 20:42:46
 were built at `0eaa059`, before the new placement rule. They are linked
 as controls and excluded from the D samples.
+
+## Mixed process setup and file operations on four vCPUs
+
+The standard-policy main build was `d502b19`. In two diagnostic boots
+the serial Make workload spent 412.5 ms of a 631.0 ms controller window
+between the supervisor's fault replies and subsequent receives. With
+priority 4 and 21 explicitly placed on CPU 0, these values were 123.6 ms
+and 312.6 ms. The same-caller syscall portion fell from 283.7 to 37.6 ms.
+These intervals include guest execution, scheduling and any unrelated
+work between events. They cannot count IPIs or distinguish rescheduling
+from TLB invalidation. The CPU 0 run is a diagnostic control only.
+
+| Preceding call | Default, ms | CPU 0, ms |
+| --- | ---: | ---: |
+| mmap | 39.76 | 5.79 |
+| lseek | 37.18 | 7.61 |
+| read | 26.26 | 2.82 |
+| newfstatat | 21.89 | 2.63 |
+| mprotect | 14.38 | 3.80 |
+
+Each row combines the gaps to both same-caller and different-caller
+syscall faults. The table omits other endpoints. The TSC clock was
+3,194,099,000 Hz, verified by QMP. Both runs used two timed commands
+per boot after warm-up. The profiles are `2026-12-22T21:23:42+09:00`
+and `2026-12-22T21:26:11+09:00` in the macro JSON series.
+
+Alter previously discarded the file placement sample after each
+file-backed mapping or protection change. In `703f814` completed setup
+requests contribute to the same eight-reply window. The experiment
+tests whether retaining mixed sequences recovers a portion of the
+roughly 289 ms diagnostic gap while keeping parallel workers available.
+The kernel, priority classes, receiver and Alpha are unchanged.
+The two full builds differ in Alter/Linux and the unused FreeBSD
+personality. Only Alter/Linux changed among the measured services.
+The runner used the same Debian disk donor, rootfs manifests, boot list
+and workload scripts in both arms.
+
+To repeat the timings, set REV to the revision of the full build and
+PHASE to `baseline` or `candidate`. Run the baseline first, the candidate
+twice, then the baseline again. Repeat with both arms exchanged.
+Each invocation reverses the order of
+the two systems on the second pair. For the single-vCPU control use
+`--vcpus 1` once per revision.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --phase "$PHASE" --accel kvm \
+  --vcpus 4 --boots 2 --iterations 3 --warmup 1 --timeout 150 \
+  --workloads shell-exec build-j1 build-j4-pipe shell-substitution pipeline
+```
+
+Use a separate run for attribution. Set HZ to the measured KVM TSC
+frequency. The diagnostic supervisor is built with the scope feature.
+Its binary has a different layout from the timing build.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --alter-only "$REV" \
+  --phase profile --scope --scope-tsc-hz "$HZ" --accel kvm \
+  --vcpus 4 --boots 2 --iterations 2 --warmup 1 --timeout 150 \
+  --workloads shell-exec build-j1 build-j4-pipe
+gcc -std=gnu11 -O2 -static tests/alter-linux/alpha-burst-placement.c \
+  -o alpha-burst-placement
+```
+
+Run the static probe separately inside a four-vCPU guest with the
+ordinary boot list. In each private fork child, a short-lived vfork
+peer triggers assignment of the parent's distributed CPU. Read the
+four APIC observations in each `BURST` row after the sample number as
+the assigned CPU, CPU after the first file mapping, CPU after the
+mixed sequence and CPU after umask. Each sample checks that changes
+to the private page survive permission changes and remain invisible
+to reads of the file.
+
+The control recorded zero moves across 12 samples. The candidate
+recorded 12. All 12 stayed on the assigned AP after the first mmap,
+reached CPU 0 by the end of the mixed sequence and returned to the
+assigned AP on umask. Each of CPU 1, 2 and 3 was the home CPU four
+times. Both builds passed the private-write and file-content checks.
+See `bench/2026-12-22T21:41:59+09:00-alter-burst-placement-kvm.json`
+and `bench/2026-12-22T21:46:26+09:00-alter-burst-placement-kvm.json`.
+The probe directly observes its own placement. Application timing
+and syscall attribution use unmodified Debian binaries.
+
+### Build and shell results
+
+The first four plans ran A B B A and the next four ran B A A B, where
+A is main and B is the candidate. Each plan has two fresh boots per OS
+and three measured commands per boot, after one warm-up. KVM vCPUs ran
+on host CPUs 8, 10, 12 and 14. The single-vCPU runs used CPU 8.
+Table entries are medians of boot medians in ms, lower is better.
+The last column takes the median of the eight within-pair percentage
+changes in Alter/Linux, matching by comparison and boot position.
+The two estimators differ because of substantial variation between boots.
+
+| Workload | Linux A | Linux B | Alter/Linux A | Alter/Linux B | B / Linux B | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Make serial | 174.32 | 170.55 | 750.53 | 585.26 | 3.43 | −11.8% |
+| Make parallel with pipes | 78.76 | 76.33 | 666.95 | 513.42 | 6.73 | −13.9% |
+| 64 shell launches | 65.90 | 58.35 | 224.63 | 210.71 | 3.61 | +4.0% |
+| Bash command substitution | 68.78 | 66.86 | 203.22 | 200.10 | 2.99 | −1.4% |
+| Pipeline | 15.76 | 13.07 | 45.43 | 45.10 | 3.45 | −0.4% |
+
+Both builds improved in all eight matched positions. The changes in
+aggregate medians were −22.0% and −23.0%. The serial build ranged from
+607 to 849 ms before and 540 to 694 ms after. The parallel build ranged
+from 543 to 729 ms before and 477 to 598 ms after. The ranges overlap.
+Six of the eight shell-launch pairs were slower, despite the lower
+aggregate median. Linux's own launch and pipeline times moved by −11.5%
+and −17.0%. No general shell improvement follows from this comparison.
+
+One vCPU showed a small cost. Serial Make changed from 313.64 to
+323.20 ms and parallel Make from 329.91 to 332.61 ms. The remaining
+three changes ranged from +0.4% to +1.2%. With four vCPUs the additional
+two-boot controls showed Git status at 28.07 and 25.59 ms, find at
+19.11 and 17.17 ms, 16 read-and-hash passes at 67.18 and 67.06 ms,
+SQLite transactions at 63.07 and 62.45 ms and zstd compression at
+90.41 and 89.26 ms. These short controls screen for regressions.
+
+No timed Make command on Alter/Linux differed from its TSC interval
+by more than 5% on either cross-check. Serial medians from the guest
+monotonic clock were 750.60 and 585.34 ms. Host receipt medians were
+751.54 and 586.20 ms. Parallel medians were 666.99 and 513.48 ms
+on the monotonic clock and 667.87 and 514.10 ms at the host.
+Transport and host scheduling remain part of the receipt interval.
+
+### Placement evidence and regression checks
+
+In the separate candidate profile at 21:56:11 the serial controller
+window fell from 631.0 to 554.7 ms. The reply-to-receive total changed
+from 412.5 to 335.4 ms, including 283.7 to 215.4 ms between same-caller
+syscall faults. Inclusive syscall processing was 179.3 and 180.3 ms.
+The intervals following mmap, lseek and read fell to 18.35, 31.13 and
+17.46 ms. Parallel reply-to-receive time fell from 322.4 to 263.2 ms.
+For the shell launches it was 59.6 and 60.7 ms. These observations are
+consistent with a shorter handoff path on mixed sequences. They leave
+considerable work between messages, including guest execution. The
+profile figures are separate from the uninstrumented performance data.
+
+The microbenchmark used explicit CPU placement, four timing boots per
+four-vCPU point and two for the single vCPU. A separate boot at each
+point ran all seven guest probes, including 24 CoW trials with 128
+populated pages. All checks passed. The table gives median boot p50s
+in µs for main and the candidate, lower is better.
+
+| vCPUs / CPU | getpid | Raw monotonic clock | Anonymous 4 KiB | Anonymous 2 MiB | File 64 KiB | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 A | 0.411 | 31.06 | 2.239 | 2.254 | 11.45 | 235.93 |
+| 1 / 0 B | 0.411 | 28.68 | 2.189 | 2.199 | 11.06 | 233.51 |
+| 4 / 0 A | 0.411 | 29.59 | 2.239 | 2.309 | 11.63 | 246.00 |
+| 4 / 0 B | 0.411 | 31.04 | 2.259 | 2.264 | 11.64 | 238.83 |
+| 4 / 1 A | 0.411 | 28.76 | 2.239 | 2.289 | 14.44 | 260.73 |
+| 4 / 1 B | 0.411 | 30.30 | 2.234 | 2.264 | 15.71 | 261.04 |
+
+Retain the CPU 1 raw clock (+5.4%) and file mmap (+8.8%) for follow-up.
+The raw clock went from 25.40 to 32.35 µs in A B B A and from 33.22
+to 27.52 µs in B A A B. File mmap went from 15.20 to 14.92 µs and
+from 14.38 to 15.92 µs respectively. The two sequences disagree on
+direction. The raw monotonic syscall bypasses the vDSO. Single-vCPU
+read from /dev/zero rose 5.5%. On CPU 1 the separate populated fork
+probe measured 321.96 and 283.11 µs, the child's first write 16.52 and
+16.22 µs, and the parent's subsequent write 17.67 and 17.58 µs. One
+probe boot per arm is insufficient to establish a fork improvement.
+
+The replayed data, hashes, clock comparisons, paired changes and source
+JSON names are in `bench/2026-12-22T21:59:20+09:00-alter-setup-placement.json`.
+The corresponding PGFPlots directory under `bench/figures/` has the
+same stem. Time whiskers span boot medians. The comparison retains
+every validated timed sample, including slow host intervals.

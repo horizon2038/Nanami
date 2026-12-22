@@ -747,3 +747,72 @@ no performance samples. Keep the loopback network and unprivileged
 user experiments separate from the performance changes. A successful
 transfer needs a responding worker, HTTP 200, the full length, matching
 SHA-256 and a clean server shutdown.
+
+### Combined release build and clock sensitivity
+
+The two pinned syscall JSON files start at 08:44:22 and 08:48:50 JST
+on 2026-12-22. Both used the same image from `191d885`, with the same
+production sources as `d08bf8e`. Each file contains two independent
+boots per system and accelerator, in opposite order. Every boot passed
+62 checks of guest APIC ID 0. Host CPUs were 8 or 8, 10, 12 and 14,
+with helper threads on 2. Guest placement here is the benchmark-only
+priority-4 rule. The application runs use the normal fork policy.
+
+These ratios divide the new Alter/Linux latency by the corresponding
+`bce6e5d` control from the placement check above. The geometric mean
+includes all 31 rows, including the empty timer bracket. Each of the
+four rightmost columns reports the new median in microseconds.
+
+| Mode | vCPUs | Geomean | getpid | mmap 4 KiB | fork parent | raw clock_gettime |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KVM | 1 | 0.9981 | 0.411 | 2.244 | 230.159 | 27.120 |
+| KVM | 4 | 0.9925 | 0.411 | 2.249 | 235.058 | 30.902 |
+| TCG | 1 | 1.0505 | 2.034 | 44.800 | 2790.228 | 42.986 |
+| TCG | 4 | 0.9973 | 1.944 | 44.790 | 2920.714 | 41.493 |
+
+The four-vCPU KVM raw monotonic query rose 23.3% from 25.06 to
+30.90 microseconds. The two individual boot medians were 25.58 and
+36.23. Earlier four-vCPU runs of the same `c8d8a2c` revision also
+covered 25.14 to 36.59 microseconds on 21–22 December. This test makes
+a raw syscall and bypasses the vDSO. On single-vCPU TCG the first and
+second boot respectively took 32 and 64 ticks for the empty bracket
+and 17,696 and 11,712 for uname. A constant subtraction would not
+explain the higher uname measurement. Keep the original observations.
+
+### Checking independently linked binaries
+
+`bench/figures/20261221T234422Z-executable-audit.json` records the ELF
+comparison between the four-vCPU TCG compiler experiment and the
+scheduled syscall image. A9N and the ext2 server have different
+symbol strings but identical entry addresses and PT_LOAD contents.
+The four Alpha launch symbols retained their addresses. Alpha code
+and read-only data differ between independent builds of the candidate.
+For example, the TCG control and candidate both jump from memcpy to
+the same 47-byte implementation that the syscall image emits directly
+at memcpy. This explains one layout difference. The audit keeps the
+complete hashes and does not assume binary equivalence. Each compiler
+comparison reuses one binary per arm across both orders. The repeat
+is a distinct comparison with a separate link.
+
+### TCG compiler cross-check
+
+The reverse-order four-vCPU build used another independent link of
+`d08bf8e`. The candidate runs were 20261221T235906Z and 20261222T000143Z.
+The controls were 20261221T235956Z and 20261222T000050Z. Each boot ran
+one warmup and two timed Make -j4 builds with the pipe jobserver. Both
+control boot medians (5924.20 and 6057.16 ms) exceeded both candidate
+medians (4298.30 and 5440.47 ms). One timed candidate took 6402.95 ms
+and remains in the calculation.
+
+| Guest | Before (ms) | After (ms) | Change |
+| --- | ---: | ---: | ---: |
+| Linux | 1176.947 | 1276.736 | +8.48% |
+| Alter/Linux | 5990.677 | 4869.385 | −18.72% |
+
+Host arrival times show a reduction of 18.71%. This is a secondary
+check with a moving Linux control. See the JSON, clock audit and
+figures under `bench/figures/20261222T000143Z-alpha-elf-tcg`. The
+production sources shared by the scheduler and the merged performance
+branch also passed 631 tests across 14 selected host targets. The test
+harness reported 14 ignored tests. The real compiler ELF reader check
+ran explicitly.

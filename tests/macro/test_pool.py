@@ -1,10 +1,24 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from pool import ALTER, LINUX, pool
-from boot_variation import readiness
+from boot_variation import readiness,figures
 
 
 class Balanced(unittest.TestCase):
+    def test_readiness_plot_retains_each_boot_and_converts_units(self):
+        points = dict(boot_to_ready_ns=[1_000_000_000,2_000_000_000],
+                      command_median_ns=[5_000_000,500_000_000])
+        rows = {arm:{'build-j1':points} for arm in ('before','after')}
+        with TemporaryDirectory() as root:
+            out = Path(root)/'plots'
+            figures(dict(systems={ALTER:rows,LINUX:rows}),out)
+            for name in ['linux','alter-linux']:
+                text = (out/(name+'-build-j1.tex')).read_text()
+                self.assertEqual(text.count('(1,5)'),2)
+                self.assertEqual(text.count('(2,500)'),2)
+
     def test_readiness_matches_each_boot_without_changing_samples(self):
         boots = [dict(boot_monotonic_ns=i,ready_monotonic_ns=2*i) for i in [4,1,3,2]]
         medians = [10,40,20,30]

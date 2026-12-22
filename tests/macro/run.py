@@ -16,6 +16,7 @@ import tempfile
 import time
 import sys
 from analyze import analyze
+from alpha_payload import loaded_elf
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
@@ -61,9 +62,14 @@ def git(repo):
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
 
 
+def verify_ext2_source(src,base,info,ext2):
+    if (src['base']!=base or src['commit']!=info['commit'] or src['sha256']!=info['sha256']
+            or src['loaded_sha256']!=loaded_elf(ext2.read_bytes())):
+        raise ValueError('ext2 donor does not match build record')
+
+
 def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
     """Change one server without rebuilding the disk or any boot service."""
-    from alpha_payload import loaded_elf
     rev = read('git','rev-parse','--verify',revision+'^{commit}')
     before = (base/'revision').read_text().strip()
     files = read('git','diff','--name-only',before,rev,'--','nanami','spencer').splitlines()
@@ -291,9 +297,7 @@ def execute(opts):
                         base_sha256=sha(boot_images(work)['ext2-server']))
             if (other/'source.json').exists():
                 src = json.loads((other/'source.json').read_bytes())
-                if (src['base']!=rev or src['commit']!=target or src['sha256']!=info['sha256']
-                        or src['loaded_sha256']!=loaded_elf(ext2.read_bytes())):
-                    raise ValueError('ext2 donor does not match build record')
+                verify_ext2_source(src,rev,info,ext2)
                 info['source'] = src
             meta['ext2_build'] = info
             doc['optimization'].update(target='ext2-server',

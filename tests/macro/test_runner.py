@@ -3,11 +3,24 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from run import lock_runner
+from run import lock_runner, verify_ext2_source
 from contrast import ext2_source_changes, verify_pair
 
 
 class StoragePair(unittest.TestCase):
+    def test_ext2_source_records_match_the_donor_elf(self):
+        from unittest.mock import Mock
+        donor = Mock()
+        donor.read_bytes.return_value = b'elf'
+        info = dict(commit='new',sha256='file')
+        source = dict(info,base='old',loaded_sha256='loaded')
+        with patch('run.loaded_elf',return_value='loaded') as load:
+            verify_ext2_source(source,'old',info,donor)
+            load.assert_called_once_with(b'elf')
+            for field in source:
+                with self.assertRaises(ValueError):
+                    verify_ext2_source({**source,field:'wrong'},'old',info,donor)
+
     @patch('contrast.read')
     def test_ext2_build_requires_an_isolated_change(self,read):
         source = 'nanami/servers/core-services/ext2-server/src/block_cache.rs'

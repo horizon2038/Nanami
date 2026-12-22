@@ -1,6 +1,6 @@
 """Re-run the live desktop fixture with the process-exit diagnostic server."""
 import argparse
-import datetime as dt
+from result_time import now, stamp, SUFFIX
 import json
 import os
 from pathlib import Path
@@ -33,10 +33,9 @@ def live(revision, boots, folder):
     base = source.parent
     for name in ('esp','posix_server','ext2_server','alter','negoto'):
         (folder/name).symlink_to(base/name)
-    stamp = lambda:dt.datetime.now(dt.timezone.utc)
-    start = stamp()
-    ident = start.strftime('%Y%m%dT%H%M%SZ')
-    path = BENCH/(ident+'-macro-benchmark.json')
+    start = now()
+    ident = stamp(start)
+    path = BENCH/(ident+SUFFIX)
     if path.exists():
         raise FileExistsError(path)
     desktop = adapter['desk']
@@ -50,7 +49,7 @@ def live(revision, boots, folder):
                   Path(__file__).resolve(),ROOT/'tests/native-performance/desktop_latency.py',
                   ROOT/'out/debian-exec-kvm/run-kvm.py']
     meta = dict(run_id=ident,phase='profile',commit=revision,base=adapter['rev'],files=files,
-                start=start.isoformat(),build=trials[0][1],fixture=json.loads(adapter['manifest'].read_bytes()),
+                start=ident,build=trials[0][1],fixture=json.loads(adapter['manifest'].read_bytes()),
                 profile={'NANAMI_EXIT_TRACE':'1'},free_before=shutil.disk_usage(ROOT).free,
                 sha256={str(p.relative_to(ROOT)):sha(p) for p in dependency})
     doc = dict(schema_version='desktop-exits-1',metadata=meta,status='running',boots=[],
@@ -78,7 +77,7 @@ def live(revision, boots, folder):
             destination = desktop/(name+'-kvm-'+label)
             if destination.exists():
                 raise FileExistsError(destination)
-            trial = dict(start=stamp().isoformat(),status='running',artifacts={},folder=str(destination))
+            trial = dict(start=now().isoformat(),status='running',artifacts={},folder=str(destination))
             doc['boots'].append(trial)
             save(path,doc)
             trial['host_pressure'] = dict(before=snapshot())
@@ -92,7 +91,7 @@ def live(revision, boots, folder):
                 trial.update(status='failed',error=repr(exc))
             finally:
                 trial['host_pressure']['after'] = snapshot()
-                trial['end'] = stamp().isoformat()
+                trial['end'] = now().isoformat()
                 # Keep all diagnostic rows even when the retained serial tail is short.
                 log = destination/'serial.log'
                 if log.is_file():
@@ -104,7 +103,7 @@ def live(revision, boots, folder):
         doc.update(status='failed',error=repr(exc))
         raise
     finally:
-        meta.update(finish=stamp().isoformat(),free_after=shutil.disk_usage(ROOT).free)
+        meta.update(finish=stamp(now()),free_after=shutil.disk_usage(ROOT).free)
         save(path,doc)
         if (signature and json.loads(path.read_bytes())==doc and image.is_file()
                 and not image.is_symlink() and image.stat().st_nlink==1 and sha(image)==signature

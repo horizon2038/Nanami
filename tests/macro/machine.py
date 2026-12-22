@@ -222,6 +222,10 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                 result['serial_sha256'] = sha(serial)
                 payload = serial.read_bytes()
                 lines = payload.decode(errors='replace').splitlines()
+                if profile and b'[ext2.pressure]' in payload:
+                    # A serial line can cross a command boundary. Keep the
+                    # complete records, including startup and final sync.
+                    result['ext2_pressure'] = [s for s in lines if '[ext2.pressure]' in s]
                 for event in result['samples']:
                     start,end = event['serial_bytes']
                     if profile:

@@ -191,6 +191,14 @@ def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
                 for t in record['trials'] if not t['warmup']],flush=True)
 
 
+def pressure_observer(meta,server):
+    if b'[ext2.pressure]' not in server.read_bytes():
+        return
+    if meta['phase']!='profile':
+        raise ValueError('ext2 pressure logging requires a diagnostic run')
+    meta['profile']['ext2_pressure'] = 'Serial counts before cache pressure writeback'
+
+
 def execute(opts):
     BENCH.mkdir(exist_ok=True)
     work = opts.base.resolve()
@@ -326,6 +334,7 @@ def execute(opts):
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
         if not plan_matches(doc):
             raise ValueError('guest command plan differs from saved workload definitions')
+        pressure_observer(meta,ext2 or boot_images(work)['ext2-server'])
         meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
         check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)

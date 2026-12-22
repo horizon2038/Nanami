@@ -8,6 +8,21 @@ from contrast import ext2_source_changes, verify_pair
 
 
 class StoragePair(unittest.TestCase):
+    def test_pressure_logging_is_never_eligible_for_timings(self):
+        from run import pressure_observer
+        with tempfile.TemporaryDirectory() as folder:
+            server = Path(folder)/'ext2'
+            server.write_bytes(b'server')
+            normal = dict(phase='candidate')
+            pressure_observer(normal,server)
+            self.assertNotIn('profile',normal)
+            server.write_bytes(b'[ext2.pressure] bytes=')
+            with self.assertRaisesRegex(ValueError,'diagnostic'):
+                pressure_observer(normal,server)
+            meta = dict(phase='profile',profile={})
+            pressure_observer(meta,server)
+            self.assertIn('ext2_pressure',meta['profile'])
+
     def test_ext2_source_records_match_the_donor_elf(self):
         from unittest.mock import Mock
         donor = Mock()

@@ -38,4 +38,4 @@ def interval(initial,final):
         if min(elapsed,wait,slices)<0:
             return None
         rows[name] = dict(runtime_ns=elapsed,runnable_wait_ns=wait,timeslices=slices)
-    return dict(first_read_ns=initial[:2],last_read_ns=final[:2],threads=rows)
+    return dict(first_read_ns=list(initial[:2]),last_read_ns=list(final[:2]),threads=rows)

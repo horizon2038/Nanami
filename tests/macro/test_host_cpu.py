@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from unittest.mock import Mock, patch
 from host_cpu import interval, qemu_threads, snapshot
@@ -44,6 +45,7 @@ class HostCpu(unittest.TestCase):
         self.assertNotIn('host_threads',plain)
         read.assert_not_called()
         diagnostic = sample(True)
+        self.assertEqual(json.loads(json.dumps(diagnostic,allow_nan=False)),diagnostic)
         self.assertEqual(diagnostic['elapsed_ns'],plain['elapsed_ns'])
         self.assertEqual(read.call_count,2)
         self.assertEqual(diagnostic['host_threads']['threads']['vcpu0'],

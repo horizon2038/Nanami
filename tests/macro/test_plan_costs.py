@@ -1,0 +1,34 @@
+import unittest
+from plan_costs import boot_costs, collect, BLOCK
+
+
+class PlanCosts(unittest.TestCase):
+    def setUp(self):
+        self.events = [dict(phase=phase,warmup=i<2)
+                       for i,phase in enumerate(('setup','timed','timed','verify'))]
+        samples = [dict(index=i,host_elapsed_ns=i+1,elapsed_ns=100,exit_code=0,errors=[])
+                   for i in range(4)]
+        self.boot = dict(system='Linux',status='completed',pair=0,samples=samples,
+                         trials=[dict(valid=True,index=i) for i in (1,2)],
+                         ready_monotonic_ns=3,done_monotonic_ns=20,
+                         blockstats=[dict(device='disk',stats=dict.fromkeys(BLOCK,0))])
+
+    def test_use_host_time_and_include_unattributed_tail_once(self):
+        data = boot_costs(self.boot,self.events)
+        self.assertEqual(data['through_sync_ns'],17)
+        self.assertEqual([data[k+'_ns'] for k in ('setup','warmup','measured','verify',
+                                                'outside_commands')],[1,2,3,4,7])
+
+    def test_reject_duplicate_pairs(self):
+        doc = dict(workloads={'x':dict(boots=2)},boots=[self.boot]*2)
+        with self.assertRaisesRegex(ValueError,'duplicated'):
+            collect([doc],'Linux')
+
+    def test_missing_or_invalid_measurements(self):
+        for field,value in [('trials',[]),('done_monotonic_ns',12),
+                            ('samples',self.boot['samples'][:-1]),('status','error')]:
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                boot_costs(dict(self.boot,**{field:value}),self.events)
+        self.boot['blockstats'][0]['stats']['failed_rd_operations'] = 1
+        with self.assertRaisesRegex(ValueError,'device'):
+            boot_costs(self.boot,self.events)

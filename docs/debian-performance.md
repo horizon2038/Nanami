@@ -1017,3 +1017,47 @@ issued 988 of 1116 seeks and 331 of 604 reads. All seek dispatches
 combined took about 4 ms. Reducing service time inside lseek alone
 would have little effect. The next test targets the trips between
 operations. Check timing and output for sequential reads separately.
+
+### Temporary placement on seek-heavy file cursors
+
+In the isolated experiment `05c1f74`, eight successful seeks on
+descriptors with a POSIX read cursor qualify a task for temporary
+placement. A gap over 2,097,152 local ticks or unrelated work ends
+the run. At most three short reads or descriptor stats can intervene
+between seeks. No cursor movement, permission check or read is elided.
+The hypothesis was that avoiding 50–100 µs gaps for about a thousand
+seeks would save 50–100 ms if most qualified.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --before d7ef0b9 --after 05c1f74 --timeout 160 \
+  --label 'Repeated seeks with the existing temporary placement mechanism' \
+  --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec \
+  --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec
+python3 -B tests/macro/pool.py \
+  --before bench/20261222T{005537,005820}Z-macro-benchmark.json \
+  --after bench/20261222T{005629,005728}Z-macro-benchmark.json \
+  --output bench/figures/20261222T005820Z-seek-trial.json
+```
+
+All 320 commands passed, counting warmups. The summary excludes the
+warmup on each boot and gives the median across four boot medians
+per arm in ms. Lower is better. A and B label the control and trial
+respectively. They use the same Linux guest.
+
+| Workload | Linux A | Linux B | Alter/Linux A | Alter/Linux B |
+| --- | ---: | ---: | ---: | ---: |
+| Make -j1 | 169.94 | 164.89 | 826.60 | 896.94 |
+| Make -j4, pipe jobserver | 78.68 | 75.11 | 690.15 | 741.97 |
+| Read and hash | 5.88 | 5.51 | 9.22 | 9.67 |
+| Pipeline | 16.41 | 13.82 | 44.41 | 45.41 |
+| 64 shell launches | 66.09 | 55.57 | 192.45 | 210.92 |
+
+The trial missed its target. The build times increased by 8.5% and
+7.5%. Guest monotonic time agreed with the TSC comparison, and host
+receipt times gave increases of 8.5% and 5.3%. The short read workload
+had 24 Alter/Linux samples with over 5% disagreement between clocks,
+and the Linux pipeline and shell controls drifted by nearly 16%.
+Retain the default policy. Count actual admissions and group receive
+times by the preceding syscall before considering another change.

@@ -149,6 +149,17 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                 }
                             }
                         }
+                        if !gaps.syscall_pairs.is_empty() {
+                            let active = |row: &[crate::common::scope_gaps::Bin; 2]| row.iter().any(|b| b.calls != 0);
+                            let count = gaps.syscall_pairs.iter().filter(|row| active(row)).count();
+                            nanami_runtime::println!("[alter.scope-pairs] epoch={} rows={}", summary.epoch, count);
+                            for (number, row) in gaps.syscall_pairs.iter().enumerate() {
+                                if active(row) {
+                                    nanami_runtime::println!("[alter.scope-pair] epoch={} number={} same={}/{} other={}/{}",
+                                        summary.epoch, number, row[0].calls, row[0].ns, row[1].calls, row[1].ns);
+                                }
+                            }
+                        }
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];
                             nanami_runtime::println!("[alter.scope-gap-max] epoch={} kind={} ns={}",

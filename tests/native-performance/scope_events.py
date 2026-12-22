@@ -202,9 +202,32 @@ def decode_turns(serial, epoch, totals):
     return {kind:[rows[i] for i in sorted(rows)] for kind,rows in groups.items()}
 
 
+def decode_pairs(serial, epoch, turns):
+    """Group intervals between syscall faults by the preceding raw syscall number."""
+    if 'alter.scope-pair' not in serial:
+        return None
+    heads = re.findall(r'\[\s*alter.scope-pairs\] epoch=(\d+) rows=(\d+)',serial)
+    rows = re.findall(r'\[\s*alter.scope-pair\] epoch=(\d+) number=(\d+) same=(\d+)/(\d+) other=(\d+)/(\d+)',serial)
+    if not turns or heads!=[(str(epoch),str(len(rows)))]:
+        raise ValueError('missing syscall pair totals')
+    pairs = {}
+    for raw in rows:
+        stamp,number,n,t,m,u = map(int,raw)
+        if (stamp!=epoch or number>512 or str(number) in pairs or not (n or m)
+                or (not n and t) or (not m and u)):
+            raise ValueError('invalid syscall pair')
+        pairs[str(number)] = {'same-syscall':dict(calls=n,elapsed_ns=t),
+                              'other-syscall':dict(calls=m,elapsed_ns=u)}
+    for kind in ('same-syscall','other-syscall'):
+        for key in ('calls','elapsed_ns'):
+            if sum(p[kind][key] for p in pairs.values())!=sum(b[key] for b in turns[kind]):
+                raise ValueError('syscall pairs do not reconstruct endpoint totals')
+    return pairs
+
+
 def decode_gaps(serial, epoch, events):
     if 'alter.scope-gap' not in serial:
-        if 'alter.scope-turn' in serial:
+        if 'alter.scope-turn' in serial or 'alter.scope-pair' in serial:
             raise ValueError('fault endpoints without receive intervals')
         return None
     bins = {kind: {} for kind in GAPS}
@@ -256,7 +279,8 @@ def decode_gaps(serial, epoch, events):
     if (len(largest) != min(16, count)
             or (count and largest[0]['elapsed_ns'] != max(maxima.values()))):
         raise ValueError('missing longest gaps')
-    return {'fault_endpoints':decode_turns(serial,epoch,bins[GAPS[0]]),
+    turns = decode_turns(serial,epoch,bins[GAPS[0]])
+    return {'fault_endpoints':turns, 'syscall_pairs':decode_pairs(serial,epoch,turns),
             'histograms': {kind: [rows[index] for index in range(len(LIMITS_NS))]
                            for kind, rows in bins.items()}, 'maximum_ns': maxima, 'largest': largest}
 

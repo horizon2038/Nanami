@@ -1,4 +1,5 @@
 //! Bounded opt-in gap distributions; endpoints are observations, not authority.
+use super::syscall_scope::{Error, OUTSIDE};
 pub(crate) const LIMITS_NS: [u64; 9] = [10_000, 50_000, 100_000, 250_000,
     1_000_000, 10_000_000, 100_000_000, 1_000_000_000, u64::MAX];
 pub(crate) const GAP_NAMES: [&str; 3] = [
@@ -74,6 +75,8 @@ const MAX_WAITS: usize = 128;
 pub(crate) struct Gaps {
     pub bins: [[Bin; LIMITS_NS.len()]; GAP_NAMES.len()],
     pub turns: [[Bin; LIMITS_NS.len()]; TURN_NAMES.len()],
+    // Outgoing syscall number, then same / different next caller.
+    pub syscall_pairs: alloc::vec::Vec<[Bin; 2]>,
     pub maximum_ns: [u64; GAP_NAMES.len()],
     pub valid: bool,
     pub waits: alloc::vec::Vec<(Wait, Bin)>,
@@ -85,10 +88,26 @@ impl Gaps {
     pub const fn new() -> Self {
         Self { bins: [[Bin::EMPTY; LIMITS_NS.len()]; GAP_NAMES.len()],
             turns: [[Bin::EMPTY; LIMITS_NS.len()]; TURN_NAMES.len()],
+            syscall_pairs: alloc::vec::Vec::new(),
             maximum_ns: [0; GAP_NAMES.len()], valid: true,
             waits: alloc::vec::Vec::new(), truncated: false,
             top: [Gap::EMPTY; 16], used: 0 }
     }
+    pub fn reserve_pairs(&mut self) -> Result<(), Error> {
+        let missing = (OUTSIDE + 1).saturating_sub(self.syscall_pairs.len());
+        self.syscall_pairs.try_reserve_exact(missing).map_err(|_| Error::NoMemory)
+    }
+
+    pub fn reset(&mut self, timed: bool) {
+        let mut pairs = core::mem::take(&mut self.syscall_pairs);
+        pairs.clear();
+        if timed {
+            // Reserved before the start timestamp. No per-turn allocation.
+            pairs.resize(OUTSIDE + 1, [Bin::EMPTY; 2]);
+        }
+        *self = Self { syscall_pairs: pairs, ..Self::new() };
+    }
+
     pub fn record(&mut self, kind: GapKind, ns: u64, from: Endpoint, to: Endpoint) {
         if !self.valid { return; }
         let bucket = LIMITS_NS.iter().position(|&limit| ns <= limit).unwrap();
@@ -100,9 +119,18 @@ impl Gaps {
         self.bins[kind as usize][bucket] = Bin { calls, ns: total };
         if kind == GapKind::FaultContinue {
             // A subset of the same checked bucket cannot overflow.
-            let bin = &mut self.turns[turn(from, to)][bucket];
+            let class = turn(from, to);
+            let bin = &mut self.turns[class][bucket];
             bin.calls += 1;
             bin.ns += ns;
+            if class < 2 && !self.syscall_pairs.is_empty() {
+                let pair = &mut self.syscall_pairs[from.detail.min(OUTSIDE)][class];
+                let (Some(calls), Some(total)) = (pair.calls.checked_add(1), pair.ns.checked_add(ns)) else {
+                    self.valid = false;
+                    return;
+                };
+                *pair = Bin { calls, ns: total };
+            }
         }
         self.maximum_ns[kind as usize] = self.maximum_ns[kind as usize].max(ns);
         // Most samples are shorter than the retained minimum; no shifting.
@@ -131,6 +159,31 @@ impl Gaps {
     }
 
     pub fn top(&self) -> &[Gap] { &self.top[..self.used] }
+}
+
+#[test]
+fn assign_only_syscall_pairs_to_the_previous_number_and_clear_between_epochs() {
+    let mut g = Gaps::new();
+    g.reserve_pairs().unwrap();
+    g.reset(true);
+    let storage = g.syscall_pairs.as_ptr();
+    let from = Endpoint { kind: 1, identifier: 1, detail: 8 };
+    let next = Endpoint { detail: 0, ..from };
+    let other = Endpoint { identifier: 7, detail: usize::MAX, ..from };
+    g.record(GapKind::FaultContinue, 3, from, next);
+    g.record(GapKind::FaultContinue, 4, other, next);
+    g.record(GapKind::FaultContinue, 5, from, Endpoint { kind: 2, ..next });
+    g.record(GapKind::FaultContinue, 6, from, Endpoint { identifier: 0, ..next });
+    g.record(GapKind::NoReply, 7, from, next);
+    assert_eq!(g.syscall_pairs[8], [Bin { calls: 1, ns: 3 }, Bin::EMPTY]);
+    assert_eq!(g.syscall_pairs[OUTSIDE], [Bin::EMPTY, Bin { calls: 1, ns: 4 }]);
+    assert_eq!(g.syscall_pairs.iter().flatten().map(|b| b.calls).sum::<u64>(), 2);
+    g.reset(false);
+    assert!(g.syscall_pairs.is_empty());
+    g.reserve_pairs().unwrap();
+    g.reset(true);
+    assert_eq!(storage, g.syscall_pairs.as_ptr());
+    assert!(g.syscall_pairs.iter().flatten().all(|b| *b == Bin::EMPTY));
 }
 
 #[test]

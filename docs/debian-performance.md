@@ -1062,6 +1062,49 @@ and the Linux pipeline and shell controls drifted by nearly 16%.
 Retain the default policy. Count actual admissions and group receive
 times by the preceding syscall before considering another change.
 
+### Which replies benefited from temporary placement
+
+The follow-up uses a separate diagnostic build per arm. Each guest
+ran one warmup and two timed commands per workload. The diagnostic
+counts all completed syscall dispatches. A same-caller gap runs from
+reply to the next observed syscall fault from that caller, with no
+intervening event. It can include guest execution and scheduling.
+Separate the duration of the preceding syscall from this gap.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --before 7378709 --after 5297d2f --timeout 200 --scope-tsc-hz 3194099000 \
+  --label 'Follow adjacent faults and count seek placement decisions' \
+  --plan kvm 4 1 2 1 build-j1 build-j4-pipe read-hash
+for id in 20261222T011732Z 20261222T011828Z
+do
+  python3 -B tests/macro/syscall_gaps.py "bench/$id-macro-benchmark.json" \
+    --output "bench/figures/$id-syscall-gaps.json"
+done
+```
+
+The following medians give cumulative milliseconds per build. A is
+the control and B includes the seek hint. Keep both observations.
+
+| Parallelism | Prior syscall | Calls | Dispatch A | Same caller A | Same caller B | Other caller A |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| -j1 | lseek | 1116 | 3.36 | 80.39 | 55.06 | 0.00 |
+| -j1 | readlink | 1193 | 7.43 | 81.02 | 84.71 | 0.00 |
+| -j1 | newfstatat | 744 | 6.84 | 72.04 | 52.32 | 0.00 |
+| -j4 pipe | lseek | 1116 | 3.60 | 73.10 | 46.43 | 3.31 |
+| -j4 pipe | readlink | 1193 | 8.03 | 36.64 | 39.01 | 19.40 |
+| -j4 pipe | newfstatat | 732 | 7.48 | 15.80 | 15.81 | 14.43 |
+
+Each B build had 865 eligible seeks and 13 placement requests. Alpha
+accepted and restored all 13. Only 449–455 seeks ran while the hint
+was active, about 41% of observed seeks. The roughly 25 ms reduction
+in adjacent intervals falls below the expected 50–100 ms and did
+not translate to an end-to-end gain in the uninstrumented trial.
+The next independent candidate targets consecutive pathname queries.
+The large same-caller intervals after readlink and newfstatat motivate
+a placement experiment without caching path results or errors.
+
 ### Live Surf crossover and host pressure
 
 Run `20261222T005910Z` used two fresh KVM boots per revision with

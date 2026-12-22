@@ -2805,3 +2805,82 @@ JSON names are in `bench/2026-12-22T21:59:20+09:00-alter-setup-placement.json`.
 The corresponding PGFPlots directory under `bench/figures/` has the
 same stem. Time whiskers span boot medians. The comparison retains
 every validated timed sample, including slow host intervals.
+
+## Versioned main executable retention
+
+The ordinary executable cache limit was 2 MiB. A second path for fully
+read programs used immutable storage above 16 MiB. The Debian Git ELF
+is 4,082,768 bytes. On 93084f5b, each invocation read the file and sent a
+private image to Alpha even after a previous invocation of the same version.
+
+Revision da603b52 uses the existing sealed storage for versioned main
+programs above the ordinary limit. Permission checks still run at open.
+Publication requires successful fill, version validation and protection.
+The same total retained-byte limit and retirement rules apply. The
+ordinary interpreter and writable mapping admission limits are unchanged.
+Reads of unversioned executables and builds without immutable storage
+still use the reusable buffer above 2 MiB. This can affect cache pressure
+even though the total byte budget is unchanged. Per-task RSS and host
+cache residency are unavailable for this comparison.
+
+The two new cache checks failed on 93084f5b and passed on da603b52.
+The tests cover the 2 MiB and 16 MiB boundaries, version changes, revoked
+permission, incomplete publication, failed protection and page tails.
+The separate fallback test in 7292e904 passed with the x86-64 default and
+with `NANAMI_IMMUTABLE_SNAPSHOTS=0`. The regular host suite passed 4,057
+native, 70 tool and 174 Python checks, with 36 existing ignored Rust tests.
+The benchmark analysis branch passed 105 Python checks.
+
+### Where the time went
+
+Use the same Debian 13 inputs and A9N v0.6.1. Run the two revisions
+separately with a runner containing 7d40a4ac. For the diagnostic
+only, set the scope clock to the QMP-verified KVM frequency.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --alter-only "$REV" \
+  --phase profile --scope --scope-tsc-hz 3194099000 --vcpus 4 --accel kvm \
+  --warmup 1 --iterations 2 --boots 2 --timeout 150 \
+  --workloads git-status git-hash-object find build-j1 build-j4-pipe
+```
+
+| Git status interval in ms | 93084f5b | da603b52 |
+| --- | ---: | ---: |
+| Supervisor scope | 28.004 | 22.601 |
+| execve inclusive | 10.219 | 4.277 |
+| Main image | 3.306 | 0.017 |
+| Interpreter | 2.298 | 2.433 |
+| Image replacement | 3.267 | 0.529 |
+
+The intervals are medians of two boot medians. Nested intervals overlap.
+The replacement classification changed from private to shareable on
+every measured Git invocation. This measures eligibility at the Alpha
+call. The trace cannot count the pages actually aliased. The observer
+routes syscalls through the supervisor, so it is excluded from normal
+timings. The trace index is
+`bench/2026-12-23T04:25:11+09:00-alter-exec-load-phases.json`.
+An earlier attempt at 04:20:03 failed before boot because the worktree
+lacked the firmware path. That JSON remains separate. The retry used the
+same checked firmware as the control.
+
+### First invocation and later calls
+
+Git fixtures create a repository with Git before timing status, checkout
+or clone. To check startup independently, each boot below ran only
+`git-hash-object` with one warmup and three timed repetitions. All blob
+IDs matched. The first column for each system isolates the warmup.
+Subsequent calls exclude it. Times in ms are medians over four boot
+medians per system and revision. Lower is better.
+
+| vCPUs | Revision | Linux first | Linux later | Alter/Linux first | Alter/Linux later |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 93084f5b | 38.17 | 15.68 | 59.61 | 24.54 |
+| 1 | da603b52 | 38.40 | 15.47 | 51.49 | 18.80 |
+| 4 | 93084f5b | 43.24 | 15.96 | 67.02 | 25.60 |
+| 4 | da603b52 | 43.51 | 16.02 | 55.43 | 18.62 |
+
+All eight first-in-guest comparisons and all eight later comparisons
+improved. Startup includes loading the input and the program. The host
+page cache could already contain either. See
+`bench/2026-12-23T04:30:24+09:00-alter-first-git-blob.json` for both
+series, clocks, acquisition order and the eight input hashes.

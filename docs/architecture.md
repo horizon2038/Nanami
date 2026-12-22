@@ -92,6 +92,58 @@ Alpha is responsible for:
 Alpha provides generic mechanisms. It does not know how ext2, TCP, Honoka,
 POSIX file descriptors, Linux syscalls, or FreeBSD syscalls work.
 
+### Per-core Alpha VM workers on x86-64
+
+On SMP, the primary Alpha on CPU 0 boots a user process per additional
+online core (1 through 63). Each has its own address space, capability
+root, IPC endpoint, buffer, stack and initialization mappings. The code
+and read-only data use the original image frames. No worker maps the
+primary's writable image or allocates from its heap. Each uses a bounded
+private pool of eight frames. A single-core boot uses the primary directly.
+
+The primary maps a separate control frame into each worker. A
+`spin::Mutex<Window>` in that frame protects the supervisor badge, guest
+PID, virtual interval, current permissions, uncertain completions and
+counters. The worker uses `try_lock` and declines contention before making
+changes. A transition holds the mutex through initialization and the
+individual A9N mapping invocations. The worker drops the guard before
+replying. The primary exchanges the window for an empty one under the same
+mutex, then updates its own ownership records outside the critical section.
+No lock covers an IPC wait. Distinct workers can retain grants concurrently
+only for distinct VM owners. Two TIDs with the same memory owner conflict.
+
+1. Alter/Linux binds an identified endpoint on its own core. The runtime
+   skips the first candidate after switching tasks. Its atomic history
+   selects where to send a request and carries no authority.
+2. Alpha checks the supervisor, sealed VM users and absence of backing,
+   invalidates copy views, prepares the page table and reserves private
+   frame slots. A grant covers at most eight pages within one leaf table.
+   Only a confirmed, unmapped pool page may be retired before repeating
+   the absence check. Preparing a grant installs no guest PTE.
+3. The supervisor still validates the VMA, permissions and VM barriers.
+   A worker can initialize a fresh 4 KiB RW leaf, change local R/RW
+   permissions, confirm private ownership and remove a local leaf.
+   It clears recycled memory on first publication. Scratch runs of at
+   least three consecutive slots use range operations.
+4. A private UtD receiver may also get a send capability for one pending
+   page after the supervisor rechecks the anonymous RW VMA. Its immutable
+   image checks the address and user data fault code. It can only ask for
+   the first mapping of that exact page. A declined installation leaves
+   ordinary local syscall dispatch available. VM siblings retain the
+   existing scalar receiver and supervisor barriers.
+5. Before fork, alias creation, bulk memory access, exit or other operations
+   that depend on the mapping ledger, the primary revokes grants, removes
+   initialization aliases and records retained frames. An uncertain
+   operation prevents reuse. An incomplete ownership handoff disables the
+   worker and quarantines the affected VM group.
+
+The primary still handles process lifetime, allocation across pools, file
+backing, CoW detach and bulk guest operations. Worker placement does not
+change the default boot policy. Build with `NANAMI_VM_WORKERS=0` to
+disable AP workers or `NANAMI_VM_WORKER_TRACE=1` for serial diagnostics.
+Trace output affects latency. See [the implementation](../nanami/src/nanami_core/alpha/vm_worker.rs)
+and [the measurement protocol](../tests/native-performance/syscall-latency.md).
+
 ### Alpha Resource Input
 
 `nanami/servers/uapi/src/alpha.rs` defines the current resource contract. It
@@ -424,7 +476,8 @@ The x86_64 boot list sets two priority-class placement preferences.
 @placement 22 0
 ```
 
-CPU 0 hosts Alpha, which services mapping and guest memory requests.
+CPU 0 hosts the primary Alpha, which handles mapping and guest memory
+requests outside the [per-core VM grants](#per-core-alpha-vm-workers-on-x86-64).
 Keeping the compatibility, namespace and VFS brokers there shortens IPC
 between them and Alpha during shared library loading. This preference
 applies to **all** new processes at priority 21 or 22, including rootfs

@@ -45,6 +45,17 @@ def cases():
     count = 64
     shell = (f'i=0; while [ "$i" -lt {count} ]; do /usr/bin/true || exit 1; '
              'i=$((i+1)); done; echo "$i"')
+    # A command substitution forks Bash and returns its output over a pipe.
+    # Check that the child ran and mutated only its own shell variables.
+    records = 128
+    substitutions = (
+        'parent=$BASHPID; sum=0; '
+        f'for ((i=1;i<={records};i++)); do '
+        'path=/data/set/$i.csv; '
+        'key=$( [[ $BASHPID != "$parent" ]] || exit 1; '
+        'path=${path##*/}; printf "%s" "${path%.csv}" ); '
+        '[[ $key == "$i" && $path == "/data/set/$i.csv" ]] || exit 1; '
+        'sum=$((sum+key)); done; echo "$sum"')
     commands = {
         'xz-compress': Case('cpu','xz-utils',xz,n,'bytes',
                          verify=((pipeline('/usr/bin/xz -T1 -dc /opt/records.xz | /usr/bin/sha256sum'), digest(data)),)),
@@ -74,6 +85,8 @@ def cases():
         'read-hash-16': Case('storage','coreutils',
             ['/usr/bin/sha256sum']+['/opt/records']*16,16*n,'bytes',digest(data,'/opt/records')*16),
         'shell-exec': Case('process','dash',['/usr/bin/dash','-ec',shell],count,'executions',f'{count}\n'),
+        'shell-substitution': Case('process','bash',['/usr/bin/bash','-ec',substitutions],
+                                   records,'records',f'{sum(range(1,records+1))}\n'),
         'pipeline': Case('process','bash',pipeline('cat /opt/records | tr a-f A-F | sha256sum'),
                          n,'bytes',digest(data.translate(bytes.maketrans(b'abcdef',b'ABCDEF')))),
         'sqlite-transaction': Case('storage','sqlite3',['/usr/bin/sqlite3','-batch','-bail','/tmp/db',

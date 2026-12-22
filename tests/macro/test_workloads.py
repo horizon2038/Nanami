@@ -3,6 +3,22 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_shell_substitution_checks_process_identity_and_parent_state(self):
+        import subprocess
+        import shutil
+        if not shutil.which('/usr/bin/bash'):
+            self.skipTest('requires /usr/bin/bash')
+        case = cases()['shell-substitution']
+        def run(cmd):
+            return subprocess.run(cmd, capture_output=True, text=True)
+        result = run(case.command)
+        self.assertEqual((result.returncode,result.stdout,result.stderr),(0,'8256\n',''))
+        self.assertEqual(case.stdout,result.stdout)
+        for wrong in (case.command[-1].replace('!=','=='),
+                      case.command[-1].replace('path=${path##*/}', 'path=bad.csv'),
+                      case.command[-1].replace('[[ $key', 'path=changed; [[ $key')):
+            self.assertNotEqual(run([*case.command[:-1],wrong]).returncode,0)
+
     def test_bulk_outputs_cannot_survive_from_a_previous_trial(self):
         commands = cases()
         for name,paths in [('ffmpeg-encode',['frames.mkv','frames.raw']),

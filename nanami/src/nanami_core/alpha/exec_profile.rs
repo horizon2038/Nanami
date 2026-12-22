@@ -1,4 +1,4 @@
-//! Opt-in local counter samples for exec/reap diagnosis, not benchmark results.
+//! Opt-in local counter samples for fork, exec and reap diagnosis.
 //! Alpha stays on one core; elapsed ticks include interrupts/descheduling.
 const ENABLED: bool = match option_env!("NANAMI_EXEC_PROFILE") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
@@ -23,6 +23,47 @@ pub(super) fn stamp() -> u64 {
         core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks,
             options(nostack, preserves_flags));
         ticks
+    }
+}
+
+/// The run timers partition the publication loop. Device pages and run
+/// discovery are charged to the remainder. No output inside a timed run.
+#[derive(Default)]
+pub(super) struct Fork {
+    entry: u64,
+    planned: u64,
+    collected: u64,
+    checked: u64,
+    share: u64,
+    copy: u64,
+}
+
+impl Fork {
+    pub(super) fn start() -> Self {
+        Self { entry: stamp(), ..Self::default() }
+    }
+
+    pub(super) fn planned(&mut self) { self.planned = stamp(); }
+    pub(super) fn collected(&mut self) { self.collected = stamp(); }
+    pub(super) fn checked(&mut self) { self.checked = stamp(); }
+
+    pub(super) fn account(&mut self, start: u64, shared: bool) {
+        if ENABLED {
+            let ticks = stamp().saturating_sub(start);
+            if shared { self.share += ticks; } else { self.copy += ticks; }
+        }
+    }
+
+    pub(super) fn report(self, pid: usize, pages: usize, aliases: usize, devices: usize, deferred: usize) {
+        if !ENABLED { return; }
+        let rest = stamp().saturating_sub(self.checked)
+            .saturating_sub(self.share).saturating_sub(self.copy);
+        crate::force_info!(
+            "[fork.profile] pid={} pages={} plan={} collect={} check={} share={} copy={} rest={} aliases={} devices={} deferred={} counter-ticks=true",
+            pid, pages, self.planned.saturating_sub(self.entry),
+            self.collected.saturating_sub(self.planned), self.checked.saturating_sub(self.collected),
+            self.share, self.copy, rest, aliases, devices, deferred
+        );
     }
 }
 

@@ -1241,3 +1241,38 @@ to 45.96 ms on four jobs. The serial pathname dispatch itself went
 from 15.89 to 17.37 ms. These gaps include guest execution and
 scheduling. They explain part of the observed difference and do
 not establish an isolated kernel latency.
+
+### Pathname placement across workloads
+
+All times in this section use JST on 22 December 2026. For example,
+the first run began at `2026-12-22T11:07:54+09:00`. Each pair changes
+only the Alter/Linux server from `01f8d89` (A) to `e126878` (B). Times
+are boot medians, equally weighted. Every boot has one warm-up per
+workload. Keep each order and workload mix separate.
+
+* On one vCPU, the ABBA series at 11:07:54, 11:09:06, 11:10:28
+  and 11:11:42 had two timed commands per boot. All four runs were
+  partial. The xz warm-up called Landlock syscall 444, which returned
+  ENOSYS. The independent analysis excludes the entire xz case on
+  both systems for every run. The serial build was 18.25% slower
+  and tree copy 44.86% slower. The two candidate serial boot medians
+  were 448.62 and 311.51 ms.
+* The one-vCPU BAAB repeat at 11:22:06, 11:23:09, 11:24:20 and
+  11:25:19 used four boots per arm with four timed commands each.
+  The serial build changed from 302.70 to 304.72 ms (+0.67%).
+  The four-job build changed by −0.03% and tree copy by −2.94%.
+  The large differences did not recur. Single-core boot medians for
+  tree copy still ranged from 49.84 to 175.78 ms across both arms.
+* The four-vCPU BAAB series at 11:38:44, 11:39:40, 11:40:43 and
+  11:41:39 used two boots per arm and two commands per boot. All 15
+  cases passed, including a zstd control. The serial and parallel
+  builds changed by −11.71% and −2.49%. Git status (+33.23%), tree
+  copy (+46.30%) and SQLite transactions (+18.68%) need replication.
+  Their corresponding Linux changes were −2.2%, −13.6% and −18.4%.
+
+In the earlier scoped git status runs at 10:42:06 and 10:43:13,
+306 newfstatat calls took 2.27 and 2.35 ms in dispatch. The time
+between those replies and the next syscall from the same task was
+0.75 and 0.73 ms. This pair does not explain the difference between
+the later Git medians. Repeat those commands before the builds and
+retain all observations.

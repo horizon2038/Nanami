@@ -2349,3 +2349,25 @@ fn multi_window_exec_never_reuses_revoked_changed_or_incomplete_bytes() {
         BACKEND.with_borrow(|b| assert_eq!(b.opens, b.closes));
     }
 }
+
+#[test]
+fn multi_window_exec_only_retains_versioned_mains_with_immutable_storage() {
+    let mut shm = vec![0; 65536];
+    let size = image_cache::MAX_IMAGE_BYTES + 17;
+    for versioned in [false, true] {
+        let mut r = fixture(&mut shm);
+        BACKEND.with_borrow_mut(|b| {
+            if !versioned { b.identity = 7; }
+            b.bytes = elf_bytes(size);
+        });
+        let interpreter = loader::load_interpreter_elf_image(&mut r, b"/elf", 0).ok().unwrap();
+        assert!(!r.image_cache.immutable_range(interpreter.address, size));
+        let first = load(&mut r);
+        let reads = BACKEND.with_borrow(|b| b.reads);
+        let next = load(&mut r);
+        assert_eq!(first.address, next.address);
+        let retain = versioned && image_cache::IMMUTABLE_STORAGE;
+        assert_eq!(r.image_cache.immutable_range(next.address, size), retain);
+        assert_eq!(BACKEND.with_borrow(|b| b.reads) == reads, retain);
+    }
+}

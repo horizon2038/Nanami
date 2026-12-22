@@ -28,6 +28,22 @@ impl Scratch {
 }
 
 impl Alpha {
+    pub(in super::super) fn mirror_worker_heaps(&mut self, start: usize, first: usize, bytes: usize) {
+        for worker in &mut self.workers {
+            if worker.scratch.enabled {
+                let mut vm = crate::nanami_core::vm_space::VmSpace::new();
+                if let Err(error) = self.memory.mirror_permanent_heap(
+                    worker.space, start, first, bytes / PAGE_SIZE, &mut vm,
+                ) {
+                    // The initial worker vector is permanent. Reject before
+                    // reading any data potentially placed in the new extent.
+                    worker.scratch.enabled = false;
+                    crate::force_info!("[alpha.vm] heap unavailable cpu={} error={:?}", worker.cpu, error);
+                }
+            }
+        }
+    }
+
     // Every cache is keyed by a VA in exactly one AS. Switch the cache
     // together with its AS and tracker, including during remote retirement.
     pub(in super::super) fn exchange_scratch(&mut self, index: usize) {

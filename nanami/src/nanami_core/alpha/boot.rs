@@ -17,19 +17,7 @@ impl Alpha {
         self.heap_next_va = end;
         let _first = self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
         #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
-        for worker in &mut self.workers {
-            if worker.scratch.enabled {
-                let mut vm = crate::nanami_core::vm_space::VmSpace::new();
-                if let Err(error) = self.memory.mirror_permanent_heap(
-                    worker.space, start, _first, bytes / PAGE_SIZE, &mut vm,
-                ) {
-                    // The initial worker vector is permanent. Reject before
-                    // reading any data potentially placed in the new extent.
-                    worker.scratch.enabled = false;
-                    crate::force_info!("[alpha.vm] heap unavailable cpu={} error={:?}", worker.cpu, error);
-                }
-            }
-        }
+        self.mirror_worker_heaps(start, _first, bytes);
         // The complete range is now initialized, writable, and permanently
         // owned. Never return its RAM to the process allocator after publishing.
         if !unsafe { allocator.extend(start, bytes) } {

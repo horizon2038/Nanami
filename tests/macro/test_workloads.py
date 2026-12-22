@@ -3,6 +3,40 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_bulk_outputs_cannot_survive_from_a_previous_trial(self):
+        commands = cases()
+        for name,paths in [('ffmpeg-encode',['frames.mkv','frames.raw']),
+                           ('openssl-encrypt',['cipher','clear']),('openssl-decrypt',['cipher','clear']),
+                           ('zstd-compress',['/tmp/records.zst','/tmp/restored']),
+                           ('zstd-decompress',['/tmp/records.zst','/tmp/restored'])]:
+            with self.subTest(name=name):
+                _,events = plan({name:commands[name]},1,2)
+                for i in (-1,0,1):
+                    group = [e for e in events if e['iteration']==i]
+                    self.assertEqual(group[0]['phase'],'setup')
+                    self.assertEqual(group[0]['argv'],['/usr/bin/rm','-f',*paths])
+                    self.assertEqual([e['argv'] for e in group if e['phase']=='timed'],
+                                     [commands[name].command])
+                    self.assertEqual(group[-1]['phase'],'verify')
+                    self.assertEqual(group[-1]['expected_stdout'].split()[0],
+                                     commands['read-hash'].stdout.split()[0])
+
+    def test_ciphertext_matches_the_pinned_data_and_public_test_vector(self):
+        import hashlib
+        import subprocess
+        from images import dataset
+        commands = cases()
+        encrypt = commands['openssl-encrypt']
+        decrypt = commands['openssl-decrypt']
+        cipher_check = encrypt.verify[0]
+        self.assertEqual(cipher_check,decrypt.prepare[-1])
+        self.assertEqual(cipher_check[0],['/usr/bin/sha256sum','cipher'])
+        source = dataset()
+        data = subprocess.check_output(encrypt.command[:-4],input=source)
+        self.assertEqual(len(source),len(data))
+        self.assertNotEqual(source,data)
+        self.assertEqual(hashlib.sha256(data).hexdigest()+'  cipher\n',cipher_check[1])
+
     def test_request_size_sweep_keeps_identical_input_and_checks_every_output(self):
         commands = cases()
         for kib in (4, 8, 16, 32, 64, 128):

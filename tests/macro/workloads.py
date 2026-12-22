@@ -41,6 +41,7 @@ def cases():
         return (['/usr/bin/sha256sum',path],digest(expected,path))
     xz = ['/usr/bin/xz','-T1','-3','-kf','/opt/records']
     zstd = ['/usr/bin/zstd','-q','--single-thread','-3','-f','/opt/records','-o','/tmp/records.zst']
+    clear_zstd = (['/usr/bin/rm','-f','/tmp/records.zst','/tmp/restored'],'')
     count = 64
     shell = (f'i=0; while [ "$i" -lt {count} ]; do /usr/bin/true || exit 1; '
              'i=$((i+1)); done; echo "$i"')
@@ -51,10 +52,11 @@ def cases():
                          prepare=((xz,''),(['/usr/bin/cp','/opt/records.xz','/tmp/data.xz'],'')),
                          verify=(checked('/tmp/data'),)),
         'zstd-compress': Case('cpu','zstd',zstd,n,'bytes',
+                         prepare=(clear_zstd,),
                          verify=((pipeline('/usr/bin/zstd -qdc /tmp/records.zst | /usr/bin/sha256sum'),digest(data)),)),
         'zstd-decompress': Case('cpu','zstd',['/usr/bin/zstd','-qdf','--single-thread',
                             '/tmp/records.zst','-o','/tmp/restored'],n,'bytes',
-                         prepare=((zstd,''),),verify=(checked('/tmp/restored'),)),
+                         prepare=(clear_zstd,(zstd,'')),verify=(checked('/tmp/restored'),)),
         'sort': Case('memory','coreutils',['/usr/bin/sort','--parallel=1','-S','32M',
                      '-o','/tmp/sorted','/opt/records'],n,'bytes',verify=(checked('/tmp/sorted',ordered),)),
         'copy': Case('storage','coreutils',['/usr/bin/cp','--reflink=never','--sparse=never',

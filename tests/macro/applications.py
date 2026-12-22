@@ -10,10 +10,14 @@ def applications(Case, pipeline, digest, data):
         return pipeline(line+' | sha256sum'),digest(data)
     def checked(path):
         return ['/usr/bin/sha256sum',path],digest(data,path)
-    # Fixed, public inputs for a bulk cipher throughput measurement.
+    # Fixed, public inputs for a bulk cipher throughput measurement. Check
+    # ciphertext as well as the round trip so two skipped transforms fail.
     aes = ['/usr/bin/openssl','enc','-aes-256-ctr','-nosalt','-K','01'*32,'-iv','02'*16]
     encrypt = aes+['-in','/opt/records','-out','cipher']
     decrypt = aes+['-d','-in','cipher','-out','clear']
+    ciphertext = (['/usr/bin/sha256sum','cipher'],
+                  '302aed9b9a3aedd82db0a8712544bfa7f976e156d126033c9853b30037f1cd29  cipher\n')
+    clean_cipher = (['/usr/bin/rm','-f','cipher','clear'],'')
     ff = ['/usr/bin/ffmpeg','-v','error','-nostdin','-y','-threads','1','-filter_threads','1']
     encode = ff+['-f','rawvideo','-pixel_format','gray','-video_size','256x256',
                  '-i','/opt/records','-c:v','ffv1','-threads','1','frames.mkv']
@@ -47,10 +51,11 @@ def applications(Case, pipeline, digest, data):
                          'read -r -t 2 old <&4; test "$new/$old" = new/old; exec 4>&-; exec 5>&-'),),
             verify=(cmd('test -p channel; rm channel'),)),
         'openssl-encrypt': Case('cpu','openssl',encrypt,n,'bytes',
-                                verify=((decrypt,''),checked('clear'))),
+                                prepare=(clean_cipher,),verify=(ciphertext,(decrypt,''),checked('clear'))),
         'openssl-decrypt': Case('cpu','openssl',decrypt,n,'bytes',
-                                prepare=((encrypt,''),),verify=(checked('clear'),)),
+                                prepare=(clean_cipher,(encrypt,''),ciphertext),verify=(checked('clear'),)),
         'ffmpeg-encode': Case('cpu','ffmpeg',encode,64,'frames',
+                               prepare=((['/usr/bin/rm','-f','frames.mkv','frames.raw'],''),),
                                verify=((decode,''),checked('frames.raw'))),
         'tar-create': Case('storage','tar',archive,n,'bytes',prepare=files,
                            verify=(checksum('tar -xOf tree.tar'),)),

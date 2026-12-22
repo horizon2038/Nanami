@@ -49,3 +49,47 @@ class Exclusive(unittest.TestCase):
             probe.return_value.returncode = 0
             with self.assertRaises(RuntimeError):
                 lock_runner(lock,True)
+
+
+class Checkpoints(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.opts = SimpleNamespace(boots=2,accel='kvm',timeout=42,phase='profile',scope=False)
+        self.doc = dict(boots=[],events=[dict(workload='cmd',phase='timed',iteration=0,
+                                              expected_stdout='')])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)/'checkpoint.json'
+
+    @patch('builtins.print')
+    def paired(self,guest,_):
+        from run import run_pairs
+        with patch('run.boot',side_effect=guest):
+            run_pairs(self.opts,self.doc,self.path,self.path.parent,None,None,[8],None,False)
+
+    def test_first_linux_record_and_every_guest_are_saved_before_next_launch(self):
+        import json
+        def guest(name,*args,**kwargs):
+            if self.doc['boots']:
+                self.assertEqual(json.loads(self.path.read_bytes()),self.doc)
+                self.assertTrue(self.doc['boots'][-1]['trials'][0]['valid'])
+            stream = dict(truncated=False,base64='')
+            row = dict(exit_code=0,elapsed_ns=1,monotonic_ns=1,stdout=stream,stderr=stream,
+                       host_threads=dict(first_read_ns=(11,12),last_read_ns=(23,24)))
+            return dict(system=name,samples=[row],status='completed')
+        self.paired(guest)
+        saved = json.loads(self.path.read_bytes())
+        self.assertEqual(saved,self.doc)
+        self.assertEqual([(b['system'],b['pair']) for b in saved['boots']],
+                         [('Linux',0),('Alter/Linux',0),('Alter/Linux',1),('Linux',1)])
+        self.assertEqual(saved['boots'][0]['samples'][0]['host_threads']['first_read_ns'],[11,12])
+
+    def test_lossy_fields_do_not_poison_the_last_checkpoint(self):
+        import json
+        from run import save
+        save(self.path,self.doc)
+        for bad in ({1:'number','1':'text'},float('nan')):
+            with self.assertRaises(ValueError):
+                self.paired(lambda *a,**kw: dict(diagnostic=bad))
+            self.assertEqual(self.doc['boots'],[])
+            self.assertEqual(json.loads(self.path.read_bytes()),self.doc)

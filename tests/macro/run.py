@@ -135,6 +135,47 @@ def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
     boot_record['trials'] = list(by_trial.values())
 
 
+def json_arrays(value):
+    """Convert tuples only. Leave lossy key coercions and NaN for save to reject."""
+    if isinstance(value,dict):
+        return {k:json_arrays(v) for k,v in value.items()}
+    if isinstance(value,(list,tuple)):
+        return [json_arrays(v) for v in value]
+    return value
+
+
+def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
+    events = doc['events']
+    for pair in range(opts.boots):
+        order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]
+        for name in order:
+            dest = run/f'boot-{len(doc["boots"]):02}'
+            print(now().isoformat(),name,pair,flush=True)
+            with (network.origin(payload) if payload is not None else nullcontext()) as origin:
+                record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
+                              count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
+            if origin:
+                record['http_origin'] = origin
+            record['pair'] = pair
+            # Test the complete checkpoint before publishing it in memory.
+            # A failed conversion must not make the final error save fail too.
+            record = json_arrays(record)
+            save(path,dict(doc,boots=[*doc['boots'],record]))
+            doc['boots'].append(record)
+            if alpha_exec and name=='Alter/Linux' and record['status']=='completed':
+                for row,event in zip(record['samples'],events):
+                    if event['phase']=='timed':
+                        diagnostic = exec_profile.decode(row['profile'],record['tsc_hz'])
+                        if not diagnostic['totals_ns'].get('exec'):
+                            record.update(status='failed',error='Missing timed Alpha exec sample')
+                            break
+            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
+            save(path,doc)
+            print(record['status'],record.get('error',''),[(t['workload'],
+                round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
+                for t in record['trials'] if not t['warmup']],flush=True)
+
+
 def execute(opts):
     BENCH.mkdir(exist_ok=True)
     work = opts.base.resolve()
@@ -194,7 +235,7 @@ def execute(opts):
         method='fork through wait4 including exec and child exit. TSC with QMP frequency on KVM, guest monotonic on TCG. Unadjusted host receipt interval for diagnostics. Warmups and verification are excluded. No subtraction.',
         optimization={'label':opts.label})
     # Convert immutable plan tuples to their JSON array representation.
-    doc = json.loads(json.dumps(doc,allow_nan=False))
+    doc = json_arrays(doc)
     (run/'owner').write_text('nanami-debian-macro-v1 '+run_id+'\n')
     doc["metadata"]["pruned_runs"] = prune(trial_root,BENCH)
     save(path,doc)
@@ -287,31 +328,7 @@ def execute(opts):
             meta['boot_region_sha256'] = hashlib.sha256(head).hexdigest()
             del head
         save(path,doc)
-        for pair in range(opts.boots):
-            order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]
-            for name in order:
-                dest = run/f'boot-{len(doc["boots"]):02}'
-                print(now().isoformat(),name,pair,flush=True)
-                with (network.origin(payload) if payload is not None else nullcontext()) as origin:
-                    record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
-                                  count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
-                if origin:
-                    record['http_origin'] = origin
-                record['pair'] = pair
-                doc['boots'].append(record)
-                save(path,doc)
-                if alpha_exec and name=='Alter/Linux' and record['status']=='completed':
-                    for row,event in zip(record['samples'],events):
-                        if event['phase']=='timed':
-                            diagnostic = exec_profile.decode(row['profile'],record['tsc_hz'])
-                            if not diagnostic['totals_ns'].get('exec'):
-                                record.update(status='failed',error='Missing timed Alpha exec sample')
-                                break
-                validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
-                save(path,doc)
-                print(record['status'],record.get('error',''),[(t['workload'],
-                    round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
-                    for t in record['trials'] if not t['warmup']],flush=True)
+        run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec)
         check(image,meta['image_sha256'])
         doc['status'] = 'completed' if all(t['valid'] for b in doc['boots'] for t in b['trials']) else 'partial'
         doc['analysis'] = analyze(doc,BENCH)

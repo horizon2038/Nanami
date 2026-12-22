@@ -13,6 +13,23 @@ ORDER = 'abbabaab'
 MODES = ['utd', 'isolated']
 
 
+def check_sample(sample, rate, guest_rate):
+    counts = sample['tsc_ticks']
+    n = sample['n']
+    if (type(n) is not int or n < 1 or set(counts) != {'min','max','median','mean','p95','p99'}
+            or (counts['p99'] is None) != (n < 1000)):
+        raise ValueError('invalid sample size or percentiles')
+    ranks = [counts[k] for k in ('min','median','p95','p99','max')
+             if k != 'p99' or n >= 1000]
+    if (any(type(v) is not int or v < 0 for v in ranks) or ranks != sorted(ranks)
+            or not ranks[0] <= counts['mean'] <= ranks[-1]):
+        raise ValueError('invalid TSC distribution')
+    for field, frequency in [('ns',rate),('guest_ns',guest_rate)]:
+        expected = {k: None if v is None else round(v / frequency, 3) for k, v in counts.items()}
+        if sample[field] != expected:
+            raise ValueError('incorrect TSC conversion in ' + field)
+
+
 def clock(boot, hz):
     result = boot['result']
     ticks, ns = result['calibration_ticks'], result['calibration_ns']
@@ -21,9 +38,7 @@ def clock(boot, hz):
             or result['guest_tsc_ticks_per_ns'] != round(ticks / ns, 8)):
         raise ValueError('inconsistent TSC calibration')
     for sample in result['samples'].values():
-        if (sample['n'] <= 0 or
-                round(sample['tsc_ticks']['median'] / rate, 3) != sample['ns']['median']):
-            raise ValueError('incorrect TSC conversion')
+        check_sample(sample, rate, ticks / ns)
     return dict(position=boot['position'], mode=boot['mode'], arm=boot['arm'],
                 launcher_seconds=(timestamp(boot['finish']) - timestamp(boot['start'])).total_seconds(),
                 calibration_ns=ns, guest_rate_error_ppm=1e6 * (ticks / ns / rate - 1))
@@ -72,7 +87,12 @@ def check(doc):
         raise ValueError('different kernel or inconsistent load records')
     if 'components' in doc:
         inputs = doc['components']['sha256']
-        if (any(flag != (name != 'alter-linux') for name, flag in matching.items())
+        stable = ('posix_server','negoto','alter','ext2_server')
+        if (doc['components']['owner'] != 'nanami-verified-crossover'
+                or set(matching) != {'alpha','kernel.elf','alter-linux',*stable}
+                or any(a['sha256'][name] != inputs['a-'+name] for name in stable)
+                or inputs['syscall-latency'] != a['sha256']['syscall-latency']
+                or any(flag != (name != 'alter-linux') for name, flag in matching.items())
                 or a['alpha_sha256'] != b['alpha_sha256']
                 or a['sha256'].keys() != b['sha256'].keys()
                 or {k for k, v in a['sha256'].items() if v != b['sha256'][k]} != {'guest.img', 'alter-linux'}
@@ -92,6 +112,14 @@ def check(doc):
         mode = MODES[(i % 2) ^ (index % 2)]
         arm = ORDER[index]
         image = doc['arms'][arm]['sha256']['guest.img']
+        controller = boot['manifest']['affinity']
+        args = boot['manifest']['args']
+        if (not controller or set(controller).intersection([*cpus,a['qemu']['helper_host_affinity']])
+                or controller != doc['boots'][0]['manifest']['affinity']
+                or any(args.count(flag) != 1 or args[args.index(flag)+1:args.index(flag)+2] != [value]
+                       for flag,value in [('-cpu','host'),('-accel','kvm'),('-m','4G'),
+                                          ('-smp','4,sockets=1,cores=4,threads=1')])):
+            raise ValueError('inconsistent launcher arguments or overlapping CPU assignment')
         if ((boot['position'], boot['arm'], boot['mode']) != (index, arm, mode)
                 or boot['status'] != 'completed' or boot['exit'] != 0
                 or boot['manifest']['image_sha256'] != image or boot['manifest']['kvm_tsc_hz'] != hz
@@ -123,7 +151,8 @@ def check(doc):
         if raw != doc['measurements'][mode]:
             raise ValueError('stale measurements')
     return dict(start=doc['start'], revisions=[a['nanami'], b['nanami']], kvm_tsc_hz=hz,
-                host_cpus=cpus, entry_and_load_ranges_match=matching, results=results, clocks=clocks,
+                host_cpus=cpus, controller_cpus=controller, helper_cpu=a['qemu']['helper_host_affinity'],
+                entry_and_load_ranges_match=matching, results=results, clocks=clocks,
                 method='KVM only, no Linux guest in this supplemental crossover. Lower ns is better. '
                        'Four boot medians per build and mode. Consecutive A/B or B/A boots within '
                        'each mode form the four paired ratios. Review absolute changes above 10%. '

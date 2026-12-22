@@ -21,13 +21,17 @@ def fixture():
         for slot,mode in enumerate(MODES[::1 if i%2==0 else -1]):
             t = 2*i+slot
             median = 1 if arm=='a' else 2
+            def stats():
+                return dict(min=0,median=median,mean=median,p95=3,p99=None,max=4)
             result = dict(guest_apic_id=0,placement_checks=62,warmup_per_case=48,kvm_tsc_hz=10**9,
                           kernel='Nanami Alter/Linux',calibration_ticks=40,calibration_ns=40,
                           tsc_ticks_per_ns=1,guest_tsc_ticks_per_ns=1,
-                          samples={k:dict(n=12,ns={'median':median},tsc_ticks={'median':median}) for k in keys})
+                          samples={k:dict(n=12,ns=stats(),guest_ns=stats(),tsc_ticks=stats()) for k in keys})
             record['boots'].append(dict(position=i,arm=arm,mode=mode,status='completed',exit=0,
                 start=f'2026-12-22T12:{t:02}:00+09:00',finish=f'2026-12-22T12:{t+1:02}:00+09:00',
-                manifest=dict(image_sha256=arm,kvm_tsc_hz=10**9),result=result))
+                manifest=dict(image_sha256=arm,kvm_tsc_hz=10**9,affinity=[0,4],
+                    args=['-cpu','host','-accel','kvm','-m','4G','-smp','4,sockets=1,cores=4,threads=1']),
+                result=result))
     for mode in MODES:
         record['measurements'][mode] = {k:dict(boots_ns=dict(a=[1]*4,b=[2]*4),
                                                 before=1,after=2,ratio=2) for k in keys}
@@ -44,13 +48,23 @@ class Crossover(unittest.TestCase):
 
     def test_service_swap_requires_the_same_boot_payload(self):
         doc = fixture()
-        doc['components'] = dict(sha256={'esp.bin':'esp','a-alter-linux':'a','b-alter-linux':'b'})
+        inputs = {'esp.bin':'esp','a-alter-linux':'a','b-alter-linux':'b','syscall-latency':'fixed'}
+        doc['components'] = dict(owner='nanami-verified-crossover',sha256=inputs)
         doc['entry_and_load_ranges_match']['alter-linux'] = False
         for key, arm in doc['arms'].items():
             arm.update(base_commit='a',esp_sha256='esp',alpha_sha256='alpha')
+            for name in ('alpha','posix_server','negoto','alter','ext2_server'):
+                arm['loaded'][name] = dict(entry=1,loads=[name],sha256=name)
+                doc['entry_and_load_ranges_match'][name] = True
+                if name != 'alpha':
+                    arm['sha256'][name] = inputs['a-'+name] = name
             arm['sha256']['alter-linux'] = key
             arm['loaded']['alter-linux'] = dict(entry=1,loads=[key],sha256=key)
         check(doc)
+        inputs['a-negoto'] = 'different'
+        with self.assertRaises(ValueError):
+            check(doc)
+        inputs['a-negoto'] = 'negoto'
         doc['arms']['b']['esp_sha256'] = 'other'
         with self.assertRaises(ValueError):
             check(doc)
@@ -59,8 +73,12 @@ class Crossover(unittest.TestCase):
         for mutate in (lambda d:d['boots'].pop(),
                        lambda d:d['boots'][3].update(position=0),
                        lambda d:d['boots'][6]['result'].update(placement_checks=0),
+                       lambda d:d['boots'][0]['manifest'].update(affinity=[8]),
+                       lambda d:d['boots'][0]['manifest']['args'].append('-m'),
                        lambda d:d['boots'][2]['result'].update(calibration_ticks=41),
                        lambda d:d['boots'][7]['result']['samples']['1']['tsc_ticks'].update(median=8),
+                       lambda d:d['boots'][7]['result']['samples']['1']['ns'].update(p95=8),
+                       lambda d:d['boots'][5]['result']['samples']['1']['guest_ns'].update(mean=1.25),
                        lambda d:d['boots'][9]['manifest'].update(image_sha256='wrong'),
                        lambda d:d['boots'][10]['result']['samples'].pop('2'),
                        lambda d:d['measurements']['isolated']['timer_floor'].update(ratio=0)):

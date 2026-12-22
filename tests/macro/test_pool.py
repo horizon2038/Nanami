@@ -4,6 +4,11 @@ from pool import ALTER, LINUX, pool
 
 
 class Balanced(unittest.TestCase):
+    def setUp(self):
+        # These fixtures start with decoded timings. test_paired exercises
+        # raw command replay separately, including stale saved trial indices.
+        self.enterContext(patch('analyze.replayed_pair',return_value=True))
+
     def pair(self,number,arm):
         meta = dict(commit=arm,run_id=str(number),phase='candidate' if arm else 'baseline',
                     binaries={'alter-linux':arm,'other':1},base_commit=0,firmware={},runner_dependencies={},
@@ -17,6 +22,16 @@ class Balanced(unittest.TestCase):
                 samples=[dict(index=0,elapsed_ns=ns,host_elapsed_ns=ns,monotonic_ns=ns)]))
         return dict(metadata=meta,environment={},status='completed',boots=boots,
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
+
+    @patch('pool.compatible',return_value=True)
+    def test_reject_changed_validation_logic(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for doc in a+b:
+            doc['metadata']['scripts']['validation.py'] = 'first'
+        pool(a,b)
+        b[0]['metadata']['scripts']['validation.py'] = 'other'
+        with self.assertRaisesRegex(ValueError,'measurement code'):
+            pool(a,b)
 
     @patch('pool.compatible',return_value=True)
     def test_distinct_links_preserve_build_identity_and_missing_load_hashes(self,_):

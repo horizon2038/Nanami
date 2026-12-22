@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from statistics import mean, median, stdev
 from result_time import history, order_key, SUFFIX
-from paired import coverage
+from validation import replay
 
 LINUX = 'Linux'
 ALTER = 'Alter/Linux'
@@ -57,17 +57,24 @@ def unverified_jobserver(case):
             and not any(output=='fifo-ok\n' for _,output in case.get('prepare',[])))
 
 
+def replayed_pair(doc):
+    # A partial plan may still have independently valid workloads. Never
+    # trust a saved trial index, success bit or duration that fails replay.
+    if doc.get('schema_version') != 1 or doc['status'] not in ('completed','partial'):
+        return False
+    checked = replay(doc)
+    return checked['paired'] and all(b['validation_matches'] for b in checked['boots'])
+
+
 def summary(doc):
     if not doc['workloads']:
         return {}
     result = {}
     unknown = set()
     warned = set()
-    # Reject duplicate boot IDs and missing warmups even if the number of
-    # measured samples still agrees. Preserve independent valid workloads.
-    paired = doc.get('schema_version')!=1 or (
-        doc['status'] in ('completed','partial') and coverage(doc)['paired'])
-    for b in doc['boots']:
+    paired = replayed_pair(doc)
+    boots = doc['boots'] if paired else []
+    for b in boots:
         for s in b['samples']:
             if s.get('unsupported'):
                 target = doc['events'][s['index']]['workload']
@@ -79,7 +86,7 @@ def summary(doc):
         row = result[key] = {}
         for system in (LINUX,ALTER):
             batches, invalid, rate, skew, host = [], [], [], [], []
-            for b in doc['boots']:
+            for b in boots:
                 if b['system'] != system:
                     continue
                 samples = []
@@ -107,7 +114,7 @@ def summary(doc):
         # Normal builds log each unsupported Linux number once per boot.
         # Suppress repetitions and siblings in the same package as well.
         eligible = (all(v['complete'] for v in row.values()) and case.get('package') not in warned
-                    and not unknown and doc['metadata']['phase'] != 'profile')
+                    and not unknown and doc['metadata']['phase'] in ('baseline','candidate','post-merge'))
         row['fallback_review'] = dict(unsupported_package=case.get('package') in warned,
                                       unattributed_unsupported=sorted(unknown))
         if unverified_jobserver(case):

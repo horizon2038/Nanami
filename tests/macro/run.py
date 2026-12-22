@@ -2,7 +2,6 @@
 """Run paired Debian macro workloads in isolated snapshots."""
 import argparse
 from contextlib import nullcontext
-import base64
 from result_time import now, stamp, SUFFIX
 import fcntl
 import hashlib
@@ -16,6 +15,7 @@ import tempfile
 import time
 import sys
 from analyze import analyze
+from validation import validate
 from alpha_payload import loaded_elf
 from cleanup import prune
 from images import dataset, patch, OFFSET
@@ -99,55 +99,6 @@ def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
         receiver = sha(stage/'utd-receiver')
     return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver,
                        loaded_sha256=loaded_elf(binary.read_bytes()))
-
-
-def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
-    epoch = 0
-    rows = boot_record['samples']
-    downloads = sum(e['workload']=='http-download' and e['phase']=='timed' for e in events)
-    failed_origin = downloads and not network.complete(boot_record['http_origin'],downloads)
-    for row, event in zip(rows,events):
-        errors = []
-        if failed_origin and event['workload']=='http-download' and event['phase']=='timed':
-            errors.append('incomplete host response or request count mismatch')
-        if scoped:
-            packet = row.get('scope')
-            expect = event['phase']=='timed' and boot_record['system']=='Alter/Linux'
-            if boot_record.get('agent_protocol')!=2 or bool(packet)!=expect:
-                errors.append('missing or unexpected scope')
-            if packet:
-                if packet['epoch']<=epoch or not packet['syscalls']:
-                    errors.append('stale or empty scope')
-                epoch = packet['epoch']
-                if packet['clock'] != (scope_tsc_hz<<8 | 3 if scope_tsc_hz else 2):
-                    errors.append('unexpected scope clock')
-        if row['exit_code']!=0:
-            errors.append('exit')
-        for stream,expected in [('stdout',event['expected_stdout']), ('stderr','')]:
-            capture = row.get(stream)
-            if (not capture or capture['truncated'] or
-                    base64.b64decode(capture['base64'],validate=True)!=expected.encode()):
-                errors.append(stream)
-        if row.get('unsupported'):
-            errors.append('unsupported syscall')
-        if row['elapsed_ns']<=0 or row['monotonic_ns']<=0:
-            errors.append('clock')
-        row['errors'] = errors
-    by_trial = {}
-    for i,event in enumerate(events):
-        key = (event['workload'],event['iteration'])
-        t = by_trial.setdefault(key,dict(workload=key[0],iteration=key[1],
-                                        warmup=key[1]<0,errors=[],events=[]))
-        t['events'].append(i)
-        if i>=len(rows):
-            t['errors'].append(f'missing event {i}')
-            continue
-        t['errors'] += [f"{event['phase']} {reason}" for reason in rows[i]['errors']]
-        if event['phase']=='timed':
-            t.update(index=i,elapsed_ns=rows[i]['elapsed_ns'])
-    for trial in by_trial.values():
-        trial['valid'] = not trial['errors'] and boot_record['status']=='completed'
-    boot_record['trials'] = list(by_trial.values())
 
 
 def json_arrays(value):

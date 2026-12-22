@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 import analyze
 
 
@@ -27,7 +28,8 @@ class Statistics(unittest.TestCase):
         self.assertEqual(dist['samples']['maximum'],600)
         self.assertEqual(dist['samples']['n'],9)
 
-    def test_failed_warmup_and_profile_are_ineligible(self):
+    @patch('analyze.replayed_pair',return_value=True)
+    def test_failed_warmup_and_profile_are_ineligible(self,_):
         doc = dict(metadata={'phase':'baseline'},workloads={'copy':dict(amount=4,unit='bytes',
                    boots=1,iterations=1)},boots=[])
         for system,ns in [(analyze.LINUX,100),(analyze.ALTER,200)]:

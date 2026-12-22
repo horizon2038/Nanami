@@ -49,7 +49,8 @@ def check_runs(arms, independent=False):
                         [m[k] for k in ('firmware','runner_dependencies','build')],
                         m.get('alter_build',{}).get('receiver_sha256'),
                         {k:v for k,v in m['binaries'].items() if k!=service},
-                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')])
+                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')],
+                        m['scripts'].get('validation.py'))
             if fixed(base)!=fixed(meta):
                 raise ValueError('unmatched guest or measurement code')
             if alpha:

@@ -69,7 +69,24 @@ class Paired(unittest.TestCase):
         row = self.doc['boots'][1]['samples'][1]
         row['stdout'] = dict(truncated=False,base64='WA==',size=1)
         self.assertFalse(replay(self.doc)['valid'])
+        self.assertFalse(summary(self.doc)['cmd']['eligible'])
         self.assertEqual(row['errors'],[])
+
+    def test_summary_rejects_a_stale_index_and_suppresses_pilot_ratios(self):
+        for version in (None,0,2):
+            self.assertFalse(summary(dict(self.doc,schema_version=version))['cmd']['eligible'])
+        self.doc['metadata']['phase'] = 'pilot'
+        row = summary(self.doc)['cmd']
+        self.assertTrue(row['Linux']['complete'])
+        self.assertFalse(row['eligible'])
+        self.assertNotIn('relative',row)
+        self.doc['metadata']['phase'] = 'candidate'
+        self.assertTrue(summary(self.doc)['cmd']['eligible'])
+        for index in (0,100):
+            self.doc['boots'][0]['trials'][1]['index'] = index
+            row = summary(self.doc)['cmd']
+            self.assertFalse(row['eligible'])
+            self.assertIsNone(row['Linux']['elapsed_ns']['boots'])
 
     def test_scoped_plan_is_auditable_even_before_image_preparation(self):
         self.doc.update(status='running',boots=[])
@@ -194,6 +211,7 @@ class Paired(unittest.TestCase):
                 result = replay(self.doc)
                 self.assertFalse(result['valid'])
                 self.assertEqual(result['boots'][1]['raw_mismatches'],[1])
+                self.assertFalse(summary(self.doc)['cmd']['eligible'])
                 row[key] = previous
         self.doc['environment']['accel'] = 'tcg'
         for boot in self.doc['boots']:

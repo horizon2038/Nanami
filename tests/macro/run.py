@@ -17,7 +17,7 @@ import time
 import sys
 from analyze import analyze
 from cleanup import prune
-from images import dataset, patch
+from images import dataset, patch, OFFSET
 import network
 import exec_profile
 from machine import boot
@@ -277,6 +277,15 @@ def execute(opts):
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),
                                        'debian/build.py':sha(ROOT/'thirdparty/debian/build.py')}
         meta['image_sha256'] = sha(image)
+        if opts.phase=='profile':
+            # The ext2 plan inode gets fresh timestamps on each run.
+            # Compare the exact boot archive independently of those writes.
+            with image.open('rb') as disk:
+                head = disk.read(OFFSET)
+            if len(head)!=OFFSET:
+                raise ValueError('incomplete boot region')
+            meta['boot_region_sha256'] = hashlib.sha256(head).hexdigest()
+            del head
         save(path,doc)
         for pair in range(opts.boots):
             order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]

@@ -18,6 +18,42 @@ MICRO = {'0':'read_file_832', '3':'close', '5':'fstat', '11':'munmap_4096',
          '186':'gettid', '228':'clock_gettime_raw','257':'openat','262':'newfstatat','332':'statx'}
 
 
+PLACEMENT_HEADER = re.compile(r'\[\s*alter\.scope-placements\] epoch=(\d+) rows=(\d+)')
+PLACEMENT_ROW = re.compile(
+    r'\[\s*alter\.scope-placement\] epoch=(\d+) number=(\d+) startup=(true|false) '
+    r'local=(true|false) accepted=(\d+) declined=(\d+) failed=(\d+)')
+
+
+def placement_replies(lines, epoch):
+    """Old scopes have no header. A recorded zero means no placement requests."""
+    expected = None
+    rows = {}
+    for line in lines:
+        if 'alter.scope-placement' not in line:
+            continue
+        header = PLACEMENT_HEADER.fullmatch(line)
+        if header:
+            if expected is not None or int(header[1]) != epoch:
+                raise ValueError('invalid placement header')
+            expected = int(header[2])
+            continue
+        m = PLACEMENT_ROW.fullmatch(line)
+        if not m or expected is None or int(m[1]) != epoch:
+            raise ValueError('invalid placement observation')
+        number = int(m[2])
+        key = number, m[3] == 'true', m[4] == 'true'
+        totals = [int(n) for n in m.groups()[4:]]
+        if key in rows or number > 512 or not sum(totals) or max(totals) >= 1 << 64:
+            raise ValueError('invalid placement totals')
+        rows[key] = dict(number=number, startup=key[1], local=key[2],
+                         accepted=totals[0], declined=totals[1], failed=totals[2])
+    if expected is None:
+        return None
+    if len(rows) != expected:
+        raise ValueError('incomplete placement observations')
+    return list(rows.values())
+
+
 def breakdown(sample):
     """Match the serial side record to the packet and reconcile every syscall."""
     scope = sample['scope']
@@ -111,7 +147,7 @@ def breakdown(sample):
             raise ValueError('incomplete dispatch tails')
     gaps = decode_gaps('\n'.join(sample['profile']),scope['epoch'],phases['event'])
     return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,gaps=gaps,
-                dispatch_tails=tails)
+                dispatch_tails=tails,placements=placement_replies(sample['profile'],scope['epoch']))
 
 
 def intervals(doc,micro=None):

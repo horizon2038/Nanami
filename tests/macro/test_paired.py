@@ -1,7 +1,10 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from analyze import summary
-from audit_boots import replay
+from audit_boots import audit, replay
 from paired import coverage, SYSTEMS
 from run import validate
 
@@ -33,6 +36,28 @@ class Paired(unittest.TestCase):
         row['stdout'] = dict(truncated=False,base64='WA==')
         self.assertFalse(replay(self.doc)['valid'])
         self.assertEqual(row['errors'],[])
+
+    def test_unfinished_first_checkpoint_cannot_silently_leave_the_archive(self):
+        ident = '2026-12-22T11:48:24+09:00'
+        self.doc['metadata']['run_id'] = ident
+        self.doc['status'] = 'running'
+        self.doc['boots'].pop()
+        first, = self.doc['boots']
+        # A checkpoint before validation, then the same one after validation.
+        trials = first.pop('trials')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/(ident+'-macro-benchmark.json')
+            for expected in (0,2):
+                path.write_text(json.dumps(self.doc))
+                report = audit([path])
+                self.assertEqual(report['errors'],[])
+                self.assertEqual(report['running'],[ident])
+                self.assertEqual(report['runs'],[])
+                pending, = report['checkpoints']
+                self.assertEqual(pending['missing'],[[0,'Alter/Linux']])
+                self.assertEqual(pending['boots'][0]['trials'],expected)
+                self.assertFalse(pending['valid'])
+                first['trials'] = trials
 
     def test_linux_only_and_duplicate_pair_are_both_incomplete(self):
         self.doc['boots'].pop()

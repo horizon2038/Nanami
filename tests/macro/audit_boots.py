@@ -65,6 +65,7 @@ def related(old,new):
 
 def audit(paths):
     separate,active,runs,errors = [],[],[],[]
+    checkpoints = []
     failed = []
     for path in paths:
         try:
@@ -77,6 +78,11 @@ def audit(paths):
                 separate.append(ident)
                 continue
             if doc['status']=='running':
+                # A process killed between boots can leave this status forever.
+                # Report the actual checkpoint, including a saved but as yet
+                # unvalidated guest, without declaring an in-flight run failed.
+                progress = coverage(doc)
+                checkpoints.append(dict(run_id=ident,**progress))
                 active.append(ident)
                 continue
             if doc['schema_version']!=1 or not m.get('finish'):
@@ -106,13 +112,15 @@ def audit(paths):
                     paired=sum(r['paired'] for r in runs),valid=sum(r['valid'] for r in runs),
                     completed_invalid=sum(r['status']=='completed' and not r['valid'] for r in runs),
                     validation_mismatches=sum(not b['validation_matches'] for r in runs for b in r['boots'])),
-                runs=runs,desktop=separate,running=active,errors=errors)
+                runs=runs,desktop=separate,running=active,checkpoints=checkpoints,errors=errors)
 
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bench',required=True,type=Path)
     parser.add_argument('--output',required=True,type=Path)
+    parser.add_argument('--require-finished',action='store_true',
+                        help='fail on unfinished checkpoints when no measurements should be running')
     opts = parser.parse_args()
     result = audit(reversed(history(opts.bench)))
     raw = json.dumps(result,allow_nan=False,indent=1)
@@ -121,8 +129,12 @@ if __name__=='__main__':
     with opts.output.open('x') as f:
         f.write(raw+'\n')
     print(result['counts'],'errors',len(result['errors']),'running',result['running'])
+    for r in result['checkpoints']:
+        print(r['run_id'],'saved',[(b['pair'],b['system'],b['status'],b['samples'],b['trials'])
+                                    for b in r['boots']],'awaiting',r['missing'])
     for r in result['runs']:
         if not r['paired']:
             print(r['run_id'],r['error'],r['missing'],r['later_runs'])
-    if result['errors'] or result['counts']['completed_invalid'] or result['counts']['validation_mismatches']:
+    if (result['errors'] or result['counts']['completed_invalid'] or result['counts']['validation_mismatches']
+            or (opts.require_finished and result['running'])):
         raise SystemExit(2)

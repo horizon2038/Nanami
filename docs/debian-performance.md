@@ -90,6 +90,11 @@ workloads only for fully validated performance runs. Separate desktop tests
 and in-progress files have their own lists. A nonzero exit indicates an
 unreadable or inconsistent record, a replay mismatch, or an invalid run
 marked complete. Known failures remain visible across subsequent audits.
+`checkpoints` lists the saved guests and outstanding pairs in files still
+marked `running`. That status can survive a launcher crash. When all jobs
+have stopped, add `--require-finished` to fail the audit on such files.
+During a run, a guest can briefly have samples and zero validated trials
+between the two atomic checkpoint writes.
 `later_runs` identifies independent completed runs with matching plans,
 observers, environments and revisions. Inspect the binary comparison
 flags before interpreting them. Never splice boots from different runs.

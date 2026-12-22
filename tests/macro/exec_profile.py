@@ -4,13 +4,14 @@ import re
 
 
 FIELDS = {
+    'fork': ('pages','plan','collect','check','share','copy','rest'),
     'exec': ('image-pages','unmap','space','plan','image','stack'),
     'exec.drop': ('refs','reset','unmap','remove','ram','deferred'),
     'reap': ('refs','invalidate','revoke','remove','tables','ram','deferred','references','arena','entry'),
 }
 IMAGE_DETAIL = ('aliases','runs','private','alias-ticks','private-ticks')
 STAGING = ('admission','stage','prepare','window-fills','window-bytes')
-HEADER = re.compile(r'\[(exec|exec\.drop|reap)\.profile\] (.*)')
+HEADER = re.compile(r'\[(fork|exec|exec\.drop|reap)\.profile\] (.*)')
 
 
 def decode(lines,hz):
@@ -31,6 +32,8 @@ def decode(lines,hz):
             raise ValueError('truncated Alpha record')
         detail = name=='exec' and len(pairs)>len(fields)+2
         keys = fields + IMAGE_DETAIL if detail else fields
+        if name=='fork':
+            keys += ('aliases','devices','deferred')
         staged = detail and len(pairs)>len(keys)+2
         if staged:
             keys += STAGING
@@ -49,6 +52,12 @@ def decode(lines,hz):
                 raise ValueError('impossible metadata window traffic')
         records.append(dict(event=name,pid=values['pid'],size=values[fields[0]],
                             unit=fields[0],elapsed_ns=ns))
+        if name=='fork':
+            copies = values['pages']-values['aliases']-values['devices']
+            if copies<0 or values['deferred']>values['aliases']:
+                raise ValueError('inconsistent fork components')
+            records[-1]['fork'] = dict(copied=copies,shared=values['aliases'],
+                                       devices=values['devices'],deferred=values['deferred'])
         if staged:
             records[-1]['window'] = dict(fills=values['window-fills'],bytes=values['window-bytes'])
         if detail:

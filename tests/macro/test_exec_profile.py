@@ -5,6 +5,16 @@ ROW = '[Nanami][  INFO] [exec.profile] pid=32 image-pages=95 unmap=10 space=12 p
 
 
 class ExecProfile(unittest.TestCase):
+    def test_fork_counts_share_a_denominator_but_deferred_is_nested(self):
+        row = ('[fork.profile] pid=6 pages=81 plan=20 collect=30 check=10 share=50 copy=100 '
+               'rest=2 aliases=50 devices=1 deferred=41 counter-ticks=true')
+        d = decode([row],2_000_000_000)
+        self.assertEqual(d['records'][0]['fork'],dict(copied=30,shared=50,devices=1,deferred=41))
+        self.assertEqual(d['totals_ns']['fork'],dict(plan=10,collect=15,check=5,share=25,copy=50,rest=1))
+        for broken in (row.replace('pages=81','pages=50'),row.replace('deferred=41','deferred=51')):
+            with self.assertRaises(ValueError):
+                decode([broken],2_000_000_000)
+
     def test_cycles_and_page_counts_are_distinct(self):
         rows = [ROW, '[exec.drop.profile] pid=32 refs=5 reset=4 unmap=10 remove=4 ram=2 deferred=2 counter-ticks=true',
                 '[reap.profile] pid=32 refs=6 invalidate=8 revoke=4 remove=10 tables=12 ram=2 deferred=2 references=6 arena=4 entry=8 counter-ticks=true',

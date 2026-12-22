@@ -42,6 +42,8 @@ impl Alpha {
     pub(super) fn clone_process_vm_private(
         &mut self, source: usize, target: usize, writable_cow: bool,
     ) -> Result<(), CapabilityError> {
+        #[cfg(not(test))]
+        let mut profile = super::exec_profile::Fork::start();
         // Host tests exercise ownership with modeled page tables. Other
         // production backends retain eager copying until their TLB contract is verified.
         if !cfg!(any(target_arch = "x86_64", test)) {
@@ -124,6 +126,8 @@ impl Alpha {
         } else { share_start };
         let candidates = &pages[share_start..share_end];
         let has_candidates = !candidates.is_empty();
+        #[cfg(not(test))]
+        profile.planned();
         let mut references = if has_candidates {
             // Only exact ownership records at candidate VAs can be shared.
             // Keep the original stable/newest selection inside this span,
@@ -132,6 +136,8 @@ impl Alpha {
                 source, candidates[0].0, candidates[candidates.len() - 1].0.saturating_add(1),
             )
         } else { Vec::new() };
+        #[cfg(not(test))]
+        profile.collected();
         // Eligibility only reads metadata. Keep the current owner VM borrowed
         // for this pass; publication below still obtains mutable VMs per use.
         let mut source_pages = if has_candidates {
@@ -178,6 +184,8 @@ impl Alpha {
             }
         }
         references.truncate(shared_count);
+        #[cfg(not(test))]
+        profile.checked();
         // Both lists are VA ordered. The cursor stays on the next unconsumed
         // shared page through eager runs and advances only after a shared run.
         let mut shared_cursor = 0;
@@ -208,6 +216,8 @@ impl Alpha {
             }
             let run = &pages[begin..end];
             let base = run[0].0;
+            #[cfg(not(test))]
+            let start = super::exec_profile::stamp();
             if share {
                 let (root, space, first) = self.reserve_private_range(target, base, run.len(), PROCESS_FRAME_TOTAL_PAGES)?;
                 self.process_root_slot(root)?;
@@ -300,9 +310,13 @@ impl Alpha {
                     )?;
                 }
             }
+            #[cfg(not(test))]
+            profile.account(start, share);
             if share { shared_cursor += run.len(); }
             begin = end;
         }
+        #[cfg(not(test))]
+        profile.report(target, pages.len(), shared_count, devices.len(), deferred_pages);
         #[cfg(not(test))]
         if option_env!("NANAMI_FORK_READONLY_DIAG") == Some("1") {
             crate::force_info!("[fork.readonly] source={} target={} pages={} shared={} deferred={} copied={}",

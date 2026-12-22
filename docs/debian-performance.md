@@ -1984,3 +1984,89 @@ for 64 shell launches. Two control pairs measured 229/334, 226/266 and
 with two measured samples per boot. Host variation is material, especially
 for sort. One-vCPU sort, pipeline and shell smoke tests took 61, 42 and
 121 ms. These small samples cannot establish a general speedup.
+
+## Fork and supervisor locality after v0.11.0
+
+The release baseline is `1db5559`. All December 22 timestamps below have
+offset +09:00. Debian 13 amd64 ran on QEMU/KVM with 4096 MiB. QMP checked
+vCPU placement on host CPU 8 or CPUs 8, 10, 12 and 14. Helper threads
+used CPU 2. These are Linux affinities inside WSL. Windows scheduling and
+the physical cores were not reserved. Some builds and host tests ran on
+other logical CPUs during the early comparisons. Host pressure, raw trials,
+failed boots and unusually long samples are retained in the JSON files.
+
+The full-image experiments combine the boot partition and Nanami services
+from each build with one prepared Debian data image from `659a7e5`.
+The records include the donor, component hashes and exact benchmark plan.
+A9N stayed at v0.6.1. The baseline and the two fork experiments change only
+Alpha among the measured system binaries. The initial file-placement build
+also changed Alpha's binary and the unused FreeBSD personality. Use the
+separate service replacement runs to assess that change in isolation.
+
+### Distinguishing fork from vfork
+
+The dash loop and Make launch programs via vfork or a shared VM. Each
+showed only one private fork in the Alpha trace, including the measurement
+parent. The new `shell-substitution` case performs 128 substitutions in
+unmodified Bash. The child derives a key from a pathname string. Bash checks
+the child PID, the returned key, the original variable in the parent and
+the sum 8256. It does no CSV file I/O. A full invocation has 129 private
+forks. The initial run at 18:26:02 failed because a staged helper lacked
+execute permission. It remains partial. The image writer now preserves
+executable modes and a test checks them in an ext2 image.
+
+Run the two types of measurement separately. Replace REV with a committed
+revision. Use each CPU count on both arms. Only the normal runs contribute
+to performance comparisons.
+
+```sh
+python3 -B tests/macro/run.py --prepare REV --phase baseline --accel kvm \
+  --vcpus 4 --boots 2 --iterations 3 --warmup 1 --timeout 150 \
+  --workloads shell-substitution shell-exec pipeline build-j1 build-j4-pipe
+python3 -B tests/macro/run.py --prepare REV --phase profile --accel kvm \
+  --alpha-exec-profile --vcpus 4 --boots 1 --iterations 2 \
+  --warmup 1 --timeout 150 --workloads shell-substitution
+```
+
+The instrumented runs at 18:29:26 and 18:34:40 show a total of 8.605
+and 8.520 ms spent checking private fork eligibility in the two control
+invocations, falling to 5.261 and 5.274 ms with `0cf9817`. Walking the
+ordered one-page reservations once removes repeated searches. Each Bash
+child still had 58 copies, 1174 aliases and one device page. This saves
+about 3.3 ms on the instrumented path. Per-fork serial output changes the
+execution time substantially, so those times cannot be used to estimate
+the full program speedup.
+
+The next experiment, `c7a4d86`, prepopulates at most eight 64-page
+read-only runs previously faulted on live backing. In the two separate
+populate traces at 18:36:21 and 18:41:34 the 128 Bash children made
+2048 and 1154 on-demand population requests. They mapped 98816 and
+41600 pages respectively on those requests. The difference of 57216
+pages moved into fork. Avoided requests do not imply fewer PTEs.
+The combined optimization remains on `perf/alpha-fork-ownership`.
+
+### Four-vCPU scheduling diagnostics
+
+With the default placement at 18:32:48, serial and parallel builds took
+783 and 721 ms on Alter/Linux. The diagnostic fixture at 18:42:05 set
+priorities 4 and 21 to CPU 0 and observed 320 and 340 ms. This configuration
+limits parallel execution, so it is excluded from normal comparisons.
+
+A second experiment extended the existing temporary placement rule across
+completed file queries, seeks and small POSIX reads. It retained the
+eight-reply threshold and the gap and blocking checks. The TSC scope
+runs used a QMP-verified frequency of 3194099000 Hz. The following
+intervals start with a reply and end at the next syscall fault from
+the same caller. They include user execution and scheduling. They cannot
+establish an IPI count, a TLB shootdown count or the CPU cost of a syscall.
+
+| Serial build, ms | 18:38:07 baseline | 18:52:02 file experiment |
+| --- | ---: | ---: |
+| Intervals after lseek | 114.4 | 62.5 |
+| Intervals after readlink | 75.9 | 20.8 |
+| Intervals after read | 55.2 | 36.7 |
+| All same-caller syscall intervals | 556.8 | 420.0 |
+| All reply and receive intervals | 721.5 | 579.2 |
+
+These rows overlap. Use `tests/macro/syscall_gaps.py` to recompute separate
+dispatch and interval totals. The two scope runs are diagnostics only.

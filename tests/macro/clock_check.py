@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import median
 from analyze import ALTER, LINUX, describe, distribution
 from plots import pooled_views
 
@@ -67,17 +68,46 @@ def single(doc):
                        'Host receipt includes transport and scheduling. Exclude warm-ups.')
 
 
+def by_order(record,guests):
+    """Keep the individual before/after comparisons visible, in acquisition order."""
+    orders = record['baseline_first']
+    values = {(system,arm):guests[system][arm]['clocks']['elapsed_ns']['per_boot']
+              for system in (LINUX,ALTER) for arm in ('before','after')}
+    n = len(values[LINUX,'before'])
+    if (not orders or not n or n%len(orders) or any(len(v)!=n for v in values.values())
+            or any(len(ids)!=len(orders) for ids in record['runs'])):
+        raise ValueError('inconsistent boot grouping')
+    per_run = n//len(orders)
+    blocks = []
+    for i,first in enumerate(orders):
+        group = slice(i*per_run,(i+1)*per_run)
+        times = {}
+        for system in (LINUX,ALTER):
+            a,b = [values[system,arm][group] for arm in ('before','after')]
+            times[system] = dict(before_ns=a,after_ns=b,ratio=median(b)/median(a))
+        blocks.append(dict(before=record['runs'][0][i],after=record['runs'][1][i],
+                           order='AB' if first else 'BA',systems=times,
+                           normalized_ratio=times[ALTER]['ratio']/times[LINUX]['ratio']))
+    return blocks
+
+
 def check(record,bench):
     # Only inspect the retained workloads below. The render path continues
     # to require complete runs before plotting the entire original plan.
     arms = pooled_views(record,bench,independent='independent' in record)
+    workloads = {}
+    for name in record['workloads']:
+        guests = {system:compare(arms,system,name) for system in (LINUX,ALTER)}
+        workloads[name] = guests
     return dict(runs=record['runs'],revisions=record['revisions'],
                 method='Compare the median of independent boot medians on each clock. '
                        'Review individual deviations above 5% without dropping any observations. '
                        'Pair numbers span all runs of each arm in order. Host time measures '
-                       'message arrival, which includes transport and scheduling jitter.',
-                workloads={k:{system:compare(arms,system,k) for system in (LINUX,ALTER)}
-                           for k in record['workloads']})
+                       'message arrival, which includes transport and scheduling jitter. '
+                       'AB and BA identify acquisition order. All block ratios are candidate B '
+                       'over baseline A on the primary clock. The normalized ratio divides '
+                       'the Alter/Linux ratio by Linux drift. Keep both raw ratios.',
+                workloads=workloads,blocks={name:by_order(record,row) for name,row in workloads.items()})
 
 
 if __name__=='__main__':

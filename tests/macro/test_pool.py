@@ -101,6 +101,22 @@ class Balanced(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare((before,after),ALTER,'cmd')
 
+    def test_order_uses_run_boundaries_and_keeps_the_candidate_in_the_numerator(self):
+        from clock_check import by_order
+        def times(values):
+            return dict(clocks=dict(elapsed_ns=dict(per_boot=values)))
+        data = {LINUX:dict(before=times([4,6,4,4]),after=times([8,12,4,4])),
+                ALTER:dict(before=times([5,15,8,12]),after=times([8,12,4,6]))}
+        record = dict(runs=[['a1','a2'],['b1','b2']],baseline_first=[False,True])
+        ba,ab = by_order(record,data)
+        self.assertEqual((ba['order'],ab['order']),('BA','AB'))
+        self.assertEqual(ba['systems'][LINUX]['ratio'],2)
+        self.assertEqual(ba['normalized_ratio'],.5)
+        self.assertEqual(ab['systems'][ALTER]['ratio'],.5)
+        self.assertEqual(ab['systems'][ALTER]['before_ns'],[8,12])
+        with self.assertRaises(ValueError):
+            by_order(dict(record,baseline_first=[True]),data)
+
     @patch('pool.compatible',return_value=True)
     def test_filesystem_donor(self,_):
         a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]

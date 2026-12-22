@@ -887,10 +887,10 @@ The Linux time for the synchronous write moved by 70.8%. Avoid attributing
 the small change in that workload to the merge.
 
 ```sh
-python3 -B tests/macro/plots.py bench/20261222T002237Z-macro-benchmark.json \
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T002237Z-macro-benchmark.json \
   bench/figures/20261222T002237Z-release \
-  --before bench/20261221T225822Z-macro-benchmark.json \
-  --single-vcpu bench/20261222T002433Z-macro-benchmark.json
+  --before bench/legacy-utc/20261221T225822Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T002433Z-macro-benchmark.json
 ```
 
 ### Live browser pilot
@@ -944,10 +944,10 @@ spread between boots and changes in the control prevent attribution
 of the synchronous I/O differences to this merge.
 
 ```sh
-python3 -B tests/macro/plots.py bench/20261222T003925Z-macro-benchmark.json \
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T003925Z-macro-benchmark.json \
   bench/figures/20261222T003925Z-storage \
-  --before bench/20261221T200551Z-macro-benchmark.json \
-  --single-vcpu bench/20261222T003328Z-macro-benchmark.json
+  --before bench/legacy-utc/20261221T200551Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T003328Z-macro-benchmark.json
 ```
 
 ### Four-vCPU placement diagnostic
@@ -1005,7 +1005,7 @@ python3 -B tests/macro/placement.py --wait-lock \
   --workloads build-j4-pipe build-j1 shell-exec \
   --boots 1 --warmup 1 --iterations 2 --timeout 150
 python3 -B tests/macro/turns.py \
-  bench/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
+  bench/legacy-utc/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
   --output bench/figures/20261222T005130Z-turns.json
 ```
 
@@ -1046,8 +1046,8 @@ python3 -B tests/macro/contrast.py --wait-lock \
   --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec \
   --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec
 python3 -B tests/macro/pool.py \
-  --before bench/20261222T{005537,005820}Z-macro-benchmark.json \
-  --after bench/20261222T{005629,005728}Z-macro-benchmark.json \
+  --before bench/legacy-utc/20261222T{005537,005820}Z-macro-benchmark.json \
+  --after bench/legacy-utc/20261222T{005629,005728}Z-macro-benchmark.json \
   --output bench/figures/20261222T005820Z-seek-trial.json
 ```
 
@@ -1089,7 +1089,7 @@ python3 -B tests/macro/contrast.py --wait-lock \
   --plan kvm 4 1 2 1 build-j1 build-j4-pipe read-hash
 for id in 20261222T011732Z 20261222T011828Z
 do
-  python3 -B tests/macro/syscall_gaps.py "bench/$id-macro-benchmark.json" \
+  python3 -B tests/macro/syscall_gaps.py "bench/legacy-utc/$id-macro-benchmark.json" \
     --output "bench/figures/$id-syscall-gaps.json"
 done
 ```
@@ -1146,10 +1146,10 @@ network conditions and live content may vary. Avoid inferring a release
 speedup from the four samples.
 
 ```sh
-python3 -B tests/macro/live_surf.py bench/20261222T005910Z-macro-benchmark.json \
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
   --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 \
   --output bench/figures/20261222T005910Z-live.json
-python3 -B tests/macro/pressure.py bench/20261222T005910Z-macro-benchmark.json \
+python3 -B tests/macro/pressure.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
   --output bench/figures/20261222T005910Z-psi.json
 ```
 
@@ -1182,7 +1182,7 @@ faults in the peer suite come from deliberate protection checks.
 Count every attempt and omit the crossover time comparison.
 
 ```sh
-python3 -B tests/macro/live_surf.py bench/20261222T{005910,012011}Z-macro-benchmark.json \
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T{005910,012011}Z-macro-benchmark.json \
   --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
   --output bench/figures/20261222T012011Z-session-outcomes.json
 ```

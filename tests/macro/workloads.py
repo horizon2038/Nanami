@@ -67,6 +67,10 @@ def cases():
                        'bs=256K','iflag=fullblock','count=96','conv=fdatasync','status=none'],24*1024**2,'bytes',
                        verify=(checked('/tmp/stream',bytes(24*1024**2)),)),
         'read-hash': Case('storage','coreutils',['/usr/bin/sha256sum','/opt/records'],n,'bytes',digest(data,'/opt/records')),
+        # Keep the 4 MiB working set constant while increasing work per exec.
+        # Verify every digest and count bytes processed across all passes.
+        'read-hash-16': Case('storage','coreutils',
+            ['/usr/bin/sha256sum']+['/opt/records']*16,16*n,'bytes',digest(data,'/opt/records')*16),
         'shell-exec': Case('process','dash',['/usr/bin/dash','-ec',shell],count,'executions',f'{count}\n'),
         'pipeline': Case('process','bash',pipeline('cat /opt/records | tr a-f A-F | sha256sum'),
                          n,'bytes',digest(data.translate(bytes.maketrans(b'abcdef',b'ABCDEF')))),

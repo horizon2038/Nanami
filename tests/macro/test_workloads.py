@@ -3,6 +3,46 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_first_git_operation_has_no_repository_setup(self):
+        from images import dataset
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        case = cases()['git-hash-object']
+        _, events = plan({'git-hash-object': case}, 1, 2)
+        self.assertEqual([(e['phase'], e['warmup']) for e in events],
+                         [('timed', True), ('timed', False), ('timed', False)])
+        self.assertEqual(case.amount, len(dataset()))
+        if not Path(case.command[0]).is_file():
+            self.skipTest('requires Git')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records'
+            path.write_bytes(dataset())
+            result = subprocess.check_output([*case.command[:-1], str(path)], cwd=directory)
+            self.assertEqual(result, case.stdout.encode())
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+
+    def test_perl_scan_checks_every_record_and_order(self):
+        from images import dataset
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        case = cases()['perl-scan']
+        _, events = plan({'perl-scan': case}, 1, 2)
+        self.assertEqual([e['phase'] for e in events], ['timed'] * 3)
+        if not Path(case.command[0]).is_file():
+            self.skipTest('requires Perl')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records'
+            def scan(data):
+                path.write_bytes(data)
+                return subprocess.check_output([*case.command[:-1], str(path)], text=True)
+            data = dataset()
+            self.assertEqual(scan(data), case.stdout)
+            self.assertNotEqual(scan(data[:-64]), case.stdout)
+            self.assertNotEqual(scan(data[64:128] + data[:64] + data[128:]), case.stdout)
+
     def test_shell_substitution_checks_process_identity_and_parent_state(self):
         import subprocess
         import shutil

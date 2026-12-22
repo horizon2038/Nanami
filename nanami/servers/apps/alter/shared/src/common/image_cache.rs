@@ -20,7 +20,8 @@ const SMALL_READONLY_BYTES: Word = 256 * 1024;
 pub(crate) const SMALL_READONLY_OWNERS: usize = ENTRIES - 112;
 const _: () = assert!(ENTRIES % 64 == 0);
 const _: () = assert!(MAX_MAPPING_BYTES <= MAX_RETAINED_BYTES);
-// Writable and ordinary executable fills retain their existing per-image cap.
+// Ordinary fills, including interpreters and writable mappings, stop here.
+// Fully read, versioned main executables can use the sealed source budget.
 pub const MAX_IMAGE_BYTES: Word = 2 * 1024 * 1024;
 const PAGE_BYTES: Word = 4096;
 const KEY_BUCKETS: usize = 64;

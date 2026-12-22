@@ -338,6 +338,37 @@ per-boot medians. Reported times below are medians across boots, in ms.
 Lower is better. Linux is remeasured for both arms. Treat these small
 samples as descriptive.
 
+The same command accepts complete SMP images with a
+`nanami-alpha-core-placement` build manifest. Use separate, unprofiled
+baseline and candidate records. The comparison allows a change to
+one service among Alpha, ext2 and Alter/Linux. The two Alter personalities
+link common code, so the report records both hashes when they change.
+It checks the donor, placement, installed
+components, boot payloads, toolchain and measurement scripts across
+all plans. Regenerating filesystem metadata can change the disk image
+hash. The pooled JSON preserves each build and guest image hash under
+`smp_builds`. Keep diagnostic records in a separate analysis.
+
+Git status, checkout and clone initialize their repository with Git during
+setup. To measure the first Git invocation after boot, run only
+`--workloads git-hash-object --warmup 1 --iterations 3 --boots 2`
+in each plan. It reads the 4 MiB fixture with no repository setup and
+checks the exact Git blob ID. The first command includes loader work and
+input access. The host page cache can be warm. Keep that observation
+separate from the three subsequent calls per boot.
+
+```sh
+python3 -B tests/macro/pool.py --before "$A1" "$A2" --after "$B1" "$B2" \
+  --output blob-pool.json
+python3 -B tests/macro/first_invocation.py blob-pool.json --bench bench \
+  --output blob-first.json
+```
+
+The second command rebuilds the pool from the raw captures, rejects
+setup and mixed workloads, and reports both series in ns. Its first
+series contains one point per guest boot. The warm series uses the
+ordinary summary, which excludes the first command.
+
 For a full order-balanced plot, use the pooled JSON as the input and
 point `--pooled` at the raw result directory. The plotter checks every
 source run and reconstructs the pooled summary before drawing the bars.
@@ -2805,3 +2836,188 @@ JSON names are in `bench/2026-12-22T21:59:20+09:00-alter-setup-placement.json`.
 The corresponding PGFPlots directory under `bench/figures/` has the
 same stem. Time whiskers span boot medians. The comparison retains
 every validated timed sample, including slow host intervals.
+
+## Versioned main executable retention
+
+The ordinary executable cache limit was 2 MiB. A second path for fully
+read programs used immutable storage above 16 MiB. The Debian Git ELF
+is 4,082,768 bytes. On 93084f5b, each invocation read the file and sent a
+private image to Alpha even after a previous invocation of the same version.
+
+Revision da603b52 uses the existing sealed storage for versioned main
+programs above the ordinary limit. Permission checks still run at open.
+Publication requires successful fill, version validation and protection.
+The same total retained-byte limit and retirement rules apply. The
+ordinary interpreter and writable mapping admission limits are unchanged.
+Reads of unversioned executables and builds without immutable storage
+still use the reusable buffer above 2 MiB. This can affect cache pressure
+even though the total byte budget is unchanged. Per-task RSS and host
+cache residency are unavailable for this comparison.
+
+The two new cache checks failed on 93084f5b and passed on da603b52.
+The tests cover the 2 MiB and 16 MiB boundaries, version changes, revoked
+permission, incomplete publication, failed protection and page tails.
+The separate fallback test in 7292e904 passed with the x86-64 default and
+with `NANAMI_IMMUTABLE_SNAPSHOTS=0`. The regular host suite passed 4,057
+native, 70 tool and 174 Python checks, with 36 existing ignored Rust tests.
+The benchmark analysis branch passed 105 Python checks.
+
+### Where the time went
+
+Use the same Debian 13 inputs and A9N v0.6.1. Run the two revisions
+separately with a runner containing 7d40a4ac. For the diagnostic
+only, set the scope clock to the QMP-verified KVM frequency.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --alter-only "$REV" \
+  --phase profile --scope --scope-tsc-hz 3194099000 --vcpus 4 --accel kvm \
+  --warmup 1 --iterations 2 --boots 2 --timeout 150 \
+  --workloads git-status git-hash-object find build-j1 build-j4-pipe
+```
+
+| Git status interval in ms | 93084f5b | da603b52 |
+| --- | ---: | ---: |
+| Supervisor scope | 28.004 | 22.601 |
+| execve inclusive | 10.219 | 4.277 |
+| Main image | 3.306 | 0.017 |
+| Interpreter | 2.298 | 2.433 |
+| Image replacement | 3.267 | 0.529 |
+
+The intervals are medians of two boot medians. Nested intervals overlap.
+The replacement classification changed from private to shareable on
+every measured Git invocation. This measures eligibility at the Alpha
+call. The trace cannot count the pages actually aliased. The observer
+routes syscalls through the supervisor, so it is excluded from normal
+timings. The trace index is
+`bench/2026-12-23T04:25:11+09:00-alter-exec-load-phases.json`.
+An earlier attempt at 04:20:03 failed before boot because the worktree
+lacked the firmware path. That JSON remains separate. The retry used the
+same checked firmware as the control.
+
+### First invocation and later calls
+
+Git fixtures create a repository with Git before timing status, checkout
+or clone. To check startup independently, each boot below ran only
+`git-hash-object` with one warmup and three timed repetitions. All blob
+IDs matched. The first column for each system isolates the warmup.
+Subsequent calls exclude it. Times in ms are medians over four boot
+medians per system and revision. Lower is better.
+
+| vCPUs | Revision | Linux first | Linux later | Alter/Linux first | Alter/Linux later |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 93084f5b | 38.17 | 15.68 | 59.61 | 24.54 |
+| 1 | da603b52 | 38.40 | 15.47 | 51.49 | 18.80 |
+| 4 | 93084f5b | 43.24 | 15.96 | 67.02 | 25.60 |
+| 4 | da603b52 | 43.51 | 16.02 | 55.43 | 18.62 |
+
+All eight first-in-guest comparisons and all eight later comparisons
+improved. Startup includes loading the input and the program. The host
+page cache could already contain either. See
+`bench/2026-12-23T04:30:24+09:00-alter-first-git-blob.json` for both
+series, clocks, acquisition order and the eight input hashes.
+
+### Second executable and mixed workload controls
+
+The Perl executable is 3,935,376 bytes. Run `perl-scan` by itself in the
+same first-command plan. It checks the count, byte length and weighted
+sum of keys across all 65,536 records. The stock Debian Perl executable
+and Git use the same loader policy. Numbers are boot medians in ms.
+
+| vCPUs | Revision | Linux first | Linux later | Alter/Linux first | Alter/Linux later |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 93084f5b | 41.03 | 20.31 | 158.65 | 30.96 |
+| 1 | da603b52 | 46.35 | 19.95 | 151.08 | 25.26 |
+| 4 | 93084f5b | 45.38 | 20.07 | 236.13 | 31.72 |
+| 4 | da603b52 | 48.80 | 20.44 | 238.41 | 25.80 |
+
+Later invocations improved in all four pairs on each topology. The first
+Perl invocation on four vCPUs changed direction across pairs. Its much
+larger absolute cost remains unexplained. The isolated series use the
+runner in 5453509f and are indexed by
+`bench/2026-12-23T04:49:44+09:00-alter-first-perl-scan.json`.
+
+The ordinary mixed plan used the common harness in 93084f5b and a single
+Debian image donor. The only differing installed program hashes were
+Alter/Linux and the unused FreeBSD personality, which also links the
+common loader. The 1,061,781-byte Alter/Linux text section differed at
+offsets 567110 and 567111, both in the size comparison. The guest kernel,
+Alpha, receiver, filesystem server and firmware matched. Pin vCPU threads
+to host CPU 8 or 8, 10, 12 and 14, with helpers on 2. Use the default
+placement lists. The commands below assume a prepared Debian input set.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --phase "$PHASE" \
+  --vcpus "$N" --accel kvm --warmup 1 --iterations 3 --boots 2 --timeout 150 \
+  --workloads git-status git-checkout git-clone find build-j1 build-j4-pipe \
+  shell-exec pipeline zstd-compress sqlite-transaction read-hash-16
+```
+
+Each plan used Linux, Alter/Linux, Alter/Linux, Linux boot order.
+Use revision A (93084f5b) for the baseline and B (da603b52) for the
+candidate. The one-vCPU order was ABBA. Four vCPUs used ABBA followed by
+BAAB. Each cell below compares the medians of four or eight boot medians.
+Percent change is in elapsed time, where a negative number is faster.
+
+| Command | 1 vCPU change | 4 vCPU change | 4 vCPU faster pairs |
+| --- | ---: | ---: | ---: |
+| Git status | −29.6% | −25.6% | 8/8 |
+| Git checkout | −1.1% | −3.0% | 6/8 |
+| Git clone | −7.7% | +5.3% | 3/8 |
+| Find | −2.6% | +0.6% | 4/8 |
+| Make -j1 | +1.1% | +0.9% | 3/8 |
+| Make -j4 with pipes | −0.6% | −1.2% | 3/8 |
+| Shell launches | −3.6% | +3.6% | 2/8 |
+| Pipeline | +1.2% | +0.9% | 3/8 |
+| Zstd compression | +1.7% | +5.3% | 3/8 |
+| SQLite transaction | −2.3% | +1.3% | 2/8 |
+| Read and hash 16 MiB | −0.6% | +0.7% | 2/8 |
+
+Git status took 20.75 and 14.61 ms on one vCPU, 28.57 and 21.24 ms
+on four. The corresponding Linux candidate medians were both 18.23 ms.
+On four vCPUs the conservative paired sign interval spans −37.1% to
+−18.0%. Host receipt intervals gave −24.8%. No flagged intervals were
+removed. The time from READY through final sync, including preparation,
+changed from 19.246 to 17.893 s on one vCPU and 26.444 to 25.890 s on
+four. This total depends heavily on repeated repository initialization.
+
+The uninstrumented micro checks covered one vCPU and guest CPUs 0 and 1
+on four vCPUs, twice per revision. Each boot verified 68 APIC observations,
+34 syscall rows, seven functional probes and 24 forks with 128 populated
+pages. Raw parent fork medians changed by +0.2%, −4.2% and +1.9% in that
+order. The evidence supports no general fork improvement. The result
+index and the PGFPlots directory under `bench/figures` share the stem
+`2026-12-23T04:43:47+09:00-alter-versioned-exec`.
+
+### Order sensitivity on four vCPUs
+
+The 11-command series warrants extra checks. In a separate BAAB plan
+using shell launches, both builds and find before clone and status, the
+shell median rose 1.4%. Putting clone first, followed by compression,
+shell and status in ABBA then BAAB order, changed the shell median by
++7.8% and compression by +8.4%. Clone changed by −2.0% and status by
+−24.4%. Linux itself varied by −7.0% on clone. These plans are separate
+comparisons and all samples remain available.
+
+A within-boot check used runner 8aa59941 with the following sequence.
+The repeated controls have identical commands, inputs, checks and counts.
+Run both orders with the same settings as the mixed series.
+
+```sh
+python3 -B tests/macro/run.py --prepare "$REV" --phase "$PHASE" \
+  --vcpus 4 --accel kvm --warmup 1 --iterations 3 --boots 2 --timeout 150 \
+  --workloads shell-exec zstd-compress git-clone shell-exec-again zstd-compress-again
+```
+
+For each boot, divide the median after Git by that before Git. Divide
+the candidate ratio by the matched control ratio and subtract one.
+The median of eight such changes was −0.46% for shell and −0.64% for
+compression, spanning −23.4% to +33.2% and −27.8% to +28.6% respectively.
+The between-boot shifts already appeared before Git. These data do not
+establish a repeatable slowdown caused by retaining the executable.
+Smaller regressions remain possible. Keep both workloads as controls.
+The diagnostic aliases are local to 8aa59941 and absent from the
+standard workload list.
+
+The combined index `bench/2026-12-23T05:10:01+09:00-alter-exec-evaluation.json`
+links 62 distinct completed raw records and the failed pre-boot attempt.
+The shorter series overlap the longer series. Count each run ID once.

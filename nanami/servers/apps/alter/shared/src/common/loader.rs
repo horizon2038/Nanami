@@ -371,7 +371,7 @@ fn load_file_snapshot(
     let cache_slot = if identity >> 32 != 0 {
         if let ImageBuffer::Mapping { readonly_alias } = buffer {
             mapping_cache_slot(runtime, size, readonly_alias, identity)?
-        } else if matches!(buffer, ImageBuffer::Reusable) && size > 16 * 1024 * 1024 {
+        } else if matches!(buffer, ImageBuffer::Reusable) && size > super::image_cache::MAX_IMAGE_BYTES {
             // Exec already reads this entire file. Keep the versioned source
             // immutable so Alpha can install it without an image-sized copy.
             // Use the existing total budget and retire victims before filling.

@@ -1,0 +1,53 @@
+"""Check paired guest coverage independently of workload success."""
+from collections import Counter
+
+
+SYSTEMS = ('Linux','Alter/Linux')
+
+
+def coverage(doc, *, require_done=False):
+    cases = doc['workloads']
+    counts = {case['boots'] for case in cases.values()}
+    if len(counts)!=1 or next(iter(counts))<1:
+        raise ValueError('missing or inconsistent boot plan')
+    count, = counts
+    trials = {(key,i) for key,c in cases.items()
+              for i in range(-c['warmups'],c['iterations'])}
+    events = doc['events']
+    timed = [(e['workload'],e['iteration']) for e in events if e['phase']=='timed']
+    if (not trials or not timed or Counter(timed)!=Counter(trials)
+            or any(c['iterations']<1 or c['warmups']<0 for c in cases.values())
+            or any((e['workload'],e['iteration']) not in trials or
+                   e['warmup']!=(e['iteration']<0) for e in events)):
+        raise ValueError('trial plan does not match requested iterations')
+    expected = [(i,name) for i in range(count) for name in SYSTEMS]
+    seen = Counter((b['pair'],b['system']) for b in doc['boots'])
+    missing = [list(k) for k in expected if k not in seen]
+    unexpected = [list(k) for k in (seen-Counter(expected)).elements()]
+    env = doc['environment']
+    boots = []
+    for b in doc['boots']:
+        samples = b['samples']
+        saved = b.get('trials',[])
+        ready = bool(b.get('ready_monotonic_ns'))
+        done = b.get('done_monotonic_ns')
+        finished = (not require_done if done is None else
+                    ready and b['ready_monotonic_ns']<done<=b['stop_monotonic_ns'])
+        placement = (b['vcpu_host_affinity']==env['cpus'] and b['helper']==env['helper']
+                     and b['accel']==env['accel'] and b['memory_mib']==env['ram_mib'])
+        complete = (b['status']=='completed' and ready and finished and placement
+                    and b.get('affinity_verified') is True
+                    and len(samples)==len(events)
+                    and all(s['index']==i for i,s in enumerate(samples))
+                    and Counter((t['workload'],t['iteration']) for t in saved)==Counter(trials)
+                    and all(t['warmup']==(t['iteration']<0) for t in saved))
+        invalid = [t for t in saved if not t['valid'] or t['errors']]
+        boots.append(dict(pair=b['pair'],system=b['system'],status=b['status'],
+                          ready=ready,done_recorded=done is not None,placement_matches=placement,
+                          affinity_verified=b.get('affinity_verified') is True,
+                          samples=len(samples),trials=len(saved),warmups=sum(t['warmup'] for t in saved),
+                          invalid_trials=len(invalid),error=b.get('error'),complete=complete))
+    paired = not (missing or unexpected) and all(b['complete'] for b in boots)
+    valid = paired and not any(b['invalid_trials'] for b in boots)
+    return dict(expected_pairs=count,events_per_boot=len(events),trials_per_boot=len(trials),
+                missing=missing,unexpected=unexpected,boots=boots,paired=paired,valid=valid)

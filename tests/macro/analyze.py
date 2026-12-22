@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from statistics import mean, median, stdev
 from result_time import history, order_key, SUFFIX
+from paired import coverage
 
 LINUX = 'Linux'
 ALTER = 'Alter/Linux'
@@ -57,9 +58,15 @@ def unverified_jobserver(case):
 
 
 def summary(doc):
+    if not doc['workloads']:
+        return {}
     result = {}
     unknown = set()
     warned = set()
+    # Reject duplicate boot IDs and missing warmups even if the number of
+    # measured samples still agrees. Preserve independent valid workloads.
+    paired = doc.get('schema_version')!=1 or (
+        doc['status'] in ('completed','partial') and coverage(doc)['paired'])
     for b in doc['boots']:
         for s in b['samples']:
             if s.get('unsupported'):
@@ -92,7 +99,7 @@ def summary(doc):
                 if samples:
                     batches.append(samples)
                     rate.append([case['amount']*1e9/x for x in samples])
-            ok = (not invalid and len(batches)==case['boots'] and
+            ok = (paired and not invalid and len(batches)==case['boots'] and
                   all(len(g)==case['iterations'] for g in batches))
             row[system] = dict(complete=ok, invalid=invalid, elapsed_ns=distribution(batches),
                                throughput=distribution(rate), throughput_unit=case['unit']+'/s',

@@ -1,0 +1,128 @@
+"""Audit stored boot coverage and replay validation without editing any run."""
+import argparse
+import base64
+from collections import Counter
+import io
+import json
+from pathlib import Path
+
+from analyze import compatible, summary
+from machine import scope_packet
+from paired import coverage
+from result_time import history, SUFFIX
+from run import validate
+
+
+def replay(doc):
+    result = coverage(doc)
+    profile = doc['metadata'].get('profile',{})
+    for boot,item in zip(doc['boots'],result['boots'],strict=True):
+        # validate writes sample errors and trials. Keep the archived lists
+        # separate so a stale success flag cannot validate itself.
+        copy = dict(boot,samples=[dict(s) for s in boot['samples']])
+        item['scopes'] = 0
+        for sample in copy['samples']:
+            saved = sample.get('scope')
+            if not saved:
+                continue
+            packet = base64.b64decode(saved['packet'],validate=True)
+            raw = io.BytesIO(b'SCOPE 8272\n'+packet)
+            parsed = scope_packet(raw,boot['tsc_hz'],(sample['start_ticks'],sample['end_ticks']))
+            # Initial protocol v2 checked the clock in the wire packet but
+            # omitted the decoded field from the JSON view.
+            legacy = '86118fd3ea2e67d99dde6a67aba72a89d16c9f2ba038694888beb0597e22f684'
+            if ('clock' not in saved and doc['metadata']['scripts']['machine.py']==legacy
+                    and parsed['clock']==2):
+                saved = dict(saved,clock=parsed['clock'])
+            if raw.read() or saved!=parsed:
+                raise ValueError('inconsistent scope packet')
+            sample['scope'] = parsed
+            item['scopes'] += 1
+        validate(copy,doc['events'],profile.get('feature')=='syscall-scope',profile.get('scope_tsc_hz'))
+        item['validation_matches'] = (
+            copy['trials']==boot.get('trials') and
+            all(a['errors']==b.get('errors') for a,b in zip(copy['samples'],boot['samples'],strict=True)))
+        if not item['validation_matches']:
+            result['valid'] = False
+    return result
+
+
+def related(old,new):
+    """Identify comparable reruns. Do not join measurements across runs."""
+    a,b = old['metadata'],new['metadata']
+    if (any(a[k]!=b[k] for k in ('commit','phase','plan_sha256'))
+            or not compatible(old,new) or old['environment']!=new['environment']
+            or a.get('firmware')!=b.get('firmware')):
+        return None
+    def observer(meta):
+        return {k:v for k,v in meta.get('profile',{}).items() if k!='server_sha256'}
+    if observer(a)!=observer(b):
+        return None
+    loaded = [m.get('alter_build',{}).get('loaded_sha256') for m in (a,b)]
+    return dict(run_id=b['run_id'],same_binaries=a['binaries']==b['binaries'],
+                same_alter_load=loaded[0]==loaded[1] if all(loaded) else None)
+
+
+def audit(paths):
+    separate,active,runs,errors = [],[],[],[]
+    failed = []
+    for path in paths:
+        try:
+            doc = json.loads(path.read_bytes())
+            m = doc['metadata']
+            ident = m['run_id']
+            if path.name!=ident+SUFFIX:
+                raise ValueError('ID does not match path')
+            if doc['schema_version'] in ('desktop-live-1','desktop-live-2','desktop-exits-1'):
+                separate.append(ident)
+                continue
+            if doc['status']=='running':
+                active.append(ident)
+                continue
+            if doc['schema_version']!=1 or not m.get('finish'):
+                raise ValueError('unrecognized schema or missing finish time')
+            row = dict(run_id=ident,phase=m['phase'],status=doc['status'],commit=m['commit'],
+                       error=doc.get('error'),**replay(doc))
+            if row['valid'] and doc['status']=='completed':
+                for previous,entry in failed:
+                    match = related(previous,doc)
+                    if match:
+                        entry['later_runs'].append(match)
+            if not row['paired'] or doc['status']=='failed':
+                row['later_runs'] = []
+                failed.append((doc,row))
+            row['eligible_workloads'] = ([k for k,v in summary(doc).items() if v['eligible']]
+                if row['valid'] and doc['status']=='completed' and m['phase'] in ('baseline','candidate','post-merge')
+                else [])
+            runs.append(row)
+        except (OSError,EOFError,KeyError,ValueError,TypeError,IndexError) as exc:
+            errors.append(dict(file=path.name,error=repr(exc)))
+    return dict(method='Chronological snapshot. Paired requires every boot, verified affinity, READY, '
+                'all indexed events and requested trials including warmups. Valid also requires '
+                'error-free trials and replay of output, exit, clock, unsupported calls and scope validation. '
+                'Older completed boots can lack a separate DONE timestamp. Later runs are independent '
+                'with matching revision, plan, observer and environment. No samples are combined.',
+                counts=dict(status=dict(Counter(r['status'] for r in runs)),
+                    paired=sum(r['paired'] for r in runs),valid=sum(r['valid'] for r in runs),
+                    completed_invalid=sum(r['status']=='completed' and not r['valid'] for r in runs),
+                    validation_mismatches=sum(not b['validation_matches'] for r in runs for b in r['boots'])),
+                runs=runs,desktop=separate,running=active,errors=errors)
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bench',required=True,type=Path)
+    parser.add_argument('--output',required=True,type=Path)
+    opts = parser.parse_args()
+    result = audit(reversed(history(opts.bench)))
+    raw = json.dumps(result,allow_nan=False,indent=1)
+    if json.loads(raw)!=result:
+        raise ValueError('invalid audit')
+    with opts.output.open('x') as f:
+        f.write(raw+'\n')
+    print(result['counts'],'errors',len(result['errors']),'running',result['running'])
+    for r in result['runs']:
+        if not r['paired']:
+            print(r['run_id'],r['error'],r['missing'],r['later_runs'])
+    if result['errors'] or result['counts']['completed_invalid'] or result['counts']['validation_mismatches']:
+        raise SystemExit(2)

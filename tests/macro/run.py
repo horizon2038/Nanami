@@ -19,6 +19,7 @@ from analyze import analyze
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
+from paired import SYSTEMS, coverage
 import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
@@ -27,7 +28,6 @@ from workloads import asdict, cases, plan, ENV
 
 BENCH = ROOT/'bench'
 M = ROOT/'out/macro'
-SYSTEMS = ['Linux','Alter/Linux']
 
 
 def lock_runner(lock,wait):
@@ -330,7 +330,7 @@ def execute(opts):
         save(path,doc)
         run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec)
         check(image,meta['image_sha256'])
-        doc['status'] = 'completed' if all(t['valid'] for b in doc['boots'] for t in b['trials']) else 'partial'
+        doc['status'] = 'completed' if coverage(doc,require_done=True)['valid'] else 'partial'
         doc['analysis'] = analyze(doc,BENCH)
     except BaseException as e:
         doc.update(status='failed',error=repr(e))

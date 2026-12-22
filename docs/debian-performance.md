@@ -2396,3 +2396,70 @@ file mmap increased by 1.24 µs on CPU 1. The smaller increase on CPU 0
 also warrants investigation. The shipped boot policy still colocates
 these services on CPU 0. The explicit placement experiment changes no
 production affinity or system call semantics.
+
+### Checking the default placement and the descriptor copy
+
+The CPU 1 results above were insufficient to select B. In the default
+four-vCPU configuration the controller still runs on CPU 0. In two
+blocks ordered A B B A and B A A B, each build ran eight independent
+boots of each OS. Alter/Linux shell launches increased from 206.54 to
+233.48 ms, Make -j1 from 667.90 to 781.13 ms and Make -j4 with the
+pipe jobserver from 582.94 to 675.16 ms. Linux changed by +3.5%, +0.5%
+and −2.2% respectively. The analysis, including the unsuccessful runs
+under host load, is indexed by
+`bench/2026-12-22T20:10:41+09:00-alpha-page-views.json`.
+
+To check whether either new binary explained the default-placement
+result, replace a single executable in an otherwise unchanged image.
+Each row below covers two boots per OS. The offsets and sizes of the
+partitions stayed fixed. These are diagnostic measurements.
+
+| Base | Only replacement | Alter/Linux Make -j1, ms | Alter/Linux Make -j4, ms |
+| --- | --- | ---: | ---: |
+| A | Alter/Linux B | 636.99 | 570.63 |
+| B | Alter/Linux A | 860.55 | 741.34 |
+| A | Alpha B | 667.75 | 597.02 |
+| B | Alpha A | 751.13 | 654.61 |
+
+Neither replacement consistently reproduced the slower runs on A or
+removed them on B. The full builds also relink several servers. Even
+with both Alpha and Alter/Linux replaced by the next revision on A,
+the two serial build boot medians were 902 and 637 ms. This variability
+limits causal attribution.
+
+Revision `e8b76f4` (C) removes a redundant copy in the path common to
+both kinds of Alpha. It copies the entire bounded list into an aligned
+array on the executing Alpha's stack before changing a mapping. Mapping
+a page over the caller's descriptor or releasing that page cannot change
+the remaining entries. The permission checks, duplicate detection,
+rollback and per-slot acknowledgements are unchanged. Of the recorded
+executables, only Alpha differs between the full B and C builds.
+
+C ran later than the initial A and B series. The one-vCPU checks and
+the four file workloads pinned to CPU 1 each have two boots per OS per
+build. The table shows medians in ms. A lower time or ratio is better.
+Change refers to Alter/Linux.
+
+| Configuration and workload | Linux A | Linux C | Alter/Linux A | Alter/Linux C | Change | C / Linux C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 vCPU, substitutions | 50.29 | 51.01 | 182.75 | 178.35 | −2.4% | 3.50 |
+| 1 vCPU, launches | 49.53 | 49.01 | 120.93 | 105.17 | −13.0% | 2.15 |
+| 1 vCPU, pipeline | 15.38 | 15.66 | 45.27 | 43.68 | −3.5% | 2.79 |
+| 1 vCPU, Make -j1 | 160.08 | 164.85 | 322.72 | 309.21 | −4.2% | 1.88 |
+| 1 vCPU, Make -j4 pipe | 159.58 | 163.25 | 347.53 | 333.09 | −4.2% | 2.04 |
+| CPU 1, find | 4.47 | 4.50 | 94.11 | 65.17 | −30.8% | 14.49 |
+| CPU 1, git status | 18.16 | 18.59 | 110.19 | 95.09 | −13.7% | 5.11 |
+| CPU 1, read and hash | 5.56 | 5.65 | 43.48 | 36.00 | −17.2% | 6.37 |
+| CPU 1, copy 64 KiB | 3.87 | 3.55 | 46.61 | 39.72 | −14.8% | 11.19 |
+
+The first two uninstrumented syscall boots per configuration passed
+all seven VM checks. The 34 latency rows include the timing floor. On
+CPU 1, raw fork fell from 332.62 to 262.48 µs and fork with 128 resident
+pages from 389.51 to 321.08 µs. A child's first write after the latter
+increased from 16.22 to 17.85 µs. In µs, the C medians were as follows.
+
+| vCPUs / CPU | getpid | Raw clock | Anon 4 KiB | Anon 2 MiB | File 64 KiB | fstat | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 0.411 | 30.106 | 2.269 | 2.284 | 11.371 | 3.782 | 233.966 |
+| 4 / 0 | 0.411 | 28.332 | 2.214 | 2.264 | 11.526 | 3.722 | 234.888 |
+| 4 / 1 | 0.411 | 38.887 | 2.229 | 2.274 | 129.389 | 114.176 | 262.484 |

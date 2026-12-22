@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import correlation
 
 from analyze import ALTER, LINUX, describe, median_interval
-from pool import BLOCK, pool
+from pool import BLOCK, measurements, pool
 from result_time import result_path
 
 
@@ -118,6 +118,34 @@ def collect(records, system):
     return dict(boots=rows, metrics=metrics)
 
 
+def single(doc):
+    """Reconcile one paired QMP profile without introducing a second revision."""
+    from audit_boots import replay
+    meta = doc['metadata']
+    if (doc['status'] != 'completed' or meta['phase'] != 'profile' or
+            not meta.get('profile') or not replay(doc)['valid']):
+        raise ValueError('expected a complete replayable paired profile')
+    if not all('disk' in s for b in doc['boots'] for s in b['samples']):
+        raise ValueError('missing command device windows')
+    systems = {}
+    for system in (LINUX, ALTER):
+        data = collect([doc], system)
+        data['workloads'] = {name: measurements([doc], system, name, True)
+                             for name in doc['workloads']}
+        systems[system] = data
+    return dict(run_id=meta['run_id'], revision=meta['commit'], profile=meta['profile'],
+                diagnostic=True, accel=doc['environment']['accel'], cpus=doc['environment']['cpus'],
+                method='One paired diagnostic, including observer overhead. Timed commands '
+                       'exclude warm-ups and use equal boot weights. Durations in ns, lower '
+                       'is better. QMP snapshots at host receipt of BEGIN and END can miss '
+                       'early I/O or include background work. Device times can overlap. '
+                       'Never subtract them from wall time. Command volumes retain all timed '
+                       'indices. Flush correlations describe individual boots only. Host '
+                       'totals run from READY through sync and DONE. Device totals include '
+                       'boot before READY. Other device counts include all unsampled work.',
+                systems=systems)
+
+
 def report(record, directory):
     def source(run_id):
         data = json.loads(result_path(directory, run_id).read_bytes())
@@ -157,16 +185,22 @@ def report(record, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('comparison', type=Path)
-    parser.add_argument('--bench', required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--bench', type=Path, help='resolve original runs for a pool.py comparison')
+    mode.add_argument('--single', action='store_true', help='read one paired QMP profile')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
-    result = report(json.loads(args.comparison.read_bytes()), args.bench)
+    record = json.loads(args.comparison.read_bytes())
+    result = single(record) if args.single else report(record, args.bench)
     raw = json.dumps(result, indent=2, allow_nan=False)
     if json.loads(raw) != result:
         raise ValueError('invalid report')
     with args.output.open('x') as out:
         out.write(raw + '\n')
     for system, data in result['systems'].items():
+        if args.single:
+            print(system, 'through sync (ms)', round(data['metrics']['through_sync_ns']['median']/1e6, 2))
+            continue
         print(system, 'through sync (ms)',
               *[round(data[k]['metrics']['through_sync_ns']['median']/1e6, 2)
                 for k in ('before', 'after')], round(data['through_sync_delta_pct'], 2), '%')

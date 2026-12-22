@@ -1,5 +1,6 @@
 import unittest
-from plan_costs import boot_costs, collect, command_io, BLOCK
+from unittest.mock import patch
+from plan_costs import boot_costs, collect, command_io, single, BLOCK
 
 
 class PlanCosts(unittest.TestCase):
@@ -23,6 +24,37 @@ class PlanCosts(unittest.TestCase):
         doc = dict(workloads={'x':dict(boots=2)},boots=[self.boot]*2)
         with self.assertRaisesRegex(ValueError,'duplicated'):
             collect([doc],'Linux')
+
+    @patch('audit_boots.replay',return_value={'valid':True})
+    def test_single_requires_replay_and_every_window(self,replay):
+        events = [dict(e,workload='bulk') for e in self.events]
+        for sample in self.boot['samples']:
+            sample['disk'] = dict.fromkeys(BLOCK,0)
+        self.boot['samples'][1]['disk']['rd_bytes'] = 4096
+        self.boot['blockstats'][0]['stats']['rd_bytes'] = 8192
+        for trial in self.boot['trials']:
+            trial.update(workload='bulk',warmup=trial['index']==1)
+        doc = dict(metadata=dict(run_id='id',commit='base',phase='profile',
+                                 profile=dict(observer='QMP')),
+                   environment=dict(accel='kvm',cpus=[8]),status='completed',
+                   events=events,workloads=dict(bulk=dict(boots=1)),
+                   boots=[self.boot,dict(self.boot,system='Alter/Linux')])
+        result = single(doc)
+        self.assertTrue(result['diagnostic'])
+        self.assertEqual(set(result['systems']),{'Linux','Alter/Linux'})
+        for row in result['systems'].values():
+            self.assertEqual(row['workloads']['bulk']['rd_bytes']['per_boot'],[0])
+            self.assertEqual(row['metrics']['warmup_rd_bytes']['median'],4096)
+            self.assertEqual(row['metrics']['other_rd_bytes']['median'],4096)
+        with self.assertRaisesRegex(ValueError,'paired profile'):
+            single(dict(doc,status='partial'))
+        replay.return_value = dict(valid=False)
+        with self.assertRaisesRegex(ValueError,'paired profile'):
+            single(doc)
+        replay.return_value = dict(valid=True)
+        self.boot['samples'][0].pop('disk')
+        with self.assertRaisesRegex(ValueError,'device windows'):
+            single(doc)
 
     def test_reconcile_device_windows_with_boot_including_final_sync(self):
         for i, sample in enumerate(self.boot['samples']):

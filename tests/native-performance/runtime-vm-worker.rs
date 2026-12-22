@@ -1,0 +1,88 @@
+//! The real runtime transport with modeled replies and explicit call ordering.
+use nanami_uapi::{os::*, RequestError, Word};
+use std::sync::Mutex;
+
+#[path = "../../nanami/servers/libs/nanami-runtime/src/vm_worker.rs"]
+mod vm_worker;
+
+const PID: Word = 42;
+const BASE: Word = 1 << 32;
+const SLOT: Word = 38;
+const PORT: Word = 271;
+type Response = Result<(Word, Word, Word), RequestError>;
+static CALLS: Mutex<Vec<Word>> = Mutex::new(Vec::new());
+static RESPONSE: Mutex<Response> = Mutex::new(Ok((OS_RESPONSE_OK, 1, 0)));
+
+mod ipc {
+    pub fn process_slot_descriptor(slot: usize) -> usize {
+        assert_eq!(slot, super::SLOT);
+        super::PORT
+    }
+}
+
+fn call_os_port(code: Word, a: Word, b: Word, c: Word, d: Word, words: u8) -> Response {
+    CALLS.lock().unwrap().push(code);
+    assert_eq!((c, d, words), (0, 0, 3));
+    match code {
+        OS_REQUEST_VM_WORKER_BIND => {
+            assert_eq!((a, b), (SLOT, VM_WORKER_VERSION));
+            Ok((OS_RESPONSE_OK, VM_WORKER_VERSION, 1))
+        }
+        OS_REQUEST_VM_WORKER_GRANT => {
+            assert_eq!((a, b), (PID, BASE));
+            Ok((OS_RESPONSE_OK, 1, 0))
+        }
+        _ => panic!("unexpected primary operation"),
+    }
+}
+
+fn call_port(
+    port: Word,
+    code: Word,
+    pid: Word,
+    va: Word,
+    op: Word,
+    _: Word,
+    words: u8,
+) -> Response {
+    assert_eq!(
+        (port, code, pid, va, words),
+        (PORT, OS_REQUEST_VM_WORKER_PAGE, PID, BASE, 5)
+    );
+    CALLS.lock().unwrap().push(op);
+    RESPONSE.lock().unwrap().clone()
+}
+
+#[test]
+fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
+    let new = || vm_worker::page(PID, BASE, 4096, VM_PAGE_NEW, 3);
+    assert_eq!(new(), Ok(false));
+    vm_worker::bind_vm_worker(SLOT).unwrap();
+    assert_eq!(new(), Ok(false));
+    assert_eq!(new(), Ok(true));
+    let release = || vm_worker::page(PID, BASE, 4096, VM_PAGE_RELEASE, 0);
+    assert_eq!(release(), Ok(true));
+    *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
+    assert_eq!(new(), Err(RequestError::Protocol));
+    *RESPONSE.lock().unwrap() = Ok((OS_RESPONSE_OK, 2, 0));
+    assert_eq!(new(), Err(RequestError::Protocol));
+    *RESPONSE.lock().unwrap() = Ok((OS_RESPONSE_OK, 0, 0));
+    assert_eq!(release(), Ok(false));
+    assert_eq!(vm_worker::page(PID, BASE, 8192, VM_PAGE_NEW, 3), Ok(false));
+    assert_eq!(
+        vm_worker::page(PID + 1, BASE, 4096, VM_PAGE_RELEASE, 0),
+        Ok(false)
+    );
+    assert_eq!(
+        *CALLS.lock().unwrap(),
+        [
+            OS_REQUEST_VM_WORKER_BIND,
+            OS_REQUEST_VM_WORKER_GRANT,
+            VM_PAGE_NEW,
+            VM_PAGE_RELEASE,
+            VM_PAGE_NEW,
+            VM_PAGE_NEW,
+            VM_PAGE_RELEASE
+        ]
+    );
+}

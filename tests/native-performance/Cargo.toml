@@ -778,3 +778,7 @@ path = "linux-syscall-filters.rs"
 [[test]]
 name = "alpha-vm-worker"
 path = "alpha-vm-worker.rs"
+
+[[test]]
+name = "runtime-vm-worker"
+path = "runtime-vm-worker.rs"

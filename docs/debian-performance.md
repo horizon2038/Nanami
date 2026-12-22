@@ -1061,3 +1061,48 @@ had 24 Alter/Linux samples with over 5% disagreement between clocks,
 and the Linux pipeline and shell controls drifted by nearly 16%.
 Retain the default policy. Count actual admissions and group receive
 times by the preceding syscall before considering another change.
+
+### Live Surf crossover and host pressure
+
+Run `20261222T005910Z` used two fresh KVM boots per revision with
+four vCPUs. A is the `df0be9d` release. B is the `191d885` payload
+with the same production sources as `659a7e5`. The harness restored
+normal fork placement for both guests. A9N's entry, program headers
+and all loaded bytes matched even though the full ELF hashes differed.
+The POSIX and ext2 load images also matched. Alpha, Alter, Alter/Linux
+and Negoto differed. These are whole-release comparisons.
+
+All four fresh sessions passed the Google homepage, Images link, page
+transition, X11 pixel, application exit and peer checks. Time is in
+seconds from startup except navigation, which starts with the click.
+The final column is the fraction of the entire session with full memory
+pressure recorded by WSL, including guest initialization and shutdown.
+This system-wide observation cannot assign delays to individual
+browser actions.
+
+| Arm | Mapped | Responsive | First paint | Link ready | Navigation | Memory full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 11.716 | 11.737 | 18.953 | 22.943 | 9.133 | 16.80% |
+| B | 1.671 | 2.004 | 4.201 | 7.717 | 3.603 | 0.03% |
+| B | 1.716 | 2.059 | 4.418 | 8.166 | 3.308 | 0.00% |
+| A | 1.686 | 2.157 | 4.449 | 7.094 | 4.077 | 0.00% |
+
+The first A boot accounts for most of the difference between medians.
+Keep it in the summary. These sessions have no Linux arm, and both
+network conditions and live content may vary. Avoid inferring a release
+speedup from the four samples.
+
+```sh
+python3 -B tests/macro/live_surf.py bench/20261222T005910Z-macro-benchmark.json \
+  --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 \
+  --output bench/figures/20261222T005910Z-live.json
+python3 -B tests/macro/pressure.py bench/20261222T005910Z-macro-benchmark.json \
+  --output bench/figures/20261222T005910Z-psi.json
+```
+
+The pressure analysis also accepts headless runs that have host
+snapshots in each boot. The runner reads the cumulative CPU, memory
+and I/O counters just before launching QEMU and after it exits, outside
+the command timer. It keeps missing counters unavailable. The output
+uses microseconds for the raw deltas. The three types of stall can
+overlap.

@@ -1786,3 +1786,51 @@ pending entries can overlap other counts. The report checks the donor
 identity, both guests and the recorded commands. A missing serial trace
 does not establish zero pressure. The samples include startup and sync.
 Do not attribute them to individual commands or infer bytes saved.
+
+### Four-vCPU dispatch crossover on 22 December 2026
+
+The supplemental JSON at 14:56:24 JST compares `01f8d89` with
+`92ad505`. Both binaries were rebuilt with the same builder. Only
+Alter/Linux differed among the loaded services. The placement routine
+was 1,223 bytes in the control and 1,378 in this candidate, compared
+with 1,423 for the previous pathname implementation. This version
+dispatches on the syscall number before consulting pathname policy.
+
+All 16 KVM boots passed 31 cases, 48 warm-up calls per case and 62
+placement checks per boot. The largest absolute difference between
+guest calibration and the QMP TSC rate was 265 ppm rounded up.
+Within each execution mode the acquisition order was ABBA then BAAB.
+There was no concurrent Linux reference.
+
+| Metric | Primary before (µs) | After (µs) | Change | Isolated before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| getpid | 0.411 | 0.411 | 0.00% | 1.443 | 1.413 |
+| Raw clock_gettime | 27.686 | 32.620 | +17.82% | 30.777 | 31.573 |
+| Anonymous mmap, 4 KiB | 2.199 | 2.219 | +0.91% | 2.169 | 2.139 |
+| Anonymous mmap, 2 MiB | 2.254 | 2.254 | 0.00% | 2.229 | 2.214 |
+| File mmap, 64 KiB | 11.336 | 11.556 | +1.94% | 11.712 | 11.616 |
+| munmap, 4 KiB | 2.244 | 2.289 | +2.01% | 4.819 | 4.764 |
+| fork, parent return | 229.779 | 237.217 | +3.24% | 233.140 | 234.307 |
+
+Lower is better. The four paired primary raw clock changes were
++41.83%, +12.11%, −5.75% and +11.09%. Even the minimum of 2,048
+measurements per boot ranged from 24.205 to 34.413 µs. Keep the
+increase open for review. The two anonymous reservations showed
+smaller changes than in the 13:45:25 service swap. All four primary
+munmap pairs were slower. Binary layout also changed. No observation
+was removed or adjusted for the cost of timing.
+
+```sh
+file=bench/figures/2026-12-22T14:56:24+09:00-dispatch-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$file.json" \
+  --original bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover.json \
+  --output "$file-recheck.json"
+```
+
+The subsequent performance plan at 15:08:44 JST also passed a live
+checkpoint comparison. The first Linux record read after Alter/Linux
+started had 105 commands including 35 trials, seven of them warm-ups.
+The first boot digest matched the final JSON exactly. Both Linux and
+both Alter/Linux boots passed all 420 command checks. See the
+`-first-linux-checkpoint.json` and `-checkpoint-replay.json` reports
+at that time in `bench/figures`.

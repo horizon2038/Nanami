@@ -59,6 +59,11 @@ pub(super) struct WritebackFailure {
     pub blocks: usize,
 }
 
+// A lookup that reuses an inode table or directory block earns two
+// additional CLOCK passes. Ordinary fills keep their single second chance.
+// The credit belongs to this block version and resets on every replacement.
+const METADATA_CHANCES: u8 = 3;
+
 #[derive(Clone, Copy, Default)]
 struct Entry {
     block: Option<usize>,
@@ -66,8 +71,14 @@ struct Entry {
     data_owner: Option<NonZeroU32>,
     submitted: bool,
     background: bool,
-    referenced: bool,
+    chances: u8,
     directory: Option<DirectorySummary>,
+}
+
+impl Entry {
+    fn touch(&mut self) {
+        self.chances = self.chances.max(1);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -274,7 +285,7 @@ impl BlockCache {
             let source = slot * self.block_size + (start - begin);
             target[start - offset..finish - offset]
                 .copy_from_slice(&self.data[source..source + (finish - start)]);
-            for entry in &mut self.entries[slot..slot + run] { entry.referenced = true; }
+            for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copies += 1;
             cached_blocks += run;
             copied = finish;
@@ -342,7 +353,7 @@ impl BlockCache {
             let source = if slot == MISSING_SLOT {
                 &scratch[index * self.block_size + start..index * self.block_size + start + bytes]
             } else {
-                for &slot in &slots[index..end] { self.entries[slot].referenced = true; }
+                for &slot in &slots[index..end] { self.entries[slot].touch(); }
                 &self.data[slot * self.block_size + start..slot * self.block_size + start + bytes]
             };
             target[copied..copied + bytes].copy_from_slice(source);
@@ -458,8 +469,8 @@ impl BlockCache {
         assert_eq!(self.error, other.error);
         for (a, b) in self.entries.iter().zip(&other.entries) {
             assert_eq!(a.data_owner, b.data_owner);
-            assert_eq!((a.block, a.dirty.map(|k| k as u8), a.submitted, a.referenced),
-                (b.block, b.dirty.map(|k| k as u8), b.submitted, b.referenced));
+            assert_eq!((a.block, a.dirty.map(|k| k as u8), a.submitted, a.chances),
+                (b.block, b.dirty.map(|k| k as u8), b.submitted, b.chances));
         }
     }
 
@@ -497,7 +508,7 @@ impl BlockCache {
             let source = slot * self.block_size;
             let output = copied * self.block_size;
             target[output..output + bytes].copy_from_slice(&self.data[source..source + bytes]);
-            for entry in &mut self.entries[slot..slot + run] { entry.referenced = true; }
+            for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copied += run;
         }
         (copied, count)
@@ -507,7 +518,7 @@ impl BlockCache {
         let Some(slot) = self.lookup(block) else {
             return false;
         };
-        self.entries[slot].referenced = true;
+        self.entries[slot].touch();
         target.copy_from_slice(&self.data[slot * self.block_size..(slot + 1) * self.block_size]);
         true
     }
@@ -517,10 +528,22 @@ impl BlockCache {
     pub(super) fn load_record<const N: usize>(
         &mut self, block: usize, offset: usize,
     ) -> Option<&[u8; N]> {
+        self.record_with_chances(block, offset, 1)
+    }
+
+    pub(super) fn load_inode_record<const N: usize>(
+        &mut self, block: usize, offset: usize,
+    ) -> Option<&[u8; N]> {
+        self.record_with_chances(block, offset, METADATA_CHANCES)
+    }
+
+    fn record_with_chances<const N: usize>(
+        &mut self, block: usize, offset: usize, chances: u8,
+    ) -> Option<&[u8; N]> {
         block.checked_add(1)?;
         let end = offset.checked_add(N).filter(|end| *end <= self.block_size)?;
         let slot = self.lookup(block)?;
-        self.entries[slot].referenced = true;
+        self.entries[slot].chances = self.entries[slot].chances.max(chances);
         let base = slot * self.block_size;
         self.data[base + offset..base + end].try_into().ok()
     }
@@ -530,7 +553,7 @@ impl BlockCache {
         block.checked_add(1)?;
         let end = offset.checked_add(bytes).filter(|end| *end <= self.block_size)?;
         let slot = self.lookup(block)?;
-        self.entries[slot].referenced = true;
+        self.entries[slot].touch();
         let base = slot * self.block_size;
         Some(&self.data[base + offset..base + end])
     }
@@ -551,7 +574,7 @@ impl BlockCache {
         if bytes > self.block_size { return None; }
         let slot = self.lookup(block)?;
         let entry = &mut self.entries[slot];
-        entry.referenced = true;
+        entry.chances = METADATA_CHANCES;
         if let Some(summary) = &entry.directory {
             if summary.bytes == bytes && query.bits().iter().any(|&bit|
                 summary.names[bit / 64] & (1u64 << (bit % 64)) == 0)
@@ -594,7 +617,7 @@ impl BlockCache {
             #[cfg(test)]
             { self.range_copies += 1; }
             target.copy_from_slice(&self.data[start..start + target.len()]);
-            self.entries[slot].referenced = true;
+            self.entries[slot].touch();
             return true;
         }
         // One request-local slot list covers a normal 64-KiB device transfer
@@ -624,7 +647,7 @@ impl BlockCache {
                 #[cfg(test)]
                 { self.range_copies += 1; }
                 target[copied..copied + len].copy_from_slice(&self.data[source..source + len]);
-                for &slot in &slots[index..end] { self.entries[slot].referenced = true; }
+                for &slot in &slots[index..end] { self.entries[slot].touch(); }
                 copied += len;
                 index = end;
             }
@@ -649,7 +672,7 @@ impl BlockCache {
             let len = (run * self.block_size - start).min(target.len() - copied);
             let source = slot * self.block_size + start;
             target[copied..copied + len].copy_from_slice(&self.data[source..source + len]);
-            for entry in &mut self.entries[slot..slot + run] { entry.referenced = true; }
+            for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copied += len;
             copies += 1;
         }
@@ -825,7 +848,9 @@ impl BlockCache {
                 *hand = start;
             }
             let mut chosen = None;
-            for _ in 0..(end - start) * 2 {
+            // Even a ring full of protected entries must yield a clean
+            // victim after the maximum credit and one final visit.
+            for _ in 0..(end - start) * (usize::from(METADATA_CHANCES) + 1) {
                 let slot = *hand;
                 let next = slot + 1;
                 *hand = if next == end { start } else { next };
@@ -833,8 +858,8 @@ impl BlockCache {
                 if entry.dirty.is_some() {
                     continue;
                 }
-                if entry.referenced {
-                    entry.referenced = false;
+                if entry.chances != 0 {
+                    entry.chances -= 1;
                 } else {
                     chosen = Some(slot);
                     break;
@@ -873,7 +898,7 @@ impl BlockCache {
             data_owner,
             submitted: false,
             background: false,
-            referenced: true,
+            chances: 1,
             directory: None,
         };
         Some(slot)

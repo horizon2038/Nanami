@@ -24,19 +24,22 @@ static int collect(pid_t pid) {
     return WEXITSTATUS(status);
 }
 
+static __attribute__((noinline)) int child_apic(void) {
+    pid_t child = vfork();
+    if (!child) _exit(apic());
+    return collect(child);
+}
+
 static int observe(int fd) {
     struct placement row = { .before = apic() };
-    pid_t child = vfork();
-    if (child == 0)
-        _exit(apic());
-    int status = collect(child);
+    int status = child_apic();
     if (status < 0) return 1;
     row.child = (unsigned)status;
     row.after_exit = apic();
 
     char *const args[] = { "true", NULL };
     char *const env[] = { NULL };
-    child = vfork();
+    pid_t child = vfork();
     if (child == 0) {
         execve("/usr/bin/true", args, env);
         _exit(127);
@@ -44,6 +47,20 @@ static int observe(int fd) {
     if (collect(child) != 0) return 2;
     row.after_exec = apic();
     return write(fd, &row, sizeof row) == sizeof row ? 0 : 3;
+}
+
+// A private fork and two vfork calls advance three ordinary assignments.
+// Sampling only the first child can alias a three-core rotation exactly.
+static int consecutive(void) {
+    const unsigned start = apic();
+    for (unsigned i = 0; i < 12; ++i) {
+        int core = child_apic();
+        if (core < 0) return 5;
+        unsigned after = apic();
+        printf("SERIES %u %u %d %u\n", i, start, core, after);
+        if (after != start && getenv("EXPECT_STABLE_PARENT")) return 6;
+    }
+    return 0;
 }
 
 int main(void) {
@@ -64,5 +81,12 @@ int main(void) {
     close(channel[0]);
     close(channel[1]);
     printf("VFORK-PASS samples=16 moved=%u\n", moved);
-    return getenv("EXPECT_STABLE_PARENT") && moved ? 4 : 0;
+    if (getenv("EXPECT_STABLE_PARENT") && moved) return 4;
+    if (getenv("PROBE_VFORK_SERIES")) {
+        if (fflush(stdout)) return 5;
+        pid_t parent = fork();
+        if (!parent) return consecutive();
+        if (collect(parent) != 0) return 6;
+    }
+    return 0;
 }

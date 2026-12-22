@@ -1357,6 +1357,40 @@ do
 done
 ```
 
+### Four-vCPU syscall repeat on 22 December 2026
+
+The 12:35:44 JST KVM comparison used one build each of `01f8d89` and
+`e126878`. Each mode used ABBA followed by BAAB. The first mode alternated
+at every position. All 16 boots reported 31 cases including the empty
+bracket. Each boot verified execution on guest CPU 0 at 62 boundaries.
+This supplemental comparison has no concurrent Linux measurements.
+
+| Median time (µs), lower is better | Primary before | After | Isolated before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.411 | 1.453 | 1.483 |
+| Raw clock_gettime | 25.732 | 26.078 | 26.880 | 29.635 |
+| Anonymous mmap, 4 KiB | 2.254 | 2.269 | 2.204 | 2.249 |
+| Anonymous mmap, 2 MiB | 2.279 | 2.319 | 2.259 | 2.299 |
+| munmap, 4 KiB | 2.334 | 2.299 | 4.914 | 4.804 |
+| fork, parent return | 226.858 | 229.072 | 241.265 | 233.080 |
+
+Both isolated mapping sizes took longer in all four adjacent pairs.
+The increases across boot medians were 2.05% and 1.77%. Raw isolated
+clock queries rose by 10.25% across boot medians, with two faster and
+two slower pairs. Other services also had different loaded bytes, so
+this comparison alone cannot isolate the effect of pathname placement.
+Keep the first boot, which took 257 s from launcher invocation through
+result collection and had a 285 ms in-guest calibration interval. All
+guest clock estimates were within 0.11% of the QMP rate. Conversion
+uses the QMP rate throughout.
+
+```sh
+base=bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$base.json" \
+  --output "$base-recheck.json"
+```
+
 ### Paired boot audit on 22 December 2026
 
 The 12:20:25 JST snapshot covered 228 paired-run files plus four

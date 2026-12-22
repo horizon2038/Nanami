@@ -818,3 +818,40 @@ fn unavailable_placement_is_not_polled_on_every_batch() {
     run.peer_created();
     run.observe(None, |local| { assert!(!local); Some(false) });
 }
+
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/arch/x86_64.rs"]
+mod arch_syscalls;
+#[cfg(target_arch = "x86_64")]
+mod linux_file_burst {
+    use super::arch_syscalls::*;
+    use super::file_burst::short_file_reply;
+
+    #[test]
+    fn completed_seek_and_small_file_reads_preserve_locality() {
+        for n in [SYS_LSEEK, SYS_FSTAT, SYS_CLOSE, SYS_GETCWD, SYS_OPENAT, SYS_OPEN] {
+            assert!(short_file_reply(n, 0, || unreachable!()));
+            assert!(!short_file_reply(n, -9, || unreachable!()));
+        }
+        assert!(short_file_reply(SYS_OPENAT, -2, || unreachable!()));
+        for n in [SYS_READ, SYS_PREAD64] {
+            for bytes in [0, 1, 4096] {
+                assert!(short_file_reply(n, bytes, || true));
+                assert!(!short_file_reply(n, bytes, || false));
+            }
+            for bytes in [-1, 4097] {
+                assert!(!short_file_reply(n, bytes, || unreachable!()));
+            }
+        }
+        for n in [SYS_WRITE, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_FUTEX] {
+            assert!(!short_file_reply(n, 0, || unreachable!()));
+        }
+    }
+}
+
+const ENOENT: usize = 2;
+const ENOTDIR: usize = 20;
+const LINUX_PAGE_SIZE: usize = 4096;
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/file_burst.rs"]
+mod file_burst;

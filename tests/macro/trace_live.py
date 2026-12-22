@@ -12,6 +12,7 @@ import tempfile
 
 from run import BENCH, M, ROOT, HERE, lock_runner, read, sha, save
 from pressure import snapshot
+from exit_trace import events
 
 
 def verify_source(adapter, revision):
@@ -84,7 +85,8 @@ def live(revision, boots, folder):
             try:
                 trial['exit'] = sp.run([sys.executable,'-B',script,name,'kvm',label,'240'],cwd=desktop).returncode
                 adapter['read_trial'](destination,trial,signature)
-                if '[exit.notify]' not in trial['artifacts']['serial.log']['text']:
+                rows = events(trial['artifacts']['serial.log']['text'])
+                if not any(row['kind']=='notify' for row in rows):
                     raise ValueError('no diagnostic trace from guest')
             except Exception as exc:
                 trial.update(status='failed',error=repr(exc))
@@ -94,8 +96,7 @@ def live(revision, boots, folder):
                 # Keep all diagnostic rows even when the retained serial tail is short.
                 log = destination/'serial.log'
                 if log.is_file():
-                    trial['diagnostics'] = [line for line in log.read_text(errors='replace').splitlines()
-                                            if '[exit.' in line or 'fatal signal=' in line]
+                    trial['diagnostics'] = list(events(log.read_text(errors='replace')))
                 save(path,doc)
             print(i,trial['status'],trial.get('elapsed_ns',trial.get('error')),flush=True)
         doc['status'] = 'completed' if all(b['status']=='completed' for b in doc['boots']) else 'partial'

@@ -59,10 +59,10 @@ pub(super) struct WritebackFailure {
     pub blocks: usize,
 }
 
-// A lookup that reuses an inode table or directory block earns two
-// additional CLOCK passes. Ordinary fills keep their single second chance.
-// The credit belongs to this block version and resets on every replacement.
-const METADATA_CHANCES: u8 = 3;
+// Dirty writes can leave just one I/O window for clean short reads.
+// Let reused directory and inode blocks survive several passes of a
+// streaming workload. A replacement always starts with ordinary credit.
+const METADATA_CHANCES: u8 = 8;
 
 #[derive(Clone, Copy, Default)]
 struct Entry {
@@ -847,28 +847,30 @@ impl BlockCache {
             if *hand < start || *hand >= end {
                 *hand = start;
             }
+            // Prefer the first expired entry. If the entire ring gets a
+            // second chance, take the least protected clean entry in hand
+            // order. Limit work to one sweep even under dirty pressure.
             let mut chosen = None;
-            // Even a ring full of protected entries must yield a clean
-            // victim after the maximum credit and one final visit.
-            for _ in 0..(end - start) * (usize::from(METADATA_CHANCES) + 1) {
-                let slot = *hand;
-                let next = slot + 1;
-                *hand = if next == end { start } else { next };
+            let mut lowest = u8::MAX;
+            for slot in (*hand..end).chain(start..*hand) {
                 let entry = &mut self.entries[slot];
                 if entry.dirty.is_some() {
                     continue;
                 }
-                if entry.chances != 0 {
-                    entry.chances -= 1;
-                } else {
+                if entry.chances < lowest {
+                    lowest = entry.chances;
                     chosen = Some(slot);
-                    break;
+                    if lowest == 0 {
+                        break;
+                    }
                 }
+                entry.chances -= 1;
             }
             let Some(slot) = chosen else {
                 assert!(dirty.is_none());
                 return None;
             };
+            *hand = if slot + 1 == end { start } else { slot + 1 };
             if let Some(old) = self.entries[slot].block {
                 self.index.remove(&old);
             }

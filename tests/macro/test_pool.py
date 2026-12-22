@@ -24,6 +24,45 @@ class Balanced(unittest.TestCase):
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
 
     @patch('pool.compatible',return_value=True)
+    def test_full_builds_require_one_changed_service_and_fixed_inputs(self,_):
+        def bundle(number,arm,service):
+            doc = self.pair(number,arm)
+            m = doc['metadata']
+            del m['base_commit'],m['alter_build']
+            files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto')}
+            files[service] += str(arm)
+            esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
+            components = {'/bin/'+k:v for k,v in files.items() if k not in esp}
+            esp['disk.img'] = 'disk'+str(number)
+            m.update(binaries=files,plan_sha256='plan',submodules={},rustc='rustc',gcc='gcc',clang='clang',
+                     linux='linux',debian='debian',image_sha256='image'+str(number),
+                     build_bundle=dict(owner='nanami-alpha-core-placement',commit=arm,
+                         deb_disk_donor='donor',source='full',placement='default',
+                         components=components,file_sha256=esp))
+            return doc
+        for service in ('alpha','ext2-server'):
+            a = [bundle(i,0,service) for i in (1,4)]
+            b = [bundle(i,1,service) for i in (2,3)]
+            result = pool(a,b)
+            self.assertEqual(result['workloads']['cmd'][ALTER]['time_ratio'],.5)
+            self.assertEqual(result['smp_builds'][1][1]['disk'],'disk3')
+            with self.assertRaisesRegex(ValueError,'mixed SMP'):
+                pool([self.pair(1,0),a[1]],b)
+            m = b[1]['metadata']
+            d = m['build_bundle']
+            for target,key in ((m,'plan_sha256'),(m,'rustc'),(d,'placement'),(d,'commit'),
+                               (d,'deb_disk_donor'),(d['components'],'/bin/other'),
+                               (d['file_sha256'],service),(m['binaries'],'kernel')):
+                with self.subTest(service=service,key=key),patch.dict(target,{key:'different'}):
+                    with self.assertRaises(ValueError):
+                        pool(a,b)
+            for doc in b:
+                m = doc['metadata']
+                m['binaries']['kernel'] = m['build_bundle']['file_sha256']['kernel'] = 'new'
+            with self.assertRaisesRegex(ValueError,'one Alpha or ext2'):
+                pool(a,b)
+
+    @patch('pool.compatible',return_value=True)
     def test_reject_changed_validation_logic(self,_):
         a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
         for doc in a+b:

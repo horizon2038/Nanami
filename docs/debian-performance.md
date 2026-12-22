@@ -338,6 +338,15 @@ per-boot medians. Reported times below are medians across boots, in ms.
 Lower is better. Linux is remeasured for both arms. Treat these small
 samples as descriptive.
 
+The same command accepts complete SMP images with a
+`nanami-alpha-core-placement` build manifest. Use separate, unprofiled
+baseline and candidate records. The comparison allows a change to
+exactly one of Alpha and ext2. It checks the donor, placement, installed
+components, boot payloads, toolchain and measurement scripts across
+all plans. Regenerating filesystem metadata can change the disk image
+hash. The pooled JSON preserves each build and guest image hash under
+`smp_builds`. Keep diagnostic records in a separate analysis.
+
 For a full order-balanced plot, use the pooled JSON as the input and
 point `--pooled` at the raw result directory. The plotter checks every
 source run and reconstructs the pooled summary before drawing the bars.

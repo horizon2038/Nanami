@@ -10,6 +10,76 @@ BLOCK = ('flush_operations','flush_total_time_ns','wr_operations','wr_bytes',
          'wr_total_time_ns','rd_operations','rd_bytes','rd_total_time_ns')
 
 
+def placement_bundle(meta):
+    return meta.get('build_bundle',{}).get('owner')=='nanami-alpha-core-placement'
+
+
+def check_placement_bundles(arms):
+    """Validate full SMP builds independently of the single-payload overlay format."""
+    first = arms[0][0]['metadata']
+    if not placement_bundle(first):
+        raise ValueError('mixed SMP bundles or measurement code')
+    original = first['build_bundle']
+    fixed = ('scripts','plan_sha256','firmware','runner_dependencies','submodules',
+             'build','rustc','clang','gcc','linux','debian')
+    for runs in arms:
+        for doc in runs:
+            meta = doc['metadata']
+            if (not placement_bundle(meta) or meta['phase']=='profile'
+                    or any(k in meta for k in ('base_commit','profile','alpha_build','ext2_build','alter_build'))
+                    or any(k not in meta or meta[k]!=first.get(k) for k in fixed)):
+                raise ValueError('mixed SMP bundles or measurement code')
+            bundle = meta['build_bundle']
+            if (bundle.get('commit')!=meta['commit']
+                    or any(not bundle.get(k) or bundle[k]!=original.get(k)
+                           for k in ('deb_disk_donor','components','placement','source'))):
+                raise ValueError('unmatched SMP donor, placement or components')
+            binaries = meta['binaries']
+            esp = bundle.get('file_sha256',{})
+            if (set(esp)!={'kernel','alpha','ext2-server','disk.img'}
+                    or not esp['disk.img'] or not meta.get('image_sha256')
+                    or set(binaries)!={'kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto'}
+                    or any(not value or value!=esp.get(name,bundle['components'].get('/bin/'+name))
+                           for name,value in binaries.items())
+                    or binaries!=runs[0]['metadata']['binaries']):
+                raise ValueError('inconsistent SMP binary hashes')
+    left,right = (runs[0]['metadata']['binaries'] for runs in arms)
+    changed = {k for k in left if left[k]!=right.get(k)}
+    if left.keys()!=right.keys() or changed not in ({'alpha'},{'ext2-server'}):
+        raise ValueError('expected one Alpha or ext2 replacement')
+
+
+def check_overlay(base, meta, arm, index, service):
+    revision = arm['commit']
+    ext2 = service=='ext2-server'
+    def fixed(m):
+        return (m.get('base_commit',m['commit']),
+                [m[k] for k in ('firmware','runner_dependencies','build')],
+                m.get('alter_build',{}).get('receiver_sha256'),
+                {k:v for k,v in m['binaries'].items() if k!=service},
+                [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')],
+                m['scripts'].get('validation.py'))
+    if fixed(base)!=fixed(meta):
+        raise ValueError('unmatched guest or measurement code')
+    elif service=='alpha':
+        build = meta.get('alpha_build',{})
+        if ('ext2_build' in meta or 'alter_build' in meta or base['base_commit']!=base['commit']
+                or build.get('commit')!=revision or build.get('sha256')!=meta['binaries'][service]
+                or build.get('base_sha256')!=base['alpha_build']['full_sha256']
+                or not build.get('loaded_sha256') or set(build.get('launch_symbols',{}))!=LAUNCH_SYMBOLS
+                or build!=arm['alpha_build']):
+            raise ValueError('unmatched Alpha payload')
+    elif ext2 and index==0:
+        if 'ext2_build' in meta or meta['binaries'][service]!=base['binaries'][service]:
+            raise ValueError('expected an unchanged filesystem control')
+    else:
+        build = meta['ext2_build' if ext2 else 'alter_build']
+        if build['commit']!=revision or build['sha256']!=meta['binaries'][service]:
+            raise ValueError('service does not match selected build')
+        if ext2 and build['base_sha256']!=base['binaries'][service]:
+            raise ValueError('unmatched original filesystem service')
+
+
 def check_runs(arms, independent=False):
     if len(arms)!=2 or not arms[0] or len(arms[0])!=len(arms[1]):
         raise ValueError('unequal run counts')
@@ -24,6 +94,9 @@ def check_runs(arms, independent=False):
     if alpha and (ext2 or 'alpha_build' not in base):
         raise ValueError('Alpha needs two matched payloads')
     service = 'alpha' if alpha else ('ext2-server' if ext2 else 'alter-linux')
+    bundled = any(placement_bundle(doc['metadata']) for arm in arms for doc in arm)
+    if bundled:
+        check_placement_bundles(arms)
     signatures = set()
     ids = set()
     order = []
@@ -44,32 +117,8 @@ def check_runs(arms, independent=False):
                 raise ValueError('expected a baseline followed by a candidate comparison')
             if not compatible(first,doc) or first['environment']!=doc['environment']:
                 raise ValueError('environment, applications or plans differ')
-            def fixed(m):
-                return (m.get('base_commit',m['commit']),
-                        [m[k] for k in ('firmware','runner_dependencies','build')],
-                        m.get('alter_build',{}).get('receiver_sha256'),
-                        {k:v for k,v in m['binaries'].items() if k!=service},
-                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')],
-                        m['scripts'].get('validation.py'))
-            if fixed(base)!=fixed(meta):
-                raise ValueError('unmatched guest or measurement code')
-            if alpha:
-                build = meta.get('alpha_build',{})
-                if ('ext2_build' in meta or 'alter_build' in meta or base['base_commit']!=base['commit']
-                        or build.get('commit')!=revision or build.get('sha256')!=meta['binaries'][service]
-                        or build.get('base_sha256')!=base['alpha_build']['full_sha256']
-                        or not build.get('loaded_sha256') or set(build.get('launch_symbols',{}))!=LAUNCH_SYMBOLS
-                        or build!=runs[0]['metadata']['alpha_build']):
-                    raise ValueError('unmatched Alpha payload')
-            elif ext2 and index==0:
-                if 'ext2_build' in meta or meta['binaries'][service]!=base['binaries'][service]:
-                    raise ValueError('expected an unchanged filesystem control')
-            else:
-                build = meta['ext2_build' if ext2 else 'alter_build']
-                if build['commit']!=revision or build['sha256']!=meta['binaries'][service]:
-                    raise ValueError('service does not match selected build')
-                if ext2 and build['base_sha256']!=base['binaries'][service]:
-                    raise ValueError('unmatched original filesystem service')
+            if not bundled:
+                check_overlay(base, meta, runs[0]['metadata'], index, service)
             if not all(b['status']=='completed' and b['affinity_verified'] for b in doc['boots']):
                 raise ValueError('incomplete boot')
             for name,case in summary(doc).items():
@@ -116,6 +165,12 @@ def pool(before,after,independent=False):
     arms = before,after
     profile,order,omissions = check_runs(arms,independent)
     provenance = {}
+    if placement_bundle(before[0]['metadata']):
+        # Recreating the filesystem can change the disk hash. Keep each
+        # container and final guest image identity alongside the ELF hashes.
+        provenance['smp_builds'] = [[dict(binaries=d['metadata']['binaries'],
+            disk=d['metadata']['build_bundle']['file_sha256']['disk.img'],
+            image=d['metadata']['image_sha256']) for d in arm] for arm in arms]
     if all('alter_build' in doc['metadata'] for arm in arms for doc in arm):
         linked = [[doc['metadata']['alter_build']['sha256'] for doc in arm] for arm in arms]
         if any(len(set(group))>1 for group in linked):

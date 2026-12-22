@@ -25,7 +25,7 @@ def applications(Case, pipeline, digest, data):
         return (checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'),
                 (pipeline(f'find {directory} -type f | wc -l'),'256\n'))
     archive = ['/usr/bin/tar','--sort=name','-cf','tree.tar','tree']
-    # Eight translation units for both serial and parallel builds.
+    # Eight objects plus main.c compiled in the link command.
     makefile = ('all: main.c '+ ' '.join(f'f{i}.o' for i in range(8)) +
                 '\n\tgcc -O2 -o result $^\n')
     source = ('#include <stdio.h>\n'+''.join(f'unsigned f{i}(void);\n' for i in range(8))+
@@ -37,6 +37,15 @@ def applications(Case, pipeline, digest, data):
     setup += '; for i in {0..7}; do echo "unsigned f$i(void) { return $i; }" >f$i.c; done'
     clean_build = (cmd(setup),)
     programs = {
+        'fifo-transfer': Case('process','bash',
+            pipeline('cat /opt/records > channel & writer=$!; sha256sum < channel; wait "$writer"'),
+            n,'bytes',digest(data),
+            prepare=(cmd('rm -f channel; mkfifo -m 600 channel; test -p channel; '
+                         'exec 3<>channel; exec 4>&3; exec 3>&-; rm channel; '
+                         'mkfifo -m 600 channel; test -p channel; exec 5<>channel; '
+                         'echo old >&4; echo new >&5; read -r -t 2 new <&5; '
+                         'read -r -t 2 old <&4; test "$new/$old" = new/old; exec 4>&-; exec 5>&-'),),
+            verify=(cmd('test -p channel; rm channel'),)),
         'openssl-encrypt': Case('cpu','openssl',encrypt,n,'bytes',
                                 verify=((decrypt,''),checked('clear'))),
         'openssl-decrypt': Case('cpu','openssl',decrypt,n,'bytes',
@@ -54,10 +63,19 @@ def applications(Case, pipeline, digest, data):
         'remove-tree': Case('metadata','coreutils',['/usr/bin/rm','-r','tree'],256,'files',
                             prepare=files,verify=(cmd('test ! -e tree'),)),
     }
-    for jobs in (1,4):
-        programs[f'build-j{jobs}'] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}'],
-                                         9,'translation_units',prepare=clean_build,
-                                         verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
+    # GNU Make 4.4 defaults to a named FIFO for its parallel jobserver.
+    # Check type and round trip outside the timed region. A regular file
+    # can otherwise produce correct object files while spinning on EOF.
+    fifo = (pipeline('cd project; mkfifo -m 600 jobs; test -p jobs; '
+                     'exec 3<>jobs; echo token >&3; read -r -t 2 token <&3; '
+                     'test "$token" = token; exec 3>&-; rm jobs; echo fifo-ok'), 'fifo-ok\n')
+    for jobs,style in [(1,''),(4,''),(4,'pipe')]:
+        options = ['--jobserver-style='+style] if style else []
+        name = f'build-j{jobs}' + ('-'+style if style else '')
+        steps = (*clean_build,fifo) if jobs>1 and not style else clean_build
+        programs[name] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}',*options],
+                              9,'translation_units',prepare=steps,
+                              verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
     return programs
 
 
@@ -101,13 +119,16 @@ def http_case(Case,pipeline,digest,data):
     url = 'http://127.0.0.1:8180/records'
     args = ['/usr/bin/curl','--noproxy','*','--fail','--silent','--show-error','--max-time','30',
             '--output','download','--write-out','%{http_code} %{size_download}',url]
-    start = (f"rm -f download; printf '%s' '{conf}' > nginx.conf; "
-             'nginx -c /tmp/nginx.conf; '
-             'for i in {1..50}; do '
-             f'if curl -sSfI --noproxy "*" --max-time 1 {url} >/dev/null 2>&1; then exit 0; fi; '
-             'sleep 0.05; done; exit 1')
-    finish = ('nginx -c /tmp/nginx.conf -s quit; '
+    # Keep launch and readiness in separate samples even if the worker
+    # never responds. Retry refusal while it starts, not a connected stall.
+    start = f"rm -f download macro-nginx.log; printf '%s' '{conf}' > nginx.conf; nginx -c /tmp/nginx.conf"
+    ready = ('for i in {1..50}; do '
+             f'if curl -sSfI --noproxy "*" --max-time 2 {url} >/dev/null 2>http-check.log; then exit 0; '
+             'else status=$?; fi; '
+             'if test "$status" != 7; then break; fi; sleep 0.05; done; '
+             'cat http-check.log >&2; tail -n 12 macro-nginx.log >&2; exit "$status"')
+    finish = ('read -r pid < macro-nginx.pid; [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; kill -QUIT "$pid"; '
               'for i in {1..50}; do test ! -e macro-nginx.pid && exit 0; sleep 0.05; done; exit 1')
     return Case('network','curl',args,len(data),'bytes',f'200 {len(data)}',
-                prepare=((pipeline(start),''),),
+                prepare=((pipeline(start),''),(pipeline(ready),'')),
                 verify=((['/usr/bin/sha256sum','download'],digest(data,'download')),(pipeline(finish),'')))

@@ -665,6 +665,10 @@ pub struct Runtime {
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
     pub trace_ever_enabled: bool,
+    // Alpha may move a blocked loader only if there is a second CPU.
+    // Sample once during startup so a single-core vfork adds no placement IPC.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    pub loader_placement: bool,
     pub syscall_filters: syscall_filters::Filters,
     pub signals_pending: bool,
     pub managed: alloc::vec::Vec<ManagedProcess>,
@@ -791,6 +795,8 @@ impl Runtime {
             declined_anonymous_run: core::cell::Cell::new(None),
             trapped_faults: 0,
             trace_ever_enabled: false,
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            loader_placement: nanami_runtime::request_nanami_info_smp().is_ok_and(|info| info.enabled),
             syscall_filters: syscall_filters::Filters::new(),
             signals_pending: false,
             managed: task_slots::new(),

@@ -66,6 +66,8 @@ pub enum Burst {
     Idle,
     Counting { count: u8, last: u64 },
     Local { last: u64 },
+    AwaitParent { left: u8 },
+    Loading { left: u8, last: u64 },
     Unavailable,
 }
 
@@ -83,6 +85,46 @@ impl Burst {
 
     pub fn peer_created(&mut self) {
         if self.unavailable() { *self = Self::Idle; }
+    }
+
+    // A vfork parent is runnable again after exec. It may start other
+    // children. Do not request co-location until it actually waits.
+    pub fn after_vfork_exec(&mut self) {
+        if matches!(*self, Self::Idle | Self::Counting { .. }) {
+            *self = Self::AwaitParent { left: Self::SAMPLE };
+        }
+    }
+
+    pub fn starting(&self) -> bool {
+        matches!(*self, Self::AwaitParent { .. } | Self::Loading { .. })
+    }
+
+    pub fn awaiting_parent(&self) -> bool {
+        matches!(*self, Self::AwaitParent { .. })
+    }
+
+    // Bound both the wait observation window and the number of replies
+    // before we relinquish the temporary CPU. Never move a running task.
+    pub fn startup_reply(
+        &mut self, stamp: Option<u64>, waiting: bool, request: impl FnOnce(bool) -> Option<bool>,
+    ) {
+        *self = match (*self, stamp) {
+            (Self::AwaitParent { .. }, Some(t)) if waiting => match request(true) {
+                Some(true) => Self::Loading { left: 32, last: t },
+                Some(false) => Self::Unavailable,
+                None => Self::Idle,
+            },
+            (Self::AwaitParent { left }, Some(_)) if left > 1 => Self::AwaitParent { left: left - 1 },
+            (Self::AwaitParent { .. }, _) => Self::Idle,
+            (Self::Loading { left, last }, Some(t))
+                if waiting && left > 1 && t.wrapping_sub(last) <= Self::GAP =>
+                    Self::Loading { left: left - 1, last: t },
+            (Self::Loading { .. }, _) => {
+                if request(false) != Some(false) { return; }
+                Self::Idle
+            }
+            _ => return,
+        };
     }
 
     pub fn observe(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {

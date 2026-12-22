@@ -75,8 +75,9 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         crate::state::page_window::report_lease_diagnostics("end", pid);
                         // Emitted only after the timed scope stops. Syscall-fault
                         // totals INCLUDE dispatch; do not add both as exclusive time.
-                        nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock=2",
-                            summary.epoch, summary.valid, summary.start, summary.end);
+                        nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock={}",
+                            summary.epoch, summary.valid, summary.start, summary.end,
+                            crate::common::scope_controller::SCOPE_CLOCK);
                         let callers = runtime.syscall_scope.caller_rows();
                         nanami_runtime::println!("[alter.scope-callers] epoch={} rows={} version=1", summary.epoch, callers.len());
                         for row in callers {
@@ -86,6 +87,17 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                 summary.epoch, row.identity.pid, row.identity.tgid, Hex(&row.identity.comm),
                                 Hex(&row.identity.image), row.number,
                                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], row.elapsed);
+                        }
+                        // Keep caller v1 rows compatible with native observers.
+                        // A tail row refers to the same ordered caller array.
+                        let tails = callers.iter().filter(|row| row.tail.calls != 0).count();
+                        nanami_runtime::println!("[alter.scope-tails] epoch={} rows={} min_ns={}",
+                            summary.epoch, tails, crate::common::scope_callers::SLOW_NS);
+                        for (index, row) in callers.iter().enumerate() {
+                            if row.tail.calls != 0 {
+                                nanami_runtime::println!("[alter.scope-tail] epoch={} index={} calls={} ns={} max_ns={}",
+                                    summary.epoch, index, row.tail.calls, row.tail.elapsed, row.tail.maximum);
+                            }
                         }
                         if let Some(rows) = runtime.syscall_scope.event_totals() {
                             for (name, row) in crate::common::scope_controller::EVENT_NAMES.iter().zip(rows) {
@@ -119,6 +131,14 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                             graphics.publish_errors, graphics.overflow,
                         );
                         let gaps = runtime.syscall_scope.gaps();
+                        nanami_runtime::println!("[alter.scope-waits] epoch={} min_ns={} rows={} truncated={}",
+                            summary.epoch, crate::common::scope_gaps::LONG_GAP_NS, gaps.waits.len(), gaps.truncated);
+                        for (w, bin) in &gaps.waits {
+                            nanami_runtime::println!("[alter.scope-wait] epoch={} pid={} parent={} syscall={} deadline={} count={} fd={} events={} pipe={} end={} transport={} peer_port={} readers={} writers={} bytes={} samples={} ns={}",
+                                summary.epoch, w.pid, w.parent, w.number.map_or(-1, |n| n as isize),
+                                w.deadline, w.count, w.fd.unwrap_or(-1), w.events, w.pipe_id, w.pipe_end,
+                                w.transport, w.peer_port, w.readers, w.writers, w.bytes, bin.calls, bin.ns);
+                        }
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];
                             nanami_runtime::println!("[alter.scope-gap-max] epoch={} kind={} ns={}",

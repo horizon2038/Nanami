@@ -65,14 +65,12 @@ pub(super) fn prepend(
     let prefix = 2 + usize::from(script.argument.is_some());
     let argc = snapshot.argc - skip + prefix;
     let bytes = script.interpreter.len() + script.argument.map_or(0, |arg| arg.len()) + path.len();
-    if argc > snapshot.argv_offsets.len()
-        || snapshot
-            .used
-            .checked_add(bytes)
-            .is_none_or(|end| end > LINUX_EXEC_SNAPSHOT_BYTES)
+    if snapshot.used.checked_add(bytes).is_none_or(|end| end > LINUX_EXEC_SNAPSHOT_BYTES)
     {
         return Err(E2BIG);
     }
+    snapshot.argv_offsets.ensure_len(argc)?;
+    snapshot.argv_lens.ensure_len(argc)?;
     snapshot
         .argv_offsets
         .copy_within(skip..snapshot.argc, prefix);

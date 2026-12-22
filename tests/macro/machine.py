@@ -31,7 +31,7 @@ def disk_snapshot(call):
     return next(entry['stats'] for entry in call('query-blockstats') if entry['device']=='disk')
 
 
-def scope_packet(stream):
+def scope_packet(stream, hz=None, bounds=None):
     tag, size = header(stream)
     if tag!='SCOPE' or size not in ('0','8272'):
         raise ValueError('unexpected scope size')
@@ -42,15 +42,21 @@ def scope_packet(stream):
         raise EOFError('truncated scope')
     magic,epoch,mode,start,stop,valid,slots,clock,*data = struct.unpack('<1034Q',packet)
     if (magic!=0x00315043534e414e or not epoch or mode!=1 or stop<start or
-            valid!=1 or slots!=513 or clock!=2):
+            valid!=1 or slots!=513):
         raise ValueError('invalid scope or timing source')
+    if clock!=2:
+        if not hz or clock!=(hz<<8 | 3) or bounds is None:
+            raise ValueError('unverified scope TSC frequency')
+        first,last = (tick*1_000_000_000//hz for tick in bounds)
+        if not start <= first < last <= stop:
+            raise ValueError('scope does not enclose guest TSC interval')
     totals = {}
     for i,(calls,ns) in enumerate(zip(data[::2],data[1::2])):
         if (not calls and ns) or ns>stop-start:
             raise ValueError('inconsistent scope totals')
         if calls:
             totals[str(i)] = dict(calls=calls,elapsed_ns=ns)
-    return dict(epoch=epoch,start_ns=start,stop_ns=stop,syscalls=totals,
+    return dict(epoch=epoch,clock=clock,start_ns=start,stop_ns=stop,syscalls=totals,
                 packet=base64.b64encode(packet).decode('ascii'))
 
 
@@ -104,7 +110,7 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_ca
             row[name] = dict(size=int(total),truncated=int(used)!=int(total),
                              base64=base64.b64encode(payload).decode('ascii'))
         if ready[1]=='2':
-            row['scope'] = scope_packet(stream)
+            row['scope'] = scope_packet(stream,hz,(row['start_ticks'],row['end_ticks']))
     if header(stream) != ['DONE']:
         raise ValueError('guest did not finish')
     record['done_monotonic_ns'] = time.monotonic_ns()
@@ -177,7 +183,11 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                             conn,_ = listener.accept()
                             break
                         except socket.timeout:
-                            pass
+                            if serial.exists():
+                                with serial.open('rb') as log:
+                                    log.seek(max(0,serial.stat().st_size-4096))
+                                    if b'[Nanami][ PANIC]' in log.read():
+                                        raise RuntimeError('Nanami panic before agent connection')
                     with conn,conn.makefile('rb') as stream:
                         conn.settimeout(timeout)
                         receive(stream,system,hz,result,count,timeout,conn,serial,call if profile else None)
@@ -206,12 +216,12 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                     start,end = event['serial_bytes']
                     if profile:
                         event['profile'] = [s for s in payload[start:end].decode(errors='replace').splitlines()
-                                            if 'alter.' in s]
+                                            if any(tag in s for tag in ('alter.', '[exec.profile]', '[exec.drop.profile]', '[reap.profile]'))]
                     event['unsupported'] = [s[:400] for s in payload[start:end].decode(errors='replace').splitlines()
                                             if 'unsupported syscall' in s or 'ENOSYS' in s]
                 result['diagnostics'] = [s[:480] for s in lines if any(w in s.lower() for w in
                     ('unimplemented','unsupported syscall','syscall fallback','fatal fault','panic','fatal signal=',
-                     'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]
+                     'first alpha construction:', 'receiver setup failed','enosys','kernel: a9n','[alter.profile]'))]
             (path/'boot.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
             variables.unlink(missing_ok=True)
             overlay.unlink()

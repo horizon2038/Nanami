@@ -597,13 +597,13 @@ fn large_pie_metadata_uses_a_bounded_window_and_avoids_the_guest_stack() {
     header[104..112].copy_from_slice(&(size as u64 + 4096).to_le_bytes());
     let mut bytes = [0; 31]; // Split header fields across refills.
     let mut copied = 0;
-    let elf = parse_elf64_reader(&mut Window::new(&mut bytes, size, |offset: usize, out: &mut [u8]| {
+    let elf = parse_elf64_reader(&mut Window::new(&mut bytes, size, &mut [], |offset: usize, out: &mut [u8]| {
         for (i, byte) in out.iter_mut().enumerate() {
             *byte = header.get(offset + i).copied().unwrap_or(0);
         }
         copied += out.len();
         Ok(())
-    })).unwrap();
+    }).unwrap()).unwrap();
     let bias = elf.segments[0].virtual_address;
     assert!(bias >= LINUX_STACK_TOP);
     assert_eq!(elf.entry_point, bias + 0x180);
@@ -619,12 +619,12 @@ fn failed_window_fill_never_returns_stale_metadata() {
     use elf_loader::{ElfReader, staging::Window};
     let mut storage = [0; 32];
     let mut reads = 0;
-    let mut source = Window::new(&mut storage, 100, |start: usize, out: &mut [u8]| {
+    let mut source = Window::new(&mut storage, 100, &mut [], |start: usize, out: &mut [u8]| {
         reads += 1;
         out.fill(reads);
         if start == 32 { return Err(CapabilityError::InvalidArgument); }
         Ok(())
-    });
+    }).unwrap();
     assert_eq!(source.read(0, 8).unwrap(), &[1; 8]);
     assert!(source.read(32, 1).is_err());
     assert_eq!(source.read(0, 8).unwrap(), &[3; 8]);
@@ -632,4 +632,103 @@ fn failed_window_fill_never_returns_stale_metadata() {
     assert!(source.read(usize::MAX, 2).is_err());
     assert!(source.read(0, 33).is_err());
     assert_eq!(source.read(99, 1).unwrap(), &[4; 1]);
+}
+
+#[test]
+#[ignore = "requires NANAMI_SPAWN_ELF artifact, counts the actual metadata reader traffic"]
+fn large_immutable_elf_metadata_work() {
+    use elf_loader::{parse_elf64, parse_elf64_reader, staging::Window};
+    let data = std::fs::read(std::env::var("NANAMI_SPAWN_ELF").unwrap()).unwrap();
+    let expected = parse_elf64(&data).unwrap();
+    for capacity in [0, 16 * 1024 * 1024] {
+        let mut prefix = vec![0xa5; capacity];
+        let mut bytes = 0;
+        let mut fills = 0;
+        let mut frames = 0;
+        let mut storage = [0; PAGE_SIZE];
+        let actual = parse_elf64_reader(&mut Window::new(&mut storage, data.len(), &mut prefix, |pos: usize, dst: &mut [u8]| {
+            bytes += dst.len();
+            fills += 1;
+            frames += (pos % PAGE_SIZE + dst.len()).div_ceil(PAGE_SIZE);
+            dst.copy_from_slice(&data[pos..pos+dst.len()]);
+            Ok(())
+        }).unwrap()).unwrap();
+        assert_eq!(actual.entry_point, expected.entry_point);
+        assert_eq!(actual.ipc_buffer_start, expected.ipc_buffer_start);
+        assert_eq!(actual.segment_count, expected.segment_count);
+        for (x, y) in actual.segments.iter().zip(&expected.segments) {
+            assert_eq!((x.offset, x.virtual_address, x.file_size, x.memory_size),
+                       (y.offset, y.virtual_address, y.file_size, y.memory_size));
+        }
+        assert_eq!(actual.segment_permissions, expected.segment_permissions);
+        println!("ELF-METADATA scratch={capacity} bytes={} fills={fills} copied={bytes} frame-lookups={frames}", data.len());
+    }
+}
+
+#[test]
+fn immutable_metadata_refills_once_per_prefix_page_across_table_switches() {
+    use elf_loader::{ElfReader, staging::Window};
+    let mut scratch = [0xa5; 97];
+    let mut storage = [0; 32];
+    for generation in [1u8, 2] {
+        let expected: Vec<_> = (0u8..133).map(|i| generation ^ i).collect();
+        let mut copied = Vec::new();
+        let mut window = Window::new(&mut storage, expected.len(), &mut scratch, |offset, out| {
+            copied.push((offset, out.len()));
+            out.copy_from_slice(&expected[offset..offset + out.len()]);
+            Ok(())
+        }).unwrap();
+        for &(offset, length) in &[(0, 5), (70, 7), (2, 4), (31, 8), (66, 5), (96, 1),
+                                    (96, 2), (99, 1), (120, 13), (0, 4), (133, 0)] {
+            assert_eq!(window.read(offset, length).unwrap(), &expected[offset..offset + length]);
+        }
+        assert!(window.read(120, 14).is_err());
+        assert!(window.read(0, 33).is_err());
+        assert!(window.read(usize::MAX, 1).is_err());
+        assert_eq!(copied, [(0,32),(64,32),(32,32),(96,1),(96,32),(120,13)]);
+    }
+}
+
+#[test]
+fn failed_metadata_prefix_page_is_reloaded_and_keeps_its_valid_neighbour() {
+    use elf_loader::{ElfReader, staging::Window};
+    let mut prefix = [0x55; 96];
+    let mut storage = [0; 32];
+    let mut calls = 0;
+    let mut reader = Window::new(&mut storage, 59, &mut prefix, |offset, out| {
+        calls += 1;
+        assert!(offset + out.len() <= 59);
+        out.fill(calls);
+        if calls == 2 { return Err(CapabilityError::PermissionDenied); }
+        Ok(())
+    }).unwrap();
+    assert!(matches!(reader.read(30, 5), Err(CapabilityError::PermissionDenied)));
+    assert_eq!(reader.read(30, 5).unwrap(), &[1, 1, 3, 3, 3]);
+    assert_eq!(reader.read(58, 1).unwrap(), &[3]);
+}
+
+#[test]
+fn windowed_parser_matches_direct_reader_across_prefix_boundaries() {
+    use elf_loader::{parse_elf64, parse_elf64_reader, staging::Window};
+    let original = sparse_test_elf();
+    let mut scratch = vec![0x55; original.len() + 8];
+    for length in [0, 6, 63, 64, 4096+55, 8192+255, 16384+47, 20498, original.len()] {
+        let data = &original[..length];
+        for capacity in [0, 7, 4096, 4097, 8192+66, 16384+25, 20489, original.len()+8] {
+            let mut storage = [0; 32];
+            let mut window = Window::new(&mut storage, length, &mut scratch[..capacity], |offset, out| {
+                out.copy_from_slice(&data[offset..offset+out.len()]);
+                Ok(())
+            }).unwrap();
+            match (parse_elf64_reader(&mut window), parse_elf64(data)) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.ipc_buffer_start, b.ipc_buffer_start);
+                    assert_eq!(a.entry_point, b.entry_point);
+                    assert_eq!(a.segment_permissions, b.segment_permissions);
+                }
+                (Err(a), Err(b)) => assert_eq!(a as usize, b as usize),
+                _ => panic!("metadata mismatch at length {length} with {capacity} cached bytes"),
+            }
+        }
+    }
 }

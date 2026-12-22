@@ -31,10 +31,38 @@ impl Gap {
     const EMPTY: Self = Self { kind: GapKind::NoReply, ns: 0,
         from: Endpoint::EMPTY, to: Endpoint::EMPTY };
 }
+/// Snapshot of an Alter-managed task at the end of a long receive.
+/// The same interval can be visible to multiple tasks and descriptors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wait {
+    pub pid: usize,
+    pub parent: usize,
+    pub number: Option<usize>,
+    pub deadline: bool,
+    pub count: usize,
+    pub fd: Option<i32>,
+    pub events: i16,
+    // 0 other, 1 pipe reader, 2 pipe writer. Never retain a guest pointer.
+    pub pipe_end: u8,
+    // The peer port identifies the service without retaining IP addresses
+    // or packet contents. A zero transport denotes a non-Internet FD.
+    pub transport: u8,
+    pub peer_port: u16,
+    pub pipe_id: usize,
+    pub readers: usize,
+    pub writers: usize,
+    pub bytes: usize,
+}
+
+pub(crate) const LONG_GAP_NS: u64 = 10_000_000;
+const MAX_WAITS: usize = 128;
+
 pub(crate) struct Gaps {
     pub bins: [[Bin; LIMITS_NS.len()]; GAP_NAMES.len()],
     pub maximum_ns: [u64; GAP_NAMES.len()],
     pub valid: bool,
+    pub waits: alloc::vec::Vec<(Wait, Bin)>,
+    pub truncated: bool,
     top: [Gap; 16],
     used: usize,
 }
@@ -42,6 +70,7 @@ impl Gaps {
     pub const fn new() -> Self {
         Self { bins: [[Bin::EMPTY; LIMITS_NS.len()]; GAP_NAMES.len()],
             maximum_ns: [0; GAP_NAMES.len()], valid: true,
+            waits: alloc::vec::Vec::new(), truncated: false,
             top: [Gap::EMPTY; 16], used: 0 }
     }
     pub fn record(&mut self, kind: GapKind, ns: u64, from: Endpoint, to: Endpoint) {
@@ -62,6 +91,23 @@ impl Gaps {
         self.top[position] = Gap { kind, ns, from, to };
         self.used = (self.used + 1).min(self.top.len());
     }
+    pub fn observe_wait(&mut self, key: Wait, ns: u64) {
+        if ns < LONG_GAP_NS {
+            return;
+        }
+        if let Some((_, bin)) = self.waits.iter_mut().find(|(k, _)| *k == key) {
+            if let (Some(calls), Some(total)) = (bin.calls.checked_add(1), bin.ns.checked_add(ns)) {
+                *bin = Bin { calls, ns: total };
+            } else {
+                self.truncated = true;
+            }
+        } else if self.waits.len() == MAX_WAITS || self.waits.try_reserve(1).is_err() {
+            self.truncated = true;
+        } else {
+            self.waits.push((key, Bin { calls: 1, ns }));
+        }
+    }
+
     pub fn top(&self) -> &[Gap] { &self.top[..self.used] }
 }
 

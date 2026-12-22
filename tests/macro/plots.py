@@ -3,24 +3,52 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 from statistics import median
 from analyze import LINUX, ALTER, compatible, summary
+from pool import pool
 from profiles import intervals
+
+
+def pooled_views(record, directory):
+    """Reconcile the aggregate against the source runs before drawing whiskers."""
+    def load(run_id):
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z',run_id):
+            raise ValueError('expected a UTC run ID')
+        doc = json.loads((directory/(run_id+'-macro-benchmark.json')).read_bytes())
+        if doc['metadata']['run_id'] != run_id:
+            raise ValueError('unexpected run ID')
+        return doc
+    arms = [[load(run_id) for run_id in ids] for ids in record['runs']]
+    if record['diagnostic'] or len(arms)!=2 or pool(*arms)!=record:
+        raise ValueError('expected a reproducible uninstrumented aggregate')
+    def view(docs):
+        # Render-only view. Preserve the exact run IDs and never write a
+        # synthetic raw run. Re-index boot pairs once across the whole arm.
+        first = docs[0]
+        names = [doc['metadata']['run_id'] for doc in docs]
+        cases = {k:dict(case,boots=case['boots']*len(docs)) for k,case in first['workloads'].items()}
+        count = next(iter(first['workloads'].values()))['boots']
+        boots = [dict(b,pair=b['pair']+i*count)
+                 for i,doc in enumerate(docs) for b in doc['boots']]
+        return dict(first,metadata=dict(first['metadata'],run_ids=names),
+                    workloads=cases,boots=boots)
+    return tuple(view(arm) for arm in arms)
 
 
 def bar_chart(path, names, series, label, errors=True):
     if not names:
         return
-    styles = ('fill=white','fill=black!55')
-    width = min(15,24 // len(names))
+    styles = ('fill=black!55',) if len(series)==1 else ('fill=white','fill=black!55')
+    width = min(17,44 // len(names))
     ticks = ','.join(str(i) for i in range(len(names)))
     labels = ','.join('{'+name.replace('_',r'\_')+'}' for name in names)
     lines = [r'% Bars show boot medians. Whiskers span the minimum to maximum boot median.'
              if errors else r'% Descriptive aggregates. No error bars.',
              r'\begin{tikzpicture}',r'\begin{axis}[',
-             r'width=\columnwidth,height=5.1cm,ybar=1pt,ymin=0,',
+             r'width=\columnwidth,height=5.1cm,ybar=2pt,ymin=0,',
              f'bar width={width}pt,',
-             r'axis lines*=left,axis on top,ymajorgrids,grid style={black!15},',
+             r'axis lines*=left,ymajorgrids,grid style={black!15},',
              r'tick label style={font=\scriptsize},label style={font=\scriptsize},',
              r'xticklabel style={rotate=27,anchor=east},',
              r'legend style={at={(0.5,1.05)},anchor=south,draw=none,font=\scriptsize},',
@@ -103,27 +131,51 @@ def generate(after,out,before=None,profile=None,serial=None):
         bar_chart(out/f'categories-{i//4}.tex',list(categories)[i:i+4],aggregate,
                   'Geomean time / Linux (lower is better)',False)
     if profile:
-        if (after['metadata']['commit']!=profile['metadata']['commit'] or
-            any(after['environment'][k]!=profile['environment'][k] for k in ('vcpus','accel'))):
-            raise ValueError('profile mismatch')
-        points = {}
-        for r in intervals(profile):
-            name = r['workload']
-            if r['calls'] and name in names and (profile['workloads'][name]['command']
-                                                    ==after['workloads'][name]['command']):
-                points.setdefault(name,[]).append(r['calls'])
-        with (out/'frequency.tex').open('x') as f:
-            print(r'% Diagnostic count divided by matching uninstrumented median. One point per workload.',file=f)
-            print(r'\begin{tikzpicture}\begin{axis}[width=\columnwidth,height=5.1cm,xmin=0,ymin=0,'
-                  r'xlabel={Estimated calls/ms},ylabel={Time / Linux (lower is better)},font=\scriptsize]',file=f)
-            for name,counts in points.items():
-                x = median(counts)/median(time[ALTER][name])
-                y = relative[ALTER][name][0]
-                print(r'\addplot[only marks,black] coordinates {'+f'({x:.6g},{y:.6g})'+'}; % '+name,file=f)
-            print(r'\end{axis}\end{tikzpicture}',file=f)
-
-
+        frequency_panels(out,after,profile,names,time,relative)
     booklet(out,after,before,serial)
+
+
+def frequency_panels(out,after,profile,names,time,relative):
+    if (after['metadata']['commit']!=profile['metadata']['commit'] or
+            after['metadata']['debian']!=profile['metadata']['debian'] or
+            any(after['environment'][k]!=profile['environment'][k] for k in ('vcpus','accel'))):
+        raise ValueError('profile mismatch')
+    def operation(case):
+        return {k:v for k,v in case.items() if k not in ('iterations','warmups','boots','timeout_s')}
+    counts = {}
+    for row in intervals(profile):
+        name = row['workload']
+        if row['system']!=ALTER or not row['calls'] or name not in names:
+            continue
+        if operation(profile['workloads'][name])!=operation(after['workloads'][name]):
+            raise ValueError('profile measured a different task')
+        counts.setdefault(name,{}).setdefault(row['pair'],[]).append(row['calls'])
+    if not counts:
+        raise ValueError('no matched Alter/Linux syscall counts')
+    totals = {k:median(median(rows) for rows in boots.values()) for k,boots in counts.items()}
+    rates = {k:[v/median(time[ALTER][k])] for k,v in totals.items()}
+    # Preserve the standalone fragment name for existing paper sources.
+    # Use the same order in the chart and its numeric time-ratio key.
+    with (out/'frequency.tex').open('x') as f:
+        for index in range(0,len(counts),4):
+            keys = list(counts)[index:index+4]
+            chart = out/f'calls-{index//4}.tex'
+            bar_chart(chart,keys,{ALTER:rates},'Estimated calls/ms',False)
+            print(r'\noindent\begin{minipage}{\columnwidth}',file=f)
+            if index==0:
+                print(r'\textbf{System calls and relative execution time}\par\smallskip'
+                      r'\footnotesize Median calls per profiled command divided by the '
+                      r'corresponding uninstrumented median time in ms. '
+                      r'Time is relative to Linux (lower is better). '
+                      r'Frequency describes the workload. It does not measure time spent in system calls.'
+                      r'\par Profile \texttt{'+profile['metadata']['run_id']+r'}\par\bigskip',file=f)
+            print(r'\input{'+chart.name+r'}\par\smallskip\footnotesize'
+                  r'\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}'
+                  r'\hline Task & Calls & Calls/ms & Time / Linux \\ \hline',file=f)
+            for k in keys:
+                print(k.replace('_',r'\_')+f' & {totals[k]:g} & {rates[k][0]:.2f} & '
+                      +f'{relative[ALTER][k][0]:.2f}'+r' \\',file=f)
+            print(r'\hline\end{tabular*}\end{minipage}\par\bigskip',file=f)
 
 
 def booklet(out,after,before,serial):
@@ -145,12 +197,15 @@ def booklet(out,after,before,serial):
         print(r'\section*{'+header+'}',file=f)
         print(r'\noindent\small Each bar represents the median of boot medians. '
               r'Whiskers show their range. Relative values divide the two medians. '
-              r'Time includes process creation and exit. Buffered writes can defer work. '
-              r'Both sync tests include the final data flush.\par\medskip',file=f)
+              r'Time includes process creation and exit.\par\medskip',file=f)
+        if set(after['workloads']).intersection(('write-sync','stream-sync','write-buffered')):
+            print(r'\noindent Buffered writes can defer work. Synchronous writes include '
+                  r'the final data flush.\par\medskip',file=f)
         for label,doc in [('Before',before),('Measured',after),('Single vCPU',serial)]:
             if doc:
                 record = doc['metadata']
-                print(r'\noindent '+label+r' \texttt{'+record['run_id']+' / '+record['commit'][:9]+r'}\par',file=f)
+                for run_id in record.get('run_ids',[record['run_id']]):
+                    print(r'\noindent '+label+r' \texttt{'+run_id+' / '+record['commit'][:9]+r'}\par',file=f)
         print(r'\medskip',file=f)
         if before:
             print(r'\noindent\footnotesize\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}'
@@ -174,6 +229,8 @@ def booklet(out,after,before,serial):
                 if i==0:
                     print(r'\textbf{'+title+r'}\par\bigskip',file=f)
                 print(r'\input{'+path.name+r'}\end{minipage}\par\bigskip',file=f)
+        if (out/'frequency.tex').is_file():
+            print(r'\input{frequency.tex}',file=f)
         print(r'\end{document}',file=f)
 
 
@@ -182,9 +239,16 @@ if __name__=='__main__':
     p.add_argument('run',type=Path)
     p.add_argument('output',type=Path)
     p.add_argument('--before',type=Path)
+    p.add_argument('--pooled',type=Path,metavar='BENCH',
+                   help='read a pool.py result as the run and verify its sources in BENCH')
     p.add_argument('--profile',type=Path)
     p.add_argument('--single-vcpu',type=Path)
     args = p.parse_args()
     def read(path):
         return json.loads(path.read_bytes()) if path else None
-    generate(read(args.run),args.output,read(args.before),read(args.profile),read(args.single_vcpu))
+    before, after = read(args.before),read(args.run)
+    if args.pooled:
+        if before:
+            p.error('a pooled input already contains its control')
+        before, after = pooled_views(after,args.pooled)
+    generate(after,args.output,before,read(args.profile),read(args.single_vcpu))

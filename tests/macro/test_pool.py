@@ -1,0 +1,105 @@
+import unittest
+from unittest.mock import patch
+from pool import ALTER, LINUX, pool
+
+
+class Balanced(unittest.TestCase):
+    def pair(self,number,arm):
+        meta = dict(commit=arm,run_id=str(number),phase='candidate' if arm else 'baseline',
+                    binaries={'alter-linux':arm,'other':1},base_commit=0,firmware={},runner_dependencies={},
+                    alter_build=dict(receiver_sha256='same',commit=arm,sha256=arm),
+                    scripts={k:1 for k in ('machine.py','measure.c','run.py','images.py')},build='same')
+        boots = []
+        for name in (LINUX,ALTER):
+            ns = 100 if name==LINUX else (200 if arm else 400)
+            boots.append(dict(system=name,status='completed',affinity_verified=True,pair=0,
+                trials=[dict(valid=True,warmup=False,workload='cmd',index=0)],
+                samples=[dict(index=0,elapsed_ns=ns,host_elapsed_ns=ns,monotonic_ns=ns)]))
+        return dict(metadata=meta,environment={},status='completed',boots=boots,
+                    workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
+
+    @patch('pool.compatible',return_value=True)
+    def test_weight_and_provenance(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        row = pool(a,b)['workloads']['cmd']
+        self.assertEqual(row[ALTER]['time_delta_pct'],-50)
+        self.assertEqual(row[LINUX]['time_ratio'],1)
+        for left,right in [(a,b[::-1]),(a,b[:1]),(a,[b[0],b[0]]),(a,[b[0],self.pair(5,1)])]:
+            with self.assertRaises(ValueError):
+                pool(left,right)
+        b[0]['metadata']['binaries']['other'] = 2
+        with self.assertRaises(ValueError):
+            pool(a,b)
+
+    def test_arrival_jitter_keeps_all_timed_rows_and_excludes_warmup(self):
+        from clock_check import compare
+        before,after = self.pair(1,0),self.pair(2,1)
+        boot = after['boots'][1]
+        boot['samples'][0]['host_elapsed_ns'] = 100
+        boot['trials'].append(dict(boot['trials'][0],warmup=True,index=1))
+        result = compare((before,after),ALTER,'cmd')
+        self.assertEqual(result['time_ratio'],dict(elapsed_ns=.5,monotonic_ns=.5,host_elapsed_ns=.25))
+        self.assertEqual(len(result['after']['review']),1)
+        self.assertEqual(result['after']['review'][0]['index'],0)
+        boot['samples'][0]['monotonic_ns'] = 0
+        with self.assertRaises(ValueError):
+            compare((before,after),ALTER,'cmd')
+
+    @patch('pool.compatible',return_value=True)
+    def test_filesystem_donor(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for d in a+b:
+            m = d['metadata']
+            m.pop('alter_build')
+            m['binaries'] = {'alter-linux':0,'ext2-server':m['commit']}
+            if m['commit']:
+                m['ext2_build'] = dict(commit=1,sha256=1,base_sha256=0)
+            else:
+                m.pop('base_commit')
+        self.assertEqual(pool(a,b)['workloads']['cmd'][ALTER]['time_ratio'],.5)
+        b[1]['metadata']['ext2_build']['base_sha256'] = 1
+        with self.assertRaises(ValueError):
+            pool(a,b)
+
+    @patch('pool.compatible',return_value=True)
+    def test_pooled_plots_reconcile_every_boot_and_refuse_stale_inputs(self,_):
+        import json
+        from pathlib import Path
+        import tempfile
+        from plots import pooled_views
+        from analyze import summary
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in a+b:
+                meta = doc['metadata']
+                meta['run_id'] = f"20261221T00000{meta['run_id']}Z"
+                path = Path(tmp)/(meta['run_id']+'-macro-benchmark.json')
+                path.write_text(json.dumps(doc))
+            record = pool(a,b)
+            first,last = pooled_views(record, Path(tmp))
+            for doc,value in ((first,400),(last,200)):
+                self.assertEqual([boot['pair'] for boot in doc['boots']], [0,0,1,1])
+                row = summary(doc)['cmd']
+                self.assertTrue(row['eligible'])
+                self.assertEqual(row[ALTER]['elapsed_ns']['per_boot'],[value,value])
+            b[-1]['boots'][-1]['samples'][0]['elapsed_ns'] += 1
+            path.write_text(json.dumps(b[-1]))
+            with self.assertRaises(ValueError):
+                pooled_views(record, Path(tmp))
+
+    @patch('pool.compatible',return_value=True)
+    def test_alpha_pair_rejects_mixed_payloads_and_booters(self,_):
+        from alpha_payload import LAUNCH_SYMBOLS
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        for d in a+b:
+            m = d['metadata']
+            m.pop('alter_build')
+            m['binaries'] = {'alter-linux':0,'alpha':m['commit']}
+            m['alpha_build'] = dict(commit=m['commit'],sha256=m['commit'],base_sha256=3,
+                                    full_sha256=3+m['commit'],loaded_sha256='bytes',
+                                    launch_symbols=dict.fromkeys(LAUNCH_SYMBOLS,4096))
+        self.assertEqual(pool(a,b)['workloads']['cmd'][ALTER]['time_ratio'],.5)
+        for key in ('base_sha256','loaded_sha256','launch_symbols','sha256','commit'):
+            build = b[1]['metadata']['alpha_build']
+            with patch.dict(build,{key:'changed'}), self.assertRaises(ValueError):
+                pool(a,b)

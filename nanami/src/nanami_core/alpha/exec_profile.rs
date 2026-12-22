@@ -26,14 +26,65 @@ pub(super) fn stamp() -> u64 {
     }
 }
 
-pub(super) fn report(pid: usize, image_pages: usize, stamps: [u64; 6]) {
+/// Non-overlapping subintervals of the image phase. Keep all output
+/// after the last sample, including on the large private-page path.
+#[derive(Default)]
+pub(super) struct Image {
+    entry: u64,
+    admitted: u64,
+    staged: u64,
+    fills: usize,
+    copied: usize,
+    aliases: usize,
+    runs: usize,
+    private: usize,
+    alias_ticks: u64,
+    private_ticks: u64,
+}
+
+impl Image {
+    pub(super) fn admitted(entry: u64) -> Self {
+        Self { entry, admitted: stamp(), ..Self::default() }
+    }
+
+    pub(super) fn refill(&mut self, bytes: usize) {
+        if ENABLED {
+            self.fills += 1;
+            self.copied += bytes;
+        }
+    }
+
+    pub(super) fn parsed(&mut self) {
+        self.staged = stamp();
+    }
+
+    pub(super) fn alias_range(&mut self, pages: usize, start: u64) {
+        if ENABLED {
+            self.alias_ticks += stamp().saturating_sub(start);
+            self.aliases += pages;
+            self.runs += 1;
+        }
+    }
+
+    pub(super) fn private_page(&mut self, start: u64) {
+        if ENABLED {
+            self.private_ticks += stamp().saturating_sub(start);
+            self.private += 1;
+        }
+    }
+}
+
+pub(super) fn report(pid: usize, image_pages: usize, stamps: [u64; 6], detail: Image) {
     if !ENABLED {
         return;
     }
     let ticks = core::array::from_fn::<_, 5, _>(|i| stamps[i + 1].saturating_sub(stamps[i]));
     crate::force_info!(
-        "[exec.profile] pid={} image-pages={} unmap={} space={} plan={} image={} stack={} counter-ticks=true",
-        pid, image_pages, ticks[0], ticks[1], ticks[2], ticks[3], ticks[4]
+        "[exec.profile] pid={} image-pages={} unmap={} space={} plan={} image={} stack={} aliases={} runs={} private={} alias-ticks={} private-ticks={} admission={} stage={} prepare={} window-fills={} window-bytes={} counter-ticks=true",
+        pid, image_pages, ticks[0], ticks[1], ticks[2], ticks[3], ticks[4],
+        detail.aliases, detail.runs, detail.private, detail.alias_ticks, detail.private_ticks,
+        detail.admitted.saturating_sub(detail.entry), detail.staged.saturating_sub(detail.admitted),
+        stamps[0].saturating_sub(detail.staged), detail.fills, detail.copied
     );
 }
 

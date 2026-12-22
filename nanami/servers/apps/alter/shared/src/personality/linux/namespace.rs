@@ -255,7 +255,13 @@ pub(super) fn resolve_for_open(
     runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word,
     follow: bool, open_flags: Word,
 ) -> Result<ResolvedPath, i32> {
-    resolve_inner(runtime, pid, dirfd, input_bytes, follow, false, Some(open_flags))
+    resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::lookup(follow), false, Some(open_flags))
+}
+
+pub(super) fn resolve_for_mkdir(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word,
+) -> Result<Word, i32> {
+    Ok(resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::Mkdir, false, None)?.bytes)
 }
 
 pub(super) fn decode_metadata(
@@ -315,7 +321,20 @@ fn resolve_at_with_metadata(
     follow: bool,
     with_metadata: bool,
 ) -> Result<ResolvedPath, i32> {
-    resolve_inner(runtime, pid, dirfd, input_bytes, follow, with_metadata, None)
+    resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::lookup(follow), with_metadata, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalComponent {
+    Follow,
+    NoFollow,
+    Mkdir,
+}
+
+impl FinalComponent {
+    fn lookup(follow: bool) -> Self {
+        if follow { Self::Follow } else { Self::NoFollow }
+    }
 }
 
 fn resolve_inner(
@@ -323,7 +342,7 @@ fn resolve_inner(
     pid: Word,
     dirfd: Word,
     input_bytes: Word,
-    follow: bool,
+    last: FinalComponent,
     with_metadata: bool,
     open_flags: Option<Word>,
 ) -> Result<ResolvedPath, i32> {
@@ -373,6 +392,15 @@ fn resolve_inner(
         path[prefix_bytes] = b'/';
     }
     path[prefix_bytes + separator..total].copy_from_slice(input);
+    // For mkdir the final directory is the object being created. Other
+    // operations still require an existing directory before a trailing slash.
+    // Preserve the original length checks, root and every interior component.
+    let mut total = total;
+    if last == FinalComponent::Mkdir {
+        while total > 1 && path[total - 1] == b'/' {
+            total -= 1;
+        }
+    }
     // /dev, /proc and /sys are personality-owned mounts, not disk directories.
     if is_linux_virtual_path(path.as_ptr() as Word, total) {
         unsafe {
@@ -395,13 +423,13 @@ fn resolve_inner(
             pid,
             LINUX_AT_FDCWD,
             bytes,
-            follow,
+            last,
             with_metadata,
             open_flags,
         );
     }
     let mut flags = VFS_PATH_ALLOW_MISSING;
-    if follow {
+    if last == FinalComponent::Follow {
         flags |= VFS_PATH_FOLLOW_FINAL;
     }
     let mut open = open_flags;

@@ -24,11 +24,15 @@ MMAP_PHASES = (
     'anonymous-reserve', 'source-fill', 'source-finish', 'view-maintenance',
     'memfd-reserve', 'memfd-metadata', 'shared-construct', 'memfd-private',
 )
-IO_PHASES = (
+BASE_IO_PHASES = (
     'open-path', 'open-resolve', 'open-install', 'open-virtual', 'open-provider',
     'read-posix', 'read-posix-cursor', 'read-unix', 'read-pipe', 'read-network', 'read-virtual',
     'read-terminal', 'read-resource',
     'drm-clips', 'drm-surface', 'drm-copy', 'drm-publish',
+)
+IO_PHASES = BASE_IO_PHASES + (
+    'write-copy', 'write-posix', 'exec-strings', 'exec-image', 'exec-interpreter',
+    'exec-replace-shareable', 'exec-replace-private', 'exec-install', 'exec-track', 'exec-stack',
 )
 SHARED_PHASES = ('single-page', 'backing-pages', 'alias-pages', 'publish-rights')
 CALLER_OUTCOMES = ('positive', 'zero', 'again', 'interrupted', 'error', 'park',
@@ -116,7 +120,7 @@ def decode_io_phases(serial, epoch, span):
             raise ValueError('impossible IO phase total')
         phases[name] = {'calls': calls, 'elapsed_ns': ns}
     total = sum(row['elapsed_ns'] for row in phases.values())
-    if set(phases) != set(IO_PHASES) or total > span:
+    if set(phases) not in (set(BASE_IO_PHASES), set(IO_PHASES)) or total > span:
         raise ValueError('missing or overlapping IO phases')
     return {'measured_leaf_ns': total, 'phases': phases,
             'limits': 'Independent nested breakdown, not added to dispatch/event/mapping elapsed. '

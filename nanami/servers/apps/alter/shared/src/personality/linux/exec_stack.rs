@@ -2,11 +2,29 @@ use super::{
     align_down_usize, install_freebsd_exec_tls, log_exec_image_entry, log_exec_stack,
     map_request_error, process_diagnostics_enabled, read_current_elf_metadata,
     register_linux_stack_mappings, write_exec_registers, CurrentElfMetadata, ExecStringSnapshot,
-    OsPersonality, Runtime, Word, ALTER_LAUNCH_MAX_ARGS, ALTER_LAUNCH_MAX_ENVS, AT_BASE, AT_CLKTCK,
+    OsPersonality, Runtime, Word, E2BIG, AT_BASE, AT_CLKTCK,
     AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_PHDR,
     AT_PHENT, AT_PHNUM, AT_PLATFORM, AT_RANDOM, AT_SECURE, AT_UID, EINVAL, EIO, ENOMEM, ESRCH,
     LINUX_EXEC_PATH_MAX, LINUX_EXEC_STACK_BYTES, LINUX_PAGE_SIZE, LINUX_STACK_TOP, PLATFORM,
 };
+
+// The image replacement is irreversible. Account for every aligned string,
+// NUL, pointer and both alignment gaps before asking Alpha to replace it.
+pub(super) fn validate_stack(snapshot: &ExecStringSnapshot, path_len: usize) -> Result<(), i32> {
+    let aligned = |len: usize| (len + 1).next_multiple_of(8);
+    let strings = snapshot.argv_lens[..snapshot.argc].iter()
+        .chain(&snapshot.env_lens[..snapshot.envc])
+        .map(|&len| aligned(len)).sum::<usize>()
+        + usize::from(snapshot.argc == 0) * aligned(0)
+        + aligned(path_len) + aligned(crate::common::random::AUX_RANDOM_BYTES)
+        + aligned(PLATFORM.len());
+    // Leave space for AT_SYSINFO_EHDR even if the vDSO is unavailable.
+    let table = (snapshot.argc.max(1) + snapshot.envc + 3 + 19 * 2) * 8;
+    if strings.next_multiple_of(16) + table + 16 > LINUX_EXEC_STACK_BYTES {
+        return Err(E2BIG);
+    }
+    Ok(())
+}
 
 pub(super) fn rewrite_linux_stack(
     runtime: &mut Runtime,
@@ -46,8 +64,9 @@ pub(super) fn rewrite_linux_stack(
     let mut argc = snapshot.argc;
     let stack_base = LINUX_STACK_TOP - LINUX_EXEC_STACK_BYTES as Word;
     let mut cursor = LINUX_EXEC_STACK_BYTES;
-    let mut argv_guest = [0usize; ALTER_LAUNCH_MAX_ARGS];
-    let mut env_guest = [0usize; ALTER_LAUNCH_MAX_ENVS];
+    // Reconstruct guest addresses from the same lengths while writing
+    // the table. No second argument-sized allocation after exec-memory.
+    let mut env_top = stack_base + cursor;
 
     let mut i = 0usize;
     while i < snapshot.envc {
@@ -57,14 +76,13 @@ pub(super) fn rewrite_linux_stack(
             cursor,
             snapshot.env_offsets[i],
             snapshot.env_lens[i],
-            &mut env_guest[i],
-            stack_base,
         )?;
         i += 1;
     }
 
+    let mut arg_top = stack_base + cursor;
     if argc == 0 {
-        cursor = push_bytes_to_stack(stack_buffer, cursor, b"", &mut argv_guest[0], stack_base)?;
+        cursor = push_bytes_to_stack(stack_buffer, cursor, b"")?.0;
         argc = 1;
     } else {
         i = 0;
@@ -75,38 +93,30 @@ pub(super) fn rewrite_linux_stack(
                 cursor,
                 snapshot.argv_offsets[i],
                 snapshot.argv_lens[i],
-                &mut argv_guest[i],
-                stack_base,
             )?;
             i += 1;
         }
     }
 
-    let mut execfn_guest = 0usize;
-    cursor = push_bytes_to_stack(
+    let execfn_guest;
+    (cursor, execfn_guest) = push_bytes_to_stack(
         stack_buffer,
         cursor,
         &exec_path[..exec_path_len],
-        &mut execfn_guest,
-        stack_base,
     )?;
     let mut random_bytes = zeroize::Zeroizing::new([0; crate::common::random::AUX_RANDOM_BYTES]);
     runtime.random.fill(random_bytes.as_mut()).map_err(|_| EIO)?;
-    let mut random_guest = 0usize;
-    cursor = push_bytes_to_stack(
+    let random_guest;
+    (cursor, random_guest) = push_bytes_to_stack(
         stack_buffer,
         cursor,
         random_bytes.as_ref(),
-        &mut random_guest,
-        stack_base,
     )?;
-    let mut platform_guest = 0usize;
-    cursor = push_bytes_to_stack(
+    let platform_guest;
+    (cursor, platform_guest) = push_bytes_to_stack(
         stack_buffer,
         cursor,
         PLATFORM,
-        &mut platform_guest,
-        stack_base,
     )?;
 
     let vdso = crate::common::vdso::install(runtime, pid, personality).map_err(map_request_error)?;
@@ -130,7 +140,10 @@ pub(super) fn rewrite_linux_stack(
     out += 8;
     i = 0;
     while i < argc {
-        write_stack_word(stack_buffer, out, argv_guest[i] as Word);
+        let len = if snapshot.argc == 0 { 0 } else { snapshot.argv_lens[i] };
+        arg_top -= len + 1;
+        write_stack_word(stack_buffer, out, arg_top);
+        arg_top = align_down_usize(arg_top, 8);
         out += 8;
         i += 1;
     }
@@ -138,7 +151,9 @@ pub(super) fn rewrite_linux_stack(
     out += 8;
     i = 0;
     while i < snapshot.envc {
-        write_stack_word(stack_buffer, out, env_guest[i] as Word);
+        env_top -= snapshot.env_lens[i] + 1;
+        write_stack_word(stack_buffer, out, env_top);
+        env_top = align_down_usize(env_top, 8);
         out += 8;
         i += 1;
     }
@@ -164,9 +179,9 @@ pub(super) fn rewrite_linux_stack(
     out = write_aux(stack_buffer, out, AT_GID, 0);
     out = write_aux(stack_buffer, out, AT_EGID, 0);
     out = write_aux(stack_buffer, out, AT_SECURE, 0);
-    out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
-    out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);
-    out = write_aux(stack_buffer, out, AT_PLATFORM, platform_guest as Word);
+    out = write_aux(stack_buffer, out, AT_RANDOM, stack_base + random_guest);
+    out = write_aux(stack_buffer, out, AT_EXECFN, stack_base + execfn_guest);
+    out = write_aux(stack_buffer, out, AT_PLATFORM, stack_base + platform_guest);
     if vdso != 0 {
         out = write_aux(stack_buffer, out, crate::common::vdso::AT_SYSINFO_EHDR, vdso);
     }
@@ -220,8 +235,6 @@ pub(super) fn push_snapshot_string_to_stack(
     cursor: usize,
     snapshot_offset: usize,
     len: usize,
-    guest_address: &mut usize,
-    stack_base: Word,
 ) -> Result<usize, i32> {
     if snapshot_offset
         .checked_add(len)
@@ -236,17 +249,15 @@ pub(super) fn push_snapshot_string_to_stack(
             len,
         )
     };
-    push_bytes_to_stack(stack_buffer, cursor, bytes, guest_address, stack_base)
+    Ok(push_bytes_to_stack(stack_buffer, cursor, bytes)?.0)
 }
 
 pub(super) fn push_bytes_to_stack(
     stack_buffer: Word,
     cursor: usize,
     bytes: &[u8],
-    guest_address: &mut usize,
-    stack_base: Word,
-) -> Result<usize, i32> {
-    let mut next = cursor.checked_sub(bytes.len() + 1).ok_or(ENOMEM)?;
+) -> Result<(usize, usize), i32> {
+    let next = cursor.checked_sub(bytes.len() + 1).ok_or(ENOMEM)?;
     unsafe {
         ::core::ptr::copy_nonoverlapping(
             bytes.as_ptr(),
@@ -255,13 +266,11 @@ pub(super) fn push_bytes_to_stack(
         );
         ::core::ptr::write((stack_buffer as usize + next + bytes.len()) as *mut u8, 0);
     }
-    *guest_address = stack_base as usize + next;
     let aligned = align_down_usize(next, 8);
     unsafe {
         ::core::ptr::write_bytes((stack_buffer + aligned) as *mut u8, 0, next - aligned);
     }
-    next = aligned;
-    Ok(next)
+    Ok((aligned, next))
 }
 
 pub(super) fn write_stack_word(stack_buffer: Word, offset: usize, value: Word) {

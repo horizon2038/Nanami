@@ -87,17 +87,25 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
 
 /// A parser view of a validated, immutable source. Only ELF metadata passes
 /// through this window. LOAD contents remain owned by the supervisor.
+/// Symbol lookup alternates between the symbol and string tables. Reuse
+/// the existing image scratch as a sparse prefix, retaining the bounded
+/// sliding window for distant tables and reads that cross the prefix.
 pub struct Window<'a, F> {
     storage: &'a mut [u8],
     bytes: usize,
     start: usize,
     valid: usize,
-    copy: F,
+    prefix: StagedImage<'a, F>,
 }
 
-impl<'a, F> Window<'a, F> {
-    pub fn new(storage: &'a mut [u8], bytes: usize, copy: F) -> Self {
-        Self { storage, bytes, start: 0, valid: 0, copy }
+impl<'a, F> Window<'a, F>
+where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
+    pub fn new(storage: &'a mut [u8], bytes: usize, scratch: &'a mut [u8], copy: F)
+        -> Result<Self, CapabilityError>
+    {
+        let limit = scratch.len().min(bytes);
+        let prefix = StagedImage::new(&mut scratch[..limit], storage.len(), copy)?;
+        Ok(Self { storage, bytes, start: 0, valid: 0, prefix })
     }
 }
 
@@ -109,10 +117,13 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
         let end = offset.checked_add(length).filter(|&end| end <= self.bytes)
             .ok_or(CapabilityError::InvalidArgument)?;
         if length > self.storage.len() { return Err(CapabilityError::InvalidArgument); }
+        if end <= self.prefix.len() {
+            return self.prefix.read(offset, length);
+        }
         if offset < self.start || end > self.start + self.valid {
             self.valid = 0;
             let count = (self.bytes - offset).min(self.storage.len());
-            (self.copy)(offset, &mut self.storage[..count])?;
+            (self.prefix.copy)(offset, &mut self.storage[..count])?;
             self.start = offset;
             self.valid = count;
         }

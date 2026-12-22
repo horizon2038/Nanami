@@ -21,7 +21,9 @@ def boot_images(work):
             'ext2-server':src/'nanami/servers/target/x86_64-unknown-a9n/release/ext2_server'}
 
 
-def prepare(inputs,revision,builds):
+def prepare(inputs,revision,builds,*,alpha_exec=False,alpha_scope_hz=None):
+    if alpha_scope_hz and not alpha_exec:
+        raise ValueError('paired diagnostics need a disposable Alpha build')
     inputs.mkdir(parents=True,exist_ok=True)
     builds.mkdir(parents=True,exist_ok=True)
     rev = sp.check_output(['git','rev-parse','--verify',revision+'^{commit}'],cwd=ROOT,text=True).strip()
@@ -36,11 +38,14 @@ def prepare(inputs,revision,builds):
         with tempfile.TemporaryDirectory(dir=builds) as temp:
             stage = Path(temp)/'stage'
             overlay(archive,stage)
-            sp.run([HERE/'build.sh',stage,rev],check=True)
+            command = [HERE/'build.sh',stage,rev]
+            if alpha_exec:
+                command.append('alpha-exec')
+            sp.run(command,check=True)
             for name,path in boot_images(stage).items():
                 shutil.copyfile(path,stage/name)
             sp.run([HERE/'profile.sh',stage],check=True)
-            sp.run([HERE/'scope.sh',stage],check=True)
+            sp.run([HERE/'scope.sh',stage]+([str(alpha_scope_hz)] if alpha_scope_hz else []),check=True)
             bundle = Path(temp)/'bundle'
             bundle.mkdir()
             for name in ARTIFACTS:
@@ -54,6 +59,8 @@ def prepare(inputs,revision,builds):
         raise ValueError('build revision mismatch')
     for name in ARTIFACTS:
         check(out/name,manifest['files'][name])
+    if (b'[exec.profile]' in (out/'alpha').read_bytes()) != alpha_exec:
+        raise ValueError('unexpected Alpha instrumentation')
     inventory = json.loads((out/'inventory.json').read_text())
     check(archive,inventory['archive_sha256'])
     check(HERE/'measure.c',inventory['agent_source'])

@@ -234,15 +234,10 @@ pub(super) fn sys_write(
         if chunk == 0 {
             return Err(EIO);
         }
-        super::guest_memory::copyin_posix_write(
-            runtime,
-            pid,
-            user_buffer + done,
-            destination,
-            chunk,
-        )?;
-        let written = runtime
-            .write_posix(file.posix_fd, 0, chunk, None)
+        io_stage!(runtime, WriteCopy, super::guest_memory::copyin_posix_write(
+            runtime, pid, user_buffer + done, destination, chunk,
+        ))?;
+        let written = io_stage!(runtime, WritePosix, runtime.write_posix(file.posix_fd, 0, chunk, None))
             .map_err(map_request_error)?;
         done += written;
         if written == 0 || written < chunk {

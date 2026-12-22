@@ -13,8 +13,8 @@ fn align_down_usize(n: usize, align: usize) -> usize { n & !(align - 1) }
 thread_local! { static VDSO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 struct ExecStringSnapshot {
     buffer: Word, used: usize, argc: usize, envc: usize,
-    argv_offsets: [usize; 64], argv_lens: [usize; 64],
-    env_offsets: [usize; 64], env_lens: [usize; 64],
+    argv_offsets: Vec<usize>, argv_lens: Vec<usize>,
+    env_offsets: Vec<usize>, env_lens: Vec<usize>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum OsPersonality { Linux, FreeBsd }
@@ -87,7 +87,8 @@ mod production;
 
 fn snapshot(args: &[Vec<u8>], env: &[Vec<u8>], storage: &mut Vec<u8>) -> ExecStringSnapshot {
     let mut s = ExecStringSnapshot { buffer: 0, used: 0, argc: args.len(), envc: env.len(),
-        argv_offsets: [0; 64], argv_lens: [0; 64], env_offsets: [0; 64], env_lens: [0; 64] };
+        argv_offsets: vec![0; args.len()], argv_lens: vec![0; args.len()],
+        env_offsets: vec![0; env.len()], env_lens: vec![0; env.len()] };
     for (strings, offsets, lens) in [(args, &mut s.argv_offsets, &mut s.argv_lens),
         (env, &mut s.env_offsets, &mut s.env_lens)] {
         for (i, bytes) in strings.iter().enumerate() {
@@ -139,7 +140,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
     let mut seed = 71u64;
     for step in 0..512 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let counts = [0,1,2,7,32,64];
+        let counts = [0,1,2,7,32,64,65,257];
         let argc = counts[(seed >> 32) as usize % counts.len()];
         let envc = counts[(seed >> 40) as usize % counts.len()];
         let size = [0,1,7,8,15,16,31,127,255,511][(seed >> 48) as usize % 10];
@@ -155,6 +156,12 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
         work.fill((step as u8).wrapping_add(1));
         let interpreter = common::dynamic::Interpreter { load_bias: 0x700000, entry: 0x701000 };
         let expected = reference(&args,&env,&path[..pathlen],freebsd,interp);
+        let fit = production::validate_stack(&s, pathlen);
+        if expected.is_err() {
+            assert_eq!(fit, Err(E2BIG));
+        } else if !freebsd && VDSO.with(|v| v.get()!=0) {
+            assert_eq!(fit, Ok(()));
+        }
         let actual = production::rewrite_linux_stack(&mut r, 1, &path, pathlen, &s, 0,
             Some(elf()), if interp { Some(&interpreter) } else { None });
         match expected {

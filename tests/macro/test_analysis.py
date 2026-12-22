@@ -45,3 +45,10 @@ class Statistics(unittest.TestCase):
         doc['metadata']['phase']='baseline'
         record['trials'][0]['valid']=False
         self.assertNotIn('relative',analyze.summary(doc)['copy'])
+
+    def test_parallel_make_needs_verified_transport(self):
+        case = dict(package='make',command=['make','-j4'],threads=4)
+        self.assertTrue(analyze.unverified_jobserver(case))
+        self.assertFalse(analyze.unverified_jobserver(dict(case,threads=1)))
+        self.assertFalse(analyze.unverified_jobserver(dict(case,prepare=[(['check'],'fifo-ok\n')])))
+        self.assertFalse(analyze.unverified_jobserver(dict(case,command=['make','-j4','--jobserver-style=pipe'])))

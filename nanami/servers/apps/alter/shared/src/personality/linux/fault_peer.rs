@@ -252,6 +252,34 @@ pub fn place(
     // one deferred large leaf per task for placement only. Even a matching
     // address says nothing about backing or ownership in a shared VM.
     let previous_leaf = core::mem::take(&mut task.deferred_leaf);
+    if task.burst.starting() {
+        // exec has just released the vfork parent. It cannot have issued
+        // wait4 until the next turn through the event loop.
+        if number == SYS_EXECVE && matches!(action, EmulationAction::Resume)
+            && task.burst.awaiting_parent()
+        {
+            return;
+        }
+        let parent = task.parent_pid;
+        let pending = task.burst.awaiting_parent();
+        // Follow synchronous loader requests only. The final unmap, a
+        // blocking operation, a new worker or a long gap ends
+        // this hint. A negative lookup (e.g. /etc/ld.so.preload) is common.
+        let loading = matches!(action, EmulationAction::Return(_)) && matches!(number,
+            SYS_BRK | SYS_MMAP | SYS_MPROTECT | SYS_FSTAT | SYS_NEWFSTATAT | SYS_PREAD64
+            | SYS_ACCESS | SYS_OPENAT | SYS_CLOSE | SYS_READ | SYS_ARCH_PRCTL
+            | SYS_SET_TID_ADDRESS | SYS_SET_ROBUST_LIST | SYS_RSEQ | SYS_PRLIMIT64);
+        let stamp = if loading { nanami_runtime::diagnostics::local_stamp() } else { None };
+        let waiting = stamp.is_some() && parent != 0 && runtime.managed_process(parent).is_some_and(|p|
+            p.signal_waiting && p.signal_context.number == SYS_WAIT4
+                && (p.signal_wait_target == pid || p.signal_wait_target == Word::MAX))
+            && (!pending || !runtime.managed.iter().any(|p|
+                p.pid != 0 && !p.exited && p.pid != parent && p.pid != pid
+                    && (p.tgid == parent || p.parent_pid == parent)));
+        runtime.managed[slot].burst.startup_reply(stamp, waiting, |local|
+            nanami_runtime::request_process_burst_placement(pid, local).ok());
+        return;
+    }
     let short = match *action {
         EmulationAction::Return(value) if value >= 0 => match number {
             // Local replies should stay on the guest CPU. Retain the

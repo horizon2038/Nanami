@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 import hashlib
 from images import dataset
+from network import URL
 from applications import applications, repository_cases, http_case
 
 ENV = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C', TZ='UTC',
@@ -81,6 +82,12 @@ def cases():
     commands.update(applications(Case,pipeline,digest,data))
     commands.update(repository_cases(Case,pipeline,digest,data))
     commands["http-transfer"] = http_case(Case,pipeline,digest,data)
+    commands["http-download"] = Case(
+        'network','curl',['/usr/bin/curl','--http1.1','--noproxy','*','--fail','--silent',
+                          '--show-error','--max-time','30','--output','/tmp/records.http',
+                          '--write-out','%{http_code} %{size_download}',URL],
+        n,'bytes',f'200 {n}',prepare=((['/usr/bin/rm','-f','/tmp/records.http'],''),),
+        verify=(checked('/tmp/records.http'),))
     return commands
 
 

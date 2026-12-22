@@ -6,6 +6,8 @@ use super::{
     ESRCH, LINUX_EXEC_PATH_MAX,
 };
 
+include!("io_scope_macros.rs");
+
 pub(super) fn sys_execve(
     runtime: &mut Runtime,
     pid: Word,
@@ -40,7 +42,7 @@ pub(super) fn sys_execve(
         );
     }
     let mut snapshot =
-        snapshot_exec_strings(runtime, pid, argv_ptr, envp_ptr).map_err(|errno| {
+        io_stage!(runtime, ExecStrings, snapshot_exec_strings(runtime, pid, argv_ptr, envp_ptr)).map_err(|errno| {
             log_execve_stage_error(runtime, pid, "snapshot-strings", len, errno);
             errno
         })?;
@@ -59,7 +61,7 @@ pub(super) fn sys_execve(
         }
         let vfs_len = translate_guest_path_for_vfs(runtime, pid, path_len)?;
         copy_current_path_to_client_shm(runtime, vfs_len)?;
-        match load_linux_elf_image(runtime, 0, vfs_len) {
+        match io_stage!(runtime, ExecImage, load_linux_elf_image(runtime, 0, vfs_len)) {
             Ok(loaded) => break loaded,
             Err(super::LoadError::InvalidElf) => {
                 if depth == super::exec_script::MAX_INTERPRETERS {
@@ -114,6 +116,7 @@ pub(super) fn sys_execve(
             }
         }
     };
+    super::exec_stack::validate_stack(&snapshot, execfn_len)?;
     let personality = runtime
         .managed_process(pid)
         .map(|process| process.personality)
@@ -128,15 +131,23 @@ pub(super) fn sys_execve(
         b"/alter/linux"
     };
     let interpreter =
-        crate::common::dynamic::prepare_in_root(runtime, &loaded, root).map_err(map_load_error)?;
+        io_stage!(runtime, ExecInterpreter, crate::common::dynamic::prepare_in_root(runtime, &loaded, root)).map_err(map_load_error)?;
     let preferred_image_base = preferred_exec_image_base(personality, &loaded.metadata);
     let exec_elf = current_elf_metadata_from_loaded(&loaded.metadata, preferred_image_base);
     let main_may_share = personality == OsPersonality::Linux
         && runtime.image_cache.immutable_range(loaded.address, loaded.size);
     super::guest_views::invalidate(runtime, pid);
-    let initial_permissions = match
+    // Distinguish eligibility for immutable sharing from proof that Alpha
+    // actually aliased a particular page. The interval includes the RPC.
+    #[cfg(feature = "syscall-scope")]
+    let phase = if main_may_share {
+        crate::common::scope_io::IoPhase::ExecReplaceShareable
+    } else {
+        crate::common::scope_io::IoPhase::ExecReplacePrivate
+    };
+    let initial_permissions = match io_stage!(runtime, @body phase,
         nanami_runtime::request_process_exec_memory_with_permissions(pid, loaded.address, loaded.size, 4)
-    {
+    ) {
         Ok((_, installed)) => installed,
         Err(error) => {
             let error = ExecError::from(error);
@@ -170,11 +181,13 @@ pub(super) fn sys_execve(
         super::private_memory::mark_readonly_shared(runtime, pid);
     }
     if let Some(interpreter) = interpreter.as_ref() {
-        if crate::common::dynamic::install(pid, interpreter).is_err() {
+        if io_stage!(runtime, ExecInstall, crate::common::dynamic::install(pid, interpreter)).is_err() {
             return Err(ExecError::ImageReplaced);
         }
     }
-    if !crate::common::dynamic::track(runtime, pid, &loaded.metadata, interpreter.as_ref(), initial_permissions) {
+    if !io_stage!(runtime, ExecTrack, crate::common::dynamic::track(
+        runtime, pid, &loaded.metadata, interpreter.as_ref(), initial_permissions,
+    )) {
         return Err(ExecError::ImageReplaced);
     }
     // The replacement VM now contains the actual writable ELF segments
@@ -198,7 +211,7 @@ pub(super) fn sys_execve(
             return Err(ExecError::ImageReplaced);
         }
     }
-    if let Err(errno) = rewrite_linux_stack(
+    if let Err(errno) = io_stage!(runtime, ExecStack, rewrite_linux_stack(
         runtime,
         pid,
         &execfn,
@@ -207,7 +220,7 @@ pub(super) fn sys_execve(
         preferred_image_base,
         Some(exec_elf),
         interpreter.as_ref(),
-    ) {
+    )) {
         nanami_runtime::println!(
             "[alter/linux] execve stack rewrite failed pid={} image_base={:#x} errno={}",
             pid,

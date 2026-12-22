@@ -1,5 +1,6 @@
 """Additional application plans with independent output checks."""
 import shlex
+from project_input import mixed_cases
 
 
 def applications(Case, pipeline, digest, data):
@@ -81,6 +82,7 @@ def applications(Case, pipeline, digest, data):
         programs[name] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}',*options],
                               9,'translation_units',prepare=steps,
                               verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
+    programs.update(mixed_cases(Case,pipeline,digest,makefile,source))
     return programs
 
 

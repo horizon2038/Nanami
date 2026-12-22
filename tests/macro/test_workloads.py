@@ -66,3 +66,49 @@ class Workloads(unittest.TestCase):
         self.assertEqual([e['iteration'] for e in events],[-1,0,1,2])
         self.assertTrue(all(e['phase']=='timed' and e['expected_stdout']==repeated.stdout
                             for e in events))
+
+    def test_package_and_clean_build_have_the_same_checked_sources(self):
+        import gzip
+        import io
+        from pathlib import Path
+        import subprocess
+        import tarfile
+        import tempfile
+        from analyze import unverified_jobserver
+        from dataclasses import asdict
+
+        commands = cases()
+        install = commands['dpkg-install']
+        build = commands['unpack-build-j1']
+        parallel = commands['unpack-build-j4-pipe']
+        self.assertEqual(build.prepare,parallel.prepare)
+        self.assertFalse(unverified_jobserver(asdict(parallel)))
+        self.assertIn('--root=/tmp/macro-dpkg',install.command)
+        self.assertIn('--admindir=/tmp/macro-dpkg/var/lib/dpkg',install.verify[0][0])
+        self.assertEqual(install.verify[0][1],'install ok installed macro-source 1.0 all\n')
+        for case in (install,build,parallel):
+            _,events = plan({'case':case},1,1)
+            self.assertEqual([e['phase'] for e in events],['setup']*3+['timed']+['verify']*2
+                             +['setup']*3+['timed']+['verify']*2)
+            self.assertIn('rm -rf',case.prepare[0][0][-1])
+        with tempfile.TemporaryDirectory() as tmp:
+            def capture(argv):
+                return subprocess.check_output(argv,cwd=tmp)
+            # Test fixture creation and extraction only. dpkg installation
+            # and the absolute paths in the plans run in disposable VMs.
+            for case in (install,build):
+                for argv,expected in case.prepare[1:]:
+                    self.assertEqual(capture(argv),expected.encode())
+            deb = install.command[-1]
+            self.assertEqual(capture(['dpkg-deb','--field',deb,'Package']),b'macro-source\n')
+            raw = capture(['dpkg-deb','--fsys-tarfile',deb])
+            self.assertEqual(raw,gzip.decompress((Path(tmp)/'macro-source.tar.gz').read_bytes()))
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                members = [f for f in tar if f.isfile()]
+                self.assertEqual(len(members),10)
+                self.assertTrue(all(f.name.startswith('./usr/src/macro-source/') for f in members))
+            self.assertEqual(capture(['dpkg-deb','--extract',deb,'dest']),b'')
+            for case,root in [(install,'/tmp/macro-dpkg'),(build,'/tmp/macro-build')]:
+                argv,expected = next(item for item in case.verify if item[0][0]=='/usr/bin/sha256sum')
+                actual = capture([a.replace(root,'dest') for a in argv])
+                self.assertEqual(actual,expected.replace(root,'dest').encode())

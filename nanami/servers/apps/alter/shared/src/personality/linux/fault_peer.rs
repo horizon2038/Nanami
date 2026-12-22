@@ -320,7 +320,12 @@ pub fn place(
                 p.pid != 0 && !p.exited && p.pid != parent && p.pid != pid
                     && (p.tgid == parent || p.parent_pid == parent)));
         runtime.managed[slot].burst.startup_reply(stamp, waiting, |local|
-            nanami_runtime::request_process_burst_placement(pid, local).ok());
+            {
+                let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+                #[cfg(feature = "syscall-scope")]
+                runtime.syscall_scope.placement(number, true, local, reply);
+                reply
+            });
         return;
     }
     let short = match *action {
@@ -365,7 +370,12 @@ pub fn place(
         _ => false,
     };
     let stamp = if short { nanami_runtime::diagnostics::local_stamp() } else { None };
-    task.burst.observe(stamp, |local| nanami_runtime::request_process_burst_placement(pid, local).ok());
+    task.burst.observe(stamp, |local| {
+            let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.placement(number, false, local, reply);
+            reply
+        });
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

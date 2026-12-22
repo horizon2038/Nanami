@@ -2562,3 +2562,79 @@ in a copy of the boot list. Pass it to `cargo xtask build --boot-list`
 with the same Debian inputs as the control. Leave `@placement 22 0`
 unchanged. This selects the CPU of ext2 independently of the RTC and
 other priority-22 services. No file metadata is cached in the client.
+
+### Service placement and local page views together
+
+D is the uninstrumented build of `42e7c0e`. With the guest and controller
+on CPU 1, ext2 ran there at priority 22. The RTC remained on CPU 0, PCI
+on CPU 2, AHCI on CPU 3 and HPET on CPU 1. Under the ordinary policy
+ext2 remained on CPU 0. The component hashes for D and C agree except
+for Alpha in the boot archive.
+
+The table gives medians of boot medians in ms. Change compares D with
+A (`472d3ce`) on Alter/Linux. The last column divides D by its Linux
+control. Lower is better. The three process workloads each used four
+independent boots per OS and build, the file workloads two. D ran later
+than A and C. The Linux measurements show how much the control varied.
+
+| CPU 1 workload | Linux A | Linux D | Alter/Linux A | Alter/Linux C | Alter/Linux D | Change | D / Linux D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 67.48 | 705.11 | 531.53 | 538.22 | −23.7% | 7.98 |
+| Shell launches | 59.88 | 61.10 | 611.83 | 503.55 | 375.60 | −38.6% | 6.15 |
+| Pipeline | 14.26 | 14.50 | 257.45 | 199.77 | 188.31 | −26.9% | 12.99 |
+| find | 4.47 | 4.37 | 94.11 | 65.17 | 44.97 | −52.2% | 10.29 |
+| git status | 18.16 | 17.95 | 110.19 | 95.09 | 41.80 | −62.1% | 2.33 |
+| Read and hash | 5.56 | 5.26 | 43.48 | 36.00 | 16.49 | −62.1% | 3.13 |
+| Copy 64 KiB | 3.87 | 3.41 | 46.61 | 39.72 | 26.10 | −44.0% | 7.66 |
+
+All three process jobs had four faster boot medians on D than the
+fastest corresponding A boot. The extra CPU placement change alone
+(C to D) reduced launches by 25.4% and git status by 56.0%. Bash
+substitutions increased by 1.3% relative to C. Linux copy time decreased
+by 12% relative to A, so the full copy difference needs a longer control.
+
+For the default four-vCPU policy the table compares four D boots to
+all twelve A boots, in ms. The last column gives the conservative
+sign-test 95% interval for the A median. Four boots do not support the
+corresponding interval for D by this method. These are separate samples,
+and the A interval alone cannot establish equivalence.
+
+| Default workload | Linux A | Linux D | Alter/Linux A | Alter/Linux D | Change | D / Linux D | A interval, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Substitutions | 69.74 | 66.25 | 182.40 | 183.95 | +0.9% | 2.78 | 179.2–187.2 |
+| Launches | 68.23 | 70.39 | 209.60 | 222.63 | +6.2% | 3.16 | 191.2–258.4 |
+| Pipeline | 17.25 | 16.79 | 44.47 | 45.27 | +1.8% | 2.70 | 44.2–45.6 |
+| Make -j1 | 171.77 | 176.32 | 680.17 | 736.40 | +8.3% | 4.18 | 625.6–806.9 |
+| Make -j4 pipe | 79.16 | 78.25 | 593.60 | 629.61 | +6.1% | 8.05 | 567.4–692.2 |
+
+The last four A boots alone would give −11.6% and −12.6% for Make.
+With C between two pairs of D boots, the corresponding differences
+were +3.6% and −0.4%. The D serial boot medians ranged from 580 to
+928 ms. These results warrant tracking default build time separately
+from CPU 1 locality. On one vCPU, all five D jobs changed by −2.6% to
++1.5% relative to A. Linux shell launch time varied by 21.1% there.
+
+The D microbenchmark used two independent uninstrumented boots per
+configuration with reversed order. The table uses median p50 times in µs.
+Every boot passed all seven guest checks. For A, the percentage changes
+here use the first two uninstrumented boots at each placement to match
+the D sample count.
+
+| vCPUs / CPU | getpid | Raw clock | Anon 4 KiB | Anon 2 MiB | File 64 KiB | fstat | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 0.406 | 32.926 | 2.254 | 2.269 | 11.616 | 3.787 | 238.555 |
+| 4 / 0 | 0.411 | 39.197 | 2.214 | 2.264 | 11.656 | 3.752 | 249.250 |
+| 4 / 1 | 0.421 | 32.966 | 2.244 | 2.279 | 15.148 | 3.777 | 264.162 |
+
+CPU 1 fork, file mmap and fstat fell by 20.6%, 81.2% and 94.8%.
+With 128 populated pages CPU 1 fork fell from 389.51 to 284.58 µs.
+The child and parent writes took 16.20 and 17.74 µs. On CPU 0 with
+four vCPUs, fork increased by 6.3% and the raw clock by 39.9%. The raw
+clock also increased on CPU 1 and decreased on one vCPU. This path
+bypasses the vDSO. It needs separate investigation.
+
+The comparison, startup evidence and source hashes are in
+`bench/2026-12-22T20:56:14+09:00-alpha-broker-placement.json`.
+The periodic 31-operation KVM and TCG results at 20:38:16 and 20:42:46
+were built at `0eaa059`, before the new placement rule. They are linked
+as controls and excluded from the D samples.

@@ -83,13 +83,17 @@ pub(super) fn sys_fork(
     // their data-page rights can be validated by the write-fault handler too.
     let private_cow = cfg!(target_arch = "x86_64") && parent_has_tracked_image;
     let snapshot = stamp();
+    let mut quiescent = snapshot;
+    let mut revoked = snapshot;
     let created = if private_cow {
         super::private_memory::mark_shared(runtime, parent_pid);
         super::private_memory::with_vm_quiescence(runtime, parent_pid, || {
             // Revoke writable leases before Alpha downgrades any source leaf.
             // A failed revocation keeps its physical reference pinned, so the
             // fork admission check takes the eager path for that page.
+            quiescent = stamp();
             super::guest_views::invalidate(runtime, parent_pid);
+            revoked = stamp();
             nanami_runtime::request_process_fork_shared_readonly(
                 parent_pid,
                 pcb_slot,
@@ -168,6 +172,7 @@ pub(super) fn sys_fork(
     if let Some(child) = runtime.managed_process_mut(child_pid) {
         child.rootfs.prepared = true;
     }
+    let tracked = stamp();
     if let Err(error) = write_clone_tid_pointers(
         runtime,
         parent_pid,
@@ -270,10 +275,12 @@ pub(super) fn sys_fork(
     if PROFILE {
         let end = stamp();
         nanami_runtime::println!(
-            "[alter.fork] parent={} child={} setup={} create={} registers={} install={} files={} mappings={} resume={}",
+            "[alter.fork] parent={} child={} setup={} stop={} views={} create={} registers={} install={} tid={} files={} mappings={} resume={}",
             parent_pid, child_pid, snapshot.saturating_sub(entry),
-            created_at.saturating_sub(snapshot), registers.saturating_sub(created_at),
-            installed.saturating_sub(registers), files.saturating_sub(installed),
+            quiescent.saturating_sub(snapshot), revoked.saturating_sub(quiescent),
+            created_at.saturating_sub(revoked), registers.saturating_sub(created_at),
+            tracked.saturating_sub(registers), installed.saturating_sub(tracked),
+            files.saturating_sub(installed),
             mapped.saturating_sub(files), end.saturating_sub(mapped),
         );
     }

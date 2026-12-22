@@ -2170,3 +2170,106 @@ Linux serial and parallel controls changed by −2.5% and −3.9% overall.
 The serial launch control drifted by +13.2% on Linux. Avoid attributing the
 smaller launch difference to file placement. The pooled record is
 `bench/figures/2026-12-22T19:07:45+09:00-file-bursts-4vcpu.json`.
+
+On one vCPU the two arms ran in reverse order first at 19:00:59,
+19:05:19, 19:09:43 and 19:12:10, with one boot per system per run.
+The paired summary is
+`bench/figures/2026-12-22T19:12:41+09:00-file-bursts-1vcpu.json`.
+
+| Workload | Linux control | Linux trial | Alter/Linux control | Alter/Linux trial |
+| --- | ---: | ---: | ---: | ---: |
+| 128 substitutions | 50.11 | 50.35 | 179.74 | 179.82 |
+| 64 serial launches | 48.29 | 51.49 | 106.87 | 107.19 |
+| Pipeline | 15.75 | 15.44 | 41.61 | 41.53 |
+| Make -j1 | 162.06 | 167.01 | 310.97 | 299.91 |
+| Make -j4 pipe | 160.23 | 158.25 | 328.10 | 323.84 |
+
+The new placement rule does not run on one vCPU. An earlier full build
+at 18:54:48 took 197.41 ms for substitutions and 336.10 ms for Make
+-j1. Host CPU pressure over the prior ten seconds was 27.97% at the
+start of the first Alter/Linux boot. Keep that result separate from
+the isolated server comparison. The latter did not reproduce the slowdown.
+
+### Why the vfork experiment stays separate
+
+At 19:04:10 the detector observed 16 of 16 parents move off CPU 0 on
+`cf5c084`. At 19:08:54 it observed zero moves on `0f50f4b`. A one-vCPU
+control at 19:09:16 also saw zero. The first child on the SMP trial
+always reported CPU 3. The original loop requested three assignments
+per iteration, exactly the rotation period on three automatic worker
+CPUs. With `PROBE_VFORK_SERIES=1` the detector additionally tests a single
+fresh parent and twelve consecutive vfork children. At 19:12:39 the
+parent remained on CPU 0 and the children reported 3, 1 and 2 in order
+four times. This verifies distribution independently of the wait epochs.
+
+In the full four-vCPU comparison, the servers and Alpha were rebuilt
+together because the user-space request changed. The four runs at
+18:49:57, 18:58:02, 19:05:53 and 19:10:17 have four boots per arm.
+Serial launches fell from 205.10 to 172.83 ms, but serial builds rose
+from 678.94 to 766.47 ms and parallel builds from 593.25 to 695.48 ms.
+The parent-placement prototype is confined to `perf/vfork-parent-affinity`.
+The temporary file placement candidate retains normal vfork behavior.
+
+One supplemental TCG boot per CPU count on the vfork prototype completed
+both shell and pipeline validation. On one vCPU the shell took 645.80 ms
+on Linux and 1236.88 ms on Alter/Linux. The pipeline took 372.56 and
+675.43 ms. On four vCPUs the corresponding times were 793.64 and
+1492.29 ms for the shell and 197.29 and 707.08 ms for the pipeline.
+
+### Pinned syscall checks for the file experiment
+
+Each KVM boot produced 34 rows including the clock floor. Entries here
+are unadjusted p50 values in microseconds from `cf5c084`. The micro fixture
+pins the priority-4 guest and priority-21 controller to the indicated
+guest CPU. It cannot demonstrate the effect of temporary placement under
+the default policy. The three macro and micro service hash sets agree.
+
+| vCPUs / guest CPU | getpid | Anonymous 4 KiB | Anonymous 2 MiB | First write 4 KiB | Dirty unmap 4 KiB | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 0.411 | 2.284 | 2.324 | 7.654 | 5.701 | 239.131 |
+| 4 / 1 | 0.411 | 2.234 | 2.254 | 4.098 | 4.017 | 310.042 |
+| 4 / 0 | 0.411 | 2.324 | 2.364 | 7.995 | 5.881 | 244.411 |
+
+The trials at 18:59:01, 18:59:25 and 18:59:48 passed seven additional
+checks for CoW, worker VM operations, anonymous access and shared threads.
+No median exceeded the corresponding 17:55:24, 17:55:46 or 17:56:12
+release measurement by more than 10%. A single boot per placement provides
+a regression screen. Cross-core timings varied substantially across boots.
+
+### Broader regressions and controls
+
+A separate four-vCPU series used the same two servers and twelve workloads,
+in the order shown below. Each arm has two independent boots with three
+trials per boot after one warmup. The table shows ms per command, lower
+is better. Replay and output validation passed on both systems for all
+twelve workloads in each run.
+
+| Workload | Linux control | Linux trial | Alter/Linux control | Alter/Linux trial |
+| --- | ---: | ---: | ---: | ---: |
+| Git status | 18.53 | 17.94 | 28.55 | 25.77 |
+| Find | 4.32 | 4.23 | 18.01 | 17.44 |
+| Copy tree | 19.12 | 19.28 | 66.77 | 52.44 |
+| Read and hash 16 times | 53.09 | 51.76 | 67.78 | 67.37 |
+| SQLite transaction | 73.23 | 70.27 | 64.03 | 62.21 |
+| Zstd compression | 57.79 | 55.09 | 89.22 | 89.35 |
+| Sort | 22.87 | 23.35 | 82.05 | 57.49 |
+| Tar extraction | 14.52 | 13.48 | 48.29 | 42.82 |
+| Bash substitutions | 65.79 | 63.91 | 201.58 | 203.03 |
+| Pipeline | 14.45 | 12.10 | 47.03 | 45.58 |
+| Make -j1 | 173.59 | 170.75 | 888.96 | 629.11 |
+| Make -j4 pipe | 80.87 | 79.65 | 794.85 | 570.44 |
+
+The build gains recurred with other workloads preceding them. Zstd and
+Bash were slower by 0.1% and 0.7%. These short repeated commands do not
+establish an improvement for every workload. The pipeline had 16.3%
+Linux control drift. Avoid attributing the sort result to placement
+without an independent profile.
+
+The order-balanced analysis is in
+`bench/figures/2026-12-22T19:15:59+09:00-guards-4vcpu.json`.
+For the raw timings, service hashes, fork phases, interval counts and
+APIC observations see the sources indexed in
+`bench/2026-12-22T19:16:07+09:00-fork-lifecycle.json`.
+The `paired` and `guards` records refer to `bench/figures`. Recompute
+the plots from one of these pooled records with
+`python3 -B tests/macro/plots.py RECORD DIRECTORY --pooled bench`.

@@ -27,9 +27,18 @@ def applications(Case, pipeline, digest, data):
     files = (cmd('rm -rf tree && mkdir tree && split -d -a 3 -b 16384 /opt/records tree/f'),)
     names = ''.join(f'tree/f{i:03d}\n' for i in range(256)).encode()
     def tree_ok(directory):
-        return (checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'),
-                (pipeline(f'find {directory} -type f | wc -l'),'256\n'))
+        entries = ''.join(f'f 16384 f{i:03d}\n' for i in range(256)).encode()
+        listing = f"find {directory} -mindepth 1 -printf '%y %s %P\\n' | sort | sha256sum"
+        return ((pipeline(listing),digest(entries)),
+                checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'))
     archive = ['/usr/bin/tar','--sort=name','-cf','tree.tar','tree']
+    clean_archive = (['/usr/bin/rm','-f','tree.tar'],'')
+    # Keep type, byte length and path from GNU tar's C-locale listing.
+    # The owner, permissions and timestamps can differ between filesystems.
+    listing = (r"tar --numeric-owner -tvf tree.tar | "
+               r"sed -E 's/^(.)[^ ]* +[^ ]+ +([0-9]+) [^ ]+ [^ ]+ /\1 \2 /' | sha256sum")
+    members = b'd 0 tree/\n'+b''.join(b'- 16384 '+name for name in names.splitlines(True))
+    archive_ok = ((pipeline(listing),digest(members)),checksum('tar -xOf tree.tar'))
     # Eight objects plus main.c compiled in the link command.
     makefile = ('all: main.c '+ ' '.join(f'f{i}.o' for i in range(8)) +
                 '\n\tgcc -O2 -o result $^\n')
@@ -58,10 +67,11 @@ def applications(Case, pipeline, digest, data):
         'ffmpeg-encode': Case('cpu','ffmpeg',encode,64,'frames',
                                prepare=((['/usr/bin/rm','-f','frames.mkv','frames.raw'],''),),
                                verify=((decode,''),checked('frames.raw'))),
-        'tar-create': Case('storage','tar',archive,n,'bytes',prepare=files,
-                           verify=(checksum('tar -xOf tree.tar'),)),
+        'tar-create': Case('storage','tar',archive,n,'bytes',prepare=(clean_archive,*files),
+                           verify=archive_ok),
         'tar-extract': Case('storage','tar',['/usr/bin/tar','-xf','tree.tar'],n,'bytes',
-                            prepare=(*files,(archive,''),cmd('rm -rf tree')),verify=tree_ok('tree')),
+                            prepare=(clean_archive,*files,(archive,''),*archive_ok,cmd('rm -rf tree')),
+                            verify=tree_ok('tree')),
         'find': Case('metadata','findutils',pipeline('find tree -type f | sort | sha256sum'),
                      256,'files',digest(names),prepare=files),
         'copy-tree': Case('metadata','coreutils',['/usr/bin/cp','-R','--reflink=never','tree','clone'],

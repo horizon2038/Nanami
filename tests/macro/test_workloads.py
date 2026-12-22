@@ -6,6 +6,7 @@ class Workloads(unittest.TestCase):
     def test_bulk_outputs_cannot_survive_from_a_previous_trial(self):
         commands = cases()
         for name,paths in [('ffmpeg-encode',['frames.mkv','frames.raw']),
+                           ('tar-create',['tree.tar']),('tar-extract',['tree.tar']),
                            ('openssl-encrypt',['cipher','clear']),('openssl-decrypt',['cipher','clear']),
                            ('zstd-compress',['/tmp/records.zst','/tmp/restored']),
                            ('zstd-decompress',['/tmp/records.zst','/tmp/restored'])]:
@@ -20,6 +21,49 @@ class Workloads(unittest.TestCase):
                     self.assertEqual(group[-1]['phase'],'verify')
                     self.assertEqual(group[-1]['expected_stdout'].split()[0],
                                      commands['read-hash'].stdout.split()[0])
+
+    def test_archive_boundaries_and_names_are_checked_separately_from_the_payload(self):
+        from images import dataset
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from workloads import ENV
+
+        commands = cases()
+        create,extract = commands['tar-create'],commands['tar-extract']
+        self.assertEqual(create.verify,extract.prepare[-3:-1])
+        with tempfile.TemporaryDirectory() as tmp:
+            def output(argv):
+                return subprocess.check_output(argv,cwd=tmp,env=ENV,text=True)
+            def verify(case,match):
+                (listing,expected),(payload,checksum) = case.verify
+                self.assertEqual(output(listing)==expected,match)
+                self.assertEqual(output(payload),checksum)
+
+            root = Path(tmp)
+            (root/'input').write_bytes(dataset())
+            for argv,expected in create.prepare:
+                self.assertEqual(output([a.replace('/opt/records','input') for a in argv]),expected)
+            output(create.command)
+            verify(create,True)
+            output(extract.prepare[-1][0])
+            output(extract.command)
+            verify(extract,True)
+
+            # Preserve the concatenated bytes, order and file count.
+            left,right = (root/'tree'/name for name in ('f000','f001'))
+            a,b = left.read_bytes(),right.read_bytes()
+            left.write_bytes(a[:-1])
+            right.write_bytes(a[-1:]+b)
+            output(create.command)
+            verify(create,False)
+            verify(extract,False)
+            left.write_bytes(a)
+            right.write_bytes(b)
+            left.rename(left.with_name('f000a'))
+            output(create.command)
+            verify(create,False)
+            verify(extract,False)
 
     def test_ciphertext_matches_the_pinned_data_and_public_test_vector(self):
         import hashlib

@@ -60,8 +60,11 @@ impl Alpha {
             || request.arg1 > OS_PAGE_VIEW_VECTOR_MAX || request.arg2 != 0 || request.arg3 != 0 {
             return Err(CapabilityError::InvalidArgument);
         }
-        let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
-            request.arg0, request.arg1 * core::mem::size_of::<Word>())?;
+        // Keep the descriptor on this Alpha's stack. A release can invalidate
+        // the descriptor itself, so finish the copy before the first UNMAP.
+        let mut descriptor = [0u8; OS_PAGE_VIEW_VECTOR_MAX * core::mem::size_of::<Word>()];
+        self.copy_process_memory_into(request.identifier, request.arg0,
+            &mut descriptor[..request.arg1 * core::mem::size_of::<Word>()])?;
         let mut locals = [0; OS_PAGE_VIEW_VECTOR_MAX];
         for (index, local) in locals[..request.arg1].iter_mut().enumerate() {
             *local = unsafe { ptr::read_unaligned(descriptor.as_ptr().add(index * core::mem::size_of::<Word>()) as *const Word) };
@@ -102,8 +105,9 @@ impl Alpha {
         }
         // Copy the complete descriptor before installing any caller mapping.
         // The descriptor's own backing may overlap a requested local address.
-        let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
-            request.arg1, request.arg2 * core::mem::size_of::<OsPageViewEntry>())?;
+        let mut descriptor = [0u8; OS_PAGE_VIEW_VECTOR_MAX * core::mem::size_of::<OsPageViewEntry>()];
+        self.copy_process_memory_into(request.identifier, request.arg1,
+            &mut descriptor[..request.arg2 * core::mem::size_of::<OsPageViewEntry>()])?;
         let mut entries = [OsPageViewEntry::default(); OS_PAGE_VIEW_VECTOR_MAX];
         for (index, entry) in entries[..request.arg2].iter_mut().enumerate() {
             *entry = unsafe { ptr::read_unaligned(descriptor.as_ptr().add(index * core::mem::size_of::<OsPageViewEntry>()) as *const OsPageViewEntry) };

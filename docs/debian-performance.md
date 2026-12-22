@@ -2520,3 +2520,45 @@ include other work, so their gains cannot rule out that regression.
 The records, raw file references and hashes for C are in
 `bench/2026-12-22T20:29:32+09:00-alpha-view-copy.json`. PGFPlots sources
 are in the directory of the same stem under `bench/figures`.
+
+### File service placement
+
+`sys_file_mmap_inner` obtains a fresh identity and length from
+`file_reader.fstat` before it can reuse a private mapping. The grant
+path checks the open description with the VFS service. The same direct
+endpoint provides the metadata for regular-file fstat. A version check
+cannot be omitted when an inode can change through another handle.
+
+With the guest, Alter and POSIX on CPU 1, give ext2 an absolute affinity
+in the boot list. Keep the rule present on both arms, even for CPU 0.
+The order was A0 A1 C1 C0 C0 C1 A1 A0, where the digit is the ext2 CPU.
+Each row gives the median of two independent boot p50 values in µs.
+The APIC checks and the ext2 startup messages confirmed the CPUs. Where
+the two startup lines interleaved, the record retains both fragments
+and checks their byte order against both expected messages.
+
+| Version | ext2 CPU | fstat | openat | File 64 KiB | Fork parent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 0 | 99.03 | 102.77 | 110.68 | 425.91 |
+| C | 0 | 88.18 | 93.20 | 99.12 | 257.80 |
+| A | 1 | 3.70 | 6.22 | 14.33 | 336.17 |
+| C | 1 | 3.73 | 5.93 | 14.28 | 258.33 |
+
+The remote difference between A and C reversed. An absolute affinity
+skips an automatic assignment. Even with ext2 still on CPU 0, switching
+from a priority rule to an absolute rule moved system-manager from
+CPU 1 to 3, PCI from 2 to 1 and AHCI from 3 to 2. Keep these measurements
+separate from the preceding series. They isolate the locality effect
+within each version, and do not explain the entire difference between
+the two unmodified boot policies. The source records are indexed in
+`bench/2026-12-22T20:32:39+09:00-alpha-view-placement.json`.
+
+To preserve the automatic sequence, `60a3e92` adds a placement class
+to trusted image policy. `42e7c0e` selects class 21 for ext2 on x86.
+The service still has priority 22. The standard boot list keeps both
+classes on CPU 0. To reproduce the CPU 1 configuration with four vCPUs,
+set `@placement 21 1` and replace `@fork-local 4` with `@placement 4 1`
+in a copy of the boot list. Pass it to `cargo xtask build --boot-list`
+with the same Debian inputs as the control. Leave `@placement 22 0`
+unchanged. This selects the CPU of ext2 independently of the RTC and
+other priority-22 services. No file metadata is cached in the client.

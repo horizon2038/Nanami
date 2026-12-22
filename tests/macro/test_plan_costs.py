@@ -1,5 +1,5 @@
 import unittest
-from plan_costs import boot_costs, collect, BLOCK
+from plan_costs import boot_costs, collect, command_io, BLOCK
 
 
 class PlanCosts(unittest.TestCase):
@@ -38,6 +38,24 @@ class PlanCosts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'exceed'):
             boot_costs(self.boot,self.events)
         self.boot['samples'][0].pop('disk')
+        with self.assertRaisesRegex(ValueError,'command device'):
+            boot_costs(self.boot,self.events)
+
+    def test_flush_association_keeps_counts_and_excludes_warmups(self):
+        events = [dict(workload='write', phase='timed', warmup=i == 0) for i in range(4)]
+        self.assertEqual(command_io(self.boot,events),{})
+        for i, row in enumerate(self.boot['samples']):
+            row.update(elapsed_ns=10 + i, disk=dict.fromkeys(BLOCK,0))
+            row['disk'].update(wr_bytes=4096, flush_operations=1 + int(i == 3),
+                               flush_total_time_ns=100 if i == 0 else 2 * i)
+        result = command_io(self.boot, events)['write']
+        self.assertEqual([v['indices'] for v in result['volumes']],[[1,2],[3]])
+        self.assertEqual(result['flush_ns']['maximum'],6)
+        self.assertAlmostEqual(result['guest_flush_pearson_r'],1.0)
+        for row in self.boot['samples']:
+            row['disk']['flush_total_time_ns'] = 42
+        self.assertIsNone(command_io(self.boot, events)['write']['guest_flush_pearson_r'])
+        self.boot['samples'][2]['disk']['flush_total_time_ns'] = -1
         with self.assertRaisesRegex(ValueError,'command device'):
             boot_costs(self.boot,self.events)
 

@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import correlation
 
 from analyze import ALTER, LINUX, describe, median_interval
 from pool import BLOCK, pool
@@ -17,7 +18,7 @@ def device_phases(boot, events, disk):
               for k in DEVICE_COUNTS}
     for sample, event in zip(boot['samples'], events, strict=True):
         counts = sample.get('disk', {})
-        if (any(type(counts.get(k)) is not int or counts[k] < 0 for k in DEVICE_COUNTS)
+        if (any(type(counts.get(k)) is not int or counts[k] < 0 for k in BLOCK)
                 or any(v for k, v in counts.items() if k.startswith(('invalid_', 'failed_')))):
             raise ValueError('invalid command device counters')
         phase = command_phase(event)
@@ -69,6 +70,33 @@ def boot_costs(boot, events):
                 **{'boot_' + k: disk[k] for k in BLOCK})
 
 
+def command_io(boot, events):
+    """Keep different amounts of work visible within each boot."""
+    if not any('disk' in row for row in boot['samples']):
+        return {}
+    groups = {}
+    for sample, event in zip(boot['samples'], events, strict=True):
+        if command_phase(event) == 'measured':
+            groups.setdefault(event['workload'], []).append(sample)
+    result = {}
+    for name, samples in groups.items():
+        volumes = {}
+        for row in samples:
+            key = tuple(row['disk'][k] for k in DEVICE_COUNTS)
+            volumes.setdefault(key, []).append(row['index'])
+        elapsed = [row['elapsed_ns'] for row in samples]
+        flush = [row['disk']['flush_total_time_ns'] for row in samples]
+        # Each point is one timed command. A constant or short series does
+        # not identify a correlation. Keep all its volumes and timings.
+        varied = len(elapsed) >= 3 and len(set(elapsed)) > 1 and len(set(flush)) > 1
+        result[name] = dict(
+            volumes=[dict(counts=dict(zip(DEVICE_COUNTS, key, strict=True)), indices=ids)
+                     for key, ids in volumes.items()],
+            guest_ns=describe(elapsed), flush_ns=describe(flush),
+            guest_flush_pearson_r=correlation(elapsed, flush) if varied else None)
+    return result
+
+
 def collect(records, system):
     rows = []
     for doc in records:
@@ -79,7 +107,8 @@ def collect(records, system):
             raise ValueError('missing or duplicated boot pair')
         for b in boots:
             rows.append(dict(run_id=doc['metadata']['run_id'], pair=b['pair'],
-                             values=boot_costs(b, doc['events'])))
+                             values=boot_costs(b, doc['events']),
+                             command_io=command_io(b, doc['events'])))
     if any(row['values'].keys() != rows[0]['values'].keys() for row in rows):
         raise ValueError('mixed device counter coverage')
     metrics = {}
@@ -94,6 +123,9 @@ def report(record, directory):
         data = json.loads(result_path(directory, run_id).read_bytes())
         if data['metadata']['run_id'] != run_id:
             raise ValueError('wrong run ID')
+        from audit_boots import replay
+        if not replay(data)['valid']:
+            raise ValueError('incomplete or inconsistent boot record')
         return data
     if record['excluded'] or 'independent' in record:
         raise ValueError('whole-plan comparison requires complete plans')
@@ -114,6 +146,9 @@ def report(record, directory):
                        'phases. The remainder includes protocol work and final sync. Device totals '
                        'include boot before READY. With QMP per command, other device counts '
                        'cover boot and activity outside the sampled windows including final sync. '
+                       'Each command_io entry groups all timed indices in one boot by QMP counts. '
+                       'Pearson r describes association between guest elapsed time and QMP flush '
+                       'time within that boot. Counters can include unrelated concurrent I/O. '
                        'Device times may overlap. Diagnostic records '
                        'include observation overhead. Medians of phases need not sum.',
                 systems=systems)

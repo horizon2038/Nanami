@@ -194,3 +194,26 @@ fn frozen_close_revokes_cursor_tokens_and_reopening_a_slot_uses_an_independent_p
     assert_eq!(file_cursor::read_granted(peer(fresh, 3, 0), &mut r), (OS_RESPONSE_OK, 3, 3));
     assert_eq!(&direct[..3], &[0, 1, 2]);
 }
+
+#[test]
+fn sequential_window_follows_the_shared_cursor_and_resets_on_position_change() {
+    let (mut r, _owner, _direct, token) = fixture();
+    assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 2);
+    assert_eq!(r.last_read_window, 2);
+    assert_eq!(file_cursor::read_granted(peer(token, 2, 0), &mut r).1, 2);
+    assert_eq!(r.last_read_window, 4);
+    assert_eq!(file_cursor::seek_granted(seek(token, 0, vfs::VFS_CURSOR_SEEK_CUR), &mut r).1, 4);
+    r.error = Some(OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(file_cursor::read_granted(peer(token, 2, 0), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
+    r.error = None;
+    assert_eq!(r.handles[0].cursor, Some(4));
+    for expected in [8, 16, 32, 32] {
+        assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 2);
+        assert_eq!(r.last_read_window, expected);
+    }
+    assert_eq!(file_cursor::seek_granted(seek(token, 37, vfs::VFS_CURSOR_SEEK_SET), &mut r).1, 37);
+    assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 2);
+    assert_eq!(r.last_read_window, 2);
+    assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 1);
+    assert_eq!(r.handles[0].sequential_reads, 0);
+}

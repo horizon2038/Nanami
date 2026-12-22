@@ -49,6 +49,13 @@ pub(super) fn read_file(
     len: usize,
     out_offset: usize,
 ) -> Result<usize, Word> {
+    read_file_with_window(runtime, session, inode, file_offset, len, out_offset, 0)
+}
+
+pub(super) fn read_file_with_window(
+    runtime: &mut Ext2Runtime, session: ClientSession, inode: Ext2Inode,
+    file_offset: usize, len: usize, out_offset: usize, window: usize,
+) -> Result<usize, Word> {
     if out_offset
         .checked_add(len)
         .filter(|end| *end <= session.shm_size as usize)
@@ -100,12 +107,47 @@ pub(super) fn read_file(
                 n,
             )
         };
-        read_blocks_into(runtime, physical_block as usize, run_blocks, block_offset, output, streaming)
-            .map_err(map_request_error_to_status)?;
+        let start = physical_block as usize;
+        // Only extend an aligned, entirely cold request. A warm cursor keeps
+        // the ordinary lookup and never scans a larger indirect table.
+        let ahead = if window > len && copied == 0 && n == remaining && block_offset == 0
+            && n >= block_size && !streaming && file_size - file_offset > n
+        {
+            let limit = window.min(runtime.block_cache.io_budget_bytes())
+                .min(runtime.block_shm_size).min(file_size - file_offset).div_ceil(block_size);
+            cursor_run(runtime, &inode, logical_block, start, run_blocks, limit)
+        } else { run_blocks };
+        let read = read_blocks_into(runtime, start, ahead, block_offset, output, streaming);
+        // A speculative suffix must never turn a readable prefix into EIO.
+        if read.is_err() && ahead > run_blocks {
+            read_blocks_into(runtime, start, run_blocks, block_offset, output, streaming)
+        } else { read }.map_err(map_request_error_to_status)?;
         copied += n;
         remaining -= n;
     }
     Ok(copied)
+}
+
+fn cursor_run(
+    runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, start: usize,
+    demand: usize, limit: usize,
+) -> usize {
+    // Stay in the current direct array or indirect leaf. No speculative
+    // metadata lookup across a boundary or read past the first cached block.
+    let leaf_left = if logical < EXT2_MAX_DIRECT_BLOCKS {
+        EXT2_MAX_DIRECT_BLOCKS - logical
+    } else {
+        let entries = runtime.block_size / core::mem::size_of::<u32>();
+        entries - (logical - EXT2_MAX_DIRECT_BLOCKS) % entries
+    };
+    let count = limit.min(leaf_left).min(runtime.block_count.saturating_sub(start));
+    if count <= demand { return demand; }
+    let cold = runtime.block_cache.cold_prefix(start, count);
+    if cold <= demand { return demand; }
+    match get_read_data_run(runtime, inode, logical, cold) {
+        Ok((base, blocks)) if base as usize == start && blocks > demand => blocks,
+        _ => demand,
+    }
 }
 
 pub(super) fn write_file(

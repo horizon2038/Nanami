@@ -137,6 +137,13 @@ pub(super) fn read_file_handle(
     request: ServiceRequest, runtime: &mut Ext2Runtime,
     session: ClientSession, out_offset: Word, file: FileHandle,
 ) -> (Word, Word, Word) {
+    read_file_handle_window(request, runtime, session, out_offset, file, 0)
+}
+
+pub(super) fn read_file_handle_window(
+    request: ServiceRequest, runtime: &mut Ext2Runtime,
+    session: ClientSession, out_offset: Word, file: FileHandle, window: usize,
+) -> (Word, Word, Word) {
     if (file.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
@@ -146,13 +153,14 @@ pub(super) fn read_file_handle(
     let Ok(inode) = read_inode(runtime, file.inode) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
-    match read_file(
+    match read_file_with_window(
         runtime,
         session,
         inode,
         request.arg1 as usize,
         request.arg2 as usize,
         out_offset,
+        window,
     ) {
         Ok(bytes) => {
             // read_file already checked the session window and clipped to EOF.

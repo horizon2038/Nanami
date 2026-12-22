@@ -41,13 +41,23 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     }
     if request.arg1 != 0 { return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0); }
     request.arg1 = position;
-    let (status, bytes, detail) = super::file_io::read_file_handle(request, runtime, session, output, file);
+    // This is one shared open description. Positioned reads never train it.
+    // Grow from two requests up to sixteen after consecutive full reads.
+    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(4)).min(128 * 1024);
+    let (status, bytes, detail) = super::file_io::read_file_handle_window(
+        request, runtime, session, output, file, window,
+    );
     if status != nanami_runtime::OS_RESPONSE_OK { return (status, bytes, detail); }
     if bytes > request.arg2 { return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0); }
     let next = position.saturating_add(bytes);
     // Ext2 dispatches no other request during this read. Commit after success,
     // before replying; a lost reply must never be mistaken for no mutation.
     runtime.handles[handle].cursor = Some(next);
+    if request.arg2 != 0 {
+        runtime.handles[handle].sequential_reads = if bytes == request.arg2 {
+            file.sequential_reads.saturating_add(1).min(4)
+        } else { 0 };
+    }
     (status, bytes, next)
 }
 
@@ -85,6 +95,9 @@ fn seek(request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usize) -> (W
     else {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
+    if next != position {
+        runtime.handles[handle].sequential_reads = 0;
+    }
     runtime.handles[handle].cursor = Some(next);
     (nanami_runtime::OS_RESPONSE_OK, next, 0)
 }

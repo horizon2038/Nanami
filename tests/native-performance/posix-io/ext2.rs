@@ -41,6 +41,7 @@ struct FileHandle {
     mode: u16,
     read_grant: read_grants::Grant,
     cursor: Option<Word>,
+    sequential_reads: u8,
 }
 impl FileHandle {
     const EMPTY: Self = Self {
@@ -51,7 +52,7 @@ impl FileHandle {
         size: 0,
         mode: 0,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None,
+        cursor: None, sequential_reads: 0,
     };
 }
 struct Inode {
@@ -78,6 +79,7 @@ struct Ext2Runtime {
     mapped_pages: MappedPages,
     snapshot_bytes: Option<Vec<u8>>,
     snapshot_reads: usize,
+    last_read_window: usize,
     snapshot_result: Option<Result<usize, Word>>,
 }
 
@@ -192,6 +194,14 @@ fn write_file(
     Ok(len)
 }
 
+fn read_file_with_window(
+    runtime: &mut Ext2Runtime, session: ClientSession, inode: Inode,
+    offset: usize, len: usize, out: usize, window: usize,
+) -> Result<usize, Word> {
+    runtime.last_read_window = window;
+    read_file(runtime, session, inode, offset, len, out)
+}
+
 fn read_file(
     runtime: &mut Ext2Runtime,
     session: ClientSession,
@@ -229,7 +239,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
     let mut handles = [FileHandle::EMPTY; MAX_HANDLES];
     handles[0] = FileHandle {
         active: true, close_pending: false, owner_pid: 10, inode: 7, size: 0,
-        mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None,
+        mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None, sequential_reads: 0,
     };
     Ext2Runtime {
         read_channels: read_channels::Channels::new(),
@@ -254,6 +264,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         mapped_pages: MappedPages(false),
         snapshot_bytes: None,
         snapshot_reads: 0,
+        last_read_window: 0,
         snapshot_result: None,
     }
 }

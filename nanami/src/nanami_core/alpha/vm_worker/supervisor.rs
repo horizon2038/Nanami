@@ -8,7 +8,7 @@ use nanami_uapi::os::*;
 pub(in super::super) static MANAGER: spin::Mutex<usize> = spin::Mutex::new(0);
 
 pub(in super::super) struct Scratch {
-    pub(super) enabled: bool,
+    pub(in super::super) enabled: bool,
     space: Word,
     vm: *mut BootstrapVmSpace,
     pub(in super::super) copy: Box<memory_copy::CopyWindow>,
@@ -58,7 +58,6 @@ pub(super) fn dispatch(cpu: usize, request: OsRequestEvent) -> (Word, Word, Word
     // Only sealed guests of this supervisor can use the local lifecycle path.
     if !alpha.processes.find_entry_by_pid(request.arg0).is_some_and(|t|
         t.reaper_pid == request.identifier && t.capabilities_sealed && !t.resource_quarantined)
-        || alpha.heap_next_va != ALPHA_HEAP_EXTENSION_BASE
         || crate::nanami_utils::heap::GLOBAL_ALLOCATOR.growth_bytes() != 0
     {
         return DECLINE;

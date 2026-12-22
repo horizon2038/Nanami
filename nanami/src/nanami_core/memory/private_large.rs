@@ -79,7 +79,7 @@ impl PrivateLarge {
 }
 
 impl MemoryManager {
-    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    #[cfg(any(test, all(target_arch = "x86_64", feature = "alpha-entry")))]
     pub(crate) fn select_private_large_space(&mut self, space: usize) {
         self.private_large.address_space = space;
     }

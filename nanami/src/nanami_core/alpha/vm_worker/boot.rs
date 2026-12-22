@@ -89,7 +89,7 @@ impl Alpha {
         // These are node aliases, never independent Generic cursors.
         for slot in [2, 7, ORIGINAL_OS_PORT_SLOT, SERVICE_DIRECTORY_SLOT,
             SEALED_CAPABILITY_ROOT_SLOT, DIRECTORY, PROCESSES,
-            crate::nanami_core::memory::SUPERVISOR_POOLS, 1024, 1200, 1204, 1210] {
+            crate::nanami_core::memory::SUPERVISOR_POOLS] {
             arch::node::copy(root, slot, make_root_slot_descriptor(ROOT_BITS, slot))?;
         }
         self.memory.share_bootstrap_nodes(root)?;

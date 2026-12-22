@@ -210,7 +210,6 @@ pub struct Alpha {
     platform_name: [u8; 32],
     kernel_version: alloc::string::String,
     platform_rsdp_address: usize,
-    runtime_stack_top: usize,
     heap_next_va: usize,
     heap_vm_space: crate::nanami_core::vm_space::VmSpace,
     copy_window: alloc::boxed::Box<memory_copy::CopyWindow>,
@@ -378,7 +377,6 @@ impl Alpha {
             platform_name: environment.platform.platform,
             kernel_version: version_info::kernel_version(&environment.platform.kernel),
             platform_rsdp_address: environment.platform.rsdp_address,
-            runtime_stack_top: 0,
             heap_next_va: ALPHA_HEAP_EXTENSION_BASE,
             heap_vm_space: crate::nanami_core::vm_space::VmSpace::new(),
             copy_window: alloc::boxed::Box::new(memory_copy::CopyWindow::new()),
@@ -633,20 +631,17 @@ impl Alpha {
         }
     }
 
-    pub fn switch_to_runtime_stack_and_run(&'static mut self) -> ! {
-        if self.runtime_stack_top == 0 {
-            match self.prepare_runtime_stack() {
-                Ok(top) => {
-                    self.runtime_stack_top = top;
-                    info!("[stack] runtime stack prepared top={:#018x}", top);
-                }
-                Err(e) => {
-                    error!("[stack.err] runtime stack prepare failed: {:?}", e);
-                    unsafe { Self::run_event_loop(self) }
-                }
+    /// The caller owns a permanent Alpha and has finished bootstrap. End the
+    /// exclusive bootstrap borrow before publishing the pointer to workers.
+    pub unsafe fn run(alpha: *mut Alpha) -> ! {
+        let top = unsafe { (*alpha).prepare_runtime_stack() };
+        match top {
+            Ok(sp) => unsafe { jump_to_relocated_stack(alpha, sp) },
+            Err(e) => {
+                error!("[stack.err] runtime stack prepare failed: {:?}", e);
+                unsafe { Self::run_event_loop(alpha) }
             }
         }
-        unsafe { jump_to_relocated_stack(self as *mut Alpha, self.runtime_stack_top) }
     }
 
     fn handle_kernel_fault_event(&mut self, fault: KernelFaultEvent) -> FaultDisposition {

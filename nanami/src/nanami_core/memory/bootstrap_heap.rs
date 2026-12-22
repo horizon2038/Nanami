@@ -43,7 +43,7 @@ impl MemoryManager {
     pub(crate) fn map_permanent_heap(
         &mut self, space: CapabilityDescriptor, start: usize, bytes: usize,
         vm: &mut impl VmTracker,
-    ) -> CapabilityResult {
+    ) -> Result<usize, CapabilityError> {
         if bytes == 0 || start % PAGE_SIZE != 0 || bytes % PAGE_SIZE != 0
             || start.checked_add(bytes).is_none()
         {
@@ -89,7 +89,36 @@ impl MemoryManager {
             }
             self.free_physical(base_page * PAGE_SIZE, bytes)?;
         }
-        result
+        result.map(|_| base_page)
+    }
+
+    /// Mirror permanent, already initialized pages before extending TLSF.
+    /// A failed mirror must never be used, even when MAP installed a prefix.
+    #[cfg(any(test, all(target_arch = "x86_64", feature = "alpha-entry")))]
+    pub(crate) fn mirror_permanent_heap(
+        &mut self, space: usize, start: usize, first: usize, pages: usize, vm: &mut impl VmTracker,
+    ) -> CapabilityResult {
+        let mut i = 0;
+        let rw = Attribute::READ | Attribute::WRITE;
+        while i < pages {
+            let va = start + i * PAGE_SIZE;
+            self.ensure_page_tables(space, va, vm)?;
+            let limit = (pages - i).min(64 - (va / PAGE_SIZE) % 64);
+            if let Some((node, slot, count)) = self.ready_ram_prefix(first + i, limit)
+                .filter(|&(_, _, count)| count >= 3)
+            {
+                let (result, done) = arch::address_space::map_range(space, va, rw, node, slot, count);
+                result?;
+                if done != count { return Err(CapabilityError::Fatal); }
+                i += count;
+            } else {
+                let frame = self.physical_frame_descriptor_from_index(first + i)
+                    .ok_or(CapabilityError::InvalidArgument)?;
+                arch::address_space::map(space, frame, va, rw)?;
+                i += 1;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn large_bootstrap_heap_eligible(address: usize, pages: usize) -> bool {
@@ -209,8 +238,11 @@ impl MemoryManager {
     // assigned as ordinary process backing. Keep their descriptors stable.
     #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
     pub(crate) fn share_bootstrap_nodes(&self, root: usize) -> CapabilityResult {
-        for range in [self.bootstrap_prefix_frames, self.bootstrap_frames].into_iter().flatten() {
-            let node = range.node().ok_or(CapabilityError::Fatal)?;
+        let nodes = [self.capability_directory.root(), self.process_arena_directory];
+        let bootstrap = [self.bootstrap_prefix_frames, self.bootstrap_frames];
+        for node in nodes.into_iter().chain(self.page_tables.roots())
+            .chain(bootstrap.into_iter().flatten().filter_map(|range| range.node()))
+        {
             let slot = (node >> (nun::WORD_BITS - nun::BYTE_BITS - self.root_radix))
                 & ((1 << self.root_radix) - 1);
             if make_root_slot_descriptor(self.root_radix, slot) != node {

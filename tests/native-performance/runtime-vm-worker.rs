@@ -45,6 +45,11 @@ fn call_port(
     _: Word,
     words: u8,
 ) -> Response {
+    if code == OS_REQUEST_PROCESS_FORK {
+        assert_eq!((port, pid, va, op, words), (PORT, PID, SLOT, 4, 5));
+        CALLS.lock().unwrap().push(code);
+        return RESPONSE.lock().unwrap().clone();
+    }
     assert_eq!(
         (port, code, pid, va, words),
         (PORT, OS_REQUEST_VM_WORKER_PAGE, PID, BASE, 5)
@@ -85,4 +90,20 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
             VM_PAGE_RELEASE
         ]
     );
+    CALLS.lock().unwrap().clear();
+    let fork = || vm_worker::supervisor(OS_REQUEST_PROCESS_FORK, PID, SLOT, 4, 0, 5);
+    for code in [OS_REQUEST_PROCESS_FORK, OS_REQUEST_PROCESS_PRIVATE_WRITE, OS_REQUEST_EXIT] {
+        assert_eq!(vm_worker::supervisor(code, PID, SLOT, 4, 0, 2), Ok(None));
+    }
+    assert!(CALLS.lock().unwrap().is_empty());
+    *RESPONSE.lock().unwrap() = Ok((VM_WORKER_DECLINED, 0, 0));
+    assert_eq!(fork(), Ok(None));
+    for response in [(OS_RESPONSE_OK, 221, 0), (VM_WORKER_DECLINED, 1, 0),
+                     (OS_RESPONSE_PERMISSION_DENIED, 0, 0), (OS_RESPONSE_FATAL, 0, 0)] {
+        *RESPONSE.lock().unwrap() = Ok(response);
+        assert_eq!(fork(), Ok(Some(response)));
+    }
+    *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
+    assert_eq!(fork(), Err(RequestError::Protocol));
+    assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_PROCESS_FORK; 6]);
 }

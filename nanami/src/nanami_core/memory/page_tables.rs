@@ -19,6 +19,9 @@ impl PageTables {
          slot % PAGE_TABLE_POOL_SLOTS)
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    pub(super) fn roots(&self) -> [usize; 2] { [self.node, self.generics] }
+
     pub(super) fn table_descriptor(&self, slot: usize) -> CapabilityDescriptor {
         let (node, index) = Self::location(self.node, slot);
         make_child_slot_descriptor(node, PAGE_TABLE_POOL_RADIX, index)

@@ -1682,3 +1682,50 @@ with one or four jobs, then verify the source digests and run the new
 executable. Its stdout must be `28` followed by a newline. Four jobs
 use the pipe jobserver. A build trial includes both extraction and
 compilation. These cases do not measure repository access or downloads.
+
+### Checkpoint replay and device activity on 22 December 2026
+
+In the four-vCPU KVM diagnostic `2026-12-22T14:44:34+09:00`, a separate
+reader opened the file at 14:44:46 JST, after the first Linux boot and
+before the first Alter/Linux boot completed. There were 130 command
+records, 30 verified trials including six warmups and three outstanding
+boots. All scheduling samples contained JSON arrays for both observer
+boundaries. With one guest present the run was ineligible.
+
+At completion the first boot had the same SHA-256 over its canonical
+JSON representation. All four guests completed 130 commands each in
+Linux, Alter/Linux, Alter/Linux, Linux order. See the files with the
+same start time in `bench/figures`, ending in `-first-linux-checkpoint.json`,
+`-checkpoint-replay.json` and `-bulk-io.json`. This run used harness
+`69842ef`. The later change `59a227a` also reads the synced staging file
+before publication. Tests simulate a shortened file and a failed rename.
+Both leave the previous checkpoint intact.
+
+At 14:45:38 JST, all 311 finalized plans matched their recorded command
+hashes. All 290 completed plans passed raw replay of 59,208 commands.
+These comprised 181 performance plans, 94 profiles and 15 pilots.
+Seventeen other plans failed trial checks and four had missing boots.
+The audit tracked four desktop results separately.
+
+The device profile used the same bulk commands and release guest as
+the 14:27:35 timing plan. In two boots, Linux wrote 22,844 KiB each
+and issued two flushes per boot outside command windows. Alter/Linux
+wrote 214,236 and 217,724 KiB and issued 86 and 92 flushes. These
+whole-VM totals include startup, preparation, output checks and sync.
+
+| Alter/Linux command | No flush, n | Median ms | Flush observed, n | Median ms | Median device flush ms in that group |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| zstd compression | 8 | 83.49 | 0 | — | — |
+| zstd decompression | 4 | 69.42 | 4 | 262.65 | 183.69 |
+| OpenSSL encryption | 4 | 91.90 | 4 | 247.34 | 167.01 |
+| OpenSSL decryption | 2 | 50.24 | 6 | 146.79 | 107.45 |
+| tar creation | 3 | 122.65 | 5 | 117.92 | 61.60 |
+| tar extraction | 1 | 76.18 | 7 | 245.76 | 149.93 |
+
+Each row partitions all eight timed diagnostic observations by QMP
+flush count. Lower time is better. Each group with flushes had a
+median of two flushes and 6,144 KiB written. This matches the current
+dirty cache limit. Activity can overlap other commands and background
+writeback. The tar creation windows without flushes also had greater
+read volume, 2,260 versus 464 KiB. No wait time was subtracted. Test
+pressure, file reuse and explicit sync separately.

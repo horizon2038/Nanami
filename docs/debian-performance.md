@@ -70,6 +70,30 @@ plan, boot data, serial hashes and ownership before pruning older directories.
 It retains two trials, shared inputs, recorded results and failure evidence.
 Build with a committed tree to avoid reusing a previous revision by mistake.
 
+## Check both guest boots
+
+Run the archive audit against the top-level JSON files. Give each export a
+fresh filename. It checks the planned pairs, host CPU assignments, numbered
+events, warm-ups and timed trials. It replays validation from the captured
+outputs, exit status and scope packets. A historical boot may lack a separate
+timestamp for DONE. New runs require DONE after READY and before QEMU stops.
+
+```sh
+mkdir -p bench/figures
+python3 -B tests/macro/audit_boots.py --bench bench \
+  --output "bench/figures/$(date -Is)-boot-audit.json"
+```
+
+Inspect `missing`, `unexpected` and each boot's `error` in the report.
+A complete pair can contain a failed workload. The audit lists eligible
+workloads only for fully validated performance runs. Separate desktop tests
+and in-progress files have their own lists. A nonzero exit indicates an
+unreadable or inconsistent record, a replay mismatch, or an invalid run
+marked complete. Known failures remain visible across subsequent audits.
+`later_runs` identifies independent completed runs with matching plans,
+observers, environments and revisions. Inspect the binary comparison
+flags before interpreting them. Never splice boots from different runs.
+
 ## Interpret the results
 
 - The pinned host logical CPUs are 8 for one vCPU and 8, 10, 12 and 14 for
@@ -1326,4 +1350,65 @@ do
     "bench/$new-syscall-benchmark.json" --audit "$audit" \
     --output "bench/figures/$new-syscall-recheck.json"
 done
+```
+
+### Paired boot audit on 22 December 2026
+
+The 12:20:25 JST snapshot covered 228 paired-run files plus four
+separate live desktop records. Of those 228, 207 passed every trial,
+17 had both guests but failed one or more trials, and four lacked
+complete pairs. All 207 passed replay, including 59 instrumented runs
+and 11 pilots. Only 137 were completed baseline, candidate or
+post-merge measurements. Individual workload exclusions still apply.
+
+| Start (JST) | Observed failure | Independent follow-up |
+| --- | --- | --- |
+| 04:27:36 | Alter/Linux timed out before READY | 04:31:03, three pairs with a different timeout and build |
+| 08:08:52 | QEMU exited before Alter/Linux sent READY | 08:16:28 and 08:20:26, three pairs each with a different timeout and build |
+| 09:41:49 | First Linux checkpoint failed before starting Alter/Linux | 09:43:05 and 09:45:25, two pairs each, matching service hashes |
+| 11:48:24 | First Linux checkpoint failed before starting Alter/Linux | 12:19:27, one fresh pair with a rebuilt Alter/Linux |
+
+In both checkpoint failures the host scheduling observer returned tuples
+for the read boundaries. JSON decoded these arrays as lists. The equality
+check rejected the record and the final error write retried the same
+invalid object. Both failures retain the Linux boot recovered from
+`boot.json` and are excluded from comparisons. The observer now emits
+lists. The runner converts tuples before checking each new boot and
+adds it to the in-memory record only after a successful atomic save.
+
+The 12:19:27 diagnostic used KVM with four vCPUs and revision `f2b4aba`.
+The rebuilt Alter/Linux load hash differed from the failed attempt.
+Linux and Alter/Linux each recorded 105 events including setup and
+verification, six warm-ups and 12 measured trials. All 18 Alter/Linux
+scope packets matched the raw data. This run diagnoses HTTP and Redis.
+Use uninstrumented pairs to evaluate performance.
+
+### Four-vCPU pathname placement follow-up
+
+The 12:12:45, 12:14:18, 12:15:36 and 12:16:54 JST runs used ABBA order
+for `01f8d89` and `e126878`. Each arm had four boots with a warm-up
+and four measured iterations per workload. All boots passed.
+
+| Workload | Alter/Linux before (ms) | After (ms) | Change | Linux change |
+| --- | ---: | ---: | ---: | ---: |
+| Git status | 29.00 | 27.19 | −6.2% | +3.9% |
+| Copy tree | 191.39 | 126.77 | −33.8% | −1.1% |
+| SQLite transaction | 210.51 | 233.51 | +10.9% | +24.0% |
+| Serial build | 994.02 | 871.78 | −12.3% | +2.5% |
+| Four-job build | 825.14 | 765.58 | −7.2% | +3.2% |
+| Find | 19.00 | 18.38 | −3.2% | +6.1% |
+| Read and hash | 9.48 | 9.22 | −2.7% | +4.3% |
+
+Lower times are better. Command times are medians of boot medians.
+The full host interval from READY through DONE after sync fell from
+21.33 to 18.44 s on Alter/Linux and rose from 5.12 to 5.24 s on Linux.
+That interval includes setup, warm-ups, output checks and communication.
+The SQLite boot medians ranged from 70.7 to 306.1 ms before and 67.1 to
+263.3 ms after. Isolate durable writes before attributing this difference
+to placement.
+
+```sh
+base=bench/figures/2026-12-22T12:15:36+09:00-metadata-repeat-four
+python3 -B tests/macro/plan_costs.py "$base.json" --bench bench \
+  --output "$base-recheck.json"
 ```

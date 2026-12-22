@@ -3,6 +3,18 @@
 use super::{arch_syscalls::*, ENOENT, ENOTDIR, LINUX_PAGE_SIZE};
 use nanami_runtime::Word;
 
+// File access often alternates with mapping segments and setting up
+// process state. Count only synchronous completions. Anonymous mmap
+// has its own size and deferred-reservation checks in the caller.
+pub(super) fn setup_reply(number: Word, result: isize, anonymous: bool) -> bool {
+    result >= 0 && match number {
+        SYS_MMAP => !anonymous,
+        SYS_MPROTECT | SYS_BRK | SYS_PRLIMIT64 | SYS_FCNTL
+        | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => true,
+        _ => false,
+    }
+}
+
 pub(super) fn short_file_reply(
     number: Word, result: isize, regular: impl FnOnce() -> bool,
 ) -> bool {

@@ -187,7 +187,8 @@ def pool(before,after,independent=False):
             disk=d['metadata']['build_bundle']['file_sha256']['disk.img'],
             image=d['metadata']['image_sha256']) for d in arm] for arm in arms]
         left,right = (arm[0]['metadata']['build_bundle']['components'] for arm in arms)
-        provenance['component_changes'] = {k:[left[k],right[k]] for k in left if left[k]!=right[k]}
+        if left!=right:
+            provenance['component_changes'] = {k:[left[k],right[k]] for k in left if left[k]!=right[k]}
     if all('alter_build' in doc['metadata'] for arm in arms for doc in arm):
         linked = [[doc['metadata']['alter_build']['sha256'] for doc in arm] for arm in arms]
         if any(len(set(group))>1 for group in linked):

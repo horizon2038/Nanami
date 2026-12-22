@@ -1,9 +1,23 @@
 import unittest
 from unittest.mock import patch
 from pool import ALTER, LINUX, pool
+from boot_variation import readiness
 
 
 class Balanced(unittest.TestCase):
+    def test_readiness_matches_each_boot_without_changing_samples(self):
+        boots = [dict(boot_monotonic_ns=i,ready_monotonic_ns=2*i) for i in [4,1,3,2]]
+        medians = [10,40,20,30]
+        context = readiness(boots,medians)
+        self.assertEqual(context['boot_to_ready_ns'],[4,1,3,2])
+        self.assertAlmostEqual(context['pearson_r'],-1)
+        self.assertIsNone(readiness(boots,[10]*4)['pearson_r'])
+        self.assertIsNone(readiness(boots[:3],medians[:3])['pearson_r'])
+        self.assertIsNone(readiness([{},{}],[1,2]))
+        for altered in [boots[:3],boots[:3]+[{}],boots[:3]+[dict(boot_monotonic_ns=9,ready_monotonic_ns=8)]]:
+            with self.assertRaises(ValueError):
+                readiness(altered,medians)
+
     def setUp(self):
         # These fixtures start with decoded timings. test_paired exercises
         # raw command replay separately, including stale saved trial indices.

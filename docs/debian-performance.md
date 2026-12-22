@@ -74,9 +74,11 @@ Build with a committed tree to avoid reusing a previous revision by mistake.
 
 Run the archive audit against the top-level JSON files. Give each export a
 fresh filename. It checks the planned pairs, host CPU assignments, numbered
-events, warm-ups and timed trials. It replays validation from the captured
-outputs, exit status and scope packets. A historical boot may lack a separate
-timestamp for DONE. New runs require DONE after READY and before QEMU stops.
+events, warm-ups and timed trials. It decodes the wait status, checks both
+output lengths and contents, and recomputes guest durations from raw TSC
+and monotonic readings before checking trial results and scope packets.
+Only the five archived receiver hashes in `paired.py` may lack a separate
+timestamp for DONE. Other runs require DONE after READY and before QEMU stops.
 
 ```sh
 mkdir -p bench/figures
@@ -1422,6 +1424,14 @@ verification, six warm-ups and 12 measured trials. All 18 Alter/Linux
 scope packets matched the raw data. This run diagnoses HTTP and Redis.
 Use uninstrumented pairs to evaluate performance.
 
+At 13:30:54 JST the stricter audit found 263 runs and four separate
+desktop records. All 242 runs marked completed passed replay, including
+44,696 captured commands. Of these runs, 162 were baseline, candidate
+or post-merge measurements, 68 were profiles and 12 were pilots.
+The 17 partial runs and four failures remain visible. No unfinished
+checkpoint remained. The two additional runs at 13:20:58 and 13:23:36
+also completed the 11:48:24 plan with a different Alter/Linux load hash.
+
 ### Four-vCPU pathname placement follow-up
 
 The 12:12:45, 12:14:18, 12:15:36 and 12:16:54 JST runs used ABBA order
@@ -1445,6 +1455,17 @@ That interval includes setup, warm-ups, output checks and communication.
 The SQLite boot medians ranged from 70.7 to 306.1 ms before and 67.1 to
 263.3 ms after. Isolate durable writes before attributing this difference
 to placement.
+
+The SQLite-only BAAB diagnostic at 13:26:31, 13:27:12, 13:27:52 and
+13:28:43 JST captured 32 measured commands per system and arm. The
+Alter/Linux median of boot medians changed from 146.61 to 141.10 ms.
+QEMU flush time changed from 84.63 to 81.01 ms. Across individual
+boots, median flush time ranged from 5.12 to 176.29 ms, and the
+corresponding command medians were 66.88 and 242.12 ms. All measured
+commands issued writes and flushes. Device times can overlap. Keep the
+full series for diagnosis only. A host functional test on CPUs 6 and 7
+was finishing during the first Linux boot, which ran on CPUs 8, 10,
+12 and 14. Repeat in the other order with the host test excluded.
 
 ```sh
 base=bench/figures/2026-12-22T12:15:36+09:00-metadata-repeat-four

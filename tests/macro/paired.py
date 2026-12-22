@@ -4,8 +4,21 @@ from collections import Counter
 
 SYSTEMS = ('Linux','Alter/Linux')
 
+# These versions checked the DONE message in receive() but did not yet
+# persist its timestamp. Never infer that a new or unidentified run is old
+# merely because a guest's final timestamp is missing.
+UNTIMED_DONE = frozenset((
+    '20a5a9d5d0ee4cfa4a7ea26b7fe0074b88cf06e8c9041d9735abc4824e0fe328',
+    '7d0bfd9bc1e16826afe35955e63819cb061c3bec78a7934f17195734f19a38a8',
+    '3ad84e5e80c49dd3a2016fea9f293a041f48c2f16610c6d4f5730acb7b2de8f5',
+    '9c8902f8cff7df2044cac0423c627f50d8d223f944ff7588ebff8284a02dd5ad',
+    '3355ef0f10d778239be5ae36eb72acf28e3f66d870045d1506d5752cd3f10312',
+))
+
 
 def coverage(doc, *, require_done=False):
+    machine = doc['metadata'].get('scripts',{}).get('machine.py')
+    require_done = require_done or machine not in UNTIMED_DONE
     cases = doc['workloads']
     counts = {case['boots'] for case in cases.values()}
     if len(counts)!=1 or next(iter(counts))<1:

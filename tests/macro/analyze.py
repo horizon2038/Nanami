@@ -119,11 +119,11 @@ def summary(doc):
             ratio = median(elapsed[1])/median(elapsed[0])
             throughput = (row[ALTER]['throughput']['boots']['median'] /
                           row[LINUX]['throughput']['boots']['median'])
-            paired = [y/x for x,y in zip(*elapsed,strict=True)]
+            ratios = [y/x for x,y in zip(*elapsed,strict=True)]
             row['relative'] = dict(linux=1.0, execution_time=ratio, command_latency=ratio,
                                    throughput=throughput, overhead_pct=100*(ratio-1),
                                    throughput_degradation_pct=100*(1-throughput),
-                                   paired_time_ratios=paired,paired_ci95=median_interval(paired))
+                                   paired_time_ratios=ratios,paired_ci95=median_interval(ratios))
     return result
 
 

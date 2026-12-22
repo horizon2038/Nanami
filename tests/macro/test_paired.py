@@ -5,7 +5,7 @@ import unittest
 
 from analyze import summary
 from audit_boots import audit, replay
-from paired import coverage, SYSTEMS
+from paired import coverage, SYSTEMS, UNTIMED_DONE
 from run import validate
 
 
@@ -20,10 +20,12 @@ class Paired(unittest.TestCase):
         for name in SYSTEMS:
             rows = []
             for i in (0,1):
-                stream = dict(truncated=False,base64='')
+                stream = dict(truncated=False,base64='',size=0)
                 rows.append(dict(index=i,elapsed_ns=1,monotonic_ns=1,host_elapsed_ns=1,
-                                 exit_code=0,stdout=stream,stderr=stream))
+                                 start_ns=2,end_ns=3,start_ticks=4,end_ticks=6,
+                                 exit_code=0,wait_status=0,stdout=stream,stderr=stream))
             b = dict(pair=0,system=name,status='completed',affinity_verified=True,
+                     done_monotonic_ns=2,stop_monotonic_ns=3,tsc_hz=2_000_000_000,
                      ready_monotonic_ns=1,samples=rows,vcpu_host_affinity=[8],
                      helper=2,accel='kvm',memory_mib=4096)
             validate(b,events)
@@ -33,7 +35,7 @@ class Paired(unittest.TestCase):
         self.assertTrue(replay(self.doc)['valid'])
         self.assertTrue(summary(self.doc)['cmd']['eligible'])
         row = self.doc['boots'][1]['samples'][1]
-        row['stdout'] = dict(truncated=False,base64='WA==')
+        row['stdout'] = dict(truncated=False,base64='WA==',size=1)
         self.assertFalse(replay(self.doc)['valid'])
         self.assertEqual(row['errors'],[])
 
@@ -83,6 +85,12 @@ class Paired(unittest.TestCase):
         self.assertFalse(coverage(self.doc)['paired'])
 
     def test_current_boot_requires_done_and_matching_cpu_pins(self):
+        self.doc['boots'][1].pop('done_monotonic_ns')
+        self.assertFalse(summary(self.doc)['cmd']['eligible'])
+        self.doc['metadata']['scripts'] = {'machine.py': 'unknown'}
+        self.assertFalse(replay(self.doc)['valid'])
+        self.doc['metadata']['scripts']['machine.py'] = next(iter(UNTIMED_DONE))
+        self.assertTrue(replay(self.doc)['valid'])
         self.assertFalse(coverage(self.doc,require_done=True)['valid'])
         for b in self.doc['boots']:
             b.update(done_monotonic_ns=2,stop_monotonic_ns=3)
@@ -90,9 +98,30 @@ class Paired(unittest.TestCase):
         b['vcpu_host_affinity'] = [10]
         self.assertFalse(coverage(self.doc,require_done=True)['valid'])
 
+    def test_stale_success_and_derived_times_are_rejected(self):
+        b = self.doc['boots'][1]
+        row = b['samples'][1]
+        for key,value in [('wait_status',256),('end_ticks',12),('start_ns',1),
+                          ('host_elapsed_ns',0),('stdout',dict(row['stdout'],size=1))]:
+            with self.subTest(key=key):
+                previous = row[key]
+                row[key] = value
+                result = replay(self.doc)
+                self.assertFalse(result['valid'])
+                self.assertEqual(result['boots'][1]['raw_mismatches'],[1])
+                row[key] = previous
+        self.doc['environment']['accel'] = 'tcg'
+        for boot in self.doc['boots']:
+            boot.update(accel='tcg',tsc_hz=None)
+        self.assertTrue(replay(self.doc)['valid'])
+        row['elapsed_ns'] = 5
+        validate(b,self.doc['events'])
+        self.assertFalse(replay(self.doc)['valid'])
+
     def test_failed_command_distinct_from_missing_boot(self):
         b = self.doc['boots'][1]
         b['samples'][0]['exit_code'] = 1
+        b['samples'][0]['wait_status'] = 256
         validate(b,self.doc['events'])
         report = replay(self.doc)
         self.assertTrue(report['paired'])

@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 import io
 import json
+import os
 from pathlib import Path
 
 from analyze import compatible, summary
@@ -13,6 +14,32 @@ from result_time import history, SUFFIX
 from run import validate
 
 
+def raw_matches(boot,sample):
+    """Check decoded results against the unmodified END and FILE fields."""
+    start,end = sample['start_ns'],sample['end_ns']
+    hz = boot['tsc_hz']
+    if boot['accel']=='kvm':
+        if not hz or hz<=0:
+            return False
+        elapsed = round((sample['end_ticks']-sample['start_ticks'])*1e9/hz)
+    else:
+        if hz is not None or boot['accel']!='tcg':
+            return False
+        elapsed = end-start
+    status = sample['wait_status']
+    code = os.waitstatus_to_exitcode(status) if status>=0 else None
+    if (sample['exit_code']!=code or sample['elapsed_ns']!=elapsed or
+            sample['monotonic_ns']!=end-start or sample['host_elapsed_ns']<=0):
+        return False
+    for name in ('stdout','stderr'):
+        stream = sample[name]
+        received = len(base64.b64decode(stream['base64'],validate=True))
+        if (received>min(4096,stream['size']) or
+                stream['truncated']!=(received!=stream['size'])):
+            return False
+    return True
+
+
 def replay(doc):
     result = coverage(doc)
     profile = doc['metadata'].get('profile',{})
@@ -20,6 +47,8 @@ def replay(doc):
         # validate writes sample errors and trials. Keep the archived lists
         # separate so a stale success flag cannot validate itself.
         copy = dict(boot,samples=[dict(s) for s in boot['samples']])
+        item['raw_mismatches'] = [s['index'] for s in copy['samples']
+                                  if item['complete'] and not raw_matches(boot,s)]
         item['scopes'] = 0
         for sample in copy['samples']:
             saved = sample.get('scope')
@@ -40,7 +69,7 @@ def replay(doc):
             item['scopes'] += 1
         validate(copy,doc['events'],profile.get('feature')=='syscall-scope',profile.get('scope_tsc_hz'))
         item['validation_matches'] = (
-            copy['trials']==boot.get('trials') and
+            not item['raw_mismatches'] and copy['trials']==boot.get('trials') and
             all(a['errors']==b.get('errors') for a,b in zip(copy['samples'],boot['samples'],strict=True)))
         if not item['validation_matches']:
             result['valid'] = False

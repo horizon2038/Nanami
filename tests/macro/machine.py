@@ -13,6 +13,7 @@ import time
 
 from reference import ROOT, HERE, sha
 import host_cpu
+import pressure
 sys.path.insert(0, str(HERE.parent/'native-performance'))
 from syscall_latency import pinned_vm, kvm_tsc_hz
 
@@ -159,6 +160,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                         '-drive',f'if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.fd',
                         '-drive',f'if=pflash,format=raw,file={variables}']
         result['command'] = command
+        result['host_pressure'] = dict(before=pressure.snapshot())
         vm = None
         try:
             with (path/'qemu.log').open('wb') as log:
@@ -215,6 +217,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                     vm.kill()
                     vm.wait()
             result['stop_monotonic_ns'] = time.monotonic_ns()
+            result['host_pressure']['after'] = pressure.snapshot()
             if serial.exists():
                 result['serial_sha256'] = sha(serial)
                 payload = serial.read_bytes()

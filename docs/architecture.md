@@ -557,6 +557,29 @@ per-driver device-range quota. The device-free child receives none of that
 authority, but finer restrictions inside a device-owning Alpha remain separate
 policy/accounting work.
 
+### Temporary placement for synchronous Linux requests
+
+On x86_64 SMP, Alter can ask Alpha to move a supervised guest to the
+supervisor's CPU at a fault boundary. Alpha checks the caller, reaper,
+sealed capability space and placement state. Only a distributed private
+child or an eligible worker can start a transfer. Alpha retains the home
+CPU and worker state until the kernel accepts the return transfer.
+The guest cannot select the destination.
+
+Alter samples replies separately for each task. After eight consecutive
+eligible replies it requests temporary placement. A gap of more than
+2²³ supervisor TSC ticks, an unrelated operation or a parked call ends
+the run. A failed return request keeps the destination for a later retry.
+The gap is checked on the next request. There is no timer interrupt to
+move a compute-bound guest back while it runs.
+
+File operations can alternate with file-backed mmap, mprotect, brk,
+prlimit64, fcntl and signal action or mask updates. These setup calls
+count only on a successful synchronous return. Anonymous mappings retain
+their own size and deferred-allocation checks. The bounded loader rule
+for a vfork child with a waiting parent takes precedence. Placement
+leaves the local receiver's permission checks and VM grants unchanged.
+
 ## Capability and Memory Management
 
 ### Physical Memory

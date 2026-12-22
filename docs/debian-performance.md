@@ -816,3 +816,34 @@ production sources shared by the scheduler and the merged performance
 branch also passed 631 tests across 14 selected host targets. The test
 harness reported 14 ignored tests. The real compiler ELF reader check
 ran explicitly.
+
+### Follow-up on the clock regression flag
+
+On the same candidate image, three extra one-vCPU TCG boots gave
+3.63–3.70 µs for uname and 44.41–44.76 µs for the 2 MiB anonymous
+mapping. Across all five boots the respective medians were 3.67 and
+44.76 µs. Four extra four-vCPU KVM boots brought the six-boot median
+of raw clock_gettime to 31.81 µs. Every getpid boot median was 411 ns.
+The extra samples are in `bench/figures/20261222T000241Z-syscall-tcg-repeat.json`
+and `bench/figures/20261222T000429Z-syscall-kvm4-repeat.json`.
+
+I rebuilt the control from `bce6e5d` and ran eight new four-vCPU KVM
+boots in ABBA then BAAB order. A is the rebuilt control. B is the
+unchanged `191d885` image. Both used the same syscall binary and
+fixture, boot rule, A9N revision, APIC ID and host pinning. Each boot
+passed all 62 placement checks. This crossover compares just the two
+Alter/Linux versions. It has no fresh Linux control.
+
+| Case | A boot medians (µs) | B boot medians (µs) | B / A |
+| --- | --- | --- | ---: |
+| raw clock_gettime | 25.02, 33.47, 34.85, 31.85 | 29.02, 26.49, 32.54, 38.84 | 0.9425 |
+| mmap 4 KiB | 2.97, 2.26, 2.24, 2.24 | 2.23, 2.25, 2.26, 2.23 | 0.9956 |
+| mmap 2 MiB | 2.84, 2.26, 2.24, 2.24 | 2.26, 2.28, 2.29, 2.28 | 1.0133 |
+| fork parent | 224.57, 235.42, 240.21, 231.89 | 235.60, 227.43, 257.73, 243.83 | 1.0259 |
+
+The geometric mean ratio across all 31 rows was 0.9970. No row crossed
+the 10% regression review threshold. The raw clock medians changed
+from 32.66 to 30.78 µs, with substantial overlap and the slowest boot
+on B. The original increase did not reproduce. There is insufficient
+evidence for a clock speedup either. See the full distributions in
+`bench/figures/20261222T001227Z-clock-kvm4-crossover.json`.

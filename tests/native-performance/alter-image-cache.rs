@@ -148,7 +148,11 @@ fn reusable_uncached_buffers_never_reuse_an_unacknowledged_retired_pointer() {
             RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)] {
             let mut window = vec![0; 65536];
             let mut r = fixture(&mut window);
-            BACKEND.with_borrow_mut(|b| b.bytes = elf_bytes(3 * 1024 * 1024 + 17));
+            // Force the uncached path independently of the executable size.
+            BACKEND.with_borrow_mut(|b| {
+                b.identity = 7;
+                b.bytes = elf_bytes(3 * 1024 * 1024 + 17);
+            });
             let first = if interpreter {
                 loader::load_interpreter_elf_image(&mut r, b"/elf", 0).ok().unwrap().address
             } else { load(&mut r).address };
@@ -2286,11 +2290,16 @@ fn exact_dso_prefix_covers_headers_and_small_files_without_an_arbitrary_eager_su
 }
 
 #[test]
-fn oversized_main_exec_seals_a_checked_snapshot_and_reuses_only_matching_versions() {
+fn main_exec_seals_a_checked_snapshot_and_reuses_only_matching_versions() {
     if !image_cache::IMMUTABLE_STORAGE { return; }
+    for size in [image_cache::MAX_IMAGE_BYTES + 1, 16 * 1024 * 1024, 16 * 1024 * 1024 + 1] {
+        check_versioned_exec(size);
+    }
+}
+
+fn check_versioned_exec(size: usize) {
     let mut shm = vec![0; 64 * 1024];
     let mut runtime = fixture(&mut shm);
-    let size = 16 * 1024 * 1024 + 1;
     BACKEND.with_borrow_mut(|backend| backend.bytes = elf_bytes(size));
     let first = load(&mut runtime);
     assert_eq!(runtime.exec_image_buffer, 0);
@@ -2307,4 +2316,36 @@ fn oversized_main_exec_seals_a_checked_snapshot_and_reuses_only_matching_version
     assert_eq!(unsafe { *((second.address + size - 1) as *const u8) }, 42);
     assert!(BACKEND.with_borrow(|b| b.reads) > reads);
     assert!(runtime.image_cache.retained_bytes() <= image_cache::MAX_RETAINED_BYTES);
+}
+
+#[test]
+fn multi_window_exec_never_reuses_revoked_changed_or_incomplete_bytes() {
+    if !image_cache::IMMUTABLE_STORAGE { return; }
+    let size = image_cache::MAX_IMAGE_BYTES + 43;
+    let mut shm = vec![0; 65536];
+    let mut r = fixture(&mut shm);
+    BACKEND.with_borrow_mut(|b| b.bytes = elf_bytes(size));
+    let loaded = load(&mut r);
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    assert!(reads > 1 && r.image_cache.immutable_range(loaded.address, size));
+    let pad = size.next_multiple_of(4096) - size;
+    let tail = unsafe { core::slice::from_raw_parts((loaded.address + size) as *const u8, pad) };
+    assert!(tail.iter().all(|b| *b == 0));
+    BACKEND.with_borrow_mut(|b| b.deny_exec = true);
+    shm[..4].copy_from_slice(b"/elf");
+    assert!(matches!(loader::load_linux_elf_image(&mut r, 0, 4), Err(loader::LoadError::PermissionDenied)));
+    assert_eq!(BACKEND.with_borrow(|b| b.reads), reads);
+
+    for changed in [true, false] {
+        let mut r = fixture(&mut shm);
+        BACKEND.with_borrow_mut(|b| {
+            b.bytes = elf_bytes(size);
+            b.change_during_read = changed;
+            b.fail_protect = !changed;
+        });
+        shm[..4].copy_from_slice(b"/elf");
+        assert!(loader::load_linux_elf_image(&mut r, 0, 4).is_err());
+        assert!(!r.image_cache.contains(1 << 32 | 7, size));
+        BACKEND.with_borrow(|b| assert_eq!(b.opens, b.closes));
+    }
 }

@@ -11,7 +11,6 @@ static PORT: AtomicUsize = AtomicUsize::new(0);
 // authority, ownership, residency or successful completion.
 struct History {
     previous_pid: AtomicUsize,
-    previous_page: AtomicUsize,
     grant_pid: AtomicUsize,
     grant_base: AtomicUsize,
 }
@@ -19,18 +18,18 @@ impl History {
     const fn new() -> Self {
         Self {
             previous_pid: AtomicUsize::new(0),
-            previous_page: AtomicUsize::new(0),
             grant_pid: AtomicUsize::new(0),
             grant_base: AtomicUsize::new(0),
         }
     }
-    fn warm(&self, pid: Word, va: Word) -> bool {
-        let last = self.previous_page.load(Ordering::Relaxed);
-        let hit = self.previous_pid.load(Ordering::Relaxed) == pid
-            && matches!(va.wrapping_sub(last), 0 | 4096);
-        self.previous_page.store(va, Ordering::Relaxed);
+    // The next operation can be a protection change on a different
+    // mapping. Only suppress the first candidate after switching tasks.
+    fn warm(&self, pid: Word) -> bool {
+        if self.previous_pid.load(Ordering::Relaxed) == pid {
+            return true;
+        }
         self.previous_pid.store(pid, Ordering::Relaxed);
-        hit
+        false
     }
     fn remember(&self, pid: Word, va: Word) {
         self.grant_base.store(va, Ordering::Relaxed);
@@ -99,7 +98,7 @@ pub(super) fn page(
         )?)
     };
     let candidate = rights == 3 && matches!(op, VM_PAGE_NEW | VM_PAGE_PROTECT);
-    let warm = candidate && HISTORY.warm(pid, va);
+    let warm = candidate && HISTORY.warm(pid);
     if HISTORY.near_grant(pid, va) && local()? {
         return Ok(true);
     }
@@ -118,15 +117,15 @@ pub(super) fn page(
 mod tests {
     use super::*;
     #[test]
-    fn history_only_admits_repeated_or_sequential_requests_of_one_task() {
+    fn history_skips_cold_tasks_and_bounds_local_queries() {
         let h = History::new();
         let base = 1usize << 32;
         assert!(!h.near_grant(17, base));
-        assert!(!h.warm(17, base));
-        assert!(!h.warm(18, base));
-        assert!(h.warm(18, base));
-        assert!(h.warm(18, base + 4096));
-        assert!(!h.warm(18, base + 16384));
+        assert!(!h.warm(17));
+        assert!(!h.warm(18));
+        assert!(h.warm(18));
+        assert!(!h.warm(17));
+        assert!(!h.warm(18));
         h.remember(18, base);
         assert!(h.near_grant(18, base + 7 * 4096));
         assert!(!h.near_grant(17, base));

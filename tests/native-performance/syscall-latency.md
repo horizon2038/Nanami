@@ -70,6 +70,40 @@ rate for KVM, and retains the guest calibration, `guest_ns` and raw
 `tsc_ticks` for each case. TCG and physical runs keep their own calibration.
 If the virtual rate is unavailable or inconsistent, omit the field.
 
+## Comparing scheduled runs
+
+Use the host-local start time with seconds and an explicit UTC offset
+for both the filename and `metadata.start`. For example, a one-vCPU run
+started in Japan at 11:53:58 on 22 December 2026 has the filename
+`bench/2026-12-22T11:53:58+09:00-syscall-benchmark.json`. The four-vCPU
+file uses its own start. The shared `pair_start` includes build time.
+
+Before discarding a temporary build, collect a small manifest for
+the kernel, ext2 and Alpha. Pass the actual ELF paths with the same
+basenames on each run. The first call takes no previous manifest.
+
+```sh
+python3 -B tests/native-performance/syscall_payload.py \
+  "$previous/kernel.elf" "$previous/ext2_server" "$previous/alpha" \
+  --output "$old_manifest"
+python3 -B tests/native-performance/syscall_payload.py --previous "$old_manifest" \
+  "$current/kernel.elf" "$current/ext2_server" "$current/alpha" \
+  --output "$audit"
+python3 -B tests/native-performance/syscall_trend.py "$before" "$after" \
+  --audit "$audit" --output "$trend"
+```
+
+The trend reader accepts matched, pinned KVM and TCG captures with
+per-boot KVM TSC frequencies. It checks the workload, input, Linux kernel,
+placement, boot count, summary and clock metadata. A different A9N ELF
+hash requires an audit with matching full-file hashes for that pair,
+the same entry point and identical loadable segments. The audit covers
+the program ranges and omits symbol resolution by a loader. Check the
+Alpha launch symbols separately before attributing a change to one service.
+Each trend includes every boot median, the Linux control and both Alter
+modes. A change exceeding 10% in either direction triggers review. The
+two-boot comparison alone gives no evidence of statistical significance.
+
 Median and tail values use nearest ranks within a boot. The comparison
 uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect

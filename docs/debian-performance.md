@@ -887,10 +887,10 @@ The Linux time for the synchronous write moved by 70.8%. Avoid attributing
 the small change in that workload to the merge.
 
 ```sh
-python3 -B tests/macro/plots.py bench/20261222T002237Z-macro-benchmark.json \
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T002237Z-macro-benchmark.json \
   bench/figures/20261222T002237Z-release \
-  --before bench/20261221T225822Z-macro-benchmark.json \
-  --single-vcpu bench/20261222T002433Z-macro-benchmark.json
+  --before bench/legacy-utc/20261221T225822Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T002433Z-macro-benchmark.json
 ```
 
 ### Live browser pilot
@@ -944,10 +944,10 @@ spread between boots and changes in the control prevent attribution
 of the synchronous I/O differences to this merge.
 
 ```sh
-python3 -B tests/macro/plots.py bench/20261222T003925Z-macro-benchmark.json \
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T003925Z-macro-benchmark.json \
   bench/figures/20261222T003925Z-storage \
-  --before bench/20261221T200551Z-macro-benchmark.json \
-  --single-vcpu bench/20261222T003328Z-macro-benchmark.json
+  --before bench/legacy-utc/20261221T200551Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T003328Z-macro-benchmark.json
 ```
 
 ### Four-vCPU placement diagnostic
@@ -1005,7 +1005,7 @@ python3 -B tests/macro/placement.py --wait-lock \
   --workloads build-j4-pipe build-j1 shell-exec \
   --boots 1 --warmup 1 --iterations 2 --timeout 150
 python3 -B tests/macro/turns.py \
-  bench/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
+  bench/legacy-utc/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
   --output bench/figures/20261222T005130Z-turns.json
 ```
 
@@ -1046,8 +1046,8 @@ python3 -B tests/macro/contrast.py --wait-lock \
   --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec \
   --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec
 python3 -B tests/macro/pool.py \
-  --before bench/20261222T{005537,005820}Z-macro-benchmark.json \
-  --after bench/20261222T{005629,005728}Z-macro-benchmark.json \
+  --before bench/legacy-utc/20261222T{005537,005820}Z-macro-benchmark.json \
+  --after bench/legacy-utc/20261222T{005629,005728}Z-macro-benchmark.json \
   --output bench/figures/20261222T005820Z-seek-trial.json
 ```
 
@@ -1089,7 +1089,7 @@ python3 -B tests/macro/contrast.py --wait-lock \
   --plan kvm 4 1 2 1 build-j1 build-j4-pipe read-hash
 for id in 20261222T011732Z 20261222T011828Z
 do
-  python3 -B tests/macro/syscall_gaps.py "bench/$id-macro-benchmark.json" \
+  python3 -B tests/macro/syscall_gaps.py "bench/legacy-utc/$id-macro-benchmark.json" \
     --output "bench/figures/$id-syscall-gaps.json"
 done
 ```
@@ -1146,10 +1146,10 @@ network conditions and live content may vary. Avoid inferring a release
 speedup from the four samples.
 
 ```sh
-python3 -B tests/macro/live_surf.py bench/20261222T005910Z-macro-benchmark.json \
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
   --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 \
   --output bench/figures/20261222T005910Z-live.json
-python3 -B tests/macro/pressure.py bench/20261222T005910Z-macro-benchmark.json \
+python3 -B tests/macro/pressure.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
   --output bench/figures/20261222T005910Z-psi.json
 ```
 
@@ -1182,7 +1182,7 @@ faults in the peer suite come from deliberate protection checks.
 Count every attempt and omit the crossover time comparison.
 
 ```sh
-python3 -B tests/macro/live_surf.py bench/20261222T{005910,012011}Z-macro-benchmark.json \
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T{005910,012011}Z-macro-benchmark.json \
   --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
   --output bench/figures/20261222T012011Z-session-outcomes.json
 ```
@@ -1241,3 +1241,38 @@ to 45.96 ms on four jobs. The serial pathname dispatch itself went
 from 15.89 to 17.37 ms. These gaps include guest execution and
 scheduling. They explain part of the observed difference and do
 not establish an isolated kernel latency.
+
+### Pathname placement across workloads
+
+All times in this section use JST on 22 December 2026. For example,
+the first run began at `2026-12-22T11:07:54+09:00`. Each pair changes
+only the Alter/Linux server from `01f8d89` (A) to `e126878` (B). Times
+are boot medians, equally weighted. Every boot has one warm-up per
+workload. Keep each order and workload mix separate.
+
+* On one vCPU, the ABBA series at 11:07:54, 11:09:06, 11:10:28
+  and 11:11:42 had two timed commands per boot. All four runs were
+  partial. The xz warm-up called Landlock syscall 444, which returned
+  ENOSYS. The independent analysis excludes the entire xz case on
+  both systems for every run. The serial build was 18.25% slower
+  and tree copy 44.86% slower. The two candidate serial boot medians
+  were 448.62 and 311.51 ms.
+* The one-vCPU BAAB repeat at 11:22:06, 11:23:09, 11:24:20 and
+  11:25:19 used four boots per arm with four timed commands each.
+  The serial build changed from 302.70 to 304.72 ms (+0.67%).
+  The four-job build changed by −0.03% and tree copy by −2.94%.
+  The large differences did not recur. Single-core boot medians for
+  tree copy still ranged from 49.84 to 175.78 ms across both arms.
+* The four-vCPU BAAB series at 11:38:44, 11:39:40, 11:40:43 and
+  11:41:39 used two boots per arm and two commands per boot. All 15
+  cases passed, including a zstd control. The serial and parallel
+  builds changed by −11.71% and −2.49%. Git status (+33.23%), tree
+  copy (+46.30%) and SQLite transactions (+18.68%) need replication.
+  Their corresponding Linux changes were −2.2%, −13.6% and −18.4%.
+
+In the earlier scoped git status runs at 10:42:06 and 10:43:13,
+306 newfstatat calls took 2.27 and 2.35 ms in dispatch. The time
+between those replies and the next syscall from the same task was
+0.75 and 0.73 ms. This pair does not explain the difference between
+the later Git medians. Repeat those commands before the builds and
+retain all observations.

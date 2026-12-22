@@ -97,20 +97,31 @@ POSIX file descriptors, Linux syscalls, or FreeBSD syscalls work.
 On SMP, the primary Alpha on CPU 0 boots a user process per additional
 online core (1 through 63). Each has its own address space, capability
 root, IPC endpoint, buffer, stack and initialization mappings. The code
-and read-only data use the original image frames. No worker maps the
-primary's writable image or allocates from its heap. Each uses a bounded
-private pool of eight frames. A single-core boot uses the primary directly.
+and read-only data use the original image frames. The primary's boot
+stack, IPC buffer, environment and 16 MiB ELF staging area remain private.
+The single-core configuration handles requests directly on CPU 0.
 
-The primary maps a separate control frame into each worker. A
-`spin::Mutex<Window>` in that frame protects the supervisor badge, guest
-PID, virtual interval, current permissions, uncertain completions and
-counters. The worker uses `try_lock` and declines contention before making
-changes. A transition holds the mutex through initialization and the
-individual A9N mapping invocations. The worker drops the guard before
-replying. The primary exchanges the window for an empty one under the same
-mutex, then updates its own ownership records outside the critical section.
-No lock covers an IPC wait. Distinct workers can retain grants concurrently
-only for distinct VM owners. Two TIDs with the same memory owner conflict.
+The trusted Alpha instances share the process table, ownership ledger,
+manager heap and allocator. Each private capability root has aliases for
+the process and resource directories. A Generic has one allocation cursor
+in a shared node. The supervisor never copies the cursor into another root.
+Heap growth maps the initialized pages into participating address spaces
+before publishing the extent. A failed mirror disables lifecycle dispatch
+on that worker without releasing live heap backing.
+
+A manager mutex protects a complete operation and its rollback. The primary
+releases it before waiting for IPC. On contention an AP can decline before
+mutation. The runtime retries on the primary only after this explicit reply.
+Each address space has its own copy and initialization caches and page-table
+tracker. Retirement invalidates process aliases in every cache. Huge-frame
+aliases also carry the address space in which they were installed.
+
+An independent mutex in each worker's control page protects one eight-frame
+grant. An ordinary leaf operation uses only this mutex. It never takes the
+manager lock. A manager can drain grants while holding the manager lock.
+The reverse order is forbidden. No lock covers an IPC wait. Distinct
+workers can retain grants concurrently only for distinct VM owners. Two
+TIDs with the same memory owner conflict.
 
 1. Alter/Linux binds an identified endpoint on its own core. The runtime
    skips the first candidate after switching tasks. Its atomic history
@@ -125,21 +136,26 @@ only for distinct VM owners. Two TIDs with the same memory owner conflict.
    permissions, confirm private ownership and remove a local leaf.
    It clears recycled memory on first publication. Scratch runs of at
    least three consecutive slots use range operations.
-4. A private UtD receiver may also get a send capability for one pending
-   page after the supervisor rechecks the anonymous RW VMA. Its immutable
-   image checks the address and user data fault code. It can only ask for
-   the first mapping of that exact page. A declined installation leaves
-   ordinary local syscall dispatch available. VM siblings retain the
-   existing scalar receiver and supervisor barriers.
+4. A private UtD receiver can request a fresh page or a CoW repair.
+   For CoW, Alter authorizes one aligned 64-page interval inside a private
+   anonymous RW VMA and invalidates its cached views. The RX stub admits
+   user writes within that interval. The local Alpha verifies the receiver
+   badge, active grant, CPU, sole VM user, original frame and writable CoW
+   state. Only a confirmed writable PTE permits continuation. Outside this
+   interval the receiver hands the fault back to Alter. Shared-VM threads
+   keep their scalar receivers and the ordinary supervisor barrier.
 5. Before fork, alias creation, bulk memory access, exit or other operations
-   that depend on the mapping ledger, the primary revokes grants, removes
+   that depend on the mapping ledger, the handling Alpha drains grants, removes
    initialization aliases and records retained frames. An uncertain
    operation prevents reuse. An incomplete ownership handoff disables the
    worker and quarantines the affected VM group.
 
-The primary still handles process lifetime, allocation across pools, file
-backing, CoW detach and bulk guest operations. Worker placement does not
-change the default boot policy. Build with `NANAMI_VM_WORKERS=0` to
+The local Alpha accepts fork, thread creation, placement, process queries,
+kill, reap, private snapshots and CoW through the identified Alter endpoint.
+The full Linux syscall policy and wait queues remain in Alter. Direct
+guest receivers have no lifecycle authority. ELF spawn, exec and service
+management remain on the primary. The default boot policy still places the
+Alter controller on CPU 0. A direct fault follows the guest CPU. Build with `NANAMI_VM_WORKERS=0` to
 disable AP workers or `NANAMI_VM_WORKER_TRACE=1` for serial diagnostics.
 Trace output affects latency. See [the implementation](../nanami/src/nanami_core/alpha/vm_worker.rs)
 and [the measurement protocol](../tests/native-performance/syscall-latency.md).
@@ -476,8 +492,8 @@ The x86_64 boot list sets two priority-class placement preferences.
 @placement 22 0
 ```
 
-CPU 0 hosts the primary Alpha, which handles mapping and guest memory
-requests outside the [per-core VM grants](#per-core-alpha-vm-workers-on-x86-64).
+CPU 0 hosts the primary Alpha, which handles requests outside the
+[per-core supervisor and VM paths](#per-core-alpha-vm-workers-on-x86-64).
 Keeping the compatibility, namespace and VFS brokers there shortens IPC
 between them and Alpha during shared library loading. This preference
 applies to **all** new processes at priority 21 or 22, including rootfs

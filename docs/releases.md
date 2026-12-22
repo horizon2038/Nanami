@@ -1,5 +1,15 @@
 # Nanami Releases
 
+## v0.11.0
+
+- Run Alpha workers on x86_64 application processors with separate address spaces, capability roots, stacks and IPC endpoints.
+- Handle supervised fork, thread creation, process queries, kill, reap and private memory updates on the Alter controller's CPU. Serialize shared ownership changes across Alpha instances.
+- Let eligible UtD receivers request anonymous page installation and bounded copy-on-write repairs from the guest's local Alpha.
+- Keep independent anonymous page grants concurrent and batch contiguous scratch mappings.
+- Add pinned CPU checks, fork and CoW isolation probes, and paired Linux and Alter/Linux macro benchmarks with validated JSON checkpoints.
+
+The prebuilt images include native Nanami services and Alter. Debian and other guest programs require a custom rootfs. The kernel remains A9N v0.6.1.
+
 ## v0.10.0
 
 - Add Under the Desk (UtD) syscall handling on x86_64. Threads sharing a Linux address space can answer identity queries locally.
@@ -63,8 +73,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.10.0 -F /path/to/release-notes.txt
-git push origin v0.10.0
+git tag -a v0.11.0 -F /path/to/release-notes.txt
+git push origin v0.11.0
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -87,7 +97,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.10.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.11.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

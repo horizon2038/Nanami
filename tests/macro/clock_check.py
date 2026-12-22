@@ -40,7 +40,9 @@ def compare(arms,system,workload):
 
 
 def check(record,bench):
-    arms = pooled_views(record,bench)
+    # Only inspect the retained workloads below. The render path continues
+    # to require complete runs before plotting the entire original plan.
+    arms = pooled_views(record,bench,independent='independent' in record)
     return dict(runs=record['runs'],revisions=record['revisions'],
                 method='Compare the median of independent boot medians on each clock. '
                        'Review individual deviations above 5% without dropping any observations. '

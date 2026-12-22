@@ -10,7 +10,7 @@ from pool import pool
 from profiles import intervals
 
 
-def pooled_views(record, directory):
+def pooled_views(record, directory, *, independent=False):
     """Reconcile the aggregate against the source runs before drawing whiskers."""
     def load(run_id):
         if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z',run_id):
@@ -20,7 +20,7 @@ def pooled_views(record, directory):
             raise ValueError('unexpected run ID')
         return doc
     arms = [[load(run_id) for run_id in ids] for ids in record['runs']]
-    if record['diagnostic'] or len(arms)!=2 or pool(*arms)!=record:
+    if record['diagnostic'] or len(arms)!=2 or pool(*arms, independent=independent)!=record:
         raise ValueError('expected a reproducible uninstrumented aggregate')
     def view(docs):
         # Render-only view. Preserve the exact run IDs and never write a

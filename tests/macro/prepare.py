@@ -7,6 +7,7 @@ import sys
 import tempfile
 from reference import HERE, ROOT, check, sha
 from images import overlay
+from result_time import history as result_history
 
 ARTIFACTS = ('disk.img','inventory.json','hashes','revision','submodules','alter-profile',
              'kernel','alpha','ext2-server','profile-env.json','alter-scope','measure-scope')
@@ -99,7 +100,7 @@ def prune_builds(builds,bench,active):
     if not builds.is_dir() or not owned(builds):
         return []
     history = {}
-    for path in sorted(bench.glob('*-macro-benchmark.json'),reverse=True):
+    for path in result_history(bench):
         try:
             doc = json.loads(path.read_bytes())
             bundle = recorded_build(doc)

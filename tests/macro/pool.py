@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from analyze import ALTER, LINUX, compatible, distribution, summary
 from alpha_payload import LAUNCH_SYMBOLS
+from result_time import order_key
 
 BLOCK = ('flush_operations','flush_total_time_ns','wr_operations','wr_bytes',
          'wr_total_time_ns','rd_operations','rd_bytes','rd_total_time_ns')
@@ -85,8 +86,8 @@ def check_runs(arms, independent=False):
         raise ValueError('expected two different revisions')
     previous = ''
     for a,b in zip(*arms,strict=True):
-        x,y = a['metadata']['run_id'],b['metadata']['run_id']
-        if min(x,y)<=previous:
+        x,y = (order_key(doc['metadata']['run_id']) for doc in (a,b))
+        if x==y or min(x,y)<=previous:
             raise ValueError('pairs must be consecutive and supplied in acquisition order')
         order.append(x<y)
         previous = max(x,y)

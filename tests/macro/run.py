@@ -3,7 +3,7 @@
 import argparse
 from contextlib import nullcontext
 import base64
-import datetime as dt
+from result_time import now, stamp, SUFFIX
 import fcntl
 import hashlib
 import json
@@ -36,10 +36,6 @@ def lock_runner(lock,wait):
     fcntl.flock(lock,fcntl.LOCK_EX if wait else fcntl.LOCK_EX|fcntl.LOCK_NB)
     if sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode!=1:
         raise RuntimeError('QEMU is already in use')
-
-
-def now():
-    return dt.datetime.now(dt.timezone.utc)
 
 
 def read(*args):
@@ -147,8 +143,8 @@ def execute(opts):
         raise ValueError('Alpha observer mismatch')
     inputs = opts.inputs.resolve()
     start = now()
-    run_id = start.strftime('%Y%m%dT%H%M%SZ')
-    path = BENCH/(run_id+'-macro-benchmark.json')
+    run_id = stamp(start)
+    path = BENCH/(run_id+SUFFIX)
     trial_root = M/'runs'
     trial_root.mkdir(exist_ok=True)
     run = trial_root/run_id
@@ -165,7 +161,7 @@ def execute(opts):
     if path.exists():
         raise FileExistsError(path)
     rev = (work/'revision').read_text().strip()
-    meta = dict(run_id=run_id,start=start.isoformat(),phase=opts.phase,commit=rev,
+    meta = dict(run_id=run_id,start=run_id,phase=opts.phase,commit=rev,
         git={p:git(ROOT/p) for p in ('.','spencer','spencer/A9N','spencer/Nun','spencer/a9nloader-rs')},
         submodules=dict(s.split() for s in (work/'submodules').read_text().splitlines()),
         scripts={p.name:sha(p) for p in sorted(HERE.iterdir()) if p.suffix in ['.sh','.py','.c']},
@@ -324,7 +320,7 @@ def execute(opts):
         raise
     finally:
         stop = now()
-        doc['metadata'].update(finish=stop.isoformat(),duration_s=(stop-start).total_seconds())
+        doc['metadata'].update(finish=stamp(stop),duration_s=(stop-start).total_seconds())
         save(path,doc)
         if json.loads(path.read_text())==doc:
             image.unlink(missing_ok=True)

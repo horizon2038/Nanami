@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 from statistics import mean, median, stdev
+from result_time import history, order_key, SUFFIX
 
 LINUX = 'Linux'
 ALTER = 'Alter/Linux'
@@ -196,8 +197,9 @@ def analyze(doc, bench=None):
                   regression_policy='Flag >10% increase in Alter/Linux median for review, and flag >10% Linux drift separately. Flags are not significance tests.',
                   baseline=None, previous=None)
     if bench and doc['metadata']['phase'] not in ('pilot','profile'):
-        for p in sorted(bench.glob('*-macro-benchmark.json'),reverse=True):
-            if p.name.split('-')[0] >= doc['metadata']['run_id']:
+        current = order_key(doc['metadata']['run_id'])
+        for p in history(bench):
+            if order_key(p.name.removesuffix(SUFFIX)) >= current:
                 continue
             old = json.loads(p.read_bytes())
             if (old.get('schema_version')!=doc['schema_version'] or old.get('status')!='completed'

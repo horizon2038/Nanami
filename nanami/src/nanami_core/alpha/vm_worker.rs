@@ -4,7 +4,7 @@
 use super::*;
 use nanami_uapi::os::{OS_REQUEST_VM_WORKER_PAGE, VM_WORKER_VERSION};
 use nun::capability_call::address_space::Attribute;
-use window::{Shared, Window, PAGES};
+use window::{Scope, Shared, Window, PAGES};
 
 mod boot;
 mod local;
@@ -42,6 +42,7 @@ pub(super) struct Worker {
 }
 
 struct Grant {
+    owner: Word,
     pid: Word,
     first: Word,
     pages: Word,
@@ -155,6 +156,13 @@ impl Alpha {
         req: OsRequestEvent,
         direct_cpu: Option<usize>,
     ) -> Result<Word, CapabilityError> {
+        if !self
+            .communication
+            .resolve_service_with_owner("alter-linux")
+            .is_some_and(|(_, pid)| pid == req.identifier)
+        {
+            return Err(CapabilityError::PermissionDenied);
+        }
         let (pid, base) = (req.arg0, req.arg1);
         let mut count = Window::capacity(base);
         if req.arg2 | req.arg3 != 0 || count == 0 {
@@ -194,7 +202,8 @@ impl Alpha {
             .processes
             .memory_entry(task.pid)
             .ok_or(CapabilityError::InvalidArgument)?;
-        if base < owner.user_heap_limit_va
+        if owner.resource_quarantined
+            || base < owner.user_heap_limit_va
             || self.receivers.iter().any(|(other, state)| {
                 matches!(
                     state,
@@ -232,7 +241,7 @@ impl Alpha {
         self.memory
             .ensure_page_tables(owner.address_space, base, vm)?;
         let w = &mut self.workers[index];
-        if !w.refill(&mut self.memory, count)? {
+        if w.active.is_some() || !w.refill(&mut self.memory, count)? {
             return Ok(0);
         }
         // Slots are owned before the first guest PTE can become visible.
@@ -250,6 +259,7 @@ impl Alpha {
             return Err(e);
         }
         w.active = Some(Grant {
+            owner: owner.pid,
             pid,
             first,
             pages: count,
@@ -269,6 +279,26 @@ impl Alpha {
         Ok(1)
     }
 
+    // Only grant operations have a single new destination and no alias
+    // source. All other operations conservatively synchronize every owner.
+    fn requested_scope(&self, event: CommunicationEvent) -> Option<Scope> {
+        use nanami_uapi::os::{OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, OS_REQUEST_VM_WORKER_GRANT};
+        let CommunicationEvent::OsRequest(r) = event else {
+            return None;
+        };
+        let cpu = match r.code {
+            OS_REQUEST_VM_WORKER_GRANT => self.processes.find_entry_by_pid(r.identifier)?.affinity,
+            OS_REQUEST_PROCESS_FAULT_RECEIVER_VM => {
+                self.processes.find_entry_by_pid(r.arg0)?.affinity
+            }
+            _ => return None,
+        };
+        Some(Scope {
+            cpu,
+            owner: self.processes.memory_entry(r.arg0)?.pid,
+        })
+    }
+
     pub(super) fn reconcile_vm_workers(&mut self, event: CommunicationEvent) {
         use nanami_uapi::os::{OS_REQUEST_PROCESS_ALIVE, OS_REQUEST_PROCESS_STATUS};
         // Both are read-only queries of the process table. Neither observes a PTE.
@@ -277,7 +307,17 @@ impl Alpha {
         {
             return;
         }
+        let next = self.requested_scope(event);
         for worker in &mut self.workers {
+            if let (Some(g), Some(scope)) = (&worker.active, next) {
+                let current = Scope {
+                    cpu: worker.cpu,
+                    owner: g.owner,
+                };
+                if current.independent(scope) {
+                    continue;
+                }
+            }
             if let Some(grant) = worker.active.take() {
                 let window = worker.shared.exchange(Window::default());
                 if option_env!("NANAMI_VM_WORKER_TRACE") == Some("1") {
@@ -297,9 +337,28 @@ impl Alpha {
                 }
                 // A failed ownership handoff must never let a subsequent
                 // dispatch reuse live RAM. No IPC is issued under the lock.
-                worker
-                    .reconcile(grant, window, &mut self.memory, &mut self.processes)
-                    .expect("VM worker ownership handoff failed");
+                if let Err(error) =
+                    worker.reconcile(&grant, window, &mut self.memory, &mut self.processes)
+                {
+                    // The endpoint now observes an empty grant. Never recycle
+                    // remaining slots or a frame with a possibly live alias.
+                    // Mark even the unpublished suffix before the next event.
+                    worker.disabled = true;
+                    self.processes.quarantine_vm_group(grant.owner);
+                    if let Some(vm) = self.processes.vm_space_mut(grant.pid) {
+                        for i in 0..grant.pages {
+                            if window.rights[i] != 0 || window.uncertain & (1 << i) != 0 {
+                                vm.mark_mapping_uncertain(window.base + i * PAGE_SIZE);
+                            }
+                        }
+                    }
+                    crate::force_info!(
+                        "[alpha.vm] quarantined cpu={} owner={} error={:?}",
+                        worker.cpu,
+                        grant.owner,
+                        error
+                    );
+                }
             }
         }
     }
@@ -340,7 +399,7 @@ impl Worker {
 
     fn reconcile(
         &mut self,
-        grant: Grant,
+        grant: &Grant,
         state: Window,
         memory: &mut MemoryManager,
         processes: &mut ProcessManager,

@@ -9,6 +9,20 @@ use spin::Mutex;
 pub const PAGES: usize = 8;
 pub const PAGE: usize = 4096;
 
+/// Keys use the memory owner, not the faulting TID. A different PCB can
+/// still address the very same page tables through a different capability.
+#[derive(Clone, Copy)]
+pub struct Scope {
+    pub cpu: usize,
+    pub owner: usize,
+}
+
+impl Scope {
+    pub fn independent(self, next: Self) -> bool {
+        self.cpu != next.cpu && self.owner != next.owner
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Window {
     pub supervisor: usize,

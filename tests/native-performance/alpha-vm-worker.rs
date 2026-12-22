@@ -182,3 +182,12 @@ fn contended_core_does_not_block_a_different_core() {
     assert_eq!(b.exchange(Window::default()).maps, 1);
     assert_eq!(a.exchange(Window::default()).maps, 0);
 }
+
+#[test]
+fn parallel_grants_require_disjoint_cores_and_memory_owners() {
+    let current = Scope { cpu: 1, owner: 22 };
+    assert!(!current.independent(current));
+    assert!(!current.independent(Scope { cpu: 1, owner: 23 }));
+    assert!(!current.independent(Scope { cpu: 2, owner: 22 }));
+    assert!(current.independent(Scope { cpu: 2, owner: 23 }));
+}

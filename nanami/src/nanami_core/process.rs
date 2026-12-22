@@ -1407,6 +1407,17 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// A failed VM handoff affects every PCB sharing the owner's page
+    /// tables. Keep their slots and RAM out of exit/reap recycling.
+    pub(crate) fn quarantine_vm_group(&mut self, owner: usize) {
+        if owner == 0 { return; }
+        for entry in &mut self.entries {
+            if entry.used && entry.memory_owner == owner {
+                entry.resource_quarantined = true;
+            }
+        }
+    }
+
     pub fn quarantine_resources(&mut self, pid: usize) -> Result<(), CapabilityError> {
         self.entry_mut_by_pid(pid)
             .ok_or(CapabilityError::InvalidArgument)?

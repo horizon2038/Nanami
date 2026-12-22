@@ -1308,6 +1308,20 @@ fn process_entry_hint_collisions_shifts_replacement_and_dangling_owner_keep_exac
 }
 
 #[test]
+fn failed_vm_handoff_quarantines_siblings_but_not_another_owner() {
+    let mut manager = manager();
+    for pid in [7, 8, 31] { install(&mut manager, pid, 200 + pid); }
+    manager.share_address_space(31, 7).unwrap();
+    manager.quarantine_vm_group(7);
+    for pid in [7, 31] {
+        assert!(manager.find_entry_by_pid(pid).unwrap().resource_quarantined);
+    }
+    for pid in [0, 8] {
+        assert!(!manager.find_entry_by_pid(pid).unwrap().resource_quarantined);
+    }
+}
+
+#[test]
 fn owner_reads_are_current_and_owned_entry_lookups_remain_snapshots() {
     let mut manager = manager();
     install(&mut manager, 31, 231);

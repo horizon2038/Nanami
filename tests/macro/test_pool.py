@@ -19,6 +19,17 @@ class Balanced(unittest.TestCase):
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
 
     @patch('pool.compatible',return_value=True)
+    def test_distinct_links_preserve_build_identity_and_missing_load_hashes(self,_):
+        a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
+        self.assertNotIn('alter_rebuilds',pool(a,b))
+        m = b[1]['metadata']
+        m['binaries']['alter-linux'] = 2
+        m['alter_build'].update(sha256=2,loaded_sha256='load')
+        builds = pool(a,b)['alter_rebuilds']
+        self.assertEqual(builds['sha256'],[[0,0],[1,2]])
+        self.assertEqual(builds['loaded_sha256'],[[None,None],[None,'load']])
+
+    @patch('pool.compatible',return_value=True)
     def test_weight_and_provenance(self,_):
         a,b = [self.pair(i,0) for i in (1,4)],[self.pair(i,1) for i in (2,3)]
         row = pool(a,b)['workloads']['cmd']

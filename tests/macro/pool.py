@@ -101,6 +101,18 @@ def measurements(docs,system,key,profile):
 def pool(before,after):
     arms = before,after
     profile,order = check_runs(arms)
+    provenance = {}
+    if all('alter_build' in doc['metadata'] for arm in arms for doc in arm):
+        linked = [[doc['metadata']['alter_build']['sha256'] for doc in arm] for arm in arms]
+        if any(len(set(group))>1 for group in linked):
+            # Keep the complete revision-level distribution. Distinct ELF hashes
+            # require showing the separate build results before drawing conclusions.
+            provenance['alter_rebuilds'] = dict(
+                sha256=linked,
+                loaded_sha256=[[doc['metadata']['alter_build'].get('loaded_sha256')
+                                for doc in arm] for arm in arms],
+                method='Same revision rebuilt. Entries match runs by arm and position. '
+                       'Check individual builds for replication. Missing load hashes are unknown.')
     rows = {}
     excluded = {key:v['exclusion'] for key,v in summary(before[0]).items() if 'exclusion' in v}
     for key in before[0]['workloads']:
@@ -120,7 +132,7 @@ def pool(before,after):
                 revisions=[arm[0]['metadata']['commit'] for arm in arms],
                 baseline_first=order,diagnostic=profile,
                 method='Median of per-boot medians, equal boot weights. Independent boot median intervals require at least six boots. QMP counters may overlap and include concurrent device activity. Never subtract these times from guest elapsed time.',
-                workloads=rows,excluded=excluded)
+                workloads=rows,excluded=excluded,**provenance)
 
 
 if __name__=='__main__':

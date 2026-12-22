@@ -51,28 +51,60 @@ class Balanced(unittest.TestCase):
         return dict(metadata=meta,environment={},status='completed',boots=boots,
                     workloads={'cmd':dict(boots=1,iterations=1,amount=1,unit='test')})
 
+    def bundle(self,number,arm,service):
+        doc = self.pair(number,arm)
+        m = doc['metadata']
+        del m['base_commit'],m['alter_build']
+        files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto')}
+        files[service] += str(arm)
+        esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
+        components = {'/bin/'+k:v for k,v in files.items() if k not in esp}
+        components.update({'/nanami/system-list':'system','/nanami/session-list':'session',
+                           '/bin/alter-freebsd':'freebsd'})
+        esp['disk.img'] = 'disk'+str(number)
+        m.update(binaries=files,plan_sha256='plan',submodules={},rustc='rustc',gcc='gcc',clang='clang',
+                 linux='linux',debian='debian',image_sha256='image'+str(number),
+                 build_bundle=dict(owner='nanami-alpha-core-placement',commit=arm,
+                     deb_disk_donor='donor',source='full',placement='default',
+                     components=components,file_sha256=esp))
+        return doc
+
+    @patch('pool.compatible',return_value=True)
+    def test_smp_profiles_require_complete_matching_device_counters(self,_):
+        from pool import BLOCK
+        a = [self.bundle(i,0,'ext2-server') for i in (1,4)]
+        b = [self.bundle(i,1,'ext2-server') for i in (2,3)]
+        with patch.dict(a[1]['boots'][0]['samples'][0],disk={}), self.assertRaises(ValueError):
+            pool(a,b)
+        for doc in a+b:
+            doc['metadata'].update(phase='profile',
+                profile={'observer':'QMP counters at host receipt of each BEGIN/END'})
+            for boot in doc['boots']:
+                boot['samples'][0]['disk'] = dict.fromkeys(BLOCK,4)
+        result = pool(a,b)
+        self.assertTrue(result['diagnostic'])
+        row = result['workloads']['cmd'][ALTER]
+        self.assertNotIn('time_ratio',row)
+        self.assertEqual(row['after']['rd_operations']['per_boot'],[4,4])
+        meta,boot = b[1]['metadata'],b[1]['boots'][0]
+        sample = boot['samples'][0]
+        for target,update in [
+                (meta,dict(phase='candidate')),
+                (meta['profile'],dict(server_sha256='instrumented')),
+                (meta['profile'],dict(observer='different')),
+                (boot,dict(block_trace=[])),
+                (sample,dict(disk={})),
+                (sample['disk'],dict(rd_bytes=True)),
+                (sample['disk'],dict(wr_operations=-1)),
+                (sample['disk'],dict(failed_rd_operations=1))]:
+            with self.subTest(update=update),patch.dict(target,update),self.assertRaises(ValueError):
+                pool(a,b)
+
     @patch('pool.compatible',return_value=True)
     def test_full_builds_require_one_changed_service_and_fixed_inputs(self,_):
-        def bundle(number,arm,service):
-            doc = self.pair(number,arm)
-            m = doc['metadata']
-            del m['base_commit'],m['alter_build']
-            files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto')}
-            files[service] += str(arm)
-            esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
-            components = {'/bin/'+k:v for k,v in files.items() if k not in esp}
-            components.update({'/nanami/system-list':'system','/nanami/session-list':'session',
-                               '/bin/alter-freebsd':'freebsd'})
-            esp['disk.img'] = 'disk'+str(number)
-            m.update(binaries=files,plan_sha256='plan',submodules={},rustc='rustc',gcc='gcc',clang='clang',
-                     linux='linux',debian='debian',image_sha256='image'+str(number),
-                     build_bundle=dict(owner='nanami-alpha-core-placement',commit=arm,
-                         deb_disk_donor='donor',source='full',placement='default',
-                         components=components,file_sha256=esp))
-            return doc
         for service in ('alpha','ext2-server','alter-linux'):
-            a = [bundle(i,0,service) for i in (1,4)]
-            b = [bundle(i,1,service) for i in (2,3)]
+            a = [self.bundle(i,0,service) for i in (1,4)]
+            b = [self.bundle(i,1,service) for i in (2,3)]
             result = pool(a,b)
             self.assertEqual(result['workloads']['cmd'][ALTER]['time_ratio'],.5)
             self.assertEqual(result['smp_builds'][1][1]['disk'],'disk3')

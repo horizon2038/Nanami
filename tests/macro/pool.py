@@ -14,6 +14,30 @@ def placement_bundle(meta):
     return meta.get('build_bundle',{}).get('owner')=='nanami-alpha-core-placement'
 
 
+def check_placement_observer(doc, diagnostic):
+    """Only the host QMP counter observer preserves the guest service set."""
+    meta = doc['metadata']
+    if diagnostic:
+        if (meta['phase'] != 'profile' or
+                meta.get('profile') != {'observer':'QMP counters at host receipt of each BEGIN/END'}):
+            raise ValueError('expected a QMP-only SMP profile')
+    elif meta['phase'] == 'profile' or 'profile' in meta:
+        raise ValueError('mixed SMP timings and profiles')
+    for boot in doc['boots']:
+        if 'block_trace' in boot:
+            raise ValueError('unexpected block trace')
+        for sample in boot['samples']:
+            if not diagnostic:
+                if 'disk' in sample:
+                    raise ValueError('unexpected device observer in timings')
+                continue
+            counts = sample.get('disk')
+            if (not isinstance(counts, dict)
+                    or any(type(counts.get(k)) is not int or counts[k] < 0 for k in BLOCK)
+                    or any(v for k,v in counts.items() if k.startswith(('failed_', 'invalid_')))):
+                raise ValueError('missing or failed QMP counters')
+
+
 def check_placement_bundles(arms):
     """Validate full SMP builds independently of the single-payload overlay format."""
     first = arms[0][0]['metadata']
@@ -26,10 +50,11 @@ def check_placement_bundles(arms):
         components = runs[0]['metadata'].get('build_bundle',{}).get('components')
         for doc in runs:
             meta = doc['metadata']
-            if (not placement_bundle(meta) or meta['phase']=='profile'
-                    or any(k in meta for k in ('base_commit','profile','alpha_build','ext2_build','alter_build'))
+            if (not placement_bundle(meta)
+                    or any(k in meta for k in ('base_commit','alpha_build','ext2_build','alter_build'))
                     or any(k not in meta or meta[k]!=first.get(k) for k in fixed)):
                 raise ValueError('mixed SMP bundles or measurement code')
+            check_placement_observer(doc, first['phase']=='profile')
             bundle = meta['build_bundle']
             if (bundle.get('commit')!=meta['commit'] or not components
                     or bundle.get('components')!=components
@@ -250,9 +275,10 @@ if __name__=='__main__':
     for key,row in result['workloads'].items():
         def metrics(arm):
             item = row[ALTER][arm]
-            ms = item['elapsed_ns']['boots']['median']/1e6
-            text = f'{ms:8.2f} ms'
             if result['diagnostic']:
-                text += f" ({item['flush_total_time_ns']['boots']['median']/1e6:7.2f} ms flush)"
-            return text
+                return (f"QMP {item['rd_operations']['boots']['median']} reads, "
+                        f"{item['rd_bytes']['boots']['median']} bytes read, "
+                        f"{item['wr_bytes']['boots']['median']} bytes written, "
+                        f"{item['flush_total_time_ns']['boots']['median']/1e6:.2f} ms flush")
+            return f"{item['elapsed_ns']['boots']['median']/1e6:8.2f} ms"
         print(f"{key:20s} {metrics('before')} -> {metrics('after')}")

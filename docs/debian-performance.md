@@ -2463,3 +2463,60 @@ increased from 16.22 to 17.85 µs. In µs, the C medians were as follows.
 | 1 / 0 | 0.411 | 30.106 | 2.269 | 2.284 | 11.371 | 3.782 | 233.966 |
 | 4 / 0 | 0.411 | 28.332 | 2.214 | 2.264 | 11.526 | 3.722 | 234.888 |
 | 4 / 1 | 0.411 | 38.887 | 2.229 | 2.274 | 129.389 | 114.176 | 262.484 |
+
+### Default four-vCPU controls for C
+
+The first eight boot medians per build gave a 7.4% increase in launches,
+6.2% in serial Make and 9.1% in parallel Make on Alter/Linux. A separate
+time check repeated A between and after the final two C runs (C A C A).
+Each such run contains two boots of each OS. The two C runs therefore
+occur in both comparisons. There were twelve distinct A and eight C
+boots per OS in all. The table gives Alter/Linux times in ms, lower is
+better. The combined samples weight each distinct boot once.
+
+| Workload | Later A | Later C | Later change | All A | All C | Combined change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Substitutions | 186.79 | 187.49 | +0.4% | 182.40 | 182.31 | −0.05% |
+| Launches | 260.96 | 247.89 | −5.0% | 209.60 | 221.92 | +5.9% |
+| Pipeline | 45.18 | 45.27 | +0.2% | 44.47 | 44.14 | −0.7% |
+| Make -j1 | 832.86 | 829.65 | −0.4% | 680.17 | 709.31 | +4.3% |
+| Make -j4 pipe | 720.61 | 732.00 | +1.6% | 593.60 | 636.08 | +7.2% |
+
+Across all boots Linux Make changed by +0.5% and −0.6% respectively.
+The same A image became substantially slower over time on Alter/Linux,
+which makes the launch and Make differences sensitive to the period
+used as a control. The later comparison does not reproduce the initial
+slowdown. These runs do not demonstrate a speedup with default placement.
+
+### Supervisor and guest on CPU 1 with C
+
+For each process workload every C boot median was faster than every A
+boot median. Linux drift stayed within 1.6%. Both OSes had four boots
+per build. This comparison used the same controller placement as the
+A versus B experiment above. C ran later, so time drift is possible.
+Times are in ms, lower is better.
+
+| Workload | Linux A | Linux C | Alter/Linux A | Alter/Linux C | Change | C / Linux C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bash substitutions | 68.13 | 67.61 | 705.11 | 531.53 | −24.6% | 7.86 |
+| Shell launches | 59.88 | 60.29 | 611.83 | 503.55 | −17.7% | 8.35 |
+| Pipeline | 14.26 | 14.48 | 257.45 | 199.77 | −22.4% | 13.80 |
+
+After the first two microbenchmark boots per build, repeat the CPU 1
+test in orders C A A C then A C C A with the original placement of
+ext2. The comparison below uses medians of boot p50 values in µs.
+The last two columns use only the additional boots.
+
+| Operation | A, six boots | C, six boots | A, four additional | C, four additional |
+| --- | ---: | ---: | ---: | ---: |
+| Raw clock | 26.08 | 33.25 | 26.06 | 30.92 |
+| fstat | 65.94 | 93.42 | 64.16 | 85.72 |
+| File 64 KiB | 75.44 | 104.06 | 75.44 | 95.65 |
+| Fork parent | 331.32 | 262.48 | 325.16 | 263.48 |
+
+In this sample the slowest fork boot on C beat the fastest on A. File
+mmap showed the opposite pattern. The paired file workloads above
+include other work, so their gains cannot rule out that regression.
+The records, raw file references and hashes for C are in
+`bench/2026-12-22T20:29:32+09:00-alpha-view-copy.json`. PGFPlots sources
+are in the directory of the same stem under `bench/figures`.

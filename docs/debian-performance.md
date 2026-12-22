@@ -1149,3 +1149,30 @@ and I/O counters just before launching QEMU and after it exits, outside
 the command timer. It keeps missing counters unavailable. The output
 uses microseconds for the raw deltas. The three types of stall can
 overlap.
+
+The reverse BAAB run `20261222T012011Z` had three complete sessions.
+Both runs used the same verified kernel load image and guest payloads
+per arm. The eight attempts give four completions for A and three for
+B. There is no valid paired navigation time for the last B boot.
+
+| Arm | Mapped | Responsive | First paint | Link ready | Navigation | Memory full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 7.572 | 7.741 | 10.894 | 13.561 | 5.589 | 21.04% |
+| A | 7.354 | 7.586 | 22.360 | 28.867 | 7.709 | 11.08% |
+| A | 1.692 | 2.081 | 6.965 | 14.789 | 4.356 | 4.60% |
+| B | 1.626 | 1.984 | 3.969 | 7.028 | failed | 0.81% |
+
+The last row lists only the observed stages before failure. Surf
+exited unsuccessfully after the Google home paint and Images hover.
+The guest logged a fault for PID 158 at PC `0x100f8d630` reading
+`0x57c`. The browser log reports ECHILD for waitid on PID 170 through
+pidfd 13, followed by a WebProcess crash. These records alone do not
+establish the order across logs or the cause of the exit. The later
+faults in the peer suite come from deliberate protection checks.
+Count every attempt and omit the crossover time comparison.
+
+```sh
+python3 -B tests/macro/live_surf.py bench/20261222T{005910,012011}Z-macro-benchmark.json \
+  --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
+  --output bench/figures/20261222T012011Z-session-outcomes.json
+```

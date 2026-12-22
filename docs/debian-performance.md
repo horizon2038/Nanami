@@ -1506,3 +1506,43 @@ evaluate sustained warm hashing. Keep the single pass for commands with
 a larger startup component. Both include file access, computation and
 process lifetime. Host intervals include scheduling and message delivery.
 No constant overhead was subtracted.
+
+### Four-vCPU service swap on 22 December 2026
+
+The 13:45:25 JST supplemental run reused both Alter/Linux binaries
+from the 12:35:44 crossover. The original SHA-256 manifest and all
+loaded ranges were checked. Only Alter/Linux differed among loaded
+services. Both arms used the same 64 MiB EFI partition. Filesystem
+metadata can differ. All 16 boots completed 31 cases each, with
+62 placement checks per boot. The launcher used CPUs 0 and 4, QEMU
+helpers used CPU 2 and vCPUs used 8, 10, 12 and 14. APIC ID 0 ran the
+measuring thread. The largest calibration error was 267 ppm. This
+supplement measures the change within Alter/Linux without a concurrent
+Linux reference.
+
+| KVM case | Primary before (µs) | After (µs) | Isolated before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.411 | 1.433 | 1.503 |
+| Raw clock_gettime | 28.462 | 31.268 | 32.976 | 28.858 |
+| Anonymous mmap, 4 KiB | 2.254 | 2.314 | 2.204 | 2.269 |
+| Anonymous mmap, 2 MiB | 2.274 | 2.359 | 2.254 | 2.354 |
+| munmap, 4 KiB | 2.314 | 2.344 | 4.889 | 4.859 |
+| fork, parent return | 230.245 | 234.898 | 247.421 | 233.105 |
+
+Lower is better. Every anonymous mapping pair was slower on `e126878`
+than on `01f8d89`. Median increases for the two sizes were 2.67% and
+3.74% in the primary mode, 2.95% and 4.44% in the isolated mode. The
+isolated raw clock change reversed sign across the two experiments.
+The loaded supervisor code and its layout both changed. On a normal
+successful mapping reply the candidate checked the SMP flag and
+pathname syscall numbers before dispatching on the syscall number
+again. The placement function grew from 1,223 to 1,423 bytes in these
+two builds. Test a single dispatch before assigning a cause.
+
+```sh
+base=bench/figures/2026-12-22T13:45:25+09:00-matched-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$base.json" \
+  --original bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover.json \
+  --output "$base-recheck.json"
+```

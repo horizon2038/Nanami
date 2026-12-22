@@ -60,6 +60,35 @@ def paired(values):
                  review=after / before > 1.10 or after / before < .90))
 
 
+def verify_source(doc, source):
+    """Identify which original service binaries the supplemental run reused."""
+    raw = source.read_bytes()
+    if source.name != doc['source'] or hashlib.sha256(raw).hexdigest() != doc['source_sha256']:
+        raise ValueError('unexpected crossover source')
+    prior = json.loads(raw)
+    check(prior)
+    if doc['components']['run'] != prior['start']:
+        raise ValueError('unrelated input manifest')
+    fixed = prior['arms']['a']
+    identical = {}
+    for label,arm in doc['arms'].items():
+        original = prior['arms'][label]
+        if (arm['base_commit'] != fixed['nanami'] or arm['alpha_sha256'] != fixed['alpha_sha256']
+                or arm['sha256'].keys() != fixed['sha256'].keys()
+                or any(arm['sha256'][k] != digest for k,digest in fixed['sha256'].items()
+                       if k not in ('guest.img','alter-linux'))):
+            raise ValueError('different boot service or benchmark fixture')
+        identical[label] = (arm['nanami'] == original['nanami'] and
+                            arm['loaded']['alter-linux'] == original['loaded']['alter-linux'])
+        build = arm.get('alter_only')
+        if build is None and not identical[label]:
+            raise ValueError('different Alter/Linux build without rebuild provenance')
+        if build is not None and build['revision'] != arm['nanami']:
+            raise ValueError('unmatched service build revision')
+    return dict(source=source.name,source_sha256=doc['source_sha256'],
+                fixed_service_revision=fixed['nanami'],same_alter_binary=identical)
+
+
 def check(doc):
     if (doc['status'] != 'completed' or doc['accel'] != 'kvm' or doc['order'] != ORDER
             or doc['modes'] != MODES or len(doc['boots']) != 2 * len(ORDER)):
@@ -114,6 +143,10 @@ def check(doc):
         image = doc['arms'][arm]['sha256']['guest.img']
         controller = boot['manifest']['affinity']
         args = boot['manifest']['args']
+        if 'alter_only' in a:
+            if (boot['manifest'].get('vcpu_pins') != {str(i):c for i,c in enumerate(cpus)}
+                    or boot['manifest'].get('pins_checked_after') is not True):
+                raise ValueError('unverified vCPU pinning')
         if (not controller or set(controller).intersection([*cpus,a['qemu']['helper_host_affinity']])
                 or controller != doc['boots'][0]['manifest']['affinity']
                 or any(args.count(flag) != 1 or args[args.index(flag)+1:args.index(flag)+2] != [value]
@@ -162,10 +195,14 @@ def check(doc):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
+    parser.add_argument('--original', type=Path, help='verify the source of a service-only crossover')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     raw = args.source.read_bytes()
-    report = check(json.loads(raw))
+    data = json.loads(raw)
+    report = check(data)
+    if args.original:
+        report['original'] = verify_source(data,args.original)
     report.update(source=args.source.name, source_sha256=hashlib.sha256(raw).hexdigest())
     data = json.dumps(report, allow_nan=False, indent=2)
     if json.loads(data) != report:

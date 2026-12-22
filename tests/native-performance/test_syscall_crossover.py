@@ -1,5 +1,9 @@
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
-from syscall_crossover import MODES, ORDER, check, paired
+from syscall_crossover import MODES, ORDER, check, paired, verify_source
 
 
 def fixture():
@@ -61,6 +65,20 @@ class Crossover(unittest.TestCase):
             arm['sha256']['alter-linux'] = key
             arm['loaded']['alter-linux'] = dict(entry=1,loads=[key],sha256=key)
         check(doc)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'original.json'
+            raw = json.dumps(doc).encode()
+            source.write_bytes(raw)
+            doc.update(source=source.name,source_sha256=hashlib.sha256(raw).hexdigest())
+            doc['components']['run'] = doc['start']
+            self.assertEqual(verify_source(doc,source)['same_alter_binary'],{'a':True,'b':True})
+            doc['arms']['b']['nanami'] = 'new'
+            with self.assertRaises(ValueError):
+                verify_source(doc,source)
+            doc['arms']['b']['nanami'] = 'b'
+            source.write_bytes(raw+b'\n')
+            with self.assertRaises(ValueError):
+                verify_source(doc,source)
         inputs['a-negoto'] = 'different'
         with self.assertRaises(ValueError):
             check(doc)

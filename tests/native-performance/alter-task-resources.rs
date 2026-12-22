@@ -825,7 +825,27 @@ mod arch_syscalls;
 #[cfg(target_arch = "x86_64")]
 mod linux_file_burst {
     use super::arch_syscalls::*;
-    use super::file_burst::short_file_reply;
+    use super::file_burst::{setup_reply, short_file_reply};
+
+    #[test]
+    fn alternating_file_and_vm_replies_keep_the_same_sampling_window() {
+        let mut burst = super::fault_route::Burst::new();
+        let mut moves = Vec::new();
+        let mut request = |local| { moves.push(local); Some(local) };
+        let calls = [SYS_OPENAT, SYS_FSTAT, SYS_MMAP, SYS_CLOSE, SYS_MPROTECT,
+                     SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_PRLIMIT64];
+        for (i, nr) in calls.into_iter().enumerate() {
+            let hit = setup_reply(nr, 0, false) || short_file_reply(nr, 0, || unreachable!());
+            burst.observe(hit.then_some(i as u64), &mut request);
+            assert!(!setup_reply(nr, -9, false));
+        }
+        burst.observe(None, &mut request);
+        assert_eq!(moves, [true, false]);
+        assert!(!setup_reply(SYS_MMAP, 0x10000, true));
+        for nr in [SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_FUTEX, SYS_WRITE] {
+            assert!(!setup_reply(nr, 0, false));
+        }
+    }
 
     #[test]
     fn completed_seek_and_small_file_reads_preserve_locality() {

@@ -324,11 +324,12 @@ pub fn place(
         return;
     }
     let short = match *action {
-        // Keep a sequence of path lookups, seeks and small reads together.
+        // Keep file setup, path lookups, seeks and small reads together.
         // Parked I/O, process creation and long gaps still end the burst.
         EmulationAction::Return(value) if runtime.loader_placement
-            && file_burst::short_file_reply(number, value, || task.files.get(args[0])
-                .is_some_and(|f| f.kind == LinuxFileKind::Posix)) => true,
+            && (file_burst::setup_reply(number, value, args[3] & LINUX_MAP_ANONYMOUS != 0)
+                || file_burst::short_file_reply(number, value, || task.files.get(args[0])
+                    .is_some_and(|f| f.kind == LinuxFileKind::Posix))) => true,
         // Path walks often probe several components in succession. A missing
         // entry or readlink on a non-link is still a completed lookup. Use
         // only the reply to guide placement. Never reuse a pathname result.

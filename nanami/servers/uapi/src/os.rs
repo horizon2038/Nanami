@@ -316,7 +316,10 @@ pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
 }
 
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-pub const VM_WORKER_VERSION: Word = 2;
+/// Version 3 adds page view acquisition and batched revocation. An older
+/// worker would return a definitive error for those requests. Decline the
+/// optional binding on version mismatch, before any mutation is attempted.
+pub const VM_WORKER_VERSION: Word = 3;
 /// The worker declined before touching any state. No other reply, including
 /// an IPC error, permits replaying a lifecycle operation.
 pub const VM_WORKER_DECLINED: Word = 0x574b_0001;

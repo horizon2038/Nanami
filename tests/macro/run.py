@@ -291,7 +291,8 @@ def execute(opts):
                         base_sha256=sha(boot_images(work)['ext2-server']))
             if (other/'source.json').exists():
                 src = json.loads((other/'source.json').read_bytes())
-                if src['commit']!=target or src['sha256']!=info['sha256']:
+                if (src['base']!=rev or src['commit']!=target or src['sha256']!=info['sha256']
+                        or src['loaded_sha256']!=loaded_elf(ext2.read_bytes())):
                     raise ValueError('ext2 donor does not match build record')
                 info['source'] = src
             meta['ext2_build'] = info

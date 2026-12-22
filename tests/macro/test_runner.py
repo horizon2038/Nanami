@@ -4,7 +4,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from run import lock_runner
-from contrast import verify_pair
+from contrast import ext2_source_changes, verify_pair
+
+
+class StoragePair(unittest.TestCase):
+    @patch('contrast.read')
+    def test_ext2_build_requires_an_isolated_change(self,read):
+        source = 'nanami/servers/core-services/ext2-server/src/block_cache.rs'
+        read.return_value = source
+        self.assertEqual(ext2_source_changes('before','after'),[source])
+        read.assert_called_once_with('git','diff','--name-only','before','after','--','nanami','spencer')
+        for other in ('',source+'\nspencer',source+'\nnanami/servers/apps/alter/Cargo.toml'):
+            read.return_value = other
+            with self.assertRaisesRegex(ValueError,'limited to the ext2 server'):
+                ext2_source_changes('before','after')
 
 
 class ScopedPair(unittest.TestCase):

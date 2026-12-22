@@ -3,9 +3,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess as sp
 import tempfile
 
-from run import lock_runner, BENCH, M, build_alter, execute, read, check
+from run import lock_runner, BENCH, M, ROOT, boot_images, build_alter, execute, read, check, sha
 from analyze import compare
 import alpha_payload
 from workloads import cases
@@ -63,6 +64,44 @@ def verify_pair(a,b):
     return compare(b,a)
 
 
+def ext2_source_changes(base,revision):
+    files = read('git','diff','--name-only',base,revision,'--','nanami','spencer').splitlines()
+    if not files or not all(f.startswith('nanami/servers/core-services/ext2-server/') for f in files):
+        raise ValueError('expected a change limited to the ext2 server')
+    return files
+
+
+def build_ext2(base,revision,folder):
+    """Build a disposable filesystem service with the regular release target."""
+    original = (base/'revision').read_text().strip()
+    files = ext2_source_changes(original,revision)
+    src = folder/'src'
+    src.mkdir(parents=True)
+    with sp.Popen(['git','archive',revision],cwd=ROOT,stdout=sp.PIPE) as archive:
+        sp.run(['tar','-x','-C',src],stdin=archive.stdout,check=True)
+        if archive.wait():
+            raise ValueError('failed to export filesystem source')
+    cwd = src/'nanami/servers'
+    flags = ['cargo','build','--manifest-path','core-services/ext2-server/Cargo.toml','--locked',
+             '--target',str(cwd/'targets/x86_64/x86_64-unknown-a9n.json'),'-Z','json-target-spec',
+             '-Z','build-std=core,alloc,compiler_builtins','-Z','build-std-features=compiler-builtins-mem',
+             '--release']
+    config = dict(CARGO_ENCODED_RUSTFLAGS='-C\x1flink-arg=-T'+str(cwd/'targets/x86_64/linker/nanami_user.ld'),
+                  SOURCE_DATE_EPOCH='1797512400',CARGO_NET_OFFLINE='true',CARGO_BUILD_JOBS='3',
+                  CARGO_TARGET_DIR=str(cwd/'target'))
+    # Avoid inheriting an unrelated experimental feature switch.
+    env = {k:v for k,v in os.environ.items() if not k.startswith('NANAMI_') and k!='RUSTFLAGS'}
+    sp.run(flags,cwd=cwd,env={**env,**config},check=True)
+    (folder/'revision').write_text(revision+'\n')
+    (folder/'submodules').write_bytes((base/'submodules').read_bytes())
+    binary = boot_images(folder)['ext2-server']
+    info = dict(base=original,commit=revision,files=files,cwd='nanami/servers',
+                rustc=read('rustc','-Vv'),flags=flags,env=config,sha256=sha(binary),
+                loaded_sha256=alpha_payload.loaded_elf(binary.read_bytes()))
+    (folder/'source.json').write_text(json.dumps(info,indent=2)+'\n')
+    return folder
+
+
 def run(args,work):
     scoped = args.scope_tsc_hz is not None
     opts = dict(base=args.base,inputs=M/'inputs',timeout=args.timeout,place=False,
@@ -82,13 +121,14 @@ def run(args,work):
             folder.mkdir()
             payloads[key] = alpha_payload.build(args.base,revision,folder)
             servers[key] = None,None
-    elif args.ext2_from:
-        if manifest['commit']!=args.before or (args.ext2_from/'revision').read_text().strip()!=args.after:
+    elif args.ext2_from or args.build_ext2:
+        if manifest['commit']!=args.before:
+            raise ValueError('expected the original filesystem service')
+        donor = args.ext2_from or build_ext2(args.base,args.after,work/'ext2')
+        if (donor/'revision').read_text().strip()!=args.after:
             raise ValueError('ext2 image revision mismatch')
-        files = read('git','diff','--name-only',args.before,args.after,'--','nanami','spencer').splitlines()
-        if not files or not all(f.startswith('nanami/servers/core-services/ext2-server/') for f in files):
-            raise ValueError('expected a change limited to the ext2 server')
-        servers = dict(baseline=(None,None),candidate=(None,args.ext2_from))
+        ext2_source_changes(args.before,args.after)
+        servers = dict(baseline=(None,None),candidate=(None,donor))
     else:
         for key,revision in [('baseline',args.before),('candidate',args.after)]:
             folder = work/key
@@ -135,6 +175,7 @@ if __name__=='__main__':
     target = p.add_mutually_exclusive_group()
     target.add_argument('--alpha',action='store_true',help='replace just the Alpha boot member on both arms')
     target.add_argument('--ext2-from',type=Path,help='compare base with the ext2 service from this build')
+    target.add_argument('--build-ext2',action='store_true',help='build and compare only the new ext2 service')
     p.add_argument('--before',required=True)
     p.add_argument('--after',required=True)
     p.add_argument('--reverse',action='store_true',help='start with the candidate')
@@ -151,7 +192,7 @@ if __name__=='__main__':
     if args.timeout<1:
         p.error('invalid timeout')
     if args.scope_tsc_hz is not None and (
-            args.alpha or args.ext2_from or not 0<args.scope_tsc_hz<2**56
+            args.alpha or args.ext2_from or args.build_ext2 or not 0<args.scope_tsc_hz<2**56
             or any(config['accel']!='kvm' for config in args.plans)):
         p.error('--scope-tsc-hz requires an Alter-only KVM comparison with a positive TSC frequency')
     args.before,args.after = (read('git','rev-parse','--verify',r+'^{commit}') for r in (args.before,args.after))

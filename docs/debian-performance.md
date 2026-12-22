@@ -1605,3 +1605,80 @@ performance plans. Each entry under `inventory[].workloads` lists the
 source run IDs, pair count and per-system timed command count excluding
 warmups. This is an archive inventory across revisions, configurations
 and workloads. Compare timings only between matched plans.
+
+The runner also reconstructs the plan from the archived workload definitions.
+Each iteration must include its setup, timed command and verification, with
+the expected argument vectors and output checks in order. The SHA-256 of
+the reconstructed plan must match the guest input. Only scoped timed
+commands receive the supervisor marker. A mismatch prevents launch or
+disqualifies an archived plan, even if all exit codes are zero.
+
+### Bulk file processing on 22 December 2026
+
+The 14:26:14 and 14:27:35 JST runs used KVM with one and four vCPUs,
+respectively, on guest revision `659a7e5` with the `0cf79d0` harness.
+All 12 guest boots passed replay. Each boot ran 130 commands, including
+setup, one warmup and four timed trials per workload, and output checks.
+Time includes launch, processing 4 MiB and exit. Each entry is a median
+of three boot medians in ms. Ratios divide Alter/Linux time by Linux
+time on the same CPU configuration. Lower is better.
+
+| Command | Linux 1 | Alter/Linux 1 | Ratio | Linux 4 | Alter/Linux 4 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| zstd compression | 57.58 | 67.98 | 1.18 | 58.73 | 124.01 | 2.11 |
+| zstd decompression | 13.75 | 119.82 | 8.72 | 12.25 | 126.39 | 10.31 |
+| OpenSSL encryption | 11.03 | 224.59 | 20.36 | 11.34 | 192.94 | 17.01 |
+| OpenSSL decryption | 11.02 | 71.40 | 6.48 | 11.80 | 230.08 | 19.51 |
+| tar creation | 8.45 | 147.78 | 17.49 | 8.34 | 185.39 | 22.24 |
+| tar extraction | 13.58 | 196.72 | 14.49 | 14.21 | 196.45 | 13.82 |
+
+These commands perform file I/O. The ratios cannot identify algorithm
+throughput in isolation. Four-vCPU decryption on Alter/Linux ranged
+from 75.89 to 305.54 ms. Its median was 230.13 ms on guest monotonic
+time and 230.95 ms at host receipt. No Alter/Linux command crossed
+the 5% clock review threshold. Three one-vCPU Linux commands did.
+All samples remain in the results. See the two `-cpu-clocks.json`
+reports and `bench/figures/2026-12-22T14:27:35+09:00-cpu/report.pdf`.
+
+The zstd and OpenSSL cases removed prior outputs and checked the
+round trip. OpenSSL also had to produce the pinned ciphertext digest.
+The original tar creation case checked the concatenated payload.
+Extraction also checked the file count. The harness from `1abef86`
+removes the previous archive, checks the type, path and size of every
+member, and verifies the extracted tree. These stronger checks change
+the plan. Keep the two series separate.
+
+For a single diagnostic plan, recheck both guests and reconcile every
+command window against whole-boot device totals before inspecting
+flush counts. Omit timing claims from observer runs.
+
+```sh
+run=2026-12-22T14:24:06+09:00
+python3 -B tests/macro/plan_costs.py --single "bench/$run-macro-benchmark.json" \
+  --output "bench/figures/$run-io-recheck.json"
+```
+
+### Installing and building the same ten files
+
+The independent one-vCPU KVM pilots at 14:29:09, 14:29:29 and 14:29:51
+JST used the same guest image and harness `69842ef`. Both systems
+passed every step. The one-shot pilots provide compatibility evidence
+only. Use the following command for independent boots of the mixed plan.
+
+```sh
+python3 -B tests/macro/run.py --wait-lock --prepare 659a7e5 --phase baseline \
+  --vcpus 1 --boots 3 --warmup 1 --iterations 4 --timeout 130 \
+  --workloads dpkg-install unpack-build-j1 unpack-build-j4-pipe
+```
+
+Repeat with four vCPUs. A deterministic gzip archive contains a Makefile
+and nine C translation units. The local Debian package contains those
+same compressed bytes and has no maintainer scripts or dependencies.
+Input reconstruction and hashing happen before timing. The install
+uses a fresh guest root and dpkg database under `/tmp/macro-dpkg`.
+Check the exact output, installed status, version, architecture and
+all ten files. The two build cases extract the archive, invoke GNU Make
+with one or four jobs, then verify the source digests and run the new
+executable. Its stdout must be `28` followed by a newline. Four jobs
+use the pipe jobserver. A build trial includes both extraction and
+compilation. These cases do not measure repository access or downloads.

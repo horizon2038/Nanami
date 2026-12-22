@@ -1176,3 +1176,58 @@ python3 -B tests/macro/live_surf.py bench/20261222T{005910,012011}Z-macro-benchm
   --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
   --output bench/figures/20261222T012011Z-session-outcomes.json
 ```
+
+The follow-up `20261222T014620Z` used diagnostic Alter `fc1a392`.
+All four browser sessions and peer suites completed. The runner
+misread space-padded exit tags and marked the run partial. The separate
+`exit_trace.py` analysis checked the recorded payloads and the original
+logs, with 428 diagnostic records in each boot. Keep the partial JSON.
+No traced attempt reproduced the failure, so the crash remains open.
+
+All four traced address spaces place the WebKit executable segment at
+`0x100d1e000` with offset `0x71e000`. Assuming the same placement in
+the failed session gives file offset `0x98d630`. Debian debug symbols
+for build ID `c2194b7654be23fe06428cf32121d8e5b0a5c8fb` resolve it to
+`webkitWebViewSetIsWebProcessResponsive` in `WebKitWebView.cpp` line
+5742, inlined into `webkitWebViewWebProcessTerminated` at line 5424.
+The instruction reads one byte at RAX plus 252. The inferred location
+is consistent with a second failure while processing WebProcess
+termination. The original mapping and the cause of that termination
+remain unknown. The offsets, instruction bytes, source URL and hashes
+are in `bench/figures/20261222T012011Z-webview-location.json`.
+
+### Placement during dense pathname probes
+
+Compare `01f8d89` with `e126878`. The change lets short sequences
+of stat, access and readlink replies count toward the existing
+eight-request threshold on SMP. Negative lookups and readlink on a
+non-link can advance the counter. Each call still resolves its path
+and checks permissions. Only Alpha can grant temporary placement.
+
+For KVM with four vCPUs, the first ABBA series starts at
+`20261222T013228Z` and the second BAAB series at `20261222T015731Z`.
+Each side has eight independent boots with one warm-up and three timed
+commands per boot. The table shows changes in the median of boot
+medians. Lower is better. Each series used a separate build of both
+commits. Whole ELF hashes changed inside each revision while the
+embedded receiver stayed identical. These records lack a separate
+digest of the loaded segments. Keep both series visible.
+
+| Workload | ABBA | BAAB | Pooled before (ms) | Pooled after (ms) | Linux control delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial build | −4.77% | −21.9% | 1014.58 | 836.82 | −0.86% |
+| Four jobs, pipe jobserver | −0.33% | −10.7% | 828.85 | 773.30 | +1.36% |
+
+Seven of eight paired boots were faster for the serial build and
+five of eight for four jobs. Timing by guest monotonic clock and
+host arrival agrees with the pooled changes of −17.52% and −6.70%
+within 0.02 percentage points. The pipeline control changed by +11.07%
+and Alter/Linux read and hash time increased by 1.56%. No outlier
+was removed. The separate scope runs `20261222T014206Z` and
+`20261222T014313Z` measured the time after a pathname reply until
+another syscall from the same caller reached the supervisor. This
+sum fell from 141.23 to 90.07 ms on the serial build and from 56.12
+to 45.96 ms on four jobs. The serial pathname dispatch itself went
+from 15.89 to 17.37 ms. These gaps include guest execution and
+scheduling. They explain part of the observed difference and do
+not establish an isolated kernel latency.

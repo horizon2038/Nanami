@@ -8,6 +8,37 @@ from pool import BLOCK, pool
 from result_time import result_path
 
 
+DEVICE_COUNTS = ('rd_bytes', 'wr_bytes', 'rd_operations', 'wr_operations', 'flush_operations')
+
+
+def device_phases(boot, events, disk):
+    """Reconcile additive QMP counters. Latencies of overlapping requests can overlap."""
+    values = {phase + '_' + k: 0 for phase in ('setup', 'warmup', 'measured', 'verify')
+              for k in DEVICE_COUNTS}
+    for sample, event in zip(boot['samples'], events, strict=True):
+        counts = sample.get('disk', {})
+        if (any(type(counts.get(k)) is not int or counts[k] < 0 for k in DEVICE_COUNTS)
+                or any(v for k, v in counts.items() if k.startswith(('invalid_', 'failed_')))):
+            raise ValueError('invalid command device counters')
+        phase = command_phase(event)
+        for k in DEVICE_COUNTS:
+            values[phase + '_' + k] += counts[k]
+    for k in DEVICE_COUNTS:
+        other = disk[k] - sum(s['disk'][k] for s in boot['samples'])
+        if other < 0:
+            raise ValueError('command counters exceed the whole boot')
+        values['other_' + k] = other
+    return values
+
+
+def command_phase(event):
+    if event['phase'] == 'timed':
+        return 'warmup' if event['warmup'] else 'measured'
+    if event['phase'] not in ('setup', 'verify'):
+        raise ValueError('unknown event phase')
+    return event['phase']
+
+
 def boot_costs(boot, events):
     samples = boot['samples']
     if len(samples) != len(events) or not events:
@@ -25,12 +56,7 @@ def boot_costs(boot, events):
         if (sample['index'] != i or ns <= 0 or sample['errors'] or
                 sample.get('unsupported') or sample['exit_code'] != 0):
             raise ValueError('invalid event')
-        key = event['phase']
-        if key == 'timed':
-            key = 'warmup' if event['warmup'] else 'measured'
-        elif key not in ('setup', 'verify'):
-            raise ValueError('unknown event phase')
-        phases[key + '_ns'] += ns
+        phases[command_phase(event) + '_ns'] += ns
     outside = total - sum(phases.values())
     if outside < 0 or not phases['measured_ns']:
         raise ValueError('inconsistent host clocks')
@@ -38,7 +64,8 @@ def boot_costs(boot, events):
     if (any(type(disk.get(key)) is not int or disk[key] < 0 for key in BLOCK)
             or any(v for k, v in disk.items() if k.startswith(('invalid_', 'failed_')))):
         raise ValueError('missing or failed device operation')
-    return dict(through_sync_ns=total, outside_commands_ns=outside, **phases,
+    device = device_phases(boot, events, disk) if any('disk' in s for s in samples) else {}
+    return dict(through_sync_ns=total, outside_commands_ns=outside, **phases, **device,
                 **{'boot_' + k: disk[k] for k in BLOCK})
 
 
@@ -53,6 +80,8 @@ def collect(records, system):
         for b in boots:
             rows.append(dict(run_id=doc['metadata']['run_id'], pair=b['pair'],
                              values=boot_costs(b, doc['events'])))
+    if any(row['values'].keys() != rows[0]['values'].keys() for row in rows):
+        raise ValueError('mixed device counter coverage')
     metrics = {}
     for metric in rows[0]['values']:
         values = [r['values'][metric] for r in rows]
@@ -74,6 +103,8 @@ def report(record, directory):
     systems = {}
     for system in (LINUX, ALTER):
         a, b = [collect(arm, system) for arm in arms]
+        if a['metrics'].keys() != b['metrics'].keys():
+            raise ValueError('mixed device counter coverage')
         x, y = [arm['metrics']['through_sync_ns']['median'] for arm in (a, b)]
         systems[system] = dict(before=a, after=b, through_sync_delta_pct=100 * (y / x - 1))
     return dict(runs=record['runs'], revisions=record['revisions'], diagnostic=record['diagnostic'],
@@ -81,7 +112,9 @@ def report(record, directory):
                        'DONE after sync, in host monotonic ns. Command intervals use host BEGIN '
                        'and END receipts. Warm-up setup and verification count in their respective '
                        'phases. The remainder includes protocol work and final sync. Device totals '
-                       'include boot before READY. Device times may overlap. Diagnostic records '
+                       'include boot before READY. With QMP per command, other device counts '
+                       'cover boot and activity outside the sampled windows including final sync. '
+                       'Device times may overlap. Diagnostic records '
                        'include observation overhead. Medians of phases need not sum.',
                 systems=systems)
 

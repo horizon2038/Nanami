@@ -24,6 +24,23 @@ class PlanCosts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'duplicated'):
             collect([doc],'Linux')
 
+    def test_reconcile_device_windows_with_boot_including_final_sync(self):
+        for i, sample in enumerate(self.boot['samples']):
+            sample['disk'] = dict.fromkeys(BLOCK, 0)
+            sample['disk']['rd_bytes'] = 1 << i
+        device = self.boot['blockstats'][0]['stats']
+        device.update(rd_bytes=19,flush_operations=1)
+        data = boot_costs(self.boot,self.events)
+        self.assertEqual([data[phase+'_rd_bytes'] for phase in
+                          ('setup','warmup','measured','verify','other')],[1,2,4,8,4])
+        self.assertEqual(data['other_flush_operations'],1)
+        device['rd_bytes'] = 14
+        with self.assertRaisesRegex(ValueError,'exceed'):
+            boot_costs(self.boot,self.events)
+        self.boot['samples'][0].pop('disk')
+        with self.assertRaisesRegex(ValueError,'command device'):
+            boot_costs(self.boot,self.events)
+
     def test_missing_or_invalid_measurements(self):
         for field,value in [('trials',[]),('done_monotonic_ns',12),
                             ('samples',self.boot['samples'][:-1]),('status','error')]:

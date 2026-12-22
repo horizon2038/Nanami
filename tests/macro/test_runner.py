@@ -4,6 +4,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from run import lock_runner
+from contrast import verify_pair
+
+
+class ScopedPair(unittest.TestCase):
+    @staticmethod
+    def doc(digest):
+        return dict(metadata=dict(phase='profile',alter_build=dict(sha256=digest,receiver_sha256='same'),
+            binaries={'alter-linux':digest,'alpha':'same'},
+            profile=dict(feature='syscall-scope',server_sha256=digest,scope_tsc_hz=123)))
+
+    @patch('contrast.compare')
+    def test_scoped_comparisons_require_matching_observers(self,compare):
+        a,b = self.doc('one'),self.doc('two')
+        verify_pair(a,b)
+        compare.assert_called_once_with(b,a)
+        for field,value in [('feature','off'),('server_sha256','bad'),('scope_tsc_hz',234)]:
+            b = self.doc('two')
+            b['metadata']['profile'][field] = value
+            with self.assertRaises(ValueError):
+                verify_pair(a,b)
 
 
 class Exclusive(unittest.TestCase):

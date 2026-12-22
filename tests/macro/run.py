@@ -278,6 +278,8 @@ def execute(opts):
                                        'debian/build.py':sha(ROOT/'thirdparty/debian/build.py')}
         meta['image_sha256'] = sha(image)
         if opts.phase=='profile':
+            if opts.scope:
+                meta['runner_dependencies']['scope_events.py'] = sha(HERE.parent/'native-performance/scope_events.py')
             # The ext2 plan inode gets fresh timestamps on each run.
             # Compare the exact boot archive independently of those writes.
             with image.open('rb') as disk:

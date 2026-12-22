@@ -40,6 +40,18 @@ def verify_pair(a,b):
     elif service=='alter-linux':
         if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:
             raise ValueError('the embedded receiver also changed')
+        if a['metadata'].get('phase')=='profile' or b['metadata'].get('phase')=='profile':
+            observers = []
+            for doc in (a,b):
+                meta = doc['metadata']
+                observer = dict(meta['profile'])
+                server = observer.pop('server_sha256')
+                if (server!=meta['alter_build']['sha256'] or server!=meta['binaries'][service]
+                        or meta['phase']!='profile' or observer['feature']!='syscall-scope'):
+                    raise ValueError('unexpected scoped server')
+                observers.append(observer)
+            if observers[0]!=observers[1]:
+                raise ValueError('different diagnostic settings')
     else:
         if (a['metadata']['binaries'][service]!=b['metadata']['ext2_build']['base_sha256'] or
                 b['metadata']['binaries'][service]!=b['metadata']['ext2_build']['sha256']):
@@ -52,8 +64,9 @@ def verify_pair(a,b):
 
 
 def run(args,work):
+    scoped = args.scope_tsc_hz is not None
     opts = dict(base=args.base,inputs=M/'inputs',timeout=args.timeout,place=False,
-                scope=False,negoto=None,blocks_only=args.blocks_only)
+                scope=scoped,scope_tsc_hz=args.scope_tsc_hz,negoto=None,blocks_only=args.blocks_only)
     manifest = json.loads((args.base/'build.json').read_bytes())
     if manifest['owner']!='nanami-debian-macro-v1' or manifest['commit']!=(args.base/'revision').read_text().strip():
         raise ValueError('not a prepared image')
@@ -80,7 +93,7 @@ def run(args,work):
         for key,revision in [('baseline',args.before),('candidate',args.after)]:
             folder = work/key
             folder.mkdir()
-            servers[key] = build_alter(args.base,revision,folder),None
+            servers[key] = build_alter(args.base,revision,folder,scoped,args.scope_tsc_hz),None
         if servers['candidate'][0][1]['receiver_sha256']!=servers['baseline'][0][1]['receiver_sha256']:
             raise ValueError('the embedded receiver also changed')
     os.sched_setaffinity(0,{0,4})
@@ -91,7 +104,7 @@ def run(args,work):
         if bool(index%2)!=args.reverse:
             order.reverse()
         for key in order:
-            phase = 'profile' if args.blocks_only else key
+            phase = 'profile' if args.blocks_only or scoped else key
             label = f"{args.label} ({key}, plan {index+1}, order {', '.join(order)})"
             result = execute(argparse.Namespace(**opts,**configuration,phase=phase,label=label,
                                                 alter_only=servers[key][0],ext2_from=servers[key][1],
@@ -100,7 +113,11 @@ def run(args,work):
             if result['status']!='completed':
                 status = 2
         a,b = results['baseline'],results['candidate']
-        if a['status']==b['status']=='completed' and not args.blocks_only:
+        if a['status']==b['status']=='completed' and scoped:
+            # Check the unmodified services and plan, but do not publish
+            # instrumented timings as a performance comparison.
+            verify_pair(a,b)
+        elif a['status']==b['status']=='completed' and not args.blocks_only:
             delta = verify_pair(a,b)
             delta['candidate'] = b['metadata']['run_id']
             delta['order'] = order
@@ -123,7 +140,9 @@ if __name__=='__main__':
     p.add_argument('--reverse',action='store_true',help='start with the candidate')
     p.add_argument('--label',required=True)
     p.add_argument('--timeout',type=int,default=110)
-    p.add_argument('--blocks-only',action='store_true')
+    profile = p.add_mutually_exclusive_group()
+    profile.add_argument('--blocks-only',action='store_true')
+    profile.add_argument('--scope-tsc-hz',type=int,help='use scoped Alter builds at the verified KVM TSC frequency')
     p.add_argument('--plan',dest='plans',nargs='+',action='append',required=True,
                    help='ACCEL VCPUS BOOTS ITERATIONS WARMUPS WORKLOAD ...')
     p.add_argument('--wait-lock',action='store_true',help='queue behind an active benchmark')
@@ -131,6 +150,10 @@ if __name__=='__main__':
     args.plans = [plan(raw) for raw in args.plans]
     if args.timeout<1:
         p.error('invalid timeout')
+    if args.scope_tsc_hz is not None and (
+            args.alpha or args.ext2_from or not 0<args.scope_tsc_hz<2**56
+            or any(config['accel']!='kvm' for config in args.plans)):
+        p.error('--scope-tsc-hz requires an Alter-only KVM comparison with a positive TSC frequency')
     args.before,args.after = (read('git','rev-parse','--verify',r+'^{commit}') for r in (args.before,args.after))
     with (BENCH/'.running').open('a') as lock, tempfile.TemporaryDirectory(prefix='macro-pair-') as temp:
         lock_runner(lock,args.wait_lock)

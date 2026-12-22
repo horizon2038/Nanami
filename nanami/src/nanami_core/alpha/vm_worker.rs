@@ -1,6 +1,6 @@
-//! The primary owns process lifetime, allocation and cross-VM operations.
-//! Workers own disjoint, bounded grants. No pointer into the primary's
-//! Rust heap, root node or capability bookkeeping crosses the boundary.
+//! Each worker owns a private root and VM. Disjoint grants run independently.
+//! Lifecycle and CoW transactions temporarily borrow the shared process and
+//! memory managers under MANAGER, with a separate scratch VM on every CPU.
 use super::*;
 use nanami_uapi::os::{OS_REQUEST_VM_WORKER_PAGE, VM_WORKER_VERSION};
 use nun::capability_call::address_space::Attribute;
@@ -8,6 +8,10 @@ use window::{Scope, Shared, Window, PAGES};
 
 mod boot;
 mod local;
+mod supervisor;
+pub(super) use supervisor::MANAGER;
+pub(super) const PROCESSES: usize = 70;
+const ROOT_BITS: usize = 12;
 mod window;
 
 const DIRECTORY: usize = 69;
@@ -17,12 +21,12 @@ const SPACE: usize = 2;
 const ROOT: usize = 3;
 const CONTROL: usize = 4;
 const IPC: usize = 5;
-const STACK_PAGES: usize = 4;
+const STACK_PAGES: usize = 48;
 
 // Worker CSpace, reached via ROOT in the primary.
-const PORT: usize = 1;
-const TARGET: usize = 2;
-const POOL: usize = 8;
+const PORT: usize = 128;
+const TARGET: usize = 129;
+const POOL: usize = 136;
 
 // Same addresses in each *private* worker VM.
 const STATE: usize = 0x400_0000;
@@ -39,6 +43,7 @@ pub(super) struct Worker {
     frames: [Option<Word>; PAGES],
     active: Option<Grant>,
     disabled: bool,
+    pub(super) scratch: supervisor::Scratch,
 }
 
 struct Grant {
@@ -83,7 +88,7 @@ impl Alpha {
         };
         self.validate_legacy_destination(task.pid, req.arg0)?;
         let cap = make_child_slot_descriptor(task.root_node, PROCESS_ROOT_RADIX, req.arg0);
-        arch::node::copy(task.root_node, req.arg0, child(w.root, PORT))?;
+        arch::node::copy(task.root_node, req.arg0, make_child_slot_descriptor(w.root, ROOT_BITS, PORT))?;
         arch::ipc_port::identify(cap, task.pid)
             .and_then(|_| arch::node::demote(task.root_node, req.arg0, IDENTIFIED_IPC_RIGHTS))
             .inspect_err(|_| {
@@ -130,7 +135,7 @@ impl Alpha {
             .workers
             .iter()
             .find(|w| granted == 1 && w.cpu == task.affinity)
-            .map(|w| child(w.root, PORT)))
+            .map(|w| make_child_slot_descriptor(w.root, ROOT_BITS, PORT)))
     }
 
     pub(super) fn primary_receiver_fault(
@@ -383,7 +388,7 @@ impl Worker {
                 RangeFailure::check_count(reply, count).map_err(|failure| failure.error)?;
             } else {
                 for i in 0..count {
-                    let frame = child(self.root, slot + i);
+                    let frame = make_child_slot_descriptor(self.root, ROOT_BITS, slot + i);
                     if install {
                         arch::address_space::map(self.space, frame, va + i * PAGE_SIZE, rw)?;
                     } else {
@@ -405,7 +410,7 @@ impl Worker {
             if self.frames[i].is_some() {
                 continue;
             }
-            let physical = match memory.allocate_process_frame(self.root, BITS, POOL + i) {
+            let physical = match memory.allocate_process_frame(self.root, ROOT_BITS, POOL + i) {
                 Ok(frame) => frame,
                 Err(e) => {
                     crate::force_info!("[alpha.vm] cpu={} refill failed {:?}", self.cpu, e);

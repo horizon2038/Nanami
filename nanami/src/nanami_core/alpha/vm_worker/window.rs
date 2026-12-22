@@ -128,13 +128,20 @@ impl Window {
 
 #[repr(C, align(64))]
 pub struct Shared {
+    pub cpu: usize,
     window: Mutex<Window>,
 }
 const _: () = assert!(core::mem::size_of::<Shared>() <= PAGE);
 
 impl Shared {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::for_cpu(0)
+    }
+
+    pub fn for_cpu(cpu: usize) -> Self {
         Self {
+            cpu,
             window: Mutex::new(Window::default()),
         }
     }

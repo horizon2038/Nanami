@@ -90,15 +90,15 @@ impl CommunicationManager {
         self.services.info_chunk(ordinal, chunk)
     }
 
-    pub fn receive_event(&mut self) -> Result<CommunicationEvent, CapabilityError> {
+    pub fn receive_event(os_port: CapabilityDescriptor) -> Result<CommunicationEvent, CapabilityError> {
         let mut info = MessageInfo::normal(true, 0, 0);
         let mut identifier = 0usize;
-        arch::ipc_port::receive(self.os_port, &mut info, &mut identifier)?;
+        arch::ipc_port::receive(os_port, &mut info, &mut identifier)?;
         Ok(Self::decode_event(info, identifier))
     }
 
     pub fn reply_receive_status(
-        &mut self,
+        os_port: CapabilityDescriptor,
         status: usize,
         detail0: usize,
         detail1: usize,
@@ -114,7 +114,7 @@ impl CommunicationManager {
             "[ipc.dbg] before reply_receive info={:#018x}",
             usize::from(info)
         );
-        arch::ipc_port::reply_receive(self.os_port, &mut info, &mut identifier)?;
+        arch::ipc_port::reply_receive(os_port, &mut info, &mut identifier)?;
         debug!(
         "[ipc.dbg] after reply_receive info={:#018x} source={:?} len={} transfer={} id={:#018x}",
         usize::from(info),
@@ -127,7 +127,7 @@ impl CommunicationManager {
     }
 
     pub fn reply_receive_fault_continue(
-        &mut self,
+        os_port: CapabilityDescriptor,
         fault: KernelFaultEvent,
     ) -> Result<CommunicationEvent, CapabilityError> {
         let _ = fault;
@@ -135,7 +135,7 @@ impl CommunicationManager {
         // A9N treats this zero-length reply as a resume request for the pending fault.
         let mut info = MessageInfo::normal(true, 0, 0);
         let mut identifier = 0usize;
-        arch::ipc_port::reply_receive(self.os_port, &mut info, &mut identifier)?;
+        arch::ipc_port::reply_receive(os_port, &mut info, &mut identifier)?;
         Ok(Self::decode_event(info, identifier))
     }
 

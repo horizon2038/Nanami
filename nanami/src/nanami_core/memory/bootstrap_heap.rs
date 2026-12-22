@@ -205,6 +205,50 @@ impl MemoryManager {
         frames.slice_pages(heap_pages, pages)
     }
 
+    // Small bootstrap pages (including alignment padding) may later be
+    // assigned as ordinary process backing. Keep their descriptors stable.
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    pub(crate) fn share_bootstrap_nodes(&self, root: usize) -> CapabilityResult {
+        for range in [self.bootstrap_prefix_frames, self.bootstrap_frames].into_iter().flatten() {
+            let node = range.node().ok_or(CapabilityError::Fatal)?;
+            let slot = (node >> (nun::WORD_BITS - nun::BYTE_BITS - self.root_radix))
+                & ((1 << self.root_radix) - 1);
+            if make_root_slot_descriptor(self.root_radix, slot) != node {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            arch::node::copy(root, slot, node)?;
+        }
+        Ok(())
+    }
+
+    /// Map existing manager backing. Never initialize live allocator data or
+    /// include the primary stack in an AP address space.
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    pub(crate) fn share_bootstrap_heap(
+        &mut self, space: usize, base: usize, pages: usize, vm: &mut impl VmTracker,
+    ) -> CapabilityResult {
+        let frames = self.bootstrap_stack_frames(0, pages).ok_or(CapabilityError::Fatal)?;
+        let bits = frames.leaf_bits;
+        let mut i = 0;
+        let rw = Attribute::READ | Attribute::WRITE;
+        while i < frames.leaves {
+            let va = base + (i << bits);
+            self.ensure_page_tables_for_leaf(space, va, bits, vm)?;
+            let count = (frames.leaves - i).min(64 - (va >> bits) % 64);
+            if count >= 3 {
+                let (result, done) = arch::address_space::map_range(
+                    space, va, rw, frames.node, frames.first + i, count);
+                result?;
+                if done != count { return Err(CapabilityError::Fatal); }
+                i += count;
+            } else {
+                arch::address_space::map(space, frames.frame(i).unwrap(), va, rw)?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn map_bootstrap_run(
         &mut self, space: CapabilityDescriptor, base: usize, frames: BootstrapHeapFrames,
         vm: &mut impl VmTracker,

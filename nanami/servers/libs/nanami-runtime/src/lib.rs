@@ -1831,6 +1831,11 @@ fn call_os_port(
     arg3: Word,
     message_length: u8,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if let Some(response) = vm_worker::supervisor(
+        request_code, arg0, arg1, arg2, arg3, message_length,
+    )? {
+        return Ok(response);
+    }
     call_port(
         OS_PORT_SLOT2_DESCRIPTOR,
         request_code,

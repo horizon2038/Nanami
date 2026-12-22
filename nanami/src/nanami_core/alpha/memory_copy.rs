@@ -189,6 +189,19 @@ impl Alpha {
         pid: usize,
     ) -> Result<(), CapabilityError> {
         let pid = self.processes.memory_owner_pid(pid);
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        for i in 0..self.workers.len() {
+            if self.workers[i].scratch.copy.owner_heads[pid % OWNER_BUCKETS] != NO_SLOT {
+                self.exchange_scratch(i);
+                let result = self.invalidate_local_copy_mappings(pid);
+                self.exchange_scratch(i);
+                result?;
+            }
+        }
+        self.invalidate_local_copy_mappings(pid)
+    }
+
+    fn invalidate_local_copy_mappings(&mut self, pid: usize) -> Result<(), CapabilityError> {
         let mut slot = self.copy_window.owner_heads[pid % OWNER_BUCKETS];
         if slot == NO_SLOT {
             return Ok(());

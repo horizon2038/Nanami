@@ -14,7 +14,10 @@ SECTIONS
     __alpha_ro = ADDR(.rodata);
     __alpha_rw = ADDR(.data);
     .data ALIGN(0x1000) : { *(.data) *(.data.*) } :data
-    .bss ALIGN(0x1000) : {
+    .bss ALIGN(0x1000) (NOLOAD) : {
+        *(.bss) *(.bss.*)
+        . = ALIGN(0x1000);
+        __alpha_shared_end = .;
         __alpha_environment = .;
         . += 0x10000;
         __alpha_environment_end = .;
@@ -23,7 +26,7 @@ SECTIONS
         __alpha_stack_start = .;
         . += 0x200000;
         __alpha_stack_end = .;
-        *(.bss) *(.bss.*)
+        *(.alpha_staging)
     } :data
     /DISCARD/ : { *(.eh_frame) *(.eh_frame.*) }
 }

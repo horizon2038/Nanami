@@ -55,6 +55,19 @@ pub fn bind_vm_worker(slot: Word) -> Result<(), RequestError> {
     Ok(())
 }
 
+pub(super) fn supervisor(
+    code: Word, a: Word, b: Word, c: Word, d: Word, words: u8,
+) -> Result<Option<(Word, Word, Word)>, RequestError> {
+    let port = PORT.load(Ordering::Acquire);
+    if port == 0 || !vm_supervisor_request(code, words) {
+        return Ok(None);
+    }
+    match call_port(port, code, a, b, c, d, words)? {
+        (VM_WORKER_DECLINED, 0, 0) => Ok(None),
+        response => Ok(Some(response)),
+    }
+}
+
 fn accepted((status, done, reserved): (Word, Word, Word)) -> Result<bool, RequestError> {
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));

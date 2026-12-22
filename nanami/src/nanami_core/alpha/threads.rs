@@ -102,7 +102,7 @@ impl Alpha {
         share_readonly: bool,
         stage: &mut &'static str,
     ) -> Result<(), CapabilityError> {
-        let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
+        let root = self.process_descriptor(root_slot);
         let generic = self.memory.ensure_process_arena(root_slot)?;
         *stage = "process-root";
         arch::generic::convert(
@@ -110,7 +110,7 @@ impl Alpha {
             CapabilityType::Node,
             PROCESS_ROOT_RADIX as Word,
             1,
-            self.root.root_descriptor,
+            self.process_directory(),
             root_slot,
         )?;
         *stage = "process-objects";

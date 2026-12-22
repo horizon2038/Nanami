@@ -298,7 +298,20 @@ pub const OS_REQUEST_VM_WORKER_PAGE: Word = 0x1048;
 /// The receiver itself may only request a zero page at that address.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_VM: Word = 0x1049;
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-pub const VM_WORKER_VERSION: Word = 1;
+pub const VM_WORKER_VERSION: Word = 2;
+/// The worker declined before touching any state. No other reply, including
+/// an IPC error, permits replaying a lifecycle operation.
+pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
+
+/// Exact IPC shapes accepted on a supervisor-badged per-core endpoint.
+pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
+    matches!((code, words),
+        (OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE | OS_REQUEST_PROCESS_REAP
+            | OS_REQUEST_PROCESS_PREFER_SUPERVISOR, 2)
+        | (OS_REQUEST_PROCESS_KILL | OS_REQUEST_PROCESS_BURST_PLACEMENT, 3)
+        | (OS_REQUEST_PROCESS_THREAD_CREATE | OS_REQUEST_PROCESS_FORK
+            | OS_REQUEST_PROCESS_PRIVATE_WRITE | OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5))
+}
 pub const VM_PAGE_NEW: Word = 1;
 pub const VM_PAGE_RELEASE: Word = 2;
 pub const VM_PAGE_PROTECT: Word = 3;

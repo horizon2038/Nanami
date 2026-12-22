@@ -142,6 +142,7 @@ const PROCESS_ZERO_TEMP_BASE: usize = PROCESS_COPY_TEMP_BASE + PROCESS_COPY_TEMP
 // Preserve the legacy input-size limit without enlarging this static buffer:
 // extra backing inflates BSS and can exceed A9N's init-image load capacity.
 const PROCESS_SPAWN_MEMORY_MAX_BYTES: usize = PROCESS_COPY_TEMP_WINDOW_SIZE;
+#[cfg_attr(target_arch = "x86_64", link_section = ".alpha_staging")]
 static mut PROCESS_MEMORY_IMAGE_BUFFER: [u8; PROCESS_SPAWN_MEMORY_MAX_BYTES] =
     [0; PROCESS_SPAWN_MEMORY_MAX_BYTES];
 const ALPHA_RUNTIME_STACK_NODE_SLOT: usize = 1300;
@@ -212,8 +213,8 @@ pub struct Alpha {
     runtime_stack_top: usize,
     heap_next_va: usize,
     heap_vm_space: crate::nanami_core::vm_space::VmSpace,
-    copy_window: memory_copy::CopyWindow,
-    initialization_window: memory_init::InitializationWindow,
+    copy_window: alloc::boxed::Box<memory_copy::CopyWindow>,
+    initialization_window: alloc::boxed::Box<memory_init::InitializationWindow>,
     launch_capabilities: nanami_uapi::alpha::SelfCapabilities,
     platform_information: nanami_uapi::alpha::PlatformInformation,
     domain_id: usize,
@@ -380,8 +381,8 @@ impl Alpha {
             runtime_stack_top: 0,
             heap_next_va: ALPHA_HEAP_EXTENSION_BASE,
             heap_vm_space: crate::nanami_core::vm_space::VmSpace::new(),
-            copy_window: memory_copy::CopyWindow::new(),
-            initialization_window: memory_init::InitializationWindow::new(),
+            copy_window: alloc::boxed::Box::new(memory_copy::CopyWindow::new()),
+            initialization_window: alloc::boxed::Box::new(memory_init::InitializationWindow::new()),
             launch_capabilities: environment.capabilities,
             platform_information: environment.platform,
             domain_id: environment.domain_id,
@@ -529,9 +530,16 @@ impl Alpha {
         }
     }
 
-    fn run_event_loop(&mut self) -> ! {
+    unsafe fn run_event_loop(alpha: *mut Self) -> ! {
+        let port = unsafe { (*alpha).communication.os_port };
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        let shared = unsafe { !(*alpha).workers.is_empty() };
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        if shared {
+            *vm_worker::MANAGER.lock() = alpha as usize;
+        }
         // Server loop: first blocking receive, then reply_receive only when a reply is pending.
-        let mut event = match self.communication.receive_event() {
+        let mut event = match CommunicationManager::receive_event(port) {
             Ok(event) => event,
             Err(e) => {
                 error!("[ipc.err] initial receive failed: {:?}", e);
@@ -540,65 +548,18 @@ impl Alpha {
         };
 
         loop {
-            // Reconcile local PTEs before inspecting ownership, including
-            // fault, fork, copy, exec, exit and asynchronous teardown paths.
-            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
-            self.reconcile_vm_workers(event);
-            if let Err(error) = self.grow_heap() {
-                error!("[alpha.heap] expansion failed: {:?}", error);
-            }
-            let pending_reply = match event {
-                CommunicationEvent::KernelFault(fault) => {
-                    match self.handle_kernel_fault_event(fault) {
-                        FaultDisposition::Continue(fault) => {
-                            Some(PendingReply::FaultContinue(fault))
-                        }
-                        FaultDisposition::ReceiveOnly => None,
-                    }
-                }
-                CommunicationEvent::Notification(notification) => {
-                    self.handle_notification_event(notification);
-                    None
-                }
-                CommunicationEvent::OsRequest(request) => {
-                    info!(
-                        "[ipc] os request received: id={:>3} code={:#018x}",
-                        request.identifier, request.code
-                    );
-                    let (status, detail0, detail1) = self.handle_os_request(request);
-                    if matches!(
-                        request.code,
-                        OS_REQUEST_SERVICE_REGISTER
-                            | nanami_uapi::service::OS_REQUEST_SERVICE_PUBLISH
-                    ) && status == OS_RESPONSE_OK
-                    {
-                        self.start_ready_children();
-                    }
-                    let stopped_session_caller = request.code
-                        == nanami_uapi::service::OS_REQUEST_SESSION_CONNECT
-                        && status == OS_RESPONSE_FATAL
-                        && self
-                            .processes
-                            .find_entry_by_pid(request.identifier)
-                            .is_some_and(|entry| entry.exited);
-                    if (request.code == OS_REQUEST_EXIT && status == OS_RESPONSE_OK)
-                        || stopped_session_caller
-                    {
-                        None
-                    } else {
-                        Some(PendingReply::Status(status, detail0, detail1))
-                    }
-                }
+            let pending_reply = {
+                // No reference to the shared Alpha survives a blocking IPC.
+                #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+                let _guard = shared.then(|| vm_worker::MANAGER.lock());
+                unsafe { (*alpha).dispatch_event(event) }
             };
-
             event = if let Some(reply) = pending_reply {
                 let result = match reply {
                     PendingReply::FaultContinue(fault) => {
-                        self.communication.reply_receive_fault_continue(fault)
+                        CommunicationManager::reply_receive_fault_continue(port, fault)
                     }
-                    PendingReply::Status(status, detail0, detail1) => self
-                        .communication
-                        .reply_receive_status(status, detail0, detail1),
+                    PendingReply::Status(status, detail0, detail1) => CommunicationManager::reply_receive_status(port, status, detail0, detail1),
                 };
                 match result {
                     Ok(event) => event,
@@ -608,7 +569,7 @@ impl Alpha {
                     }
                 }
             } else {
-                match self.communication.receive_event() {
+                match CommunicationManager::receive_event(port) {
                     Ok(event) => event,
                     Err(e) => {
                         error!("[ipc.err] receive failed: {:?}", e);
@@ -616,6 +577,59 @@ impl Alpha {
                     }
                 }
             };
+        }
+    }
+
+    fn dispatch_event(&mut self, event: CommunicationEvent) -> Option<PendingReply> {
+        // Reconcile local PTEs before inspecting ownership, including
+        // fault, fork, copy, exec, exit and asynchronous teardown paths.
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        self.reconcile_vm_workers(event);
+        if let Err(error) = self.grow_heap() {
+            error!("[alpha.heap] expansion failed: {:?}", error);
+        }
+        match event {
+            CommunicationEvent::KernelFault(fault) => {
+                match self.handle_kernel_fault_event(fault) {
+                    FaultDisposition::Continue(fault) => {
+                        Some(PendingReply::FaultContinue(fault))
+                    }
+                    FaultDisposition::ReceiveOnly => None,
+                }
+            }
+            CommunicationEvent::Notification(notification) => {
+                self.handle_notification_event(notification);
+                None
+            }
+            CommunicationEvent::OsRequest(request) => {
+                info!(
+                    "[ipc] os request received: id={:>3} code={:#018x}",
+                    request.identifier, request.code
+                );
+                let (status, detail0, detail1) = self.handle_os_request(request);
+                if matches!(
+                    request.code,
+                    OS_REQUEST_SERVICE_REGISTER
+                        | nanami_uapi::service::OS_REQUEST_SERVICE_PUBLISH
+                ) && status == OS_RESPONSE_OK
+                {
+                    self.start_ready_children();
+                }
+                let stopped_session_caller = request.code
+                    == nanami_uapi::service::OS_REQUEST_SESSION_CONNECT
+                    && status == OS_RESPONSE_FATAL
+                    && self
+                        .processes
+                        .find_entry_by_pid(request.identifier)
+                        .is_some_and(|entry| entry.exited);
+                if (request.code == OS_REQUEST_EXIT && status == OS_RESPONSE_OK)
+                    || stopped_session_caller
+                {
+                    None
+                } else {
+                    Some(PendingReply::Status(status, detail0, detail1))
+                }
+            }
         }
     }
 
@@ -628,7 +642,7 @@ impl Alpha {
                 }
                 Err(e) => {
                     error!("[stack.err] runtime stack prepare failed: {:?}", e);
-                    self.run_event_loop();
+                    unsafe { Self::run_event_loop(self) }
                 }
             }
         }

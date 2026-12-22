@@ -365,12 +365,42 @@ impl Alpha {
 }
 
 impl Worker {
+    // All scratch slots belong to one worker node and leaf table. If a
+    // range acknowledgement is incomplete, the caller disables the worker
+    // and retains every frame. A scalar retry could reuse a live alias.
+    fn scratch(&self, mask: u16, install: bool) -> Result<(), CapabilityError> {
+        use super::range_status::RangeFailure;
+        let rw = Attribute::READ | Attribute::WRITE;
+        for (start, count) in window::runs(mask) {
+            let va = SCRATCH + start * PAGE_SIZE;
+            let slot = POOL + start;
+            if count >= 3 {
+                let reply = if install {
+                    arch::address_space::map_range(self.space, va, rw, self.root, slot, count)
+                } else {
+                    arch::address_space::unmap_range(self.space, va, self.root, slot, count)
+                };
+                RangeFailure::check_count(reply, count).map_err(|failure| failure.error)?;
+            } else {
+                for i in 0..count {
+                    let frame = child(self.root, slot + i);
+                    if install {
+                        arch::address_space::map(self.space, frame, va + i * PAGE_SIZE, rw)?;
+                    } else {
+                        arch::address_space::unmap(self.space, frame, va + i * PAGE_SIZE)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn refill(
         &mut self,
         memory: &mut MemoryManager,
         pages: usize,
     ) -> Result<bool, CapabilityError> {
-        let rw = Attribute::READ | Attribute::WRITE;
+        let mut added = 0;
         for i in 0..pages {
             if self.frames[i].is_some() {
                 continue;
@@ -384,15 +414,11 @@ impl Worker {
                 }
             };
             self.frames[i] = Some(physical);
-            if let Err(e) = arch::address_space::map(
-                self.space,
-                child(self.root, POOL + i),
-                SCRATCH + i * PAGE_SIZE,
-                rw,
-            ) {
-                self.disabled = true;
-                return Err(e);
-            }
+            added |= 1 << i;
+        }
+        if let Err(error) = self.scratch(added, true) {
+            self.disabled = true;
+            return Err(error);
         }
         Ok(true)
     }
@@ -408,6 +434,13 @@ impl Worker {
             return Err(CapabilityError::Fatal);
         }
         arch::node::remove(self.root, TARGET)?;
+        let mut retire = state.uncertain;
+        for i in 0..grant.pages {
+            if state.rights[i] != 0 {
+                retire |= 1 << i;
+            }
+        }
+        self.scratch(retire, false)?;
         let mut first_free = 0;
         for i in 0..grant.pages {
             let uncertain = state.uncertain & (1 << i) != 0;
@@ -419,13 +452,6 @@ impl Worker {
             let frame = memory
                 .physical_frame_descriptor_from_index(physical)
                 .ok_or(CapabilityError::Fatal)?;
-            // Retire the private initialization alias before giving the
-            // physical reference to the guest's ordinary ownership ledger.
-            arch::address_space::unmap(
-                self.space,
-                child(self.root, POOL + i),
-                SCRATCH + i * PAGE_SIZE,
-            )?;
             arch::node::remove(self.root, POOL + i)?;
             self.frames[i] = None;
             processes.register_pool_alias(grant.pid, va, grant.first + first_free, physical)?;

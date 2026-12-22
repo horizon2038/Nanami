@@ -191,3 +191,18 @@ fn parallel_grants_require_disjoint_cores_and_memory_owners() {
     assert!(!current.independent(Scope { cpu: 2, owner: 22 }));
     assert!(current.independent(Scope { cpu: 2, owner: 23 }));
 }
+
+#[test]
+fn scratch_runs_are_maximal_disjoint_and_cover_only_requested_slots() {
+    for mask in 0..(1u16 << PAGES) {
+        let mut covered = 0;
+        let mut last = None;
+        for (first, count) in runs(mask | 0xff00) {
+            assert!(count > 0 && first + count <= PAGES);
+            assert!(last.is_none_or(|end| end < first));
+            last = Some(first + count);
+            covered |= ((1u16 << count) - 1) << first;
+        }
+        assert_eq!(covered, mask);
+    }
+}

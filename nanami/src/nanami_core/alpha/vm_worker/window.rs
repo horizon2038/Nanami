@@ -37,6 +37,21 @@ pub struct Window {
     pub protects: usize,
 }
 
+/// Contiguous runs of slots needing the same scratch mapping operation.
+/// Never bridge a still-live alias or extend past the worker frame pool.
+pub fn runs(mask: u16) -> impl Iterator<Item = (usize, usize)> {
+    let mut pending = mask & ((1 << PAGES) - 1);
+    core::iter::from_fn(move || {
+        if pending == 0 {
+            return None;
+        }
+        let first = pending.trailing_zeros() as usize;
+        let count = (pending >> first).trailing_ones() as usize;
+        pending &= !(((1 << count) - 1) << first);
+        Some((first, count))
+    })
+}
+
 pub trait Leaves {
     type Error;
     fn zero(&mut self, index: usize);

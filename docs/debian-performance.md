@@ -1729,3 +1729,60 @@ dirty cache limit. Activity can overlap other commands and background
 writeback. The tar creation windows without flushes also had greater
 read volume, 2,260 versus 464 KiB. No wait time was subtracted. Test
 pressure, file reuse and explicit sync separately.
+
+### Periodic syscall controls on 22 December 2026
+
+At 14:35:26 and 14:39:55 JST the regular schedule ran `69842ef` with
+one and four vCPUs. The references are the 11:53:58 and 11:58:30 runs
+of `270882c`. Each configuration contains 31 cases, including the empty
+timer bracket, on Linux and two Alter/Linux modes. Each has two boots
+and one pinned measuring thread. All cells are complete. The primary
+Alter/Linux medians below are in microseconds. Lower is better.
+
+| Accelerator | vCPUs | getpid | Raw clock_gettime | Anonymous mmap 4 KiB | Anonymous mmap 2 MiB | fork parent | Geometric mean ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| KVM | 1 | 0.411 | 26.584 | 2.284 | 2.344 | 227.479 | 0.9964 |
+| KVM | 4 | 0.411 | 31.248 | 2.384 | 2.450 | 234.397 | 1.0091 |
+| TCG | 1 | 2.004 | 42.661 | 44.800 | 44.941 | 2954.569 | 0.9871 |
+| TCG | 4 | 1.994 | 42.600 | 44.890 | 45.000 | 3003.201 | 1.0172 |
+
+The last column is the geometric mean of 30 after/before ratios of
+boot medians, excluding the empty bracket. No primary case crossed
+the 10% review threshold in either direction. The isolated one-vCPU
+KVM run flagged read from zero (+13.58%), file pread (+11.28%) and
+both anonymous mappings (+11.83% and +12.50%). Linux controls also
+varied, including four-vCPU KVM munmap (−47.79%). The mapping measures
+reservation only. The clock bypasses the vDSO.
+
+No Nanami service source changed between these scheduled revisions.
+The executable audit matched the kernel entry point and load ranges
+but found differences in Alpha and ext2. Keep this comparison separate
+from tests that swap only one service. See the two matching
+`-syscall-trend.json` files in `bench/figures` and the 14:35:26
+executable manifest and audit.
+
+### Observing dirty data at ext2 writeback
+
+Use `--build-ext2 --blocks-only` with the control and diagnostic
+revisions below. The paired runner builds only the replacement service.
+Keep the serial observer out of performance runs.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock --blocks-only --build-ext2 \
+  --base "out/macro/builds/$(git rev-parse 659a7e5)" \
+  --before 659a7e5 --after b7fcd16 --timeout 240 \
+  --label 'Observe released data before pressure writeback' \
+  --plan kvm 4 2 4 1 zstd-compress zstd-decompress openssl-encrypt openssl-decrypt tar-create tar-extract \
+  --plan kvm 1 2 4 1 zstd-compress zstd-decompress openssl-encrypt openssl-decrypt tar-create tar-extract
+python3 -B tests/macro/ext2_pressure.py "$profile" \
+  --output "bench/figures/$(date -Is)-ext2-pressure.json"
+```
+
+Set `profile` to a completed diagnostic JSON containing the observer.
+Each sample covers the dirty entries when a store cannot reserve room,
+before waiting for any earlier writeback. A released block stays marked
+until a new store or writeback clears the observation. Submitted and
+pending entries can overlap other counts. The report checks the donor
+identity, both guests and the recorded commands. A missing serial trace
+does not establish zero pressure. The samples include startup and sync.
+Do not attribute them to individual commands or infer bytes saved.

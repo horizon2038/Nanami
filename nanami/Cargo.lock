@@ -100,7 +100,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "nanami"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "a9n_abi",
  "crabtime",
@@ -108,6 +108,7 @@ dependencies = [
  "nanami-uapi",
  "nun",
  "rlsf",
+ "spin",
 ]
 
 [[package]]
@@ -209,6 +210,12 @@ checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "syn"

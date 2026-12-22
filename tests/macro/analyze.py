@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 from statistics import mean, median, stdev
+from result_time import history, order_key, SUFFIX
+from validation import replay
 
 LINUX = 'Linux'
 ALTER = 'Alter/Linux'
@@ -55,11 +57,24 @@ def unverified_jobserver(case):
             and not any(output=='fifo-ok\n' for _,output in case.get('prepare',[])))
 
 
+def replayed_pair(doc):
+    # A partial plan may still have independently valid workloads. Never
+    # trust a saved trial index, success bit or duration that fails replay.
+    if doc.get('schema_version') != 1 or doc['status'] not in ('completed','partial'):
+        return False
+    checked = replay(doc)
+    return checked['paired'] and all(b['validation_matches'] for b in checked['boots'])
+
+
 def summary(doc):
+    if not doc['workloads']:
+        return {}
     result = {}
     unknown = set()
     warned = set()
-    for b in doc['boots']:
+    paired = replayed_pair(doc)
+    boots = doc['boots'] if paired else []
+    for b in boots:
         for s in b['samples']:
             if s.get('unsupported'):
                 target = doc['events'][s['index']]['workload']
@@ -71,7 +86,7 @@ def summary(doc):
         row = result[key] = {}
         for system in (LINUX,ALTER):
             batches, invalid, rate, skew, host = [], [], [], [], []
-            for b in doc['boots']:
+            for b in boots:
                 if b['system'] != system:
                     continue
                 samples = []
@@ -91,7 +106,7 @@ def summary(doc):
                 if samples:
                     batches.append(samples)
                     rate.append([case['amount']*1e9/x for x in samples])
-            ok = (not invalid and len(batches)==case['boots'] and
+            ok = (paired and not invalid and len(batches)==case['boots'] and
                   all(len(g)==case['iterations'] for g in batches))
             row[system] = dict(complete=ok, invalid=invalid, elapsed_ns=distribution(batches),
                                throughput=distribution(rate), throughput_unit=case['unit']+'/s',
@@ -99,7 +114,7 @@ def summary(doc):
         # Normal builds log each unsupported Linux number once per boot.
         # Suppress repetitions and siblings in the same package as well.
         eligible = (all(v['complete'] for v in row.values()) and case.get('package') not in warned
-                    and not unknown and doc['metadata']['phase'] != 'profile')
+                    and not unknown and doc['metadata']['phase'] in ('baseline','candidate','post-merge'))
         row['fallback_review'] = dict(unsupported_package=case.get('package') in warned,
                                       unattributed_unsupported=sorted(unknown))
         if unverified_jobserver(case):
@@ -111,11 +126,11 @@ def summary(doc):
             ratio = median(elapsed[1])/median(elapsed[0])
             throughput = (row[ALTER]['throughput']['boots']['median'] /
                           row[LINUX]['throughput']['boots']['median'])
-            paired = [y/x for x,y in zip(*elapsed,strict=True)]
+            ratios = [y/x for x,y in zip(*elapsed,strict=True)]
             row['relative'] = dict(linux=1.0, execution_time=ratio, command_latency=ratio,
                                    throughput=throughput, overhead_pct=100*(ratio-1),
                                    throughput_degradation_pct=100*(1-throughput),
-                                   paired_time_ratios=paired,paired_ci95=median_interval(paired))
+                                   paired_time_ratios=ratios,paired_ci95=median_interval(ratios))
     return result
 
 
@@ -196,8 +211,9 @@ def analyze(doc, bench=None):
                   regression_policy='Flag >10% increase in Alter/Linux median for review, and flag >10% Linux drift separately. Flags are not significance tests.',
                   baseline=None, previous=None)
     if bench and doc['metadata']['phase'] not in ('pilot','profile'):
-        for p in sorted(bench.glob('*-macro-benchmark.json'),reverse=True):
-            if p.name.split('-')[0] >= doc['metadata']['run_id']:
+        current = order_key(doc['metadata']['run_id'])
+        for p in history(bench):
+            if order_key(p.name.removesuffix(SUFFIX)) >= current:
                 continue
             old = json.loads(p.read_bytes())
             if (old.get('schema_version')!=doc['schema_version'] or old.get('status')!='completed'

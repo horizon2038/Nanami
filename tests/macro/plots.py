@@ -3,24 +3,22 @@ import argparse
 import json
 import math
 from pathlib import Path
-import re
+from result_time import result_path
 from statistics import median
 from analyze import LINUX, ALTER, compatible, summary
 from pool import pool
 from profiles import intervals
 
 
-def pooled_views(record, directory):
+def pooled_views(record, directory, *, independent=False):
     """Reconcile the aggregate against the source runs before drawing whiskers."""
     def load(run_id):
-        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z',run_id):
-            raise ValueError('expected a UTC run ID')
-        doc = json.loads((directory/(run_id+'-macro-benchmark.json')).read_bytes())
+        doc = json.loads(result_path(directory,run_id).read_bytes())
         if doc['metadata']['run_id'] != run_id:
             raise ValueError('unexpected run ID')
         return doc
     arms = [[load(run_id) for run_id in ids] for ids in record['runs']]
-    if record['diagnostic'] or len(arms)!=2 or pool(*arms)!=record:
+    if record['diagnostic'] or len(arms)!=2 or pool(*arms, independent=independent)!=record:
         raise ValueError('expected a reproducible uninstrumented aggregate')
     def view(docs):
         # Render-only view. Preserve the exact run IDs and never write a

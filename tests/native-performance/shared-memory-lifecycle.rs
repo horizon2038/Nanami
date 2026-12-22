@@ -406,6 +406,12 @@ impl Alpha {
     // This fixture models zeroing without constructing initialization aliases;
     // the copy-window suite combines both production window implementations.
     fn cached_initialization_frame(&self, _: usize) -> Option<usize> { None }
+    fn copy_process_memory_into(
+        &mut self, pid: usize, address: usize, buffer: &mut [u8],
+    ) -> Result<(), CapabilityError> {
+        buffer.copy_from_slice(self.read_process_memory_into_static_buffer(pid, address, buffer.len())?);
+        Ok(())
+    }
     fn read_process_memory_into_static_buffer(
         &mut self,
         _: usize,

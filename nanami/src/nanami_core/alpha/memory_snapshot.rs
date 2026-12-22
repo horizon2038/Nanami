@@ -62,20 +62,20 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<(), CapabilityError> {
-        let descriptor = self.read_process_memory_into_static_buffer(
-            request.identifier,
-            request.arg3,
-            2 * core::mem::size_of::<Word>(),
-        )?;
+        // The primary ELF staging area is deliberately absent from worker
+        // VMs. A snapshot carries only two words and an optional prefix.
+        const WORD: usize = core::mem::size_of::<Word>();
+        let mut descriptor = [0u8; 3 * WORD];
+        self.copy_process_memory_into(request.identifier, request.arg3, &mut descriptor[..2 * WORD])?;
         let [source, permissions] =
             unsafe { ptr::read_unaligned(descriptor.as_ptr() as *const [Word; 2]) };
         let eager = if permissions & nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER != 0 {
             if !matches!(permissions & !nanami_uapi::os::OS_PRIVATE_SNAPSHOT_DEFER, 1 | 5) {
                 return Err(CapabilityError::InvalidArgument);
             }
-            let descriptor = self.read_process_memory_into_static_buffer(request.identifier,
-                request.arg3, 3 * core::mem::size_of::<Word>())?;
-            Some(unsafe { ptr::read_unaligned(descriptor.as_ptr().add(2 * core::mem::size_of::<Word>()) as *const Word) })
+            let extra = request.arg3.checked_add(2 * WORD).ok_or(CapabilityError::InvalidArgument)?;
+            self.copy_process_memory_into(request.identifier, extra, &mut descriptor[2 * WORD..])?;
+            Some(unsafe { ptr::read_unaligned(descriptor.as_ptr().add(2 * WORD) as *const Word) })
         } else { None };
         self.map_private_snapshot_with_prefix(
             request.identifier,

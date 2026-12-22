@@ -1,5 +1,6 @@
 """Additional application plans with independent output checks."""
 import shlex
+from project_input import mixed_cases
 
 
 def applications(Case, pipeline, digest, data):
@@ -10,10 +11,14 @@ def applications(Case, pipeline, digest, data):
         return pipeline(line+' | sha256sum'),digest(data)
     def checked(path):
         return ['/usr/bin/sha256sum',path],digest(data,path)
-    # Fixed, public inputs for a bulk cipher throughput measurement.
+    # Fixed, public inputs for a bulk cipher throughput measurement. Check
+    # ciphertext as well as the round trip so two skipped transforms fail.
     aes = ['/usr/bin/openssl','enc','-aes-256-ctr','-nosalt','-K','01'*32,'-iv','02'*16]
     encrypt = aes+['-in','/opt/records','-out','cipher']
     decrypt = aes+['-d','-in','cipher','-out','clear']
+    ciphertext = (['/usr/bin/sha256sum','cipher'],
+                  '302aed9b9a3aedd82db0a8712544bfa7f976e156d126033c9853b30037f1cd29  cipher\n')
+    clean_cipher = (['/usr/bin/rm','-f','cipher','clear'],'')
     ff = ['/usr/bin/ffmpeg','-v','error','-nostdin','-y','-threads','1','-filter_threads','1']
     encode = ff+['-f','rawvideo','-pixel_format','gray','-video_size','256x256',
                  '-i','/opt/records','-c:v','ffv1','-threads','1','frames.mkv']
@@ -22,9 +27,18 @@ def applications(Case, pipeline, digest, data):
     files = (cmd('rm -rf tree && mkdir tree && split -d -a 3 -b 16384 /opt/records tree/f'),)
     names = ''.join(f'tree/f{i:03d}\n' for i in range(256)).encode()
     def tree_ok(directory):
-        return (checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'),
-                (pipeline(f'find {directory} -type f | wc -l'),'256\n'))
+        entries = ''.join(f'f 16384 f{i:03d}\n' for i in range(256)).encode()
+        listing = f"find {directory} -mindepth 1 -printf '%y %s %P\\n' | sort | sha256sum"
+        return ((pipeline(listing),digest(entries)),
+                checksum(f'find {directory} -type f -print0 | sort -z | xargs -0 cat'))
     archive = ['/usr/bin/tar','--sort=name','-cf','tree.tar','tree']
+    clean_archive = (['/usr/bin/rm','-f','tree.tar'],'')
+    # Keep type, byte length and path from GNU tar's C-locale listing.
+    # The owner, permissions and timestamps can differ between filesystems.
+    listing = (r"tar --numeric-owner -tvf tree.tar | "
+               r"sed -E 's/^(.)[^ ]* +[^ ]+ +([0-9]+) [^ ]+ [^ ]+ /\1 \2 /' | sha256sum")
+    members = b'd 0 tree/\n'+b''.join(b'- 16384 '+name for name in names.splitlines(True))
+    archive_ok = ((pipeline(listing),digest(members)),checksum('tar -xOf tree.tar'))
     # Eight objects plus main.c compiled in the link command.
     makefile = ('all: main.c '+ ' '.join(f'f{i}.o' for i in range(8)) +
                 '\n\tgcc -O2 -o result $^\n')
@@ -47,15 +61,17 @@ def applications(Case, pipeline, digest, data):
                          'read -r -t 2 old <&4; test "$new/$old" = new/old; exec 4>&-; exec 5>&-'),),
             verify=(cmd('test -p channel; rm channel'),)),
         'openssl-encrypt': Case('cpu','openssl',encrypt,n,'bytes',
-                                verify=((decrypt,''),checked('clear'))),
+                                prepare=(clean_cipher,),verify=(ciphertext,(decrypt,''),checked('clear'))),
         'openssl-decrypt': Case('cpu','openssl',decrypt,n,'bytes',
-                                prepare=((encrypt,''),),verify=(checked('clear'),)),
+                                prepare=(clean_cipher,(encrypt,''),ciphertext),verify=(checked('clear'),)),
         'ffmpeg-encode': Case('cpu','ffmpeg',encode,64,'frames',
+                               prepare=((['/usr/bin/rm','-f','frames.mkv','frames.raw'],''),),
                                verify=((decode,''),checked('frames.raw'))),
-        'tar-create': Case('storage','tar',archive,n,'bytes',prepare=files,
-                           verify=(checksum('tar -xOf tree.tar'),)),
+        'tar-create': Case('storage','tar',archive,n,'bytes',prepare=(clean_archive,*files),
+                           verify=archive_ok),
         'tar-extract': Case('storage','tar',['/usr/bin/tar','-xf','tree.tar'],n,'bytes',
-                            prepare=(*files,(archive,''),cmd('rm -rf tree')),verify=tree_ok('tree')),
+                            prepare=(clean_archive,*files,(archive,''),*archive_ok,cmd('rm -rf tree')),
+                            verify=tree_ok('tree')),
         'find': Case('metadata','findutils',pipeline('find tree -type f | sort | sha256sum'),
                      256,'files',digest(names),prepare=files),
         'copy-tree': Case('metadata','coreutils',['/usr/bin/cp','-R','--reflink=never','tree','clone'],
@@ -76,6 +92,7 @@ def applications(Case, pipeline, digest, data):
         programs[name] = Case('process','make',['/usr/bin/make','-s','-C','project',f'-j{jobs}',*options],
                               9,'translation_units',prepare=steps,
                               verify=((['/tmp/project/result'],'28\n'),),threads=jobs)
+    programs.update(mixed_cases(Case,pipeline,digest,makefile,source))
     return programs
 
 

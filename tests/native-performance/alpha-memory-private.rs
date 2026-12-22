@@ -280,18 +280,15 @@ impl Alpha {
     }
     fn split_private_large_mappings(&mut self, _: usize, _: usize, _: usize, _: bool) -> Result<(), CapabilityError> { Ok(()) }
     fn split_private_large_mappings_for_fork(&mut self, _: usize, _: bool) -> Result<(), CapabilityError> { Ok(()) }
-    fn read_process_memory_into_static_buffer(
-        &mut self,
-        _: usize,
-        address: usize,
-        bytes: usize,
-    ) -> Result<&'static [u8], CapabilityError> {
-        if address == 0 || !matches!(bytes, 16 | 24) {
+    fn copy_process_memory_into(
+        &mut self, _: usize, address: usize, buffer: &mut [u8],
+    ) -> Result<(), CapabilityError> {
+        if address == 0 || !matches!(buffer.len(), 16 | 8) {
             return Err(CapabilityError::InvalidArgument);
         }
-        // Only test-owned native descriptor addresses are passed here. The
-        // production caller-memory walker has its own checked-copy regressions.
-        Ok(unsafe { core::slice::from_raw_parts(address as *const u8, bytes) })
+        // Only test-owned native descriptor addresses are passed here.
+        unsafe { core::ptr::copy_nonoverlapping(address as *const u8, buffer.as_mut_ptr(), buffer.len()) };
+        Ok(())
     }
 
     fn new() -> Self {

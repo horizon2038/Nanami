@@ -18,6 +18,8 @@ pub use memory_pages::MemoryPageFactory;
 pub use share_pages::{request_mapping_share_pages, request_mapping_share_pages_supported};
 mod release_pages;
 mod memory_fresh;
+mod vm_worker;
+pub use vm_worker::bind_vm_worker;
 mod anonymous_fault;
 pub use anonymous_fault::{request_process_zero_tail, request_process_zero_tail_supported};
 pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
@@ -764,6 +766,12 @@ pub fn request_process_private_write(
     {
         return Err(RequestError::InvalidArgument);
     }
+    // A current worker leaf has never been shared. Fork and all alias
+    // creation revoke its grant before touching the RAM reference count.
+    if mode != OS_PRIVATE_WRITE_DETACH_POPULATE
+        && vm_worker::page(pid, address, bytes, VM_PAGE_PRIVATE, 0)? {
+        return Ok(false);
+    }
     let (status, needed, _) = call_os_port(
         OS_REQUEST_PROCESS_PRIVATE_WRITE,
         pid,
@@ -871,6 +879,9 @@ pub fn request_process_populate_snapshot_window(
 
 fn populate_snapshot(pid: Word, page: Word, required: Word, window: Word)
     -> Result<bool, RequestError> {
+    // A grant starts without any snapshot or COW backing. A verified
+    // hole inside that grant needs no primary query before first touch.
+    if vm_worker::page(pid, page, 4096, VM_PAGE_EMPTY, 0)? { return Ok(false); }
     let (status, populated, _) = call_os_port(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
         pid, page, required, window, if window == 0 { 4 } else { 5 })?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
@@ -950,6 +961,9 @@ pub fn request_process_map_initialized_protected_at(
     if permissions == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if source == 0 && source_bytes == 0 && permissions == 3
+        && vm_worker::page(target_pid, base, mapped_bytes, VM_PAGE_NEW, 3)?
+    { return Ok(()); }
     request_map_initialized(target_pid, base, mapped_bytes, source, source_bytes, Some(permissions))
 }
 
@@ -1238,6 +1252,13 @@ pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
 }
 
+pub fn request_private_vm_receiver(
+    pid: Word, base: Word, image: &[u8; FAULT_RECEIVER_IMAGE_BYTES], page: Word,
+) -> Result<FaultReceiverState, RequestError> {
+    fault_receiver_request(OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, pid, base,
+        image.as_ptr() as Word, page)
+}
+
 /// A stackless peer reads only the immutable image and the IPC registers.
 pub fn request_process_scalar_receiver(
     pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
@@ -1479,6 +1500,7 @@ pub fn request_process_mapping_protect(
     if target_pid == 0 || base_vaddr & 4095 != 0 || bytes == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, bytes, VM_PAGE_PROTECT, permissions)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_PROCESS_MAPPING_PROTECT,
         target_pid,
@@ -1500,6 +1522,7 @@ pub fn request_process_mapping_protect_sparse(
     if target_pid == 0 || base_vaddr & 4095 != 0 || bytes == 0 || permissions & !7 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, bytes, VM_PAGE_BACKED, permissions)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_PROCESS_MAPPING_PROTECT, target_pid, base_vaddr, bytes,
         permissions | OS_MAPPING_PROTECT_BACKED_ONLY, 5,
@@ -1562,6 +1585,7 @@ pub fn request_process_mapping_release_sparse(
     if target_pid == 0 || base_vaddr == 0 || size_bytes == 0 {
         return Err(RequestError::InvalidArgument);
     }
+    if vm_worker::page(target_pid, base_vaddr, size_bytes, VM_PAGE_RELEASE, 0)? { return Ok(()); }
     let (status, _, _) = call_os_port(
         OS_REQUEST_MAPPING_RELEASE,
         base_vaddr,
@@ -1807,6 +1831,11 @@ fn call_os_port(
     arg3: Word,
     message_length: u8,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if let Some(response) = vm_worker::supervisor(
+        request_code, arg0, arg1, arg2, arg3, message_length,
+    )? {
+        return Ok(response);
+    }
     call_port(
         OS_PORT_SLOT2_DESCRIPTOR,
         request_code,

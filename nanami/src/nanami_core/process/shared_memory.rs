@@ -168,6 +168,21 @@ impl ProcessManager {
         Ok((entry.root_node, entry.address_space, entry.next_frame_slot))
     }
 
+    pub(crate) fn retire_worker_candidate(
+        &mut self, pid: usize, base: usize, free: impl FnOnce(usize) -> Result<(), CapabilityError>,
+    ) -> Result<bool, CapabilityError> {
+        let owner = self.memory_owner_pid(pid);
+        if !self.vm_users_sealed(pid) || self.entries.iter().any(|entry|
+            entry.used && entry.memory_owner == owner && entry.resource_quarantined)
+        {
+            return Ok(false);
+        }
+        let Some(slot) = self.physical_allocations.retire_unmapped_page(owner, base, free)?
+            else { return Ok(false); };
+        self.recycle_private_frame_slots(pid, slot, 1);
+        Ok(true)
+    }
+
     /// Avoid walking the deferred list while the cursor or an existing
     /// hole can satisfy the request. Only sealed owners can reclaim RAM.
     pub(crate) fn reclaim_private_slots(

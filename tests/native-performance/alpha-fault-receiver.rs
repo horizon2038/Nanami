@@ -121,6 +121,10 @@ mod arch {
         pub fn copy(root: Word, index: Word, source: Word) -> ResultCode {
             call(Call::Copy(root, index, source))
         }
+        pub fn remove(root: Word, index: Word) -> ResultCode {
+            assert_eq!((root, index), (slot(24), 3));
+            Ok(())
+        }
         pub fn demote(root: Word, index: Word, rights: Word) -> ResultCode {
             assert_eq!((root, index, rights), (slot(24), 2, 3));
             Ok(())
@@ -552,6 +556,24 @@ fn scalar_reservations_are_checked_across_distinct_caps_for_the_same_vm() {
     req.arg0 = 2;
     assert_eq!(a.handle_fault_receiver(req), Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED));
     req.code = nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn cow_receiver_requires_existing_shared_backing_and_an_exclusive_vm() {
+    use nanami_uapi::os::{OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, VM_RECEIVER_COW, VM_RECEIVER_SPAN};
+    let (mut a, mut req) = setup();
+    req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_VM;
+    req.arg3 = (1 << 32) | VM_RECEIVER_COW;
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    req.arg3 += PAGE_SIZE;
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::InvalidArgument));
+    req.arg3 = (req.arg1 & !(VM_RECEIVER_SPAN - 1)) | VM_RECEIVER_COW;
+    assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::InvalidArgument));
+    a.processes.install_process(2, 9, 202, 110, 111, 112, 113, 2, 3, 0, 4096, 8192).unwrap();
+    a.processes.share_address_space(2, 1).unwrap();
+    req.arg3 = (1 << 32) | VM_RECEIVER_COW;
     assert_eq!(a.handle_fault_receiver(req), Ok(0));
     assert!(calls().is_empty());
 }

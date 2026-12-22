@@ -166,7 +166,8 @@ def boot(args):
                                 (out / 'throughput.json').write_text(json.dumps(result, indent=2) + '\n')
                                 return
                             if not args.throughput and 'SYSCALL-LATENCY-PASS\n' in text:
-                                if f'PLACEMENT apic={args.guest_cpu} checks=62\n' not in text:
+                                checks = 68 if args.vm_worker else 62
+                                if f'PLACEMENT apic={args.guest_cpu} checks={checks}\n' not in text:
                                     raise RuntimeError('guest placement was not verified')
                                 if stats:
                                     stats.save(out / "kvm-stats.json")
@@ -193,6 +194,7 @@ if __name__ == '__main__':
     parser.add_argument('--helpers', required=True, help='taskset CPU list for emulator threads')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--kvm-stats', action='store_true', help='diagnostic BENCH_KVM_STATS executable only')
+    mode.add_argument('--vm-worker', action='store_true', help='expect a BENCH_VM_WORKER executable')
     mode.add_argument('--throughput', action='store_true', help='run syscall-throughput with one worker per vCPU')
     args = parser.parse_args()
     if args.throughput and (len(args.cpus) not in (1, 4) or args.guest_cpu != 0):

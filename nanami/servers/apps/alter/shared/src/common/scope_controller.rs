@@ -184,6 +184,7 @@ impl Controller {
             _ => return Ok(Command::Ignored),
         };
         if let Some(mode) = mode {
+            if mode == Mode::Time { self.gaps.reserve_pairs()?; }
             if self.ledger.is_empty() {
                 self.ledger.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
                 for _ in 0..4 { self.ledger.push(Ledger::new()); }
@@ -206,7 +207,7 @@ impl Controller {
                 return Err(error);
             }
             self.completed = None;
-            self.gaps = Gaps::new();
+            self.gaps.reset(mode == Mode::Time);
             self.graphics = GraphicsTotals::EMPTY;
             self.callers.reset();
             Ok(Command::Started { epoch, mode })

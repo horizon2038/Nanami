@@ -85,6 +85,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::println!("[alter] file-window-bytes={} io-quantum={}",
         posix_direct_shm_size, ALTER_DEFAULT_SHM_BYTES);
 
+    // 34..37 belong to I/O actors, 40 and above to guest PCBs.
+    #[cfg(target_arch = "x86_64")]
+    nanami_runtime::bind_vm_worker(38)?;
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut runtime = Runtime::new(
         posix_port,

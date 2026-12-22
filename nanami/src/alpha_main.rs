@@ -63,6 +63,6 @@ extern "C" fn alpha_entry(environment: *const AlphaEnvironment) -> ! {
             .configure_boot_display(environment)
             .unwrap_or_else(|error| crate::boot_display::fail("boot display handoff", error));
         alpha.start();
-        alpha.switch_to_runtime_stack_and_run();
+        Alpha::run(storage.cast());
     }
 }

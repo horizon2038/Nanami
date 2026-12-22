@@ -1227,6 +1227,24 @@ impl PhysicalAllocations {
         Ok(Some(allocation))
     }
 
+    /// A deferred entry alone is insufficient. Exec and failed cleanup can
+    /// retain RAM without an acknowledged unmap. Drop only this exact pool
+    /// page, preserving its slot and reference if the allocator refuses it.
+    pub(super) fn retire_unmapped_page<E>(
+        &mut self, pid: usize, base: usize, free: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        let Some(i) = self.position(AllocationState::Deferred, pid, base, 1) else {
+            return Ok(None);
+        };
+        let page = self.nodes[i].allocation;
+        if !self.nodes[i].unmapped || page.owns_frame_cap { return Ok(None); }
+        let reference = self.references.entry(Self::key(page));
+        if reference.count == 1 { free(page.base_page)?; }
+        self.unlink(i);
+        self.recycle_reference(i, reference);
+        Ok(Some(page.start_slot))
+    }
+
     /// Reserve deferred-owner storage without changing links or RAM references.
     pub(super) fn prepare_deferral(&mut self, pid: usize) -> Result<(), ()> {
         if self.deferred.get(pid).is_none() { self.deferred.try_reserve(1)?; }
@@ -1760,6 +1778,33 @@ impl<K: Key> Index<K> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_reclaim_needs_ack_and_preserves_live_references() {
+        use super::*;
+        let page = ProcessPhysicalAllocation { base_va: 4096, base_page: 501,
+            start_slot: 17, page_count: 1, owns_frame_cap: false };
+        let mut a = PhysicalAllocations::default();
+        let never = |_| -> Result<(), ()> { panic!("released live frame") };
+        a.insert(AllocationState::Deferred, 1, page);
+        assert_eq!(a.retire_unmapped_page(1, 4096, never), Ok(None));
+        a.insert(AllocationState::Active, 2, page);
+        assert_eq!(a.retire_unmapped_page(2, 4096, never), Ok(None));
+        a.defer(2, 4096, 1).unwrap();
+        assert_eq!(a.retire_unmapped_page(2, 4096, never), Ok(Some(17)));
+        assert!(a.ownership_overlaps(1, 4096, 8192));
+        let mut b = PhysicalAllocations::default();
+        b.insert(AllocationState::Active, 3, page);
+        b.defer(3, 4096, 1).unwrap();
+        assert_eq!(b.retire_unmapped_page(3, 4096, |_| Err(())), Err(()));
+        assert!(b.ownership_overlaps(3, 4096, 8192));
+        assert_eq!(b.retire_unmapped_page(3, 4096, |frame| {
+            assert_eq!(frame, 501);
+            Ok::<_, ()>(())
+        }), Ok(Some(17)));
+        assert!(!b.ownership_overlaps(3, 4096, 8192));
+        assert_eq!(b.retire_unmapped_page(3, 4096, never), Ok(None));
+    }
+
     #[test]
     fn unmapped_pool_run_preflights_the_entire_deferred_prefix() {
         use super::*;

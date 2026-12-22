@@ -69,6 +69,7 @@ pub fn request_process_anonymous_fault(pid: Word, page: Word) -> Result<(), Requ
     if pid == 0 || page == 0 || page & 4095 != 0 || page.checked_add(4096).is_none() {
         return Err(RequestError::InvalidArgument);
     }
+    if super::vm_worker::page(pid, page, 4096, super::VM_PAGE_NEW, 3)? { return Ok(()); }
     let (status, completed, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
         pid, page, 4096, OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, 5)?;
     if status != OS_RESPONSE_OK {
@@ -128,6 +129,7 @@ pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Resul
     if pid == 0 || page == 0 || page & 4095 != 0 || page.checked_add(4096).is_none() {
         return Err(RequestError::InvalidArgument);
     }
+    if super::vm_worker::page(pid, page, 4096, super::VM_PAGE_NEW, 3)? { return Ok(true); }
     let (status, completed, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
         pid, page, 4096, OS_PRIVATE_WRITE_FRESH_ANONYMOUS, 5)?;
     if status != OS_RESPONSE_OK {

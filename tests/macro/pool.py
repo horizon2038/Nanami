@@ -4,17 +4,21 @@ import json
 from pathlib import Path
 from analyze import ALTER, LINUX, compatible, distribution, summary
 from alpha_payload import LAUNCH_SYMBOLS
+from result_time import order_key
 
 BLOCK = ('flush_operations','flush_total_time_ns','wr_operations','wr_bytes',
          'wr_total_time_ns','rd_operations','rd_bytes','rd_total_time_ns')
 
 
-def check_runs(arms):
+def check_runs(arms, independent=False):
     if len(arms)!=2 or not arms[0] or len(arms[0])!=len(arms[1]):
         raise ValueError('unequal run counts')
     first = arms[0][0]
     base = first['metadata']
     profile = base['phase']=='profile'
+    if independent and profile:
+        raise ValueError('require complete diagnostic runs')
+    omissions = {}
     ext2 = 'ext2_build' in arms[1][0]['metadata']
     alpha = 'alpha_build' in arms[1][0]['metadata']
     if alpha and (ext2 or 'alpha_build' not in base):
@@ -28,7 +32,8 @@ def check_runs(arms):
         signatures.add(revision)
         for doc in runs:
             meta = doc['metadata']
-            if meta['run_id'] in ids or meta['commit']!=revision or doc['status']!='completed':
+            if (meta['run_id'] in ids or meta['commit']!=revision or
+                    not (doc['status']=='completed' or independent and doc['status']=='partial')):
                 raise ValueError('duplicate, mixed or incomplete arm')
             ids.add(meta['run_id'])
             if profile:
@@ -44,7 +49,8 @@ def check_runs(arms):
                         [m[k] for k in ('firmware','runner_dependencies','build')],
                         m.get('alter_build',{}).get('receiver_sha256'),
                         {k:v for k,v in m['binaries'].items() if k!=service},
-                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')])
+                        [m['scripts'][k] for k in ('machine.py','measure.c','run.py','images.py')],
+                        m['scripts'].get('validation.py'))
             if fixed(base)!=fixed(meta):
                 raise ValueError('unmatched guest or measurement code')
             if alpha:
@@ -66,21 +72,29 @@ def check_runs(arms):
                     raise ValueError('unmatched original filesystem service')
             if not all(b['status']=='completed' and b['affinity_verified'] for b in doc['boots']):
                 raise ValueError('incomplete boot')
-            if not all(v[LINUX]['complete'] and v[ALTER]['complete'] and (profile or v['eligible'] or 'exclusion' in v)
-                       for v in summary(doc).values()):
-                raise ValueError('incomplete or unsupported workload')
+            for name,case in summary(doc).items():
+                if all(case[os]['complete'] for os in (LINUX,ALTER)) and (
+                        profile or case['eligible'] or 'exclusion' in case):
+                    continue
+                if not independent or case['fallback_review']['unattributed_unsupported']:
+                    raise ValueError('incomplete or unsupported workload')
+                # Drop the entire workload in both arms for any bad boot or
+                # warm-up. Preserve the package-wide fallback check in summary.
+                omissions.setdefault(name,{})[meta['run_id']] = dict(
+                    fallback_review=case['fallback_review'],
+                    invalid={os:case[os]['invalid'] for os in (LINUX,ALTER)})
     if len(signatures)!=2:
         raise ValueError('expected two different revisions')
     previous = ''
     for a,b in zip(*arms,strict=True):
-        x,y = a['metadata']['run_id'],b['metadata']['run_id']
-        if min(x,y)<=previous:
+        x,y = (order_key(doc['metadata']['run_id']) for doc in (a,b))
+        if x==y or min(x,y)<=previous:
             raise ValueError('pairs must be consecutive and supplied in acquisition order')
         order.append(x<y)
         previous = max(x,y)
     if sum(order)*2!=len(order):
         raise ValueError('expected equal numbers of baseline-first and candidate-first pairs')
-    return profile,order
+    return profile,order,omissions
 
 
 def measurements(docs,system,key,profile):
@@ -98,11 +112,31 @@ def measurements(docs,system,key,profile):
     return output
 
 
-def pool(before,after):
+def pool(before,after,independent=False):
     arms = before,after
-    profile,order = check_runs(arms)
+    profile,order,omissions = check_runs(arms,independent)
+    provenance = {}
+    if all('alter_build' in doc['metadata'] for arm in arms for doc in arm):
+        linked = [[doc['metadata']['alter_build']['sha256'] for doc in arm] for arm in arms]
+        if any(len(set(group))>1 for group in linked):
+            # Keep the complete revision-level distribution. Distinct ELF hashes
+            # require showing the separate build results before drawing conclusions.
+            provenance['alter_rebuilds'] = dict(
+                sha256=linked,
+                loaded_sha256=[[doc['metadata']['alter_build'].get('loaded_sha256')
+                                for doc in arm] for arm in arms],
+                method='Same revision rebuilt. Entries match runs by arm and position. '
+                       'Check individual builds for replication. Missing load hashes are unknown.')
     rows = {}
     excluded = {key:v['exclusion'] for key,v in summary(before[0]).items() if 'exclusion' in v}
+    if independent:
+        excluded.update({name:'Failed validation in one or more runs. Omitted from both arms.'
+                         for name in omissions})
+        provenance['independent'] = dict(
+            invalid=omissions,run_status={d['metadata']['run_id']:d['status']
+                                          for arm in arms for d in arm})
+        if set(excluded)==set(before[0]['workloads']):
+            raise ValueError('no complete independent workloads')
     for key in before[0]['workloads']:
         if key in excluded:
             continue
@@ -120,7 +154,7 @@ def pool(before,after):
                 revisions=[arm[0]['metadata']['commit'] for arm in arms],
                 baseline_first=order,diagnostic=profile,
                 method='Median of per-boot medians, equal boot weights. Independent boot median intervals require at least six boots. QMP counters may overlap and include concurrent device activity. Never subtract these times from guest elapsed time.',
-                workloads=rows,excluded=excluded)
+                workloads=rows,excluded=excluded,**provenance)
 
 
 if __name__=='__main__':
@@ -128,11 +162,18 @@ if __name__=='__main__':
     parser.add_argument('--before',nargs='+',type=Path,required=True)
     parser.add_argument('--after',nargs='+',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--independent',action='store_true',
+                        help='report valid workloads across completed boots, excluding all runs of any failed case')
     args = parser.parse_args()
-    result = pool(*[[json.loads(p.read_bytes()) for p in files] for files in (args.before,args.after)])
+    result = pool(*[[json.loads(p.read_bytes()) for p in files] for files in (args.before,args.after)],
+                  independent=args.independent)
     payload = json.dumps(result,allow_nan=False,indent=2)+'\n'
+    if json.loads(payload)!=result:
+        raise ValueError('invalid pooled result')
     with args.output.open('x') as f:
         f.write(payload)
+    for key,reason in result['excluded'].items():
+        print(f"{key:20s} excluded. {reason}")
     for key,row in result['workloads'].items():
         def metrics(arm):
             item = row[ALTER][arm]

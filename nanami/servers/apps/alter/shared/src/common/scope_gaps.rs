@@ -1,4 +1,5 @@
 //! Bounded opt-in gap distributions; endpoints are observations, not authority.
+use super::syscall_scope::{Error, OUTSIDE};
 pub(crate) const LIMITS_NS: [u64; 9] = [10_000, 50_000, 100_000, 250_000,
     1_000_000, 10_000_000, 100_000_000, 1_000_000_000, u64::MAX];
 pub(crate) const GAP_NAMES: [&str; 3] = [
@@ -16,6 +17,20 @@ pub(crate) struct Endpoint {
 }
 impl Endpoint {
     pub const EMPTY: Self = Self { kind: 0, identifier: 0, detail: 0 };
+}
+// Only compare nonzero fault identifiers on this same service port. The raw
+// identifier zero requires a separate lookup, so never guess its owner here.
+pub(crate) const TURN_NAMES: [&str; 5] = [
+    "same-syscall", "other-syscall", "same-fault", "other-fault", "unpaired",
+];
+fn turn(from: Endpoint, to: Endpoint) -> usize {
+    if from.identifier == 0 || to.identifier == 0
+        || !matches!(from.kind, 1 | 2) || !matches!(to.kind, 1 | 2)
+    {
+        return 4;
+    }
+    let different = usize::from(from.identifier != to.identifier);
+    if from.kind == 1 && to.kind == 1 { different } else { 2 + different }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bin { pub calls: u64, pub ns: u64 }
@@ -59,6 +74,9 @@ const MAX_WAITS: usize = 128;
 
 pub(crate) struct Gaps {
     pub bins: [[Bin; LIMITS_NS.len()]; GAP_NAMES.len()],
+    pub turns: [[Bin; LIMITS_NS.len()]; TURN_NAMES.len()],
+    // Outgoing syscall number, then same / different next caller.
+    pub syscall_pairs: alloc::vec::Vec<[Bin; 2]>,
     pub maximum_ns: [u64; GAP_NAMES.len()],
     pub valid: bool,
     pub waits: alloc::vec::Vec<(Wait, Bin)>,
@@ -69,10 +87,27 @@ pub(crate) struct Gaps {
 impl Gaps {
     pub const fn new() -> Self {
         Self { bins: [[Bin::EMPTY; LIMITS_NS.len()]; GAP_NAMES.len()],
+            turns: [[Bin::EMPTY; LIMITS_NS.len()]; TURN_NAMES.len()],
+            syscall_pairs: alloc::vec::Vec::new(),
             maximum_ns: [0; GAP_NAMES.len()], valid: true,
             waits: alloc::vec::Vec::new(), truncated: false,
             top: [Gap::EMPTY; 16], used: 0 }
     }
+    pub fn reserve_pairs(&mut self) -> Result<(), Error> {
+        let missing = (OUTSIDE + 1).saturating_sub(self.syscall_pairs.len());
+        self.syscall_pairs.try_reserve_exact(missing).map_err(|_| Error::NoMemory)
+    }
+
+    pub fn reset(&mut self, timed: bool) {
+        let mut pairs = core::mem::take(&mut self.syscall_pairs);
+        pairs.clear();
+        if timed {
+            // Reserved before the start timestamp. No per-turn allocation.
+            pairs.resize(OUTSIDE + 1, [Bin::EMPTY; 2]);
+        }
+        *self = Self { syscall_pairs: pairs, ..Self::new() };
+    }
+
     pub fn record(&mut self, kind: GapKind, ns: u64, from: Endpoint, to: Endpoint) {
         if !self.valid { return; }
         let bucket = LIMITS_NS.iter().position(|&limit| ns <= limit).unwrap();
@@ -82,6 +117,21 @@ impl Gaps {
             return;
         };
         self.bins[kind as usize][bucket] = Bin { calls, ns: total };
+        if kind == GapKind::FaultContinue {
+            // A subset of the same checked bucket cannot overflow.
+            let class = turn(from, to);
+            let bin = &mut self.turns[class][bucket];
+            bin.calls += 1;
+            bin.ns += ns;
+            if class < 2 && !self.syscall_pairs.is_empty() {
+                let pair = &mut self.syscall_pairs[from.detail.min(OUTSIDE)][class];
+                let (Some(calls), Some(total)) = (pair.calls.checked_add(1), pair.ns.checked_add(ns)) else {
+                    self.valid = false;
+                    return;
+                };
+                *pair = Bin { calls, ns: total };
+            }
+        }
         self.maximum_ns[kind as usize] = self.maximum_ns[kind as usize].max(ns);
         // Most samples are shorter than the retained minimum; no shifting.
         if self.used == self.top.len() && ns <= self.top[self.used - 1].ns { return; }
@@ -109,6 +159,56 @@ impl Gaps {
     }
 
     pub fn top(&self) -> &[Gap] { &self.top[..self.used] }
+}
+
+#[test]
+fn assign_only_syscall_pairs_to_the_previous_number_and_clear_between_epochs() {
+    let mut g = Gaps::new();
+    g.reserve_pairs().unwrap();
+    g.reset(true);
+    let storage = g.syscall_pairs.as_ptr();
+    let from = Endpoint { kind: 1, identifier: 1, detail: 8 };
+    let next = Endpoint { detail: 0, ..from };
+    let other = Endpoint { identifier: 7, detail: usize::MAX, ..from };
+    g.record(GapKind::FaultContinue, 3, from, next);
+    g.record(GapKind::FaultContinue, 4, other, next);
+    g.record(GapKind::FaultContinue, 5, from, Endpoint { kind: 2, ..next });
+    g.record(GapKind::FaultContinue, 6, from, Endpoint { identifier: 0, ..next });
+    g.record(GapKind::NoReply, 7, from, next);
+    assert_eq!(g.syscall_pairs[8], [Bin { calls: 1, ns: 3 }, Bin::EMPTY]);
+    assert_eq!(g.syscall_pairs[OUTSIDE], [Bin::EMPTY, Bin { calls: 1, ns: 4 }]);
+    assert_eq!(g.syscall_pairs.iter().flatten().map(|b| b.calls).sum::<u64>(), 2);
+    g.reset(false);
+    assert!(g.syscall_pairs.is_empty());
+    g.reserve_pairs().unwrap();
+    g.reset(true);
+    assert_eq!(storage, g.syscall_pairs.as_ptr());
+    assert!(g.syscall_pairs.iter().flatten().all(|b| *b == Bin::EMPTY));
+}
+
+#[test]
+fn classify_consecutive_faults_without_guessing_the_zero_identifier() {
+    let mut g = Gaps::new();
+    let a = Endpoint { kind: 1, identifier: 7, detail: 42 };
+    let b = Endpoint { identifier: 8, ..a };
+    let page = Endpoint { kind: 2, ..a };
+    let zero = Endpoint { identifier: 0, ..a };
+    for (i,(from,to)) in [(a,a), (a,b), (page,a), (b,page), (zero,zero)].into_iter().enumerate() {
+        for n in [10_000, 10_001, 100_000, 100_001] {
+            g.record(GapKind::FaultContinue, n, from, to);
+        }
+        assert_eq!(g.turns[i][..4], [Bin { calls: 1, ns: 10_000 },
+            Bin { calls: 1, ns: 10_001 }, Bin { calls: 1, ns: 100_000 },
+            Bin { calls: 1, ns: 100_001 }]);
+        assert!(g.turns[i][4..].iter().all(|bin| *bin == Bin::EMPTY));
+    }
+    let prior = g.turns;
+    g.record(GapKind::ServiceReply, 1, a, b);
+    g.record(GapKind::NoReply, 2, b, a);
+    assert_eq!(g.turns, prior);
+    assert_eq!(turn(a, Endpoint { kind: 4, ..b }), 4);
+    assert_eq!(turn(Endpoint { kind: 3, ..b }, a), 4);
+    assert_eq!(turn(a, zero), 4);
 }
 
 #[cfg(test)]

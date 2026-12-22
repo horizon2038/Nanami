@@ -13,7 +13,7 @@ impl Alpha {
             error!("[proc.err] failed spawn arena retained pid={} err={:?}", pid, error);
             return;
         }
-        let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
+        let root = self.process_descriptor(root_slot);
         let address_space =
             make_child_slot_descriptor(root, PROCESS_ROOT_RADIX, PROCESS_SLOT_ADDRESS_SPACE);
         if let Err(error) = self.memory.release_page_tables(address_space) {

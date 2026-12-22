@@ -304,6 +304,14 @@ impl ProcessManager {
         })
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    pub(crate) fn exchange_supervisor_space(
+        &mut self, space: &mut Word, vm: &mut *mut BootstrapVmSpace,
+    ) {
+        core::mem::swap(&mut self.alpha_entry.address_space, space);
+        core::mem::swap(&mut self.alpha_vm_space, vm);
+    }
+
     pub fn alpha_vm_space_mut(&mut self) -> &mut BootstrapVmSpace {
         unsafe { &mut *self.alpha_vm_space }
     }
@@ -1405,6 +1413,17 @@ impl ProcessManager {
             .ok_or(CapabilityError::InvalidArgument)?
             .capabilities_sealed = true;
         Ok(())
+    }
+
+    /// A failed VM handoff affects every PCB sharing the owner's page
+    /// tables. Keep their slots and RAM out of exit/reap recycling.
+    pub(crate) fn quarantine_vm_group(&mut self, owner: usize) {
+        if owner == 0 { return; }
+        for entry in &mut self.entries {
+            if entry.used && entry.memory_owner == owner {
+                entry.resource_quarantined = true;
+            }
+        }
     }
 
     pub fn quarantine_resources(&mut self, pid: usize) -> Result<(), CapabilityError> {

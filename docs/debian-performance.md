@@ -52,13 +52,54 @@ profile, `--place` confines priority 4 to guest CPU 0 to test the effect of
 cross-core placement. It also confines parallel workers, so it is unsuitable
 as the default for applications.
 
-Each run creates a UTC `bench/YYYYmmddTHHMMSSZ-macro-benchmark.json`. The
+Each run uses the same host-local ISO 8601 format as the syscall suite,
+including seconds and the UTC offset. A run started at 11:34:43 in Japan
+creates `bench/2026-12-22T11:34:43+09:00-macro-benchmark.json`.
+The run ID and metadata start match the filename. Elapsed intervals
+retain their original precision independently of the displayed timestamp.
+To migrate old UTC filenames, run
+`python3 -B tests/macro/migrate_times.py bench` between measurements.
+This leaves the original JSON in `bench/legacy-utc/` for historical
+figures and publishes a local-time record in `bench/`. Use the top-level
+files only when counting runs. Historical compact IDs in this document
+refer to the original UTC records. The
 file records the plan, validation, raw intervals, matched comparisons and
 guest configuration. Results are checkpointed at each boot. Scratch data
 under `out/macro/runs` is private to that run. The runner checks the result,
 plan, boot data, serial hashes and ownership before pruning older directories.
 It retains two trials, shared inputs, recorded results and failure evidence.
 Build with a committed tree to avoid reusing a previous revision by mistake.
+
+## Check both guest boots
+
+Run the archive audit against the top-level JSON files. Give each export a
+fresh filename. It checks the planned pairs, host CPU assignments, numbered
+events, warm-ups and timed trials. It decodes the wait status, checks both
+output lengths and contents, and recomputes guest durations from raw TSC
+and monotonic readings before checking trial results and scope packets.
+Only the five archived receiver hashes in `paired.py` may lack a separate
+timestamp for DONE. Other runs require DONE after READY and before QEMU stops.
+
+```sh
+mkdir -p bench/figures
+python3 -B tests/macro/audit_boots.py --bench bench \
+  --output "bench/figures/$(date -Is)-boot-audit.json"
+```
+
+Inspect `missing`, `unexpected` and each boot's `error` in the report.
+A complete pair can contain a failed workload. The audit lists eligible
+workloads only for fully validated performance runs. Separate desktop tests
+and in-progress files have their own lists. A nonzero exit indicates an
+unreadable or inconsistent record, a replay mismatch, or an invalid run
+marked complete. Known failures remain visible across subsequent audits.
+`checkpoints` lists the saved guests and outstanding pairs in files still
+marked `running`. That status can survive a launcher crash. When all jobs
+have stopped, add `--require-finished` to fail the audit on such files.
+During a run, a guest can briefly have samples and zero validated trials
+between the two atomic checkpoint writes.
+`later_runs` identifies independent completed runs with matching plans,
+observers, environments and revisions. Inspect the binary comparison
+flags before interpreting them. Never splice boots from different runs.
 
 ## Interpret the results
 
@@ -847,3 +888,1099 @@ from 32.66 to 30.78 µs, with substantial overlap and the slowest boot
 on B. The original increase did not reproduce. There is insufficient
 evidence for a clock speedup either. See the full distributions in
 `bench/figures/20261222T001227Z-clock-kvm4-crossover.json`.
+
+### Merged application baseline at `659a7e5`
+
+Rebuild the merge with the standard fork policy and use the same
+workload order for the two CPU counts. The UTC run IDs on 2026-12-22
+are 002237Z (four vCPUs) and 002433Z (one). All 224 invocations passed
+validation across eight guest boots, including one warmup per workload
+and three timed repetitions per boot. All QMP readings reported
+3,194,099,000 Hz. The numbers are medians of two boot medians in ms.
+
+| Workload | Linux 1 | Linux 4 | Alter/Linux 1 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 shell launches | 45.88 | 55.15 | 106.83 | 180.25 |
+| Pipeline | 15.62 | 12.47 | 43.36 | 43.30 |
+| Make -j4, pipe jobserver | 158.15 | 77.64 | 342.29 | 683.31 |
+| Local clone | 88.39 | 120.75 | 501.55 | 793.75 |
+| Git status | 18.10 | 18.36 | 22.84 | 27.04 |
+| Sort | 22.35 | 23.69 | 56.48 | 49.98 |
+| 4 MiB synchronous write | 235.49 | 137.41 | 140.92 | 209.40 |
+
+The two Alter/Linux four-vCPU build medians were 684.38 and 682.23 ms.
+The single-vCPU medians were 333.39 and 351.18 ms. Linux was 2.04 times
+as fast with four vCPUs, while Alter/Linux took 2.00 times as long.
+Investigate that difference in diagnostic boots. The combined comparison
+against `20261221T225822Z` reproduces the compiler gain at 27.1% with
+0.4% Linux drift. No other Alter/Linux median grew more than 7%.
+The Linux time for the synchronous write moved by 70.8%. Avoid attributing
+the small change in that workload to the merge.
+
+```sh
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T002237Z-macro-benchmark.json \
+  bench/figures/20261222T002237Z-release \
+  --before bench/legacy-utc/20261221T225822Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T002433Z-macro-benchmark.json
+```
+
+### Live browser pilot
+
+The four-vCPU KVM pilot in `20261222T002544Z` used the scheduled
+`191d885` release payload with normal fork placement restored. It shares
+the production sources with `659a7e5`. It used the existing Xfce fixture
+and stock Surf. The test checks the link destination before clicking,
+verifies the window titles and X11 pixels, then checks application and
+peer-test exits. Each row is a fresh boot and a new browser session.
+Times are in seconds. Only the last column starts at the click.
+
+| Boot | Window mapped | Responsive | First paint | Images link ready | Navigation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.296 | 6.544 | 10.415 | 15.898 | 7.758 |
+| 2 | 6.563 | 6.903 | 9.567 | 12.239 | 3.871 |
+| 3 | 1.764 | 2.134 | 4.731 | 11.958 | 4.611 |
+
+All three sessions reached the live Google homepage in English and
+navigated to Google Images. The difference in window mapping time
+accounts for much of the spread in first paint. This pilot has no Linux
+control. Live content, network delays and host scheduling can vary.
+
+### Storage and process checks on the rebuilt main
+
+The nine workloads below used the same plan as `20261221T200437Z`
+and `20261221T200551Z` on `df0be9d`. All 432 commands passed across
+both systems and CPU counts, including one warm-up per workload and boot.
+Times are medians in ms over three boot medians with three timed commands
+each. Lower is better. The two new runs are `20261222T003328Z` and
+`20261222T003925Z` on `659a7e5`.
+
+| Workload | Linux 1 | Linux 4 | Alter/Linux 1 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 24 MiB stream with fdatasync | 184.74 | 176.43 | 659.44 | 841.14 |
+| 4 MiB write with fdatasync | 202.42 | 162.44 | 20.57 | 80.70 |
+| Copy | 3.89 | 4.46 | 5.85 | 6.67 |
+| Buffered write | 3.40 | 3.95 | 12.30 | 12.82 |
+| Read and hash | 5.15 | 5.93 | 8.07 | 9.05 |
+| Sort | 22.51 | 24.38 | 55.38 | 60.79 |
+| SQLite transaction | 182.53 | 222.12 | 64.78 | 210.00 |
+| Pipeline | 14.96 | 17.12 | 44.05 | 43.87 |
+| 64 shell launches | 40.90 | 70.96 | 103.83 | 202.07 |
+
+The four-vCPU Alter/Linux shell boot medians fell from
+330.65–497.37 ms to 184.76–242.10 ms. The Linux medians for the
+4 MiB synchronous write shifted from 59.44 to 162.44 ms, while
+Alter/Linux moved from 180.57 to 80.70 ms. The 24 MiB stream moved
+the other way on Alter/Linux, from 790.50 to 841.14 ms. The large
+spread between boots and changes in the control prevent attribution
+of the synchronous I/O differences to this merge.
+
+```sh
+python3 -B tests/macro/plots.py bench/legacy-utc/20261222T003925Z-macro-benchmark.json \
+  bench/figures/20261222T003925Z-storage \
+  --before bench/legacy-utc/20261221T200551Z-macro-benchmark.json \
+  --single-vcpu bench/legacy-utc/20261222T003328Z-macro-benchmark.json
+```
+
+### Four-vCPU placement diagnostic
+
+`tests/macro/placement.py` runs default, local, local and default
+in succession. Local substitutes `@placement 4 0` for `@fork-local 4`
+in the boot archive. It confines priority 4 tasks to CPU 0, including
+compute workers, so use it only to diagnose cross-core costs. Linux
+keeps its normal scheduler. The runner verifies matching server,
+firmware, input and plan hashes, checks that each policy reproduces
+its own boot region and keeps the Linux controls separate.
+
+```sh
+python3 -B tests/macro/placement.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --workloads shell-exec build-j1 build-j4-pipe pipeline \
+  --boots 2 --warmup 1 --iterations 3
+```
+
+The four KVM runs were `20261222T004305Z`, `20261222T004358Z`,
+`20261222T004443Z` and `20261222T004525Z`. Each cell is the median
+of four boot medians in ms, lower is better. Each boot contributed
+three timed commands per workload after one warmup. All commands
+passed. No guest tracing was enabled. This profile includes host
+scheduling observations and block counters.
+
+| Workload | Linux A | Linux B | Alter/Linux default (A) | Alter/Linux local (B) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 shell launches | 59.84 | 64.86 | 199.60 | 104.30 |
+| Make -j1 | 165.16 | 169.20 | 928.31 | 308.59 |
+| Make -j4, pipe jobserver | 74.79 | 77.00 | 765.05 | 333.43 |
+| Pipeline | 13.15 | 15.16 | 45.87 | 44.84 |
+
+The four parallel build boot medians on Alter/Linux spanned 671–1057 ms
+for A and 331–336 ms for B. Host vCPU runtime divided by elapsed host
+time fell from 2.28 to 1.09. The sum of runnable delays across vCPU
+threads was 0.57 ms in A and 0.18 ms in B. These counters come from
+`/proc/PID/task/TID/schedstat` in WSL between the host's receipt of
+BEGIN and END. Runtime includes KVM, QEMU and idle polling. The counters
+cannot distinguish application CPU time or Windows scheduling delays.
+The timing difference warrants tracing the supervisor's request and
+reply paths. Retain distributed placement for sustained parallel work.
+
+Additional instrumented boots used the same policies in both orders.
+`d7ef0b9` adds endpoint counters to the diagnostic Alter/Linux binary.
+The TSC rate was checked against QMP on all four vCPUs at each boot.
+The supervisor closes each scope before printing its report. The host
+window also captures that report, so keep host timing from the earlier
+experiment separate.
+
+```sh
+python3 -B tests/macro/placement.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --scope-rev d7ef0b9 --scope-tsc-hz 3194099000 \
+  --workloads build-j4-pipe build-j1 shell-exec \
+  --boots 1 --warmup 1 --iterations 2 --timeout 150
+python3 -B tests/macro/turns.py \
+  bench/legacy-utc/20261222T{004737,004858,005014,005130}Z-macro-benchmark.json \
+  --output bench/figures/20261222T005130Z-turns.json
+```
+
+Each entry below gives default / local in ms. The last two columns
+are subsets of the reply-to-receive column and can overlap. A same-task
+syscall pair has matching nonzero fault identifiers and a syscall at
+both ends. The gap includes application work and any intervening
+scheduling. Each raw histogram reconciles to the full receive interval.
+The summary uses medians of two boot medians per policy.
+
+| Workload | Scope | Fault reply to receive | Same-task syscall pairs | Gaps over 50 through 100 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Make -j4, pipe jobserver | 781.35 / 331.09 | 524.90 / 124.74 | 266.80 / 19.27 | 305.39 / 7.51 |
+| Make -j1 | 835.90 / 312.59 | 601.81 / 118.43 | 457.98 / 36.85 | 379.06 / 8.26 |
+| 64 shell launches | 196.55 / 111.90 | 56.62 / 9.27 | 43.05 / 6.41 | 23.33 / 0.57 |
+
+In the first timed parallel build of `20261222T004737Z`, the linker
+issued 988 of 1116 seeks and 331 of 604 reads. All seek dispatches
+combined took about 4 ms. Reducing service time inside lseek alone
+would have little effect. The next test targets the trips between
+operations. Check timing and output for sequential reads separately.
+
+### Temporary placement on seek-heavy file cursors
+
+In the isolated experiment `05c1f74`, eight successful seeks on
+descriptors with a POSIX read cursor qualify a task for temporary
+placement. A gap over 2,097,152 local ticks or unrelated work ends
+the run. At most three short reads or descriptor stats can intervene
+between seeks. No cursor movement, permission check or read is elided.
+The hypothesis was that avoiding 50–100 µs gaps for about a thousand
+seeks would save 50–100 ms if most qualified.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --before d7ef0b9 --after 05c1f74 --timeout 160 \
+  --label 'Repeated seeks with the existing temporary placement mechanism' \
+  --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec \
+  --plan kvm 4 2 3 1 build-j1 build-j4-pipe read-hash pipeline shell-exec
+python3 -B tests/macro/pool.py \
+  --before bench/legacy-utc/20261222T{005537,005820}Z-macro-benchmark.json \
+  --after bench/legacy-utc/20261222T{005629,005728}Z-macro-benchmark.json \
+  --output bench/figures/20261222T005820Z-seek-trial.json
+```
+
+All 320 commands passed, counting warmups. The summary excludes the
+warmup on each boot and gives the median across four boot medians
+per arm in ms. Lower is better. A and B label the control and trial
+respectively. They use the same Linux guest.
+
+| Workload | Linux A | Linux B | Alter/Linux A | Alter/Linux B |
+| --- | ---: | ---: | ---: | ---: |
+| Make -j1 | 169.94 | 164.89 | 826.60 | 896.94 |
+| Make -j4, pipe jobserver | 78.68 | 75.11 | 690.15 | 741.97 |
+| Read and hash | 5.88 | 5.51 | 9.22 | 9.67 |
+| Pipeline | 16.41 | 13.82 | 44.41 | 45.41 |
+| 64 shell launches | 66.09 | 55.57 | 192.45 | 210.92 |
+
+The trial missed its target. The build times increased by 8.5% and
+7.5%. Guest monotonic time agreed with the TSC comparison, and host
+receipt times gave increases of 8.5% and 5.3%. The short read workload
+had 24 Alter/Linux samples with over 5% disagreement between clocks,
+and the Linux pipeline and shell controls drifted by nearly 16%.
+Retain the default policy. Count actual admissions and group receive
+times by the preceding syscall before considering another change.
+
+### Which replies benefited from temporary placement
+
+The follow-up uses a separate diagnostic build per arm. Each guest
+ran one warmup and two timed commands per workload. The diagnostic
+counts all completed syscall dispatches. A same-caller gap runs from
+reply to the next observed syscall fault from that caller, with no
+intervening event. It can include guest execution and scheduling.
+Separate the duration of the preceding syscall from this gap.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock \
+  --base out/macro/builds/$(git rev-parse 659a7e5) \
+  --before 7378709 --after 5297d2f --timeout 200 --scope-tsc-hz 3194099000 \
+  --label 'Follow adjacent faults and count seek placement decisions' \
+  --plan kvm 4 1 2 1 build-j1 build-j4-pipe read-hash
+for id in 20261222T011732Z 20261222T011828Z
+do
+  python3 -B tests/macro/syscall_gaps.py "bench/legacy-utc/$id-macro-benchmark.json" \
+    --output "bench/figures/$id-syscall-gaps.json"
+done
+```
+
+The following medians give cumulative milliseconds per build. A is
+the control and B includes the seek hint. Keep both observations.
+
+| Parallelism | Prior syscall | Calls | Dispatch A | Same caller A | Same caller B | Other caller A |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| -j1 | lseek | 1116 | 3.36 | 80.39 | 55.06 | 0.00 |
+| -j1 | readlink | 1193 | 7.43 | 81.02 | 84.71 | 0.00 |
+| -j1 | newfstatat | 744 | 6.84 | 72.04 | 52.32 | 0.00 |
+| -j4 pipe | lseek | 1116 | 3.60 | 73.10 | 46.43 | 3.31 |
+| -j4 pipe | readlink | 1193 | 8.03 | 36.64 | 39.01 | 19.40 |
+| -j4 pipe | newfstatat | 732 | 7.48 | 15.80 | 15.81 | 14.43 |
+
+Each B build had 865 eligible seeks and 13 placement requests. Alpha
+accepted and restored all 13. Only 449–455 seeks ran while the hint
+was active, about 41% of observed seeks. The roughly 25 ms reduction
+in adjacent intervals falls below the expected 50–100 ms and did
+not translate to an end-to-end gain in the uninstrumented trial.
+The next independent candidate targets consecutive pathname queries.
+The large same-caller intervals after readlink and newfstatat motivate
+a placement experiment without caching path results or errors.
+
+### Live Surf crossover and host pressure
+
+Run `20261222T005910Z` used two fresh KVM boots per revision with
+four vCPUs. A is the `df0be9d` release. B is the `191d885` payload
+with the same production sources as `659a7e5`. The harness restored
+normal fork placement for both guests. A9N's entry, program headers
+and all loaded bytes matched even though the full ELF hashes differed.
+The POSIX and ext2 load images also matched. Alpha, Alter, Alter/Linux
+and Negoto differed. These are whole-release comparisons.
+
+All four fresh sessions passed the Google homepage, Images link, page
+transition, X11 pixel, application exit and peer checks. Time is in
+seconds from startup except navigation, which starts with the click.
+The final column is the fraction of the entire session with full memory
+pressure recorded by WSL, including guest initialization and shutdown.
+This system-wide observation cannot assign delays to individual
+browser actions.
+
+| Arm | Mapped | Responsive | First paint | Link ready | Navigation | Memory full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 11.716 | 11.737 | 18.953 | 22.943 | 9.133 | 16.80% |
+| B | 1.671 | 2.004 | 4.201 | 7.717 | 3.603 | 0.03% |
+| B | 1.716 | 2.059 | 4.418 | 8.166 | 3.308 | 0.00% |
+| A | 1.686 | 2.157 | 4.449 | 7.094 | 4.077 | 0.00% |
+
+The first A boot accounts for most of the difference between medians.
+Keep it in the summary. These sessions have no Linux arm, and both
+network conditions and live content may vary. Avoid inferring a release
+speedup from the four samples.
+
+```sh
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
+  --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 \
+  --output bench/figures/20261222T005910Z-live.json
+python3 -B tests/macro/pressure.py bench/legacy-utc/20261222T005910Z-macro-benchmark.json \
+  --output bench/figures/20261222T005910Z-psi.json
+```
+
+The pressure analysis also accepts headless runs that have host
+snapshots in each boot. The runner reads the cumulative CPU, memory
+and I/O counters just before launching QEMU and after it exits, outside
+the command timer. It keeps missing counters unavailable. The output
+uses microseconds for the raw deltas. The three types of stall can
+overlap.
+
+The reverse BAAB run `20261222T012011Z` had three complete sessions.
+Both runs used the same verified kernel load image and guest payloads
+per arm. The eight attempts give four completions for A and three for
+B. There is no valid paired navigation time for the last B boot.
+
+| Arm | Mapped | Responsive | First paint | Link ready | Navigation | Memory full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 7.572 | 7.741 | 10.894 | 13.561 | 5.589 | 21.04% |
+| A | 7.354 | 7.586 | 22.360 | 28.867 | 7.709 | 11.08% |
+| A | 1.692 | 2.081 | 6.965 | 14.789 | 4.356 | 4.60% |
+| B | 1.626 | 1.984 | 3.969 | 7.028 | failed | 0.81% |
+
+The last row lists only the observed stages before failure. Surf
+exited unsuccessfully after the Google home paint and Images hover.
+The guest logged a fault for PID 158 at PC `0x100f8d630` reading
+`0x57c`. The browser log reports ECHILD for waitid on PID 170 through
+pidfd 13, followed by a WebProcess crash. These records alone do not
+establish the order across logs or the cause of the exit. The later
+faults in the peer suite come from deliberate protection checks.
+Count every attempt and omit the crossover time comparison.
+
+```sh
+python3 -B tests/macro/live_surf.py bench/legacy-utc/20261222T{005910,012011}Z-macro-benchmark.json \
+  --payloads out/macro/desktop-df0be9d out/macro/desktop-191d885 --outcomes-only \
+  --output bench/figures/20261222T012011Z-session-outcomes.json
+```
+
+The follow-up `20261222T014620Z` used diagnostic Alter `fc1a392`.
+All four browser sessions and peer suites completed. The runner
+misread space-padded exit tags and marked the run partial. The separate
+`exit_trace.py` analysis checked the recorded payloads and the original
+logs, with 428 diagnostic records in each boot. Keep the partial JSON.
+No traced attempt reproduced the failure, so the crash remains open.
+
+All four traced address spaces place the WebKit executable segment at
+`0x100d1e000` with offset `0x71e000`. Assuming the same placement in
+the failed session gives file offset `0x98d630`. Debian debug symbols
+for build ID `c2194b7654be23fe06428cf32121d8e5b0a5c8fb` resolve it to
+`webkitWebViewSetIsWebProcessResponsive` in `WebKitWebView.cpp` line
+5742, inlined into `webkitWebViewWebProcessTerminated` at line 5424.
+The instruction reads one byte at RAX plus 252. The inferred location
+is consistent with a second failure while processing WebProcess
+termination. The original mapping and the cause of that termination
+remain unknown. The offsets, instruction bytes, source URL and hashes
+are in `bench/figures/20261222T012011Z-webview-location.json`.
+
+### Placement during dense pathname probes
+
+Compare `01f8d89` with `e126878`. The change lets short sequences
+of stat, access and readlink replies count toward the existing
+eight-request threshold on SMP. Negative lookups and readlink on a
+non-link can advance the counter. Each call still resolves its path
+and checks permissions. Only Alpha can grant temporary placement.
+
+For KVM with four vCPUs, the first ABBA series starts at
+`20261222T013228Z` and the second BAAB series at `20261222T015731Z`.
+Each side has eight independent boots with one warm-up and three timed
+commands per boot. The table shows changes in the median of boot
+medians. Lower is better. Each series used a separate build of both
+commits. Whole ELF hashes changed inside each revision while the
+embedded receiver stayed identical. These records lack a separate
+digest of the loaded segments. Keep both series visible.
+
+| Workload | ABBA | BAAB | Pooled before (ms) | Pooled after (ms) | Linux control delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial build | −4.77% | −21.9% | 1014.58 | 836.82 | −0.86% |
+| Four jobs, pipe jobserver | −0.33% | −10.7% | 828.85 | 773.30 | +1.36% |
+
+Seven of eight paired boots were faster for the serial build and
+five of eight for four jobs. Timing by guest monotonic clock and
+host arrival agrees with the pooled changes of −17.52% and −6.70%
+within 0.02 percentage points. The pipeline control changed by +11.07%
+and Alter/Linux read and hash time increased by 1.56%. No outlier
+was removed. The separate scope runs `20261222T014206Z` and
+`20261222T014313Z` measured the time after a pathname reply until
+another syscall from the same caller reached the supervisor. This
+sum fell from 141.23 to 90.07 ms on the serial build and from 56.12
+to 45.96 ms on four jobs. The serial pathname dispatch itself went
+from 15.89 to 17.37 ms. These gaps include guest execution and
+scheduling. They explain part of the observed difference and do
+not establish an isolated kernel latency.
+
+### Pathname placement across workloads
+
+All times in this section use JST on 22 December 2026. For example,
+the first run began at `2026-12-22T11:07:54+09:00`. Each pair changes
+only the Alter/Linux server from `01f8d89` (A) to `e126878` (B). Times
+are boot medians, equally weighted. Every boot has one warm-up per
+workload. Keep each order and workload mix separate.
+
+* On one vCPU, the ABBA series at 11:07:54, 11:09:06, 11:10:28
+  and 11:11:42 had two timed commands per boot. All four runs were
+  partial. The xz warm-up called Landlock syscall 444, which returned
+  ENOSYS. The independent analysis excludes the entire xz case on
+  both systems for every run. The serial build was 18.25% slower
+  and tree copy 44.86% slower. The two candidate serial boot medians
+  were 448.62 and 311.51 ms.
+* The one-vCPU BAAB repeat at 11:22:06, 11:23:09, 11:24:20 and
+  11:25:19 used four boots per arm with four timed commands each.
+  The serial build changed from 302.70 to 304.72 ms (+0.67%).
+  The four-job build changed by −0.03% and tree copy by −2.94%.
+  The large differences did not recur. Single-core boot medians for
+  tree copy still ranged from 49.84 to 175.78 ms across both arms.
+* The four-vCPU BAAB series at 11:38:44, 11:39:40, 11:40:43 and
+  11:41:39 used two boots per arm and two commands per boot. All 15
+  cases passed, including a zstd control. The serial and parallel
+  builds changed by −11.71% and −2.49%. Git status (+33.23%), tree
+  copy (+46.30%) and SQLite transactions (+18.68%) need replication.
+  Their corresponding Linux changes were −2.2%, −13.6% and −18.4%.
+
+In the earlier scoped git status runs at 10:42:06 and 10:43:13,
+306 newfstatat calls took 2.27 and 2.35 ms in dispatch. The time
+between those replies and the next syscall from the same task was
+0.75 and 0.73 ms. This pair does not explain the difference between
+the later Git medians. Repeat those commands before the builds and
+retain all observations.
+
+### Syscall controls for the pathname candidate
+
+The scheduled runs of `270882c` on 22 December 2026 started at
+11:53:58 JST on one vCPU and 11:58:30 JST on four. The previous
+`191d885` runs started at 08:44:22 and 08:48:50. The syscall benchmarks
+pin one measuring thread to guest CPU 0. Two boots per accelerator,
+system and core count each checked CPU placement 62 times over
+30 syscall cases and one empty bracket. The KVM TSC was 3,194,099,000 Hz.
+Both raw and derived files use the start time and offset in their names.
+
+| KVM case | One vCPU before (µs) | After (µs) | Four vCPUs before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.406 | 0.411 | 0.411 |
+| Raw clock_gettime | 27.120 | 29.449 | 30.902 | 32.555 |
+| newfstatat | 4.363 | 4.428 | 4.458 | 4.518 |
+| Anonymous mmap, 4 KiB | 2.244 | 2.279 | 2.249 | 2.274 |
+| Anonymous mmap, 2 MiB | 2.274 | 2.314 | 2.264 | 2.314 |
+| munmap, 4 KiB | 2.304 | 2.364 | 2.304 | 2.364 |
+| fork, parent return | 230.159 | 230.660 | 235.058 | 232.734 |
+
+The table shows median Alter/Linux time across boot medians.
+Lower is better. The clock call bypasses the vDSO and the mappings
+exclude first touch. No case in the primary mode rose by more than
+10% on KVM or TCG. The largest KVM increase was the raw clock query
+(+8.59% and +5.35%). The secondary isolated mode on four vCPUs showed
++10.68% and +13.62% for anonymous mmap. The corresponding 2 MiB boot
+medians were 2.254 and 2.234 µs before, 2.284 and 2.815 µs after.
+On the four-vCPU Linux control, munmap changed from 0.932 and
+0.902 µs to 2.515 and 0.882 µs. Keep both boots. Two observations
+cannot distinguish persistent regressions from run-to-run variation.
+
+The full A9N and ext2 ELF hashes changed across builds. Their entry
+points and all loaded ranges match. Alpha kept its four launch symbols
+and entry address, but the contents of two load ranges differ. The
+comparison measures whole builds. Keep the two syscall trend records
+and the executable manifest in `bench/figures` for independent checks.
+
+```sh
+tools=tests/native-performance
+audit=bench/figures/2026-12-22T11:53:58+09:00-executable-audit.json
+for pair in 08:44:22/11:53:58 08:48:50/11:58:30
+do
+  old=2026-12-22T${pair%/*}+09:00
+  new=2026-12-22T${pair#*/}+09:00
+  python3 -B "$tools/syscall_trend.py" "bench/$old-syscall-benchmark.json" \
+    "bench/$new-syscall-benchmark.json" --audit "$audit" \
+    --output "bench/figures/$new-syscall-recheck.json"
+done
+```
+
+### Four-vCPU syscall repeat on 22 December 2026
+
+The 12:35:44 JST KVM comparison used one build each of `01f8d89` and
+`e126878`. Each mode used ABBA followed by BAAB. The first mode alternated
+at every position. All 16 boots reported 31 cases including the empty
+bracket. Each boot verified execution on guest CPU 0 at 62 boundaries.
+This supplemental comparison has no concurrent Linux measurements.
+
+| Median time (µs), lower is better | Primary before | After | Isolated before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.411 | 1.453 | 1.483 |
+| Raw clock_gettime | 25.732 | 26.078 | 26.880 | 29.635 |
+| Anonymous mmap, 4 KiB | 2.254 | 2.269 | 2.204 | 2.249 |
+| Anonymous mmap, 2 MiB | 2.279 | 2.319 | 2.259 | 2.299 |
+| munmap, 4 KiB | 2.334 | 2.299 | 4.914 | 4.804 |
+| fork, parent return | 226.858 | 229.072 | 241.265 | 233.080 |
+
+Both isolated mapping sizes took longer in all four adjacent pairs.
+The increases across boot medians were 2.05% and 1.77%. Raw isolated
+clock queries rose by 10.25% across boot medians, with two faster and
+two slower pairs. Other services also had different loaded bytes, so
+this comparison alone cannot isolate the effect of pathname placement.
+Keep the first boot, which took 257 s from launcher invocation through
+result collection and had a 285 ms in-guest calibration interval. All
+guest clock estimates were within 0.11% of the QMP rate. Conversion
+uses the QMP rate throughout.
+
+```sh
+base=bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$base.json" \
+  --output "$base-recheck.json"
+```
+
+### Paired boot audit on 22 December 2026
+
+The 12:20:25 JST snapshot covered 228 paired-run files plus four
+separate live desktop records. Of those 228, 207 passed every trial,
+17 had both guests but failed one or more trials, and four lacked
+complete pairs. All 207 passed replay, including 59 instrumented runs
+and 11 pilots. Only 137 were completed baseline, candidate or
+post-merge measurements. Individual workload exclusions still apply.
+
+| Start (JST) | Observed failure | Independent follow-up |
+| --- | --- | --- |
+| 04:27:36 | Alter/Linux timed out before READY | 04:31:03, three pairs with a different timeout and build |
+| 08:08:52 | QEMU exited before Alter/Linux sent READY | 08:16:28 and 08:20:26, three pairs each with a different timeout and build |
+| 09:41:49 | First Linux checkpoint failed before starting Alter/Linux | 09:43:05 and 09:45:25, two pairs each, matching service hashes |
+| 11:48:24 | First Linux checkpoint failed before starting Alter/Linux | 12:19:27, one fresh pair with a rebuilt Alter/Linux |
+
+In both checkpoint failures the host scheduling observer returned tuples
+for the read boundaries. JSON decoded these arrays as lists. The equality
+check rejected the record and the final error write retried the same
+invalid object. Both failures retain the Linux boot recovered from
+`boot.json` and are excluded from comparisons. The observer now emits
+lists. The runner converts tuples before checking each new boot and
+adds it to the in-memory record only after a successful atomic save.
+
+The 12:19:27 diagnostic used KVM with four vCPUs and revision `f2b4aba`.
+The rebuilt Alter/Linux load hash differed from the failed attempt.
+Linux and Alter/Linux each recorded 105 events including setup and
+verification, six warm-ups and 12 measured trials. All 18 Alter/Linux
+scope packets matched the raw data. This run diagnoses HTTP and Redis.
+Use uninstrumented pairs to evaluate performance.
+
+At 13:30:54 JST the stricter audit found 263 runs and four separate
+desktop records. All 242 runs marked completed passed replay, including
+44,696 captured commands. Of these runs, 162 were baseline, candidate
+or post-merge measurements, 68 were profiles and 12 were pilots.
+The 17 partial runs and four failures remain visible. No unfinished
+checkpoint remained. The two additional runs at 13:20:58 and 13:23:36
+also completed the 11:48:24 plan with a different Alter/Linux load hash.
+
+### Four-vCPU pathname placement follow-up
+
+The 12:12:45, 12:14:18, 12:15:36 and 12:16:54 JST runs used ABBA order
+for `01f8d89` and `e126878`. Each arm had four boots with a warm-up
+and four measured iterations per workload. All boots passed.
+
+| Workload | Alter/Linux before (ms) | After (ms) | Change | Linux change |
+| --- | ---: | ---: | ---: | ---: |
+| Git status | 29.00 | 27.19 | −6.2% | +3.9% |
+| Copy tree | 191.39 | 126.77 | −33.8% | −1.1% |
+| SQLite transaction | 210.51 | 233.51 | +10.9% | +24.0% |
+| Serial build | 994.02 | 871.78 | −12.3% | +2.5% |
+| Four-job build | 825.14 | 765.58 | −7.2% | +3.2% |
+| Find | 19.00 | 18.38 | −3.2% | +6.1% |
+| Read and hash | 9.48 | 9.22 | −2.7% | +4.3% |
+
+Lower times are better. Command times are medians of boot medians.
+The full host interval from READY through DONE after sync fell from
+21.33 to 18.44 s on Alter/Linux and rose from 5.12 to 5.24 s on Linux.
+That interval includes setup, warm-ups, output checks and communication.
+The SQLite boot medians ranged from 70.7 to 306.1 ms before and 67.1 to
+263.3 ms after. Isolate durable writes before attributing this difference
+to placement.
+
+The SQLite-only BAAB diagnostic at 13:26:31, 13:27:12, 13:27:52 and
+13:28:43 JST captured 32 measured commands per system and arm. The
+Alter/Linux median of boot medians changed from 146.61 to 141.10 ms.
+QEMU flush time changed from 84.63 to 81.01 ms. Across individual
+boots, median flush time ranged from 5.12 to 176.29 ms, and the
+corresponding command medians were 66.88 and 242.12 ms. All measured
+commands issued writes and flushes. Device times can overlap. Keep the
+full series for diagnosis only. A host functional test on CPUs 6 and 7
+was finishing during the first Linux boot, which ran on CPUs 8, 10,
+12 and 14.
+
+The repeat at 14:22:54, 14:23:31, 14:24:06 and 14:24:48 JST used ABBA
+without the host test. All 16 guest boots passed replay. On Alter/Linux
+all 64 timed transactions issued 13 writes totalling 616 KiB and five
+flushes each. The command median changed from 67.84 to 68.79 ms and
+the QEMU flush median from 5.01 to 5.10 ms. Linux changed from 181.44
+to 191.25 ms with four flushes per transaction. Including setup,
+verification and sync, the median boot interval increased by 5.93% on
+Alter/Linux and 8.84% on Linux. The two isolated diagnostics disagree
+on the direction and do not establish a placement effect on SQLite.
+See `bench/figures/2026-12-22T14:24:06+09:00-sql-repeat-command-io.json`.
+
+```sh
+base=bench/figures/2026-12-22T12:15:36+09:00-metadata-repeat-four
+python3 -B tests/macro/plan_costs.py "$base.json" --bench bench \
+  --output "$base-recheck.json"
+```
+
+### Duration sensitivity of warm reads
+
+Use `clock_check.py --single` to compare the primary clock, the guest
+monotonic clock and the host receipt interval on one uninstrumented run.
+It first replays the saved commands and refuses incomplete pairs. The
+review list retains every observation with a secondary clock more than
+5% away from the primary.
+
+```sh
+run=2026-12-22T13:29:23+09:00
+python3 -B tests/macro/clock_check.py --single "bench/$run-macro-benchmark.json" \
+  --output "bench/figures/$run-read-duration-recheck.json"
+```
+
+On revision `659a7e5`, one KVM vCPU on host CPU 8, the same Debian
+`sha256sum` read a warm 4 MiB file once or sixteen times per process.
+Each system ran three boots, one warm-up and six timed commands per
+boot and case. Every digest was checked. The numbers below are medians
+of boot medians in milliseconds. Lower is better.
+
+| Reads per process | System | TSC | Guest monotonic | Host | Flagged commands |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Linux | 5.313 | 5.314 | 5.460 | 3/18 |
+| 1 | Alter/Linux | 8.302 | 8.664 | 9.112 | 14/18 |
+| 16 | Linux | 50.890 | 50.891 | 50.919 | 0/18 |
+| 16 | Alter/Linux | 66.935 | 67.140 | 67.512 | 0/18 |
+
+Across the three clocks, normalized time varied from 1.563 to 1.669 for
+one pass and from 1.315 to 1.326 for sixteen. Use the longer case to
+evaluate sustained warm hashing. Keep the single pass for commands with
+a larger startup component. Both include file access, computation and
+process lifetime. Host intervals include scheduling and message delivery.
+No constant overhead was subtracted.
+
+The repeat at 14:25:25 JST pinned four vCPUs to 8, 10, 12 and 14.
+The single read gave 5.703 ms on Linux and 9.486 ms on Alter/Linux.
+All 18 Alter/Linux commands exceeded the 5% clock review threshold.
+The host median was 10.625 ms. Sixteen passes took 52.337 and
+68.564 ms respectively, with no flags on either guest. The time
+relative to Linux then ranged from 1.310 to 1.332 across clocks.
+This measures repeated access to one file, not 64 MiB of distinct data.
+
+### Four-vCPU service swap on 22 December 2026
+
+The 13:45:25 JST supplemental run reused both Alter/Linux binaries
+from the 12:35:44 crossover. The original SHA-256 manifest and all
+loaded ranges were checked. Only Alter/Linux differed among loaded
+services. Both arms used the same 64 MiB EFI partition. Filesystem
+metadata can differ. All 16 boots completed 31 cases each, with
+62 placement checks per boot. The launcher used CPUs 0 and 4, QEMU
+helpers used CPU 2 and vCPUs used 8, 10, 12 and 14. APIC ID 0 ran the
+measuring thread. The largest calibration error was 267 ppm. This
+supplement measures the change within Alter/Linux without a concurrent
+Linux reference.
+
+| KVM case | Primary before (µs) | After (µs) | Isolated before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty bracket | 0.030 | 0.030 | 0.030 | 0.030 |
+| getpid | 0.411 | 0.411 | 1.433 | 1.503 |
+| Raw clock_gettime | 28.462 | 31.268 | 32.976 | 28.858 |
+| Anonymous mmap, 4 KiB | 2.254 | 2.314 | 2.204 | 2.269 |
+| Anonymous mmap, 2 MiB | 2.274 | 2.359 | 2.254 | 2.354 |
+| munmap, 4 KiB | 2.314 | 2.344 | 4.889 | 4.859 |
+| fork, parent return | 230.245 | 234.898 | 247.421 | 233.105 |
+
+Lower is better. Every anonymous mapping pair was slower on `e126878`
+than on `01f8d89`. Median increases for the two sizes were 2.67% and
+3.74% in the primary mode, 2.95% and 4.44% in the isolated mode. The
+isolated raw clock change reversed sign across the two experiments.
+The loaded supervisor code and its layout both changed. On a normal
+successful mapping reply the candidate checked the SMP flag and
+pathname syscall numbers before dispatching on the syscall number
+again. The placement function grew from 1,223 to 1,423 bytes in these
+two builds. Test a single dispatch before assigning a cause.
+
+```sh
+base=bench/figures/2026-12-22T13:45:25+09:00-matched-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$base.json" \
+  --original bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover.json \
+  --output "$base-recheck.json"
+```
+
+### Guest coverage by accelerator and CPU count
+
+Run the following between comparisons. Drop `--require-finished` to
+inspect live checkpoints while the guests are running. The audit reads
+saved JSON only and never joins the results of interrupted attempts.
+
+```sh
+python3 -B tests/macro/audit_boots.py --bench bench --require-finished \
+  --output "bench/figures/$(date -Is)-boot-audit.json"
+```
+
+The snapshot `bench/figures/2026-12-22T14:20:58+09:00-boot-audit.json`
+covered 300 finalized paired plans and four separate desktop records.
+All 279 completed plans passed replay, including 178 performance plans,
+89 profiles and 12 pilots. Seventeen other plans completed both guest
+boots but failed workload validation. Four interrupted plans lacked
+complete boot pairs. No completed plan failed replay.
+
+| Accelerator | vCPUs | Planned per system | Linux complete | Alter/Linux complete | Workloads with eligible measurements | Timed commands per system |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KVM | 1 | 171 | 171 | 171 | 25 | 2261 |
+| KVM | 4 | 346 | 341 | 337 | 27 | 3810 |
+| TCG | 1 | 8 | 8 | 8 | 7 | 72 |
+| TCG | 4 | 20 | 20 | 20 | 5 | 72 |
+
+The guest columns include completed boots with invalid workloads.
+Of the nine missing completions on four-vCPU KVM, seven Alter/Linux
+boots have no record and two stopped before READY. The two first-Linux
+save failures account for three absent Alter/Linux boots and one absent
+Linux boot. The earlier two interruptions account for the rest.
+The independent repeats of the save failures at 09:43:05, 09:45:25,
+12:19:27, 13:20:58 and 13:23:36 JST completed seven pairs. They were
+all diagnostic runs. Only the first two used the original binaries.
+
+The last two columns count only eligible workloads in fully replayed
+performance plans. Each entry under `inventory[].workloads` lists the
+source run IDs, pair count and per-system timed command count excluding
+warmups. This is an archive inventory across revisions, configurations
+and workloads. Compare timings only between matched plans.
+
+The runner also reconstructs the plan from the archived workload definitions.
+Each iteration must include its setup, timed command and verification, with
+the expected argument vectors and output checks in order. The SHA-256 of
+the reconstructed plan must match the guest input. Only scoped timed
+commands receive the supervisor marker. A mismatch prevents launch or
+disqualifies an archived plan, even if all exit codes are zero.
+
+### Bulk file processing on 22 December 2026
+
+The 14:26:14 and 14:27:35 JST runs used KVM with one and four vCPUs,
+respectively, on guest revision `659a7e5` with the `0cf79d0` harness.
+All 12 guest boots passed replay. Each boot ran 130 commands, including
+setup, one warmup and four timed trials per workload, and output checks.
+Time includes launch, processing 4 MiB and exit. Each entry is a median
+of three boot medians in ms. Ratios divide Alter/Linux time by Linux
+time on the same CPU configuration. Lower is better.
+
+| Command | Linux 1 | Alter/Linux 1 | Ratio | Linux 4 | Alter/Linux 4 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| zstd compression | 57.58 | 67.98 | 1.18 | 58.73 | 124.01 | 2.11 |
+| zstd decompression | 13.75 | 119.82 | 8.72 | 12.25 | 126.39 | 10.31 |
+| OpenSSL encryption | 11.03 | 224.59 | 20.36 | 11.34 | 192.94 | 17.01 |
+| OpenSSL decryption | 11.02 | 71.40 | 6.48 | 11.80 | 230.08 | 19.51 |
+| tar creation | 8.45 | 147.78 | 17.49 | 8.34 | 185.39 | 22.24 |
+| tar extraction | 13.58 | 196.72 | 14.49 | 14.21 | 196.45 | 13.82 |
+
+These commands perform file I/O. The ratios cannot identify algorithm
+throughput in isolation. Four-vCPU decryption on Alter/Linux ranged
+from 75.89 to 305.54 ms. Its median was 230.13 ms on guest monotonic
+time and 230.95 ms at host receipt. No Alter/Linux command crossed
+the 5% clock review threshold. Three one-vCPU Linux commands did.
+All samples remain in the results. See the two `-cpu-clocks.json`
+reports and `bench/figures/2026-12-22T14:27:35+09:00-cpu/report.pdf`.
+
+The zstd and OpenSSL cases removed prior outputs and checked the
+round trip. OpenSSL also had to produce the pinned ciphertext digest.
+The original tar creation case checked the concatenated payload.
+Extraction also checked the file count. The harness from `1abef86`
+removes the previous archive, checks the type, path and size of every
+member, and verifies the extracted tree. These stronger checks change
+the plan. Keep the two series separate.
+
+For a single diagnostic plan, recheck both guests and reconcile every
+command window against whole-boot device totals before inspecting
+flush counts. Omit timing claims from observer runs.
+
+```sh
+run=2026-12-22T14:24:06+09:00
+python3 -B tests/macro/plan_costs.py --single "bench/$run-macro-benchmark.json" \
+  --output "bench/figures/$run-io-recheck.json"
+```
+
+### Installing and building the same ten files
+
+The independent one-vCPU KVM pilots at 14:29:09, 14:29:29 and 14:29:51
+JST used the same guest image and harness `69842ef`. Both systems
+passed every step. The one-shot pilots provide compatibility evidence
+only. Use the following command for independent boots of the mixed plan.
+
+```sh
+python3 -B tests/macro/run.py --wait-lock --prepare 659a7e5 --phase baseline \
+  --vcpus 1 --boots 3 --warmup 1 --iterations 4 --timeout 130 \
+  --workloads dpkg-install unpack-build-j1 unpack-build-j4-pipe
+```
+
+Repeat with four vCPUs. A deterministic gzip archive contains a Makefile
+and nine C translation units. The local Debian package contains those
+same compressed bytes and has no maintainer scripts or dependencies.
+Input reconstruction and hashing happen before timing. The install
+uses a fresh guest root and dpkg database under `/tmp/macro-dpkg`.
+Check the exact output, installed status, version, architecture and
+all ten files. The two build cases extract the archive, invoke GNU Make
+with one or four jobs, then verify the source digests and run the new
+executable. Its stdout must be `28` followed by a newline. Four jobs
+use the pipe jobserver. A build trial includes both extraction and
+compilation. These cases do not measure repository access or downloads.
+
+### Checkpoint replay and device activity on 22 December 2026
+
+In the four-vCPU KVM diagnostic `2026-12-22T14:44:34+09:00`, a separate
+reader opened the file at 14:44:46 JST, after the first Linux boot and
+before the first Alter/Linux boot completed. There were 130 command
+records, 30 verified trials including six warmups and three outstanding
+boots. All scheduling samples contained JSON arrays for both observer
+boundaries. With one guest present the run was ineligible.
+
+At completion the first boot had the same SHA-256 over its canonical
+JSON representation. All four guests completed 130 commands each in
+Linux, Alter/Linux, Alter/Linux, Linux order. See the files with the
+same start time in `bench/figures`, ending in `-first-linux-checkpoint.json`,
+`-checkpoint-replay.json` and `-bulk-io.json`. This run used harness
+`69842ef`. The later change `59a227a` also reads the synced staging file
+before publication. Tests simulate a shortened file and a failed rename.
+Both leave the previous checkpoint intact.
+
+At 14:45:38 JST, all 311 finalized plans matched their recorded command
+hashes. All 290 completed plans passed raw replay of 59,208 commands.
+These comprised 181 performance plans, 94 profiles and 15 pilots.
+Seventeen other plans failed trial checks and four had missing boots.
+The audit tracked four desktop results separately.
+
+The device profile used the same bulk commands and release guest as
+the 14:27:35 timing plan. In two boots, Linux wrote 22,844 KiB each
+and issued two flushes per boot outside command windows. Alter/Linux
+wrote 214,236 and 217,724 KiB and issued 86 and 92 flushes. These
+whole-VM totals include startup, preparation, output checks and sync.
+
+| Alter/Linux command | No flush, n | Median ms | Flush observed, n | Median ms | Median device flush ms in that group |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| zstd compression | 8 | 83.49 | 0 | — | — |
+| zstd decompression | 4 | 69.42 | 4 | 262.65 | 183.69 |
+| OpenSSL encryption | 4 | 91.90 | 4 | 247.34 | 167.01 |
+| OpenSSL decryption | 2 | 50.24 | 6 | 146.79 | 107.45 |
+| tar creation | 3 | 122.65 | 5 | 117.92 | 61.60 |
+| tar extraction | 1 | 76.18 | 7 | 245.76 | 149.93 |
+
+Each row partitions all eight timed diagnostic observations by QMP
+flush count. Lower time is better. Each group with flushes had a
+median of two flushes and 6,144 KiB written. This matches the current
+dirty cache limit. Activity can overlap other commands and background
+writeback. The tar creation windows without flushes also had greater
+read volume, 2,260 versus 464 KiB. No wait time was subtracted. Test
+pressure, file reuse and explicit sync separately.
+
+### Periodic syscall controls on 22 December 2026
+
+At 14:35:26 and 14:39:55 JST the regular schedule ran `69842ef` with
+one and four vCPUs. The references are the 11:53:58 and 11:58:30 runs
+of `270882c`. Each configuration contains 31 cases, including the empty
+timer bracket, on Linux and two Alter/Linux modes. Each has two boots
+and one pinned measuring thread. All cells are complete. The primary
+Alter/Linux medians below are in microseconds. Lower is better.
+
+| Accelerator | vCPUs | getpid | Raw clock_gettime | Anonymous mmap 4 KiB | Anonymous mmap 2 MiB | fork parent | Geometric mean ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| KVM | 1 | 0.411 | 26.584 | 2.284 | 2.344 | 227.479 | 0.9964 |
+| KVM | 4 | 0.411 | 31.248 | 2.384 | 2.450 | 234.397 | 1.0091 |
+| TCG | 1 | 2.004 | 42.661 | 44.800 | 44.941 | 2954.569 | 0.9871 |
+| TCG | 4 | 1.994 | 42.600 | 44.890 | 45.000 | 3003.201 | 1.0172 |
+
+The last column is the geometric mean of 30 after/before ratios of
+boot medians, excluding the empty bracket. No primary case crossed
+the 10% review threshold in either direction. The isolated one-vCPU
+KVM run flagged read from zero (+13.58%), file pread (+11.28%) and
+both anonymous mappings (+11.83% and +12.50%). Linux controls also
+varied, including four-vCPU KVM munmap (−47.79%). The mapping measures
+reservation only. The clock bypasses the vDSO.
+
+No Nanami service source changed between these scheduled revisions.
+The executable audit matched the kernel entry point and load ranges
+but found differences in Alpha and ext2. Keep this comparison separate
+from tests that swap only one service. See the two matching
+`-syscall-trend.json` files in `bench/figures` and the 14:35:26
+executable manifest and audit.
+
+### Observing dirty data at ext2 writeback
+
+Use `--build-ext2 --blocks-only` with the control and diagnostic
+revisions below. The paired runner builds only the replacement service.
+Keep the serial observer out of performance runs.
+
+```sh
+python3 -B tests/macro/contrast.py --wait-lock --blocks-only --build-ext2 \
+  --base "out/macro/builds/$(git rev-parse 659a7e5)" \
+  --before 659a7e5 --after b7fcd16 --timeout 240 \
+  --label 'Observe released data before pressure writeback' \
+  --plan kvm 4 2 4 1 zstd-compress zstd-decompress openssl-encrypt openssl-decrypt tar-create tar-extract \
+  --plan kvm 1 2 4 1 zstd-compress zstd-decompress openssl-encrypt openssl-decrypt tar-create tar-extract
+python3 -B tests/macro/ext2_pressure.py "$profile" \
+  --output "bench/figures/$(date -Is)-ext2-pressure.json"
+```
+
+Set `profile` to a completed diagnostic JSON containing the observer.
+Each sample covers the dirty entries when a store cannot reserve room,
+before waiting for any earlier writeback. A released block stays marked
+until a new store or writeback clears the observation. Submitted and
+pending entries can overlap other counts. The report checks the donor
+identity, both guests and the recorded commands. A missing serial trace
+does not establish zero pressure. The samples include startup and sync.
+Do not attribute them to individual commands or infer bytes saved.
+
+### Four-vCPU dispatch crossover on 22 December 2026
+
+The supplemental JSON at 14:56:24 JST compares `01f8d89` with
+`92ad505`. Both binaries were rebuilt with the same builder. Only
+Alter/Linux differed among the loaded services. The placement routine
+was 1,223 bytes in the control and 1,378 in this candidate, compared
+with 1,423 for the previous pathname implementation. This version
+dispatches on the syscall number before consulting pathname policy.
+
+All 16 KVM boots passed 31 cases, 48 warm-up calls per case and 62
+placement checks per boot. The largest absolute difference between
+guest calibration and the QMP TSC rate was 265 ppm rounded up.
+Within each execution mode the acquisition order was ABBA then BAAB.
+There was no concurrent Linux reference.
+
+| Metric | Primary before (µs) | After (µs) | Change | Isolated before (µs) | After (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| getpid | 0.411 | 0.411 | 0.00% | 1.443 | 1.413 |
+| Raw clock_gettime | 27.686 | 32.620 | +17.82% | 30.777 | 31.573 |
+| Anonymous mmap, 4 KiB | 2.199 | 2.219 | +0.91% | 2.169 | 2.139 |
+| Anonymous mmap, 2 MiB | 2.254 | 2.254 | 0.00% | 2.229 | 2.214 |
+| File mmap, 64 KiB | 11.336 | 11.556 | +1.94% | 11.712 | 11.616 |
+| munmap, 4 KiB | 2.244 | 2.289 | +2.01% | 4.819 | 4.764 |
+| fork, parent return | 229.779 | 237.217 | +3.24% | 233.140 | 234.307 |
+
+Lower is better. The four paired primary raw clock changes were
++41.83%, +12.11%, −5.75% and +11.09%. Even the minimum of 2,048
+measurements per boot ranged from 24.205 to 34.413 µs. Keep the
+increase open for review. The two anonymous reservations showed
+smaller changes than in the 13:45:25 service swap. All four primary
+munmap pairs were slower. Binary layout also changed. No observation
+was removed or adjusted for the cost of timing.
+
+```sh
+file=bench/figures/2026-12-22T14:56:24+09:00-dispatch-kvm4-crossover
+python3 -B tests/native-performance/syscall_crossover.py "$file.json" \
+  --original bench/figures/2026-12-22T12:35:44+09:00-mmap-kvm4-crossover.json \
+  --output "$file-recheck.json"
+```
+
+The subsequent performance plan at 15:08:44 JST also passed a live
+checkpoint comparison. The first Linux record read after Alter/Linux
+started had 105 commands including 35 trials, seven of them warm-ups.
+The first boot digest matched the final JSON exactly. Both Linux and
+both Alter/Linux boots passed all 420 command checks. See the
+`-first-linux-checkpoint.json` and `-checkpoint-replay.json` reports
+at that time in `bench/figures`.
+
+## 2026-12-22 per-core Alpha VM experiment
+
+Compare `777ca96` with `2f32c53` on x86-64. The [worker design](architecture.md#per-core-alpha-vm-workers-on-x86-64)
+uses the same A9N kernel in both builds. The experiment changes the
+priority 4 and 21 placement together in a test copy of the boot list.
+This is a placement study. Production still prefers CPU 0 for the broker.
+The benchmark executable is identical across Linux and the two Alter/Linux
+builds. See the [extended probe](../tests/native-performance/syscall-latency.md).
+The 31 standard rows include the empty timing bracket.
+
+Use the local archive `bench/2026-12-22T16:56:46+09:00-alpha-vm-comparison.json`
+for raw capture names, SHA-256 values, per-boot distributions and macro
+results. This study has a separate suffix because it compares two UtD
+builds against Linux and adds three VM cases. An ordinary syscall trend
+point also needs the isolated configuration and the standard matrix.
+
+### KVM median latency in microseconds
+
+The table gives the median of two fresh boot medians for CPU 1 and a
+single boot median elsewhere. Each boot used 48 warmups followed by 256
+samples per added case, with no timer subtraction. QMP reported one
+virtual TSC frequency per boot. The largest absolute difference from the
+guest calibration across 18 boots was below 0.018%. All 68 guest placement
+checks passed in every boot. Host vCPUs used 8, 10, 12 and 14 in order,
+with CPU 2 reserved for QEMU helpers. Each VM had 4 GiB RAM.
+
+| vCPUs | Guest CPU | First write before → after | Dirty unmap before → after | Full cycle before → after | Linux full cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 7.995 → 7.714 | 5.500 → 5.230 | 12.213 → 11.321 | 5.921 |
+| 4 | 0 | 7.955 → 7.975 | 5.440 → 5.530 | 12.092 → 12.092 | 6.121 |
+| 4 | 1 | 94.745 → 4.213 | 91.198 → 4.233 | 183.418 → 8.020 | 6.116 |
+| 4 | 2 | 100.836 → 4.088 | 98.772 → 4.128 | 200.961 → 8.135 | 5.831 |
+| 4 | 3 | 102.950 → 4.057 | 100.676 → 4.068 | 204.026 → 8.145 | 6.201 |
+
+CPU 1 reservation alone moved from 2.299 to 2.274 µs. Its complete
+cycle went from 152.251 and 214.586 µs to 7.945 and 8.095 µs. The
+difference arises after reservation. The first prototype paid for a
+grant but lost ownership on a private-write check. A deferred RAM
+reference then prevented another grant even after a confirmed unmap.
+Local exclusivity checks and retirement of confirmed pool references
+let the worker retain its grant across cycles. In an instrumented
+application run, 211 of 214 process IDs used just one grant. The
+runtime now skips the first candidate after a change of task. Requiring
+adjacent addresses as well raised CPU 1 mprotect to 64–96 µs in the
+intermediate build. The final two-boot median was 4.629 µs.
+
+Each Alter/Linux boot also ran `alpha-vm-worker`, `anonymous-single-page`,
+`anonymous-first-access`, `utd-clone-vm` and `utd-shared`. These check
+zeroing, protection, fork isolation, partial replacement across page
+tables and shared-VM operation. The message `Capability slot is not configured`
+occurred eight times across the six control boots and eight times across
+the six candidate boots. Its origin remains unresolved. Both sets completed
+all five probes. No final worker reported quarantine.
+
+A separate trace run of the final build at 17:19:55 JST showed one
+grant for the timing process. CPU 1 handled 914 maps, 914 unmaps and
+608 protection changes before one handoff. The separate correctness
+process exercised all 24 badge-restricted direct UtD page faults and
+crossed a leaf-table boundary with 66 eight-page grants and one
+three-page grant. These are worker operation counts. Neither scheduling
+IPIs nor TLB shootdowns were measured directly. Serial diagnostics are
+excluded from the latency comparison.
+
+### Paired Debian applications
+
+The KVM trial used the same Debian 13 partition from build `659a7e5`,
+with the ESP, `/bin` and `/nanami` from each tested revision. Linux and
+Alter/Linux used the same inputs. Each four-vCPU group included two
+paired boots with the system order reversed. Each workload had one warmup
+and two timed commands per boot. Values are medians of per-boot medians
+in milliseconds. The original runtime was run again after the candidate.
+
+| KVM 4 vCPUs, CPU 1 | Before | Per-core workers | Before, repeated |
+| --- | ---: | ---: | ---: |
+| GNU sort | 344.762 | 228.947 | 299.102 |
+| Pipeline | 243.101 | 226.395 | 227.171 |
+| 64 shell launches | 527.709 | 524.460 | 544.845 |
+
+Sort was 23–34% faster across the two controls. The small boot count,
+host variation and different scheduling of other priority-21 processes
+limit attribution. Pipeline and process-launch times overlap the control
+spread. Linux shell timings included individual samples above 240 ms.
+The four-vCPU Alter/Linux QEMU peak RSS samples were 508–513 MiB in the
+candidate and 509 MiB in the repeated control. This is host VmHWM sampled
+every 200 ms across the entire VM. It cannot resolve the 24 KiB of fixed
+control, IPC and stack frames plus at most 32 KiB of pool frames per AP.
+Those bounds exclude page tables, kernel objects and transferred guest RAM.
+
+The single-vCPU KVM smoke pair measured 57.134 → 56.341 ms for sort,
+43.301 → 41.947 ms for the pipeline and 124.150 → 111.456 ms for the shell.
+The one-pair TCG pipeline check took 710.036 → 695.451 ms on one vCPU
+and 1082.412 → 1043.504 ms on four. These checks establish successful
+execution and output validation. File mapping and fork on CPU 1 remain
+expensive at 178.103 and 504.866 µs. No change to production placement
+or release status follows from this subset of workloads.
+
+## Per-core process management and CoW in v0.11.0
+
+The starting point was 4b24332, with per-core empty-page grants already
+enabled. The release candidate was 7a6c364. Both used the SMP release of
+A9N v0.6.1. For the placement experiment the boot list set priorities 4
+and 21 to the indicated CPU. Normal installations retain the default boot
+list. KVM vCPU threads used host CPUs 8, 10, 12 and 14, with helpers on 2.
+The latency probe checked the APIC ID 68 times over 34 rows.
+
+Run [alpha-process-cow.c](../tests/alter-linux/alpha-process-cow.c) and
+[alpha-utd-cow.c](../tests/alter-linux/alpha-utd-cow.c) as static amd64
+binaries in the UtD Debian guest. Convert fenced TSC deltas with the KVM
+TSC frequency from the same boot. The first test touches 128 pages before
+fork. Each of 24 children writes a different page and checks its neighbors.
+The parent verifies its original data after wait and reads the page before
+timing its own write. The second test warms the private receiver with
+identity calls, writes 64 pages, then crosses the admission boundary and
+checks both processes. The reported batch time is divided by 64.
+
+| KVM placement | Raw fork parent, µs | Child first store, µs | Parent store after wait, µs |
+| --- | ---: | ---: | ---: |
+| Before, 1 vCPU | 223.893 | 11.636 | 15.844 |
+| Candidate, 1 vCPU | 250.853 | 11.937 | 17.062 |
+| Before, 4 vCPU, CPU 0 | 237.398 | 11.997 | 16.250 |
+| Candidate, 4 vCPU, CPU 0 | 237.809 | 11.812 | 16.230 |
+| Before, 4 vCPU, CPU 1 | 431.656 | 69.684 | 75.524 |
+| Candidate, 4 vCPU, CPU 1, first boot | 375.182 | 16.420 | 18.980 |
+| Candidate, 4 vCPU, CPU 1, second boot | 415.677 | 19.301 | 19.982 |
+| Candidate, 4 vCPU, CPU 2 | 379.189 | 16.816 | 18.880 |
+| Candidate, 4 vCPU, CPU 3 | 374.841 | 16.230 | 18.985 |
+
+Each latency is a within-boot median. The raw fork probe has a smaller
+working set than the CoW test. With 128 populated pages, CPU 1 fork time
+increased from 358 µs to 439 and 483 µs in these boots. The single-vCPU
+raw fork also increased. The clearest improvement is the cross-core cost
+of write detachment. On CPU 1 the 64-store batch averaged 7.64 and 8.77 µs
+per page. A separate diagnostic boot logged 64 writable completions on
+APIC 1, 169 forks, 19 thread creations and 187 reaps. Serial diagnostics
+were disabled for timing. These observations identify the executing CPU.
+They cannot count reschedule IPIs or distinguish them from TLB shootdowns.
+
+Each additional supervisor reserves 48 stack frames, one IPC frame and one
+control frame (200 KiB), plus up to eight private pool frames. The copy
+and initialization caches, VM tracker, capability root and page tables
+also cost memory. The initial 128 MiB management heap is shared.
+
+In the paired four-vCPU Debian run with Alter and the guest on CPU 1,
+the candidate took 224 ms for sort, 215 ms for the pipeline and 487 ms
+for 64 shell launches. Two control pairs measured 229/334, 226/266 and
+524/606 ms respectively. Each pair uses the median of two boot medians
+with two measured samples per boot. Host variation is material, especially
+for sort. One-vCPU sort, pipeline and shell smoke tests took 61, 42 and
+121 ms. These small samples cannot establish a general speedup.

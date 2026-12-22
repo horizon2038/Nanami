@@ -2,8 +2,7 @@
 """Run paired Debian macro workloads in isolated snapshots."""
 import argparse
 from contextlib import nullcontext
-import base64
-import datetime as dt
+from result_time import now, stamp, SUFFIX
 import fcntl
 import hashlib
 import json
@@ -16,9 +15,12 @@ import tempfile
 import time
 import sys
 from analyze import analyze
+from validation import validate
+from alpha_payload import loaded_elf
 from cleanup import prune
-from images import dataset, patch
+from images import dataset, patch, OFFSET
 import network
+from paired import SYSTEMS, coverage, plan_matches
 import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
@@ -27,7 +29,6 @@ from workloads import asdict, cases, plan, ENV
 
 BENCH = ROOT/'bench'
 M = ROOT/'out/macro'
-SYSTEMS = ['Linux','Alter/Linux']
 
 
 def lock_runner(lock,wait):
@@ -38,23 +39,28 @@ def lock_runner(lock,wait):
         raise RuntimeError('QEMU is already in use')
 
 
-def now():
-    return dt.datetime.now(dt.timezone.utc)
-
-
 def read(*args):
     return sp.check_output(args,cwd=ROOT,text=True).strip()
 
 
 def save(path,doc):
-    encoded = json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1)+'\n'
-    if json.loads(encoded)!=doc:
-        raise ValueError('JSON failed round trip')
-    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
-        f.write(encoded)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name,path)
+    encoded = (json.dumps(doc,ensure_ascii=False,allow_nan=False,indent=1)+'\n').encode()
+    staged = tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
+    try:
+        with staged:
+            staged.write(encoded)
+            staged.flush()
+            os.fsync(staged.fileno())
+            # Verify the actual checkpoint while the previous one is still
+            # available. A short write or a lossy JSON field must not replace it.
+            staged.seek(0)
+            saved = staged.read()
+            if saved!=encoded or json.loads(saved)!=doc:
+                raise ValueError('JSON failed round trip')
+        os.replace(staged.name,path)
+    except BaseException:
+        Path(staged.name).unlink(missing_ok=True)
+        raise
 
 
 def git(repo):
@@ -63,6 +69,12 @@ def git(repo):
     return dict(sha=output('rev-parse','HEAD'),branch=output('branch','--show-current'),
                 status=output('status','--porcelain=v1'),diff_sha256=hashlib.sha256(
                 sp.check_output(['git','-C',repo,'diff','--binary','HEAD'])).hexdigest())
+
+
+def verify_ext2_source(src,base,info,ext2):
+    if (src['base']!=base or src['commit']!=info['commit'] or src['sha256']!=info['sha256']
+            or src['loaded_sha256']!=loaded_elf(ext2.read_bytes())):
+        raise ValueError('ext2 donor does not match build record')
 
 
 def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
@@ -85,56 +97,68 @@ def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
         binary = directory/name
         shutil.copy2(stage/name,binary)
         receiver = sha(stage/'utd-receiver')
-    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver)
+    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver,
+                       loaded_sha256=loaded_elf(binary.read_bytes()))
 
 
-def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
-    epoch = 0
-    rows = boot_record['samples']
-    downloads = sum(e['workload']=='http-download' and e['phase']=='timed' for e in events)
-    failed_origin = downloads and not network.complete(boot_record['http_origin'],downloads)
-    for row, event in zip(rows,events):
-        errors = []
-        if failed_origin and event['workload']=='http-download' and event['phase']=='timed':
-            errors.append('incomplete host response or request count mismatch')
-        if scoped:
-            packet = row.get('scope')
-            expect = event['phase']=='timed' and boot_record['system']=='Alter/Linux'
-            if boot_record.get('agent_protocol')!=2 or bool(packet)!=expect:
-                errors.append('missing or unexpected scope')
-            if packet:
-                if packet['epoch']<=epoch or not packet['syscalls']:
-                    errors.append('stale or empty scope')
-                epoch = packet['epoch']
-                if packet['clock'] != (scope_tsc_hz<<8 | 3 if scope_tsc_hz else 2):
-                    errors.append('unexpected scope clock')
-        if row['exit_code']!=0:
-            errors.append('exit')
-        for stream,expected in [('stdout',event['expected_stdout']), ('stderr','')]:
-            capture = row.get(stream)
-            if (not capture or capture['truncated'] or
-                    base64.b64decode(capture['base64'],validate=True)!=expected.encode()):
-                errors.append(stream)
-        if row.get('unsupported'):
-            errors.append('unsupported syscall')
-        if row['elapsed_ns']<=0 or row['monotonic_ns']<=0:
-            errors.append('clock')
-        row['errors'] = errors
-    by_trial = {}
-    for i,event in enumerate(events):
-        key = (event['workload'],event['iteration'])
-        t = by_trial.setdefault(key,dict(workload=key[0],iteration=key[1],
-                                        warmup=key[1]<0,errors=[],events=[]))
-        t['events'].append(i)
-        if i>=len(rows):
-            t['errors'].append(f'missing event {i}')
-            continue
-        t['errors'] += [f"{event['phase']} {reason}" for reason in rows[i]['errors']]
-        if event['phase']=='timed':
-            t.update(index=i,elapsed_ns=rows[i]['elapsed_ns'])
-    for trial in by_trial.values():
-        trial['valid'] = not trial['errors'] and boot_record['status']=='completed'
-    boot_record['trials'] = list(by_trial.values())
+def json_arrays(value):
+    """Convert tuples only. Leave lossy key coercions and NaN for save to reject."""
+    if isinstance(value,dict):
+        return {k:json_arrays(v) for k,v in value.items()}
+    if isinstance(value,(list,tuple)):
+        return [json_arrays(v) for v in value]
+    return value
+
+
+def initial_checkpoint(doc,scoped):
+    # The plan already contains the scope prefix. A reader can inspect the
+    # first checkpoint while the image and observer binaries are being verified.
+    doc = json_arrays(doc)
+    if scoped:
+        doc['metadata']['profile'] = dict(feature='syscall-scope')
+    if not plan_matches(doc):
+        raise ValueError('guest command plan differs from saved workload definitions')
+    return doc
+
+
+def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
+    events = doc['events']
+    for pair in range(opts.boots):
+        order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]
+        for name in order:
+            dest = run/f'boot-{len(doc["boots"]):02}'
+            print(now().isoformat(),name,pair,flush=True)
+            with (network.origin(payload) if payload is not None else nullcontext()) as origin:
+                record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
+                              count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
+            if origin:
+                record['http_origin'] = origin
+            record['pair'] = pair
+            # Test the complete checkpoint before publishing it in memory.
+            # A failed conversion must not make the final error save fail too.
+            record = json_arrays(record)
+            save(path,dict(doc,boots=[*doc['boots'],record]))
+            doc['boots'].append(record)
+            if alpha_exec and name=='Alter/Linux' and record['status']=='completed':
+                for row,event in zip(record['samples'],events):
+                    if event['phase']=='timed':
+                        diagnostic = exec_profile.decode(row['profile'],record['tsc_hz'])
+                        if not diagnostic['totals_ns'].get('exec'):
+                            record.update(status='failed',error='Missing timed Alpha exec sample')
+                            break
+            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
+            save(path,doc)
+            print(record['status'],record.get('error',''),[(t['workload'],
+                round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
+                for t in record['trials'] if not t['warmup']],flush=True)
+
+
+def pressure_observer(meta,server):
+    if b'[ext2.pressure]' not in server.read_bytes():
+        return
+    if meta['phase']!='profile':
+        raise ValueError('ext2 pressure logging requires a diagnostic run')
+    meta['profile']['ext2_pressure'] = 'Serial counts before cache pressure writeback'
 
 
 def execute(opts):
@@ -145,8 +169,8 @@ def execute(opts):
         raise ValueError('Alpha observer mismatch')
     inputs = opts.inputs.resolve()
     start = now()
-    run_id = start.strftime('%Y%m%dT%H%M%SZ')
-    path = BENCH/(run_id+'-macro-benchmark.json')
+    run_id = stamp(start)
+    path = BENCH/(run_id+SUFFIX)
     trial_root = M/'runs'
     trial_root.mkdir(exist_ok=True)
     run = trial_root/run_id
@@ -163,7 +187,7 @@ def execute(opts):
     if path.exists():
         raise FileExistsError(path)
     rev = (work/'revision').read_text().strip()
-    meta = dict(run_id=run_id,start=start.isoformat(),phase=opts.phase,commit=rev,
+    meta = dict(run_id=run_id,start=run_id,phase=opts.phase,commit=rev,
         git={p:git(ROOT/p) for p in ('.','spencer','spencer/A9N','spencer/Nun','spencer/a9nloader-rs')},
         submodules=dict(s.split() for s in (work/'submodules').read_text().splitlines()),
         scripts={p.name:sha(p) for p in sorted(HERE.iterdir()) if p.suffix in ['.sh','.py','.c']},
@@ -195,8 +219,7 @@ def execute(opts):
                    for name,case in selected.items()},boots=[],status='running',
         method='fork through wait4 including exec and child exit. TSC with QMP frequency on KVM, guest monotonic on TCG. Unadjusted host receipt interval for diagnostics. Warmups and verification are excluded. No subtraction.',
         optimization={'label':opts.label})
-    # Convert immutable plan tuples to their JSON array representation.
-    doc = json.loads(json.dumps(doc,allow_nan=False))
+    doc = initial_checkpoint(doc,opts.scope)
     (run/'owner').write_text('nanami-debian-macro-v1 '+run_id+'\n')
     doc["metadata"]["pruned_runs"] = prune(trial_root,BENCH)
     save(path,doc)
@@ -221,9 +244,9 @@ def execute(opts):
         if opts.scope:
             changes['/bin/alter-linux'] = opts.alter_only[0] if opts.alter_only else work/'alter-scope'
             changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
-            doc['metadata']['profile'] = dict(observer='owner-checked syscall-scope and QMP blockstats',
+            doc['metadata']['profile'].update(observer='owner-checked syscall-scope and QMP blockstats',
                 server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
-                feature='syscall-scope',env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
                 scope_tsc_hz=opts.scope_tsc_hz,
                 includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:
@@ -252,8 +275,7 @@ def execute(opts):
                         base_sha256=sha(boot_images(work)['ext2-server']))
             if (other/'source.json').exists():
                 src = json.loads((other/'source.json').read_bytes())
-                if src['commit']!=target or src['sha256']!=info['sha256']:
-                    raise ValueError('ext2 donor does not match build record')
+                verify_ext2_source(src,rev,info,ext2)
                 info['source'] = src
             meta['ext2_build'] = info
             doc['optimization'].update(target='ext2-server',
@@ -271,47 +293,38 @@ def execute(opts):
         if opts.place:
             meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
+        if not plan_matches(doc):
+            raise ValueError('guest command plan differs from saved workload definitions')
+        pressure_observer(meta,ext2 or boot_images(work)['ext2-server'])
         meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
+        check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
         meta['runner_dependencies'] = {'syscall_latency.py':sha(HERE.parent/'native-performance/syscall_latency.py'),
                                        'debian/build.py':sha(ROOT/'thirdparty/debian/build.py')}
         meta['image_sha256'] = sha(image)
+        if opts.phase=='profile':
+            if opts.scope:
+                meta['runner_dependencies']['scope_events.py'] = sha(HERE.parent/'native-performance/scope_events.py')
+            # The ext2 plan inode gets fresh timestamps on each run.
+            # Compare the exact boot archive independently of those writes.
+            with image.open('rb') as disk:
+                head = disk.read(OFFSET)
+            if len(head)!=OFFSET:
+                raise ValueError('incomplete boot region')
+            meta['boot_region_sha256'] = hashlib.sha256(head).hexdigest()
+            del head
         save(path,doc)
-        for pair in range(opts.boots):
-            order = SYSTEMS if pair%2==0 else SYSTEMS[::-1]
-            for name in order:
-                dest = run/f'boot-{len(doc["boots"]):02}'
-                print(now().isoformat(),name,pair,flush=True)
-                with (network.origin(payload) if payload is not None else nullcontext()) as origin:
-                    record = boot(name,inputs,image,dest,accel=opts.accel,cpus=cpus,
-                                  count=len(events),timeout=opts.timeout,profile=opts.phase=='profile')
-                if origin:
-                    record['http_origin'] = origin
-                record['pair'] = pair
-                doc['boots'].append(record)
-                save(path,doc)
-                if alpha_exec and name=='Alter/Linux' and record['status']=='completed':
-                    for row,event in zip(record['samples'],events):
-                        if event['phase']=='timed':
-                            diagnostic = exec_profile.decode(row['profile'],record['tsc_hz'])
-                            if not diagnostic['totals_ns'].get('exec'):
-                                record.update(status='failed',error='Missing timed Alpha exec sample')
-                                break
-                validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
-                save(path,doc)
-                print(record['status'],record.get('error',''),[(t['workload'],
-                    round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
-                    for t in record['trials'] if not t['warmup']],flush=True)
+        run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec)
         check(image,meta['image_sha256'])
-        doc['status'] = 'completed' if all(t['valid'] for b in doc['boots'] for t in b['trials']) else 'partial'
+        doc['status'] = 'completed' if coverage(doc,require_done=True)['valid'] else 'partial'
         doc['analysis'] = analyze(doc,BENCH)
     except BaseException as e:
         doc.update(status='failed',error=repr(e))
         raise
     finally:
         stop = now()
-        doc['metadata'].update(finish=stop.isoformat(),duration_s=(stop-start).total_seconds())
+        doc['metadata'].update(finish=stamp(stop),duration_s=(stop-start).total_seconds())
         save(path,doc)
         if json.loads(path.read_text())==doc:
             image.unlink(missing_ok=True)

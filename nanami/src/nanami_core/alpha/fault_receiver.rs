@@ -25,7 +25,7 @@ pub(super) enum Receiver {
     Unavailable,
     Quarantined,
     Idle,
-    Running { base: Word, pages: usize },
+    Running { base: Word, pages: usize, pager: Word },
 }
 
 fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
@@ -116,7 +116,8 @@ impl Alpha {
         let use_fpu = request.arg1 & FAULT_RECEIVER_NO_FPU == 0;
         let base = request.arg1 & !FAULT_RECEIVER_NO_FPU;
         let source = request.arg2;
-        let len = if check_page { PAGE_SIZE } else { request.arg3 };
+        let direct = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_VM;
+        let len = if check_page || direct { PAGE_SIZE } else { request.arg3 };
         if scalar && len != PAGE_SIZE {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -144,7 +145,7 @@ impl Alpha {
                 if self.processes.memory_owner_pid(other) != task.memory_owner { continue; }
                 match state {
                     Receiver::Quarantined => return Ok(0),
-                    Receiver::Running { base: start, pages }
+                    Receiver::Running { base: start, pages, .. }
                         if start < base + bytes && base < start + pages * PAGE_SIZE =>
                             return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED),
                     _ => {}
@@ -193,6 +194,30 @@ impl Alpha {
             // the caller to try a different address.
             return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED);
         }
+        let pager = if direct {
+            use nanami_uapi::os::{vm_cow_contains, VM_RECEIVER_COW, VM_RECEIVER_SPAN};
+            let page = request.arg3;
+            if page & VM_RECEIVER_COW != 0 {
+                let start = page & !VM_RECEIVER_COW;
+                if !vm_cow_contains(page, page) || (start < end && base < start + VM_RECEIVER_SPAN) {
+                    return Err(CapabilityError::InvalidArgument);
+                }
+                if !vm.private_range_shared(start, start + VM_RECEIVER_SPAN) {
+                    return Ok(0);
+                }
+            } else if page == 0 || page % PAGE_SIZE != 0 || page >= 1 << 47
+                || (base..end).contains(&page)
+            { return Err(CapabilityError::InvalidArgument); }
+            page
+        } else { 0 };
+        #[cfg(feature = "alpha-entry")]
+        let endpoint = if direct {
+            if self.receivers.iter().any(|(id, state)| *id == pid && !matches!(state, Receiver::Idle)) {
+                return Ok(0);
+            }
+            let Some(endpoint) = self.receiver_pager(&task, pager)? else { return Ok(0); };
+            Some(endpoint)
+        } else { None };
         let index = self.receivers.iter().position(|(id, _)| *id == pid);
         let first = index.is_none();
         let index = match index {
@@ -239,6 +264,15 @@ impl Alpha {
         }
         // A transport failure may leave a PTE installed. Never reuse the
         // reservation or run either thread on an incomplete installation.
+        #[cfg(feature = "alpha-entry")]
+        if let Some(endpoint) = endpoint {
+            let root = slot(&task, ROOT);
+            let port = make_child_slot_descriptor(root, PROCESS_ROOT_RADIX, 3);
+            self.receivers[index].1 = Receiver::Quarantined;
+            arch::node::copy(root, 3, endpoint)?;
+            arch::ipc_port::identify(port, task.pid | nanami_uapi::os::FAULT_RECEIVER_BADGE)?;
+            arch::node::demote(root, 3, IDENTIFIED_IPC_RIGHTS)?;
+        }
         self.receivers[index].1 = Receiver::Quarantined;
         for (offset, &(cap, rights)) in layout.iter().enumerate() {
             let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
@@ -246,7 +280,7 @@ impl Alpha {
             arch::address_space::map(task.address_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
         }
         // From here on failure requires a stop or tear-down, never a retry.
-        self.receivers[index].1 = Receiver::Running { base, pages: layout.len() };
+        self.receivers[index].1 = Receiver::Running { base, pages: layout.len(), pager };
         // Reapply affinity and FPU permission on every arm. A reused PCB can
         // run a different image. A failed configure must not route or start.
         let config = ConfigurationInfo::new(
@@ -278,7 +312,7 @@ impl Alpha {
         let Some((_, state)) = self.receivers.iter_mut().find(|(id, _)| *id == task.pid) else {
             return Ok(());
         };
-        let Receiver::Running { base, pages } = *state else {
+        let Receiver::Running { base, pages, pager } = *state else {
             return Ok(());
         };
         let pcb = slot(task, PCB);
@@ -304,6 +338,9 @@ impl Alpha {
         )?;
         for (offset, &(cap, _)) in LAYOUT[..pages].iter().enumerate().rev() {
             arch::address_space::unmap(task.address_space, slot(task, cap), base + offset * PAGE_SIZE)?;
+        }
+        if pager != 0 {
+            arch::node::remove(slot(task, ROOT), 3)?;
         }
         *state = Receiver::Idle;
         Ok(())

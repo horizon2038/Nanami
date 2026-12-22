@@ -41,6 +41,7 @@ def cases():
         return (['/usr/bin/sha256sum',path],digest(expected,path))
     xz = ['/usr/bin/xz','-T1','-3','-kf','/opt/records']
     zstd = ['/usr/bin/zstd','-q','--single-thread','-3','-f','/opt/records','-o','/tmp/records.zst']
+    clear_zstd = (['/usr/bin/rm','-f','/tmp/records.zst','/tmp/restored'],'')
     count = 64
     shell = (f'i=0; while [ "$i" -lt {count} ]; do /usr/bin/true || exit 1; '
              'i=$((i+1)); done; echo "$i"')
@@ -51,10 +52,11 @@ def cases():
                          prepare=((xz,''),(['/usr/bin/cp','/opt/records.xz','/tmp/data.xz'],'')),
                          verify=(checked('/tmp/data'),)),
         'zstd-compress': Case('cpu','zstd',zstd,n,'bytes',
+                         prepare=(clear_zstd,),
                          verify=((pipeline('/usr/bin/zstd -qdc /tmp/records.zst | /usr/bin/sha256sum'),digest(data)),)),
         'zstd-decompress': Case('cpu','zstd',['/usr/bin/zstd','-qdf','--single-thread',
                             '/tmp/records.zst','-o','/tmp/restored'],n,'bytes',
-                         prepare=((zstd,''),),verify=(checked('/tmp/restored'),)),
+                         prepare=(clear_zstd,(zstd,'')),verify=(checked('/tmp/restored'),)),
         'sort': Case('memory','coreutils',['/usr/bin/sort','--parallel=1','-S','32M',
                      '-o','/tmp/sorted','/opt/records'],n,'bytes',verify=(checked('/tmp/sorted',ordered),)),
         'copy': Case('storage','coreutils',['/usr/bin/cp','--reflink=never','--sparse=never',
@@ -67,6 +69,10 @@ def cases():
                        'bs=256K','iflag=fullblock','count=96','conv=fdatasync','status=none'],24*1024**2,'bytes',
                        verify=(checked('/tmp/stream',bytes(24*1024**2)),)),
         'read-hash': Case('storage','coreutils',['/usr/bin/sha256sum','/opt/records'],n,'bytes',digest(data,'/opt/records')),
+        # Keep the 4 MiB working set constant while increasing work per exec.
+        # Verify every digest and count bytes processed across all passes.
+        'read-hash-16': Case('storage','coreutils',
+            ['/usr/bin/sha256sum']+['/opt/records']*16,16*n,'bytes',digest(data,'/opt/records')*16),
         'shell-exec': Case('process','dash',['/usr/bin/dash','-ec',shell],count,'executions',f'{count}\n'),
         'pipeline': Case('process','bash',pipeline('cat /opt/records | tr a-f A-F | sha256sum'),
                          n,'bytes',digest(data.translate(bytes.maketrans(b'abcdef',b'ABCDEF')))),
@@ -79,6 +85,14 @@ def cases():
                 'PRAGMA integrity_check; SELECT count(*),sum(x),min(x),max(x) FROM v;'],
                 'ok\n50000|2500100000|3|100001\n'),))
     }
+    # Fixed working set and destination lifetime across request sizes.
+    # Remove the old output first so a skipped copy cannot pass verification.
+    dest = '/tmp/records.dd'
+    for kib in (4, 8, 16, 32, 64, 128):
+        commands[f'copy-{kib}k'] = Case(
+            'storage','coreutils',['/usr/bin/dd','if=/opt/records',f'of={dest}',
+                                   f'bs={kib}K','iflag=fullblock','status=none'],
+            n,'bytes',prepare=((['/usr/bin/rm','-f',dest],''),),verify=(checked(dest),))
     commands.update(applications(Case,pipeline,digest,data))
     commands.update(repository_cases(Case,pipeline,digest,data))
     commands["http-transfer"] = http_case(Case,pipeline,digest,data)

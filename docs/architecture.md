@@ -92,6 +92,74 @@ Alpha is responsible for:
 Alpha provides generic mechanisms. It does not know how ext2, TCP, Honoka,
 POSIX file descriptors, Linux syscalls, or FreeBSD syscalls work.
 
+### Per-core Alpha VM workers on x86-64
+
+On SMP, the primary Alpha on CPU 0 boots a user process per additional
+online core (1 through 63). Each has its own address space, capability
+root, IPC endpoint, buffer, stack and initialization mappings. The code
+and read-only data use the original image frames. The primary's boot
+stack, IPC buffer, environment and 16 MiB ELF staging area remain private.
+The single-core configuration handles requests directly on CPU 0.
+
+The trusted Alpha instances share the process table, ownership ledger,
+manager heap and allocator. Each private capability root has aliases for
+the process and resource directories. A Generic has one allocation cursor
+in a shared node. The supervisor never copies the cursor into another root.
+Heap growth maps the initialized pages into participating address spaces
+before publishing the extent. A failed mirror disables lifecycle dispatch
+on that worker without releasing live heap backing.
+
+A manager mutex protects a complete operation and its rollback. The primary
+releases it before waiting for IPC. On contention an AP can decline before
+mutation. The runtime retries on the primary only after this explicit reply.
+Each address space has its own copy and initialization caches and page-table
+tracker. Retirement invalidates process aliases in every cache. Huge-frame
+aliases also carry the address space in which they were installed.
+
+An independent mutex in each worker's control page protects one eight-frame
+grant. An ordinary leaf operation uses only this mutex. It never takes the
+manager lock. A manager can drain grants while holding the manager lock.
+The reverse order is forbidden. No lock covers an IPC wait. Distinct
+workers can retain grants concurrently only for distinct VM owners. Two
+TIDs with the same memory owner conflict.
+
+1. Alter/Linux binds an identified endpoint on its own core. The runtime
+   skips the first candidate after switching tasks. Its atomic history
+   selects where to send a request and carries no authority.
+2. Alpha checks the supervisor, sealed VM users and absence of backing,
+   invalidates copy views, prepares the page table and reserves private
+   frame slots. A grant covers at most eight pages within one leaf table.
+   Only a confirmed, unmapped pool page may be retired before repeating
+   the absence check. Preparing a grant installs no guest PTE.
+3. The supervisor still validates the VMA, permissions and VM barriers.
+   A worker can initialize a fresh 4 KiB RW leaf, change local R/RW
+   permissions, confirm private ownership and remove a local leaf.
+   It clears recycled memory on first publication. Scratch runs of at
+   least three consecutive slots use range operations.
+4. A private UtD receiver can request a fresh page or a CoW repair.
+   For CoW, Alter authorizes one aligned 64-page interval inside a private
+   anonymous RW VMA and invalidates its cached views. The RX stub admits
+   user writes within that interval. The local Alpha verifies the receiver
+   badge, active grant, CPU, sole VM user, original frame and writable CoW
+   state. Only a confirmed writable PTE permits continuation. Outside this
+   interval the receiver hands the fault back to Alter. Shared-VM threads
+   keep their scalar receivers and the ordinary supervisor barrier.
+5. Before fork, alias creation, bulk memory access, exit or other operations
+   that depend on the mapping ledger, the handling Alpha drains grants, removes
+   initialization aliases and records retained frames. An uncertain
+   operation prevents reuse. An incomplete ownership handoff disables the
+   worker and quarantines the affected VM group.
+
+The local Alpha accepts fork, thread creation, placement, process queries,
+kill, reap, private snapshots and CoW through the identified Alter endpoint.
+The full Linux syscall policy and wait queues remain in Alter. Direct
+guest receivers have no lifecycle authority. ELF spawn, exec and service
+management remain on the primary. The default boot policy still places the
+Alter controller on CPU 0. A direct fault follows the guest CPU. Build with `NANAMI_VM_WORKERS=0` to
+disable AP workers or `NANAMI_VM_WORKER_TRACE=1` for serial diagnostics.
+Trace output affects latency. See [the implementation](../nanami/src/nanami_core/alpha/vm_worker.rs)
+and [the measurement protocol](../tests/native-performance/syscall-latency.md).
+
 ### Alpha Resource Input
 
 `nanami/servers/uapi/src/alpha.rs` defines the current resource contract. It
@@ -424,7 +492,8 @@ The x86_64 boot list sets two priority-class placement preferences.
 @placement 22 0
 ```
 
-CPU 0 hosts Alpha, which services mapping and guest memory requests.
+CPU 0 hosts the primary Alpha, which handles requests outside the
+[per-core supervisor and VM paths](#per-core-alpha-vm-workers-on-x86-64).
 Keeping the compatibility, namespace and VFS brokers there shortens IPC
 between them and Alpha during shared library loading. This preference
 applies to **all** new processes at priority 21 or 22, including rootfs

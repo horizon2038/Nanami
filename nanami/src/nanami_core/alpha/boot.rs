@@ -15,7 +15,9 @@ impl Alpha {
         let space = self.processes.alpha_entry().address_space;
         // Never reuse a range whose failed rollback could retain a leaf.
         self.heap_next_va = end;
-        self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
+        let _first = self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        self.mirror_worker_heaps(start, _first, bytes);
         // The complete range is now initialized, writable, and permanently
         // owned. Never return its RAM to the process allocator after publishing.
         if !unsafe { allocator.extend(start, bytes) } {

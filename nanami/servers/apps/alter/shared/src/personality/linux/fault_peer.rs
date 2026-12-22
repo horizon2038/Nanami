@@ -219,7 +219,35 @@ mod native {
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
         let page = state.required_page();
-        let thread = local::ThreadSnapshot::private(&state);
+        let mut thread = local::ThreadSnapshot::private(&state);
+        // No unrelated output/input view or VM sibling can still be live.
+        // Recheck the VMA. The sampling history alone carries no authority.
+        if page.is_none() {
+            let task = runtime.managed_process(pid).ok_or(())?;
+            if let Some(va) = task.mappings.pending_single_page().filter(|&va|
+                runtime.mapping_at(pid, va).is_some_and(|v| v.anonymous && v.prot == 3)
+                && runtime.memory_access_allowed(pid, va, local::PAGE, 3))
+            {
+                thread.vm_page = va;
+            } else if task.vm_writable_private_shared {
+                // The receiver is exclusive until handback. Revoke cached
+                // supervisor aliases over the whole possible repair cluster,
+                // including any adjacent sole-owner or shared-zero leaves.
+                use nanami_uapi::os::{vm_cow_interval, VM_RECEIVER_COW, VM_RECEIVER_SPAN};
+                let candidate = task.mappings.iter().rev().find_map(|v| {
+                    if !v.anonymous || v.prot != 3 { return None; }
+                    vm_cow_interval(v.base, v.size)
+                });
+                if let Some(base) = candidate.filter(|&start|
+                    runtime.memory_access_allowed(pid, start, VM_RECEIVER_SPAN, 3))
+                {
+                    super::super::guest_views::invalidate_range(runtime, pid, base, VM_RECEIVER_SPAN);
+                    private_memory::invalidate_write_origin(runtime, pid);
+                    thread.vm_page = base | VM_RECEIVER_COW;
+                }
+            }
+        }
+        let admitted = thread.vm_page;
         image[..CODE.len()].copy_from_slice(CODE);
         // Snapshot is repr(C), fully initialized and has no padding.
         unsafe {
@@ -231,7 +259,17 @@ mod native {
             image.as_mut_ptr().add(local::THREAD_OFFSET)
                 .cast::<local::ThreadSnapshot>().write_unaligned(thread);
         }
-        install(runtime, pid, &image, page)
+        if admitted != 0 {
+            if install(runtime, pid, &image, page, admitted)? {
+                return Ok(true);
+            }
+            // An explicit decline (e.g. no worker on this CPU) must not
+            // permanently disable identity calls. The ordinary receiver
+            // has no pager capability. Clear the matching address first.
+            let offset = local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, vm_page);
+            image[offset..offset + core::mem::size_of::<Word>()].fill(0);
+        }
+        install(runtime, pid, &image, page, 0)
     }
 }
 
@@ -281,6 +319,16 @@ pub fn place(
         return;
     }
     let short = match *action {
+        // Path walks often probe several components in succession. A missing
+        // entry or readlink on a non-link is still a completed lookup. Use
+        // only the reply to guide placement. Never reuse a pathname result.
+        EmulationAction::Return(value) if runtime.loader_placement && matches!(number,
+            SYS_READLINK | SYS_READLINKAT | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2
+            | SYS_STAT | SYS_LSTAT | SYS_NEWFSTATAT | SYS_STATX) =>
+                value >= 0 || value == -(super::ENOENT as isize)
+                    || value == -(super::ENOTDIR as isize)
+                    || (matches!(number, SYS_READLINK | SYS_READLINKAT)
+                        && value == -(super::EINVAL as isize)),
         EmulationAction::Return(value) if value >= 0 => match number {
             // Local replies should stay on the guest CPU. Retain the
             // placement hint when no receiver is available.
@@ -327,7 +375,7 @@ fn receiver_base(base: Word) -> Word {
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn install(runtime: &Runtime, pid: Word,
-    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES], access: Option<(Word, bool)>,
+    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES], access: Option<(Word, bool)>, admitted: Word,
 ) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
@@ -355,6 +403,9 @@ fn install(runtime: &Runtime, pid: Word,
             let installed = match access {
                 Some((page, writable)) => nanami_runtime::request_process_fault_receiver_with_page(
                     pid, receiver_base(base), code, page, writable,
+                ),
+                None if admitted != 0 => nanami_runtime::request_private_vm_receiver(
+                    pid, receiver_base(base), code, admitted,
                 ),
                 None => nanami_runtime::request_process_fault_receiver(pid, Some((receiver_base(base), code))),
             };

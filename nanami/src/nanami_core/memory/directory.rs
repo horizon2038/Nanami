@@ -65,6 +65,9 @@ impl CapabilityDirectory {
         crate::nanami_utils::descriptor::is_within_node_namespace(descriptor, self.spine[0])
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+    pub(super) fn root(&self) -> CapabilityDescriptor { self.spine[0] }
+
     pub fn new(root: CapabilityDescriptor) -> Self {
         Self {
             spine: [root, 0, 0, 0],

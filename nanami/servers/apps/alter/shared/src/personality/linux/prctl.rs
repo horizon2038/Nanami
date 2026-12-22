@@ -139,6 +139,27 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                                 w.deadline, w.count, w.fd.unwrap_or(-1), w.events, w.pipe_id, w.pipe_end,
                                 w.transport, w.peer_port, w.readers, w.writers, w.bytes, bin.calls, bin.ns);
                         }
+                        let populated = gaps.turns.iter().flatten().filter(|bin| bin.calls != 0).count();
+                        nanami_runtime::println!("[alter.scope-turns] epoch={} rows={}", summary.epoch, populated);
+                        for (name, bins) in crate::common::scope_gaps::TURN_NAMES.iter().zip(&gaps.turns) {
+                            for (bucket, bin) in bins.iter().enumerate() {
+                                if bin.calls != 0 {
+                                    nanami_runtime::println!("[alter.scope-turn] epoch={} kind={} bucket={} calls={} ns={}",
+                                        summary.epoch, name, bucket, bin.calls, bin.ns);
+                                }
+                            }
+                        }
+                        if !gaps.syscall_pairs.is_empty() {
+                            let active = |row: &[crate::common::scope_gaps::Bin; 2]| row.iter().any(|b| b.calls != 0);
+                            let count = gaps.syscall_pairs.iter().filter(|row| active(row)).count();
+                            nanami_runtime::println!("[alter.scope-pairs] epoch={} rows={}", summary.epoch, count);
+                            for (number, row) in gaps.syscall_pairs.iter().enumerate() {
+                                if active(row) {
+                                    nanami_runtime::println!("[alter.scope-pair] epoch={} number={} same={}/{} other={}/{}",
+                                        summary.epoch, number, row[0].calls, row[0].ns, row[1].calls, row[1].ns);
+                                }
+                            }
+                        }
                         for (kind, bins) in gaps.bins.iter().enumerate() {
                             let name = crate::common::scope_gaps::GAP_NAMES[kind];
                             nanami_runtime::println!("[alter.scope-gap-max] epoch={} kind={} ns={}",

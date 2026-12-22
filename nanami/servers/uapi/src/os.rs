@@ -287,6 +287,58 @@ pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR: Word = 0x1044;
 /// Request temporary locality for a parked task (arg0). arg1 = 1 selects
 /// its supervisor, 0 restores the assigned CPU. Returns 1 while temporary.
 pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
+
+/// Optional supervisor VM endpoint. BIND installs a badged local endpoint.
+/// GRANT reserves a checked empty range. PAGE never forwards or retries.
+/// Only an explicit OK with detail0=0 permits the ordinary Alpha path.
+pub const OS_REQUEST_VM_WORKER_BIND: Word = 0x1046;
+pub const OS_REQUEST_VM_WORKER_GRANT: Word = 0x1047;
+pub const OS_REQUEST_VM_WORKER_PAGE: Word = 0x1048;
+/// Private receiver only. An aligned argument admits one missing RW page.
+/// Bit zero selects one checked interval of existing writable CoW aliases.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_VM: Word = 0x1049;
+pub const VM_RECEIVER_COW: Word = 1;
+pub const VM_RECEIVER_SPAN: Word = OS_PRIVATE_WRITE_CLUSTER_PAGES * 4096;
+
+/// Last complete cluster in a private anonymous RW VMA. Both the receiver
+/// image and Alpha store the tagged base. No allocation or mapping is implied.
+pub fn vm_cow_interval(base: Word, bytes: Word) -> Option<Word> {
+    let end = base.checked_add(bytes)? & !(VM_RECEIVER_SPAN - 1);
+    let start = end.checked_sub(VM_RECEIVER_SPAN)?;
+    (start != 0 && start >= base && end <= 1 << 47).then_some(start)
+}
+
+pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
+    let base = grant & !VM_RECEIVER_COW;
+    grant & VM_RECEIVER_COW != 0 && base != 0 && base < 1 << 47
+        && base & (VM_RECEIVER_SPAN - 1) == 0
+        && fault & 4095 == VM_RECEIVER_COW && fault.wrapping_sub(grant) < VM_RECEIVER_SPAN
+}
+
+pub const VM_RECEIVER_FAULT: Word = 0x104a;
+pub const VM_WORKER_VERSION: Word = 2;
+/// The worker declined before touching any state. No other reply, including
+/// an IPC error, permits replaying a lifecycle operation.
+pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
+
+/// Exact IPC shapes accepted on a supervisor-badged per-core endpoint.
+pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
+    matches!((code, words),
+        (OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE | OS_REQUEST_PROCESS_REAP, 2)
+        | (OS_REQUEST_PROCESS_KILL, 3)
+        | (OS_REQUEST_PROCESS_PREFER_SUPERVISOR | OS_REQUEST_PROCESS_BURST_PLACEMENT
+            | OS_REQUEST_PROCESS_THREAD_CREATE | OS_REQUEST_PROCESS_FORK
+            | OS_REQUEST_PROCESS_PRIVATE_WRITE | OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5))
+}
+pub const VM_PAGE_NEW: Word = 1;
+pub const VM_PAGE_RELEASE: Word = 2;
+pub const VM_PAGE_PROTECT: Word = 3;
+pub const VM_PAGE_BACKED: Word = 4;
+/// Test exclusive ownership without populating or changing rights.
+pub const VM_PAGE_PRIVATE: Word = 5;
+/// No current backing in a grant that began with an empty VM interval.
+pub const VM_PAGE_EMPTY: Word = 6;
+
 pub const FAULT_RECEIVER_WRITABLE: Word = 2;
 pub const FAULT_RECEIVER_OCCUPIED: Word = 2;
 pub const FAULT_RECEIVER_HAND_BACK: Word = 0x555444;

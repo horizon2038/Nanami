@@ -12,6 +12,8 @@ import tempfile
 import time
 
 from reference import ROOT, HERE, sha
+import host_cpu
+import pressure
 sys.path.insert(0, str(HERE.parent/'native-performance'))
 from syscall_latency import pinned_vm, kvm_tsc_hz
 
@@ -60,7 +62,7 @@ def scope_packet(stream, hz=None, bounds=None):
                 packet=base64.b64encode(packet).decode('ascii'))
 
 
-def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_call):
+def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_call, threads=None):
     ready = header(stream)
     if ready not in (['READY','1'],['READY','2']):
         raise ValueError('wrong agent version')
@@ -75,15 +77,20 @@ def receive(stream, system, hz, record, limit, timeout, conn, serial, profile_ca
             raise ValueError(f'expected launch {index}')
         start = time.monotonic_ns()
         if profile_call:
+            first_cpu = host_cpu.snapshot(threads) if threads else None
             initial = disk_snapshot(profile_call)
         conn.settimeout(timeout)
         mark, *numbers = header(stream)
         stop = time.monotonic_ns()
+        if profile_call and threads:
+            last_cpu = host_cpu.snapshot(threads)
         row = dict(zip(FIELDS, map(int,numbers),strict=True))
         if mark != 'END' or row['index'] != index:
             raise ValueError('lost timing interval')
         if profile_call:
             final = disk_snapshot(profile_call)
+            if threads:
+                row['host_threads'] = host_cpu.interval(first_cpu,last_cpu)
             row['disk'] = {key:final[key]-value for key,value in initial.items()
                            if key.endswith(('_operations','_total_time_ns','_bytes')) and type(value)==int}
         offset = serial.stat().st_size
@@ -153,6 +160,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                         '-drive',f'if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.fd',
                         '-drive',f'if=pflash,format=raw,file={variables}']
         result['command'] = command
+        result['host_pressure'] = dict(before=pressure.snapshot())
         vm = None
         try:
             with (path/'qemu.log').open('wb') as log:
@@ -170,6 +178,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                     if accel=='kvm' and not hz:
                         raise RuntimeError('no KVM TSC frequency')
                     result['tsc_hz'] = hz
+                    threads = host_cpu.qemu_threads(vm.pid,call) if profile else None
                     result['boot_monotonic_ns'] = time.monotonic_ns()
                     call('cont')
                     deadline = time.monotonic()+timeout
@@ -190,7 +199,7 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                                         raise RuntimeError('Nanami panic before agent connection')
                     with conn,conn.makefile('rb') as stream:
                         conn.settimeout(timeout)
-                        receive(stream,system,hz,result,count,timeout,conn,serial,call if profile else None)
+                        receive(stream,system,hz,result,count,timeout,conn,serial,call if profile else None,threads)
                     if os.sched_getaffinity(vm.pid)!={helper}:
                         raise RuntimeError('helper affinity lost')
                     result['blockstats'] = call('query-blockstats')
@@ -208,10 +217,15 @@ def boot(system, inputs, image, path, *, accel, cpus, count, timeout=120, helper
                     vm.kill()
                     vm.wait()
             result['stop_monotonic_ns'] = time.monotonic_ns()
+            result['host_pressure']['after'] = pressure.snapshot()
             if serial.exists():
                 result['serial_sha256'] = sha(serial)
                 payload = serial.read_bytes()
                 lines = payload.decode(errors='replace').splitlines()
+                if profile and b'[ext2.pressure]' in payload:
+                    # A serial line can cross a command boundary. Keep the
+                    # complete records, including startup and final sync.
+                    result['ext2_pressure'] = [s for s in lines if '[ext2.pressure]' in s]
                 for event in result['samples']:
                     start,end = event['serial_bytes']
                     if profile:

@@ -102,7 +102,7 @@ impl Alpha {
         share_readonly: bool,
         stage: &mut &'static str,
     ) -> Result<(), CapabilityError> {
-        let root = make_root_slot_descriptor(self.root.root_radix, root_slot);
+        let root = self.process_descriptor(root_slot);
         let generic = self.memory.ensure_process_arena(root_slot)?;
         *stage = "process-root";
         arch::generic::convert(
@@ -110,7 +110,7 @@ impl Alpha {
             CapabilityType::Node,
             PROCESS_ROOT_RADIX as Word,
             1,
-            self.root.root_descriptor,
+            self.process_directory(),
             root_slot,
         )?;
         *stage = "process-objects";
@@ -198,8 +198,7 @@ impl Alpha {
         *stage = "affinity";
         // Reserve the ordinary CPU even when the child starts close to its
         // supervisor. Other processes keep their round-robin assignments.
-        let fork_home = (caller.affinity == 0
-            && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
+        let fork_home = (!crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
             && self.process_policies.local_fork(priority, source.capabilities_sealed, shared_vm))
             .then(|| self.processes.allocate_affinity());
         let affinity = self.configure_process_affinity(
@@ -269,7 +268,7 @@ impl Alpha {
             self.processes.remember_fork_home(pid, home);
         }
         if shared_vm {
-            if caller.affinity == 0 && affinity != 0
+            if affinity != caller.affinity
                 && self.process_policies.locality_enabled(priority, source.capabilities_sealed)
             {
                 self.processes.remember_worker_placement(pid);

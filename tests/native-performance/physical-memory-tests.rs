@@ -1057,6 +1057,36 @@ fn permanent_heap_growth_zeroes_before_publication_and_needs_no_frame_tracker_sl
 }
 
 #[test]
+fn mirror_never_zeroes_or_reallocates_published_supervisor_state() {
+    let layout = std::alloc::Layout::from_size_align(65 * 4096, 4096).unwrap();
+    let region = unsafe { std::alloc::alloc(layout) };
+    assert!(!region.is_null());
+    let (mut memory, _) = boot(30, true);
+    let first = memory.map_permanent_heap(3000, region as usize, layout.size(), &mut HeapVm::default()).unwrap();
+    unsafe { region.write_bytes(0x5a, layout.size()); }
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    memory.mirror_permanent_heap(3001, region as usize, first, 65, &mut HeapVm::default()).unwrap();
+    FAKE.with_borrow_mut(|f| f.fail_frame_map_at = Some((f.frame_maps.len() + 2, true)));
+    assert!(memory.mirror_permanent_heap(3002, region as usize, first, 65, &mut HeapVm::default()).is_err());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+    assert!(unsafe { core::slice::from_raw_parts(region, layout.size()) }.iter().all(|&byte| byte == 0x5a));
+    unsafe { std::alloc::dealloc(region, layout); }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn huge_scratch_hit_requires_the_same_supervisor_space() {
+    let (mut memory, _) = boot(30, true);
+    let page = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    let frame = memory.physical_frame_descriptor_from_index(page).unwrap();
+    for (cpu, expected) in [(1, 1), (1, 1), (2, 2), (1, 3)] {
+        memory.select_private_large_space(3000 + cpu);
+        memory.map_private_large_alias(frame, None).unwrap().unwrap();
+        assert_eq!(FAKE.with_borrow(|f| f.frame_maps.len()), expected);
+    }
+}
+
+#[test]
 fn permanent_heap_failed_map_rolls_back_attempted_leaf_or_retains_all_ram() {
     let layout = std::alloc::Layout::from_size_align(3 * 4096, 4096).unwrap();
     let region = unsafe { std::alloc::alloc(layout) };

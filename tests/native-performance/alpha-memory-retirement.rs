@@ -78,6 +78,10 @@ struct Alpha {
 }
 struct Root { root_radix: usize }
 impl Alpha {
+    fn process_descriptor(&self, slot: usize) -> usize {
+        make_root_slot_descriptor(self.root.root_radix, slot)
+    }
+
     fn new() -> Self {
         CALLS.with(|calls| *calls.borrow_mut() = Calls::default());
         let mut processes = manager();

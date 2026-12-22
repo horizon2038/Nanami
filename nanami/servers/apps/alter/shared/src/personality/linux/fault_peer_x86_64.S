@@ -14,7 +14,7 @@ _start:
     test rdi, rdi
     jz .Lpeer_return
     cmp r9, 5
-    jne .Lpeer_return
+    jne .Lmemory
     and edx, 0x1fe
     cmp edx, 26
     jb .Lpeer_return
@@ -56,8 +56,52 @@ _start:
     je .Lpeer_return
     mov r9, rax
     jmp .Lreply
+.Lmemory:
+    // The RX image names either one missing leaf or one CoW interval.
+    // The latter admits only user writes (deferred or read-only PTE).
+    cmp r9, 1
+    jne .Lpeer_return
+    and r12, -4096
+    jz .Lpeer_return
+    mov r10, [rip + .Lpeer_start + {vm_page}]
+    test r10b, {cow_tag}
+    jnz .Lcow
+    and r13, -3
+    cmp r13, 4
+    jne .Lpeer_return
+    cmp r12, r10
+    jne .Lpeer_return
+    jmp .Lpage
+.Lcow:
+    and r13, -2
+    cmp r13, 6
+    jne .Lpeer_return
+    mov rax, r12
+    and rax, -{cow_span}
+    or rax, {cow_tag}
+    cmp rax, r10
+    jne .Lpeer_return
+    mov r10, r12
+    or r10, {cow_tag}
+.Lpage:
+    mov r9d, {vm_fault}
+    mov rax, {kernel_call}
+    mov rdi, {pager}
+    mov esi, {call}
+    mov edx, 5
+    syscall
+    test rdi, rdi
+    jz .Lpeer_return
+    test r9, r9
+    jnz .Lpeer_return
+    cmp r10, 1
+    jne .Lpeer_return
+    // Zero-length continuation preserves all guest registers.
+    mov esi, {reply_receive}
+    mov edx, 1
+    jmp .Lpeer_wait
 .Lpeer_return:
-    // The original guest fault is still pending. No effect has been applied.
+    // The original guest fault is still pending.
     mov rax, {kernel_call}
     mov rdi, {callback}
     mov esi, {call}

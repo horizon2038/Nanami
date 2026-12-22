@@ -154,6 +154,29 @@ class EventScopeTest(unittest.TestCase):
                        'from=3/99/45553 to=1/17/9\n')
         result = scope_events.decode(packet, serial)['gap_distributions']
         self.assertEqual(result['largest'][0]['from'], [3, 99, 45553])
+        self.assertIsNone(result['fault_endpoints'])
+        extra = ('[alter.scope-turns] epoch=7 rows=1\n'
+                 '[alter.scope-turn] epoch=7 kind=other-syscall bucket=0 calls=1 ns=2\n')
+        groups = scope_events.decode(packet,serial+extra)['gap_distributions']['fault_endpoints']
+        self.assertEqual(groups['other-syscall'],[dict(upper_ns=10000,calls=1,elapsed_ns=2)])
+        self.assertEqual(groups['unpaired'],[])
+        pairs = ('[alter.scope-pairs] epoch=7 rows=1\n'
+                 '[alter.scope-pair] epoch=7 number=8 same=0/0 other=1/2\n')
+        result = scope_events.decode(packet,serial+extra+pairs)['gap_distributions']
+        self.assertEqual(result['syscall_pairs']['8']['other-syscall'],dict(calls=1,elapsed_ns=2))
+        for bad in [pairs.replace('epoch=7','epoch=8'),pairs.replace('number=8','number=513'),
+                    pairs.replace('other=1/2','other=1/3'),pairs.replace('same=0/0','same=0/1'),
+                    pairs.replace('rows=1','rows=2')+pairs.splitlines(keepends=True)[1]]:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet,serial+extra+bad)
+        with self.assertRaises(ValueError):
+            scope_events.decode(packet,serial+pairs)
+        for bad in [extra.replace('epoch=7','epoch=8'),extra.replace('bucket=0','bucket=1'),
+                    extra.replace('ns=2','ns=1'),extra.replace('calls=1','calls=2'),
+                    extra.replace('rows=1','rows=0'),extra.replace('other-syscall','wrong'),
+                    extra.replace('rows=1','rows=2')+extra.splitlines(keepends=True)[1]]:
+            with self.assertRaises(ValueError):
+                scope_events.decode(packet,serial+bad)
         for wrong in [serial.replace('upper=10000', 'upper=9999', 1),
                       serial.replace('kind=service-reply-receive ns=2', 'kind=service-reply-receive ns=0', 1),
                       serial.replace('rank=1', 'rank=0'),

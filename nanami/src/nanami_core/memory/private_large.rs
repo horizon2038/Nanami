@@ -49,7 +49,7 @@ impl Record {
 }
 
 #[derive(Clone, Copy)]
-struct Alias { frame: usize, ready: bool }
+struct Alias { space: usize, frame: usize, ready: bool }
 
 pub(super) struct PrivateLarge {
     // Node identity makes hot slice lookup logarithmic, independently of RAM.
@@ -79,6 +79,11 @@ impl PrivateLarge {
 }
 
 impl MemoryManager {
+    #[cfg(any(test, all(target_arch = "x86_64", feature = "alpha-entry")))]
+    pub(crate) fn select_private_large_space(&mut self, space: usize) {
+        self.private_large.address_space = space;
+    }
+
     pub(crate) fn has_private_large_mappings(&self) -> bool { !self.private_large.records.is_empty() }
 
     /// A retained 4K leaf table cannot be replaced by a huge leaf. This is a
@@ -254,7 +259,7 @@ impl MemoryManager {
         let (node, _, page) = self.slice(key)?;
         let frame = make_child_slot_descriptor(node, 9, 0);
         if let Some(index) = self.private_large.aliases.iter().position(|alias|
-            alias.is_some_and(|alias| alias.frame == frame && alias.ready)) {
+            alias.is_some_and(|alias| alias.space == self.private_large.address_space && alias.frame == frame && alias.ready)) {
             return Ok(Some((TEMP + index * BYTES + page * PAGE_SIZE, PAGES - page)));
         }
         let index = usize::from(pinned.is_some_and(|va| (TEMP..TEMP + BYTES).contains(&va)));
@@ -262,7 +267,7 @@ impl MemoryManager {
         let space = self.private_large.address_space;
         let address = TEMP + index * BYTES;
         self.ensure_large_tables(space, address)?;
-        self.private_large.aliases[index] = Some(Alias { frame, ready: false });
+        self.private_large.aliases[index] = Some(Alias { space, frame, ready: false });
         arch::address_space::map(space, frame, address, Attribute::READ | Attribute::WRITE)?;
         self.private_large.aliases[index].as_mut().unwrap().ready = true;
         Ok(Some((address + page * PAGE_SIZE, PAGES - page)))
@@ -271,7 +276,7 @@ impl MemoryManager {
     fn clear_private_large_alias(&mut self, index: usize) -> CapabilityResult {
         if let Some(alias) = self.private_large.aliases[index].as_mut() {
             alias.ready = false;
-            arch::address_space::unmap(self.private_large.address_space, alias.frame, TEMP + index * BYTES)?;
+            arch::address_space::unmap(alias.space, alias.frame, TEMP + index * BYTES)?;
             self.private_large.aliases[index] = None;
         }
         Ok(())

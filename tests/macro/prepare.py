@@ -7,6 +7,7 @@ import sys
 import tempfile
 from reference import HERE, ROOT, check, sha
 from images import overlay
+from result_time import history as result_history
 
 ARTIFACTS = ('disk.img','inventory.json','hashes','revision','submodules','alter-profile',
              'kernel','alpha','ext2-server','profile-env.json','alter-scope','measure-scope')
@@ -67,6 +68,31 @@ def prepare(inputs,revision,builds,*,alpha_exec=False,alpha_scope_hz=None):
     return out
 
 
+def recorded_build(doc):
+    """A failed assertion can still have a complete pair of recorded boots."""
+    meta = doc['metadata']
+    if not meta.get('finish') or 'build_bundle' not in meta:
+        return None
+    if doc['status']=='partial':
+        # Keep interrupted and unvalidated images. A fully captured error
+        # remains a failed trial in the original, immutable JSON.
+        if not doc['events'] or not doc['workloads']:
+            return None
+        count = next(iter(doc['workloads'].values()))['boots']
+        if type(count) is not int or count<1 or len(doc['boots'])!=2*count:
+            return None
+        expected = {(system,n) for n in range(count) for system in ('Linux','Alter/Linux')}
+        if {(b['system'],b['pair']) for b in doc['boots']}!=expected:
+            return None
+        for b in doc['boots']:
+            if (b['status']!='completed' or len(b['samples'])!=len(doc['events'])
+                    or not b['trials'] or not all(isinstance(t['valid'],bool) for t in b['trials'])):
+                return None
+    elif doc['status']!='completed':
+        return None
+    return meta['build_bundle']
+
+
 def prune_builds(builds,bench,active):
     """Keep the current and previous managed image. Skip modified or unmeasured bundles."""
     import re
@@ -74,13 +100,13 @@ def prune_builds(builds,bench,active):
     if not builds.is_dir() or not owned(builds):
         return []
     history = {}
-    for path in sorted(bench.glob('*-macro-benchmark.json'),reverse=True):
+    for path in result_history(bench):
         try:
             doc = json.loads(path.read_bytes())
-            meta = doc['metadata']
-            if doc['status']=='completed' and 'build_bundle' in meta:
-                history.setdefault(meta['build_bundle']['commit'],meta['build_bundle'])
-        except (ValueError,KeyError,TypeError):
+            bundle = recorded_build(doc)
+            if bundle:
+                history.setdefault(bundle['commit'],bundle)
+        except (ValueError,KeyError,TypeError,AttributeError):
             continue
     keep = {p.resolve() for p in active if p is not None}
     for commit in history:

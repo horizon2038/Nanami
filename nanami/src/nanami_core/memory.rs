@@ -41,6 +41,8 @@ pub(super) const FRAME_LEAF_POOL_RADIX: usize = PHYSICAL_CHUNK_RADIX;
 pub(crate) const PHYSICAL_DIRECTORY_RADIX: usize = directory::DIRECTORY_RADIX;
 const PAGE_TABLE_POOL_RADIX: usize = 10;
 const PAGE_TABLE_POOL_SLOTS: usize = 1 << PAGE_TABLE_POOL_RADIX;
+#[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+pub(crate) const SUPERVISOR_POOLS: usize = 71;
 const KERNEL_OBJECT_POOL_RADIX: usize = 27;
 const PROCESS_ARENA_DIRECTORY_RADIX: usize = 12;
 const PROCESS_ARENA_DIRECTORY_SLOTS: usize = 1 << PROCESS_ARENA_DIRECTORY_RADIX;
@@ -157,6 +159,22 @@ impl MemoryManager {
             "physical generic directory={:#018x}",
             physical_generic_directory.descriptor
         );
+        // Keep a single watermark for each Generic. Separate supervisor
+        // CSpaces alias this node, never a COPY of either Generic slot.
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        let (kernel_object_generic, initial_frame_leaf_pool) = if environment.platform.core_count > 1 {
+            // The physical allocator registers the remaining extent in pages.
+            // Leave its first byte page-aligned, even with only two Generics.
+            const BITS: usize = 6;
+            const _: () = assert!(kernel_object::node_memory_size_bits(BITS) >= PAGE_BITS);
+            let node = create_root_node_from_initial_generic(
+                resources, root_descriptor, root_radix, bootstrap_generic_index, BITS,
+                &[SUPERVISOR_POOLS], &mut initial_generic_consumed_bytes,
+            )?.descriptor;
+            arch::node::movec(node, 0, kernel_object_generic)?;
+            arch::node::movec(node, 1, initial_frame_leaf_pool)?;
+            (make_child_slot_descriptor(node, BITS, 0), make_child_slot_descriptor(node, BITS, 1))
+        } else { (kernel_object_generic, initial_frame_leaf_pool) };
         crate::info!("memory: create page-table pool node");
         let page_table_pool_node = create_root_node(
             root_descriptor,

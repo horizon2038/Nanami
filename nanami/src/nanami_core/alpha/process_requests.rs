@@ -95,17 +95,35 @@ impl Alpha {
             .process_arena_descriptor(self.process_root_slot(process_root)?)
     }
 
+    pub(super) fn process_directory(&self) -> CapabilityDescriptor {
+        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+        if !self.workers.is_empty() {
+            return make_root_slot_descriptor(self.root.root_radix, vm_worker::PROCESSES);
+        }
+        self.root.root_descriptor
+    }
+
+    pub(super) fn process_descriptor(&self, index: usize) -> CapabilityDescriptor {
+        let directory = self.process_directory();
+        if directory == self.root.root_descriptor {
+            make_root_slot_descriptor(self.root.root_radix, index)
+        } else {
+            make_child_slot_descriptor(directory, self.root.root_radix, index)
+        }
+    }
+
     pub(super) fn process_root_slot(
         &self,
         process_root: CapabilityDescriptor,
     ) -> Result<usize, CapabilityError> {
-        let payload_bits = nun::WORD_BITS - nun::BYTE_BITS;
+        let payload_bits = nun::WORD_BITS - nun::BYTE_BITS
+            - if self.process_directory() == self.root.root_descriptor { 0 } else { self.root.root_radix };
         let slot_shift = payload_bits
             .checked_sub(self.root.root_radix)
             .ok_or(CapabilityError::InvalidArgument)?;
         let slot_mask = (1usize << self.root.root_radix) - 1;
         let root_slot = (process_root >> slot_shift) & slot_mask;
-        if make_root_slot_descriptor(self.root.root_radix, root_slot) != process_root {
+        if self.process_descriptor(root_slot) != process_root {
             return Err(CapabilityError::InvalidArgument);
         }
         Ok(root_slot)
@@ -170,7 +188,7 @@ impl Alpha {
                 }
             };
         }
-        let child_root = make_root_slot_descriptor(self.root.root_radix, process_root_slot);
+        let child_root = self.process_descriptor(process_root_slot);
         let child_pcb =
             make_child_slot_descriptor(child_root, PROCESS_ROOT_RADIX, PROCESS_SLOT_PCB);
         let child_os_port =
@@ -194,7 +212,7 @@ impl Alpha {
             CapabilityType::Node,
             PROCESS_ROOT_RADIX as Word,
             1,
-            self.root.root_descriptor,
+            self.process_directory(),
             process_root_slot as Word,
         ));
 
@@ -1504,9 +1522,9 @@ impl Alpha {
         let begin = exec_profile::stamp();
         self.invalidate_process_copy_mappings(pid)?;
         let invalidated = exec_profile::stamp();
-        arch::node::revoke(self.root.root_descriptor, entry.root_slot as Word)?;
+        arch::node::revoke(self.process_directory(), entry.root_slot as Word)?;
         let revoked = exec_profile::stamp();
-        arch::node::remove(self.root.root_descriptor, entry.root_slot as Word)?;
+        arch::node::remove(self.process_directory(), entry.root_slot as Word)?;
         let removed = exec_profile::stamp();
         self.memory.release_page_tables(entry.address_space)?;
         let tables = exec_profile::stamp();

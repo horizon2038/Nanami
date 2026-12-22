@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 import zlib
 from reference import sha
+from result_time import order_key, result_path, valid
 
 
 def owned(path):
@@ -49,7 +50,7 @@ def failed_logs(run, result, doc):
 def archived(run, bench):
     """Return an exact removal manifest. Leave any unrecognized layout intact."""
     owner, plan = run/'owner', run/'plan'
-    result = bench/(run.name+'-macro-benchmark.json')
+    result = result_path(bench,run.name)
     if not all(owned(p) and p.is_file() for p in [owner, plan, result]):
         return
     if owner.read_text() != 'nanami-debian-macro-v1 '+run.name+'\n':
@@ -97,9 +98,10 @@ def archived(run, bench):
 def prune(root, bench):
     if not owned(root) or sp.run(['pgrep','-x','qemu-system-x86'],stdout=sp.DEVNULL).returncode != 1:
         return []
-    runs = sorted(p for p in root.iterdir() if re.fullmatch(r'\d{8}T\d{6}Z',p.name)
+    runs = sorted((p for p in root.iterdir() if valid(p.name)
                   and owned(p) and p.is_dir() and (p/'owner').is_file()
-                  and owned(p/'owner') and (p/'owner').read_text()=='nanami-debian-macro-v1 '+p.name+'\n')
+                  and owned(p/'owner') and (p/'owner').read_text()=='nanami-debian-macro-v1 '+p.name+'\n'),
+                  key=lambda p:order_key(p.name))
     removed = []
     for run in runs[:-2]:
         try:

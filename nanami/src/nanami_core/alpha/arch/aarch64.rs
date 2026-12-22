@@ -9,9 +9,8 @@ pub(super) const fn ipc_buffer_tls_base(ipc_buffer_va: usize) -> usize {
 }
 
 extern "C" fn run_on_relocated_stack(alpha_ptr: *mut Alpha) -> ! {
-    let alpha = unsafe { &mut *alpha_ptr };
     info!("[stack] switched to runtime stack");
-    alpha.run_event_loop();
+    unsafe { Alpha::run_event_loop(alpha_ptr) }
 }
 
 pub(super) unsafe fn jump_to_relocated_stack(alpha_ptr: *mut Alpha, new_sp: usize) -> ! {

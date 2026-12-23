@@ -3994,3 +3994,192 @@ Paths below are relative to the local `bench/` directory.
   `2026-12-23T11:19:37+09:00-ext2-clean-headroom-syscall-batches.json`
   and `2026-12-23T11:22:48+09:00-ext2-clean-headroom-hpet.json`
   retain the repetitions and device probes.
+
+## Removing the read before mkdir initializes its first block
+
+### What reached the device
+
+An ext2 allocation assigns a block number. The directory creator then
+fetched the block, zeroed all its bytes and initialized the dot records.
+A diagnostic counted synchronous device submissions between entry to
+and return from that fetch. Across four boots of the existing Git clone
+plan, each boot created 1,460 directories including repository setup
+and warmup. The obsolete fetch accounted for 720 and 731 device reads
+on one vCPU and 765 and 827 on four. That was 52.7–59.5% of ext2
+synchronous read submissions. These totals omit firmware and any I/O
+outside the instrumented path. QMP covers the entire virtual drive.
+
+We also traced the 13-command plan by sector. The immutable 4 MiB
+input accounted for about 95% of bytes read again after a prior read.
+Increasing the cache share for bulk reads reduced that volume but
+displaced smaller blocks. A fixed split raised four-vCPU Git clone
+time by 15.4% and READY to DONE time by 5.4% in a two-boot screen.
+More credit for bulk hits still increased read operations. Both trials
+were dropped. A sector can also be freed and reallocated between a
+write and a read. Following bitmap lifetimes led to the redundant
+read on directory creation.
+
+### Isolating the change
+
+An initial version also rewrote the directory serializer. It removed
+80% and 78% of the requests in the measured Git clone windows, but
+in eight mixed one-vCPU pairs shell execution was slower seven times
+and the median increased 13.3%. An isolated shell control moved −2.9%.
+The host clock confirmed the mixed increase. Raw clock_gettime
+also moved +28.8% on one vCPU and +27.2% on CPU 1 of four. The
+four-vCPU archive extraction median rose 13.4%, with the Linux
+control up 36.9%. The results do not establish which changes were
+causal. Keep that prototype separate from the following comparison.
+
+In `4722eabd`, the only runtime change relative to `f7ff82e2` is
+to validate the transfer window and block range in place of the
+initial read. The same code clears the entire block including slack,
+encodes both entries and sends a metadata write. The existing write
+path handles cache replacement, invalidation of directory state,
+ordering and errors. Editing existing entries still uses their
+previous contents. The server ELF files have the same addresses
+for all 249 sized text symbols. All changed bytes in the 198,789-byte
+text section fall inside `create_node`. This is a check on code layout.
+Timing changes outside this function can still arise from differences
+in I/O, cache state or host load.
+
+### How to repeat the comparison
+
+Use the Debian 13 runner in this checkout, with runtime revision A
+`f7ff82e2` and B `4722eabd`. The new archive plan needs the runner
+from `c64881bb` or later. Its first attempt with `583bba75` exceeded
+the 4,096-byte limit for one Alter/Linux exec argument. Both systems
+reran with identical archive bytes and base64 chunks of at most 4,000
+characters. Keep the failed 12:09:44 attempt as a partial result.
+
+The commands below assume a prepared base for A as described above.
+Each pair of identical plans alternates the build order. Repeat the
+one-vCPU mixed pair with `--reverse` to test the shell regression.
+Use separate `--blocks-only` runs for device counts by command.
+
+```sh
+before=$(git rev-parse f7ff82e2)
+after=$(git rev-parse 4722eabd)
+mixed="read-hash copy-4k copy-8k copy-16k copy-64k zstd-compress git-status git-clone find shell-exec build-j1 build-j4-pipe sqlite-transaction"
+for n in 1 4
+do
+    python3 -B tests/macro/contrast.py --wait-lock --build-ext2 \
+      --before "$before" --after "$after" --base "out/macro/builds/$before" \
+      --label "Full directory initialization, $n vCPU" --timeout 150 \
+      --plan kvm "$n" 2 3 1 $mixed --plan kvm "$n" 2 3 1 $mixed \
+      --plan kvm "$n" 2 3 1 git-clone tar-shards \
+      --plan kvm "$n" 2 3 1 git-clone tar-shards
+done
+```
+
+The recorded runs reused the same prepared Debian payload, replacing
+the boot archive with the release build for each revision. Component
+hashes and boot service hashes matched except for the ext2 server.
+All guests used KVM, 4 GiB and host CPU 8 or CPUs 8, 10, 12 and 14.
+QEMU helpers used CPU 2. There was no host-wide CPU reservation.
+Check that ext2 reports the same 15 MiB cache for both builds.
+
+Each plan uses Linux then Alter/Linux for the first pair, reversing
+the guest order for the second. ABBA timing plans give four paired
+boots per build, OS and topology. The one-vCPU mixed plan has eight
+pairs after the additional BAAB run. Each measured command has one
+warmup and three subsequent trials per boot. Compute the median of
+the three and then the median across boots. Keep setup and validation
+outside the command interval. READY to DONE includes them, warmups
+and final sync. Disk totals include boot and all of those phases.
+These are virtual disk operations and decimal MB. The measurements
+cannot identify physical host storage activity.
+
+### Mixed workload results
+
+| Quantity | 1 vCPU A | 1 vCPU B | 4 vCPU A | 4 vCPU B |
+|---|---:|---:|---:|---:|
+| Disk reads | 1,923.5 | 1,175.5 | 1,746 | 1,062.5 |
+| MB read | 114.58 | 112.20 | 113.52 | 112.23 |
+| MB written | 157.10 | 157.09 | 152.32 | 151.81 |
+| Host READY to DONE, s | 13.176 | 12.639 | 17.708 | 17.019 |
+| Host resume to DONE, s | 20.428 | 19.957 | 25.228 | 24.329 |
+| Alter/Linux Git clone, ms | 304.63 | 273.12 | 392.12 | 325.86 |
+| Linux Git clone, ms | 109.87 | 97.58 | 109.53 | 116.42 |
+| Alter/Linux shell, ms | 116.51 | 104.60 | 220.65 | 213.16 |
+
+All twelve paired boots issued fewer reads. The reductions were
+38.9% and 39.1% by count and 2.1% and 1.1% by volume. Bytes read
+fell in six of eight pairs and two of four pairs. The change mainly
+removes small requests. Traces on A and the earlier prototype found bulk rereads during
+setup. Small changes in these larger transfers matter for the byte
+totals. No cache capacity or writeback threshold changed.
+
+Clone time fell in all twelve pairs. One-vCPU ABBA and BAAB medians
+fell 10.0% and 9.5%, respectively. Across both orders the median
+fell 10.3%. On four vCPUs it fell 16.9%. The Linux control also
+moved substantially. The median of matched changes in the ratio
+to Linux was −18.8% and −24.1%, with improvements in five of eight
+and three of four pairs. The ratio of the group medians produces a
+different statistic. On one vCPU the Linux median itself fell 11.2%,
+slightly more than the Alter/Linux median.
+
+The adverse mixed shell result from the first experiment did not
+repeat. Shell time fell in seven of eight one-vCPU pairs, although
+its change was just −0.4% in the BAAB group. Time to READY moved
+−9.0% in ABBA and +8.9% in BAAB. READY to DONE improved in six
+of eight and two of four pairs. Resume to DONE improved in half
+the pairs at both CPU counts. The evidence for a shorter clone
+is stronger than for faster boot or general shell performance.
+The largest increase in a mixed per-command median was 0.3% for
+SQLite on one vCPU and 1.0% for 8 KiB copies on four.
+
+### Git clone followed by GNU tar
+
+The second plan ran Git clone then GNU tar. Keep setup, extraction
+and integrity checks for each invocation. Use the same compressed
+archive across trials and a fresh destination. Report the first
+extraction separately. The repeated result is the median of the
+three later invocations within each boot. The four-command result
+is the sum of the four extraction times within each boot. The table
+reports medians over the four boots in each arm.
+
+| Alter/Linux | 1 vCPU, main → trial | 4 vCPUs, main → trial |
+| --- | ---: | ---: |
+| First extraction, ms | 1304.4 → 880.3 | 1904.6 → 1279.0 |
+| Repeated extraction, ms | 498.2 → 513.6 | 610.6 → 748.4 |
+| Four extractions, ms | 2831.6 → 2395.7 | 4001.6 → 3484.6 |
+| Git clone, ms | 281.4 → 265.6 | 359.5 → 341.6 |
+| Whole drive reads, operations | 25237.5 → 22035 | 25594.5 → 21731 |
+| Whole drive reads, bytes | 146153984 → 133491200 | 149344768 → 135688704 |
+| READY to DONE, s | 15.47 → 14.87 | 19.88 → 20.08 |
+| Resume to DONE, s | 22.68 → 21.66 | 27.22 → 27.97 |
+
+First extraction improved in every pair. Repeated extraction took
+longer in three of four one-vCPU pairs and every four-vCPU pair.
+The four-vCPU Linux control also moved sharply, from 363.4 to 192.8
+ms on repeats. Keep all observations. QEMU reported a lower read
+duration across the whole boot in all four four-vCPU pairs. That
+counter includes unrelated phases and can sum overlapping work.
+It cannot explain the extraction times on its own.
+
+Separate QMP snapshots put the median read count during Git clone at
+160.5 → 46 on one vCPU and 180.5 → 31.5 on four. Across the first
+tar invocation the count moved from 3372 to 2056.5 on one and 4212.5
+to 2091 on four. Summing just the three subsequent extractions in
+each boot gave 2278 → 2903 on one vCPU and 3167.5 → 2877 on four.
+These come from separate guests, so attribution of timing differences
+to particular disk requests is uncertain. Directory listing and
+hash verification together still needed about sixteen thousand
+reads per boot. This trial stayed on its local branch.
+
+### Microbenchmark checks and records
+
+Twelve pinned boots exercised 34 latency metrics per boot, seven
+functional probes, 68 CPU placement checks and 24 forks with a
+populated working set. Median getpid stayed near 0.411 µs on one
+vCPU. Raw clock_gettime moved +16.9% on one vCPU, −10.3% on CPU 0
+of four and +15.8% on CPU 1 of four. With only two boots per arm
+and placement, these checks leave substantial uncertainty. No kernel
+or clock code changed. All 4071 enabled native tests, 70 tools tests
+and 187 Python tests passed. Another 36 native tests were ignored.
+
+The local aggregate in
+`bench/2026-12-23T13:41:52+09:00-ext2-directory-read-elision-evaluation.json`
+indexes 40 raw runs and 11 analyses. The local plots are in
+`bench/figures/2026-12-23T13:41:44+09:00-ext2-directory-read-elision-boot-costs/index.html`.

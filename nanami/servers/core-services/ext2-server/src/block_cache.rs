@@ -2,6 +2,10 @@
 //! after an uncertain device error; successful barriers make them evictable.
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::num::NonZeroU32;
+
+#[path = "compact_blocks.rs"]
+mod compact_blocks;
+use compact_blocks::CompactBlocks;
 use nanami_runtime::{RequestError, Word};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,7 @@ impl<'a> DirectoryQuery<'a> {
 }
 
 pub(super) struct BlockCache {
+    compact: CompactBlocks,
     index: BTreeMap<usize, usize>,
     hints: [u16; 256],
     #[cfg(test)]
@@ -197,6 +202,14 @@ impl BlockCache {
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
     pub(super) fn payload_bytes(&self) -> usize { self.data.len() }
+
+    pub(super) fn reserve_compact_blocks(&mut self, count: usize) -> usize {
+        self.compact.reserve(count)
+    }
+
+    pub(super) fn restore_compact(&self, block: usize, target: &mut [u8]) -> bool {
+        target.len() == self.block_size && self.compact.restore(block, target)
+    }
 
     // Grow both allocations before changing lengths. A failed attempt leaves
     // the original payload and replacement policy intact for a smaller retry.
@@ -386,6 +399,7 @@ impl BlockCache {
         assert!(block_size != 0 && budget >= transfer_bytes && transfer_bytes >= block_size);
         let capacity = budget / block_size;
         Self {
+            compact: CompactBlocks::default(),
             index: BTreeMap::new(),
             hints: [u16::MAX; 256],
             #[cfg(test)]
@@ -752,8 +766,8 @@ impl BlockCache {
 
     /// A just-read missing run in separate device scratch. Reserve each slot
     /// with the same CLOCK operations as scalar fills, then copy consecutive
-    /// source/slot extents together. Slot selection reads only metadata: no
-    /// cache payload is consumed until the synchronous fill has returned.
+    /// source/slot extents together. Eviction skips compacting any slot
+    /// whose new contents have yet to be copied.
     pub(super) fn store_read_misses(&mut self, block: usize, source: &[u8]) {
         self.store_run(block, source, None);
     }
@@ -778,7 +792,7 @@ impl BlockCache {
                 debug_assert!(!self.index.contains_key(&number));
                 (None, None)
             };
-            let slot = self.claim_store_slot(number, dirty, inode, resident, bulk);
+            let slot = self.claim_store_slot(number, dirty, inode, resident, bulk, pending);
             if let Some((first, start, count)) = pending {
                 if slot == Some(first + count) {
                     pending = Some((first, start, count + 1));
@@ -806,7 +820,7 @@ impl BlockCache {
         data_owner: Option<NonZeroU32>,
         resident: Option<usize>,
     ) {
-        if let Some(slot) = self.claim_store_slot(block, dirty, data_owner, resident, false) {
+        if let Some(slot) = self.claim_store_slot(block, dirty, data_owner, resident, false, None) {
             assert_eq!(source.len(), self.block_size);
             self.copy_store_extent(slot, source);
         }
@@ -826,6 +840,7 @@ impl BlockCache {
         data_owner: Option<NonZeroU32>,
         resident: Option<usize>,
         bulk: bool,
+        pending: Option<(usize, usize, usize)>,
     ) -> Option<usize> {
         debug_assert!(data_owner.is_none() || dirty == Some(BlockKind::Data));
         let slot = if let Some(slot) = resident {
@@ -885,7 +900,16 @@ impl BlockCache {
                 return None;
             };
             *hand = if slot + 1 == end { start } else { slot + 1 };
+            // Drop a compact copy before installing this block by any
+            // route, including a full overwrite or a batched read.
+            self.compact.forget(block);
             if let Some(old) = self.entries[slot].block {
+                // Under pressure a clean run may reuse a slot before its
+                // pending copy. Those bytes still belong to an older block.
+                if !pending.is_some_and(|(first, _, count)| (first..first + count).contains(&slot)) {
+                    let start = slot * self.block_size;
+                    self.compact.keep(old, &self.data[start..start + self.block_size]);
+                }
                 self.index.remove(&old);
             }
             self.index.insert(block, slot);

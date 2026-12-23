@@ -82,6 +82,9 @@ class PlanCosts(unittest.TestCase):
             self.assertEqual(row['workloads']['bulk']['rd_bytes']['per_boot'],[0])
             self.assertEqual(row['metrics']['warmup_rd_bytes']['median'],4096)
             self.assertEqual(row['metrics']['other_rd_bytes']['median'],4096)
+            phases = row['boots'][0]['command_io']['bulk']['phase_totals']
+            self.assertEqual(phases['warmup']['rd_bytes'], 4096)
+            self.assertEqual(sum(v['rd_bytes'] for v in phases.values()), 4096)
         with self.assertRaisesRegex(ValueError,'paired profile'):
             single(dict(doc,status='partial'))
         replay.return_value = dict(valid=False)
@@ -108,6 +111,28 @@ class PlanCosts(unittest.TestCase):
         self.boot['samples'][0].pop('disk')
         with self.assertRaisesRegex(ValueError,'command device'):
             boot_costs(self.boot,self.events)
+
+    def test_workload_phase_totals_keep_repeated_setup_and_separate_verification(self):
+        events = [dict(e, workload='copy') for e in self.events] * 2
+        events += [dict(workload='hash', phase='timed', warmup=False)]
+        samples = []
+        for i in range(len(events)):
+            disk = dict.fromkeys(BLOCK, 0)
+            disk.update(rd_operations=i, rd_bytes=4096*i, wr_bytes=512, flush_operations=1)
+            samples.append(dict(index=i, elapsed_ns=10, disk=disk))
+        data = command_io(dict(samples=samples), events)
+        copy = data['copy']['phase_totals']
+        self.assertEqual({k:v['rd_operations'] for k,v in copy.items()},
+                         dict(setup=4, warmup=6, measured=8, verify=10))
+        self.assertEqual(copy['verify']['rd_bytes'], 40960)
+        self.assertEqual(copy['setup']['wr_bytes'], 1024)
+        self.assertEqual(copy['measured']['flush_operations'], 2)
+        self.assertEqual(data['hash']['phase_totals'], dict(measured=dict(
+            rd_operations=8, rd_bytes=32768, wr_operations=0, wr_bytes=512, flush_operations=1)))
+        self.assertEqual([r['indices'] for r in data['copy']['volumes']], [[2], [6]])
+        events[-1]['phase'] = 'setup'
+        with self.assertRaisesRegex(ValueError, 'no measured'):
+            command_io(dict(samples=samples), events)
 
     def test_flush_association_keeps_counts_and_excludes_warmups(self):
         events = [dict(workload='write', phase='timed', warmup=i == 0) for i in range(4)]

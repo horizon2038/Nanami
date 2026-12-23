@@ -1398,3 +1398,170 @@ fn failed_clean_reserve_falls_back_to_the_original_two_rings() {
     cache.reserve_short_reads(16 * BLOCK_SIZE, 12 * BLOCK_SIZE);
     assert_eq!(cache.payload_bytes(), 18 * BLOCK_SIZE);
 }
+
+#[test]
+fn compact_victims_restore_clean_prefixes_after_sync_and_reuse() {
+    let mut rt = runtime_with_window(vec![], BLOCK_SIZE, BLOCK_SIZE);
+    assert_eq!(rt.block_cache.reserve_compact_blocks(8), 8 * (128 + size_of::<usize>()));
+    rt.scratch.fill(0);
+    rt.scratch[..128].fill(0x56);
+    block_io::write_block(&mut rt, 7).unwrap();
+    assert!(!rt.block_cache.restore_compact(7, &mut rt.scratch));
+    block_io::flush_blocks(&mut rt).unwrap();
+    block_io::read_block(&mut rt, 8).unwrap();
+    assert!(!rt.block_cache.contains(7));
+    rt.scratch.fill(0xff);
+    block_io::read_block(&mut rt, 7).unwrap();
+    assert_eq!(&rt.scratch[..128], &[0x56; 128]);
+    assert!(rt.scratch[128..].iter().all(|&v| v == 0));
+    assert!(rt.block_cache.contains(7));
+    assert!(!rt.block_cache.restore_compact(7, &mut rt.scratch));
+    block_io::read_block(&mut rt, 9).unwrap();
+    // A fresh allocation can write a full block without reading it first.
+    rt.scratch.fill(0x91);
+    block_io::write_blocks(&mut rt, 7, 1).unwrap();
+    block_io::flush_blocks(&mut rt).unwrap();
+    block_io::read_block(&mut rt, 10).unwrap();
+    block_io::read_block(&mut rt, 7).unwrap();
+    assert_eq!(&*rt.scratch, &[0x91; BLOCK_SIZE]);
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.reads, [(8, 1), (9, 1), (10, 1), (7, 1)]);
+        assert_eq!(fake.durable[7 * BLOCK_SIZE..8 * BLOCK_SIZE], [0x91; BLOCK_SIZE]);
+    });
+}
+
+#[test]
+fn compact_victims_check_every_tail_byte_and_full_tag_even_on_a_collision() {
+    let mut c = block_cache::BlockCache::new(BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+    let mut target = [0xaa; BLOCK_SIZE];
+    let mut data = [0; BLOCK_SIZE];
+    assert_eq!(c.reserve_compact_blocks(1usize << (usize::BITS - 1)), 0);
+    assert_eq!(c.reserve_compact_blocks(3), 0);
+    assert!(!c.restore_compact(0, &mut target));
+    c.reserve_compact_blocks(2);
+    for offset in [128, BLOCK_SIZE / 2, BLOCK_SIZE - 1] {
+        data[offset] = 1;
+        c.store(1, &data, None);
+        c.store(2, &[0x7a; BLOCK_SIZE], None);
+        assert!(!c.restore_compact(1, &mut target));
+        data[offset] = 0;
+    }
+    c.store(1, &data, None);
+    data[127] = 0x83;
+    c.store(3, &data, None);
+    c.store(5, &[0x99; BLOCK_SIZE], None);
+    assert!(!c.restore_compact(1, &mut target));
+    assert!(!c.restore_compact(3, &mut target[..128]));
+    assert_eq!(target, [0xaa; BLOCK_SIZE]);
+    assert!(c.restore_compact(3, &mut target));
+    assert_eq!(target, data);
+}
+
+#[test]
+fn compact_victims_never_save_the_previous_owners_bytes_on_a_batched_wrap() {
+    let mut c = block_cache::BlockCache::new(BLOCK_SIZE, 2 * BLOCK_SIZE, BLOCK_SIZE);
+    c.reserve_compact_blocks(16);
+    c.store(1, &[0; BLOCK_SIZE], Some(block_cache::BlockKind::Metadata));
+    c.store(2, &[0; BLOCK_SIZE], None);
+    // Only the second slot is clean. The first new payload has not yet
+    // been copied when the next admission selects that slot again.
+    c.store_read_misses(3, &[0xa5; 2 * BLOCK_SIZE]);
+    let mut target = [0xcc; BLOCK_SIZE];
+    assert!(!c.restore_compact(3, &mut target));
+    assert_eq!(target, [0xcc; BLOCK_SIZE]);
+    assert!(c.restore_compact(2, &mut target));
+    assert_eq!(target, [0; BLOCK_SIZE]);
+    assert!(c.load(4, &mut target));
+    assert_eq!(target, [0xa5; BLOCK_SIZE]);
+    assert!(c.load(1, &mut target));
+    assert_eq!(target, [0; BLOCK_SIZE]);
+}
+
+#[test]
+fn compact_victims_fill_single_gaps_and_leave_contiguous_reads_intact() {
+    let mut rt = runtime_with_window(vec![], 3 * BLOCK_SIZE, 3 * BLOCK_SIZE);
+    rt.block_cache.reserve_compact_blocks(16);
+    FAKE.with_borrow_mut(|fake| fake.disk[5 * BLOCK_SIZE..6 * BLOCK_SIZE].fill(0));
+    for block in [5, 4, 6, 8] { block_io::read_block(&mut rt, block).unwrap(); }
+    assert!(!rt.block_cache.contains(5));
+    let mut output = [0xaa; BLOCK_SIZE + 2];
+    block_io::read_blocks_into(&mut rt, 4, 3, BLOCK_SIZE - 1, &mut output, false).unwrap();
+    assert_eq!(output[0], 0x77);
+    assert_eq!(output[BLOCK_SIZE + 1], 0x77);
+    assert!(output[1..BLOCK_SIZE+1].iter().all(|&b| b == 0));
+    FAKE.with_borrow(|fake| assert_eq!(fake.reads.len(), 4));
+    for block in [10, 11, 12] { block_io::read_block(&mut rt, block).unwrap(); }
+    assert!(!rt.block_cache.contains(5));
+    block_io::read_blocks(&mut rt, 4, 3).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.reads.last(), Some(&(4, 3))));
+    assert!(rt.scratch[BLOCK_SIZE..2 * BLOCK_SIZE].iter().all(|&b| b == 0));
+    assert!(!rt.block_cache.restore_compact(5, &mut rt.scratch[..BLOCK_SIZE]));
+}
+
+#[test]
+fn a_compact_first_gap_does_not_publish_partial_output_when_the_last_read_fails() {
+    let mut rt = runtime_with_window(vec![], 3 * BLOCK_SIZE, 3 * BLOCK_SIZE);
+    rt.block_cache.reserve_compact_blocks(16);
+    FAKE.with_borrow_mut(|fake| fake.disk[5 * BLOCK_SIZE..6 * BLOCK_SIZE].fill(0));
+    for block in [5, 6, 8, 9] { block_io::read_block(&mut rt, block).unwrap(); }
+    FAKE.with_borrow_mut(|fake| {
+        fake.reads.clear();
+        fake.unreadable = Some(7);
+    });
+    let mut output = [0xcc; 3 * BLOCK_SIZE];
+    assert_eq!(block_io::read_blocks_into(&mut rt, 5, 3, 0, &mut output, false), Err(RequestError::Transport));
+    assert_eq!(output, [0xcc; 3 * BLOCK_SIZE]);
+    assert!(!rt.block_cache.contains(5));
+    assert!(rt.block_cache.contains(6));
+    FAKE.with_borrow_mut(|fake| {
+        assert!(!fake.reads.is_empty() && fake.reads.iter().all(|r| *r == (7, 1)));
+        fake.unreadable = None;
+    });
+    block_io::read_blocks_into(&mut rt, 5, 3, 0, &mut output, false).unwrap();
+    assert_eq!(&output[..BLOCK_SIZE], &[0; BLOCK_SIZE]);
+    assert_eq!(&output[BLOCK_SIZE..], &[0x77; 2 * BLOCK_SIZE]);
+}
+
+#[test]
+fn compact_victims_preserve_mixed_overwrites_partial_reads_and_durable_bytes() {
+    const WINDOW: usize = 4 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
+    rt.block_cache.reserve_compact_blocks(16);
+    let mut expected = FAKE.with_borrow(|fake| fake.disk.clone());
+    let mut state = 1u32;
+    for step in 0..2048 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let block = 1 + ((state >> 16) % 37) as usize;
+        let count = 1 + ((state >> 8) % 4) as usize;
+        let start = block * BLOCK_SIZE;
+        let bytes = count * BLOCK_SIZE;
+        match state >> 29 {
+            0..=2 => {
+                for (i, b) in rt.scratch[..bytes].chunks_exact_mut(BLOCK_SIZE).enumerate() {
+                    b.fill(0);
+                    b[..8].copy_from_slice(&((step + i) as u64).to_le_bytes());
+                    if (step + i) % 4 == 0 { b[BLOCK_SIZE - 1] = 0x7e; }
+                }
+                expected[start..start + bytes].copy_from_slice(&rt.scratch[..bytes]);
+                if step % 2 == 0 {
+                    block_io::overwrite_file_blocks(&mut rt, 42, block, count).unwrap();
+                } else {
+                    block_io::write_blocks(&mut rt, block, count).unwrap();
+                }
+            }
+            3 => block_io::flush_blocks(&mut rt).unwrap(),
+            4..=5 => {
+                block_io::read_blocks(&mut rt, block, count).unwrap();
+                assert_eq!(&rt.scratch[..bytes], &expected[start..start + bytes]);
+            }
+            _ => {
+                let pos = (state as usize) % (BLOCK_SIZE / 2);
+                let mut output = vec![0xa5; bytes - pos - 13];
+                block_io::read_blocks_into(&mut rt, block, count, pos, &mut output, false).unwrap();
+                assert_eq!(output, expected[start + pos..start + bytes - 13]);
+            }
+        }
+    }
+    block_io::flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.durable == expected));
+}

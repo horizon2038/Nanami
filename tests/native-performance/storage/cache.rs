@@ -1565,3 +1565,91 @@ fn compact_victims_preserve_mixed_overwrites_partial_reads_and_durable_bytes() {
     block_io::flush_blocks(&mut rt).unwrap();
     FAKE.with_borrow(|fake| assert!(fake.durable == expected));
 }
+
+#[test]
+fn writeback_reserve_is_lazy_bounded_and_preserves_order_and_scratch_on_error() {
+    const WINDOW: usize = 4 * BLOCK_SIZE;
+    for fail in [false, true] {
+        let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
+        rt.block_cache.reserve_short_reads(8 * WINDOW, 6 * WINDOW);
+        rt.block_cache.enable_writeback_reserve(16 * WINDOW);
+        rt.scratch.fill(9);
+        block_io::write_inode_table_block(&mut rt, 4).unwrap();
+        for block in 10..73 {
+            rt.scratch.fill(block as u8);
+            block_io::write_blocks(&mut rt, block, 1).unwrap();
+            let windows = match block { 10..=32 => 15, 33..=40 => 23, _ => 31 };
+            assert_eq!(rt.block_cache.payload_bytes(), windows * WINDOW);
+            assert_eq!(rt.block_cache.io_budget_bytes(), WINDOW);
+        }
+        assert_eq!(rt.block_cache.dirty_blocks(), 64);
+        FAKE.with_borrow_mut(|fake| {
+            assert!(fake.events.is_empty());
+            if fail { fake.flush_error = Some(RequestError::Transport); }
+        });
+        rt.scratch.fill(0xA5);
+        let result = block_io::write_blocks(&mut rt, 73, 1);
+        assert!(rt.scratch.iter().all(|&b| b == 0xA5));
+        let mut events = (10..73).step_by(4).map(|b| ('W', b, 4.min(73 - b))).collect::<Vec<_>>();
+        events.push(('F', 0, 0));
+        if fail {
+            assert_eq!(result, Err(RequestError::Transport));
+            assert_eq!(rt.block_cache.dirty_blocks(), 64);
+            assert_eq!(block_io::flush_blocks(&mut rt), Err(RequestError::Transport));
+            for block in 10..73 {
+                assert_eq!(rt.block_cache.load_slice(block, 0, 1), Some(&[block as u8][..]));
+            }
+        } else {
+            result.unwrap();
+            events.extend([('W', 4, 1), ('F', 0, 0)]);
+            assert_eq!(rt.block_cache.dirty_blocks(), 1);
+            FAKE.with_borrow(|fake| {
+                for b in 10..73 {
+                    assert!(fake.durable[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE].iter().all(|&v| v == b as u8));
+                }
+                assert_eq!(fake.durable[4 * BLOCK_SIZE], 9);
+                assert_eq!(fake.durable[73 * BLOCK_SIZE], 0x77);
+            });
+        }
+        FAKE.with_borrow(|fake| assert_eq!(fake.events, events));
+    }
+}
+
+#[test]
+fn writeback_reserve_handles_cross_allocation_copies_and_partial_reads() {
+    use block_cache::BlockCache;
+    use std::num::NonZeroU32;
+    for size in [1024, 2048, 4096] {
+        let mut cache = BlockCache::new(size, size, size);
+        cache.enable_writeback_reserve(32 * size);
+        assert!(!cache.grow_writeback());
+        cache.reserve_short_reads(8 * size, 6 * size);
+        cache.enable_writeback_reserve(32 * size);
+        for _ in 0..4 { assert!(cache.grow_writeback()); }
+        assert!(!cache.grow_writeback());
+        assert!(cache.has_room_for(5, 32));
+        let source = (0..32 * size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        cache.store_overwrites(5, &source, NonZeroU32::new(42).unwrap());
+        assert!(!cache.has_room_for(37, 1));
+        assert!(cache.has_room_for(5, 32));
+        let mut buf = vec![0; 32 * size];
+        assert_eq!(cache.load_prefix_and_gap(5, 32, &mut buf), (32, 32));
+        assert_eq!(buf, source);
+        let scratch = vec![0xFF; buf.len()];
+        let target = &mut buf[21..32 * size - 7];
+        let expected = &source[21..32 * size - 7];
+        target.fill(0);
+        assert!(cache.load_range(5, 21, target));
+        assert_eq!(target, expected);
+        target.fill(0);
+        assert!(cache.finish_streamed_read(5..37, &scratch, 21, target));
+        assert_eq!(target, expected);
+        target.fill(0);
+        let plan = cache.plan_read(5, 32).unwrap();
+        assert!(cache.finish_read(plan, &scratch, 21, target));
+        assert_eq!(target, expected);
+        for block in 5..37 {
+            assert_eq!(cache.load_slice(block, size, 0), Some(&[][..]));
+        }
+    }
+}

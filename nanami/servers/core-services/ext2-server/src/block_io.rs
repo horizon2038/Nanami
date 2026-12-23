@@ -308,7 +308,18 @@ fn cache_write(
     async_read::before_store(runtime, block, count)?;
     runtime.block_cache.check_writable()?;
     if !runtime.block_cache.has_room_for(block, count) {
-        flush_blocks(runtime)?;
+        // A pending fence may release enough rows by itself. Never allocate
+        // around an unresolved I/O error or make a selected snapshot stale.
+        #[cfg(target_os = "none")]
+        if async_read::async_writeback() {
+            async_read::settle_background(runtime)?;
+        }
+        let cache = &mut runtime.block_cache;
+        if !cache.has_room_for(block, count)
+            && !(cache.grow_writeback() && cache.has_room_for(block, count))
+        {
+            flush_blocks(runtime)?;
+        }
     }
     if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1")) && count > 1 {
         if let Some(inode) = owner {

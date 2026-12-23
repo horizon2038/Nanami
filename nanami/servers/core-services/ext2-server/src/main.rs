@@ -99,6 +99,9 @@ const EXT2_SHORT_READ_BYTES: usize = 8 * 1024 * 1024;
 // Optional headroom for clean blocks after writeback. Keep the original
 // writeback limit and fall back to the smaller cache on allocation failure.
 const EXT2_CLEAN_READ_BYTES: usize = 6 * 1024 * 1024;
+// Optional, retained in 8-MiB increments only on dirty pressure. Never
+// change the DMA window, periodic deadline, or explicit sync ordering.
+const EXT2_WRITEBACK_RESERVE: usize = 32 * 1024 * 1024;
 const EXT2_INODE_CACHE_ENTRIES: usize = 64;
 // Compact names permit four times the previous short-name working set with
 // less than 24KiB additional metadata. Keep block I/O/cache and heap limits.
@@ -1087,6 +1090,7 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     runtime.block_count = blocks_count as usize;
     runtime.groups = groups::read_groups(runtime, group_count)?;
     runtime.block_cache.reserve_short_reads(EXT2_SHORT_READ_BYTES, EXT2_CLEAN_READ_BYTES);
+    runtime.block_cache.enable_writeback_reserve(EXT2_WRITEBACK_RESERVE);
     // Optional 544 KiB on 64-bit targets, including the physical block tags.
     let compact_bytes = runtime.block_cache.reserve_compact_blocks(4096);
     runtime.group_count = group_count;

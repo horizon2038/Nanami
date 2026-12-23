@@ -920,9 +920,14 @@ fn route_observations_separate_contexts_and_installs_by_epoch() {
     c.receiver_attempt(true, true);
     c.receiver_attempt(false, true);
     c.receiver_attempt(false, false);
+    c.receiver_sample(3);
+    c.receiver_sample(1);
+    c.receiver_handback(4);
+    c.receiver_handback(5);
     c.command(7, b"nscope.stop", || Some(2)).unwrap();
     c.receiver_attempt(true, true);
-    assert_eq!(c.routes, Routes { other: 1, fast: 3, saved: 1, private: 1, shared: 1, declined: 1 });
+    assert_eq!(c.routes, Routes { other: 1, fast: 3, saved: 1, private: 1, shared: 1, declined: 1,
+        eligible: 2, longest: 3, handbacks: 2, local: 9 });
     c.command(7, b"nscope.count", || Some(3)).unwrap();
     assert_eq!(c.routes, Routes::default());
     c.routes.fast = u64::MAX;

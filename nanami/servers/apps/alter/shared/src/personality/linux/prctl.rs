@@ -81,6 +81,8 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         let r = runtime.syscall_scope.routes;
                         nanami_runtime::println!("[alter.scope-utd] epoch={} other={} fast={} saved={} private={} shared={} declined={}",
                             summary.epoch, r.other, r.fast, r.saved, r.private, r.shared, r.declined);
+                        nanami_runtime::println!("[alter.scope-peer] epoch={} eligible={} longest={} handbacks={} local={}",
+                            summary.epoch, r.eligible, r.longest, r.handbacks, r.local);
                         let placements = runtime.syscall_scope.placements();
                         nanami_runtime::println!("[alter.scope-moves] epoch={} rows={}", summary.epoch, placements.len());
                         for p in placements {

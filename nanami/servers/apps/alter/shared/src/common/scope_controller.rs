@@ -128,10 +128,15 @@ pub(crate) struct Routes {
     pub private: u64,
     pub shared: u64,
     pub declined: u64,
+    pub eligible: u64,
+    pub longest: u8,
+    pub handbacks: u64,
+    pub local: u64,
 }
 
 impl Routes {
-    const EMPTY: Self = Self { other: 0, fast: 0, saved: 0, private: 0, shared: 0, declined: 0 };
+    const EMPTY: Self = Self { other: 0, fast: 0, saved: 0, private: 0, shared: 0, declined: 0,
+        eligible: 0, longest: 0, handbacks: 0, local: 0 };
 }
 
 pub(crate) struct Controller {
@@ -413,6 +418,23 @@ impl Controller {
 
     pub(crate) fn receiver_attempt(&mut self, shared: bool, installed: bool) {
         self.route(|r| if !installed { &mut r.declined } else if shared { &mut r.shared } else { &mut r.private });
+    }
+
+    pub(crate) fn receiver_sample(&mut self, depth: u8) {
+        if !self.scope_active() { return; }
+        self.routes.longest = self.routes.longest.max(depth);
+        self.route(|r| &mut r.eligible);
+    }
+
+    // The receiver reports its lifetime count on a normal handback.
+    // A forced detach need not report. Never use this to authorize a reply.
+    pub(crate) fn receiver_handback(&mut self, replies: u64) {
+        if !self.scope_active() { return; }
+        self.route(|r| &mut r.handbacks);
+        match self.routes.local.checked_add(replies) {
+            Some(count) => self.routes.local = count,
+            None => self.placement_overflow = true,
+        }
     }
 
     fn route(&mut self, select: impl FnOnce(&mut Routes) -> &mut u64) {

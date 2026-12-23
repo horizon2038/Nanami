@@ -153,7 +153,7 @@ def breakdown(sample):
             raise ValueError('incomplete dispatch tails')
     gaps = decode_gaps('\n'.join(sample['profile']),scope['epoch'],phases['event'])
     return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,gaps=gaps,
-                utd_routes=utd.routes(sample['profile'],scope['epoch']),
+                peer=utd.peer(sample['profile'],scope['epoch']),utd_routes=utd.routes(sample['profile'],scope['epoch']),
                 dispatch_tails=tails,placements=placement_replies(sample['profile'],scope['epoch']))
 
 

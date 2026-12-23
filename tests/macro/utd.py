@@ -47,3 +47,19 @@ def routes(lines, epoch, required=False):
     if required and (counts['other'] or not counts['fast'] + counts['saved']):
         raise ValueError('expected only UnderTheDesk syscall entries')
     return counts
+
+
+def peer(lines, epoch):
+    rows = [line for line in lines if 'alter.scope-peer' in line]
+    if not rows:
+        return None
+    match = re.fullmatch(r'\[\s*alter\.scope-peer\] epoch=(\d+) eligible=(\d+) longest=(\d+) '
+                         r'handbacks=(\d+) local=(\d+)', rows[0])
+    if len(rows) != 1 or not match or int(match[1]) != epoch:
+        raise ValueError('invalid receiver observation')
+    result = dict(zip(('eligible','longest','handbacks','local'), map(int,match.groups()[1:]),strict=True))
+    if (max(result.values()) >= 1 << 64 or result['longest'] > 8 or
+            bool(result['eligible']) != bool(result['longest']) or
+            (result['local'] and not result['handbacks'])):
+        raise ValueError('inconsistent receiver observations')
+    return result

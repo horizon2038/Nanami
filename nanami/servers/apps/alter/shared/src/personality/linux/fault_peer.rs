@@ -136,6 +136,13 @@ mod native {
         } else {
             call.admits(&current, result as Word)
         };
+        #[cfg(feature = "syscall-scope")]
+        if matches {
+            runtime.syscall_scope.receiver_sample(match route {
+                Route::Counting(n) => n + 1,
+                _ => 1,
+            });
+        }
         if !next.observe(matches) {
             if next != route { runtime.fault_routes[slot].set(next); }
             return Ok(());
@@ -519,6 +526,8 @@ pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAc
         return None;
     }
     let pcb = task.pcb;
+    #[cfg(feature = "syscall-scope")]
+    runtime.syscall_scope.receiver_handback(request.arg0 as u64);
     // A9N cancels the guest's unresolved fault and the peer's callback.
     // Only an unhandled invalid kernel call is rewound by suspend. Re-execute
     // it under the original resolver; memory faults already point at the IP.

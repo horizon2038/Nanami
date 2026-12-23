@@ -26,7 +26,7 @@ import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
 from reference import ROOT, HERE, sha, check
-from workloads import asdict, cases, plan, ENV
+from workloads import asdict, cases, plan, ENV, Case
 
 BENCH = ROOT/'bench'
 M = ROOT/'out/macro'
@@ -180,6 +180,13 @@ def execute(opts):
     data = json.loads((work/'inventory.json').read_text())
     cpus = [8,10,12,14][:opts.vcpus]
     menu = cases()
+    if opts.workloads and 'utd-probe' in opts.workloads:
+        if not opts.scope or opts.phase != 'profile':
+            raise ValueError('utd-probe requires --phase profile --scope')
+        # Positive control, never part of the default application suite.
+        command = r'my $nr=39; my $pid=$$; for (1..4096) { die unless syscall($nr)==$pid } print "4096\n"'
+        menu['utd-probe'] = Case('diagnostic', 'perl', ['/usr/bin/perl','-e',command],
+                                 4096, 'getpid calls', '4096\n')
     selected = {k:menu[k] for k in opts.workloads} if opts.workloads else menu
     body, events = plan(selected,opts.warmup,opts.iterations)
     if opts.scope:
@@ -362,7 +369,7 @@ if __name__=='__main__':
     p.add_argument('--vcpus',type=int,choices=(1,4),default=1)
     p.add_argument('--accel',choices=('kvm','tcg'),default='kvm')
     p.add_argument('--phase',choices=('pilot','baseline','profile','candidate','post-merge'),default='pilot')
-    p.add_argument('--workloads',choices=list(cases()),nargs='+')
+    p.add_argument('--workloads',choices=[*cases(),'utd-probe'],nargs='+')
     p.add_argument('--boots',type=int,default=2)
     p.add_argument('--warmup',type=int,default=1)
     p.add_argument('--iterations',type=int,default=2)

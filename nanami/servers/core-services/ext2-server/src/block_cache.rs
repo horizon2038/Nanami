@@ -25,9 +25,10 @@ pub(super) struct PeriodicFence {
     pub follow: bool,
 }
 
-/// Old versions of metadata overwritten between the data submit and fence.
+/// A bounded set of block images. Separate instances hold the pending
+/// metadata generation and the optional clean images used for comparison.
 /// The current dirty row keeps the block in the cache index. Only the
-/// writeback walk can see the old version. Keep at most one transfer window.
+/// writeback walk can see the old version. The two sets have independent byte limits.
 #[derive(Default)]
 struct SavedMetadata {
     // Sorted by disk block for the ordered writeback pass.
@@ -153,6 +154,7 @@ pub(super) struct BlockCache {
     reserve_limit: usize,
     scratch_backup: Vec<u8>,
     saved_metadata: SavedMetadata,
+    clean_metadata: SavedMetadata,
     block_size: usize,
     // Both CLOCK rings use one index. An overwrite of a cached block
     // stays in its original slot, regardless of which ring admitted it.
@@ -461,6 +463,7 @@ impl BlockCache {
             reserve_limit: 0,
             scratch_backup: vec![0; transfer_bytes],
             saved_metadata: SavedMetadata::default(),
+            clean_metadata: SavedMetadata::default(),
             block_size,
             io_slots: capacity,
             short_slots: 0,
@@ -1031,6 +1034,23 @@ impl BlockCache {
             slot
         };
         let previous = self.entries[slot];
+        if dirty == Some(BlockKind::Metadata) && resident.is_some() && previous.dirty.is_none() {
+            // The resident image is still durable. Retain only the first
+            // version, before bitmap, counter and inode edits in this epoch.
+            // Running out of space falls back to ordinary ordered writeback.
+            const LIMIT: usize = 64 * 1024;
+            if self.clean_metadata.bytes.len() < LIMIT {
+                let original = self.data.slice(slot * self.block_size, self.block_size);
+                let _ = self.clean_metadata.preserve(block, original, LIMIT);
+            }
+        } else if previous.dirty == Some(BlockKind::Metadata) && dirty == Some(BlockKind::Data) {
+            // After a role change, range writeback can send the data to
+            // disk even before the next complete writeback pass.
+            let offsets = &mut self.clean_metadata.offsets;
+            if let Ok(i) = offsets.binary_search_by_key(&block, |&(key, _)| key) {
+                offsets.remove(i);
+            }
+        }
         // Retagging an unpersisted allocation or a reused block cannot prove
         // that its former dependencies were written back.
         let data_owner = if previous.dirty.is_some() && previous.data_owner != data_owner {
@@ -1221,8 +1241,31 @@ impl BlockCache {
         self.error = Some(failure);
     }
 
+    /// Called after checking for sticky errors and draining older I/O.
+    /// Reverting a resident metadata block to its durable bytes within
+    /// one epoch creates no device dependency. Consume the proof before
+    /// selecting the new snapshot, never during its metadata continuation.
+    fn retire_restored_metadata(&mut self) {
+        let originals = &mut self.clean_metadata;
+        if self.saved_metadata.offsets.is_empty() {
+            for &(block, offset) in &originals.offsets {
+                let Some(&slot) = self.index.get(&block) else { continue };
+                let row = &mut self.entries[slot];
+                if row.dirty == Some(BlockKind::Metadata) && !row.background && !row.submitted
+                    && self.data.slice(slot * self.block_size, self.block_size)
+                        == &originals.bytes[offset..offset + self.block_size]
+                {
+                    row.dirty = None;
+                    self.dirty_count -= 1;
+                }
+            }
+        }
+        originals.clear();
+    }
+
     pub(super) fn flush(&mut self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize) -> Result<(), RequestError> {
         self.check_writable()?;
+        self.retire_restored_metadata();
         if !self.is_dirty() {
             return Ok(());
         }
@@ -1336,6 +1379,9 @@ impl BlockCache {
         &mut self, port: Word, scratch: &mut [u8], ratio: usize, first: BlockKind,
     ) -> Result<Option<PeriodicFence>, RequestError> {
         self.check_writable()?;
+        if first == BlockKind::Data {
+            self.retire_restored_metadata();
+        }
         if !self.is_dirty() {
             return Ok(None);
         }

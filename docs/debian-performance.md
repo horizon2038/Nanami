@@ -4987,3 +4987,257 @@ fourteen. For the first-command control, use
 `--plan kvm 4 2 5 1 zstd-decompress zstd-compress read-hash`.
 For the other control, use
 `--plan kvm 4 2 5 1 stream-sync write-sync zstd-decompress`.
+
+### Changes undone before ext2 writeback
+
+Truncating and repopulating a file can change allocation counters,
+bitmaps, indirect tables and inode records several times before one
+fdatasync. A comparison at each individual store misses a block
+that returns to the original bytes after several edits.
+
+On `fa111e80` we traced the actual blocks submitted at each fence.
+The diagnostic build (`fddc6287`) kept the last submission for up
+to 256 metadata blocks, invalidated by intervening data writes.
+Unknown blocks counted as changed. Device write bytes and FLUSH
+totals matched the trace on all four Alter/Linux boots. On each boot
+102–106 of 188–194 submitted metadata blocks matched a prior image.
+In 12–13 of the 50–52 passes, every block matched. These counts
+bound the opportunity in this workload. The release implementation
+has less history available. The trace only covers the four workloads
+below. See `bench/2026-12-24T00:17:42+09:00-ext2-preimage-census.json`.
+
+The candidate (`b1738648`) saves the first clean resident image before
+a metadata update. Each mount retains up to 64 KiB of payload plus
+a sorted index, enough for 16 blocks on this image. A missing image,
+allocation failure or a full buffer retains normal ordered writeback.
+A change to data invalidates that block's original image before
+range writes can reach the device. The cache pins dirty entries.
+
+After draining earlier I/O and checking writeback errors, the server
+compares all bytes while selecting a new generation. A block that
+matches its clean image no longer requires a write. A class with no
+remaining dependencies requires no device fence. The server consumes
+the comparison records before submission. A pending metadata version
+has separate storage and the continuation after a data fence never
+uses this optimization. The interval stays at one second. Directory
+invalidation, the data-before-metadata order, and barriers for
+submitted data are unchanged.
+
+#### Four synchronous workloads
+
+The plan runs `stream-sync`, `write-sync`, `write-sync-changed` and
+`sqlite-transaction` in that order. The first two write identical
+24 MiB and 4 MiB payloads after the first invocation. The third
+alternates a durable zero overwrite and a durable 4 MiB transfer with
+different data in each block. Both are verified. SQLite uses FULL
+synchronization, an integrity check and a 50,000-row result check.
+The guests run Debian 13 binaries on fresh writeback overlays with
+FLUSH enabled. Linux mounts the ext2 volume through ext4. Alter/Linux
+uses the ext2 service. The only component replaced between arms is
+ext2. KVM uses 4 GiB, host CPU 8 or CPUs 8/10/12/14, and helper CPU 2.
+
+Separate command-level QMP profiling covered two Alter/Linux boots and
+two Linux controls per arm and CPU count. For the first 24 and 4 MiB
+writes, both ext2 builds submitted 31 and 11 writes, respectively,
+and two FLUSH requests each. Repeated identical 4 MiB commands had
+zero drive writes in eight of twelve windows, and one 4 KiB write
+with a fence in the other four. A command window can overlap a timer.
+
+All twelve measured 4 MiB *changed* transfers went from 10 WRITE and
+two FLUSH requests to five WRITE and one FLUSH. Bytes submitted were
+4,222,976 and 4,198,400, respectively. The four first invocations
+also showed these counts. Each preceding zero overwrite still issued
+at least 4 MiB and a fence. Linux used eight or nine writes and one
+FLUSH on the measured transfers. SQLite's medians were 14 → 12 writes
+and five flushes in both ext2 builds, against 12 writes and four
+flushes on Linux. One new SQLite window had 19 writes and seven
+flushes. All observations are in
+`bench/2026-12-24T00:45:05+09:00-ext2-net-metadata-commands.json`.
+
+Separate timing runs used four independent pairs per CPU count,
+both A/B and B/A orders, one warmup and three measured invocations.
+All 32 boots passed. Values are medians of boot medians. Lower is
+better. Counts include startup. The plan interval includes setup,
+warmup, checks and final synchronization.
+
+| vCPUs | Metric | Linux A → B | Alter/Linux A → B |
+| ---: | --- | ---: | ---: |
+| 1 | WRITE | 234 → 234 | 216 → 147 |
+| 1 | FLUSH | 34 → 34 | 50 → 38.5 |
+| 1 | Repeated 24 MiB, ms | 56.03 → 91.13 | 44.38 → 32.93 |
+| 1 | Repeated 4 MiB, ms | 132.23 → 89.04 | 23.19 → 8.28 |
+| 1 | Changed 4 MiB, ms | 73.96 → 206.19 | 87.11 → 37.43 |
+| 1 | SQLite, ms | 72.77 → 191.07 | 113.79 → 68.33 |
+| 1 | Through sync, s | 2.39 → 3.82 | 2.36 → 2.39 |
+| 4 | WRITE | 231.5 → 233 | 216 → 144 |
+| 4 | FLUSH | 34 → 34 | 50 → 37 |
+| 4 | Repeated 24 MiB, ms | 37.83 → 153.09 | 47.84 → 34.48 |
+| 4 | Repeated 4 MiB, ms | 59.57 → 198.42 | 22.58 → 9.16 |
+| 4 | Changed 4 MiB, ms | 67.32 → 76.54 | 105.41 → 148.52 |
+| 4 | SQLite, ms | 179.77 → 214.12 | 139.47 → 150.23 |
+| 4 | Through sync, s | 2.53 → 3.66 | 3.38 → 3.79 |
+
+In all eight pairs the repeated identical writes completed sooner
+and device WRITE and FLUSH counts fell. Drive reads stayed at 265.
+Changed transfers finished sooner in four pairs. There is no consistent
+plan-level speedup. Linux control times rose 59.6% and 45.0%.
+Cumulative FLUSH time on four vCPUs rose 23.5% on Alter/Linux and
+67.3% on Linux. An 11.03 s Alter/Linux boot on one vCPU included
+a single 8.74 s SQLite invocation, confirmed by the host. Cumulative
+FLUSH time was 9.86 s for that boot. This does not isolate a single
+command's I/O wait. Every boot and command is retained.
+
+See `bench/2026-12-24T00:50:21+09:00-ext2-unchanged-metadata.json`
+and `bench/figures/2026-12-24T00:50:21+09:00-ext2-net-metadata-costs/index.html`.
+
+#### Independent changed-data control
+
+The changing-file case had opposite timing changes across CPU
+counts and across plan contexts. We repeated it alone with seven
+measured commands after one warmup, both orders, four pairs per CPU
+count. All 1,024 command events passed in 32 boots. Zero overwrite,
+synchronization and checksum validation remain in the full plan.
+
+| vCPUs | Metric | Linux A → B | Alter/Linux A → B |
+| ---: | --- | ---: | ---: |
+| 1 | WRITE | 147 → 147 | 165 → 90 |
+| 4 | WRITE | 153.5 → 151.5 | 165 → 90 |
+| 1 | FLUSH | 18 → 18 | 34 → 19 |
+| 4 | FLUSH | 18 → 18 | 34 → 19 |
+| 1 | Through sync, s | 2.62 → 2.90 | 1.78 → 0.71 |
+| 4 | Through sync, s | 2.03 → 2.46 | 2.29 → 2.22 |
+
+All eight pairs had fewer WRITE and FLUSH operations. The four
+single-vCPU pairs also had shorter command medians, 17.19 → 14.66 ms
+overall. Four-vCPU command medians changed 149.64 → 16.82, 21.91 →
+17.90, 184.23 → 174.27 and 18.55 → 176.01 ms. Although three pairs
+finished sooner, the median across boots rose 12.0%. Linux control
+medians rose 72.4%. The improved submission counts are reproducible.
+The four-vCPU timings are inconclusive. See
+`bench/2026-12-24T01:18:16+09:00-ext2-unchanged-metadata-changing-writes.json`.
+
+#### Fourteen-workload control
+
+The first 32 boots compared the same fourteen workloads as the
+preceding evaluation. Both implementations read 746 times per boot
+at the median. All eight pairs sent fewer writes and flushes. All
+four single-vCPU pairs finished sooner. On four vCPUs, three pairs
+took longer, 17.63 → 19.48 s at the median (+10.5%), with cumulative
+FLUSH time of 5.16 → 6.62 s. Linux control time rose 8.8%. The
+four-vCPU OpenSSL file encryption command rose 7.2% with all four
+pairs slower. See
+`bench/2026-12-24T01:10:46+09:00-ext2-unchanged-metadata-mixed.json`.
+
+We added four pairs on four vCPUs under the same configuration and
+in both orders. Those four pairs alone were 3.9% faster at the median.
+The table includes the original pairs at both CPU counts. It covers
+all 13,056 command events across 48 boots. Smaller values are better.
+
+| vCPUs | Metric | Linux A → B | Alter/Linux A → B | Fewer or faster pairs on Alter/Linux |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | WRITE | 376.5 → 376 | 549 → 452.5 | 4/4 |
+| 4 | WRITE | 363.5 → 368 | 575.5 → 486.5 | 8/8 |
+| 1 | FLUSH | 34 → 34 | 74.5 → 60 | 4/4 |
+| 4 | FLUSH | 34 → 34 | 77.5 → 65 | 8/8 |
+| 1 | Through sync, s | 10.50 → 10.83 | 15.72 → 14.27 | 4/4 |
+| 4 | Through sync, s | 10.27 → 10.75 | 18.22 → 18.42 | 3/8 |
+
+The observed four-vCPU paired differences ranged from −109 to −44
+WRITE requests and −15 to −6 FLUSH requests. Repeated identical
+24 MiB and 4 MiB commands improved in all twelve pairs. Alter/Linux
+write volume changed from 248.76 to 244.53 MiB on one vCPU and from
+253.30 to 256.46 MiB on four. The four-vCPU changing-file command
+rose 24.2% at the median, with four pairs faster and four slower.
+The paired median difference interval spans −119.17 to +98.19 ms.
+Cumulative FLUSH time changed from 5.67 to 6.09 s on four vCPUs.
+These data support fewer device submissions and faster repeated
+identical commands. The four-vCPU plan still has no demonstrated
+end-to-end improvement. See
+`bench/2026-12-24T01:21:33+09:00-ext2-net-metadata-all-mixed.json`
+and `bench/figures/2026-12-24T01:21:34+09:00-ext2-net-metadata-costs/index.html`.
+
+OpenSSL file encryption rose 3.4% on four vCPUs across all eight
+mixed pairs with seven slower. We repeated encryption, decryption
+and the 16-pass read hash together on four vCPUs, alternating orders.
+All 16 boots passed with one warmup and seven measured invocations.
+Medians rose 2.5%, 2.3% and 0.9%, respectively. The measured command
+total rose 1.4% with four slower pairs. Through sync rose 1.4% with
+two slower pairs and Linux control time rose 28.9%. The small
+encryption increase remains a concern on four vCPUs. The single-vCPU
+mixed result was 5.2% faster. The aggregate mixed and file timings
+do not show a large repeatable regression. Report the overhead
+alongside the reduction in requests. See
+`bench/2026-12-24T01:24:57+09:00-ext2-net-metadata-regular-files.json`.
+
+The evaluation with per-boot matched Linux ratios is
+`bench/2026-12-24T01:24:57+09:00-ext2-net-metadata-evaluation.json`.
+For the full mixed plan these ratios changed from 1.50× to 1.39×
+at one vCPU and 1.90× to 1.69× at four vCPUs. The operating systems
+ran in separate boots and their storage delays can differ.
+
+#### CPU placement and clock variation
+
+The first 12 KVM boots tested 34 syscall metrics, seven functional
+checks, 24 populated forks and 68 CPU placement checks per boot.
+Four-vCPU guest CPU 0 showed increases above 10% on raw clock_gettime,
+newfstatat and statx. On this placement we added eight boots, BAAB
+then ABBA, preserving the original ABBA. Median increases for the two
+stat calls fell to 0.11% and 0.21%. The raw CLOCK_MONOTONIC call
+rose 29.72 → 33.21 µs (+11.7%, five of six pairs slower). The paired
+median difference interval spans −1.16 to +8.29 µs. No other syscall
+median rose more than 10% in the expanded comparison. See
+`bench/2026-12-24T00:48:25+09:00-ext2-net-metadata-syscall-followup.json`
+and `bench/2026-12-24T00:55:25+09:00-ext2-net-metadata-boot-checks.json`.
+
+We also ran the existing `vdso-clock.c` diagnostic from `1dc251da`
+with argument `hpet`, four vCPUs on guest CPU 0, ABBA then BAAB.
+A first launch omitted the argument and ran the default suite with a
+missing exec target. It exited 16 without producing counter timings.
+Its record is `bench/2026-12-24T00:55:42+09:00-hpet-failed-launch.json`.
+All eight correctly configured boots passed placement and clock
+checks for ten paths, each with 48 warmups and 1,024 measurements.
+
+| Median of boot medians, µs | A | B |
+| --- | ---: | ---: |
+| Two 64-bit HPET reads | 30.892 | 26.794 |
+| vDSO monotonic | 30.962 | 26.955 |
+| glibc monotonic | 31.057 | 27.025 |
+| Raw clock_gettime | 34.454 | 30.351 |
+| Raw clock_getres with output | 2.109 | 2.109 |
+
+The raw clock reversed direction. Its correlation with the two
+counter loads across boots was 0.9998. This demonstrates sensitivity
+to virtual device latency. The cause of the original clock increase
+is unresolved. Keep the syscall and HPET populations separate.
+See `bench/2026-12-24T01:05:47+09:00-ext2-net-metadata-hpet.json`.
+
+#### Reproduction
+
+Start from a prepared `fa111e80` release bundle with its matching
+submodules. The comparison keeps the loadable image and exported
+symbols intact when stripping local symbols to fit the archive.
+The local launcher allowed 120 seconds to greet QMP while paused.
+Normal command timeouts applied once running.
+
+```bash
+base=$(git rev-parse fa111e80)
+sync_cases=(stream-sync write-sync write-sync-changed sqlite-transaction)
+mixed=(stream-sync write-sync zstd-decompress openssl-encrypt openssl-decrypt
+       tar-create tar-extract git-clone tar-shards read-hash read-hash-16
+       copy-4k sqlite-transaction write-sync-changed)
+args=(--base "out/macro/periodic-builds/$base" --build-ext2
+      --before "$base" --after b1738648 --wait-lock --timeout 210
+      --label "ext2 restored metadata")
+for cases in sync_cases mixed; do
+    declare -n items="$cases"
+    plans=(--plan kvm 1 2 3 1 "${items[@]}" --plan kvm 4 2 3 1 "${items[@]}")
+    taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}" "${plans[@]}"
+    taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}" "${plans[@]}" --reverse
+done
+```
+
+Repeat the four-vCPU mixed plan once in each order. For separate
+command profiling use the synchronous plan with `--blocks-only`.
+For the changing-file control use `--plan kvm 1 2 7 1 write-sync-changed`
+and the corresponding four-vCPU plan in both orders. For the other
+control use `--plan kvm 4 2 7 1 openssl-encrypt openssl-decrypt read-hash-16`.

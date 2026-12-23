@@ -24,6 +24,30 @@ class VirtualClock(unittest.TestCase):
         for rates in ([], [0], [None], [True], [1000, 2000], [1000, 1000.0]):
             self.assertIsNone(query(rates))
 
+    def test_fork_wait_is_explicit_and_composes_with_vm_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'probe'
+            for vm in (False, True):
+                names = ['timer_floor'] + [f'case{i}' for i in range(30)]
+                if vm:
+                    names.extend(sorted(bench.VM_CASES))
+                names.append('fork_and_wait')
+                text = (f'PLACEMENT apic=1 checks={2 * len(names)}\n'
+                        'COUNTER ticks=3000 ns=1000 warmup=48 kernel=Linux release=1\n'
+                        + ''.join(f'ROW {name} 256 3 3 3 3 3 768\n' for name in names)
+                        + 'SYSCALL-LATENCY-PASS\n')
+                path.write_text(text)
+                capture = bench.parse(path, vm_worker=vm, fork_wait=True)
+                self.assertEqual(capture['samples']['fork_and_wait']['n'], 256)
+                with self.assertRaises(ValueError):
+                    bench.parse(path, vm_worker=vm)
+                for bad in [text.replace('fork_and_wait', 'missing'),
+                            text.replace('256 3 3 3 3 3 768', '64 3 3 3 3 3 192'),
+                            text.replace('checks=', 'checks=5')]:
+                    path.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        bench.parse(path, vm_worker=vm, fork_wait=True)
+
     def test_vm_extension_is_explicit_and_requires_all_three_cases(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'probe'

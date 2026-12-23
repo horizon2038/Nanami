@@ -70,6 +70,17 @@ the socket or mapping, and child reaping happen outside the interval.
 `fork_parent` ends on return to the parent. The mmap cases exclude first
 touch. `timer_floor` measures an empty bracket. No floor is subtracted.
 
+To measure a full child lifecycle, compile with `-DBENCH_FORK_WAIT` and
+pass `--fork-wait` to both `syscall_latency.py` and `compare_syscalls.py`.
+This adds `fork_and_wait` after `fork_parent`. It includes the raw fork,
+the child's exit, the parent's wait and the returned PID check. The
+parent checks the child's exit status after each interval. The 48
+warmups and 256 samples each create and reap a separate child. Combining
+this option with `-DBENCH_VM_WORKER` and `--vm-worker` produces 35 rows
+and 70 placement checks. Keep the default periodic series separate.
+The two fork rows are independent samples and may experience different
+scheduling delays.
+
 TSC measurements include preemption and guest scheduling. By default the
 conversion to nanoseconds uses the guest monotonic clock over the entire run.
 Check the calibration against the virtual TSC rate. A change in the clock

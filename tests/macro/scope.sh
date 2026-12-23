@@ -14,7 +14,7 @@ if [[ $# == 2 ]]; then
     [[ $2 =~ ^[1-9][0-9]*$ ]]
     export NANAMI_SCOPE_TSC_HZ=$2
 fi
-NANAMI_LINUX_UNSUPPORTED_TRACE=1 cargo build --locked --manifest-path apps/alter/linux/Cargo.toml \
+NANAMI_SCOPE_UTD=1 NANAMI_LINUX_UNSUPPORTED_TRACE=1 cargo build --locked --manifest-path apps/alter/linux/Cargo.toml \
   --target "$PWD/targets/x86_64/x86_64-unknown-a9n.json" -Z json-target-spec \
   -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem \
   --features embedded-receiver,syscall-scope --release

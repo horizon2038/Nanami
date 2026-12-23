@@ -1,5 +1,6 @@
 """Assemble a reusable pair of test images from a pinned revision."""
 import json
+import utd
 from pathlib import Path
 import shutil
 import subprocess as sp
@@ -45,13 +46,23 @@ def prepare(inputs,revision,builds,*,alpha_exec=False,alpha_scope_hz=None):
             sp.run(command,check=True)
             for name,path in boot_images(stage).items():
                 shutil.copyfile(path,stage/name)
+            target = stage/'src/nanami/servers/target'
+            receiver = (target/'x86_64-unknown-none/release/utd-receiver').read_bytes()
+            release = (target/'x86_64-unknown-a9n/release/alter-linux').read_bytes()
+            embedded = {'release':utd.embedded(release,receiver)}
             sp.run([HERE/'profile.sh',stage],check=True)
             sp.run([HERE/'scope.sh',stage]+([str(alpha_scope_hz)] if alpha_scope_hz else []),check=True)
+            for key in ('alter-profile','alter-scope'):
+                # Older revisions can still be used for release comparisons.
+                # A diagnostic without a receiver will be rejected at launch.
+                server = (stage/key).read_bytes()
+                if receiver in server:
+                    embedded[key] = utd.embedded(server,receiver)
             bundle = Path(temp)/'bundle'
             bundle.mkdir()
             for name in ARTIFACTS:
                 (stage/name).rename(bundle/name)
-            manifest = dict(owner='nanami-debian-macro-v1',commit=rev,
+            manifest = dict(owner='nanami-debian-macro-v1',commit=rev,utd=embedded,
                             files={name:sha(bundle/name) for name in ARTIFACTS})
             (bundle/'build.json').write_text(json.dumps(manifest,indent=2)+'\n')
             bundle.rename(out)

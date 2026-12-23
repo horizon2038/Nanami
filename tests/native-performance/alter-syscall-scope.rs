@@ -861,3 +861,79 @@ fn exec_and_scalar_writes_partition_io_without_changing_dispatch_totals() {
     assert_eq!(observer.io_totals().unwrap().iter().map(|r| r.ticks).sum::<u64>(), 10);
     assert!(observer.totals().unwrap().iter().all(|r| *r == Total::default()));
 }
+
+#[test]
+fn placement_replies_count_only_during_the_owning_command() {
+    let mut c = Controller::new();
+    c.placement(257, false, true, Some(true));
+    assert!(c.placements().is_empty());
+    c.command(7, b"nscope.count", || Some(1)).unwrap();
+    for reply in [Some(true), Some(false), None] {
+        c.placement(257, false, true, reply);
+    }
+    c.placement(257, false, false, Some(false));
+    c.placement(257, true, false, Some(true));
+    c.placement(5, false, true, Some(true));
+    assert!(c.command(8, b"nscope.count", || Some(2)).is_err());
+    assert!(c.command(8, b"nscope.stop", || Some(3)).is_err());
+    let Command::Stopped(summary) = c.command(7, b"nscope.stop", || Some(4)).unwrap() else {
+        panic!("expected completion");
+    };
+    assert!(summary.valid);
+    c.placement(5, false, true, None);
+    let rows = c.placements();
+    assert_eq!(rows.len(), 4);
+    assert_eq!((rows[0].accepted, rows[0].declined, rows[0].failed), (1, 1, 1));
+    assert_eq!(rows[1].accepted, 1);
+    assert_eq!(rows[2].declined, 1);
+    assert_eq!(rows[3].failed, 0);
+    c.command(7, b"nscope.time", || Some(5)).unwrap();
+    assert!(c.placements().is_empty());
+    c.retire(7);
+    c.placement(5, false, true, None);
+    assert!(c.placements().is_empty());
+}
+
+#[test]
+fn incomplete_placement_data_invalidates_the_scope() {
+    let mut c = Controller::new();
+    c.command(7, b"nscope.count", || Some(1)).unwrap();
+    for number in 0..SYSCALLS {
+        c.placement(number, false, true, Some(true));
+    }
+    let Command::Stopped(summary) = c.command(7, b"nscope.stop", || Some(2)).unwrap() else {
+        panic!("expected completion");
+    };
+    assert!(!summary.valid);
+}
+
+#[test]
+fn route_observations_separate_contexts_and_installs_by_epoch() {
+    use controller::Routes;
+    let mut c = Controller::new();
+    c.supervisor_entry(true, true);
+    assert_eq!(c.routes, Routes::default());
+    c.command(7, b"nscope.count", || Some(1)).unwrap();
+    for _ in 0..3 { c.supervisor_entry(true, true); }
+    c.supervisor_entry(true, false);
+    c.supervisor_entry(false, true);
+    c.receiver_attempt(true, true);
+    c.receiver_attempt(false, true);
+    c.receiver_attempt(false, false);
+    c.receiver_sample(3);
+    c.receiver_sample(1);
+    c.receiver_handback(4);
+    c.receiver_handback(5);
+    c.command(7, b"nscope.stop", || Some(2)).unwrap();
+    c.receiver_attempt(true, true);
+    assert_eq!(c.routes, Routes { other: 1, fast: 3, saved: 1, private: 1, shared: 1, declined: 1,
+        eligible: 2, longest: 3, handbacks: 2, local: 9 });
+    c.command(7, b"nscope.count", || Some(3)).unwrap();
+    assert_eq!(c.routes, Routes::default());
+    c.routes.fast = u64::MAX;
+    c.supervisor_entry(true, true);
+    let Command::Stopped(summary) = c.command(7, b"nscope.stop", || Some(4)).unwrap() else {
+        panic!("expected completion");
+    };
+    assert!(!summary.valid);
+}

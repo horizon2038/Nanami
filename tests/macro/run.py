@@ -20,12 +20,13 @@ from alpha_payload import loaded_elf
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
+import utd
 from paired import SYSTEMS, coverage, plan_matches
 import exec_profile
 from machine import boot
 from prepare import boot_images, prepare, prune_builds
 from reference import ROOT, HERE, sha, check
-from workloads import asdict, cases, plan, ENV
+from workloads import asdict, cases, plan, ENV, Case
 
 BENCH = ROOT/'bench'
 M = ROOT/'out/macro'
@@ -96,8 +97,9 @@ def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
             check(stage/'measure-scope',sha(base/'measure-scope'))
         binary = directory/name
         shutil.copy2(stage/name,binary)
-        receiver = sha(stage/'utd-receiver')
-    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver,
+        receiver = utd.embedded(binary.read_bytes(),(stage/'utd-receiver').read_bytes())
+    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver['sha256'],
+                       receiver=receiver,
                        loaded_sha256=loaded_elf(binary.read_bytes()))
 
 
@@ -146,7 +148,7 @@ def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
                         if not diagnostic['totals_ns'].get('exec'):
                             record.update(status='failed',error='Missing timed Alpha exec sample')
                             break
-            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
+            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None),require_utd=opts.scope)
             save(path,doc)
             print(record['status'],record.get('error',''),[(t['workload'],
                 round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
@@ -178,6 +180,13 @@ def execute(opts):
     data = json.loads((work/'inventory.json').read_text())
     cpus = [8,10,12,14][:opts.vcpus]
     menu = cases()
+    if opts.workloads and 'utd-probe' in opts.workloads:
+        if not opts.scope or opts.phase != 'profile':
+            raise ValueError('utd-probe requires --phase profile --scope')
+        # Positive control, never part of the default application suite.
+        command = r'my $nr=39; my $pid=$$; for (1..4096) { die unless syscall($nr)==$pid } print "4096\n"'
+        menu['utd-probe'] = Case('diagnostic', 'perl', ['/usr/bin/perl','-e',command],
+                                 4096, 'getpid calls', '4096\n')
     selected = {k:menu[k] for k in opts.workloads} if opts.workloads else menu
     body, events = plan(selected,opts.warmup,opts.iterations)
     if opts.scope:
@@ -246,9 +255,9 @@ def execute(opts):
             changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
             doc['metadata']['profile'].update(observer='owner-checked syscall-scope and QMP blockstats',
                 server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
-                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1','NANAMI_SCOPE_UTD':'1'},
                 scope_tsc_hz=opts.scope_tsc_hz,
-                includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
+                includes='supervisor observations with local UtD enabled, excluding local completions, through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:
             changes['/bin/alter-linux'] = work/'alter-profile'
             doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},
@@ -296,7 +305,18 @@ def execute(opts):
         if not plan_matches(doc):
             raise ValueError('guest command plan differs from saved workload definitions')
         pressure_observer(meta,ext2 or boot_images(work)['ext2-server'])
-        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
+        if opts.alter_only:
+            receiver = meta['alter_build'].get('receiver')
+        else:
+            key = 'alter-scope' if opts.scope else (
+                'alter-profile' if '/bin/alter-linux' in changes else 'release')
+            receiver = meta.get('build_bundle',{}).get('utd',{}).get(key)
+        if '/bin/alter-linux' in changes and not receiver:
+            raise ValueError('rebuild the replacement with UtD receiver evidence')
+        # Legacy release bundles have no reference receiver. Preserve that distinction.
+        launch = meta['utd'] = dict(receiver=receiver)
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,
+                                 alpha=alpha,launch=launch)
         check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}
@@ -349,7 +369,7 @@ if __name__=='__main__':
     p.add_argument('--vcpus',type=int,choices=(1,4),default=1)
     p.add_argument('--accel',choices=('kvm','tcg'),default='kvm')
     p.add_argument('--phase',choices=('pilot','baseline','profile','candidate','post-merge'),default='pilot')
-    p.add_argument('--workloads',choices=list(cases()),nargs='+')
+    p.add_argument('--workloads',choices=[*cases(),'utd-probe'],nargs='+')
     p.add_argument('--boots',type=int,default=2)
     p.add_argument('--warmup',type=int,default=1)
     p.add_argument('--iterations',type=int,default=2)

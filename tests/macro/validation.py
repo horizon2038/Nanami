@@ -4,10 +4,11 @@ import io
 import os
 
 import network
+import utd
 from paired import coverage
 
 
-def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
+def validate(boot_record,events,scoped=False,scope_tsc_hz=None,*,require_utd=False):
     epoch = 0
     rows = boot_record['samples']
     downloads = sum(e['workload']=='http-download' and e['phase']=='timed' for e in events)
@@ -25,6 +26,11 @@ def validate(boot_record,events,scoped=False,scope_tsc_hz=None):
                 if packet['epoch']<=epoch or not packet['syscalls']:
                     errors.append('stale or empty scope')
                 epoch = packet['epoch']
+                if require_utd:
+                    try:
+                        utd.routes(row.get('profile',[]),epoch,required=True)
+                    except ValueError as error:
+                        errors.append(str(error))
                 if packet['clock'] != (scope_tsc_hz<<8 | 3 if scope_tsc_hz else 2):
                     errors.append('unexpected scope clock')
         if row['exit_code']!=0:
@@ -110,7 +116,8 @@ def replay(doc):
                 raise ValueError('inconsistent scope packet')
             sample['scope'] = parsed
             item['scopes'] += 1
-        validate(copy,doc['events'],profile.get('feature')=='syscall-scope',profile.get('scope_tsc_hz'))
+        validate(copy,doc['events'],profile.get('feature')=='syscall-scope',profile.get('scope_tsc_hz'),
+                 require_utd=profile.get('env',{}).get('NANAMI_SCOPE_UTD')=='1')
         item['validation_matches'] = (
             not item['raw_mismatches'] and copy['trials']==boot.get('trials') and
             all(a['errors']==b.get('errors') for a,b in zip(copy['samples'],boot['samples'],strict=True)))

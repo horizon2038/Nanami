@@ -107,7 +107,42 @@ impl GraphicsTotals {
     }
 }
 
+/// Supervisor requests issued while a command is being profiled.
+/// A reply is the resulting placement, so false acknowledges a return.
+/// Do not infer how many tasks actually changed CPUs from these counts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Placement {
+    pub number: usize,
+    pub startup: bool,
+    pub local: bool,
+    pub accepted: u64,
+    pub declined: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Routes {
+    pub other: u64,
+    pub fast: u64,
+    pub saved: u64,
+    pub private: u64,
+    pub shared: u64,
+    pub declined: u64,
+    pub eligible: u64,
+    pub longest: u8,
+    pub handbacks: u64,
+    pub local: u64,
+}
+
+impl Routes {
+    const EMPTY: Self = Self { other: 0, fast: 0, saved: 0, private: 0, shared: 0, declined: 0,
+        eligible: 0, longest: 0, handbacks: 0, local: 0 };
+}
+
 pub(crate) struct Controller {
+    placements: Vec<Placement>,
+    placement_overflow: bool,
+    pub(crate) routes: Routes,
     // Dispatch and top-level events use independent ledgers because the
     // latter encloses the former. Never recreate either epoch on stop/cancel.
     ledger: Vec<Ledger>,
@@ -164,13 +199,15 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 
 impl Controller {
     pub(crate) const fn new() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new() }
+        Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
+            placements: Vec::new(), placement_overflow: false, routes: Routes::EMPTY }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
-        Self { ledger: Vec::new(), completed: None, clock: SCOPE_CLOCK, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new() }
+        Self { ledger: Vec::new(), completed: None, clock: SCOPE_CLOCK, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
+            placements: Vec::new(), placement_overflow: false, routes: Routes::EMPTY }
     }
 
     pub(crate) fn command(
@@ -186,6 +223,8 @@ impl Controller {
         if let Some(mode) = mode {
             if mode == Mode::Time { self.gaps.reserve_pairs()?; }
             if self.ledger.is_empty() {
+                // No allocation or serial output during a placement request.
+                self.placements.try_reserve_exact(64).map_err(|_| Error::NoMemory)?;
                 self.ledger.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
                 for _ in 0..4 { self.ledger.push(Ledger::new()); }
             }
@@ -210,6 +249,9 @@ impl Controller {
             self.gaps.reset(mode == Mode::Time);
             self.graphics = GraphicsTotals::EMPTY;
             self.callers.reset();
+            self.placements.clear();
+            self.placement_overflow = false;
+            self.routes = Routes::EMPTY;
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
@@ -222,7 +264,7 @@ impl Controller {
             let shared = self.shared.get_mut()[0].stop(owner, now)?;
             summary.valid &= shared.valid && shared.epoch == summary.epoch;
             summary.valid &= self.gaps.valid;
-            summary.valid &= !self.graphics.overflow;
+            summary.valid &= !self.graphics.overflow && !self.placement_overflow;
             summary.valid &= self.callers.matches(self.ledger[0].totals());
             self.completed = Some((owner, summary));
             Ok(Command::Stopped(summary))
@@ -368,14 +410,81 @@ impl Controller {
         Some(&self.ledger.get(3)?.totals()[..IO_PHASE_NAMES.len()])
     }
 
-    fn graphics_active(&self) -> bool {
+    // Count only supervisor observations. The receiver need not publish
+    // or mutate any guest data. An installation is not a local completion.
+    pub(crate) fn supervisor_entry(&mut self, utd: bool, fast: bool) {
+        self.route(|r| if !utd { &mut r.other } else if fast { &mut r.fast } else { &mut r.saved });
+    }
+
+    pub(crate) fn receiver_attempt(&mut self, shared: bool, installed: bool) {
+        self.route(|r| if !installed { &mut r.declined } else if shared { &mut r.shared } else { &mut r.private });
+    }
+
+    pub(crate) fn receiver_sample(&mut self, depth: u8) {
+        if !self.scope_active() { return; }
+        self.routes.longest = self.routes.longest.max(depth);
+        self.route(|r| &mut r.eligible);
+    }
+
+    // The receiver reports its lifetime count on a normal handback.
+    // A forced detach need not report. Never use this to authorize a reply.
+    pub(crate) fn receiver_handback(&mut self, replies: u64) {
+        if !self.scope_active() { return; }
+        self.route(|r| &mut r.handbacks);
+        match self.routes.local.checked_add(replies) {
+            Some(count) => self.routes.local = count,
+            None => self.placement_overflow = true,
+        }
+    }
+
+    fn route(&mut self, select: impl FnOnce(&mut Routes) -> &mut u64) {
+        if !self.scope_active() { return; }
+        let slot = select(&mut self.routes);
+        match slot.checked_add(1) {
+            Some(count) => *slot = count,
+            None => self.placement_overflow = true,
+        }
+    }
+
+    pub(crate) fn placement(&mut self, number: usize, startup: bool, local: bool, reply: Option<bool>) {
+        if !self.scope_active() { return; }
+        let number = number.min(SYSCALLS);
+        let rows = &mut self.placements;
+        let index = match rows.iter().position(|p|
+            p.number == number && p.startup == startup && p.local == local)
+        {
+            Some(i) => i,
+            None if rows.len() < rows.capacity() => {
+                rows.push(Placement { number, startup, local, ..Placement::default() });
+                rows.len() - 1
+            }
+            None => {
+                self.placement_overflow = true;
+                return;
+            }
+        };
+        let entry = &mut rows[index];
+        let count = match reply {
+            Some(placed) if placed == local => &mut entry.accepted,
+            Some(_) => &mut entry.declined,
+            None => &mut entry.failed,
+        };
+        match count.checked_add(1) {
+            Some(value) => *count = value,
+            None => self.placement_overflow = true,
+        }
+    }
+
+    pub(crate) fn placements(&self) -> &[Placement] { &self.placements }
+
+    fn scope_active(&self) -> bool {
         // Only inspect scope ownership: quantity collection needs no clock,
         // and must stop immediately on stop/cancel or owner retirement.
         self.ledger.first().is_some_and(|ledger| ledger.sample(None).is_some())
     }
 
     pub(crate) fn graphics_region(&mut self, width: usize, height: usize, full: bool) {
-        if !self.graphics_active() { return; }
+        if !self.scope_active() { return; }
         let g = &mut self.graphics;
         GraphicsTotals::add(&mut g.regions, 1, &mut g.overflow);
         GraphicsTotals::add(&mut g.full_regions, u64::from(full), &mut g.overflow);
@@ -387,14 +496,14 @@ impl Controller {
     }
 
     pub(crate) fn graphics_copy(&mut self, bytes: u64, queries: u64) {
-        if !self.graphics_active() { return; }
+        if !self.scope_active() { return; }
         let g = &mut self.graphics;
         GraphicsTotals::add(&mut g.copied_bytes, bytes, &mut g.overflow);
         GraphicsTotals::add(&mut g.page_queries, queries, &mut g.overflow);
     }
 
     pub(crate) fn graphics_publish(&mut self, success: bool) {
-        if !self.graphics_active() { return; }
+        if !self.scope_active() { return; }
         let g = &mut self.graphics;
         GraphicsTotals::add(&mut g.publishes, 1, &mut g.overflow);
         GraphicsTotals::add(&mut g.publish_errors, u64::from(!success), &mut g.overflow);

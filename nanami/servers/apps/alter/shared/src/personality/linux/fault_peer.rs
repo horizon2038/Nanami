@@ -40,6 +40,18 @@ mod native {
         files: &'a [LinuxFile],
     }
 
+    fn current_view(runtime: &Runtime, slot: usize) -> Current<'_> {
+        let task = &runtime.managed[slot];
+        Current {
+            runtime,
+            pid: task.pid,
+            brk: task.program_break,
+            parent: task.parent_pid,
+            group: task.job.group,
+            files: &task.files,
+        }
+    }
+
     impl local::View for Current<'_> {
         fn pid(&self) -> Word {
             self.pid
@@ -86,9 +98,11 @@ mod native {
         args: [Word; 6],
         result: isize,
     ) -> Result<(), ()> {
+        // Macro profiles count supervisor entries while preserving the
+        // release receiver. Other profilers still request complete ledgers.
+        let profiling = crate::common::syscall_profile::ENABLED || cfg!(feature = "syscall-scope");
         if CODE.is_empty()
-            || crate::common::syscall_profile::ENABLED
-            || cfg!(feature = "syscall-scope")
+            || (profiling && option_env!("NANAMI_SCOPE_UTD") != Some("1"))
             || runtime.syscall_filters.active(pid)
             || runtime.signals_pending
             || runtime.trace_ever_enabled
@@ -114,14 +128,7 @@ mod native {
         {
             return Ok(());
         }
-        let current = Current {
-            runtime,
-            pid,
-            brk: task.program_break,
-            parent: task.parent_pid,
-            group: task.job.group,
-            files: &task.files,
-        };
+        let current = current_view(runtime, slot);
         let shared = task.tgid != pid || task.vm_group != pid
             || runtime.vm_member_indices(pid).count() != 1;
         let mut next = route;
@@ -134,14 +141,27 @@ mod native {
         } else {
             call.admits(&current, result as Word)
         };
+        #[cfg(feature = "syscall-scope")]
+        if matches {
+            runtime.syscall_scope.receiver_sample(match route {
+                Route::Counting(n) => n + 1,
+                _ => 1,
+            });
+        }
         if !next.observe(matches) {
             if next != route { runtime.fault_routes[slot].set(next); }
             return Ok(());
         }
+        // The sample mutates the controller. Borrow a fresh view only
+        // when admission reaches the installation threshold.
+        #[cfg(feature = "syscall-scope")]
+        let current = current_view(runtime, slot);
         if shared {
             let state = local::ThreadSnapshot::capture(task.tgid, &current);
             let installed = state.result(number) == Some(result as Word)
                 && install_thread(runtime, slot, state)?;
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.receiver_attempt(true, installed);
             runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
             return Ok(());
         }
@@ -193,6 +213,8 @@ mod native {
             state.authorize_input(page);
         }
         let installed = install_snapshot(runtime, pid, state)?;
+        #[cfg(feature = "syscall-scope")]
+        runtime.syscall_scope.receiver_attempt(false, installed);
         runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
         Ok(())
     }
@@ -320,7 +342,12 @@ pub fn place(
                 p.pid != 0 && !p.exited && p.pid != parent && p.pid != pid
                     && (p.tgid == parent || p.parent_pid == parent)));
         runtime.managed[slot].burst.startup_reply(stamp, waiting, |local|
-            nanami_runtime::request_process_burst_placement(pid, local).ok());
+            {
+                let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+                #[cfg(feature = "syscall-scope")]
+                runtime.syscall_scope.placement(number, true, local, reply);
+                reply
+            });
         return;
     }
     let short = match *action {
@@ -365,7 +392,12 @@ pub fn place(
         _ => false,
     };
     let stamp = if short { nanami_runtime::diagnostics::local_stamp() } else { None };
-    task.burst.observe(stamp, |local| nanami_runtime::request_process_burst_placement(pid, local).ok());
+    task.burst.observe(stamp, |local| {
+            let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.placement(number, false, local, reply);
+            reply
+        });
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -503,6 +535,8 @@ pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAc
         return None;
     }
     let pcb = task.pcb;
+    #[cfg(feature = "syscall-scope")]
+    runtime.syscall_scope.receiver_handback(request.arg0 as u64);
     // A9N cancels the guest's unresolved fault and the peer's callback.
     // Only an unhandled invalid kernel call is rewound by suspend. Re-execute
     // it under the original resolver; memory faults already point at the IP.

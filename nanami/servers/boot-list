@@ -5,7 +5,7 @@
 # Preferred CPU for a priority class: @placement <priority> <cpu>.
 # Exact @process affinity wins; absent CPUs retain ordinary round-robin.
 # Start sealed priority-4 forks on their supervisor's CPU until they create
-# a shared address-space peer. Workers and drivers use automatic placement.
+# a shared address-space peer. Workers use automatic placement.
 @fork-local 4
 @placement 21 0
 @placement 22 0
@@ -21,7 +21,8 @@
 @process ./bin/intel-graphics-server priority=24
 @process ./bin/virtio-gpu-server priority=24
 @process ./bin/ps2-server priority=28
-@process ./bin/virtio-net priority=23
+# Keep synchronous RX batches and TX calls local to network-service.
+@process ./bin/virtio-net priority=23 placement=22
 @process ./bin/intel-net priority=23
 @process ./bin/hpet-server priority=30
 @process ./bin/timer-server priority=30

@@ -9,6 +9,8 @@ import tempfile
 from run import lock_runner, BENCH, M, ROOT, boot_images, build_alter, execute, read, check, sha
 from analyze import compare
 import alpha_payload
+from images import OFFSET
+from newc import ArchiveFull, replace_ext2
 from workloads import cases
 
 
@@ -71,6 +73,32 @@ def ext2_source_changes(base,revision):
     return files
 
 
+def external_symbols(binary):
+    return sorted(read('llvm-nm','--defined-only','--extern-only','--format=posix',binary).splitlines())
+
+
+def fit_ext2(head,original,binary,info):
+    """Use the release ELF verbatim if possible. Only drop local symbols on overflow."""
+    try:
+        replace_ext2(head,original,binary.read_bytes())
+        return
+    except ArchiveFull:
+        pass
+    symbols = external_symbols(binary)
+    if not any(line.startswith('__ipc_buffer_start ') for line in symbols):
+        raise ValueError('missing ext2 IPC buffer symbol')
+    with tempfile.TemporaryDirectory(dir=binary.parent) as folder:
+        packed = Path(folder)/binary.name
+        sp.run(['llvm-strip','--discard-all','-o',packed,binary],check=True)
+        if (external_symbols(packed)!=symbols or
+                alpha_payload.loaded_elf(packed.read_bytes())!=info['loaded_sha256']):
+            raise ValueError('ext2 load image or exported symbols changed while packing')
+        replace_ext2(head,original,packed.read_bytes())
+        info.update(packing='llvm-strip --discard-all',llvm_strip_version=read('llvm-strip','--version'),
+                    global_symbols=symbols,unstripped_sha256=info['sha256'],sha256=sha(packed))
+        packed.replace(binary)
+
+
 def build_ext2(base,revision,folder):
     """Build a disposable filesystem service with the regular release target."""
     original = (base/'revision').read_text().strip()
@@ -98,6 +126,8 @@ def build_ext2(base,revision,folder):
     info = dict(base=original,commit=revision,files=files,cwd='nanami/servers',
                 rustc=read('rustc','-Vv'),flags=flags,env=config,sha256=sha(binary),
                 loaded_sha256=alpha_payload.loaded_elf(binary.read_bytes()))
+    with (base/'disk.img').open('rb') as disk:
+        fit_ext2(disk.read(OFFSET),(base/'ext2-server').read_bytes(),binary,info)
     (folder/'source.json').write_text(json.dumps(info,indent=2)+'\n')
     return folder
 

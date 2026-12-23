@@ -5,6 +5,10 @@ TARGET = b'./bin/ext2-server'
 TRAILER = b'TRAILER!!!'
 
 
+class ArchiveFull(ValueError):
+    """A valid replacement would cross the end of the boot archive."""
+
+
 def align(n, size=4):
     return (n+size-1)//size*size
 
@@ -55,7 +59,7 @@ def replace_ext2(head,old,new):
     limit = align(entries[-1][3])
     length = after+limit-align(stop)
     if length>end or len(new)>0xffffffff:
-        raise ValueError('insufficient newc padding, use a full image')
+        raise ArchiveFull('insufficient newc padding, use a full image')
     output = bytearray(end)
     output[:start] = data[:start]
     output[offset+54:offset+62] = f'{len(new):08x}'.encode()

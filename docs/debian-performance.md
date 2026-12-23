@@ -5431,3 +5431,146 @@ Use its `sjpair` reference for the observations in acquisition order
 within each CPU count. The earlier file at 02:40:13 grouped records
 by arm order. The matched pairs are identical, but its sequence does
 not represent the two chronological replications.
+
+### Placing a synchronous network driver
+
+The x86-64 virtio-net driver advertises batch receive. The network
+service still issues a synchronous request to collect a batch. Sending
+a frame, including a TCP acknowledgment, can require a synchronous
+call in the reverse direction of the packet flow. The driver's interrupt
+route follows its process affinity. Keeping those two services together
+removes a remote scheduling dependency on the packet path. It does
+not change Linux process placement or assign memory ownership to a
+different service.
+
+In the embedded boot list, virtio-net selects placement class 22,
+the preference used by network-service. Its scheduling priority stays
+at 23. The class consumes the ordinary round-robin slot. Other
+drivers keep their own preferences and explicit affinity still wins.
+An unavailable preferred CPU leaves the ordinary choice in place.
+The Intel NIC already supports asynchronous packet rings and retains
+its independent placement. The policy is static. Multi-client traffic
+or sustained CPU saturation may favor a dedicated network CPU.
+
+#### Isolating the source of the delay
+
+The diagnostic uses curl, a 4 MiB in-memory HTTP origin on host CPU 6
+and a file on the guest filesystem. The VM has four vCPUs on host
+CPUs 8, 10, 12 and 14. The QEMU helper runs on CPU 2. Virtual CPU
+numbers in the table refer to the guest. Each row covers two fresh
+boots per OS and three measurements per boot after a warmup. Values
+are medians of boot medians. QMP counter reads can overlap the next
+operation. The runtime column sums per-vCPU host thread medians and
+includes concurrent work. Only the last two rows use an experimental
+provider of the existing asynchronous transport.
+
+| Driver / network service CPU | Transport | Transfer (ms) | vCPU runtime (ms) | IRQ injections |
+| --- | --- | ---: | ---: | ---: |
+| 2 / 0, automatic | Synchronous | 348.56 | 705.7 | 4,157 |
+| 2 / 0, explicit preference | Synchronous | 296.86 | 588.5 | 4,081.5 |
+| 3 / 0 | Synchronous | 365.44 | 722.6 | 4,186.5 |
+| 2 / 2 | Synchronous | 95.13 | 170.0 | 425.5 |
+| 3 / 3 | Synchronous | 92.03 | 168.2 | 421.5 |
+| 0 / 0 | Synchronous | 87.48 | 96.8 | 257.5 |
+| 2 / 0 | Asynchronous | 92.34 | 172.8 | 750 |
+| 0 / 0 | Asynchronous | 88.62 | 100.1 | 257.5 |
+
+Moving the driver alone moved most of the second busy vCPU's work
+with it. Moving the pair together was also effective. The lowest
+total CPU demand in this test came from sharing the network service
+preference with the driver on the processor used by the compatibility
+services. KVM IRQ injection totals include timers, devices and IPIs.
+Neither the number of guest reschedule IPIs nor guest TLB shootdowns
+can be recovered from this table.
+
+The independent prototype uses one bounded SPSC ring per direction
+with release publication and acquire consumption. The driver owns
+all DMA buffers. It submits a prefix, kicks the NIC once per batch
+and leaves any suffix queued. If TX has no free chains it enables
+completion interrupts and rechecks the used index before sleeping.
+The network service and driver still wake each other when data or
+space becomes available. This can help when services must run apart.
+It gave no clear gain on the preferred shared CPU. Keep the trial
+separate pending tests of sustained concurrent TX and RX, link
+changes and failure recovery.
+
+#### Release comparison
+
+The controlled comparison uses the release from `ee149fe5` and
+the boot directives from `e377a249`. Only the embedded boot-list
+member changes. A comment absorbs the length difference. Kernel,
+driver, network service, receiver and all other executable bytes
+match. The test checks Negoto's UtD mode and the embedded receiver.
+It omits per-command profiling. Each run reverses the guest order
+on the second pair of fresh boots. The four-vCPU comparison uses
+AB, BA, BA, AB and the one-vCPU comparison uses BA, AB. Each boot
+has three timed trials after warmup with a new output file, HTTP
+200, length and digest checks. Linux and Alter/Linux process the
+same object on every invocation. The origin used about 1.5 to 1.6 ms
+of CPU per transfer in the four-vCPU comparison.
+
+| vCPUs | Linux before / after (ms) | Alter/Linux before / after (ms) | Time relative to Linux before / after |
+| ---: | ---: | ---: | ---: |
+| 1 | 28.78 / 27.14 | 79.80 / 86.19 | 2.77 / 3.18 |
+| 4 | 27.28 / 27.37 | 329.30 / 84.97 | 12.07 / 3.10 |
+
+On four vCPUs all eight matched boot comparisons improved. The
+median paired decrease was 73.6%. Its conservative sign interval
+with at least 95% nominal coverage spans 68.3% to 82.0%. The host
+receipt interval fell from 330.05 to 85.57 ms. The whole eleven-case
+plan through final sync went from 23.18 to 20.85 seconds. Other
+cases also varied on Linux. Do not attribute those changes to
+network placement.
+
+On one vCPU both policies use CPU 0. The 8.0% increase in the broad
+plan warrants caution. In a separate four-pair run with HTTP and a
+read-only hash, the increase was 4.1% while Linux also got slower.
+The full one-vCPU plan through sync changed by −0.6%. We claim a
+transfer improvement only on four vCPUs.
+
+SQLite with FULL synchronization initially looked slower in the
+first four pairs. The direction reversed over all eight pairs.
+The separate four-vCPU, SQLite-only ABBA profile recorded medians
+of five flushes and twelve writes per transaction in both arms.
+Across 16 observations per arm, total device flush time correlated
+with command duration (r = 0.97 and 1.00). Linux showed similar
+variation. These intervals can overlap. We retain every observation
+and make no claim of a change in database throughput.
+
+For an independent integrated comparison, build each revision from
+a clean checkout with the same prepared Debian inputs and use the
+following command with the corresponding phase. Repeat in both
+orders with one and four vCPUs. Independent builds can differ in
+link layout. The controlled comparison above holds that layout fixed.
+
+```sh
+python3 -B tests/macro/run.py --prepare HEAD --phase baseline --accel kvm \
+    --vcpus 4 --boots 2 --warmup 1 --iterations 3 \
+    --workloads http-download read-hash build-j1 build-j4-pipe unpack-build-j4-pipe \
+    shell-exec git-clone tar-shards sqlite-transaction zstd-decompress copy-4k
+```
+
+Timing, the single-vCPU repetition and placement diagnostics are
+indexed locally by the December 24 files under `bench/`.
+
+- `2026-12-24T03:26:25+09:00-macro-network-paired.json`
+- `2026-12-24T03:27:58+09:00-network-single-control.json`
+- `2026-12-24T03:28:37+09:00-macro-network-diagnostics.json`
+
+The combined release and observer revision `0927327e` passed the
+eleven-case plan on both CPU counts. Four-vCPU HTTP time was 74.03 ms
+on the guest and 74.42 ms on the host. The separate diagnostic
+recorded 4,089 local replies out of the 4,096-call getpid probe on
+each of four Alter/Linux boots. Curl entered through UnderTheDesk
+but reached at most three consecutive eligible calls. Its receiver
+was never installed. This distinguishes driver locality from changes
+in the number of locally completed Linux syscalls.
+
+The microbenchmark covered one vCPU on CPU 0 and four vCPUs on
+CPUs 0 and 1, with two fresh boots per policy per configuration.
+Only the raw monotonic clock on one vCPU showed an increase above
+10% (33.88 to 37.89 µs). The follow-up on that CPU in BAAB ABBA
+order measured 31.12 and 29.76 µs. Retain both results. Each of
+the 20 boots passed 34 measurement rows, 68 placement checks,
+24 populated forks and seven functional probes. The validation index
+is `bench/2026-12-24T04:13:11+09:00-network-placement.json`.

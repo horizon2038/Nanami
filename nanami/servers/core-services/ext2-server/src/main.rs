@@ -28,7 +28,7 @@ use block_allocation::*;
 mod bitmap_search;
 use bitmap_search::alloc_block_bit;
 mod block_bitmap;
-use block_bitmap::{alloc_block, free_block};
+use block_bitmap::{alloc_block, alloc_metadata_block, free_block};
 mod bitmap_alloc;
 use bitmap_alloc::alloc_bitmap_bit;
 
@@ -1245,7 +1245,7 @@ fn create_node(
         block: [0; EXT2_INODE_BLOCK_POINTERS],
     };
     if is_directory {
-        let block = alloc_block(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        let block = alloc_metadata_block(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         inode.block[0] = block as u32;
         // Both dot records and all slack are initialized below. Validate the
         // transfer window without bringing the old allocation into the cache.
@@ -1542,7 +1542,7 @@ fn insert_directory_entry(
             .map_err(|_| nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)?
             as usize;
         if block == 0 {
-            block = ensure_data_block(runtime, &mut dir_inode, logical_block)
+            block = ensure_directory_block(runtime, &mut dir_inode, logical_block)
                 .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)? as usize;
             dir_inode.size = ((logical_block + 1) * runtime.block_size) as u32;
             write_inode(runtime, dir_inode_no, dir_inode)

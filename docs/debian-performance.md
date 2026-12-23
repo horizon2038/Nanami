@@ -3695,3 +3695,280 @@ All paths are relative to the local `bench/` directory.
   `figures/2026-12-23T09:35:11+09:00-ext2-cursor-tail-boot-costs/index.html`
   show disk traffic and elapsed times. The figure directory includes
   44 PGFPlots comparisons.
+
+## Retaining data after ext2 writeback
+
+### Which blocks were read again?
+
+Start from merged `4fa82cda`. The preceding sector analysis showed
+frequent reads after writes. In the traces for its service binary,
+86.7% and 87.6% of read bytes whose previous transfer was a write
+had fewer than 10 MiB of distinct intervening sectors. This describes
+traffic visible at the disk. Reuse within the guest cache is invisible
+there. See `2026-12-23T09:09:00+09:00-ext2-backend-distance.json`.
+
+A separate local diagnostic build (`2b174140`) tracked the last kind
+of store and the reason for eviction with one byte per filesystem
+block. It logged cumulative counts at mount, every 512 cache admissions
+and at sync. No timing conclusions use this observer. Each topology
+ran two clone boots, including warmup, repository preparation, all
+three measured clones, verification and sync. All four traces ran
+from the zero-count mount to the final sync snapshot.
+
+| vCPUs | Read fills | Fills after eviction | Previously written data | Previously written metadata | Previously read | Data evicted during quiet period |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 25,522 | 19,504 | 9,446 | 2,819 | 7,239 | 6,982 |
+| 4 | 29,949 | 23,941 | 11,434 | 3,097 | 9,410 | 9,681 |
+
+Each fill counts one 4 KiB block admitted to the cache. A single
+disk request can fill many blocks. The diagnostic attributes a
+readmission to the last dirty store in the evicted generation, or
+to a clean read when there was no dirty store. The block number can
+change owners. At eviction, the block had already become clean.
+The last column counts the subset of data evicted by short requests
+while the short ring held half the cache and at least 256 admissions
+had passed without a bulk fill. Bulk means an incoming clean extent
+of at least 64 KiB. This condition covered 16,663 of 20,880 data
+readmissions. The other half of the cache could still contain useful
+data during those quiet periods.
+
+### A fixed-size alternative
+
+In `3c607725` the short ring could use up to 7 MiB after a window
+of short admissions. A large read restored the original policy,
+including on a hit. Payload stayed at 9 MiB. Test both orders with
+four paired boot medians per topology using QMP. Clone reads rose
+1.3% and 2.8% and read bytes rose 4.6% and 7.4%. Verification read
+bytes rose 36.1% and 6.8%, with increases in all eight pairs.
+Whole-boot read bytes rose 6.7% and 3.8%. Keep this variant out of
+main. Reclaiming apparently idle slots failed to reduce traffic.
+
+### Additional capacity at constant writeback limits
+
+Compare `4fa82cda` (A) with `b3559824` (B). The short ring previously
+had a 4.5 MiB floor. An extra 6 MiB lifts that to 10.5 MiB, covering
+the 10 MiB distance above without reducing bulk capacity. The payload
+budget becomes 15 MiB. The writeback limit stays at 6 MiB and I/O
+windows stay at 1 MiB. The dirty block count covers both rings,
+including overwrites of bulk entries. The same CLOCK rule continues
+to skip all dirty slots. The mount code retries with the old budget
+if either larger allocation fails. The existing one-window fallback
+still works when neither reservation fits.
+
+This costs 6 MiB of additional payload per mounted ext2 server plus
+1,536 cache entries on the measured 4 KiB filesystem and space for
+their index. The payload figure excludes index and allocator overhead.
+Guest RSS was not measured. The mount
+message records the actual allocation. Tests exercise a short reserve
+that cannot fit, the original dirty limit, transfer sizing, repeated
+reservation and persistence through a pressure flush. A cold cache
+test keeps ten short windows alongside four bulk windows. Both OSes
+retain 4 GiB of configured guest RAM and the same pinned KVM setup.
+The recorded ext2 server digests begin with `fa725e44ef89` and
+`3ab6055d52b4`. All other service digests match.
+
+### Disk traffic
+
+Use the same local clone, validation and ABBA design as above. Record
+QMP counters in a separate run. Each entry below is the median of
+four independent boot medians per revision and CPU count. Linux
+values are from the controls paired with B. Read and write results
+refer to the virtual disk. The host page cache remains warm.
+
+| vCPUs | Reads A | Reads B | Read bytes A | Read bytes B | Linux reads | Linux read bytes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 624.5 | 195.5 | 5,130,240 | 829,440 | 9 | 380,928 |
+| 4 | 649.5 | 102.5 | 5,144,576 | 452,608 | 17.5 | 417,792 |
+
+Every matched boot had fewer reads and bytes during clone. Read bytes
+also fell in every setup and verification pair. Setup read volume
+fell 38.9% and 34.9%, verification 17.0% and 21.7%. Including all
+phases through final sync, reads fell 66.8% and 72.5% and read bytes
+fell 41.4% and 42.9%. Write bytes rose 0.21% and 0.04%, leaving
+total read and write volume down 19.2% and 20.5%.
+
+### Application time and full boot cost
+
+Use fresh plans with no per-command QMP observer. There are two
+independent boots per OS per plan, one warmup and three trials per
+boot. Take the median within each boot and then across the four
+boots per arm. In isolated Git clone, command time fell from
+382.47 to 270.12 ms on one vCPU and from 556.01 to 391.40 ms
+on four. Every matched pair improved. Linux control medians moved
+by −2.8% and −11.7%. The remaining gaps to Linux were 2.64× and
+3.77×. Setup and verification also became faster in both topologies.
+
+Run all thirteen workloads together in the same ABBA design.
+The mount line recorded a 15,728,640-byte payload on all 24
+candidate boots across the clone profile, isolated time and mixed
+series. The following virtual disk counts include boot, preparation,
+warmup, all trials, verification and final sync. Whole-plan totals
+come from QMP at the plan boundaries.
+
+| vCPUs | Reads A | Reads B | Read bytes A | Read bytes B | Write bytes A | Write bytes B | Combined byte change |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6,402 | 1,825.5 | 177,623,552 | 113,150,464 | 152,465,408 | 156,383,232 | −18.8% |
+| 4 | 7,047 | 1,687.5 | 179,589,632 | 118,108,672 | 155,582,464 | 152,498,176 | −20.1% |
+
+Read operations, read bytes and combined bytes declined in all eight
+pairs. Write bytes rose in all four single-vCPU pairs (+2.6% for
+the medians) and fell in three four-vCPU pairs (−2.0%). The
+combined byte result takes the median after summing within boots.
+
+| Mixed command, ms | 1 vCPU A | 1 vCPU B | Change | 4 vCPUs A | 4 vCPUs B | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Read and hash | 8.18 | 8.17 | −0.1% | 9.17 | 9.07 | −1.0% |
+| Copy 4 KiB | 21.95 | 22.30 | +1.6% | 23.66 | 22.56 | −4.6% |
+| Copy 8 KiB | 16.11 | 16.18 | +0.5% | 16.81 | 16.77 | −0.3% |
+| Copy 16 KiB | 12.74 | 12.87 | +1.0% | 13.33 | 13.26 | −0.5% |
+| Copy 64 KiB | 10.88 | 11.32 | +4.1% | 12.16 | 11.88 | −2.3% |
+| Zstandard | 80.11 | 71.89 | −10.3% | 96.43 | 87.14 | −9.6% |
+| Git status | 10.38 | 8.79 | −15.2% | 11.81 | 9.18 | −22.3% |
+| Git clone | 398.84 | 300.34 | −24.7% | 561.41 | 357.19 | −36.4% |
+| Find | 18.20 | 17.92 | −1.6% | 18.83 | 18.20 | −3.3% |
+| Shell exec | 116.20 | 109.71 | −5.6% | 220.55 | 195.63 | −11.3% |
+| Build, one job | 317.94 | 314.57 | −1.1% | 625.54 | 561.45 | −10.2% |
+| Piped build, four jobs | 341.34 | 334.31 | −2.1% | 561.08 | 503.44 | −10.3% |
+| SQLite transaction | 60.66 | 60.40 | −0.4% | 64.50 | 63.16 | −2.1% |
+
+Git status and clone improved in every mixed pair. Both build
+commands improved in every four-vCPU pair. The four single-vCPU
+copy medians rose by up to 0.44 ms, with three slower pairs each
+at 4, 16 and 64 KiB. Linux control medians for those copies
+moved by +3.6%, +0.6% and +3.7%. The Linux clone controls moved
+by +14.2% and +15.2% in this series. Small effects and ratios
+to Linux remain sensitive to variation between boots.
+
+Measure startup from the host QMP resume request to the first
+READY. Measure the plan through DONE after sync. Take medians of
+the three intervals separately, in seconds.
+
+| Plan | vCPUs | Startup A | Startup B | READY to DONE A | READY to DONE B | Total A | Total B | Total change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Clone | 1 | 7.652 | 7.913 | 5.830 | 5.278 | 13.446 | 13.202 | −1.8% |
+| Clone | 4 | 7.813 | 8.666 | 7.873 | 6.239 | 15.539 | 14.698 | −5.4% |
+| Mixed | 1 | 7.139 | 7.128 | 14.095 | 12.913 | 21.257 | 20.169 | −5.1% |
+| Mixed | 4 | 7.809 | 8.565 | 20.099 | 16.803 | 27.700 | 25.518 | −7.9% |
+
+The mixed plan finished earlier in every pair including startup.
+Startup itself took longer in seven of eight four-vCPU pairs.
+
+In a separate BAAB diagnostic with four vCPUs and the read-and-hash
+plan, poll the host serial log length about once per millisecond.
+Bracket first visibility of the driver-manager spawn line and the
+ext2 mount marker. The largest half-width for their difference
+was 1.14 ms. Serial messages can interleave. The DMA marker was
+missing on some boots, so use the broader driver-to-mount interval
+on all boots. The initial collector invocation requested an unknown
+workload name and stopped before a VM started. All four corrected
+plans completed.
+
+| Host interval, ms | A | B |
+|---|---:|---:|
+| Resume to driver-manager | 8,074.31 | 7,392.12 |
+| Driver-manager to mount | 281.06 | 254.01 |
+| Driver-manager to READY | 568.96 | 498.75 |
+| Resume to READY | 8,743.59 | 7,872.85 |
+
+Most variation here preceded the ext2 mount routine. Resume to
+driver-manager varied by 1.42 s within A alone. The startup change
+reversed direction in this diagnostic. Neither the original slowdown
+nor this reversal can be attributed to cache allocation from these
+measurements. The driver-to-mount interval also includes device
+discovery and logging. Startup remains a cost to monitor.
+
+Mixed clone time fell by 24.7% and 36.4% on both the guest TSC
+and host receipt clocks, with changes within 0.1 percentage point
+on guest monotonic time. Clock review flags for shorter commands
+remain in the records. Keep all observations.
+
+### Regression checks
+
+The host suites passed 4,071 native tests and 70 tool tests, with
+36 existing ignored cases. Both Python suites passed (108 macro
+and 77 native performance tests). Each KVM syscall run includes
+34 latency rows, seven functional checks, 68 CPU placement checks
+and 24 populated forks. Use one vCPU on CPU 0, then four vCPUs on
+CPU 0 and CPU 1. The probe calls CLOCK_MONOTONIC via a raw syscall,
+bypassing the vDSO.
+
+The first two pairs of boots showed +7.2%, +22.5% and +9.6% for
+raw CLOCK_MONOTONIC in the placement order above. Repeat BAAB and
+ABBA for six pairs per placement. Retain two unusually long host
+runs (120 and 83 seconds, both in the second ABBA). Both completed
+every guest check. A host wait of that length is outside the normal
+run duration of about 22 seconds. The JSON includes the probe output
+and host start and finish times.
+
+Across six pairs, getpid medians held at 0.411 µs. Fork parent
+changed by +0.9%, +3.0% and −0.6%. The raw clock moved by +6.8%,
++15.5% and −3.8%. Run a further BAAB and ABBA with five fresh
+invocations of the same executable per boot. Report these four pairs
+separately, giving each boot one vote. For comparison with the
+original six pairs, pool the first invocations only.
+
+| Raw clock | New four pairs, p50 | All ten first invocations, p50 | p95 | p99 | Slower first p50 |
+|---|---:|---:|---:|---:|---:|
+| 1 vCPU, CPU 0 | −10.4% | −1.3% | −6.4% | +3.1% | 5/10 |
+| 4 vCPUs, CPU 0 | +2.2% | +10.0% | +14.3% | +18.5% | 7/10 |
+| 4 vCPUs, CPU 1 | −18.7% | −10.4% | −16.3% | −4.0% | 3/10 |
+
+The four-vCPU CPU 0 first-invocation result remains adverse.
+The 95% interval for its paired median p50 change spans −8.9%
+to +30.4%. No other syscall p50 rose by more than 5% on any of
+these ten-pair comparisons.
+
+To separate the clock source from syscall handling, run the existing
+`vdso-clock.c` HPET diagnostic from `1dc251da` on four vCPUs with
+the process and Alter pinned to CPU 0. Run ABBA then BAAB. Rotate
+the order of ten paths over 48 warmups and 1,024 measurements per
+path per boot. Keep the guest monotonicity and placement checks.
+Compare medians in µs across four boots per revision.
+
+| Operation | A | B | Change |
+|---|---:|---:|---:|
+| Two wide counter reads | 32.432 | 26.719 | −17.6% |
+| vDSO monotonic | 32.430 | 26.724 | −17.6% |
+| glibc monotonic | 32.565 | 26.855 | −17.5% |
+| Raw monotonic syscall | 36.077 | 30.218 | −16.2% |
+| Raw clock_getres with output | 2.104 | 2.064 | −1.9% |
+
+The two counter loads and the raw clock moved together across these
+eight boots (Pearson r = 0.9996). The resolution query, which can
+reuse the advertised frequency without reading the device, stayed
+near 2 µs. Raw register loads measure access cost only. These
+measurements suggest a large sensitivity to virtual HPET read
+latency. They do not identify the cause of the variation between
+boots. Keep the initial adverse raw clock result open.
+
+The reason to retain the extra capacity is lower read traffic
+through sync and shorter clone times across both topologies,
+including preparation and verification. The remaining mixed read
+counts are still about 2.6× the Linux controls. Profile those
+requests by workload, phase and the preceding sector transfer.
+
+### Measurement files
+
+Paths below are relative to the local `bench/` directory.
+
+- `2026-12-23T11:22:48+09:00-ext2-clean-headroom-evaluation.json`
+  indexes 106 completed raw records and 11 analyses with SHA-256 hashes.
+- `2026-12-23T10:09:41+09:00-ext2-admissions.json` and
+  `2026-12-23T10:18:17+09:00-ext2-idle-bulk-disk.json` cover the
+  diagnostic and fixed-capacity experiment.
+- `2026-12-23T10:26:12+09:00-ext2-clean-headroom-disk.json` and
+  `2026-12-23T10:34:08+09:00-ext2-clean-headroom-time.json` separate
+  clone device counts and elapsed time.
+- `2026-12-23T10:57:49+09:00-ext2-clean-headroom.json` contains
+  the mixed comparison and initial syscall runs.
+- `2026-12-23T10:46:16+09:00-ext2-clean-headroom-boot-costs.json`,
+  `2026-12-23T10:46:18+09:00-ext2-clean-headroom-mount.json` and
+  `2026-12-23T10:58:24+09:00-ext2-clean-headroom-startup.json`
+  cover full plans, payload size and the separate startup diagnostic.
+  The directory
+  `figures/2026-12-23T10:46:16+09:00-ext2-clean-headroom-boot-costs/`
+  contains `index.html` and 52 PGFPlots comparisons.
+- `2026-12-23T11:10:09+09:00-ext2-clean-headroom-syscall-repeat.json`,
+  `2026-12-23T11:19:37+09:00-ext2-clean-headroom-syscall-batches.json`
+  and `2026-12-23T11:22:48+09:00-ext2-clean-headroom-hpet.json`
+  retain the repetitions and device probes.

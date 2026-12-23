@@ -147,7 +147,7 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     #[cfg(feature = "syscall-scope")]
     if process.personality == crate::state::OsPersonality::Linux {
         let utd = process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk;
-        runtime.syscall_scope.route(if !utd { 0 } else if fast_context { 1 } else { 2 });
+        runtime.syscall_scope.supervisor_entry(utd, fast_context);
     }
     let verdict = runtime.syscall_filters.evaluate(
         pid, context.number, context.program_counter, &context.args,

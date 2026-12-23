@@ -906,3 +906,29 @@ fn incomplete_placement_data_invalidates_the_scope() {
     };
     assert!(!summary.valid);
 }
+
+#[test]
+fn route_observations_separate_contexts_and_installs_by_epoch() {
+    use controller::Routes;
+    let mut c = Controller::new();
+    c.supervisor_entry(true, true);
+    assert_eq!(c.routes, Routes::default());
+    c.command(7, b"nscope.count", || Some(1)).unwrap();
+    for _ in 0..3 { c.supervisor_entry(true, true); }
+    c.supervisor_entry(true, false);
+    c.supervisor_entry(false, true);
+    c.receiver_attempt(true, true);
+    c.receiver_attempt(false, true);
+    c.receiver_attempt(false, false);
+    c.command(7, b"nscope.stop", || Some(2)).unwrap();
+    c.receiver_attempt(true, true);
+    assert_eq!(c.routes, Routes { other: 1, fast: 3, saved: 1, private: 1, shared: 1, declined: 1 });
+    c.command(7, b"nscope.count", || Some(3)).unwrap();
+    assert_eq!(c.routes, Routes::default());
+    c.routes.fast = u64::MAX;
+    c.supervisor_entry(true, true);
+    let Command::Stopped(summary) = c.command(7, b"nscope.stop", || Some(4)).unwrap() else {
+        panic!("expected completion");
+    };
+    assert!(!summary.valid);
+}

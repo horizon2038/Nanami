@@ -120,10 +120,24 @@ pub(crate) struct Placement {
     pub failed: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Routes {
+    pub other: u64,
+    pub fast: u64,
+    pub saved: u64,
+    pub private: u64,
+    pub shared: u64,
+    pub declined: u64,
+}
+
+impl Routes {
+    const EMPTY: Self = Self { other: 0, fast: 0, saved: 0, private: 0, shared: 0, declined: 0 };
+}
+
 pub(crate) struct Controller {
     placements: Vec<Placement>,
     placement_overflow: bool,
-    pub(crate) routes: [u64; 6],
+    pub(crate) routes: Routes,
     // Dispatch and top-level events use independent ledgers because the
     // latter encloses the former. Never recreate either epoch on stop/cancel.
     ledger: Vec<Ledger>,
@@ -181,14 +195,14 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 impl Controller {
     pub(crate) const fn new() -> Self {
         Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
-            placements: Vec::new(), placement_overflow: false, routes: [0; 6] }
+            placements: Vec::new(), placement_overflow: false, routes: Routes::EMPTY }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
         Self { ledger: Vec::new(), completed: None, clock: SCOPE_CLOCK, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
-            placements: Vec::new(), placement_overflow: false, routes: [0; 6] }
+            placements: Vec::new(), placement_overflow: false, routes: Routes::EMPTY }
     }
 
     pub(crate) fn command(
@@ -232,7 +246,7 @@ impl Controller {
             self.callers.reset();
             self.placements.clear();
             self.placement_overflow = false;
-            self.routes = [0; 6];
+            self.routes = Routes::EMPTY;
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
@@ -393,10 +407,19 @@ impl Controller {
 
     // Count only supervisor observations. The receiver need not publish
     // or mutate any guest data. An installation is not a local completion.
-    pub(crate) fn route(&mut self, index: usize) {
+    pub(crate) fn supervisor_entry(&mut self, utd: bool, fast: bool) {
+        self.route(|r| if !utd { &mut r.other } else if fast { &mut r.fast } else { &mut r.saved });
+    }
+
+    pub(crate) fn receiver_attempt(&mut self, shared: bool, installed: bool) {
+        self.route(|r| if !installed { &mut r.declined } else if shared { &mut r.shared } else { &mut r.private });
+    }
+
+    fn route(&mut self, select: impl FnOnce(&mut Routes) -> &mut u64) {
         if !self.scope_active() { return; }
-        match self.routes[index].checked_add(1) {
-            Some(count) => self.routes[index] = count,
+        let slot = select(&mut self.routes);
+        match slot.checked_add(1) {
+            Some(count) => *slot = count,
             None => self.placement_overflow = true,
         }
     }

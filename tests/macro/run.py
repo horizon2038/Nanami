@@ -20,6 +20,7 @@ from alpha_payload import loaded_elf
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
+import utd
 from paired import SYSTEMS, coverage, plan_matches
 import exec_profile
 from machine import boot
@@ -96,8 +97,9 @@ def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
             check(stage/'measure-scope',sha(base/'measure-scope'))
         binary = directory/name
         shutil.copy2(stage/name,binary)
-        receiver = sha(stage/'utd-receiver')
-    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver,
+        receiver = utd.embedded(binary.read_bytes(),(stage/'utd-receiver').read_bytes())
+    return binary,dict(commit=rev,files=files,sha256=sha(binary),receiver_sha256=receiver['sha256'],
+                       receiver=receiver,
                        loaded_sha256=loaded_elf(binary.read_bytes()))
 
 
@@ -146,7 +148,7 @@ def run_pairs(opts,doc,path,run,inputs,image,cpus,payload,alpha_exec):
                         if not diagnostic['totals_ns'].get('exec'):
                             record.update(status='failed',error='Missing timed Alpha exec sample')
                             break
-            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None))
+            validate(record,events,opts.scope,getattr(opts,"scope_tsc_hz",None),require_utd=opts.scope)
             save(path,doc)
             print(record['status'],record.get('error',''),[(t['workload'],
                 round(t.get('elapsed_ns',0)/1e6,2) if t['valid'] else t['errors'][:2])
@@ -296,7 +298,18 @@ def execute(opts):
         if not plan_matches(doc):
             raise ValueError('guest command plan differs from saved workload definitions')
         pressure_observer(meta,ext2 or boot_images(work)['ext2-server'])
-        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,alpha=alpha)
+        if opts.alter_only:
+            receiver = meta['alter_build'].get('receiver')
+        else:
+            key = 'alter-scope' if opts.scope else (
+                'alter-profile' if '/bin/alter-linux' in changes else 'release')
+            receiver = meta.get('build_bundle',{}).get('utd',{}).get(key)
+        if '/bin/alter-linux' in changes and not receiver:
+            raise ValueError('rebuild the replacement with UtD receiver evidence')
+        # Legacy release bundles have no reference receiver. Preserve that distinction.
+        launch = meta['utd'] = dict(receiver=receiver)
+        meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,
+                                 alpha=alpha,launch=launch)
         check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}

@@ -1,5 +1,6 @@
 """Debian payload, common disk and local workload plan for the two kernels."""
 import argparse
+import utd
 import copy
 import hashlib
 import io
@@ -106,7 +107,7 @@ def placement_diagnostic(head):
     return result
 
 
-def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=None):
+def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=None, launch=None):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
@@ -151,8 +152,12 @@ def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=N
                     raise ValueError('missing executable mode for '+guestpath)
             if debug('cat '+guestpath) != local.read_bytes():
                 raise ValueError('disk mismatch for '+guestpath)
+        if launch is not None:
+            launch.update(utd.launch(debug('cat /nanami/session-list')))
         for name in ('alter-linux','negoto','posix-server','alter'):
             data = debug('cat /bin/'+name)
+            if name == 'alter-linux' and launch and launch.get('receiver'):
+                utd.check_embedding(data,launch['receiver'])
             if not data.startswith(b'\x7fELF'):
                 raise ValueError(f'rootfs missing {name}')
             binaries[name] = hashlib.sha256(data).hexdigest()

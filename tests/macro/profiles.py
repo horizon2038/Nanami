@@ -6,6 +6,7 @@ import re
 from statistics import median
 import sys
 import exec_profile
+import utd
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'native-performance'))
 from scope_events import decode_gaps
 
@@ -152,6 +153,7 @@ def breakdown(sample):
             raise ValueError('incomplete dispatch tails')
     gaps = decode_gaps('\n'.join(sample['profile']),scope['epoch'],phases['event'])
     return dict(scope_ns=duration,by_image=images,phases=phases,receive_snapshots=waits,gaps=gaps,
+                utd_routes=utd.routes(sample['profile'],scope['epoch']),
                 dispatch_tails=tails,placements=placement_replies(sample['profile'],scope['epoch']))
 
 

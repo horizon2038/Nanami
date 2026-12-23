@@ -86,9 +86,11 @@ mod native {
         args: [Word; 6],
         result: isize,
     ) -> Result<(), ()> {
+        // Macro profiles count supervisor entries while preserving the
+        // release receiver. Other profilers still request complete ledgers.
+        let profiling = crate::common::syscall_profile::ENABLED || cfg!(feature = "syscall-scope");
         if CODE.is_empty()
-            || crate::common::syscall_profile::ENABLED
-            || (cfg!(feature = "syscall-scope") && option_env!("NANAMI_SCOPE_UTD") != Some("1"))
+            || (profiling && option_env!("NANAMI_SCOPE_UTD") != Some("1"))
             || runtime.syscall_filters.active(pid)
             || runtime.signals_pending
             || runtime.trace_ever_enabled
@@ -143,7 +145,7 @@ mod native {
             let installed = state.result(number) == Some(result as Word)
                 && install_thread(runtime, slot, state)?;
             #[cfg(feature = "syscall-scope")]
-            runtime.syscall_scope.route(if installed { 4 } else { 5 });
+            runtime.syscall_scope.receiver_attempt(true, installed);
             runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
             return Ok(());
         }
@@ -196,7 +198,7 @@ mod native {
         }
         let installed = install_snapshot(runtime, pid, state)?;
         #[cfg(feature = "syscall-scope")]
-        runtime.syscall_scope.route(if installed { 3 } else { 5 });
+        runtime.syscall_scope.receiver_attempt(false, installed);
         runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
         Ok(())
     }

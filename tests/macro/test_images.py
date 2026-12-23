@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import images
+import utd
 
 
 @unittest.skipUnless(hasattr(os, 'memfd_create') and
@@ -32,11 +33,22 @@ class ImageModes(unittest.TestCase):
                 if parent != Path('/'):
                     debug(f'mkdir {parent}')
             debug('mkdir /bin')
+            debug('mkdir /nanami')
+            session = root/'session'
+            session.write_bytes(utd.SESSION)
+            debug(f'write {session} /nanami/session-list')
             for name in ('posix-server','alter'):
                 debug(f'write {program} /bin/{name}')
             files = {g:program for g in (images.AGENT,'/bin/alter-linux','/bin/negoto')}
             with patch.multiple(images,OFFSET=0,SIZE=src.stat().st_size):
-                images.patch(src,dst,{**files,'/plan':plan})
+                launch = dict(receiver=utd.embedded(program.read_bytes(),b'guest'))
+                images.patch(src,dst,{**files,'/plan':plan},launch=launch)
+                self.assertEqual(launch['session'],utd.SESSION.decode().strip())
+                with self.assertRaisesRegex(ValueError,'receiver mismatch'):
+                    bad = dict(receiver=utd.embedded(b'\x7fELFother',b'other'))
+                    images.patch(src,root/'bad',files,launch=bad)
+                with self.assertRaisesRegex(ValueError,'must launch'):
+                    images.patch(src,root/'wrong',{**files,'/nanami/session-list':plan},launch={})
             for path in files:
                 self.assertRegex(debug('stat '+path,dst),rb'Mode:\s+0755')
             self.assertRegex(debug('stat /plan',dst),rb'Mode:\s+0644')

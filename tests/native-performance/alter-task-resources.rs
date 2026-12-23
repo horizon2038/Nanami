@@ -848,6 +848,30 @@ mod linux_file_burst {
     }
 
     #[test]
+    fn mixed_cursor_traffic_keeps_the_hint_until_a_break() {
+        for write in [SYS_WRITE, SYS_PWRITE64] {
+            for bytes in [-1, 0, 4097] {
+                assert!(!short_file_reply(write, bytes, || unreachable!()));
+            }
+            for bytes in [1, 4096] {
+                assert!(!short_file_reply(write, bytes, || false));
+                assert!(short_file_reply(write, bytes, || true));
+            }
+            let mut burst = super::fault_route::Burst::new();
+            let mut moves = Vec::new();
+            let mut request = |local| { moves.push(local); Some(local) };
+            for (i, nr) in [SYS_LSEEK, SYS_READ, write].into_iter().cycle().take(15).enumerate() {
+                let hit = short_file_reply(nr, 64, || true);
+                burst.observe(hit.then_some(i as u64), &mut request);
+            }
+            assert_eq!(moves, [true]);
+            let non_file = short_file_reply(write, 1, || false);
+            burst.observe(non_file.then_some(15), |local| { moves.push(local); Some(local) });
+            assert_eq!(moves, [true, false]);
+        }
+    }
+
+    #[test]
     fn completed_seek_and_small_file_reads_preserve_locality() {
         for n in [SYS_LSEEK, SYS_FSTAT, SYS_CLOSE, SYS_GETCWD, SYS_OPENAT, SYS_OPEN] {
             assert!(short_file_reply(n, 0, || unreachable!()));

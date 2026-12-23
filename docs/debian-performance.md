@@ -5365,3 +5365,69 @@ release measurements, counter controls, entry observations, firmware
 and server metadata and the separate microbenchmark checks. The
 earlier supervisor-only profiles at 01:43, 01:46 and 01:49 are
 retained separately and excluded from the application timings.
+
+#### Serial loader placement experiment with local dispatch enabled
+
+The baseline and candidate observers were `966517b9` and `5c7cee19`.
+An unmodified release kernel and Alpha ran in every trial. After a
+vfork child replaces its image, Alter can request a temporary CPU
+assignment while the parent is waiting. On main the assignment ends
+after at most 32 loader responses. The trial extended the ceiling to
+128 with the same guard conditions. The initial estimate was 10 to
+25 ms saved per serial build by avoiding repeated transfers. The
+8-response sampling rule for installing a local receiver did not change.
+
+In the serial build, the median number of accepted placements and
+returns combined fell from 294.5 to 219. Early returns at read and
+pread64 fell from 19 to zero. Parallel builds changed from 330 to
+281.5 requests. The shell loop had 63 accepted placements and 63
+returns in each arm. All entries observed on these three workloads
+used the fast UnderTheDesk context. These counters cannot establish
+a change in the number of IPIs.
+
+Compare the release revisions `ee149fe5` and `18f91eb2` with
+`tests/macro/contrast.py` using the same base disk. Use the following
+workloads in order.
+
+```text
+build-j1 build-j4-pipe shell-exec shell-substitution pipeline unpack-build-j1 unpack-build-j4-pipe
+```
+
+Run two fresh boots per OS per arm, one warmup and three timed commands
+per boot. On four vCPUs alternate the two implementations in ABBA and
+then BAAB order. On one vCPU use BAAB. Match boots by order within
+each comparison. All 48 boots completed and passed command validation.
+The following table reports the median percentage change within
+matched pairs, with negative values indicating a shorter duration.
+
+| Workload | 1 vCPU, four pairs | 4 vCPUs, first four | 4 vCPUs, last four | 4 vCPUs, all eight | Faster pairs on SMP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial Make | −1.1% | −13.4% | −2.5% | −8.0% | 5 |
+| Make with pipes | −1.7% | −9.2% | +6.3% | −0.5% | 4 |
+| Shell launches | −1.8% | −4.7% | +7.8% | +1.8% | 3 |
+| Command substitutions | −2.3% | −0.7% | +2.0% | +0.7% | 4 |
+| Pipeline | −2.3% | −0.2% | +2.4% | +1.3% | 3 |
+| Unpack and serial Make | +3.1% | −12.5% | −1.3% | −5.2% | 5 |
+| Unpack and Make with pipes | −2.8% | −7.3% | +4.4% | −1.1% | 4 |
+
+The conservative sign interval at 95% coverage for the serial build
+spans −21.6% to +26.2%. Every four-vCPU interval includes zero.
+The one-vCPU comparisons also vary, even though the loader placement
+rule is disabled there. Some first measured builds on both systems were
+unusually slow. All observations are retained. The result does not
+support increasing the limit. Keep 32 replies on main.
+
+The separate 12-boot microbenchmark compared one vCPU and four vCPUs
+on CPU 0 and the SMP guest on CPU 1. No median increased by more
+than 10% over the two boots per arm for each configuration. Every boot
+completed all 34 measurement rows, 68 CPU placement checks, 24 populated
+fork trials and seven functional probes. A clean full build of the
+observer revision also passed 16 boot checks across release and
+diagnostic modes. Replaying a copy without the required UnderTheDesk
+evidence failed validation.
+
+The local index is `bench/2026-12-24T02:40:34+09:00-macro-utd-evaluation.json`.
+Use its `sjpair` reference for the observations in acquisition order
+within each CPU count. The earlier file at 02:40:13 grouped records
+by arm order. The matched pairs are identical, but its sequence does
+not represent the two chronological replications.

@@ -217,10 +217,47 @@ fn shipped_brokers_prefer_cpu_zero_and_honor_explicit_affinity() {
         }
     }
     let shipped = ProcessPolicies::parse(config, 4).unwrap();
-    // Device drivers, rendering and guest workers keep their automatic CPU.
+    // The default classes for drivers, rendering and guest workers remain automatic.
     assert_eq!(shipped.select_affinity(23, None, || 3), 3);
     assert_eq!(shipped.select_affinity(24, None, || 1), 1);
     assert_eq!(shipped.select_affinity(4, None, || 1), 1);
+}
+
+#[test]
+fn virtio_net_follows_the_network_service_without_moving_other_drivers() {
+    let config = include_str!("../../nanami/servers/boot-list");
+    let services = include_str!("../../nanami/servers/system-list");
+    let network = services
+        .lines()
+        .find(|s| s.starts_with("network-service "))
+        .unwrap();
+    let priority = ComponentSpec::parse(network).unwrap().unwrap().priority;
+    // Moving the service preference also moves the NIC. On smaller machines
+    // the unavailable preference must preserve the automatic CPU instead.
+    for (cores, expected) in [(1, 0), (2, 1), (4, 2)] {
+        let moved = config.replace("@placement 22 0", "@placement 22 2");
+        let rules = ProcessPolicies::parse(&moved, cores).unwrap();
+        let driver = rules.for_image("./bin/virtio-net");
+        assert_eq!(driver.priority(None).unwrap(), 23);
+        assert_eq!(driver.affinity, None);
+        assert!(!driver.platform_information && !driver.service_admin);
+        assert_eq!(driver.placement_class(23), priority);
+        let mut slots = 0;
+        let cpu = rules.select_affinity(driver.placement_class(23), driver.affinity, || {
+            slots += 1;
+            cores - 1
+        });
+        assert_eq!((cpu, slots), (expected, 1));
+        for path in [
+            "./bin/intel-net",
+            "./bin/ahci-server",
+            "./bin/virtio-blk-server",
+        ] {
+            let peer = rules.for_image(path);
+            assert_eq!(peer.placement_class(23), 23);
+            assert_eq!(peer.affinity, None);
+        }
+    }
 }
 
 #[test]

@@ -53,6 +53,9 @@ profile, `--place` confines priority 4 to guest CPU 0 to test the effect of
 cross-core placement. It also confines parallel workers, so it is unsuitable
 as the default for applications.
 
+For UtD launch checks, receiver coverage and the Perl control, see
+[Verifying the UnderTheDesk path](#verifying-the-underthedesk-path).
+
 Each run uses the same host-local ISO 8601 format as the syscall suite,
 including seconds and the UTC offset. A run started at 11:34:43 in Japan
 creates `bench/2026-12-22T11:34:43+09:00-macro-benchmark.json`.
@@ -5241,3 +5244,124 @@ command profiling use the synchronous plan with `--blocks-only`.
 For the changing-file control use `--plan kvm 1 2 7 1 write-sync-changed`
 and the corresponding four-vCPU plan in both orders. For the other
 control use `--plan kvm 4 2 7 1 openssl-encrypt openssl-decrypt read-hash-16`.
+
+### Verifying the UnderTheDesk path
+
+All timing runs start Debian through Negoto in UnderTheDesk mode. The
+session selector, receiver code in the Alter/Linux ELF, fast syscall
+context supplied by A9N and local syscall completions describe four
+different observations. A program can run entirely in UnderTheDesk
+mode and still issue thousands of calls to the supervisor.
+
+The macro image builder records the size, SHA-256 and offset of the
+freestanding receiver found in each server. Image preparation reads
+the session list back from ext2 and verifies the receiver at that
+offset in the final server. The JSON records this evidence under
+`metadata.utd`. Archived release bundles can lack receiver metadata.
+The absence of this field means the older build did not record a
+reference for the binary check. Build a fresh diagnostic or provide
+`--alter-only` when the cached profile predates the receiver check.
+
+In earlier diagnostic builds, both the legacy syscall profiler and the
+scoped ledger suppressed receiver installation to observe all dispatches.
+The macro profiling scripts now request local dispatch. The supervisor
+can only time calls that reach it. Never infer a reduction in application
+work from the disappearance of supervisor entries. Use uninstrumented
+release builds for timing and compare the same profile versions for
+attribution.
+
+For a diagnostic control, use a fresh build and the same host CPU
+affinities as in the timing runs. The command below runs Perl and
+Make on both systems. Repeat with one vCPU. Use the TSC frequency
+reported by QMP on this host when selecting a calibrated clock.
+
+```sh
+python3 -B tests/macro/run.py --prepare HEAD --alter-only HEAD --phase profile \
+  --scope --scope-tsc-hz 3194099000 --accel kvm --vcpus 4 --boots 2 \
+  --iterations 1 --warmup 1 --timeout 260 --workloads utd-probe build-j1 build-j4-pipe
+```
+
+The control uses Debian Perl to call getpid 4,096 times and checks every
+return against its own PID. It is excluded from the default suite.
+Use `profiles.intervals` to read the following fields under
+`attribution`.
+
+* `utd_routes` counts supervisor entries by context type, successful
+  private and shared receiver installations, and declined attempts.
+  The instrumentation reads the context before dispatch. Its boundary
+  includes the stopping request. A missing observation is distinct
+  from a measured zero.
+* `peer` records the number of eligible samples, maximum admission
+  depth and reported local responses on normal handback. Depth
+  comes from the existing per-task routing state. An unrelated
+  operation breaks a run of eligible responses. The receiver increments
+  its private register on local syscall replies. It reports its lifetime
+  total when it hands control back. A forced detach can omit this count,
+  and the receiver lifetime can cross the scope boundary. Local memory
+  continuations do not increment this register.
+* `placements` records Alpha's replies to requests for temporary
+  co-location and restoration. A placement reply is separate from a
+  receiver installation and does not measure an interprocessor interrupt.
+
+For interrupt diagnostics, KVM IRQ injection counts include timer and
+device interrupts. An A9N reschedule sent for a remote runnable task
+and a TLB invalidation sent to a remote address space owner have
+different triggers. The host TLB flush field cannot distinguish them.
+The fixed CPU control removes potential parallelism and is excluded
+from reported application speedups.
+
+#### Coverage on the December 24 build
+
+The launch and diagnostic checks used the Debian bundle from main
+`ee149fe5`. The observer at `acfd599a` used the same 3,112 receiver
+bytes as the release server. Each system booted twice per CPU count.
+The observer ran one warmup and one measured command per boot. Host
+CPU 8 ran the one-vCPU guest, with CPUs 10, 12 and 14 added for SMP.
+The observed TSC frequency was 3,194,099,000 Hz.
+
+| Workload | vCPUs | Supervisor dispatches | Eligible samples | Maximum depth | Local replies at handback |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Perl control | 1 and 4 | 191 | 29 | 8 | 4,089 |
+| Serial Make | 1 and 4 | 7,440–7,441 | 47 | 5 | 0 |
+| Make with pipes | 4 | 7,488–7,496 | 145–148 | 5 | 0 |
+
+Every observed Linux supervisor entry used the fast UnderTheDesk
+context. Each Perl invocation had eight getpid entries in the
+supervisor ledger, one installation and one handback. The command
+also includes Perl startup. The getpid counts therefore include work
+outside the explicit loop. The loader and Make commands generated
+many calls whose answers depend on live process, filesystem or VM
+state. On both four-vCPU serial trials, 924 of 1,193 readlink calls
+came from cc1 and 988 of 1,116 lseek calls came from ld.bfd. Neither
+operation has a local responder in this revision. Lowering the
+eight-response threshold alone would still leave these calls with
+the supervisor.
+
+The timing comparison uses release binaries without syscall
+instrumentation. Two independent boots of each OS ran three measured
+commands after one warmup. Values are medians of boot medians, in ms.
+Lower is better.
+
+| Workload | Linux 1 vCPU | Alter/Linux 1 vCPU | Linux 4 vCPUs | Alter/Linux 4 vCPUs |
+| --- | ---: | ---: | ---: | ---: |
+| Serial Make | 154.67 | 329.66 | 170.93 | 569.61 |
+| Make with pipes | 157.03 | 335.35 | 74.81 | 510.18 |
+| Shell launches | 41.57 | 111.57 | 56.62 | 203.04 |
+| Command substitutions | 50.91 | 204.04 | 65.91 | 214.13 |
+| HTTP download | 27.22 | 76.08 | 25.96 | 269.82 |
+
+A separate four-vCPU KVM diagnostic with the release servers compared
+the normal policy with `@placement 4 0`. Injected interrupts fell from
+5,588 to 524 during parallel Make and from 6,584 to 581 during serial
+Make. Command substitutions changed from 318 to 340 and HTTP download
+from 4,118 to 4,083. QMP samples surround the host's receipt of the
+command boundaries. These counts include asynchronous activity.
+The placement experiment cannot attribute a specific number of cycles
+to the interprocessor path.
+
+See `bench/2026-12-24T02:22:53+09:00-utd-dispatch.json` and the
+corresponding directory under `bench/figures`. The index links the
+release measurements, counter controls, entry observations, firmware
+and server metadata and the separate microbenchmark checks. The
+earlier supervisor-only profiles at 01:43, 01:46 and 01:49 are
+retained separately and excluded from the application timings.

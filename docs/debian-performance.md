@@ -3505,3 +3505,193 @@ Local results in `bench/` include the following files.
 - `2026-12-23T08:54:52+09:00-ext2-clock-pressure-boot-costs.json`
   retains the matched whole-boot values. The corresponding directory
   under `bench/figures/` contains PGFPlots and an interactive table.
+
+## Reading the last block of small files during local Git clone
+
+### From adjacent requests to a bounded read window
+
+Use the same pinned KVM setup with one vCPU on CPU 8 or four on
+8, 10, 12 and 14. Pin QEMU helpers to CPU 2. The unmodified Debian 13
+Git command is `git clone -q --no-hardlinks repo cloned`. Prepare a
+fresh repository with 256 files of 16 KiB each before every command.
+Check the digest of the concatenated payload and the checked-out
+commit after every clone. Creation and verification are outside the
+clone timer. This is a local copy with previously executed Git code.
+
+On `36a94854`, consecutive reads of 8 KiB then 4 KiB accounted for
+a large fraction of the commands to the virtual disk. The two requests
+had adjoining addresses. Intervening writes were allowed. As a size
+check, compressing each of the 256 input blobs with a Git blob header
+and zlib level 1 on the host produced 9,129 to 9,214 bytes. A file in
+that range occupies three 4 KiB blocks.
+
+In `a273db9e`, an initial cursor read at offset zero can cover the last
+block when the caller requests at least two whole blocks and EOF lies
+within one additional block. This also applies after rewind. Reuse
+the existing read window only for a cold contiguous run within one
+pointer leaf, the device bounds, transfer capacity and cache budget.
+A hole, discontinuity or cached block stops the extension. Copy only
+the requested bytes and advance the cursor by the bytes returned.
+On speculative failure, retry the demand alone. A reader that stops
+at the prefix may waste one block. Positioned reads, one-block probes
+and the memory budget are unchanged.
+
+The only recorded boot service that changed was `ext2-server`
+(SHA-256 prefixes `6998a162a8f5` and `fa725e44ef89`). The kernel,
+Alpha and application inputs are identical. For the trace, verify
+zero disk counters before resuming each guest and match cumulative
+QMP operations and bytes to the trace at every command boundary.
+The following totals are over two boots of Alter/Linux, each with
+three measured clones after warmup. These are backend requests and
+may include concurrent activity. Block addresses cannot establish
+file identity or physical host I/O.
+
+| vCPUs | Revision | Reads | 8 KiB reads | Followed by adjacent 4 KiB | Read bytes |
+|---:|---|---:|---:|---:|---:|
+| 1 | 36a94854 | 5,028 | 1,421 | 1,390 | 29,282,304 |
+| 1 | a273db9e | 3,564 | 34 | 12 | 28,844,032 |
+| 4 | 36a94854 | 5,115 | 1,524 | 1,494 | 29,573,120 |
+| 4 | a273db9e | 3,902 | 34 | 14 | 31,412,224 |
+
+### Isolated timing
+
+Use a separate ABBA comparison without per-command QMP queries or
+tracing. Each plan boots each OS twice and reverses guest order on the second pair.
+Summarize each boot by the median of three timed commands following
+one warmup. Compare the four boot medians per arm, retaining all
+trials. Linux is the control paired with the candidate. Lower is
+better. All eight paired Alter/Linux boot medians fell. Four pairs per
+topology are too few for a two-sided 95% sign interval on the median.
+
+| vCPUs | Before ms | After ms | Change | Linux ms | After / Linux | Linux change |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 428.57 | 379.17 | −11.5% | 103.03 | 3.68 | −0.3% |
+| 4 | 648.70 | 580.84 | −10.5% | 106.80 | 5.44 | −0.7% |
+
+The guest monotonic and host receipt clocks give the same changes
+rounded to 0.1 percentage point. One baseline 1-vCPU command took
+436.31 ms on the primary clock, 436.34 ms on the guest monotonic
+clock and 404.33 ms between host receipts. Retain it in all three
+series. With preparation, verification, warmup and final sync,
+host time from READY to DONE fell 0.95% and 6.12%. Whole-boot reads
+fell 17.3% and 13.2%, while read bytes rose 2.33% and 2.15%. Writes
+in bytes changed by −0.01% and +0.14%. The gain comes with a small
+increase in total traffic in these runs.
+
+### Command-level disk counters
+
+Repeat the balanced experiment using QMP snapshots at command
+boundaries, separately from the timings and from the sector trace.
+The distribution below uses one median of three clones per boot.
+The Linux control uses its own guest cache and writeback policy.
+The host page cache stays warm.
+
+| vCPUs | Reads before | Reads after | Read bytes before | Read bytes after | Linux reads | Linux read bytes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 852.5 | 616.5 | 5,005,312 | 4,966,400 | 9 | 380,928 |
+| 4 | 884.5 | 637.5 | 5,152,768 | 5,220,352 | 14 | 284,672 |
+
+Read counts fell in every pair. Read bytes per clone changed by
+−0.78% and +1.31%. Over the three measured commands taken together,
+the median byte total per boot changed by +0.23% and −5.73%.
+Setup totals changed by +1.97% and +4.78%, verification by +2.10%
+and +6.91%. Medians of separate intervals need not sum. Write
+bytes during clone rose 0.36% and 14.82%, but whole-boot writes
+through sync fell 0.11% and 0.26%. Whole-boot read and write bytes
+combined rose 0.38% and 0.95%. Timing of background writes matters
+when interpreting a single command.
+
+The diagnostic trace shows how many reads revisit a written sector.
+On the candidate, 75.2% and 59.9% of the bytes read during clone
+had a write in the preceding setup as their last backend transfer.
+For another 13.8% and 23.3% it was a write during the same clone.
+Every observed Linux read in these commands addressed a sector new
+to that boot's trace. Host tracing misses guest cache hits and cannot
+identify which file triggered a write or when a cache slot was
+reclaimed. These figures motivate measuring replacement pressure in
+the guest before increasing the cache budget.
+
+### Thirteen-workload check
+
+Use the same ABBA design and workload order as in the CLOCK study,
+with four paired boot medians per topology. Whole-boot disk totals
+include startup. The host timer starts at READY and ends after sync.
+Per-command clocks exclude fixture preparation and validation.
+
+| vCPUs | Measure | Before | After | Change | Pairs lower |
+|---:|---|---:|---:|---:|---:|
+| 1 | Whole-boot reads | 7,364.5 | 6,566.5 | −10.8% | 4/4 |
+| 4 | Whole-boot reads | 7,819.5 | 6,765.0 | −13.5% | 4/4 |
+| 1 | Read MB | 179.01 | 176.42 | −1.4% | 3/4 |
+| 4 | Read MB | 179.50 | 184.10 | +2.6% | 1/4 |
+| 1 | READY to DONE seconds | 14.138 | 13.866 | −1.9% | 4/4 |
+| 4 | READY to DONE seconds | 20.229 | 19.604 | −3.1% | 3/4 |
+| 1 | Git clone ms | 436.11 | 379.81 | −12.9% | 4/4 |
+| 4 | Git clone ms | 641.17 | 566.21 | −11.7% | 4/4 |
+
+One MB denotes 1,000,000 bytes. Whole-boot written bytes changed
+by +0.90% and −2.03%, total read and written bytes by +0.56% and
+−0.23%. There is no consistent byte saving. Linux clone changed
+by +8.6% and −4.5% in the mixed plan. Its first two pairs on one
+vCPU gave a 22.6% decrease. Use the isolated run to estimate the
+clone time change under a steadier Linux control. The initial two
+four-vCPU pairs also showed slower Git status and 16 KiB copies
+on Alter/Linux (+16.2% and +10.7%). Both moved in the opposite
+direction on the reverse order. Their pooled changes are +0.7%
+and +4.5%. The one-vCPU read and hash time rose in all four pairs
+(+0.8% overall, 8.44 to 8.51 ms). Retain this small adverse result.
+
+### Regression checks and remaining uncertainty
+
+The native suites passed 4,069 tests with 36 pre-existing ignores.
+The tool suite passed 70 tests and the Python suites passed 108 and
+77. The new storage checks cover partial and full last blocks, output
+bounds, subsequent hits, probe and positioned reads, discontiguous
+mappings, holes, a dirty tail and an unreadable last block. They
+verify fallback to the original request and a demand error when the
+caller later requests the failing tail.
+
+Run the same 34-row latency executable and seven functional probes in
+each guest, including populated forks. Pin the guest and Alter to CPU
+0 on one vCPU, then CPU 0 and CPU 1 separately on four vCPUs. Each
+invocation checks placement 68 times. The first ABBA raised the median
+raw CLOCK_MONOTONIC time by 24.6%, 23.9% and 16.7% in that order.
+Repeat BAAB and ABBA. Across all six pairs per placement, getpid
+medians were unchanged at 0.411 µs and fork parent changed by
+−1.9%, +1.8% and −2.0%. The raw clock changes were +0.2%, +13.3%
+and +22.9%. The last two were slower in five of six pairs each.
+
+Run an independent BAAB and ABBA on four vCPUs, with five executions
+of the unchanged latency program per boot. Use one median per boot.
+Raw clock p50 changed by −7.8% on CPU 0 and −0.4% on CPU 1.
+Pooling the first invocation only with all preceding single runs
+gives ten pairs per placement. CPU 0 p50 changed by +1.4%. CPU 1
+p50, p95 and p99 changed by +14.5%, +21.5% and +20.6%. CPU 1 p50
+rose in seven pairs. The 95% interval on paired median changes
+spans −6.2% to +41.2%. Keep this adverse signal open. The separate
+repeat did not reproduce it and the clock code is identical. This
+test invokes the syscall directly and does not measure vDSO calls.
+
+The reason for adopting the bounded read window is the elimination
+of adjacent reads and shorter clone times in every isolated and
+mixed pair. Recheck both total bytes and raw clocks against the
+next baseline.
+
+### Measurement files
+
+All paths are relative to the local `bench/` directory.
+
+- `2026-12-23T10:01:24+09:00-ext2-cursor-tail-evaluation.json`
+  indexes 80 completed raw records and 14 analyses with SHA-256 hashes.
+- `2026-12-23T09:15:53+09:00-ext2-cursor-tail-time.json` and
+  `2026-12-23T09:23:14+09:00-ext2-cursor-tail-disk.json` contain
+  isolated timing and command-level counters respectively.
+- `2026-12-23T09:45:00+09:00-ext2-cursor-tail.json` covers the
+  mixed plan and the initial syscall comparison.
+- `2026-12-23T09:53:47+09:00-ext2-cursor-tail-syscall-repeat.json`
+  and `2026-12-23T10:01:23+09:00-ext2-cursor-tail-syscall-batches.json`
+  include the additional boots.
+- `2026-12-23T09:35:11+09:00-ext2-cursor-tail-boot-costs.json` and
+  `figures/2026-12-23T09:35:11+09:00-ext2-cursor-tail-boot-costs/index.html`
+  show disk traffic and elapsed times. The figure directory includes
+  44 PGFPlots comparisons.

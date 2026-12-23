@@ -1653,3 +1653,60 @@ fn writeback_reserve_handles_cross_allocation_copies_and_partial_reads() {
         }
     }
 }
+
+#[test]
+fn cached_bitmap_prefix_skips_full_ranges_and_expires_on_free_and_eviction() {
+    use bitmap_search::alloc_block_bit;
+    let mut rt = runtime_with_window(vec![], BLOCK_SIZE, BLOCK_SIZE);
+    let bitmap = 17;
+    let bits = BLOCK_SIZE * 8;
+    FAKE.with_borrow_mut(|fake| {
+        let data = &mut fake.disk[bitmap * BLOCK_SIZE..(bitmap + 1) * BLOCK_SIZE];
+        data.fill(0xff);
+        for bit in [68, 2013, bits - 1] { data[bit / 8] &= !(1 << (bit % 8)); }
+    });
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, 68), Ok(None));
+    assert_eq!(rt.block_cache.allocated_prefix(bitmap), 68);
+    rt.scratch.fill(0x5a);
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, 65), Ok(None));
+    assert!(rt.scratch.iter().all(|&v| v == 0x5a));
+    for bit in [68, 2013, bits - 1] {
+        assert_eq!(alloc_block_bit(&mut rt, bitmap, bits), Ok(Some(bit)));
+        assert_eq!(rt.block_cache.allocated_prefix(bitmap), bit + 1);
+    }
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, bits), Ok(None));
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, bits + 1), Err(RequestError::InvalidArgument));
+    assert_eq!(alloc_block_bit(&mut rt, usize::MAX, bits), Err(RequestError::InvalidArgument));
+    // Free an earlier bit in a dirty row, then find it before any later bit.
+    block_io::read_block(&mut rt, bitmap).unwrap();
+    rt.scratch[0] &= !4;
+    block_io::write_block(&mut rt, bitmap).unwrap();
+    assert_eq!(rt.block_cache.allocated_prefix(bitmap), 0);
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, bits), Ok(Some(2)));
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, bits), Ok(None));
+    block_io::flush_blocks(&mut rt).unwrap();
+    assert_eq!(rt.block_cache.allocated_prefix(bitmap), bits);
+    // Same hint bucket, different physical block and a single resident slot.
+    block_io::read_block(&mut rt, bitmap + 256).unwrap();
+    assert_eq!(rt.block_cache.allocated_prefix(bitmap), 0);
+    FAKE.with_borrow_mut(|fake| fake.unreadable = Some(bitmap));
+    assert!(alloc_block_bit(&mut rt, bitmap, bits).is_err());
+    assert_eq!(rt.block_cache.allocated_prefix(bitmap), 0);
+    FAKE.with_borrow_mut(|fake| {
+        fake.unreadable = None;
+        fake.disk[bitmap * BLOCK_SIZE] = 0xfe;
+    });
+    assert_eq!(alloc_block_bit(&mut rt, bitmap, bits), Ok(Some(0)));
+}
+
+#[test]
+fn failed_bitmap_write_does_not_advance_the_proven_prefix() {
+    use bitmap_search::alloc_block_bit;
+    let mut rt = runtime_with_window(vec![], BLOCK_SIZE, BLOCK_SIZE);
+    rt.scratch.fill(0xff);
+    block_io::write_block(&mut rt, 9).unwrap();
+    FAKE.with_borrow_mut(|fake| fake.flush_error = Some(RequestError::Transport));
+    assert_eq!(alloc_block_bit(&mut rt, 10, 64), Err(RequestError::Transport));
+    assert_eq!(rt.block_cache.allocated_prefix(10), 0);
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+}

@@ -24,13 +24,12 @@ struct Ext2Runtime {
 }
 #[path = "../../nanami/servers/core-services/ext2-server/src/block_bitmap.rs"]
 mod production;
-fn alloc_bitmap_bit(
+fn alloc_block_bit(
     r: &mut Ext2Runtime,
     bitmap: usize,
-    start: usize,
     limit: usize,
 ) -> Result<Option<usize>, RequestError> {
-    for bit in start..limit {
+    for bit in 0..limit {
         if !r.used[bitmap][bit] {
             r.used[bitmap][bit] = true;
             return Ok(Some(bit));

@@ -7,10 +7,9 @@ pub(super) fn alloc_block(runtime: &mut Ext2Runtime) -> Result<usize, RequestErr
     let mut group = 0usize;
     while group < runtime.group_count {
         let limit = runtime.groups[group].block_count as usize;
-        if let Some(bit) = alloc_bitmap_bit(
+        if let Some(bit) = alloc_block_bit(
             runtime,
             runtime.groups[group].block_bitmap_block as usize,
-            0,
             limit,
         )? {
             adjust_free_count(runtime, group, false, -1)?;

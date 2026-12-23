@@ -89,7 +89,15 @@ warmups, verification and sync. Each boot has equal weight. The host
 timer `through_sync_ns` starts at READY and ends at DONE. A zero Linux
 median leaves the corresponding ratio null. To identify individual
 commands, use a separate `--blocks-only` profile and analyze it with
-`plan_costs.py --single`.
+`plan_costs.py --single`. In each system's `boots` list,
+`command_io[workload].phase_totals` reports read and write counts,
+bytes and flush counts summed over each observed phase. Compare
+`setup`, `warmup`, `measured` and `verify` separately. A workload
+can have several setup commands per trial. Preparation and verification
+around a warmup still count as setup and verification. For each counter,
+sum across workloads and phases and add the boot's `values.other_*`
+once to recover its `values.boot_*` total. Use individual boots for
+that check because medians need not add up.
 
 ## Check both guest boots
 

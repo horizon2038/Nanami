@@ -71,13 +71,20 @@ def boot_costs(boot, events):
 
 
 def command_io(boot, events):
-    """Keep different amounts of work visible within each boot."""
+    """Sum transfers by phase, keeping latency samples limited to measured trials."""
     if not any('disk' in row for row in boot['samples']):
         return {}
     groups = {}
+    phases = {}
     for sample, event in zip(boot['samples'], events, strict=True):
-        if command_phase(event) == 'measured':
-            groups.setdefault(event['workload'], []).append(sample)
+        name, phase = event['workload'], command_phase(event)
+        totals = phases.setdefault(name, {}).setdefault(phase, dict.fromkeys(DEVICE_COUNTS, 0))
+        for key in DEVICE_COUNTS:
+            totals[key] += sample['disk'][key]
+        if phase == 'measured':
+            groups.setdefault(name, []).append(sample)
+    if phases.keys() != groups.keys():
+        raise ValueError('workload has no measured device window')
     result = {}
     for name, samples in groups.items():
         volumes = {}
@@ -90,6 +97,7 @@ def command_io(boot, events):
         # not identify a correlation. Keep all its volumes and timings.
         varied = len(elapsed) >= 3 and len(set(elapsed)) > 1 and len(set(flush)) > 1
         result[name] = dict(
+            phase_totals=phases[name],
             volumes=[dict(counts=dict(zip(DEVICE_COUNTS, key, strict=True)), indices=ids)
                      for key, ids in volumes.items()],
             guest_ns=describe(elapsed), flush_ns=describe(flush),

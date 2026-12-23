@@ -4691,3 +4691,299 @@ despite the same median count of 30. The reduction in requests
 was reproducible, but whole-plan speedup was not. We kept the
 placement change out of main. The timing index is
 `bench/2026-12-23T19:47:10+09:00-ext2-directory-group-time.json`.
+
+### Comparing newly initialized file data with its durable image
+
+After the bitmap change on `c6726481`, our thirteen-workload plan
+still issued a median 61 and 66 FLUSH requests on one and four vCPUs.
+Linux issued 26 on each. WRITE counts were 2,954 and 3,113.5 on
+Alter/Linux, versus 306.5 and 300.5 on Linux. These drive totals cover
+boot through final sync. The reference is
+`bench/2026-12-23T20:06:41+09:00-ext2-bitmap-main-baseline.json`.
+
+A separate diagnostic build (`9f64f540`) recorded byte equality to the
+resident clean image across consecutive identical writes. The sum of
+submitted bytes and the number of passes matched the drive counters
+on all four Alter/Linux boots. Of 34–36 data passes per boot, 7–8
+consisted entirely of unchanged data. Only 8–16 of 12,749–14,845
+metadata writes in units of 4 KiB were unchanged by this definition.
+The diagnostic does not detect a change that a later operation undoes.
+It includes physical reuse across unrelated files. See
+`bench/2026-12-23T21:36:59+09:00-ext2-stable-census.json`.
+
+The implementation under test (`3c1f414a`) compares the complete
+initialized payload only at the same file offset, in the same inode
+lifetime, on the same physical block. A previous initialization can
+supply this proof only after a successful writeback. Other stores
+and evictions discard the summary. Each mount has 64 inode generation
+counters, using 256 bytes. Before freeing an inode we invalidate its
+bucket, even on an error path. Collisions lose opportunities. An
+exhausted counter disables reuse for its bucket. We still validate
+and reserve the write, initialize partial blocks with zero padding,
+invalidate the file version and advance the async read generation.
+Pending writes, failures, the one-second timer, metadata submission
+and the durability protocol retain their original semantics.
+
+#### Repeated fdatasync and SQLite
+
+The fixed KVM setup uses host CPU 8 or 8/10/12/14, helper CPU 2,
+4 GiB and fresh writeback overlays with flush enabled. Each of the
+four pairs per CPU count includes an independent Linux guest for
+each arm. Two pairs start with the candidate. The plan consists of
+`stream-sync`, `write-sync` and `sqlite-transaction`, one warmup and
+five measured iterations. All 32 boots and 1,344 command events passed.
+These medians include every pair. Smaller values are better.
+
+| vCPUs | Metric | Linux control A → B | Alter/Linux A → B |
+| ---: | --- | ---: | ---: |
+| 1 | WRITE | 234 → 234 | 348.5 → 202 |
+| 1 | FLUSH | 38 → 38 | 56.5 → 49 |
+| 1 | Through sync | 3.47 → 3.56 s | 3.31 → 1.67 s |
+| 4 | WRITE | 239.5 → 241.5 | 349.5 → 198 |
+| 4 | FLUSH | 38 → 38 | 57 → 48 |
+| 4 | Through sync | 4.15 → 3.47 s | 4.07 → 2.77 s |
+
+Alter/Linux wrote 172.08 → 32.05 MiB on one vCPU and 172.08 →
+32.04 MiB on four. All eight pairs issued fewer writes and flushes
+and finished sooner. Read counts stayed at 263. SQLite median time
+changed by −0.7% and −1.2%. The Linux four-vCPU control also finished
+16.5% sooner. Host load varied, including long pauses before guest
+launch in one single-vCPU comparison. Startup time precedes the plan
+interval. Setup, warmup, verification and final sync are included.
+The timing improvement cannot all be attributed to the code change.
+See `bench/2026-12-23T22:29:19+09:00-ext2-initialization-time.json`
+and `bench/figures/2026-12-23T22:29:25+09:00-ext2-reuse-live-costs/index.html`.
+
+The two dd commands rewrite the same bytes at the same offsets.
+The first invocation still pays for allocating and writing them.
+For a changing-data control use `write-sync-changed` (`bbe9791a`).
+Before every timed invocation it writes 4 MiB of zeros, calls
+fdatasync and verifies the checksum. The timed command truncates
+the same file, writes records with nonzero bytes in every 4 KiB block
+and calls fdatasync. We check the new checksum after each command.
+Record the entire plan as well as the command window when comparing
+this case. It includes two durable writes per iteration.
+
+#### Device counts by command
+
+We ran the two dd commands, the changed-data case and SQLite with
+QMP counters for two independent boots per arm and CPU count. The
+candidate ran first at one vCPU and second at four. First invocations
+of the 24 MiB and 4 MiB writes issued 36 and 11 WRITE requests,
+respectively, and two FLUSH requests each in both builds. The table
+shows medians of within-boot medians for three further invocations.
+The two numbers in each cell are WRITE and FLUSH counts. Other
+activity, including periodic writeback, can overlap command windows.
+
+| Command | Linux with B, 1 / 4 vCPUs | A, both sizes | B, 1 vCPU | B, 4 vCPUs |
+| --- | ---: | ---: | ---: | ---: |
+| stream-sync | 16, 1 / 16, 1 | 34, 2 | 9, 1 | 9, 1 |
+| write-sync | 9, 1 / 9, 1 | 9, 2 | 4, 1 | 4.5, 1.5 |
+| write-sync-changed | 9, 1 / 8, 1 | 9, 2 | 9, 2 | 9, 2 |
+| sqlite-transaction | 12, 4 / 12, 4 | 13, 5 | 13, 5 | 13, 5 |
+
+The 24 MiB repeated command on B sent a median 45,056 bytes.
+All first and subsequent changed-data invocations sent at least
+4 MiB. The two phases on changed data preserve the dependency of
+metadata publication on data persistence. Linux uses its ext4 driver
+on this ext2 volume. Its barrier count alone cannot establish which
+of the two phases Nanami can omit. The full counters are in
+`bench/2026-12-23T22:38:07+09:00-ext2-initialization-commands.json`.
+
+The native suite passed 4,084 tests with 36 ignored. Another 70 tool
+tests and 189 Python tests passed. The first attempt to compile the
+native tests lacked loader sources in the temporary checkout. We
+restored them at the recorded submodule revision before the full run.
+
+The 12-boot syscall comparison covered 34 latency metrics, 24 populated
+forks, seven functional tests and 68 placement checks per boot. Raw
+clock latency rose 33.7% on one vCPU, prompting eight more boots in
+BAABABBA order on the same host CPU. In the combined six pairs,
+the median moved from 28.19 to 32.10 µs (+13.9%). Two of the four
+additional pairs were faster. Main alone ranged from 24.59 to 34.22 µs.
+The probe invokes CLOCK_MONOTONIC directly. Its time query does not
+use the ext2 cache. The reason for the variability remains unresolved.
+No other median increased more than 10% in these controls. See
+`bench/2026-12-23T22:13:33+09:00-ext2-initialization-syscall-followup.json`.
+
+#### Wider transfer and application mix
+
+We appended the changed-data control to the original thirteen
+workloads. Four boot pairs per CPU count included both orders, one
+warmup and three measured iterations. The extra setup and fdatasync
+calls in the fourteenth case increase drive totals, so compare the
+two arms of the same plan. All 32 boots passed.
+
+| vCPUs | Metric | A | B | Fewer or faster |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Written | 322.49 MiB | 244.38 MiB | 4/4 |
+| 4 | Written | 351.72 MiB | 261.78 MiB | 4/4 |
+| 1 | WRITE | 3,132 | 3,114 | 2/4 |
+| 4 | WRITE | 3,465 | 3,354 | 3/4 |
+| 1 | FLUSH | 78 | 75 | 4/4 |
+| 4 | FLUSH | 84 | 78.5 | 4/4 |
+| 1 | Through sync | 18.03 s | 15.60 s | 4/4 |
+| 4 | Through sync | 20.40 s | 17.80 s | 3/4 |
+
+The Linux controls fell from 9.45 to 8.70 s and from 10.89 to 9.09 s.
+The median of matched whole-plan ratios moved from 1.86× to 1.78×
+on one vCPU and 1.90× to 2.05× on four. The latter configuration
+did not close the gap with Linux. The repeated 4 MiB unchanged write
+improved in every pair. With changed data it took 193.16 → 192.06 ms
+on one vCPU and 205.29 → 190.30 ms on four, faster in half of the
+pairs in each case. On one vCPU zstd decompression and the short hash
+rose 3.5% and 3.3% with all four pairs slower. Four-vCPU 4 KiB copy
+rose 3.2% with three pairs slower. The number of drive reads remained
+745 at the median. The data support a reduction in repeated write
+volume. Most of the excess WRITE requests remain after this change.
+
+See `bench/2026-12-23T22:54:50+09:00-ext2-initialization-evaluation.json`
+for sources and matched ratios and
+`bench/figures/2026-12-23T22:54:49+09:00-ext2-reuse-mixed-costs/index.html`
+for graphs and individual boots.
+
+### Keeping ext2 metadata writes contiguous
+
+The original directory placement experiment measured 1,205 to
+1,379 breaks at a single metadata block within the data stream.
+The active disk's first seven groups are full. In group 7 the 12,390
+free blocks form one run, as do the 32,636 free blocks in group 11.
+See `bench/2026-12-23T21:38:05+09:00-ext2-initial-space.json`.
+The physical interleaving therefore arose during allocation even
+with long extents available. The service must write payloads before
+publishing dependent metadata. It cannot merge adjacent blocks from
+these separate passes into one device write.
+
+Trial `2d61715f` against `c6726481` places new directories, directory
+extensions, single-indirect tables, double-indirect roots and their
+leaves starting from high-numbered groups. File data still starts
+at group zero. Both paths consult the same cached bitmap prefixes
+and fall back to searching the whole volume. Neither reserves blocks
+from the other. The placement can lose locality on a fragmented or
+rotational device. A one-group volume still uses ordinary first fit.
+
+The five-workload comparison used stream-sync, git-clone, tar-shards,
+tar-extract and copy-4k. Four pairs per configuration each included
+an independent Linux control per arm. All 4,864 events across 32 boots
+passed. Results are medians with one warmup and three measured commands.
+
+| vCPUs | Metric | Linux A → B | Alter/Linux A → B |
+| ---: | --- | ---: | ---: |
+| 1 | WRITE | 179 → 179 | 2,839 → 381.5 |
+| 4 | WRITE | 177.5 → 180.5 | 3,010.5 → 390.5 |
+| 1 | FLUSH | 6 → 6 | 30 → 30 |
+| 4 | FLUSH | 6 → 6 | 32 → 31 |
+| 1 | Through sync | 5.71 → 5.51 s | 12.35 → 11.22 s |
+| 4 | Through sync | 5.78 → 5.58 s | 12.71 → 11.90 s |
+
+WRITE count fell and the plan completed sooner in all eight pairs.
+The new group cost a median one extra 4 KiB read. Write volume fell
+2.0% and 2.8%. Aggregate FLUSH duration rose 53.2% on four vCPUs.
+The median paired time ratios were 2.08× → 2.08× and 2.20× → 2.21×.
+Git clone rose 4.4% on one vCPU. The 4 KiB copy rose 4.0% on four.
+The unchanged ratio and the earlier placement result limit the evidence
+for runtime improvement. The reduction in requests was consistent.
+See `bench/2026-12-23T23:11:26+09:00-ext2-metadata-streams.json`
+and `bench/figures/2026-12-23T23:11:34+09:00-ext2-metadata-stream-costs/index.html`.
+The 12-boot syscall test flagged the raw clock (+14.5%), 64 KiB file
+mapping (+11.3%) and parent fork (+10.8%) on CPU 1 of four, with two
+boots per arm. The other two placements had no increase above 10%.
+See `bench/2026-12-23T22:51:19+09:00-ext2-metadata-streams-syscall-regression.json`.
+
+### Combining metadata placement and durable data reuse
+
+We combined the two changes on `1220c7ea`. The comparison used the
+fourteen-workload plan and changed only ext2 within the fixed
+`c6726481` boot bundle. Each configuration alternated the OS order
+and tested both implementation orders. All 8,704 events in 32 boots
+passed the output, exit and fallback checks. The syscall control used
+24 additional boots. Means of timings from individual commands do
+not reconstruct a whole plan. The totals below include warmup, setup,
+verification and final sync. Drive counts also include startup.
+
+| vCPUs | Metric | Linux with B | Alter/Linux A | Alter/Linux B |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | WRITE | 378.5 | 3,056 | 531 |
+| 4 | WRITE | 373 | 3,184.5 | 569 |
+| 1 | FLUSH | 34 | 79 | 73 |
+| 4 | FLUSH | 34 | 83.5 | 78 |
+| 1 | Written | 206.06 MiB | 327.45 MiB | 244.03 MiB |
+| 4 | Written | 205.77 MiB | 338.42 MiB | 254.52 MiB |
+| 1 | Through sync | 10.69 s | 16.79 s | 15.19 s |
+| 4 | Through sync | 9.60 s | 19.10 s | 16.39 s |
+
+All eight pairs issued fewer WRITEs and FLUSHes, wrote fewer bytes
+and finished sooner. Matched full-plan time ratios moved from 1.62×
+to 1.37× and from 1.85× to 1.65×. Device READ counts rose from 745
+to 746 at both CPU counts. The median four-vCPU Linux control fell
+9.4% and its accumulated FLUSH duration fell 26.2%. Host storage
+variation can explain part of the end-to-end differences. The large
+synchronous write speedups specifically depend on the repeated data.
+The remaining FLUSH gap exceeded a factor of two on both configurations.
+
+On one vCPU the short hash rose 4.9% and the 16-pass hash rose 0.9%.
+On four vCPUs tar creation rose 3.7%, extraction 2.8% and the short
+hash 2.2%. The single largest adverse change was four-vCPU zstd
+decompression, from 65.95 to 76.50 ms (+16.0%, slower in three pairs).
+The 4 KiB copy fell 3.2% on one vCPU and was within 0.2% on four.
+
+Native tests passed 4,087 with 36 ignored. All 70 tools tests, 112
+macro tests and 77 native harness Python tests passed. The expanded
+syscall comparison covered 34 latency metrics and populated forks in
+ABBA and BAAB order at one vCPU and on CPUs 0 and 1 at four. No median
+increased by more than 10%. The largest raw clock increase was 8.0%.
+At four vCPUs on CPU 1, file mapping and parent fork rose 1.6% and
+0.8%. We verified the pinned ESP hashes, restored the separate test
+image and ran e2fsck. See
+`bench/2026-12-23T23:55:59+09:00-ext2-joint-boot-checks.json`.
+
+The paired comparison and figure inputs are in
+`bench/2026-12-23T23:55:59+09:00-ext2-streams-and-reuse.json`.
+See `bench/2026-12-23T23:56:08+09:00-ext2-streams-evaluation.json`
+for hashes and matched observations, and
+`bench/figures/2026-12-23T23:56:06+09:00-ext2-streams-and-reuse-costs/index.html`
+for the plots and clock checks.
+
+#### Following up the four-vCPU decompression result
+
+We retained the original four pairs and ran two more plans in both
+orders with five repetitions, for 32 more boots. With the two
+synchronous commands preceding decompression, the median changed
+from 81.97 to 65.68 ms (three of four faster). With decompression
+first in a fresh guest, it moved from 76.78 to 80.86 ms (two of
+four faster), while Linux moved from 12.33 to 13.38 ms. The host
+receipts tracked the changes in direction. Across all twelve pairs
+with equal weight per boot, six were faster and the median was
+76.78 → 76.20 ms. The initial slowdown did not reproduce consistently.
+The first-command plan's combined runtime rose 0.8%. Decompression
+still takes several times as long as Linux. See
+`bench/2026-12-24T00:03:48+09:00-ext2-streams-zstd-controls.json`.
+
+#### Reproducing the comparisons
+
+Run from a checkout containing `write-sync-changed`, with the
+original release prepared. Each pair uses fresh Linux and Alter/Linux
+overlays. Only the ext2 executable in the Nanami archive changes.
+Keep command-level QMP profiling in a separate run with
+`--blocks-only`. The local launcher allowed up to 120 seconds for
+QMP setup while paused, then used the usual timeouts after pinning.
+
+```bash
+base=$(git rev-parse c6726481)
+cases=(stream-sync write-sync zstd-decompress openssl-encrypt openssl-decrypt
+       tar-create tar-extract git-clone tar-shards read-hash read-hash-16
+       copy-4k sqlite-transaction write-sync-changed)
+args=(--base "out/macro/periodic-builds/$base" --build-ext2
+      --before "$base" --after 1220c7ea --wait-lock --timeout 210
+      --label "ext2 metadata placement and durable reuse"
+      --plan kvm 1 2 3 1 "${cases[@]}" --plan kvm 4 2 3 1 "${cases[@]}")
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}"
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}" --reverse
+```
+
+To separate placement from reuse, substitute `--after 2d61715f`
+with the five-workload plan above, or `--after 3c1f414a` with all
+fourteen. For the first-command control, use
+`--plan kvm 4 2 5 1 zstd-decompress zstd-compress read-hash`.
+For the other control, use
+`--plan kvm 4 2 5 1 stream-sync write-sync zstd-decompress`.

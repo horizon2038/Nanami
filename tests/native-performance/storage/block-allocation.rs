@@ -22,6 +22,13 @@ fn r32(address: usize) -> u32 {
 fn w32_mem(address: usize, value: u32) {
     unsafe { (address as *mut u32).write_unaligned(value) }
 }
+std::thread_local! {
+    static METADATA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn alloc_metadata_block(runtime: &mut Ext2Runtime) -> Result<usize, RequestError> {
+    METADATA.with(|calls| calls.set(calls.get() + 1));
+    alloc_block(runtime)
+}
 fn alloc_block(runtime: &mut Ext2Runtime) -> Result<usize, RequestError> {
     // Bitmap and free-count I/O clobber the shared scratch buffer.
     runtime.scratch.fill(0xbb);
@@ -164,5 +171,22 @@ fn failed_pointer_table_initialization_is_not_linked_into_inode() {
             Err(RequestError::Transport)
         );
         assert_eq!(inode.block, [0; 15]);
+    }
+}
+
+#[test]
+fn directory_growth_and_indirect_tables_use_the_metadata_allocator() {
+    for (logical, tables) in [(0, 0), (11, 0), (12, 1), (267, 1), (268, 2), (65803, 2)] {
+        for directory in [true, false] {
+            let mut rt = runtime(vec![]);
+            let mut inode = Ext2Inode::default();
+            let allocate = if directory { ensure_directory_block } else { ensure_data_block };
+            METADATA.with(|calls| calls.set(0));
+            let block = allocate(&mut rt, &mut inode, logical).unwrap();
+            assert_eq!(allocate(&mut rt, &mut inode, logical), Ok(block));
+            assert_eq!(METADATA.with(|calls| calls.get()), tables + usize::from(directory));
+            flush_blocks(&mut rt).unwrap();
+            assert_eq!(mapped(&inode, logical), block);
+        }
     }
 }

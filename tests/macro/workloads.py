@@ -76,6 +76,16 @@ def cases():
                        'bs=64K','status=none'],n,'bytes',verify=(checked('/tmp/buffered'),)),
         'write-sync': Case('storage','coreutils',['/usr/bin/dd','if=/opt/records','of=/tmp/persisted',
                        'bs=64K','conv=fdatasync','status=none'],n,'bytes',verify=(checked('/tmp/persisted'),)),
+        # Force every block to change, including on the first timed write.
+        # The zero pass and its oracle also belong to the through-sync total.
+        'write-sync-changed': Case('storage','coreutils',
+                         ['/usr/bin/dd','if=/opt/records','of=/tmp/changed',
+                          'bs=64K','conv=fdatasync','status=none'],n,'bytes',
+                         prepare=((['/usr/bin/dd','if=/dev/zero','of=/tmp/changed',
+                                     'bs=64K','iflag=fullblock',f'count={n // 65536}',
+                                     'conv=fdatasync','status=none'],''),
+                                  checked('/tmp/changed',bytes(n))),
+                         verify=(checked('/tmp/changed'),)),
         'stream-sync': Case('storage','coreutils',['/usr/bin/dd','if=/dev/zero','of=/tmp/stream',
                        'bs=256K','iflag=fullblock','count=96','conv=fdatasync','status=none'],24*1024**2,'bytes',
                        verify=(checked('/tmp/stream',bytes(24*1024**2)),)),

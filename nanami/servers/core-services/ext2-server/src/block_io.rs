@@ -296,12 +296,19 @@ pub(super) fn overwrite_file_blocks(
     cache_write(runtime, block, count, block_cache::BlockKind::Data, owner)
 }
 
-fn cache_write(
-    runtime: &mut Ext2Runtime,
-    block: usize,
-    count: usize,
-    kind: block_cache::BlockKind,
-    owner: Option<NonZeroU32>,
+pub(super) fn initialize_file_block(
+    runtime: &mut Ext2Runtime, block: usize, inode: u32, logical: usize,
+) -> Result<(), RequestError> {
+    reserve_write(runtime, block, 1)?;
+    let source = unsafe {
+        core::slice::from_raw_parts(runtime.block_shm as *const u8, runtime.block_size)
+    };
+    runtime.block_cache.store_initialized(block, inode, logical, source);
+    Ok(())
+}
+
+fn reserve_write(
+    runtime: &mut Ext2Runtime, block: usize, count: usize,
 ) -> Result<(), RequestError> {
     validate_run(runtime, block, count)?;
     #[cfg(target_os = "none")]
@@ -321,6 +328,17 @@ fn cache_write(
             flush_blocks(runtime)?;
         }
     }
+    Ok(())
+}
+
+fn cache_write(
+    runtime: &mut Ext2Runtime,
+    block: usize,
+    count: usize,
+    kind: block_cache::BlockKind,
+    owner: Option<NonZeroU32>,
+) -> Result<(), RequestError> {
+    reserve_write(runtime, block, count)?;
     if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_WRITEBACK") == Some("1")) && count > 1 {
         if let Some(inode) = owner {
             debug_assert_eq!(kind, block_cache::BlockKind::Data);

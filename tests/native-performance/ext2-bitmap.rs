@@ -110,3 +110,47 @@ fn allocation_and_free_are_inverses_at_both_group_boundaries() {
         }
     }
 }
+
+#[test]
+fn directory_and_file_runs_share_all_space_and_reuse_freed_bits() {
+    use production::{alloc_block, alloc_metadata_block, free_block};
+    for first in [0, 1] {
+        let base = first as usize;
+        let mut r = fixture(first);
+        assert_eq!(alloc_metadata_block(&mut r), Ok(base + 8));
+        assert_eq!(alloc_block(&mut r), Ok(base + 6));
+        assert_eq!(alloc_metadata_block(&mut r), Ok(base + 9));
+        assert_eq!(alloc_metadata_block(&mut r), Ok(base + 10));
+        assert_eq!(r.free, [1, 0]);
+        // The partial final group has no valid space left.
+        assert_eq!(alloc_metadata_block(&mut r), Ok(base + 7));
+        assert_eq!(r.free, [0, 0]);
+        assert_eq!(
+            alloc_metadata_block(&mut r),
+            Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE))
+        );
+        free_block(&mut r, base + 9).unwrap();
+        assert_eq!(alloc_block(&mut r), Ok(base + 9));
+        for block in base + 6..=base + 10 {
+            free_block(&mut r, block).unwrap();
+        }
+        assert_eq!(r.free, [2, 3]);
+        assert_eq!(alloc_metadata_block(&mut r), Ok(base + 8));
+    }
+}
+
+#[test]
+fn single_group_still_uses_first_fit_for_directories() {
+    for first in [0, 1] {
+        let mut r = fixture(first);
+        r.group_count = 1;
+        r.block_count -= 3;
+        r.groups.truncate(1);
+        assert_eq!(production::alloc_metadata_block(&mut r), Ok(first as usize + 6));
+        assert_eq!(production::alloc_block(&mut r), Ok(first as usize + 7));
+        assert_eq!(
+            production::alloc_metadata_block(&mut r),
+            Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE))
+        );
+    }
+}

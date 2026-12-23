@@ -3,6 +3,31 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_changed_sync_replaces_every_block_and_checks_both_generations(self):
+        from images import dataset
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        data = dataset()
+        case = cases()['write-sync-changed']
+        self.assertEqual(case.amount, len(data))
+        self.assertEqual(len(data) % 65536, 0)
+        self.assertTrue(all(any(data[i:i+4096]) for i in range(0, len(data), 4096)))
+        _, events = plan({'write-sync-changed': case}, 1, 1)
+        self.assertEqual([e['phase'] for e in events], ['setup', 'setup', 'timed', 'verify'] * 2)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'records').write_bytes(data)
+            for e in events:
+                argv = [s.replace('/opt/records', 'records').replace('/tmp/changed', 'changed')
+                        for s in e['argv']]
+                if argv[0] == '/usr/bin/dd':
+                    self.assertIn('conv=fdatasync', argv)
+                self.assertEqual(subprocess.check_output(argv, cwd=root),
+                                 e['expected_stdout'].replace('/tmp/changed', 'changed').encode())
+                expected = bytes(len(data)) if e['phase'] == 'setup' else data
+                self.assertEqual((root/'changed').read_bytes(), expected)
+
     def test_tar_shards_checks_types_names_and_payloads(self):
         from pathlib import Path
         import os

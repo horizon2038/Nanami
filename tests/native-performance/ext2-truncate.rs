@@ -55,6 +55,7 @@ mod production;
 #[path = "../../nanami/servers/core-services/ext2-server/src/block_allocation.rs"]
 mod block_allocation;
 use block_allocation::ensure_data_block;
+use alloc_block as alloc_metadata_block;
 fn alloc_block(r: &mut Ext2Runtime) -> Result<usize, RequestError> {
     if r.disk.len() >= r.allocation_limit {
         return Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE));

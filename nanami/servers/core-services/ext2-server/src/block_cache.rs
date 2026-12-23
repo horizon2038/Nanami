@@ -97,6 +97,7 @@ enum Summary {
     None,
     Directory { bytes: usize, names: [u64; 4] },
     AllocatedPrefix(usize),
+    Initialized { inode: u32, logical: usize, generation: u32 },
 }
 
 #[cfg(test)]
@@ -163,6 +164,8 @@ pub(super) struct BlockCache {
     bulk_hand: usize,
     dirty_count: usize,
     write_generation: usize,
+    // Collisions invalidate extra proofs. No generation may wrap to a live value.
+    inode_generations: [u32; 64],
     error: Option<WritebackFailure>,
 }
 
@@ -466,6 +469,7 @@ impl BlockCache {
             bulk_hand: 0,
             dirty_count: 0,
             write_generation: 1,
+            inode_generations: [1; 64],
             error: None,
         }
     }
@@ -806,6 +810,53 @@ impl BlockCache {
         self.store_tagged(block, source, dirty, None);
     }
 
+    fn advance_write_generation(&mut self) {
+        if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1"))
+            && self.write_generation != 0
+        {
+            self.write_generation = self.write_generation.checked_add(1).unwrap_or(0);
+        }
+    }
+
+    pub(super) fn retire_inode(&mut self, inode: u32) {
+        let generation = &mut self.inode_generations[inode as usize % self.inode_generations.len()];
+        if *generation != 0 {
+            *generation = generation.checked_add(1).unwrap_or(0);
+        }
+    }
+
+    /// Initialize a newly allocated file block after normal write admission.
+    /// Truncation may return the same physical block to the same file offset.
+    /// Only a clean resident image can prove all bytes are already durable.
+    /// A different kind of store or eviction always destroys this proof.
+    pub(super) fn store_initialized(
+        &mut self, block: usize, inode: u32, logical: usize, source: &[u8],
+    ) {
+        assert_eq!(source.len(), self.block_size);
+        let resident = self.lookup(block);
+        let generation = self.inode_generations[inode as usize % self.inode_generations.len()];
+        if let Some(slot) = resident {
+            let entry = &mut self.entries[slot];
+            if generation != 0 && inode != 0 && entry.dirty.is_none()
+                && !entry.submitted && !entry.background
+                && matches!(entry.summary, Summary::Initialized {
+                    inode: i, logical: l, generation: g,
+                } if (i, l, g) == (inode, logical, generation))
+                && self.data.slice(slot * self.block_size, self.block_size) == source
+            {
+                entry.touch();
+                self.advance_write_generation();
+                return;
+            }
+        }
+        // Newly allocated data must precede its metadata, including after
+        // an identical store to a row still awaiting its original fence.
+        let slot = self.claim_store_slot(block, Some(BlockKind::Data), None, resident, false, None)
+            .expect("reserved dirty slot");
+        self.copy_store_extent(slot, source);
+        self.entries[slot].summary = Summary::Initialized { inode, logical, generation };
+    }
+
     pub(super) fn store_tagged(
         &mut self,
         block: usize,
@@ -989,11 +1040,7 @@ impl BlockCache {
         };
         if dirty.is_some() {
             self.dirty_count += usize::from(previous.dirty.is_none());
-            if (cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_CHANNEL") == Some("1"))
-                && self.write_generation != 0
-            {
-                self.write_generation = self.write_generation.checked_add(1).unwrap_or(0);
-            }
+            self.advance_write_generation();
         }
         self.entries[slot] = Entry {
             block: Some(block),

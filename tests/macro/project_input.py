@@ -51,12 +51,13 @@ def mixed_cases(Case,pipeline,digest,makefile,source):
 
     def fixture(path,blob):
         raw = base64.b64encode(blob).decode()
-        # Keep individual commands below measure.c's 8192-byte plan line.
-        # Each complete chunk ends on a base64 quartet boundary.
+        # Alter/Linux accepts 4096 bytes per argument including the NUL.
+        # Leave room for the shell command and split on base64 quartets.
+        chunk_size = 4000
         commands = []
-        for start in range(0, len(raw), 4096):
+        for start in range(0, len(raw), chunk_size):
             redirect = '>>' if start else '>'
-            chunk = raw[start:start+4096]
+            chunk = raw[start:start+chunk_size]
             commands.append((pipeline(f"printf %s '{chunk}' | base64 -d {redirect} {path}"),''))
         return (*commands, (['/usr/bin/sha256sum',path],digest(blob,path)))
 

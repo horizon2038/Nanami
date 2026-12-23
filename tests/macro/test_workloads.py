@@ -11,6 +11,7 @@ class Workloads(unittest.TestCase):
         case = cases()['tar-shards']
         instructions, events = plan({'tar-shards': case}, 0, 1)
         self.assertLess(max(map(len, instructions.splitlines())), 8190)
+        self.assertLess(max(len(arg.encode()) for e in events for arg in e['argv']), 4096)
         self.assertEqual([e['argv'] for e in events if e['phase']=='timed'], [case.command])
         self.assertEqual(case.amount, 2048)
         with tempfile.TemporaryDirectory() as tmp:

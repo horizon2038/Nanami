@@ -123,6 +123,7 @@ pub(crate) struct Placement {
 pub(crate) struct Controller {
     placements: Vec<Placement>,
     placement_overflow: bool,
+    pub(crate) routes: [u64; 6],
     // Dispatch and top-level events use independent ledgers because the
     // latter encloses the former. Never recreate either epoch on stop/cancel.
     ledger: Vec<Ledger>,
@@ -180,14 +181,14 @@ pub(crate) fn nanoseconds(ticks: u64, rate: u64) -> Option<u64> {
 impl Controller {
     pub(crate) const fn new() -> Self {
         Self { ledger: Vec::new(), completed: None, clock: 1, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
-            placements: Vec::new(), placement_overflow: false }
+            placements: Vec::new(), placement_overflow: false, routes: [0; 6] }
     }
 
     /// Every supplied timestamp must come from the monotonic timer service,
     /// normalized by its advertised nonzero rate using nanoseconds().
     pub(crate) const fn monotonic() -> Self {
         Self { ledger: Vec::new(), completed: None, clock: SCOPE_CLOCK, gaps: Gaps::new(), graphics: GraphicsTotals::EMPTY, shared: RefCell::new(Vec::new()), callers: Callers::new(),
-            placements: Vec::new(), placement_overflow: false }
+            placements: Vec::new(), placement_overflow: false, routes: [0; 6] }
     }
 
     pub(crate) fn command(
@@ -231,6 +232,7 @@ impl Controller {
             self.callers.reset();
             self.placements.clear();
             self.placement_overflow = false;
+            self.routes = [0; 6];
             Ok(Command::Started { epoch, mode })
         } else {
             let ledger = self.ledger.first_mut().ok_or(Error::Inactive)?;
@@ -387,6 +389,16 @@ impl Controller {
 
     pub(crate) fn io_totals(&self) -> Option<&[Total]> {
         Some(&self.ledger.get(3)?.totals()[..IO_PHASE_NAMES.len()])
+    }
+
+    // Count only supervisor observations. The receiver need not publish
+    // or mutate any guest data. An installation is not a local completion.
+    pub(crate) fn route(&mut self, index: usize) {
+        if !self.scope_active() { return; }
+        match self.routes[index].checked_add(1) {
+            Some(count) => self.routes[index] = count,
+            None => self.placement_overflow = true,
+        }
     }
 
     pub(crate) fn placement(&mut self, number: usize, startup: bool, local: bool, reply: Option<bool>) {

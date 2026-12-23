@@ -246,9 +246,9 @@ def execute(opts):
             changes['/alter/linux/debian/rootfs/usr/local/bin/measure'] = work/'measure-scope'
             doc['metadata']['profile'].update(observer='owner-checked syscall-scope and QMP blockstats',
                 server_sha256=sha(changes['/bin/alter-linux']),agent_sha256=sha(work/'measure-scope'),
-                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1'},
+                env={'NANAMI_LINUX_UNSUPPORTED_TRACE':'1','NANAMI_SCOPE_UTD':'1'},
                 scope_tsc_hz=opts.scope_tsc_hz,
-                includes='all dispatch from scope start through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
+                includes='supervisor observations with local UtD enabled, excluding local completions, through wait4, including one duplicate PR_SET_NAME and supervisor clock calls')
         elif opts.phase=='profile' and not opts.blocks_only:
             changes['/bin/alter-linux'] = work/'alter-profile'
             doc['metadata']['profile'] = dict(env={'NANAMI_ALTER_PROFILE':'1'},

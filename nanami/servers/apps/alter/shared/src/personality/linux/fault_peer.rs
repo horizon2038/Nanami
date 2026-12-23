@@ -88,7 +88,7 @@ mod native {
     ) -> Result<(), ()> {
         if CODE.is_empty()
             || crate::common::syscall_profile::ENABLED
-            || cfg!(feature = "syscall-scope")
+            || (cfg!(feature = "syscall-scope") && option_env!("NANAMI_SCOPE_UTD") != Some("1"))
             || runtime.syscall_filters.active(pid)
             || runtime.signals_pending
             || runtime.trace_ever_enabled
@@ -142,6 +142,8 @@ mod native {
             let state = local::ThreadSnapshot::capture(task.tgid, &current);
             let installed = state.result(number) == Some(result as Word)
                 && install_thread(runtime, slot, state)?;
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.route(if installed { 4 } else { 5 });
             runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
             return Ok(());
         }
@@ -193,6 +195,8 @@ mod native {
             state.authorize_input(page);
         }
         let installed = install_snapshot(runtime, pid, state)?;
+        #[cfg(feature = "syscall-scope")]
+        runtime.syscall_scope.route(if installed { 3 } else { 5 });
         runtime.fault_routes[slot].set(if installed { Route::Local } else { Route::Disabled });
         Ok(())
     }

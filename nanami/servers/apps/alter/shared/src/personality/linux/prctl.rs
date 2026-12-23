@@ -78,6 +78,9 @@ pub(super) fn prctl(runtime: &mut Runtime, pid: Word, args: [Word; 6]) -> Result
                         nanami_runtime::println!("[alter.scope-events] epoch={} valid={} start={} end={} clock={}",
                             summary.epoch, summary.valid, summary.start, summary.end,
                             crate::common::scope_controller::SCOPE_CLOCK);
+                        let r = runtime.syscall_scope.routes;
+                        nanami_runtime::println!("[alter.scope-utd] epoch={} other={} fast={} saved={} private={} shared={} declined={}",
+                            summary.epoch, r[0], r[1], r[2], r[3], r[4], r[5]);
                         let placements = runtime.syscall_scope.placements();
                         nanami_runtime::println!("[alter.scope-moves] epoch={} rows={}", summary.epoch, placements.len());
                         for p in placements {

@@ -144,6 +144,11 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     } else { None };
     // Filter at the guest entry boundary, before UNIX I/O, continuations or
     // other side effects. Retrying a parked operation is not a new entry.
+    #[cfg(feature = "syscall-scope")]
+    if process.personality == crate::state::OsPersonality::Linux {
+        let utd = process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk;
+        runtime.syscall_scope.route(if !utd { 0 } else if fast_context { 1 } else { 2 });
+    }
     let verdict = runtime.syscall_filters.evaluate(
         pid, context.number, context.program_counter, &context.args,
     );

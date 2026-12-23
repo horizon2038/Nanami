@@ -4166,7 +4166,7 @@ each boot gave 2278 → 2903 on one vCPU and 3167.5 → 2877 on four.
 These come from separate guests, so attribution of timing differences
 to particular disk requests is uncertain. Directory listing and
 hash verification together still needed about sixteen thousand
-reads per boot. This trial stayed on its local branch.
+reads per boot. These results left the isolated change unmerged.
 
 ### Microbenchmark checks and records
 
@@ -4183,3 +4183,189 @@ The local aggregate in
 `bench/2026-12-23T13:41:52+09:00-ext2-directory-read-elision-evaluation.json`
 indexes 40 raw runs and 11 analyses. The local plots are in
 `bench/figures/2026-12-23T13:41:44+09:00-ext2-directory-read-elision-boot-costs/index.html`.
+
+## Compact clean ext2 blocks after eviction
+
+### Following the same allocation from mkdir to first use
+
+The archive contains the directory entries before the files. A
+directory block can leave the primary cache before tar adds the
+first file to it. A subsequent lookup then has to fetch the block
+that the same ext2 instance initialized earlier in the extraction.
+The two verification commands can also evict blocks needed by
+the next traversal.
+
+A separate diagnostic build of `4722eabd` followed each first
+directory block from formatting through the next write to the same
+allocation. It cleared its record on release and on reallocation.
+It recorded synchronous reads submitted to the block driver,
+including retries, and sampled the counters at mount, sync, every
+256 allocations, every 512 frees and every 256 read submissions.
+For each measured tar invocation, count only the difference between
+the first and last samples inside that command. This misses the
+edges of the interval. None of these diagnostic timings enter
+the latency results.
+
+| vCPUs | Boot | Reads of empty directories / all reads between samples during repeated tar | Single-block reads matching a compact tag / synchronous calls since mount |
+| --- | --- | ---: | ---: |
+| 1 | 0 | 2328 / 2421 | 22233 / 23279 |
+| 1 | 1 | 2595 / 2646 | 24663 / 25664 |
+| 4 | 0 | 2490 / 2598 | 20932 / 21962 |
+| 4 | 1 | 3663 / 3757 | 21036 / 22155 |
+
+The last column simulates tags over the actual eviction stream
+without serving any reads. The denominator covers the whole
+Git and tar plan through the final sync. All four runs are indexed
+in `bench/2026-12-23T13:45:36+09:00-ext2-directory-lifetime.json`
+alongside the counter definitions. A physical block released and
+reused for file data does not count as the earlier directory.
+
+### Implementation and costs
+
+Revision `c292244e` adds an optional direct-mapped table in each
+ext2 server. Each of 4096 slots holds the physical block number
+and 128 bytes. The extra allocation is 544 KiB per mounted server
+on 64-bit targets. A failed reservation leaves the table disabled.
+Both builds keep a 15 MiB primary cache, a 6 MiB dirty limit and
+a 1 MiB transfer window. These are buffer sizes. Neither guest
+RSS nor allocator overhead was measured.
+
+* On a clean eviction, check every byte following the prefix. Save
+  the prefix only if the entire tail is zero. This covers short
+  files, sparse contents and directory records regardless of name.
+  The scan and extra copies are charged to the workload.
+* Every primary admission removes a matching compact copy before
+  installing the block. All writes go through the primary cache.
+  A dirty slot cannot be evicted. A batched fill can wrap and reuse
+  a selected slot before the data copy. Skip such victims because
+  the slot still contains the previous owner's bytes.
+* After normal range checks and a primary miss, a single-block
+  request can restore the prefix and clear the tail in device
+  scratch. Matching requires the full block number. A collision
+  or a longer run follows the existing device path. The caller
+  retains the original cache admission, range assembly and error
+  handling. No additional device requests split a contiguous run.
+
+Storage tests cover tag collisions, allocation failure, nonzero
+tails at different offsets, dirty reuse, delayed copies on a wrap,
+mixed reads including a failed later gap and 2048 deterministic
+operations with durable bytes compared to a separate reference.
+The earlier mkdir optimization remains in this build. Repeat the
+preceding comparison with `after=$(git rev-parse c292244e)`. Keep
+the same tar input, content validation, pinned CPUs and memory.
+The control in this comparison is a fresh build-matched run of
+`f7ff82e2`. The two comparisons ran at different times.
+
+### Git clone and tar timings
+
+Each comparison has four matched pairs per CPU count. The first
+extraction and the three repeats use fresh trees. Times are medians
+over boots, with each boot represented by the median of its three
+repeats. The sum of four extractions is computed before taking the
+median over boots. Disk totals cover the entire drive from launch
+through the final sync. These timing runs have no per-command QMP
+sampling.
+
+| Alter/Linux | 1 vCPU, main → trial | 4 vCPUs, main → trial |
+| --- | ---: | ---: |
+| Git clone, ms | 282.8 → 256.9 | 378.7 → 322.3 |
+| First extraction, ms | 1327.1 → 529.5 | 1962.4 → 569.2 |
+| Repeated extraction, ms | 479.2 → 313.0 | 706.4 → 339.2 |
+| Four extractions, ms | 2817.8 → 1475.5 | 4043.2 → 1602.5 |
+| Entire drive reads, operations | 24732 → 1153.5 | 24325 → 1187 |
+| Entire drive reads, bytes | 144318976 → 49005056 | 142098944 → 48728576 |
+| Entire drive writes, bytes | 221210624 → 221034496 | 221306880 → 221114368 |
+| Verification, s | 5.97 → 2.77 | 8.29 → 2.85 |
+| READY to DONE, s | 15.40 → 10.38 | 20.14 → 11.75 |
+| Resume to DONE, s | 22.95 → 17.84 | 28.46 → 19.37 |
+
+All eight pairs improved for each timed command, the first tar
+invocation and READY to DONE. Whole-drive writes stayed within
+0.1% by volume at both CPU counts. Native Linux first extraction
+moved −1.7% and +2.1%. The Linux repeat control moved −28.6% and
++92.4%. Keep those runs and avoid inferring a stable ratio to
+Linux from these small groups. The absolute medians for the Linux
+control paired with the new build were 257.4 and 326.0 ms on
+repeats. The workload favors short files and directories.
+
+### Mixed workloads
+
+Across the thirteen commands, read count fell in all twelve
+pairs. Absolute changes include boot and end-of-plan activity.
+Per-command changes use the same boot medians as above.
+
+| Alter/Linux | 1 vCPU, eight pairs | 4 vCPUs, four pairs |
+| --- | ---: | ---: |
+| Whole drive reads, operations | 1894.5 → 1035.5 | 1583 → 925.5 |
+| Read volume | −4.3% | −8.3% |
+| Write volume | −0.4% | +1.6% |
+| Combined volume | −2.0% | −2.8% |
+| Measured commands | −2.6% | −3.9% |
+| Git clone | −8.1% | −8.8% |
+| READY to DONE | −1.2% | −2.1% |
+| Resume to DONE | −2.1% | −2.2% |
+
+Git clone improved in eleven of twelve pairs. READY to DONE improved
+in nine. On one vCPU the two groups in opposite orders had similar
+read savings, 45.0% and 45.4%. The second group's median resume to
+DONE time rose 0.3%. A faster boot is uncertain. The one-vCPU
+four and eight KiB dd requests merit a separate check. Copying
+the 4 MiB input took 21.74 → 22.33 ms and 15.86 → 16.20 ms
+respectively. Seven and six of eight pairs were slower. For 64 KiB
+requests, seven pairs improved and the median fell 6.3%. On four
+vCPUs the largest median increase across the thirteen commands
+was 2.3% for the 4 KiB copy. Three of four paired times fell.
+
+### Separate I/O profiles
+
+These eight plans have command-boundary QMP snapshots. The
+unobserved timings above use separate guests. Medians of per-boot
+totals need not equal sums of phase medians.
+
+| Read operations per Alter/Linux boot | 1 vCPU, main → trial | 4 vCPUs, main → trial |
+| --- | ---: | ---: |
+| Four Git clones | 634.5 → 71.5 | 549 → 79.5 |
+| First tar extraction | 3843 → 174.5 | 4125 → 173 |
+| Three repeated tar extractions | 2552 → 89.5 | 2285.5 → 79 |
+| Validate paths and types | 4571 → 70 | 4859 → 76 |
+| Validate file hashes | 11153.5 → 200 | 10828.5 → 176.5 |
+| Boot through final sync | 24767.5 → 1138.5 | 23707.5 → 1096 |
+
+Each listed command group had fewer reads in all eight matches.
+The single repeated-command medians for Git were 168 → 10 and
+76 → 10 requests, and for tar 838.5 → 29 and 745.5 → 26.
+The large effect on verification is visible separately from the
+application timings.
+
+### Short copy control
+
+A separate control repeated just the first five workloads with
+the same data, commands and verification on one vCPU. Over four
+matched boots the 4 KiB dd median rose 2.9% (21.73 → 22.35 ms)
+and the 8 KiB median rose 1.7% (16.01 → 16.29 ms). The 4 KiB
+case slowed in every pair. Linux also moved +6.5% and +10.3%
+in this control. The corresponding command-boundary diagnostic
+runs had zero drive read and write operations in the three measured
+repeats for every request size, in both arms on all four boots.
+This leaves a small repeatable cost for buffered copies on one
+vCPU. The samples do not identify its CPU-side cause. The setup
+steps and final sync remain in the whole-drive results.
+
+### Checks and records
+
+Twelve additional KVM boots covered 34 syscall latency metrics,
+seven functional checks, 68 CPU checks and 24 populated forks
+per boot. Fork parent medians moved −2.7%, −1.5% and −0.3% on
+one vCPU, CPU 0 of four and CPU 1 of four respectively. Raw clock
+time on CPU 1 of four rose 10.3%. These are two boots per arm and
+placement. Timing variability limits attribution to ext2. The
+kernel, Alter/Linux and all other boot services matched by digest.
+Of the native tests 4077 passed and 36 were ignored. All 70 tools
+tests and 187 Python tests passed.
+
+The local evaluation in
+`bench/2026-12-23T14:57:42+09:00-ext2-compact-victims-evaluation.json`
+covers 48 raw runs and 11 analyses with SHA-256 checks, the previous
+trial and the separate allocation lifetime measurements. Local
+figures and per-boot values are in
+`bench/figures/2026-12-23T14:57:33+09:00-ext2-compact-victims-boot-costs/index.html`.

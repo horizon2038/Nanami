@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from machine import scope_packet
-from profiles import breakdown, intervals
+from profiles import breakdown, intervals, placement_replies
 
 
 class Scope(unittest.TestCase):
@@ -14,6 +14,30 @@ class Scope(unittest.TestCase):
         totals = [0]*1026
         totals[118:120] = [65,100]
         return io.BytesIO(b'SCOPE 8272\n'+struct.pack('<1034Q',*header.values(),*totals))
+
+    def test_placement_counts_are_bound_to_the_epoch_and_requested_direction(self):
+        header = '[ alter.scope-moves] epoch=3 rows=2'
+        row = ('[alter.scope-move] epoch=3 number=257 startup=false '
+               'local=true accepted=2 declined=1 failed=0')
+        restore = row.replace('local=true', 'local=false')
+        self.assertIsNone(placement_replies([], 3))
+        self.assertEqual(placement_replies([header.replace('rows=2', 'rows=0')], 3), [])
+        result = placement_replies([header, row, restore], 3)
+        pilot = [x.replace('scope-moves]', 'scope-placemen]').replace(
+            'scope-move]', 'scope-placemen]') for x in [header,row,restore]]
+        self.assertEqual(placement_replies(pilot, 3), result)
+        with self.assertRaises(ValueError):
+            placement_replies(pilot[:-1], 3)
+        self.assertTrue(result[0]['local'])
+        self.assertFalse(result[1]['local'])
+        self.assertEqual(result[1]['declined'], 1)
+        for lines in ([row], [header, row], [header, row, row],
+                      [header, header, row, restore], [header, row, restore + ' bad'],
+                      [header, row, restore.replace('epoch=3','epoch=4')],
+                      [header, row, restore.replace('number=257','number=513')],
+                      [header, row, restore.replace('accepted=2 declined=1','accepted=0 declined=0')]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                placement_replies(lines, 3)
 
     def test_counter_readout(self):
         self.assertIsNone(scope_packet(io.BytesIO(b'SCOPE 0\n')))

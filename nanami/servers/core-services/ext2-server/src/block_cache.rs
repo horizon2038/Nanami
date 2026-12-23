@@ -3,6 +3,10 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::num::NonZeroU32;
 
+#[path = "cache_payload.rs"]
+mod cache_payload;
+use cache_payload::Payload;
+
 #[path = "compact_blocks.rs"]
 mod compact_blocks;
 use compact_blocks::CompactBlocks;
@@ -139,7 +143,9 @@ pub(super) struct BlockCache {
     #[cfg(test)]
     pub(super) directory_scans: usize,
     entries: Vec<Entry>,
-    data: Vec<u8>,
+    data: Payload,
+    writeback_slots: usize,
+    reserve_limit: usize,
     scratch_backup: Vec<u8>,
     saved_metadata: SavedMetadata,
     block_size: usize,
@@ -201,7 +207,7 @@ impl BlockCache {
     /// independently of how much extra space was available at mount.
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
-    pub(super) fn payload_bytes(&self) -> usize { self.data.len() }
+    pub(super) fn payload_bytes(&self) -> usize { self.data.base.len() + self.data.extra_bytes() }
 
     pub(super) fn reserve_compact_blocks(&mut self, count: usize) -> usize {
         self.compact.reserve(count)
@@ -215,7 +221,7 @@ impl BlockCache {
     // the original payload and replacement policy intact for a smaller retry.
     fn reserve_storage(&mut self, slots: usize) -> bool {
         let Some(bytes) = slots.checked_mul(self.block_size) else { return false };
-        self.entries.try_reserve_exact(slots).is_ok() && self.data.try_reserve_exact(bytes).is_ok()
+        self.entries.try_reserve_exact(slots).is_ok() && self.data.base.try_reserve_exact(bytes).is_ok()
     }
 
     /// Optionally isolate short reads and metadata from large sequential
@@ -233,12 +239,42 @@ impl BlockCache {
             return;
         }
         self.entries.resize(self.io_slots + slots + self.clean_slots, Entry::default());
-        self.data.resize(self.entries.len() * self.block_size, 0);
+        self.data.base.resize(self.entries.len() * self.block_size, 0);
         // A cyclic read just larger than one window otherwise evicts its
         // own beginning on every pass. Give bulk reads a second window
         // only when two full windows remain for short reads and writes.
         self.short_slots = if slots >= 3 * self.io_slots { slots - self.io_slots } else { slots };
         self.bulk_hand = self.short_slots + self.clean_slots;
+    }
+
+    /// Only full-size mounts can spend additional heap on dirty bursts.
+    /// The writeback limit replaces the old allowance, so even a full burst
+    /// leaves the original cache capacity available to clean readers.
+    pub(super) fn enable_writeback_reserve(&mut self, bytes: usize) {
+        if self.clean_slots != 0 {
+            self.reserve_limit = bytes / self.block_size;
+        }
+    }
+
+    /// Called only on pressure, after outstanding device work is settled.
+    /// Cache plans and pending snapshots refer to slot numbers, never entries
+    /// by address. Publish a whole chunk or retain the old policy on failure.
+    pub(super) fn grow_writeback(&mut self) -> bool {
+        let Some(slots) = self.io_slots.checked_mul(8) else { return false };
+        if slots > self.reserve_limit.saturating_sub(self.writeback_slots) {
+            return false;
+        }
+        let Some(bytes) = slots.checked_mul(self.block_size) else { return false };
+        if self.payload_bytes().checked_add(bytes).is_none()
+            || self.entries.try_reserve_exact(slots).is_err()
+            || !self.data.append_chunk(bytes)
+        {
+            self.reserve_limit = 0;
+            return false;
+        }
+        self.entries.resize(self.entries.len() + slots, Entry::default());
+        self.writeback_slots += slots;
+        true
     }
 
     pub(super) fn write_generation(&self) -> usize {
@@ -306,8 +342,7 @@ impl BlockCache {
             let start = copied.max(begin);
             let finish = (begin + run * self.block_size).min(end);
             let source = slot * self.block_size + (start - begin);
-            target[start - offset..finish - offset]
-                .copy_from_slice(&self.data[source..source + (finish - start)]);
+            self.data.copy_out(source, &mut target[start - offset..finish - offset]);
             for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copies += 1;
             cached_blocks += run;
@@ -373,13 +408,14 @@ impl BlockCache {
             } else { slots[end] == slot + end - index } { end += 1; }
             let start = if index == 0 { offset } else { 0 };
             let bytes = ((end - index) * self.block_size - start).min(target.len() - copied);
-            let source = if slot == MISSING_SLOT {
-                &scratch[index * self.block_size + start..index * self.block_size + start + bytes]
+            let out = &mut target[copied..copied + bytes];
+            if slot == MISSING_SLOT {
+                let source = index * self.block_size + start;
+                out.copy_from_slice(&scratch[source..source + bytes]);
             } else {
                 for &slot in &slots[index..end] { self.entries[slot].touch(); }
-                &self.data[slot * self.block_size + start..slot * self.block_size + start + bytes]
-            };
-            target[copied..copied + bytes].copy_from_slice(source);
+                self.data.copy_out(slot * self.block_size + start, out);
+            }
             copied += bytes;
             index = end;
         }
@@ -413,7 +449,9 @@ impl BlockCache {
             #[cfg(test)]
             directory_scans: 0,
             entries: vec![Entry::default(); capacity],
-            data: vec![0; capacity * block_size],
+            data: Payload::new(vec![0; capacity * block_size]),
+            writeback_slots: 0,
+            reserve_limit: 0,
             scratch_backup: vec![0; transfer_bytes],
             saved_metadata: SavedMetadata::default(),
             block_size,
@@ -532,7 +570,7 @@ impl BlockCache {
             let bytes = run * self.block_size;
             let source = slot * self.block_size;
             let output = copied * self.block_size;
-            target[output..output + bytes].copy_from_slice(&self.data[source..source + bytes]);
+            self.data.copy_out(source, &mut target[output..output + bytes]);
             for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copied += run;
         }
@@ -544,7 +582,7 @@ impl BlockCache {
             return false;
         };
         self.entries[slot].touch();
-        target.copy_from_slice(&self.data[slot * self.block_size..(slot + 1) * self.block_size]);
+        target.copy_from_slice(self.data.slice(slot * self.block_size, self.block_size));
         true
     }
 
@@ -570,7 +608,7 @@ impl BlockCache {
         let slot = self.lookup(block)?;
         self.entries[slot].chances = self.entries[slot].chances.max(chances);
         let base = slot * self.block_size;
-        self.data[base + offset..base + end].try_into().ok()
+        self.data.slice(base + offset, end - offset).try_into().ok()
     }
 
     /// Request-local immutable bytes; cache mutation cannot outlive this borrow.
@@ -580,7 +618,7 @@ impl BlockCache {
         let slot = self.lookup(block)?;
         self.entries[slot].touch();
         let base = slot * self.block_size;
-        Some(&self.data[base + offset..base + end])
+        Some(self.data.slice(base + offset, end - offset))
     }
 
     pub(super) fn record_directory_name(names: &mut [u64; 4], name: &[u8]) {
@@ -607,7 +645,7 @@ impl BlockCache {
                 return Some(Ok(None));
             }
         }
-        let data = &self.data[slot * self.block_size..slot * self.block_size + bytes];
+        let data = self.data.slice(slot * self.block_size, bytes);
         #[cfg(test)]
         { self.directory_scans += 1; }
         let result = find(data);
@@ -641,7 +679,7 @@ impl BlockCache {
             let start = slot * self.block_size + offset;
             #[cfg(test)]
             { self.range_copies += 1; }
-            target.copy_from_slice(&self.data[start..start + target.len()]);
+            target.copy_from_slice(self.data.slice(start, target.len()));
             self.entries[slot].touch();
             return true;
         }
@@ -671,7 +709,7 @@ impl BlockCache {
                 let source = slot * self.block_size + start;
                 #[cfg(test)]
                 { self.range_copies += 1; }
-                target[copied..copied + len].copy_from_slice(&self.data[source..source + len]);
+                self.data.copy_out(source, &mut target[copied..copied + len]);
                 for &slot in &slots[index..end] { self.entries[slot].touch(); }
                 copied += len;
                 index = end;
@@ -696,7 +734,7 @@ impl BlockCache {
             let start = if number == block { offset } else { 0 };
             let len = (run * self.block_size - start).min(target.len() - copied);
             let source = slot * self.block_size + start;
-            target[copied..copied + len].copy_from_slice(&self.data[source..source + len]);
+            self.data.copy_out(source, &mut target[copied..copied + len]);
             for entry in &mut self.entries[slot..slot + run] { entry.touch(); }
             copied += len;
             copies += 1;
@@ -727,7 +765,7 @@ impl BlockCache {
         // in the bulk ring too, so a new store always has an evictable slot.
         let minimum = self.short_slots.clamp(self.io_slots, 2 * self.io_slots);
         let limit = self.short_slots.saturating_sub(self.io_slots).max(minimum);
-        let available = limit - self.dirty_count;
+        let available = limit.max(self.writeback_slots) - self.dirty_count;
         if count <= available {
             return true;
         }
@@ -830,7 +868,7 @@ impl BlockCache {
         #[cfg(test)]
         { self.store_copies += 1; }
         let start = slot * self.block_size;
-        self.data[start..start + source.len()].copy_from_slice(source);
+        self.data.copy_in(start, source);
     }
 
     fn claim_store_slot(
@@ -860,9 +898,11 @@ impl BlockCache {
             // Charge dirty slots on both sides to keep new writes admissible.
             // Retain the original bulk allowance, including its response to
             // dirty pressure. The additional slots all extend the short ring.
-            let base = self.entries.len() - self.clean_slots;
-            let split = self.clean_slots + self.short_slots.min(
-                base.div_ceil(2).max(self.dirty_count + self.io_slots),
+            let extra = self.clean_slots + self.writeback_slots;
+            let base = self.entries.len() - extra;
+            let pressure = self.dirty_count.saturating_sub(self.writeback_slots);
+            let split = extra + self.short_slots.min(
+                base.div_ceil(2).max(pressure + self.io_slots),
             );
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())
@@ -908,7 +948,7 @@ impl BlockCache {
                 // pending copy. Those bytes still belong to an older block.
                 if !pending.is_some_and(|(first, _, count)| (first..first + count).contains(&slot)) {
                     let start = slot * self.block_size;
-                    self.compact.keep(old, &self.data[start..start + self.block_size]);
+                    self.compact.keep(old, self.data.slice(start, self.block_size));
                 }
                 self.index.remove(&old);
             }
@@ -973,7 +1013,7 @@ impl BlockCache {
                     start = block;
                 }
                 scratch[count * self.block_size..(count + 1) * self.block_size]
-                    .copy_from_slice(&self.data[slot * self.block_size..(slot + 1) * self.block_size]);
+                    .copy_from_slice(self.data.slice(slot * self.block_size, self.block_size));
                 count += 1;
             }
             if count != 0 {
@@ -1051,7 +1091,7 @@ impl BlockCache {
             }
             let start = slot * self.block_size;
             window[count * self.block_size..(count + 1) * self.block_size]
-                .copy_from_slice(&self.data[start..start + self.block_size]);
+                .copy_from_slice(self.data.slice(start, self.block_size));
             count += 1;
         }
         (first, count)
@@ -1091,7 +1131,7 @@ impl BlockCache {
             if row.background && !row.submitted && row.dirty == Some(BlockKind::Metadata) {
                 let start = slot * self.block_size;
                 if !self.saved_metadata.preserve(
-                    block, &self.data[start..start + self.block_size], self.scratch_backup.len(),
+                    block, self.data.slice(start, self.block_size), self.scratch_backup.len(),
                 ) {
                     return false;
                 }
@@ -1195,7 +1235,7 @@ impl BlockCache {
                     wrote = true;
                     continue;
                 }
-                &self.data[slot * self.block_size..(slot + 1) * self.block_size]
+                self.data.slice(slot * self.block_size, self.block_size)
             };
             wrote = true;
             if count != 0 && (block != first + count || count == max_blocks) {

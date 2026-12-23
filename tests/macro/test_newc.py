@@ -73,3 +73,47 @@ class BootImage(unittest.TestCase):
         for data in (b'',elf[:119],elf[:143]):
             with self.assertRaises(ValueError):
                 loaded_elf(data)
+
+class Ext2Packing(unittest.TestCase):
+    def test_repack_only_on_overflow_and_preserve_load_image(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from contrast import fit_ext2, sha
+        from newc import ArchiveFull
+        old = b'\x7fELFold'
+        small = b'\x7fELFsmall'
+        large = small+bytes(1024)
+        head = archive([(b'.',b''),(TARGET,old),(TRAILER,b'')])
+        symbols = ['__ipc_buffer_start B 1234 1000']
+        def compact(args,check):
+            self.assertTrue(check)
+            self.assertEqual(args[:3],['llvm-strip','--discard-all','-o'])
+            args[3].write_bytes(small)
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder)/'ext2'
+            binary.write_bytes(small)
+            with patch('contrast.external_symbols') as probe:
+                fit_ext2(head,old,binary,{})
+                with self.assertRaisesRegex(ValueError,'unexpected ext2 boot member'):
+                    fit_ext2(head,small,binary,{})
+                probe.assert_not_called()
+            binary.write_bytes(large)
+            with self.assertRaises(ArchiveFull):
+                replace_ext2(head,old,large)
+            original = sha(binary)
+            for change in ('symbol','code','none'):
+                info = dict(sha256=original,loaded_sha256='code')
+                with (patch('contrast.external_symbols',side_effect=[symbols,[] if change=='symbol' else symbols]),
+                      patch('contrast.sp.run',side_effect=compact),
+                      patch('contrast.read',return_value='llvm-strip'),
+                      patch('contrast.alpha_payload.loaded_elf',return_value='bad' if change=='code' else 'code')):
+                    if change!='none':
+                        with self.assertRaisesRegex(ValueError,'load image'):
+                            fit_ext2(head,old,binary,info)
+                        self.assertEqual(binary.read_bytes(),large)
+                    else:
+                        fit_ext2(head,old,binary,info)
+                        self.assertEqual(binary.read_bytes(),small)
+                        self.assertEqual(info['sha256'],sha(binary))
+                        self.assertEqual(info['unstripped_sha256'],original)

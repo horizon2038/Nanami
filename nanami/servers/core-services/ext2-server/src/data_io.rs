@@ -216,7 +216,7 @@ pub(super) fn write_file(
                         n,
                     );
                 }
-                write_blocks(runtime, block, 1)
+                block_io::initialize_file_block(runtime, block, inode_no, logical_block)
             })
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
             inode_dirty = true;

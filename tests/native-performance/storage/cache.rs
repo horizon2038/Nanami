@@ -1710,3 +1710,75 @@ fn failed_bitmap_write_does_not_advance_the_proven_prefix() {
     assert_eq!(rt.block_cache.allocated_prefix(10), 0);
     assert_eq!(rt.block_cache.dirty_blocks(), 1);
 }
+
+#[test]
+fn truncate_rewrite_skips_only_clean_identical_data_and_still_fences_metadata() {
+    let mut rt = runtime(vec![0]);
+    let bytes = vec![0x52; BLOCK_SIZE - 1];
+    let mut inode = Ext2Inode { size: 0 };
+    for round in 0..3 {
+        inode.size = 0;
+        rt.mapping[0] = 0;
+        FAKE.with_borrow_mut(|fake| {
+            fake.next_block = 512;
+            fake.events.clear();
+        });
+        let before = rt.block_cache.write_generation();
+        let input = if round == 2 { &bytes[..bytes.len() - 1] } else { &bytes };
+        write(&mut rt, &mut inode, 0, input).unwrap();
+        assert_ne!(rt.block_cache.write_generation(), before);
+        rt.scratch.fill(round);
+        write_block(&mut rt, 5).unwrap();
+        flush_blocks(&mut rt).unwrap();
+        FAKE.with_borrow(|fake| {
+            let durable = &fake.durable[512 * BLOCK_SIZE..513 * BLOCK_SIZE];
+            assert_eq!(&durable[..input.len()], input);
+            assert!(durable[input.len()..].iter().all(|&b| b == 0));
+            if round == 1 {
+                assert_eq!(fake.events, [('W', 5, 1), ('F', 0, 0)]);
+            } else {
+                assert_eq!(fake.events, [('W', 512, 1), ('F', 0, 0), ('W', 5, 1), ('F', 0, 0)]);
+            }
+        });
+    }
+}
+
+#[test]
+fn initialization_proof_is_confined_to_one_inode_lifetime_offset_and_slot() {
+    let mut rt = runtime(vec![]);
+    for (inode, logical, retired, rewrite) in [
+        (7, 0, None, true),
+        (7, 0, None, false),
+        (7, 1, None, true),
+        (8, 1, None, true),
+        (8, 1, Some(8), true),
+        (8, 1, Some(72), true),
+        (8, 1, Some(9), false),
+    ] {
+        if let Some(n) = retired { rt.block_cache.retire_inode(n); }
+        rt.scratch.fill(0xa2);
+        initialize_file_block(&mut rt, 42, inode, logical).unwrap();
+        assert_eq!(rt.block_cache.is_dirty(), rewrite);
+        flush_blocks(&mut rt).unwrap();
+    }
+    write_block(&mut rt, 42).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    initialize_file_block(&mut rt, 42, 8, 1).unwrap();
+    assert!(rt.block_cache.is_dirty());
+}
+
+#[test]
+fn equal_bytes_never_cancel_inflight_data_or_hide_a_failed_fence() {
+    let mut rt = runtime(vec![]);
+    initialize_file_block(&mut rt, 42, 8, 1).unwrap();
+    let pass = rt.block_cache.submit_periodic(
+        1, &mut rt.scratch, 1, block_cache::BlockKind::Data,
+    ).unwrap().unwrap();
+    initialize_file_block(&mut rt, 42, 8, 1).unwrap();
+    rt.block_cache.finish_periodic(pass.kind);
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    FAKE.with_borrow_mut(|fake| fake.flush_error = Some(RequestError::Transport));
+    assert_eq!(flush_blocks(&mut rt), Err(RequestError::Transport));
+    assert_eq!(initialize_file_block(&mut rt, 42, 8, 1), Err(RequestError::Transport));
+    assert!(rt.block_cache.is_dirty());
+}

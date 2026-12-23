@@ -1827,6 +1827,8 @@ fn free_inode(runtime: &mut Ext2Runtime, inode: usize) -> Result<(), RequestErro
         return Err(RequestError::InvalidArgument);
     }
     let directory = read_inode(runtime, inode as u32)?.mode & EXT2_S_IFMT == EXT2_S_IFDIR;
+    // Forget data identities before any failure can leave the number reusable.
+    runtime.block_cache.retire_inode(inode as u32);
     // Retire the on-disk inode before releasing its allocation bit. Leaving a
     // live mode/link count here makes fsck resurrect an already freed inode.
     write_inode(runtime, inode as u32, Ext2Inode {

@@ -40,6 +40,18 @@ mod native {
         files: &'a [LinuxFile],
     }
 
+    fn current_view(runtime: &Runtime, slot: usize) -> Current<'_> {
+        let task = &runtime.managed[slot];
+        Current {
+            runtime,
+            pid: task.pid,
+            brk: task.program_break,
+            parent: task.parent_pid,
+            group: task.job.group,
+            files: &task.files,
+        }
+    }
+
     impl local::View for Current<'_> {
         fn pid(&self) -> Word {
             self.pid
@@ -116,14 +128,7 @@ mod native {
         {
             return Ok(());
         }
-        let current = Current {
-            runtime,
-            pid,
-            brk: task.program_break,
-            parent: task.parent_pid,
-            group: task.job.group,
-            files: &task.files,
-        };
+        let current = current_view(runtime, slot);
         let shared = task.tgid != pid || task.vm_group != pid
             || runtime.vm_member_indices(pid).count() != 1;
         let mut next = route;
@@ -147,6 +152,10 @@ mod native {
             if next != route { runtime.fault_routes[slot].set(next); }
             return Ok(());
         }
+        // The sample mutates the controller. Borrow a fresh view only
+        // when admission reaches the installation threshold.
+        #[cfg(feature = "syscall-scope")]
+        let current = current_view(runtime, slot);
         if shared {
             let state = local::ThreadSnapshot::capture(task.tgid, &current);
             let installed = state.result(number) == Some(result as Word)

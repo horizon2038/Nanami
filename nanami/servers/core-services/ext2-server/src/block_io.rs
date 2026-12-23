@@ -187,6 +187,18 @@ fn read_blocks_uncached(
     count: usize,
     offset: usize,
 ) -> Result<(), RequestError> {
+    // The caller validated the whole transfer and selected this missing
+    // run. Keep multi-block device reads intact. On a compact hit, return
+    // the same scratch contents as the device, leaving admission and any
+    // outstanding read plan to the caller.
+    if count == 1 {
+        let target = unsafe {
+            core::slice::from_raw_parts_mut((runtime.block_shm + offset) as *mut u8, runtime.block_size)
+        };
+        if runtime.block_cache.restore_compact(block, target) {
+            return Ok(());
+        }
+    }
     let mut attempt = 0;
     let read = loop {
         if option_env!("NANAMI_BOOT_IO_TRACE") == Some("1") {

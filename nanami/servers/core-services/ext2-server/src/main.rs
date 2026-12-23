@@ -1087,13 +1087,16 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     runtime.block_count = blocks_count as usize;
     runtime.groups = groups::read_groups(runtime, group_count)?;
     runtime.block_cache.reserve_short_reads(EXT2_SHORT_READ_BYTES, EXT2_CLEAN_READ_BYTES);
+    // Optional 544 KiB on 64-bit targets, including the physical block tags.
+    let compact_bytes = runtime.block_cache.reserve_compact_blocks(4096);
     runtime.group_count = group_count;
     nanami_runtime::print!("[ext2-server] mounted ext2 block-size={}", block_size);
     nanami_runtime::print!(
-        " groups={} inode-table={} cache-bytes={}\n",
+        " groups={} inode-table={} cache-bytes={} compact-bytes={}\n",
         runtime.group_count,
         runtime.groups[0].inode_table_block as usize,
-        runtime.block_cache.payload_bytes()
+        runtime.block_cache.payload_bytes(),
+        compact_bytes
     );
     Ok(())
 }

@@ -3,6 +3,29 @@ from workloads import cases,plan
 
 
 class Workloads(unittest.TestCase):
+    def test_tar_shards_checks_types_names_and_payloads(self):
+        from pathlib import Path
+        import os
+        import subprocess
+        import tempfile
+        case = cases()['tar-shards']
+        instructions, events = plan({'tar-shards': case}, 0, 1)
+        self.assertLess(max(map(len, instructions.splitlines())), 8190)
+        self.assertEqual([e['argv'] for e in events if e['phase']=='timed'], [case.command])
+        self.assertEqual(case.amount, 2048)
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(argv):
+                return subprocess.check_output(argv, cwd=tmp, env=dict(os.environ, LC_ALL='C'))
+            for argv, expected in case.series():
+                self.assertEqual(run(argv), expected.encode())
+            (listing, names), (content, hashes) = case.verify
+            target = Path(tmp)/'shards'/'31'/'63'/'data'
+            target.write_bytes(b'0'*64)
+            self.assertEqual(run(listing), names.encode())
+            self.assertNotEqual(run(content), hashes.encode())
+            (target.parent/'unexpected').mkdir()
+            self.assertNotEqual(run(listing), names.encode())
+
     def test_first_git_operation_has_no_repository_setup(self):
         from images import dataset
         from pathlib import Path

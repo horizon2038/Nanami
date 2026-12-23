@@ -1,4 +1,4 @@
-"""Reproducible source input shared by Debian installation and clean builds."""
+"""Reproducible archive inputs for Debian installation, builds and extraction."""
 import base64
 import gzip
 import io
@@ -51,8 +51,14 @@ def mixed_cases(Case,pipeline,digest,makefile,source):
 
     def fixture(path,blob):
         raw = base64.b64encode(blob).decode()
-        return ((pipeline(f"printf %s '{raw}' | base64 -d > {path}"),''),
-                (['/usr/bin/sha256sum',path],digest(blob,path)))
+        # Keep individual commands below measure.c's 8192-byte plan line.
+        # Each complete chunk ends on a base64 quartet boundary.
+        commands = []
+        for start in range(0, len(raw), 4096):
+            redirect = '>>' if start else '>'
+            chunk = raw[start:start+4096]
+            commands.append((pipeline(f"printf %s '{chunk}' | base64 -d {redirect} {path}"),''))
+        return (*commands, (['/usr/bin/sha256sum',path],digest(blob,path)))
 
     def check(root):
         files = {root+'/'+directory+'/'+k:v for k,v in sorted(entries.items())}
@@ -89,4 +95,22 @@ def mixed_cases(Case,pipeline,digest,makefile,source):
             [*command,'build',f'-j{jobs}',*args],9,'translation_units',
             prepare=(start,*fixture(tar,payload)),threads=jobs,
             verify=(check(tree),([build+'/result'],'28\n')))
+    # The ordinary tar-extract plan has one flat directory. Exercise a
+    # two-level fanout with small objects and independently check every
+    # extracted path, type and file digest in C locale.
+    shards = {f'{bucket:02d}/{slot:02d}/data': f'{64*bucket+slot:064x}'.encode()
+              for bucket in range(32) for slot in range(64)}
+    paths = {f'd {parent}\n' for name in shards for parent in PurePosixPath(name).parents
+             if parent != PurePosixPath('.')}
+    paths.update(f'f {name}\n' for name in shards)
+    checksums = ''.join(digest(shards[k], k) for k in sorted(shards))
+    archive = 'shards.tar.gz'
+    fresh = (pipeline('rm -rf shards; mkdir shards'), '')
+    listing = r"find . -mindepth 1 -printf '%y %P\n' | sort | sha256sum"
+    content = r"find . -type f -printf '%P\0' | sort -z | xargs -0 -n 128 sha256sum | sha256sum"
+    programs['tar-shards'] = Case('metadata','tar',
+        ['/usr/bin/tar','-xzf',archive,'-C','shards'],len(shards),'files',
+        prepare=(fresh,*fixture(archive,compressed_tree(shards))),
+        verify=((pipeline('cd shards; '+listing),digest(''.join(sorted(paths)).encode())),
+                (pipeline('cd shards; '+content),digest(checksums.encode()))))
     return programs

@@ -1821,6 +1821,20 @@ from tests that swap only one service. See the two matching
 `-syscall-trend.json` files in `bench/figures` and the 14:35:26
 executable manifest and audit.
 
+### Directory creation during archive extraction
+
+Select `tar-shards` to exercise GNU tar on 32 directories with 64
+subdirectories each. Each leaf holds one unique 64-byte file. The unit
+is files per second. The measured command extracts a gzip-compressed
+USTAR archive into an empty directory and includes decompression.
+The runner recreates the directory and checks the input archive before
+every trial. Afterward it compares digests of the sorted type and path
+listing and the sorted, per-file SHA-256 manifest against host-generated
+expectations. These checks detect extra empty directories and payloads
+assigned to the wrong paths. Use `tar-extract` for a flat archive of
+256 larger files. Both plans reuse the guest cache across trials.
+Report setup, validation and final sync separately from extraction.
+
 ### Observing dirty data at ext2 writeback
 
 Use `--build-ext2 --blocks-only` with the control and diagnostic

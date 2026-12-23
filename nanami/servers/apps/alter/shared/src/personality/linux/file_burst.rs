@@ -24,6 +24,11 @@ pub(super) fn short_file_reply(
         SYS_LSEEK | SYS_FSTAT | SYS_CLOSE | SYS_GETCWD => result >= 0,
         SYS_READ | SYS_PREAD64 => (0..=LINUX_PAGE_SIZE as isize).contains(&result)
             && regular(),
+        // Short writes can alternate with reads and seeks on a file.
+        // Only count completed transfers. A queued request never reaches
+        // this predicate, and a zero-byte write made no progress.
+        SYS_WRITE | SYS_PWRITE64 => (1..=LINUX_PAGE_SIZE as isize).contains(&result)
+            && regular(),
         _ => false,
     }
 }

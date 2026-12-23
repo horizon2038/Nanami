@@ -52,10 +52,14 @@ Durability requires a device that correctly implements its flush command.
 
 ## Implementation
 
-- `ext2-server/src/block_cache.rs`: a 1-MiB payload budget on the heap, indexed by
-  physical block number with a B-tree. Entry data uses the mounted block size,
-  not a worst-case inline buffer. CLOCK evicts only clean entries. The payload,
-  index and entry count are bounded; no unbounded dirty growth or linear lookup.
+- `ext2-server/src/block_cache.rs` indexes physical block numbers in a
+  B-tree. The initial 1 MiB payload sets the I/O window. A full mount
+  adds 8 MiB for short reads and writeback and 6 MiB of clean headroom.
+  Dirty pressure can add four 8 MiB chunks. This caps block payload at
+  47 MiB and dirty payload at 32 MiB, with index and slot metadata extra.
+  Smaller mounts and failed growth retain ordered pressure writeback.
+  CLOCK evicts only clean entries. `cache_payload.rs` handles runs that
+  cross allocation boundaries without moving existing block data.
 - `block_io.rs`: reads, including mixed multi-block reads, see dirty buffers.
   Cache misses are batched with explicit shared-buffer offsets. Pressure flushes
   preserve the caller's staged payload/metadata, even on failure.
@@ -424,8 +428,11 @@ failure at the later fence would otherwise pass the same error checks.
 Use `SYNC_PEER` with this mode to check both cached blocks. The failed
 device window must remain quarantined even when these reads succeed.
 
-Use `-DSYNC_FULL_CACHE -DSYNC_PERIODIC` to fill the dirty budget and
-let the timer submit the write before the guest asks for completion.
+Use `-DSYNC_FULL_CACHE -DSYNC_PERIODIC` to dirty one transfer window
+and let the timer submit the write before the guest asks for completion.
+The 1 MiB fixture fills the original minimum cache only. For current
+pressure coverage see the native storage tests that scale the window
+and exercise the limit, both ordered barriers and a failed data fence.
 Omit `-DSYNC_PERIODIC` only when testing a server that submits immediately
 on saturation. A range wait by itself does not submit dirty data.
 The guest overwrites the first 1 MiB of the preallocated file. Fail a

@@ -4369,3 +4369,163 @@ covers 48 raw runs and 11 analyses with SHA-256 checks, the previous
 trial and the separate allocation lifetime measurements. Local
 figures and per-boot values are in
 `bench/figures/2026-12-23T14:57:33+09:00-ext2-compact-victims-boot-costs/index.html`.
+
+## Avoiding synchronous ext2 writeback on short dirty bursts
+
+### Which requests force the drive to flush
+
+In a separate serial census, the ext2 service recorded the caller
+and phase of each successful synchronous barrier and each submitted
+periodic barrier. For each of four boots the sum matched QEMU's
+whole-drive count, including startup and final sync. The Linux guest
+issued 26 flushes per boot on this 13-workload plan. It mounts the
+same ext2 image through its ext4 driver. The guests have different
+memory managers and writeback policies.
+
+| Service | vCPUs | Dirty limit reached | Periodic | File sync | Global sync | All |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36f5dc25 | 1 | 151, 154 | 43, 39 | 34, 36 | 2, 2 | 230, 231 |
+| d2e994a5 | 1 | 0, 0 | 24, 26 | 36, 36 | 2, 2 | 62, 64 |
+| 36f5dc25 | 4 | 146, 147 | 42, 36 | 36, 36 | 2, 2 | 226, 221 |
+| d2e994a5 | 4 | 0, 0 | 30, 30 | 34, 36 | 2, 2 | 66, 68 |
+
+Each pair of cells lists successive independent boots. Reaching
+the dirty limit in `cache_write` could block the single filesystem
+owner for the data writes and fence, followed by metadata writes and
+a second fence. On four vCPUs the pressure data fences alone occupied
+8.47 and 1.30 seconds in the service. These elapsed intervals include
+scheduling and host storage delays. They can overlap other activity.
+
+An earlier experiment (`e2939423`) borrowed clean capacity to raise
+the 6 MiB dirty limit to 10 MiB. On four vCPUs the median flush count
+fell from 221.5 to 121, but read volume rose 17.3% and time through
+sync fell only 0.9%. The 16-pass hash reread 49.92 MiB in one
+diagnostic boot. We dropped that policy.
+
+### Memory, ordering and failure handling
+
+A full mount still starts with 15 MiB of block payload. On pressure
+the ext2 server first drains outstanding writeback, then rechecks
+admission. If necessary it appends eight transfer windows of storage
+at a time. The maximum additional payload is 32 MiB. The new dirty
+limit replaces the previous allowance, preserving the original
+capacity for reads even at the limit. The 1 MiB transfer window and
+the periodic deadline are unchanged. Existing slots keep their
+numbers and payload allocations. Coalesced copies split at allocation
+boundaries. Allocation failure disables further growth and leaves
+the old ordered pressure path available.
+
+The server retains dirty data until a successful fence. File sync,
+global sync, shutdown, data-before-metadata ordering and sticky
+writeback errors still use the original device protocol. The service
+can still incur pressure flushes under heavier sustained workloads.
+There is no new journal or power-loss guarantee.
+
+All four diagnostic boots reached 47 MiB of block payload. Heap
+capacity grew by 33.02 MiB including allocator overhead during the
+four allocations, which together took 46–52 ms per boot. The storage
+remains allocated for the mount's lifetime. The heap measurement
+excludes later index insertions and does not measure machine RSS.
+
+### Uninstrumented comparison
+
+On Debian 13 amd64 under KVM with 4 GiB per guest, we changed only
+the ext2 server in the original release archive. Host CPUs were
+8 or 8/10/12/14 with helper CPU 2. Both guests used fresh host-backed
+qcow2 overlays with writeback and flush enabled. Each configuration
+used two pairs per launch order. The 32 boots completed 8,192 command
+events with validation. Timing excludes the diagnostic builds.
+
+The table shows medians across four boots per arm. The plan interval
+includes setup, warmup, three repeats, verification and the final sync.
+Device counts also include boot. A smaller value is better.
+
+| vCPUs | Metric | 36f5dc25 | d2e994a5 | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Time through sync (s) | 28.78 | 16.68 | −42.0% |
+| 4 | Time through sync (s) | 31.95 | 19.94 | −37.6% |
+| 1 | Flushes | 232.5 | 64 | −72.5% |
+| 4 | Flushes | 236 | 67.5 | −71.4% |
+| 1 | Read (MiB) | 132.46 | 55.87 | −57.8% |
+| 4 | Read (MiB) | 130.76 | 55.87 | −57.3% |
+| 1 | Written (MiB) | 498.44 | 299.01 | −40.0% |
+| 4 | Written (MiB) | 499.33 | 309.89 | −37.9% |
+
+All eight pairs finished sooner through sync. The corresponding
+Linux medians moved from 9.51 to 8.90 s and from 9.08 to 9.10 s.
+Median paired Alter/Linux time relative to Linux moved from 3.09× to
+1.92× and from 3.70× to 2.37× respectively. Host I/O pressure varied,
+particularly in the single-vCPU trials. Four boot pairs cannot provide
+a distribution-free 95% interval for the median difference.
+
+The per-command median excludes warmup and takes the median of the
+three repeats within each boot first. Git clone fell from 331 to
+229 ms and from 506 to 203 ms. The 4 KiB dd command rose 7.3% and
+2.9%, and the single-vCPU 16-pass hash rose 2.8%. In separate traces
+all measured 4 KiB copies did zero drive reads. One of 12 candidate
+copies overlapped writes. Four-vCPU write-sync and SQLite rose 2.8%
+and 2.1%, with their Linux controls rising 72.0% and 31.7%. Individual
+synchronous timings have substantial host-side variation.
+
+### Copy control
+
+A second plan started with a hash and dd at 4, 8, 16 and 64 KiB,
+with no preceding stream write. It used one warmup and five measured
+repetitions. The 4 KiB medians fell from 22.38 to 22.07 ms on one
+vCPU and from 22.97 to 22.41 ms on four. On four vCPUs the 8 and
+16 KiB medians increased by 2.0% and 2.3%. The initial four pairs
+showed a 17.9% increase through sync on four vCPUs. One candidate
+64 KiB dd lasted 976 ms, with 971 ms of accumulated drive write time
+over that boot. Those intervals can overlap. Four additional pairs
+brought the eight-pair whole-plan median to 1.629 vs 1.652 s (+1.4%),
+including the slow boot. Five of eight pairs finished sooner.
+
+In one extra four-vCPU launch the measurement process exited with
+status 123 after 70 of 78 command events reached the host. That exit
+is on the report socket write path. The guest did not record errno.
+We retained both arms and repeated the complete pair in the same
+order. The failed launch contributes no paired performance estimate.
+The raw records, including the incomplete launch, are indexed in
+`bench/2026-12-23T18:25:08+09:00-ext2-copy-controls.json`.
+
+### Checks and reproduction
+
+The storage suite covers multi-allocation reads and writes, partial
+edges, overwrite admission at the limit, preserved scratch, barrier
+order and failure retention. Native tests had 4,079 passes and 36
+ignored. All 70 tools tests and 187 Python tests passed. The packaging change also passed all 111 macro tests.
+A 12-boot
+KVM syscall comparison flagged a 12.2% increase in single-vCPU
+`brk_query`. Adding four reverse-order boots and retaining all original
+results reduced that difference to 2.4%. Across 34 syscall metrics
+and three placements no median increase exceeded 10% in the expanded
+comparison. Each boot also checked 68 CPU placements, seven functional
+probes and 24 populated forks.
+
+To repeat the isolated timings from a prepared release bundle, use
+the standard contrast runner. The old bundle must correspond to
+`36f5dc25`. The runner verifies the other boot members, all loaded
+segments and external symbols if local symbols must be removed to
+fit the fixed boot archive.
+
+```bash
+base=$(git rev-parse 36f5dc25)
+cases=(stream-sync write-sync zstd-decompress openssl-encrypt openssl-decrypt
+       tar-create tar-extract git-clone tar-shards read-hash read-hash-16
+       copy-4k sqlite-transaction)
+args=(--base "out/macro/periodic-builds/$base" --build-ext2
+      --before "$base" --after d2e994a5 --wait-lock --timeout 210
+      --label "ext2 writeback reserve" --plan kvm 1 2 3 1 "${cases[@]}"
+      --plan kvm 4 2 3 1 "${cases[@]}")
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}"
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}" --reverse
+```
+
+The local record
+`bench/2026-12-23T17:40:32+09:00-ext2-reserve-evaluation.json`
+links the trials, SHA-256 identities and retained negative results.
+The device census is in
+`bench/2026-12-23T17:30:41+09:00-storage-attribution.json`.
+See
+`bench/figures/2026-12-23T17:39:36+09:00-ext2-reserve-live-costs/index.html`
+for the boot and clock checks, figures, CSV and raw results.

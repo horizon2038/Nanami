@@ -1238,7 +1238,9 @@ fn create_node(
     if is_directory {
         let block = alloc_block(runtime).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         inode.block[0] = block as u32;
-        read_block(runtime, block).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+        // Both dot records and all slack are initialized below. Validate the
+        // transfer window without bringing the old allocation into the cache.
+        block_io::validate_run(runtime, block, 1).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         unsafe {
             ptr::write_bytes(runtime.block_shm as *mut u8, 0, runtime.block_size);
         }

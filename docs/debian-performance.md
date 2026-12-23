@@ -5574,3 +5574,157 @@ order measured 31.12 and 29.76 µs. Retain both results. Each of
 the 20 boots passed 34 measurement rows, 68 placement checks,
 24 populated forks and seven functional probes. The validation index
 is `bench/2026-12-24T04:13:11+09:00-network-placement.json`.
+
+### Keeping mixed file operations together
+
+On main `e941184a`, a diagnostic parallel Make command took 345.76 ms
+on one vCPU and 520.10 ms on four. The time from replying to a fault
+to receiving the next event rose from 130.02 to 279.50 ms. In contrast,
+the interval for replacing a shareable executable in Alpha measured
+44.54 and 43.95 ms. Each number is a median of two fresh boots after
+one warmup. Reply intervals include guest execution, scheduling and
+other intervening work. An inclusive interval inside a syscall can
+overlap its parent. Comparing the two CPU counts motivated the
+experiment. These intervals do not isolate IPC latency.
+
+All 7,483 supervisor dispatches in each four-vCPU parallel build
+used the fast UnderTheDesk context. The longest sequence eligible
+for the in-process receiver had five replies. Admission requires
+eight. The control Perl invocation with 4,096 getpid calls reported
+4,089 local replies at handback on every boot. A temporary placement
+beside the supervisor can help operations that still need access
+to a live file cursor. It conveys no authority to the receiver.
+
+The temporary placement policy follows repeated synchronous completions.
+A short write used to reset the count or end an active placement.
+After a reset, a run shorter than eight eligible replies could stay
+on a different CPU even if it kept returning to the supervisor.
+The diagnostic build at `4c76fcc0` recorded the task, syscall,
+incoming and outgoing placement states and a coarse return bucket.
+It buffered these records in memory and emitted them after timing.
+The analysis reconciled each stream with the independent syscall
+ledger. Both boots identified a successful write of at most one page
+as the last reset before 268 of the 320 seeks without an active hint.
+
+`967e9c37` counts a successful write or pwrite64 of 1 to 4,096 bytes
+on a POSIX file just like a short read. It uses the completed byte
+count. Zero, errors, larger completions and operations that park
+do not qualify for this rule. Pipe and socket handling is separate.
+The existing sampling threshold, gap limit, placement permissions,
+receiver, data path, durability and file offset rules are unchanged.
+The rule applies only when SMP file placement is enabled.
+
+#### Observer comparison
+
+Both servers used the same diagnostic changes. The second observer
+was `77069b94`. Each boot ran one warmup and one measured parallel
+build. The count columns show both boots. The time columns give the
+median cumulative interval in ms from a reply to the next syscall
+fault when the caller stayed the same.
+
+| Syscall | Active at reply before | Active at reply after | Interval before | Interval after |
+| --- | ---: | ---: | ---: | ---: |
+| lseek | 796, 796 | 1,064, 1,064 | 28.48 | 11.93 |
+| read | 406, 405 | 516, 515 | 14.52 | 8.54 |
+| write | 0, 0 | 132, 132 | 7.01 | 0.40 |
+
+Both builds issued 1,116 seeks and 604 reads per command. Neither
+post-change boot had a seek or read interruption attributed to the
+short writes. Accepted placement and return requests combined were
+326 and 332 before, 326 and 330 after. These replies describe the
+requested state and can be idempotent. They do not measure processor
+migrations.
+
+In a separate ABBA run, QMP observed the uninstrumented servers
+using `0d516365` for the host counter reader. Each arm had four fresh
+boots per OS and three measurements per boot after warmup. The counts
+below sum over all vCPUs before taking medians of boot medians.
+
+| Command | IRQ injections before / after | VM exits before / after | Total vCPU runtime before / after (ms) |
+| --- | ---: | ---: | ---: |
+| Parallel Make | 5,559 / 4,584 | 29,536 / 24,692 | 1,063.4 / 956.9 |
+| Serial Make | 6,349 / 5,203 | 32,999.5 / 27,224 | 1,011.5 / 897.7 |
+| Shell launches | 1,911.5 / 1,916 | 12,434 / 12,583.5 | 343.8 / 344.4 |
+
+The QMP intervals are approximate and can include adjacent work.
+KVM counts timer and device interrupts as well as IPIs. Neither
+rescheduling IPIs nor guest TLB shootdowns are individually observable
+here. The shell control had similar counts across arms. Do not
+attribute every time difference to a reduction in remote wakes.
+
+#### Controlled release comparison
+
+Use the same prepared Debian disk and compare Alter/Linux binaries
+built by the same script at `e941184a` and `967e9c37`. The 3,112-byte
+receiver matches by digest. Verify that the only changed service
+is Alter/Linux. Independent links can change code layout as well as
+the placement decision. Repeat the following plan with one vCPU.
+Run both orders twice per vCPU count. Pair by boot position within
+each comparison.
+
+```sh
+python3 -B tests/macro/contrast.py --base "$BASE" --before e941184a --after 967e9c37 \
+  --timeout 210 --label 'Placement during mixed POSIX operations' --wait-lock \
+  --plan kvm 4 2 3 1 build-j4-pipe build-j1 shell-exec unpack-build-j4-pipe copy-4k read-hash-16
+```
+
+Here `BASE` is a prepared disk directory for `e941184a`. Pass
+`--reverse` for candidate first. Each arm booted twice per OS per
+comparison on host CPUs 8, 10, 12 and 14, or CPU 8 alone. The helper
+ran on CPU 2. Each boot ran three commands per case after one warmup.
+The harness verified exit status and outputs, including the generated
+program. Each boot used a fresh overlay. The table reports medians
+of eight boot medians per arm and OS, in ms. Lower is better.
+The paired change is the median of within-pair percentage changes.
+All samples remain in the raw documents, including a 3.26 s Linux
+serial build. No profile enters this comparison.
+
+| Command | vCPUs | Linux before / after | Alter/Linux before / after | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parallel Make | 4 | 81.41 / 78.15 | 549.01 / 456.36 | -17.2% | 8 / 8 |
+| Serial Make | 4 | 170.73 / 167.54 | 614.64 / 505.01 | -17.6% | 7 / 8 |
+| Shell launches | 4 | 59.03 / 57.24 | 222.16 / 192.13 | -12.1% | 7 / 8 |
+| Unpack and parallel Make | 4 | 79.15 / 80.41 | 566.52 / 479.67 | -13.7% | 8 / 8 |
+| File copy | 4 | 6.00 / 5.90 | 19.48 / 19.09 | -1.4% | 4 / 8 |
+| Read and hash | 4 | 53.36 / 51.98 | 69.73 / 67.89 | -2.0% | 7 / 8 |
+| Plan through sync | 4 | 2,275.65 / 2,347.62 | 9,130.42 / 8,089.24 | -11.0% | 7 / 8 |
+| Parallel Make | 1 | 158.86 / 161.64 | 337.92 / 335.04 | +1.4% | 3 / 8 |
+| Serial Make | 1 | 159.46 / 163.17 | 332.52 / 320.68 | -3.7% | 5 / 8 |
+| Shell launches | 1 | 47.00 / 49.97 | 116.90 / 115.95 | -1.4% | 5 / 8 |
+| Unpack and parallel Make | 1 | 162.88 / 165.01 | 362.07 / 356.89 | -3.2% | 5 / 8 |
+| File copy | 1 | 5.77 / 5.85 | 18.67 / 18.48 | -0.7% | 6 / 8 |
+| Read and hash | 1 | 51.71 / 51.52 | 68.35 / 67.34 | -1.4% | 5 / 8 |
+| Plan through sync | 1 | 2,748.22 / 2,920.96 | 5,981.47 / 5,972.64 | +0.5% | 4 / 8 |
+
+On four vCPUs the time for parallel Make relative to Linux changed
+from 6.74 to 5.84. The conservative sign interval for the paired
+median change at 95% confidence spans -26.2% to -2.2% under
+the independent pairs assumption. Timings through sync include
+setup, output checks and warmups. The shell control and the separate
+KVM run show why the measured time difference alone is insufficient
+to quantify the cost of IPIs.
+
+On one vCPU all four initial parallel build comparisons got slower.
+The median paired change was +2.9%. Repeating with the order
+reversed gave -8.0%. All eight pairs appear in the table. The
+single CPU bypasses the placement predicate in both versions.
+
+The microbenchmark used the same Alter/Linux binaries as the
+controlled comparison, with priority and CPU pinned for the probe.
+A further eight boots repeated the four-vCPU CPU 1 check because the
+first two pairs showed a 13.5% increase for raw clock_gettime.
+The additional four pairs measured 36.85 and 30.24 µs
+(-18.0%). All 20 boots passed the 34 measurement
+rows, 68 placement checks and seven functional probes, including
+24 fork and CoW trials with populated memory.
+
+The local indexes below refer to separate diagnostic, release and
+regression runs. Each source command is preserved with its timestamps,
+binary hashes and input manifest under `bench/`.
+
+- `2026-12-24T04:34:35+09:00-macro-utd-placement-analysis.json`
+- `2026-12-24T04:47:32+09:00-macro-utd-file-profile.json`
+- `2026-12-24T04:59:03+09:00-macro-utd-file-kvm.json`
+- `2026-12-24T05:19:58+09:00-macro-utd-file-paired.json`
+- `2026-12-24T05:05:52+09:00-utd-file-traffic-syscall-regression.json`
+- `2026-12-24T05:17:45+09:00-utd-file-traffic-cpu1-clock.json`

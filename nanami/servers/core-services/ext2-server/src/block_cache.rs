@@ -80,7 +80,7 @@ struct Entry {
     submitted: bool,
     background: bool,
     chances: u8,
-    directory: Option<DirectorySummary>,
+    summary: Summary,
 }
 
 impl Entry {
@@ -89,10 +89,14 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DirectorySummary {
-    bytes: usize,
-    names: [u64; 4],
+// Facts about exactly the bytes of this resident slot. Every store,
+// including a dirty overwrite, installs a new entry with no summary.
+#[derive(Clone, Copy, Default)]
+enum Summary {
+    #[default]
+    None,
+    Directory { bytes: usize, names: [u64; 4] },
+    AllocatedPrefix(usize),
 }
 
 #[cfg(test)]
@@ -621,6 +625,24 @@ impl BlockCache {
         Some(self.data.slice(base + offset, end - offset))
     }
 
+    /// Return only a verified, still-resident zero-based prefix of set bits.
+    pub(super) fn allocated_prefix(&mut self, block: usize) -> usize {
+        let Some(slot) = self.lookup(block) else { return 0; };
+        let entry = &mut self.entries[slot];
+        if let Summary::AllocatedPrefix(bits) = entry.summary {
+            entry.touch();
+            bits
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn record_allocated_prefix(&mut self, block: usize, bits: usize) {
+        if let Some(slot) = self.lookup(block) {
+            self.entries[slot].summary = Summary::AllocatedPrefix(bits);
+        }
+    }
+
     pub(super) fn record_directory_name(names: &mut [u64; 4], name: &[u8]) {
         for bit in name_bits(name) { names[bit / 64] |= 1u64 << (bit % 64); }
     }
@@ -638,9 +660,9 @@ impl BlockCache {
         let slot = self.lookup(block)?;
         let entry = &mut self.entries[slot];
         entry.chances = METADATA_CHANCES;
-        if let Some(summary) = &entry.directory {
-            if summary.bytes == bytes && query.bits().iter().any(|&bit|
-                summary.names[bit / 64] & (1u64 << (bit % 64)) == 0)
+        if let Summary::Directory { bytes: covered, names } = &entry.summary {
+            if *covered == bytes && query.bits().iter().any(|&bit|
+                names[bit / 64] & (1u64 << (bit % 64)) == 0)
             {
                 return Some(Ok(None));
             }
@@ -649,10 +671,11 @@ impl BlockCache {
         #[cfg(test)]
         { self.directory_scans += 1; }
         let result = find(data);
-        if result == Ok(None) && entry.directory.as_ref().is_none_or(|s| s.bytes != bytes) {
+        if result == Ok(None) && !matches!(entry.summary,
+            Summary::Directory { bytes: covered, .. } if covered == bytes) {
             let mut names = [0; 4];
             if summarize(data, &mut names) {
-                entry.directory = Some(DirectorySummary { bytes, names });
+                entry.summary = Summary::Directory { bytes, names };
             }
         }
         Some(result)
@@ -979,7 +1002,7 @@ impl BlockCache {
             submitted: false,
             background: false,
             chances: 1,
-            directory: None,
+            summary: Summary::None,
         };
         Some(slot)
     }

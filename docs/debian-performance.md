@@ -4529,3 +4529,165 @@ The device census is in
 See
 `bench/figures/2026-12-23T17:39:36+09:00-ext2-reserve-live-costs/index.html`
 for the boot and clock checks, figures, CSV and raw results.
+
+## Avoiding repeated scans of occupied ext2 block groups
+
+### Why allocation cost several microseconds per 4 KiB
+
+On the 1.5 GiB test filesystem the first seven groups have every
+valid block allocated. Each group bitmap fits in one 4 KiB block.
+The first free block in the next group is at bit 20,379. For each
+allocation the old code visited all seven full bitmaps, copying their
+bytes to the shared scratch area and scanning them again even on a
+cache hit.
+
+A separate diagnostic on the writeback change (`d2e994a5`) counted
+successful block allocations in windows of 256. We attributed a
+window to a command only if both endpoints fell inside that command.
+During the 4 KiB dd workload the median cost of the seven full groups
+per allocation fell from 4.30–4.35 to 0.55–0.62 µs on one vCPU and
+from 4.20 to 0.58–0.60 µs on four. These are ranges of boot medians
+from two boots per configuration, including scheduling delays.
+The traces are in
+`bench/2026-12-23T18:11:23+09:00-ext2-allocation-costs.json` and
+`bench/2026-12-23T18:17:03+09:00-ext2-allocation-costs.json`.
+
+The cache now remembers how many consecutive bits from zero have
+been proven set in the current bitmap. The summary shares storage
+with the directory name summary. A successful first-fit claim
+extends the prefix through the claimed bit. A complete scan of a
+bounded interval can prove only that interval. The allocator still
+checks the block and geometry and visits groups in the same order.
+All stores, including clearing a bit in an already dirty block, and
+all replacements invalidate the summary. A failed read or store
+cannot extend it. Inode bitmap searches are unchanged.
+
+### Paired application runs
+
+The new baseline is the full build of `10f31638`. Its ext2 image has
+different code placement from the earlier isolated writeback build.
+The A9N entry, program table and loadable bytes match the previous
+main. See
+`bench/2026-12-23T18:40:25+09:00-ext2-main-demangled.json`.
+We replaced only ext2 with `5bc1aef2` in the common boot archive.
+The thirteen-workload plan above ran in both orders with a new Linux
+control for each arm. All 8,192 events across 32 boots passed the
+checks. Times are medians of four boots per arm and vCPU count.
+Command times use three timed repetitions after one warmup. The
+whole plan includes setup, warmup, verification and the final sync.
+
+| vCPUs | Work | Main | With prefix | Change | Faster pairs |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 4 MiB dd with 4 KiB requests | 23.88 ms | 18.89 ms | −20.9% | 4/4 |
+| 4 | 4 MiB dd with 4 KiB requests | 24.61 ms | 20.15 ms | −18.1% | 4/4 |
+| 1 | tar extraction | 29.63 ms | 25.07 ms | −15.4% | 4/4 |
+| 4 | tar extraction | 31.27 ms | 26.23 ms | −16.1% | 4/4 |
+| 1 | All timed commands | 4.44 s | 4.05 s | −8.9% | 3/4 |
+| 4 | All timed commands | 4.66 s | 4.05 s | −13.1% | 4/4 |
+| 1 | Whole plan | 18.14 s | 16.20 s | −10.7% | 3/4 |
+| 4 | Whole plan | 18.78 s | 17.14 s | −8.8% | 4/4 |
+
+The paired Linux whole-plan medians also moved, from 9.19 to 8.89 s
+and from 9.43 to 8.26 s. The median of per-boot Alter/Linux to Linux
+ratios went from 2.18× to 1.82× and from 2.02× to 2.08×. The dd
+ratios improved from 4.23× to 3.34× and from 4.12× to 3.29×.
+Median guest read volume stayed at 55.87 MiB. FLUSH counts went from
+62 to 64 and from 68 to 67, with 26 on Linux. Host I/O pressure fell
+in both candidate arms. The total runtime change cannot be attributed
+solely to the bitmap optimization. Four pairs give limited precision.
+
+Single-vCPU stream-sync rose 13.0% and write-sync rose 3.0%.
+The Linux stream-sync control rose 40.8%. The four-vCPU 16-pass
+hash rose 2.4% across medians, with all four pairs slower.
+See `bench/2026-12-23T19:12:34+09:00-ext2-bitmap-time.json` and
+`bench/figures/2026-12-23T19:12:34+09:00-ext2-bitmap-live-costs/index.html`
+for the individual runs, guest and host clocks, plots and CSV.
+
+### Synchronous writes and device counts
+
+We repeated stream-sync, write-sync and SQLite with command-level
+QMP counters in both orders. Each arm ran two fresh boots of each
+OS per order and CPU count, one warmup and five repetitions. This
+gave 480 measured command windows. In both CPU configurations, median
+drive counts for the old and new allocators were identical.
+
+| Command | Nanami WRITE | Nanami FLUSH | Linux FLUSH |
+| --- | ---: | ---: | ---: |
+| stream-sync | 34 | 2 | 1 |
+| write-sync | 9 | 2 | 1 |
+| SQLite transaction | 13 | 5 | 4 |
+
+For example, 76 of 80 stream-sync windows on Nanami had exactly 34
+writes and two flushes. Four windows included two extra flushes.
+A window can overlap periodic writeback. The single-vCPU slowdown
+did not recur in the diagnostic. Median accumulated FLUSH duration
+in those stream-sync windows changed from 153 to 8 ms, with the
+same 25,214,976 bytes written at the median. No speed estimate for
+synchronous commands follows from those diagnostic timings. See
+`bench/2026-12-23T19:36:19+09:00-ext2-bitmap-sync-commands.json`.
+
+### Short copy control and regression checks
+
+The short plan ran a hash followed by GNU dd at four request sizes,
+without an earlier stream write. The initial four boot pairs showed
+a single-vCPU whole-plan increase of 11.7%. We added four pairs at
+each CPU count, keeping the original four. In the expanded comparison
+each dd command finished sooner in all 16 pairs. Its ratio to the
+corresponding Linux control also fell in every pair.
+
+| vCPUs | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | −19.0% | −25.9% | −31.1% | −36.9% |
+| 4 | −15.7% | −22.7% | −28.6% | −30.2% |
+
+The whole plan through sync went from 1.200 to 1.129 s on one vCPU
+and 1.433 to 1.467 s on four. Five of eight and four of eight pairs
+finished sooner. On four vCPUs the median combined measured interval
+fell from 392 to 321 ms while time outside commands, including the
+final sync, rose from 510 to 610 ms. Individual medians do not add.
+The 64 boots and 4,992 events are indexed in
+`bench/2026-12-23T19:48:35+09:00-ext2-bitmap-copy-followup.json`.
+See also the clock checks and phase breakdown at
+`bench/figures/2026-12-23T19:48:41+09:00-ext2-bitmap-copy-costs/index.html`.
+
+The syscall control ran 12 fresh boots in ABBA order, covering guest
+CPU 0 at one vCPU and CPUs 0 and 1 at four. We verified 68 placement
+checks, seven functional probes, 24 populated forks and 34 syscall
+metrics per boot. No median rose more than 10%. Four-vCPU CPU 0
+getpid rose from 0.411 to 0.436 µs. Native tests passed 4,081 with
+36 ignored. All 70 tools and 77 native harness Python tests passed.
+After integrating main's packaging support, all 111 macro tests and
+137 storage and bitmap tests passed again. The local result index
+`bench/2026-12-23T19:48:53+09:00-ext2-bitmap-evaluation.json`
+links the raw runs, hashes, CPU placements and other experiments.
+
+For reproduction, use the preceding contrast commands with
+`base=$(git rev-parse 10f31638)` and `--after 5bc1aef2`. For the
+copy control use `read-hash copy-4k copy-8k copy-16k copy-64k`,
+five repetitions, and run each order twice. For the three synchronous
+commands use five repetitions and `--blocks-only` to activate the profile
+mode supported by the runner.
+
+### Separate directory placement experiment
+
+A second experiment (`4d6a9307`) against the same integrated
+`10f31638` base placed the first block of a new directory starting
+from high-numbered groups. The idea was to allow long writes while
+keeping the data and metadata passes separate. The five workloads
+were stream-sync, git clone, tar-shards, tar extraction and 4 KiB dd.
+For the counters see
+`bench/2026-12-23T19:29:06+09:00-ext2-directory-placement.json`.
+The drive counts and bytes agreed with the write runs counted in
+the server. A single interposed metadata block split the data stream
+1,205 times on one vCPU and 1,370–1,379 times on four. Placement
+reduced those counts to seven per boot. It read one extra 4 KiB block.
+
+In the separate uninstrumented runs the median number of drive writes
+fell from 2,832 to 408.5 on one vCPU and from 3,039.5 to 439.5 on
+four. Median time through sync rose 4.9% on one vCPU and fell 3.5%
+on four. Only one of four pairs at each CPU count was faster through
+sync. Single-vCPU aggregate device FLUSH time increased 44.6%
+despite the same median count of 30. The reduction in requests
+was reproducible, but whole-plan speedup was not. We kept the
+placement change out of main. The timing index is
+`bench/2026-12-23T19:47:10+09:00-ext2-directory-group-time.json`.

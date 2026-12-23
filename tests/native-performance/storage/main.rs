@@ -256,6 +256,10 @@ pub mod block {
 mod block_cache;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/block_io.rs"]
 mod block_io;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/bitmap_alloc.rs"]
+mod bitmap_alloc;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/bitmap_search.rs"]
+mod bitmap_search;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/writeback.rs"]
 mod writeback;
 use block_io::*;

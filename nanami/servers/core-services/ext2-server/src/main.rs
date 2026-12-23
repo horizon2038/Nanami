@@ -25,6 +25,8 @@ mod async_read;
 mod block_allocation;
 mod fallocate;
 use block_allocation::*;
+mod bitmap_search;
+use bitmap_search::alloc_block_bit;
 mod block_bitmap;
 use block_bitmap::{alloc_block, free_block};
 mod bitmap_alloc;

@@ -4889,3 +4889,101 @@ The 12-boot syscall test flagged the raw clock (+14.5%), 64 KiB file
 mapping (+11.3%) and parent fork (+10.8%) on CPU 1 of four, with two
 boots per arm. The other two placements had no increase above 10%.
 See `bench/2026-12-23T22:51:19+09:00-ext2-metadata-streams-syscall-regression.json`.
+
+### Combining metadata placement and durable data reuse
+
+We combined the two changes on `1220c7ea`. The comparison used the
+fourteen-workload plan and changed only ext2 within the fixed
+`c6726481` boot bundle. Each configuration alternated the OS order
+and tested both implementation orders. All 8,704 events in 32 boots
+passed the output, exit and fallback checks. The syscall control used
+24 additional boots. Means of timings from individual commands do
+not reconstruct a whole plan. The totals below include warmup, setup,
+verification and final sync. Drive counts also include startup.
+
+| vCPUs | Metric | Linux with B | Alter/Linux A | Alter/Linux B |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | WRITE | 378.5 | 3,056 | 531 |
+| 4 | WRITE | 373 | 3,184.5 | 569 |
+| 1 | FLUSH | 34 | 79 | 73 |
+| 4 | FLUSH | 34 | 83.5 | 78 |
+| 1 | Written | 206.06 MiB | 327.45 MiB | 244.03 MiB |
+| 4 | Written | 205.77 MiB | 338.42 MiB | 254.52 MiB |
+| 1 | Through sync | 10.69 s | 16.79 s | 15.19 s |
+| 4 | Through sync | 9.60 s | 19.10 s | 16.39 s |
+
+All eight pairs issued fewer WRITEs and FLUSHes, wrote fewer bytes
+and finished sooner. Matched full-plan time ratios moved from 1.62×
+to 1.37× and from 1.85× to 1.65×. Device READ counts rose from 745
+to 746 at both CPU counts. The median four-vCPU Linux control fell
+9.4% and its accumulated FLUSH duration fell 26.2%. Host storage
+variation can explain part of the end-to-end differences. The large
+synchronous write speedups specifically depend on the repeated data.
+The remaining FLUSH gap exceeded a factor of two on both configurations.
+
+On one vCPU the short hash rose 4.9% and the 16-pass hash rose 0.9%.
+On four vCPUs tar creation rose 3.7%, extraction 2.8% and the short
+hash 2.2%. The single largest adverse change was four-vCPU zstd
+decompression, from 65.95 to 76.50 ms (+16.0%, slower in three pairs).
+The 4 KiB copy fell 3.2% on one vCPU and was within 0.2% on four.
+
+Native tests passed 4,087 with 36 ignored. All 70 tools tests, 112
+macro tests and 77 native harness Python tests passed. The expanded
+syscall comparison covered 34 latency metrics and populated forks in
+ABBA and BAAB order at one vCPU and on CPUs 0 and 1 at four. No median
+increased by more than 10%. The largest raw clock increase was 8.0%.
+At four vCPUs on CPU 1, file mapping and parent fork rose 1.6% and
+0.8%. We verified the pinned ESP hashes, restored the separate test
+image and ran e2fsck. See
+`bench/2026-12-23T23:55:59+09:00-ext2-joint-boot-checks.json`.
+
+The paired comparison and figure inputs are in
+`bench/2026-12-23T23:55:59+09:00-ext2-streams-and-reuse.json`.
+See `bench/2026-12-23T23:56:08+09:00-ext2-streams-evaluation.json`
+for hashes and matched observations, and
+`bench/figures/2026-12-23T23:56:06+09:00-ext2-streams-and-reuse-costs/index.html`
+for the plots and clock checks.
+
+#### Following up the four-vCPU decompression result
+
+We retained the original four pairs and ran two more plans in both
+orders with five repetitions, for 32 more boots. With the two
+synchronous commands preceding decompression, the median changed
+from 81.97 to 65.68 ms (three of four faster). With decompression
+first in a fresh guest, it moved from 76.78 to 80.86 ms (two of
+four faster), while Linux moved from 12.33 to 13.38 ms. The host
+receipts tracked the changes in direction. Across all twelve pairs
+with equal weight per boot, six were faster and the median was
+76.78 → 76.20 ms. The initial slowdown did not reproduce consistently.
+The first-command plan's combined runtime rose 0.8%. Decompression
+still takes several times as long as Linux. See
+`bench/2026-12-24T00:03:48+09:00-ext2-streams-zstd-controls.json`.
+
+#### Reproducing the comparisons
+
+Run from a checkout containing `write-sync-changed`, with the
+original release prepared. Each pair uses fresh Linux and Alter/Linux
+overlays. Only the ext2 executable in the Nanami archive changes.
+Keep command-level QMP profiling in a separate run with
+`--blocks-only`. The local launcher allowed up to 120 seconds for
+QMP setup while paused, then used the usual timeouts after pinning.
+
+```bash
+base=$(git rev-parse c6726481)
+cases=(stream-sync write-sync zstd-decompress openssl-encrypt openssl-decrypt
+       tar-create tar-extract git-clone tar-shards read-hash read-hash-16
+       copy-4k sqlite-transaction write-sync-changed)
+args=(--base "out/macro/periodic-builds/$base" --build-ext2
+      --before "$base" --after 1220c7ea --wait-lock --timeout 210
+      --label "ext2 metadata placement and durable reuse"
+      --plan kvm 1 2 3 1 "${cases[@]}" --plan kvm 4 2 3 1 "${cases[@]}")
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}"
+taskset -c 0,4,6 python3 -B tests/macro/contrast.py "${args[@]}" --reverse
+```
+
+To separate placement from reuse, substitute `--after 2d61715f`
+with the five-workload plan above, or `--after 3c1f414a` with all
+fourteen. For the first-command control, use
+`--plan kvm 4 2 5 1 zstd-decompress zstd-compress read-hash`.
+For the other control, use
+`--plan kvm 4 2 5 1 stream-sync write-sync zstd-decompress`.

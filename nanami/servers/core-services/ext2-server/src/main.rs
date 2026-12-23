@@ -96,6 +96,9 @@ const EXT2_BLOCK_CACHE_BUDGET: usize = 1024 * 1024;
 // Optional cache space shared by short reads and ordered writeback.
 // Allocate once after discovering the filesystem block size.
 const EXT2_SHORT_READ_BYTES: usize = 8 * 1024 * 1024;
+// Optional headroom for clean blocks after writeback. Keep the original
+// writeback limit and fall back to the smaller cache on allocation failure.
+const EXT2_CLEAN_READ_BYTES: usize = 6 * 1024 * 1024;
 const EXT2_INODE_CACHE_ENTRIES: usize = 64;
 // Compact names permit four times the previous short-name working set with
 // less than 24KiB additional metadata. Keep block I/O/cache and heap limits.
@@ -1083,13 +1086,14 @@ fn mount_ext2(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     runtime.device_blocks_per_block = device_blocks_per_block;
     runtime.block_count = blocks_count as usize;
     runtime.groups = groups::read_groups(runtime, group_count)?;
-    runtime.block_cache.reserve_short_reads(EXT2_SHORT_READ_BYTES);
+    runtime.block_cache.reserve_short_reads(EXT2_SHORT_READ_BYTES, EXT2_CLEAN_READ_BYTES);
     runtime.group_count = group_count;
     nanami_runtime::print!("[ext2-server] mounted ext2 block-size={}", block_size);
     nanami_runtime::print!(
-        " groups={} inode-table={}\n",
+        " groups={} inode-table={} cache-bytes={}\n",
         runtime.group_count,
-        runtime.groups[0].inode_table_block as usize
+        runtime.groups[0].inode_table_block as usize,
+        runtime.block_cache.payload_bytes()
     );
     Ok(())
 }

@@ -142,6 +142,8 @@ pub(super) struct BlockCache {
     // stays in its original slot, regardless of which ring admitted it.
     io_slots: usize,
     short_slots: usize,
+    // Extra capacity for retaining clean data. Never increases the dirty limit.
+    clean_slots: usize,
     hand: usize,
     bulk_hand: usize,
     dirty_count: usize,
@@ -194,28 +196,36 @@ impl BlockCache {
     /// independently of how much extra space was available at mount.
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
+    pub(super) fn payload_bytes(&self) -> usize { self.data.len() }
+
+    // Grow both allocations before changing lengths. A failed attempt leaves
+    // the original payload and replacement policy intact for a smaller retry.
+    fn reserve_storage(&mut self, slots: usize) -> bool {
+        let Some(bytes) = slots.checked_mul(self.block_size) else { return false };
+        self.entries.try_reserve_exact(slots).is_ok() && self.data.try_reserve_exact(bytes).is_ok()
+    }
+
     /// Optionally isolate short reads and metadata from large sequential
     /// fills. Keep room for the entire dirty budget in the first ring,
     /// even when an overwrite pins an entry in the second ring.
-    pub(super) fn reserve_short_reads(&mut self, bytes: usize) {
+    pub(super) fn reserve_short_reads(&mut self, bytes: usize, clean_bytes: usize) {
         let slots = bytes / self.block_size;
         if slots < self.io_slots || self.entries.len() != self.io_slots {
             return;
         }
-        // Reserve both buffers before changing either length. Allocation
-        // failure leaves the original single CLOCK and all payloads usable.
-        if self.entries.try_reserve_exact(slots).is_err()
-            || self.data.try_reserve_exact(slots * self.block_size).is_err()
-        {
+        let extra = clean_bytes / self.block_size;
+        if extra > 0 && slots.checked_add(extra).is_some_and(|total| self.reserve_storage(total)) {
+            self.clean_slots = extra;
+        } else if !self.reserve_storage(slots) {
             return;
         }
-        self.entries.resize(self.io_slots + slots, Entry::default());
+        self.entries.resize(self.io_slots + slots + self.clean_slots, Entry::default());
         self.data.resize(self.entries.len() * self.block_size, 0);
         // A cyclic read just larger than one window otherwise evicts its
         // own beginning on every pass. Give bulk reads a second window
         // only when two full windows remain for short reads and writes.
         self.short_slots = if slots >= 3 * self.io_slots { slots - self.io_slots } else { slots };
-        self.bulk_hand = self.short_slots;
+        self.bulk_hand = self.short_slots + self.clean_slots;
     }
 
     pub(super) fn write_generation(&self) -> usize {
@@ -395,6 +405,7 @@ impl BlockCache {
             block_size,
             io_slots: capacity,
             short_slots: 0,
+            clean_slots: 0,
             hand: 0,
             bulk_hand: 0,
             dirty_count: 0,
@@ -832,8 +843,11 @@ impl BlockCache {
             // are idle. Growing pressure returns that space to short reads
             // and writes. Only victim selection moves, never resident data.
             // Charge dirty slots on both sides to keep new writes admissible.
-            let split = self.short_slots.min(
-                self.entries.len().div_ceil(2).max(self.dirty_count + self.io_slots),
+            // Retain the original bulk allowance, including its response to
+            // dirty pressure. The additional slots all extend the short ring.
+            let base = self.entries.len() - self.clean_slots;
+            let split = self.clean_slots + self.short_slots.min(
+                base.div_ceil(2).max(self.dirty_count + self.io_slots),
             );
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())

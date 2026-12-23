@@ -1036,7 +1036,7 @@ fn short_reads_survive_bulk_churn_without_losing_a_cached_overwrite() {
     let mut rt = runtime_with_window(vec![], window, window);
     // The mount can already have live metadata when it learns the geometry.
     block_io::read_blocks(&mut rt, 1, 1).unwrap();
-    rt.block_cache.reserve_short_reads(2 * window);
+    rt.block_cache.reserve_short_reads(2 * window, 0);
     for b in [64, 128, 192] {
         block_io::read_blocks(&mut rt, b, 64).unwrap();
     }
@@ -1069,7 +1069,7 @@ fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other()
     let mut rt = runtime_with_window(vec![], window, window);
     // Include a resident mount block before splitting the replacement rings.
     block_io::read_blocks(&mut rt, 1, 1).unwrap();
-    rt.block_cache.reserve_short_reads(3 * window);
+    rt.block_cache.reserve_short_reads(3 * window, 0);
     assert_eq!(rt.block_cache.io_budget_bytes(), window);
     for b in [64, 192, 320] {
         FAKE.with_borrow_mut(|fake| {
@@ -1101,7 +1101,7 @@ fn recurring_bulk_reads_can_wrap_a_transfer_window_without_evicting_each_other()
 fn recurring_bulk_reads_borrow_clean_slots_then_yield_to_dirty_pressure() {
     let window = 64 * BLOCK_SIZE;
     let mut rt = runtime_with_window(vec![], window, window);
-    rt.block_cache.reserve_short_reads(8 * window);
+    rt.block_cache.reserve_short_reads(8 * window, 0);
     block_io::read_blocks(&mut rt, 1, 1).unwrap();
     for block in (64..320).step_by(64) {
         block_io::read_blocks(&mut rt, block, 64).unwrap();
@@ -1143,7 +1143,7 @@ fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
     // residency, read planning or writeback timing.
     for windows in [0, 1, 2, 3, 8] {
         let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
-        rt.block_cache.reserve_short_reads(windows * WINDOW);
+        rt.block_cache.reserve_short_reads(windows * WINDOW, 0);
         let mut expected = FAKE.with_borrow_mut(|fake| {
             for (index, byte) in fake.disk.iter_mut().enumerate() {
                 *byte = (index ^ (index >> 10) ^ (index >> 18)) as u8;
@@ -1181,7 +1181,7 @@ fn mixed_clock_evictions_preserve_partial_reads_and_durable_overwrites() {
 fn one_window_reserve_handles_a_fully_dirty_bulk_ring() {
     let window = 64 * BLOCK_SIZE;
     let mut rt = runtime_with_window(vec![], window, window);
-    rt.block_cache.reserve_short_reads(window);
+    rt.block_cache.reserve_short_reads(window, 0);
     assert_eq!(rt.block_cache.io_budget_bytes(), window);
     block_io::read_blocks(&mut rt, 64, 64).unwrap();
     for b in 64..128 {
@@ -1202,7 +1202,7 @@ fn one_window_reserve_handles_a_fully_dirty_bulk_ring() {
 fn oversized_read_reserve_keeps_existing_clock_and_geometry() {
     let mut cache = block_cache::BlockCache::new(BLOCK_SIZE, 2 * BLOCK_SIZE, BLOCK_SIZE);
     cache.store(8, &[13; BLOCK_SIZE], None);
-    cache.reserve_short_reads(usize::MAX);
+    cache.reserve_short_reads(usize::MAX, 0);
     assert_eq!(cache.io_budget_bytes(), 2 * BLOCK_SIZE);
     let mut data = [0; BLOCK_SIZE];
     assert!(cache.load(8, &mut data));
@@ -1223,7 +1223,7 @@ fn dirty_windows_flush_in_transfer_sized_runs_before_metadata() {
 fn check_pressure_writeback(reserved: usize, windows: usize, fail: bool) {
     let window = 4 * BLOCK_SIZE;
     let mut rt = runtime_with_window(vec![], window, window);
-    rt.block_cache.reserve_short_reads(reserved * window);
+    rt.block_cache.reserve_short_reads(reserved * window, 0);
     assert_eq!(rt.block_cache.io_budget_bytes(), window);
     rt.scratch.fill(1);
     block_io::write_inode_table_block(&mut rt, 4).unwrap();
@@ -1348,4 +1348,53 @@ fn equal_credit_rotates_and_replacements_start_with_ordinary_credit() {
     for b in [6, 7, 8, 10] {
         assert_eq!(cache.load_record::<4>(b, 0), Some(&[b as u8; 4]));
     }
+}
+
+#[test]
+fn extra_clean_slots_preserve_bulk_capacity_and_dirty_writeback_limits() {
+    let window = 64 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], window, window);
+    rt.block_cache.reserve_short_reads(8 * window, 6 * window);
+    assert_eq!(rt.block_cache.payload_bytes(), 15 * window);
+    assert_eq!(rt.block_cache.io_budget_bytes(), window);
+    // Ten windows of short reads coexist with four full bulk windows.
+    for block in 1..=640 {
+        block_io::read_block(&mut rt, block).unwrap();
+    }
+    for block in (640..896).step_by(64) {
+        block_io::read_blocks(&mut rt, block + 1, 64).unwrap();
+    }
+    assert!((1..=896).all(|block| rt.block_cache.contains(block)));
+    for block in (1..=384).step_by(64) {
+        rt.scratch.fill(0x31);
+        block_io::write_blocks(&mut rt, block, 64).unwrap();
+    }
+    assert_eq!(rt.block_cache.dirty_blocks(), 384);
+    assert!(rt.block_cache.has_room_for(1, 64));
+    assert!(!rt.block_cache.has_room_for(385, 1));
+    FAKE.with_borrow(|fake| assert!(fake.writes.is_empty()));
+    rt.scratch.fill(0x42);
+    block_io::write_blocks(&mut rt, 385, 1).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    block_io::flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert!(fake.durable[BLOCK_SIZE..385 * BLOCK_SIZE].iter().all(|&v| v == 0x31));
+        assert_eq!(fake.durable[385 * BLOCK_SIZE..386 * BLOCK_SIZE], [0x42; BLOCK_SIZE]);
+    });
+}
+
+#[test]
+fn failed_clean_reserve_falls_back_to_the_original_two_rings() {
+    let mut cache = block_cache::BlockCache::new(BLOCK_SIZE, 2 * BLOCK_SIZE, BLOCK_SIZE);
+    cache.store(8, &[13; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    cache.reserve_short_reads(16 * BLOCK_SIZE, usize::MAX);
+    assert_eq!(cache.payload_bytes(), 18 * BLOCK_SIZE);
+    assert_eq!(cache.io_budget_bytes(), 2 * BLOCK_SIZE);
+    assert!(cache.has_room_for(100, 11));
+    assert!(!cache.has_room_for(100, 12));
+    let mut data = [0; BLOCK_SIZE];
+    assert!(cache.load(8, &mut data));
+    assert_eq!(data, [13; BLOCK_SIZE]);
+    cache.reserve_short_reads(16 * BLOCK_SIZE, 12 * BLOCK_SIZE);
+    assert_eq!(cache.payload_bytes(), 18 * BLOCK_SIZE);
 }

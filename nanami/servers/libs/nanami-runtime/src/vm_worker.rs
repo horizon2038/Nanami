@@ -62,6 +62,12 @@ pub(super) fn supervisor(
     if port == 0 || !vm_supervisor_request(code, words) {
         return Ok(None);
     }
+    // The window support probe has no guest. Only the primary answers
+    // it. A real population uses the sealed guest's PID and the worker
+    // applies the same rights, backing and window checks as the primary.
+    if code == OS_REQUEST_PROCESS_POPULATE_SNAPSHOT && a == 0 {
+        return Ok(None);
+    }
     match call_port(port, code, a, b, c, d, words)? {
         (VM_WORKER_DECLINED, 0, 0) => Ok(None),
         response => Ok(Some(response)),

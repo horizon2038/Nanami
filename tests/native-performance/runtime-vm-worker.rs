@@ -46,9 +46,15 @@ fn call_port(
     pid: Word,
     va: Word,
     op: Word,
-    _: Word,
+    window: Word,
     words: u8,
 ) -> Response {
+    if code == OS_REQUEST_PROCESS_POPULATE_SNAPSHOT {
+        assert_eq!((port, pid, va, op), (PORT, PID, BASE, 4));
+        assert_eq!(words, if window == 0 { 4 } else { 5 });
+        CALLS.lock().unwrap().push(code);
+        return RESPONSE.lock().unwrap().clone();
+    }
     if code == OS_REQUEST_PROCESS_FORK {
         assert_eq!((port, pid, va, op, words), (PORT, PID, SLOT, 4, 5));
         CALLS.lock().unwrap().push(code);
@@ -70,9 +76,12 @@ fn call_port(
 #[test]
 fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
     let revoke = || vm_worker::supervisor(OS_REQUEST_MAPPING_RELEASE_VIEWS, BASE, 3, 0, 0, 5);
-    *BIND_VERSION.lock().unwrap() = 2;
+    let populate = |pid, window, words|
+        vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, pid, BASE, 4, window, words);
+    *BIND_VERSION.lock().unwrap() = 3;
     vm_worker::bind_vm_worker(SLOT).unwrap();
     assert_eq!(revoke(), Ok(None));
+    assert_eq!(populate(PID, 0, 4), Ok(None));
     assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_VM_WORKER_BIND]);
     CALLS.lock().unwrap().clear();
     *BIND_VERSION.lock().unwrap() = VM_WORKER_VERSION;
@@ -106,6 +115,22 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
             VM_PAGE_RELEASE
         ]
     );
+    CALLS.lock().unwrap().clear();
+    assert_eq!(vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
+        0, 0, 0, OS_SNAPSHOT_WINDOW, 5), Ok(None));
+    assert_eq!(populate(PID, 0, 3), Ok(None));
+    assert!(CALLS.lock().unwrap().is_empty());
+    let window = snapshot_window(BASE, BASE, BASE + 4096).unwrap();
+    *RESPONSE.lock().unwrap() = Ok((VM_WORKER_DECLINED, 0, 0));
+    assert_eq!(populate(PID, 0, 4), Ok(None));
+    for reply in [(OS_RESPONSE_OK, 1, 0), (OS_RESPONSE_OK, 0, 0),
+                  (OS_RESPONSE_PERMISSION_DENIED, 0, 0), (VM_WORKER_DECLINED, 0, 1)] {
+        *RESPONSE.lock().unwrap() = Ok(reply);
+        assert_eq!(populate(PID, window, 5), Ok(Some(reply)));
+    }
+    *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
+    assert_eq!(populate(PID, window, 5), Err(RequestError::Protocol));
+    assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_PROCESS_POPULATE_SNAPSHOT; 6]);
     CALLS.lock().unwrap().clear();
     let fork = || vm_worker::supervisor(OS_REQUEST_PROCESS_FORK, PID, SLOT, 4, 0, 5);
     for code in [OS_REQUEST_PROCESS_FORK, OS_REQUEST_PROCESS_PRIVATE_WRITE, OS_REQUEST_EXIT] {

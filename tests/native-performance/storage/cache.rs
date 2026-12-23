@@ -1782,3 +1782,99 @@ fn equal_bytes_never_cancel_inflight_data_or_hide_a_failed_fence() {
     assert_eq!(initialize_file_block(&mut rt, 42, 8, 1), Err(RequestError::Transport));
     assert!(rt.block_cache.is_dirty());
 }
+
+#[test]
+fn net_zero_metadata_changes_keep_the_data_barrier_only() {
+    let mut rt = runtime(vec![]);
+    rt.scratch.fill(0x19);
+    write_block(&mut rt, 5).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow_mut(|fake| fake.events.clear());
+    rt.scratch.fill(0x47);
+    write_block(&mut rt, 5).unwrap();
+    write_blocks(&mut rt, 7, 1).unwrap();
+    rt.scratch.fill(0x19);
+    write_block(&mut rt, 5).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.events, [('W', 7, 1), ('F', 0, 0)]);
+        assert!(fake.durable[7 * BLOCK_SIZE..8 * BLOCK_SIZE].iter().all(|&x| x == 0x47));
+    });
+    assert!(!rt.block_cache.is_dirty());
+    rt.scratch[BLOCK_SIZE - 1] ^= 1;
+    write_block(&mut rt, 5).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.durable[6 * BLOCK_SIZE - 1], 0x18));
+}
+
+#[test]
+fn range_submission_after_role_change_invalidates_the_clean_image() {
+    let mut rt = runtime(vec![]);
+    rt.scratch.fill(0x31);
+    write_block(&mut rt, 8).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    rt.scratch.fill(0xa0);
+    write_block(&mut rt, 8).unwrap();
+    write_blocks(&mut rt, 8, 1).unwrap();
+    rt.block_cache.write_range(1, &mut rt.scratch, 1, 8, 1).unwrap();
+    rt.scratch.fill(0x31);
+    write_block(&mut rt, 8).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.durable[8 * BLOCK_SIZE..9 * BLOCK_SIZE].iter().all(|&x| x == 0x31)));
+}
+
+#[test]
+fn periodic_writeback_consumes_only_the_current_clean_image() {
+    use block_cache::BlockKind;
+    let mut rt = runtime(vec![]);
+    rt.scratch.fill(0x11);
+    write_block(&mut rt, 5).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    write_block(&mut rt, 5).unwrap();
+    assert!(rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data).unwrap().is_none());
+    assert!(!rt.block_cache.is_dirty());
+    rt.scratch.fill(0x22);
+    write_block(&mut rt, 5).unwrap();
+    write_blocks(&mut rt, 7, 1).unwrap();
+    let f = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data).unwrap().unwrap();
+    assert!(f.follow);
+    assert!(rt.block_cache.preserve_pending_metadata(5, 1));
+    rt.scratch.fill(0x11);
+    write_block(&mut rt, 5).unwrap();
+    rt.block_cache.finish_periodic(f.kind);
+    let m = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Metadata).unwrap().unwrap();
+    rt.block_cache.finish_periodic(m.kind);
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    FAKE.with_borrow(|fake| assert_eq!(fake.disk[5 * BLOCK_SIZE], 0x22));
+    flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| assert_eq!(fake.durable[5 * BLOCK_SIZE], 0x11));
+}
+
+#[test]
+fn a_full_comparison_buffer_falls_back_to_ordered_metadata_writeback() {
+    let mut rt = runtime_with_window(vec![], 4 * BLOCK_SIZE, 256 * BLOCK_SIZE);
+    for _ in 0..2 {
+        rt.scratch.fill(0x45);
+        for block in 1..=65 {
+            write_block(&mut rt, block).unwrap();
+        }
+        FAKE.with_borrow_mut(|fake| fake.events.clear());
+        flush_blocks(&mut rt).unwrap();
+    }
+    FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 65, 1), ('F', 0, 0)]));
+    assert!(!rt.block_cache.is_dirty());
+}
+
+#[test]
+fn unchanged_metadata_cannot_mask_an_earlier_writeback_error() {
+    let mut rt = runtime(vec![]);
+    write_block(&mut rt, 5).unwrap();
+    flush_blocks(&mut rt).unwrap();
+    write_block(&mut rt, 5).unwrap();
+    write_blocks(&mut rt, 7, 1).unwrap();
+    FAKE.with_borrow_mut(|fake| fake.flush_error = Some(RequestError::Transport));
+    assert_eq!(flush_blocks(&mut rt), Err(RequestError::Transport));
+    FAKE.with_borrow_mut(|fake| fake.flush_error = None);
+    assert_eq!(flush_blocks(&mut rt), Err(RequestError::Transport));
+    assert!(rt.block_cache.is_dirty());
+}

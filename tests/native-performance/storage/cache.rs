@@ -1497,3 +1497,71 @@ fn compact_victims_fill_single_gaps_and_leave_contiguous_reads_intact() {
     assert!(rt.scratch[BLOCK_SIZE..2 * BLOCK_SIZE].iter().all(|&b| b == 0));
     assert!(!rt.block_cache.restore_compact(5, &mut rt.scratch[..BLOCK_SIZE]));
 }
+
+#[test]
+fn a_compact_first_gap_does_not_publish_partial_output_when_the_last_read_fails() {
+    let mut rt = runtime_with_window(vec![], 3 * BLOCK_SIZE, 3 * BLOCK_SIZE);
+    rt.block_cache.reserve_compact_blocks(16);
+    FAKE.with_borrow_mut(|fake| fake.disk[5 * BLOCK_SIZE..6 * BLOCK_SIZE].fill(0));
+    for block in [5, 6, 8, 9] { block_io::read_block(&mut rt, block).unwrap(); }
+    FAKE.with_borrow_mut(|fake| {
+        fake.reads.clear();
+        fake.unreadable = Some(7);
+    });
+    let mut output = [0xcc; 3 * BLOCK_SIZE];
+    assert_eq!(block_io::read_blocks_into(&mut rt, 5, 3, 0, &mut output, false), Err(RequestError::Transport));
+    assert_eq!(output, [0xcc; 3 * BLOCK_SIZE]);
+    assert!(!rt.block_cache.contains(5));
+    assert!(rt.block_cache.contains(6));
+    FAKE.with_borrow_mut(|fake| {
+        assert!(!fake.reads.is_empty() && fake.reads.iter().all(|r| *r == (7, 1)));
+        fake.unreadable = None;
+    });
+    block_io::read_blocks_into(&mut rt, 5, 3, 0, &mut output, false).unwrap();
+    assert_eq!(&output[..BLOCK_SIZE], &[0; BLOCK_SIZE]);
+    assert_eq!(&output[BLOCK_SIZE..], &[0x77; 2 * BLOCK_SIZE]);
+}
+
+#[test]
+fn compact_victims_preserve_mixed_overwrites_partial_reads_and_durable_bytes() {
+    const WINDOW: usize = 4 * BLOCK_SIZE;
+    let mut rt = runtime_with_window(vec![], WINDOW, WINDOW);
+    rt.block_cache.reserve_compact_blocks(16);
+    let mut expected = FAKE.with_borrow(|fake| fake.disk.clone());
+    let mut state = 1u32;
+    for step in 0..2048 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let block = 1 + ((state >> 16) % 37) as usize;
+        let count = 1 + ((state >> 8) % 4) as usize;
+        let start = block * BLOCK_SIZE;
+        let bytes = count * BLOCK_SIZE;
+        match state >> 29 {
+            0..=2 => {
+                for (i, b) in rt.scratch[..bytes].chunks_exact_mut(BLOCK_SIZE).enumerate() {
+                    b.fill(0);
+                    b[..8].copy_from_slice(&((step + i) as u64).to_le_bytes());
+                    if (step + i) % 4 == 0 { b[BLOCK_SIZE - 1] = 0x7e; }
+                }
+                expected[start..start + bytes].copy_from_slice(&rt.scratch[..bytes]);
+                if step % 2 == 0 {
+                    block_io::overwrite_file_blocks(&mut rt, 42, block, count).unwrap();
+                } else {
+                    block_io::write_blocks(&mut rt, block, count).unwrap();
+                }
+            }
+            3 => block_io::flush_blocks(&mut rt).unwrap(),
+            4..=5 => {
+                block_io::read_blocks(&mut rt, block, count).unwrap();
+                assert_eq!(&rt.scratch[..bytes], &expected[start..start + bytes]);
+            }
+            _ => {
+                let pos = (state as usize) % (BLOCK_SIZE / 2);
+                let mut output = vec![0xa5; bytes - pos - 13];
+                block_io::read_blocks_into(&mut rt, block, count, pos, &mut output, false).unwrap();
+                assert_eq!(output, expected[start + pos..start + bytes - 13]);
+            }
+        }
+    }
+    block_io::flush_blocks(&mut rt).unwrap();
+    FAKE.with_borrow(|fake| assert!(fake.durable == expected));
+}

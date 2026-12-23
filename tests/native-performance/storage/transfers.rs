@@ -861,3 +861,65 @@ fn failed_speculative_suffix_does_not_publish_bytes_or_change_demand_errors() {
     for b in 113..124 { assert!(!r.block_cache.contains(b)); }
     assert_eq!(window_read(&mut r, 15, 24 * BLOCK_SIZE, BUFFER_SIZE), Err(OS_RESPONSE_FATAL));
 }
+
+fn first_read(r: &mut Ext2Runtime, offset: usize, len: usize, size: usize, window: usize) {
+    let mut guarded = vec![0xabu8; len + 2];
+    let session = ClientSession { shm_local: guarded.as_mut_ptr() as Word, shm_size: guarded.len() };
+    let inode = Ext2Inode { size: size as u32 };
+    assert_eq!(read_file_with_window(r, session, inode, offset, len, 1, window), Ok(len));
+    assert_eq!((guarded[0], guarded[len + 1]), (0xab, 0xab));
+    assert!(guarded[1..=len].iter().all(|&byte| byte == 0x77));
+}
+
+#[test]
+fn first_cursor_read_caches_only_the_final_block_without_copying_it_to_the_caller() {
+    let len = 2 * BLOCK_SIZE;
+    for tail in [1, BLOCK_SIZE] {
+        let mut r = runtime(vec![100, 101, 102]);
+        FAKE.with(|f| f.borrow_mut().disk[102 * BLOCK_SIZE..103 * BLOCK_SIZE].fill(0x29));
+        first_read(&mut r, 0, len, len + tail, len);
+        let mut data = [0xabu8; BLOCK_SIZE];
+        let session = ClientSession { shm_local: data.as_mut_ptr() as Word, shm_size: data.len() };
+        let inode = Ext2Inode { size: (len + tail) as u32 };
+        assert_eq!(read_file(&mut r, session, inode, len, BLOCK_SIZE, 0), Ok(tail));
+        assert!(data[..tail].iter().all(|&v| v == 0x29));
+        assert!(data[tail..].iter().all(|&v| v == 0xab));
+        FAKE.with(|f| assert_eq!(f.borrow().reads, [(100, 3)]));
+    }
+}
+
+#[test]
+fn first_cursor_read_skips_probes_positioned_reads_and_nonadjacent_tails() {
+    let b = BLOCK_SIZE;
+    for (offset, len, eof, window) in [
+        (0, b, 2 * b, b), (0, 2 * b, 3 * b, 0), (b, 2 * b, 4 * b, 2 * b),
+        (0, 2 * b, 3 * b + 1, 2 * b), (0, 3 * b - 1, 4 * b - 1, 3 * b - 1),
+    ] {
+        let mut r = runtime((100..105).collect());
+        first_read(&mut r, offset, len, eof, window);
+        FAKE.with(|f| assert_eq!(f.borrow().reads, [(100 + offset / b, len.div_ceil(b))]));
+    }
+    for last in [0, 110, 102] {
+        let mut r = runtime(vec![100, 101, last]);
+        if last == 102 {
+            r.block_cache.store(102, &[0x55; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+        }
+        first_read(&mut r, 0, 2 * b, 3 * b, 2 * b);
+        FAKE.with(|f| assert_eq!(f.borrow().reads, [(100, 2)]));
+    }
+}
+
+#[test]
+fn first_cursor_read_retries_only_the_demand_on_a_bad_final_block() {
+    let mut r = runtime(vec![100, 101, 102]);
+    FAKE.with(|f| f.borrow_mut().unreadable = Some(102));
+    first_read(&mut r, 0, 2 * BLOCK_SIZE, 3 * BLOCK_SIZE, 2 * BLOCK_SIZE);
+    FAKE.with(|f| {
+        let fake = f.borrow();
+        let (fallback, attempts) = fake.reads.split_last().unwrap();
+        assert_eq!(*fallback, (100, 2));
+        assert!(!attempts.is_empty() && attempts.iter().all(|&r| r == (100, 3)));
+    });
+    assert!(!r.block_cache.contains(102));
+    assert_eq!(window_read(&mut r, 2, 3 * BLOCK_SIZE, BLOCK_SIZE), Err(OS_RESPONSE_FATAL));
+}

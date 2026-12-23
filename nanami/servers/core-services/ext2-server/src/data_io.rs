@@ -73,6 +73,14 @@ pub(super) fn read_file_with_window(
     // Device geometry is fixed after mount; block/cache I/O cannot change it.
     let block_size = runtime.block_size;
     let block_capacity = runtime.block_shm_size as usize / block_size;
+    // A multi-block cursor read may leave just the last block of a small
+    // file for the next call. Include it before the sequential window grows.
+    // Positioned reads have window == 0. Keep one-block probes demand-only.
+    let window = if file_offset == 0 && window == len && len >= 2 * block_size
+        && len % block_size == 0 && len < file_size && file_size - len <= block_size
+    {
+        file_size
+    } else { window };
     while remaining > 0 {
         let logical_block = (file_offset + copied) / block_size;
         let block_offset = (file_offset + copied) % block_size;
@@ -115,7 +123,7 @@ pub(super) fn read_file_with_window(
         {
             let limit = window.min(runtime.block_cache.io_budget_bytes())
                 .min(runtime.block_shm_size).min(file_size - file_offset).div_ceil(block_size);
-            cursor_run(runtime, &inode, logical_block, start, run_blocks, limit)
+            cursor_run(runtime, &inode, logical_block, start, run_blocks, limit.min(block_capacity))
         } else { run_blocks };
         let read = read_blocks_into(runtime, start, ahead, block_offset, output, streaming);
         // A speculative suffix must never turn a readable prefix into EIO.

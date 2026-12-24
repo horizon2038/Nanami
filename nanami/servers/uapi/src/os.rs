@@ -316,12 +316,14 @@ pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
 }
 
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-/// Version 6 adds initialized maps and permission changes for sealed
+/// Version 8 lets a bound supervisor request a fresh page window on
+/// its own worker. Version 7 was an incompatible scalar-copy experiment.
+/// Version 6 added initialized maps and permission changes for sealed
 /// guests. Version 5 added sparse release, version 4 fault-time snapshot
 /// population, version 3 page views and batched revocation. An older
 /// worker would return a definitive error for those requests. Decline the
 /// optional binding on version mismatch, before any mutation is attempted.
-pub const VM_WORKER_VERSION: Word = 6;
+pub const VM_WORKER_VERSION: Word = 8;
 /// The worker declined before touching any state. No other reply, including
 /// an IPC error, permits replaying a lifecycle operation.
 pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
@@ -330,7 +332,7 @@ pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
 pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
     matches!((code, words),
         (OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE | OS_REQUEST_PROCESS_REAP, 2)
-        | (OS_REQUEST_PROCESS_KILL, 3)
+        | (OS_REQUEST_PROCESS_KILL | OS_REQUEST_VM_WORKER_GRANT, 3)
         | (OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, 4 | 5)
         | (OS_REQUEST_MAPPING_RELEASE, 5)
         | (OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED | OS_REQUEST_PROCESS_MAPPING_PROTECT, 5)

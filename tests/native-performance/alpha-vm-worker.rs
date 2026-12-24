@@ -238,7 +238,7 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
         (OS_REQUEST_MAPPING_RELEASE_VIEWS, 5), (OS_REQUEST_MAPPING_RELEASE, 5),
         (OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED, 5), (OS_REQUEST_PROCESS_MAPPING_PROTECT, 5),
         (OS_REQUEST_PROCESS_PREFER_SUPERVISOR, 5), (OS_REQUEST_PROCESS_BURST_PLACEMENT, 5),
-        (OS_REQUEST_PROCESS_KILL, 3), (OS_REQUEST_PROCESS_REAP, 2),
+        (OS_REQUEST_VM_WORKER_GRANT, 3), (OS_REQUEST_PROCESS_KILL, 3), (OS_REQUEST_PROCESS_REAP, 2),
         (OS_REQUEST_PROCESS_STATUS, 2), (OS_REQUEST_PROCESS_ALIVE, 2),
     ] {
         for n in 0..=6 { assert_eq!(vm_supervisor_request(code, n), n == words); }
@@ -248,7 +248,7 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
     }
     for code in [OS_REQUEST_EXIT, OS_REQUEST_PROCESS_EXEC_MEMORY, OS_REQUEST_PROCESS_SPAWN,
                  OS_REQUEST_MAPPING_SHARE, OS_REQUEST_PROCESS_MAP_ANONYMOUS,
-                 OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_PAGE] {
+                 OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_BIND, OS_REQUEST_VM_WORKER_PAGE] {
         for n in 0..=6 { assert!(!vm_supervisor_request(code, n)); }
     }
 }

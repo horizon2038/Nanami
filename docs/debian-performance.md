@@ -6018,3 +6018,79 @@ mapping of the 16 MiB primary image buffer in every worker. The
 request and its backing remain live until the local result is known.
 Diagnostic records and the matched ELF symbols are indexed by
 `bench/2026-12-24T12:17:10+09:00-utd-worker-descriptor-fault.json`.
+
+The repaired Alpha also completed the original guest image with the
+exact Alter/Linux executable from the failed run. The only changed
+executable was Alpha. The 37 rows, 74 APIC checks, seven guest probes
+and populated fork checks passed. This check is indexed by
+`bench/2026-12-24T12:26:27+09:00-utd-worker-descriptor-retest.json`.
+
+### Which calls still crossed cores
+
+The two scoped builds use the same kernel, CPU pins, input plan and
+embedded UtD receiver. In both, the class 21 preference is CPU 1 and
+the primary Alpha is on CPU 0. Each entry below is the number of
+synchronous requests to the primary during a scoped command, shown
+separately for two boots. The scope includes other running tasks.
+
+| Workload | Version 4 | Version 6 with batched releases |
+| --- | ---: | ---: |
+| Parallel build with pipes | 1535, 1544 | 300, 311 |
+| Unpack and parallel build with pipes | 1642, 1628 | 311, 325 |
+| Serial build | 1617, 1617 | 383, 383 |
+| Git clone | 3969, 3969 | 22, 22 |
+| Shell substitution | 414, 414 | 391, 391 |
+
+The parallel builds completed 628 and 629 initialized mappings,
+411 protection changes each and 193 sparse releases each on the
+worker. None of those requests reached the primary. In Git clone,
+2,810 scalar self releases per boot disappeared. The new path
+issued 1,840 view release calls on the worker, including the former
+batches. In shell substitution 259 scalar writes and 129 scalar
+reads per boot still crossed cores. The positive control logged
+4,089 receiver replies in the guest address space in each boot.
+There were no direct receiver replies in the application workloads.
+The supervisor continued to use UtD. These are logical calls and
+handbacks. The data cannot yield an interrupt count.
+
+The supervisor must know when a guest's mapping is safe to reuse.
+It marks outgoing views unavailable before sending any revocations,
+keeps the references for unconfirmed entries and waits for a bitmap
+before installing new views. An asynchronous enqueue alone cannot
+acknowledge VA reuse. Likewise a read into a caller buffer has to
+finish before the caller consumes it. Work with independent lifetime,
+such as queued file reads and deferred frame reclamation, can overlap
+the next dispatch. Completion and error handling must still precede
+a conflicting reuse or a persistence barrier.
+
+- `bench/2026-12-24T12:33:12+09:00-macro-utd-scope-local-map-endpoints.json`
+- `bench/2026-12-24T12:35:11+09:00-utd-supervisor-map-routing.json`
+
+### Storage placement control
+
+The four-vCPU KVM experiment on `c9c9d890` changed only the AHCI
+placement rule in a constant-size boot archive. Service priority 23
+and the automatic assignment sequence were preserved. The serial logs
+confirmed CPU 3 in the control and CPU 0 alongside ext2 with placement
+class 21. Each arm had four boots per system in ABBA order across
+four runs, each with two boots per OS. One warmup preceded three
+timed iterations per boot. The last row uses host time from ready
+through completion, including verification and the final sync.
+
+| Workload | Automatic, ms | With ext2, ms | Median paired change |
+| --- | ---: | ---: | ---: |
+| Parallel build with pipes | 480.54 | 469.62 | −4.9% |
+| Unpack and parallel build with pipes | 469.62 | 477.99 | +3.7% |
+| Sync after changing data | 102.52 | 47.18 | −64.5% |
+| Stream through sync | 35.06 | 35.87 | +3.1% |
+| Full plan through sync | 12932.43 | 12154.73 | −0.4% |
+
+The sync-after-change deltas were −78.6%, −67.8%, +21.3% and −61.2%.
+Across the whole Alter/Linux plan the median QMP read, write and flush
+counts changed from 676, 325 and 55.5 to 679.5, 319.5 and 56.5.
+Placement alone did not address the number of flush requests. Keep the
+automatic driver placement. The existing asynchronous read and writeback
+paths still allow device processing and the filesystem to overlap.
+The experiment did not time IPC inside the driver.
+
+- `bench/2026-12-24T12:45:46+09:00-macro-utd-ahci-placement.json`

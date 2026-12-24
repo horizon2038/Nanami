@@ -5747,7 +5747,8 @@ before the parent returns. The cost of running the child is outside all
 ten intervals. A separate build recorded logical calls on the worker and
 primary supervisor ports. In the first CPU 1 boot all 112 fork creation
 requests reached the worker, but snapshot population went to the primary.
-The child has to execute code backed by a deferred mapping.
+The faulting thread needs the deferred page populated before it can
+resume. The trace does not identify the faulting instruction.
 
 Before this change the supervisor requested the missing PTE from CPU 0
 even with a bound local worker. The guest cannot resume at that address
@@ -5823,10 +5824,45 @@ python3 -B tests/macro/contrast.py --base "$BASE" \
 
 The command checks the donor, both Alpha copies, the Alter/Linux server
 and the embedded receiver. The two versions bind their matching VM worker
-protocols. Only the priority-21 preference changes between placement
-experiments. The ordinary `@fork-local 4` rule lets a new fork start by
+protocols. Only the class 21 preference changes between placement
+experiments. This includes ext2 in addition to the supervisor. It does
+not isolate the cost of moving either component alone. The ordinary `@fork-local 4` rule lets a new fork start by
 its supervisor and permits workers to spread to other CPUs. The raw
 latency study instead pins priorities 4 and 21 and verifies the guest
 APIC ID on both sides of each row. The two studies answer different
 questions. Keep the results of the normal deployment separate from the
 CPU 1 study.
+
+### Placement and asynchronous work
+
+An UtD receiver answers eligible faults in the guest address space. For
+a request that still needs the supervisor, the relevant Alpha endpoint
+is the one on the supervisor's CPU. The receiver and the supervisor can
+be on different CPUs. The existing service owner and task affinity
+checks decide whether the supervisor can bind. CPU 0 already has the
+primary. An AP can use its local worker after version negotiation.
+This preserves each Alpha address space and its private scratch windows.
+
+Keep the supervisor and the short synchronous setup work together.
+The initial fork preference is temporary. Once a worker has independent
+work, its assigned CPU remains available. Moving all class 21 tasks
+to CPU 1 also moves the ext2 server away from the primary. Evaluate
+that placement separately and keep the default preference on CPU 0.
+A class preference does not establish the execution CPU of every task.
+
+| Work | Earliest safe completion | How to avoid waiting on another CPU |
+| --- | --- | --- |
+| Eligible local syscall | The UtD receiver has validated its cached state | Reply in the guest address space |
+| Snapshot fault | The PTE and its backing agree, or the fault has failed | Use the nearest authorized supervisor endpoint and keep the guest stopped until the result |
+| File data needed for a future mapping | The bytes have arrived and the mapping still belongs to the waiting task | Queue the read on the existing source reader, retain the file and recheck the task before resuming |
+| Virtual address reuse | The old translation is invalidated and ownership is settled | Wait for the invalidation, retain references to any deferred frame aliases |
+| Retirement of unused aliases | The last owner has released the corresponding capability | Batch deferred reclamation under slot pressure or during process teardown |
+
+A posted fault request would still need a completion before the guest
+could retry the instruction. A posted unmap without a reuse barrier
+could race a new mapping at the same address. For either case, first
+remove the cross-core call where possible. An asynchronous queue is
+useful when other tasks can progress while the request is outstanding.
+For a new queue, measure waiting time through completion, queue depth,
+fallback under pressure, and the number of notifications. A notification
+for every message could preserve the original cross-core wakeup cost.

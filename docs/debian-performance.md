@@ -6131,3 +6131,28 @@ Do not sum the incremental percentages.
 - `bench/2026-12-24T13:00:08+09:00-macro-utd-local-map-snlocalmac.json`
 - `bench/2026-12-24T12:38:49+09:00-macro-utd-view-snview.json`
 - `bench/2026-12-24T13:05:12+09:00-macro-utd-view-snretire.json`
+
+### Scalar-copy experiment kept separate
+
+After the mapping changes, scalar copies accounted for 388 of the
+391 remaining primary calls in shell substitution. A separate trial
+(`bc6b6de0`) admitted five-word scalar memory reads and writes on
+the local worker. Both diagnostic boots reduced primary calls to
+three. In the parallel build the counts fell from 300 and 311 to
+219 and 218. The number of local worker requests in the build rose
+from 4,112 and 4,804 to 5,031 and 5,889. These counts alone do not
+explain the end-to-end change.
+
+The release comparison used four pairs on CPU 1. Shell substitution
+fell from 272.69 to 212.07 ms with a median paired change of −21.7%.
+Parallel build time rose from 515.78 to 590.19 ms (+21.5% paired).
+Git clone time rose in all four pairs (+12.8%). Full plan time
+through sync rose in all four pairs (+7.1%). Retain the primary
+path for these copies. Caller buffers may be consumed immediately
+after a copy completes. Future asynchronous submission would require
+independent ownership of the buffers and a completion before affected
+threads resume.
+
+- `bench/2026-12-24T13:02:58+09:00-utd-supervisor-copy-routing.json`
+- `bench/2026-12-24T13:25:01+09:00-macro-utd-scalar-copy-sncopymac.json`
+- `bench/2026-12-24T13:36:48+09:00-utd-scalar-transfer-lifecycle.json`

@@ -19,6 +19,14 @@ class Statistics(unittest.TestCase):
         self.assertFalse(analyze.compatible(fixed, boot()))
         self.assertFalse(analyze.compatible(boot(profile={'placement':'@placement 4 0'}), boot()))
         self.assertTrue(analyze.compatible(boot(), boot()))
+        local = boot(placement_boot_list='@fork-local 4\n@placement 21 1\n')
+        same = boot(placement_boot_list='@fork-local 4\n@placement 21 1\n')
+        other = boot(placement_boot_list='@fork-local 4\n@placement 21 0\n')
+        self.assertTrue(analyze.compatible(local, same))
+        self.assertFalse(analyze.compatible(local, other))
+        self.assertFalse(analyze.compatible(local, boot()))
+        same['environment']['placement'] = 'priority 21 moved'
+        self.assertFalse(analyze.compatible(local, same))
 
     def test_intervals(self):
         self.assertIsNone(analyze.median_interval(list(range(5))))

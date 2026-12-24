@@ -5728,3 +5728,79 @@ binary hashes and input manifest under `bench/`.
 - `2026-12-24T05:19:58+09:00-macro-utd-file-paired.json`
 - `2026-12-24T05:05:52+09:00-utd-file-traffic-syscall-regression.json`
 - `2026-12-24T05:17:45+09:00-utd-file-traffic-cpu1-clock.json`
+
+## Deferred snapshot faults on the supervisor CPU
+
+The uninstrumented service comparison uses Nanami `ee8dfc11` and
+`2be91729`. The latter negotiates version 4 of the optional user-space VM
+worker endpoint. Both arms use the same kernel, firmware, disk donor,
+Debian payload, embedded UtD receiver and QEMU CPU pins. The receiver is
+3,112 bytes in both builds. Its location in the outer executable moves
+by 48 bytes. Check its bytes at the offset recorded for each arm.
+
+### Where the cross-core call occurred
+
+The first four CPU 1 boots logged ten non-overlapping intervals in Alter
+for each small fork. In the control the median child creation interval
+was 193.38 µs and task installation took 48.44 µs. The last timestamp is
+before the parent returns. The cost of running the child is outside all
+ten intervals. A separate build recorded logical calls on the worker and
+primary supervisor ports. In the first CPU 1 boot all 112 fork creation
+requests reached the worker, but snapshot population went to the primary.
+The child has to execute code backed by a deferred mapping.
+
+Before this change the supervisor requested the missing PTE from CPU 0
+even with a bound local worker. The guest cannot resume at that address
+until Alpha verifies the current backing, permissions and frame references
+and publishes the PTE. Putting that operation in a remote queue would still
+require a completion before resuming the guest. Instead the local Alpha
+handles the original four-word and five-word requests, including the
+optional VMA bounds. The authenticated supervisor and sealed task checks,
+grant reconciliation, manager lock and per-worker scratch space are shared
+with the existing lifecycle operations. The same handler runs on both
+routes. Failure to bind leaves the primary route available. Only a
+pre-dispatch decline with both details zero allows retry. Neither a service
+error nor an ambiguous IPC result permits replay. The one-time zero-PID
+feature check stays on the primary. No change to the in-address-space
+receiver or A9N is needed.
+
+Each diagnostic boot selected 64 exit intervals following the 48 warmups,
+using the child IDs reported by the unique parent with 112 complete fork
+records. Each of those 64 intervals contained exactly one snapshot
+operation. The exit identifies the reporting boundary. It does not
+establish ownership of every other request within the interval.
+
+| Supervisor CPU | Protocol | Boots | Snapshot operations on primary | On local worker | Median per boot, µs |
+| --- | --- | ---: | ---: | ---: | --- |
+| 1 | v3 | 3 | 192 | 0 | 173.43, 186.34, 171.75 |
+| 1 | v4 | 2 | 0 | 128 | 14.56, 14.01 |
+| 0 | v3 | 1 | 64 | 0 | 14.23 |
+| 0 | v4 | 1 | 64 | 0 | 14.25 |
+
+The primary is local on CPU 0. Over the full reported period including
+startup, warmup and other probes, both v4 CPU 1 boots had 168 snapshot
+calls handled by the worker, one probe and one retry on the primary.
+The trial with v3 also showed a fork creation decline in one boot.
+These are user-space port decisions. There is no direct count of
+rescheduling IPIs or TLB shootdowns. Serial output affects subsequent
+operations. Only use uninstrumented runs for the end-to-end comparison.
+
+Diagnostic sources, scripts, KVM frequencies and raw results are indexed
+by `bench/2026-12-24T08:35:18+09:00-utd-snapshot-routing.json`. The
+phase records are in
+`bench/2026-12-24T08:06:59+09:00-utd-cpu1-fork-phases.json`.
+The earlier control also varied stack protection in Alpha. The version 4
+comparison uses the original stack code in both arms.
+
+### CPU 1 clock control
+
+Eight boots compared a volatile pair of virtual HPET counter reads with
+the guest vDSO and raw monotonic clock syscall. Within each boot the order
+rotated over 1,024 samples after 48 warmups. Across boot medians the
+correlations with the HPET pair were 0.9999 for the vDSO and 0.9991 for
+the raw syscall. The minimum timer bracket was about 0.05 µs. CPUID
+reported neither an invariant TSC nor a rate in leaves 0x15, 0x16 or
+0x40000010. A KVM frequency available to the host benchmark does not
+provide a production time source to the guest. This experiment retained
+the guest's counter coherence checks. See
+`bench/2026-12-24T08:04:41+09:00-utd-cpu1-clock-source.json`.

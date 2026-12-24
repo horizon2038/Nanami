@@ -49,6 +49,11 @@ fn call_port(
     window: Word,
     words: u8,
 ) -> Response {
+    if code == OS_REQUEST_VM_WORKER_GRANT {
+        assert_eq!((port, pid, va, op, window, words), (PORT, PID, BASE, 0, 0, 3));
+        CALLS.lock().unwrap().push(code);
+        return RESPONSE.lock().unwrap().clone();
+    }
     if matches!(code, OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED | OS_REQUEST_PROCESS_MAPPING_PROTECT) {
         assert_eq!((port, pid, words), (PORT, PID, 5));
         if code == OS_REQUEST_PROCESS_MAPPING_PROTECT {
@@ -94,9 +99,11 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
     let revoke = || vm_worker::supervisor(OS_REQUEST_MAPPING_RELEASE_VIEWS, BASE, 3, 0, 0, 5);
     let populate = |pid, window, words|
         vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, pid, BASE, 4, window, words);
-    *BIND_VERSION.lock().unwrap() = 5;
+    let grant = |words| vm_worker::supervisor(OS_REQUEST_VM_WORKER_GRANT, PID, BASE, 0, 0, words);
+    *BIND_VERSION.lock().unwrap() = 6;
     vm_worker::bind_vm_worker(SLOT).unwrap();
     assert!(!vm_worker::vm_worker_bound());
+    assert_eq!(grant(3), Ok(None));
     assert_eq!(revoke(), Ok(None));
     assert_eq!(vm_worker::supervisor(OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED,
         PID, 8192, BASE, BASE + 4096, 5), Ok(None));
@@ -135,6 +142,21 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
             VM_PAGE_RELEASE
         ]
     );
+    CALLS.lock().unwrap().clear();
+    // A grant can reserve frames and capability slots. Only an explicit
+    // pre-dispatch refusal lets the caller try the primary.
+    assert_eq!(grant(2), Ok(None));
+    assert_eq!(grant(4), Ok(None));
+    *RESPONSE.lock().unwrap() = Ok((VM_WORKER_DECLINED, 0, 0));
+    assert_eq!(grant(3), Ok(None));
+    for reply in [(OS_RESPONSE_OK, 1, 0), (OS_RESPONSE_OK, 0, 0),
+                  (OS_RESPONSE_PERMISSION_DENIED, 0, 0), (VM_WORKER_DECLINED, 1, 0)] {
+        *RESPONSE.lock().unwrap() = Ok(reply);
+        assert_eq!(grant(3), Ok(Some(reply)));
+    }
+    *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
+    assert_eq!(grant(3), Err(RequestError::Protocol));
+    assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_VM_WORKER_GRANT; 6]);
     CALLS.lock().unwrap().clear();
     assert_eq!(vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT,
         0, 0, 0, OS_SNAPSHOT_WINDOW, 5), Ok(None));

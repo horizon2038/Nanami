@@ -730,6 +730,23 @@ fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
 }
 
 #[test]
+fn a_private_placement_requires_an_exact_maintained_vm_mask() {
+    let enabled = option_env!("NANAMI_VM_MEMBER_INDEX") != Some("0");
+    for slot in [0, 63, 64, 127, 128, 191] {
+        let mask = VmMembers::singleton(slot);
+        let len = VmMembers::CAPACITY;
+        assert_eq!(mask.confirms_private(slot, len), enabled);
+        assert!(!mask.confirms_private(slot, slot));
+        assert!(!mask.confirms_private(slot, len + 1));
+        assert!(!mask.confirms_private(slot ^ 1, len));
+        assert!(!mask.with(slot ^ 1).confirms_private(slot, len));
+        assert!(!mask.with((slot + 64) % len).confirms_private(slot, len));
+        assert!(!VmMembers::EMPTY.confirms_private(slot, len));
+    }
+    assert!(!VmMembers::EMPTY.confirms_private(192, 193));
+}
+
+#[test]
 fn only_an_accepted_hint_can_survive_short_interruptions() {
     let mut run = fault_route::Burst::new();
     for n in 0..8 {

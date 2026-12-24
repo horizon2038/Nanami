@@ -309,6 +309,7 @@ pub fn place(
     action: &super::EmulationAction,
 ) {
     use super::{EmulationAction, LinuxFileKind, LINUX_MAP_ANONYMOUS, LINUX_PAGE_SIZE};
+    let table_len = runtime.managed.len();
     let task = &mut runtime.managed[slot];
     if task.pid != pid || task.exited || task.burst.unavailable() {
         return;
@@ -397,7 +398,7 @@ pub fn place(
         if !matches!(action, EmulationAction::Return(_))
             || matches!(number, SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_CLONE3
                 | SYS_EXECVE | SYS_SCHED_YIELD | SYS_WAIT4 | SYS_RT_SIGRETURN)
-            || !task.vm_members.indices().eq([slot])
+            || !task.vm_members.confirms_private(slot, table_len)
         {
             return None;
         }

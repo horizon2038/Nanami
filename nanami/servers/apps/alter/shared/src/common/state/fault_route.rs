@@ -139,6 +139,8 @@ impl Burst {
         };
     }
 
+    // Keep placement transitions out of the syscall classification path.
+    #[inline(never)]
     pub fn observe(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {
         let close = |last| stamp.is_some_and(|t| t.wrapping_sub(last) <= Self::GAP);
         *self = match (*self, stamp) {

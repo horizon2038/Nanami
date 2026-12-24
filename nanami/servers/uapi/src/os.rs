@@ -316,11 +316,11 @@ pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
 }
 
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-/// Version 4 adds fault-time snapshot population, with or without a VMA
-/// window. Version 3 added page views and batched revocation. An older
+/// Version 5 adds supervised sparse release. Version 4 added fault-time
+/// snapshot population, version 3 page views and batched revocation. An older
 /// worker would return a definitive error for those requests. Decline the
 /// optional binding on version mismatch, before any mutation is attempted.
-pub const VM_WORKER_VERSION: Word = 4;
+pub const VM_WORKER_VERSION: Word = 5;
 /// The worker declined before touching any state. No other reply, including
 /// an IPC error, permits replaying a lifecycle operation.
 pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
@@ -331,6 +331,7 @@ pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
         (OS_REQUEST_PROCESS_STATUS | OS_REQUEST_PROCESS_ALIVE | OS_REQUEST_PROCESS_REAP, 2)
         | (OS_REQUEST_PROCESS_KILL, 3)
         | (OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, 4 | 5)
+        | (OS_REQUEST_MAPPING_RELEASE, 5)
         | (OS_REQUEST_PROCESS_PREFER_SUPERVISOR | OS_REQUEST_PROCESS_BURST_PLACEMENT
             | OS_REQUEST_PROCESS_THREAD_CREATE | OS_REQUEST_PROCESS_FORK
             | OS_REQUEST_PROCESS_READ_VIEW | OS_REQUEST_PROCESS_WRITE_VIEW
@@ -338,6 +339,18 @@ pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
             | OS_REQUEST_MAPPING_RELEASE_VIEWS
             | OS_REQUEST_PROCESS_PRIVATE_WRITE | OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5))
 }
+
+/// A sparse release carries the guest PID after the address and size.
+/// A zero target selects the caller on the primary and must never be
+/// accepted as a supervised release by the worker.
+pub const fn vm_sparse_release_target(target: Word, flags: Word) -> Option<Word> {
+    if target != 0 && flags == OS_MAPPING_RELEASE_ALLOW_HOLES {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 pub const VM_PAGE_NEW: Word = 1;
 pub const VM_PAGE_RELEASE: Word = 2;
 pub const VM_PAGE_PROTECT: Word = 3;

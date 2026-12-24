@@ -68,6 +68,9 @@ pub(super) fn supervisor(
     if code == OS_REQUEST_PROCESS_POPULATE_SNAPSHOT && a == 0 {
         return Ok(None);
     }
+    if code == OS_REQUEST_MAPPING_RELEASE && vm_sparse_release_target(c, d).is_none() {
+        return Ok(None);
+    }
     match call_port(port, code, a, b, c, d, words)? {
         (VM_WORKER_DECLINED, 0, 0) => Ok(None),
         response => Ok(Some(response)),

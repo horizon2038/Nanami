@@ -235,7 +235,7 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
         (OS_REQUEST_PROCESS_PRIVATE_WRITE, 5), (OS_REQUEST_PROCESS_PRIVATE_SNAPSHOT, 5),
         (OS_REQUEST_PROCESS_READ_VIEW, 5), (OS_REQUEST_PROCESS_WRITE_VIEW, 5),
         (OS_REQUEST_PROCESS_READ_VIEWS, 5), (OS_REQUEST_PROCESS_WRITE_VIEWS, 5),
-        (OS_REQUEST_MAPPING_RELEASE_VIEWS, 5),
+        (OS_REQUEST_MAPPING_RELEASE_VIEWS, 5), (OS_REQUEST_MAPPING_RELEASE, 5),
         (OS_REQUEST_PROCESS_PREFER_SUPERVISOR, 5), (OS_REQUEST_PROCESS_BURST_PLACEMENT, 5),
         (OS_REQUEST_PROCESS_KILL, 3), (OS_REQUEST_PROCESS_REAP, 2),
         (OS_REQUEST_PROCESS_STATUS, 2), (OS_REQUEST_PROCESS_ALIVE, 2),
@@ -246,8 +246,17 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
         assert_eq!(vm_supervisor_request(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, n), matches!(n, 4 | 5));
     }
     for code in [OS_REQUEST_EXIT, OS_REQUEST_PROCESS_EXEC_MEMORY, OS_REQUEST_PROCESS_SPAWN,
-                 OS_REQUEST_MAPPING_RELEASE, OS_REQUEST_MAPPING_SHARE,
+                 OS_REQUEST_MAPPING_SHARE,
                  OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_PAGE] {
         for n in 0..=6 { assert!(!vm_supervisor_request(code, n)); }
+    }
+}
+
+#[test]
+fn only_explicit_sparse_guest_releases_are_admissible() {
+    assert_eq!(vm_sparse_release_target(42, OS_MAPPING_RELEASE_ALLOW_HOLES), Some(42));
+    assert_eq!(vm_sparse_release_target(0, OS_MAPPING_RELEASE_ALLOW_HOLES), None);
+    for flags in [0, 2, 3, usize::MAX] {
+        assert_eq!(vm_sparse_release_target(42, flags), None);
     }
 }

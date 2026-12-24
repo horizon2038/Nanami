@@ -5959,3 +5959,62 @@ four-vCPU control was +6.4% over two pairs. The snapshot change does
 not alter the time source. Keep the clock row in subsequent checks.
 Raw records and scripts are indexed by
 `bench/2026-12-24T10:53:12+09:00-utd-snapshot-lifecycle.json`.
+
+## Local VM operations after snapshot placement
+
+### Baseline and selection
+
+The scheduled run on Nanami `c9c9d890` used the release UtD receiver
+and the default placement. For each workload the table reports the
+median of two independent boot medians in ms. Each boot ran one
+warmup and three measured iterations. The host pinned vCPUs to 8 or
+8/10/12/14 and the helper to 2. Smaller times are better.
+
+| Workload | Linux 1 | Alter/Linux 1 | Linux 4 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Parallel build with pipes | 160.23 | 363.59 | 78.93 | 491.58 |
+| Unpack and parallel build with pipes | 159.33 | 376.19 | 80.21 | 489.95 |
+| Serial build | 157.71 | 324.98 | 173.03 | 552.78 |
+| Git clone | 89.61 | 190.23 | 86.58 | 191.70 |
+| Shell substitution | 51.72 | 194.64 | 64.50 | 199.66 |
+| zstd decompression | 13.35 | 25.62 | 12.08 | 63.13 |
+| find | 5.88 | 18.07 | 4.45 | 18.92 |
+
+The periodic comparison covered 40 of 46 workloads on each machine.
+Keep all six failures outside the timing aggregates. xz compression and
+FFmpeg reported unsupported system calls 444 and 239. The xz package
+check also excluded decompression. The FIFO and ordinary parallel
+build failed setup. The Nginx loopback test could not bind to
+127.0.0.1. The parallel builds in the table use the separate pipe plan.
+
+The four-vCPU parallel build had a 412.65 ms gap. Even the serial
+build had a 379.75 ms gap on four vCPUs. This motivates looking at
+coordination during process startup and page management. Elapsed time
+alone cannot distinguish scheduling, TLB shootdowns and reschedule
+IPIs. Keep the CPU 1 placement experiments separate from this table.
+
+- `bench/2026-12-24T11:53:20+09:00-macro-suite.json`
+- `bench/2026-12-24T11:53:20+09:00-macro-summary.json`
+- `bench/2026-12-24T12:15:45+09:00-macro-main-linux-gaps.json`
+- `bench/2026-12-24T11:31:07+09:00-utd-snapshot-merged-syscalls.json`
+
+### Separate address spaces and request lifetimes
+
+The first CPU 1 trial of the initialized map path stalled at guest
+startup before the probe wrote any results. The identical binaries
+reproduced the stall. Four HMP samples showed CPU 1 with CR2 equal to
+`0x358000`, the address of `PROCESS_MEMORY_IMAGE_BUFFER`. Worker mappings
+of the Alpha image ended at `__alpha_shared_end` (`0x147000`). CPU 0
+remained at `0xc522` in the loop reading the shared `MANAGER` mutex.
+These addresses are specific to the trial ELF. CR2 records a fault
+address, not the instruction pointer at the time of the fault.
+
+Mapping descriptors are small control records. Read them into the
+current Alpha's stack by resolving the caller's current frames, even
+when a word crosses a page boundary. An ordinary initializer needs
+two words and a protected initializer needs three. Only a validated
+deferred initializer reads the fourth word. This avoids an extra
+mapping of the 16 MiB primary image buffer in every worker. The
+request and its backing remain live until the local result is known.
+Diagnostic records and the matched ELF symbols are indexed by
+`bench/2026-12-24T12:17:10+09:00-utd-worker-descriptor-fault.json`.

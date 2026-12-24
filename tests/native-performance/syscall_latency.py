@@ -48,7 +48,9 @@ def initramfs(executable, fixture):
 @contextmanager
 def pinned_vm(control, cpus, accel):
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(10)
+        # QEMU starts paused. A greeting can arrive before the emulator
+        # can answer qmp_capabilities under host memory pressure.
+        sock.settimeout(180)
         # A unix socket becomes visible between bind and listen.
         deadline = time.monotonic() + 5
         while True:
@@ -86,6 +88,7 @@ def pinned_vm(control, cpus, accel):
                     raise RuntimeError('could not pin vCPU')
             if call('query-kvm')['enabled'] != (accel == 'kvm'):
                 raise RuntimeError('wrong accelerator')
+            sock.settimeout(10)
             yield call
             for record in call('query-cpus-fast'):
                 if os.sched_getaffinity(record['thread-id']) != {cpus[record['cpu-index']]}:

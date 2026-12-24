@@ -8,10 +8,30 @@ import unittest
 from unittest.mock import patch
 
 import compare_syscalls as bench
-from syscall_latency import kvm_tsc_hz
+from syscall_latency import kvm_tsc_hz, pinned_vm
 
 
 class VirtualClock(unittest.TestCase):
+    @patch('syscall_latency.os.sched_getaffinity', return_value={8})
+    @patch('syscall_latency.os.sched_setaffinity')
+    @patch('syscall_latency.socket.socket')
+    def test_paused_setup_deadline_covers_negotiation_and_pinning(self, socket, pin, affinity):
+        sock = socket.return_value.__enter__.return_value
+        stream = sock.makefile.return_value.__enter__.return_value
+        cpus = [{'cpu-index': 0, 'thread-id': 17}]
+        replies = iter([{'QMP': {}}, {'return': {}}, {'return': cpus},
+                        {'return': {'enabled': True}}, {'return': cpus}])
+        observed = []
+        def receive():
+            observed.append(sock.settimeout.call_args.args[0])
+            return json.dumps(next(replies))
+        stream.readline.side_effect = receive
+        with pinned_vm('control', [8], 'kvm'):
+            pin.assert_called_once_with(17, {8})
+            self.assertEqual(sock.settimeout.call_args.args, (10,))
+        self.assertEqual(observed, [180, 180, 180, 180, 10])
+        self.assertEqual(affinity.call_count, 2)
+
     def test_qmp_requires_one_rate_for_all_vcpus(self):
         def query(rates):
             def call(command, **args):

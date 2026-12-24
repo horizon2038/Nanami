@@ -6094,3 +6094,40 @@ paths still allow device processing and the filesystem to overlap.
 The experiment did not time IPC inside the driver.
 
 - `bench/2026-12-24T12:45:46+09:00-macro-utd-ahci-placement.json`
+
+### Incremental CPU 1 experiments
+
+Each comparison used fixed KVM pinning, service class 21 on CPU 1
+and the same UtD receiver. Each arm had four Alter/Linux boots and
+four Linux boots, one warmup and three timed repetitions per boot.
+The two orders were balanced. The percentages are medians of
+per-pair percentage changes. The times are medians of boot medians.
+Different command plans and binary pairs are separate experiments.
+
+| Change | Workload | Before, ms | After, ms | Paired change | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| v4 to v5 sparse release | Git clone | 631.79 | 519.21 | −12.2% | 4/4 |
+| v4 to v5 sparse release | Parallel build | 686.59 | 656.56 | −1.7% | 3/4 |
+| v5 to v6 local initialization and protection | Parallel build | 648.95 | 538.28 | −14.5% | 4/4 |
+| v5 to v6 local initialization and protection | Serial build | 709.17 | 595.50 | −14.1% | 4/4 |
+| v5 to v6 local initialization and protection | Unpack and parallel build | 673.30 | 544.86 | −18.9% | 4/4 |
+| View revocation on v4 | Parallel build | 605.14 | 700.20 | +17.2% | 0/4 |
+| View revocation on v4 | Git clone | 507.67 | 400.06 | −18.5% | 4/4 |
+| View revocation on v6 | Parallel build | 549.15 | 491.12 | −10.0% | 4/4 |
+| View revocation on v6 | Git clone | 499.24 | 188.50 | −62.2% | 4/4 |
+| View revocation on v6 | Full plan through sync | 18525.00 | 12538.08 | −31.6% | 4/4 |
+
+The v5 and v6 protocol steps each change both Alpha and Alter/Linux.
+For each view experiment only Alter/Linux changed. The view policy
+groups several victims into one revocation request and uses the
+local view endpoint for singleton victims when available. The v4
+result rules out adopting the view change on its own. On v6 the
+Linux Git clone control also shifted from 73.69 to 113.97 ms.
+The direction of the paired Alter/Linux time changes was consistent
+on v6, but the sample is small. Check the combined change independently.
+Do not sum the incremental percentages.
+
+- `bench/2026-12-24T12:25:35+09:00-macro-utd-sparse-release-snunmac.json`
+- `bench/2026-12-24T13:00:08+09:00-macro-utd-local-map-snlocalmac.json`
+- `bench/2026-12-24T12:38:49+09:00-macro-utd-view-snview.json`
+- `bench/2026-12-24T13:05:12+09:00-macro-utd-view-snretire.json`

@@ -49,6 +49,16 @@ fn call_port(
     window: Word,
     words: u8,
 ) -> Response {
+    if matches!(code, OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED | OS_REQUEST_PROCESS_MAPPING_PROTECT) {
+        assert_eq!((port, pid, words), (PORT, PID, 5));
+        if code == OS_REQUEST_PROCESS_MAPPING_PROTECT {
+            assert_eq!((va, op, window), (BASE, 8192, OS_MAPPING_PROTECT_BACKED_ONLY | 1));
+        } else {
+            assert_eq!((va, op, window), (8192, BASE, BASE + 4096));
+        }
+        CALLS.lock().unwrap().push(code);
+        return RESPONSE.lock().unwrap().clone();
+    }
     if code == OS_REQUEST_MAPPING_RELEASE {
         assert_eq!((port, pid, va, op, window, words),
                    (PORT, BASE, 8192, PID, OS_MAPPING_RELEASE_ALLOW_HOLES, 5));
@@ -84,9 +94,11 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
     let revoke = || vm_worker::supervisor(OS_REQUEST_MAPPING_RELEASE_VIEWS, BASE, 3, 0, 0, 5);
     let populate = |pid, window, words|
         vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, pid, BASE, 4, window, words);
-    *BIND_VERSION.lock().unwrap() = 4;
+    *BIND_VERSION.lock().unwrap() = 5;
     vm_worker::bind_vm_worker(SLOT).unwrap();
     assert_eq!(revoke(), Ok(None));
+    assert_eq!(vm_worker::supervisor(OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED,
+        PID, 8192, BASE, BASE + 4096, 5), Ok(None));
     assert_eq!(populate(PID, 0, 4), Ok(None));
     assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_VM_WORKER_BIND]);
     CALLS.lock().unwrap().clear();
@@ -181,4 +193,22 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
         assert_eq!(revoke(), Ok(Some(response)));
     }
     assert_eq!(*CALLS.lock().unwrap(), [OS_REQUEST_MAPPING_RELEASE_VIEWS; 5]);
+    for (code, a, b, c) in [
+        (OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED, 8192, BASE, BASE + 4096),
+        (OS_REQUEST_PROCESS_MAPPING_PROTECT, BASE, 8192, OS_MAPPING_PROTECT_BACKED_ONLY | 1),
+    ] {
+        CALLS.lock().unwrap().clear();
+        let invoke = |words| vm_worker::supervisor(code, PID, a, b, c, words);
+        assert_eq!(invoke(4), Ok(None));
+        *RESPONSE.lock().unwrap() = Ok((VM_WORKER_DECLINED, 0, 0));
+        assert_eq!(invoke(5), Ok(None));
+        for response in [(OS_RESPONSE_OK, BASE, 8192), (OS_RESPONSE_PERMISSION_DENIED, 0, 0),
+                         (VM_WORKER_DECLINED, 0, 1)] {
+            *RESPONSE.lock().unwrap() = Ok(response);
+            assert_eq!(invoke(5), Ok(Some(response)));
+        }
+        *RESPONSE.lock().unwrap() = Err(RequestError::Protocol);
+        assert_eq!(invoke(5), Err(RequestError::Protocol));
+        assert_eq!(*CALLS.lock().unwrap(), [code; 5]);
+    }
 }

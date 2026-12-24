@@ -316,11 +316,12 @@ pub fn vm_cow_contains(grant: Word, fault: Word) -> bool {
 }
 
 pub const VM_RECEIVER_FAULT: Word = 0x104a;
-/// Version 5 adds supervised sparse release. Version 4 added fault-time
-/// snapshot population, version 3 page views and batched revocation. An older
+/// Version 6 adds initialized maps and permission changes for sealed
+/// guests. Version 5 added sparse release, version 4 fault-time snapshot
+/// population, version 3 page views and batched revocation. An older
 /// worker would return a definitive error for those requests. Decline the
 /// optional binding on version mismatch, before any mutation is attempted.
-pub const VM_WORKER_VERSION: Word = 5;
+pub const VM_WORKER_VERSION: Word = 6;
 /// The worker declined before touching any state. No other reply, including
 /// an IPC error, permits replaying a lifecycle operation.
 pub const VM_WORKER_DECLINED: Word = 0x574b_0001;
@@ -332,6 +333,7 @@ pub const fn vm_supervisor_request(code: Word, words: u8) -> bool {
         | (OS_REQUEST_PROCESS_KILL, 3)
         | (OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, 4 | 5)
         | (OS_REQUEST_MAPPING_RELEASE, 5)
+        | (OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED | OS_REQUEST_PROCESS_MAPPING_PROTECT, 5)
         | (OS_REQUEST_PROCESS_PREFER_SUPERVISOR | OS_REQUEST_PROCESS_BURST_PLACEMENT
             | OS_REQUEST_PROCESS_THREAD_CREATE | OS_REQUEST_PROCESS_FORK
             | OS_REQUEST_PROCESS_READ_VIEW | OS_REQUEST_PROCESS_WRITE_VIEW

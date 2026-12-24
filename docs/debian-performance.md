@@ -5866,3 +5866,96 @@ useful when other tasks can progress while the request is outstanding.
 For a new queue, measure waiting time through completion, queue depth,
 fallback under pressure, and the number of notifications. A notification
 for every message could preserve the original cross-core wakeup cost.
+
+### Release measurements with the supervisor on an AP
+
+The CPU 1 runs used four AB or BA comparisons with two independent
+boots per system and arm in each comparison. Each boot discarded one
+warmup and timed three commands. Pair boot positions within each
+comparison. The time columns are medians of boot medians in ms. The
+change column is the median of the eight paired percentage changes.
+Linux was booted for each arm. The Linux column shows the reference
+for the candidate arm.
+
+| Workload | v3 | v4 | Linux | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shell command substitution | 479.23 | 272.29 | 66.57 | −43.4% | 8/8 |
+| Shell exec | 402.55 | 351.64 | 58.67 | −15.6% | 5/8 |
+| Pipeline | 152.73 | 139.73 | 12.97 | −13.8% | 5/8 |
+| Serial build | 785.87 | 702.50 | 165.38 | −10.2% | 6/8 |
+| Parallel build with pipes | 712.48 | 653.37 | 74.98 | −6.9% | 5/8 |
+| Unpack and parallel build | 756.99 | 685.94 | 80.91 | −10.4% | 6/8 |
+
+For command substitution the signed median interval at 95% confidence
+was −50.5% to −34.4%, assuming independent pairs. Its ratio to Linux fell
+from 7.32 to 4.09. The other five intervals include zero. Pressure
+on the host during the early runs and long outliers, including a 3.29 s
+parallel build, remain in the data. The two guest clocks and the host
+timer are available in the JSON. Warmups, validation and final sync are
+also included in a separate per-boot elapsed time.
+
+The default class 21 preference stays on CPU 0. Four pairs per
+configuration gave these controls with the same service hashes.
+
+| vCPUs | Workload | v3 ms | v4 ms | Paired change |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Command substitution | 204.21 | 211.62 | +4.8% |
+| 1 | Parallel build with pipes | 342.11 | 342.52 | −0.6% |
+| 1 | Unpack and parallel build | 350.21 | 354.19 | +1.2% |
+| 4 | Command substitution | 207.13 | 214.01 | +3.4% |
+| 4 | Parallel build with pipes | 514.31 | 496.80 | −1.3% |
+| 4 | Unpack and parallel build | 499.67 | 520.76 | +2.9% |
+
+No general improvement was established for CPU 0. One four-vCPU v4
+boot took 20.68 s through final sync. The other three took 8.22 to
+11.05 s, with two of the four pairs slower than v3. Do not extrapolate
+the benefit on CPU 1 to the default placement.
+
+An independent build of both arms ran the eight additional checks on
+CPU 1. In the first four pairs, git clone and zstd compression were
+slower by 13.3% and 14.1% on the paired measure. With the exact same
+executables in reverse order and a shorter command plan, the paired
+medians were −2.8% and −9.4%. Command substitution improved in all four
+additional pairs. These two plans are separate comparisons. The first
+series still warrants monitoring, particularly for I/O tails.
+
+The post-change diagnostic counted 2,057 snapshot operations on the
+local worker in each CPU 1 substitution run. In the two parallel builds
+628 initialized maps and 411 changes to mapping protections still used
+the primary in each run. Git clone sent 2,810 scalar releases to the
+primary in each run. The two release totals were 198.7 and 284.0 ms.
+The Perl probe reported 4,089 UtD receiver replies on both CPUs. The
+builds used the fast UtD supervisor context and did not install a local
+receiver. Scope records cover all tasks in the measured interval.
+
+The following local indexes include source and binary hashes or refer
+to the raw records under `bench/`.
+
+- `2026-12-24T10:49:16+09:00-macro-utd-snapshot-snmac.json`
+- `2026-12-24T10:14:41+09:00-macro-utd-snapshot-guards.json`
+- `2026-12-24T10:47:42+09:00-macro-utd-snapshot-snrepeat.json`
+- `2026-12-24T10:41:04+09:00-macro-utd-scope-alpha-endpoints.json`
+- `2026-12-24T09:33:43+09:00-utd-host-pressure.json`
+
+### Syscall controls for the same protocol change
+
+The regular 31 operations ran alongside three VM controls and the
+optional fork-and-wait row. All 20 Alter/Linux boots passed 70 APIC
+checks each and the seven functional probes. The separate populated
+fork probe made 24 children per boot. Six native Linux boots supplied
+the reference. The table shows boot medians of fork through observed
+child exit and wait, in µs.
+
+| vCPUs | Guest and supervisor CPU | Pairs | v3 | v4 | Linux |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | 2 | 296.59 | 298.65 | 79.15 |
+| 4 | 0 | 2 | 300.63 | 308.06 | 81.60 |
+| 4 | 1 | 6 | 508.15 | 305.68 | 80.64 |
+
+On CPU 1, the parent-only fork interval fell from 269.30 to 243.47 µs.
+Raw clock_gettime initially increased by 12.5% over four pairs. Two
+additional pairs brought the aggregate difference to +3.3%. The CPU 0
+four-vCPU control was +6.4% over two pairs. The snapshot change does
+not alter the time source. Keep the clock row in subsequent checks.
+Raw records and scripts are indexed by
+`bench/2026-12-24T10:53:12+09:00-utd-snapshot-lifecycle.json`.

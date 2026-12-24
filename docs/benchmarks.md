@@ -53,56 +53,63 @@ for the 31-case probe and CPU placement checks.
 
 ## Latest main results
 
-2026-12-24 JST, `3f54a80e`, KVM, UtD, default placement.
+KVM, UtD, default placement at `bb60c2a4`.
+The local run started at `2026-12-24T20:43:03+09:00`.
+The scheduled runner indexes the raw files in `{ISO8601}-macro-suite.json`
+and writes the per-workload medians to `{ISO8601}-macro-summary.json`.
 Times are medians of two boot medians in ms after one warmup and three
 timed runs per boot. Lower is better.
 
 40 of 46 workloads qualified on both systems at both vCPU counts.
 The geometric mean of Alter/Linux time divided by Linux time was
-1.49× on 1 vCPU and 1.84× on 4 vCPUs.
+1.60× on 1 vCPU and 1.63× on 4 vCPUs.
 The table excludes `xz-compress`, `xz-decompress`, `ffmpeg-encode`,
 `fifo-transfer`, `build-j4` and `http-transfer`. The `-pipe` builds use
 the GNU Make pipe jobserver.
 
+The two 1 vCPU boots varied most on storage workloads. For example,
+the Alter/Linux `dpkg-install` medians were 743.2 and 121.8 ms.
+The table includes both boots.
+
 | Workload | Linux 1 vCPU | Alter/Linux 1 vCPU | Linux 4 vCPUs | Alter/Linux 4 vCPUs |
 | --- | ---: | ---: | ---: | ---: |
-| `perl-scan` | 20.29 | 25.21 | 20.70 | 25.87 |
-| `read-hash` | 5.85 | 8.18 | 5.74 | 9.18 |
-| `copy-4k` | 5.80 | 17.76 | 6.10 | 19.07 |
-| `copy-8k` | 5.07 | 11.78 | 4.84 | 13.43 |
-| `copy-16k` | 3.99 | 8.57 | 4.24 | 9.62 |
-| `copy-64k` | 3.40 | 6.71 | 3.92 | 7.78 |
-| `zstd-compress` | 55.16 | 64.64 | 65.16 | 90.75 |
-| `git-status` | 17.98 | 9.27 | 18.71 | 9.68 |
-| `git-clone` | 88.93 | 188.48 | 95.49 | 184.27 |
-| `find` | 6.41 | 17.61 | 4.66 | 19.82 |
-| `shell-exec` | 42.22 | 111.35 | 62.90 | 222.27 |
-| `build-j1` | 157.73 | 316.95 | 172.26 | 615.68 |
-| `build-j4-pipe` | 156.17 | 337.62 | 76.24 | 504.58 |
-| `sqlite-transaction` | 228.32 | 64.36 | 268.29 | 69.12 |
-| `tar-shards` | 152.48 | 250.70 | 281.76 | 262.78 |
-| `zstd-decompress` | 13.49 | 24.39 | 12.14 | 64.32 |
-| `sort` | 22.68 | 45.92 | 23.27 | 46.38 |
-| `copy` | 4.00 | 6.54 | 4.13 | 6.90 |
-| `write-buffered` | 3.55 | 8.50 | 3.81 | 8.32 |
-| `write-sync` | 147.27 | 8.71 | 95.10 | 8.32 |
-| `write-sync-changed` | 193.12 | 15.70 | 93.87 | 101.81 |
-| `stream-sync` | 37.36 | 33.17 | 32.61 | 34.80 |
-| `read-hash-16` | 51.15 | 66.82 | 51.53 | 68.03 |
-| `shell-substitution` | 51.51 | 192.99 | 64.81 | 197.51 |
-| `pipeline` | 16.20 | 43.33 | 11.91 | 43.67 |
-| `copy-32k` | 3.69 | 7.90 | 3.75 | 8.18 |
-| `copy-128k` | 3.74 | 7.30 | 3.81 | 7.78 |
-| `openssl-encrypt` | 10.74 | 23.64 | 11.42 | 24.48 |
-| `openssl-decrypt` | 10.64 | 23.68 | 11.08 | 24.31 |
-| `tar-create` | 8.00 | 28.71 | 7.95 | 28.13 |
-| `tar-extract` | 13.98 | 25.33 | 13.43 | 25.84 |
-| `copy-tree` | 20.24 | 26.76 | 18.80 | 27.42 |
-| `remove-tree` | 3.30 | 9.09 | 3.41 | 9.49 |
-| `dpkg-install` | 341.94 | 123.58 | 459.39 | 153.42 |
-| `unpack-build-j1` | 163.55 | 352.03 | 169.22 | 569.06 |
-| `unpack-build-j4-pipe` | 160.26 | 366.46 | 78.90 | 507.69 |
-| `git-hash-object` | 15.46 | 19.37 | 15.68 | 19.39 |
-| `git-checkout` | 55.97 | 126.31 | 50.08 | 127.77 |
-| `dpkg-extract` | 32.09 | 46.82 | 27.71 | 46.92 |
-| `http-download` | 26.85 | 74.74 | 25.23 | 78.14 |
+| `perl-scan` | 19.85 | 25.26 | 20.92 | 25.24 |
+| `read-hash` | 6.46 | 8.69 | 6.47 | 8.79 |
+| `copy-4k` | 5.57 | 18.04 | 7.01 | 18.17 |
+| `copy-8k` | 4.46 | 11.66 | 5.41 | 12.45 |
+| `copy-16k` | 3.84 | 8.39 | 4.57 | 9.22 |
+| `copy-64k` | 3.71 | 6.99 | 4.19 | 7.63 |
+| `zstd-compress` | 55.36 | 63.64 | 57.51 | 85.43 |
+| `git-status` | 17.98 | 9.01 | 18.77 | 9.57 |
+| `git-clone` | 114.16 | 183.01 | 125.46 | 187.27 |
+| `find` | 6.57 | 18.59 | 4.68 | 18.42 |
+| `shell-exec` | 45.51 | 119.76 | 63.71 | 195.57 |
+| `build-j1` | 160.20 | 314.83 | 170.75 | 414.95 |
+| `build-j4-pipe` | 160.39 | 345.07 | 77.56 | 418.81 |
+| `sqlite-transaction` | 283.83 | 100.63 | 254.85 | 111.61 |
+| `tar-shards` | 134.06 | 259.11 | 187.31 | 248.71 |
+| `zstd-decompress` | 13.07 | 24.50 | 12.23 | 63.82 |
+| `sort` | 22.13 | 45.97 | 22.54 | 46.14 |
+| `copy` | 4.01 | 6.23 | 4.16 | 6.67 |
+| `write-buffered` | 3.58 | 7.93 | 3.64 | 8.77 |
+| `write-sync` | 177.27 | 8.18 | 146.76 | 8.61 |
+| `write-sync-changed` | 168.53 | 90.52 | 58.21 | 16.49 |
+| `stream-sync` | 94.38 | 33.33 | 150.36 | 33.58 |
+| `read-hash-16` | 50.81 | 66.07 | 51.50 | 68.03 |
+| `shell-substitution` | 50.53 | 192.66 | 67.17 | 196.77 |
+| `pipeline` | 15.77 | 42.10 | 12.68 | 44.04 |
+| `copy-32k` | 3.45 | 7.82 | 3.75 | 8.76 |
+| `copy-128k` | 3.57 | 7.10 | 3.51 | 7.46 |
+| `openssl-encrypt` | 10.59 | 23.34 | 10.91 | 24.46 |
+| `openssl-decrypt` | 10.54 | 23.29 | 10.84 | 23.72 |
+| `tar-create` | 7.50 | 28.12 | 8.04 | 28.78 |
+| `tar-extract` | 13.12 | 25.06 | 13.27 | 25.58 |
+| `copy-tree` | 18.30 | 26.28 | 18.03 | 26.82 |
+| `remove-tree` | 3.20 | 9.49 | 3.42 | 9.52 |
+| `dpkg-install` | 188.04 | 432.52 | 636.18 | 149.38 |
+| `unpack-build-j1` | 162.80 | 347.72 | 172.40 | 466.45 |
+| `unpack-build-j4-pipe` | 161.62 | 362.84 | 83.59 | 468.54 |
+| `git-hash-object` | 15.45 | 19.13 | 15.55 | 20.13 |
+| `git-checkout` | 50.25 | 127.52 | 49.57 | 131.44 |
+| `dpkg-extract` | 32.46 | 45.68 | 28.27 | 46.51 |
+| `http-download` | 27.62 | 74.42 | 26.60 | 82.72 |

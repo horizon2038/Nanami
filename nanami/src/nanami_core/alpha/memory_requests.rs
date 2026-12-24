@@ -327,18 +327,15 @@ impl Alpha {
             & !(PAGE_SIZE - 1);
         let page_count = mapped_size / PAGE_SIZE;
         let base = if request.arg3 != 0 {
-            let descriptor = self.read_process_memory_into_static_buffer(
-                caller_pid,
-                request.arg3,
-                (if protected { 3 } else { nanami_uapi::os::OS_MAP_INITIALIZER_WORDS }) * core::mem::size_of::<Word>(),
-            )?;
-            let source = unsafe { ptr::read_unaligned(descriptor.as_ptr() as *const [Word; 2]) };
-            let permissions = if protected {
-                unsafe { ptr::read_unaligned(descriptor.as_ptr().add(2 * core::mem::size_of::<Word>()) as *const Word) }
+            let [address, bytes, permissions] = if protected {
+                self.read_process_words(caller_pid, request.arg3)?
             } else {
-                7
+                let [address, bytes] = self.read_process_words::<{ nanami_uapi::os::OS_MAP_INITIALIZER_WORDS }>(
+                    caller_pid, request.arg3,
+                )?;
+                [address, bytes, 7]
             };
-            let source = Some(PageSource { pid: caller_pid, address: source[0], bytes: source[1] });
+            let source = Some(PageSource { pid: caller_pid, address, bytes });
             if protected && permissions & nanami_uapi::os::OS_MAP_INITIALIZER_COW_ZERO != 0 {
                 let rights = permissions & !nanami_uapi::os::OS_MAP_INITIALIZER_COW_ZERO;
                 if !supervised || !matches!(rights, 3 | 7) || source.is_none_or(|s| s.address != 0 || s.bytes != 0)
@@ -352,10 +349,11 @@ impl Alpha {
                     || self.processes.find_entry_by_pid(caller_pid).is_none_or(|entry|
                         entry.capabilities_sealed || entry.exited || entry.resource_quarantined)
                 { return Err(CapabilityError::PermissionDenied); }
-                let descriptor = self.read_process_memory_into_static_buffer(caller_pid,
-                    request.arg3, 4 * core::mem::size_of::<Word>())?;
-                let eager = unsafe { ptr::read_unaligned(descriptor.as_ptr()
-                    .add(3 * core::mem::size_of::<Word>()) as *const Word) };
+                // Only deferred mappings have a fourth word. The first three
+                // may end exactly at a page boundary.
+                let tail = request.arg3.checked_add(3 * core::mem::size_of::<Word>())
+                    .ok_or(CapabilityError::InvalidArgument)?;
+                let [eager] = self.read_process_words(caller_pid, tail)?;
                 self.map_process_initialized_pages_deferred(target_pid, requested_base,
                     page_count, source, eager)?
             } else { self.map_process_initialized_pages_protected(

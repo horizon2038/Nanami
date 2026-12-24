@@ -730,6 +730,70 @@ fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
 }
 
 #[test]
+fn a_private_placement_requires_an_exact_maintained_vm_mask() {
+    let enabled = option_env!("NANAMI_VM_MEMBER_INDEX") != Some("0");
+    for slot in [0, 63, 64, 127, 128, 191] {
+        let mask = VmMembers::singleton(slot);
+        let len = VmMembers::CAPACITY;
+        assert_eq!(mask.confirms_private(slot, len), enabled);
+        assert!(!mask.confirms_private(slot, slot));
+        assert!(!mask.confirms_private(slot, len + 1));
+        assert!(!mask.confirms_private(slot ^ 1, len));
+        assert!(!mask.with(slot ^ 1).confirms_private(slot, len));
+        assert!(!mask.with((slot + 64) % len).confirms_private(slot, len));
+        assert!(!VmMembers::EMPTY.confirms_private(slot, len));
+    }
+    assert!(!VmMembers::EMPTY.confirms_private(192, 193));
+}
+
+#[test]
+fn only_an_accepted_hint_can_survive_short_interruptions() {
+    let mut run = fault_route::Burst::new();
+    for n in 0..8 {
+        assert!(!run.retain_local(|| unreachable!()));
+        run.observe(Some(n), |local| { assert!(local); Some(true) });
+    }
+    for n in 8..12 {
+        assert!(run.retain_local(|| Some(n)));
+    }
+    assert!(!run.retain_local(|| unreachable!()));
+    // A failed return leaves the original destination and budget intact.
+    run.observe(None, |local| { assert!(!local); None });
+    assert!(!run.retain_local(|| unreachable!()));
+    run.observe(None, |local| { assert!(!local); Some(false) });
+    assert!(!run.retain_local(|| unreachable!()));
+    for n in 12..20 {
+        run.observe(Some(n), |local| { assert!(local); Some(false) });
+    }
+    assert!(!run.retain_local(|| unreachable!()));
+    assert!(run.unavailable());
+}
+
+#[test]
+fn a_qualifying_reply_alone_restarts_the_interruption_budget() {
+    let mut run = fault_route::Burst::new();
+    for n in 0..8 {
+        run.observe(Some(u64::MAX - 7 + n), |local| Some(local));
+    }
+    assert!(run.retain_local(|| Some(5)));
+    assert!(run.retain_local(|| Some((1 << 20) - 1)));
+    assert!(!run.retain_local(|| Some(1 << 20)));
+    run.observe(None, |local| { assert!(!local); Some(false) });
+    for n in 0..8 {
+        run.observe(Some(n), |local| Some(local));
+    }
+    for n in 8..12 { assert!(run.retain_local(|| Some(n))); }
+    run.observe(Some(12), |_| unreachable!());
+    for n in 13..17 { assert!(run.retain_local(|| Some(n))); }
+    run.observe(Some(17), |_| unreachable!());
+    assert!(!run.retain_local(|| None));
+    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.after_vfork_exec();
+    run.startup_reply(Some(18), true, |local| Some(local));
+    assert!(!run.retain_local(|| unreachable!()));
+}
+
+#[test]
 fn serial_exec_waits_for_a_blocked_parent_and_stops_at_the_first_unrelated_call() {
     let mut run = fault_route::Burst::new();
     run.after_vfork_exec();

@@ -14,6 +14,15 @@ impl VmMembers {
         self == Self::EMPTY
     }
 
+    /// A new row starts with a singleton even when later joins are not
+    /// indexed. Only trust the mask if the whole table is maintained.
+    pub fn confirms_private(self, slot: usize, table_len: usize) -> bool {
+        option_env!("NANAMI_VM_MEMBER_INDEX") != Some("0")
+            && table_len <= Self::CAPACITY
+            && slot < table_len
+            && self == Self::singleton(slot)
+    }
+
     pub const fn with(mut self, index: usize) -> Self {
         if index < Self::CAPACITY {
             self.0[index / 64] |= 1u64 << (index % 64);

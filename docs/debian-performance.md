@@ -6156,3 +6156,88 @@ threads resume.
 - `bench/2026-12-24T13:02:58+09:00-utd-supervisor-copy-routing.json`
 - `bench/2026-12-24T13:25:01+09:00-macro-utd-scalar-copy-sncopymac.json`
 - `bench/2026-12-24T13:36:48+09:00-utd-scalar-transfer-lifecycle.json`
+
+### Combined release control for VM lifetime
+
+The direct v4 to v6 comparison used 16 independent Alter/Linux boots
+and six Linux boots. The 31 standard rows were accompanied by three
+VM probes, fork through child exit and wait, and two file lifetime
+probes. Each guest passed 74 placement checks. All 16 Alter/Linux
+boots also passed the seven functional probes and the populated
+fork checks. The tests preserve the complete two-system results in
+`bench/2026-12-24T13:55:45+09:00-utd-local-supervisor-lifecycle.json`.
+
+The file cases map 64 KiB privately and read one byte. The first
+row per machine times only the release after the read. The second
+starts before mapping and ends after release. Each boot used 48
+warmups and 256 measured file iterations. Compare medians of boot
+medians in µs. Linux uses an initramfs fixture with different backing.
+An extra two boot pairs on one vCPU check the initial uname increase.
+The early +12.1% became +3.4% over all four pairs. All observations
+remain in the aggregate.
+
+| vCPUs | CPU | Operation | Pairs | v4 | v6 | Linux |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | Release | 4 | 12.71 | 11.94 | 4.25 |
+| 1 | 0 | Full file cycle | 4 | 24.05 | 23.12 | 9.03 |
+| 1 | 0 | Fork and wait | 4 | 302.31 | 302.01 | 93.28 |
+| 4 | 0 | Release | 2 | 14.00 | 12.53 | 3.16 |
+| 4 | 0 | Full file cycle | 2 | 25.04 | 24.00 | 6.95 |
+| 4 | 0 | Fork and wait | 2 | 307.71 | 299.21 | 82.60 |
+| 4 | 1 | Release | 2 | 90.37 | 12.39 | 4.50 |
+| 4 | 1 | Full file cycle | 2 | 101.76 | 23.84 | 9.29 |
+| 4 | 1 | Fork and wait | 2 | 309.08 | 307.80 | 82.22 |
+
+The earlier v4 to v5 and v5 to v6 file measurements are independent
+of this comparison. They are indexed by
+`bench/2026-12-24T13:14:04+09:00-utd-sparse-release-lifecycle.json`
+and `bench/2026-12-24T13:28:46+09:00-utd-local-initialization-lifecycle.json`.
+
+### Direct v4 and v6 macro comparison
+
+Both arms keep the release receiver, disk donor, kernel, CPU pins,
+firmware, service placement and application plan fixed within each
+configuration. Only the two matching VM service executables change.
+The v4 service source at `2be91729` matches `c9c9d890` under
+`nanami/`. The v6 pair is from `bc3e7203`. The candidate maps
+initialized pages, updates protections and releases sparse mappings
+on a bound worker. It also batches view retirement. CPU 0 retains
+the primary and no service priorities change.
+
+Each arm has four independent boots per OS for one vCPU and eight
+per OS for each four-vCPU configuration. Each boot has one warmup
+and three timed repetitions. The first four CPU 0 pairs showed a
++3.0% median paired change for the parallel build. The reverse-order
+replication brings it to −1.9% with all pairs retained. The table
+reports boot medians in ms, followed by the median paired change.
+The last column uses the Linux control from the v6 arm.
+
+| vCPUs | Class 21 CPU | Workload | v4 | v6 | Paired change | v6 / Linux |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | Parallel build | 340.10 | 333.61 | −1.8% | 2.14 |
+| 1 | 0 | Git clone | 193.45 | 186.03 | −3.9% | 2.06 |
+| 1 | 0 | Full plan through sync | 10690.02 | 10123.48 | −6.2% | 1.95 |
+| 4 | 0 | Parallel build | 502.62 | 485.58 | −1.9% | 6.15 |
+| 4 | 0 | Git clone | 190.61 | 183.43 | −3.7% | 1.74 |
+| 4 | 0 | Full plan through sync | 12961.99 | 12464.81 | −4.3% | 2.62 |
+| 4 | 1 | Parallel build | 665.99 | 538.25 | −17.0% | 6.98 |
+| 4 | 1 | Git clone | 568.69 | 196.55 | −64.3% | 1.93 |
+| 4 | 1 | Full plan through sync | 21442.19 | 13936.64 | −32.0% | 2.99 |
+
+On CPU 1, all eight pairs improved for each of the three rows.
+The conservative sign intervals for the median changes are
+[−33.8%, −3.1%], [−71.5%, −56.8%] and [−44.4%, −21.6%] at
+95% confidence, assuming independent pairs. CPU 0 intervals
+cross zero for the same three rows. Keep class 21 on CPU 0 by
+default. Lower communication cost on an AP does not imply it
+should host every service. The remaining parallel build gap merits
+further investigation. Shell substitution on CPU 1 changed by
++0.4% in the paired comparison.
+
+The index includes boot samples, raw JSON hashes, clock checks,
+host times, pair order and both Linux controls. The PGFPlots
+fragments use the same verified observations. Whiskers show the
+full range of boot medians.
+
+- `bench/2026-12-24T13:58:50+09:00-macro-utd-local-supervisor-snfixedmac.json`
+- `bench/figures/2026-12-24T13:58:50+09:00-utd-local-supervisor/report.tex`

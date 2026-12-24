@@ -249,6 +249,7 @@ impl Cache {
                 protected |= 1u64 << ((local - self.base) / PAGE);
             }
         }
+        let mut victims = 0u64;
         let mut pending = [PageGrant::default(); MAX_BATCH_PAGES];
         let mut indices = [0; MAX_BATCH_PAGES];
         let mut count = 0;
@@ -265,15 +266,9 @@ impl Cache {
                 .or_else(|| (0..WAYS).map(|offset| (state.next[set] + offset) % WAYS).find(|&way| available(way)))?;
             let index = first + way;
             let local = self.base + index * PAGE;
-            if state.leases[index].occupied {
-                state.leases[index].ready = false;
-                #[cfg(not(test))]
-                self.record(1);
-                effects.release(local).ok()?;
-                state.leases[index] = Lease::EMPTY;
-            }
-            // Until the grant, released/unused slots stay empty. A subsequent
-            // planning failure therefore needs no rollback of unissued work.
+            // Reserve the slot in this plan only. If a later fragment
+            // cannot fit, leave the live leases untouched.
+            if state.leases[index].occupied { victims |= 1u64 << index; }
             pending[count] = PageGrant { page, local };
             indices[count] = index;
             count += 1;
@@ -281,6 +276,18 @@ impl Cache {
             protected |= 1u64 << index;
         }
         if count == 0 { return Some(locals); }
+        if victims != 0 {
+            // No grant or user copy until every selected VA is reusable.
+            // Keep unconfirmed aliases pinned and inaccessible on failure.
+            for &index in &indices[..count] {
+                if state.leases[index].occupied {
+                    state.leases[index].ready = false;
+                    #[cfg(not(test))]
+                    self.record(1);
+                }
+            }
+            if !self.release_selected(state, victims, effects) { return None; }
+        }
         for (entry, &index) in pending[..count].iter().zip(&indices[..count]) {
             state.leases[index] = Lease { owner, generation, page: entry.page, occupied: true, ready: false };
             #[cfg(not(test))]
@@ -354,8 +361,16 @@ impl Cache {
                 selected |= 1 << index;
             }
         }
-        // Mark the entire selection unready before the first remote release.
-        // The bounded request owns no new heap storage or persistent state.
+        self.release_selected(&mut state, selected, effects);
+    }
+
+    // The caller marks the entire selection unready before the first
+    // remote release. A malformed bitmap cannot confirm any slot in
+    // its batch. Still process the remaining independent batches.
+    fn release_selected(
+        &self, state: &mut State, mut selected: u64, effects: &mut impl LeaseEffects,
+    ) -> bool {
+        let mut complete = true;
         while selected != 0 {
             let mut locals = [0; MAX_BATCH_PAGES];
             let mut indices = [0; MAX_BATCH_PAGES];
@@ -368,13 +383,14 @@ impl Cache {
                 count += 1;
             }
             let acknowledged = effects.release_many(&locals[..count]);
-            // An out-of-range bitmap cannot prove any particular release.
+            complete &= acknowledged == (1 << count) - 1;
             if acknowledged >> count == 0 {
                 for (bit, &index) in indices[..count].iter().enumerate() {
                     if acknowledged & (1 << bit) != 0 { state.leases[index] = Lease::EMPTY; }
                 }
             }
         }
+        complete
     }
 }
 

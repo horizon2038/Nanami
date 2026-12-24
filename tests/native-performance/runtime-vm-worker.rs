@@ -96,6 +96,7 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
         vm_worker::supervisor(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, pid, BASE, 4, window, words);
     *BIND_VERSION.lock().unwrap() = 5;
     vm_worker::bind_vm_worker(SLOT).unwrap();
+    assert!(!vm_worker::vm_worker_bound());
     assert_eq!(revoke(), Ok(None));
     assert_eq!(vm_worker::supervisor(OS_REQUEST_PROCESS_MAP_INITIALIZED_PROTECTED,
         PID, 8192, BASE, BASE + 4096, 5), Ok(None));
@@ -106,6 +107,7 @@ fn cold_miss_then_single_grant_and_no_replay_of_uncertain_mutations() {
     let new = || vm_worker::page(PID, BASE, 4096, VM_PAGE_NEW, 3);
     assert_eq!(new(), Ok(false));
     vm_worker::bind_vm_worker(SLOT).unwrap();
+    assert!(vm_worker::vm_worker_bound());
     assert_eq!(new(), Ok(false));
     assert_eq!(new(), Ok(true));
     let release = || vm_worker::page(PID, BASE, 4096, VM_PAGE_RELEASE, 0);

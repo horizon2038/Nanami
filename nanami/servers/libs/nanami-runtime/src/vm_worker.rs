@@ -55,6 +55,12 @@ pub fn bind_vm_worker(slot: Word) -> Result<(), RequestError> {
     Ok(())
 }
 
+/// A routing hint for choosing between two equivalent request shapes.
+/// Binding and authorization are still checked by the selected endpoint.
+pub fn vm_worker_bound() -> bool {
+    PORT.load(Ordering::Acquire) != 0
+}
+
 pub(super) fn supervisor(
     code: Word, a: Word, b: Word, c: Word, d: Word, words: u8,
 ) -> Result<Option<(Word, Word, Word)>, RequestError> {

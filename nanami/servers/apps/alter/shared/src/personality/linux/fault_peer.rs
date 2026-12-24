@@ -300,6 +300,39 @@ mod native {
     }
 }
 
+/// The UtD supervisor has completed the memory fault. Only a blocked,
+/// known task may move. A busy sibling keeps its own CPU. Do not revoke
+/// a local receiver or call Alpha for a solitary fault or private VM.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn place_repaired_write(runtime: &mut Runtime, slot: usize, pid: Word, code: Word) {
+    let task = &runtime.managed[slot];
+    if task.pid != pid || task.exited || task.burst.unavailable() || task.burst.starting()
+        || runtime.current_fault_pid != pid || runtime.fault_routes[slot].get() == Route::Local
+    {
+        return;
+    }
+    let private = task.vm_members.confirms_private(slot, runtime.managed.len());
+    if private && !task.burst.fault_local() { return; }
+    let mut burst = task.burst;
+    let stamp = if !private && matches!(code, 2 | 6) {
+        nanami_runtime::diagnostics::local_stamp()
+    } else {
+        None
+    };
+    burst.observe_fault(stamp, |local| {
+        // Check for a competing lease only on the admission edge. Use
+        // the maintained membership mask, never a second global lock.
+        if local && runtime.vm_member_indices(pid).any(|index| {
+            let peer = &runtime.managed[index];
+            index != slot && !peer.exited && peer.vm_group == task.vm_group && peer.burst.fault_local()
+        }) {
+            return None;
+        }
+        nanami_runtime::request_process_burst_placement(pid, local).ok()
+    });
+    runtime.managed[slot].burst = burst;
+}
+
 /// Repeated in-memory I/O and short mapping calls return straight to the
 /// same supervisor. Only move a fault-blocked guest, before a local receiver
 /// is armed. A parked call or a long gap ends the placement window.

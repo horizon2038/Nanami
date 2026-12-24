@@ -963,3 +963,49 @@ const LINUX_PAGE_SIZE: usize = 4096;
 #[cfg(target_arch = "x86_64")]
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/file_burst.rs"]
 mod file_burst;
+
+#[test]
+fn dense_fault_placement_is_bounded_and_does_not_merge_syscall_samples() {
+    let mut run = fault_route::Burst::new();
+    let mut moves = Vec::new();
+    let mut request = |local| { moves.push(local); Some(local) };
+    for t in 0..7 { run.observe(Some(t), &mut request); }
+    for t in 7..14 { run.observe_fault(Some(t), &mut request); }
+    assert!(!run.fault_local());
+    run.observe_fault(Some(1 << 24), &mut request);
+    assert!(!run.fault_local());
+    for t in 1..8 { run.observe_fault(Some((1 << 24) + t), &mut request); }
+    assert!(run.fault_local());
+    for t in 8..71 { run.observe_fault(Some((1 << 24) + t), &mut request); }
+    assert!(run.fault_local());
+    run.observe_fault(Some((1 << 24) + 71), &mut request);
+    assert!(!run.fault_local());
+    assert_eq!(moves, [true, false]);
+}
+
+#[test]
+fn fault_lease_survives_uncertain_return_and_yields_on_next_syscall() {
+    for reply in [None, Some(true)] {
+        let mut run = fault_route::Burst::new();
+        for t in 0..8 { run.observe_fault(Some(t), Some); }
+        run.observe_fault(None, |local| { assert!(!local); reply });
+        assert!(run.fault_local());
+        run.observe(Some(20), |local| { assert!(!local); Some(false) });
+        assert!(!run.fault_local());
+    }
+}
+
+#[test]
+fn busy_or_unavailable_fault_placement_does_not_assume_a_transfer() {
+    for reply in [None, Some(false)] {
+        let mut run = fault_route::Burst::new();
+        for t in 0..8 { run.observe_fault(Some(t), |local| { assert!(local); reply }); }
+        assert_eq!(run.unavailable(), reply == Some(false));
+        assert!(!run.fault_local());
+        run.observe_fault(None, |_| panic!("no CPU to return"));
+    }
+    let mut run = fault_route::Burst::new();
+    run.after_vfork_exec();
+    for t in 0..24 { run.observe_fault(Some(t), |_| panic!("loader still owns placement")); }
+    assert!(run.awaiting_parent());
+}

@@ -64,6 +64,8 @@ impl FaultRoute {
 #[derive(Clone, Copy)]
 pub enum Burst {
     Idle,
+    FaultSample { count: u8, last: u64 },
+    FaultLocal { left: u8, last: u64 },
     Counting { count: u8, last: u64 },
     Local { last: u64, skipped: u8 },
     AwaitParent { left: u8 },
@@ -90,7 +92,7 @@ impl Burst {
     // A vfork parent is runnable again after exec. It may start other
     // children. Do not request co-location until it actually waits.
     pub fn after_vfork_exec(&mut self) {
-        if matches!(*self, Self::Idle | Self::Counting { .. }) {
+        if matches!(*self, Self::Idle | Self::Counting { .. } | Self::FaultSample { .. }) {
             *self = Self::AwaitParent { left: Self::SAMPLE };
         }
     }
@@ -139,6 +141,40 @@ impl Burst {
         };
     }
 
+    pub fn fault_local(&self) -> bool {
+        matches!(self, Self::FaultLocal { .. })
+    }
+
+    // Only repaired, blocked faults count. Never mix sparse memory
+    // activity into the syscall or exec admission sample. A short lease
+    // limits the consecutive replies before returning a worker home.
+    pub fn observe_fault(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {
+        const GAP: u64 = 1 << 21;
+        *self = match (*self, stamp) {
+            (Self::FaultLocal { last, left }, Some(t)) if left > 1 && t.wrapping_sub(last) <= GAP =>
+                Self::FaultLocal { last: t, left: left - 1 },
+            (Self::FaultLocal { .. }, _) => {
+                if request(false) != Some(false) { return; }
+                Self::Idle
+            }
+            (Self::FaultSample { count, last }, Some(t)) if t.wrapping_sub(last) <= GAP => {
+                if count < Self::SAMPLE - 1 {
+                    Self::FaultSample { count: count + 1, last: t }
+                } else {
+                    match request(true) {
+                        Some(true) => Self::FaultLocal { last: t, left: 64 },
+                        Some(false) => Self::Unavailable,
+                        None => Self::Idle,
+                    }
+                }
+            }
+            (Self::Idle | Self::FaultSample { .. } | Self::Counting { .. }, Some(t)) =>
+                Self::FaultSample { count: 1, last: t },
+            (Self::FaultSample { .. }, None) => Self::Idle,
+            _ => return,
+        };
+    }
+
     // Keep placement transitions out of the syscall classification path.
     #[inline(never)]
     pub fn observe(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {
@@ -146,7 +182,7 @@ impl Burst {
         *self = match (*self, stamp) {
             (Self::Unavailable, _) => return,
             (Self::Local { last, .. }, Some(t)) if close(last) => Self::Local { last: t, skipped: 0 },
-            (Self::Local { .. }, _) => {
+            (Self::Local { .. } | Self::FaultLocal { .. }, _) => {
                 // Retain the return destination on a failed transfer.
                 if request(false) != Some(false) { return; }
                 Self::Idle

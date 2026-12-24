@@ -198,6 +198,35 @@ impl Alpha {
 mod production;
 
 #[test]
+fn worker_words_cross_frames_without_using_primary_image_staging() {
+    let mut a = Alpha::new();
+    a.page(0x1000, 0, 100, 0xaa);
+    a.page(0x2000, 1, 101, 0xbb);
+    let descriptor = [0x1234usize, 4096, 7];
+    let bytes: Vec<_> = descriptor.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    a.memory.pages.get_mut(&100).unwrap()[PAGE_SIZE - 5..].copy_from_slice(&bytes[..5]);
+    a.memory.pages.get_mut(&101).unwrap()[..bytes.len() - 5].copy_from_slice(&bytes[5..]);
+    // Alpha::new holds BUFFER_LOCK throughout this test.
+    let staging = core::ptr::addr_of_mut!(PROCESS_MEMORY_IMAGE_BUFFER).cast::<u8>();
+    unsafe { staging.write_bytes(0xcc, bytes.len()) };
+    assert_eq!(a.read_process_words::<3>(1, 0x2000 - 5), Ok(descriptor));
+    assert!(unsafe { core::slice::from_raw_parts(staging, bytes.len()) }.iter().all(|&b| b == 0xcc));
+}
+
+#[test]
+fn worker_words_read_only_the_declared_prefix_and_check_the_tail() {
+    let mut a = Alpha::new();
+    a.page(0x1000, 0, 100, 0x55);
+    let word = Word::from_ne_bytes([0x55; core::mem::size_of::<Word>()]);
+    let end = 0x2000;
+    let size = core::mem::size_of::<Word>();
+    assert_eq!(a.read_process_words::<2>(1, end - 2 * size), Ok([word; 2]));
+    assert_eq!(a.read_process_words::<3>(1, end - 3 * size), Ok([word; 3]));
+    assert!(a.read_process_words::<1>(1, end).is_err());
+    assert_eq!(a.read_process_words::<1>(1, Word::MAX), Err(CapabilityError::InvalidArgument));
+}
+
+#[test]
 fn owned_page_publication_writes_only_descriptors_and_preserves_the_page_tail() {
     let mut a = Alpha::new();
     a.page(0x8000, 0, 77, 0xa5);

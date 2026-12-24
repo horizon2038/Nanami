@@ -74,11 +74,21 @@ pub(super) fn dispatch(cpu: usize, request: OsRequestEvent) -> (Word, Word, Word
     if crate::nanami_utils::heap::GLOBAL_ALLOCATOR.growth_bytes() != 0 {
         return DECLINE;
     }
+    // MAPPING_RELEASE uses arg0 for the base VA. Validate the actual
+    // guest before reconciling grants or touching the worker's scratch VM.
+    let guest = if request.code == OS_REQUEST_MAPPING_RELEASE {
+        let Some(pid) = vm_sparse_release_target(request.arg2, request.arg3) else {
+            return (OS_RESPONSE_PERMISSION_DENIED, 0, 0);
+        };
+        pid
+    } else {
+        request.arg0
+    };
     // RELEASE_VIEWS names an array in the authenticated supervisor's own
     // address space. Its handler always releases in that same space, even
     // after the guest has exited. All other operations name a sealed guest.
     if request.code != OS_REQUEST_MAPPING_RELEASE_VIEWS
-        && !alpha.processes.find_entry_by_pid(request.arg0).is_some_and(|t|
+        && !alpha.processes.find_entry_by_pid(guest).is_some_and(|t|
             t.reaper_pid == request.identifier && t.capabilities_sealed && !t.resource_quarantined)
     {
         return DECLINE;

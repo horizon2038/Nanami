@@ -55,6 +55,12 @@ pub fn bind_vm_worker(slot: Word) -> Result<(), RequestError> {
     Ok(())
 }
 
+/// A routing hint for choosing between two equivalent request shapes.
+/// Binding and authorization are still checked by the selected endpoint.
+pub fn vm_worker_bound() -> bool {
+    PORT.load(Ordering::Acquire) != 0
+}
+
 pub(super) fn supervisor(
     code: Word, a: Word, b: Word, c: Word, d: Word, words: u8,
 ) -> Result<Option<(Word, Word, Word)>, RequestError> {
@@ -66,6 +72,9 @@ pub(super) fn supervisor(
     // it. A real population uses the sealed guest's PID and the worker
     // applies the same rights, backing and window checks as the primary.
     if code == OS_REQUEST_PROCESS_POPULATE_SNAPSHOT && a == 0 {
+        return Ok(None);
+    }
+    if code == OS_REQUEST_MAPPING_RELEASE && vm_sparse_release_target(c, d).is_none() {
         return Ok(None);
     }
     match call_port(port, code, a, b, c, d, words)? {

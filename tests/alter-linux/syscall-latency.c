@@ -234,6 +234,18 @@ static int measure(const char *path) {
         value > 0, CHECK(munmap((void *)value, 2097152) == 0));
     RUN("mmap_file_64k", VM, (void)0, raw(SYS_mmap,0,65536,PROT_READ,MAP_PRIVATE,fd,0),
         value > 0 && *(volatile char *)value == 'N', CHECK(munmap((void *)value,65536) == 0));
+#ifdef BENCH_FILE_LIFECYCLE
+    /* Both file rows read one byte. Only the complete cycle times that read. */
+    long file_va;
+    RUN("munmap_file_touched_64k", VM, {
+        file_va = raw(SYS_mmap,0,65536,PROT_READ,MAP_PRIVATE,fd,0);
+        CHECK(file_va > 0 && *(volatile char *)file_va == 'N');
+    }, CALL(munmap,file_va,65536,0), value == 0, (void)0);
+    RUN("file_map_read_unmap_64k", VM, (void)0, ({
+        file_va = raw(SYS_mmap,0,65536,PROT_READ,MAP_PRIVATE,fd,0);
+        file_va > 0 && *(volatile char *)file_va == 'N' ? CALL(munmap,file_va,65536,0) : -1L;
+    }), value == 0, (void)0);
+#endif
     void *page = mmap(NULL,4096,3,flags,-1,0);
     CHECK(page != MAP_FAILED);
     *(volatile char *)page = 42;

@@ -5959,3 +5959,285 @@ four-vCPU control was +6.4% over two pairs. The snapshot change does
 not alter the time source. Keep the clock row in subsequent checks.
 Raw records and scripts are indexed by
 `bench/2026-12-24T10:53:12+09:00-utd-snapshot-lifecycle.json`.
+
+## Local VM operations after snapshot placement
+
+### Baseline and selection
+
+The scheduled run on Nanami `c9c9d890` used the release UtD receiver
+and the default placement. For each workload the table reports the
+median of two independent boot medians in ms. Each boot ran one
+warmup and three measured iterations. The host pinned vCPUs to 8 or
+8/10/12/14 and the helper to 2. Smaller times are better.
+
+| Workload | Linux 1 | Alter/Linux 1 | Linux 4 | Alter/Linux 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Parallel build with pipes | 160.23 | 363.59 | 78.93 | 491.58 |
+| Unpack and parallel build with pipes | 159.33 | 376.19 | 80.21 | 489.95 |
+| Serial build | 157.71 | 324.98 | 173.03 | 552.78 |
+| Git clone | 89.61 | 190.23 | 86.58 | 191.70 |
+| Shell substitution | 51.72 | 194.64 | 64.50 | 199.66 |
+| zstd decompression | 13.35 | 25.62 | 12.08 | 63.13 |
+| find | 5.88 | 18.07 | 4.45 | 18.92 |
+
+The periodic comparison covered 40 of 46 workloads on each machine.
+Keep all six failures outside the timing aggregates. xz compression and
+FFmpeg reported unsupported system calls 444 and 239. The xz package
+check also excluded decompression. The FIFO and ordinary parallel
+build failed setup. The Nginx loopback test could not bind to
+127.0.0.1. The parallel builds in the table use the separate pipe plan.
+
+The four-vCPU parallel build had a 412.65 ms gap. Even the serial
+build had a 379.75 ms gap on four vCPUs. This motivates looking at
+coordination during process startup and page management. Elapsed time
+alone cannot distinguish scheduling, TLB shootdowns and reschedule
+IPIs. Keep the CPU 1 placement experiments separate from this table.
+
+- `bench/2026-12-24T11:53:20+09:00-macro-suite.json`
+- `bench/2026-12-24T11:53:20+09:00-macro-summary.json`
+- `bench/2026-12-24T12:15:45+09:00-macro-main-linux-gaps.json`
+- `bench/2026-12-24T11:31:07+09:00-utd-snapshot-merged-syscalls.json`
+
+### Separate address spaces and request lifetimes
+
+The first CPU 1 trial of the initialized map path stalled at guest
+startup before the probe wrote any results. The identical binaries
+reproduced the stall. Four HMP samples showed CPU 1 with CR2 equal to
+`0x358000`, the address of `PROCESS_MEMORY_IMAGE_BUFFER`. Worker mappings
+of the Alpha image ended at `__alpha_shared_end` (`0x147000`). CPU 0
+remained at `0xc522` in the loop reading the shared `MANAGER` mutex.
+These addresses are specific to the trial ELF. CR2 records a fault
+address, not the instruction pointer at the time of the fault.
+
+Mapping descriptors are small control records. Read them into the
+current Alpha's stack by resolving the caller's current frames, even
+when a word crosses a page boundary. An ordinary initializer needs
+two words and a protected initializer needs three. Only a validated
+deferred initializer reads the fourth word. This avoids an extra
+mapping of the 16 MiB primary image buffer in every worker. The
+request and its backing remain live until the local result is known.
+Diagnostic records and the matched ELF symbols are indexed by
+`bench/2026-12-24T12:17:10+09:00-utd-worker-descriptor-fault.json`.
+
+The repaired Alpha also completed the original guest image with the
+exact Alter/Linux executable from the failed run. The only changed
+executable was Alpha. The 37 rows, 74 APIC checks, seven guest probes
+and populated fork checks passed. This check is indexed by
+`bench/2026-12-24T12:26:27+09:00-utd-worker-descriptor-retest.json`.
+
+### Which calls still crossed cores
+
+The two scoped builds use the same kernel, CPU pins, input plan and
+embedded UtD receiver. In both, the class 21 preference is CPU 1 and
+the primary Alpha is on CPU 0. Each entry below is the number of
+synchronous requests to the primary during a scoped command, shown
+separately for two boots. The scope includes other running tasks.
+
+| Workload | Version 4 | Version 6 with batched releases |
+| --- | ---: | ---: |
+| Parallel build with pipes | 1535, 1544 | 300, 311 |
+| Unpack and parallel build with pipes | 1642, 1628 | 311, 325 |
+| Serial build | 1617, 1617 | 383, 383 |
+| Git clone | 3969, 3969 | 22, 22 |
+| Shell substitution | 414, 414 | 391, 391 |
+
+The parallel builds completed 628 and 629 initialized mappings,
+411 protection changes each and 193 sparse releases each on the
+worker. None of those requests reached the primary. In Git clone,
+2,810 scalar self releases per boot disappeared. The new path
+issued 1,840 view release calls on the worker, including the former
+batches. In shell substitution 259 scalar writes and 129 scalar
+reads per boot still crossed cores. The positive control logged
+4,089 receiver replies in the guest address space in each boot.
+There were no direct receiver replies in the application workloads.
+The supervisor continued to use UtD. These are logical calls and
+handbacks. The data cannot yield an interrupt count.
+
+The supervisor must know when a guest's mapping is safe to reuse.
+It marks outgoing views unavailable before sending any revocations,
+keeps the references for unconfirmed entries and waits for a bitmap
+before installing new views. An asynchronous enqueue alone cannot
+acknowledge VA reuse. Likewise a read into a caller buffer has to
+finish before the caller consumes it. Work with independent lifetime,
+such as queued file reads and deferred frame reclamation, can overlap
+the next dispatch. Completion and error handling must still precede
+a conflicting reuse or a persistence barrier.
+
+- `bench/2026-12-24T12:33:12+09:00-macro-utd-scope-local-map-endpoints.json`
+- `bench/2026-12-24T12:35:11+09:00-utd-supervisor-map-routing.json`
+
+### Storage placement control
+
+The four-vCPU KVM experiment on `c9c9d890` changed only the AHCI
+placement rule in a constant-size boot archive. Service priority 23
+and the automatic assignment sequence were preserved. The serial logs
+confirmed CPU 3 in the control and CPU 0 alongside ext2 with placement
+class 21. Each arm had four boots per system in ABBA order across
+four runs, each with two boots per OS. One warmup preceded three
+timed iterations per boot. The last row uses host time from ready
+through completion, including verification and the final sync.
+
+| Workload | Automatic, ms | With ext2, ms | Median paired change |
+| --- | ---: | ---: | ---: |
+| Parallel build with pipes | 480.54 | 469.62 | −4.9% |
+| Unpack and parallel build with pipes | 469.62 | 477.99 | +3.7% |
+| Sync after changing data | 102.52 | 47.18 | −64.5% |
+| Stream through sync | 35.06 | 35.87 | +3.1% |
+| Full plan through sync | 12932.43 | 12154.73 | −0.4% |
+
+The sync-after-change deltas were −78.6%, −67.8%, +21.3% and −61.2%.
+Across the whole Alter/Linux plan the median QMP read, write and flush
+counts changed from 676, 325 and 55.5 to 679.5, 319.5 and 56.5.
+Placement alone did not address the number of flush requests. Keep the
+automatic driver placement. The existing asynchronous read and writeback
+paths still allow device processing and the filesystem to overlap.
+The experiment did not time IPC inside the driver.
+
+- `bench/2026-12-24T12:45:46+09:00-macro-utd-ahci-placement.json`
+
+### Incremental CPU 1 experiments
+
+Each comparison used fixed KVM pinning, service class 21 on CPU 1
+and the same UtD receiver. Each arm had four Alter/Linux boots and
+four Linux boots, one warmup and three timed repetitions per boot.
+The two orders were balanced. The percentages are medians of
+per-pair percentage changes. The times are medians of boot medians.
+Different command plans and binary pairs are separate experiments.
+
+| Change | Workload | Before, ms | After, ms | Paired change | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| v4 to v5 sparse release | Git clone | 631.79 | 519.21 | −12.2% | 4/4 |
+| v4 to v5 sparse release | Parallel build | 686.59 | 656.56 | −1.7% | 3/4 |
+| v5 to v6 local initialization and protection | Parallel build | 648.95 | 538.28 | −14.5% | 4/4 |
+| v5 to v6 local initialization and protection | Serial build | 709.17 | 595.50 | −14.1% | 4/4 |
+| v5 to v6 local initialization and protection | Unpack and parallel build | 673.30 | 544.86 | −18.9% | 4/4 |
+| View revocation on v4 | Parallel build | 605.14 | 700.20 | +17.2% | 0/4 |
+| View revocation on v4 | Git clone | 507.67 | 400.06 | −18.5% | 4/4 |
+| View revocation on v6 | Parallel build | 549.15 | 491.12 | −10.0% | 4/4 |
+| View revocation on v6 | Git clone | 499.24 | 188.50 | −62.2% | 4/4 |
+| View revocation on v6 | Full plan through sync | 18525.00 | 12538.08 | −31.6% | 4/4 |
+
+The v5 and v6 protocol steps each change both Alpha and Alter/Linux.
+For each view experiment only Alter/Linux changed. The view policy
+groups several victims into one revocation request and uses the
+local view endpoint for singleton victims when available. The v4
+result rules out adopting the view change on its own. On v6 the
+Linux Git clone control also shifted from 73.69 to 113.97 ms.
+The direction of the paired Alter/Linux time changes was consistent
+on v6, but the sample is small. Check the combined change independently.
+Do not sum the incremental percentages.
+
+- `bench/2026-12-24T12:25:35+09:00-macro-utd-sparse-release-snunmac.json`
+- `bench/2026-12-24T13:00:08+09:00-macro-utd-local-map-snlocalmac.json`
+- `bench/2026-12-24T12:38:49+09:00-macro-utd-view-snview.json`
+- `bench/2026-12-24T13:05:12+09:00-macro-utd-view-snretire.json`
+
+### Scalar-copy experiment kept separate
+
+After the mapping changes, scalar copies accounted for 388 of the
+391 remaining primary calls in shell substitution. A separate trial
+(`bc6b6de0`) admitted five-word scalar memory reads and writes on
+the local worker. Both diagnostic boots reduced primary calls to
+three. In the parallel build the counts fell from 300 and 311 to
+219 and 218. The number of local worker requests in the build rose
+from 4,112 and 4,804 to 5,031 and 5,889. These counts alone do not
+explain the end-to-end change.
+
+The release comparison used four pairs on CPU 1. Shell substitution
+fell from 272.69 to 212.07 ms with a median paired change of −21.7%.
+Parallel build time rose from 515.78 to 590.19 ms (+21.5% paired).
+Git clone time rose in all four pairs (+12.8%). Full plan time
+through sync rose in all four pairs (+7.1%). Retain the primary
+path for these copies. Caller buffers may be consumed immediately
+after a copy completes. Future asynchronous submission would require
+independent ownership of the buffers and a completion before affected
+threads resume.
+
+- `bench/2026-12-24T13:02:58+09:00-utd-supervisor-copy-routing.json`
+- `bench/2026-12-24T13:25:01+09:00-macro-utd-scalar-copy-sncopymac.json`
+- `bench/2026-12-24T13:36:48+09:00-utd-scalar-transfer-lifecycle.json`
+
+### Combined release control for VM lifetime
+
+The direct v4 to v6 comparison used 16 independent Alter/Linux boots
+and six Linux boots. The 31 standard rows were accompanied by three
+VM probes, fork through child exit and wait, and two file lifetime
+probes. Each guest passed 74 placement checks. All 16 Alter/Linux
+boots also passed the seven functional probes and the populated
+fork checks. The tests preserve the complete two-system results in
+`bench/2026-12-24T13:55:45+09:00-utd-local-supervisor-lifecycle.json`.
+
+The file cases map 64 KiB privately and read one byte. The first
+row per machine times only the release after the read. The second
+starts before mapping and ends after release. Each boot used 48
+warmups and 256 measured file iterations. Compare medians of boot
+medians in µs. Linux uses an initramfs fixture with different backing.
+An extra two boot pairs on one vCPU check the initial uname increase.
+The early +12.1% became +3.4% over all four pairs. All observations
+remain in the aggregate.
+
+| vCPUs | CPU | Operation | Pairs | v4 | v6 | Linux |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | Release | 4 | 12.71 | 11.94 | 4.25 |
+| 1 | 0 | Full file cycle | 4 | 24.05 | 23.12 | 9.03 |
+| 1 | 0 | Fork and wait | 4 | 302.31 | 302.01 | 93.28 |
+| 4 | 0 | Release | 2 | 14.00 | 12.53 | 3.16 |
+| 4 | 0 | Full file cycle | 2 | 25.04 | 24.00 | 6.95 |
+| 4 | 0 | Fork and wait | 2 | 307.71 | 299.21 | 82.60 |
+| 4 | 1 | Release | 2 | 90.37 | 12.39 | 4.50 |
+| 4 | 1 | Full file cycle | 2 | 101.76 | 23.84 | 9.29 |
+| 4 | 1 | Fork and wait | 2 | 309.08 | 307.80 | 82.22 |
+
+The earlier v4 to v5 and v5 to v6 file measurements are independent
+of this comparison. They are indexed by
+`bench/2026-12-24T13:14:04+09:00-utd-sparse-release-lifecycle.json`
+and `bench/2026-12-24T13:28:46+09:00-utd-local-initialization-lifecycle.json`.
+
+### Direct v4 and v6 macro comparison
+
+Both arms keep the release receiver, disk donor, kernel, CPU pins,
+firmware, service placement and application plan fixed within each
+configuration. Only the two matching VM service executables change.
+The v4 service source at `2be91729` matches `c9c9d890` under
+`nanami/`. The v6 pair is from `bc3e7203`. The candidate maps
+initialized pages, updates protections and releases sparse mappings
+on a bound worker. It also batches view retirement. CPU 0 retains
+the primary and no service priorities change.
+
+Each arm has four independent boots per OS for one vCPU and eight
+per OS for each four-vCPU configuration. Each boot has one warmup
+and three timed repetitions. The first four CPU 0 pairs showed a
++3.0% median paired change for the parallel build. The reverse-order
+replication brings it to −1.9% with all pairs retained. The table
+reports boot medians in ms, followed by the median paired change.
+The last column uses the Linux control from the v6 arm.
+
+| vCPUs | Class 21 CPU | Workload | v4 | v6 | Paired change | v6 / Linux |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | Parallel build | 340.10 | 333.61 | −1.8% | 2.14 |
+| 1 | 0 | Git clone | 193.45 | 186.03 | −3.9% | 2.06 |
+| 1 | 0 | Full plan through sync | 10690.02 | 10123.48 | −6.2% | 1.95 |
+| 4 | 0 | Parallel build | 502.62 | 485.58 | −1.9% | 6.15 |
+| 4 | 0 | Git clone | 190.61 | 183.43 | −3.7% | 1.74 |
+| 4 | 0 | Full plan through sync | 12961.99 | 12464.81 | −4.3% | 2.62 |
+| 4 | 1 | Parallel build | 665.99 | 538.25 | −17.0% | 6.98 |
+| 4 | 1 | Git clone | 568.69 | 196.55 | −64.3% | 1.93 |
+| 4 | 1 | Full plan through sync | 21442.19 | 13936.64 | −32.0% | 2.99 |
+
+On CPU 1, all eight pairs improved for each of the three rows.
+The conservative sign intervals for the median changes are
+[−33.8%, −3.1%], [−71.5%, −56.8%] and [−44.4%, −21.6%] at
+95% confidence, assuming independent pairs. CPU 0 intervals
+cross zero for the same three rows. Keep class 21 on CPU 0 by
+default. Lower communication cost on an AP does not imply it
+should host every service. The remaining parallel build gap merits
+further investigation. Shell substitution on CPU 1 changed by
++0.4% in the paired comparison.
+
+The index includes boot samples, raw JSON hashes, clock checks,
+host times, pair order and both Linux controls. The PGFPlots
+fragments use the same verified observations. Whiskers show the
+full range of boot medians.
+
+- `bench/2026-12-24T13:58:50+09:00-macro-utd-local-supervisor-snfixedmac.json`
+- `bench/figures/2026-12-24T13:58:50+09:00-utd-local-supervisor/report.tex`

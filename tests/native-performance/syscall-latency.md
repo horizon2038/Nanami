@@ -70,6 +70,21 @@ the socket or mapping, and child reaping happen outside the interval.
 `fork_parent` ends on return to the parent. The mmap cases exclude first
 touch. `timer_floor` measures an empty bracket. No floor is subtracted.
 
+To include file teardown, build with `-DBENCH_FILE_LIFECYCLE` and pass
+`--file-lifecycle` to both Python tools. The original `mmap_file_64k`
+times the syscall alone. Its first read and unmap occur after the stop
+timestamp. Each new row uses the same 64 KiB private, read-only mapping
+and checks that the first byte is N.
+
+- `munmap_file_touched_64k` times only the unmap after the first read.
+- `file_map_read_unmap_64k` includes the map, checked one-byte read,
+  and unmap. This measures the work through teardown with a warm fixture.
+  It does not touch every page or force a cold disk read.
+
+Both rows use 48 warmups and 256 samples each. Combining all three
+extensions gives 37 rows with 74 placement checks. This mode is
+separate from the standard 31-row series.
+
 To measure a full child lifecycle, compile with `-DBENCH_FORK_WAIT` and
 pass `--fork-wait` to both `syscall_latency.py` and `compare_syscalls.py`.
 This adds `fork_and_wait` after `fork_parent`. It includes the raw fork,

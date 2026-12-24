@@ -20,6 +20,11 @@ const WRITE_ENABLED: bool = match option_env!("NANAMI_GUEST_WRITE_VIEWS") {
 };
 struct NativeEffects<const WRITE: bool>;
 
+#[cfg(test)]
+pub(super) fn release_one_for_test(local: Word) -> Result<(), ()> {
+    NativeEffects::<false>.release(local)
+}
+
 #[cfg(target_os = "none")]
 static DIAGNOSTIC_WRITE_GRANTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -83,6 +88,18 @@ impl<const WRITE: bool> LeaseEffects for NativeEffects<WRITE> {
         result.map_err(grant_error)
     }
     fn release(&mut self, local: Word) -> Result<(), ()> {
+        // The scalar mapping service lives on the primary. On an AP,
+        // use the already negotiated view RPC even for a single victim.
+        // Never replay a lost reply via the scalar service.
+        if option_env!("NANAMI_BATCH_PAGE_RELEASE") != Some("0")
+            && nanami_runtime::vm_worker_bound()
+        {
+            report_view_release(1, true);
+            return match nanami_runtime::request_mapping_release_views(&[local]) {
+                Ok(1) => Ok(()),
+                _ => Err(()),
+            };
+        }
         report_view_release(1, false);
         nanami_runtime::request_mapping_release(local, PAGE).map_err(|_| ())
     }

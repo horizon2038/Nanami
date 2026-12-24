@@ -126,6 +126,46 @@ fn read_from_write_lease_resamples_bytes_without_new_grants_or_stale_fallback() 
 }
 
 #[test]
+fn replacement_releases_all_victims_once_before_publishing_any_grant() {
+    for failure in 0..4 {
+        let reader = ReadWindow::new();
+        let mut machine = Machine { batch: true, ..Machine::default() };
+        for page in 1..=68 {
+            machine.page(7, page * PAGE, page as u8);
+            if page <= 64 {
+                assert!(reader.copy_into(7, 1, 7, page * PAGE,
+                    &mut [MaybeUninit::uninit()], &mut machine));
+            }
+        }
+        machine.release_fail_at = (failure == 1).then_some(2);
+        machine.lost_release_reply = failure == 2;
+        machine.bad_release_reply = failure == 3;
+        let mut bytes = [MaybeUninit::new(0xa5); 4 * PAGE];
+        let copied = reader.copy_into(7, 1, 7, 65 * PAGE, &mut bytes, &mut machine);
+        assert_eq!(machine.release_batches, 1);
+        assert_eq!(machine.releases, 4);
+        assert_eq!(copied, failure == 0);
+        if failure != 0 {
+            assert_eq!(machine.grants, 64);
+            assert!(bytes.iter().all(|b| unsafe { b.assume_init() } == 0xa5));
+            // Unconfirmed victims remain unready even when Alpha did
+            // unmap before losing its reply. Reconcile before reuse.
+            machine.release_fail_at = None;
+            machine.lost_release_reply = false;
+            machine.bad_release_reply = false;
+            reader.clear_owner(7, &mut machine);
+            assert!(!reader.has_owner(7));
+            assert_eq!(machine.releases, 4 + if failure == 1 { 61 } else { 64 });
+            assert!(machine.maps.is_empty());
+            assert!(reader.copy_into(7, 1, 7, 65 * PAGE, &mut bytes, &mut machine));
+        }
+        for (i, fragment) in bytes.chunks(PAGE).enumerate() {
+            assert!(fragment.iter().all(|b| unsafe { b.assume_init() } == (65 + i) as u8));
+        }
+    }
+}
+
+#[test]
 fn full_lease_invalidation_batches_all_slots_without_touching_source_bytes() {
     for pages in [1, 17, 18, 64] {
         for write in [false, true] {

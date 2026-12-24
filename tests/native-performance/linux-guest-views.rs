@@ -209,6 +209,26 @@ fn request_mapping_release(local: Word, bytes: Word) -> Result<(), RequestError>
     }
     panic!("a denied installation owns no mapping to release");
 }
+thread_local! { static BOUND: Cell<bool> = const { Cell::new(false) }; }
+fn vm_worker_bound() -> bool { BOUND.with(Cell::get) }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn single_worker_release_requires_explicit_ack_without_scalar_replay() {
+    if option_env!("NANAMI_BATCH_PAGE_RELEASE") == Some("0") { return; }
+    BOUND.with(|flag| flag.set(true));
+    RELEASE_BATCHES.with(|count| count.set(0));
+    // An unoccupied slot simulates a retry of an already unmapped page.
+    // A scalar replay in this mock would panic.
+    for (i, reply) in [Err(RequestError::Transport), Err(RequestError::Protocol),
+            Err(RequestError::Status(OS_RESPONSE_FATAL)), Ok(0), Ok(2), Ok(1)].into_iter().enumerate() {
+        RELEASE_REPLY.with(|cell| cell.set(Some(reply)));
+        assert_eq!(production::release_one_for_test(0x4000).is_ok(), matches!(reply, Ok(1)));
+        RELEASE_BATCHES.with(|count| assert_eq!(count.get(), i + 1));
+    }
+    BOUND.with(|flag| flag.set(false));
+    RELEASE_REPLY.with(|cell| cell.set(None));
+}
 fn request_mapping_release_views(locals: &[Word]) -> Result<Word, RequestError> {
     RELEASE_BATCHES.with(|count| count.set(count.get() + 1));
     let mut acknowledged = 0;

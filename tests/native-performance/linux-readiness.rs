@@ -1017,6 +1017,7 @@ pub fn request_mapping_release(address: Word, _: Word) -> Result<(), RequestErro
     });
     Ok(())
 }
+pub fn vm_worker_bound() -> bool { false }
 pub fn request_mapping_release_views(addresses: &[Word]) -> Result<Word, RequestError> {
     assert!(!addresses.is_empty() && addresses.len() <= OS_PAGE_VIEW_VECTOR_MAX);
     MEMFD_RETIRE_VECTORS.with(|calls| calls.set(calls.get() + 1));

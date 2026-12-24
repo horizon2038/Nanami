@@ -17,6 +17,16 @@ impl Alpha {
         Ok(())
     }
 
+    // Small control records must also work in a VM worker. The primary's
+    // image staging area lies outside the shared part of the Alpha image.
+    pub(super) fn read_process_words<const N: usize>(
+        &mut self, pid: Word, address: Word,
+    ) -> Result<[Word; N], CapabilityError> {
+        let mut bytes = [[0u8; core::mem::size_of::<Word>()]; N];
+        self.copy_process_memory_into(pid, address, bytes.as_flattened_mut())?;
+        Ok(bytes.map(Word::from_ne_bytes))
+    }
+
     pub(super) fn read_process_memory_into_static_buffer(
         &mut self,
         source_pid: usize,
@@ -54,7 +64,7 @@ impl Alpha {
             // alias cache owns mapping lifetime; physical-allocation snapshots
             // are neither authority nor necessary to read process memory.
             let frame = self.process_frame_for_page(source_pid, src_page)?;
-            // Read immediately into independent static storage. A ready pool
+            // Read immediately into the caller's buffer. A ready pool
             // alias needs no second MAP; misses retain the separate copy window.
             let mapped = match self.cached_initialization_frame(frame) {
                 Some(mapped) => mapped,

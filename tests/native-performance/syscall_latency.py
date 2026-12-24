@@ -169,7 +169,7 @@ def boot(args):
                                 (out / 'throughput.json').write_text(json.dumps(result, indent=2) + '\n')
                                 return
                             if not args.throughput and 'SYSCALL-LATENCY-PASS\n' in text:
-                                checks = (68 if args.vm_worker else 62) + 2 * args.fork_wait
+                                checks = (68 if args.vm_worker else 62) + 2 * args.fork_wait + 4 * args.file_lifecycle
                                 if f'PLACEMENT apic={args.guest_cpu} checks={checks}\n' not in text:
                                     raise RuntimeError('guest placement was not verified')
                                 if stats:
@@ -199,10 +199,11 @@ if __name__ == '__main__':
     mode.add_argument('--kvm-stats', action='store_true', help='diagnostic BENCH_KVM_STATS executable only')
     mode.add_argument('--vm-worker', action='store_true', help='expect a BENCH_VM_WORKER executable')
     mode.add_argument('--throughput', action='store_true', help='run syscall-throughput with one worker per vCPU')
+    parser.add_argument('--file-lifecycle', action='store_true', help='expect both BENCH_FILE_LIFECYCLE rows')
     parser.add_argument('--fork-wait', action='store_true', help='expect the BENCH_FORK_WAIT lifecycle row')
     args = parser.parse_args()
-    if args.fork_wait and (args.throughput or args.kvm_stats):
-        parser.error('--fork-wait is a latency measurement without KVM statistics')
+    if (args.fork_wait or args.file_lifecycle) and (args.throughput or args.kvm_stats):
+        parser.error('lifecycle rows require a latency measurement without KVM statistics')
     if args.throughput and (len(args.cpus) not in (1, 4) or args.guest_cpu != 0):
         parser.error('throughput requires 1 or 4 vCPUs and uses all guest CPUs')
     if args.kvm_stats and args.accel != 'kvm':

@@ -7,10 +7,11 @@ import re
 from statistics import median
 
 
+FILE_CASES = {'munmap_file_touched_64k', 'file_map_read_unmap_64k'}
 VM_CASES = {'first_write_4096', 'munmap_dirty_4096', 'map_write_unmap_4096'}
 
 
-def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False, fork_wait=False):
+def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False, fork_wait=False, file_lifecycle=False):
     raw = path.read_bytes()
     text = raw.decode(errors='replace').replace('\r', '')
     headers = re.findall(r'^COUNTER ticks=(\d+) ns=(\d+) warmup=(\d+) kernel=([^\n]+) release=(\S+)$',
@@ -43,10 +44,12 @@ def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False, fork_wait=F
         if kvm_tsc_hz is not None:
             samples[name]['guest_ns'] = durations(guest_frequency)
     extra = VM_CASES if vm_worker else set()
+    if file_lifecycle:
+        extra = extra | FILE_CASES
     if fork_wait:
         extra = extra | {'fork_and_wait'}
     if (len(samples) != 31 + len(extra) or 'timer_floor' not in samples
-            or (VM_CASES | {'fork_and_wait'}).intersection(samples) != extra
+            or (VM_CASES | FILE_CASES | {'fork_and_wait'}).intersection(samples) != extra
             or any(samples[key]['n'] != 256 for key in extra)):
         raise ValueError(f'missing benchmark rows in {path}')
     placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
@@ -95,6 +98,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--file-lifecycle', action='store_true', help='expect both BENCH_FILE_LIFECYCLE rows')
     parser.add_argument('--fork-wait', action='store_true', help='expect the BENCH_FORK_WAIT lifecycle row')
     parser.add_argument('--vm-worker', action='store_true', help='expect the three BENCH_VM_WORKER cases')
     parser.add_argument('--bare-metal', action='store_true',
@@ -120,6 +124,11 @@ def main():
             clock='LFENCE/RDTSC/LFENCE around each operation',
             vm_worker='Includes first write, dirty release and the complete map/write/unmap cycle. '
                       'Only the complete cycle includes the zero and write checks.')
+    if args.file_lifecycle:
+        result['method'].update(
+            file_lifecycle='Both file rows map 64 KiB privately and read the first byte. '
+                           'The teardown row times only munmap. The complete row includes the byte check.',
+            exclusions='Preparation and printing are outside each sample. Composite rows include their internal checks.')
     if args.fork_wait:
         result['method'].update(
             clock='LFENCE/RDTSC/LFENCE around each operation',
@@ -153,6 +162,7 @@ def main():
             runs = []
             for path in paths:
                 capture = parse(path, physical=args.bare_metal, vm_worker=args.vm_worker, fork_wait=args.fork_wait,
+                                file_lifecycle=args.file_lifecycle,
                                 kvm_tsc_hz=kvm_tsc_hz if mode == 'kvm' else None)
                 if capture['capture_sha256'] in seen:
                     raise ValueError(f'repeated capture in {path}')

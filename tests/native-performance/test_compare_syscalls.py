@@ -68,6 +68,34 @@ class VirtualClock(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bench.parse(path, vm_worker=vm, fork_wait=True)
 
+    def test_file_lifecycle_checks_both_rows_and_placement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'probe'
+            for vm in (False, True):
+                for wait in (False, True):
+                    opts = dict(vm_worker=vm, fork_wait=wait)
+                    names = ['timer_floor'] + [f'case{i}' for i in range(30)]
+                    if vm:
+                        names.extend(sorted(bench.VM_CASES))
+                    if wait:
+                        names.append('fork_and_wait')
+                    names.extend(sorted(bench.FILE_CASES))
+                    text = (f'PLACEMENT apic=1 checks={2 * len(names)}\n'
+                            'COUNTER ticks=3000 ns=1000 warmup=48 kernel=Linux release=1\n'
+                            + ''.join(f'ROW {name} 256 3 3 3 3 3 768\n' for name in names)
+                            + 'SYSCALL-LATENCY-PASS\n')
+                    path.write_text(text)
+                    parsed = bench.parse(path, **opts, file_lifecycle=True)
+                    self.assertEqual(parsed['placement_checks'], 2 * len(names))
+                    with self.assertRaises(ValueError):
+                        bench.parse(path, **opts)
+                    for row in bench.FILE_CASES:
+                        for bad in [text.replace(row, 'unknown'), text.replace('checks=', 'checks=5'),
+                                    text.replace(row + ' 256 3 3 3 3 3 768', row + ' 64 3 3 3 3 3 192')]:
+                            path.write_text(bad)
+                            with self.assertRaises(ValueError):
+                                bench.parse(path, **opts, file_lifecycle=True)
+
     def test_vm_extension_is_explicit_and_requires_all_three_cases(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'probe'

@@ -17,6 +17,7 @@ import sys
 from analyze import analyze
 from validation import validate
 from alpha_payload import loaded_elf
+import worker_pair
 from cleanup import prune
 from images import dataset, patch, OFFSET
 import network
@@ -78,12 +79,14 @@ def verify_ext2_source(src,base,info,ext2):
         raise ValueError('ext2 donor does not match build record')
 
 
-def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None):
+def build_alter(base, revision, directory, scoped=False, scope_tsc_hz=None, *, worker=False):
     """Change one server without rebuilding the disk or any boot service."""
     rev = read('git','rev-parse','--verify',revision+'^{commit}')
     before = (base/'revision').read_text().strip()
     files = read('git','diff','--name-only',before,rev,'--','nanami','spencer').splitlines()
-    if not all(f.startswith('nanami/servers/apps/alter/') for f in files):
+    if worker:
+        worker_pair.check_sources(files)
+    elif not all(f.startswith('nanami/servers/apps/alter/') for f in files):
         raise ValueError('changes outside Alter require a full build')
     with tempfile.TemporaryDirectory(dir=M/'builds') as temp:
         stage = Path(temp)/'stage'
@@ -299,6 +302,19 @@ def execute(opts):
                         controlled_replacement='both Alpha copies only, fixed slots and verified PT_LOAD')
             doc['optimization'].update(target='alpha',files=info['files'],hypothesis=opts.label,
                 purpose=read('git','show','-s','--format=%s',info['commit']))
+        boot_list = None
+        cpu = getattr(opts, 'supervisor_cpu', None)
+        if cpu is not None:
+            if (not alpha or not opts.alter_only or opts.scope or opts.place or opts.phase == 'profile'
+                    or cpu >= opts.vcpus or meta['alter_build']['commit'] != info['commit']):
+                raise ValueError('expected matching VM worker builds and a present CPU')
+            original = sp.check_output(['git', 'show', rev + ':nanami/servers/boot-list'], cwd=ROOT)
+            pinned = worker_pair.placement(original, cpu)
+            boot_list = original, pinned
+            meta.update(placement_boot_list=pinned.decode(),
+                        controlled_replacement='both Alpha slots and Alter/Linux, matched VM worker protocol')
+            doc['environment']['placement'] = f'priority 21 on CPU {cpu}, @fork-local 4'
+            doc['optimization']['target'] = 'Alpha and Alter/Linux'
         if opts.place:
             meta['profile']['placement'] = '@placement 4 0 replacing @fork-local 4'
             doc['environment']['placement'] = 'force priority 4 to guest CPU 0, diagnostic only'
@@ -316,7 +332,7 @@ def execute(opts):
         # Legacy release bundles have no reference receiver. Preserve that distinction.
         launch = meta['utd'] = dict(receiver=receiver)
         meta['binaries'] = patch(work/'disk.img',image,changes,boot_images(work),ext2,opts.place,
-                                 alpha=alpha,launch=launch)
+                                 alpha=alpha,launch=launch,boot_list=boot_list)
         check(run/'plan',meta['plan_sha256'])
         meta['firmware'] = {n:sha(ROOT/'spencer/a9nloader-rs/tools'/n)
                             for n in ('OVMF_CODE.fd','OVMF_VARS.fd')}

@@ -151,6 +151,11 @@ def compatible(a,b):
     left,right = a['metadata'],b['metadata']
     # QMP verifies host affinity. A boot-list override can still put the
     # controller and the workload on different guest CPUs between boots.
+    # A study can replace a boot-list directive after preparing the
+    # common disk. Its original build metadata then describes both arms.
+    if (left.get('placement_boot_list') != right.get('placement_boot_list')
+            or a['environment'].get('placement') != b['environment'].get('placement')):
+        return False
     for section in ('build_bundle', 'profile'):
         if (left.get(section) or {}).get('placement') != (right.get(section) or {}).get('placement'):
             return False

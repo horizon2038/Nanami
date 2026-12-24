@@ -5728,3 +5728,234 @@ binary hashes and input manifest under `bench/`.
 - `2026-12-24T05:19:58+09:00-macro-utd-file-paired.json`
 - `2026-12-24T05:05:52+09:00-utd-file-traffic-syscall-regression.json`
 - `2026-12-24T05:17:45+09:00-utd-file-traffic-cpu1-clock.json`
+
+## Deferred snapshot faults on the supervisor CPU
+
+The uninstrumented service comparison uses Nanami `ee8dfc11` and
+`2be91729`. The latter negotiates version 4 of the optional user-space VM
+worker endpoint. Both arms use the same kernel, firmware, disk donor,
+Debian payload, embedded UtD receiver and QEMU CPU pins. The receiver is
+3,112 bytes in both builds. Its location in the outer executable moves
+by 48 bytes. Check its bytes at the offset recorded for each arm.
+
+### Where the cross-core call occurred
+
+The first four CPU 1 boots logged ten non-overlapping intervals in Alter
+for each small fork. In the control the median child creation interval
+was 193.38 µs and task installation took 48.44 µs. The last timestamp is
+before the parent returns. The cost of running the child is outside all
+ten intervals. A separate build recorded logical calls on the worker and
+primary supervisor ports. In the first CPU 1 boot all 112 fork creation
+requests reached the worker, but snapshot population went to the primary.
+The faulting thread needs the deferred page populated before it can
+resume. The trace does not identify the faulting instruction.
+
+Before this change the supervisor requested the missing PTE from CPU 0
+even with a bound local worker. The guest cannot resume at that address
+until Alpha verifies the current backing, permissions and frame references
+and publishes the PTE. Putting that operation in a remote queue would still
+require a completion before resuming the guest. Instead the local Alpha
+handles the original four-word and five-word requests, including the
+optional VMA bounds. The authenticated supervisor and sealed task checks,
+grant reconciliation, manager lock and per-worker scratch space are shared
+with the existing lifecycle operations. The same handler runs on both
+routes. Failure to bind leaves the primary route available. Only a
+pre-dispatch decline with both details zero allows retry. Neither a service
+error nor an ambiguous IPC result permits replay. The one-time zero-PID
+feature check stays on the primary. No change to the in-address-space
+receiver or A9N is needed.
+
+Each diagnostic boot selected 64 exit intervals following the 48 warmups,
+using the child IDs reported by the unique parent with 112 complete fork
+records. Each of those 64 intervals contained exactly one snapshot
+operation. The exit identifies the reporting boundary. It does not
+establish ownership of every other request within the interval.
+
+| Supervisor CPU | Protocol | Boots | Snapshot operations on primary | On local worker | Median per boot, µs |
+| --- | --- | ---: | ---: | ---: | --- |
+| 1 | v3 | 3 | 192 | 0 | 173.43, 186.34, 171.75 |
+| 1 | v4 | 2 | 0 | 128 | 14.56, 14.01 |
+| 0 | v3 | 1 | 64 | 0 | 14.23 |
+| 0 | v4 | 1 | 64 | 0 | 14.25 |
+
+The primary is local on CPU 0. Over the full reported period including
+startup, warmup and other probes, both v4 CPU 1 boots had 168 snapshot
+calls handled by the worker, one probe and one retry on the primary.
+The trial with v3 also showed a fork creation decline in one boot.
+These are user-space port decisions. There is no direct count of
+rescheduling IPIs or TLB shootdowns. Serial output affects subsequent
+operations. Only use uninstrumented runs for the end-to-end comparison.
+
+Diagnostic sources, scripts, KVM frequencies and raw results are indexed
+by `bench/2026-12-24T08:35:18+09:00-utd-snapshot-routing.json`. The
+phase records are in
+`bench/2026-12-24T08:06:59+09:00-utd-cpu1-fork-phases.json`.
+The earlier control also varied stack protection in Alpha. The version 4
+comparison uses the original stack code in both arms.
+
+### CPU 1 clock control
+
+Eight boots compared a volatile pair of virtual HPET counter reads with
+the guest vDSO and raw monotonic clock syscall. Within each boot the order
+rotated over 1,024 samples after 48 warmups. Across boot medians the
+correlations with the HPET pair were 0.9999 for the vDSO and 0.9991 for
+the raw syscall. The minimum timer bracket was about 0.05 µs. CPUID
+reported neither an invariant TSC nor a rate in leaves 0x15, 0x16 or
+0x40000010. A KVM frequency available to the host benchmark does not
+provide a production time source to the guest. This experiment retained
+the guest's counter coherence checks. See
+`bench/2026-12-24T08:04:41+09:00-utd-cpu1-clock-source.json`.
+
+### Repeating a paired supervisor protocol experiment
+
+Use a clean checkout with the submodules corresponding to the disk
+donor. Set `BASE` to the absolute directory of the prepared `ee8dfc11`
+image and input bundle. The following two plans reverse the launch order.
+Run again with CPU 0 for the primary and with one vCPU for the single-core
+control. Keep those configurations separate.
+
+```sh
+python3 -B tests/macro/contrast.py --base "$BASE" \
+    --before ee8dfc11 --after 2be91729 --vm-worker --supervisor-cpu 1 \
+    --wait-lock --timeout 240 --label 'Local snapshot population' \
+    --plan kvm 4 2 3 1 build-j4-pipe shell-exec build-j1 shell-substitution pipeline unpack-build-j4-pipe \
+    --plan kvm 4 2 3 1 build-j4-pipe shell-exec build-j1 shell-substitution pipeline unpack-build-j4-pipe
+```
+
+The command checks the donor, both Alpha copies, the Alter/Linux server
+and the embedded receiver. The two versions bind their matching VM worker
+protocols. Only the class 21 preference changes between placement
+experiments. This includes ext2 in addition to the supervisor. It does
+not isolate the cost of moving either component alone. The ordinary `@fork-local 4` rule lets a new fork start by
+its supervisor and permits workers to spread to other CPUs. The raw
+latency study instead pins priorities 4 and 21 and verifies the guest
+APIC ID on both sides of each row. The two studies answer different
+questions. Keep the results of the normal deployment separate from the
+CPU 1 study.
+
+### Placement and asynchronous work
+
+An UtD receiver answers eligible faults in the guest address space. For
+a request that still needs the supervisor, the relevant Alpha endpoint
+is the one on the supervisor's CPU. The receiver and the supervisor can
+be on different CPUs. The existing service owner and task affinity
+checks decide whether the supervisor can bind. CPU 0 already has the
+primary. An AP can use its local worker after version negotiation.
+This preserves each Alpha address space and its private scratch windows.
+
+Keep the supervisor and the short synchronous setup work together.
+The initial fork preference is temporary. Once a worker has independent
+work, its assigned CPU remains available. Moving all class 21 tasks
+to CPU 1 also moves the ext2 server away from the primary. Evaluate
+that placement separately and keep the default preference on CPU 0.
+A class preference does not establish the execution CPU of every task.
+
+| Work | Earliest safe completion | How to avoid waiting on another CPU |
+| --- | --- | --- |
+| Eligible local syscall | The UtD receiver has validated its cached state | Reply in the guest address space |
+| Snapshot fault | The PTE and its backing agree, or the fault has failed | Use the nearest authorized supervisor endpoint and keep the guest stopped until the result |
+| File data needed for a future mapping | The bytes have arrived and the mapping still belongs to the waiting task | Queue the read on the existing source reader, retain the file and recheck the task before resuming |
+| Virtual address reuse | The old translation is invalidated and ownership is settled | Wait for the invalidation, retain references to any deferred frame aliases |
+| Retirement of unused aliases | The last owner has released the corresponding capability | Batch deferred reclamation under slot pressure or during process teardown |
+
+A posted fault request would still need a completion before the guest
+could retry the instruction. A posted unmap without a reuse barrier
+could race a new mapping at the same address. For either case, first
+remove the cross-core call where possible. An asynchronous queue is
+useful when other tasks can progress while the request is outstanding.
+For a new queue, measure waiting time through completion, queue depth,
+fallback under pressure, and the number of notifications. A notification
+for every message could preserve the original cross-core wakeup cost.
+
+### Release measurements with the supervisor on an AP
+
+The CPU 1 runs used four AB or BA comparisons with two independent
+boots per system and arm in each comparison. Each boot discarded one
+warmup and timed three commands. Pair boot positions within each
+comparison. The time columns are medians of boot medians in ms. The
+change column is the median of the eight paired percentage changes.
+Linux was booted for each arm. The Linux column shows the reference
+for the candidate arm.
+
+| Workload | v3 | v4 | Linux | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shell command substitution | 479.23 | 272.29 | 66.57 | −43.4% | 8/8 |
+| Shell exec | 402.55 | 351.64 | 58.67 | −15.6% | 5/8 |
+| Pipeline | 152.73 | 139.73 | 12.97 | −13.8% | 5/8 |
+| Serial build | 785.87 | 702.50 | 165.38 | −10.2% | 6/8 |
+| Parallel build with pipes | 712.48 | 653.37 | 74.98 | −6.9% | 5/8 |
+| Unpack and parallel build | 756.99 | 685.94 | 80.91 | −10.4% | 6/8 |
+
+For command substitution the signed median interval at 95% confidence
+was −50.5% to −34.4%, assuming independent pairs. Its ratio to Linux fell
+from 7.32 to 4.09. The other five intervals include zero. Pressure
+on the host during the early runs and long outliers, including a 3.29 s
+parallel build, remain in the data. The two guest clocks and the host
+timer are available in the JSON. Warmups, validation and final sync are
+also included in a separate per-boot elapsed time.
+
+The default class 21 preference stays on CPU 0. Four pairs per
+configuration gave these controls with the same service hashes.
+
+| vCPUs | Workload | v3 ms | v4 ms | Paired change |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Command substitution | 204.21 | 211.62 | +4.8% |
+| 1 | Parallel build with pipes | 342.11 | 342.52 | −0.6% |
+| 1 | Unpack and parallel build | 350.21 | 354.19 | +1.2% |
+| 4 | Command substitution | 207.13 | 214.01 | +3.4% |
+| 4 | Parallel build with pipes | 514.31 | 496.80 | −1.3% |
+| 4 | Unpack and parallel build | 499.67 | 520.76 | +2.9% |
+
+No general improvement was established for CPU 0. One four-vCPU v4
+boot took 20.68 s through final sync. The other three took 8.22 to
+11.05 s, with two of the four pairs slower than v3. Do not extrapolate
+the benefit on CPU 1 to the default placement.
+
+An independent build of both arms ran the eight additional checks on
+CPU 1. In the first four pairs, git clone and zstd compression were
+slower by 13.3% and 14.1% on the paired measure. With the exact same
+executables in reverse order and a shorter command plan, the paired
+medians were −2.8% and −9.4%. Command substitution improved in all four
+additional pairs. These two plans are separate comparisons. The first
+series still warrants monitoring, particularly for I/O tails.
+
+The post-change diagnostic counted 2,057 snapshot operations on the
+local worker in each CPU 1 substitution run. In the two parallel builds
+628 initialized maps and 411 changes to mapping protections still used
+the primary in each run. Git clone sent 2,810 scalar releases to the
+primary in each run. The two release totals were 198.7 and 284.0 ms.
+The Perl probe reported 4,089 UtD receiver replies on both CPUs. The
+builds used the fast UtD supervisor context and did not install a local
+receiver. Scope records cover all tasks in the measured interval.
+
+The following local indexes include source and binary hashes or refer
+to the raw records under `bench/`.
+
+- `2026-12-24T10:49:16+09:00-macro-utd-snapshot-snmac.json`
+- `2026-12-24T10:14:41+09:00-macro-utd-snapshot-guards.json`
+- `2026-12-24T10:47:42+09:00-macro-utd-snapshot-snrepeat.json`
+- `2026-12-24T10:41:04+09:00-macro-utd-scope-alpha-endpoints.json`
+- `2026-12-24T09:33:43+09:00-utd-host-pressure.json`
+
+### Syscall controls for the same protocol change
+
+The regular 31 operations ran alongside three VM controls and the
+optional fork-and-wait row. All 20 Alter/Linux boots passed 70 APIC
+checks each and the seven functional probes. The separate populated
+fork probe made 24 children per boot. Six native Linux boots supplied
+the reference. The table shows boot medians of fork through observed
+child exit and wait, in µs.
+
+| vCPUs | Guest and supervisor CPU | Pairs | v3 | v4 | Linux |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 0 | 2 | 296.59 | 298.65 | 79.15 |
+| 4 | 0 | 2 | 300.63 | 308.06 | 81.60 |
+| 4 | 1 | 6 | 508.15 | 305.68 | 80.64 |
+
+On CPU 1, the parent-only fork interval fell from 269.30 to 243.47 µs.
+Raw clock_gettime initially increased by 12.5% over four pairs. Two
+additional pairs brought the aggregate difference to +3.3%. The CPU 0
+four-vCPU control was +6.4% over two pairs. The snapshot change does
+not alter the time source. Keep the clock row in subsequent checks.
+Raw records and scripts are indexed by
+`bench/2026-12-24T10:53:12+09:00-utd-snapshot-lifecycle.json`.

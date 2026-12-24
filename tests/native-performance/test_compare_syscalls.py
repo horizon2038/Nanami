@@ -8,10 +8,30 @@ import unittest
 from unittest.mock import patch
 
 import compare_syscalls as bench
-from syscall_latency import kvm_tsc_hz
+from syscall_latency import kvm_tsc_hz, pinned_vm
 
 
 class VirtualClock(unittest.TestCase):
+    @patch('syscall_latency.os.sched_getaffinity', return_value={8})
+    @patch('syscall_latency.os.sched_setaffinity')
+    @patch('syscall_latency.socket.socket')
+    def test_paused_setup_deadline_covers_negotiation_and_pinning(self, socket, pin, affinity):
+        sock = socket.return_value.__enter__.return_value
+        stream = sock.makefile.return_value.__enter__.return_value
+        cpus = [{'cpu-index': 0, 'thread-id': 17}]
+        replies = iter([{'QMP': {}}, {'return': {}}, {'return': cpus},
+                        {'return': {'enabled': True}}, {'return': cpus}])
+        observed = []
+        def receive():
+            observed.append(sock.settimeout.call_args.args[0])
+            return json.dumps(next(replies))
+        stream.readline.side_effect = receive
+        with pinned_vm('control', [8], 'kvm'):
+            pin.assert_called_once_with(17, {8})
+            self.assertEqual(sock.settimeout.call_args.args, (10,))
+        self.assertEqual(observed, [180, 180, 180, 180, 10])
+        self.assertEqual(affinity.call_count, 2)
+
     def test_qmp_requires_one_rate_for_all_vcpus(self):
         def query(rates):
             def call(command, **args):
@@ -23,6 +43,30 @@ class VirtualClock(unittest.TestCase):
         self.assertEqual(query([3_200_000_000] * 4), 3_200_000_000)
         for rates in ([], [0], [None], [True], [1000, 2000], [1000, 1000.0]):
             self.assertIsNone(query(rates))
+
+    def test_fork_wait_is_explicit_and_composes_with_vm_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'probe'
+            for vm in (False, True):
+                names = ['timer_floor'] + [f'case{i}' for i in range(30)]
+                if vm:
+                    names.extend(sorted(bench.VM_CASES))
+                names.append('fork_and_wait')
+                text = (f'PLACEMENT apic=1 checks={2 * len(names)}\n'
+                        'COUNTER ticks=3000 ns=1000 warmup=48 kernel=Linux release=1\n'
+                        + ''.join(f'ROW {name} 256 3 3 3 3 3 768\n' for name in names)
+                        + 'SYSCALL-LATENCY-PASS\n')
+                path.write_text(text)
+                capture = bench.parse(path, vm_worker=vm, fork_wait=True)
+                self.assertEqual(capture['samples']['fork_and_wait']['n'], 256)
+                with self.assertRaises(ValueError):
+                    bench.parse(path, vm_worker=vm)
+                for bad in [text.replace('fork_and_wait', 'missing'),
+                            text.replace('256 3 3 3 3 3 768', '64 3 3 3 3 3 192'),
+                            text.replace('checks=', 'checks=5')]:
+                    path.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        bench.parse(path, vm_worker=vm, fork_wait=True)
 
     def test_vm_extension_is_explicit_and_requires_all_three_cases(self):
         with tempfile.TemporaryDirectory() as directory:

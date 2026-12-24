@@ -271,6 +271,15 @@ static int measure(const char *path) {
             CHECK(waitpid((int)value, &status, 0) == value && status == 0);
         });
 
+#ifdef BENCH_FORK_WAIT
+    RUN("fork_and_wait", 256, (void)0, ({
+            long child = CALL(fork,0,0,0);
+            if (child == 0) _exit(13);
+            int status = 0;
+            CHECK(child > 0 && waitpid((int)child, &status, 0) == child);
+            status;
+        }), value == (13 << 8), (void)0);
+#endif
     uint64_t t1 = stamp(), ns1 = now_ns();
     CHECK(ns0 && ns1 > ns0 && t1 > t0);
 #ifdef BENCH_BARE_METAL

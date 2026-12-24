@@ -10,7 +10,7 @@ from statistics import median
 VM_CASES = {'first_write_4096', 'munmap_dirty_4096', 'map_write_unmap_4096'}
 
 
-def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False):
+def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False, fork_wait=False):
     raw = path.read_bytes()
     text = raw.decode(errors='replace').replace('\r', '')
     headers = re.findall(r'^COUNTER ticks=(\d+) ns=(\d+) warmup=(\d+) kernel=([^\n]+) release=(\S+)$',
@@ -43,8 +43,10 @@ def parse(path, *, physical=False, kvm_tsc_hz=None, vm_worker=False):
         if kvm_tsc_hz is not None:
             samples[name]['guest_ns'] = durations(guest_frequency)
     extra = VM_CASES if vm_worker else set()
+    if fork_wait:
+        extra = extra | {'fork_and_wait'}
     if (len(samples) != 31 + len(extra) or 'timer_floor' not in samples
-            or VM_CASES.intersection(samples) != extra
+            or (VM_CASES | {'fork_and_wait'}).intersection(samples) != extra
             or any(samples[key]['n'] != 256 for key in extra)):
         raise ValueError(f'missing benchmark rows in {path}')
     placement = re.findall(r'^PLACEMENT apic=(\d+) checks=(\d+)$', text, re.MULTILINE)
@@ -93,6 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--fork-wait', action='store_true', help='expect the BENCH_FORK_WAIT lifecycle row')
     parser.add_argument('--vm-worker', action='store_true', help='expect the three BENCH_VM_WORKER cases')
     parser.add_argument('--bare-metal', action='store_true',
                         help='compare physical boots only, using --linux, --isolated and --utd')
@@ -117,6 +120,12 @@ def main():
             clock='LFENCE/RDTSC/LFENCE around each operation',
             vm_worker='Includes first write, dirty release and the complete map/write/unmap cycle. '
                       'Only the complete cycle includes the zero and write checks.')
+    if args.fork_wait:
+        result['method'].update(
+            clock='LFENCE/RDTSC/LFENCE around each operation',
+            fork_and_wait='Includes fork, child exit, waitpid and matching the returned PID. '
+                          'The parent checks the exit status after the sample.',
+            exclusions='Preparation and printing are outside each sample. Composite rows include their internal checks.')
     seen = set()
     qemu = result['metadata'].get('qemu', {})
     guest_cpu = qemu.get('guest_benchmark_cpu')
@@ -143,7 +152,7 @@ def main():
                 parser.error('missing --' + (prefix + system).replace('_', '-'))
             runs = []
             for path in paths:
-                capture = parse(path, physical=args.bare_metal, vm_worker=args.vm_worker,
+                capture = parse(path, physical=args.bare_metal, vm_worker=args.vm_worker, fork_wait=args.fork_wait,
                                 kvm_tsc_hz=kvm_tsc_hz if mode == 'kvm' else None)
                 if capture['capture_sha256'] in seen:
                     raise ValueError(f'repeated capture in {path}')

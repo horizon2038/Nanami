@@ -242,6 +242,9 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
     ] {
         for n in 0..=6 { assert_eq!(vm_supervisor_request(code, n), n == words); }
     }
+    for n in 0..=6 {
+        assert_eq!(vm_supervisor_request(OS_REQUEST_PROCESS_POPULATE_SNAPSHOT, n), matches!(n, 4 | 5));
+    }
     for code in [OS_REQUEST_EXIT, OS_REQUEST_PROCESS_EXEC_MEMORY, OS_REQUEST_PROCESS_SPAWN,
                  OS_REQUEST_MAPPING_RELEASE, OS_REQUEST_MAPPING_SHARE,
                  OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_PAGE] {

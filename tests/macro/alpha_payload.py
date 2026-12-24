@@ -3,6 +3,7 @@ from hashlib import sha256
 import struct
 import subprocess as sp
 from reference import ROOT, HERE, sha
+import worker_pair
 
 
 LAUNCH_SYMBOLS = {'__alpha_environment','__alpha_environment_end',
@@ -45,10 +46,12 @@ def loaded_elf(data):
     return sha256(data[:40]+data[48:58]+table+b''.join(sections)).hexdigest()
 
 
-def build(base,revision,directory):
+def build(base,revision,directory,*,worker=False):
     origin = (base/'revision').read_text().strip()
     files = sp.check_output(['git','diff','--name-only',origin,revision],cwd=ROOT,text=True).splitlines()
-    if origin!=revision and (not files or not all(f.startswith(('nanami/src/nanami_core/alpha/',
+    if worker:
+        worker_pair.check_sources(files)
+    elif origin!=revision and (not files or not all(f.startswith(('nanami/src/nanami_core/alpha/',
             'nanami/src/nanami_core/elf_loader/', 'tests/', 'docs/')) for f in files)):
         raise ValueError('expected only Alpha implementation, tests or documentation changes')
     service = directory/'alpha'

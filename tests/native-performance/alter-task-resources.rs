@@ -716,7 +716,7 @@ fn release_needs_the_original_task_range_and_nonzero_backing_generation() {
 fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
     let mut run = fault_route::Burst::new();
     let mut hints = Vec::new();
-    let mut observe = |stamp| run.observe(stamp, |local| { hints.push(local); Some(local) });
+    let mut observe = |stamp| run.observe(stamp, false, |local| { hints.push(local); Some(local) });
     for n in 0..7 { observe(Some(n)); }
     observe(None);
     for n in 10..17 { observe(Some(n)); }
@@ -751,19 +751,19 @@ fn only_an_accepted_hint_can_survive_short_interruptions() {
     let mut run = fault_route::Burst::new();
     for n in 0..8 {
         assert!(!run.retain_local(|| unreachable!()));
-        run.observe(Some(n), |local| { assert!(local); Some(true) });
+        run.observe(Some(n), false, |local| { assert!(local); Some(true) });
     }
     for n in 8..12 {
         assert!(run.retain_local(|| Some(n)));
     }
     assert!(!run.retain_local(|| unreachable!()));
     // A failed return leaves the original destination and budget intact.
-    run.observe(None, |local| { assert!(!local); None });
+    run.observe(None, false, |local| { assert!(!local); None });
     assert!(!run.retain_local(|| unreachable!()));
-    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
     assert!(!run.retain_local(|| unreachable!()));
     for n in 12..20 {
-        run.observe(Some(n), |local| { assert!(local); Some(false) });
+        run.observe(Some(n), false, |local| { assert!(local); Some(false) });
     }
     assert!(!run.retain_local(|| unreachable!()));
     assert!(run.unavailable());
@@ -773,21 +773,21 @@ fn only_an_accepted_hint_can_survive_short_interruptions() {
 fn a_qualifying_reply_alone_restarts_the_interruption_budget() {
     let mut run = fault_route::Burst::new();
     for n in 0..8 {
-        run.observe(Some(u64::MAX - 7 + n), |local| Some(local));
+        run.observe(Some(u64::MAX - 7 + n), false, |local| Some(local));
     }
     assert!(run.retain_local(|| Some(5)));
     assert!(run.retain_local(|| Some((1 << 20) - 1)));
     assert!(!run.retain_local(|| Some(1 << 20)));
-    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
     for n in 0..8 {
-        run.observe(Some(n), |local| Some(local));
+        run.observe(Some(n), false, |local| Some(local));
     }
     for n in 8..12 { assert!(run.retain_local(|| Some(n))); }
-    run.observe(Some(12), |_| unreachable!());
+    run.observe(Some(12), false, |_| unreachable!());
     for n in 13..17 { assert!(run.retain_local(|| Some(n))); }
-    run.observe(Some(17), |_| unreachable!());
+    run.observe(Some(17), false, |_| unreachable!());
     assert!(!run.retain_local(|| None));
-    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
     run.after_vfork_exec();
     run.startup_reply(Some(18), true, |local| Some(local));
     assert!(!run.retain_local(|| unreachable!()));
@@ -821,11 +821,11 @@ fn serial_exec_never_moves_an_unwaited_child_or_overwrites_a_local_burst() {
     }
     assert!(!run.starting());
     for n in 0..8 {
-        run.observe(Some(n), |local| { assert!(local); Some(true) });
+        run.observe(Some(n), false, |local| { assert!(local); Some(true) });
     }
     run.after_vfork_exec();
     assert!(!run.starting());
-    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
     run.after_vfork_exec();
     run.startup_reply(Some(1), true, |local| { assert!(local); Some(false) });
     assert!(run.unavailable());
@@ -855,13 +855,13 @@ fn serial_exec_caps_the_number_of_replies_and_releases_on_wakeup_or_gap() {
 #[test]
 fn failed_transfer_does_not_forget_the_return_destination() {
     let mut run = fault_route::Burst::new();
-    for n in 0..7 { run.observe(Some(n), |_| unreachable!()); }
-    run.observe(Some(7), |local| { assert!(local); Some(true) });
-    run.observe(None, |local| { assert!(!local); None });
+    for n in 0..7 { run.observe(Some(n), false, |_| unreachable!()); }
+    run.observe(Some(7), false, |local| { assert!(local); Some(true) });
+    run.observe(None, false, |local| { assert!(!local); None });
     let mut restored = false;
-    run.observe(None, |local| { assert!(!local); restored = true; Some(false) });
+    run.observe(None, false, |local| { assert!(!local); restored = true; Some(false) });
     assert!(restored);
-    run.observe(None, |_| unreachable!());
+    run.observe(None, false, |_| unreachable!());
 }
 
 #[test]
@@ -869,18 +869,18 @@ fn unavailable_placement_is_not_polled_on_every_batch() {
     let mut run = fault_route::Burst::new();
     let mut requested = 0;
     for n in 0..1024 {
-        run.observe(Some(n), |local| { assert!(local); requested += 1; Some(false) });
+        run.observe(Some(n), false, |local| { assert!(local); requested += 1; Some(false) });
     }
     assert_eq!(requested, 1);
     assert!(run.unavailable());
-    run.observe(None, |_| unreachable!());
+    run.observe(None, false, |_| unreachable!());
     run.peer_created();
     for n in 0..8 {
-        run.observe(Some(n), |local| { assert!(local); requested += 1; Some(true) });
+        run.observe(Some(n), false, |local| { assert!(local); requested += 1; Some(true) });
     }
     assert_eq!(requested, 2);
     run.peer_created();
-    run.observe(None, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -900,10 +900,10 @@ mod linux_file_burst {
                      SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_PRLIMIT64];
         for (i, nr) in calls.into_iter().enumerate() {
             let hit = setup_reply(nr, 0, false) || short_file_reply(nr, 0, || unreachable!());
-            burst.observe(hit.then_some(i as u64), &mut request);
+            burst.observe(hit.then_some(i as u64), false, &mut request);
             assert!(!setup_reply(nr, -9, false));
         }
-        burst.observe(None, &mut request);
+        burst.observe(None, false, &mut request);
         assert_eq!(moves, [true, false]);
         assert!(!setup_reply(SYS_MMAP, 0x10000, true));
         for nr in [SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_FUTEX, SYS_WRITE] {
@@ -926,11 +926,11 @@ mod linux_file_burst {
             let mut request = |local| { moves.push(local); Some(local) };
             for (i, nr) in [SYS_LSEEK, SYS_READ, write].into_iter().cycle().take(15).enumerate() {
                 let hit = short_file_reply(nr, 64, || true);
-                burst.observe(hit.then_some(i as u64), &mut request);
+                burst.observe(hit.then_some(i as u64), false, &mut request);
             }
             assert_eq!(moves, [true]);
             let non_file = short_file_reply(write, 1, || false);
-            burst.observe(non_file.then_some(15), |local| { moves.push(local); Some(local) });
+            burst.observe(non_file.then_some(15), false, |local| { moves.push(local); Some(local) });
             assert_eq!(moves, [true, false]);
         }
     }
@@ -960,16 +960,12 @@ mod linux_file_burst {
 const ENOENT: usize = 2;
 const ENOTDIR: usize = 20;
 const LINUX_PAGE_SIZE: usize = 4096;
-#[cfg(target_arch = "x86_64")]
-#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/file_burst.rs"]
-mod file_burst;
-
 #[test]
 fn dense_fault_placement_is_bounded_and_does_not_merge_syscall_samples() {
     let mut run = fault_route::Burst::new();
     let mut moves = Vec::new();
     let mut request = |local| { moves.push(local); Some(local) };
-    for t in 0..7 { run.observe(Some(t), &mut request); }
+    for t in 0..7 { run.observe(Some(t), false, &mut request); }
     for t in 7..14 { run.observe_fault(Some(t), &mut request); }
     assert!(!run.fault_local());
     run.observe_fault(Some(1 << 24), &mut request);
@@ -990,7 +986,7 @@ fn fault_lease_survives_uncertain_return_and_yields_on_next_syscall() {
         for t in 0..8 { run.observe_fault(Some(t), Some); }
         run.observe_fault(None, |local| { assert!(!local); reply });
         assert!(run.fault_local());
-        run.observe(Some(20), |local| { assert!(!local); Some(false) });
+        run.observe(Some(20), false, |local| { assert!(!local); Some(false) });
         assert!(!run.fault_local());
     }
 }
@@ -1008,4 +1004,40 @@ fn busy_or_unavailable_fault_placement_does_not_assume_a_transfer() {
     run.after_vfork_exec();
     for t in 0..24 { run.observe_fault(Some(t), |_| panic!("loader still owns placement")); }
     assert!(run.awaiting_parent());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/file_burst.rs"]
+mod file_burst;
+
+#[test]
+fn private_segment_setup_can_admit_a_dense_third_reply_but_never_a_pair() {
+    for private in [false, true] {
+        for gap in [1, 1 << 20, (1 << 20) + 1, (1 << 23) + 1] {
+            let mut burst = fault_route::Burst::new();
+            let mut moves = Vec::new();
+            let mut request = |local| { moves.push(local); Some(local) };
+            burst.observe(Some(u64::MAX - 1), private, |_| unreachable!());
+            burst.observe(Some(u64::MAX), private, |_| unreachable!());
+            burst.observe(Some(gap - 1), private, &mut request);
+            burst.observe(None, private, &mut request);
+            if private && gap <= 1 << 20 {
+                assert_eq!(moves, [true, false]);
+            } else {
+                assert!(moves.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn early_placement_does_not_replay_ambiguous_admission_or_forget_a_failed_return() {
+    let mut run = fault_route::Burst::new();
+    for i in 0..2 { run.observe(Some(i), true, |_| unreachable!()); }
+    run.observe(Some(2), true, |local| { assert!(local); None });
+    for i in 3..5 { run.observe(Some(i), true, |_| unreachable!()); }
+    run.observe(Some(5), true, |local| { assert!(local); Some(true) });
+    run.observe(None, false, |local| { assert!(!local); None });
+    run.observe(None, false, |local| { assert!(!local); Some(false) });
+    run.observe(None, false, |_| unreachable!());
 }

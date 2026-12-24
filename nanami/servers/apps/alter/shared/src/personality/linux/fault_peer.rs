@@ -302,7 +302,7 @@ mod native {
 
 /// Repeated in-memory I/O and short mapping calls return straight to the
 /// same supervisor. Only move a fault-blocked guest, before a local receiver
-/// is armed. A blocking call, unrelated work or error releases the hint.
+/// is armed. A parked call or a long gap ends the placement window.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn place(
     runtime: &mut Runtime, slot: usize, pid: Word, number: Word, args: [Word; 6],
@@ -391,6 +391,20 @@ pub fn place(
         },
         _ => false,
     };
+    if !short && runtime.loader_placement && task.burst.retain_local(|| {
+        // This only defers an affinity request. Do not change admission
+        // for a shared VM, a new image or a task handing off execution.
+        if !matches!(action, EmulationAction::Return(_))
+            || matches!(number, SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_CLONE3
+                | SYS_EXECVE | SYS_SCHED_YIELD | SYS_WAIT4 | SYS_RT_SIGRETURN)
+            || !task.vm_members.indices().eq([slot])
+        {
+            return None;
+        }
+        nanami_runtime::diagnostics::local_stamp()
+    }) {
+        return;
+    }
     let stamp = if short { nanami_runtime::diagnostics::local_stamp() } else { None };
     task.burst.observe(stamp, |local| {
             let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();

@@ -59,13 +59,13 @@ impl FaultRoute {
     }
 }
 
-/// Admission uses timestamps from the supervisor only. A gap or an
-/// unrelated operation ends the run. Failed hints never fail a syscall.
+/// Admission uses timestamps from the supervisor only. Brief interruptions
+/// may preserve an accepted hint but never count toward a new one.
 #[derive(Clone, Copy)]
 pub enum Burst {
     Idle,
     Counting { count: u8, last: u64 },
-    Local { last: u64 },
+    Local { last: u64, skipped: u8 },
     AwaitParent { left: u8 },
     Loading { left: u8, last: u64 },
     Unavailable,
@@ -103,6 +103,18 @@ impl Burst {
         matches!(*self, Self::AwaitParent { .. })
     }
 
+    // Restarting the eight-reply sample after every change of syscall mix
+    // can send a private worker home and straight back. Keep the timestamp
+    // of the last qualifying reply. Intervening replies cannot renew it.
+    pub fn retain_local(&mut self, stamp: impl FnOnce() -> Option<u64>) -> bool {
+        let Self::Local { last, skipped } = self else { return false };
+        if *skipped == 4 || !stamp().is_some_and(|t| t.wrapping_sub(*last) <= (1 << 20)) {
+            return false;
+        }
+        *skipped += 1;
+        true
+    }
+
     // Bound both the wait observation window and the number of replies
     // before we relinquish the temporary CPU. Never move a running task.
     pub fn startup_reply(
@@ -131,7 +143,7 @@ impl Burst {
         let close = |last| stamp.is_some_and(|t| t.wrapping_sub(last) <= Self::GAP);
         *self = match (*self, stamp) {
             (Self::Unavailable, _) => return,
-            (Self::Local { last }, Some(t)) if close(last) => Self::Local { last: t },
+            (Self::Local { last, .. }, Some(t)) if close(last) => Self::Local { last: t, skipped: 0 },
             (Self::Local { .. }, _) => {
                 // Retain the return destination on a failed transfer.
                 if request(false) != Some(false) { return; }
@@ -143,7 +155,7 @@ impl Burst {
                     Self::Counting { count: count + 1, last: t }
                 } else {
                     match request(true) {
-                        Some(true) => Self::Local { last: t },
+                        Some(true) => Self::Local { last: t, skipped: 0 },
                         Some(false) => Self::Unavailable,
                         None => Self::Idle,
                     }

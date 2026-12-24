@@ -107,13 +107,18 @@ def placement_diagnostic(head):
     return result
 
 
-def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=None, launch=None):
+def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=None, launch=None, boot_list=None):
     """Edit the ext2 partition in memory and verify all replacements before boot."""
     if dst.exists() or base.stat().st_size < OFFSET+SIZE:
         raise ValueError('need a new path and a complete Nanami disk')
     with os.fdopen(os.memfd_create('macro-root'),'w+b',buffering=0) as dev, base.open('rb') as src:
         devpath = f'/proc/{os.getpid()}/fd/{dev.fileno()}'
         head = src.read(OFFSET)
+        if boot_list is not None:
+            original, replacement = boot_list
+            if place or head.count(original) != 1 or len(original) != len(replacement):
+                raise ValueError('ambiguous boot list or changed geometry')
+            head = head.replace(original, replacement)
         if place:
             head = placement_diagnostic(head)
         binaries = {}

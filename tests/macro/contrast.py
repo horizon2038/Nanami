@@ -9,6 +9,7 @@ import tempfile
 from run import lock_runner, BENCH, M, ROOT, boot_images, build_alter, execute, read, check, sha
 from analyze import compare
 import alpha_payload
+import worker_pair
 from images import OFFSET
 from newc import ArchiveFull, replace_ext2
 from workloads import cases
@@ -40,6 +41,9 @@ def verify_pair(a,b):
                     build['commit']!=m['commit'] or build['sha256']!=m['binaries'][service]
                     or set(build['launch_symbols'])!=alpha_payload.LAUNCH_SYMBOLS):
                 raise ValueError('unexpected Alpha payload')
+        if 'alter_build' in a['metadata'] or 'alter_build' in b['metadata']:
+            worker_pair.check_pair(a['metadata'], b['metadata'])
+            return compare(b,a)
     elif service=='alter-linux':
         if a['metadata']['alter_build']['receiver_sha256']!=b['metadata']['alter_build']['receiver_sha256']:
             raise ValueError('the embedded receiver also changed')
@@ -143,14 +147,17 @@ def run(args,work):
         check(args.base/name,digest)
     servers = {}
     payloads = {}
-    if args.alpha:
+    if args.alpha or args.vm_worker:
         if manifest['commit']!=args.before:
             raise ValueError('Alpha control must match the prepared image')
         for key,revision in [('baseline',args.before),('candidate',args.after)]:
             folder = work/key
             folder.mkdir()
-            payloads[key] = alpha_payload.build(args.base,revision,folder)
-            servers[key] = None,None
+            payloads[key] = alpha_payload.build(args.base,revision,folder,worker=args.vm_worker)
+            server = build_alter(args.base,revision,folder,worker=True) if args.vm_worker else None
+            servers[key] = server,None
+        if args.vm_worker:
+            opts['supervisor_cpu'] = args.supervisor_cpu
     elif args.ext2_from or args.build_ext2:
         if manifest['commit']!=args.before:
             raise ValueError('expected the original filesystem service')
@@ -203,6 +210,10 @@ if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,required=True)
     target = p.add_mutually_exclusive_group()
+    target.add_argument('--vm-worker', action='store_true',
+                        help='compare matched Alpha and Alter supervisor endpoints')
+    p.add_argument('--supervisor-cpu', type=int, choices=(0,1),
+                   help='priority 21 CPU for --vm-worker, keeping @fork-local 4')
     target.add_argument('--alpha',action='store_true',help='replace just the Alpha boot member on both arms')
     target.add_argument('--ext2-from',type=Path,help='compare base with the ext2 service from this build')
     target.add_argument('--build-ext2',action='store_true',help='build and compare only the new ext2 service')
@@ -219,6 +230,11 @@ if __name__=='__main__':
     p.add_argument('--wait-lock',action='store_true',help='queue behind an active benchmark')
     args = p.parse_args()
     args.plans = [plan(raw) for raw in args.plans]
+    if args.vm_worker != (args.supervisor_cpu is not None):
+        p.error('--vm-worker and --supervisor-cpu must be specified together')
+    if args.vm_worker and (args.scope_tsc_hz is not None or args.blocks_only or
+                           any(args.supervisor_cpu >= c['vcpus'] for c in args.plans)):
+        p.error('VM worker comparisons require uninstrumented boots and a present CPU')
     if args.timeout<1:
         p.error('invalid timeout')
     if args.scope_tsc_hz is not None and (

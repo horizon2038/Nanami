@@ -5804,3 +5804,29 @@ reported neither an invariant TSC nor a rate in leaves 0x15, 0x16 or
 provide a production time source to the guest. This experiment retained
 the guest's counter coherence checks. See
 `bench/2026-12-24T08:04:41+09:00-utd-cpu1-clock-source.json`.
+
+### Repeating a paired supervisor protocol experiment
+
+Use a clean checkout with the submodules corresponding to the disk
+donor. Set `BASE` to the absolute directory of the prepared `ee8dfc11`
+image and input bundle. The following two plans reverse the launch order.
+Run again with CPU 0 for the primary and with one vCPU for the single-core
+control. Keep those configurations separate.
+
+```sh
+python3 -B tests/macro/contrast.py --base "$BASE" \
+    --before ee8dfc11 --after 2be91729 --vm-worker --supervisor-cpu 1 \
+    --wait-lock --timeout 240 --label 'Local snapshot population' \
+    --plan kvm 4 2 3 1 build-j4-pipe shell-exec build-j1 shell-substitution pipeline unpack-build-j4-pipe \
+    --plan kvm 4 2 3 1 build-j4-pipe shell-exec build-j1 shell-substitution pipeline unpack-build-j4-pipe
+```
+
+The command checks the donor, both Alpha copies, the Alter/Linux server
+and the embedded receiver. The two versions bind their matching VM worker
+protocols. Only the priority-21 preference changes between placement
+experiments. The ordinary `@fork-local 4` rule lets a new fork start by
+its supervisor and permits workers to spread to other CPUs. The raw
+latency study instead pins priorities 4 and 21 and verifies the guest
+APIC ID on both sides of each row. The two studies answer different
+questions. Keep the results of the normal deployment separate from the
+CPU 1 study.

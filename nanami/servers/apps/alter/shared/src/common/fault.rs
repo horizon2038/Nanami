@@ -64,6 +64,15 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                     fault.kernel_call_number, fault.architecture_fault_code);
                 syscall_profile::record_other(process.pid, syscall_profile::Other::MemoryFault, before);
                 if repaired {
+                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                    if runtime.loader_placement
+                        && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
+                        && process.personality == crate::state::OsPersonality::Linux
+                    {
+                        crate::linux::fault_peer::place_repaired_write(
+                            runtime, process.slot, process.pid, fault.architecture_fault_code,
+                        );
+                    }
                     return FaultAction::Continue {
                         hardware_context: fault.hardware_context,
                         hardware_context_count: 0,

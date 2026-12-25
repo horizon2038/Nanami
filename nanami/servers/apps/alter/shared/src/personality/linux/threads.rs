@@ -171,26 +171,3 @@ pub(super) fn clone_vm(
     }
     result
 }
-
-pub fn exit_peers(runtime: &mut Runtime, pid: Word, status: Word) {
-    let group = runtime.thread_group(pid);
-    let peers: alloc::vec::Vec<_> = runtime
-        .managed
-        .iter()
-        .filter(|process| {
-            process.pid != 0 && process.pid != pid && !process.exited && process.tgid == group
-        })
-        .map(|process| (process.pid, process.pcb))
-        .collect();
-    for (tid, pcb) in peers {
-        if super::fault_peer::suspend(runtime, tid, pcb).is_err() {
-            continue;
-        }
-        runtime.mark_process_exited(tid, status);
-        close_process_files(runtime, tid);
-        let _ = nanami_runtime::request_process_kill(tid, status);
-        if tid != group && nanami_runtime::request_process_reap(tid).is_ok() {
-            runtime.remove_process(tid);
-        }
-    }
-}

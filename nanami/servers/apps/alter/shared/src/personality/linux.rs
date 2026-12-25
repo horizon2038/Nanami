@@ -42,6 +42,9 @@ mod statfs;
 mod sysv_shm;
 #[path = "linux/threads.rs"]
 mod threads;
+#[path = "linux/group_exit.rs"]
+mod group_exit;
+pub(crate) use group_exit::GroupExit;
 #[path = "linux/vectored.rs"]
 mod vectored;
 
@@ -1028,7 +1031,7 @@ pub fn dispatch_syscall(
         ),
         SYS_EXIT | SYS_EXIT_GROUP => {
             if context.number == SYS_EXIT_GROUP {
-                threads::exit_peers(runtime, native_pid, context.args[0]);
+                GroupExit::Code(context.args[0]).exit_peers(runtime, native_pid);
             }
             let action = EmulationAction::Exit(context.args[0]);
             let last = runtime
@@ -1311,5 +1314,4 @@ pub use poll_wait::{
 };
 pub use terminal::wake_terminal_readers;
 pub use terminal_signals::handle_terminal_input;
-pub use threads::exit_peers as exit_thread_group;
 pub use wait_signals::wake_waiter_for_child;

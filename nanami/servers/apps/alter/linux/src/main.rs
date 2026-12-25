@@ -243,22 +243,18 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                     },
                     FaultAction::Park => ReplyAction::DropReply,
                     FaultAction::Terminate { pid, status } => {
-                        if runtime
+                        let signal = runtime
                             .managed_process(pid)
                             .and_then(|process| process.signals())
-                            .is_some_and(|signals| signals.exit_signal != 0)
-                        {
-                            linux::exit_thread_group(&mut runtime, pid, status);
+                            .map_or(0, |state| state.exit_signal);
+                        if signal != 0 {
+                            linux::GroupExit::Signal(signal).exit_peers(&mut runtime, pid);
                         }
                         runtime.mark_process_exited(pid, status);
                         // Zombies retain exit status, not open pipe writers.
                         linux::close_process_files(&mut runtime, pid);
                         notify_terminal_process_exit(&mut runtime, pid, status);
                         let _ = nanami_runtime::request_process_kill(pid, status);
-                        let signal = runtime
-                            .managed_process(pid)
-                            .and_then(|process| process.signals())
-                            .map_or(0, |state| state.exit_signal);
                         let (code, detail) = if signal == 0 {
                             (1, status)
                         } else {

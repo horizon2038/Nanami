@@ -83,8 +83,13 @@ mod futex {
 mod posix_timers {
     pub fn refresh_pending(_: &mut super::Runtime, _: usize) {}
 }
-mod threads {
-    pub(super) fn exit_peers(_: &mut super::Runtime, _: usize, _: usize) {}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/group_exit.rs"]
+mod group_exit;
+use group_exit::GroupExit;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/child_wait.rs"]
+mod child_wait;
+fn wait_target_matches(pid: Word, target: Word, _: Word, _: Word) -> bool {
+    pid == target
 }
 use process::{HardwareContext, LinuxSyscallContext};
 enum EmulationAction { Return(isize), Park }
@@ -675,6 +680,41 @@ fn signal_group_runtime(count: usize) -> Runtime {
         });
     }
     r
+}
+
+#[test]
+fn worker_group_exit_reports_the_cause_on_the_waitable_leader() {
+    for leader_exited in [false, true] {
+        for fatal in [true, false] {
+            let mut r = signal_group_runtime(3);
+            r.managed[0].signals_mut().set_action(
+                signals::SIGCHLD, Action { handler: 0x2000, ..Action::default() },
+            );
+            for task in &mut r.managed[1..] {
+                task.tgid = 11;
+                task.parent_pid = 10;
+            }
+            if leader_exited {
+                r.mark_process_exited(11, 7);
+                assert_eq!(r.child_wait_event(10, 11, true, false, false), None);
+            }
+            if fatal {
+                delivery::terminate(&mut r, 12, 11);
+            } else {
+                GroupExit::Code(139).exit_peers(&mut r, 12);
+                r.mark_process_exited(12, 139);
+                delivery::notify_child(&mut r, 12, 1, 139);
+            }
+            assert!(r.managed_process(12).is_none());
+            let expected = if fatal { 11 } else { 139 << 8 };
+            assert_eq!(r.child_wait_event(10, 11, true, false, false), Some((11, expected, true)));
+            let (info, _) = r.managed[0].signals_mut()
+                .take_matching_record(signals::bit(signals::SIGCHLD)).unwrap();
+            let expected = if fatal { Info::child(11, 2, 11) } else { Info::child(11, 1, 139) };
+            assert_eq!(info.bytes, expected.bytes);
+            BACKEND.with_borrow(|b| assert_eq!(b.pidfd_exits, [11]));
+        }
+    }
 }
 
 #[test]

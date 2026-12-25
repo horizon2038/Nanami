@@ -572,7 +572,7 @@ pub fn terminate(runtime: &mut Runtime, pid: Word, signal: Word) {
     {
         return;
     }
-    super::threads::exit_peers(runtime, pid, 128 + signal);
+    GroupExit::Signal(signal).exit_peers(runtime, pid);
     if nanami_runtime::request_process_kill(pid, signal).is_err() {
         return;
     }

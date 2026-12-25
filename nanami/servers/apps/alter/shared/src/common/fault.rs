@@ -361,16 +361,6 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent, process: FaultP
             && matches!(fault.architecture_fault_code, 1 | 3) => 5,
         _ => 11,
     };
-    let state = runtime.managed[process.slot].signals_mut();
-    // Synchronous faults cannot be left pending forever behind a blocked/ignored action.
-    if state.blocked & crate::common::signals::bit(signal) != 0 || state.action(signal).handler == 1
-    {
-        state.exit_signal = signal;
-        return FaultAction::Terminate {
-            pid,
-            status: 128 + signal,
-        };
-    }
     let address = if matches!(fault.reason, 1 | 2) {
         fault.kernel_call_number
     } else {
@@ -385,36 +375,23 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent, process: FaultP
     };
     let signal_address = if signal == 5 { 0 } else { address };
     let info = crate::common::signals::Info::fault(signal, code, signal_address);
-    let _ = crate::linux::signals_runtime::queue(runtime, pid, info);
-    let Ok(mut registers) = crate::process::read_hardware_context(process.pcb) else {
-        runtime.managed[process.slot].signals_mut().exit_signal = signal;
-        return FaultAction::Terminate {
-            pid,
-            status: 128 + signal,
-        };
+    let exception = crate::linux::signals_runtime::Exception {
+        reason: fault.reason,
+        code: fault.architecture_fault_code,
+        address,
     };
-    match crate::linux::signals_runtime::deliver(runtime, pid, &mut registers, None) {
-        crate::linux::signals_runtime::Delivery::Handler => {
-            // A9N's inline fault-reply context applies only to INVALID_KERNEL_CALL.
-            if crate::process::write_hardware_context(process.pcb, &registers).is_ok() {
-                return FaultAction::Continue {
-                    hardware_context: registers,
-                    hardware_context_count: 0,
-                };
-            }
-        }
-        crate::linux::signals_runtime::Delivery::Terminate(signal) => {
-            return FaultAction::Terminate {
+    match crate::linux::signals_runtime::deliver_fault(runtime, process.slot, info, exception) {
+        Ok(hardware_context) => FaultAction::Continue {
+            hardware_context,
+            hardware_context_count: 0,
+        },
+        Err(signal) => {
+            runtime.managed[process.slot].signals_mut().exit_signal = signal;
+            FaultAction::Terminate {
                 pid,
                 status: 128 + signal,
-            };
+            }
         }
-        _ => {}
-    }
-    runtime.managed[process.slot].signals_mut().exit_signal = signal;
-    FaultAction::Terminate {
-        pid,
-        status: 128 + signal,
     }
 }
 

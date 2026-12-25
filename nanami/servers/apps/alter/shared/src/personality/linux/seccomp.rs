@@ -115,7 +115,7 @@ pub(crate) fn signal(
                 info.bytes[24..28].copy_from_slice(&(context.number as u32).to_ne_bytes());
                 info.bytes[28..32].copy_from_slice(&filter::ARCH.to_ne_bytes());
                 if super::signals_runtime::enter_handler(
-                    runtime, pid, &mut saved, None, info, action,
+                    runtime, pid, &mut saved, None, info, action, None,
                 )
                 .is_ok()
                     && (fast || crate::process::write_hardware_context(pcb, &saved).is_ok())

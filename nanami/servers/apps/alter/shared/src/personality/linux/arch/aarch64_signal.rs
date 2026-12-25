@@ -26,6 +26,12 @@ pub fn return_frame_address(registers: &[usize]) -> Option<usize> {
     Some(registers[SP])
 }
 
+pub fn save_fault(frame: &mut [u8], reason: usize, _: usize, address: usize) {
+    if matches!(reason, 1 | 2) {
+        put(frame, MCONTEXT_OFFSET, address); // sigcontext.fault_address
+    }
+}
+
 pub fn save(frame: &mut [u8], registers: &[usize], _: usize, _: usize) {
     frame.fill(0);
     for (index, value) in registers[..34].iter().enumerate() {

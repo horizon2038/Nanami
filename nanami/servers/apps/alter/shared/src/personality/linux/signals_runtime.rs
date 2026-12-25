@@ -155,6 +155,41 @@ fn install_trampoline(runtime: &mut Runtime, pid: Word) -> Result<Word, i32> {
     Ok(address)
 }
 
+pub(crate) struct Exception {
+    pub reason: Word,
+    pub code: Word,
+    pub address: Word,
+}
+
+/// A CPU exception belongs to this exact instruction. Neither coalesce it with
+/// queued signals nor let an unrelated pending signal take its register frame.
+pub(crate) fn deliver_fault(
+    runtime: &mut Runtime,
+    slot: usize,
+    info: Info,
+    exception: Exception,
+) -> Result<HardwareContext, Word> {
+    let process = &runtime.managed[slot];
+    let (pid, pcb) = (process.pid, process.pcb);
+    let signal = info.signal();
+    let state = process.signals().ok_or(signal)?;
+    if state.pending_mask() & signals::bit(signals::SIGKILL) != 0 {
+        return Err(signals::SIGKILL);
+    }
+    let action = state.action(signal);
+    if state.blocked & signals::bit(signal) != 0
+        || matches!(action.handler, signals::SIG_DFL | signals::SIG_IGN)
+    {
+        return Err(signal);
+    }
+    // A9N's inline reply context applies only to INVALID_KERNEL_CALL.
+    let mut registers = read_hardware_context(pcb).map_err(|_| signal)?;
+    enter_handler(runtime, pid, &mut registers, None, info, action, Some(exception))
+        .map_err(|_| 11usize)?;
+    write_hardware_context(pcb, &registers).map_err(|_| signal)?;
+    Ok(registers)
+}
+
 pub(super) fn enter_handler(
     runtime: &mut Runtime,
     pid: Word,
@@ -162,6 +197,7 @@ pub(super) fn enter_handler(
     context: Option<LinuxSyscallContext>,
     info: Info,
     action: Action,
+    exception: Option<Exception>,
 ) -> Result<(), i32> {
     if !signal_frame::user_address(action.handler) {
         return Err(EFAULT);
@@ -226,6 +262,9 @@ pub(super) fn enter_handler(
         ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, signal_frame::FRAME_BYTES)
     };
     signal_frame::save(frame, registers, restorer, address);
+    if let Some(exception) = exception {
+        signal_frame::save_fault(frame, exception.reason, exception.code, exception.address);
+    }
     if onstack {
         stack.flags |= SS_ONSTACK;
     }
@@ -391,7 +430,7 @@ pub fn deliver(
             state.exit_signal = signal;
             return Delivery::Terminate(signal);
         }
-        if enter_handler(runtime, pid, registers, interrupted, info, action).is_err() {
+        if enter_handler(runtime, pid, registers, interrupted, info, action, None).is_err() {
             runtime
                 .managed_process_mut(pid)
                 .unwrap()

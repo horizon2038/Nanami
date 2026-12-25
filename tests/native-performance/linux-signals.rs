@@ -26,6 +26,29 @@ mod x86;
 use signals::*;
 
 #[test]
+fn fault_fields_are_arch_specific_and_not_inherited_by_async_frames() {
+    let mut frame = [0; x86::FRAME_BYTES];
+    let base = x86::MCONTEXT_OFFSET;
+    x86::save_fault(&mut frame, 2, 0x14, 0x5000);
+    assert_eq!(get(&frame, base + 19 * 8), 0x14);
+    assert_eq!(get(&frame, base + 20 * 8), 14);
+    assert_eq!(get(&frame, base + 22 * 8), 0x5000);
+    x86::save(&mut frame, &[0; 35], 0, 0);
+    assert_eq!(&frame[base + 19 * 8..base + 23 * 8], &[0; 32]);
+    x86::save_fault(&mut frame, 7, 3, 0x4000);
+    assert_eq!(get(&frame, base + 20 * 8), 3);
+    assert_eq!(get(&frame, base + 19 * 8), 0);
+    assert_eq!(get(&frame, base + 22 * 8), 0);
+    x86::save_fault(&mut frame, 3, 0, 0x4000);
+    assert_eq!(get(&frame, base + 20 * 8), 6);
+
+    let mut frame = [0; arm::FRAME_BYTES];
+    arm::save_fault(&mut frame, 1, 0, 0x3000);
+    assert_eq!(get(&frame, arm::MCONTEXT_OFFSET), 0x3000);
+    assert_eq!(get(&frame, arm::MCONTEXT_OFFSET + 8), 0);
+}
+
+#[test]
 fn clone_clear_sighand_preserves_mask_altstack_and_ignored_handlers_without_mutating_parent() {
     let mut parent = Signals::new();
     parent.blocked = bit(12);

@@ -1564,6 +1564,12 @@ clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
 Install it as `/alter/linux/bin/signal-peer` in a disposable image and run
 `tests/alter-linux/qemu-smoke.py --image IMAGE --smp 4 --program signal-peer`.
 
+For the synchronous fault check, substitute `signal-fault-x86_64.S` and
+`signal-fault` in the build and run commands above. The guest recovers from
+an unmapped read and write by advancing RIP in each handler. Status 73
+indicates failure to observe the expected si_addr, CR2, trap number, user
+and write bits, or interrupted instruction address.
+
 The raw `signals.c` / `signals-x86_64.S` fixture is included in the Negoto smoke
 image. It checks SIGALRM during a syscall-free assembly loop, preservation of
 RCX/R11 and callee-saved registers, and STOP/CONT plus a pending handler during

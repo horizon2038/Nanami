@@ -586,6 +586,53 @@ fn saved_context() -> HardwareContext {
 }
 
 #[test]
+fn hardware_fault_keeps_its_own_frame_and_does_not_consume_async_signals() {
+    let mut runtime = Runtime::new();
+    // A synchronous exception has already stopped the thread in fault IPC.
+    BACKEND.with_borrow_mut(|backend| backend.stopped = true);
+    runtime.queue(10);
+    let state = runtime.managed[0].signals_mut();
+    state.set_action(11, state.action(10));
+    let queued = Info::new(11, -6, 20);
+    assert!(state.enqueue(queued));
+    let info = Info::fault(11, 1, 0x57c);
+    let fault = delivery::Exception { reason: 1, code: 4, address: 0x57c };
+    delivery::deliver_fault(&mut runtime, 0, info, fault).unwrap();
+    assert_eq!(calls(), ["read", "write"]);
+    assert_eq!(saved_context()[signal_frame::PC], 0x4000);
+    BACKEND.with_borrow(|backend| {
+        let offset = signal_frame::INFO_OFFSET;
+        assert_eq!(&backend.frame[offset..offset + 128], &info.bytes);
+    });
+    let state = runtime.managed[0].signals_mut();
+    assert_eq!(state.next().unwrap().signal(), 10);
+    assert!(state.next().is_none()); // Handler masks SIGSEGV until sigreturn.
+    assert_eq!(state.take_matching(!0).unwrap().bytes, queued.bytes);
+}
+
+#[test]
+fn undeliverable_faults_and_pending_kill_do_not_enter_a_handler() {
+    for (handler, blocked, kill, expected) in [
+        (0, 0, false, 11),
+        (1, 0, false, 11),
+        (0x2000, 1 << 10, false, 11),
+        (0x2000, 0, true, 9),
+    ] {
+        let mut runtime = Runtime::new();
+        let state = runtime.managed[0].signals_mut();
+        state.set_action(11, Action { handler, ..state.action(10) });
+        state.blocked = blocked;
+        if kill {
+            assert!(state.enqueue_group(Info::new(9, 0, 20)));
+        }
+        let info = Info::fault(11, 1, 0x57c);
+        let fault = delivery::Exception { reason: 1, code: 4, address: 0x57c };
+        assert_eq!(delivery::deliver_fault(&mut runtime, 0, info, fault), Err(expected));
+        assert!(calls().is_empty());
+    }
+}
+
+#[test]
 fn running_target_is_stopped_before_sampling_and_retains_its_continuation() {
     let mut runtime = Runtime::new();
     let original = BACKEND.with(|state| state.borrow().registers);

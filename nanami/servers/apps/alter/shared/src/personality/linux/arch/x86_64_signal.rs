@@ -55,6 +55,23 @@ pub fn save(frame: &mut [u8], registers: &[usize], restorer: usize, address: usi
     fp[XSTATE_BYTES..EXTENDED_BYTES].copy_from_slice(&0x4650_5845u32.to_le_bytes());
 }
 
+pub fn save_fault(frame: &mut [u8], reason: usize, code: usize, address: usize) {
+    const REG_ERR: usize = MCONTEXT_OFFSET + 19 * 8;
+    const REG_TRAPNO: usize = MCONTEXT_OFFSET + 20 * 8;
+    const REG_CR2: usize = MCONTEXT_OFFSET + 22 * 8;
+    let vector = match reason {
+        1 | 2 => {
+            put(frame, REG_ERR, code);
+            put(frame, REG_CR2, address);
+            14 // #PF
+        }
+        3 => 6, // #UD
+        7 if matches!(code, 1 | 3) => code, // #DB or #BP
+        _ => return,
+    };
+    put(frame, REG_TRAPNO, vector);
+}
+
 pub fn enter(registers: &mut [usize], address: usize, handler: usize, signal: usize, trampoline: usize) {
     registers[4] = signal;
     registers[5] = address + INFO_OFFSET;

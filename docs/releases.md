@@ -1,5 +1,16 @@
 # Nanami Releases
 
+## v0.11.1
+
+- Route supervised sparse unmaps, initialized mappings, protection changes and deferred snapshot faults through the local Alpha worker. Batch page view revocations.
+- Keep dense sequences of private loader requests and shared address space write faults close to the UtD receiver for a bounded time.
+- Batch physical allocation accounting during process teardown while preserving ownership of unprocessed pages on failure.
+- Coalesce sequential ext2 reads and metadata writes, retain more clean blocks and skip writes when cached contents match the durable copy.
+- Reuse larger versioned ELF executables and place ext2 and virtio-net near the services that use them.
+- Expand paired KVM benchmarks with CPU placement checks, fork and mapping lifetime measurements, and per-workload disk counters.
+
+The prebuilt images include native Nanami services and Alter. Debian and other guest programs require a custom rootfs. The kernel remains A9N v0.6.1.
+
 ## v0.11.0
 
 - Run Alpha workers on x86_64 application processors with separate address spaces, capability roots, stacks and IPC endpoints.
@@ -73,8 +84,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.11.0 -F /path/to/release-notes.txt
-git push origin v0.11.0
+git tag -a v0.11.1 -F /path/to/release-notes.txt
+git push origin v0.11.1
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -97,7 +108,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.11.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.11.1-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

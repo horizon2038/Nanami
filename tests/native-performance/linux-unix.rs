@@ -17,7 +17,7 @@ pub type Word = usize;
 pub use nanami_uapi::os::ProcessMemoryTransfer;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/owned_gather.rs"]
 mod owned_gather;
-const LINUX_FD_MAX: usize = 64;
+const LINUX_FD_MAX: usize = 320;
 const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 4;
 #[derive(Debug, Clone, Copy)]
@@ -1764,6 +1764,55 @@ fn send_rights(r: &mut Runtime, socket: i32, fds: &[i32], bytes: &[u8]) -> Emula
 fn addr(bytes: &[u8]) -> Vec<u8> {
     [vec![1, 0], bytes.to_vec()].concat()
 }
+#[test]
+fn seqpacket_accepts_linux_scm_max_fd_with_aligned_credentials() {
+    let mut r = Runtime::new();
+    let [tx, rx] = pair(&mut r, SOCK_SEQPACKET | LINUX_SOCK_NONBLOCK);
+    enable_passcred(&mut r, rx);
+    let event = eventfd::create(&mut r, 10, 1, 0).unwrap();
+    let original = r.linux_file(10, event).unwrap().resource;
+    assert_eq!(send_rights(&mut r, tx, &[event as i32; 254], b"x"),
+        EmulationAction::Return(-(EINVAL as isize)));
+    assert_eq!(send_rights(&mut r, tx, &[event as i32; 253], b"y"),
+        EmulationAction::Return(1));
+    close_linux_fd(&mut r, 10, event).unwrap();
+    let mut out = [0u8; 1];
+    let mut iov = [Iov { pointer: out.as_mut_ptr() as Word, len: 1 }];
+    let mut control = [0xffu8; 1065];
+    let mut msg = header(&mut iov, &mut control[..1064]);
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG,
+        [rx as Word, &mut msg as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+        EmulationAction::Return(1));
+    assert_eq!(out, *b"y");
+    assert_eq!(msg.control_len, 1064);
+    assert_eq!(msg.flags & MSG_CTRUNC as u32, 0);
+    assert_eq!(&control[32..40], &1028u64.to_ne_bytes());
+    assert_eq!(&control[1060..], &[0, 0, 0, 0, 0xff]);
+    for value in control[48..1060].chunks_exact(4) {
+        let fd = u32::from_ne_bytes(value.try_into().unwrap()) as Word;
+        let file = r.linux_file(10, fd).unwrap();
+        assert_eq!(file.resource, original);
+        assert_ne!(file.flags & LINUX_FD_CLOEXEC, 0);
+        close_linux_fd(&mut r, 10, fd).unwrap();
+    }
+    assert!(r.poll_objects.get(original).is_none());
+}
+
+#[test]
+fn seqpacket_recvmsg_ignores_nosignal_on_nonblocking_reads() {
+    let mut r = Runtime::new();
+    let [tx, rx] = pair(&mut r, SOCK_SEQPACKET | LINUX_SOCK_NONBLOCK);
+    let mut out = [0u8; 1];
+    let mut iov = [Iov { pointer: out.as_mut_ptr() as Word, len: 1 }];
+    let mut msg = header(&mut iov, &mut []);
+    let args = [rx as Word, &mut msg as *mut _ as Word, MSG_NOSIGNAL, 0, 0, 0];
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(-(EAGAIN as isize)));
+    assert_eq!(send(&mut r, tx, b"z"), EmulationAction::Return(1));
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, args), EmulationAction::Return(1));
+    assert_eq!(out, *b"z");
+    assert_eq!(msg.flags, 0);
+}
+
 #[test]
 fn pidfd_rights_survive_sender_close_and_keep_the_same_process_reference() {
     let mut runtime = Runtime::new();

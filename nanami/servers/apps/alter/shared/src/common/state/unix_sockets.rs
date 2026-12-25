@@ -17,7 +17,8 @@ const LOOKUP_SLOTS: usize = match option_env!("NANAMI_UNIX_SOCKET_LOOKUP") {
 };
 pub const QUEUE_BYTES: usize = 64 * 1024;
 pub const QUEUE_MESSAGES: usize = 256;
-pub const RIGHTS_LIMIT: usize = 64;
+// Linux SCM_MAX_FD. Also bound each receive queue to one full batch.
+pub const RIGHTS_LIMIT: usize = 253;
 // Retain at most one small, drained payload per endpoint. Large transfers
 // must not leave a queue-sized allocation behind on every idle connection.
 pub const STREAM_SPARE_BYTES: usize = 4096;

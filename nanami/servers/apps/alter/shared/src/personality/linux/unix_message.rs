@@ -451,7 +451,7 @@ fn send(
     if kind == Kind::Stream && total == 0 {
         return Ok(0);
     }
-    let files = rights(runtime, pid, message)?;
+    let mut files = rights(runtime, pid, message)?;
     let target = socket(runtime, destination)?;
     let available = limit.saturating_sub(target.queued_bytes);
     if (kind == Kind::Stream && available == 0)
@@ -516,13 +516,12 @@ fn send(
         .packets
         .try_reserve(1)
         .map_err(|_| ENOMEM)?;
-    let mut held = Vec::new();
-    held.try_reserve_exact(files.len()).map_err(|_| ENOMEM)?;
-    for file in files {
-        match duplicate_linux_file(runtime, file) {
-            Ok(file) => held.push(file),
+    // Only the successfully duplicated prefix belongs to the queue.
+    for index in 0..files.len() {
+        match duplicate_linux_file(runtime, files[index]) {
+            Ok(file) => files[index] = file,
             Err(error) => {
-                for file in held {
+                for file in files.into_iter().take(index) {
                     release_held(runtime, file);
                 }
                 return Err(error);
@@ -532,12 +531,12 @@ fn send(
     let target = runtime.unix_sockets.get_mut(destination).unwrap();
     let became_readable = target.packets.is_empty();
     target.queued_bytes += count;
-    target.queued_rights += held.len();
+    target.queued_rights += files.len();
     target.packets.push_back(Packet {
         sender,
         data,
         offset: 0,
-        rights: held,
+        rights: files,
         source,
     });
     // More data in an already-readable queue cannot wake another reader.
@@ -574,7 +573,7 @@ fn receive(
     flags: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
-    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC) != 0 {
+    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL) != 0 {
         return Err(EOPNOTSUPP);
     }
     let capacity = length(message)?.min(QUEUE_BYTES);
@@ -797,7 +796,16 @@ fn receive(
             }
             let mut control_len = cred_space;
             if cred_space != 0 || !descriptors.is_empty() {
-                let mut control = [0u8; 32 + 16 + RIGHTS_LIMIT * 4];
+                let len = 16 + descriptors.len() * 4;
+                if !descriptors.is_empty() {
+                    control_len = (cred_space + len.next_multiple_of(8)).min(space);
+                }
+                // At most 32 + CMSG_SPACE(SCM_MAX_FD * 4) bytes in the shared
+                // transfer page. Format full credentials even for short copyout.
+                let control = unsafe {
+                    core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, control_len.max(28))
+                };
+                control.fill(0);
                 if let Some(id) = sender {
                     control[..8].copy_from_slice(&(cred_space.min(28) as u64).to_ne_bytes());
                     control[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
@@ -807,8 +815,6 @@ fn receive(
                     control[24..28].copy_from_slice(&id.gid.to_ne_bytes());
                 }
                 if !descriptors.is_empty() {
-                    let len = 16 + descriptors.len() * 4;
-                    control_len = (cred_space + ((len + 7) & !7)).min(space);
                     let rights = &mut control[cred_space..];
                     rights[..8].copy_from_slice(&(len as u64).to_ne_bytes());
                     rights[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
@@ -817,13 +823,6 @@ fn receive(
                         rights[16 + index * 4..20 + index * 4]
                             .copy_from_slice(&(*fd as u32).to_ne_bytes());
                     }
-                }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        control.as_ptr(),
-                        runtime.posix_shm as *mut u8,
-                        control_len,
-                    );
                 }
                 write_target_memory(runtime, pid, message.control, control_len)
                     .map_err(|_| EFAULT)?;

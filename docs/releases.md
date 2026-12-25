@@ -1,5 +1,16 @@
 # Nanami Releases
 
+## v0.11.2
+
+- Deliver synchronous CPU faults directly to Alter/Linux signal handlers without consuming unrelated pending signals. Include the x86_64 trap number and page fault details or the AArch64 fault address in the signal frame.
+- Preserve x87, SSE and AVX state across nested Linux signal handlers on x86_64, including handlers that use `SA_RESTORER`.
+- Report the signal that killed a worker thread in the thread group's wait status, even if the leader already exited. Keep explicit exit codes such as `exit_group(139)` distinct from signal termination.
+- Allow up to 253 file descriptors per `SCM_RIGHTS` batch on Unix sockets and accept `MSG_NOSIGNAL` on receive.
+- Include the last trapped syscall in Linux exit and fault diagnostics. Report Unix socket disconnects once per endpoint and event.
+- Add host regression tests for signal delivery, wait status and Unix sockets, plus x86_64 guest tests for nested signal handlers and page fault recovery.
+
+The prebuilt images include native Nanami services and Alter. Debian and other guest programs require a custom rootfs. The kernel remains A9N v0.6.1.
+
 ## v0.11.1
 
 - Route supervised sparse unmaps, initialized mappings, protection changes and deferred snapshot faults through the local Alpha worker. Batch page view revocations.
@@ -84,8 +95,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.11.1 -F /path/to/release-notes.txt
-git push origin v0.11.1
+git tag -a v0.11.2 -F /path/to/release-notes.txt
+git push origin v0.11.2
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -108,7 +119,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.11.1-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.11.2-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

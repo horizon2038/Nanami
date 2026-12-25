@@ -555,7 +555,12 @@ fn option(
             },
             SO_ERROR => {
                 let pending = &mut runtime.unix_sockets.get_mut(id).ok_or(EBADF)?.reset_pending;
-                if core::mem::take(pending) { ECONNRESET as u32 } else { 0 }
+                if core::mem::take(pending) {
+                    report_disconnect(runtime, pid, id, args[0], SYS_GETSOCKOPT, ECONNRESET);
+                    ECONNRESET as u32
+                } else {
+                    0
+                }
             }
             SO_SNDBUF => socket.send_limit as u32,
             SO_RCVBUF => socket.receive_limit as u32,
@@ -573,6 +578,44 @@ fn option(
     }
     write_target_memory(runtime, pid, args[3], size.min(capacity)).map_err(|_| EFAULT)?;
     write_u32_to_target(runtime, pid, args[4], size as u32).map(|_| 0)
+}
+
+// Use the held description, not the current FD table: a parked descriptor
+// may already have been closed and its number reused for a different socket.
+pub(super) fn report_disconnect(
+    runtime: &mut Runtime,
+    pid: Word,
+    id: Word,
+    fd: Word,
+    syscall: Word,
+    errno: i32,
+) {
+    let (bit, event) = match errno {
+        EPIPE => (1, "EPIPE"),
+        ECONNRESET => (2, "ECONNRESET"),
+        0 => (4, "EOF"),
+        _ => return,
+    };
+    let Some(socket) = runtime.unix_sockets.get_mut(id) else {
+        return;
+    };
+    if socket.kind == Kind::Datagram || socket.reported_disconnects & bit != 0 {
+        return;
+    }
+    let peer = socket.peer.unwrap_or(0);
+    let queued = socket.queued_bytes;
+    let write_closed = socket.write_closed;
+    socket.reported_disconnects |= bit;
+    let Some(task) = runtime.managed_process(pid) else {
+        return;
+    };
+    if errno == 0 && !diagnostics::verbose(task) {
+        return;
+    }
+    nanami_runtime::println!(
+        "[alter/linux] unix disconnect pid={} tgid={} image={:?} fd={} socket={} peer={} syscall={} event={} queued={} write_closed={}",
+        pid, task.tgid, diagnostics::image(task), fd, id, peer, syscall, event, queued, write_closed
+    );
 }
 
 pub(super) fn nonblocking(runtime: &Runtime, file: LinuxFile) -> bool {

@@ -572,9 +572,38 @@ P_ALL/P_PID/P_PGID/P_PIDFD, WNOWAIT and nonblocking waits. A parked wait keeps
 the target resolved at entry across pidfd replacement or a change of the
 caller's process group. A new call resolves its arguments again. `pidfd_send_signal`
 supports flags zero and a null siginfo pointer; other siginfo forms are rejected.
+If a worker dies from a fatal signal, the waitable group leader carries that
+signal even if the leader previously exited. Explicit `exit_group(139)` remains
+a normal exit with status 139, not death by signal 11.
+
 `getpriority`/`setpriority` retain nice values across fork/exec and apply them
 to existing native task priorities. Raising priority requires unavailable
 CAP_SYS_NICE and is rejected rather than silently succeeding.
+
+### Exit and local IPC diagnostics
+
+The Alter/Linux debug console reports fatal signals and nonzero exits without
+syscall tracing. `pid` identifies the initiating task (TID); match `tgid` to the
+guest process ID and `image` to the bounded executable label. Synchronous faults
+include the PC, fault reason, address (PC for non-memory faults) and architecture
+code. A termination at syscall return reports the syscall number instead of a
+fault address. A native status observation does not imply a Linux signal.
+
+`last_syscall` is the most recent syscall recorded by the supervisor before
+exit, including a parked call; `-1` means none. It excludes the terminating
+`exit` or `exit_group` and calls handled entirely by the UtD receiver.
+Only `-t` reports the previous return value.
+
+Stream and sequenced-packet AF_UNIX errors report `EPIPE` or `ECONNRESET`
+once per endpoint and event, including resets consumed through `SO_ERROR`.
+The socket and peer IDs identify endpoints, not processes. The FD is the
+original syscall argument even when a parked FD has since been reused.
+An error or EOF alone does not establish why the peer closed.
+
+For successful exits and peer EOF, use `alter -d` or, for a context launched
+by negoto, set `NANAMI_LINUX_EXIT_TRACE=surf,WebKitWebProcess` **at build time**.
+The filter matches exact image labels; `1` selects all images. The filter only
+adds events and does not suppress abnormal exits from other tasks.
 
 ### Task identity and control
 

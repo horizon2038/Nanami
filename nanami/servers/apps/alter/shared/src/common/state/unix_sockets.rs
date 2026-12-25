@@ -90,6 +90,8 @@ pub struct Socket {
     pub read_closed: bool,
     pub write_closed: bool,
     pub reset_pending: bool,
+    // Shared by duplicated descriptors and retries of parked I/O.
+    pub reported_disconnects: u8,
     pub receive_limit: usize,
     pub send_limit: usize,
     pub marked: bool,
@@ -119,6 +121,7 @@ impl Socket {
             read_closed: false,
             write_closed: false,
             reset_pending: false,
+            reported_disconnects: 0,
             receive_limit: QUEUE_BYTES,
             send_limit: QUEUE_BYTES,
             marked: false,

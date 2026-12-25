@@ -399,6 +399,7 @@ fn send(
     file: LinuxFile,
     message: &Message,
     flags: Word,
+    context: &LinuxSyscallContext,
 ) -> Result<Word, i32> {
     if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return Err(EOPNOTSUPP);
@@ -411,10 +412,10 @@ fn send(
     }
     if this.reset_pending && kind == Kind::SeqPacket {
         runtime.unix_sockets.get_mut(file.resource).ok_or(EBADF)?.reset_pending = false;
-        return Err(ECONNRESET);
+        return disconnected(runtime, pid, file.resource, context, ECONNRESET);
     }
     if this.write_closed {
-        return Err(EPIPE);
+        return disconnected(runtime, pid, file.resource, context, EPIPE);
     }
     let peer = this.peer;
     let send_limit = this.send_limit;
@@ -427,19 +428,17 @@ fn send(
             ENOTCONN
         })?
     };
-    let target = runtime
-        .unix_sockets
-        .get(destination)
-        .ok_or(if kind == Kind::Datagram {
-            ECONNREFUSED
-        } else {
-            EPIPE
-        })?;
+    let Some(target) = runtime.unix_sockets.get(destination) else {
+        if kind == Kind::Datagram {
+            return Err(ECONNREFUSED);
+        }
+        return disconnected(runtime, pid, file.resource, context, EPIPE);
+    };
     if target.kind != kind {
         return Err(EPROTOTYPE);
     }
     if target.read_closed {
-        return Err(EPIPE);
+        return disconnected(runtime, pid, file.resource, context, EPIPE);
     }
     if kind == Kind::Datagram && target.peer.is_some_and(|id| id != file.resource) {
         return Err(EPERM);
@@ -589,7 +588,7 @@ fn receive(
     }
     if this.reset_pending && this.packets.is_empty() {
         runtime.unix_sockets.get_mut(file.resource).ok_or(EBADF)?.reset_pending = false;
-        return Err(ECONNRESET);
+        return disconnected(runtime, pid, file.resource, &context, ECONNRESET);
     }
     if this.read_closed {
         return empty_receive(runtime, pid, message);
@@ -601,7 +600,9 @@ fn receive(
                 return Err(ENOTCONN);
             }
             if peer.is_none_or(|peer| peer.write_closed) {
-                return empty_receive(runtime, pid, message);
+                let result = empty_receive(runtime, pid, message)?;
+                report_disconnect(runtime, pid, file.resource, context.args[0], context.number, 0);
+                return Ok(result);
             }
         }
         return Err(EAGAIN);
@@ -901,6 +902,17 @@ fn receive(
     }
 }
 
+fn disconnected(
+    runtime: &mut Runtime,
+    pid: Word,
+    id: Word,
+    context: &LinuxSyscallContext,
+    errno: i32,
+) -> Result<Word, i32> {
+    report_disconnect(runtime, pid, id, context.args[0], context.number, errno);
+    Err(errno)
+}
+
 fn write_receive_result(
     runtime: &Runtime,
     pid: Word,
@@ -1031,7 +1043,7 @@ fn transfer(
     };
     match context.number {
         SYS_WRITE | SYS_WRITEV | SYS_SENDTO | SYS_SENDMSG => {
-            send(runtime, pid, file, message, flags)
+            send(runtime, pid, file, message, flags, &context)
         }
         _ => receive(runtime, pid, file, message, flags, context),
     }

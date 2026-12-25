@@ -4,6 +4,15 @@ extern crate alloc;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/record_locks.rs"]
 mod record_locks;
 extern crate self as nanami_runtime;
+thread_local! {
+    static UNIX_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[macro_export]
+macro_rules! println {
+    ($($arg:tt)*) => {
+        $crate::UNIX_LOG.with_borrow_mut(|lines| lines.push(format!($($arg)*)))
+    };
+}
 pub type Word = usize;
 pub use nanami_uapi::os::ProcessMemoryTransfer;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/owned_gather.rs"]
@@ -140,7 +149,13 @@ pub mod poll_objects;
 pub mod readiness;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/unix_sockets.rs"]
 pub mod unix_sockets;
+mod abi {
+    pub const A9N_FAULT_INVALID_KERNEL_CALL: usize = 5;
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/diagnostics.rs"]
+mod diagnostics;
 mod state {
+    pub(crate) use crate::Process as ManagedProcess;
     pub const LINUX_FD_MAX: usize = crate::LINUX_FD_MAX;
     pub use crate::{poll_objects, readiness, unix_sockets};
 }
@@ -156,6 +171,13 @@ mod filesystem {
 }
 struct Process {
     pid: Word,
+    tgid: Word,
+    image_name: [u8; 4],
+    image_name_len: usize,
+    diagnostics_enabled: bool,
+    trace_enabled: bool,
+    last_syscall: Word,
+    last_syscall_return: isize,
     exited: bool,
     files: [LinuxFile; LINUX_FD_MAX],
     rootfs: Rootfs,
@@ -201,6 +223,13 @@ impl Runtime {
                 .into_iter()
                 .map(|pid| Process {
                     pid,
+                    tgid: pid,
+                    image_name: *b"surf",
+                    image_name_len: 4,
+                    diagnostics_enabled: false,
+                    trace_enabled: false,
+                    last_syscall: Word::MAX,
+                    last_syscall_return: 0,
                     exited: false,
                     files: [LinuxFile::EMPTY; LINUX_FD_MAX],
                     rootfs: Rootfs { leader: 0 },
@@ -1076,6 +1105,41 @@ fn unix_poll_distinguishes_half_close_from_full_hangup() {
 }
 
 #[test]
+fn disconnect_reports_are_per_endpoint_and_distinguish_eof_from_empty_io() {
+    for diagnostics in [false, true] {
+        let mut r = Runtime::new();
+        r.managed[0].diagnostics_enabled = diagnostics;
+        r.managed[0].tgid = 9;
+        let [a, b] = pair(&mut r, LINUX_SOCK_STREAM | LINUX_SOCK_NONBLOCK);
+        let id = r.linux_file(10, a as Word).unwrap().resource;
+        let peer = r.linux_file(10, b as Word).unwrap().resource;
+        assert_eq!(receive(&mut r, a, &mut []), EmulationAction::Return(0));
+        assert_eq!(receive(&mut r, a, &mut [0]), EmulationAction::Return(-(EAGAIN as isize)));
+        close_linux_fd(&mut r, 10, b as Word).unwrap();
+        assert_eq!(receive(&mut r, a, &mut []), EmulationAction::Return(0));
+        UNIX_LOG.with_borrow(|log| assert!(log.is_empty()));
+        for _ in 0..2 {
+            assert_eq!(receive(&mut r, a, &mut [0]), EmulationAction::Return(0));
+            assert_eq!(call(&mut r, 10, SYS_SENDTO,
+                [a as Word, b"x".as_ptr() as Word, 1, MSG_NOSIGNAL, 0, 0]),
+                EmulationAction::Return(-(EPIPE as isize)));
+        }
+        assert!(r.signals.is_empty());
+        UNIX_LOG.with_borrow_mut(|log| {
+            let verbose = diagnostics::verbose(&r.managed[0]);
+            assert_eq!(log.len(), 1 + usize::from(verbose));
+            if verbose {
+                assert!(log[0].contains("event=EOF"));
+            }
+            let last = log.last().unwrap();
+            assert!(last.contains("pid=10 tgid=9 image=\"surf\""));
+            assert!(last.contains(&format!("fd={a} socket={id} peer={peer} syscall={SYS_SENDTO} event=EPIPE")));
+            log.clear();
+        });
+    }
+}
+
+#[test]
 fn unix_poll_reports_unread_peer_close_until_reset_is_consumed() {
     for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET] {
         for via_option in [false, true] {
@@ -1098,6 +1162,12 @@ fn unix_poll_reports_unread_peer_close_until_reset_is_consumed() {
             }
             assert_eq!(unix::readiness(&r, id).unwrap(), ready & !LINUX_POLLERR);
             assert_eq!(receive(&mut r, b, &mut [0]), EmulationAction::Return(0));
+            UNIX_LOG.with_borrow_mut(|log| {
+                let number = if via_option { SYS_GETSOCKOPT } else { SYS_READ };
+                assert_eq!(log.len(), 1 + usize::from(diagnostics::verbose(&r.managed[0])));
+                assert!(log[0].contains(&format!("syscall={number} event=ECONNRESET")));
+                log.clear();
+            });
         }
     }
 }
@@ -1985,8 +2055,17 @@ fn parked_writer_survives_close_then_preserves_eagain_and_sigpipe_semantics() {
         assert_eq!(receive(&mut r, b, &mut out), EmulationAction::Return(1));
         assert_eq!(&out, b"W");
         close_linux_fd(&mut r, 10, b as Word).unwrap();
+        let [reused, new_peer] = pair(&mut r, LINUX_SOCK_STREAM);
+        assert_eq!(reused, a);
         assert_eq!(unix::retry_file(&mut r, 10, wait.context, original), Some(Err(EPIPE)));
         assert_eq!(r.signals.is_empty(), flags == MSG_NOSIGNAL);
+        UNIX_LOG.with_borrow_mut(|log| {
+            assert_eq!(log.len(), 1);
+            assert!(log[0].contains(&format!("socket={} peer={receiver} ", original.resource)));
+            log.clear();
+        });
+        close_linux_fd(&mut r, 10, reused as Word).unwrap();
+        close_linux_fd(&mut r, 10, new_peer as Word).unwrap();
         r.clear_readiness_wait(10);
         unix::collect(&mut r);
         assert!(r.unix_sockets.is_empty());

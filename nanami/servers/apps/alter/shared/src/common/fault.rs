@@ -8,7 +8,7 @@ use crate::process::{
     configure_personality_syscall_reply, configure_trapped_syscall_reply, read_syscall_context,
     syscall_context_from_hardware_context, write_personality_syscall_return, HardwareContext,
 };
-use crate::state::Runtime;
+use crate::state::{FaultProcess, Runtime};
 
 #[path = "fault_signal.rs"]
 mod signal_reply;
@@ -57,8 +57,8 @@ pub enum FaultAction {
 
 pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     if fault.reason != A9N_FAULT_INVALID_KERNEL_CALL {
-        if matches!(fault.reason, 1 | 2) {
-            if let Some(process) = runtime.process_for_fault_identifier(fault.identifier) {
+        if let Some(process) = runtime.process_for_fault_identifier(fault.identifier) {
+            if matches!(fault.reason, 1 | 2) {
                 let before = syscall_profile::stamp();
                 let repaired = memory_reply::materialize(runtime, process.pid, process.personality,
                     fault.kernel_call_number, fault.architecture_fault_code);
@@ -79,12 +79,9 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                     };
                 }
             }
-        }
-        if runtime
-            .process_for_fault_identifier(fault.identifier)
-            .is_some_and(|process| process.personality == crate::state::OsPersonality::Linux)
-        {
-            return synchronous_signal(runtime, &fault);
+            if process.personality == crate::state::OsPersonality::Linux {
+                return synchronous_signal(runtime, &fault, process);
+            }
         }
         nanami_runtime::println!(
             "[alter] unsupported fault pid={} reason={:#x} pc={:#x}",
@@ -172,6 +169,9 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             runtime, pid, pcb, context, fault.hardware_context, fast_context, value,
         ),
     };
+    if process.personality == crate::state::OsPersonality::Linux {
+        crate::linux::record_trapped_syscall(runtime, process.slot, context.number, action);
+    }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if fast_context && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
         && process.personality == crate::state::OsPersonality::Linux
@@ -350,10 +350,7 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     }
 }
 
-fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction {
-    let process = runtime
-        .process_for_fault_identifier(fault.identifier)
-        .unwrap();
+fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent, process: FaultProcess) -> FaultAction {
     let pid = process.pid;
     let signal = match fault.reason {
         1 | 2 if crate::linux::bus_fault(runtime, pid, fault.kernel_call_number) => 7,
@@ -364,7 +361,7 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
             && matches!(fault.architecture_fault_code, 1 | 3) => 5,
         _ => 11,
     };
-    let state = runtime.managed_process_mut(pid).unwrap().signals_mut();
+    let state = runtime.managed[process.slot].signals_mut();
     // Synchronous faults cannot be left pending forever behind a blocked/ignored action.
     if state.blocked & crate::common::signals::bit(signal) != 0 || state.action(signal).handler == 1
     {
@@ -390,6 +387,7 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
     let info = crate::common::signals::Info::fault(signal, code, signal_address);
     let _ = crate::linux::signals_runtime::queue(runtime, pid, info);
     let Ok(mut registers) = crate::process::read_hardware_context(process.pcb) else {
+        runtime.managed[process.slot].signals_mut().exit_signal = signal;
         return FaultAction::Terminate {
             pid,
             status: 128 + signal,
@@ -406,10 +404,6 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
             }
         }
         crate::linux::signals_runtime::Delivery::Terminate(signal) => {
-            nanami_runtime::println!(
-                "[alter/linux] fatal signal={} pid={} reason={} pc={:#x} address={:#x} code={:#x}",
-                signal, pid, fault.reason, fault.program_counter, address, fault.architecture_fault_code
-            );
             return FaultAction::Terminate {
                 pid,
                 status: 128 + signal,
@@ -417,11 +411,7 @@ fn synchronous_signal(runtime: &mut Runtime, fault: &FaultEvent) -> FaultAction 
         }
         _ => {}
     }
-    runtime
-        .managed_process_mut(pid)
-        .unwrap()
-        .signals_mut()
-        .exit_signal = signal;
+    runtime.managed[process.slot].signals_mut().exit_signal = signal;
     FaultAction::Terminate {
         pid,
         status: 128 + signal,

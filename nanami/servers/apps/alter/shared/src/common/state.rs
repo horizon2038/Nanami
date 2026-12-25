@@ -348,6 +348,8 @@ pub struct ManagedProcess {
     pub owner_pid: Word,
     pub rootfs: super::context::RootfsContext,
     pub pcb: Word,
+    // Updated on supervisor traps. Keep next to the PCB read at fault entry.
+    pub last_syscall: Word,
     pub program_break: Word,
     pub mapped_break: Word,
     pub fs_base: Word,
@@ -364,7 +366,6 @@ pub struct ManagedProcess {
     pub signal_waiting: bool,
     pub signal_wait_target: Word,
     pub signal_context: LinuxSyscallContext,
-    pub last_syscall: Word,
     pub last_syscall_return: isize,
     pub personality: OsPersonality,
     pub image_name: [u8; ALTER_IMAGE_NAME_MAX],
@@ -415,7 +416,6 @@ pub struct ManagedProcess {
 pub struct FaultProcess {
     pub mode: nanami_uapi::alter::ExecutionMode,
     pub fault_route: FaultRoute,
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub slot: usize,
     pub pid: Word,
     pub pcb: Word,
@@ -461,7 +461,7 @@ impl ManagedProcess {
         signal_waiting: false,
         signal_wait_target: 0,
         signal_context: LinuxSyscallContext::EMPTY,
-        last_syscall: 0,
+        last_syscall: Word::MAX,
         last_syscall_return: 0,
         personality: OsPersonality::Linux,
         image_name: [0; ALTER_IMAGE_NAME_MAX],

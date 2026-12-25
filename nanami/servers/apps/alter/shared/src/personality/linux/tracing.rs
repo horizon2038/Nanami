@@ -103,6 +103,25 @@ pub(super) fn trace_syscall_action(
     );
 }
 
+// The fault handler already resolved the task. Keep its previous syscall on
+// exit, and leave deferred completions to record_syscall_result below.
+#[inline]
+pub(crate) fn record_trapped_syscall(
+    runtime: &mut Runtime,
+    slot: usize,
+    syscall: Word,
+    action: EmulationAction,
+) {
+    if matches!(action, EmulationAction::Exit(_)) {
+        return;
+    }
+    let task = &mut runtime.managed[slot];
+    task.last_syscall = syscall;
+    if task.trace_enabled {
+        task.last_syscall_return = action_result(action);
+    }
+}
+
 pub(super) fn record_syscall_result(runtime: &mut Runtime, pid: Word, syscall: Word, value: isize) {
     if !runtime.trace_ever_enabled {
         return;
@@ -122,14 +141,17 @@ pub(super) fn record_action_result(
     syscall: Word,
     action: EmulationAction,
 ) {
-    let value = match action {
+    record_syscall_result(runtime, pid, syscall, action_result(action));
+}
+
+fn action_result(action: EmulationAction) -> isize {
+    match action {
         EmulationAction::Return(value) => value,
         EmulationAction::Resume | EmulationAction::RestoreSignalFrame => 0,
         EmulationAction::Park => isize::MIN,
         EmulationAction::Exit(status) => status as isize,
         EmulationAction::Unsupported(_) => -(ENOSYS as isize),
-    };
-    record_syscall_result(runtime, pid, syscall, value);
+    }
 }
 
 pub(super) fn process_trace_enabled(runtime: &Runtime, pid: Word) -> bool {
@@ -181,14 +203,7 @@ pub(super) fn trace_critical_action(
     context: LinuxSyscallContext,
     action: EmulationAction,
 ) {
-    let value = match action {
-        EmulationAction::Return(value) => value,
-        EmulationAction::Resume | EmulationAction::RestoreSignalFrame => 0,
-        EmulationAction::Park => isize::MIN,
-        EmulationAction::Exit(status) => status as isize,
-        EmulationAction::Unsupported(_) => -(ENOSYS as isize),
-    };
-    trace_critical_syscall(runtime, pid, context, value);
+    trace_critical_syscall(runtime, pid, context, action_result(action));
 }
 
 pub(super) fn syscall_arg_count(number: Word) -> usize {

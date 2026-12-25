@@ -293,6 +293,9 @@ mod wait_shape;
 #[path = "linux/tracing.rs"]
 mod tracing;
 use tracing::*;
+pub(crate) use tracing::record_trapped_syscall;
+#[path = "linux/diagnostics.rs"]
+pub(crate) mod diagnostics;
 
 #[path = "linux/file_mapping.rs"]
 mod file_mapping;
@@ -400,13 +403,11 @@ pub fn dispatch_syscall(
     #[cfg(feature = "wait-shape")]
     runtime.wait_shape.syscall(native_pid, context.number);
     if let Some(action) = unix::dispatch(runtime, native_pid, context) {
-        record_action_result(runtime, native_pid, context.number, action);
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
     }
     #[cfg(target_os = "none")]
     if let Some(action) = queued_io::start(runtime, native_pid, context) {
-        record_action_result(runtime, native_pid, context.number, action);
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
     }
@@ -436,7 +437,6 @@ pub fn dispatch_syscall(
                     Ok(false) => action,
                 };
             }
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -485,7 +485,6 @@ pub fn dispatch_syscall(
             } else {
                 sys_nanosleep_action(runtime, native_pid, context)
             };
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -552,7 +551,6 @@ pub fn dispatch_syscall(
         ),
         SYS_IO_URING_ENTER => {
             let action = io_uring::enter(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
@@ -635,7 +633,6 @@ pub fn dispatch_syscall(
         ),
         SYS_CONNECT => {
             let action = sys_connect_action(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -650,7 +647,6 @@ pub fn dispatch_syscall(
         SYS_LISTEN => sys_listen(runtime, native_pid, context.args[0]),
         SYS_ACCEPT | SYS_ACCEPT4 => {
             let action = sys_accept_action(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -681,14 +677,12 @@ pub fn dispatch_syscall(
         ),
         SYS_RECVMSG => {
             let action = sys_recvmsg_action(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
         SYS_RECVFROM => {
             let action = sys_recvfrom_action(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -730,7 +724,6 @@ pub fn dispatch_syscall(
         ),
         SYS_POLL | SYS_PPOLL | SYS_SELECT | SYS_PSELECT6 | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
             let action = sys_poll_action(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -924,7 +917,6 @@ pub fn dispatch_syscall(
         SYS_SIGALTSTACK => sys_sigaltstack(runtime, native_pid, context.args[0], context.args[1]),
         SYS_RT_SIGSUSPEND => {
             let action = sys_rt_sigsuspend(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -932,7 +924,6 @@ pub fn dispatch_syscall(
         SYS_GETPID => Ok(runtime.thread_group(native_pid)),
         SYS_CLONE if context.args[0] & clone3::CLONE_VFORK != 0 => {
             let action = clone3::finish(runtime, native_pid, context, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -940,7 +931,6 @@ pub fn dispatch_syscall(
         SYS_CLONE | SYS_FORK => sys_fork(runtime, native_pid, context),
         SYS_CLONE3 => {
             let action = clone3::clone3(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -980,7 +970,6 @@ pub fn dispatch_syscall(
         SYS_STATFS => statfs::statfs(runtime, native_pid, context.args[0], context.args[1]),
         SYS_VFORK => {
             let action = sys_vfork(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -1003,7 +992,6 @@ pub fn dispatch_syscall(
         }
         SYS_WAIT4 => {
             let action = sys_wait4(runtime, native_pid, context);
-            record_action_result(runtime, native_pid, context.number, action);
             trace_critical_action(runtime, native_pid, context, action);
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
@@ -1034,20 +1022,6 @@ pub fn dispatch_syscall(
                 GroupExit::Code(context.args[0]).exit_peers(runtime, native_pid);
             }
             let action = EmulationAction::Exit(context.args[0]);
-            let last = runtime
-                .managed_process(native_pid)
-                .map(|process| (process.last_syscall, process.last_syscall_return))
-                .unwrap_or((0, 0));
-            if process_trace_enabled(runtime, native_pid) {
-                nanami_runtime::println!(
-                    "[alter/linux] exit pid={} syscall={} status={} last_syscall={} last_ret={}",
-                    native_pid,
-                    context.number,
-                    context.args[0],
-                    last.0,
-                    last.1
-                );
-            }
             trace_syscall_action(runtime, native_pid, context, action);
             return action;
         }
@@ -1298,7 +1272,6 @@ pub fn dispatch_syscall(
         );
     }
     let value = result_to_linux_return(result);
-    record_syscall_result(runtime, native_pid, context.number, value);
     trace_critical_syscall(runtime, native_pid, context, value);
     let action = EmulationAction::Return(value);
     trace_syscall_action(runtime, native_pid, context, action);

@@ -243,10 +243,15 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                     },
                     FaultAction::Park => ReplyAction::DropReply,
                     FaultAction::Terminate { pid, status } => {
-                        let signal = runtime
-                            .managed_process(pid)
-                            .and_then(|process| process.signals())
+                        let task = runtime.managed_process(pid);
+                        let signal = task.and_then(|task| task.signals())
                             .map_or(0, |state| state.exit_signal);
+                        if let Some(task) = task {
+                            linux::diagnostics::fault_exit(
+                                task, status, signal, reason, program_counter,
+                                fault_address, architecture_fault_code,
+                            );
+                        }
                         if signal != 0 {
                             linux::GroupExit::Signal(signal).exit_peers(&mut runtime, pid);
                         }
@@ -462,7 +467,7 @@ fn handle_status(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction 
             runtime.loaded_entry,
         );
     }
-    let Some(mut process) = runtime.managed_process(request.arg0).copied() else {
+    let Some(process) = runtime.managed_process(request.arg0) else {
         return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 1, 1);
     };
     if process.rootfs.leader != 0 && process.owner_pid != request.identifier {
@@ -473,10 +478,11 @@ fn handle_status(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction 
     if process.rootfs.leader != 0 && !process.exited {
         match nanami_runtime::request_process_status(process.pid) {
             Ok((true, status)) => {
-                runtime.mark_process_exited(process.pid, status);
-                linux::close_process_files(runtime, process.pid);
-                process.exited = true;
-                process.exit_status = status;
+                linux::diagnostics::native_exit(process, status);
+                let pid = process.pid;
+                runtime.mark_process_exited(pid, status);
+                linux::close_process_files(runtime, pid);
+                return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, 1, status);
             }
             Ok((false, _)) => {}
             Err(error) => return ReplyAction::Reply(map_request_error_to_status(error), 0, 0),

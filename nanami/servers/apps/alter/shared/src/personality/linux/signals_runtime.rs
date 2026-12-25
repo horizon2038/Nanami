@@ -566,12 +566,10 @@ pub(super) fn timed_wait_expired(runtime: &mut Runtime, pid: Word, number: Word)
 }
 
 pub fn terminate(runtime: &mut Runtime, pid: Word, signal: Word) {
-    if runtime
-        .managed_process(pid)
-        .is_none_or(|process| process.exited)
-    {
+    let Some(task) = runtime.managed_process(pid).filter(|task| !task.exited) else {
         return;
-    }
+    };
+    diagnostics::signal_exit(task, signal);
     GroupExit::Signal(signal).exit_peers(runtime, pid);
     if nanami_runtime::request_process_kill(pid, signal).is_err() {
         return;

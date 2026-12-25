@@ -3,6 +3,13 @@
 extern crate alloc;
 thread_local! {
     static GROUP_ALLOCATIONS: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static EXIT_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[macro_export]
+macro_rules! println {
+    ($($arg:tt)*) => {
+        $crate::EXIT_LOG.with_borrow_mut(|lines| lines.push(format!($($arg)*)))
+    };
 }
 struct CountingAllocator;
 fn note_group_allocation() {
@@ -36,7 +43,11 @@ pub mod signals;
 mod common {
     pub(crate) use crate::signals;
 }
+mod abi {
+    pub const A9N_FAULT_INVALID_KERNEL_CALL: usize = 5;
+}
 mod state {
+    pub(crate) use crate::ManagedProcess;
     pub mod pty {
         pub const TERMINAL_TAG: usize = 1 << (usize::BITS - 1);
     }
@@ -86,6 +97,8 @@ mod posix_timers {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/group_exit.rs"]
 mod group_exit;
 use group_exit::GroupExit;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/diagnostics.rs"]
+mod diagnostics;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/child_wait.rs"]
 mod child_wait;
 fn wait_target_matches(pid: Word, target: Word, _: Word, _: Word) -> bool {
@@ -119,6 +132,12 @@ struct Rootfs {
 }
 #[derive(Clone, Copy)]
 struct ManagedProcess {
+    image_name: [u8; 24],
+    image_name_len: usize,
+    last_syscall: Word,
+    last_syscall_return: isize,
+    trace_enabled: bool,
+    diagnostics_enabled: bool,
     mmap_waiting: bool,
     pid: Word,
     tgid: Word,
@@ -213,6 +232,12 @@ impl Runtime {
             }],
         };
         runtime.managed.push(ManagedProcess {
+            image_name: [0; 24],
+            image_name_len: 0,
+            last_syscall: Word::MAX,
+            last_syscall_return: 0,
+            trace_enabled: false,
+            diagnostics_enabled: false,
             mmap_waiting: false,
             pid: 10,
             tgid: 10,
@@ -680,6 +705,66 @@ fn signal_group_runtime(count: usize) -> Runtime {
         });
     }
     r
+}
+
+#[test]
+fn exit_diagnostics_distinguish_faults_signals_and_explicit_status() {
+    let mut r = signal_group_runtime(2);
+    let task = &mut r.managed[1];
+    task.image_name[..16].copy_from_slice(b"WebKitWebProcess");
+    task.image_name_len = 16;
+    let syscall = abi::A9N_FAULT_INVALID_KERNEL_CALL;
+    diagnostics::fault_exit(task, 0, 0, syscall, 0, SYS_EXIT, 0);
+    EXIT_LOG.with_borrow_mut(|log| {
+        assert_eq!(log.len(), usize::from(diagnostics::verbose(task)));
+        log.clear();
+    });
+    diagnostics::fault_exit(task, 139, 0, syscall, 0, SYS_EXIT_GROUP, 0);
+    task.last_syscall = 0;
+    diagnostics::fault_exit(task, 139, 11, 1, 0x18058da20, 0x57c, 4);
+    diagnostics::fault_exit(task, 132, 4, 3, 0xabc, 0, 0);
+    diagnostics::fault_exit(task, 141, 13, syscall, 0xdef, SYS_WRITE, 0);
+    task.diagnostics_enabled = true;
+    diagnostics::fault_exit(task, 0, 0, syscall, 0, SYS_EXIT_GROUP, 0);
+    task.trace_enabled = true;
+    task.last_syscall_return = -32;
+    diagnostics::fault_exit(task, 1, 0, syscall, 0, SYS_EXIT_GROUP, 0);
+    delivery::terminate(&mut r, 11, 6);
+    EXIT_LOG.with_borrow(|log| {
+        assert_eq!(log.len(), 7);
+        for line in log {
+            assert!(line.contains("pid=11 ") && line.contains("tgid=10 image=\"WebKitWebProcess\""));
+        }
+        assert!(log[0].contains("status=139 last_syscall=-1") && !log[0].contains("signal="));
+        assert!(log[1].contains("fatal signal=11 pid=11 reason=1 pc=0x18058da20 address=0x57c code=0x4"));
+        assert!(log[1].contains("last_syscall=0"));
+        assert!(log[2].contains("pc=0xabc address=0xabc"));
+        assert!(log[3].contains("signal=13 status=141") && !log[3].contains("address="));
+        assert!(log[4].contains("status=0"));
+        assert!(log[5].contains("last_ret=-32"));
+        assert!(log[6].contains("signal=6") && log[6].contains("origin=async"));
+    });
+}
+
+#[test]
+fn native_exit_reports_status_without_inventing_a_signal() {
+    let mut r = Runtime::new();
+    let task = &mut r.managed[0];
+    task.image_name[..4].copy_from_slice(b"surf");
+    task.image_name_len = 4;
+    diagnostics::native_exit(task, 0);
+    diagnostics::native_exit(task, 139);
+    let verbose = match option_env!("NANAMI_LINUX_EXIT_TRACE") {
+        Some("1") => true,
+        Some(names) => names.split(',').any(|name| name == "surf"),
+        None => false,
+    };
+    EXIT_LOG.with_borrow(|log| {
+        assert_eq!(log.len(), 1 + usize::from(verbose));
+        let line = log.last().unwrap();
+        assert!(line.contains("origin=native status=139"));
+        assert!(!line.contains("signal="));
+    });
 }
 
 #[test]

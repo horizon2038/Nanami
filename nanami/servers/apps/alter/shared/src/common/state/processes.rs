@@ -103,7 +103,7 @@ impl Runtime {
         process.signal_waiting = false;
         process.signal_wait_target = 0;
         process.signal_context = LinuxSyscallContext::EMPTY;
-        process.last_syscall = 0;
+        process.last_syscall = Word::MAX;
         process.last_syscall_return = 0;
         process.terminal_line_read = 0;
         process.terminal_line_len = 0;
@@ -183,7 +183,6 @@ impl Runtime {
             return Some(FaultProcess {
                 mode: process.mode,
                 fault_route: self.fault_routes[index].get(),
-                #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                 slot: index,
                 pid: process.pid,
                 pcb: process.pcb,
@@ -203,7 +202,6 @@ impl Runtime {
                 found = Some(FaultProcess {
                     mode: entry.mode,
                     fault_route: self.fault_routes[i].get(),
-                    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                     slot: i,
                     pid: entry.pid,
                     pcb: entry.pcb,

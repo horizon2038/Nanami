@@ -128,7 +128,7 @@ impl Runtime {
                     signal_waiting: false,
                     signal_wait_target: 0,
                     signal_context: LinuxSyscallContext::EMPTY,
-                    last_syscall: 0,
+                    last_syscall: Word::MAX,
                     last_syscall_return: 0,
                     personality: OsPersonality::Linux,
                     image_name: stored_name,

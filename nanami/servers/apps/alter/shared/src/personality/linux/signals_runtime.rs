@@ -102,29 +102,37 @@ fn queue_to(runtime: &mut Runtime, pid: Word, info: Info, group: bool) -> Result
     Ok(())
 }
 
-fn restorer(runtime: &mut Runtime, pid: Word, action: Action) -> Result<Word, i32> {
+fn handler_targets(runtime: &mut Runtime, pid: Word, action: Action) -> Result<(Word, Word), i32> {
     if action.flags & SA_RESTORER != 0 {
         if !signal_frame::user_address(action.restorer) {
             return Err(EFAULT);
         }
-        return Ok(action.restorer);
+        #[cfg(target_arch = "aarch64")]
+        return Ok((action.restorer, action.restorer));
     }
+    let trampoline = install_trampoline(runtime, pid)?;
+    let restorer = if action.flags & SA_RESTORER != 0 { action.restorer } else { trampoline };
+    Ok((restorer, trampoline))
+}
+
+fn install_trampoline(runtime: &mut Runtime, pid: Word) -> Result<Word, i32> {
     let existing = runtime
         .managed_process(pid)
         .ok_or(ESRCH)?
         .signals()
-        .map_or(0, |state| state.trampoline);
+        .map_or(0, |state| state.trampoline.get());
     if existing != 0 {
         return Ok(existing);
     }
     let (address, _) =
         map_anonymous_tracked(runtime, pid, 4096, LINUX_PROT_READ | LINUX_PROT_WRITE)?;
+    let code = signal_frame::trampoline();
     let result = write_target_memory_from(
         runtime,
         pid,
         address,
-        signal_frame::TRAMPOLINE.as_ptr() as Word,
-        signal_frame::TRAMPOLINE.len() as Word,
+        code.as_ptr() as Word,
+        code.len() as Word,
     )
     .and_then(|_| {
         sys_mprotect(
@@ -143,7 +151,7 @@ fn restorer(runtime: &mut Runtime, pid: Word, action: Action) -> Result<Word, i3
         .managed_process_mut(pid)
         .ok_or(ESRCH)?
         .signals_mut()
-        .trampoline = address;
+        .trampoline.set(address);
     Ok(address)
 }
 
@@ -158,7 +166,7 @@ pub(super) fn enter_handler(
     if !signal_frame::user_address(action.handler) {
         return Err(EFAULT);
     }
-    let restorer = restorer(runtime, pid, action)?;
+    let (restorer, trampoline) = handler_targets(runtime, pid, action)?;
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
     let state = process.signals().ok_or(ESRCH)?;
     let original_stack = registers[signal_frame::SP];
@@ -180,8 +188,9 @@ pub(super) fn enter_handler(
             original_stack
         };
     let address = signal_frame::frame_address(top).ok_or(EFAULT)?;
-    if !signal_frame::user_address(address)
-        || (stack.contains(top.saturating_sub(1)) && address < stack.sp)
+    let bottom = address.checked_sub(signal_frame::ENTRY_STACK_BYTES).ok_or(EFAULT)?;
+    if !signal_frame::user_address(bottom)
+        || (stack.contains(top.saturating_sub(1)) && bottom < stack.sp)
     {
         return Err(EFAULT);
     }
@@ -216,7 +225,7 @@ pub(super) fn enter_handler(
     let frame = unsafe {
         ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, signal_frame::FRAME_BYTES)
     };
-    signal_frame::save(frame, registers, restorer);
+    signal_frame::save(frame, registers, restorer, address);
     if onstack {
         stack.flags |= SS_ONSTACK;
     }
@@ -239,7 +248,7 @@ pub(super) fn enter_handler(
     if stack.flags & SS_AUTODISARM != 0 {
         state.altstack = AltStack::DISABLED;
     }
-    signal_frame::enter(registers, address, action.handler, info.signal(), restorer);
+    signal_frame::enter(registers, address, action.handler, info.signal(), trampoline);
     Ok(())
 }
 
@@ -400,12 +409,12 @@ pub fn restore(
     registers: &mut HardwareContext,
 ) -> Result<(), ()> {
     let address = signal_frame::return_frame_address(registers).ok_or(())?;
-    if !signal_frame::user_address(address) || runtime.posix_shm_size < signal_frame::FRAME_BYTES {
+    if !signal_frame::user_address(address) || runtime.posix_shm_size < signal_frame::RETURN_BYTES {
         return Err(());
     }
-    read_target_memory(runtime, pid, address, signal_frame::FRAME_BYTES).map_err(|_| ())?;
+    read_target_memory(runtime, pid, address, signal_frame::RETURN_BYTES).map_err(|_| ())?;
     let frame = unsafe {
-        ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, signal_frame::FRAME_BYTES)
+        ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, signal_frame::RETURN_BYTES)
     };
     if !signal_frame::restore(frame, registers) {
         return Err(());

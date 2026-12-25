@@ -134,7 +134,7 @@ pub(super) fn clone_vm(
             // Other threads in that process may wait for and reap it.
             child.parent_pid = parent_tgid;
         }
-        *child.signals_mut() = parent_signals;
+        child.install_signals(parent_signals);
         child.fs_base = fs_base;
         child.trace_enabled = trace_enabled;
         child.diagnostics_enabled = diagnostics_enabled;

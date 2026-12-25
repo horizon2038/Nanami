@@ -265,7 +265,9 @@ pub(super) fn sys_tgkill(
     }
     sys_kill(runtime, caller, tid, 0)?;
     if signal != 0 {
-        signals_runtime::queue(runtime, tid, Info::new(signal, -6, caller))?;
+        // SI_TKILL identifies the sender's process, not the sending thread.
+        let sender = runtime.thread_group(caller);
+        signals_runtime::queue(runtime, tid, Info::new(signal, -6, sender))?;
     }
     Ok(0)
 }

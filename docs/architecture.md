@@ -448,8 +448,11 @@ delivering an ordinary signal. Default stop/continue actions preserve wait state
 or a suspended user context, and wait4/SIGCHLD distinguish stops,
 continuations and signal termination. Real-time interval alarms share the
 existing one-shot deadline scheduler. Handler frames and sigreturn use the
-Linux architecture ABI, excluding FPU/SIMD state, with privileged register
-fields kept under server control. Normal syscall replies retain their existing
+Linux architecture ABI with privileged register fields kept under server
+control. On x86_64 a lazy, per-address-space RX trampoline saves x87, SSE
+and AVX to a 64-byte-aligned area on the interrupted task's stack. It calls
+the handler and restores that area before returning to the supplied or
+default restorer. No guest FP state is loaded into Alter. Normal syscall replies retain their existing
 short register payload; only signal delivery/restoration requires a full
 context. This uses A9N 0.3.11's suspend-continuation contract without additional
 Kernel or IPC fastpath changes.

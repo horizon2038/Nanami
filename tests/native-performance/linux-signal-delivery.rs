@@ -268,6 +268,7 @@ impl Runtime {
             terminal_line_ready: false,
         });
         BACKEND.with(|state| state.borrow_mut().input_shm = runtime.posix_shm);
+        runtime.managed[0].signals_mut().trampoline.set(0x6000);
         runtime.managed[0].signals_mut().actions.borrow_mut()[9] = Action {
             handler: 0x2000,
             restorer: 0x3000,

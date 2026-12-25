@@ -1547,7 +1547,22 @@ construction phase, root slot and free-page snapshot for that distinction.
 Alter uses A9N 0.3.11's synchronous Suspend and continuation contract to deliver
 signals to running processes without another syscall. Parked syscall waits keep
 their EINTR/SA_RESTART behavior; unaccepted syscall faults replay after the
-handler. FPU/SIMD signal-frame state is excluded.
+handler.
+
+On x86_64, link `signal-simd-x86_64.S` with `signals-x86_64.S` as a static
+executable. A peer sends SIGUSR1 twice via tgkill, interrupting a running
+thread and then its handler in rt_sigsuspend. The nested handlers clobber
+SIMD registers. The test checks both returns, x87, MXCSR, the Linux xstate
+markers and the sender PID. Status 72 specifically means YMM15 changed.
+
+```sh
+clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -Wl,-e,_start,--image-base=0x400000 tests/alter-linux/signals-x86_64.S \
+  tests/alter-linux/signal-simd-x86_64.S -o out/signal-peer
+```
+
+Install it as `/alter/linux/bin/signal-peer` in a disposable image and run
+`tests/alter-linux/qemu-smoke.py --image IMAGE --smp 4 --program signal-peer`.
 
 The raw `signals.c` / `signals-x86_64.S` fixture is included in the Negoto smoke
 image. It checks SIGALRM during a syscall-free assembly loop, preservation of

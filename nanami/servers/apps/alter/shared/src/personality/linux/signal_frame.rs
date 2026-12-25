@@ -1,4 +1,4 @@
-//! Linux UAPI signal frames, deliberately without FPU/SIMD state.
+//! Linux UAPI signal frames and architecture-specific signal entry.
 use crate::common::signals::AltStack;
 
 #[cfg(target_arch = "x86_64")]

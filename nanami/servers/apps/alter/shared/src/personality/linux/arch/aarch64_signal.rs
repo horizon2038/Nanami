@@ -7,12 +7,16 @@ pub const MASK_OFFSET: usize = UC_OFFSET + 40;
 pub const MCONTEXT_OFFSET: usize = UC_OFFSET + 176;
 const RESERVED_OFFSET: usize = MCONTEXT_OFFSET + 288;
 pub const FRAME_BYTES: usize = RESERVED_OFFSET + 4096;
+pub const RETURN_BYTES: usize = FRAME_BYTES;
+pub const ENTRY_STACK_BYTES: usize = 0;
 pub const INFO_OFFSET: usize = 0;
 pub const SP: usize = 31;
 pub const PC: usize = 32;
 pub const MINSIGSTKSZ: usize = 5120;
 // mov x8, #139; svc #0
-pub const TRAMPOLINE: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4];
+pub fn trampoline() -> &'static [u8] {
+    &[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]
+}
 
 pub fn frame_address(stack_top: usize) -> Option<usize> {
     stack_top.checked_sub(FRAME_BYTES).map(|sp| sp & !15)
@@ -22,7 +26,7 @@ pub fn return_frame_address(registers: &[usize]) -> Option<usize> {
     Some(registers[SP])
 }
 
-pub fn save(frame: &mut [u8], registers: &[usize], _: usize) {
+pub fn save(frame: &mut [u8], registers: &[usize], _: usize, _: usize) {
     frame.fill(0);
     for (index, value) in registers[..34].iter().enumerate() {
         put(frame, MCONTEXT_OFFSET + 8 + index * 8, *value);

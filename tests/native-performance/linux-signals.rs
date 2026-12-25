@@ -337,7 +337,7 @@ fn exec_preserves_ignored_actions_pending_signals_mask_and_real_timer() {
         deadline: Some(100),
         interval: 0,
     });
-    state.trampoline = 0x1000;
+    state.trampoline.set(0x1000);
     state.altstack = AltStack {
         sp: 0x1000,
         flags: 0,
@@ -349,8 +349,24 @@ fn exec_preserves_ignored_actions_pending_signals_mask_and_real_timer() {
     assert_eq!(state.pending_mask(), bit(10));
     assert_eq!(state.blocked, bit(10));
     assert_eq!(state.timer.get().deadline, Some(100));
-    assert_eq!(state.trampoline, 0);
+    assert_eq!(state.trampoline.get(), 0);
     assert_eq!(state.altstack, AltStack::DISABLED);
+}
+
+#[test]
+fn clone_vm_shares_lazy_signal_code_until_exec_but_fork_copies_the_address() {
+    let parent = Signals::new();
+    let mut peer = parent.clone_task(false, false);
+    let thread = parent.clone_task(true, true);
+    peer.trampoline.set(0x1000);
+    let child = parent.fork();
+    assert_eq!(thread.trampoline.get(), 0x1000);
+    assert_eq!(child.trampoline.get(), 0x1000);
+    peer.exec();
+    assert_eq!(peer.trampoline.get(), 0);
+    assert_eq!(parent.trampoline.get(), 0x1000);
+    child.trampoline.set(0x2000);
+    assert_eq!(parent.trampoline.get(), 0x1000);
 }
 
 #[test]
@@ -363,16 +379,33 @@ fn x86_linux_layout_roundtrips_all_gprs_without_restoring_privileged_state() {
     registers[abi::SP] = 0x8000;
     registers[abi::PC] = 0x4000;
     let original = registers;
-    let mut bytes = [0; abi::FRAME_BYTES];
-    abi::save(&mut bytes, &registers, 0x3000);
-    assert_eq!(abi::FRAME_BYTES, 440);
+    let address = abi::frame_address(registers[abi::SP]).unwrap();
+    let mut bytes = [0xff; abi::FRAME_BYTES];
+    abi::save(&mut bytes, &registers, 0x3000, address);
+    assert_eq!(abi::RETURN_BYTES, 440);
     assert_eq!(abi::MASK_OFFSET, 304);
     assert_eq!(abi::INFO_OFFSET, 312);
-    assert_eq!(frame::get(&bytes, abi::MCONTEXT_OFFSET + 184), 0); // fpstate
-    abi::enter(&mut registers, 0x7008, 0x5000, 10, 0x3000);
+    assert_eq!(frame::get(&bytes, 0), 0x3000);
+    assert_eq!(frame::get(&bytes, abi::UC_OFFSET), 1);
+    assert_eq!(frame::get(&bytes, abi::MCONTEXT_OFFSET + 184), address + 440);
+    let fp = &bytes[440..];
+    assert_eq!(fp.len(), 836);
+    assert_eq!(frame::get(fp, 464), (836usize << 32) | 0x46505853);
+    assert_eq!(frame::get(fp, 472), 7);
+    assert_eq!(frame::get(fp, 480), 832);
+    assert_eq!(&fp[512..576], &[0; 64]);
+    assert_eq!(&fp[832..], &0x46505845u32.to_le_bytes());
+    for top in 0x8000..0x8040 {
+        let sp = abi::frame_address(top).unwrap();
+        assert_eq!((sp + 440) % 64, 0);
+        assert!(sp + abi::FRAME_BYTES <= top - 128);
+    }
+    abi::enter(&mut registers, address, 0x5000, 10, 0x6000);
+    assert_eq!(registers[abi::PC], 0x6008);
+    assert_eq!(registers[7], 0x5000);
     assert_eq!(registers[4], 10);
-    assert_eq!(registers[5], 0x7008 + abi::INFO_OFFSET);
-    assert_eq!(registers[3], 0x7010);
+    assert_eq!(registers[5], address + abi::INFO_OFFSET);
+    assert_eq!(registers[3], address + abi::UC_OFFSET);
     frame::put(&mut bytes, abi::MCONTEXT_OFFSET + 144, 0); // malicious CS/SS
     frame::put(&mut bytes, abi::MCONTEXT_OFFSET + 17 * 8, usize::MAX);
     assert!(abi::restore(&bytes, &mut registers));
@@ -403,7 +436,7 @@ fn arm_linux_layout_keeps_reserved_fp_records_empty_and_el0_state_safe() {
     registers[abi::PC] = 0x4000;
     let original = registers;
     let mut bytes = [0; abi::FRAME_BYTES];
-    abi::save(&mut bytes, &registers, 0);
+    abi::save(&mut bytes, &registers, 0, 0x6000);
     assert_eq!(abi::MCONTEXT_OFFSET, 304);
     assert_eq!(abi::FRAME_BYTES, 4688);
     assert!(bytes[592..].iter().all(|byte| *byte == 0));

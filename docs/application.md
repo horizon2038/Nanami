@@ -474,10 +474,11 @@ preserving ignored dispositions, pending signals, masks and real timers.
 
 Handlers receive Linux ABI signal frames on x86_64 and AArch64. Alternate stacks,
 `SA_SIGINFO`, `SA_NODEFER`, `SA_RESETHAND`, `SA_RESTART`, `SA_NOCLDSTOP` and
-`SA_NOCLDWAIT` are supported. FPU/SIMD state is deliberately not saved or restored.
+`SA_NOCLDWAIT` are supported. On x86_64, normal handler calls preserve x87, SSE
+and AVX state, including when a second signal interrupts the first handler.
 `rt_sigreturn` restores general registers and masks without accepting privileged
-selectors, execution modes or flags from the user frame. A return trampoline is
-mapped read/execute when the application does not supply its own restorer.
+selectors, execution modes or flags from the user frame. AArch64 does not yet
+include an FPSIMD record in the signal frame.
 
 Running processes can receive signals without another syscall: Alter waits for
 synchronous PCB Suspend to complete before reading their context, installs the

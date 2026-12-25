@@ -17,6 +17,14 @@ impl ManagedProcess {
         unsafe { &mut *(self.signal_state as *mut Signals) }
     }
 
+    pub fn install_signals(&mut self, signals: Signals) {
+        if self.signal_state == 0 {
+            self.signal_state = Box::into_raw(Box::new(signals)) as Word;
+        } else {
+            *self.signals_mut() = signals;
+        }
+    }
+
     pub fn signal_stopped(&self) -> bool {
         self.signals().is_some_and(|signals| signals.stopped)
     }
@@ -70,7 +78,7 @@ impl Runtime {
             .and_then(ManagedProcess::signals)
             .map(Signals::fork);
         if let (Some(signals), Some(child)) = (signals, self.managed_process_mut(child)) {
-            *child.signals_mut() = signals;
+            child.install_signals(signals);
         }
     }
 

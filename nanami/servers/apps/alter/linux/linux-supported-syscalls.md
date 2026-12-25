@@ -725,8 +725,11 @@ return `EINTR` (no `restart_syscall` restart block).
 
 Thread groups share process-directed pending signals and interval timers.
 `tgkill` targets an individual task; signalfd can consume eligible thread-local
-and group-pending records. Full Linux credentials, scheduling and FPU signal
-frames are outside this personality's current scope.
+and group-pending records. On x86_64 a normal handler return restores x87,
+SSE and AVX via the guest trampoline, even with `SA_RESTORER`. Direct
+`rt_sigreturn` bypassing that trampoline does not import a replacement
+`fpregs` pointer. AArch64 FPSIMD records, full Linux credentials and full
+scheduling policy support are outside this personality's current scope.
 
 ## Identity and System Information
 

@@ -212,7 +212,8 @@ pub struct Signals {
     pub child_event: Option<u32>,
     pub child_notify: bool,
     pub exit_signal: usize,
-    pub trampoline: usize,
+    // One lazy executable mapping per address space, including CLONE_VM.
+    pub trampoline: Rc<Cell<usize>>,
     pub timer: Rc<Cell<Timer>>,
     pub posix_timers: Rc<RefCell<posix_timers::Timers>>,
 }
@@ -234,11 +235,45 @@ impl Signals {
     }
 
     pub fn new() -> Self {
+        Self::fresh(
+            Rc::new(RefCell::new([Action::default(); NSIG])),
+            Rc::new(Cell::new(0)),
+            None,
+        )
+    }
+
+    pub fn fork(&self) -> Self {
+        let mut child = Self::fresh(
+            Rc::new(RefCell::new(*self.actions.borrow())),
+            Rc::new(Cell::new(self.trampoline.get())),
+            None,
+        );
+        child.blocked = self.blocked;
+        child.altstack = self.altstack;
+        child
+    }
+
+    pub fn clone_task(&self, shared_handlers: bool, thread: bool) -> Self {
+        let actions = if shared_handlers {
+            self.actions.clone()
+        } else {
+            Rc::new(RefCell::new(*self.actions.borrow()))
+        };
+        let mut child = Self::fresh(actions, self.trampoline.clone(), thread.then_some(self));
+        child.blocked = self.blocked;
+        child
+    }
+
+    fn fresh(
+        actions: Rc<RefCell<[Action; NSIG]>>,
+        trampoline: Rc<Cell<usize>>,
+        group: Option<&Self>,
+    ) -> Self {
         Self {
-            actions: Rc::new(RefCell::new([Action::default(); NSIG])),
+            actions,
             blocked: 0,
             pending: Pending::default(),
-            group_pending: Rc::new(RefCell::new(Pending::default())),
+            group_pending: group.map_or_else(Default::default, |s| s.group_pending.clone()),
             altstack: AltStack::DISABLED,
             suspend_mask: None,
             wait_mask: None,
@@ -247,19 +282,9 @@ impl Signals {
             child_event: None,
             child_notify: false,
             exit_signal: 0,
-            trampoline: 0,
-            timer: Rc::new(Cell::new(Timer::default())),
-            posix_timers: Rc::new(RefCell::new(posix_timers::Timers::default())),
-        }
-    }
-
-    pub fn fork(&self) -> Self {
-        Self {
-            actions: Rc::new(RefCell::new(*self.actions.borrow())),
-            blocked: self.blocked,
-            altstack: self.altstack,
-            trampoline: self.trampoline,
-            ..Self::new()
+            trampoline,
+            timer: group.map_or_else(Default::default, |s| s.timer.clone()),
+            posix_timers: group.map_or_else(Default::default, |s| s.posix_timers.clone()),
         }
     }
 
@@ -273,7 +298,7 @@ impl Signals {
         self.altstack = AltStack::DISABLED;
         self.suspend_mask = None;
         self.wait_mask = None;
-        self.trampoline = 0;
+        self.trampoline = Rc::new(Cell::new(0));
     }
 
     pub fn clear_caught_handlers(&mut self) {
@@ -318,20 +343,6 @@ impl Signals {
 
     pub fn set_action(&mut self, signal: usize, action: Action) {
         self.actions.borrow_mut()[signal - 1] = action;
-    }
-
-    pub fn clone_task(&self, shared_handlers: bool, thread: bool) -> Self {
-        let mut child = self.fork();
-        child.altstack = AltStack::DISABLED;
-        if shared_handlers {
-            child.actions = self.actions.clone();
-        }
-        if thread {
-            child.group_pending = self.group_pending.clone();
-            child.timer = self.timer.clone();
-            child.posix_timers = self.posix_timers.clone();
-        }
-        child
     }
 
     pub fn discard_stops(&mut self) {

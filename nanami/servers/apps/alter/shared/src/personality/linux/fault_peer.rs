@@ -440,7 +440,16 @@ pub fn place(
         return;
     }
     let stamp = if short { nanami_runtime::diagnostics::local_stamp() } else { None };
-    task.burst.observe(stamp, |local| {
+    // Only a completed lookup or segment setup can shorten an existing
+    // sample. Keep the usual delay for shared VMs, local identity replies,
+    // anonymous reservations, blocking calls and cursor traffic.
+    let private_setup = runtime.loader_placement && stamp.is_some()
+        && matches!(number, SYS_OPEN | SYS_OPENAT | SYS_FSTAT | SYS_STAT | SYS_LSTAT
+            | SYS_STATX | SYS_NEWFSTATAT | SYS_READLINK | SYS_READLINKAT | SYS_MPROTECT
+            | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_MMAP)
+        && (number != SYS_MMAP || args[3] & LINUX_MAP_ANONYMOUS == 0)
+        && task.vm_members.confirms_private(slot, table_len);
+    task.burst.observe(stamp, private_setup, |local| {
             let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
             #[cfg(feature = "syscall-scope")]
             runtime.syscall_scope.placement(number, false, local, reply);

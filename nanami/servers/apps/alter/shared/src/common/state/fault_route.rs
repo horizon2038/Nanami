@@ -177,7 +177,10 @@ impl Burst {
 
     // Keep placement transitions out of the syscall classification path.
     #[inline(never)]
-    pub fn observe(&mut self, stamp: Option<u64>, request: impl FnOnce(bool) -> Option<bool>) {
+    pub fn observe(
+        &mut self, stamp: Option<u64>, private_setup: bool,
+        request: impl FnOnce(bool) -> Option<bool>,
+    ) {
         let close = |last| stamp.is_some_and(|t| t.wrapping_sub(last) <= Self::GAP);
         *self = match (*self, stamp) {
             (Self::Unavailable, _) => return,
@@ -189,7 +192,11 @@ impl Burst {
             }
             (_, None) => Self::Idle,
             (Self::Counting { count, last }, Some(t)) if close(last) => {
-                if count < Self::SAMPLE - 1 {
+                // Short setup sequences often end before the eighth reply.
+                // A third qualifying reply can justify a move when the task
+                // has a private VM and the latest interval is also short.
+                let dense = private_setup && count >= 2 && t.wrapping_sub(last) <= (1 << 20);
+                if !dense && count < Self::SAMPLE - 1 {
                     Self::Counting { count: count + 1, last: t }
                 } else {
                     match request(true) {

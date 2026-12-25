@@ -1610,18 +1610,49 @@ impl PhysicalAllocations {
         mut release: impl FnMut(ProcessPhysicalAllocation, bool) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut next = self.heads_mut(state).remove(pid);
+        if next.is_none() { return Ok(()); }
+
+        // The callback cannot re-enter this exclusively borrowed table. Buckets
+        // and PFN counts must be current for the next alias, but no one reads
+        // this PID's summary counts until we publish the surviving suffix.
+        let lookup = self.lookup.get_mut();
+        let indexed = lookup.owners.get(pid).is_some();
+        let (mut removed, mut unaligned, mut extents) = (0, 0, 0);
+        let mut result = Ok(());
         while let Some(index) = next {
-            self.nodes[index].previous = Link::new(None);
-            let node = self.nodes[index].clone();
+            let node = &self.nodes[index];
             let reference = self.references.entry(Self::key(node.allocation));
             if let Err(error) = release(node.allocation, reference.count == 1) {
-                self.heads_mut(state).insert(pid, index);
-                return Err(error);
+                result = Err(error);
+                break;
             }
+
             next = node.next.get();
-            self.recycle_reference(index, reference);
+            self.references.retire(reference);
+            if indexed {
+                lookup.remove_raw(&self.nodes, index);
+                removed += 1;
+                unaligned += usize::from(node_is_unaligned(node));
+                extents += usize::from(node.allocation.page_count != 1);
+            }
+            Self::push_free(&mut self.nodes[index], index, &mut self.free);
         }
-        Ok(())
+        // Both active and deferred chains contribute to these counters.
+        // Commit just the successful prefix, including on a failed release.
+        lookup.owners.subtract(pid, removed);
+        lookup.unaligned.subtract(pid, unaligned);
+        lookup.extents.subtract(pid, extents);
+        if let Some(index) = next {
+            self.nodes[index].previous = Link::new(None);
+            self.heads_mut(state).insert(pid, index);
+        }
+        result
+    }
+
+    fn push_free(node: &mut Node, index: usize, free: &mut Option<usize>) {
+        node.previous = Link::new(None);
+        node.next = Link::new(*free);
+        *free = Some(index);
     }
 
     fn recycle(&mut self, index: usize) -> (ProcessPhysicalAllocation, bool) {
@@ -1638,9 +1669,7 @@ impl PhysicalAllocations {
         let last = reference.count == 1;
         self.references.retire(reference);
         self.lookup.get_mut().remove(&self.nodes, index);
-        self.nodes[index].previous = Link::new(None);
-        self.nodes[index].next = Link::new(self.free);
-        self.free = Some(index);
+        Self::push_free(&mut self.nodes[index], index, &mut self.free);
         (allocation, last)
     }
 }
@@ -1676,6 +1705,16 @@ struct Index<K> {
 }
 #[cfg(test)]
 static INDEX_SLOT_READS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl Index<usize> {
+    fn subtract(&mut self, pid: usize, removed: usize) {
+        if removed == 0 { return; }
+        let slot = self.locate(pid).expect("indexed owner count");
+        let count = &mut self.slots[slot].as_mut().unwrap().1;
+        *count = count.checked_sub(removed).expect("owner count underflow");
+        if *count == 0 { self.remove_at(slot); }
+    }
+}
 
 impl<K: Key> Index<K> {
     fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
@@ -3529,6 +3568,58 @@ mod tests {
         assert_eq!(result, Err(19)); assert_eq!(observed, [(8192, false), (4096, true)]);
         assert_eq!(a.count(low), 1);
         assert!(a.for_pid(Active, 1).collect::<Vec<_>>() == [low]);
+    }
+
+    #[test]
+    fn indexed_owner_retirement_publishes_only_successful_rows_on_every_failure() {
+        use AllocationState::Deferred;
+        for (state, retained) in [(Active, Deferred), (Deferred, Active)] {
+            for failed in 0..=40 {
+                let mut a = PhysicalAllocations::default();
+                let mut rows = Vec::new();
+                for i in 0..40 {
+                    // Repeated PFNs, misaligned pages and multi-page extents
+                    // mixed with rows that survive in the other chain.
+                    let allocation = match i % 4 {
+                        0 => sample(i * 16384, 100, 1),
+                        1 => sample(i * 16384 + 3, 200 + i, 1),
+                        2 => sample(i * 16384, 300 + 2 * i, 2),
+                        _ => sample(i * 16384, 500 + i, 1),
+                    };
+                    a.insert(state, 1, allocation);
+                    if i < 4 { a.insert(retained, 1, allocation); }
+                    if i % 3 == 0 { a.insert(Active, 2, allocation); }
+                    rows.push(allocation);
+                }
+                assert!(a.index_owner(1) && a.index_owner(2));
+                let mut seen = 0;
+                let result = a.try_remove_pid(state, 1, |allocation, last| {
+                    let i = 39 - seen;
+                    assert!(allocation == rows[i]);
+                    assert_eq!(last, i >= 4 && i % 3 != 0 && i % 4 != 0);
+                    if seen == failed { return Err(seen); }
+                    seen += 1;
+                    Ok(())
+                });
+                assert_eq!(result, if failed == 40 { Ok(()) } else { Err(failed) });
+                assert_eq!(seen, failed);
+                assert_lookup_integrity(&a, &[1, 2]);
+                assert!(a.for_pid(state, 1).eq(rows.iter().rev().skip(failed).copied()));
+                for row in &rows {
+                    let refs = [(state, 1), (retained, 1), (Active, 2)].into_iter()
+                        .flat_map(|(s, pid)| a.for_pid(s, pid))
+                        .filter(|other| PhysicalAllocations::key(*other) == PhysicalAllocations::key(*row)).count();
+                    assert_eq!(a.count(*row), refs);
+                }
+                a.try_remove_pid(state, 1, |_, _| Ok::<_, ()>(())).unwrap();
+                assert_lookup_integrity(&a, &[1, 2]);
+                a.try_remove_pid(retained, 1, |_, _| Ok::<_, ()>(())).unwrap();
+                assert!(a.lookup.borrow().owners.get(1).is_none());
+                for row in &rows { a.insert(state, 1, *row); }
+                assert!(a.index_owner(1));
+                assert_lookup_integrity(&a, &[1, 2]);
+            }
+        }
     }
 
     #[test]

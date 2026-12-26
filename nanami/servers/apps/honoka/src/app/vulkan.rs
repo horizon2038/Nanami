@@ -16,6 +16,7 @@ pub struct Worker {
     sequence: Cell<u64>,
     pixels: Cell<Word>,
     tiles: Cell<Word>,
+    peak_layers: Cell<Word>,
     draining: Cell<Option<Word>>,
     clock: core::cell::RefCell<timer::MonotonicReader>,
     totals: Cell<[u64; 3]>,
@@ -119,6 +120,7 @@ impl Worker {
             sequence: Cell::new(0),
             pixels: Cell::new(0),
             tiles: Cell::new(0),
+            peak_layers: Cell::new(1),
             draining: Cell::new(None),
             clock: core::cell::RefCell::new(timer::MonotonicReader::new()),
             totals: Cell::new([0; 3]),
@@ -369,6 +371,14 @@ impl Worker {
         self.pending.set(None);
         self.tiles.set(self.tiles.get().saturating_add(1));
         self.record(tile, received);
+        if tile.layers > self.peak_layers.get() {
+            self.peak_layers.set(tile.layers);
+            rt::println!(
+                "[honoka] Vulkan fused layers={} pixels={}",
+                tile.layers,
+                tile.row / 4 * tile.height
+            );
+        }
         if matches!(self.sequence.get(), 1 | 64) {
             rt::println!(
                 "[honoka] Vulkan tiles={} pixels={} alpha={} layers={}",

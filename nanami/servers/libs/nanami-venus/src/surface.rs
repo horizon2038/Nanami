@@ -12,7 +12,7 @@ const SLOT_HONOKA: Word = 27;
 pub struct Surface {
     port: Word,
     window: Word,
-    images: ImageSwapchain,
+    images: ImageSwapchain<'static>,
 }
 
 impl Surface {

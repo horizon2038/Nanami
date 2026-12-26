@@ -7,9 +7,24 @@ use crate::gpu::{
     session::{Mapping, Session},
 };
 
-pub struct ImageSwapchain {
+enum ResourceSession<'a> {
+    Owned(Session),
+    Shared(&'a Session),
+}
+
+impl core::ops::Deref for ResourceSession<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        match self {
+            Self::Owned(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+pub struct ImageSwapchain<'a> {
     target: ImageTarget,
-    session: Session,
+    session: ResourceSession<'a>,
     slots: [Option<Mapping>; mailbox::SLOTS],
     writer: Option<Word>,
     front: Option<Word>,
@@ -17,7 +32,7 @@ pub struct ImageSwapchain {
     uncertain: bool,
 }
 
-impl ImageSwapchain {
+impl ImageSwapchain<'static> {
     pub fn open(
         display: Word,
         port: Word,
@@ -25,7 +40,14 @@ impl ImageSwapchain {
         width: Word,
         height: Word,
     ) -> Result<Self, RequestError> {
-        Self::allocate(display, port, window, width, height, false)
+        Self::allocate(
+            || Session::open(display).map(ResourceSession::Owned),
+            port,
+            window,
+            width,
+            height,
+            false,
+        )
     }
 
     /// The streaming path consumes only completed images, without a GPU
@@ -37,11 +59,39 @@ impl ImageSwapchain {
         width: Word,
         height: Word,
     ) -> Result<Self, RequestError> {
-        Self::allocate(display, port, window, width, height, true)
+        Self::allocate(
+            || Session::open(display).map(ResourceSession::Owned),
+            port,
+            window,
+            width,
+            height,
+            true,
+        )
+    }
+}
+
+impl<'a> ImageSwapchain<'a> {
+    /// Use one authenticated GPU session for independent windows.
+    /// Each swapchain releases only its own mappings on close.
+    pub fn open_in(
+        session: &'a Session,
+        port: Word,
+        window: Word,
+        width: Word,
+        height: Word,
+    ) -> Result<Self, RequestError> {
+        Self::allocate(
+            || Ok(ResourceSession::Shared(session)),
+            port,
+            window,
+            width,
+            height,
+            false,
+        )
     }
 
     fn allocate(
-        display: Word,
+        connect: impl FnOnce() -> Result<ResourceSession<'a>, RequestError>,
         port: Word,
         window: Word,
         width: Word,
@@ -56,7 +106,7 @@ impl ImageSwapchain {
         let size = desc.packed_bytes().ok_or(RequestError::Protocol)?;
         let mut pair = Self {
             target,
-            session: Session::open(display)?,
+            session: connect()?,
             slots: Default::default(),
             writer: stream.then_some(mailbox::WRITER),
             front: None,
@@ -72,32 +122,41 @@ impl ImageSwapchain {
             };
             for (index, slot) in pair.slots[..count].iter_mut().enumerate() {
                 let (buffer, bytes) = pair.session.buffer(size, BUFFER_RIGHTS)?;
-                *slot = Some(pair.session.map(buffer, bytes)?);
-                let image = pair.session.packed_image(buffer, desc)?;
-                let offer = pair
-                    .session
-                    .export(image, pair.target.session(), CPU_MAPPING)?;
-                if index == HONOKA_IMAGE_SLOTS {
-                    let (base, bytes) = request(
-                        port,
-                        HONOKA_REQUEST_ATTACH_IMAGE_STREAM,
-                        [window, offer.source, offer.token, 0],
-                        5,
-                    )?;
-                    if base == 0
-                        || base % core::mem::align_of::<mailbox::Exchange>() != 0
-                        || bytes != HONOKA_IMAGE_DAMAGE_BYTES
-                        || base.checked_add(bytes).is_none()
-                    {
+                // Buffer and image names are temporary. Always release them
+                // on failed setup, including with a long-lived shared session.
+                let image = (|| {
+                    *slot = Some(pair.session.map(buffer, bytes)?);
+                    pair.session.packed_image(buffer, desc)
+                })();
+                let released = pair.session.release(buffer);
+                let image = image?;
+                let result = (|| {
+                    released?;
+                    let offer = pair
+                        .session
+                        .export(image, pair.target.session(), CPU_MAPPING)?;
+                    if index == HONOKA_IMAGE_SLOTS {
+                        let (base, bytes) = request(
+                            port,
+                            HONOKA_REQUEST_ATTACH_IMAGE_STREAM,
+                            [window, offer.source, offer.token, 0],
+                            5,
+                        )?;
+                        if base == 0
+                            || base % core::mem::align_of::<mailbox::Exchange>() != 0
+                            || bytes != HONOKA_IMAGE_DAMAGE_BYTES
+                            || base.checked_add(bytes).is_none()
+                        {
+                            return Err(RequestError::Protocol);
+                        }
+                        pair.target.damage_page = Some(base);
+                    } else if pair.target.attach(offer, None)? != index + 1 {
                         return Err(RequestError::Protocol);
                     }
-                    pair.target.damage_page = Some(base);
-                } else if pair.target.attach(offer, None)? != index + 1 {
-                    return Err(RequestError::Protocol);
-                }
-                attached = true;
-                pair.session.release(image)?;
-                pair.session.release(buffer)?;
+                    attached = true;
+                    Ok(())
+                })();
+                result.and(pair.session.release(image))?;
             }
             Ok(())
         })();
@@ -218,14 +277,17 @@ impl ImageSwapchain {
                 result = result.and(self.session.unmap(&mut mapping));
             }
         }
-        if self.session.id() != 0 {
-            result = result.and(self.session.close());
+        if let ResourceSession::Owned(session) = &mut self.session {
+            if session.id() != 0 {
+                result = result.and(session.close());
+            }
         }
+        result = result.and(self.target.release_damage_page());
         result
     }
 }
 
-impl Drop for ImageSwapchain {
+impl Drop for ImageSwapchain<'_> {
     fn drop(&mut self) {
         let _ = self.close();
     }

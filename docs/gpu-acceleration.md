@@ -3382,3 +3382,34 @@ single observations show a large variation in scheduling, especially
 on one vCPU. The four-vCPU test coalesced many more updates than the
 one-vCPU test. Neither CPU pinning nor reducing migration was a
 consistent improvement. Retain the normal scheduler defaults.
+
+### Independent five-window capture
+
+The first nanami-info display --layers launch returned status 0x4.
+The resource provider limits each owner to four GPU sessions. The
+original ImageSwapchain opened one per window, so a fifth could
+not fit. Keep the quota and allow multiple swapchains to borrow a
+session. A new test opened five on one session, verified ten distinct
+writable addresses, kept flipping after closing a sibling, and
+allocated again after dropping all five. Eight image tests passed.
+The next build uses that API for an opaque base, four translucent
+windows and a small change to the base only.
+
+With a borrowed session the release image passed both 1- and
+4-vCPU KVM runs. The host independently reconstructed the entire
+192×112 region twice, rounding after each blend. Both 43,008-pixel
+comparisons passed and Honoka reported a fused four-layer dispatch
+for 8,192 pixels. The Vulkan worker identified type 4, vendor 0x10005
+(CPU). The 21 host suites passed 843 tests with 9 opt-in skips.
+
+The 4-vCPU stock Venus X11 and Weston-on-X11 Wayland triangles also
+passed on this release with registered 640×480 KMS image streams,
+Vulkan composition active, pixel checks and successful exits. QEMU
+elapsed times were 10.491 and 12.668 s, including startup, the hold
+for capture and teardown. Process peak RSS was 964,068 and 1,388,640
+KiB. The Honoka probes observed 179 and 191 new Vulkan tiles during
+the test intervals, including terminal and focus changes.
+
+Control release without the Vulkan worker passed the same five-window
+captured pixel checks on 1 and 4 vCPUs, including the updated border
+and interior. Neither control uses a physical Intel GPU.

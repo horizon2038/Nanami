@@ -875,3 +875,23 @@ For KMS use `--venus-drm --vulkan-atomic --expect-honoka-images`
 instead of `--native-vulkan`. This checks a registered image stream
 publication, final pixels, cursor restoration, and successful guest
 exit. The same image-stream check works with `--vulkan-x11`.
+
+### Overlapping Honoka windows
+
+Use `--honoka-layers` on a release image with a packed-image provider.
+The guest runs `nanami-info display --layers` with five swapchains
+sharing one GPU session. The host finds the window contents in two
+QEMU screendumps and independently computes all 192 × 112 pixels of
+each image, including the unchanged area surrounding a 128 × 64
+update under four translucent windows. Add `--expect-honoka-vulkan`
+to require a real four-layer dispatch and reject worker failures.
+The checked Lavapipe configuration is CPU rendering.
+
+```sh
+python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+    --smp 4 --gpu virtio --storage virtio --expect-display-transactions \
+    --honoka-layers --expect-honoka-vulkan --timeout 85 --key-interval 0.1
+```
+
+Repeat with one vCPU. For the CPU compositor control, build without
+`NANAMI_HONOKA_VULKAN_ICD` and omit `--expect-honoka-vulkan`.

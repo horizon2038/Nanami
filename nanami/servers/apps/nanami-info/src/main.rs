@@ -6,6 +6,7 @@ use nanami_runtime::Word;
 
 mod channel_bench;
 mod display_bench;
+mod layers;
 mod resource_bench;
 mod storage_info;
 
@@ -47,7 +48,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench|--resources\n");
+            let _ = text.write_str("       nanami-info display --bench|--resources|--layers\n");
             let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }
@@ -163,7 +164,12 @@ fn write_display_info(text: &mut FixedText) {
                         display.features & gpu::display::DIRECT_SCANOUT != 0);
                 }
             }
-            if nanami_runtime::process_arg(2) == Some(b"--resources") {
+            if nanami_runtime::process_arg(2) == Some(b"--layers") {
+                if let Err(e) = layers::run(port) {
+                    nanami_runtime::println!("[honoka.layers] failed {}",e);
+                    return Err(e);
+                }
+            } else if nanami_runtime::process_arg(2) == Some(b"--resources") {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
                 resource_bench::run(port, timer, text)?;

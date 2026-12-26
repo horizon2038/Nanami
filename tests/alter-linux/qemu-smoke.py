@@ -126,6 +126,8 @@ parser.add_argument("--pin-vcpus", metavar="LIST",
                     help="bind vCPU threads individually to comma-separated Linux CPU IDs")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
+parser.add_argument("--honoka-layers", action="store_true",
+                    help="verify all pixels of five overlapping windows before and after partial damage")
 parser.add_argument("--expect-honoka-images", action="store_true",
                     help="require a Linux KMS commit using a registered Honoka image stream")
 parser.add_argument("--expect-honoka-vulkan", action="store_true",
@@ -283,6 +285,40 @@ def read_ppm(path):
     if magic != b"P6" or maximum != b"255":
         raise RuntimeError(f"Unexpected QEMU PPM format: {path}")
     return width, height, pixels
+
+
+def expected_layers(updated):
+    # Independently reconstruct nanami-info's fixture, rounding after
+    # every blend. Do not assume the window position or decoration size.
+    colors = (0x9f4107, 0x06e18b, 0x9228f2, 0xd50831, 0x41c8ff)
+    rows = []
+    for y in range(112):
+        row = bytearray()
+        for x in range(192):
+            mask = (x << 16) ^ (y << 8)
+            patch = updated and 32 <= x < 160 and 24 <= y < 88
+            background = (0x19ebdf if patch else colors[0]) ^ mask
+            for shift in (16, 8, 0):
+                channel = (background >> shift) & 255
+                for color, opacity in zip(colors[1:], (64, 95, 48, 77)):
+                    fg = ((color ^ mask) >> shift) & 255
+                    channel = (fg * opacity + channel * (255 - opacity) + 127) // 255
+                row.append(channel)
+        rows.append(bytes(row))
+    return rows
+
+
+def layers_match(path, rows):
+    width, height, pixels = read_ppm(path)
+    stride = width * 3
+    start = pixels.find(rows[0])
+    while start != -1:
+        y, x = divmod(start, stride)
+        if (x % 3 == 0 and x + len(rows[0]) <= stride and y + len(rows) <= height
+                and all(pixels.startswith(row, start + i * stride) for i, row in enumerate(rows))):
+            return True
+        start = pixels.find(rows[0], start + 1)
+    return False
 
 
 def cube_surface(path):
@@ -491,6 +527,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         r"|\[ *honoka\] Vulkan disabled[^\r\n]*", text)
                     if failure:
                         raise RuntimeError(f"Vulkan failure {failure[0]}")
+                if args.honoka_layers and re.search(r"\[ *honoka\.layers\] failed", text):
+                    raise RuntimeError("Honoka layer setup failed")
                 result = predicate(text)
                 if result:
                     return result
@@ -638,7 +676,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             time.sleep(args.honoka_idle_seconds)
         programs = args.program
         if programs is None:
-            if args.nvim_pty or args.gpu_resources or args.profile_composition:
+            if args.nvim_pty or args.gpu_resources or args.profile_composition or args.honoka_layers:
                 programs = []
             elif args.nvim_editor:
                 programs = ["nvim --headless -u /dev/null -i NONE -c q"]
@@ -895,6 +933,28 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 raise RuntimeError(f"Native GPU channel failed {channel[0]}")
             print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]}", flush=True)
             time.sleep(1)
+        if args.honoka_layers:
+            scenes = [expected_layers(updated) for updated in (False, True)]
+            start = len(serial.read_text(errors="replace"))
+            type_command("nanami-info display --layers")
+            for phase, rows in zip(("initial", "updated"), scenes):
+                wait_for(lambda text: re.search(r"\[ *honoka\.layers\] " + phase, text[start:]))
+                capture = logs / f"layers-{phase}.ppm"
+                deadline = time.monotonic() + 1.4
+                while time.monotonic() < deadline:
+                    capture.unlink(missing_ok=True)
+                    send(f"screendump {capture}")
+                    if layers_match(capture, rows):
+                        break
+                    time.sleep(0.06)
+                else:
+                    raise RuntimeError(f"Honoka {phase} composition mismatch, see {capture}")
+            wait_for(lambda text: re.search(r"\[ *honoka\.layers\] closed", text[start:]))
+            if args.expect_honoka_vulkan:
+                data = serial.read_text(errors="replace")[start:]
+                if not re.search(r"\[ *honoka\] Vulkan fused layers=4 pixels=[1-9]\d*", data):
+                    raise RuntimeError("No four-layer Vulkan tile completed")
+            print(f"PASS Honoka 5 windows, 43008 pixels, partial damage (smp={args.smp})", flush=True)
         if args.native_info:
             for label, command in [("pci", "pci-info"), ("pci-numeric", "pci-info -n"),
                                    ("pci-verbose", "pci-info -nn -v"), ("network", "net-info")]:

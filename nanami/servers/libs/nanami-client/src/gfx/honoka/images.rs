@@ -181,10 +181,16 @@ impl ImageTarget {
     }
 }
 
+impl ImageTarget {
+    fn release_damage_page(&mut self) -> Result<(), RequestError> {
+        self.damage_page.take().map_or(Ok(()), |page| {
+            nanami_runtime::request_mapping_release(page, HONOKA_IMAGE_DAMAGE_BYTES)
+        })
+    }
+}
+
 impl Drop for ImageTarget {
     fn drop(&mut self) {
-        if let Some(page) = self.damage_page.take() {
-            let _ = nanami_runtime::request_mapping_release(page, HONOKA_IMAGE_DAMAGE_BYTES);
-        }
+        let _ = self.release_damage_page();
     }
 }

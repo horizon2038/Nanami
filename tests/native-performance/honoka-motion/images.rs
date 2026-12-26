@@ -455,3 +455,40 @@ fn linux_slot_repairs_match_a_complete_image_after_irregular_desktop_wakes() {
     IMAGE_SERVER.with_borrow_mut(|s| s.take().unwrap().2.destroy_window(OWNER, id).unwrap());
     assert_eq!(gpu_mock::live(), 0);
 }
+
+#[test]
+fn multiple_windows_share_a_session_but_never_recycle_one_anothers_slots() {
+    gpu_mock::reset();
+    let (mut c, _pixels) = setup();
+    let windows: [Word; 5] =
+        std::array::from_fn(|_| c.create_window(OWNER, 120, 140, 128, 96).unwrap());
+    IMAGE_SERVER.with_borrow_mut(|s| *s = Some((OWNER, DESKTOP, c)));
+    gpu_mock::caller(OWNER);
+    let mut session = Session::open(20).unwrap();
+    let mut pairs =
+        windows.map(|id| honoka_api::ImageSwapchain::open_in(&session, 20, id, 128, 96).unwrap());
+    let mut addresses = std::collections::BTreeSet::new();
+    for pair in &mut pairs {
+        for _ in 0..2 {
+            let address = pair.buffers().unwrap().0.address();
+            assert!(addresses.insert(address));
+            pair.present(&[]).unwrap();
+        }
+    }
+    pairs[1].close().unwrap();
+    assert!(pairs[1].buffers().is_err());
+    pairs[3].present(&[]).unwrap();
+    assert_eq!(pairs[3].commits(), 3);
+    drop(pairs);
+    let (buffer, _) = session.buffer(4096, BUFFER_RIGHTS).unwrap();
+    session.release(buffer).unwrap();
+    session.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    IMAGE_SERVER.with_borrow_mut(|s| {
+        let mut c = s.take().unwrap().2;
+        for id in windows {
+            c.destroy_window(OWNER, id).unwrap();
+        }
+    });
+    assert_eq!(gpu_mock::live(), 0);
+}

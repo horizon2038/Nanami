@@ -19,7 +19,7 @@ pub(crate) struct Surfaces {
 }
 
 struct Surface {
-    stream: honoka::ImageSwapchain,
+    stream: honoka::ImageSwapchain<'static>,
     stale: [repair::Damage; honoka::mailbox::SLOTS],
     missed_wake: bool,
     wakes: Word,

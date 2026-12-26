@@ -25,12 +25,16 @@ pub fn info(port: Word) -> Result<Info, RequestError> {
     Info::decode(a, b).ok_or(RequestError::Protocol)
 }
 pub fn create(port: Word, layout: Layout, accelerated: Word) -> Result<Surface, RequestError> {
+    allocate(port, layout, accelerated, CREATE)
+}
+
+fn allocate(port: Word, layout: Layout, accelerated: Word, code: Word) -> Result<Surface, RequestError> {
     if Layout::new(layout.width, layout.height, layout.stride) != Some(layout) {
         return Err(RequestError::InvalidArgument);
     }
     let (id, address) = request(
         port,
-        CREATE,
+        code,
         [
             layout.width | (layout.height << 32),
             layout.stride,

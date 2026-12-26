@@ -3105,3 +3105,90 @@ cursor or additional atomic plane is advertised.
 Xfce (4 vCPUs) passed with the modesetting cursor enabled, including
 the visible Vulkan output and the required desktop and client exits.
 Remove the forced SWcursor setting in the Debian profile.
+
+### Direct presentation protocol and the Gen9 primary plane
+
+The ordinary COMMIT result still releases its source immediately.
+CREATE_SCANOUT explicitly requests a mode-sized, GGTT-backed allocation.
+TEST_SCANOUT rechecks the image, lease and linear layout. SCANOUT returns
+the new presentation point and the previous direct point, or zero on
+the first latch. While a direct reader exists, reject writes to that
+surface and presentation through the old API. On explicit release,
+latch a full internal copy before removing the binding. A failed live
+register check retains both possible readers. BCS is optional for the
+new allocations. It still owns acceleration of fill and copy.
+
+GPU, Intel graphics and BLT suites passed 121 regular host tests.
+The model exercised allocation and the real driver through the
+service, verified the GGTT target, private buffers, latch failure
+and return to incremental presentation. It does not emulate panel
+timing. The first test incorrectly required internal buffer zero on
+return and inferred 32-bit elements for reference bytes. Check the
+live PTE against both valid private ranges and compare byte slices.
+The MSI-enabled release image with this provider passed traced Xorg
+CURSOR2, movement, triangle and process checks on 4 vCPUs and atomic
+KMS on 1 vCPU. Those guests use VirtIO display and software Venus.
+No Intel PCI graphics function was available.
+
+Honoka now rotates two images only on acknowledged release, repairing
+previously changed regions in the idle image before rendering. The
+initial 672 host regression tests passed. Two additional compositor
+tests matched all 800 × 600 pixels through moves and dragging, tested
+both initial allocation cases and checked loss of the display reader.
+These host tests exercise the protocol with a test provider. They
+cannot verify physical direct presentation.
+
+### Cache maintenance on direct frames
+
+The initial path flushed the full WB image for every scanout. In a
+first optimized x86-64 host run changing one 64 × 64 area at 1920 × 1080,
+the 1-worker medians were 268715 ns for a full flush and 6071 ns for
+only the changed rows. The build overlapped that sample. Three separate
+runs after the build and guests stopped gave the following medians by
+column. Workers used independent allocations on CPUs 1,3,5,7. Each
+sample includes the same CPU writes, CLFLUSH and MFENCE. Each thread
+ran 32 full or 512 clipped samples after warmup.
+
+| Size | Workers | Flush | p50 ns | p95 ns | Operations/s |
+|---|---:|---|---:|---:|---:|
+| 800 × 600 | 1 | full | 58638 | 67514 | 16317 |
+| 800 × 600 | 1 | clipped | 3426 | 3697 | 286458 |
+| 800 × 600 | 4 | full | 133426 | 436625 | 17185 |
+| 800 × 600 | 4 | clipped | 5621 | 7464 | 619755 |
+| 1920 × 1080 | 1 | full | 247175 | 291917 | 3961 |
+| 1920 × 1080 | 1 | clipped | 3316 | 3757 | 291965 |
+| 1920 × 1080 | 4 | full | 542710 | 1848685 | 4038 |
+| 1920 × 1080 | 4 | clipped | 6181 | 8135 | 571522 |
+
+Reproduce with `taskset -c 1,3,5,7 cargo test --offline --release --manifest-path tests/native-performance/Cargo.toml --test gpu-blt -- scanout_cache_benchmark --ignored --nocapture --test-threads=1`.
+The driver now validates up to three CPU write regions before any
+flush. Honoka includes current changes and previous repairs, retaining
+just current changes for the next frame. The cache throughput is not
+display frame rate or GPU performance. The new test confirms that a
+sequence of distant writes never accumulates older repairs.
+
+The first two-buffer Honoka build booted with the normal copy protocol
+on KVM. VGA at 4 vCPUs and VirtIO at 1 passed resource and channel
+checks. The other two boots stopped at 43 serial bytes before OS entry.
+Both passed on the same image using virtio-blk, CPU affinity and a
+longer boot timeout. These changes do not isolate the firmware cause.
+
+The extended regression run exposed a Display formatting assumption in
+the Honoka info-panel test harness. Use the common Debug formatting
+for the setup diagnostic. All 827 regular checks in 21 host suites
+passed, with nine opt-in tests skipped. The release build of the
+two-plane code passed all four pinned virtio-blk boots (VGA and VirtIO
+at 1 and 4 vCPUs) with resource and channel checks. The build preceded
+the logging format edit. The next build covers that edit. The emulated
+display providers correctly retained copy transactions.
+
+### Honoka integration priorities
+
+Bring the desktop compositor itself onto image-based surfaces. Start
+with a common source description for existing fbdev, damage-queue
+and registered images. Preserve real pitch and extent, separate stable
+window identity from stacking and keep the lifetime of the attachment
+distinct from the area being drawn. Move Linux DRM session presentation
+onto that interface, extend Vulkan beyond the top translucent layer,
+and test the software compositor and asynchronous worker separately.
+A latched Honoka canvas is not an application bypass of composition.

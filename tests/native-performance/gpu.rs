@@ -386,6 +386,71 @@ fn display_discovery_and_test_commit_are_side_effect_free() {
 }
 
 #[test]
+fn scanout_negotiates_a_separate_lease_and_only_retires_the_previous_point() {
+    mock::reset();
+    let a = surface();
+    let b = surface();
+    let first = display::Image::import(&a).unwrap();
+    let second = display::Image::import(&b).unwrap();
+    let damage = [rect(1, 2, 8, 9)];
+    assert!(first.test_scanout().is_err());
+    assert!(first.scanout().is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.direct = true);
+    first.test_scanout().unwrap();
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.scanout, None));
+    assert_eq!(first.commit(&damage).unwrap().released, 1);
+    let point = first.scanout().unwrap();
+    assert_eq!((point.presented, point.released), (2, 0));
+    assert!(first.scanout().is_err());
+    assert!(second.commit(&damage).is_err());
+    assert!(present(&b, damage[0]).is_err());
+    assert!(fill(&a, damage[0], 0).is_err());
+    assert!(copy(&b, &a, damage[0], 10, 20).is_err());
+    fill(&b, damage[0], 1).unwrap();
+    mock::FAKE.with_borrow_mut(|fake| fake.fail_work = true);
+    assert!(second.scanout().is_err());
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.scanout, Some(a.id));
+        fake.fail_work = false;
+        fake.display_owner = 3;
+    });
+    assert!(second.scanout().is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 42);
+    let point = second.scanout().unwrap();
+    assert_eq!((point.presented, point.released), (3, 2));
+    fill(&a, damage[0], 0).unwrap();
+    first.release().unwrap();
+    destroy(&a).unwrap();
+    destroy(&b).unwrap();
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.scanout, Some(b.id)));
+    second.release().unwrap();
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.scanout, None));
+    assert_eq!(mock::live(), 0);
+}
+
+#[test]
+fn failed_scanout_detach_retains_name_and_backing_and_rechecks_ownership() {
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| fake.direct = true);
+    let a = surface();
+    let image = display::Image::import(&a).unwrap();
+    image.scanout().unwrap();
+    let args = mock::FAKE.with_borrow(|fake| fake.calls.last().unwrap().1);
+    destroy(&a).unwrap();
+    mock::caller(17);
+    assert_ne!(mock::call(display::RELEASE_IMAGE, args, 2).unwrap().0, 0);
+    mock::caller(42);
+    mock::FAKE.with_borrow_mut(|fake| fake.fail_work = true);
+    assert!(image.release().is_err());
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.scanout, Some(a.id));
+        fake.fail_work = false;
+    });
+    assert_eq!(mock::call(display::RELEASE_IMAGE, args, 2).unwrap().0, 0);
+    assert_eq!(mock::live(), 0);
+}
+
+#[test]
 fn display_retains_an_import_after_surface_close_and_rejects_stale_names() {
     mock::reset();
     let surface = surface();

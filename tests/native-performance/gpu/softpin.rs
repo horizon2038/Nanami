@@ -138,15 +138,18 @@ pub(super) struct Timer<'a>(&'a Barrier, Hardware);
 
 #[cfg(target_arch = "x86_64")]
 impl Timer<'_> {
-    pub(super) fn run(self, mut submit: impl FnMut()) -> Sample {
-        const N: usize = 2048;
+    pub(super) fn run(self, submit: impl FnMut()) -> Sample {
+        self.run_count(2048, submit)
+    }
+
+    pub(super) fn run_count(self, count: usize, mut submit: impl FnMut()) -> Sample {
         let Self(barrier, hardware) = self;
-        let mut latencies = Vec::with_capacity(N);
+        let mut latencies = Vec::with_capacity(count);
         submit();
         let memory = hardware.0.borrow().memory.len();
         barrier.wait();
         let start = Instant::now();
-        for _ in 0..N {
+        for _ in 0..count {
             let t = Instant::now();
             submit();
             latencies.push(t.elapsed().as_nanos());

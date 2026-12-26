@@ -11,11 +11,17 @@ pub const RELEASE_IMAGE: Word = 0x5014;
 pub const TEST_COMMIT: Word = 0x5015;
 pub const COMMIT: Word = 0x5016;
 pub const WAIT_VBLANK: Word = 0x5017;
+// Opt in explicitly. COMMIT always releases its source before reply.
+// SCANOUT pins the new complete image and retires the previous point.
+pub const TEST_SCANOUT: Word = 0x5018;
+pub const SCANOUT: Word = 0x5019;
+pub const CREATE_SCANOUT: Word = 0x501a;
 
 pub const FRAMEBUFFER: u8 = 1;
 pub const NATIVE: u8 = 2;
 pub const VIRTUAL: u8 = 3;
 pub const PAGE_FLIP: u64 = 1 << 1;
+pub const DIRECT_SCANOUT: u64 = 1 << 4;
 pub const DAMAGE_TRACKING: u64 = 1 << 6;
 pub const MAX_DAMAGE: usize = 3;
 

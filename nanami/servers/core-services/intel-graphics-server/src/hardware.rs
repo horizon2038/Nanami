@@ -73,6 +73,10 @@ pub struct Scanout {
     ggtt_start: Word,
     bound_pages: Word,
     front: usize,
+    // While scanning a client image, both internal buffers are stale.
+    // A failed latch pins the prospective reader as well as the old one.
+    direct: Option<nanami_gpu::Buffer>,
+    pending_direct: Option<Word>,
     dirty: [[Option<DamageRect>; MAX_PRESENT_BATCH]; 2],
     started: bool,
     failed: bool,
@@ -269,6 +273,8 @@ impl Scanout {
             ggtt_start: start,
             bound_pages: pages,
             front: 0,
+            direct: None,
+            pending_direct: None,
             dirty: [[None; MAX_PRESENT_BATCH]; 2],
             started: false,
             failed: false,
@@ -326,6 +332,9 @@ impl Scanout {
 
     pub fn copy_current(&self, destination: Word) -> Result<(), RequestError> {
         self.ensure_healthy()?;
+        if self.direct.is_some() {
+            return Err(RequestError::Unsupported);
+        }
         unsafe {
             ptr::copy_nonoverlapping(
                 (self.memory + self.front * self.frame_bytes) as *const u8,
@@ -337,6 +346,9 @@ impl Scanout {
     }
 
     pub fn present(&mut self, source: Word, rect: Rect) -> Result<Word, RequestError> {
+        if self.direct.is_some() {
+            return Err(RequestError::Unsupported);
+        }
         self.present_rects(
             source,
             &[DamageRect {
@@ -426,15 +438,20 @@ impl Scanout {
         surface: Word,
         rects: &[DamageRect],
     ) -> Result<Word, RequestError> {
+        let frame = self.latch(surface)?;
+        self.front = back;
+        self.dirty[back] = [None; MAX_PRESENT_BATCH];
+        self.dirty[1 - back] = core::array::from_fn(|index| rects.get(index).copied());
+        Ok(frame)
+    }
+
+    fn latch(&mut self, surface: Word) -> Result<Word, RequestError> {
         gen9::flip(&mut self.hardware, self.mode, surface)?;
         self.started = true;
         // Waiting on the timer yields the CPU; no unbounded MMIO spin loop.
         // SURFLIVE, not the double-buffered SURF readback, proves ownership.
         for _ in 0..200 {
             if gen9::latched(&self.hardware, self.mode, surface) {
-                self.front = back;
-                self.dirty[back] = [None; MAX_PRESENT_BATCH];
-                self.dirty[1 - back] = core::array::from_fn(|index| rects.get(index).copied());
                 fence(Ordering::Release);
                 return Ok(gen9::frame(&self.hardware, self.mode) as Word);
             }
@@ -561,7 +578,15 @@ impl Scanout {
                 gpu: 0,
             });
         }
-        if self.blitter.as_ref().unwrap().failed {
+        self.allocate_scanout(owner, layout)
+    }
+
+    pub fn allocate_scanout(
+        &mut self,
+        owner: Word,
+        layout: Layout,
+    ) -> Result<nanami_gpu::Allocation, RequestError> {
+        if !self.direct_available() {
             return Err(RequestError::Transport);
         }
         let start = gen9::free_span(
@@ -584,35 +609,130 @@ impl Scanout {
             let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
             return Err(error);
         }
-        if let Err(error) = self
-            .blitter
-            .as_mut()
-            .unwrap()
-            .map(gpu, physical, layout.bytes)
-        {
-            // map() publishes no leaf entries on failure. In particular, do
-            // not unmap a previous owner's PPGTT entries on a collision.
-            gen9::unbind(&mut self.hardware, start, layout.bytes / PAGE_BYTES);
-            let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
-            return Err(error);
+        // Display reads via GGTT. A render mapping is only necessary
+        // when this device also owns a blitter context.
+        if let Some(engine) = self.blitter.as_mut() {
+            if let Err(error) = engine.map(gpu, physical, layout.bytes) {
+                // map() publishes no leaf entries on failure. In particular, do
+                // not unmap a previous owner's PPGTT entries on a collision.
+                gen9::unbind(&mut self.hardware, start, layout.bytes / PAGE_BYTES);
+                let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
+                return Err(error);
+            }
         }
         let result = nanami_runtime::request_mapping_share(owner, local, layout.bytes);
         match result {
             Ok(peer) => Ok(nanami_gpu::Allocation { local, peer, gpu }),
             Err(error) => {
-                let _ = self.blitter.as_mut().unwrap().unmap(gpu, layout.bytes);
+                if let Some(engine) = self.blitter.as_mut() {
+                    engine.unmap(gpu, layout.bytes)?;
+                }
                 gen9::unbind(&mut self.hardware, start, layout.bytes / PAGE_BYTES);
                 let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
                 Err(error)
             }
         }
     }
+    pub fn direct_available(&self) -> bool {
+        !self.failed && self.blitter.as_ref().is_none_or(|engine| !engine.failed)
+    }
+
+    fn pinned(&self, buffer: nanami_gpu::Buffer) -> bool {
+        self.pending_direct == Some(buffer.allocation.gpu)
+            || self
+                .direct
+                .is_some_and(|front| front.allocation.gpu == buffer.allocation.gpu)
+    }
+
+    pub fn check_scanout(&self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+        self.ensure_healthy()?;
+        if !self.direct_available() || buffer.allocation.gpu == 0 {
+            return Err(RequestError::Unsupported);
+        }
+        let gpu = buffer.allocation.gpu;
+        if self.pinned(buffer)
+            || buffer.layout.width != self.mode.width
+            || buffer.layout.height != self.mode.height
+            || buffer.layout.stride != self.mode.stride
+            || buffer.layout.bytes < self.mode.bytes
+            || gpu & (PAGE_BYTES - 1) != 0
+            || gpu
+                .checked_add(buffer.layout.bytes)
+                .is_none_or(|end| end > (1usize << 32) || end / PAGE_BYTES > self.hardware.entries)
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    pub fn scanout(
+        &mut self,
+        buffer: nanami_gpu::Buffer,
+        writes: &[DamageRect],
+    ) -> Result<(), RequestError> {
+        self.check_scanout(buffer)?;
+        let before = self.profile.now(self.timer);
+        // Damage here describes writes into this particular WB mapping,
+        // including repairs, not just differences from the current front.
+        if writes.len() > MAX_PRESENT_BATCH || writes.iter().any(|r| !r.inside(buffer.layout)) {
+            return Err(RequestError::InvalidArgument);
+        }
+        fence(Ordering::Acquire);
+        let address = buffer.allocation.local;
+        if writes.is_empty()
+            || writes
+                .iter()
+                .any(|r| r.width == self.mode.width && r.height == self.mode.height)
+        {
+            crate::cache::flush(address, self.mode.bytes);
+        } else {
+            for rect in writes {
+                crate::cache::flush_rect(address, self.mode.stride, *rect);
+            }
+        }
+        self.profile.record(
+            self.timer,
+            nanami_client::gfx::DISPLAY_PROFILE_TRANSFER,
+            before,
+        );
+        let before = self.profile.now(self.timer);
+        self.pending_direct = Some(buffer.allocation.gpu);
+        self.latch(buffer.allocation.gpu)?;
+        self.direct = Some(buffer);
+        self.pending_direct = None;
+        self.profile.record(
+            self.timer,
+            nanami_client::gfx::DISPLAY_PROFILE_LATCH,
+            before,
+        );
+        Ok(())
+    }
+
+    pub fn detach_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+        if !self.direct.is_some_and(|front| front.id == buffer.id) {
+            return Err(RequestError::InvalidArgument);
+        }
+        // Copy only on explicit teardown. After the internal surface is
+        // latched the next incremental flip must repair the entire back.
+        let full = DamageRect {
+            x: 0,
+            y: 0,
+            width: self.mode.width,
+            height: self.mode.height,
+        };
+        self.present_rects(buffer.allocation.local, &[full])?;
+        self.direct = None;
+        Ok(())
+    }
+
     pub fn release_surface(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+        if self.pinned(buffer) {
+            return Err(RequestError::Transport);
+        }
         if buffer.allocation.gpu != 0 {
-            self.blitter
-                .as_mut()
-                .ok_or(RequestError::Protocol)?
-                .unmap(buffer.allocation.gpu, buffer.layout.bytes)?;
+            if let Some(engine) = self.blitter.as_mut() {
+                engine.unmap(buffer.allocation.gpu, buffer.layout.bytes)?;
+            }
             gen9::unbind(
                 &mut self.hardware,
                 buffer.allocation.gpu / PAGE_BYTES,
@@ -627,6 +747,9 @@ impl Scanout {
         rect: nanami_uapi::gpu::Rect,
         color: u32,
     ) -> Result<(), RequestError> {
+        if self.pinned(buffer) {
+            return Err(RequestError::Transport);
+        }
         if let Some(engine) = &mut self.blitter {
             engine.fill(
                 &mut self.hardware,
@@ -649,6 +772,9 @@ impl Scanout {
         x: Word,
         y: Word,
     ) -> Result<(), RequestError> {
+        if self.pinned(target) {
+            return Err(RequestError::Transport);
+        }
         if let Some(engine) = &mut self.blitter {
             engine.copy(
                 &mut self.hardware,
@@ -677,6 +803,9 @@ impl Scanout {
             || buffer.layout.stride != self.mode.stride
         {
             return Err(RequestError::InvalidArgument);
+        }
+        if self.direct.is_some() {
+            return Err(RequestError::Unsupported);
         }
         self.present_rects(buffer.allocation.local, rects)
             .map(|_| ())

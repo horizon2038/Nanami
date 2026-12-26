@@ -78,10 +78,44 @@ A9N kernel ABI.
 
 Honoka's composition canvas is a GPU-service buffer with an ordinary WB CPU
 mapping. Composition, including opaque fills and static-background restoration,
-stays on the CPU. The background cache inherits this policy and uses separate
+uses the CPU by default. The background cache inherits this policy and uses separate
 service-allocated RAM, avoiding the small compositor heap. The provider's FILL
 and COPY interfaces remain available to other clients, but Honoka does not
 alternate synchronous BLTs with CPU text/blending inside each frame.
+
+### Direct presentation
+
+Gen9 can display a complete, mode-sized linear XRGB8888 allocation
+through a primary plane. The transaction capability DIRECT_SCANOUT
+is independent of the acceleration bits for FILL, COPY and PRESENT.
+A client may test a normal import or request compatible backing with
+CREATE_SCANOUT (0x501a) using the CREATE arguments. Display reads
+use the object's GGTT mapping. The blitter, if present, has its own
+PPGTT mapping. Only the current display owner may commit.
+
+TEST_SCANOUT (0x5018) validates the image and lease without programming
+the plane. SCANOUT (0x5019) takes the image ID followed by up to three
+packed rectangles. These must cover all writes to **this allocation**
+including repairs. Omitting the hints flushes the complete image.
+The service flushes the affected WB lines before arming the plane.
+On success the first return word identifies the new presentation.
+The second releases the previous direct presentation and is zero if
+there was none. Do not modify any alias of the displayed allocation
+until that point is released. Buffer writes through the service and
+legacy copy presents are rejected while they conflict with scanout.
+
+Honoka tests two imports at startup before enabling the path. It
+rotates the drawing surface only after the live plane address and
+previous release point are confirmed. Before composing a new frame
+it repairs stale pixels in the idle buffer unless repaint covers them.
+It includes these repairs in the cache hints, then retains just this
+frame's changes for the next repair. Releasing a displayed image
+first returns the display to a private copy. On an uncertain flip
+the driver keeps both GGTT ranges and DMA allocations pinned and
+Honoka stops using both mappings. A successful direct presentation
+of Honoka's canvas still includes composition of visible windows.
+
+### Copy presentation
 
 On Gen9, PRESENT copies damaged pixels into a native back buffer with the CPU, then
 flips at vblank. PRESENT_BATCH keeps up to three damage rectangles separate;
@@ -101,9 +135,10 @@ the corresponding software path.
 scanout/vblank/sparse-present capabilities, and accelerated fill/copy/present
 flags in the terminal. Native scanout does not imply BCS acceleration; all
 accelerated flags are false when that provider uses its CPU fallback. Intel's
-PRESENT acceleration flag is false because native scanout now uses CPU copies;
-hardware FILL/COPY can still be enabled independently. This
-query does not change GPU state and requires no serial console.
+PRESENT acceleration flag refers to the copy operation. The command
+reports direct scanout support separately. Use the Honoka first
+direct latch log for confirmation of the active path. This query
+does not change display state.
 
 `nanami-info display --bench` additionally allocates one private 256-KiB
 offscreen surface and reports CPU fill/copy and small/large FILL/COPY API wall times.

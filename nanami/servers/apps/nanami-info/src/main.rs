@@ -157,6 +157,12 @@ fn write_display_info(text: &mut FixedText) {
                 info.accelerated & gpu::CAP_COPY != 0,
                 info.accelerated & gpu::CAP_PRESENT != 0
             );
+            if capabilities & gfx::DISPLAY_CAP_TRANSACTIONS != 0 {
+                if let Ok(display) = gpu::display::info(port) {
+                    let _ = writeln!(text, "  direct scanout supported={}",
+                        display.features & gpu::display::DIRECT_SCANOUT != 0);
+                }
+            }
             if nanami_runtime::process_arg(2) == Some(b"--resources") {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);

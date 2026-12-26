@@ -2,6 +2,12 @@
 use super::{request, Layout, Rect, RequestError, Surface, Word};
 pub use nanami_uapi::gfx::display::transaction::*;
 
+/// Request a mode-sized surface with scanout-capable backing. This is
+/// independent of support for accelerating drawing or copying.
+pub fn create_scanout(port: Word, layout: Layout, accelerated: Word) -> Result<Surface, RequestError> {
+    super::allocate(port, layout, accelerated, CREATE_SCANOUT)
+}
+
 pub fn info(port: Word) -> Result<DisplayInfo, RequestError> {
     let (a, b) = request(port, GET_DISPLAY_INFO, [VERSION, 0, 0, 0], 2)?;
     DisplayInfo::decode(a, b).ok_or(RequestError::Protocol)
@@ -32,6 +38,7 @@ pub struct Image {
     layout: Layout,
     max_damage: usize,
     pub kind: u8,
+    pub features: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +75,7 @@ impl Image {
             layout,
             max_damage: info.max_damage as usize,
             kind: info.kind,
+            features: info.features,
         })
     }
 
@@ -98,6 +106,40 @@ impl Image {
     pub fn commit(&self, damage: &[Rect]) -> Result<PresentResult, RequestError> {
         let (presented, released) = self.submit(COMMIT, damage)?;
         if presented == 0 || released != presented {
+            return Err(RequestError::Protocol);
+        }
+        Ok(PresentResult {
+            presented: presented as u64,
+            released: released as u64,
+        })
+    }
+
+    /// Check support and lease without changing the displayed image.
+    pub fn test_scanout(&self) -> Result<(), RequestError> {
+        if request(self.port, TEST_SCANOUT, [self.id, 0, 0, 0], 2)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    /// Present the entire image without copying. The caller must keep
+    /// every CPU alias immutable until a subsequent result releases this
+    /// point, or release() succeeds. Zero means no previous direct reader.
+    /// On transport loss, keep both images pinned and stop writing.
+    pub fn scanout(&self) -> Result<PresentResult, RequestError> {
+        self.scanout_writes(&[])
+    }
+
+    /// The nonempty list must cover every CPU write to this allocation
+    /// since its previous latch, including repairs from other buffers.
+    /// With no hint, the provider synchronizes the entire image.
+    pub fn scanout_writes(&self, writes: &[Rect]) -> Result<PresentResult, RequestError> {
+        let (presented, released) = if writes.is_empty() {
+            request(self.port, SCANOUT, [self.id, 0, 0, 0], 2)?
+        } else {
+            self.submit(SCANOUT, writes)?
+        };
+        if presented == 0 || released >= presented {
             return Err(RequestError::Protocol);
         }
         Ok(PresentResult {

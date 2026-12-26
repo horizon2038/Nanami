@@ -63,6 +63,24 @@ pub trait Backend {
         cpu_copy(source, destination, from, x, y);
         Ok(())
     }
+    // Only advertise DIRECT_SCANOUT when these operations can prove
+    // retirement. Ambiguous latches must pin all possible readers.
+    fn allocate_scanout(
+        &mut self,
+        _owner: Word,
+        _layout: Layout,
+    ) -> Result<Allocation, RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn test_scanout(&self, _source: Buffer) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn scanout(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn detach_scanout(&mut self, _source: Buffer) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
     fn present(&mut self, source: Buffer, damage: Rect) -> Result<(), RequestError>;
     fn present_batch(&mut self, _source: Buffer, _damage: &[Rect]) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
@@ -108,6 +126,8 @@ pub struct Service {
     resources: resources::Resources,
     buffers: [Option<Slot>; MAX_BUFFERS],
     presented: Word,
+    // Allocation id and presentation point on the primary plane.
+    front: Option<(Word, Word)>,
     next_id: Word,
     bytes: Word,
 }
@@ -118,6 +138,7 @@ impl Default for Service {
             buffers: [None; MAX_BUFFERS],
             next_id: 1,
             presented: 0,
+            front: None,
             bytes: 0,
         }
     }
@@ -143,6 +164,7 @@ impl Service {
     }
 
     fn retire(&mut self, index: usize, backend: &mut impl Backend) -> Result<(), RequestError> {
+        self.detach_front(index, backend)?;
         // Invalidate both names first. Uncertain backing stays charged.
         let buffer = self.buffers[index].take().unwrap().buffer;
         backend.release(buffer)?;
@@ -153,7 +175,7 @@ impl Service {
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
             || (resource::GET_PROTOCOL_INFO..=resource::IMPORT_FROM).contains(&code)
-            || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK).contains(&code)
+            || (transaction::GET_DISPLAY_INFO..=transaction::CREATE_SCANOUT).contains(&code)
     }
     pub fn request(
         &mut self,
@@ -165,11 +187,19 @@ impl Service {
         if owner == 0 {
             return Err(RequestError::InvalidArgument);
         }
+        if self.front.is_some()
+            && matches!(
+                code,
+                PRESENT | PRESENT_BATCH | transaction::COMMIT | transaction::TEST_COMMIT
+            )
+        {
+            return Err(RequestError::Unsupported);
+        }
         match code {
             resource::GET_PROTOCOL_INFO..=resource::IMPORT_FROM => {
                 self.resources.request(owner, code, args, backend)
             }
-            transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK => {
+            transaction::GET_DISPLAY_INFO..=transaction::SCANOUT => {
                 self.display_request(owner, code, args, backend)
             }
             GET_INFO => {
@@ -182,12 +212,26 @@ impl Service {
                 }
                 .words())
             }
-            CREATE => {
+            CREATE | transaction::CREATE_SCANOUT => {
                 if args[2] != FORMAT_XRGB8888 || args[3] != 0 {
                     return Err(RequestError::Unsupported);
                 }
                 let layout = Layout::new(args[0] & 0xffff_ffff, args[0] >> 32, args[1])
                     .ok_or(RequestError::InvalidArgument)?;
+                if code == transaction::CREATE_SCANOUT {
+                    let display = backend.display()?;
+                    if display.info.features & transaction::DIRECT_SCANOUT == 0 {
+                        return Err(RequestError::Unsupported);
+                    }
+                    if display.owner != 0 && display.owner != owner {
+                        return Err(RequestError::Status(
+                            nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
+                        ));
+                    }
+                    if layout != display.layout {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                }
                 if self.buffers.iter().all(Option::is_some)
                     || layout.bytes > MAX_TOTAL_BYTES - self.bytes
                 {
@@ -209,7 +253,11 @@ impl Service {
                 if layout.bytes > MAX_TOTAL_BYTES - self.bytes || self.next_id == Word::MAX {
                     return Err(RequestError::Unsupported);
                 }
-                let allocation = backend.allocate(owner, layout)?;
+                let allocation = if code == transaction::CREATE_SCANOUT {
+                    backend.allocate_scanout(owner, layout)?
+                } else {
+                    backend.allocate(owner, layout)?
+                };
                 let id = self.next_id;
                 self.next_id += 1;
                 self.buffers[index] = Some(Slot {
@@ -247,6 +295,7 @@ impl Service {
                 let rect = Rect::decode(buffer.layout, args[1], args[2])
                     .ok_or(RequestError::InvalidArgument)?;
                 if code == FILL {
+                    self.check_writable(buffer)?;
                     if args[3] > u32::MAX as Word {
                         return Err(RequestError::InvalidArgument);
                     }
@@ -283,6 +332,7 @@ impl Service {
                 }
                 let source = self.buffer(owner, args[0])?;
                 let destination = self.buffer(owner, args[1])?;
+                self.check_writable(destination)?;
                 let coordinates = args[2];
                 let from = Rect {
                     x: coordinates & 0xffff,

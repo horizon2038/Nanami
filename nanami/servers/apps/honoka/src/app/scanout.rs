@@ -1,0 +1,188 @@
+//! Double buffering for a display that can latch a complete linear
+//! image. Only the released surface may be used as a drawing target.
+use super::{gpu, Framebuffer, Rect};
+use core::sync::atomic::{fence, Ordering};
+use nanami_runtime::{RequestError, Word};
+
+pub(super) struct Front {
+    pub(super) surface: gpu::Surface,
+    image: gpu::display::Image,
+    point: u64,
+    damage: [gpu::Rect; gpu::display::MAX_DAMAGE],
+    count: usize,
+}
+
+impl Front {
+    fn new(port: Word, layout: gpu::Layout, accelerated: Word) -> Result<Self, RequestError> {
+        let surface = gpu::display::create_scanout(port, layout, accelerated)?;
+        let image = match gpu::display::Image::import(&surface) {
+            Ok(image) => image,
+            Err(error) => {
+                let _ = gpu::destroy(&surface);
+                return Err(error);
+            }
+        };
+        if let Err(error) = image.test_scanout() {
+            let _ = image.release();
+            let _ = gpu::destroy(&surface);
+            return Err(error);
+        }
+        Ok(Self {
+            surface,
+            image,
+            point: 0,
+            damage: [gpu::Rect::default(); gpu::display::MAX_DAMAGE],
+            count: 0,
+        })
+    }
+
+    // Track original screen damage separately. Carrying the entire
+    // repair forward would gradually turn every update into a full flush.
+    fn writes(
+        &self,
+        current: &[gpu::Rect],
+        limit: usize,
+    ) -> ([gpu::Rect; gpu::display::MAX_DAMAGE], usize) {
+        let mut all = [Rect::EMPTY; 2 * gpu::display::MAX_DAMAGE];
+        let mut count = 0;
+        for r in current.iter().chain(&self.damage[..self.count]) {
+            if all[..count].iter().any(|old| {
+                old.x <= r.x as i32
+                    && old.y <= r.y as i32
+                    && old.x + old.width >= (r.x + r.width) as i32
+                    && old.y + old.height >= (r.y + r.height) as i32
+            }) {
+                continue;
+            }
+            all[count] = Rect::new(r.x as i32, r.y as i32, r.width as i32, r.height as i32);
+            count += 1;
+        }
+        let count = super::compact_present_damage(&mut all[..count], limit);
+        let mut writes = [gpu::Rect::default(); gpu::display::MAX_DAMAGE];
+        for (target, r) in writes.iter_mut().zip(&all[..count]) {
+            *target = gpu::Rect {
+                x: r.x as Word,
+                y: r.y as Word,
+                width: r.width as Word,
+                height: r.height as Word,
+            };
+        }
+        (writes, count)
+    }
+
+    pub(super) fn release(self) {
+        if self.image.release().is_ok() {
+            let _ = gpu::destroy(&self.surface);
+        }
+    }
+}
+
+impl Framebuffer {
+    // Called only for a fresh screen before composition. Keep the
+    // original copy target if the second plane allocation is rejected.
+    pub(super) fn enable_scanout(&mut self) -> Result<(), RequestError> {
+        let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
+        let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
+        let make = || Front::new(surface.port, surface.layout, surface.accelerated);
+        let spare = make()?;
+        if image.test_scanout().is_err() {
+            let replacement = match make() {
+                Ok(value) => value,
+                Err(error) => {
+                    spare.release();
+                    return Err(error);
+                }
+            };
+            self.vaddr = replacement.surface.address;
+            if let Some(old) = self.image.replace(replacement.image) {
+                let _ = old.release();
+            }
+            if let Some(old) = self.gpu.replace(replacement.surface) {
+                let _ = gpu::destroy(&old);
+            }
+        }
+        self.direct = Some(spare);
+        nanami_runtime::println!("[honoka] direct scanout buffers ready");
+        Ok(())
+    }
+
+    // The back image is one frame behind. Repair only the preceding
+    // frame's changes that won't be painted over. Never write the front.
+    pub(crate) fn prepare_scanout(&self, repaint: &[Rect]) {
+        let Some(front) = &self.direct else { return };
+        if self.gpu_failed.get() {
+            return;
+        }
+        let stride = self.screen.stride_bytes;
+        for old in &front.damage[..front.count] {
+            if repaint
+                .iter()
+                .filter_map(|&r| self.clip_present_rect(r))
+                .any(|r| {
+                    r.x <= old.x
+                        && r.y <= old.y
+                        && r.x + r.width >= old.x + old.width
+                        && r.y + r.height >= old.y + old.height
+                })
+            {
+                continue;
+            }
+            for y in old.y..old.y + old.height {
+                let offset = stride * y + old.x * 4;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (front.surface.address + offset) as *const u8,
+                        (self.vaddr + offset) as *mut u8,
+                        old.width * 4,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn present_composited(&mut self, rects: &[Rect]) -> Result<(), RequestError> {
+        if self.direct.is_none() {
+            return self.present(rects);
+        }
+        if self.gpu_failed.get() {
+            return Err(RequestError::Transport);
+        }
+        if rects.len() > self.present_batch_size() {
+            return Err(RequestError::InvalidArgument);
+        }
+        let mut damage = [gpu::Rect::default(); gpu::display::MAX_DAMAGE];
+        let mut count = 0;
+        for rect in rects.iter().filter_map(|&r| self.clip_present_rect(r)) {
+            damage[count] = rect;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
+        let image = self.image.as_mut().ok_or(RequestError::Protocol)?;
+        let surface = self.gpu.as_mut().ok_or(RequestError::Protocol)?;
+        fence(Ordering::Release);
+        let (writes, write_count) = front.writes(&damage[..count], image.max_damage());
+        let result = match image.scanout_writes(&writes[..write_count]) {
+            Ok(result) if result.released == front.point => result,
+            other => {
+                // A missing/mismatched acknowledgement leaves both
+                // mappings owned by a potential display reader.
+                self.gpu_failed.set(true);
+                return Err(other.err().unwrap_or(RequestError::Protocol));
+            }
+        };
+        fence(Ordering::Acquire);
+        core::mem::swap(&mut front.image, image);
+        core::mem::swap(&mut front.surface, surface);
+        self.vaddr = surface.address;
+        if front.point == 0 {
+            nanami_runtime::println!("[honoka] first direct scanout latched point={}", result.presented);
+        }
+        front.point = result.presented;
+        front.damage = damage;
+        front.count = count;
+        Ok(())
+    }
+}

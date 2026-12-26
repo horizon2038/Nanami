@@ -7,6 +7,11 @@ use nanami_runtime::Word;
 
 #[path = "cursor.rs"]
 mod cursor;
+#[path = "scanout.rs"]
+mod scanout;
+#[path = "damage.rs"]
+mod damage;
+pub(crate) use damage::{compact_present_damage, intersect_rect, union_rect};
 
 #[derive(Clone, Copy)]
 pub struct ScreenInfo {
@@ -106,6 +111,7 @@ pub struct Framebuffer {
     batch_present: bool,
     gpu: Option<gpu::Surface>,
     image: Option<gpu::display::Image>,
+    direct: Option<scanout::Front>,
     gpu_failed: Cell<bool>,
     #[cfg(honoka_vulkan)]
     pub(crate) vulkan: Option<crate::vulkan::Worker>,
@@ -139,6 +145,7 @@ impl Framebuffer {
             batch_present: false,
             gpu: None,
             image: None,
+            direct: None,
             gpu_failed: Cell::new(false),
             #[cfg(honoka_vulkan)]
             vulkan: None,
@@ -176,6 +183,7 @@ impl Framebuffer {
             batch_present: false,
             gpu: Some(surface),
             image: None,
+            direct: None,
             gpu_failed: Cell::new(false),
             #[cfg(honoka_vulkan)]
             vulkan: None,
@@ -194,6 +202,9 @@ impl Framebuffer {
     /// Only import the screen canvas. Scratch canvases never own scanout.
     pub fn enable_transactions(&mut self) -> Result<(), nanami_runtime::RequestError> {
         use nanami_runtime::RequestError;
+        if self.image.is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
         let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
         let image = gpu::display::Image::import(surface)?;
         let full = gpu::Rect {
@@ -206,7 +217,15 @@ impl Framebuffer {
             image.release()?;
             return Err(error);
         }
+        let direct = image.features & gpu::display::DIRECT_SCANOUT != 0;
         self.image = Some(image);
+        if direct {
+            // This is the only fallback boundary. Both direct buffers
+            // must be ready before the first submitted frame.
+            if let Err(error) = self.enable_scanout() {
+                nanami_runtime::println!("[honoka] direct scanout unavailable: {:?}", error);
+            }
+        }
         Ok(())
     }
 
@@ -230,6 +249,9 @@ impl Framebuffer {
     pub fn compose_on_cpu(mut self) -> Self {
         if let Some(surface) = &mut self.gpu {
             surface.accelerated &= !(gpu::CAP_FILL | gpu::CAP_COPY);
+            if let Some(front) = &mut self.direct {
+                front.surface.accelerated = surface.accelerated;
+            }
         }
         self
     }
@@ -298,7 +320,7 @@ impl Framebuffer {
     }
 
     pub fn merged_present(&self) -> bool {
-        self.merged_present
+        self.direct.is_some() || self.merged_present
     }
 
     pub fn present_batch_size(&self) -> usize {
@@ -355,7 +377,7 @@ impl Framebuffer {
         if self.gpu_failed.get() {
             return Err(RequestError::Transport);
         }
-        if rects.len() > self.present_batch_size() {
+        if self.direct.is_some() || rects.len() > self.present_batch_size() {
             return Err(RequestError::InvalidArgument);
         }
         let mut clipped = rects.iter().filter_map(|&rect| self.clip_present_rect(rect));
@@ -878,6 +900,9 @@ pub fn parse_screen_info(detail0: Word, detail1: Word) -> ScreenInfo {
 impl Drop for Framebuffer {
     fn drop(&mut self) {
         if !self.gpu_failed.get() {
+            if let Some(front) = self.direct.take() {
+                front.release();
+            }
             if let Some(image) = self.image.take() {
                 let _ = image.release();
             }

@@ -26,6 +26,27 @@ impl Display {
 }
 
 impl Service {
+    pub(super) fn check_writable(&self, buffer: Buffer) -> Result<(), RequestError> {
+        if self.front.is_some_and(|(id, _)| id == buffer.id) {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    pub(super) fn detach_front(
+        &mut self,
+        index: usize,
+        backend: &mut impl Backend,
+    ) -> Result<(), RequestError> {
+        let buffer = self.buffers[index].unwrap().buffer;
+        if self.front.is_some_and(|(id, _)| id == buffer.id) {
+            // Preserve the name, quota and pin if retirement fails.
+            backend.detach_scanout(buffer)?;
+            self.front = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn display_request(
         &mut self,
         owner: Word,
@@ -39,6 +60,7 @@ impl Service {
                 return Err(RequestError::InvalidArgument);
             }
             let index = self.image_index(owner, args[0])?;
+            self.detach_front(index, backend)?;
             let slot = self.buffers[index].as_mut().unwrap();
             slot.image = None;
             if slot.closed {
@@ -87,13 +109,17 @@ impl Service {
                 slot.image = Some(image);
                 Ok((image, 0))
             }
-            TEST_COMMIT | COMMIT => {
+            TEST_SCANOUT | SCANOUT | TEST_COMMIT | COMMIT => {
+                let direct = matches!(code, TEST_SCANOUT | SCANOUT);
+                if direct && display.info.features & DIRECT_SCANOUT == 0 {
+                    return Err(RequestError::Unsupported);
+                }
                 let index = self.image_index(owner, args[0])?;
                 let buffer = self.buffers[index].unwrap().buffer;
                 display.check(owner, buffer)?;
                 let mut damage = [Rect::default(); MAX_DAMAGE];
                 let count = args[1..].iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-                if count == 0 || count > display.info.max_damage as usize {
+                if (!direct && count == 0) || count > display.info.max_damage as usize {
                     return Err(RequestError::InvalidArgument);
                 }
                 for (rect, &word) in damage[..count].iter_mut().zip(&args[1..]) {
@@ -104,8 +130,18 @@ impl Service {
                     .presented
                     .checked_add(1)
                     .ok_or(RequestError::Unsupported)?;
-                if code == TEST_COMMIT {
+                if direct {
+                    self.check_writable(buffer)?;
+                    backend.test_scanout(buffer)?;
+                }
+                if matches!(code, TEST_SCANOUT | TEST_COMMIT) {
                     return Ok((0, 0));
+                }
+                if direct {
+                    backend.scanout(buffer, &damage[..count])?;
+                    let previous = self.front.replace((buffer.id, next));
+                    self.presented = next;
+                    return Ok((next, previous.map_or(0, |(_, point)| point)));
                 }
                 if count == 1 {
                     backend.present(buffer, damage[0])?;
@@ -113,7 +149,6 @@ impl Service {
                     backend.present_batch(buffer, &damage[..count])?;
                 }
                 // Copy providers finish reading the source before replying.
-                // Direct scanout needs an independent, deferred release point.
                 self.presented = next;
                 Ok((next, next))
             }

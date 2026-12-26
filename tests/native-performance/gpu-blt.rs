@@ -1160,3 +1160,41 @@ fn sparse_recycling_preserves_partial_leaves_and_holes_across_mask_words() {
         }
     }
 }
+
+/// Time CPU cache maintenance on independent WB mappings. No device
+/// accesses, GPU work or vblank waits are included in these samples.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "optimized host scanout cache measurement"]
+fn scanout_cache_benchmark() {
+    for (width, height) in [(800, 600), (1920, 1080)] {
+        let stride = width * 4;
+        let bytes = stride * height;
+        let clip = nanami_uapi::gpu::Rect { x: 32, y: 64, width: 64, height: 64 };
+        for workers in [1, 4] {
+            for full in [true, false] {
+                let (median, p95, rate) = softpin_tests::measure_edits(workers, |timer| {
+                    let mut storage = vec![0u8; bytes + 4095];
+                    let base = (storage.as_mut_ptr() as usize + 4095) & !4095;
+                    unsafe { core::ptr::write_bytes(base as *mut u8, 0x75, bytes) };
+                    let mut color = 0u8;
+                    timer.run_count(if full { 32 } else { 512 }, || {
+                        color = color.wrapping_add(1);
+                        for y in clip.y..clip.y + clip.height {
+                            unsafe {
+                                core::ptr::write_bytes((base + y*stride + clip.x*4) as *mut u8,
+                                    color, clip.width*4);
+                            }
+                        }
+                        if full {
+                            host_cache::flush(base, bytes);
+                        } else {
+                            host_cache::flush_rect(base, stride, clip);
+                        }
+                    })
+                });
+                std::println!("scanout {width}x{height} workers={workers} full={full} p50={median} p95={p95} rate={rate}");
+            }
+        }
+    }
+}

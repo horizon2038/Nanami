@@ -640,6 +640,108 @@ fn gpu_protocol_compositor_matches_cpu_pixels_through_motion_and_drag() {
     });
 }
 
+fn direct_screen(replace_first: bool, reject: bool) -> framebuffer::Framebuffer {
+    gpu_mock::reset();
+    let screen = gpu_screen();
+    gpu_mock::FAKE.with_borrow_mut(|fake| {
+        fake.batch_supported = true;
+        fake.direct = true;
+        fake.direct_only = replace_first;
+        fake.no_scanout_memory = reject;
+        fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
+    });
+    let mut fb = framebuffer::Framebuffer::try_gpu(1, screen).unwrap().unwrap();
+    fb.enable_transactions().unwrap();
+    fb
+}
+
+#[test]
+fn direct_compositor_alternates_two_planes_and_repairs_incremental_damage() {
+    for replace_first in [false, true] {
+        let fb = direct_screen(replace_first, false);
+        assert_eq!(gpu_mock::live(), 2);
+        let (mut cpu, expected) = setup_with_vblank(true);
+        let mut compositor = setup_framebuffer(fb);
+        let mut addresses = Vec::new();
+        for event in [
+            move_by(-300, -210), button(true), move_by(40, 18), move_by(70, 30),
+            button(false), move_by(200, 220), move_by(-150, -180),
+        ] {
+            cpu.process_input(event);
+            compositor.process_input(event);
+            cpu.render_if_needed();
+            compositor.render_if_needed();
+            gpu_mock::FAKE.with_borrow(|fake| {
+                assert_eq!(fake.presents, 0);
+                let address = fake.scanout_address;
+                assert_ne!(address, 0);
+                if addresses.last() != Some(&address) {
+                    addresses.push(address);
+                }
+                let pixels = unsafe {
+                    core::slice::from_raw_parts(address as *const u32, expected.len())
+                };
+                assert!(pixels == expected.as_slice(), "first unequal pixel {:?}",
+                        pixels.iter().zip(&expected).position(|(a,b)| a != b));
+            });
+        }
+        assert!(addresses.len() >= 4);
+        assert!(addresses.windows(3).all(|w| w[0] == w[2] && w[0] != w[1]));
+        drop(compositor);
+        gpu_mock::FAKE.with_borrow(|fake| assert!(fake.scanout.is_none()));
+        assert_eq!(gpu_mock::live(), 0);
+    }
+}
+
+#[test]
+fn direct_cache_ranges_cover_repairs_without_accumulating_history() {
+    let mut fb = direct_screen(true, false);
+    let paint = |x| framebuffer::Rect::new(x, 0, 4, 8);
+    for x in [0, 32, 64, 96] {
+        let region = [paint(x)];
+        fb.prepare_scanout(&region);
+        fb.fill_rect(x, 0, 4, 8, 0xff00);
+        fb.present_composited(&region).unwrap();
+        gpu_mock::FAKE.with_borrow(|fake| {
+            let spans: Vec<_> = fake.scanout_writes.iter()
+                .map(|r| (r.x, r.y, r.width, r.height)).collect();
+            let mut expected = vec![(x as usize, 0, 4, 8)];
+            if x != 0 {
+                expected.push(((x - 32) as usize, 0, 4, 8));
+            }
+            assert_eq!(spans, expected);
+        });
+    }
+}
+
+#[test]
+fn direct_setup_failure_keeps_copy_presentation_but_runtime_loss_stops_writes() {
+    let mut copy = direct_screen(false, true);
+    let area = [framebuffer::Rect::new(0, 0, 16, 16)];
+    copy.present_composited(&area).unwrap();
+    gpu_mock::FAKE.with_borrow(|fake| assert_eq!(fake.presents, 1));
+    drop(copy);
+    assert_eq!(gpu_mock::live(), 0);
+
+    let mut fb = direct_screen(true, false);
+    fb.fill_rect(0, 0, 16, 16, 0xff00);
+    fb.present_composited(&area).unwrap();
+    let back = fb.vaddr();
+    let front = gpu_mock::FAKE.with_borrow_mut(|fake| {
+        fake.fail_work = true;
+        fake.scanout_address
+    });
+    assert_ne!(front, back);
+    assert!(fb.present_composited(&area).is_err());
+    assert!(!fb.healthy());
+    fb.prepare_scanout(&[]);
+    fb.put_pixel(0, 0, 0xff);
+    assert_eq!(unsafe { (back as *const u32).read() }, 0);
+    assert_eq!(unsafe { (front as *const u32).read() }, 0xff00);
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 2);
+}
+
 #[test]
 fn software_gpu_backend_uses_cpu_drawing_but_the_same_present_protocol() {
     gpu_mock::reset();

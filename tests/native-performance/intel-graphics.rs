@@ -12,7 +12,19 @@ pub const OS_RESPONSE_OK: Word = 0;
 pub const OS_RESPONSE_PERMISSION_DENIED: Word = 2;
 #[path = "../../nanami/servers/libs/nanami-gpu/src/lib.rs"]
 mod gpu_provider;
-pub use gpu_provider::{cpu_copy, cpu_fill, Allocation, Buffer};
+pub use gpu_provider::{cpu_copy, cpu_fill, transaction, Allocation, Backend, Buffer, Display, Layout, Rect};
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/gpu.rs"]
+mod adapter;
+#[path = "gpu/direct.rs"]
+mod direct;
+
+struct Shared {
+    owner: Word,
+}
+
+pub fn request_process_alive(_: Word) -> Result<bool, RequestError> {
+    Ok(true)
+}
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/exec.rs"]
@@ -72,7 +84,7 @@ pub mod pci_uapi;
 mod profile;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/topology.rs"]
 mod topology;
-use gen9::{Rect, Registers};
+use gen9::{Rect as LegacyRect, Registers};
 
 fn call_port(
     port: Word,
@@ -105,6 +117,7 @@ struct Model {
     table: Vec<u64>,
     original: Vec<u8>,
     dma: Vec<u8>,
+    planes: Vec<Option<Vec<u8>>>,
     sleeps: Vec<Word>,
     private_sleeps: Vec<Word>,
     flushed: Vec<(Word, Word)>,
@@ -133,6 +146,7 @@ impl Default for Model {
             table,
             original: vec![0x35; FRAME_BYTES],
             dma: Vec::new(),
+            planes: Vec::new(),
             sleeps: Vec::new(),
             private_sleeps: Vec::new(),
             flushed: Vec::new(),
@@ -178,7 +192,14 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
         if !model.dma.is_empty() && model.fail_engine_dma {
             return Err(RequestError::Transport);
         }
-        assert!(model.dma.is_empty());
+        if !model.dma.is_empty() {
+            assert_eq!(bytes, FRAME_BYTES);
+            let mut plane = vec![0xa5; bytes];
+            let local = plane.as_mut_ptr() as Word;
+            let physical = DMA_BASE + (2 + model.planes.len()) * FRAME_BYTES;
+            model.planes.push(Some(plane));
+            return Ok((physical, local));
+        }
         model.dma = vec![0; bytes];
         Ok((DMA_BASE, model.dma.as_mut_ptr() as Word))
     })
@@ -186,11 +207,22 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
 pub fn request_shared_memory(_: Word, _: Word) -> Result<(Word, Word), RequestError> {
     panic!("unexpected shared buffer allocation");
 }
-pub fn request_mapping_share(_: Word, _: Word, _: Word) -> Result<Word, RequestError> {
-    panic!("unexpected DMA share");
+pub fn request_mapping_share(_: Word, address: Word, bytes: Word) -> Result<Word, RequestError> {
+    MODEL.with_borrow(|model| {
+        let allocation = model.planes.iter().flatten()
+            .find(|p| p.as_ptr() as Word == address).unwrap();
+        assert_eq!(allocation.len(), bytes);
+        assert!(allocation.iter().all(|&b| b == 0));
+    });
+    Ok(address)
 }
-pub fn request_mapping_release(_: Word, _: Word) -> Result<(), RequestError> {
-    panic!("unexpected DMA release");
+pub fn request_mapping_release(address: Word, bytes: Word) -> Result<(), RequestError> {
+    MODEL.with_borrow_mut(|model| {
+        let slot = model.planes.iter_mut()
+            .find(|p| p.as_ref().is_some_and(|p| p.as_ptr() as Word == address)).unwrap();
+        assert_eq!(slot.take().unwrap().len(), bytes);
+    });
+    Ok(())
 }
 pub mod cache {
     pub fn finish_flush() {}
@@ -329,8 +361,8 @@ fn device() -> pci::Device {
 fn scanout() -> hardware::Scanout {
     hardware::Scanout::new(16, device(), 24).unwrap()
 }
-fn rect(x: Word, y: Word) -> Rect {
-    Rect {
+fn rect(x: Word, y: Word) -> LegacyRect {
+    LegacyRect {
         x,
         y,
         width: 1,
@@ -996,14 +1028,14 @@ fn takeover_arena_skips_aperture_active_cursors_and_top_firmware_reservation() {
 fn damage_rectangles_validate_and_clip_without_overflow() {
     let mode = gen9::discover(&registers(), 16 * 1024 * 1024).unwrap();
     assert_eq!(
-        Rect::checked(mode, WIDTH, 1 | (1 << 32)),
+        LegacyRect::checked(mode, WIDTH, 1 | (1 << 32)),
         Err(RequestError::InvalidArgument)
     );
     assert_eq!(
-        Rect::checked(mode, 0, 0),
+        LegacyRect::checked(mode, 0, 0),
         Err(RequestError::InvalidArgument)
     );
-    let damage = Rect::checked(mode, 2 | (3 << 32), Word::MAX).unwrap();
+    let damage = LegacyRect::checked(mode, 2 | (3 << 32), Word::MAX).unwrap();
     assert_eq!((damage.width, damage.height), (WIDTH - 2, HEIGHT - 3));
 }
 

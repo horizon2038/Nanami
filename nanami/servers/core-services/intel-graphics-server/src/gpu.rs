@@ -17,7 +17,13 @@ impl Backend for Adapter<'_> {
             info: DisplayInfo {
                 kind: NATIVE,
                 max_damage: MAX_DAMAGE as u8,
-                features: DAMAGE_TRACKING | PAGE_FLIP,
+                features: DAMAGE_TRACKING
+                    | PAGE_FLIP
+                    | if self.display.direct_available() {
+                        DIRECT_SCANOUT
+                    } else {
+                        0
+                    },
             },
             layout,
             owner: self.shared.owner,
@@ -47,6 +53,29 @@ impl Backend for Adapter<'_> {
         y: Word,
     ) -> Result<(), RequestError> {
         self.display.copy_surface(source, destination, from, x, y)
+    }
+    fn allocate_scanout(
+        &mut self,
+        owner: Word,
+        layout: Layout,
+    ) -> Result<Allocation, RequestError> {
+        self.display.allocate_scanout(owner, layout)
+    }
+    fn test_scanout(&self, source: Buffer) -> Result<(), RequestError> {
+        self.display.check_scanout(source)
+    }
+    fn scanout(&mut self, source: Buffer, writes: &[Rect]) -> Result<(), RequestError> {
+        if self.shared.owner != 0 && self.shared.owner != source.owner {
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
+            ));
+        }
+        self.display.scanout(source, writes)?;
+        self.shared.owner = source.owner;
+        Ok(())
+    }
+    fn detach_scanout(&mut self, source: Buffer) -> Result<(), RequestError> {
+        self.display.detach_scanout(source)
     }
     fn present(&mut self, source: Buffer, rect: Rect) -> Result<(), RequestError> {
         self.present_batch(source, core::slice::from_ref(&rect))

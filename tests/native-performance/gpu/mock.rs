@@ -28,6 +28,12 @@ impl Drop for Memory {
 pub struct Fake {
     pub display_layout: Option<Layout>,
     pub display_owner: Word,
+    pub direct: bool,
+    pub scanout: Option<Word>,
+    pub scanout_address: Word,
+    pub scanout_writes: Vec<Rect>,
+    pub direct_only: bool,
+    pub no_scanout_memory: bool,
     pub accelerated: Word,
     pub fills: usize,
     pub copies: usize,
@@ -100,13 +106,46 @@ impl Backend for Fake {
                 } else {
                     1
                 },
-                features: DAMAGE_TRACKING,
+                features: DAMAGE_TRACKING | if self.direct { DIRECT_SCANOUT } else { 0 },
             },
             layout: self
                 .display_layout
                 .unwrap_or_else(|| Layout::new(80, 40, 384).unwrap()),
             owner: self.display_owner,
         })
+    }
+    fn allocate_scanout(&mut self, owner: Word, layout: Layout) -> Result<provider::Allocation, RequestError> {
+        if self.no_scanout_memory {
+            return Err(RequestError::Unsupported);
+        }
+        let mut allocation = self.allocate(owner, layout)?;
+        allocation.gpu = allocation.local;
+        Ok(allocation)
+    }
+    fn test_scanout(&self, source: Buffer) -> Result<(), RequestError> {
+        assert!(self.direct);
+        if self.direct_only && source.allocation.gpu == 0 {
+            return Err(RequestError::Unsupported);
+        }
+        Ok(())
+    }
+    fn scanout(&mut self, source: Buffer, writes: &[Rect]) -> Result<(), RequestError> {
+        if self.fail_work {
+            return Err(RequestError::Transport);
+        }
+        self.scanout_writes = writes.to_vec();
+        self.scanout = Some(source.id);
+        self.scanout_address = source.allocation.local;
+        Ok(())
+    }
+    fn detach_scanout(&mut self, source: Buffer) -> Result<(), RequestError> {
+        assert_eq!(self.scanout, Some(source.id));
+        if self.fail_work {
+            return Err(RequestError::Transport);
+        }
+        self.scanout = None;
+        self.scanout_address = 0;
+        Ok(())
     }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         Ok(!self.dead_owners.contains(&owner))
@@ -186,7 +225,8 @@ impl Fake {
 pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word), RequestError> {
     use nanami_uapi::gfx::display::transaction::*;
     let expected = match code {
-        GET_DISPLAY_INFO | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE => 2,
+        GET_DISPLAY_INFO | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE | TEST_SCANOUT => 2,
+        SCANOUT => if args[1..] == [0; 3] { 2 } else { 5 },
         IMPORT_IMAGE | TEST_COMMIT | COMMIT => 5,
         resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,
         resource::QUERY_RESOURCE if args[2] == 0 => 3,
@@ -196,7 +236,7 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         resource::CREATE_RESOURCE | resource::CREATE_SYNC | resource::MAP_RESOURCE
         | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT | resource::CREATE_CHANNEL => 4,
         GET_INFO => 1,
-        CREATE | PRESENT => 4,
+        CREATE | CREATE_SCANOUT | PRESENT => 4,
         DESTROY => 2,
         FILL | COPY | PRESENT_BATCH => 5,
         _ => panic!("Unknown GPU operation"),

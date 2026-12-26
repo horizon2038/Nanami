@@ -217,6 +217,11 @@ submission per context. The CPU-timeline completion wakes the private
 notification port. The client checks the token, ring head and fatal bit
 before decoding a private reply snapshot. The same notification covers
 worker registration and exit. A 30-second deadline bounds the probe.
+For persistent sessions the Venus worker checks NATIVE_ALIVE on an
+idle poll timeout. Alter checks the attached launcher PID recorded at
+registration. The caller cannot supply a different PID. An unattached,
+closed or orphaned session still terminates. No periodic traffic is
+required on an active command stream.
 A context fence orders Venus command processing. Rendering requires
 additional Vulkan synchronization.
 
@@ -335,9 +340,9 @@ threads or global lock.
 
 ### Packed RGB composition
 
-Inside a device callback, call \`nn_venus_with_compositor\` for a sequence
+Inside a device callback, call `nn_venus_with_compositor` for a sequence
 of damage rectangles. It records the indirect compute dispatch once.
-Each \`nn_venus_blend\` takes two bounded, strided planes starting at the
+Each `nn_venus_blend` takes two bounded, strided planes starting at the
 clipped top left. The caller owns both spans and must reserve exclusive
 access to the session's coherent staging buffer. Allow 20 header bytes
 and 8 bytes per pixel in that buffer. Split larger areas before calling.

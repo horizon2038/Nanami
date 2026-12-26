@@ -35,6 +35,7 @@ _Static_assert(sizeof(struct request) == 48 && sizeof(struct reply) == 16, "work
 #define RECEIVE _IOR('N', 0x71, struct request)
 #define COMPLETE _IOW('N', 0x72, struct reply)
 #define TRANSFER_NEXT _IOWR('N', 0x73, struct request)
+#define NATIVE_ALIVE _IO('N', 0x74)
 
 static int control(int fd, unsigned long request, void *arg) {
     int rc;
@@ -275,7 +276,10 @@ static int serve_native(int fd) {
         int n;
         /* Bound orphan lifetime if the native launcher disappears. */
         do { n = poll(&wait, 1, 30000); } while (n < 0 && errno == EINTR);
-        if (!n) { errno = ETIMEDOUT; break; }
+        if (!n) {
+            if (!control(fd, NATIVE_ALIVE, NULL)) continue;
+            break;
+        }
         if (n != 1 || !(wait.revents & POLLIN) || control(fd, RECEIVE, &message)) break;
         if (message.req.context != stream.context) { errno = EPROTO; break; }
         if (message.req.op == CLOSE) { rc = 0; break; }

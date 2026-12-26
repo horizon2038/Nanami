@@ -19,6 +19,7 @@ const REGISTER: u32 = 0x4010_4e70;
 const RECEIVE: u32 = 0x8030_4e71;
 const COMPLETE: u32 = 0x4010_4e72;
 const TRANSFER_NEXT: u32 = 0xc030_4e73;
+const NATIVE_ALIVE: u32 = 0x4e74;
 #[path = "virtgpu/linear.rs"]
 mod linear;
 #[path = "virtgpu/submission.rs"]
@@ -45,7 +46,7 @@ pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> b
                 && card(r, file.resource).is_ok_and(|device| device.render.is_some())
         });
     }
-    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT)
+    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
 
@@ -100,7 +101,7 @@ pub(super) fn ioctl(
     let command = ctx.args[1] as u32;
     let address = ctx.args[2];
     let device = card(r, id)?;
-    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT) {
+    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE) {
         if device.render.is_some() {
             return Err(EACCES);
         }
@@ -162,6 +163,21 @@ pub(super) fn ioctl(
             device.master = false;
         } else {
             let broker = device.broker.clone().ok_or(EACCES)?;
+            if command == NATIVE_ALIVE {
+                let queue = broker.queue.borrow();
+                let native = queue.native.as_ref().ok_or(EACCES)?;
+                if native.closed
+                    || !native.attached
+                    || graphics_session(r, native.session)?.root_pid != pid
+                {
+                    return Err(EACCES);
+                }
+                return match nanami_runtime::request_process_alive(native.owner) {
+                    Ok(true) => Ok(Some(0)),
+                    Ok(false) => Err(ESRCH),
+                    Err(_) => Err(EIO),
+                };
+            }
             if command == TRANSFER_NEXT {
                 return transfer_next(r, pid, address, &broker).map(Some);
             }

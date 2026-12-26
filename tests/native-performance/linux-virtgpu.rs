@@ -218,7 +218,14 @@ fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() 
     use virtgpu::native::control;
 
     let (mut r, worker, _) = native_worker();
+    const NATIVE_ALIVE: Word = 0x4e74;
+    assert_eq!(call(&mut r, worker, NATIVE_ALIVE, &mut []), Err(EACCES));
     let (cmd, reply) = control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
+    assert_eq!(call(&mut r, worker, NATIVE_ALIVE, &mut []), Ok(Some(0)));
+    GPU_LAUNCHER.set(0);
+    let gone = call(&mut r, worker, NATIVE_ALIVE, &mut []);
+    GPU_LAUNCHER.set(42);
+    assert_eq!(gone, Err(ESRCH));
     assert!(cmd != 0 && reply != 0 && cmd != reply);
     assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EACCES));
     for (n, seq) in [(0, 1), (1, 1), (4096, 1), (8, 0), (8, 2)] {

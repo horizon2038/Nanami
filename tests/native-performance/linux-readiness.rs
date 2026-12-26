@@ -9,6 +9,15 @@ mod record_lock_tests;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+
+thread_local! {
+    static GPU_LAUNCHER: std::cell::Cell<usize> = const { std::cell::Cell::new(42) };
+}
+
+fn request_process_alive(pid: usize) -> Result<bool, RequestError> {
+    Ok(pid == GPU_LAUNCHER.get())
+}
+
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 pub const OS_MAPPING_SHARE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_SHARE_PAGES_MAX;
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_RELEASE_PAGES_MAX;

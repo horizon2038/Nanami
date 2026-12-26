@@ -4,7 +4,7 @@
 use super::*;
 use crate::state::poll_objects::{
     drm::{Device, SyncObject, SyncState, SyncWait, WaitPoint},
-    syncobj::Snapshot,
+    syncobj::{Event, EventSource, Snapshot},
     Object,
 };
 use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC};
@@ -20,7 +20,7 @@ const AVAILABLE: u32 = 4;
 
 pub(super) fn is_request(request: Word) -> bool {
     request as u32 == SYNC_IOC_MERGE
-        || matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd)
+        || matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd | 0x64cf)
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
@@ -103,6 +103,40 @@ fn merge_files(
     Ok(Some(0))
 }
 
+fn register_event(r: &mut Runtime, pid: Word, id: Word, input: &[u8]) -> Result<(), i32> {
+    let flags = u32_at(input, 4);
+    if flags & !AVAILABLE != 0 || u32_at(input, 20) != 0 {
+        return Err(EINVAL);
+    }
+    let sync = lookup(r, id, u32_at(input, 0))?;
+    let file = r.linux_file(pid, u32_at(input, 16) as Word).ok_or(EBADF)?;
+    if file.kind != LinuxFileKind::EventFd {
+        return Err(EINVAL);
+    }
+    let mut source = EventSource::Point {
+        sync: SyncObject::downgrade(&sync),
+        target: u64_at(input, 8),
+        available: flags == AVAILABLE,
+    };
+    if source.ready() == Some(true) {
+        eventfd::signal(r, file.resource);
+        return Ok(());
+    }
+    if r.poll_objects.sync_events.len() >= LIMIT {
+        eventfd::refresh_sync_events(r);
+        if r.poll_objects.sync_events.len() >= LIMIT {
+            return Err(ENOSPC);
+        }
+    }
+    let events = &mut r.poll_objects.sync_events;
+    events.try_reserve(1).map_err(|_| ENOMEM)?;
+    events.push(Event {
+        counter: file.resource,
+        source,
+    });
+    Ok(())
+}
+
 pub(super) fn ioctl(
     r: &mut Runtime,
     pid: Word,
@@ -130,7 +164,7 @@ pub(super) fn ioctl(
                 | (0xc3, 32 | 40)
                 | (0xc4 | 0xc5, 16)
                 | (0xca, 40 | 48)
-                | (0xcb | 0xcd, 24)
+                | (0xcb | 0xcd | 0xcf, 24)
                 | (0xcc, 32)
         )
     {
@@ -141,6 +175,7 @@ pub(super) fn ioctl(
     let handle = u32_at(&input, 0);
     let flags = u32_at(&input, 4);
     match number {
+        0xcf => register_event(r, pid, id, &input)?,
         0xbf => {
             if flags & !1 != 0 {
                 return Err(EINVAL);
@@ -197,6 +232,7 @@ pub(super) fn ioctl(
                     let fence = sync_file(r, fd).map_err(|_| EINVAL)?.clone();
                     let dest = lookup(r, id, handle)?;
                     store_fence(&dest, point, fence)?;
+                    eventfd::refresh_sync_events(r);
                     r.readiness_changes |= READY_DRM_SYNC;
                     return Ok(Some(0));
                 }
@@ -217,6 +253,7 @@ pub(super) fn ioctl(
             let dest = lookup(r, id, u32_at(&input, 4))?;
             let fence = src.borrow_mut().snapshot(u64_at(&input, 8)).ok_or(EINVAL)?;
             store_fence(&dest, u64_at(&input, 16), fence)?;
+            eventfd::refresh_sync_events(r);
             r.readiness_changes |= READY_DRM_SYNC;
         }
         _ => return array(r, pid, ctx, id, number, &input),
@@ -335,6 +372,7 @@ fn array(
                 state.publish(point.target, Snapshot::Ready(0));
             }
         }
+        eventfd::refresh_sync_events(r);
         r.readiness_changes |= READY_DRM_SYNC;
     }
     Ok(Some(0))

@@ -126,6 +126,8 @@ The parent checks binary signal, reset and expiry of an absolute monotonic
 deadline. A forked child imports an opaque syncobj fd into a new DRM open,
 signals point 19 and destroys its handle. The parent must complete a wait
 for point 18, query 19 and reap the child with a successful status.
+Register a syncobj eventfd for point 18 before releasing the child and
+check a single edge-triggered epoll notification, followed by EAGAIN.
 It also verifies that a sync_file snapshot stays readable after reset.
 
 With the worker installed, use `--venus-drm sync` instead of
@@ -138,6 +140,8 @@ over SCM_RIGHTS to a child for a separate poll check.
 The same run chains two additional control fences at 64-bit points,
 queries the last submitted value, transfers a prefix to another object
 and exchanges a point-specific sync_file across handle destruction.
+Separate eventfds must report submission and completion exactly once,
+including a sparse point above 32 bits and a read after handle destruction.
 Build sync-check with recent Linux drm.h and virtgpu_drm.h UAPI headers
 including DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE.
 

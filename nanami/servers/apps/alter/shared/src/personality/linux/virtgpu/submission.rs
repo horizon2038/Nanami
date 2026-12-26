@@ -109,6 +109,7 @@ impl Submission {
                     .borrow_mut()
                     .publish(*point, Snapshot::Single(fence.clone()));
             }
+            eventfd::refresh_sync_events(r);
             if !r.readiness_waiters.drm_sync.is_empty() {
                 r.readiness_changes |= READY_DRM_SYNC;
             }

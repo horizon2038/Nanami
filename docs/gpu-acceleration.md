@@ -1652,3 +1652,27 @@ test with LLVM disabled.
 On the same x86-64 build, KVM passed the display transaction, resource
 and shared channel tests with both standard VGA and VirtIO MSI-X on
 one and four vCPUs. These tests use the virtual display paths.
+
+### Linux DRM syncobj eventfd
+
+Follow the [Linux one-shot eventfd registration path](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_syncobj.c.html#1485).
+WAIT_AVAILABLE reports the first matching submission. A completion
+registration pins the submitted prefix, so neither reset, handle
+destruction nor later work can redirect it. Wait for future points via
+weak references. Retain only the event counter description ID, cancel
+on its last close, and use the existing eventfd readiness and epoll
+paths. Bound outstanding events to 256 per supervisor. Only armed
+events are inspected on publication, completion or teardown. No polling
+thread or new periodic timer is needed.
+
+Seven Linux host suites passed 467 tests. Coverage includes inverted
+completion order, sparse 64-bit points, failed worker teardown,
+one-shot delivery, recycling an fd number, saturation with POLLERR,
+bad flags and padding, and quota recovery.
+
+KVM passed both sync-check variants on one and four vCPUs. The basic
+case observed the child's signal via edge-triggered epoll on the
+parent's eventfd. The render-node case submitted real Venus control
+fences and read both availability and completion counters exactly once.
+The single-vCPU serial trace recorded both 0xc01864cf calls returning
+zero. These are synchronization tests with the software renderer.

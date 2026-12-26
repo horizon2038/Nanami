@@ -318,3 +318,66 @@ fn merge_keeps_both_independent_producers_and_deduplicates_repeated_fds() {
         .iter()
         .all(|cell| alloc::rc::Rc::strong_count(cell) == 1));
 }
+
+#[test]
+fn eventfd_registration_tracks_the_description_and_signals_once() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handle = create(&mut r, fd, false);
+    let event = eventfd::create(&mut r, 1, 0, LINUX_O_NONBLOCK).unwrap();
+    let register = |r: &mut Runtime, flags: u64, dest| {
+        ioctl(r, fd, 0xcf, &mut [handle as u64 | flags << 32, 0, dest])
+    };
+    assert_eq!(register(&mut r, 1, event as u64), Err(EINVAL));
+    assert_eq!(register(&mut r, 0, 1 << 32), Err(EINVAL));
+    assert_eq!(register(&mut r, 0, fd as u64), Err(EINVAL));
+    assert_eq!(register(&mut r, 0, u32::MAX as u64), Err(EBADF));
+    register(&mut r, 0, event as u64).unwrap();
+    assert_eq!(counter_read(&mut r, event), Err(EAGAIN));
+    close_linux_fd(&mut r, 1, event).unwrap();
+    let next = eventfd::create(&mut r, 1, 0, LINUX_O_NONBLOCK).unwrap();
+    assert_eq!(next, event);
+    let mut array = [(&raw const handle) as u64, 1];
+    ioctl(&mut r, fd, 0xc5, &mut array).unwrap();
+    assert_eq!(counter_read(&mut r, next), Err(EAGAIN));
+    register(&mut r, 0, next as u64).unwrap();
+    register(&mut r, 4, next as u64).unwrap();
+    assert_eq!(counter_read(&mut r, next), Ok(2));
+    ioctl(&mut r, fd, 0xc4, &mut array).unwrap();
+    register(&mut r, 0, next as u64).unwrap();
+    ioctl(&mut r, fd, 0xc5, &mut array).unwrap();
+    ioctl(&mut r, fd, 0xc5, &mut array).unwrap();
+    assert_eq!(counter_read(&mut r, next), Ok(1));
+    counter_write(&mut r, next, u64::MAX - 1).unwrap();
+    register(&mut r, 0, next as u64).unwrap();
+    assert_ne!(
+        eventfd::readiness(&r, counter_file(&r, next)) & LINUX_POLLERR,
+        0
+    );
+    assert_eq!(counter_read(&mut r, next), Ok(u64::MAX));
+    assert_eq!(
+        eventfd::readiness(&r, counter_file(&r, next)) & LINUX_POLLERR,
+        0
+    );
+}
+
+#[test]
+fn abandoned_eventfd_requests_release_their_quota() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handle = create(&mut r, fd, false) as u64;
+    let event = eventfd::create(&mut r, 1, 0, LINUX_O_NONBLOCK).unwrap();
+    for point in 1..=256 {
+        ioctl(&mut r, fd, 0xcf, &mut [handle, point, event as u64]).unwrap();
+    }
+    assert_eq!(
+        ioctl(&mut r, fd, 0xcf, &mut [handle, 257, event as u64]),
+        Err(ENOSPC)
+    );
+    ioctl(&mut r, fd, 0xc0, &mut [handle]).unwrap();
+    let handle = create(&mut r, fd, false) as u64;
+    ioctl(&mut r, fd, 0xcf, &mut [handle, 1, event as u64]).unwrap();
+    assert_eq!(r.poll_objects.sync_events.len(), 1);
+    close_linux_fd(&mut r, 1, event).unwrap();
+    assert!(r.poll_objects.sync_events.is_empty());
+}

@@ -600,3 +600,57 @@ fn timeline_exec_waits_for_the_prefix_and_keeps_submitted_and_completed_points_d
     call(&mut r, worker, COMPLETE, &mut [tokens[2], 0]).unwrap();
     assert_eq!(query(&mut r, 0), high + 7);
 }
+
+#[test]
+fn syncobj_events_pin_the_first_matching_prefix_until_completion_or_loss() {
+    use drm_sync_tests::{create, ioctl};
+    for lost in [false, true] {
+        let mut r = runtime();
+        let (worker, client) = setup_abi(&mut r, 2);
+        let handle = create(&mut r, client, false);
+        let counter = eventfd::create(&mut r, 1, 0, LINUX_O_NONBLOCK).unwrap();
+        let point = (1u64 << 40) + 1;
+        for flags in [4u64, 0] {
+            ioctl(
+                &mut r,
+                client,
+                0xcf,
+                &mut [handle as u64 | flags << 32, point, counter as u64],
+            )
+            .unwrap();
+        }
+        let mut tokens = [0; 2];
+        for (ring, value) in [3, point + 1].into_iter().enumerate() {
+            let output = [handle as u64, value];
+            let mut submit = [
+                4,
+                0,
+                0,
+                0,
+                (16 << 32) | ring as u64,
+                1 << 32,
+                0,
+                output.as_ptr() as u64,
+            ];
+            assert_eq!(counter_read(&mut r, counter), Err(EAGAIN));
+            call(&mut r, client, EXEC, &mut submit).unwrap();
+            let mut job = [0; 6];
+            call(&mut r, worker, RECEIVE, &mut job).unwrap();
+            tokens[ring] = job[0];
+        }
+        assert_eq!(counter_read(&mut r, counter), Ok(1));
+        let mut array = [(&raw const handle) as u64, 1];
+        ioctl(&mut r, client, 0xc4, &mut array).unwrap();
+        ioctl(&mut r, client, 0xc5, &mut array).unwrap();
+        ioctl(&mut r, client, 0xc0, &mut [handle as u64]).unwrap();
+        call(&mut r, worker, COMPLETE, &mut [tokens[1], 0]).unwrap();
+        assert_eq!(counter_read(&mut r, counter), Err(EAGAIN));
+        if lost {
+            close_linux_fd(&mut r, 1, worker).unwrap();
+        } else {
+            call(&mut r, worker, COMPLETE, &mut [tokens[0], 0]).unwrap();
+        }
+        assert_eq!(counter_read(&mut r, counter), Ok(1));
+        assert!(r.poll_objects.sync_events.is_empty());
+    }
+}

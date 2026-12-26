@@ -508,6 +508,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         r.readiness_changes |= READY_DRM_SYNC;
     }
     if completion.fence.is_some() {
+        eventfd::refresh_sync_events(r);
         r.readiness_changes |= READY_OBJECT;
     }
     Ok(())

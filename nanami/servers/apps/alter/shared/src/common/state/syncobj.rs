@@ -71,6 +71,46 @@ impl Snapshot {
     }
 }
 
+// Before submission the syncobj owns the point's lifetime. After it,
+// retain the exact fence across reset, handle destruction or replacement.
+// The destination is a monotonic open-description ID, never an fd number.
+pub struct Event {
+    pub counter: super::Word,
+    pub source: EventSource,
+}
+
+pub enum EventSource {
+    Point {
+        sync: alloc::rc::Weak<core::cell::RefCell<SyncState>>,
+        target: u64,
+        available: bool,
+    },
+    Fence(Snapshot),
+}
+
+impl EventSource {
+    // None means the last reference disappeared without a submission.
+    pub fn ready(&mut self) -> Option<bool> {
+        if let Self::Point {
+            sync,
+            target,
+            available,
+        } = self
+        {
+            let sync = sync.upgrade()?;
+            let mut state = sync.borrow_mut();
+            if *available {
+                return Some(state.last().is_some_and(|last| last >= *target));
+            }
+            let Some(fence) = state.snapshot(*target) else {
+                return Some(false);
+            };
+            *self = Self::Fence(fence);
+        }
+        Some(matches!(self, Self::Fence(fence) if fence.get().is_some()))
+    }
+}
+
 #[derive(Default)]
 pub struct SyncState {
     completed: Option<(u64, i32)>,

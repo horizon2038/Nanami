@@ -115,6 +115,48 @@ pub(super) fn write(
     Ok(8)
 }
 
+// Revisit just the armed one-shot events at publication and completion.
+// An idle session has no list to scan and no periodic wakeups.
+pub(super) fn refresh_sync_events(r: &mut Runtime) {
+    let mut i = 0;
+    while i < r.poll_objects.sync_events.len() {
+        let ready = r.poll_objects.sync_events[i].source.ready();
+        if ready == Some(false) {
+            i += 1;
+            continue;
+        }
+        let event = r.poll_objects.sync_events.swap_remove(i);
+        if ready == Some(true) {
+            signal(r, event.counter);
+        }
+    }
+}
+
+// A kernel-style producer cannot block. At u64::MAX Linux reports
+// POLLERR until the counter is drained.
+pub(super) fn signal(runtime: &mut Runtime, id: Word) {
+    let Some(counter) = runtime.poll_objects.counter_mut(id) else {
+        return;
+    };
+    counter.value = counter.value.saturating_add(1);
+    if counter.edge_registered {
+        let events = LINUX_POLLIN
+            | if counter.value == u64::MAX {
+                LINUX_POLLERR
+            } else {
+                0
+            };
+        let file = LinuxFile {
+            kind: LinuxFileKind::EventFd,
+            posix_fd: id,
+            resource: id,
+            ..LinuxFile::EMPTY
+        };
+        runtime.poll_objects.notify_file(file, events as u32);
+    }
+    runtime.readiness_changes |= counter_readable(id);
+}
+
 pub(super) fn readiness(runtime: &Runtime, file: LinuxFile) -> i16 {
     let Some(Object::Counter(counter)) = runtime.poll_objects.get(file.resource) else {
         return LINUX_POLLNVAL;
@@ -122,6 +164,9 @@ pub(super) fn readiness(runtime: &Runtime, file: LinuxFile) -> i16 {
     let mut events = 0;
     if counter.value != 0 {
         events |= LINUX_POLLIN | LINUX_POLLRDNORM;
+    }
+    if counter.value == u64::MAX {
+        events |= LINUX_POLLERR;
     }
     if counter.value < u64::MAX - 1 {
         events |= LINUX_POLLOUT | LINUX_POLLWRNORM;
@@ -166,5 +211,10 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
         return;
     }
     runtime.poll_objects.remove(file.resource);
+    // Dropping the last renderer reference fails pending fences, even
+    // if a client already destroyed the corresponding DRM sync objects.
+    if file.kind == LinuxFileKind::Drm && !runtime.poll_objects.sync_events.is_empty() {
+        refresh_sync_events(runtime);
+    }
     runtime.readiness_changes |= READY_OBJECT;
 }

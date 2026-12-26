@@ -212,6 +212,7 @@ pub enum Object {
 pub struct Objects {
     entries: Vec<(Word, Object)>,
     next_id: Word,
+    pub sync_events: Vec<syncobj::Event>,
     // Slot hints never establish identity. IDs are monotonic and collisions
     // fall back to the authoritative entries without changing their order.
     slots: [u16; OBJECT_LIMIT],
@@ -230,6 +231,7 @@ impl Objects {
         Self {
             entries: Vec::new(),
             next_id: 1,
+            sync_events: Vec::new(),
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
@@ -428,6 +430,9 @@ impl Objects {
     pub fn remove(&mut self, id: Word) {
         if let Some(index) = self.index(id) {
             let last = self.entries.len() - 1;
+            if !self.sync_events.is_empty() && matches!(self.entries[index].1, Object::Counter(_)) {
+                self.sync_events.retain(|event| event.counter != id);
+            }
             self.entries.swap_remove(index);
             if let Some(mut slots) = self.ring_slots.get() {
                 slots[index / 64] &= !(1u64 << (index % 64));

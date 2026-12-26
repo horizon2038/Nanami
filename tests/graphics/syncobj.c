@@ -5,6 +5,8 @@
 #include <poll.h>
 #include <linux/sync_file.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
+#include <sys/epoll.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -74,11 +76,32 @@ static void send_merged_fence(int fence) {
     puts("PASS merged sync_file transferred over SCM_RIGHTS");
 }
 
+static int arm_event(int fd, uint32_t handle, uint64_t target, uint32_t flags) {
+    int counter = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(counter >= 0);
+    struct drm_syncobj_eventfd arm = {
+        .handle = handle, .flags = flags, .point = target, .fd = counter,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &arm) == 0);
+    return counter;
+}
+
+static void consume_event(int counter) {
+    struct pollfd poller = {.fd = counter, .events = POLLIN};
+    CHECK(poll(&poller, 1, 3000) == 1 && poller.revents == POLLIN);
+    uint64_t value;
+    CHECK(eventfd_read(counter, &value) == 0 && value == 1);
+    CHECK(eventfd_read(counter, &value) == -1 && errno == EAGAIN);
+    CHECK(close(counter) == 0);
+}
+
 static void timeline_fences(int fd) {
     struct drm_syncobj_create src = {0}, dst = {0};
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &src) == 0);
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &dst) == 0);
     const uint64_t high = (UINT64_C(1) << 40) + 17;
+    int available = arm_event(fd, src.handle, high - 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE);
+    int complete = arm_event(fd, src.handle, high, 0);
     struct drm_virtgpu_execbuffer_syncobj output = {.handle = src.handle, .point = 5};
     struct drm_virtgpu_execbuffer submit = {
         .flags = VIRTGPU_EXECBUF_RING_IDX, .syncobj_stride = sizeof(output),
@@ -86,6 +109,8 @@ static void timeline_fences(int fd) {
     };
     CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
     struct drm_virtgpu_execbuffer_syncobj input = {.handle = src.handle, .point = 4};
+    uint64_t value;
+    CHECK(eventfd_read(available, &value) == -1 && errno == EAGAIN);
     output.point = high;
     submit.num_in_syncobjs = 1;
     submit.in_syncobjs = (uintptr_t)&input;
@@ -107,7 +132,9 @@ static void timeline_fences(int fd) {
                  DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
     };
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &snapshot) == 0);
+    consume_event(available);
     destroy(fd, src.handle);
+    consume_event(complete);
     struct drm_syncobj_handle import = {
         .handle = dst.handle, .fd = snapshot.fd, .point = 23,
         .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE |
@@ -268,8 +295,18 @@ int main(int argc, char **argv) {
         .timeout_nsec = now() + 3000000000, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
         .first_signaled = UINT32_MAX,
     };
+    int counter = arm_event(fd, handle, point, 0);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = point};
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, counter, &event) == 0);
+    CHECK(epoll_wait(ep, &event, 1, 0) == 0);
     CHECK(write(pipefd[1], "s", 1) == 1);
     close(pipefd[1]);
+    CHECK(epoll_wait(ep, &event, 1, 3000) == 1 && event.data.u64 == point && (event.events & EPOLLIN));
+    consume_event(counter);
+    CHECK(epoll_wait(ep, &event, 1, 0) == 0);
+    CHECK(close(ep) == 0);
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &timeline) == 0 && timeline.first_signaled == 0);
     struct drm_syncobj_timeline_array query = {
         .handles = array.handles, .points = (uintptr_t)&point, .count_handles = 1,

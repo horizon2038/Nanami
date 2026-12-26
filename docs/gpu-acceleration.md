@@ -2452,3 +2452,84 @@ bytes. The monitor closed during diagnostic collection. Retrying
 on CPUs 1,3,5,7,9,11 passed both libdrm atomic output chaining and the
 stock Venus X11 window test, with independent captures. Changing CPU
 affinity does not establish the cause of the intermittent stalls.
+
+### Linux nested Wayland test
+
+Use the distribution Weston 14.0.2 X11 backend with its kiosk shell
+and Pixman renderer. The target client is the unmodified Vulkan-Tools
+vkcube on Wayland. The first four-vCPU direct and Venus launches
+failed before Xorg started. xinit treated Weston's client separator
+as the start of the server command, passing server options to vkcube.
+Move the Weston invocation into its own xinit client script.
+
+After separating launchers, direct Lavapipe passed on four vCPUs.
+QEMU saw two distinct 320×320 frames and all four process leaders
+exited successfully. The X11-only private Venus build lacked the
+VK_KHR_wayland_surface instance extension. Include Wayland in the
+platform list for that build. Weston 14 exposes linux-dmabuf only
+with a renderer import callback. Keep Pixman for wl_shm clients and
+test the GL renderer separately with the stock Venus ICD.
+
+The GL renderer on the stock Venus path displayed two distinct frames
+on four vCPUs. vkcube identified Virtio-GPU Venus over llvmpipe, CPU.
+Direct Lavapipe passed on one vCPU. virgl_render_server reported live
+objects at device teardown in the GL case. Investigate ownership before
+interpreting this as clean teardown. Require the Weston renderer log
+as well as the client screenshot and exit status in the next build.
+
+After adding the explicit log gate the stock four- and one-vCPU
+runs passed with OpenGL ES 3.2 through Zink on Venus. vkcube selected
+Virtio-GPU Venus (llvmpipe) CPU. The private dual-platform ICD now
+enumerated the Wayland extension but failed during swapchain setup
+under Pixman. The Mesa 26.0.3 Wayland client binds either wl_shm or
+linux-dmabuf depending on its software WSI flag. Select the former
+explicitly in the optional CPU WSI case and check again. The GL path
+does not set that override.
+
+With explicit Mesa software WSI selection the CPU Venus Wayland
+build passed at one and four vCPUs, with Pixman confirmed in Weston's
+log. A temporary count at vkr_device_destroy in virglrenderer 1.2.0
+on the stock path showed one VkDeviceMemory, one VkImage and one
+VkImageView at an explicit device destroy by Weston, not vkcube.
+The renderer iterates and destroys those objects during cleanup. Run
+a second client to check whether this depends on the cube demo.
+
+The second client (vk-check) passed all 64 draw, compute and readback
+iterations on four vCPUs, with both Venus paths. Only Weston using GL
+again had one object of each of the same three types at shutdown.
+This is a stock compositor/driver lifecycle warning independent of
+the client. No growth over the lifetime of a persistent session has
+been measured. Removed the temporary counting server from staging
+and rebuilt vk-check with and without Wayland support.
+
+#### Wayland timing on the regular image
+
+All six x86-64 KVM cases passed the 256×256 triangle screen check,
+64 client-side compute/readback checks, the Weston renderer check
+and process exit checks. Four swapchain images were returned in
+every case. Times are mean milliseconds per client call within one
+run. One private Venus single-vCPU boot stopped at 43 firmware bytes.
+The retry on host CPUs 0,2,4,6,8,10 passed. Other launches used
+1,3,5,7,9,11. The CPU affinity change does not identify the cause.
+
+| Vulkan client / Weston renderer | vCPUs | Acquire ms | Present ms |
+|---|---:|---:|---:|
+| Lavapipe / Pixman | 1 | 0.075 | 16.212 |
+| Lavapipe / Pixman | 4 | 0.091 | 16.216 |
+| Venus CPU WSI / Pixman | 1 | 15.039 | 0.104 |
+| Venus CPU WSI / Pixman | 4 | 15.644 | 0.341 |
+| Packaged Venus / Zink on Venus | 1 | 2.453 | 28.889 |
+| Packaged Venus / Zink on Venus | 4 | 3.470 | 12.585 |
+
+The dominant wait moves from present to acquire with CPU WSI. The
+packaged path spends less time in present with four vCPUs in this
+sample. Swapchain pacing and work in other processes affect both
+calls. This is neither a GPU execution time nor a frame rate. All
+three paths used CPU devices. The packaged GL path still logged
+`vkr: destroying device with valid objects` on both runs.
+
+The unmodified Vulkan-Tools vkcube also passed on this image under
+all six configurations. Each case produced two different 320×320
+frames with the expected background and texture, then exited
+successfully along with the compositor, X server and any worker.
+Weston's DRM backend and physical display output remain untested.

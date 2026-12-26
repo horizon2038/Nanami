@@ -75,8 +75,10 @@ parser.add_argument("--venus-profile", action="store_true",
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
 presentation = parser.add_mutually_exclusive_group()
-presentation.add_argument("--vkcube", dest="vulkan_output", choices=("xcb", "xlib"),
-                          help="exercise the packaged Vulkan-Tools cube under Xorg")
+presentation.add_argument("--vkcube", dest="vulkan_output", choices=("xcb", "xlib", "wayland"),
+                          help="exercise the packaged cube on Xorg or nested Weston")
+presentation.add_argument("--vulkan-wayland", dest="vulkan_output", action="store_const", const="wayland-vk",
+                          help="test draw, compute, readback and presentation on nested Weston")
 presentation.add_argument("--vulkan-xfce", dest="vulkan_output", action="store_const", const="xfce",
                          help="launch Xfce and verify a managed Vulkan XCB window")
 presentation.add_argument("--vulkan-dri3", dest="vulkan_output", action="store_const", const="dri3",
@@ -148,9 +150,10 @@ if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
-cube = output in ("xcb", "xlib")
-if cube and args.venus_vtest:
-    parser.error("--vkcube supports direct or --venus-drm")
+cube = output in ("xcb", "xlib", "wayland")
+wayland = output in ("wayland", "wayland-vk")
+if (cube or wayland) and args.venus_vtest:
+    parser.error("vkcube and Wayland support direct or --venus-drm")
 if output == "xfce" and not args.venus_drm:
     parser.error("--vulkan-xfce requires --venus-drm")
 dri3 = output in ("dri3", "dri3-vk", "dri3-cpu")
@@ -190,7 +193,7 @@ if output or venus_test:
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
-    elif cube:
+    elif cube or wayland:
         args.program = [f"busybox sh /bin/alter-xorg.sh lvp {output}"]
     elif output == "glx11":
         args.program = ["busybox sh /bin/alter-xorg.sh lvp glx11"]
@@ -198,7 +201,7 @@ if output or venus_test:
         args.program = ["busybox sh /bin/alter-xorg.sh"]
     else:
         args.program = [f"vk-check lvp {output}"]
-if (venus_test or cube or output in ("x11", "glx11")) and not args.diagnostics:
+if (venus_test or cube or wayland or output in ("x11", "glx11")) and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
     parser.error("choose --exit-diagnostics or --diagnostics")
@@ -557,7 +560,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return sum(a != b for a, b in zip(previous[1], frame)) > len(frame) // 20
                 wait_for(verify_cube)
                 print(f"PASS vkcube {output} motion on Honoka", flush=True)
-            if args.freebsd_kms or dri3 or output in ("kms", "gbm", "x11", "glx11", "atomic", "xfce"):
+            if args.freebsd_kms or dri3 or output == "wayland-vk" or output in ("kms", "gbm", "x11", "glx11", "atomic", "xfce"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
@@ -638,7 +641,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     + device[1] + rf' image="{worker}"', exited[0]
                 ):
                     raise RuntimeError("Native graphics worker identity or exit mismatch")
-            if venus_test or cube or output in ("x11", "glx11") or args.webgpu_lvp:
+            if venus_test or cube or wayland or output in ("x11", "glx11") or args.webgpu_lvp:
                 client = "vkcube" if cube else "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
                     "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
@@ -658,7 +661,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         if len(victims) != 1 or victims[0] in leaders:
                             raise RuntimeError("Expected a distinct client to exit immediately after submit")
                 # xinit can return success even if the server aborted on teardown.
-                required = (client, "Xorg", "xinit") if cube or dri3 or output in ("x11", "glx11", "xfce") else (client,)
+                required = (client, "Xorg", "xinit") if cube or wayland or dri3 or output in ("x11", "glx11", "xfce") else (client,)
+                if wayland:
+                    required += ("weston",)
                 if output == "xfce":
                     required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout", "xfce4-session")
                 for image in required:

@@ -306,6 +306,51 @@ and checks successful exits of vkcube, Xorg, xinit and any renderer
 worker. The captures are cube-first.ppm and cube.ppm in the run directory.
 This check depends on the Vulkan-Tools demo's frame contents.
 
+## Nested Weston and Wayland WSI
+
+Use a vkcube build with Wayland support. After staging Xorg, vkcube,
+Zink and the DRI3 driver below, add the Weston 14 X11 backend, GL
+renderer, kiosk shell and dependencies. The second argument of
+`stage-weston.sh` defaults to the host root. For a separate package
+tree, extract weston, libweston-14-0 and their dependencies there
+with dpkg-deb. Use packages matching the x86-64 guest libraries.
+
+For the checked client, install libwayland-dev, wayland-scanner,
+wayland-protocols and pkg-config on the build host. For a separate
+sysroot set WAYLAND_PROTOCOLS_DIR to the directory containing stable/.
+
+```sh
+NANAMI_VK_WAYLAND=1 sh tests/graphics/build.sh out/graphics
+cp out/graphics/vk-check out/lvp-root/bin/
+bash tests/graphics/stage-weston.sh out/lvp-root out/weston/root
+```
+
+Rebuild the disk image. Run the two cases separately for direct
+Lavapipe, the packaged Venus ICD and optionally the private CPU WSI
+build with Wayland enabled (see thirdparty/venus/README.md).
+
+```bash
+for smp in 1 4; do
+  for output in '--vkcube wayland' '--vulkan-wayland'; do
+    for backend in '' '--venus-drm' '--venus-drm --venus-cpu-wsi'; do
+      python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+        --smp "$smp" --gpu virtio --timeout 85 $backend $output
+    done
+  done
+done
+```
+
+Weston runs on Xorg in a private runtime directory. The stock Venus
+case requires the Weston renderer log to identify Zink over Venus and
+uses linux-dmabuf. Both other cases require Pixman and use wl_shm.
+The harness checks Weston, Xorg, xinit, client and worker exits and
+independently checks either two cube frames or a triangle on the
+Honoka display. The checked client verifies 64 GPU command submissions
+by reading back the draw and compute results. Its acquire and present
+times measure Vulkan calls in the client, including any waits inside
+those calls. They do not measure physical display latency. This test
+does not exercise Weston's DRM backend or direct scanout.
+
 ## DRI3 and Present
 
 Build the optional Xorg modesetting driver from a matching 21.1.22

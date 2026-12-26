@@ -131,6 +131,13 @@ bash thirdparty/venus/build-mesa.sh mesa_26.0.3.orig.tar.xz out/venus-wsi
 bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build
 ```
 
+For nested Weston add the Wayland development headers, wayland-scanner
+and wayland-protocols and set `NANAMI_VENUS_PLATFORMS=x11,wayland` on
+the build-mesa.sh invocation above. X11 remains the default. With
+`--venus-cpu-wsi` the Wayland tests select Mesa software WSI explicitly
+so the client uses wl_shm with Weston's Pixman renderer. The packaged
+ICD tests use the GL renderer and leave the WSI selection to Mesa.
+
 Rebuild the guest image. The private manifest lives outside the default
 ICD search directory and is used only by the selected client.
 

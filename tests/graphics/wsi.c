@@ -81,10 +81,15 @@ static void open_window(struct swapchain *chain, VkInstance instance, VkPhysical
 }
 
 void open_swapchain(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
-                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, int x11, int xfce) {
-    if (x11) {
+                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, enum wsi_platform platform, int xfce) {
+    if (platform == XCB) {
         open_window(chain, instance, gpu, family, side, xfce);
+#ifdef NANAMI_VK_WAYLAND
+    } else if (platform == WAYLAND) {
+        chain->wayland = open_wayland(instance, gpu, family, side, &chain->surface);
+#endif
     } else {
+        require(platform == HEADLESS, "WSI platform not built");
         open_headless(chain, instance);
     }
 
@@ -133,6 +138,9 @@ void close_swapchain(struct swapchain *chain, VkInstance instance, VkDevice devi
     free(chain->images);
     vkDestroySwapchainKHR(device, chain->handle, NULL);
     vkDestroySurfaceKHR(instance, chain->surface, NULL);
+#ifdef NANAMI_VK_WAYLAND
+    if (chain->wayland) close_wayland(chain->wayland);
+#endif
     if (chain->connection) {
         xcb_destroy_window(chain->connection, chain->window);
         xcb_disconnect(chain->connection);

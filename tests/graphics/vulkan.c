@@ -218,16 +218,21 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int dri3 = stream || (argc == 3 && !strcmp(argv[2], "dri3"));
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
-    int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
+    enum wsi_platform platform = x11 ? XCB : HEADLESS;
+#ifdef NANAMI_VK_WAYLAND
+    if (argc == 3 && !strcmp(argv[2], "wayland")) platform = WAYLAND;
+#endif
+    int swap = platform != HEADLESS || (argc == 3 && !strcmp(argv[2], "swap"));
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile && !external) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|external|external-sync|external-fence|compile]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|wayland|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|external|external-sync|external-fence|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
     const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+                                platform == WAYLAND ? "VK_KHR_wayland_surface" :
                                 x11 ? VK_KHR_XCB_SURFACE_EXTENSION_NAME : VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
     const char *device_ext = compile ? VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME :
                                       VK_KHR_SWAPCHAIN_EXTENSION_NAME;
@@ -304,11 +309,11 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     if (!imported) VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
 
     struct swapchain chain = {0};
-    VkFormat format = (x11 || dri3) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat format = (platform != HEADLESS || dri3) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
     VkImage offscreen = VK_NULL_HANDLE;
     VkDeviceMemory storage = VK_NULL_HANDLE;
     if (swap) {
-        open_swapchain(&chain, instance, gpu, device, family, format, SIDE, x11, xfce);
+        open_swapchain(&chain, instance, gpu, device, family, format, SIDE, platform, xfce);
     } else {
         VK(vkCreateImage(device, &(VkImageCreateInfo){
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -550,6 +555,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
                 acquire_ns += before - acquiring;
                 present_ns += now_ns() - presenting;
             }
+#ifdef NANAMI_VK_WAYLAND
+            if (chain.wayland) dispatch_wayland(chain.wayland);
+#endif
         }
         if (i) {
             submit_ns += submitted - before;
@@ -559,9 +567,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     if (swap) {
         VK(vkDeviceWaitIdle(device));
         printf("%s WSI images=%u acquire-mean-ns=%" PRIu64 " present-mean-ns=%" PRIu64 "\n",
-               x11 ? "XCB" : "Headless", count, acquire_ns / FRAMES, present_ns / FRAMES);
+               platform == WAYLAND ? "Wayland" : x11 ? "XCB" : "Headless", count, acquire_ns / FRAMES, present_ns / FRAMES);
     }
-    if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
+    if (platform != HEADLESS) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
     if (target) {
         printf("DRI3 %s frames=%u cpu-copy-ns=%" PRIu64 " present-ns=%" PRIu64 "\n",
                imported ? "Vulkan" : "CPU", measured, copy_ns / measured, present_ns / measured);

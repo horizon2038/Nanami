@@ -34,13 +34,18 @@ if [ "${1:-}" = cpu-wsi ] || [ "${1:-}" = cpu-inline ]; then
     unset NANAMI_XORG_DRI3
     client=/usr/lib/nanami/venus/icd.json
     test -r "$client"
+    if [ "${1:-}" = wayland ] || [ "${1:-}" = wayland-vk ]; then
+        # Select Mesa's wl_shm image path for the Pixman compositor
+        # even on renderers that can import a semaphore sync_file.
+        export MESA_VK_WSI_DEBUG=sw
+    fi
     echo "Using Nanami CPU WSI Venus ICD"
 fi
 if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|multi|recovery|timeline|external|external-sync|external-fence|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
+        ''|webgpu|multi|recovery|timeline|external|external-sync|external-fence|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -65,7 +70,7 @@ case "${1:-}" in
             set -- gl-check venus-lvp
         fi ;;
     xfce) set -- /bin/busybox sh /bin/alter-xfce.sh ;;
-    x11|xcb|xlib|dri3|dri3-vk|dri3-cpu|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
+    x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
     kms|atomic|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;
     *) exit 2 ;;
 esac

@@ -792,3 +792,22 @@ requires both initialization and a draw/compute submit. Its inspection
 engine refuses execution after checking translation and batch selection.
 No packet reaches a GPU. A successful render with this library would
 invalidate the test. Keep it out of Nanami images and hardware runs.
+
+For an in-process Linux x86-64 check, build the same vk-check fixture
+as a shared library beside the executable. This only affects the named
+build directory. Run the observer build above first.
+
+```sh
+NANAMI_VK_HOST_LIBRARY=1 sh tests/graphics/build.sh out/intel
+NANAMI_MESA_INTEL="$PWD/out/mesa-anv" NANAMI_MESA_TOOLS="$PWD/out/mesa-anv" \
+NANAMI_VK_CHECK="$PWD/out/intel/vk-check" taskset -c 0,2,4,6 \
+  cargo test --release --manifest-path tests/native-performance/Cargo.toml \
+  --test gpu-blt -- mesa_execbuffer_live --ignored --nocapture --test-threads=1
+```
+
+The host test spawns a fresh child for each PCI identity and registers
+a synchronous observer in the preloaded Mesa test library. The private
+driver borrows the submitter's actual object array. Check every byte
+of every BO while the Linux ICD still holds the handles. The child must
+reach vk-check's pixel mismatch. A signal or a successful draw is a
+test failure. Keep libvk-check.so out of the guest.

@@ -1,5 +1,9 @@
 //! The test engine observes driver bindings without executing any opcodes.
 use super::*;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "live.rs"]
+mod live;
 use crate::exec::*;
 use crate::softpin::{ADDRESS_48, PINNED};
 
@@ -33,12 +37,7 @@ fn limited<F: FnMut(Word, Word) -> Retirement>(
         },
     )
 }
-const BATCH: Binding = Binding {
-    handle: 1,
-    offset: PAGE,
-    alignment: PAGE,
-    flags: ADDRESS_48 | PINNED,
-};
+const BATCH: Binding = Binding::new(1, PAGE, ADDRESS_48 | PINNED, PAGE);
 const BASE: u64 = NO_RELOC | HANDLE_LUT;
 const REQUEST: ExecBuffer<'static> = ExecBuffer {
     context: 7,
@@ -383,6 +382,22 @@ fn invalid_handles_flags_and_syncs_never_post() {
         })
         .is_err());
     for binding in [
+        Binding {
+            relocation_count: 1,
+            ..BATCH
+        },
+        Binding {
+            relocs_ptr: 1,
+            ..BATCH
+        },
+        Binding {
+            reserved: [1, 0],
+            ..BATCH
+        },
+        Binding {
+            reserved: [0, 1],
+            ..BATCH
+        },
         Binding { handle: 2, ..BATCH },
         Binding {
             alignment: 3,
@@ -598,12 +613,7 @@ fn inspect_trace(pci: &str, trace: &str) {
             let (local, bytes) = (mapping.local(), *bytes);
             assert_eq!(size, bytes);
             ranges.push((offset, local, size));
-            objects.push(Binding {
-                handle,
-                offset,
-                flags: boflags as u64,
-                alignment,
-            });
+            objects.push(Binding::new(handle, offset, boflags as u64, alignment));
         }
         let words: Vec<u32> = read("BATCH")
             .unwrap()

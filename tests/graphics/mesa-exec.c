@@ -8,6 +8,28 @@
 #include <inttypes.h>
 #include <unistd.h>
 
+struct span {
+    uint64_t offset, size;
+};
+struct point {
+    uint32_t handle, flags;
+    uint64_t value;
+};
+
+_Static_assert(sizeof(struct drm_i915_gem_exec_object2) == 56, "i915 layout");
+_Static_assert(sizeof(struct point) == 16, "point layout");
+typedef int (*observer)(int, uint64_t, uint64_t, uint32_t, uint32_t,
+                        const struct drm_i915_gem_exec_object2 *, const struct span *, size_t,
+                        const struct point *, size_t);
+static observer live;
+
+__attribute__((visibility("default")))
+void nanami_observe_mesa(observer callback);
+void nanami_observe_mesa(observer callback)
+{
+    live = callback;
+}
+
 static int record_exec(int fd, unsigned long request, void *arg)
 {
     const struct drm_i915_gem_execbuffer2 *exec = arg;
@@ -30,8 +52,10 @@ static int record_exec(int fd, unsigned long request, void *arg)
     }
     if (count > 256 || exec->DR1 || exec->DR4 || exec->rsvd2)
         abort();
+    struct span spans[256];
     flockfile(stderr);
-    fprintf(stderr, "NNM EXEC %llx %llx %x %x %x %" PRIx64 "\n",
+    if (!live)
+        fprintf(stderr, "NNM EXEC %llx %llx %x %x %x %" PRIx64 "\n",
             (unsigned long long)exec->rsvd1, (unsigned long long)exec->flags,
             exec->batch_start_offset, exec->batch_len, exec->buffer_count, count);
     for (uint32_t i = 0; i < exec->buffer_count; ++i) {
@@ -47,6 +71,10 @@ static int record_exec(int fd, unsigned long request, void *arg)
         uint32_t size = bo->size;
         uint64_t address = bo->mem_addr;
         mtx_unlock(&file->handle_lock);
+        if (live) {
+            spans[i] = (struct span){address, size};
+            continue;
+        }
         fprintf(stderr, "NNM BO %x %x %llx %llx %llx\n",
                 obj->handle, size, (unsigned long long)obj->offset,
                 (unsigned long long)obj->flags, (unsigned long long)obj->alignment);
@@ -66,10 +94,21 @@ static int record_exec(int fd, unsigned long request, void *arg)
             free(words);
         }
     }
-    for (uint64_t i = 0; i < count; i++)
-        fprintf(stderr, "NNM SYNC %x %x %" PRIx64 "\n",
-                syncs[i].handle, syncs[i].flags, points ? points[i] : UINT64_C(0));
+    struct point fences[256];
+    for (uint64_t i = 0; i < count; i++) {
+        fences[i] = (struct point){syncs[i].handle, syncs[i].flags,
+                                  points ? points[i] : UINT64_C(0)};
+        if (!live)
+            fprintf(stderr, "NNM SYNC %x %x %" PRIx64 "\n",
+                    fences[i].handle, fences[i].flags, fences[i].value);
+    }
     funlockfile(stderr);
+    // The producer's array is still live. The observer must refuse
+    // execution and leave every sync unsignalled before we continue.
+    if (live && live(shim_device.mem_fd, exec->rsvd1, exec->flags,
+                     exec->batch_start_offset, exec->batch_len, objects,
+                     spans, exec->buffer_count, fences, count) != 0)
+        abort();
     return i915_ioctl_noop(fd, request, arg);
 }
 

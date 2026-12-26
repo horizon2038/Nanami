@@ -204,18 +204,8 @@ pub fn probe(
     // at its top. None of the render data has a global GGTT alias.
     let dest = 0usize.wrapping_sub(2 * PAGE_BYTES);
     let objects = [
-        Binding {
-            handle: 2,
-            alignment: PAGE_BYTES,
-            offset: dest,
-            flags: PINNED | ADDRESS_48 | WRITE,
-        },
-        Binding {
-            handle: 1,
-            alignment: PAGE_BYTES,
-            offset: dest - PAGE_BYTES,
-            flags: PINNED | ADDRESS_48,
-        },
+        Binding::new(2, dest, PINNED | ADDRESS_48 | WRITE, PAGE_BYTES),
+        Binding::new(1, dest - PAGE_BYTES, PINNED | ADDRESS_48, PAGE_BYTES),
     ];
     // STORE_DATA_IMM uses a 48-bit field, unlike the full canonical
     // address in BATCH_BUFFER_START.

@@ -20,4 +20,11 @@ if [ "${NANAMI_VK_WAYLAND:-0}" = 1 ]; then
 fi
 # libdrm's public headers include <drm.h> from its private include directory.
 drm_cflags=$(pkg-config --cflags libdrm 2>/dev/null || true)
-"${CC:-cc}" $drm_cflags -std=c11 -Wall -Wextra -Werror -O2 -I"$out" "$src/vulkan.c" "$src/kms.c" "$src/wsi.c" "$src/dri3.c" "$src/atomic.c" "$@" -l:libvulkan.so.1 -l:libgbm.so.1 -l:libxcb.so.1 -l:libxcb-dri3.so.0 -l:libxcb-present.so.0 -l:libxcb-sync.so.1 -l:libxshmfence.so.1 -l:libdrm.so.2 -o "$out/vk-check"
+target="$out/vk-check"
+if [ "${NANAMI_VK_HOST_LIBRARY:-0}" = 1 ]; then
+    # Run the same check inside a short-lived Linux integration test.
+    # Keep the standalone executable and the guest rootfs untouched.
+    set -- "$@" -Dmain=nanami_vk_check -fPIC -shared
+    target="$out/libvk-check.so"
+fi
+"${CC:-cc}" $drm_cflags -std=c11 -Wall -Wextra -Werror -O2 -I"$out" "$src/vulkan.c" "$src/kms.c" "$src/wsi.c" "$src/dri3.c" "$src/atomic.c" "$@" -l:libvulkan.so.1 -l:libgbm.so.1 -l:libxcb.so.1 -l:libxcb-dri3.so.0 -l:libxcb-present.so.0 -l:libxcb-sync.so.1 -l:libxshmfence.so.1 -l:libdrm.so.2 -o "$target"

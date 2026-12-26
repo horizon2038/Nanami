@@ -259,6 +259,16 @@ fn mesa_execbuffer_layouts() {
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn mesa_submits(shim_path: &str, debug: &str, inspect: impl Fn(&str, &str)) {
+    mesa_run(shim_path, debug, None, inspect)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mesa_run(
+    shim_path: &str,
+    debug: &str,
+    child: Option<&str>,
+    inspect: impl Fn(&str, &str),
+) {
     use std::{env, path::PathBuf, process::Command};
     let driver = PathBuf::from(env::var_os("NANAMI_MESA_INTEL").unwrap()).join("src/intel");
     let shim = PathBuf::from(env::var_os("NANAMI_MESA_TOOLS").unwrap()).join(shim_path);
@@ -268,8 +278,20 @@ pub(super) fn mesa_submits(shim_path: &str, debug: &str, inspect: impl Fn(&str, 
         let manifest = driver.join(format!(
             "vulkan{suffix}/intel{suffix}_devenv_icd.x86_64.json"
         ));
-        let run = Command::new(env::var_os("NANAMI_VK_CHECK").unwrap())
-            .arg("intel")
+        let fixture = PathBuf::from(env::var_os("NANAMI_VK_CHECK").unwrap());
+        let mut command = if let Some(name) = child {
+            let mut run = Command::new(env::current_exe().unwrap());
+            run.args(["--exact", name, "--ignored", "--nocapture"]).env(
+                "NANAMI_MESA_CHILD",
+                fixture.with_file_name("libvk-check.so"),
+            );
+            run
+        } else {
+            let mut run = Command::new(fixture);
+            run.arg("intel");
+            run
+        };
+        let run = command
             .env("LD_PRELOAD", &shim)
             .env("VK_DRIVER_FILES", manifest)
             .env("MESA_SHADER_CACHE_DISABLE", "true")

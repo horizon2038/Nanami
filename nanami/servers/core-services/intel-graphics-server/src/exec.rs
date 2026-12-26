@@ -16,13 +16,34 @@ pub const TIMELINE_FENCES: u64 = 1 << 21;
 pub const WAIT: u32 = 1;
 pub const SIGNAL: u32 = 2;
 
+// Borrow the trusted driver's drm_i915_gem_exec_object2 array in place.
+// Pointer fields are never followed. No relocation or pad-to-size support.
+#[repr(C)]
 pub struct Binding {
     pub handle: u32,
+    pub relocation_count: u32,
+    pub relocs_ptr: u64,
+    pub alignment: Word,
     pub offset: Word,
     pub flags: u64,
-    pub alignment: Word,
+    pub reserved: [u64; 2],
 }
 
+impl Binding {
+    pub const fn new(handle: u32, offset: Word, flags: u64, alignment: Word) -> Self {
+        Self {
+            handle,
+            offset,
+            flags,
+            alignment,
+            relocation_count: 0,
+            relocs_ptr: 0,
+            reserved: [0; 2],
+        }
+    }
+}
+
+#[repr(C)]
 pub struct Point {
     pub handle: u32,
     pub flags: u32,
@@ -199,7 +220,14 @@ impl<E: Engine> Context<E> {
         if self.lost {
             return Err(RequestError::Transport);
         }
-        if exec.context != self.id || exec.objects.is_empty() {
+        if exec.context != self.id
+            || exec.objects.is_empty()
+            || exec.objects.iter().any(|binding| {
+                binding.relocation_count != 0
+                    || binding.relocs_ptr != 0
+                    || binding.reserved != [0; 2]
+            })
+        {
             return Err(RequestError::InvalidArgument);
         }
         // Only engine index zero on the private render context. Do not

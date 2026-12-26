@@ -2919,3 +2919,24 @@ All 87 regular Intel tests and both Mesa request tests passed. The
 MSI-enabled image passed native resource and display regressions under
 KVM VGA and VirtIO MSI-X, each at 1 and 4 vCPUs. The guest lacked Intel
 graphics, so it could not exercise the RCS code on silicon.
+
+### Linux Mesa submissions during the producer call
+
+Use the 56-byte i915 exec object array directly from Mesa 26.0.3 on
+x86-64. Relocation counts, relocation pointers and both reserved
+fields must be zero. The driver uses only a typed borrow and does not
+dereference ioctl pointers. The Linux-only observer in the host tests
+receives the still-live array before the shim returns. Its own temporary
+spans locate each BO in the test library's memory file. The test copies
+the complete contents through scoped CPU views and reads the data back
+through every page table entry against independent reads of that file.
+
+All three optional request tests and the 87 regular Intel tests passed.
+Each of 1616 and 1626 produced one startup page and then 11 objects with
+662 pages, 13 containing nonzero bytes. Each of 1912, 193b, 5916, 5917
+and 3e92 produced two startup objects with four pages and then 13 objects
+with 1143 pages, 11 containing nonzero bytes. This is a host ABI and
+memory validation result. The inspection engine must reject both
+submissions, leave every signal unset and observe the real pixel mismatch.
+It does not provide a running hardware ICD in Nanami. The opt-in MSI
+image built successfully.

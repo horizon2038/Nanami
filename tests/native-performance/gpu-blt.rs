@@ -23,6 +23,8 @@ mod gen9;
 mod ppgtt;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
 mod rcs;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/softpin.rs"]
+mod softpin;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/topology.rs"]
 mod topology;
 use gen9::Registers;
@@ -65,6 +67,7 @@ struct Model {
     pat_writable: bool,
     invalid_idle_event: bool,
     flushes: Vec<(Word, Word)>,
+    table_barriers: usize,
     local_clock: bool,
     clock_ns: Word,
 }
@@ -101,6 +104,7 @@ impl Default for Model {
             pat_writable: true,
             invalid_idle_event: false,
             flushes: Vec::new(),
+            table_barriers: 0,
             local_clock: false,
             clock_ns: 0,
         }
@@ -372,6 +376,20 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
 mod host_cache;
 
 pub mod cache {
+    pub fn finish_flush() {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::finish_flush();
+        }
+        crate::MODEL.with(|model| model.borrow_mut().table_barriers += 1);
+    }
+    pub fn flush_lines(address: usize, bytes: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::flush_lines(address, bytes);
+        }
+        flush(address, bytes);
+    }
     #[cfg(target_arch = "x86_64")]
     std::thread_local! { pub static HOST_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub fn flush(address: usize, bytes: usize) {
@@ -893,6 +911,8 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
     assert!(engine.map(gpu + 1, physical, PAGE).is_err());
 }
 
+#[path = "gpu/softpin.rs"]
+mod softpin_tests;
 #[path = "gpu/rcs.rs"]
 mod render_tests;
 

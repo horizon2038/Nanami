@@ -19,6 +19,7 @@ mod pci_layout;
 mod ppgtt;
 mod profile;
 mod rcs;
+mod softpin;
 mod topology;
 mod vbt;
 use hardware::Scanout;

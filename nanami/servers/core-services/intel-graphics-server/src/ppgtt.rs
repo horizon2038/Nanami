@@ -130,7 +130,41 @@ impl PageTables {
     }
 
     pub fn map(&mut self, gpu: Word, physical: Word, bytes: Word) -> Result<(), RequestError> {
-        let end = Self::end(gpu, bytes).ok_or(RequestError::InvalidArgument)?;
+        self.edit().map(gpu, physical, bytes)
+    }
+
+    pub fn unmap(&mut self, gpu: Word, bytes: Word) {
+        self.edit().unmap(gpu, bytes);
+    }
+
+    pub fn edit(&mut self) -> Edit<'_> {
+        Edit {
+            tables: self,
+            dirty: false,
+        }
+    }
+}
+
+// The caller holds exclusive access to an idle VM. All leaf writes,
+// including rollback on early return, must be visible before the next
+// descriptor can reference this root. New branches still synchronize
+// child initialization before installing a parent entry.
+pub struct Edit<'a> {
+    tables: &'a mut PageTables,
+    dirty: bool,
+}
+
+impl Drop for Edit<'_> {
+    fn drop(&mut self) {
+        if self.dirty {
+            crate::cache::finish_flush();
+        }
+    }
+}
+
+impl Edit<'_> {
+    pub fn map(&mut self, gpu: Word, physical: Word, bytes: Word) -> Result<(), RequestError> {
+        let end = PageTables::end(gpu, bytes).ok_or(RequestError::InvalidArgument)?;
         if physical & (PAGE - 1) != 0
             || physical
                 .checked_add(bytes)
@@ -141,7 +175,7 @@ impl PageTables {
         // Validate the whole range before consuming DMA memory. A failure
         // during allocation can leave reusable empty branches, never a
         // partially bound object.
-        for leaf in self.leaves.within(gpu, end) {
+        for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
             for index in 0..count {
                 if unsafe { core::ptr::read_volatile((base as *const u64).add(index)) } != 0 {
@@ -151,43 +185,47 @@ impl PageTables {
         }
         let first = gpu / LEAF_SIZE;
         let last = (end - 1) / LEAF_SIZE;
-        self.leaves.prepare(first, last)?;
-        self.directories.prepare(gpu >> 30, (end - 1) >> 30)?;
-        self.pdpts.prepare(gpu >> 39, (end - 1) >> 39)?;
+        self.tables.leaves.prepare(first, last)?;
+        self.tables
+            .directories
+            .prepare(gpu >> 30, (end - 1) >> 30)?;
+        self.tables.pdpts.prepare(gpu >> 39, (end - 1) >> 39)?;
         for region in first..=last {
-            if self.leaves.lookup(region).is_err() {
-                let pdpt = self.pdpts.ensure(self.local, region >> 18)?;
-                let directory = self.directories.ensure(pdpt, region >> 9)?;
-                self.leaves.ensure(directory, region)?;
+            if self.tables.leaves.lookup(region).is_err() {
+                let pdpt = self.tables.pdpts.ensure(self.tables.local, region >> 18)?;
+                let directory = self.tables.directories.ensure(pdpt, region >> 9)?;
+                self.tables.leaves.ensure(directory, region)?;
             }
         }
 
         // A single writeback per consecutive span, including unaligned
         // first/last cache lines, before the engine can consume the VM.
-        for leaf in self.leaves.within(gpu, end) {
+        for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, offset) = leaf.span(gpu, end);
             for index in 0..count {
                 put(
                     base,
                     index,
-                    (physical + offset + index * PAGE) as u64 | self.pat | 3,
+                    (physical + offset + index * PAGE) as u64 | self.tables.pat | 3,
                 );
             }
-            crate::cache::flush(base, count * ENTRY);
+            crate::cache::flush_lines(base, count * ENTRY);
+            self.dirty = true;
         }
         Ok(())
     }
 
     pub fn unmap(&mut self, gpu: Word, bytes: Word) {
-        let Some(end) = Self::end(gpu, bytes) else {
+        let Some(end) = PageTables::end(gpu, bytes) else {
             return;
         };
-        for leaf in self.leaves.within(gpu, end) {
+        for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
             for index in 0..count {
                 put(base, index, 0);
             }
-            crate::cache::flush(base, count * ENTRY);
+            crate::cache::flush_lines(base, count * ENTRY);
+            self.dirty = true;
         }
     }
 }

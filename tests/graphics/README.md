@@ -576,3 +576,21 @@ recording any workload. For hardware validation run the ordinary
 `vk-check intel` and `vk-check venus-intel` tests on the corresponding
 real device with no shim. Require the checked pixels and completion
 fences as well as the driver identity.
+
+For offline page table interoperability and CPU cost, run the ignored
+test on an x86-64 host. Adjust the CPU set to use separate physical
+cores. For separate driver and tools builds, set NANAMI_MESA_TOOLS to
+the build containing the test library.
+
+```sh
+NANAMI_MESA_INTEL="$PWD/out/mesa-anv" NANAMI_MESA_TOOLS="$PWD/out/mesa-anv" \
+NANAMI_VK_CHECK="$PWD/out/intel/vk-check" taskset -c 0,2,4,6 \
+  cargo test --release --manifest-path tests/native-performance/Cargo.toml \
+  --test gpu-blt -- mesa_execbuffer_layouts --ignored --nocapture --test-threads=1
+```
+
+The test invokes Mesa's nonexecuting shim in a child only. It requires
+a pixel mismatch and checks the real submission layouts logged by the
+driver against the private Intel page table implementation. Only the
+CPU bind and retire operations are timed. Never use these timings as
+hardware rendering performance.

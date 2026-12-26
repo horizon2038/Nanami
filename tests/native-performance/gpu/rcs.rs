@@ -77,15 +77,17 @@ impl Render {
                 },
             );
         }
-        let batch = base + 24 * PAGE;
-        assert_eq!(&ring[..4], &[0x04000001, 0x18800101, batch as u32, 0]);
+        let batch = (ring[2] as usize) | ((ring[3] as usize) << 32);
+        assert_eq!(&ring[..2], &[0x04000001, 0x18800101]);
+        assert_eq!(batch >> 47, 0x1ffff);
+        assert_eq!(batch & (PAGE - 1), 0);
         assert_eq!(
             &ring[4..10],
             &[0x7a000004, 0x01104020, (status + 512) as u32, 0, 1, 0]
         );
         // Walk each page table independently. The ring, context and
         // completion storage must be inaccessible via this batch's VM.
-        for address in (base..batch).step_by(PAGE) {
+        for address in (base..base + 24 * PAGE).step_by(PAGE) {
             let mut physical = root;
             for shift in [39, 30, 21, 12] {
                 let entry = unsafe {
@@ -101,18 +103,39 @@ impl Render {
             }
         }
         let expected_dest = batch + PAGE;
+        for gpu in [batch, expected_dest] {
+            let local = model.ppgtt(root, gpu);
+            for &pte in model.ggtt.iter().filter(|p| *p & 1 != 0) {
+                let physical = pte as usize & !4095;
+                if let Some(memory) = model
+                    .memory
+                    .iter()
+                    .find(|b| physical >= b.physical && physical < b.physical + b.bytes)
+                {
+                    assert_ne!(
+                        memory.local + physical - memory.physical,
+                        local,
+                        "GGTT alias"
+                    );
+                }
+            }
+        }
         let packet = words(model.ppgtt(root, batch), 10);
         for (n, offset) in [0, PAGE - 4].into_iter().enumerate() {
             let store = &packet[4 * n..][..4];
             assert_eq!(
                 &store[..3],
-                &[0x10000002, (expected_dest + offset) as u32, 0]
+                &[
+                    0x10000002,
+                    (expected_dest + offset) as u32,
+                    ((expected_dest >> 32) & 0xffff) as u32
+                ]
             );
             assert_ne!(store[3], 0);
             if n == 1 && self.fault == Fault::ShortStore {
                 continue;
             }
-            let addr = model.ppgtt(root, store[1] as usize);
+            let addr = model.ppgtt(root, store[1] as usize | (store[2] as usize) << 32);
             unsafe { (addr as *mut u32).write(store[3]) };
         }
         assert_ne!(packet[3], packet[7]);
@@ -211,14 +234,14 @@ fn incomplete_fences_or_saves_only_request_render_reset_and_keep_dma_pinned() {
         Fault::NoResetAck,
     ] {
         let (mut hw, owner, topology) = Render::setup(fault);
-        let base = gen9::free_span(&hw, 8192, 26).unwrap();
+        let base = gen9::free_span(&hw, 8192, 24).unwrap();
         assert_eq!(
             rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
             Err(RequestError::Transport)
         );
         assert_eq!(hw.resets, if fault == Fault::NoResetAck { 0 } else { 2 });
         assert_eq!(hw.read(0x20d0), 0);
-        for page in base..base + 26 {
+        for page in base..base + 24 {
             assert_ne!(hw.pte(page) & 1, 0);
         }
     }

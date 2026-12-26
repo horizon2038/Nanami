@@ -1750,3 +1750,62 @@ The one-vCPU trace confirmed both imports and both exports. The Xorg
 DRI3 regression also passed at both CPU counts with independently
 verified Honoka pixels and successful client exit. The renderer was
 Lavapipe. All 17 shell terminal host tests passed.
+
+### Private Intel render address bindings
+
+Follow [i915 pinned address checks](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gem/i915_gem_execbuffer.c.html#520)
+and Mesa 26.0.3 src/intel/vulkan/i915/anv_batch_chain.c. Accept the
+render batch in the last object, including a nonzero qword offset or a
+length of zero through the end of the BO. Validate canonical 48-bit
+addresses before indexing the page tables. Reject unpinned objects,
+unknown flags, truncated or wrapped ranges, repeated buffers and
+overlaps. A late collision rolls back only the new binds. A different
+PPGTT root cannot retire the list.
+
+RCS now puts only the context, ring and status pages in the GGTT.
+Allocate two separate driver-owned DMA buffers for the trusted probe
+and bind them in the upper canonical PPGTT range, leaving a guard at
+the top. The Gen9 MI_BATCH_BUFFER_START address retains sign extension.
+MI_STORE_DATA_IMM uses bits 47 through 2 as in Mesa genxml. Retire only
+after complete context save, idle and fence, or before ELSP on failure
+to arm MSI. A timeout retains the mappings. The BCS self-test still has
+its two GGTT surfaces. No raw command or DMA interface is exposed.
+
+Ran 75 driver and command-stream host tests. The optional Linux test
+uses INTEL_DEBUG=submit on the actual Mesa triangle and compute pipeline.
+It requires pixel validation to fail on the inert DRM shim. It reads
+the driver-reported buffer sizes, order, offsets and batch range,
+assigns private test backing and walks each PTE independently. All
+pages matched on the same seven devices. This exercises the placement
+contract only. Contents, actual ioctl flags, sync objects and execution
+have not crossed a Nanami Intel KMD adapter. These measurements are
+CPU memory-management costs on the Linux host.
+
+| Layout | Workers | Original p50 ns | Final p50 ns | Final p95 ns | Final pairs/s |
+|---|---:|---:|---:|---:|---:|
+| HasVK 11 BOs, 662 pages | 1 | 8310 | 5440 | 6076 | 174488 |
+| HasVK 11 BOs, 662 pages | 4 | 9001 | 6181 | 7528 | 527926 |
+| ANV 13 BOs, 1143 pages | 1 | 11651 | 6963 | 7373 | 139957 |
+| ANV 13 BOs, 1143 pages | 4 | 12523 | 8576 | 9478 | 437438 |
+
+One pair binds and retires the entire list. Each worker owns its VM
+and DMA arena. After warmup, measure 2048 pairs per worker on logical
+CPUs 0,2,4,6 with one hardware thread per reported core. Report median
+per-run results across the two HasVK and five ANV PCI IDs, one baseline
+sweep and three final sweeps. Throughput uses elapsed wall time from
+first start to last finish. No DMA allocation occurred during sampling.
+Host scheduling affects rates, particularly with four workers.
+
+The initial implementation waited for each span's cache writeback.
+CLFLUSHOPT alone changed one-worker p50 to 8060/11321 ns. Batching
+the MFENCE once per exclusive VM edit, including rollback, yielded
+5370/6913 ns with CLFLUSH versus 5370/6983 ns with CLFLUSHOPT in three
+interleaved sweeps. Kept the simpler CLFLUSH path. Every dirty line
+still receives writeback, and newly allocated branches retain their
+child-before-parent ordering. The final code scaled 3.03x and 3.13x
+in aggregate on independent address spaces.
+
+With NANAMI_INTEL_RCS_PROBE=msi the x86-64 OS built and booted with
+standard VGA and VirtIO MSI-X. Native display transaction, resource and
+channel checks passed on both at one and four vCPUs. None of these
+virtual devices exercises the physical RCS or its interrupt source.

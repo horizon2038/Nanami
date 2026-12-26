@@ -113,8 +113,8 @@ pub struct Queue {
 
 impl Queue {
     /// Initialize only after a quiescent reset, with forcewake held.
-    /// Reserve ring and status after the context, followed by two
-    /// streamer-specific pages. The render batch sees only these last two.
+    /// Keep render control pages solely in GGTT. Only the blitter
+    /// needs extra GGTT pages for its private surface self-test.
     pub fn new(
         regs: &mut impl Registers,
         kind: Streamer,
@@ -123,7 +123,11 @@ impl Queue {
         pat: u64,
     ) -> Result<Self, RequestError> {
         let base = kind.base();
-        let bytes = kind.context_bytes() + 4 * PAGE;
+        let bytes = kind.context_bytes()
+            + match kind {
+                Streamer::Blitter => 4 * PAGE,
+                Streamer::Render => 2 * PAGE,
+            };
         let tables = ppgtt::PageTables::new(pat)?;
         let start = gen9::free_span(regs, entries.min((1usize << 32) / PAGE), bytes / PAGE)?;
         let (physical, memory) = ppgtt::dma(bytes)?;
@@ -147,17 +151,11 @@ impl Queue {
             completion_clock,
         };
 
-        let private_start = match kind {
-            Streamer::Blitter => 0,
-            Streamer::Render => bytes - 2 * PAGE,
-        };
-        if let Err(error) = engine.tables.map(
-            gpu + private_start,
-            physical + private_start,
-            bytes - private_start,
-        ) {
-            gen9::unbind(regs, start, bytes / PAGE);
-            return Err(error);
+        if matches!(kind, Streamer::Blitter) {
+            if let Err(error) = engine.tables.map(gpu, physical, bytes) {
+                gen9::unbind(regs, start, bytes / PAGE);
+                return Err(error);
+            }
         }
         // Leave interrupts masked until a vector is bound.
         regs.write(base + 0x98, u32::MAX);
@@ -168,10 +166,6 @@ impl Queue {
         regs.write(base + 0x9c, STOP_RING << 16);
         let _ = regs.read(base + 0x9c);
         Ok(engine)
-    }
-
-    pub fn scratch_offset(&self) -> Word {
-        self.kind.context_bytes() + 2 * PAGE
     }
 
     fn fence_offset(&self) -> Word {

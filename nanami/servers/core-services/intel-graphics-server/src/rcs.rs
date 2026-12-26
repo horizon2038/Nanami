@@ -4,6 +4,7 @@ use crate::{
     blt,
     execlist::{Queue, Streamer},
     gen9::{Registers, PAGE_BYTES},
+    softpin::{GpuBuffer, Object, Submission, ADDRESS_48, PINNED, WRITE},
     topology::Topology,
 };
 use nanami_runtime::{RequestError, Word};
@@ -120,20 +121,37 @@ pub fn probe(
         return Err(RequestError::Unsupported);
     }
     let mut queue = Queue::new(regs, Streamer::Render, entries, timer, policy)?;
-    let offset = queue.scratch_offset();
-    let batch = queue.gpu + offset;
-    let dest = batch + PAGE_BYTES;
-    let local = queue.memory + offset;
+    let buffer = GpuBuffer::allocate(PAGE_BYTES)?;
+    let output = GpuBuffer::allocate(PAGE_BYTES)?;
+    // Exercise the upper canonical half of the VM with a guard page
+    // at its top. None of the render data has a global GGTT alias.
+    let dest = 0usize.wrapping_sub(2 * PAGE_BYTES);
+    let objects = [
+        Object {
+            buffer: &output,
+            offset: dest,
+            flags: PINNED | ADDRESS_48 | WRITE,
+        },
+        Object {
+            buffer: &buffer,
+            offset: dest - PAGE_BYTES,
+            flags: PINNED | ADDRESS_48,
+        },
+    ];
+    let local = buffer.local();
+    // STORE_DATA_IMM uses a 48-bit field, unlike the full canonical
+    // address in BATCH_BUFFER_START.
+    let dest_high = ((dest >> 32) & 0xffff) as u32;
     // PPGTT maps just the batch and a zero-filled output page. Write
     // both boundaries so a partial or misdirected store cannot pass.
     let commands = [
         MI_STORE_DATA_IMM,
         dest as u32,
-        0,
+        dest_high,
         FIRST,
         MI_STORE_DATA_IMM,
         (dest + PAGE_BYTES - 4) as u32,
-        0,
+        dest_high,
         LAST,
         MI_BATCH_BUFFER_END,
         0,
@@ -143,13 +161,19 @@ pub fn probe(
         core::ptr::copy_nonoverlapping(commands.as_ptr(), local as *mut u32, commands.len());
     }
     crate::cache::flush(local, core::mem::size_of_val(&commands));
+    let submission = Submission::bind(
+        &mut queue.tables,
+        &objects,
+        0,
+        core::mem::size_of_val(&commands),
+    )?;
     // Only the ring writes the GGTT completion fence. A MI store in
     // the batch alone cannot retire the context.
     let words = [
         blt::commands::MI_ARB_ENABLE,
         MI_BATCH_BUFFER_START_PPGTT,
-        batch as u32,
-        0,
+        submission.batch as u32,
+        (submission.batch >> 32) as u32,
         PIPE_CONTROL,
         CS_STALL | DC_FLUSH | POST_SYNC_IMMEDIATE | GLOBAL_GTT,
         queue.fence() as u32,
@@ -162,7 +186,14 @@ pub fn probe(
     let (retirement, delivery) = match mode {
         Probe::Poll => (queue.submit(regs, &words[..10], || {}), Ok(())),
         Probe::Interrupt(message) => {
-            let sources = Sources::arm(regs, message)?;
+            let sources = match Sources::arm(regs, message) {
+                Ok(sources) => sources,
+                Err(error) => {
+                    // The descriptor never reached ELSP.
+                    submission.retire(&mut queue.tables)?;
+                    return Err(error);
+                }
+            };
             let mut delivery = Err(RequestError::Transport);
             let retired = queue.submit(regs, &words, || delivery = message.wait(timer));
             let source = sources.disarm(regs, message);
@@ -176,8 +207,9 @@ pub fn probe(
     }
     // Lost MSI and genuine engine hangs are distinct. A missing message
     // fails the IRQ test but never resets an already retired streamer.
+    submission.retire(&mut queue.tables)?;
     delivery?;
-    let output = local + PAGE_BYTES;
+    let output = output.local();
     crate::cache::flush(output, PAGE_BYTES);
     // SAFETY: both completion records and engine idle have been observed.
     for index in 0..PAGE_BYTES / 4 {

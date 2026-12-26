@@ -1,0 +1,258 @@
+//! Private i915 layout checks. No GPU or untrusted input is involved.
+use super::*;
+use crate::softpin::{GpuBuffer, Object, Submission, ADDRESS_48, PINNED};
+const FLAGS: u64 = ADDRESS_48 | PINNED;
+
+fn object(buffer: &GpuBuffer, offset: Word) -> Object<'_> {
+    Object {
+        buffer,
+        offset,
+        flags: FLAGS,
+    }
+}
+
+#[test]
+fn invalid_objects_and_batches_are_rejected_before_mapping() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let a = GpuBuffer::allocate(2 * PAGE).unwrap();
+    let b = GpuBuffer::allocate(PAGE).unwrap();
+    let before = hardware.0.borrow().memory.len();
+    assert!(GpuBuffer::allocate(0).is_err());
+    assert!(GpuBuffer::allocate(PAGE + 1).is_err());
+    for (offset, flags) in [
+        (1, FLAGS),
+        (1 << 47, FLAGS),
+        ((1 << 47) - PAGE, FLAGS),
+        (Word::MAX - PAGE + 1, FLAGS),
+        (0xffff_0000_0000_0000, FLAGS),
+        (1 << 32, PINNED),
+        ((1 << 32) - PAGE, PINNED),
+        (PAGE, ADDRESS_48),
+        (PAGE, FLAGS | 1 << 50),
+    ] {
+        let objects = [Object {
+            buffer: &a,
+            offset,
+            flags,
+        }];
+        assert!(Submission::bind(&mut tables, &objects, 0, 8).is_err());
+    }
+    for (offset, len) in [
+        (PAGE, 0),
+        (0, PAGE + 8),
+        (1, 8),
+        (0, 4),
+        (PAGE - 8, 16),
+        (Word::MAX - 7, 16),
+    ] {
+        assert!(Submission::bind(&mut tables, &[object(&b, 0)], offset, len).is_err());
+    }
+    assert!(Submission::bind(&mut tables, &[], 0, 0).is_err());
+    for objects in [
+        [object(&a, PAGE), object(&a, PAGE * 4)],
+        [object(&b, PAGE * 2), object(&a, PAGE)],
+    ] {
+        assert!(Submission::bind(&mut tables, &objects, 0, 0).is_err());
+    }
+    assert_eq!(hardware.0.borrow().memory.len(), before);
+}
+
+#[test]
+fn late_conflict_rolls_back_only_new_mappings_and_batch_order_is_preserved() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let mut other = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(PAGE).unwrap();
+    let upper = 0xffff_8000_0000_0000;
+    let page = 1 << 47;
+    tables.map(page, physical, PAGE).unwrap();
+    let high = GpuBuffer::allocate(PAGE).unwrap();
+    let low = GpuBuffer::allocate(PAGE).unwrap();
+    let objects = [object(&high, upper), object(&low, PAGE)];
+    assert!(matches!(
+        Submission::bind(&mut tables, &objects, 8, 0),
+        Err(RequestError::Protocol)
+    ));
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), upper), local);
+    assert_eq!(
+        hardware.0.borrow().table_barriers,
+        2,
+        "initial bind and rollback"
+    );
+    tables.unmap(page, PAGE);
+    let first = Submission::bind(&mut tables, &objects, 8, 0).unwrap();
+    assert_eq!(first.batch, PAGE + 8);
+    assert_eq!(
+        hardware.0.borrow().table_barriers,
+        4,
+        "one barrier per edit"
+    );
+    let reverse = [object(&low, PAGE), object(&high, upper)];
+    let second = Submission::bind(&mut other, &reverse, 16, 8).unwrap();
+    assert_eq!(second.batch, upper + 16);
+    assert_eq!(
+        hardware.0.borrow().ppgtt(other.root(), upper + 16),
+        high.local() + 16
+    );
+    assert_eq!(second.retire(&mut tables), Err(RequestError::Protocol));
+    assert_eq!(
+        hardware.0.borrow().ppgtt(tables.root(), PAGE + 8),
+        low.local() + 8
+    );
+    first.retire(&mut tables).unwrap();
+    let again = Submission::bind(&mut tables, &objects, 0, 0).unwrap();
+    again.retire(&mut tables).unwrap();
+}
+
+// One private VM and DMA arena per host worker. Warm all page tables
+// before the start barrier. Report aggregate throughput over the wall
+// interval across workers, and individual bind+retire latency.
+#[cfg(target_arch = "x86_64")]
+fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> (u128, u128, u128) {
+    use std::{sync::Barrier, time::Instant};
+    const N: usize = 2048;
+    let barrier = Barrier::new(workers);
+    let worker = || {
+        let hardware = reset();
+        cache::HOST_FLUSH.set(true);
+        let mut table = ppgtt::PageTables::new(8).unwrap();
+        let buffers: Vec<_> = layout
+            .iter()
+            .map(|(_, size)| GpuBuffer::allocate(*size).unwrap())
+            .collect();
+        let objects: Vec<_> = layout
+            .iter()
+            .zip(&buffers)
+            .map(|((address, _), buffer)| object(buffer, *address))
+            .collect();
+        let mut latencies = Vec::with_capacity(N);
+        Submission::bind(&mut table, &objects, offset, len)
+            .unwrap()
+            .retire(&mut table)
+            .unwrap();
+        let memory = hardware.0.borrow().memory.len();
+        barrier.wait();
+        let start = Instant::now();
+        for _ in 0..N {
+            let t = Instant::now();
+            let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
+            std::hint::black_box(work.batch);
+            work.retire(&mut table).unwrap();
+            latencies.push(t.elapsed().as_nanos());
+        }
+        let end = Instant::now();
+        cache::HOST_FLUSH.set(false);
+        assert_eq!(hardware.0.borrow().memory.len(), memory);
+        (start, end, latencies)
+    };
+    let runs: Vec<_> = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
+        tasks.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let first = runs.iter().map(|r| r.0).min().unwrap();
+    let last = runs.iter().map(|r| r.1).max().unwrap();
+    let mut samples: Vec<_> = runs.into_iter().flat_map(|r| r.2).collect();
+    samples.sort_unstable();
+    let count = samples.len();
+    (
+        samples[count / 2],
+        samples[count * 95 / 100],
+        count as u128 * 1_000_000_000 / (last - first).as_nanos(),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "needs a trusted host vk-check, ANV/HasVK ICDs and Mesa DRM test library"]
+fn mesa_execbuffer_layouts() {
+    use std::{env, path::PathBuf, process::Command};
+    let driver = PathBuf::from(env::var_os("NANAMI_MESA_INTEL").unwrap()).join("src/intel");
+    let shim = PathBuf::from(env::var_os("NANAMI_MESA_TOOLS").unwrap())
+        .join("src/intel/tools/libintel_noop_drm_shim.so");
+    assert!(shim.is_file());
+    for pci in ["1616", "1626", "1912", "193b", "5916", "5917", "3e92"] {
+        let hardware = reset();
+        let suffix = if pci.starts_with("16") { "_hasvk" } else { "" };
+        let manifest = driver.join(format!(
+            "vulkan{suffix}/intel{suffix}_devenv_icd.x86_64.json"
+        ));
+        let run = Command::new(env::var_os("NANAMI_VK_CHECK").unwrap())
+            .arg("intel")
+            .env("LD_PRELOAD", &shim)
+            .env("VK_DRIVER_FILES", manifest)
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
+            .env("INTEL_STUB_GPU_DEVICE_ID", pci)
+            .env("INTEL_DEBUG", "submit")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(run.stderr).unwrap();
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        // A no-op shim MUST fail the real draw/compute pixel check.
+        assert_eq!(run.status.code(), Some(1), "{trace}");
+        assert!(
+            trace.contains("Pixel 0 expected") && !stdout.contains("PASS"),
+            "{trace}"
+        );
+        assert!(stdout.contains(&format!("vendor=0x8086 pci=0x{pci}")));
+        let mut table = ppgtt::PageTables::new(8).unwrap();
+        let mut found = false;
+        for batch in trace.split("Batch offset=").skip(1) {
+            let (header, body) = batch.split_once('\n').unwrap();
+            let (offset, len) = header.split_once(" len=").unwrap();
+            let hex = |v: &str| usize::from_str_radix(v.strip_prefix("0x").unwrap(), 16).unwrap();
+            let offset = hex(offset);
+            let len = hex(len.split_whitespace().next().unwrap());
+            let mut buffers = Vec::new();
+            let mut names = Vec::new();
+            for line in body
+                .lines()
+                .filter_map(|s| s.trim_start().strip_prefix("BO: addr="))
+            {
+                let (start, end) = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let start = hex(start);
+                let size = hex(end).checked_sub(start).unwrap() + 1;
+                assert!(size <= 64 << 20 && buffers.len() < 256);
+                buffers.push((GpuBuffer::allocate(size).unwrap(), start, size));
+                names.push(line.split_once(" name=").unwrap().1);
+            }
+            assert_eq!(names.last(), Some(&"batch"));
+            let objects: Vec<_> = buffers
+                .iter()
+                .map(|(buffer, address, _)| object(buffer, *address))
+                .collect();
+            let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
+            assert_eq!(work.batch, objects.last().unwrap().offset + offset);
+            let mut pages = 0;
+            for (buffer, address, size) in &buffers {
+                let model = hardware.0.borrow();
+                for delta in (0..*size).step_by(PAGE) {
+                    assert_eq!(
+                        model.ppgtt(table.root(), address + delta),
+                        buffer.local() + delta
+                    );
+                    pages += 1;
+                }
+            }
+            work.retire(&mut table).unwrap();
+            if !names.contains(&"user") {
+                continue;
+            }
+            assert!(names.contains(&"shaders") || names.contains(&"instruction pool"));
+            assert!(objects.iter().any(|o| o.offset >> 47 == 0x1ffff));
+            assert!(objects.iter().any(|o| o.offset < 1 << 32));
+            found = true;
+            let layout: Vec<_> = buffers.iter().map(|(_, va, size)| (*va, *size)).collect();
+            for workers in [1, 4] {
+                let (median, p95, rate) = measure(&layout, offset, len, workers);
+                std::println!("PCI {pci} {} BOs {pages} pages workers={workers} ns p50={median} p95={p95} pairs/s={rate}",objects.len());
+            }
+        }
+        assert!(found, "{trace}");
+    }
+}

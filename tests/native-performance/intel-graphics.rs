@@ -21,6 +21,8 @@ mod execlist;
 mod ppgtt;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
 mod rcs;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/softpin.rs"]
+mod softpin;
 use nanami_uapi::gfx::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
@@ -189,6 +191,10 @@ pub fn request_mapping_release(_: Word, _: Word) -> Result<(), RequestError> {
     panic!("unexpected DMA release");
 }
 pub mod cache {
+    pub fn finish_flush() {}
+    pub fn flush_lines(address: usize, bytes: usize) {
+        flush(address, bytes);
+    }
     pub fn flush_rect(address: usize, stride: usize, rect: nanami_uapi::gpu::Rect) {
         for row in rect.y..rect.y + rect.height {
             flush(address + row * stride + rect.x * 4, rect.width * 4);

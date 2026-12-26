@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static void control(int fd, unsigned long request, void *data) {
@@ -27,6 +28,52 @@ void bench_damage(int fd, uint32_t crtc, uint32_t fb, uint8_t *pixels, uint32_t 
 void present_damage(int fd, uint32_t fb, uint32_t side);
 void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
                     const struct drm_mode_modeinfo *mode);
+
+// Exercise both legacy cursor ABIs. The retained position overlays a
+// known green region, so the external check can verify premultiplied
+// alpha and detect a trail anywhere on the triangle.
+static void check_cursor(int fd, uint32_t crtc) {
+    const uint64_t caps[] = {DRM_CAP_CURSOR_WIDTH, DRM_CAP_CURSOR_HEIGHT};
+    for (unsigned i = 0; i < 2; ++i) {
+        struct drm_get_cap cap = {.capability = caps[i]};
+        control(fd, DRM_IOCTL_GET_CAP, &cap);
+        if (cap.value != 64) exit(EXIT_FAILURE);
+    }
+    struct drm_mode_create_dumb bo = {.width = 64, .height = 64, .bpp = 32};
+    control(fd, DRM_IOCTL_MODE_CREATE_DUMB, &bo);
+    if (bo.pitch != 256 || bo.size < 64 * bo.pitch) exit(EXIT_FAILURE);
+    struct drm_mode_map_dumb map = {.handle = bo.handle};
+    control(fd, DRM_IOCTL_MODE_MAP_DUMB, &map);
+    uint32_t *image = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    if (image == MAP_FAILED) exit(EXIT_FAILURE);
+    memset(image, 0, bo.size);
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            image[y * 64 + x] = x < 16 ? 0xff0000ff : 0x80800000;
+    struct drm_mode_cursor2 set = {
+        .flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtc,
+        .x = -10, .y = -10, .width = 64, .height = 64, .handle = bo.handle,
+        .hot_x = 1, .hot_y = 7,
+    };
+    control(fd, DRM_IOCTL_MODE_CURSOR2, &set);
+    if (munmap(image, bo.size)) exit(EXIT_FAILURE);
+    struct drm_gem_close close_bo = {.handle = bo.handle};
+    control(fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+    struct drm_mode_cursor move = {.flags = DRM_MODE_CURSOR_MOVE, .crtc_id = crtc};
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) exit(EXIT_FAILURE);
+    for (int i = 0; i < 128; ++i) {
+        move.x = 2 * i;
+        move.y = 64;
+        control(fd, DRM_IOCTL_MODE_CURSOR, &move);
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &end)) exit(EXIT_FAILURE);
+    move.x = move.y = 16;
+    control(fd, DRM_IOCTL_MODE_CURSOR, &move);
+    printf("KMS cursor moves=128 ns=%lld\n",
+           (long long)(end.tv_sec - start.tv_sec) * 1000000000 + end.tv_nsec - start.tv_nsec);
+    fflush(stdout);
+}
 
 void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic) {
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -197,8 +244,11 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
     }
     if (atomic) present_damage(fd, fb.fb_id, side);
     check_sequences(fd, controller);
+    check_cursor(fd, controller);
     // Let the external display check capture this frame before teardown.
     sleep(5);
+    struct drm_mode_cursor hide = {.flags = DRM_MODE_CURSOR_BO, .crtc_id = controller};
+    control(fd, DRM_IOCTL_MODE_CURSOR, &hide);
     if (munmap(base, buf.size)) {
         perror("munmap");
         exit(EXIT_FAILURE);

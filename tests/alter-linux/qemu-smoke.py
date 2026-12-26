@@ -311,7 +311,7 @@ def cube_surface(path):
     return None
 
 
-def has_triangle(path):
+def has_triangle(path, cursor=None):
     width, height, pixels = read_ppm(path)
     # Locate the fixture inside the moving Honoka window, then check both
     # sides of the rasterized diagonal. Allow either edge fill convention.
@@ -324,12 +324,35 @@ def has_triangle(path):
             for row in range(256):
                 offset = start + row * width * 3
                 line = pixels[offset:offset + 256 * 3]
-                if not line.startswith(green * (255 - row)) or not line.endswith(red * row):
+                prefix = green * (255 - row)
+                if cursor == "x11" and 16 <= row < 32:
+                    prefix = green * 16 + bytes((255, 0, 255)) * 16 + green * (255 - row - 32)
+                if cursor == "kms" and 16 <= row < 48:
+                    marker = bytes((0, 0, 255)) * 16 + bytes((128, 127, 0)) * 16
+                    prefix = green * 16 + marker + green * (255 - row - 48)
+                if not line.startswith(prefix) or not line.endswith(red * row):
                     break
             else:
                 return True
         start = pixels.find(green * 255, start + 3)
     return False
+
+
+def verify_xorg_cursor(run):
+    server = re.search(r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="Xorg"', run)
+    if not server:
+        raise RuntimeError("Missing Xorg leader exit in cursor trace")
+    calls = re.findall(
+        rf"\[ *strace {server[1]}\] ioctl\((0x[0-9a-f]+), (0xc02464bb|0xc01c64a3), 0x[0-9a-f]+\) = 0\b",
+        run)
+    loaded = set()
+    for fd, request in calls:
+        if request == "0xc02464bb":
+            loaded.add(fd)
+        elif fd in loaded:
+            print("PASS Xorg CURSOR2 and legacy cursor move on the same fd", flush=True)
+            return
+    raise RuntimeError("Missing successful Xorg CURSOR2 followed by CURSOR")
 
 
 def verify_ppm_color(path, color):
@@ -633,8 +656,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         raise RuntimeError(f"{program} exited before a valid triangle appeared")
                     screenshot.unlink(missing_ok=True)
                     send(f"screendump {screenshot}")
-                    return has_triangle(screenshot)
+                    cursor = "kms" if output in ("kms", "gbm", "atomic") else output
+                    return has_triangle(screenshot, cursor=cursor)
                 wait_for(verify_frame)
+                if output in ("kms", "gbm", "atomic"):
+                    print("PASS KMS cursor position, alpha and restored background", flush=True)
+                if output == "x11":
+                    print("PASS X11 cursor image, position and hotspot", flush=True)
                 source = "FreeBSD CPU" if args.freebsd_kms else "Vulkan"
                 if output == "glx11":
                     source = "Zink OpenGL"
@@ -721,6 +749,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     "external-fence": "vk-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
+                if args.diagnostics and output == "x11":
+                    verify_xorg_cursor(run)
                 if venus_test in ("multi", "recovery", "external", "external-sync", "external-fence"):
                     leaders = re.findall(
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="vk-check"', run)

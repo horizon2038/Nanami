@@ -3053,3 +3053,55 @@ combined path lost all four matched render comparisons and consumed
 more QEMU CPU. Discard the exchange ioctl and synchronous context
 polling. Retain the blocking receive, asynchronous retirement and
 timer reuse. Keep the process counters for subsequent runs.
+
+The production worker without the exchange experiment was rebuilt.
+With default CPU composition, both pinned KVM launches passed the
+native Venus checks and the displayed triangle. The 1 / 4 vCPU
+64-frame totals were 133.02 / 253.41 ms. QEMU consumed 2.40 / 4.66
+CPU seconds over 3.84 / 4.54 s and reached 809880 / 817924 KiB peak.
+These runs include first-use worker startup, unlike the Vulkan
+compositor pairs above.
+
+### Linux legacy cursor, initial verification
+
+The virtual display accepts 64 × 64 premultiplied ARGB via CURSOR and
+CURSOR2. BO upload waits on the selected DMA-BUF range using the existing
+legacy KMS wait path. Each move restores the retained background and
+updates the per-open image on the Honoka canvas. Vulkan KMS on 1 and
+4 vCPUs and atomic KMS on 4 vCPUs passed the external pixel test using
+Venus with CPU Lavapipe. It checks the full triangle including a blue
+and half-red marker after GEM close and 128 moves. The unoptimized
+cursor path took 39.97 ms and 2.58 ms respectively, or 2.55 ms on
+the atomic fixture. These are synchronous ioctl totals, including
+notification overhead. A 4-vCPU run with Xorg's forced software cursor
+also passed. The next build limits copying and publication to nonzero
+alpha bounds and lets Xorg try the virtual cursor.
+
+Alpha bounds and combining short moves reduced a two-pixel step of
+the 32 × 32 marker to one 34 × 32 rectangle. Previously it published
+two 64 × 64 rectangles. The pinned KMS runs in reverse order took
+1.24 ms (4 vCPUs) and 33.94 ms (1 vCPU) for 128 moves. The host
+regression suite overlapped the first boot. GBM on 4 vCPUs measured
+1.20 ms and atomic on one measured 37.67 ms. All external pixel
+checks passed, as did 672 tests in 14 host suites. Restricting the
+update size benefits the 4-vCPU runs more on this host. Single-vCPU
+cost still includes scheduling the compositor.
+
+The Xorg configuration without SWcursor passed 1 / 4 vCPU X11 and
+4-vCPU DRI3 streaming. The traced Xorg only issued a legacy CURSOR
+during setup. Force a real cursor on the test window before inferring
+the server uses the new path.
+
+The XCB fixture now installs its own magenta 16 × 16 cursor, changes
+the pointer position twice and checks the final hotspot against the
+triangle. In both KVM runs the window origin was (276, 222), with the
+first magenta pixel at (292, 238). The 4-vCPU trace identified Xorg as
+PID 24, with a successful CURSOR2 (0xc02464bb) and a subsequent CURSOR
+(0xc01c64a3) on fd 11. Removing either call type failed trace validation.
+The 1-vCPU untraced run also passed, including process exits. This is
+the Linux virtual cursor, composited by Alter on the CPU. No hardware
+cursor or additional atomic plane is advertised.
+
+Xfce (4 vCPUs) passed with the modesetting cursor enabled, including
+the visible Vulkan output and the required desktop and client exits.
+Remove the forced SWcursor setting in the Debian profile.

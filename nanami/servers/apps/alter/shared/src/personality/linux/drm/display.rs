@@ -5,7 +5,7 @@ use crate::state::poll_objects::drm::{DisplayCommit, LegacyCommit, LegacyUpdate}
 use alloc::rc::Rc;
 
 pub(in super::super) fn is_display_request(request: Word) -> bool {
-    request == MODE_ATOMIC || matches!(request & 0xffff, 0x64a2 | 0x64b0 | 0x64b1)
+    request == MODE_ATOMIC || matches!(request & 0xffff, 0x64a2 | 0x64a3 | 0x64b0 | 0x64b1 | 0x64bb)
 }
 
 fn rectangle(clip: &[u8]) -> [Word; 4] {
@@ -31,7 +31,7 @@ pub(in super::super) fn submit_display(
     if d.render.is_some() {
         return Err(EACCES);
     }
-    if d.commit.is_some() {
+    if d.commit.is_some() && !matches!(number, 0xa3 | 0xbb) {
         return Err(EBUSY);
     }
     require_master(runtime, id)?;
@@ -47,6 +47,7 @@ pub(in super::super) fn submit_display(
                 return Err(EINVAL);
             }
             if get32(packet, 32) == 0 {
+                cursor::disable(runtime, id)?;
                 let d = device_mut(runtime, id)?;
                 d.current = 0;
                 atomic::reset_mode(d);
@@ -62,6 +63,15 @@ pub(in super::super) fn submit_display(
                 return Err(EINVAL);
             }
             (LegacyUpdate::SetCrtc, get32(packet, 16))
+        }
+        0xa3 | 0xbb => {
+            let handle = cursor::validate(packet)?;
+            if handle == 0 {
+                cursor::update(runtime, id, packet)?;
+                output(runtime, pid, address, packet)?;
+                return Ok(None);
+            }
+            (LegacyUpdate::Cursor, 0)
         }
         0xb0 => {
             let flags = get32(packet, 8);
@@ -117,8 +127,12 @@ pub(in super::super) fn submit_display(
     };
 
     let d = device(runtime, id)?;
-    let handle = d.framebuffers.get(&fb).ok_or(ENOENT)?.handle;
-    let view = d.buffers.get(&handle).ok_or(ENOENT)?.view;
+    let view = if matches!(update, LegacyUpdate::Cursor) {
+        cursor::view(d, packet)?
+    } else {
+        let handle = d.framebuffers.get(&fb).ok_or(ENOENT)?.handle;
+        d.buffers.get(&handle).ok_or(ENOENT)?.view
+    };
     let input = runtime.poll_objects.dma_reservations.snapshot(view, false);
     match input.get() {
         None => {
@@ -136,7 +150,7 @@ pub(in super::super) fn submit_display(
         Some(0) => {}
         Some(error) => return Err(error),
     }
-    publish(runtime, id, update, fb, clips)?;
+    publish(runtime, id, update, fb, clips, packet)?;
     output(runtime, pid, address, packet)?;
     Ok(None)
 }
@@ -147,8 +161,10 @@ fn publish(
     update: LegacyUpdate,
     fb: u32,
     clips: &[u8],
+    packet: &[u8],
 ) -> Result<(), i32> {
     match update {
+        LegacyUpdate::Cursor => cursor::update(r, id, packet)?,
         LegacyUpdate::SetCrtc => {
             present(r, id, fb)?;
             atomic::reset_mode(device_mut(r, id)?);
@@ -185,10 +201,11 @@ pub(in super::super) fn resume_display(
     let id = plan.device;
     require_master(r, id)?;
     let d = device(r, id)?;
-    if d.commit.is_some() || d.scanout_epoch != plan.epoch {
+    let cursor = matches!(plan.update, LegacyUpdate::Cursor);
+    if (!cursor && d.commit.is_some()) || d.scanout_epoch != plan.epoch {
         return Err(EBUSY);
     }
-    if !d.framebuffers.contains_key(&plan.fb) {
+    if !cursor && !d.framebuffers.contains_key(&plan.fb) {
         return Err(ENOENT);
     }
     match plan.input.get() {
@@ -202,6 +219,7 @@ pub(in super::super) fn resume_display(
         plan.update,
         plan.fb,
         plan.clips.as_deref().unwrap_or_default(),
+        &plan.packet,
     )?;
     output(r, pid, plan.address, &plan.packet)
 }

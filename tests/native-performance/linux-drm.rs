@@ -702,7 +702,8 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     for cursor in [8, 9] {
         let mut data = [0; 16];
         put64(&mut data, 0, cursor);
-        assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Err(EINVAL));
+        assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
+        assert_eq!(get(&data, 8), 64);
     }
     let mut cap = [0; 16];
     put64(&mut cap, 0, 4);
@@ -801,6 +802,8 @@ fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
     assert_eq!(ioctl(&mut r, file, 0xb8, &mut data), Ok(0));
 }
 
+#[path = "linux-drm-cursor.rs"]
+mod cursor;
 #[path = "linux-drm-legacy.rs"]
 mod legacy;
 #[path = "linux-drm-atomic.rs"]

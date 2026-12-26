@@ -561,6 +561,7 @@ fn publish(r: &mut Runtime, plan: AtomicCommit) -> Result<(), i32> {
             .map(|(_, b)| b.as_ref());
         flip(r, id, plan.fb, plan.cookie, hint)?;
     } else {
+        cursor::disable(r, id)?;
         let device = device_mut(r, id)?;
         device.current = 0;
         reset_mode(device);

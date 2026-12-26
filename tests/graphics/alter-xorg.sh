@@ -25,6 +25,7 @@ elif [ "${2:-}" = glx11 ]; then
     set -- /bin/busybox env MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
         LIBGL_ALWAYS_SOFTWARE=1 /bin/gl-check "$1" x11
 else
+    if [ "${2:-x11}" = x11 ]; then export NANAMI_CHECK_X_CURSOR=1; fi
     set -- /bin/vk-check "${1:-lvp}" "${2:-x11}"
 fi
 set -- /usr/bin/xinit "$@" -- /usr/lib/xorg/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \

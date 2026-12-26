@@ -61,6 +61,7 @@ pub enum LegacyUpdate {
     SetCrtc,
     Flip(Option<Word>),
     Dirty,
+    Cursor,
 }
 
 // The packet is returned unchanged for DRM_IOWR. Only a sleeping
@@ -132,6 +133,17 @@ pub struct PropertyBlobs {
     pub damage: Option<(u32, alloc::rc::Rc<[u8]>)>,
 }
 
+// Legacy Linux cursor state is local to a display master. Positions
+// survive hide/show. Only a visible image needs pixel storage.
+#[derive(Default)]
+pub struct Cursor {
+    pub x: i32,
+    pub y: i32,
+    pub ink: [Word; 4],
+    pub image: alloc::vec::Vec<u32>,
+    pub saved: alloc::vec::Vec<u32>,
+}
+
 pub struct Device {
     pub universal_planes: bool,
     pub atomic: bool,
@@ -147,6 +159,7 @@ pub struct Device {
     pub buffers: BTreeMap<u32, Buffer>,
     pub framebuffers: BTreeMap<u32, Framebuffer>,
     pub current: u32,
+    pub cursor: Option<alloc::boxed::Box<Cursor>>,
     // A failed transfer or loss of master invalidates accumulated damage.
     pub full_update: bool,
     pub scanout_epoch: u64,
@@ -190,6 +203,7 @@ impl Device {
             buffers: BTreeMap::new(),
             framebuffers: BTreeMap::new(),
             current: 0,
+            cursor: None,
             full_update: true,
             scanout_epoch: 0,
             commit: None,

@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 mod atomic;
 pub(super) use atomic::{drain_commits, resume_commit, submit_commit};
 const MODE_ATOMIC: Word = 0xc038_64bc;
+#[path = "drm/cursor.rs"]
+mod cursor;
 #[path = "drm/display.rs"]
 mod display;
 pub(super) use display::{is_display_request, resume_display, submit_display};
@@ -146,6 +148,8 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x3b | 0x3c => (24, 3),
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
+        0xa3 => (28, 3),
+        0xbb => (36, 3),
         0xa6 => (20, 3),
         0xa7 => (80, 3),
         0xaa => (64, 3),
@@ -255,8 +259,7 @@ pub(super) fn ioctl(
                 3 => 24,               // preferred dumb-buffer depth
                 5 => 3,                // PRIME import and export of coherent RAM
                 0x13 | 0x14 => 1,      // binary and timeline syncobj
-                // Cursor dimensions must form a usable pair. There is no
-                // cursor plane here, so leave both queries unsupported.
+                8 | 9 if !render => cursor::SIDE,
                 0x12 => 1, // CRTC id in vblank events
                 2 | 7 | 0xa..=0x11 | 0x15 => 0, // no async flip or modifiers
                 _ => return Err(EINVAL),
@@ -275,6 +278,7 @@ pub(super) fn ioctl(
             if !device(runtime, id)?.master {
                 return Err(EACCES);
             }
+            cursor::disable(runtime, id)?;
             let device = device_mut(runtime, id)?;
             device.master = false;
             device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
@@ -399,6 +403,10 @@ pub(super) fn ioctl(
             }) {
                 return Err(EBUSY);
             }
+            if device.current == framebuffer && framebuffer != 0 {
+                cursor::disable(runtime, id)?;
+            }
+            let device = device_mut(runtime, id)?;
             let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?.handle;
             if device.current == framebuffer {
                 device.current = 0;
@@ -662,6 +670,11 @@ fn present_regions(
                     copied += bytes;
                 }
             }
+            // Refresh just the new primary pixels, including overlapping
+            // damage. The cursor never reads an uncommitted GEM region.
+            if let Some(sprite) = device_mut(runtime, id)?.cursor.as_mut() {
+                cursor::paint(sprite, destination, session.width, [left, top, right, bottom]);
+            }
         }
         Ok(())
     });
@@ -777,7 +790,17 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
     let worker = device(runtime, file.resource).is_ok_and(|d| d.broker.is_some());
     let pending = device(runtime, file.resource).ok()
         .and_then(|d| d.commit.as_ref().map(|c| c.fence.clone()));
+    let cursor = device_mut(runtime, file.resource).ok().and_then(|d| {
+        d.cursor.take().map(|sprite| (d.session, d.current, sprite))
+    });
     super::eventfd::release(runtime, file);
+    if let Some((session, current, sprite)) = cursor {
+        if let Ok(d) = device_mut(runtime, file.resource) {
+            d.cursor = Some(sprite);
+        } else if current != 0 {
+            let _ = cursor::erase(runtime, session, &sprite);
+        }
+    }
     if runtime.poll_objects.get(file.resource).is_none() {
         if let Some(fence) = pending {
             atomic::signal_output(runtime, fence, EIO);

@@ -64,6 +64,15 @@ python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm --smp 4 
   --gpu virtio --expect-display-transactions --diagnostics --vulkan-kms
 ```
 
+For KMS, GBM and atomic presentation, rebuild the guest fixture and
+the OS together. After the triangle is visible, the fixture loads a
+64 × 64 ARGB cursor using CURSOR2, closes its GEM handle, times 128
+legacy CURSOR moves and places it at (16, 16). The QEMU check requires
+the blue and half-red halves at that exact offset and checks the rest
+of the triangle for trails. The guest reports elapsed nanoseconds for
+the 128 calls. This measures software cursor updates including queue
+publication. It does not measure physical scanout latency.
+
 For offscreen checks replace `--vulkan-kms` with `--program 'vk-check lvp'`.
 The KMS variant additionally launches with graphics enabled, requires Nanami's
 virtual DRM card, tests cross-description PRIME sharing, and checks a page flip event and the RGB output on the QEMU
@@ -254,7 +263,11 @@ fatal. No failed test is retried with another ICD by the launcher.
 ## Xorg on the virtual card
 
 Use the same disposable root as the earlier checks. The server uses the
-Debian desktop profile's modesetting driver and software cursor. The XCB
+Debian desktop profile's modesetting driver and the virtual KMS cursor.
+The X11 fixture sets a magenta 16 × 16 window cursor, warps the pointer
+twice and checks the final position on the captured triangle, including
+the (3, 4) hotspot. With `--diagnostics`, the harness additionally
+requires successful CURSOR2 and CURSOR ioctls on Xorg's card fd. The XCB
 client selects BGRA8, verifies the graphics and compute outputs and keeps
 the mapped window open for the independent QEMU screen check. The harness
 checks exit status for the application, Xorg, xinit and the session owner.

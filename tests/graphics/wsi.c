@@ -53,6 +53,32 @@ static void check_xfwm(xcb_connection_t *conn, xcb_window_t root) {
     free(r);
 }
 
+// Use the test window alone. No changes to the root cursor or
+// dependency on the server's default font or cursor theme.
+static void check_window_cursor(xcb_connection_t *c, xcb_window_t win) {
+    xcb_pixmap_t bits = xcb_generate_id(c);
+    xcb_gcontext_t gc = xcb_generate_id(c);
+    xcb_cursor_t cursor = xcb_generate_id(c);
+    const uint32_t white = 1;
+    xcb_rectangle_t rect = {0, 0, 16, 16};
+    require(!xcb_request_check(c, xcb_create_pixmap_checked(c, 1, bits, win, 16, 16)), "cursor bits");
+    require(!xcb_request_check(c, xcb_create_gc_checked(c, gc, bits, XCB_GC_FOREGROUND, &white)),
+            "cursor GC");
+    require(!xcb_request_check(c, xcb_poly_fill_rectangle_checked(c, bits, gc, 1, &rect)),
+            "cursor mask");
+    require(!xcb_request_check(c, xcb_create_cursor_checked(
+        c, cursor, bits, bits, 65535, 0, 65535, 0, 0, 0, 3, 4)), "cursor with hotspot");
+    require(!xcb_request_check(c, xcb_change_window_attributes_checked(
+        c, win, XCB_CW_CURSOR, &cursor)), "window cursor");
+    xcb_free_gc(c, gc);
+    xcb_free_pixmap(c, bits);
+    xcb_free_cursor(c, cursor);
+    require(!xcb_request_check(c, xcb_warp_pointer_checked(
+        c, XCB_NONE, win, 0, 0, 0, 0, 80, 80)), "enter test window");
+    require(!xcb_request_check(c, xcb_warp_pointer_checked(
+        c, XCB_NONE, win, 0, 0, 0, 0, 19, 20)), "position test cursor");
+}
+
 static void open_window(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
                         uint32_t family, uint32_t side, int xfce) {
     int index = 0;
@@ -65,7 +91,7 @@ static void open_window(struct swapchain *chain, VkInstance instance, VkPhysical
     require(vkGetPhysicalDeviceXcbPresentationSupportKHR(gpu, family, conn, screen->root_visual),
             "XCB presentation");
     if (xfce) check_xfwm(conn, screen->root);
-    // Keep Xorg's software cursor out of the pixel comparison.
+    // Keep the default pointer outside the window during setup.
     require(!xcb_request_check(conn, xcb_warp_pointer_checked(
         conn, XCB_NONE, screen->root, 0, 0, 0, 0, 0, 0)), "move test pointer");
     chain->window = xcb_generate_id(conn);
@@ -74,6 +100,7 @@ static void open_window(struct swapchain *chain, VkInstance instance, VkPhysical
         (screen->width_in_pixels - side) / 2, (screen->height_in_pixels - side) / 2, side, side, 0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL)), "create window");
     require(!xcb_request_check(conn, xcb_map_window_checked(conn, chain->window)), "map window");
+    if (getenv("NANAMI_CHECK_X_CURSOR")) check_window_cursor(conn, chain->window);
     VK(vkCreateXcbSurfaceKHR(instance, &(VkXcbSurfaceCreateInfoKHR){
         .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
         .connection = conn, .window = chain->window,

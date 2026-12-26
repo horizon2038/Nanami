@@ -242,7 +242,7 @@ packaged on Apple Silicon macOS. The generated 4 KiB ext2 filesystem also passes
 read-only `e2fsck -fn` validation.
 
 The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
-driver with software rendering/cursor, and the private evdev devices. It does
+driver with software rendering, the virtual KMS cursor and private evdev devices. It does
 not depend on PCI discovery, logind, udev, glamor or GPU render nodes. GLX and
 Xfwm compositing are disabled for this software-only KMS device. Pointer
 acceleration is left to Nanami rather than applied twice. `/init` creates a

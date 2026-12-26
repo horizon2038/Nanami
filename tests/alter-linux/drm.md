@@ -18,6 +18,7 @@ dimensions, plus:
 - XRGB8888 dumb-buffer creation, GEM handle close, mmap and destruction.
 - Legacy ADDFB and linear, single-plane ADDFB2; framebuffer removal.
 - Legacy SETCRTC, DIRTYFB and PAGE_FLIP, including event read/poll/epoll.
+- CURSOR and CURSOR2 on the CRTC, with both cursor dimensions set to 64.
 
 Buffers use the existing sparse RAM-file machinery, including shared mapping,
 fork, protection and unmap accounting. A framebuffer retains its backing after
@@ -39,6 +40,21 @@ Honoka's shared queue. Each batch updates the tail once after all copies
 and sends one notification. When the free slots cannot hold a complete
 batch, a single synchronous invalidation covers the union. Only the
 requested pixels are copied. Sparse pages are materialized on demand.
+
+The Linux legacy cursor uses one tightly packed 64 × 64 premultiplied
+ARGB8888 image. Uploads wait for prior DMA-BUF writers and snapshot the
+selected bytes before replacing the image. Moves use signed top-left
+coordinates. The hotspot is metadata. A zero handle with CURSOR_BO
+hides the image. Only the master can set or move it. Closing the GEM
+handle does not hide a snapshot. Dropping master, removing the current
+framebuffer, disabling the CRTC or closing the last description erases it.
+
+Alter composites the image in software onto the session canvas. Moves
+restore the saved background without resampling unrelated changes to
+the primary buffer. Primary damage refreshes the saved pixels where it
+intersects the cursor. A move excludes fully transparent padding and
+publishes both affected regions with one notification. There is no
+physical cursor or separately enumerated atomic cursor plane.
 
 The virtual CRTC follows the session's 60 Hz monotonic clock. Query
 DRM_IOCTL_CRTC_GET_SEQUENCE for the last boundary. Queue an absolute or
@@ -105,7 +121,7 @@ An optional [Venus worker](../../thirdparty/venus/README.md) adds a separate
 renderD128 node for its graphics session. The worker supplies the capset and
 processes the VirtGPU command stream. It does not implement modesetting.
 Each DRM open has local handles and framebuffer IDs. PRIME shares the
-underlying RAM. Unsupported capabilities and ioctls fail explicitly. Use software rendering/cursors and a configured `kmsdev`,
+underlying RAM. Unsupported capabilities and ioctls fail explicitly. Use software rendering and a configured `kmsdev`,
 as in the [Debian profile](../../thirdparty/debian/profile/etc/X11/xorg-nanami.conf).
 That profile disables GLX/Mesa initialization: a software KMS device does not
 provide a 3D rendering driver. The X server uses its fb/shadow and Render paths.

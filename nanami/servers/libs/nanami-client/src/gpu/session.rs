@@ -122,6 +122,17 @@ impl Session {
         self.call(CREATE_PACKED_IMAGE, buffer, a, b, 5).map(|r| r.0)
     }
 
+    /// Grant access to a complete dedicated image including row padding
+    /// and the final page tail. The caller must own all of these bytes.
+    pub fn mapped_image(
+        &self,
+        buffer: Word,
+        descriptor: ImageDescriptor,
+    ) -> Result<Word, RequestError> {
+        let (a, b) = descriptor.words().ok_or(RequestError::InvalidArgument)?;
+        self.call(CREATE_MAPPED_IMAGE, buffer, a, b, 5).map(|r| r.0)
+    }
+
     pub fn query(&self, handle: Word) -> Result<(Word, Word), RequestError> {
         self.call(QUERY_RESOURCE, handle, 0, 0, 3)
     }

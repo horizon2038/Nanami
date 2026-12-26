@@ -3192,3 +3192,29 @@ distinct from the area being drawn. Move Linux DRM session presentation
 onto that interface, extend Vulkan beyond the top translucent layer,
 and test the software compositor and asynchronous worker separately.
 A latched Honoka canvas is not an application bypass of composition.
+
+### Honoka window surface ownership
+
+The compositor now keeps an explicit detached, queued, fbdev or
+registered surface with a per-image byte stride. Capture and polling
+belong only to the fbdev variant. Queued mappings retain their own
+header and resize lifetime. Registered images keep their slot's layout
+and mapping until the owning window is destroyed. Drawing and pointer
+clipping both use the visible image dimensions. The older packed API
+remains strict. CREATE_MAPPED_IMAGE (0x6034) explicitly grants CPU
+mapping of all rows including padding and the last page tail. The
+view starts at offset zero and must occupy the entire allocation.
+Ordinary image views still cannot be mapped.
+
+The 21 host suites passed all 827 regular tests before two targeted
+additions. The latter also passed. They switched 128 × 96 slots of
+512 and 576 byte pitch four times after producer exit, checked every
+pixel, and rejected offset, extra-page and reduced-rights cases.
+
+The full rerun passed 829 tests (9 opt-in). The release with the
+Honoka worker on KVM / VirtIO passed the native two-image Vulkan
+triangle at 1 and 4 vCPUs, including 166 / 167 completed composition
+tiles (2,625,792 / 2,694,856 pixels). Linux X11 at 4 vCPUs passed the
+cursor image, hotspot and triangle screen checks and completed 168
+tiles (2,863,768 pixels). Counts include shell interactions. All used
+the CPU Vulkan device 0x10005 type 4.

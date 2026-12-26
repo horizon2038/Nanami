@@ -67,7 +67,7 @@ impl Compositor {
             .iter()
             .rposition(|w| w.used && w.visible && intersects(w.rect(), dirty))?;
         let w = self.windows[i];
-        (w.local_fb != 0
+        (w.has_image()
             && w.opacity > 0
             && w.opacity < u8::MAX
             && intersects(w.content_rect(), dirty))

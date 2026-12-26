@@ -275,6 +275,7 @@ struct Window {
     area: Rect,
 }
 impl Window {
+    fn has_image(&self) -> bool { self.local_fb != 0 }
     fn rect(&self) -> Rect {
         self.area
     }

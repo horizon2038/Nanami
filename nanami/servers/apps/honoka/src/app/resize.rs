@@ -45,7 +45,7 @@ impl Compositor {
     fn propose_content_size(&mut self, index: usize, width: Word, height: Word) {
         let w = self.windows[index];
         if w.input_queue == 0 {
-            if w.local_fb == 0 {
+            if matches!(w.surface, Surface::Detached { .. }) {
                 let _ = self.resize_viewport(w.owner_pid, w.id, width, height);
             }
             return;
@@ -95,9 +95,9 @@ impl Compositor {
         let index = self.find_owned_window(owner, id)?;
         self.validate_resize(index, width, height)?;
         let old = self.windows[index];
-        if old.damage_queue == 0 {
+        let Surface::Queue { base: old_queue, image } = old.surface else {
             return Err(RequestError::InvalidArgument);
-        }
+        };
         if let Some((base, bytes)) = old.retired_fb {
             nanami_runtime::request_mapping_release(base, bytes)?;
             self.windows[index].retired_fb = None;
@@ -111,15 +111,11 @@ impl Compositor {
         self.init_damage_queue(local);
         self.clear_logical_framebuffer(local + HONOKA_DAMAGE_QUEUE_BYTES, pixels);
         let w = &mut self.windows[index];
-        w.damage_queue = local;
-        w.local_fb = local + HONOKA_DAMAGE_QUEUE_BYTES;
-        w.fb_size = pixels;
-        w.fb_width = width;
-        w.fb_height = height;
+        w.surface = Surface::queue(local, width, height);
         self.commit_size(index, width, height);
-        let old_bytes = old.fb_size + HONOKA_DAMAGE_QUEUE_BYTES;
-        if nanami_runtime::request_mapping_release(old.damage_queue, old_bytes).is_err() {
-            self.windows[index].retired_fb = Some((old.damage_queue, old_bytes));
+        let old_bytes = image.bytes + HONOKA_DAMAGE_QUEUE_BYTES;
+        if nanami_runtime::request_mapping_release(old_queue, old_bytes).is_err() {
+            self.windows[index].retired_fb = Some((old_queue, old_bytes));
         }
         // Each side releases its own mapping. Do not revoke a client's pages
         // while it may still be painting the preceding frame on another CPU.
@@ -137,7 +133,7 @@ impl Compositor {
         self.validate_resize(index, width, height)?;
         // Linux fbdev mmaps retain their resolution/stride until a mode change.
         // Resize the viewport without invalidating those guest mappings.
-        if self.windows[index].damage_queue != 0 {
+        if matches!(self.windows[index].surface, Surface::Queue { .. }) {
             return Err(RequestError::InvalidArgument);
         }
         self.commit_size(index, width, height);

@@ -1,6 +1,6 @@
 //! Retain window images across compositor repaints. A window is identified
 //! by its generation-bearing id, independently of stacking order.
-use super::{Compositor, Rect};
+use super::{Compositor, ImageView, Rect, Surface};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{fence, Ordering};
 use nanami_client::{
@@ -22,12 +22,17 @@ const INVALID: RequestError = RequestError::InvalidArgument;
 #[derive(Default)]
 pub(super) struct Surfaces {
     session: Option<Session>,
-    windows: BTreeMap<Word, Surface>,
+    windows: BTreeMap<Word, Swapchain>,
 }
 
-struct Surface {
+struct Slot {
+    mapping: Mapping,
     layout: gpu::Layout,
-    slots: [Option<Mapping>; HONOKA_IMAGE_SLOTS],
+}
+
+struct Swapchain {
+    extent: (Word, Word),
+    slots: [Option<Slot>; HONOKA_IMAGE_SLOTS],
     timeline: Option<Word>,
     acquired: Word,
     current: Word,
@@ -35,17 +40,13 @@ struct Surface {
 }
 
 impl Surfaces {
-    pub(super) fn contains(&self, id: Word) -> bool {
-        self.windows.contains_key(&id)
-    }
-
     pub(super) fn remove(&mut self, id: Word) {
         let Some(surface) = self.windows.remove(&id) else {
             return;
         };
         let Some(session) = &self.session else { return };
-        for mut mapping in surface.slots.into_iter().flatten() {
-            if let Err(error) = session.unmap(&mut mapping) {
+        for mut slot in surface.slots.into_iter().flatten() {
+            if let Err(error) = session.unmap(&mut slot.mapping) {
                 nanami_runtime::println!("[honoka] image unmap failed: {}", error);
             }
         }
@@ -71,24 +72,21 @@ impl Surfaces {
             Some(s) => s.slots.iter().position(Option::is_none).ok_or(INVALID)?,
             None => 0,
         };
-        let previous_layout = existing.map(|s| s.layout);
+        let extent = existing.map_or(extent, |s| s.extent);
         let (handle, rights) = session.import_from(image, owner)?;
         let result = (|| {
             if rights != CPU_MAPPING {
                 return Err(INVALID);
             }
             let desc = session.layout(handle)?;
-            let bytes = desc.packed_bytes().ok_or(INVALID)?;
+            let bytes = desc.mapped_bytes().ok_or(INVALID)?;
             let layout = gpu::Layout {
                 width: desc.width as Word,
                 height: desc.height as Word,
                 stride: desc.stride as Word,
                 bytes,
             };
-            if desc.format != XRGB8888
-                || previous_layout
-                    .map_or((layout.width, layout.height) != extent, |old| old != layout)
-            {
+            if desc.format != XRGB8888 || (layout.width, layout.height) != extent {
                 return Err(INVALID);
             }
             let timeline = if wait != 0 {
@@ -116,15 +114,15 @@ impl Surfaces {
                     return Err(e);
                 }
             };
-            let surface = self.windows.entry(id).or_insert_with(|| Surface {
-                layout,
+            let surface = self.windows.entry(id).or_insert_with(|| Swapchain {
+                extent,
                 slots: Default::default(),
                 timeline,
                 acquired: 0,
                 current: 0,
                 sequence: 0,
             });
-            surface.slots[index] = Some(mapping);
+            surface.slots[index] = Some(Slot { mapping, layout });
             Ok((index + 1, 0))
         })();
         // The mapping pins the backing independently of the imported name.
@@ -138,7 +136,10 @@ impl Compositor {
         let [id, a, b, c] = args;
         let index = self.find_owned_window(owner, id)?;
         let window = self.windows[index];
-        if window.local_fb != 0 && !self.images.contains(id) {
+        if !matches!(
+            window.surface,
+            Surface::Detached { .. } | Surface::Registered(_)
+        ) {
             return Err(INVALID);
         }
         let content = window.content_rect();
@@ -152,27 +153,33 @@ impl Compositor {
                     HONOKA_IMAGE_SLOTS,
                 ))
             }
-            HONOKA_REQUEST_ATTACH_IMAGE => self.images.attach(
-                owner,
-                id,
-                (content.width as Word, content.height as Word),
-                Transfer {
-                    source: a,
-                    token: b,
-                },
-                c,
-            ),
+            HONOKA_REQUEST_ATTACH_IMAGE => {
+                let reply = self.images.attach(
+                    owner,
+                    id,
+                    (content.width as Word, content.height as Word),
+                    Transfer {
+                        source: a,
+                        token: b,
+                    },
+                    c,
+                )?;
+                if matches!(window.surface, Surface::Detached { .. }) {
+                    self.windows[index].surface = Surface::Registered(None);
+                }
+                Ok(reply)
+            }
             HONOKA_REQUEST_COMMIT_IMAGE => {
                 let surface = self.images.windows.get_mut(&id).ok_or(INVALID)?;
                 if surface.current == a {
                     return Err(INVALID);
                 }
-                let mapping = surface
+                let slot = surface
                     .slots
                     .get(a.checked_sub(1).ok_or(INVALID)?)
                     .and_then(Option::as_ref)
                     .ok_or(INVALID)?;
-                let layout = surface.layout;
+                let layout = slot.layout;
                 let damage = if c == 0 {
                     gpu::Rect {
                         x: 0,
@@ -204,10 +211,13 @@ impl Compositor {
                 surface.acquired = b;
                 surface.sequence = sequence;
                 let window = &mut self.windows[index];
-                window.local_fb = mapping.address();
-                window.fb_width = layout.width;
-                window.fb_height = layout.height;
-                window.fb_size = layout.stride * layout.height;
+                window.surface = Surface::Registered(Some(ImageView {
+                    address: slot.mapping.address(),
+                    width: layout.width,
+                    height: layout.height,
+                    stride: layout.stride,
+                    bytes: layout.stride * layout.height,
+                }));
                 self.mark_dirty(Rect::new(
                     content.x + damage.x as i32,
                     content.y + damage.y as i32,

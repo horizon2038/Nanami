@@ -140,3 +140,46 @@ fn rejected_attachment_cannot_replace_a_legacy_window_or_leak_mappings() {
     producer.close().unwrap();
     assert_eq!(gpu_mock::live(), 0);
 }
+
+#[test]
+fn slots_with_different_pitches_sample_visible_pixels_and_omit_padding() {
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 120, 140, 128, 96).unwrap();
+    let (destination, _) = c.image_request(OWNER, OPEN, [id, 0, 0, 0]).unwrap();
+    gpu_mock::caller(OWNER);
+    let mut producer = Session::open(20).unwrap();
+    let source = producer.id();
+    let packed = prepare(&producer, destination, DESC, 0x214365);
+    let padded = ImageDescriptor { stride: 576, ..DESC };
+    let (buffer, bytes) = producer.buffer(padded.mapped_bytes().unwrap(), BUFFER_RIGHTS).unwrap();
+    let mut map = producer.map(buffer, bytes).unwrap();
+    let values = unsafe { std::slice::from_raw_parts_mut(map.address() as *mut u32, bytes / 4) };
+    values.fill(0xff00ff);
+    for y in 0..96 {
+        for x in 0..128 {
+            values[y * 144 + x] = 0x800000 | (y * 256 + x) as u32;
+        }
+    }
+    let image = producer.mapped_image(buffer, padded).unwrap();
+    let token = producer.export(image, destination, CPU_MAPPING).unwrap().token;
+    producer.unmap(&mut map).unwrap();
+    gpu_mock::caller(DESKTOP);
+    c.image_request(OWNER, ATTACH, [id, source, packed, 0]).unwrap();
+    c.image_request(OWNER, ATTACH, [id, source, token, 0]).unwrap();
+    gpu_mock::caller(OWNER);
+    producer.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    for slot in [1, 2, 1, 2] {
+        c.image_request(OWNER, COMMIT, [id, slot, 0, 0]).unwrap();
+        while c.render_if_needed() {}
+        for y in 0..96 {
+            for x in 0..128 {
+                let expected = if slot == 1 { 0x214365 } else { 0x800000 | (y * 256 + x) as u32 };
+                assert_eq!(pixels[(170+y)*800 + 124+x] & 0xffffff, expected, "slot {slot} x={x} y={y}");
+            }
+        }
+    }
+    c.destroy_window(OWNER, id).unwrap();
+    assert_eq!(gpu_mock::live(), 0);
+}

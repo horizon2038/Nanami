@@ -522,7 +522,7 @@ impl Resources {
                 );
                 Ok((id, address))
             }
-            CREATE_IMAGE | CREATE_PACKED_IMAGE => {
+            CREATE_IMAGE | CREATE_PACKED_IMAGE | CREATE_MAPPED_IMAGE => {
                 let e = self.sessions[slot].handle(a)?;
                 if !matches!(e.view, View::Buffer) {
                     return Err(Invalid);
@@ -532,9 +532,14 @@ impl Resources {
                 }
                 let (_, bytes) = self.ram(e)?;
                 let descriptor = ImageDescriptor::decode(b, c, bytes).ok_or(Invalid)?;
-                let rights = if code == CREATE_PACKED_IMAGE {
+                let rights = if code != CREATE_IMAGE {
                     e.require(CPU_MAPPING)?;
-                    if descriptor.packed_bytes() != Some(bytes) {
+                    let expected = if code == CREATE_PACKED_IMAGE {
+                        descriptor.packed_bytes()
+                    } else {
+                        descriptor.mapped_bytes()
+                    };
+                    if expected != Some(bytes) {
                         return Err(Invalid);
                     }
                     e.rights & BUFFER_RIGHTS

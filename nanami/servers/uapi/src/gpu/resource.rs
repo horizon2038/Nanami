@@ -26,13 +26,15 @@ pub const CREATE_CHANNEL: Word = 0x6030;
 pub const ACCEPT_CHANNEL: Word = 0x6031;
 pub const CREATE_PACKED_IMAGE: Word = 0x6032;
 pub const IMPORT_FROM: Word = 0x6033;
+pub const CREATE_MAPPED_IMAGE: Word = 0x6034;
 
 pub const SYSTEM_RAM: Word = 1;
 pub const LINEAR_IMAGE: Word = 2;
 pub const TIMELINE: Word = 4;
 pub const SHARED_CHANNEL: Word = 8;
 pub const PACKED_IMAGE: Word = 16;
-pub const FEATURES: Word = SYSTEM_RAM | LINEAR_IMAGE | TIMELINE | SHARED_CHANNEL | PACKED_IMAGE;
+pub const MAPPED_IMAGE: Word = 32;
+pub const FEATURES: Word = SYSTEM_RAM | LINEAR_IMAGE | TIMELINE | SHARED_CHANNEL | PACKED_IMAGE | MAPPED_IMAGE;
 pub const SYNC_NOTIFICATION: Word = 1;
 
 pub const READ: Word = 1;
@@ -88,6 +90,16 @@ impl ImageDescriptor {
     /// prefix, row padding or additional pages outside its packed pixels.
     pub fn packed_bytes(self) -> Option<Word> {
         if self.offset != 0 || self.stride != self.width as u32 * 4 {
+            return None;
+        }
+        let bytes = allocation_size((self.stride as Word).checked_mul(self.height as Word)?)?;
+        self.fits(bytes).then_some(bytes)
+    }
+
+    /// A dedicated allocation may include explicitly shared row padding.
+    /// No prefix or extra pages belonging to another view are permitted.
+    pub fn mapped_bytes(self) -> Option<Word> {
+        if self.offset != 0 {
             return None;
         }
         let bytes = allocation_size((self.stride as Word).checked_mul(self.height as Word)?)?;

@@ -304,3 +304,29 @@ fn packed_image_import_checks_full_allocation_owner_and_mapping_grant() {
     compositor.close().unwrap();
     assert_eq!(mock::live(), 0);
 }
+
+#[test]
+fn mapped_images_require_a_dedicated_complete_allocation_and_full_mapping_rights() {
+    mock::reset();
+    let mut session = Session::open(20).unwrap();
+    let desc = ImageDescriptor {
+        width: 63, height: 16, stride: 256, offset: 0, format: XRGB8888, modifier: LINEAR,
+    };
+    assert_eq!(desc.packed_bytes(), None);
+    assert_eq!(desc.mapped_bytes(), Some(4096));
+    let (exact, _) = session.buffer(4096, BUFFER_RIGHTS).unwrap();
+    let (oversize, _) = session.buffer(8192, BUFFER_RIGHTS).unwrap();
+    let (ro, _) = session.buffer(4096, READ | SHARE).unwrap();
+    assert!(session.mapped_image(oversize, desc).is_err());
+    assert!(session.mapped_image(ro, desc).is_err());
+    assert!(session.mapped_image(exact, ImageDescriptor { offset: 4, ..desc }).is_err());
+    assert!(session.packed_image(exact, desc).is_err());
+    let view = session.image(exact, desc).unwrap();
+    assert!(session.map(view, 4096).is_err());
+    let mapped = session.mapped_image(exact, desc).unwrap();
+    assert_eq!(session.layout(mapped).unwrap(), desc);
+    let mut map = session.map(mapped, 4096).unwrap();
+    session.unmap(&mut map).unwrap();
+    session.close().unwrap();
+    assert_eq!(mock::live(), 0);
+}

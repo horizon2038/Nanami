@@ -63,7 +63,7 @@ impl ImageTarget {
         }
     }
 
-    /// Attach a packed image with CPU_MAPPING. The first attachment may
+    /// Attach a complete linear image with CPU_MAPPING. The first attachment may
     /// also transfer WAIT on a shared acquire timeline for both slots.
     pub fn attach(&self, image: Transfer, wait: Option<Transfer>) -> Result<Word, RequestError> {
         if wait.is_some_and(|offer| offer.source != image.source) {

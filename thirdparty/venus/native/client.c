@@ -60,7 +60,7 @@ int nn_venus_run(struct connection *connection, uint32_t resource, VkDeviceSize 
                  nn_venus_application app_fn, void *userdata) {
     if (!connection || !resource || !app_fn || !staging_bytes) return 1;
     struct stream state = {
-        .connection = connection, .ring = 1,
+        .connection = connection, .ring = 1, .ring_bytes = nn_venus_ring_bytes(),
         .reply = {.resourceId = resource, .offset = 4096, .size = 4096},
     };
     struct stream *s = &state;
@@ -68,7 +68,7 @@ int nn_venus_run(struct connection *connection, uint32_t resource, VkDeviceSize 
         .sType = VK_STRUCTURE_TYPE_RING_CREATE_INFO_MESA, .resourceId = resource,
         .size = 4096, .idleTimeout = 1000000,
         .headOffset = 0, .tailOffset = 64, .statusOffset = 128,
-        .bufferOffset = 192, .bufferSize = sizeof(s->command), .extraOffset = 4096,
+        .bufferOffset = 192, .bufferSize = s->ring_bytes, .extraOffset = 4096,
     };
     vn_encode_vkCreateRingMESA(begin(s,false), 0, s->ring, &info);
     if (!control(s)) return 1;

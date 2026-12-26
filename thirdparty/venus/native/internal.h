@@ -39,6 +39,8 @@ extern int nn_venus_present(struct connection *, size_t, size_t);
 extern int nn_venus_map(struct connection *, uint64_t, size_t);
 extern volatile uint32_t *nn_venus_page(struct connection *, size_t);
 extern int nn_venus_control(struct connection *, const uint32_t *, size_t);
+extern size_t nn_venus_ring_bytes(void);
+extern int nn_venus_indirect(struct connection *, const uint32_t *, size_t, size_t, size_t *);
 extern int nn_venus_publish(struct connection *, const uint32_t *, size_t, uint32_t *);
 extern int nn_venus_read(struct connection *, uint32_t, uint32_t *, size_t);
 
@@ -48,7 +50,8 @@ struct stream {
     struct connection *connection;
     uint64_t ring, last_id;
     VkCommandStreamDescriptionMESA reply;
-    uint32_t command[512], snapshot[1024];
+    size_t ring_bytes, prefix;
+    uint32_t command[1024], snapshot[1024];
     struct vn_cs_encoder enc;
     struct vn_cs_decoder dec;
 };
@@ -60,13 +63,33 @@ static int control(struct stream *s) {
 static struct vn_cs_encoder *begin(struct stream *s, bool reply) {
     s->enc = (struct vn_cs_encoder){(uint8_t *)s->command, sizeof(s->command), 0, false};
     if (reply) vn_encode_vkSetReplyCommandStreamMESA(&s->enc, 0, &s->reply);
+    s->prefix = s->enc.bytes;
     return &s->enc;
 }
 
 static bool execute(struct stream *s, VkCommandTypeEXT operation, size_t bytes) {
     uint32_t seqno;
-    if (bytes > sizeof(s->snapshot) || s->enc.failed ||
-        nn_venus_publish(s->connection, s->command, s->enc.bytes, &seqno))
+    if (bytes > sizeof(s->snapshot) || s->enc.failed) return false;
+    if (s->enc.bytes > s->ring_bytes) {
+        // One ring record must be consumed atomically. Place the encoded
+        // calls in the unused part of the same shared resource and limit
+        // the reply stream to the independently sized output prefix.
+        size_t offset, length = s->enc.bytes - s->prefix;
+        if ((bytes && !s->prefix) ||
+            nn_venus_indirect(s->connection, s->command + s->prefix / 4, length, bytes, &offset))
+            return false;
+        VkCommandStreamDescriptionMESA indirect = {
+            .resourceId = s->reply.resourceId, .offset = s->reply.offset + offset, .size = length,
+        };
+        struct vn_cs_encoder *enc = begin(s, false);
+        if (bytes) {
+            VkCommandStreamDescriptionMESA reply = s->reply;
+            reply.size = bytes;
+            vn_encode_vkSetReplyCommandStreamMESA(enc, 0, &reply);
+        }
+        vn_encode_vkExecuteCommandStreamsMESA(enc, 0, 1, &indirect, NULL, 0, NULL, 0);
+    }
+    if (s->enc.failed || nn_venus_publish(s->connection, s->command, s->enc.bytes, &seqno))
         return false;
     // WaitRingSeqno wakes an idle renderer. The separate context fence
     // orders the reply page before the native process snapshots it.

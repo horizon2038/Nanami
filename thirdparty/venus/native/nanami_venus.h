@@ -50,6 +50,13 @@ VkResult nn_venus_blend_timed(struct nn_venus_compositor *, struct nn_venus_plan
                               struct nn_venus_plane source, uint32_t width, uint32_t height,
                               uint8_t opacity, uint64_t *stamps);
 
+// Fuse equally clipped planes in back-to-front order. Each byte of opacity
+// corresponds to the source at that index, starting at the low byte.
+#define NN_VENUS_MAX_LAYERS 4
+VkResult nn_venus_blend_layers(struct nn_venus_compositor *, struct nn_venus_plane destination,
+                               const struct nn_venus_plane *sources, uint32_t layers,
+                               uint32_t width, uint32_t height, uint32_t opacity, uint64_t *stamps);
+
 typedef int (*nn_venus_application)(const struct nn_venus_device *, void *userdata);
 
 // Start and finish one context on the supplied native transport. A

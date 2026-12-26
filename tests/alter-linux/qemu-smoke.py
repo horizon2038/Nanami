@@ -438,6 +438,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if process.poll() is not None:
                     raise RuntimeError("QEMU exited; see qemu.log")
                 text = serial.read_text(errors="replace") if serial.exists() else ""
+                if args.expect_honoka_vulkan or args.native_vulkan:
+                    failure = re.search(
+                        r"\[ *native\.venus\] (?:codec stage=|FAIL )[^\r\n]*"
+                        r"|\[ *honoka\] Vulkan disabled[^\r\n]*", text)
+                    if failure:
+                        raise RuntimeError(f"Vulkan failure {failure[0]}")
                 result = predicate(text)
                 if result:
                     return result
@@ -719,7 +725,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if not frames:
                     raise RuntimeError("Native draw, compute and readback did not complete")
                 blends = re.search(
-                    r"\[ *native\.venus\] blends=32 pixels=106912 blend-ns=[1-9]\d*\n",
+                    r"\[ *native\.venus\] blends=35 pixels=116935 blend-ns=[1-9]\d*\n",
                     serial.read_text(errors="replace")[start:])
                 if not blends:
                     raise RuntimeError("Native Vulkan alpha composition did not match the reference")

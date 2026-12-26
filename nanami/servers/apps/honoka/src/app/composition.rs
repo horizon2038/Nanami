@@ -1,16 +1,28 @@
 //! Keep the in-progress damage list separate from damage accumulated by
 //! the service loop. Never wait on the Linux supervisor in an RPC handler.
-use super::{intersects, Compositor, Rect, MAX_INDIVIDUAL_DIRTY_RECTS};
+use super::{
+    damage_misses_window_surface, intersects, Compositor, Rect, Window, MAX_INDIVIDUAL_DIRTY_RECTS,
+    MAX_WINDOWS,
+};
 use crate::vulkan::Completion;
-use nanami_client::gfx::honoka::composition::PIXELS;
+use nanami_client::gfx::honoka::composition as wire;
+
+// Only geometry and generation IDs survive a yield. Never retain a Window:
+// it can contain an image mapping released by the next service request.
+type Scene = [Option<(usize, Rect, Rect, u8)>; MAX_WINDOWS];
+
+struct Submitted {
+    part: Rect,
+    next: usize,
+    scene: Option<Scene>,
+}
 
 pub(super) struct Frame {
     damage: [Rect; MAX_INDIVIDUAL_DIRTY_RECTS],
     count: usize,
     index: usize,
     y: i32,
-    submitted: Option<Rect>,
-    pub(super) armed: bool,
+    submitted: Option<Submitted>,
     before: Option<u64>,
 }
 
@@ -22,7 +34,6 @@ impl Frame {
             index: 0,
             y: 0,
             submitted: None,
-            armed: false,
             before: None,
         }
     }
@@ -59,43 +70,129 @@ impl Frame {
 }
 
 impl Compositor {
-    // Defer only the last intersecting layer. Earlier window contents
-    // must already be visible when sampling the destination for a blend.
-    pub(super) fn top_layer(&self, dirty: Rect) -> Option<usize> {
-        let i = self
-            .windows
+    fn scene(&self, part: Rect) -> Scene {
+        core::array::from_fn(|i| {
+            let w = self.windows[i];
+            (w.used && w.visible && intersects(w.rect(), part))
+                .then(|| (w.id, w.rect(), w.content_rect(), w.opacity))
+        })
+    }
+
+    // Reserve room for coincident sources, while retaining full-size
+    // bands for an isolated surface. Actual clips are checked again below.
+    fn band(&self, mut part: Rect) -> Option<Rect> {
+        if !(1..=wire::PIXELS).contains(&(part.width as usize)) {
+            return None;
+        }
+        let first = self.first_visible_window_for_dirty(part);
+        let candidates = self.windows[first..]
             .iter()
-            .rposition(|w| w.used && w.visible && intersects(w.rect(), dirty))?;
-        let w = self.windows[i];
-        (w.has_image()
-            && w.opacity > 0
-            && w.opacity < u8::MAX
-            && intersects(w.content_rect(), dirty))
-        .then_some(i)
+            .filter(|w| w.used && w.visible && translucent(**w) && w.image_area(part).is_some())
+            .take(wire::MAX_LAYERS)
+            .count();
+        let rows = wire::capacity(candidates) / part.width as usize;
+        if rows == 0 {
+            return None;
+        }
+        part.height = part.height.min(rows as i32);
+        Some(part)
+    }
+
+    fn submit_group(&self, index: usize, part: Rect) -> Option<usize> {
+        let w = self.windows[index];
+        if !translucent(w) {
+            return None;
+        }
+        let area = w.image_area(part)?;
+        let destination = self.framebuffer.composition_plane(area)?;
+        let mut layers = [w.layer(area)?; wire::MAX_LAYERS];
+        let mut count = 1;
+        let mut next = index + 1;
+        while next < self.windows.len() {
+            let upper = self.windows[next];
+            if upper.used && upper.visible && intersects(upper.rect(), part) {
+                // An intervening title, border, gap or differently clipped
+                // image must sample the completed result in z-order.
+                if count == layers.len()
+                    || !translucent(upper)
+                    || upper.image_area(part) != Some(area)
+                    || !damage_misses_window_surface(upper, part)
+                    || area.width as usize * area.height as usize > wire::capacity(count + 1)
+                {
+                    break;
+                }
+                let Some(layer) = upper.layer(area) else {
+                    break;
+                };
+                layers[count] = layer;
+                count += 1;
+            }
+            next += 1;
+        }
+        let worker = self.framebuffer.vulkan.as_ref()?;
+        // All rows were validated. The worker snapshots each plane before
+        // returning; only our display canvas stays borrowed across IPC.
+        unsafe {
+            worker
+                .submit_layers(
+                    destination,
+                    &layers[..count],
+                    area.width as usize,
+                    area.height as usize,
+                )
+                .then_some(next)
+        }
+    }
+
+    fn render_layers(&mut self, part: Rect, first: usize) -> bool {
+        for i in first..self.windows.len() {
+            let w = self.windows[i];
+            if !w.used || !w.visible || !intersects(w.rect(), part) {
+                continue;
+            }
+            self.render_decoration(w, part);
+            if let Some(next) = self.submit_group(i, part) {
+                self.frame.submitted = Some(Submitted {
+                    part,
+                    next,
+                    scene: (next < self.windows.len()).then(|| self.scene(part)),
+                });
+                return false;
+            }
+            self.render_content(w, part);
+        }
+        self.draw_overlays(part);
+        true
     }
 
     pub(super) fn resume_frame(&mut self) -> bool {
-        if let Some(part) = self.frame.submitted {
+        if let Some(submitted) = &self.frame.submitted {
+            let part = submitted.part;
             match self.framebuffer.vulkan.as_ref().unwrap().poll() {
                 Completion::Pending => return false,
-                Completion::Ready => self.draw_overlays(part),
-                Completion::Redraw => self.render_rect(part),
+                Completion::Ready if submitted.next == self.windows.len() => {
+                    self.draw_overlays(part)
+                }
+                Completion::Ready if submitted.scene == Some(self.scene(part)) => {
+                    let next = submitted.next;
+                    self.frame.submitted = None;
+                    if !self.render_layers(part, next) {
+                        return false;
+                    }
+                }
+                // Starting from the underlay avoids applying alpha twice
+                // after timeout, close, move or reordering across an RPC.
+                Completion::Ready | Completion::Redraw => self.render_rect(part),
             }
             self.frame.submitted = None;
             self.frame.advance(part);
         }
         while let Some(mut part) = self.frame.next() {
             let worker = self.framebuffer.vulkan.as_ref().unwrap();
-            if worker.ready()
-                && self.top_layer(part).is_some()
-                && (1..=PIXELS).contains(&(part.width as usize))
-            {
-                part.height = part.height.min((PIXELS / part.width as usize) as i32);
-                self.frame.armed = true;
-                self.render_rect_unpartitioned(part);
-                self.frame.armed = false;
-                if worker.pending() {
-                    self.frame.submitted = Some(part);
+            if let Some(band) = worker.ready().then(|| self.band(part)).flatten() {
+                part = band;
+                let first = self.render_underlay(part);
+                if !self.render_layers(part, first) {
                     return false;
                 }
             } else {
@@ -112,4 +209,8 @@ impl Compositor {
         self.frame.count = 0;
         self.has_pending_render()
     }
+}
+
+fn translucent(window: Window) -> bool {
+    window.opacity > 0 && window.opacity < u8::MAX
 }

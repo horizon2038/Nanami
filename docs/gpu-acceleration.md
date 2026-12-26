@@ -3218,3 +3218,41 @@ tiles (2,625,792 / 2,694,856 pixels). Linux X11 at 4 vCPUs passed the
 cursor image, hotspot and triangle screen checks and completed 168
 tiles (2,863,768 pixels). Counts include shell interactions. All used
 the CPU Vulkan device 0x10005 type 4.
+
+### Ordered Honoka composition and large Venus records
+
+The first ordered-layer release passed 833 host checks (9 opt-in).
+KVM booted with the CPU device (type 4, vendor 0x10005) but shader
+creation failed at codec stage 71 before either 1 or 4 vCPU desktops
+could complete a tile. The generated module is 559 words (2,236
+bytes, before Venus encoding). The reported tail 2,272 was the ring
+sequence of the last successful publication. The direct encoder and
+the shared ring both allowed 2,048 bytes.
+
+Keep short calls inline. For larger calls put the encoded payload
+in the unused tail of the 4 KiB reply page when the ring is retired.
+Limit the reply description to its encoded length, publish an
+ExecuteCommandStreamsMESA reference and retire that record before
+reusing the page. Misaligned lengths, overlap and overflow are
+rejected, including a command spanning the entire page when a reply
+is required. A host boundary test passed. Native and compositor
+smokes now report a codec failure as soon as it appears.
+
+The next release passed 834 regular checks (9 opt-in) and the
+1-vCPU KVM workload executed the indirect shader. The native
+probe now verifies 35 dispatches and 116,935 pixels against per-step
+integer RGB blending including the 2/3/4-layer cases, unequal origins
+and padded rows. It also checked 4,177,920 draw pixels, four presents
+and a display capture. Mesa identified llvmpipe type 4.
+
+Honoka now owns layer selection and order. Window decorations, content
+and overlays are separate steps. The framebuffer primitive no longer
+decides whether to defer a blit. The planner bounds each band to a
+512 KiB mailbox. It groups coincident clips up to four at a time,
+otherwise resumes at the next intersecting layer after completion.
+Each submission snapshots the validated sources before yielding.
+If more layers remain, a change in generation, stacking, geometry,
+visibility or opacity forces a fresh rendering of that band. Timeout
+and shader errors repaint from the underlay. Tests also exercise
+reordering, detached sources, partial coverage and final-row bounds.
+Opaque copies and window chrome still run on the CPU.

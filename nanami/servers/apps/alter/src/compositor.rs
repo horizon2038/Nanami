@@ -30,13 +30,14 @@ extern "C" {
     ) -> i32;
     fn nn_venus_compositor_device(device: *mut c_void) -> u64;
     fn nn_venus_with_compositor(device: *mut c_void, paint: Callback, data: *mut c_void) -> i32;
-    fn nn_venus_blend_timed(
+    fn nn_venus_blend_layers(
         compositor: *mut c_void,
         destination: Plane,
-        source: Plane,
+        sources: *const Plane,
+        layers: u32,
         width: u32,
         height: u32,
-        alpha: u8,
+        alpha: u32,
         stamps: *mut u64,
     ) -> i32;
 }
@@ -164,10 +165,12 @@ unsafe fn process(
         }
         let count = header.count.load(Ordering::Relaxed);
         let alpha = header.opacity.load(Ordering::Relaxed);
+        let layers = header.layers.load(Ordering::Relaxed);
         if last.checked_add(1) != Some(request)
             || count == 0
-            || count > wire::PIXELS as u64
-            || alpha > 255
+            || !(1..=wire::MAX_LAYERS as u64).contains(&layers)
+            || count > wire::capacity(layers as Word) as u64
+            || alpha >> (layers * 8) != 0
         {
             break Err(RequestError::Protocol);
         }
@@ -179,13 +182,25 @@ unsafe fn process(
             bytes: count as Word * 4,
         };
         let mut stamps = [0; 4];
-        let status = nn_venus_blend_timed(
+        let sources: [Plane; wire::MAX_LAYERS] = core::array::from_fn(|i| {
+            if i < layers as usize {
+                plane((i + 1) * count as Word * 4)
+            } else {
+                Plane {
+                    address: 0,
+                    pitch: 0,
+                    bytes: 0,
+                }
+            }
+        });
+        let status = nn_venus_blend_layers(
             compositor,
             plane(0),
-            plane(wire::PIXELS * 4),
+            sources.as_ptr(),
+            layers as u32,
             count as u32,
             1,
-            alpha as u8,
+            alpha as u32,
             if profile {
                 stamps.as_mut_ptr()
             } else {

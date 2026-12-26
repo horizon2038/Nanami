@@ -221,6 +221,35 @@ unsafe extern "C" fn nn_venus_control(c: &mut Venus<'_, '_>, data: *const u32, b
 }
 
 #[no_mangle]
+extern "C" fn nn_venus_ring_bytes() -> Word {
+    wire::RING_BYTES
+}
+
+/// No in-flight ring work may still read the previous stream. The next
+/// ring publish releases these stores to the renderer in the same domain.
+#[no_mangle]
+unsafe extern "C" fn nn_venus_indirect(
+    c: &mut Venus<'_, '_>,
+    data: *const u32,
+    bytes: Word,
+    reply: Word,
+    offset: &mut Word,
+) -> i32 {
+    let Some(start) = wire::indirect_offset(reply, bytes) else {
+        return -1;
+    };
+    if c.sender.retired() != Ok(true) {
+        return -1;
+    }
+    let dst = &c.connection.reply[start / 4..(start + bytes) / 4];
+    for (word, value) in dst.iter().zip(core::slice::from_raw_parts(data, bytes / 4)) {
+        word.store(*value, Ordering::Relaxed);
+    }
+    *offset = start;
+    0
+}
+
+#[no_mangle]
 unsafe extern "C" fn nn_venus_publish(
     c: &mut Venus<'_, '_>,
     data: *const u32,

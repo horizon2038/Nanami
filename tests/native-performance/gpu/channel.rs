@@ -224,3 +224,14 @@ fn venus_sender_only_retires_at_a_valid_renderer_head() {
     ring[TAIL / 4].store(0, Ordering::Release);
     assert!(Sender::attach(ring).is_err());
 }
+
+#[test]
+fn indirect_commands_do_not_overlap_the_reply_or_escape_the_shared_page() {
+    use nanami_uapi::alter::venus::{indirect_offset, PAGE};
+    assert_eq!(indirect_offset(0, PAGE), Some(0));
+    assert_eq!(indirect_offset(12, PAGE - 16), Some(16));
+    assert_eq!(indirect_offset(12, PAGE - 12), None);
+    for (reply, input) in [(0,0), (1,8), (4,7), (PAGE,4), (usize::MAX-3,4), (8,usize::MAX-3)] {
+        assert_eq!(indirect_offset(reply,input),None);
+    }
+}

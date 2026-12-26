@@ -96,6 +96,27 @@ impl Window {
         self.surface.image().is_some()
     }
 
+    fn image_area(self, dirty: Rect) -> Option<Rect> {
+        let image = self.surface.image()?;
+        let content = self.content_rect();
+        intersect_rect(Rect::new(
+            content.x, content.y,
+            content.width.min(image.width as i32),
+            content.height.min(image.height as i32),
+        ), dirty)
+    }
+
+    #[cfg(honoka_vulkan)]
+    fn layer(self, area: Rect) -> Option<crate::vulkan::Layer> {
+        use crate::vulkan::{Layer, Plane};
+        let image = self.surface.image()?;
+        let content = self.content_rect();
+        let source = Plane::clipped(image.address, image.bytes, image.stride,
+            (area.x - content.x) as usize, (area.y - content.y) as usize,
+            area.width as usize, area.height as usize)?;
+        Some(Layer { source, opacity: self.opacity })
+    }
+
     fn visible_polled_fbdev(&self) -> bool {
         self.used && self.visible && self.surface.polled()
     }
@@ -1157,6 +1178,17 @@ impl Compositor {
         if dirty.is_empty() {
             return;
         }
+        let first = self.render_underlay(dirty);
+        for &window in &self.windows[first..] {
+            if window.used && window.visible && intersects(window.rect(), dirty) {
+                self.render_decoration(window, dirty);
+                self.render_content(window, dirty);
+            }
+        }
+        self.draw_overlays(dirty);
+    }
+
+    fn render_underlay(&self, dirty: Rect) -> usize {
         let theme = self.theme;
         let first_window = self.first_visible_window_for_dirty(dirty);
         if first_window == 0 {
@@ -1180,36 +1212,18 @@ impl Compositor {
             );
         }
 
-        #[cfg(honoka_vulkan)]
-        let top = self.top_layer(dirty);
-        let mut i = first_window;
-        while i < MAX_WINDOWS {
-            let window = self.windows[i];
-            if window.used && window.visible && intersects(window.rect(), dirty) {
-                #[cfg(honoka_vulkan)]
-                if let Some(worker) = &self.framebuffer.vulkan {
-                    worker.enabled.set(self.frame.armed && Some(i) == top);
-                }
-                draw_window(
-                    &self.framebuffer,
-                    &self.text,
-                    window,
-                    theme,
-                    window.id == self.focused_window_id,
-                    dirty,
-                );
-            }
-            i += 1;
-        }
+        first_window
+    }
 
-        #[cfg(honoka_vulkan)]
-        if let Some(worker) = &self.framebuffer.vulkan {
-            worker.enabled.set(false);
-            if worker.pending() {
-                return;
-            }
-        }
-        self.draw_overlays(dirty);
+    fn render_decoration(&self, window: Window, dirty: Rect) {
+        draw_window_decoration(
+            &self.framebuffer, &self.text, window, self.theme,
+            window.id == self.focused_window_id, dirty,
+        );
+    }
+
+    fn render_content(&self, window: Window, dirty: Rect) {
+        draw_window_content(&self.framebuffer, window, dirty);
     }
 
     fn draw_overlays(&self, dirty: Rect) {
@@ -2141,7 +2155,7 @@ fn write_two_digits(dst: &mut [u8], value: u8) {
     dst[1] = b'0' + (v % 10);
 }
 
-fn draw_window(
+fn draw_window_decoration(
     framebuffer: &Framebuffer,
     text: &TextRenderer,
     window: Window,
@@ -2156,9 +2170,6 @@ fn draw_window(
         if !damage_misses_window_surface(window, area) {
             fill_clipped_alpha(framebuffer, area, area.x, area.y, area.width, area.height,
                 framebuffer.color(0, 0, 0), window.opacity);
-        }
-        if window.has_image() {
-            draw_window_content(framebuffer, window, area);
         }
         return;
     }
@@ -2185,9 +2196,7 @@ fn draw_window(
     draw_maximize_button(framebuffer, dirty, window, theme.title_text);
 
     let content = window.content_rect();
-    if window.has_image() {
-        draw_window_content(framebuffer, window, dirty);
-    } else {
+    if !window.has_image() {
         fill_clipped_alpha(
             framebuffer,
             dirty,
@@ -2438,15 +2447,7 @@ fn draw_window_surface_unpruned(
 fn draw_window_content(framebuffer: &Framebuffer, window: Window, dirty: Rect) {
     let Some(image) = window.surface.image() else { return };
     let content = window.content_rect();
-    let surface = Rect::new(
-        content.x,
-        content.y,
-        content.width.min(image.width as i32),
-        content.height.min(image.height as i32),
-    );
-    let Some(area) = intersect_rect(surface, dirty) else {
-        return;
-    };
+    let Some(area) = window.image_area(dirty) else { return };
     framebuffer.blit_bgra32_from_alpha(
         area.x,
         area.y,

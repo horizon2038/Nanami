@@ -36,26 +36,38 @@ VkResult nn_venus_blend(struct nn_venus_compositor *compositor,
 VkResult nn_venus_blend_timed(struct nn_venus_compositor *compositor,
                               struct nn_venus_plane destination, struct nn_venus_plane source,
                               uint32_t width, uint32_t height, uint8_t opacity, uint64_t *stamps) {
-    if (!compositor || !width || !height) return VK_ERROR_INITIALIZATION_FAILED;
+    return nn_venus_blend_layers(compositor, destination, &source, 1, width, height, opacity, stamps);
+}
+
+VkResult nn_venus_blend_layers(struct nn_venus_compositor *compositor,
+                               struct nn_venus_plane destination, const struct nn_venus_plane *sources,
+                               uint32_t layers, uint32_t width, uint32_t height, uint32_t opacity,
+                               uint64_t *stamps) {
+    if (!compositor || !width || !height || !sources || !layers || layers > NN_VENUS_MAX_LAYERS)
+        return VK_ERROR_INITIALIZATION_FAILED;
     struct platform *p = compositor->platform;
     if (p->lost) return VK_ERROR_DEVICE_LOST;
     uint64_t count = (uint64_t)width * height;
-    uint32_t header[5];
-    if (p->capacity < sizeof(header) || count > (p->capacity - sizeof(header)) / 8 ||
+    uint32_t header[6];
+    if (p->capacity < sizeof(header) || count > (p->capacity - sizeof(header)) / (4 * (layers + 1)) ||
         count > 65535 * 64) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     size_t row = width * 4;
-    if (!plane_fits(destination, row, height) || !plane_fits(source, row, height))
-        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!plane_fits(destination, row, height)) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < layers; ++i)
+        if (!plane_fits(sources[i], row, height)) return VK_ERROR_INITIALIZATION_FAILED;
 
     if (stamps) stamps[0] = nn_venus_clock_ns(p->stream->connection);
     header[0] = (count + 63) / 64;
     header[1] = header[2] = 1;
     header[3] = count;
     header[4] = opacity;
+    header[5] = layers;
     if (staging_copy(p, 0, header, sizeof(header), true) ||
-        !copy_rows(p, sizeof(header), destination, row, height, true) ||
-        !copy_rows(p, sizeof(header) + count * 4, source, row, height, true))
+        !copy_rows(p, sizeof(header), destination, row, height, true))
         return VK_ERROR_MEMORY_MAP_FAILED;
+    for (uint32_t i = 0; i < layers; ++i)
+        if (!copy_rows(p, sizeof(header) + (i + 1) * count * 4, sources[i], row, height, true))
+            return VK_ERROR_MEMORY_MAP_FAILED;
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
         .pCommandBuffers = &compositor->command,

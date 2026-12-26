@@ -62,5 +62,37 @@ static int test_blend(struct nn_venus_compositor *ctx, void *data) {
         }
         ++report->blends;
     }
+    // Repeat with a different horizontal origin for each layer. This checks
+    // z-order, per-layer rounding and the short final compute workgroup.
+    struct nn_venus_plane inputs[4];
+    for (unsigned i = 0; i < 4; ++i)
+        inputs[i] = (struct nn_venus_plane){&src[0][i], sizeof(src) - i * 4, sizeof(src[0])};
+    if (nn_venus_blend_layers(ctx, target, inputs, 0, WIDTH, HEIGHT, 0, NULL) == VK_SUCCESS ||
+        nn_venus_blend_layers(ctx, target, inputs, 5, WIDTH, HEIGHT, 0, NULL) == VK_SUCCESS)
+        return 83;
+    static uint32_t expected[HEIGHT][OUTPUT];
+    for (unsigned layers = 2; layers <= 4; ++layers) {
+        uint32_t opacity = 0xc0117f40;
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < OUTPUT; ++x) {
+                uint32_t pixel = dst[y][x];
+                if (x >= 3 && x < 3 + WIDTH) {
+                    for (unsigned i = 0; i < layers; ++i)
+                        pixel = reference_blend(pixel, src[y][x - 3 + i], (opacity >> (8 * i)) & 255);
+                    ++report->pixels;
+                }
+                expected[y][x] = pixel;
+            }
+        uint64_t start = nn_venus_now(test->session);
+        if (nn_venus_blend_layers(ctx, target, inputs, layers, WIDTH, HEIGHT, opacity, NULL))
+            return 84;
+        uint64_t end = nn_venus_now(test->session);
+        if (!start || end <= start) return 85;
+        report->blend_ns += end - start;
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < OUTPUT; ++x)
+                if (dst[y][x] != expected[y][x]) return 86;
+        ++report->blends;
+    }
     return 0;
 }

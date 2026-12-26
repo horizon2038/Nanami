@@ -22,7 +22,20 @@ impl std::fmt::Display for RequestError {
 
 #[path = "../../nanami/servers/apps/honoka/src/app/vulkan.rs"]
 mod vulkan;
-use vulkan::{Completion, Plane, Worker};
+use vulkan::{Completion, Layer, Plane, Worker};
+
+impl Worker {
+    unsafe fn submit(
+        &self,
+        dst: Plane,
+        source: Plane,
+        width: usize,
+        height: usize,
+        opacity: u8,
+    ) -> bool {
+        self.submit_layers(dst, &[Layer { source, opacity }], width, height)
+    }
+}
 
 #[repr(C, align(64))]
 #[derive(Clone)]
@@ -31,6 +44,7 @@ struct Line([u8; 64]);
 struct State {
     storage: Vec<Line>,
     requests: usize,
+    batches: Vec<(usize, u64)>,
     released: bool,
     now: Word,
     alarms: Vec<Option<Word>>,
@@ -116,16 +130,22 @@ pub mod ipc {
             let request = header.request.load(Ordering::Acquire);
             assert_eq!(s.requests as u64, request);
             let count = header.count.load(Ordering::Relaxed) as usize;
-            assert!(count > 0 && count <= wire::PIXELS);
-            assert_eq!(header.opacity.load(Ordering::Relaxed), 127);
+            let layers = header.layers.load(Ordering::Relaxed) as usize;
+            let opacity = header.opacity.load(Ordering::Relaxed);
+            assert!(count > 0 && count <= wire::capacity(layers));
+            s.batches.push((layers, opacity));
             if request == 2 && s.timeout {
                 return Ok(());
             }
             let output = addr.add(wire::HEADER_BYTES).cast::<u32>();
             for i in 0..count {
-                assert_eq!(*output.add(i), 1);
-                assert_eq!(*output.add(wire::PIXELS + i), 7);
-                *output.add(i) = 4;
+                let mut pixel = *output.add(i);
+                for j in 0..layers {
+                    let alpha = ((opacity >> (8 * j)) & 255) as u32;
+                    let source = *output.add((j + 1) * count + i);
+                    pixel = (source * alpha + pixel * (255 - alpha) + 127) / 255;
+                }
+                *output.add(i) = pixel;
             }
             if request == 2 && s.fault {
                 header.failed.store(1, Ordering::Relaxed);
@@ -180,7 +200,6 @@ fn run(timeout: bool, fault: bool) {
         address: dst.as_mut_ptr() as Word,
         pitch: (width + 1) * 4,
     };
-    worker.enabled.set(true);
     assert!(!unsafe { worker.submit(target, source, width, rows, 127) });
     let mut done = 0;
     while done < rows {
@@ -266,34 +285,64 @@ impl Rect {
 fn intersects(a: Rect, b: Rect) -> bool {
     a.y < b.y + b.height && b.y < a.y + a.height
 }
+const MAX_WINDOWS: usize = 5;
 #[derive(Clone, Copy)]
 struct Window {
     used: bool,
     visible: bool,
     opacity: u8,
-    local_fb: usize,
+    id: usize,
+    source: Plane,
     area: Rect,
+    decorated: bool,
 }
 impl Window {
-    fn has_image(&self) -> bool { self.local_fb != 0 }
     fn rect(&self) -> Rect {
         self.area
     }
     fn content_rect(&self) -> Rect {
         self.area
     }
+    fn image_area(self, part: Rect) -> Option<Rect> {
+        let y = part.y.max(self.area.y);
+        let bottom = (part.y + part.height).min(self.area.y + self.area.height);
+        (bottom > y).then_some(Rect {
+            y,
+            height: bottom - y,
+            ..part
+        })
+    }
+    fn layer(self, part: Rect) -> Option<Layer> {
+        let mut source = self.source;
+        source.address += source.pitch * part.y as usize;
+        Some(Layer {
+            source,
+            opacity: self.opacity,
+        })
+    }
+}
+fn damage_misses_window_surface(window: Window, part: Rect) -> bool {
+    !window.decorated && window.image_area(part) == Some(part)
 }
 struct Canvas {
     vulkan: Option<Worker>,
     destination: Plane,
 }
+impl Canvas {
+    fn composition_plane(&self, part: Rect) -> Option<Plane> {
+        let mut target = self.destination;
+        target.address += target.pitch * part.y as usize;
+        Some(target)
+    }
+}
 struct Compositor {
     framebuffer: Canvas,
-    windows: [Window; 1],
+    windows: [Window; MAX_WINDOWS],
     frame: composition::Frame,
     dirty_rects: [Rect; 2],
     presents: Vec<Rect>,
     overlays: std::cell::Cell<usize>,
+    redraws: std::cell::Cell<usize>,
 }
 impl Compositor {
     fn present_frame(&mut self, n: usize, before: Option<u64>) {
@@ -301,31 +350,18 @@ impl Compositor {
         self.presents.extend_from_slice(&self.dirty_rects[..n]);
         self.dirty_rects[0] = Rect::EMPTY;
     }
-    fn render_rect_unpartitioned(&self, part: Rect) {
-        assert!(self.frame.armed);
-        let mut src = vec![7u32; (part.width * part.height) as usize];
-        let mut target = self.framebuffer.destination;
-        target.address += target.pitch * part.y as usize;
-        let source = Plane {
-            address: src.as_mut_ptr() as Word,
-            pitch: target.pitch,
-        };
-        let worker = self.framebuffer.vulkan.as_ref().unwrap();
-        worker.enabled.set(true);
-        assert!(unsafe {
-            worker.submit(
-                target,
-                source,
-                part.width as usize,
-                part.height as usize,
-                127,
-            )
-        });
-        worker.enabled.set(false);
-        // The source is now released before the service loop resumes.
+    fn first_visible_window_for_dirty(&self, _: Rect) -> usize {
+        0
+    }
+    fn render_underlay(&self, _: Rect) -> usize {
+        0
+    }
+    fn render_decoration(&self, _: Window, _: Rect) {}
+    fn render_content(&self, _: Window, _: Rect) {
+        panic!("unexpected CPU content")
     }
     fn render_rect(&self, _: Rect) {
-        panic!("unexpected fallback")
+        self.redraws.set(self.redraws.get() + 1);
     }
     fn draw_overlays(&self, _: Rect) {
         self.overlays.set(self.overlays.get() + 1)
@@ -334,38 +370,51 @@ impl Compositor {
         self.dirty_rects[0] != Rect::EMPTY
     }
 }
-#[test]
-fn queued_damage_survives_presentation_and_source_detach() {
+fn fixture(width: usize, height: usize, values: &[u32]) -> (Compositor, Vec<u32>, Vec<Vec<u32>>) {
     let mut worker = start();
     worker.attach(42, wire::VERSION).unwrap();
     let area = Rect {
         y: 0,
-        width: 512,
-        height: 256,
+        width: width as i32,
+        height: height as i32,
     };
-    let mut pixels = vec![1u32; 512 * 256];
+    let mut pixels = vec![1u32; width * height];
     let canvas = Canvas {
         vulkan: Some(worker),
         destination: Plane {
             address: pixels.as_mut_ptr() as Word,
-            pitch: 512 * 4,
+            pitch: width * 4,
         },
     };
+    let mut sources: Vec<_> = values.iter().map(|v| vec![*v; width * height]).collect();
     let mut c = Compositor {
         framebuffer: canvas,
-        windows: [Window {
-            used: true,
+        windows: std::array::from_fn(|i| Window {
+            used: i < sources.len(),
             visible: true,
             opacity: 127,
-            local_fb: 1,
+            id: i + 1,
             area,
-        }],
+            decorated: false,
+            source: Plane {
+                address: sources.get_mut(i).map_or(0, |v| v.as_mut_ptr() as usize),
+                pitch: width * 4,
+            },
+        }),
         frame: composition::Frame::new(),
         dirty_rects: [Rect::EMPTY; 2],
         presents: Vec::new(),
         overlays: std::cell::Cell::new(0),
+        redraws: std::cell::Cell::new(0),
     };
     c.frame.begin(&[area], Some(11));
+    (c, pixels, sources)
+}
+
+#[test]
+fn queued_damage_survives_presentation_and_source_detach() {
+    let (mut c, pixels, sources) = fixture(512, 256, &[7]);
+    let area = c.windows[0].area;
     assert!(!c.resume_frame());
     assert!(pixels.iter().all(|&p| p == 1));
     let later = Rect {
@@ -377,6 +426,8 @@ fn queued_damage_survives_presentation_and_source_detach() {
     assert!(!c.resume_frame());
     assert!(!c.resume_frame());
     assert!(c.presents.is_empty());
+    c.windows[0].used = false;
+    drop(sources);
     assert!(c.resume_frame());
     assert_eq!(c.presents, [area]);
     assert_eq!(c.dirty_rects[0], later);
@@ -388,7 +439,6 @@ fn queued_damage_survives_presentation_and_source_detach() {
 fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
     let mut worker = start();
     worker.attach(42, wire::VERSION).unwrap();
-    worker.enabled.set(true);
     let mut source = [7u32];
     let mut target = [1u32; 2];
     let src = Plane {
@@ -441,4 +491,60 @@ fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
     assert_eq!(worker.poll(), Completion::Ready);
     assert_eq!(worker.counters(), Some((2, 2)));
     assert_eq!(target, [4, 4]);
+}
+
+#[test]
+fn four_planes_share_one_dispatch_and_keep_their_order() {
+    let (mut c, pixels, sources) = fixture(17, 11, &[7, 20, 63, 90]);
+    for (w, a) in c.windows.iter_mut().zip([127, 128, 64, 32]) {
+        w.opacity = a;
+    }
+    assert!(!c.resume_frame());
+    drop(sources);
+    assert!(!c.resume_frame());
+    assert!(pixels.iter().all(|&p| p == 33));
+    assert_eq!(c.overlays.get(), 1);
+    assert_eq!(c.presents.len(), 1);
+    STATE.with_borrow(|s| assert_eq!(s.batches, [(4, 0x2040807f)]));
+}
+
+#[test]
+fn decorated_and_partial_layers_continue_above_completed_pixels() {
+    let (mut c, pixels, _sources) = fixture(21, 11, &[7, 12, 18]);
+    c.windows[1].decorated = true;
+    c.windows[2].area.height = 3;
+    assert!(!c.resume_frame());
+    assert!(!c.resume_frame());
+    assert!(!c.resume_frame());
+    assert!(c.presents.is_empty());
+    assert!(!c.resume_frame());
+    assert!(pixels[..63].iter().all(|&p| p == 13));
+    assert!(pixels[63..].iter().all(|&p| p == 8));
+    assert_eq!(c.overlays.get(), 1);
+    assert_eq!(c.presents.len(), 1);
+    STATE.with_borrow(|s| assert_eq!(s.requests, 3));
+}
+
+#[test]
+fn reordered_windows_invalidate_the_suspended_layer_index() {
+    let (mut c, _pixels, sources) = fixture(17, 11, &[7, 12]);
+    c.windows[1].decorated = true;
+    assert!(!c.resume_frame());
+    c.windows.swap(0, 1);
+    drop(sources);
+    assert!(!c.resume_frame());
+    assert_eq!(c.presents.len(), 1);
+    assert_eq!(c.redraws.get(), 1);
+    STATE.with_borrow(|s| assert_eq!(s.requests, 1));
+}
+
+#[test]
+fn clip_rejects_row_overrun_short_final_row_and_address_wrap() {
+    let clip = |base, bytes, x| Plane::clipped(base, bytes, 64, x, 1, 12, 2);
+    assert_eq!(clip(4096, 192, 4).unwrap().address, 4176);
+    assert!(clip(4096, 192, 5).is_none());
+    assert!(clip(4096, 191, 4).is_none());
+    assert!(clip(usize::MAX - 191, 192, 4).is_none());
+    assert_eq!(wire::capacity(0), 0);
+    assert_eq!(wire::capacity(usize::MAX), 0);
 }

@@ -248,6 +248,17 @@ pub mod venus {
     pub const MAX_CONTROL: Word = 1024;
     pub const PAGE: Word = 4096;
     pub const RING_BYTES: Word = 2048;
+
+    /// A synchronous indirect stream can borrow the tail of the reply
+    /// page until its ring record retires. Keep input and reply disjoint.
+    pub fn indirect_offset(reply: Word, commands: Word) -> Option<Word> {
+        if commands == 0 || (commands | reply) & 3 != 0 || reply > PAGE {
+            return None;
+        }
+        let offset = reply.next_multiple_of(8);
+        (commands <= PAGE - offset).then_some(offset)
+    }
+
     pub const RESOURCE: u32 = 1;
     pub const CONTEXT: u32 = 1;
 }

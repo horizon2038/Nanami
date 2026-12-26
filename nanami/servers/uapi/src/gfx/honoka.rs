@@ -59,10 +59,19 @@ pub mod composition {
     use super::Word;
     use core::sync::atomic::AtomicU64;
 
-    pub const VERSION: Word = 1;
+    pub const VERSION: Word = 2;
     pub const BYTES: Word = 512 * 1024;
     pub const HEADER_BYTES: Word = 64;
-    pub const PIXELS: Word = (BYTES - HEADER_BYTES) / 8;
+    // Destination followed by equally sized sources, packed without gaps.
+    // One byte of opacity per layer, bottom layer first.
+    pub const MAX_LAYERS: Word = 4;
+    pub const PIXELS: Word = capacity(1);
+    pub const fn capacity(layers: Word) -> Word {
+        if layers == 0 || layers > MAX_LAYERS {
+            return 0;
+        }
+        (BYTES - HEADER_BYTES) / 4 / (layers + 1)
+    }
     pub const REQUEST_SLOT: Word = 32; // worker
     pub const COMPLETE_SLOT: Word = 29; // Honoka
     pub const EVENT: Word = 1 << 51;
@@ -73,6 +82,7 @@ pub mod composition {
         pub complete: AtomicU64,
         pub count: AtomicU64,
         pub opacity: AtomicU64,
+        pub layers: AtomicU64,
         pub failed: AtomicU64,
         pub stop: AtomicU64,
     }

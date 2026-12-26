@@ -1,4 +1,4 @@
-//! Optional Vulkan path for packed, translucent window content. The renderer
+//! Optional Vulkan path for ordered, clipped window layers. The renderer
 //! never receives a capability to a client window or the display canvas.
 use core::{cell::Cell, sync::atomic::Ordering};
 use nanami_client::{exec, gfx::honoka::composition as wire, timer};
@@ -20,7 +20,6 @@ pub struct Worker {
     clock: core::cell::RefCell<timer::MonotonicReader>,
     totals: Cell<[u64; 3]>,
     samples: Cell<Word>,
-    pub enabled: Cell<bool>,
     pending: Cell<Option<Tile>>,
     armed: Cell<Option<Word>>,
 }
@@ -33,6 +32,7 @@ struct Tile {
     row: Word,
     height: Word,
     alpha: u8,
+    layers: usize,
     deadline: Word,
     start: u64,
     sent: u64,
@@ -49,6 +49,39 @@ pub enum Completion {
 pub struct Plane {
     pub address: Word,
     pub pitch: Word,
+}
+
+#[derive(Clone, Copy)]
+pub struct Layer {
+    pub source: Plane,
+    pub opacity: u8,
+}
+
+impl Plane {
+    /// Validate the entire clipped access, including the final row and
+    /// the left margin within each stride, before exposing a source.
+    pub fn clipped(
+        base: Word,
+        bytes: Word,
+        pitch: Word,
+        x: Word,
+        y: Word,
+        width: Word,
+        height: Word,
+    ) -> Option<Self> {
+        let left = x.checked_mul(4)?;
+        let right = left.checked_add(width.checked_mul(4)?)?;
+        let last = y.checked_add(height.checked_sub(1)?)?;
+        let end = last.checked_mul(pitch)?.checked_add(right)?;
+        if base == 0 || width == 0 || right > pitch || end > bytes {
+            return None;
+        }
+        base.checked_add(end)?;
+        Some(Self {
+            address: base + y * pitch + left,
+            pitch,
+        })
+    }
 }
 
 impl Worker {
@@ -90,7 +123,6 @@ impl Worker {
             clock: core::cell::RefCell::new(timer::MonotonicReader::new()),
             totals: Cell::new([0; 3]),
             samples: Cell::new(0),
-            enabled: Cell::new(false),
             pending: Cell::new(None),
             armed: Cell::new(None),
         })
@@ -131,42 +163,59 @@ impl Worker {
         );
     }
 
-    /// The caller checks both spans through their last rows. Only the
-    /// destination must stay mapped until poll returns Ready or Redraw.
-    pub unsafe fn submit(
+    /// All clipped planes are valid for this call. Only the destination
+    /// must remain mapped until poll returns Ready or Redraw.
+    pub unsafe fn submit_layers(
         &self,
         dst: Plane,
-        src: Plane,
+        layers: &[Layer],
         width: usize,
         height: usize,
-        alpha: u8,
     ) -> bool {
         let base = self.address.get();
-        if !self.enabled.get()
-            || !self.ready()
+        if !self.ready()
             || self.pending()
             || width == 0
             || height == 0
-            || height > wire::PIXELS / width
+            || height > wire::capacity(layers.len()) / width
         {
             return false;
         }
         let start = self.stamp();
         let row = width * 4;
+        let size = row * height;
         let output = (base + wire::HEADER_BYTES) as *mut u8;
-        let input = output.add(wire::PIXELS * 4);
-        for y in 0..height {
-            let from = |plane: Plane| (plane.address + y * plane.pitch) as *const u8;
-            core::ptr::copy_nonoverlapping(from(src), input.add(y * row), row);
-            core::ptr::copy_nonoverlapping(from(dst), output.add(y * row), row);
+        let copy = |plane: Plane, offset: usize| {
+            let dst = output.add(offset);
+            if plane.pitch == row {
+                core::ptr::copy_nonoverlapping(plane.address as *const u8, dst, size);
+            } else {
+                for y in 0..height {
+                    let src = (plane.address + y * plane.pitch) as *const u8;
+                    core::ptr::copy_nonoverlapping(src, dst.add(y * row), row);
+                }
+            }
+        };
+        copy(dst, 0);
+        let mut opacity = 0u64;
+        for (i, layer) in layers.iter().enumerate() {
+            opacity |= (layer.opacity as u64) << (8 * i);
+            copy(layer.source, (i + 1) * size);
         }
-        match self.send(&*(base as *const wire::Header), width * height, alpha) {
+        let header = &*(base as *const wire::Header);
+        header
+            .count
+            .store((width * height) as u64, Ordering::Relaxed);
+        header.layers.store(layers.len() as u64, Ordering::Relaxed);
+        header.opacity.store(opacity, Ordering::Relaxed);
+        match self.send(header) {
             Ok(deadline) => {
                 self.pending.set(Some(Tile {
                     destination: dst,
                     row,
                     height,
-                    alpha,
+                    alpha: layers[0].opacity,
+                    layers: layers.len(),
                     deadline,
                     start,
                     sent: self.stamp(),
@@ -180,7 +229,7 @@ impl Worker {
         }
     }
 
-    fn send(&self, header: &wire::Header, count: usize, alpha: u8) -> Result<Word, RequestError> {
+    fn send(&self, header: &wire::Header) -> Result<Word, RequestError> {
         let next = self
             .sequence
             .get()
@@ -191,8 +240,6 @@ impl Worker {
             .checked_add(hz.div_ceil(4))
             .ok_or(RequestError::Protocol)?;
         self.arm(now, deadline)?;
-        header.count.store(count as u64, Ordering::Relaxed);
-        header.opacity.store(alpha as u64, Ordering::Relaxed);
         header.request.store(next, Ordering::Release);
         ipc::notification_notify(ipc::process_slot_descriptor(SEND))?;
         self.sequence.set(next);
@@ -324,10 +371,11 @@ impl Worker {
         self.record(tile, received);
         if matches!(self.sequence.get(), 1 | 64) {
             rt::println!(
-                "[honoka] Vulkan tiles={} pixels={} alpha={}",
+                "[honoka] Vulkan tiles={} pixels={} alpha={} layers={}",
                 self.sequence.get(),
                 tile.row / 4 * tile.height,
-                tile.alpha
+                tile.alpha,
+                tile.layers
             );
         }
         Completion::Ready

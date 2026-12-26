@@ -10,9 +10,10 @@
 #include "vert.h"
 #include "frag.h"
 #include "comp.h"
+#include "wsi.h"
 
 enum { SIDE = 256, BYTES = SIDE * SIDE * 4, FRAMES = 64 };
-void present_kms(const uint32_t *pixels, uint32_t side);
+void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm);
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory;
 
@@ -188,14 +189,20 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && (argc != 3 || strcmp(argv[2], "kms"))) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms]\n", argv[0]);
+    int swap = argc == 3 && !strcmp(argv[2], "swap");
+    int gbm = argc == 3 && !strcmp(argv[2], "gbm");
+    int kms = argc == 3 && !strcmp(argv[2], "kms");
+    if (argc != 2 && !swap && !kms && !gbm) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
+    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+    const char *device_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .enabledExtensionCount = swap ? 2 : 0, .ppEnabledExtensionNames = extensions,
         .pApplicationInfo = &(VkApplicationInfo){
             .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2,
         },
@@ -205,6 +212,7 @@ int main(int argc, char **argv) {
     uint32_t family = select_queue(gpu);
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
+        .enabledExtensionCount = swap ? 1 : 0, .ppEnabledExtensionNames = &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &(float){1},
@@ -226,23 +234,23 @@ int main(int argc, char **argv) {
     void *mapping;
     VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
 
-    VkImage image;
+    struct swapchain chain = {0};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-    VK(vkCreateImage(device, &(VkImageCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-        .format = format, .extent = {SIDE, SIDE, 1}, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-    }, NULL, &image));
-    vkGetImageMemoryRequirements(device, image, &req);
-    VkDeviceMemory storage = allocate(req, 0);
-    VK(vkBindImageMemory(device, image, storage, 0));
-    VkImageView view;
-    VK(vkCreateImageView(device, &(VkImageViewCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-    }, NULL, &view));
+    VkImage offscreen = VK_NULL_HANDLE;
+    VkDeviceMemory storage = VK_NULL_HANDLE;
+    if (swap) {
+        open_swapchain(&chain, instance, gpu, device, family, format, SIDE);
+    } else {
+        VK(vkCreateImage(device, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+            .format = format, .extent = {SIDE, SIDE, 1}, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        }, NULL, &offscreen));
+        vkGetImageMemoryRequirements(device, offscreen, &req);
+        storage = allocate(req, 0);
+        VK(vkBindImageMemory(device, offscreen, storage, 0));
+    }
     VkRenderPass pass;
     VK(vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
@@ -265,12 +273,6 @@ int main(int argc, char **argv) {
             .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
         },
     }, NULL, &pass));
-    VkFramebuffer framebuffer;
-    VK(vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-        .renderPass = pass, .attachmentCount = 1, .pAttachments = &view,
-        .width = SIDE, .height = SIDE, .layers = 1,
-    }, NULL, &framebuffer));
     VkDescriptorSetLayout set_layout;
     VK(vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
@@ -311,55 +313,127 @@ int main(int argc, char **argv) {
     VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
     }, NULL, &commands));
-    VkCommandBuffer cmd;
-    VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = commands, .commandBufferCount = 1, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-    }, &cmd));
-    VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    }));
-    vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
-        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .framebuffer = framebuffer,
-        .renderPass = pass, .renderArea.extent = {SIDE, SIDE}, .clearValueCount = 1,
-        .pClearValues = &(VkClearValue){.color.float32 = {1, 0, 0, 1}},
-    }, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRenderPass(cmd);
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1,
-        &(VkBufferImageCopy){.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                             .imageExtent = {SIDE, SIDE, 1}});
-    barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
-    vkCmdDispatch(cmd, SIDE * SIDE / 64, 1, 1);
-    barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-    VK(vkEndCommandBuffer(cmd));
+    struct frame {
+        VkImageView view;
+        VkFramebuffer framebuffer;
+        VkCommandBuffer cmd;
+        VkSemaphore rendered;
+    };
+    uint32_t count = swap ? chain.count : 1;
+    struct frame *frames = calloc(count, sizeof(*frames));
+    if (!frames) exit(EXIT_FAILURE);
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImage image = swap ? chain.images[i] : offscreen;
+        VkImageView view;
+        VK(vkCreateImageView(device, &(VkImageViewCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        }, NULL, &view));
+        VkFramebuffer framebuffer;
+        VK(vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = pass, .attachmentCount = 1, .pAttachments = &view,
+            .width = SIDE, .height = SIDE, .layers = 1,
+        }, NULL, &framebuffer));
+        VkCommandBuffer cmd;
+        VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = commands, .commandBufferCount = 1, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        }, &cmd));
+        VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        }));
+        vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .framebuffer = framebuffer,
+            .renderPass = pass, .renderArea.extent = {SIDE, SIDE}, .clearValueCount = 1,
+            .pClearValues = &(VkClearValue){.color.float32 = {1, 0, 0, 1}},
+        }, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1,
+            &(VkBufferImageCopy){.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                 .imageExtent = {SIDE, SIDE, 1}});
+        barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+        vkCmdDispatch(cmd, SIDE * SIDE / 64, 1, 1);
+        barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        if (swap) {
+            // Present waits belong to an image until that image is reacquired.
+            VK(vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            }, NULL, &frames[i].rendered));
+            VkImageMemoryBarrier present = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .image = image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &present);
+        }
+        VK(vkEndCommandBuffer(cmd));
+        frames[i].cmd = cmd;
+        frames[i].view = view;
+        frames[i].framebuffer = framebuffer;
+    }
     VkFence fence;
     VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
-    uint64_t submit_ns = 0, wait_ns = 0;
+    uint64_t submit_ns = 0, wait_ns = 0, acquire_ns = 0, present_ns = 0;
     for (unsigned i = 0; i <= FRAMES; ++i) {
         // A skipped submission must not pass on the previous frame's bytes.
         memset(mapping, 0, BYTES);
         VK(vkResetFences(device, 1, &fence));
+        uint32_t index = 0;
+        uint64_t acquiring = swap ? now_ns() : 0;
+        if (swap) {
+            VK(vkAcquireNextImageKHR(device, chain.handle, 10000000000ULL, chain.acquired,
+                                     VK_NULL_HANDLE, &index));
+            if (index >= count) exit(EXIT_FAILURE);
+        }
+        struct frame *frame = &frames[index];
+        VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         uint64_t before = now_ns();
         VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &frame->cmd,
+            .waitSemaphoreCount = swap, .pWaitSemaphores = &chain.acquired, .pWaitDstStageMask = &stages,
+            .signalSemaphoreCount = swap, .pSignalSemaphores = &frame->rendered,
         }, fence));
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();
         verify(mapping);
+        if (swap) {
+            uint64_t presenting = now_ns();
+            VK(vkQueuePresentKHR(queue, &(VkPresentInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
+                .pSwapchains = &chain.handle, .pImageIndices = &index,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &frame->rendered,
+            }));
+            if (i) {
+                acquire_ns += before - acquiring;
+                present_ns += now_ns() - presenting;
+            }
+        }
         if (i) {
             submit_ns += submitted - before;
             wait_ns += completed - submitted;
         }
     }
-    if (argc == 3) {
-        present_kms(mapping, SIDE);
+    if (swap) {
+        VK(vkDeviceWaitIdle(device));
+        printf("Headless WSI images=%u acquire-mean-ns=%" PRIu64 " present-mean-ns=%" PRIu64 "\n",
+               count, acquire_ns / FRAMES, present_ns / FRAMES);
+    }
+    if (kms || gbm) {
+        present_kms(mapping, SIDE, gbm);
     }
     printf("PASS triangle+compute backend=%s frames=%d init-ns=%" PRIu64
            " submit-mean-ns=%" PRIu64 " fence-mean-ns=%" PRIu64 "\n",
@@ -371,11 +445,19 @@ int main(int argc, char **argv) {
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, pool, NULL);
     vkDestroyDescriptorSetLayout(device, set_layout, NULL);
-    vkDestroyFramebuffer(device, framebuffer, NULL);
+    for (uint32_t i = 0; i < count; ++i) {
+        vkDestroySemaphore(device, frames[i].rendered, NULL);
+        vkDestroyFramebuffer(device, frames[i].framebuffer, NULL);
+        vkDestroyImageView(device, frames[i].view, NULL);
+    }
+    free(frames);
     vkDestroyRenderPass(device, pass, NULL);
-    vkDestroyImageView(device, view, NULL);
-    vkDestroyImage(device, image, NULL);
-    vkFreeMemory(device, storage, NULL);
+    if (swap) {
+        close_swapchain(&chain, instance, device);
+    } else {
+        vkDestroyImage(device, offscreen, NULL);
+        vkFreeMemory(device, storage, NULL);
+    }
     vkUnmapMemory(device, host);
     vkDestroyBuffer(device, out, NULL);
     vkFreeMemory(device, host, NULL);

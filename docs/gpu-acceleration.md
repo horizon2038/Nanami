@@ -607,3 +607,54 @@ independent command throughput. SMP wakeup costs dominate small transfers.
 Avoid synchronous waits per draw. All 26 GPU host tests passed, including
 a concurrent 16384-batch producer and consumer, malformed descriptors and
 positions, wrong recipient and creator, cancelled offers and loss.
+
+## Linux Vulkan WSI and GBM investigation
+
+The packaged direct Lavapipe driver passed 64 draws to a real four-image
+VK_EXT_headless_surface swapchain on Linux and on Nanami (one vCPU). Mean
+acquire/present in microseconds were 1.62/111.99 and 72.27/289.89. These
+measure API calls. A headless surface has no scanout. Each submission
+waits for acquisition, renders to that image, reads it back for the compute
+test, transitions to PRESENT_SRC_KHR and signals a semaphore dedicated to
+that image. The next acquisition reuses its semaphore after the submit fence.
+
+The stock Mesa Venus client over this renderer returned
+VK_ERROR_EXTENSION_NOT_PRESENT when requesting VK_KHR_swapchain. Mesa
+vn_physical_device.c checks for renderer SYNC_FD semaphore import support.
+The packaged CPU ICD does not advertise KHR_external_semaphore_fd.
+GBM device creation separately failed because libgbm loads dri_gbm.so at
+runtime, outside the ldd closure. Stage the backend explicitly. A four-core
+run timed out waiting for MSI-X evidence before launching the application.
+The enable line interleaved with an ext2 log and there were no observed
+IRQs in that run. Exclude it from application measurements.
+
+Staging Ubuntu's gbm/dri_gbm.so fixed discovery. On one vCPU the stock
+Venus client with Lavapipe passed GBM allocation, write, PRIME export,
+BO and device teardown, import, retained-content and independent screen
+checks. The direct four-core GBM trial encountered an interleaved startup
+message before launching the application. Direct headless WSI passed on
+four vCPUs, with mean acquire/present of 59.39/920.49 µs.
+
+Direct GBM passed on four vCPUs in the next run. First separate Venus
+26.0.3 build with CPU acquisition support reached a null function call in
+the application on both one and four vCPUs. Software wsi_device_init
+leaves GetMemoryFdKHR unset, while the headless backend unconditionally
+chose the DRM image type which calls it. Use WSI_IMAGE_TYPE_CPU in
+software headless mode and avoid querying DRM modifiers there.
+
+The CPU-image fix passed both KVM runs. Venus 26.0.3 on the client,
+unmodified Lavapipe 26.0.8 as renderer, VirtIO VGA with MSI-X, 4 images,
+one warmup plus 64 measured frames. Both verified the triangle and compute
+outputs for every frame. One sample per boot, means in microseconds.
+
+| vCPUs | Acquire | Submit | Fence wait | Present |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 933.34 | 235.45 | 1074.24 | 118.67 |
+| 4 | 5911.09 | 1305.60 | 1829.21 | 372.83 |
+
+This initial variant makes a synchronous signal-only submit to satisfy
+the acquire wait. It keeps external semaphore extensions disabled. The
+large acquire and submit costs motivate controlled tests of ordered
+asynchronous submission and the additional software presentation thread.
+This is headless Linux WSI. No real display handoff, native Nanami WSI or
+hardware GPU has been demonstrated by this workload.

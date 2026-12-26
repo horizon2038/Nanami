@@ -3,6 +3,7 @@
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 #include <fcntl.h>
+#include <gbm.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,7 +21,7 @@ static void control(int fd, unsigned long request, void *data) {
     }
 }
 
-void present_kms(const uint32_t *pixels, uint32_t side) {
+void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm) {
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("card0");
@@ -67,12 +68,46 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
         perror("second card0");
         exit(EXIT_FAILURE);
     }
-    control(donor, DRM_IOCTL_MODE_CREATE_DUMB, &buf);
+    struct gbm_device *gbm = NULL;
+    struct gbm_bo *bo = NULL;
+    const uint32_t probe[] = {0x123456, 0xabcdef};
+    if (use_gbm) {
+        // This is an explicitly CPU-writable GBM scanout buffer. Test
+        // import of its actual storage, including after GBM teardown.
+        if (setenv("GBM_ALWAYS_SOFTWARE", "1", 1)) exit(EXIT_FAILURE);
+        gbm = gbm_create_device(donor);
+        if (!gbm) {
+            perror("gbm_create_device");
+            exit(EXIT_FAILURE);
+        }
+        bo = gbm_bo_create(gbm, buf.width, buf.height, GBM_FORMAT_XRGB8888,
+                           GBM_BO_USE_WRITE | GBM_BO_USE_SCANOUT);
+        if (!bo || gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_format(bo) != GBM_FORMAT_XRGB8888 ||
+            gbm_bo_get_width(bo) != buf.width || gbm_bo_get_height(bo) != buf.height ||
+            gbm_bo_write(bo, probe, sizeof(probe))) {
+            fprintf(stderr, "GBM allocation or write failed\n");
+            exit(EXIT_FAILURE);
+        }
+        buf.handle = gbm_bo_get_handle(bo).u32;
+        buf.pitch = gbm_bo_get_stride(bo);
+        buf.size = (uint64_t)buf.pitch * buf.height;
+        printf("GBM backend=%s handle=%u stride=%u\n", gbm_device_get_backend_name(gbm),
+               buf.handle, buf.pitch);
+    } else {
+        control(donor, DRM_IOCTL_MODE_CREATE_DUMB, &buf);
+    }
     struct drm_prime_handle shared = {.handle = buf.handle, .flags = DRM_RDWR | DRM_CLOEXEC};
     control(donor, DRM_IOCTL_PRIME_HANDLE_TO_FD, &shared);
-    if (fcntl(shared.fd, F_GETFD) != FD_CLOEXEC || lseek(shared.fd, 0, SEEK_END) != (off_t)buf.size) {
+    off_t allocation = lseek(shared.fd, 0, SEEK_END);
+    if (fcntl(shared.fd, F_GETFD) != FD_CLOEXEC || allocation < 0 ||
+        (use_gbm ? allocation < (off_t)buf.size : allocation != (off_t)buf.size)) {
         fprintf(stderr, "Invalid PRIME descriptor\n");
         exit(EXIT_FAILURE);
+    }
+    if (use_gbm) {
+        buf.size = allocation;
+        gbm_bo_destroy(bo);
+        gbm_device_destroy(gbm);
     }
     close(donor);
     struct drm_prime_handle imported = {.fd = shared.fd};
@@ -101,6 +136,13 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
         exit(EXIT_FAILURE);
     }
     close(shared.fd);
+    if (use_gbm) {
+        if (memcmp(alias, probe, sizeof(probe))) {
+            fprintf(stderr, "GBM contents lost across PRIME export\n");
+            exit(EXIT_FAILURE);
+        }
+        memset(base, 0, sizeof(probe));
+    }
     struct drm_mode_fb_cmd2 fb = {
         .width = buf.width, .height = buf.height, .pixel_format = DRM_FORMAT_XRGB8888,
         .handles = {buf.handle}, .pitches = {buf.pitch},

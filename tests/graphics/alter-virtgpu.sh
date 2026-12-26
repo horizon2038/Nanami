@@ -4,11 +4,18 @@ set -eu
 export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=true
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
+client=$icds/virtio_icd.json
+if [ "${1:-}" = cpu-wsi ]; then
+    shift
+    client=/usr/lib/nanami/venus/icd.json
+    test -r "$client"
+    echo "Using Nanami CPU WSI Venus ICD"
+fi
 if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|zink|kms|info) ;;
+        ''|zink|kms|gbm|swap|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -18,7 +25,7 @@ case "${1:-}" in
     zink)
         export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1
         set -- gl-check venus-lvp ;;
-    kms|'') set -- vk-check venus-lvp "$@" ;;
+    kms|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;
     *) exit 2 ;;
 esac
-exec /bin/venus-server "$icds/lvp_icd.json" "$icds/virtio_icd.json" "$@"
+exec /bin/venus-server "$icds/lvp_icd.json" "$client" "$@"

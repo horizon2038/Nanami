@@ -37,11 +37,18 @@ venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", 
                    help="launch the session worker and use Mesa Venus through renderD128")
 venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
+parser.add_argument("--venus-cpu-wsi", action="store_true",
+                    help="use the separately staged CPU WSI Venus build with --venus-drm")
 parser.add_argument("--venus-profile", action="store_true",
                     help="report worker and Zink timings for --venus-drm")
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
-parser.add_argument("--vulkan-kms", action="store_true",
+presentation = parser.add_mutually_exclusive_group()
+presentation.add_argument("--vulkan-swapchain", dest="vulkan_output", action="store_const", const="swap",
+                         help="draw and present through a headless Vulkan swapchain")
+presentation.add_argument("--vulkan-gbm", dest="vulkan_output", action="store_const", const="gbm",
+                         help="verify a GBM scanout buffer exported via PRIME and displayed by Honoka")
+presentation.add_argument("--vulkan-kms", dest="vulkan_output", action="store_const", const="kms",
                     help="run vk-check lvp kms and verify the triangle on the composited display")
 parser.add_argument("--ctrl-c-after", type=float,
                     help="send real Ctrl-C this many seconds after each checked guest starts")
@@ -79,26 +86,31 @@ parser.add_argument("--internet", action="store_true", help="allow outbound NAT 
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
 venus_test = args.venus_drm or args.venus_vtest
+if args.venus_cpu_wsi and not args.venus_drm:
+    parser.error("--venus-cpu-wsi requires --venus-drm")
 if args.venus_profile and not args.venus_drm:
     parser.error("--venus-profile requires --venus-drm")
 if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 0):
     parser.error("--lp-threads requires --venus-profile and a non-negative count")
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
-if args.vulkan_kms or venus_test:
+output = args.vulkan_output
+if output or venus_test:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("Vulkan checks run their own program and display capture")
     if venus_test:
-        if args.vulkan_kms and venus_test != "vulkan":
-            parser.error("--vulkan-kms requires the Vulkan draw fixture")
-        test = "kms" if args.vulkan_kms else ("" if venus_test == "vulkan" else venus_test)
+        if output and venus_test != "vulkan":
+            parser.error("a presentation mode requires the Vulkan draw fixture")
+        test = output or ("" if venus_test == "vulkan" else venus_test)
         script = "alter-virtgpu" if args.venus_drm else "alter-venus"
         if args.venus_profile:
             threads = "" if args.lp_threads is None else f"{args.lp_threads} "
             test = f"profile {threads}{test}"
+        if args.venus_cpu_wsi:
+            test = f"cpu-wsi {test}"
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
     else:
-        args.program = ["vk-check lvp kms"]
+        args.program = [f"vk-check lvp {output}"]
 if venus_test and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
@@ -366,7 +378,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
-            if args.graphics or args.vulkan_kms or venus_test:
+            if args.graphics or output or venus_test:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:
@@ -390,7 +402,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if not spawned:
                     return None
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)", text)
-            if args.vulkan_kms:
+            if output in ("kms", "gbm"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):

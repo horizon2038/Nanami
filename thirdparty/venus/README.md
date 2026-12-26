@@ -72,3 +72,35 @@ dispatch error. On failure the worker must send COMPLETE with that token
 before requesting another job. OPEN, BLOB and all fence requests retain
 their explicit completions, possibly out of order. Neither version treats
 command acceptance as evidence that the GPU has finished rendering.
+
+## CPU renderer WSI build
+
+The packaged client needs renderer-side SYNC_FD semaphore import to offer
+VK_KHR_swapchain. The tested Lavapipe build lacks that extension. Keep
+the unmodified ICD available for compatibility checks. Build a second Venus
+ICD from Ubuntu's Mesa 26.0.3 upstream archive, with Meson, Ninja, a C/C++
+toolchain, the Mesa Python code-generation dependencies and X11, XCB, DRM,
+compression and XML development files. Use an empty build location.
+
+```sh
+bash thirdparty/venus/build-mesa.sh mesa_26.0.3.orig.tar.xz out/venus-wsi
+bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build
+```
+
+Rebuild the guest image. The private manifest lives outside the default
+ICD search directory and is used only by the selected client.
+
+```sh
+python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+  --smp 4 --gpu virtio --venus-drm --venus-cpu-wsi --vulkan-swapchain
+```
+
+The patch keeps the existing imported-semaphore path where available.
+On CPU devices without import, software WSI waits for rendering before
+presenting. After the guest consumes the temporary acquisition payload,
+a signal-only submit on the receiving queue signals the real binary
+semaphore. This preserves the original wait array, its index mapping and
+associated submission metadata. External synchronization extensions stay
+disabled when unsupported. The headless platform selects software images
+for software WSI. This build targets Linux x86-64 and is not a native
+Nanami Vulkan library. It is separate from the renderer ICD.

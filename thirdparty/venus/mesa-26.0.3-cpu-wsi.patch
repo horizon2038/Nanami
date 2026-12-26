@@ -1,0 +1,128 @@
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -330,9 +330,9 @@
+       }
+    }
+
+-   /* see vn_queue_submission_count_batch_semaphores */
+-   if (!app_exts->KHR_external_semaphore_fd && has_wsi) {
+-      assert(physical_dev->renderer_sync_fd.semaphore_importable);
++   /* CPU WSI uses an ordered binary signal after consuming acquisition. */
++   if (!app_exts->KHR_external_semaphore_fd && has_wsi &&
++       physical_dev->renderer_sync_fd.semaphore_importable) {
+       extra_exts[extra_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+    }
+
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1222,6 +1222,11 @@
+       exts->KHR_swapchain_mutable_format = true;
+       exts->EXT_hdr_metadata = true;
+       exts->EXT_swapchain_maintenance1 = true;
++   } else if (physical_dev->renderer_cpu) {
++      /* Software WSI waits on the present fence before publishing the
++       * image. Acquisition needs no external semaphore support.
++       */
++      exts->KHR_swapchain = true;
+    }
+
+    /* VK_EXT_pci_bus_info is required by common wsi to decide whether native
+@@ -1590,6 +1595,8 @@
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
++   physical_dev->renderer_cpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
++
+    /* device version for internal use is capped */
+    physical_dev->renderer_version =
+       MIN3(props.apiVersion, instance->renderer_api_version,
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -72,6 +72,7 @@
+     * version we can use internally.
+     */
+    uint32_t renderer_version;
++   bool renderer_cpu;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -404,7 +404,26 @@
+       if (!vn_semaphore_wait_external(dev, sem))
+          return VK_ERROR_DEVICE_LOST;
+
+-      assert(dev->physical_device->renderer_sync_fd.semaphore_importable);
++      if (!dev->physical_device->renderer_sync_fd.semaphore_importable) {
++         /* Only WSI can install a temporary payload on this device.
++          * Acquire requires an unsignaled binary semaphore. The local
++          * wait consumed its temporary payload above. Signal the real
++          * renderer semaphore before the submission that waits on it.
++          * This keeps wait indices, device masks and pNext chains intact.
++          */
++         if (!dev->physical_device->renderer_cpu)
++            return VK_ERROR_DEVICE_LOST;
++         const VkSubmitInfo signal = {
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .signalSemaphoreCount = 1,
++            .pSignalSemaphores = &sem_handle,
++         };
++         VkResult result = vn_call_vkQueueSubmit(
++            dev->primary_ring, submit->queue_handle, 1, &signal, VK_NULL_HANDLE);
++         if (result != VK_SUCCESS)
++            return result;
++         continue;
++      }
+
+       const VkImportSemaphoreResourceInfoMESA res_info = {
+          .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_RESOURCE_INFO_MESA,
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -132,6 +132,8 @@
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+    const bool use_sw_device =
++      (physical_dev->renderer_cpu &&
++       !physical_dev->renderer_sync_fd.semaphore_importable) ||
+       !physical_dev->base.vk.supported_extensions
+           .EXT_external_memory_dma_buf ||
+       (physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+@@ -890,7 +892,8 @@
+       return vn_error(dev->instance, result);
+
+    int sync_fd = -1;
+-   if (!dev->renderer->info.has_implicit_fencing) {
++   if (!dev->physical_device->wsi_device.sw &&
++       !dev->renderer->info.has_implicit_fencing) {
+       VkDeviceMemory mem_handle =
+          wsi_common_get_memory(pAcquireInfo->swapchain, *pImageIndex);
+       struct vn_device_memory *mem = vn_device_memory_from_handle(mem_handle);
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -405,7 +405,7 @@
+       .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+       .pNext = &mod_list,
+    };
+-   if (wsi_device->supports_modifiers) {
++   if (!wsi_device->sw && wsi_device->supports_modifiers) {
+       wsi_device->GetPhysicalDeviceFormatProperties2(
+          wsi_device->pdevice, pCreateInfo->imageFormat, &props);
+       assert(mod_list.drmFormatModifierCount > 0);
+@@ -432,8 +432,16 @@
+       .modifiers = (const uint64_t **)&mods,
+    };
+
++   /* A software WSI device deliberately has no GetMemoryFdKHR. As on
++    * X11, keep its images CPU-accessible instead of exporting dma-bufs.
++    */
++   const struct wsi_cpu_image_params cpu_params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   const struct wsi_base_image_params *params =
++      wsi_device->sw ? &cpu_params.base : &drm_params.base;
+    result = wsi_swapchain_init(wsi_device, &chain->base, device,
+-                               pCreateInfo, &drm_params.base, pAllocator);
++                               pCreateInfo, params, pAllocator);
+
+    STACK_ARRAY_FINISH(mods);
+    STACK_ARRAY_FINISH(mod_props);

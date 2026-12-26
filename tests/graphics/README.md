@@ -7,7 +7,7 @@ and XORs each pixel with its index in a compute shader. The host checks every
 pixel except the diagonal edge, including both colors. Clearing the mapping
 before each submission prevents a skipped frame from passing on stale data.
 
-Build with a C11 compiler, Linux DRM and Vulkan headers, the Vulkan loader and glslangValidator.
+Build with a C11 compiler, Linux DRM, GBM and Vulkan headers, the Vulkan loader and glslangValidator.
 The shaders are compiled during the build and embedded as SPIR-V. For the Linux
 software comparison, install Mesa Lavapipe, the Mesa virtio ICD and
 virgl_test_server with Venus. The ICD names can vary by distribution.
@@ -140,3 +140,29 @@ dispatch timings include scheduling delays. The application and worker run
 concurrently, so do not add their timings. The optional `--lp-threads N`
 sets LP_NUM_THREADS only for a profiling run. Compare with an unprofiled
 run on the same device at the same CPU count.
+
+## Presentation checks
+
+The Vulkan fixture now also needs GBM headers and libgbm. Stage with
+`stage-linux.sh`, which includes Mesa's dynamically loaded GBM backend
+on Ubuntu. Keep the render and display paths distinct.
+
+* `vk-check lvp swap` uses VK_EXT_headless_surface, queries queue,
+  format and usage support and draws directly into acquired swapchain
+  images. Each image has its own render-complete semaphore. The submission
+  fence protects reuse of the acquire semaphore and shared readback.
+  Presentation uses FIFO. This test has no physical display.
+* `vk-check lvp gbm` allocates a CPU-writable XRGB8888 scanout with
+  GBM, writes a marker, exports its handle with PRIME, destroys the GBM
+  objects and the donor DRM open, and checks the marker through the
+  imported mapping before the usual KMS presentation and event checks.
+  The render target is read back and converted on the CPU.
+* `vk-check lvp kms` retains the DRM dumb-buffer allocation path.
+
+Use `--vulkan-swapchain`, `--vulkan-gbm` or `--vulkan-kms` in
+`tests/alter-linux/qemu-smoke.py`. The last two modes also verify actual
+Honoka pixels from QEMU. Pass `--exit-diagnostics` for comparable timings.
+Use `--venus-drm` to select the standard Mesa VirtGPU client. For CPU
+WSI with Lavapipe also follow the [separate ICD build](../../thirdparty/venus/README.md)
+and use `--venus-cpu-wsi`. Device selection and workload failures are
+fatal. No failed test is retried with another ICD by the launcher.

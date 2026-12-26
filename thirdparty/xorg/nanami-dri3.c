@@ -16,6 +16,7 @@
 #include <xf86drm.h>
 #include "xf86.h"
 #include "dri3.h"
+#include "misyncshm.h"
 #include "pixmapstr.h"
 
 struct display {
@@ -207,8 +208,7 @@ Bool nanami_dri3_init(ScreenPtr screen, int card)
         !dixRegisterPrivateKey(&pixmap_key, PRIVATE_PIXMAP, sizeof(struct mapping)))
         return FALSE;
 
-    struct display *state = display_for(screen);
-    state->node = node;
+    display_for(screen)->node = node;
     int fd;
     if (open_node(screen, NULL, &fd) != Success)
         return FALSE;
@@ -218,9 +218,13 @@ Bool nanami_dri3_init(ScreenPtr screen, int card)
         return FALSE;
     supported = version->name && !strcmp(version->name, "virtio_gpu");
     drmFreeVersion(version);
-    if (!supported || !dri3_screen_init(screen, &info))
+    // Without glamor the DDX must register the server's shared memory
+    // fence callbacks itself. Mesa passes an idle fence for every image.
+    if (!supported || !miSyncShmScreenInit(screen) || !dri3_screen_init(screen, &info))
         return FALSE;
-    state->destroy = screen->DestroyPixmap;
+    // Both init calls can grow and relocate screen->devPrivates.
+    // Resolve the key again before installing the pixmap wrapper.
+    display_for(screen)->destroy = screen->DestroyPixmap;
     screen->DestroyPixmap = destroy_pixmap;
     xf86DrvMsg(scrn->scrnIndex, X_INFO, "Nanami linear DRI3 enabled on %s\n", node);
     return TRUE;

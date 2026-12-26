@@ -96,6 +96,8 @@ The packaged client needs renderer-side SYNC_FD semaphore import to offer
 VK_KHR_swapchain. With DMA_BUF_IOCTL_EXPORT_SYNC_FILE and SYNC_IOC_FILE_INFO
 available on Alter/Linux, Mesa 26.0.8 supports this path with Lavapipe.
 Use --venus-drm --vulkan-swapchain for the stock headless test.
+For --venus-drm --vulkan-x11 stage the [DRI3 modesetting module](../../tests/graphics/README.md#dri3-and-present).
+The packaged ICD uses Xorg shared idle fences to reuse swapchain images.
 Keep the separate CPU build for systems without renderer SYNC_FD support
 and for software image comparisons. Build a second Venus
 ICD from Ubuntu's Mesa 26.0.3 upstream archive, with Meson, Ninja, a C/C++

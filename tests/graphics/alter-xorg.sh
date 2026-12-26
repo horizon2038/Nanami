@@ -10,8 +10,8 @@ case "${1:-lvp}" in
     *) exit 2 ;;
 esac
 config=/etc/X11/xorg-nanami.conf
-case "${2:-}" in
-    dri3|dri3-vk|dri3-cpu) config=/etc/X11/xorg-nanami-dri3.conf ;;
+case "${NANAMI_XORG_DRI3:-0}:${2:-}" in
+    *:dri3|*:dri3-vk|*:dri3-cpu|1:x11|1:xcb|1:xlib|1:glx11) config=/etc/X11/xorg-nanami-dri3.conf ;;
 esac
 if [ "${2:-}" = xcb ] || [ "${2:-}" = xlib ]; then
     set -- /usr/bin/vkcube --wsi "$2" --width 320 --height 320 --c 180

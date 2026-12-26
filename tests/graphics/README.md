@@ -159,6 +159,14 @@ parallel, parallel and serial passes of 64 frames each. The per-pass
 wall time covers 128 image and compute checks. The harness requires
 successful exit of the parent and two distinct children.
 
+Use `--venus-drm recovery` or `vk-check lvp recovery` for a separate
+client termination check. After both devices complete warmup, one
+client exits with status 73 immediately after vkQueueSubmit, without
+waiting for the fence or destroying Vulkan objects. The parent checks
+that exit, starts a replacement in the same session and runs all four
+passes against the surviving device. The guest harness checks four
+distinct process leaders and their expected statuses.
+
 ## Comparing Zink readback paths
 
 Use `--venus-drm zink-pbo` on the staged guest or run

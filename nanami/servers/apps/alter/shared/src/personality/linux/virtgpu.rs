@@ -25,6 +25,10 @@ const FENCE_IN: u32 = 1;
 const FENCE_OUT: u32 = 2;
 const RING_IDX: u32 = 4;
 const HOST3D: u32 = 2;
+// Bound synchronous context and memory allocation requests even when
+// a live renderer stops draining its control socket. Queue submission
+// and user-specified fence waits keep their own completion semantics.
+const CONTROL_TIMEOUT_NS: u128 = 30_000_000_000;
 const MAX_BYTES: Word = 64 * 1024 * 1024;
 
 pub(super) fn is_request(request: Word) -> bool {
@@ -366,7 +370,11 @@ fn enqueue(
         Some(0)
     } else {
         let slot = r.managed_slot(pid).ok_or(ESRCH)?;
+        refresh_clock(r)?;
+        let deadline = poll_deadline(r.monotonic_ticks, r.monotonic_tick_hz, CONTROL_TIMEOUT_NS);
         let pending = Rc::new(Pending {
+            broker: Rc::downgrade(broker),
+            token: header.token,
             pid,
             output: ctx.args[2],
             status: Cell::new(None),
@@ -379,11 +387,15 @@ fn enqueue(
             sources: READY_DRM_SYNC,
             files_generation: 0,
             unix_interests: Default::default(),
-            deadline: None,
+            deadline: Some(deadline),
             select: false,
         };
         if !r.park_readiness_wait(pid, wait) {
             return Err(ENOMEM);
+        }
+        if let Err(error) = arm_clock_timer(r) {
+            r.clear_readiness_wait(pid);
+            return Err(error);
         }
         if header.op == OPEN {
             // Reserve the identity before another thread sharing the same

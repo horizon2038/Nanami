@@ -194,12 +194,12 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 #include "multi.h"
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[2], "multi"))
-        return multi(argv);
-    return render(argc, argv, 0, -1);
+    if (argc == 3 && (!strcmp(argv[2], "multi") || !strcmp(argv[2], "recovery")))
+        return multi(argv, !strcmp(argv[2], "recovery"));
+    return render(argc, argv, 0, -1, 0);
 }
 
-static int render(int argc, char **argv, unsigned client, int gate) {
+static int render(int argc, char **argv, unsigned client, int gate, int abrupt) {
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
@@ -208,7 +208,7 @@ static int render(int argc, char **argv, unsigned client, int gate) {
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -406,7 +406,7 @@ static int render(int argc, char **argv, unsigned client, int gate) {
     unsigned measured = gate >= 0 ? PASSES * FRAMES : FRAMES;
     for (unsigned i = 0; i <= measured; ++i) {
         if (gate >= 0 && i % FRAMES == 1)
-            exchange(gate, 'S', 0);
+            exchange(gate, abrupt ? 'A' : 'S', 0);
         // A skipped submission must not pass on the previous frame's bytes.
         memset(mapping, 0, BYTES);
         VK(vkResetFences(device, 1, &fence));
@@ -425,6 +425,8 @@ static int render(int argc, char **argv, unsigned client, int gate) {
             .waitSemaphoreCount = swap, .pWaitSemaphores = &chain.acquired, .pWaitDstStageMask = &stages,
             .signalSemaphoreCount = swap, .pSignalSemaphores = &frame->rendered,
         }, fence));
+        if (abrupt && i == 1)
+            _exit(ABRUPT_EXIT);
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();

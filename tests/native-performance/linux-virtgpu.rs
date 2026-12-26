@@ -435,3 +435,99 @@ fn syncobj_reset_and_output_are_committed_only_on_successful_submission() {
     assert!(r.managed[0].readiness_wait.is_none());
     RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, 0));
 }
+
+#[test]
+fn stalled_creation_expires_only_its_own_context_and_retires_a_late_reply() {
+    for dispatched in [false, true] {
+        let mut r = runtime();
+        let (worker, client) = register(&mut r, 2);
+        let params = [1u64, 4];
+        let mut args = [1, params.as_ptr() as u64];
+        assert_eq!(call(&mut r, client, CONTEXT, &mut args), Ok(None));
+        let mut request = [0; 6];
+        if dispatched {
+            call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        }
+        let deadline = r.clock_deadline.unwrap();
+        r.monotonic_ticks = deadline - 1;
+        wake_readiness_waiters(&mut r, READY_TIMER | READY_DRM_SYNC);
+        assert_eq!(r.readiness_waiters.gpu.len(), 1);
+        r.monotonic_ticks = deadline;
+        wake_readiness_waiters(&mut r, READY_TIMER);
+        RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(ETIMEDOUT as isize)));
+        assert!(r.readiness_waiters.gpu.is_empty());
+        assert_eq!(call(&mut r, client, CONTEXT, &mut args), Err(EIO));
+        if dispatched {
+            let context = request[3] >> 32;
+            call(&mut r, worker, COMPLETE, &mut [request[0], 0]).unwrap();
+            call(&mut r, worker, RECEIVE, &mut request).unwrap();
+            assert_eq!((request[3] as u32, request[3] >> 32), (5, context));
+        }
+        assert_eq!(call(&mut r, worker, RECEIVE, &mut request), Err(EAGAIN));
+        let other = virtgpu::open(&mut r, 1, 0).unwrap();
+        assert_eq!(call(&mut r, other, CONTEXT, &mut args), Ok(None));
+        call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        call(&mut r, worker, COMPLETE, &mut [request[0], 0]).unwrap();
+        r.monotonic_ticks = r.clock_deadline.unwrap();
+        wake_readiness_waiters(&mut r, READY_TIMER | READY_DRM_SYNC);
+        RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, 0));
+    }
+}
+
+#[test]
+fn expired_blob_cannot_write_output_and_releases_the_exact_renderer_resource() {
+    let mut r = runtime();
+    let (worker, client) = setup(&mut r);
+    let mut create = [2 | (1 << 32), 0, 4096, 0, 0, 0];
+    assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(None));
+    let mut request = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    let resource = request[4] as u32;
+    let context = request[3] >> 32;
+    r.monotonic_ticks = r.clock_deadline.unwrap();
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(ETIMEDOUT as isize)));
+    create[1] = u64::MAX;
+    call(&mut r, worker, COMPLETE, &mut [request[0], 0]).unwrap();
+    assert_eq!(create[1], u64::MAX);
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    assert_eq!(
+        (request[3] as u32, request[3] >> 32, request[4] as u32),
+        (4, context, resource)
+    );
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut request), Err(EAGAIN));
+}
+
+#[test]
+fn failed_control_alarm_leaves_no_job_or_context_reservation() {
+    let mut r = runtime();
+    let (worker, client) = register(&mut r, 2);
+    let params = [1u64, 4];
+    let mut args = [1, params.as_ptr() as u64];
+    r.alarm_error = true;
+    assert_eq!(call(&mut r, client, CONTEXT, &mut args), Err(EIO));
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
+    assert!(r.readiness_waiters.gpu.is_empty());
+    r.alarm_error = false;
+    assert_eq!(call(&mut r, client, CONTEXT, &mut args), Ok(None));
+}
+
+#[test]
+fn last_render_close_stops_live_rings_before_releasing_their_blobs() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let id = r.files[client].resource;
+    let render = r.poll_objects.drm_mut(id).unwrap().render.as_mut().unwrap();
+    render.resources.insert(1, 13);
+    render.resources.insert(2, 14);
+    render.resources.insert(3, 15);
+    render.release(2);
+    r.poll_objects.remove(id);
+    let mut request = [0; 6];
+    for pair in [(4, 14), (5, 0), (4, 13), (4, 15)] {
+        call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        assert_eq!((request[3] as u32, request[4] as u32), pair);
+        assert_eq!(request[3] >> 32, id as u64);
+    }
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut request), Err(EAGAIN));
+}

@@ -374,6 +374,10 @@ pub(super) fn retry(
     let slot = r.managed_slot(pid).ok_or(ESRCH)?;
     if let Some(pending) = r.readiness_waiters.gpu.get(&slot) {
         return match pending.status.get() {
+            None if deadline.is_some_and(|ticks| ticks <= r.monotonic_ticks) => {
+                pending.expire(ETIMEDOUT);
+                Err(ETIMEDOUT)
+            }
             None => Ok(None),
             Some(0) => Ok(Some(0)),
             Some(error) => Err(error),

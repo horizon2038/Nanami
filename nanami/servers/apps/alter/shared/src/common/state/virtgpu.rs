@@ -63,6 +63,27 @@ pub struct Pending {
     pub pid: Word,
     pub output: Word,
     pub status: Cell<Option<i32>>,
+    pub broker: Weak<Broker>,
+    pub token: u64,
+}
+
+impl Pending {
+    // Only the supervisor touches the queue. Drop an unconsumed request
+    // immediately. A dispatched one keeps its token for a late reply so
+    // the worker can release any context or resource it created.
+    pub fn expire(&self, error: i32) {
+        let Some(broker) = self.broker.upgrade() else {
+            return;
+        };
+        let mut queue = broker.queue.borrow_mut();
+        if let Some((_, completion)) = queue.active.get(&self.token) {
+            completion.finish(error);
+        } else if let Some(index) = queue.jobs.iter().position(|j| j.header.token == self.token) {
+            if let Some(completion) = queue.jobs.remove(index).and_then(|j| j.completion) {
+                completion.finish(error);
+            }
+        }
+    }
 }
 
 pub type Fence = Rc<Cell<Option<i32>>>;
@@ -212,11 +233,15 @@ impl Drop for Render {
     fn drop(&mut self) {
         if let Some(broker) = self.broker.upgrade() {
             let mut queue = broker.queue.borrow_mut();
-            for &resource in self.resources.values() {
-                queue.retire(UNREF, self.context, resource);
-            }
+            // An exiting client may leave a live decoder on one of
+            // these blobs. Stop the context and its ring threads before
+            // releasing their backing stores. Explicit GEM_CLOSE while
+            // the context is live still detaches its individual resource.
             if self.rings != 0 {
                 queue.retire(CLOSE, self.context, 0);
+            }
+            for &resource in self.resources.values() {
+                queue.retire(UNREF, self.context, resource);
             }
         }
     }

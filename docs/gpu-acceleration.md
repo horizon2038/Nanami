@@ -1450,13 +1450,15 @@ not measure the number of avoided messages in a different run.
 | 4 | protocol | 469.066 / 492.509 | 135.024 / 128.327 | 323 | 0 |
 | 4 | futex | 147.693 / 141.808 | 132.499 / 128.587 | 10 | 75 |
 | 4 | futex repeat | 154.172 / 151.476 | 141.425 / 141.288 | 12 | 71 |
+| 4 | private client only | 425.117 / 423.735 | 120.373 / 116.407 | 291 | 0 |
+| 4 | private server only | 428.524 / 424.662 | 106.881 / 103.354 | 269 | 0 |
 
 Both mixed combinations completed. With a stock renderer the client
 took the protocol path for all 65 notifications on one vCPU. In the
 four-vCPU repeat two racing notifications also used the protocol.
 The worker received fewer control submissions. One-vCPU frame time
-changed little. The slow four-vCPU serial pair was an outlier compared
-to earlier unmodified Mesa runs. Keep the shared wake opt-in.
+changed little. Both mixed four-vCPU runs also had slow serial passes but faster
+parallel passes. The result depends on scheduling and workload. Keep the shared wake opt-in.
 
 On teardown keep the original condition signal as well. The ring
 thread can also sleep in vkr_ring_wait_virtqueue_seqno, which continues
@@ -1464,3 +1466,50 @@ to use the condition variable. Rebuilt the private server from the
 pinned upstream source. The KVM protocol repeat exited in QEMU with
 signal 11 during firmware startup, before the loader or guest. Exclude
 this boot and the earlier firmware-only timeouts from rendering data.
+
+### Linux client exit and unresponsive renderer
+
+The recovery fixture starts two clients, exits one with status 73
+immediately after the second queue submission without a wait or Vulkan
+teardown, then verifies the survivor and a new process on the same
+render node. This exercises process cleanup. It does not force a GPU
+hang. The host Linux direct Lavapipe control passed with the survivor
+and replacement verifying 512 measured frames.
+
+Bound synchronous VirtGPU OPEN and BLOB waits with a 30 s monotonic
+control deadline. These calls allocate a context or backing memory.
+They have no application deadline. Leave asynchronous submit and
+explicit sync waits alone. Use Alter's existing readiness timer and
+lose only the affected context. Remove an undispatched request on
+timeout. For dispatched requests retain the token to acknowledge a
+late response, with no live client output pointer. Return CLOSE or
+UNREF on late successful creation. An already published completion
+wins over a simultaneous alarm. Do not publish an operation if arming
+the alarm fails. Host linux-readiness passed 236 tests including these
+cases. A timed out worker can retain dispatched entries until it
+responds or exits, bounded by the existing queue limit.
+
+With the original close order all three surviving leaders exited
+successfully under the distribution stack on 1 and 4 vCPUs. A
+one-vCPU guest console nevertheless showed a command stream error
+in vkQueueSubmit in the terminated client. In virglrenderer 1.2.0,
+vkr_context_destroy_resource marks an active ring or decoder using
+the resource as fatal. Render::drop had queued UNREF for all remaining
+blobs ahead of CLOSE. Close the context first so vkr_context_destroy
+stops the rings before dropping those resources. Keep individual live
+GEM_CLOSE detaches unchanged. The order test brings linux-readiness to
+237 passes. The freshly rebuilt private server also passed the initial
+one-vCPU recovery run with 30 direct wakes and 13 control submits.
+Four vCPUs passed on the same server with 216 direct wakes and
+13 control submits. Recheck both stacks after changing the release
+order. No GPU device reset was involved.
+
+After changing the release order, KVM on one and four vCPUs passed
+with both the distribution stack and the private shared-wake stack.
+Each boot had one status 73 after submit, three distinct successful
+vk-check exits, a successful worker exit and 512 verified measured
+frames. No command stream errors appeared in the captured consoles.
+One four-vCPU retry followed a firmware-only timeout. The private
+runs recorded 31 and 38 direct wakes respectively, plus one protocol
+notification on four vCPUs. The forced exit can race natural completion,
+so it does not establish that an in-flight hardware command was aborted.

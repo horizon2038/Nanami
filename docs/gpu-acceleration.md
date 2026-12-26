@@ -2149,3 +2149,52 @@ correctness. As above, each lag sample covers 16 modern sequence events.
 The roughly 12 ms tails did not recur in either control. These short
 runs are consistent with measurement interference and do not prove a
 cause. Compare timings with capture disabled for longer experiments.
+
+### Private i915 request handling
+
+RCS now uses the driver-private context in exec.rs. It resolves pinned
+driver buffers and sync objects in context-local tables. Validate engine
+selection, NO_RELOC, HANDLE_LUT, object metadata, binary fences and the
+typed timeline subset. Reject duplicate signals and non-increasing
+timeline signals. An unmet dependency returns Blocked without posting
+or spinning. Only confirmed retirement publishes signals. Uncertain
+completion leaves the VM mapped and unusable. Failure to arm or loss of
+a message with confirmed engine retirement permits unbinding. There is
+no new device request, client command channel or kernel modification.
+
+All 78 Intel host tests passed. Two optional Linux tests also passed on
+the seven PCI identities above. The new host observer takes the real
+execbuffer structures produced by Mesa 26.0.3 immediately before its
+inert test handler. It snapshots BO metadata under the shim handle lock.
+Adding and dropping a lookup reference had changed a reused size in an
+early observer. The corrected observer preserves handle sizes across
+initialization and work. The test passes the typed metadata and private
+copies of the final batch bytes through the adapter. It walks every
+PTE, compares the batch data, refuses execution and checks that signals
+remain unset. The application must report the pixel mismatch. Actual
+requests used binary signal arrays and, for HasVK initialization, a
+nonzero length with no array. Timeline behavior was unit tested.
+
+For these CPU-only timings use the earlier four-core affinity, real
+cache writeback, 2048 iterations per worker and three sweeps. Take
+the median per column across all ID runs in each family. The baseline
+includes bind and retire. The adapter includes handle resolution,
+validation, binding, rejection and unwind. Neither time includes trace
+parsing or inspection. No DMA allocation occurred after warmup.
+
+| Producer | Workers | Baseline p50 ns | Adapter p50 ns | Adapter p95 ns | Pairs/s |
+|---|---:|---:|---:|---:|---:|
+| HasVK | 1 | 5360 | 5535 | 5746 | 176377 |
+| HasVK | 4 | 6182 | 6266 | 6838 | 612393 |
+| ANV | 1 | 6923 | 7103 | 7344 | 137630 |
+| ANV | 4 | 8676 | 8726 | 9468 | 441537 |
+
+One-worker median cost increased by 175–180 ns. Throughput scaled
+3.47x and 3.21x respectively. The live Nanami producer remains the
+trusted memory-write probe. A resident Mesa backend, full buffer and
+external-memory lifetimes, physical interrupts and hardware rendering
+still need integration or hardware validation.
+
+The x86-64 MSI probe build passed the 1-vCPU Linux atomic display and
+4-vCPU stock Venus X11 KVM runs, including Honoka frame captures and
+process exits. Both use the software Vulkan backend and VirtIO display.

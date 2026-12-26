@@ -687,3 +687,21 @@ poll wakeup, a completed sync_file and Vulkan fence and the expected
 contents of all 256 KiB. Each endpoint must report 16 pending imports.
 The upstream virglrenderer 1.2.0 and Lavapipe combination timed out
 without the pending fence reset patch.
+
+To check i915 request fields, sync objects and batch bytes, build the
+additional host observer in the trusted Mesa 26.0.3 tools build. Use
+the same environment and compiler dependencies as its Ninja build.
+
+```sh
+python3 tests/graphics/mesa-exec.py out/mesa-anv
+NANAMI_MESA_INTEL="$PWD/out/mesa-anv" NANAMI_MESA_TOOLS="$PWD/out/mesa-anv" \
+NANAMI_VK_CHECK="$PWD/out/intel/vk-check" taskset -c 0,2,4,6 \
+  cargo test --release --manifest-path tests/native-performance/Cargo.toml \
+  --test gpu-blt -- mesa_execbuffer_requests --ignored --nocapture --test-threads=1
+```
+
+The new library is separate from the original test library. The test
+requires both initialization and a draw/compute submit. Its inspection
+engine refuses execution after checking translation and batch selection.
+No packet reaches a GPU. A successful render with this library would
+invalidate the test. Keep it out of Nanami images and hardware runs.

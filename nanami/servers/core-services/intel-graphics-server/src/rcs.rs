@@ -2,9 +2,10 @@
 //! private MI batch. No client-supplied commands or memory are accepted.
 use crate::{
     blt,
+    exec::{self, Binding, Completion, ExecBuffer, Outcome, Point, Retirement},
     execlist::{Queue, Streamer},
     gen9::{Registers, PAGE_BYTES},
-    softpin::{GpuBuffer, Object, Submission, ADDRESS_48, PINNED, WRITE},
+    softpin::{ADDRESS_48, PINNED, WRITE},
     topology::Topology,
 };
 use nanami_runtime::{RequestError, Word};
@@ -101,6 +102,69 @@ impl Sources {
     }
 }
 
+struct RenderEngine<'a, 'b, R> {
+    regs: &'a mut R,
+    queue: Queue,
+    timer: Word,
+    mode: Probe<'b>,
+}
+
+impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
+    fn tables(&mut self) -> &mut crate::ppgtt::PageTables {
+        &mut self.queue.tables
+    }
+
+    fn post(&mut self, batch: Word) -> Retirement {
+        let regs = &mut *self.regs;
+        let queue = &mut self.queue;
+        let timer = self.timer;
+        // Only the ring writes the GGTT completion fence. A MI store in
+        // the batch alone cannot retire the context.
+        let words = [
+            blt::commands::MI_ARB_ENABLE,
+            MI_BATCH_BUFFER_START_PPGTT,
+            batch as u32,
+            (batch >> 32) as u32,
+            PIPE_CONTROL,
+            CS_STALL | DC_FLUSH | POST_SYNC_IMMEDIATE | GLOBAL_GTT,
+            queue.fence() as u32,
+            0,
+            queue.next_id(),
+            0,
+            MI_USER_INTERRUPT,
+            0,
+        ];
+        let (retirement, delivery) = match &mut self.mode {
+            Probe::Poll => (queue.submit(regs, &words[..10], || {}), Ok(())),
+            Probe::Interrupt(message) => {
+                let message = &mut **message;
+                let sources = match Sources::arm(regs, message) {
+                    Ok(sources) => sources,
+                    Err(error) => {
+                        // The descriptor never reached ELSP.
+                        return Retirement::Rejected(error);
+                    }
+                };
+                let mut delivery = Err(RequestError::Transport);
+                let retired = queue.submit(regs, &words, || delivery = message.wait(timer));
+                let source = sources.disarm(regs, message);
+                (retired, delivery.and(source))
+            }
+        };
+        if let Err(error) = retirement {
+            let reset = Streamer::Render.reset(regs, timer);
+            nanami_runtime::println!("[intel-graphics] RCS timeout reset={:?}", reset);
+            return Retirement::Uncertain(error);
+        }
+        // A lost MSI fails the probe even when the fence and context
+        // save permit unbinding. Never reset an already retired streamer.
+        match delivery {
+            Ok(()) => Retirement::Retired,
+            Err(error) => Retirement::Rejected(error),
+        }
+    }
+}
+
 /// Require the same GT1/GT2 inventory and full retirement as the boot
 /// handoff. The live blitter owns the GT/render forcewake references.
 pub fn probe(
@@ -120,25 +184,36 @@ pub fn probe(
     {
         return Err(RequestError::Unsupported);
     }
-    let mut queue = Queue::new(regs, Streamer::Render, entries, timer, policy)?;
-    let buffer = GpuBuffer::allocate(PAGE_BYTES)?;
-    let output = GpuBuffer::allocate(PAGE_BYTES)?;
+    let queue = Queue::new(regs, Streamer::Render, entries, timer, policy)?;
+    let mut context = exec::Context::new(
+        1,
+        RenderEngine {
+            regs,
+            queue,
+            timer,
+            mode,
+        },
+    );
+    let local = context.allocate(1, PAGE_BYTES)?;
+    let output = context.allocate(2, PAGE_BYTES)?;
+    context.add_sync(1, Completion::Binary(false))?;
     // Exercise the upper canonical half of the VM with a guard page
     // at its top. None of the render data has a global GGTT alias.
     let dest = 0usize.wrapping_sub(2 * PAGE_BYTES);
     let objects = [
-        Object {
-            buffer: &output,
+        Binding {
+            handle: 2,
+            alignment: PAGE_BYTES,
             offset: dest,
             flags: PINNED | ADDRESS_48 | WRITE,
         },
-        Object {
-            buffer: &buffer,
+        Binding {
+            handle: 1,
+            alignment: PAGE_BYTES,
             offset: dest - PAGE_BYTES,
             flags: PINNED | ADDRESS_48,
         },
     ];
-    let local = buffer.local();
     // STORE_DATA_IMM uses a 48-bit field, unlike the full canonical
     // address in BATCH_BUFFER_START.
     let dest_high = ((dest >> 32) & 0xffff) as u32;
@@ -161,55 +236,21 @@ pub fn probe(
         core::ptr::copy_nonoverlapping(commands.as_ptr(), local as *mut u32, commands.len());
     }
     crate::cache::flush(local, core::mem::size_of_val(&commands));
-    let submission = Submission::bind(
-        &mut queue.tables,
-        &objects,
-        0,
-        core::mem::size_of_val(&commands),
-    )?;
-    // Only the ring writes the GGTT completion fence. A MI store in
-    // the batch alone cannot retire the context.
-    let words = [
-        blt::commands::MI_ARB_ENABLE,
-        MI_BATCH_BUFFER_START_PPGTT,
-        submission.batch as u32,
-        (submission.batch >> 32) as u32,
-        PIPE_CONTROL,
-        CS_STALL | DC_FLUSH | POST_SYNC_IMMEDIATE | GLOBAL_GTT,
-        queue.fence() as u32,
-        0,
-        queue.next_id(),
-        0,
-        MI_USER_INTERRUPT,
-        0,
-    ];
-    let (retirement, delivery) = match mode {
-        Probe::Poll => (queue.submit(regs, &words[..10], || {}), Ok(())),
-        Probe::Interrupt(message) => {
-            let sources = match Sources::arm(regs, message) {
-                Ok(sources) => sources,
-                Err(error) => {
-                    // The descriptor never reached ELSP.
-                    submission.retire(&mut queue.tables)?;
-                    return Err(error);
-                }
-            };
-            let mut delivery = Err(RequestError::Transport);
-            let retired = queue.submit(regs, &words, || delivery = message.wait(timer));
-            let source = sources.disarm(regs, message);
-            (retired, delivery.and(source))
-        }
-    };
-    if let Err(error) = retirement {
-        let reset = Streamer::Render.reset(regs, timer);
-        nanami_runtime::println!("[intel-graphics] RCS timeout reset={:?}", reset);
-        return Err(error);
+    let result = context.submit(&ExecBuffer {
+        context: 1,
+        flags: exec::NO_RELOC | exec::HANDLE_LUT | exec::FENCE_ARRAY,
+        batch_start: 0,
+        batch_length: core::mem::size_of_val(&commands) as u32,
+        objects: &objects,
+        points: &[Point {
+            handle: 1,
+            flags: exec::SIGNAL,
+            value: 0,
+        }],
+    })?;
+    if result != Outcome::Complete || context.completion(1) != Some(Completion::Binary(true)) {
+        return Err(RequestError::Protocol);
     }
-    // Lost MSI and genuine engine hangs are distinct. A missing message
-    // fails the IRQ test but never resets an already retired streamer.
-    submission.retire(&mut queue.tables)?;
-    delivery?;
-    let output = output.local();
     crate::cache::flush(output, PAGE_BYTES);
     // SAFETY: both completion records and engine idle have been observed.
     for index in 0..PAGE_BYTES / 4 {

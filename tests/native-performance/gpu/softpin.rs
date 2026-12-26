@@ -110,12 +110,7 @@ fn late_conflict_rolls_back_only_new_mappings_and_batch_order_is_preserved() {
 // interval across workers, and individual bind+retire latency.
 #[cfg(target_arch = "x86_64")]
 fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> (u128, u128, u128) {
-    use std::{sync::Barrier, time::Instant};
-    const N: usize = 2048;
-    let barrier = Barrier::new(workers);
-    let worker = || {
-        let hardware = reset();
-        cache::HOST_FLUSH.set(true);
+    measure_edits(workers, |timer| {
         let mut table = ppgtt::PageTables::new(8).unwrap();
         let buffers: Vec<_> = layout
             .iter()
@@ -126,25 +121,52 @@ fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> 
             .zip(&buffers)
             .map(|((address, _), buffer)| object(buffer, *address))
             .collect();
+        timer.run(|| {
+            let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
+            std::hint::black_box(work.batch);
+            work.retire(&mut table).unwrap();
+        })
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+use std::{sync::Barrier, time::Instant};
+#[cfg(target_arch = "x86_64")]
+type Sample = (Instant, Instant, Vec<u128>);
+#[cfg(target_arch = "x86_64")]
+pub(super) struct Timer<'a>(&'a Barrier, Hardware);
+
+#[cfg(target_arch = "x86_64")]
+impl Timer<'_> {
+    pub(super) fn run(self, mut submit: impl FnMut()) -> Sample {
+        const N: usize = 2048;
+        let Self(barrier, hardware) = self;
         let mut latencies = Vec::with_capacity(N);
-        Submission::bind(&mut table, &objects, offset, len)
-            .unwrap()
-            .retire(&mut table)
-            .unwrap();
+        submit();
         let memory = hardware.0.borrow().memory.len();
         barrier.wait();
         let start = Instant::now();
         for _ in 0..N {
             let t = Instant::now();
-            let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
-            std::hint::black_box(work.batch);
-            work.retire(&mut table).unwrap();
+            submit();
             latencies.push(t.elapsed().as_nanos());
         }
         let end = Instant::now();
         cache::HOST_FLUSH.set(false);
         assert_eq!(hardware.0.borrow().memory.len(), memory);
         (start, end, latencies)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn measure_edits(
+    workers: usize,
+    setup: impl Fn(Timer) -> Sample + Sync,
+) -> (u128, u128, u128) {
+    let barrier = Barrier::new(workers);
+    let worker = || {
+        cache::HOST_FLUSH.set(true);
+        setup(Timer(&barrier, reset()))
     };
     let runs: Vec<_> = std::thread::scope(|scope| {
         let tasks: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
@@ -166,13 +188,82 @@ fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> 
 #[test]
 #[ignore = "needs a trusted host vk-check, ANV/HasVK ICDs and Mesa DRM test library"]
 fn mesa_execbuffer_layouts() {
+    mesa_submits(
+        "src/intel/tools/libintel_noop_drm_shim.so",
+        "submit",
+        |pci, trace| {
+            let hardware = reset();
+            let mut table = ppgtt::PageTables::new(8).unwrap();
+            let mut found = false;
+            for batch in trace.split("Batch offset=").skip(1) {
+                let (header, body) = batch.split_once('\n').unwrap();
+                let (offset, len) = header.split_once(" len=").unwrap();
+                let hex =
+                    |v: &str| usize::from_str_radix(v.strip_prefix("0x").unwrap(), 16).unwrap();
+                let offset = hex(offset);
+                let len = hex(len.split_whitespace().next().unwrap());
+                let mut buffers = Vec::new();
+                let mut names = Vec::new();
+                for line in body
+                    .lines()
+                    .filter_map(|s| s.trim_start().strip_prefix("BO: addr="))
+                {
+                    let (start, end) = line
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    let start = hex(start);
+                    let size = hex(end).checked_sub(start).unwrap() + 1;
+                    assert!(size <= 64 << 20 && buffers.len() < 256);
+                    buffers.push((GpuBuffer::allocate(size).unwrap(), start, size));
+                    names.push(line.split_once(" name=").unwrap().1);
+                }
+                assert_eq!(names.last(), Some(&"batch"));
+                let objects: Vec<_> = buffers
+                    .iter()
+                    .map(|(buffer, address, _)| object(buffer, *address))
+                    .collect();
+                let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
+                assert_eq!(work.batch, objects.last().unwrap().offset + offset);
+                let mut pages = 0;
+                for (buffer, address, size) in &buffers {
+                    let model = hardware.0.borrow();
+                    for delta in (0..*size).step_by(PAGE) {
+                        assert_eq!(
+                            model.ppgtt(table.root(), address + delta),
+                            buffer.local() + delta
+                        );
+                        pages += 1;
+                    }
+                }
+                work.retire(&mut table).unwrap();
+                if !names.contains(&"user") {
+                    continue;
+                }
+                assert!(names.contains(&"shaders") || names.contains(&"instruction pool"));
+                assert!(objects.iter().any(|o| o.offset >> 47 == 0x1ffff));
+                assert!(objects.iter().any(|o| o.offset < 1 << 32));
+                found = true;
+                let layout: Vec<_> = buffers.iter().map(|(_, va, size)| (*va, *size)).collect();
+                for workers in [1, 4] {
+                    let (median, p95, rate) = measure(&layout, offset, len, workers);
+                    std::println!("PCI {pci} {} BOs {pages} pages workers={workers} ns p50={median} p95={p95} pairs/s={rate}",objects.len());
+                }
+            }
+            assert!(found, "{trace}");
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mesa_submits(shim_path: &str, debug: &str, inspect: impl Fn(&str, &str)) {
     use std::{env, path::PathBuf, process::Command};
     let driver = PathBuf::from(env::var_os("NANAMI_MESA_INTEL").unwrap()).join("src/intel");
-    let shim = PathBuf::from(env::var_os("NANAMI_MESA_TOOLS").unwrap())
-        .join("src/intel/tools/libintel_noop_drm_shim.so");
+    let shim = PathBuf::from(env::var_os("NANAMI_MESA_TOOLS").unwrap()).join(shim_path);
     assert!(shim.is_file());
     for pci in ["1616", "1626", "1912", "193b", "5916", "5917", "3e92"] {
-        let hardware = reset();
         let suffix = if pci.starts_with("16") { "_hasvk" } else { "" };
         let manifest = driver.join(format!(
             "vulkan{suffix}/intel{suffix}_devenv_icd.x86_64.json"
@@ -183,7 +274,7 @@ fn mesa_execbuffer_layouts() {
             .env("VK_DRIVER_FILES", manifest)
             .env("MESA_SHADER_CACHE_DISABLE", "true")
             .env("INTEL_STUB_GPU_DEVICE_ID", pci)
-            .env("INTEL_DEBUG", "submit")
+            .env("INTEL_DEBUG", debug)
             .output()
             .unwrap();
         let trace = String::from_utf8(run.stderr).unwrap();
@@ -195,64 +286,6 @@ fn mesa_execbuffer_layouts() {
             "{trace}"
         );
         assert!(stdout.contains(&format!("vendor=0x8086 pci=0x{pci}")));
-        let mut table = ppgtt::PageTables::new(8).unwrap();
-        let mut found = false;
-        for batch in trace.split("Batch offset=").skip(1) {
-            let (header, body) = batch.split_once('\n').unwrap();
-            let (offset, len) = header.split_once(" len=").unwrap();
-            let hex = |v: &str| usize::from_str_radix(v.strip_prefix("0x").unwrap(), 16).unwrap();
-            let offset = hex(offset);
-            let len = hex(len.split_whitespace().next().unwrap());
-            let mut buffers = Vec::new();
-            let mut names = Vec::new();
-            for line in body
-                .lines()
-                .filter_map(|s| s.trim_start().strip_prefix("BO: addr="))
-            {
-                let (start, end) = line
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .split_once('-')
-                    .unwrap();
-                let start = hex(start);
-                let size = hex(end).checked_sub(start).unwrap() + 1;
-                assert!(size <= 64 << 20 && buffers.len() < 256);
-                buffers.push((GpuBuffer::allocate(size).unwrap(), start, size));
-                names.push(line.split_once(" name=").unwrap().1);
-            }
-            assert_eq!(names.last(), Some(&"batch"));
-            let objects: Vec<_> = buffers
-                .iter()
-                .map(|(buffer, address, _)| object(buffer, *address))
-                .collect();
-            let work = Submission::bind(&mut table, &objects, offset, len).unwrap();
-            assert_eq!(work.batch, objects.last().unwrap().offset + offset);
-            let mut pages = 0;
-            for (buffer, address, size) in &buffers {
-                let model = hardware.0.borrow();
-                for delta in (0..*size).step_by(PAGE) {
-                    assert_eq!(
-                        model.ppgtt(table.root(), address + delta),
-                        buffer.local() + delta
-                    );
-                    pages += 1;
-                }
-            }
-            work.retire(&mut table).unwrap();
-            if !names.contains(&"user") {
-                continue;
-            }
-            assert!(names.contains(&"shaders") || names.contains(&"instruction pool"));
-            assert!(objects.iter().any(|o| o.offset >> 47 == 0x1ffff));
-            assert!(objects.iter().any(|o| o.offset < 1 << 32));
-            found = true;
-            let layout: Vec<_> = buffers.iter().map(|(_, va, size)| (*va, *size)).collect();
-            for workers in [1, 4] {
-                let (median, p95, rate) = measure(&layout, offset, len, workers);
-                std::println!("PCI {pci} {} BOs {pages} pages workers={workers} ns p50={median} p95={p95} pairs/s={rate}",objects.len());
-            }
-        }
-        assert!(found, "{trace}");
+        inspect(pci, &trace);
     }
 }

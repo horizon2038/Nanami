@@ -15,6 +15,8 @@ use std::{
 macro_rules! println { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/exec.rs"]
+mod exec;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/execlist.rs"]
 mod execlist;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/gen9.rs"]
@@ -911,6 +913,8 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
     assert!(engine.map(gpu + 1, physical, PAGE).is_err());
 }
 
+#[path = "gpu/exec.rs"]
+mod exec_tests;
 #[path = "gpu/softpin.rs"]
 mod softpin_tests;
 #[path = "gpu/rcs.rs"]

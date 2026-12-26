@@ -9,6 +9,7 @@ mod cache;
 mod connector;
 mod ddc;
 mod edid;
+mod exec;
 mod execlist;
 mod gen9;
 mod gpu;

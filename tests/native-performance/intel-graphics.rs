@@ -15,6 +15,8 @@ mod gpu_provider;
 pub use gpu_provider::{cpu_copy, cpu_fill, Allocation, Buffer};
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/exec.rs"]
+mod exec;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/execlist.rs"]
 mod execlist;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/ppgtt.rs"]

@@ -1,6 +1,6 @@
 //! One synchronous, fenced request on a modern PCI split control virtqueue.
 //! DMA is explicitly released only after reset acknowledgement or detach.
-use crate::wire;
+use crate::{interrupt::Receiver, wire};
 use core::{
     ptr,
     sync::atomic::{fence, Ordering},
@@ -37,13 +37,65 @@ const DESCRIPTOR_WRITE: u16 = 2;
 const AVAILABLE_NO_INTERRUPT: u16 = 1;
 
 pub trait Transport {
+    fn enable_interrupt(&mut self, _receiver: &mut Option<Receiver>) -> Result<bool, RequestError> {
+        Ok(false)
+    }
+    fn disable_interrupt(&mut self) -> Result<(), RequestError> {
+        Ok(())
+    }
     fn read(&self, offset: Word, width: Word) -> u32;
     fn write(&mut self, offset: Word, width: Word, value: u32);
     fn notify(&mut self, offset: Word) -> Result<(), RequestError>;
     fn notify_offset(&self, queue_offset: u32) -> Result<Word, RequestError>;
 }
 
+#[derive(Default)]
+struct Profile {
+    transfers: u32,
+    flushes: u32,
+    transfer_waits: u32,
+    flush_waits: u32,
+    sleeps: u32,
+    interrupts: u32,
+}
+
+impl Profile {
+    fn record(&mut self, command: &wire::Command, sleeps: u32, delayed: bool, interrupted: bool) {
+        if option_env!("NANAMI_FB_PROFILE") != Some("1") {
+            return;
+        }
+        match wire::read32(command.bytes(), 0) {
+            wire::TRANSFER => {
+                self.transfers += 1;
+                self.transfer_waits += delayed as u32;
+            }
+            wire::FLUSH => {
+                self.flushes += 1;
+                self.flush_waits += delayed as u32;
+            }
+            _ => return,
+        }
+        self.sleeps += sleeps;
+        self.interrupts += interrupted as u32;
+        if self.transfers + self.flushes == 64 {
+            nanami_runtime::println!(
+                "[virtio-gpu.perf] transfer-waits={}/{} flush-waits={}/{} sleeps={} irqs={}",
+                self.transfer_waits,
+                self.transfers,
+                self.flush_waits,
+                self.flushes,
+                self.sleeps,
+                self.interrupts
+            );
+            *self = Self::default();
+        }
+    }
+}
+
 pub struct Queue<T> {
+    profile: Profile,
+    irq: Option<Receiver>,
+    interrupt_enabled: bool,
     transport: T,
     claimed: bool,
     pub failed: bool,
@@ -75,6 +127,9 @@ impl<T: Transport> Queue<T> {
     pub fn new(transport: T, timer: Word) -> Self {
         Self {
             transport,
+            profile: Profile::default(),
+            irq: None,
+            interrupt_enabled: false,
             claimed: false,
             failed: false,
             physical: 0,
@@ -104,6 +159,10 @@ impl<T: Transport> Queue<T> {
         // Do not destroy its existing scanout merely to report inapplicability.
         if !self.claimed {
             return Ok(());
+        }
+        if self.interrupt_enabled {
+            self.transport.disable_interrupt()?;
+            self.interrupt_enabled = false;
         }
         self.transport.write(STATUS, 1, 0);
         for _ in 0..100 {
@@ -175,7 +234,19 @@ impl<T: Transport> Queue<T> {
             store16(local + AVAIL, AVAILABLE_NO_INTERRUPT);
         }
         self.transport.write(QUEUE_SIZE, 2, size as u32);
-        self.transport.write(QUEUE_VECTOR, 2, 0xffff);
+        self.interrupt_enabled = self.transport.enable_interrupt(&mut self.irq)?;
+        if self.interrupt_enabled {
+            self.transport.write(QUEUE_VECTOR, 2, 0);
+            if self.transport.read(QUEUE_VECTOR, 2) != 0 {
+                self.transport.disable_interrupt()?;
+                self.interrupt_enabled = false;
+            } else {
+                nanami_runtime::println!("[virtio-gpu] controlq MSI-X enabled");
+            }
+        }
+        if !self.interrupt_enabled {
+            self.transport.write(QUEUE_VECTOR, 2, 0xffff);
+        }
         for (offset, address) in [
             (QUEUE_DESCRIPTORS, physical),
             (QUEUE_AVAILABLE, physical + AVAIL),
@@ -262,7 +333,9 @@ impl<T: Transport> Queue<T> {
         }
         fence(Ordering::SeqCst);
         self.transport.notify(self.notify)?;
-        for _ in 0..250 {
+        let mut interrupted = false;
+        let mut delayed = false;
+        for attempt in 0..=250 {
             if self.transport.read(STATUS, 1) & (NEEDS_RESET | FAILED) != 0 {
                 return Err(RequestError::Transport);
             }
@@ -285,9 +358,37 @@ impl<T: Transport> Queue<T> {
                     return Err(RequestError::Protocol);
                 }
                 self.used = used;
+                self.profile.record(
+                    command,
+                    if self.interrupt_enabled { 0 } else { attempt },
+                    delayed,
+                    interrupted,
+                );
                 return Ok(());
             }
-            self.pause()?;
+            delayed = true;
+            if self.interrupt_enabled {
+                let irq = self.irq.as_mut().ok_or(RequestError::Protocol)?;
+                let used_index = self.local + USED + 2;
+                let expected = self.used;
+                // Suppress interrupts for inline completion. Recheck after
+                // arming to cover a completion between the check and store.
+                unsafe {
+                    store16(self.local + AVAIL, 0);
+                }
+                fence(Ordering::SeqCst);
+                let result = if unsafe { load16(used_index) } == expected {
+                    irq.wait(self.timer, || unsafe { load16(used_index) } != expected)
+                } else {
+                    Ok(false)
+                };
+                unsafe {
+                    store16(self.local + AVAIL, AVAILABLE_NO_INTERRUPT);
+                }
+                interrupted = result?;
+            } else if attempt < 250 {
+                self.pause()?;
+            }
         }
         Err(RequestError::Transport)
     }

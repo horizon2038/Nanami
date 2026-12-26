@@ -53,6 +53,10 @@ parser.add_argument("--gpu", choices=("std", "virtio"), default="std",
                     help="select the emulated display; defaults to the framebuffer regression")
 parser.add_argument("--expect-virtio-gpu", action="store_true",
                     help="require the selected virtio-gpu service and Honoka GPU protocol canvas")
+parser.add_argument("--virtio-gpu-no-msix", action="store_true",
+                    help="remove VirtIO MSI-X vectors to exercise timer completion")
+parser.add_argument("--expect-virtio-msix", action="store_true",
+                    help="require MSI-X control queue routing before scanout")
 parser.add_argument("--virtio-gpu-iommu", action="store_true",
                     help="offer unsupported ACCESS_PLATFORM to test pre-activation framebuffer fallback")
 parser.add_argument("--network", action="store_true", help="attach an isolated user-mode virtio NIC (no external network access)")
@@ -90,6 +94,10 @@ if args.expect_framebuffer and args.expect_virtio_gpu:
     parser.error("framebuffer and native virtio-gpu expectations are mutually exclusive")
 if args.expect_virtio_gpu and args.gpu != "virtio":
     parser.error("--expect-virtio-gpu requires --gpu virtio")
+if args.virtio_gpu_no_msix or args.expect_virtio_msix:
+    if args.gpu != "virtio" or args.virtio_gpu_iommu or (args.virtio_gpu_no_msix and args.expect_virtio_msix):
+        parser.error("select a single MSI-X configuration with --gpu virtio and without IOMMU")
+    args.expect_display_transactions = True
 if args.virtio_gpu_iommu and args.gpu != "virtio":
     parser.error("--virtio-gpu-iommu requires --gpu virtio")
 repo = pathlib.Path(__file__).resolve().parents[2]
@@ -169,6 +177,8 @@ command = [
 ]
 if args.gpu == "virtio":
     gpu = "virtio-vga,addr=2,xres=1920,yres=1080"
+    if args.virtio_gpu_no_msix:
+        gpu += ",vectors=0"
     if args.virtio_gpu_iommu:
         gpu += ",iommu_platform=on"
     command += ["-vga", "none", "-device", gpu]
@@ -221,6 +231,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
             if f"display transactions ready kind={kind}" not in text or "initial render done" not in text:
                 raise RuntimeError("Honoka did not initialize display transactions and render")
+            if args.expect_virtio_msix or args.virtio_gpu_no_msix:
+                if ("controlq MSI-X enabled" in text) != args.expect_virtio_msix:
+                    raise RuntimeError("Unexpected VirtIO control queue interrupt mode")
             print(f"PASS {kind} display transactions (smp={args.smp})", flush=True)
         if args.expect_framebuffer:
             text = serial.read_text(errors="replace")

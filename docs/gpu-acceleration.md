@@ -270,3 +270,54 @@ trips in a serial workload, with different service placement. It does not
 measure thread wake latency or throughput under parallel submission. SMP 4
 latency increased across all six operations. Avoid these control RPCs per
 Vulkan draw. Evaluate per-session shared data paths separately.
+
+## VirtIO 2D completion cost
+
+The control queue used 1 ms timer sleeps after an incomplete status check.
+Enabled opt-in counters with NANAMI_FB_PROFILE=1. On 2026-12-26 a KVM
+`--gpu virtio --gpu-resources --expect-display-transactions` run at each
+CPU count passed the resource suite. Counted the first 64 TRANSFER and
+FLUSH requests and the five complete Honoka intervals after the first.
+Before MSI-X the results were as follows.
+
+| vCPUs | Transfers delayed | Flushes delayed | Sleeps | Frames | Compose µs/frame | Present µs/frame |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16/32 | 3/32 | 19 | 41 | 57.83 | 974.15 |
+| 4 | 12/32 | 5/32 | 17 | 42 | 283.86 | 2315.33 |
+
+Investigate control queue interrupt delivery, retaining the used ring checks
+and a bounded timeout. [VirtIO 1.2, sections 2.7 and 4.1](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+describe split ring suppression and the PCI vector selection interface.
+
+### MSI-X trial
+
+On a supported PC99 device the PCI transport bounds-checks the MSI-X table
+against BAR size and the other mapped PCI regions. It masks unused entries,
+programs the first entry with the receiver granted by Alpha, and verifies
+the control queue vector selection. On incomplete commands the driver clears
+interrupt suppression, issues a full barrier, rechecks the used index and
+only then waits on a private notification. A single replaceable watchdog
+bounds a stalled wait to 250 ms plus scheduling. The driver still validates
+the status bits, used-ring advancement, descriptor, response and fence.
+The normal service port and A9N kernel are unchanged.
+
+| vCPUs | Transfers delayed | Flushes delayed | Sleeps | IRQ observed | Frames | Compose µs/frame | Present µs/frame |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 11/32 | 5/32 | 0 | 2 | 41 | 50.29 | 412.29 |
+| 4 | 19/32 | 2/32 | 0 | 5 | 42 | 267.07 | 861.90 |
+
+The IRQ column counts delayed requests that consumed a receiver badge.
+The recheck often sees the completion before sleeping. Both resource
+benchmarks passed. The observed mean presentation times fell by 58% and
+63% in these single-run samples. This is a virtual 2D control queue result.
+It does not measure the Vulkan path. All 14 host virtio-gpu tests passed
+including early notifications, watchdog timeout, DMA retention, MSI-X table
+placement and masking. With QEMU vectors=0, the 1-vCPU test passed through
+the timer path with 20 sleeps and zero IRQs. Use `--virtio-gpu-no-msix` or
+`--expect-virtio-msix` with `--gpu virtio` to exercise the two modes.
+
+The 4-vCPU MSI-X KMS triangle and teardown passed. The first IOMMU fallback
+attempt timed out with only 43 bytes of OVMF escape sequences before boot.
+A fresh boot with the same 4-vCPU image and `--virtio-gpu-iommu` declined
+ACCESS_PLATFORM before scanout, selected the framebuffer transaction path
+and passed events-test.

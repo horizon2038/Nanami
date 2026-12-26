@@ -80,6 +80,11 @@ struct Model {
     released: Vec<usize>,
     fail_share: bool,
     pci_command: u32,
+    msix: bool,
+    acks: usize,
+    alarm: usize,
+    clock: usize,
+    complete_on_alarm: bool,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -118,6 +123,11 @@ impl Default for Model {
             released: Vec::new(),
             fail_share: false,
             pci_command: 0,
+            msix: false,
+            acks: 0,
+            alarm: 0,
+            clock: 0,
+            complete_on_alarm: false,
         }
     }
 }
@@ -338,6 +348,17 @@ impl Model {
 }
 struct Hardware;
 impl Transport for Hardware {
+    fn enable_interrupt(
+        &mut self,
+        irq: &mut Option<interrupt::Receiver>,
+    ) -> Result<bool, RequestError> {
+        if model(|m| m.msix) {
+            *irq = Some(interrupt::Receiver::new()?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn read(&self, offset: Word, width: Word) -> u32 {
         assert!(matches!(width, 1 | 2 | 4) && offset % width == 0);
         model(|m| match offset {
@@ -455,6 +476,7 @@ pub fn request_mmio(physical: Word, bytes: Word) -> Result<(Word, Word), Request
     model(|m| Ok((physical, m.local(physical, bytes))))
 }
 pub mod timer {
+    pub use super::irq::{timer_service_set_alarm_ticks, MonotonicReader};
     pub fn timer_service_sleep_milliseconds(
         _: usize,
         ms: usize,
@@ -492,8 +514,12 @@ pub mod pci {
         width: Word,
         value: u32,
     ) -> Result<(), RequestError> {
-        assert_eq!((offset, width), (4, 2));
-        model(|m| m.pci_command = value);
+        assert_eq!(width, 2);
+        model(|m| match offset {
+            4 => m.pci_command = value,
+            0x76 => m.cfg[offset..offset + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+            _ => panic!("unexpected configuration write"),
+        });
         Ok(())
     }
     pub fn probe_bar(_: Word, _: Address, index: Word) -> Result<Bar, RequestError> {
@@ -951,7 +977,11 @@ fn transaction_test_never_touches_the_queue_and_commit_releases_after_flush() {
     // Drop the peer mapping first. request_mapping_release in this model
     // represents the server unpin, which must always follow DETACH.
     model(|m| {
-        let memory = m.memory.iter_mut().find(|item| item.local == local).unwrap();
+        let memory = m
+            .memory
+            .iter_mut()
+            .find(|item| item.local == local)
+            .unwrap();
         assert_eq!(memory.refs, 2);
         memory.refs -= 1;
     });
@@ -970,4 +1000,96 @@ fn transaction_test_never_touches_the_queue_and_commit_releases_after_flush() {
 
 #[path = "gpu/runtime.rs"]
 mod resource_runtime;
-pub use resource_runtime::{ipc, request_memory_create, request_notification_port_copy};
+pub use resource_runtime::{request_memory_create, request_notification_port_copy};
+#[path = "virtio-gpu/irq.rs"]
+mod irq;
+pub use irq::{device, ipc, request_irq_receiver, request_notification_port_create, IRQ_MESSAGE};
+#[path = "../../nanami/servers/core-services/virtio-gpu-server/src/interrupt.rs"]
+mod interrupt;
+
+#[test]
+fn msix_uses_pci_table_and_masks_unused_entries() {
+    reset();
+    let (_, mmio) = request_dma(65536).unwrap();
+    model(|m| {
+        m.memory.last_mut().unwrap().physical = 0xd0000000;
+        m.cfg[0x65] = 0x74;
+        m.cfg[0x74..0x78].copy_from_slice(&[0x11, 0, 2, 0]);
+        wire::put32(&mut m.cfg, 0x78, 0x4004);
+        wire::put32(&mut m.cfg, 0x7c, 0x5004);
+    });
+    unsafe {
+        store32(mmio + 0x2008, 1);
+    }
+    let device = pci::Device {
+        address: pci::Address::new(0, 2, 0),
+        vendor_id: 0x1af4,
+        device_id: 0x1050,
+        class: 0x030000,
+        header: 0,
+    };
+    let mut transport = transport_pci::Pci::new(1, device).unwrap();
+    let mut receiver = None;
+    assert!(transport.enable_interrupt(&mut receiver).unwrap());
+    assert_eq!(pci::read(1, device.address, 0x76, 2).unwrap(), 0x8002);
+    for (i, value) in [(0, 0xfee07000), (1, 0), (2, 0x52), (3, 0), (7, 1), (11, 1)] {
+        assert_eq!(unsafe { load32(mmio + 0x4000 + 4 * i) }, value);
+    }
+    transport.disable_interrupt().unwrap();
+    assert_eq!(pci::read(1, device.address, 0x76, 2).unwrap(), 0x4002);
+    for bad in [0x3004, 0x0084, 0x5004, 0xfffc, 0x4007] {
+        model(|m| wire::put32(&mut m.cfg, 0x78, bad));
+        assert!(transport_pci::Pci::new(1, device).is_err());
+    }
+}
+
+#[test]
+fn delayed_queue_rechecks_after_arm_and_ignores_early_interrupts() {
+    for complete_on_alarm in [false, true] {
+        reset();
+        model(|m| {
+            m.msix = true;
+            m.delay = 2;
+            m.complete_on_alarm = complete_on_alarm;
+        });
+        let mut queue = queue();
+        let reply = queue
+            .execute(
+                &wire::Command::display_info(),
+                wire::OK_DISPLAY_INFO,
+                wire::DISPLAY_INFO_BYTES,
+            )
+            .unwrap();
+        assert!(wire::display_info(reply).is_ok());
+        model(|m| {
+            assert_eq!(m.acks, if complete_on_alarm { 1 } else { 3 });
+            assert_eq!(m.alarm, 250);
+            assert_eq!(m.regs[26], 0);
+            let flags = m.local(m.address(40), 2);
+            assert_eq!(unsafe { load16(flags) }, 1);
+        });
+        queue.reset().unwrap();
+    }
+}
+
+#[test]
+fn interrupt_timeout_pins_backing_until_acknowledged_reset() {
+    reset();
+    model(|m| {
+        m.msix = true;
+        m.fault = Fault::Stuck;
+    });
+    let mut queue = queue();
+    assert!(queue
+        .execute(
+            &wire::Command::display_info(),
+            wire::OK_DISPLAY_INFO,
+            wire::DISPLAY_INFO_BYTES
+        )
+        .is_err());
+    assert!(queue.failed);
+    assert_eq!(model(|m| m.clock), 250);
+    assert!(model(|m| m.released.is_empty()));
+    queue.reset().unwrap();
+    assert_eq!(model(|m| m.memory.len()), 0);
+}

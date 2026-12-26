@@ -1,5 +1,8 @@
 //! Native launcher-side Venus client. Vulkan objects, encoding and decoding
 //! run in this process. Only virglrenderer and its ICD use the Linux ABI.
+mod surface;
+
+use self::surface::Surface;
 use super::{connect_timer_service, AlterClient};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nanami_client::{
@@ -48,6 +51,7 @@ struct Connection<'a> {
     sender: Sender<'a>,
     reply: &'a [AtomicU32],
     pages: [Word; wire::MAX_EXPORT_PAGES],
+    surface: &'a mut Option<Surface>,
 }
 
 fn request(
@@ -121,6 +125,26 @@ impl Connection<'_> {
                 return Err(RequestError::Protocol);
             }
             return Ok(());
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn nn_venus_present(c: &mut Connection<'_>, width: Word, height: Word) -> i32 {
+    let mut present = || {
+        if c.surface.is_none() {
+            *c.surface = Some(Surface::open(width, height)?);
+        }
+        c.surface
+            .as_ref()
+            .ok_or(RequestError::Protocol)?
+            .present(&c.pages, width, height)
+    };
+    match present() {
+        Ok(()) => 0,
+        Err(e) => {
+            rt::println!("[native.venus] present failed={}", e);
+            -1
         }
     }
 }
@@ -235,6 +259,7 @@ fn run(
     ring: Word,
     reply: Word,
     timer: Word,
+    surface: &mut Option<Surface>,
 ) -> Result<Report, RequestError> {
     if ring == 0 || reply == 0 || ring == reply || (ring | reply | launcher.shm) & 4095 != 0 {
         return Err(RequestError::Protocol);
@@ -251,6 +276,7 @@ fn run(
         sender: Sender::attach(words(ring, channel::DATA + wire::RING_BYTES))?,
         reply: words(reply, wire::PAGE),
         pages: [0; wire::MAX_EXPORT_PAGES],
+        surface,
     };
     let mut report = Report {
         version: 0,
@@ -309,7 +335,8 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         }
         wake()?;
     };
-    let result = run(launcher, pid, ring, reply, timer);
+    let mut surface = None;
+    let result = run(launcher, pid, ring, reply, timer, &mut surface);
     let release_command = rt::request_mapping_release(ring, wire::PAGE);
     let release_reply = rt::request_mapping_release(reply, wire::PAGE);
     let close = request(launcher, pid, wire::CLOSE, 0, 0);
@@ -328,6 +355,11 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         }
     }
     timer::timer_service_set_alarm_ticks(timer, slot, None)?;
+    // Keep the test window visible for the independent display capture.
+    let mut surface = surface.ok_or(RequestError::Protocol)?;
+    rt::println!("[native.venus] window ready");
+    timer::timer_service_sleep_on_notification_milliseconds(timer, 1500, slot)?;
+    surface.close()?;
     let end = report
         .name
         .iter()

@@ -336,3 +336,10 @@ the image to a freshly cleared buffer, executes the compute XOR, and
 makes shader writes visible to the host. The test checks every word
 outside the diagonal, allowing either edge fill rule. Device creation,
 shader compilation, host clear and verification are outside the timing.
+
+After readback the client copies the unmodified BGRA attachment
+using Vulkan. It sends the result to a native Honoka window, held
+for 1.5 seconds outside the benchmark. QEMU checks the diagonal
+and both color regions independently of guest-reported results.
+The software presentation path copies to the logical framebuffer.
+It does not measure scanout latency.

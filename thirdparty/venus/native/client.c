@@ -31,6 +31,7 @@ static inline size_t nn_strlen(const char *s) {
 // operation. The local pointers below are never sent over the transport.
 struct connection;
 extern uint64_t nn_venus_clock_ns(struct connection *);
+extern int nn_venus_present(struct connection *, size_t, size_t);
 extern int nn_venus_map(struct connection *, uint64_t, size_t);
 extern volatile uint32_t *nn_venus_page(struct connection *, size_t);
 extern int nn_venus_control(struct connection *, const uint32_t *, size_t);

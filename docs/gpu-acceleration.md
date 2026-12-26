@@ -1026,3 +1026,26 @@ Total Vulkan reset/submit/wait time was 207.841 and 505.806 ms
 respectively. The path used Lavapipe. It remains a native test client
 with a limited Venus codec, without a public general-purpose Vulkan
 implementation. The Linux renderer owns the real Vulkan ICD.
+
+Baseline runs with three context waits per frame (64 frames each)
+gave 207.841, 209.228 and 202.957 ms on 1 vCPU, and 505.806, 491.094
+and 542.172 ms on 4 vCPUs. Medians were 3.248 and 7.903 ms per frame.
+A subsequent clean boot record from the first four-CPU native run
+confirmed CPU 3, the VirtIO GPU queue IRQ grant and controlq MSI-X
+enablement together. This resolves the earlier uncertainty about
+enabling MSI-X in these images. It does not count delivered interrupts.
+
+Next change: send the ordered reset, submit and bounded wait in one
+ring publication, checking three separate result replies. Present
+a fresh Vulkan transfer from the original BGRA attachment on a native
+Honoka window after the timed section. A single copy into the Honoka
+logical framebuffer is still required.
+
+After batching, successful 64-frame runs measured 157.184, 165.181
+and 151.144 ms with one CPU, and 336.727, 385.134 and 454.012 ms
+with four. All six passed the QEMU triangle test and the per-frame
+pixel checks. A separate 4-vCPU attempt stalled in OVMF before
+Nanami started. Its retry overlapped the stalled VM and gave the
+454.012 ms sample. The three-run medians dropped by about 24% at
+both CPU counts. The four-CPU workload is still slower. These are
+single-stream latency results on KVM, without hardware rendering.

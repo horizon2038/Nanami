@@ -23,6 +23,32 @@ static bool frame_matches(struct stream *s, struct nn_report *report) {
     return true;
 }
 
+// The three result-only replies are serialized in the same order as
+// their commands. A Vulkan error or a missing reply fails the whole frame.
+static bool submit_frame(struct stream *s, VkDevice device, VkQueue queue,
+                         const VkSubmitInfo *submit, VkFence fence) {
+    const uint64_t timeout = 5000000000ull;
+    struct vn_cs_encoder *enc = begin(s, true);
+    vn_encode_vkResetFences(enc, REPLY, device, 1, &fence);
+    vn_encode_vkQueueSubmit(enc, REPLY, queue, 1, submit, fence);
+    vn_encode_vkWaitForFences(enc, REPLY, device, 1, &fence, VK_TRUE, timeout);
+    size_t bytes = vn_sizeof_vkResetFences_reply(device, 1, &fence)
+                 + vn_sizeof_vkQueueSubmit_reply(queue, 1, submit, fence)
+                 + vn_sizeof_vkWaitForFences_reply(device, 1, &fence, VK_TRUE, timeout);
+    if (!execute(s, VK_COMMAND_TYPE_vkResetFences_EXT, bytes)) return false;
+    if (vn_decode_vkResetFences_reply(&s->dec, device, 1, &fence) != VK_SUCCESS)
+        return false;
+    uint32_t op;
+    vn_cs_decoder_peek(&s->dec, sizeof(op), &op, sizeof(op));
+    if (op != VK_COMMAND_TYPE_vkQueueSubmit_EXT ||
+        vn_decode_vkQueueSubmit_reply(&s->dec, queue, 1, submit, fence) != VK_SUCCESS)
+        return false;
+    vn_cs_decoder_peek(&s->dec, sizeof(op), &op, sizeof(op));
+    return op == VK_COMMAND_TYPE_vkWaitForFences_EXT &&
+        vn_decode_vkWaitForFences_reply(&s->dec, device, 1, &fence, VK_TRUE, timeout) == VK_SUCCESS &&
+        !s->dec.failed && s->dec.available == 0;
+}
+
 static int render_frames(struct stream *s, struct nn_report *report, VkDevice device,
                          const VkPhysicalDeviceMemoryProperties *properties,
                          VkQueue queue, VkBuffer out, VkCommandPool commands, VkFence fence) {
@@ -238,9 +264,7 @@ static int render_frames(struct stream *s, struct nn_report *report, VkDevice de
             for (unsigned k = 0; k < 4096 / sizeof(*page); ++k) page[k] = 0;
         }
         const uint64_t start = nn_venus_clock_ns(s->connection);
-        CHECK(51, vkResetFences, device, 1, &fence);
-        CHECK(52, vkQueueSubmit, queue, 1, &submit, fence);
-        CHECK(53, vkWaitForFences, device, 1, &fence, VK_TRUE, 5000000000ull);
+        if (!submit_frame(s, device, queue, &submit, fence)) return 51;
         const uint64_t end = nn_venus_clock_ns(s->connection);
         if (!start || end <= start) return 54;
         report->render_ns += end - start;
@@ -248,7 +272,28 @@ static int render_frames(struct stream *s, struct nn_report *report, VkDevice de
         ++report->frames;
     }
 
+    // Preserve the computed readback checks. Present a fresh copy of the
+    // attachment after them so the compositor receives unmodified BGRA.
+    HANDLE(VkCommandBuffer, copy);
+    CHECK(57, vkAllocateCommandBuffers, device, &cmd_info, &copy);
+    if (!copy) return 57;
+    CHECK(58, vkBeginCommandBuffer, copy, &recording);
+    enc = begin(s, true);
+    vn_encode_vkCmdCopyImageToBuffer(enc, 0, copy, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        out, 1, &(VkBufferImageCopy){
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {SIDE, SIDE, 1},
+        });
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vn_encode_vkCmdPipelineBarrier(enc, 0, copy, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+    vn_encode_vkEndCommandBuffer(enc, REPLY, copy);
+    if (!RESULT(vkEndCommandBuffer, copy)) return 59;
+    submit.pCommandBuffers = &copy;
+    if (!submit_frame(s, device, queue, &submit, fence)) return 60;
+    if (nn_venus_present(s->connection, SIDE, SIDE)) return 61;
+
     enc = begin(s, false);
+    vn_encode_vkFreeCommandBuffers(enc, 0, device, commands, 1, &copy);
     vn_encode_vkFreeCommandBuffers(enc, 0, device, commands, 1, &cmd);
     vn_encode_vkDestroyFramebuffer(enc, 0, device, framebuffer, NULL);
     vn_encode_vkDestroyImageView(enc, 0, device, view, NULL);

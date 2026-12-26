@@ -454,6 +454,17 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return re.search(
                         r"\[ *native\.venus\] PASS renderer=(\d+) version=0x[0-9a-f]+ api=0x[0-9a-f]+ "
                         r"vendor=0x10005 device=0x[0-9a-f]+ type=4 name=llvmpipe[^\n]*\n", run)
+                screenshot = logs / "triangle.ppm"
+                def native_frame(text):
+                    if native_device(text):
+                        raise RuntimeError("Native Vulkan window closed before triangle capture")
+                    if not re.search(r"\[ *native\.venus\] window ready", text[start:]):
+                        return False
+                    screenshot.unlink(missing_ok=True)
+                    send(f"screendump {screenshot}")
+                    return has_triangle(screenshot)
+                wait_for(native_frame)
+                print("PASS native Vulkan triangle on Honoka display", flush=True)
                 device = wait_for(native_device)
                 metrics = re.search(
                     r"\[ *native\.venus\] properties=64 single-ns=([1-9]\d*) batch4-ns=([1-9]\d*)\n",

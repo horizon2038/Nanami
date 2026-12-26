@@ -491,9 +491,20 @@ Add `--venus-cpu-wsi` for the software WSI comparison.
 The client checks the Xfwm4 EWMH identity, then creates a regular
 managed window. The test moves the software cursor to the screen
 corner, checks the complete image on Honoka and requests logout.
-It requires successful exits from the Vulkan client, Xfwm4, panel,
-desktop, session manager, logout tool, Xorg and xinit. This tests
-software presentation through Xfce with compositing disabled.
+The client subscribes to X11 property changes before checking both
+EWMH owner pointers and the manager name. Missing properties may
+appear during startup. Malformed or inconsistent values still fail.
+The xinit client runs dbus-run-session, then checks for remaining
+panel, desktop and WM processes in its own group. The stage compiles
+wait-desktop with the host C compiler for this x86-64 root. It waits
+on pidfds so the X server is available while these clients finish.
+Re-stage the Xfce fixture before running the new harness.
+
+The harness requires successful leader exits from the Vulkan client,
+Xfwm4, panel, desktop, session manager, logout tool, dbus-run-session,
+wait-desktop, Xorg and xinit. This tests software presentation through
+Xfce with compositing disabled. The settings daemon is outside that
+list and can still receive SIGHUP during xinit teardown.
 
 ### Native client
 

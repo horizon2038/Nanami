@@ -1,4 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "wsi.h"
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,30 +28,72 @@ static void open_headless(struct swapchain *chain, VkInstance instance) {
 
 static xcb_atom_t atom(xcb_connection_t *conn, const char *name) {
     xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn,
-        xcb_intern_atom(conn, 1, strlen(name), name), NULL);
+        xcb_intern_atom(conn, 0, strlen(name), name), NULL);
     require(reply && reply->atom, name);
     xcb_atom_t id = reply->atom;
     free(reply);
     return id;
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    require(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "monotonic clock");
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// XDG autostart and WM initialization can overlap. Subscribe before
+// the first read and check XCB's event queue before sleeping on its fd.
+static xcb_get_property_reply_t *wm_property(xcb_connection_t *conn, xcb_window_t window,
+                                             xcb_atom_t key, int64_t deadline) {
+    uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(conn, window, XCB_CW_EVENT_MASK, &mask);
+    for (;;) {
+        xcb_get_property_reply_t *reply = xcb_get_property_reply(conn,
+            xcb_get_property(conn, 0, window, key, XCB_GET_PROPERTY_TYPE_ANY, 0, 32), NULL);
+        require(reply != NULL, "EWMH read");
+        if (reply->type != XCB_ATOM_NONE) {
+            mask = 0;
+            xcb_change_window_attributes(conn, window, XCB_CW_EVENT_MASK, &mask);
+            return reply;
+        }
+        free(reply);
+        for (;;) {
+            int64_t remaining = deadline - monotonic_ms();
+            require(remaining > 0, "EWMH startup timeout");
+            xcb_generic_event_t *ev = xcb_poll_for_event(conn);
+            if (ev) {
+                const xcb_property_notify_event_t *change = (const void *)ev;
+                int changed = (ev->response_type & 127) == XCB_PROPERTY_NOTIFY &&
+                              change->window == window && change->atom == key;
+                free(ev);
+                if (changed) break;
+                continue;
+            }
+            require(!xcb_connection_has_error(conn), "X connection during WM startup");
+            struct pollfd p = { .fd = xcb_get_file_descriptor(conn), .events = POLLIN };
+            int ready = poll(&p, 1, (int)remaining);
+            if (ready < 0 && errno == EINTR) continue;
+            require(ready > 0 && (p.revents & POLLIN), "EWMH startup poll");
+        }
+    }
+}
+
 static void check_xfwm(xcb_connection_t *conn, xcb_window_t root) {
+    int64_t deadline = monotonic_ms() + 30000;
     xcb_atom_t check = atom(conn, "_NET_SUPPORTING_WM_CHECK");
     xcb_window_t manager = root;
     for (int i = 0; i < 2; ++i) {
-        xcb_get_property_reply_t *r = xcb_get_property_reply(conn,
-            xcb_get_property(conn, 0, manager, check, XCB_ATOM_WINDOW, 0, 1), NULL);
-        require(r && r->format == 32 && r->value_len == 1, "EWMH window manager");
+        xcb_get_property_reply_t *r = wm_property(conn, manager, check, deadline);
+        require(r->type == XCB_ATOM_WINDOW && r->format == 32 && r->value_len == 1 &&
+                r->bytes_after == 0, "EWMH window manager");
         xcb_window_t owner;
         memcpy(&owner, xcb_get_property_value(r), sizeof(owner));
         free(r);
         require(owner && owner != root && (!i || owner == manager), "EWMH owner");
         manager = owner;
     }
-    xcb_get_property_reply_t *r = xcb_get_property_reply(conn,
-        xcb_get_property(conn, 0, manager, atom(conn, "_NET_WM_NAME"),
-                         XCB_GET_PROPERTY_TYPE_ANY, 0, 32), NULL);
-    require(r && r->format == 8 && r->value_len >= 5 &&
+    xcb_get_property_reply_t *r = wm_property(conn, manager, atom(conn, "_NET_WM_NAME"), deadline);
+    require(r->format == 8 && r->value_len >= 5 &&
             !strncasecmp(xcb_get_property_value(r), "Xfwm4", 5), "Xfwm4");
     printf("Xfce window manager=%.*s\n", (int)r->value_len, (char *)xcb_get_property_value(r));
     free(r);

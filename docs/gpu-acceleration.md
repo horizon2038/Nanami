@@ -3458,3 +3458,30 @@ submission or display traffic in the measured operation. With four
 vCPUs a larger payload had little impact compared with the scheduling
 and notification overhead. This is a one-run observation per cell on
 the WSL2 host above. It does not establish causality.
+
+### Xfce startup and logout ordering
+
+A full syscall trace changed the startup order. The Vulkan client
+finished its X property queries, wrote 35 bytes to stderr (consistent
+with the missing EWMH manager diagnostic), then exited 1. No triangle
+appeared and the 210 s capture deadline expired. The stderr text was
+obscured by Xorg. Discard this trace for timing. Subscribe to X11
+PropertyNotify before requesting either owner pointer and the name.
+If absent, wait on the connection with a common monotonic deadline.
+Reject wrong types, owners and names as before.
+
+The [xinit client lifetime](https://manpages.debian.org/trixie/xinit/xinit.1.en.html)
+gates server shutdown. A new group signal diagnostic on verbose
+Linux tasks showed xinit sending SIGHUP to its negative client PGID
+before sending SIGTERM to Xorg. Keep the client group leader alive
+through dbus-run-session and use pidfds to finish any remaining
+panel, WM and desktop exits. The host checks both additional leaders.
+On the new 4-vCPU release the panel exited after dbus-run-session.
+On 1 vCPU it exited before. In both cases the panel was already
+gone by the pidfd scan. All required leaders returned zero, including
+the panel. xfsettingsd still received SIGHUP during xinit teardown.
+The helper's live and already-exited PID cases passed on native Linux.
+The two ordinary KVM runs passed the stock Venus triangle capture
+through Honoka's image stream in 22.926 s (4) and 23.706 s (1)
+including desktop launch, hold and teardown. No timing results with
+full syscall tracing are used.

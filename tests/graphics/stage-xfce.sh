@@ -28,6 +28,7 @@ XML
 printf 'root:x:0:0:root:/root:/bin/sh\n' >"$root/etc/passwd"
 printf 'root:x:0:\n' >"$root/etc/group"
 printf '127.0.0.1 localhost nanami\n' >"$root/etc/hosts"
+"${CC:-cc}" -O2 -std=c11 -Wall -Wextra -Werror "$here/wait-desktop.c" -o "$root/bin/wait-desktop"
 cp "$here/alter-xfce.sh" "$root/bin/"
 cat >"$root/etc/xdg/autostart/nanami-graphics.desktop" <<'DESKTOP'
 [Desktop Entry]

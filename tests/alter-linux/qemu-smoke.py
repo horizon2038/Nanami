@@ -864,7 +864,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if wayland:
                     required += ("weston",)
                 if output == "xfce":
-                    required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout", "xfce4-session")
+                    required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout",
+                                 "xfce4-session", "dbus-run-session", "wait-desktop")
                 for image in required:
                     if not re.search(
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(image) + '"', run

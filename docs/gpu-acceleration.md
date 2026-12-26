@@ -3308,3 +3308,77 @@ The shared ImageSwapchain implementation passed native Vulkan on
 X11 verified the registered pair, Xorg cursor and triangle on four.
 Only the common client, Honoka protocol and tests for synchronous
 clients are retained in this checkpoint. Linux streaming follows.
+
+### Nested KVM scheduling observations
+
+The test host reports 6.18.40.1-microsoft-standard-WSL2, Microsoft
+hypervisor, AMD-V, 8 cores with SMT and no cgroup CPU quota. KVM has
+nested virtualization and NPT enabled. There is a WSL /dev/dxg outside
+the filesystem sandbox but no DRM render node. All GPU measurements
+here identify the CPU ICD in the guest.
+
+One native Vulkan run per row, order 4 shared, 4 fixed, 1 fixed, 1
+shared. QEMU allowed CPUs 1,3,5,7,9,11 (one per reported core).
+Fixed vCPUs individually use the first N IDs. KVM statistics are
+cumulative deltas during the whole program, including the screen
+hold. Wait is the sum of Linux schedstat runnable delays across vCPU
+threads, distinct from halt time. It excludes any scheduling delays
+not visible to the WSL kernel.
+
+| vCPUs / affinity | migrations | wait ms | KVM exits | IRQ injections | halt wakes | 35 blends ms | 64 draws ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 shared | 64 | 3.945 | 74339 | 12890 | 4932 | 137.624 | 229.077 |
+| 4 fixed | 0 | 21.270 | 75301 | 13166 | 5181 | 171.666 | 250.137 |
+| 1 fixed | 0 | 0.243 | 17812 | 666 | 441 | 68.206 | 127.355 |
+| 1 shared | 0 | 0.202 | 17731 | 666 | 458 | 68.872 | 126.291 |
+
+All four passed. Removing migrations did not recover single-vCPU
+latency. The aggregate exits include additional idle vCPUs. This
+comparison cannot identify the cost of Hyper-V, IPC, interrupt
+delivery or virtualization separately. A matched bare Linux KVM
+host is still needed to measure the incremental WSL2 cost.
+
+### Registered Linux image stream
+
+When packed images are supported, Linux allocates three per session.
+The consumer holds its front, the producer owns its writable back,
+and a single acquire-release swap trades one slot with the mailbox.
+The exchange tracks whether an unread image is pending. Overwriting
+a pending entry reclaims that unconsumed image without a second
+notification. Each slot carries two compact damage lists relative
+to either possible previous front. Never overwrite the held front.
+No new renderer, driver or kernel authority is granted.
+
+The first streaming release passed 840 host tests (9 opt-in) including
+100,000 concurrent exchanges, skipping 15 intermediate images, late
+notifications, release order and stale-slot repair. KVM Linux atomic
+on 4 and 1 vCPUs and Xorg on 4 verified registered publication,
+triangle pixels, cursor and guest exit. Full / clipped / test-only
+blocks of 32 plus 128 cursor moves took 6.852 / 2.416 / 1.451 /
+1.641 ms on four and 44.785 / 33.807 / 1.377 / 35.968 ms on one.
+The four-vCPU cursor time fell by 97% from synchronous handoff.
+The one-vCPU full/partial blocks still regressed relative to the
+shared canvas. Next measure the number of notifications and bytes
+copied to repair old slots, and hold the stream front across bands
+until a complete asynchronous frame has been presented.
+
+The next build (NANAMI_KMS_PROFILE=1) holds a stream front until
+the last band is complete. A deferred wake reads the newest slot once
+after presentation even if the window moved or changed stacking index.
+The asynchronous scheduler test and a 159-frame client/compositor
+test with sparse slot repairs and a 70-update pause both passed.
+KVM verified atomic, cursor and triangle output in all four runs.
+
+| vCPUs | placement | notifications / 263 commits | repair bytes | 32 full ms | 32 sparse ms | 128 cursor ms | KVM exits |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | shared | 261 | 45108512 | 24.055 | 12.727 | 32.483 | 64010 |
+| 4 | shared | 36 | 30362912 | 6.571 | 2.466 | 1.678 | 229312 |
+| 4 | fixed | 41 | 35278112 | 6.932 | 2.587 | 1.700 | 225842 |
+| 1 | fixed | 263 | 45108512 | 27.550 | 13.486 | 58.077 | 63992 |
+
+The cumulative per-vCPU runnable delays were 0.42 / 21.72 / 104.48 /
+0.56 ms in the same order over the whole application lifetime. These
+single observations show a large variation in scheduling, especially
+on one vCPU. The four-vCPU test coalesced many more updates than the
+one-vCPU test. Neither CPU pinning nor reducing migration was a
+consistent improvement. Retain the normal scheduler defaults.

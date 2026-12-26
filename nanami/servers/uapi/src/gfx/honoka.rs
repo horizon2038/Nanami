@@ -59,6 +59,12 @@ pub const HONOKA_REQUEST_ABORT_IMAGES: Word = 0x7019;
 pub const HONOKA_IMAGE_DAMAGE_BYTES: Word = 4096;
 pub const HONOKA_IMAGE_DAMAGE_LIMIT: Word = 64;
 
+/// Add the third image of a mailbox before the first synchronous
+/// presentation. The reply carries the producer's shared control page.
+pub const HONOKA_REQUEST_ATTACH_IMAGE_STREAM: Word = 0x701a;
+#[path = "honoka_mailbox.rs"]
+pub mod mailbox;
+
 /// Accepted once from the compositor child spawned by this Honoka instance.
 pub const HONOKA_REQUEST_ATTACH_COMPOSITOR: Word = 0x7016;
 

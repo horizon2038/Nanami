@@ -120,8 +120,14 @@ venus.add_argument("--native-vulkan", action="store_true",
                     help="run a native Venus client against the Lavapipe renderer worker")
 parser.add_argument("--host-resources", action="store_true",
                     help="record Linux host CPU time and RSS for this QEMU process")
+parser.add_argument("--kvm-stats", action="store_true",
+                    help="measure KVM exits and Linux scheduling for each vCPU during host samples")
+parser.add_argument("--pin-vcpus", metavar="LIST",
+                    help="bind vCPU threads individually to comma-separated Linux CPU IDs")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
+parser.add_argument("--expect-honoka-images", action="store_true",
+                    help="require a Linux KMS commit using a registered Honoka image stream")
 parser.add_argument("--expect-honoka-vulkan", action="store_true",
                     help="require continued Vulkan composition of translucent shell damage")
 parser.add_argument("--profile-composition", action="store_true",
@@ -430,6 +436,47 @@ with (logs / "qemu.log").open("w") as diagnostics:
 
         send(None)  # Consume the initial prompt before the first request.
 
+        vcpus = {}
+        if args.kvm_stats or args.pin_vcpus:
+            if args.accel != "kvm":
+                raise RuntimeError("--kvm-stats and --pin-vcpus require --accel kvm")
+            vcpus = {int(index): int(tid) for index, tid in re.findall(
+                rb"CPU #(\d+): thread_id=(\d+)", send("info cpus"))}
+            if set(vcpus) != set(range(args.smp)):
+                raise RuntimeError(f"Could not identify KVM vCPUs {vcpus}")
+            if args.pin_vcpus:
+                hosts = list(map(int, args.pin_vcpus.split(",")))
+                if (len(hosts) != args.smp or len(set(hosts)) != args.smp
+                        or not set(hosts) <= os.sched_getaffinity(0)):
+                    raise RuntimeError("Provide one distinct allowed CPU for each vCPU")
+                for index, tid in vcpus.items():
+                    os.sched_setaffinity(tid, {hosts[index]})
+            args.host_resources = True
+
+        def kvm_snapshot():
+            snapshot = {}
+            for index, tid in sorted(vcpus.items()):
+                thread = pathlib.Path(f"/proc/{process.pid}/task/{tid}")
+                send(f"cpu {index}")
+                raw = send("info stats vcpu * kvm")
+                values = {name.decode(): int(value) for name, value in re.findall(
+                    rb"(?m)^ +(exits|irq_exits|halt_exits|io_exits|mmio_exits|halt_wakeup|"
+                    rb"halt_wait_ns|halt_poll_success_ns|halt_poll_fail_ns|irq_injections|"
+                    rb"host_state_reload|tlb_flush) \(cumulative[^)]*\): (\d+)", raw)}
+                if "exits" not in values:
+                    raise RuntimeError("QEMU did not return cumulative KVM vCPU statistics")
+                status = (thread / "status").read_text()
+                for key in ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"):
+                    values[key] = int(re.search(rf"^{key}:\s+(\d+)$", status, re.MULTILINE)[1])
+                migrations = re.search(r"nr_migrations\s+:\s+(\d+)", (thread / "sched").read_text())
+                if migrations:
+                    values["migrations"] = int(migrations[1])
+                runtime, wait, slices = map(int, (thread / "schedstat").read_text().split())
+                values.update(runtime_ns=runtime, schedstat_wait_ns=wait, slices=slices)
+                snapshot[index] = values
+            send("cpu 0")
+            return snapshot
+
         def wait_for(predicate, timeout=None):
             if timeout is None:
                 timeout = args.timeout
@@ -545,7 +592,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     raise RuntimeError(f"Cannot read {name} from {proc}/status")
                 return int(value[1])
             return (time.monotonic_ns(), int(fields[11]) + int(fields[12]),
-                    int(fields[40]), kib("VmRSS"), kib("VmHWM"))
+                    int(fields[40]), kib("VmRSS"), kib("VmHWM"),
+                    kvm_snapshot() if args.kvm_stats else {})
 
         def report_host(phase, before):
             if before is None:
@@ -561,6 +609,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
                       f"rss-end-kib={after[3]} process-peak-kib={after[4]}")
             with (logs / "host-resources.log").open("a") as report:
                 print(sample, file=report)
+                for index, counters in after[5].items():
+                    delta = " ".join(f"{key}={value - before[5][index][key]}"
+                                     for key, value in counters.items())
+                    affinity = ",".join(map(str, sorted(os.sched_getaffinity(vcpus[index]))))
+                    print(f"KVM phase={phase} vcpu={index} affinity={affinity} {delta}", file=report)
             print(sample, flush=True)
 
         def composition_counts():
@@ -779,6 +832,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(image) + '"', run
                     ):
                         raise RuntimeError(f"Missing successful exit of {image}")
+            if args.expect_honoka_images:
+                image_stream = re.search(
+                    r"\[ *alter/linux\] Honoka image stream session=[1-9]\d* extent=[1-9]\d*x[1-9]\d*",
+                    serial.read_text(errors="replace")[start:])
+                if not image_stream:
+                    raise RuntimeError("Missing registered KMS image commit")
+                print(f"PASS {image_stream[0]} (smp={args.smp})", flush=True)
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
         if programs and (args.profile_composition or args.expect_honoka_vulkan):

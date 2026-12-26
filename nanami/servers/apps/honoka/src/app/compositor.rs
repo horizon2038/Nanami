@@ -433,15 +433,13 @@ impl Compositor {
     }
 
     pub fn invalidate_presented_framebuffers(&mut self, identifier: Word, already_polled: bool) {
-        if self.dragging_window.is_some() {
-            return;
-        }
         // Treat notifications as a set of hints, never as an exact window ID.
         // This also works with existing clients that mint only the low 32 bits.
         let hints = identifier & present_windows::HINT_MASK;
         for index in 0..MAX_WINDOWS {
             let window = self.windows[index];
             if window.used && (hints == 0 || window.id & hints != 0)
+                && (self.dragging_window.is_none() || matches!(window.surface, Surface::Registered(_)))
                 && !(already_polled && window.surface.polled())
             {
                 self.drain_window_damage(index);
@@ -1681,6 +1679,10 @@ impl Compositor {
 
     fn drain_window_damage(&mut self, index: usize) {
         let window = self.windows[index];
+        if matches!(window.surface, Surface::Registered(_)) {
+            self.acquire_stream(index);
+            return;
+        }
         if !window.visible {
             return;
         }

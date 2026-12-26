@@ -390,7 +390,7 @@ mod pidfd;
 #[path = "linux/priority.rs"]
 mod priority;
 #[path = "linux/drm_surface.rs"]
-mod drm_surface;
+pub(crate) mod drm_surface;
 #[path = "linux/deferred_mmap.rs"]
 pub mod deferred_mmap;
 #[path = "linux/fault_peer.rs"]

@@ -23,6 +23,7 @@ pub(super) struct Frame {
     index: usize,
     y: i32,
     submitted: Option<Submitted>,
+    deferred_streams: bool,
     before: Option<u64>,
 }
 
@@ -34,12 +35,25 @@ impl Frame {
             index: 0,
             y: 0,
             submitted: None,
+            deferred_streams: false,
             before: None,
         }
     }
 
     pub(super) fn active(&self) -> bool {
         self.count != 0
+    }
+
+    // A notification during composition must not replace a source
+    // between bands. The producer can keep exchanging its two other
+    // slots until presentation finishes. Re-scan the current z-order
+    // instead of retaining an index through move and close requests.
+    pub(super) fn defer_stream(&mut self) -> bool {
+        if !self.active() {
+            return false;
+        }
+        self.deferred_streams = true;
+        true
     }
 
     pub(super) fn begin(&mut self, damage: &[Rect], before: Option<u64>) {
@@ -207,6 +221,9 @@ impl Compositor {
         self.present_frame(n, self.frame.before);
         self.dirty_rects[..n].swap_with_slice(&mut self.frame.damage[..n]);
         self.frame.count = 0;
+        if core::mem::take(&mut self.frame.deferred_streams) {
+            self.acquire_deferred_streams();
+        }
         self.has_pending_render()
     }
 }

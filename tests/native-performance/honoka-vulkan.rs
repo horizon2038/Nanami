@@ -343,8 +343,14 @@ struct Compositor {
     presents: Vec<Rect>,
     overlays: std::cell::Cell<usize>,
     redraws: std::cell::Cell<usize>,
+    acquired: usize,
 }
 impl Compositor {
+    fn acquire_deferred_streams(&mut self) {
+        assert!(!self.frame.active());
+        assert!(!self.presents.is_empty());
+        self.acquired += 1;
+    }
     fn present_frame(&mut self, n: usize, before: Option<u64>) {
         assert_eq!(before, Some(11));
         self.presents.extend_from_slice(&self.dirty_rects[..n]);
@@ -406,6 +412,7 @@ fn fixture(width: usize, height: usize, values: &[u32]) -> (Compositor, Vec<u32>
         presents: Vec::new(),
         overlays: std::cell::Cell::new(0),
         redraws: std::cell::Cell::new(0),
+        acquired: 0,
     };
     c.frame.begin(&[area], Some(11));
     (c, pixels, sources)
@@ -547,4 +554,18 @@ fn clip_rejects_row_overrun_short_final_row_and_address_wrap() {
     assert!(clip(usize::MAX - 191, 192, 4).is_none());
     assert_eq!(wire::capacity(0), 0);
     assert_eq!(wire::capacity(usize::MAX), 0);
+}
+
+#[test]
+fn in_flight_bands_keep_one_stream_image_until_presentation() {
+    let (mut c, _pixels, _sources) = fixture(512, 256, &[7]);
+    assert!(!c.resume_frame());
+    assert!(c.frame.defer_stream());
+    assert!(!c.resume_frame());
+    assert!(c.frame.defer_stream());
+    assert!(!c.resume_frame());
+    assert_eq!(c.acquired, 0);
+    assert!(!c.resume_frame());
+    assert_eq!(c.acquired, 1);
+    assert!(!c.frame.defer_stream());
 }

@@ -317,3 +317,141 @@ fn producer_reuses_only_confirmed_releases_and_stops_on_lost_reply() {
         .with_borrow_mut(|server| server.take().unwrap().2.destroy_window(OWNER, id).unwrap());
     assert_eq!(gpu_mock::live(), 0);
 }
+
+#[test]
+fn stream_skips_unread_frames_without_modifying_the_displayed_slot() {
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 120, 140, 128, 96).unwrap();
+    IMAGE_SERVER.with_borrow_mut(|s| *s = Some((OWNER, DESKTOP, c)));
+    gpu_mock::caller(OWNER);
+    let mut stream = honoka_api::ImageSwapchain::open_stream(20, 21, id, 128, 96).unwrap();
+    let frame = |stream: &mut honoka_api::ImageSwapchain, color| {
+        let address = stream.buffers().unwrap().0.address();
+        unsafe {
+            std::slice::from_raw_parts_mut(address as *mut u32, 128 * 96).fill(color);
+        }
+        address
+    };
+    let consume = || {
+        IMAGE_SERVER.with_borrow_mut(|s| {
+            let c = &mut s.as_mut().unwrap().2;
+            c.invalidate_presented_framebuffers(id, false);
+            let count = c.pending_damage_for_test().len();
+            while c.render_if_needed() {}
+            count
+        })
+    };
+    let row = (140 + 30 + 10) * 800 + 120 + 4;
+    let a = frame(&mut stream, 0x123456);
+    let old = stream.writable_index().unwrap();
+    assert!(stream.present(&[]).is_err());
+    assert!(stream.publish([&[]; 3]).unwrap());
+    consume();
+    assert_eq!(pixels[row + 10] & 0xffffff, 0x123456);
+    let rect = |x| gpu::Rect {
+        x,
+        y: 10,
+        width: 3,
+        height: 6,
+    };
+    for n in 0..16 {
+        let addr = frame(&mut stream, 0xabc000 + n);
+        assert_ne!(addr, a);
+        let delta = [rect(10), rect(81)];
+        let mut lists: [&[gpu::Rect]; 3] = [&[]; 3];
+        lists[old] = &delta;
+        assert_eq!(stream.publish(lists).unwrap(), n == 0);
+    }
+    assert_eq!(unsafe { *(a as *const u32) }, 0x123456);
+    assert_eq!(consume(), 2);
+    assert_ne!(stream.buffers().unwrap().0.address(), a);
+    assert_eq!(pixels[row + 10] & 0xffffff, 0xabc00f);
+    assert_eq!(pixels[row + 25] & 0xffffff, 0x123456);
+    assert_eq!(pixels[row + 81] & 0xffffff, 0xabc00f);
+    assert_eq!(consume(), 0);
+    assert!(stream.publish([&[]; 3]).unwrap());
+    assert_eq!(stream.buffers().unwrap().0.address(), a);
+    stream.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    IMAGE_SERVER.with_borrow_mut(|s| s.take().unwrap().2.destroy_window(OWNER, id).unwrap());
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[path = "../../../nanami/servers/apps/alter/shared/src/personality/linux/drm_repair.rs"]
+mod repair;
+
+#[test]
+fn linux_slot_repairs_match_a_complete_image_after_irregular_desktop_wakes() {
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 120, 140, 128, 96).unwrap();
+    IMAGE_SERVER.with_borrow_mut(|s| *s = Some((OWNER, DESKTOP, c)));
+    gpu_mock::caller(OWNER);
+    let mut stream = honoka_api::ImageSwapchain::open_stream(20, 21, id, 128, 96).unwrap();
+    let mut stale: [repair::Damage; 3] = Default::default();
+    let mut expected = vec![0u32; 128 * 96];
+    let mut pending = false;
+    for n in 0..159usize {
+        let x = (n * 37) % 113;
+        let y = (n * 7) % 85;
+        let r = if n == 0 || n == 108 {
+            [0, 0, 128, 96]
+        } else {
+            [x, y, x + 15, y + 11]
+        };
+        let index = stream.writable_index().unwrap();
+        let (back, front) = stream.buffers().unwrap();
+        if let Some(last) = front {
+            unsafe {
+                stale[index].repair(last.address(), back.address(), 128, core::iter::once(r));
+            }
+        }
+        let image = unsafe { std::slice::from_raw_parts_mut(back.address() as *mut u32, 128 * 96) };
+        for row in r[1]..r[3] {
+            let span = row * 128 + r[0]..row * 128 + r[2];
+            let color = (n as u32 * 0x5ad7 + 0x123456) & 0xffffff;
+            expected[span.clone()].fill(color);
+            image[span].fill(color);
+        }
+        assert_eq!(image, &expected[..]);
+        for (i, damage) in stale.iter_mut().enumerate() {
+            if i == index {
+                damage.clear()
+            } else {
+                damage.extend(core::iter::once(r), 128, 96)
+            }
+        }
+        let changes = std::array::from_fn(|i| {
+            if stale[i].is_full(128, 96) {
+                &[][..]
+            } else {
+                stale[i].rects()
+            }
+        });
+        assert_eq!(stream.publish(changes).unwrap(), !pending);
+        pending = true;
+        // Include 70 skipped updates to overflow a sparse damage list.
+        if n == 0 || n == 158 || (n > 70 && n % 5 <= 1) {
+            IMAGE_SERVER.with_borrow_mut(|s| {
+                let c = &mut s.as_mut().unwrap().2;
+                c.invalidate_presented_framebuffers(id, false);
+                while c.render_if_needed() {}
+            });
+            pending = false;
+            for y in 0..96 {
+                for x in 0..128 {
+                    assert_eq!(
+                        pixels[(140 + 30 + y) * 800 + 120 + 4 + x] & 0xffffff,
+                        expected[y * 128 + x],
+                        "frame={n} x={x} y={y}"
+                    );
+                }
+            }
+        }
+    }
+    stream.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    IMAGE_SERVER.with_borrow_mut(|s| s.take().unwrap().2.destroy_window(OWNER, id).unwrap());
+    assert_eq!(gpu_mock::live(), 0);
+}

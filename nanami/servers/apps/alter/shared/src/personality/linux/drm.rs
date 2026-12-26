@@ -631,7 +631,7 @@ fn present_regions(
     let device = device_mut(runtime, id)?;
     device.full_update = true;
     device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
-    let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id))?;
+    let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id, areas.clone()))?;
     let stride = session.width * 4;
     let mut cached_page = None;
     #[cfg(feature = "syscall-scope")]

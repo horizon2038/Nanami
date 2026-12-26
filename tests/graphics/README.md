@@ -844,3 +844,34 @@ Tick frequency comes from SC_CLK_TCK. RSS is QEMU's process resident
 set at each endpoint. The peak is VmHWM since process start, including
 boot. These measurements cannot attribute memory or CPU consumption
 to a particular guest process or GPU allocation.
+
+For KVM scheduling measurements add `--kvm-stats`. This requires QEMU
+HMP support for `info cpus` and cumulative `info stats vcpu * kvm`
+counters and readable per-thread Linux procfs entries. It enables
+host sampling and records each vCPU's affinity, migrations (when
+available), scheduling, interrupt delivery and VM exits. A host
+without schedstats can report zero wait even when delayed.
+`--pin-vcpus 1,3,5,7` optionally binds four vCPU threads to distinct
+Linux CPUs within the process's allowed CPU set. The QEMU I/O threads
+retain that set. Check the topology with `lscpu -e=CPU,CORE,SOCKET`
+first. For example, on the measured host use
+
+```sh
+taskset -c 1,3,5,7,9,11 python3 tests/alter-linux/qemu-smoke.py \
+    --image "$image" --accel kvm --smp 4 --gpu virtio --storage virtio \
+    --expect-display-transactions --native-vulkan --kvm-stats \
+    --pin-vcpus 1,3,5,7 --timeout 85 --key-interval 0.1
+```
+
+Repeat without pinning, then with `--smp 1` and one or zero pins.
+Compare the same release, CPU topology and firmware when testing
+nested and bare Linux KVM. Sampling reads the threads in sequence.
+KVM exit totals include idle time, firmware activity within the
+sampling interval and every vCPU. Linux runnable delay and the time
+a vCPU spent halted are distinct. Windows-level scheduling is not
+directly observed inside WSL2.
+
+For KMS use `--venus-drm --vulkan-atomic --expect-honoka-images`
+instead of `--native-vulkan`. This checks a registered image stream
+publication, final pixels, cursor restoration, and successful guest
+exit. The same image-stream check works with `--vulkan-x11`.

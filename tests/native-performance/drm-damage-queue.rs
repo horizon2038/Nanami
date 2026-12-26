@@ -1,6 +1,12 @@
-//! Production SPSC publication and overflow RPC, without native graphics IPC.
+//! Linux image damage, mailbox handoff and compatibility queue publication.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate self as nanami_client;
+extern crate alloc;
+pub use nanami_uapi::{gfx, gpu};
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm_repair.rs"]
+mod repair;
 type Word = usize;
 const EIO: i32 = 5;
 const EBUSY: i32 = 16;
@@ -47,7 +53,7 @@ mod honoka {
         Ok(())
     }
 }
-#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm_surface.rs"]
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm_queue.rs"]
 mod surface;
 use core::sync::atomic::{AtomicUsize, Ordering};
 const WORDS: usize = protocol::HONOKA_DAMAGE_QUEUE_HEADER_WORDS
@@ -140,4 +146,99 @@ fn batch_publishes_once_across_wrap_and_overflow_keeps_the_previous_tail() {
     RPC_FAILS.with(|fails| fails.set(true));
     assert_eq!(surface::damage(&runtime, 1, areas.into_iter()), Err(EIO));
     assert_eq!(queue[3].load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn released_slot_repairs_only_previous_damage_before_a_partial_update() {
+    let (w, h) = (128usize, 64);
+    let mut a = vec![0u32; w * h];
+    let mut b = vec![0u32; w * h];
+    let mut expected = a.clone();
+    let mut stale = repair::Damage::default();
+    let full = [0, 0, w, h];
+    let first = [9, 7, 27, 16];
+    let second = [52, 23, 73, 58];
+    for (index, (areas, copied)) in [
+        (vec![full], 0),
+        (vec![full], 0),
+        (vec![first, second], w * h * 4),
+        (vec![first], 21 * 35 * 4),
+        (vec![second], 18 * 9 * 4),
+        (vec![full], 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let copied_bytes = unsafe {
+            stale.repair(
+                a.as_ptr() as usize,
+                b.as_mut_ptr() as usize,
+                w,
+                areas.iter().copied(),
+            )
+        };
+        assert_eq!(copied_bytes, copied);
+        for &[x, y, r, bottom] in &areas {
+            for row in y..bottom {
+                b[w * row + x..w * row + r].fill(index as u32 + 1);
+                expected[w * row + x..w * row + r].fill(index as u32 + 1);
+            }
+        }
+        stale.clear();
+        stale.extend(areas.into_iter(), w, h);
+        assert_eq!(b, expected);
+        std::mem::swap(&mut a, &mut b);
+    }
+    assert!(stale.is_full(w, h));
+}
+
+#[test]
+fn excessive_damage_uses_a_complete_valid_image() {
+    let mut stale = repair::Damage::default();
+    let n = protocol::HONOKA_IMAGE_DAMAGE_LIMIT;
+    stale.extend((0..n).map(|i| [i * 2, 3, i * 2 + 1, 6]), 256, 32);
+    assert_eq!(stale.rects().len(), n);
+    stale.clear();
+    stale.extend((0..=n).map(|i| [i * 2, 3, i * 2 + 1, 6]), 256, 32);
+    assert!(stale.is_full(256, 32));
+}
+
+#[test]
+fn streaming_exchange_never_tears_an_acquired_image_under_contention() {
+    use protocol::mailbox::{Exchange, READER, WRITER};
+    const END: usize = 100_000;
+    let channel: Exchange = unsafe { std::mem::zeroed() };
+    channel.init();
+    let pixels: [[AtomicUsize; 8]; 3] =
+        std::array::from_fn(|_| std::array::from_fn(|_| AtomicUsize::new(0)));
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            let mut back = WRITER;
+            for seq in 1..=END {
+                for pixel in &pixels[back - 1] {
+                    pixel.store(seq, Ordering::Relaxed);
+                }
+                back = channel.publish(back).unwrap().0;
+            }
+        });
+        let mut front = READER;
+        let mut prev = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while prev < END {
+            let Some(slot) = channel.acquire(front).unwrap() else {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+                continue;
+            };
+            front = slot;
+            let first = pixels[front - 1][0].load(Ordering::Relaxed);
+            assert!(first > prev);
+            for pixel in &pixels[front - 1] {
+                assert_eq!(pixel.load(Ordering::Relaxed), first);
+            }
+            prev = first;
+        }
+        thread.join().unwrap();
+        assert_eq!(channel.acquire(front), Ok(None));
+    });
 }

@@ -104,7 +104,7 @@ pub(super) fn ensure_framebuffer_mapping(
     prot: Word,
 ) -> Result<Word, i32> {
     let session = graphics_session(runtime, id)?;
-    if session.damage_queue != 0 {
+    if session.damage_queue != 0 || runtime.drm_images.attached(id) {
         return Err(EACCES); // A DRM surface is supervisor-local, not guest fbdev memory.
     }
     if session.guest_framebuffer != 0 {

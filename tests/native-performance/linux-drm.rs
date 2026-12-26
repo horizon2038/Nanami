@@ -145,7 +145,7 @@ fn notify_graphics_session(_: Session) -> Result<(), i32> {
 }
 mod drm_surface {
     use super::*;
-    pub(super) fn ensure(runtime: &mut Runtime, id: Word) -> Result<Word, i32> {
+    pub(super) fn ensure(runtime: &mut Runtime, id: Word, _: impl Iterator<Item=[Word; 4]>) -> Result<Word, i32> {
         ensure_framebuffer_mapping(runtime, 1, id, 3)
     }
     pub(super) fn damage(runtime: &Runtime, _: Word, areas: impl Iterator<Item = [Word; 4]>) -> Result<(), i32> {

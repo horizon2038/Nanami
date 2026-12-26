@@ -152,7 +152,7 @@ fn restore(c: &Cursor, base: Word, stride: Word, clip: [Word; 4]) -> Option<[Wor
 pub(super) fn erase(r: &mut Runtime, session: Word, c: &Cursor) -> Result<(), i32> {
     let surface = graphics_session(r, session)?;
     let clip = [0, 0, surface.width, surface.height];
-    let base = super::super::drm_surface::ensure(r, session)?;
+    let base = super::super::drm_surface::ensure(r, session, core::iter::empty())?;
     if let Some(rect) = restore(c, base, surface.width, clip) {
         super::super::drm_surface::damage(r, session, core::iter::once(rect))?;
     }
@@ -211,7 +211,7 @@ pub(super) fn update(r: &mut Runtime, id: Word, packet: &[u8]) -> Result<(), i32
     let surface = graphics_session(r, session)?;
     let clip = [0, 0, surface.width, surface.height];
     let base = if active {
-        super::super::drm_surface::ensure(r, session)?
+        super::super::drm_surface::ensure(r, session, core::iter::empty())?
     } else {
         0
     };

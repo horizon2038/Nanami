@@ -5,8 +5,9 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use nanami_client::{
     gfx::honoka::{
-        HONOKA_IMAGE_DAMAGE_BYTES, HONOKA_IMAGE_DAMAGE_LIMIT, HONOKA_IMAGE_SLOTS,
-        HONOKA_REQUEST_ABORT_IMAGES, HONOKA_REQUEST_ATTACH_IMAGE, HONOKA_REQUEST_COMMIT_IMAGE,
+        mailbox, HONOKA_IMAGE_DAMAGE_BYTES, HONOKA_IMAGE_DAMAGE_LIMIT, HONOKA_IMAGE_SLOTS,
+        HONOKA_REQUEST_ABORT_IMAGES, HONOKA_REQUEST_ATTACH_IMAGE,
+        HONOKA_REQUEST_ATTACH_IMAGE_STREAM, HONOKA_REQUEST_COMMIT_IMAGE,
         HONOKA_REQUEST_COMMIT_IMAGE_LIST, HONOKA_REQUEST_IMAGE_DAMAGE_PAGE,
         HONOKA_REQUEST_IMAGE_SESSION,
     },
@@ -32,11 +33,24 @@ struct Slot {
     layout: gpu::Layout,
 }
 
+impl Slot {
+    fn view(&self) -> ImageView {
+        ImageView {
+            address: self.mapping.address(),
+            width: self.layout.width,
+            height: self.layout.height,
+            stride: self.layout.stride,
+            bytes: self.layout.stride * self.layout.height,
+        }
+    }
+}
+
 struct Swapchain {
     extent: (Word, Word),
-    slots: [Option<Slot>; HONOKA_IMAGE_SLOTS],
+    slots: [Option<Slot>; mailbox::SLOTS],
     timeline: Option<Word>,
     damage_page: Option<Word>,
+    stream: bool,
     acquired: Word,
     current: Word,
     sequence: Word,
@@ -68,6 +82,7 @@ impl Surfaces {
         extent: (Word, Word),
         image: Transfer,
         wait: Word,
+        stream: bool,
     ) -> Reply {
         let session = self.session.as_ref().ok_or(INVALID)?;
         let existing = self.windows.get(&id);
@@ -78,6 +93,14 @@ impl Surfaces {
             Some(s) => s.slots.iter().position(Option::is_none).ok_or(INVALID)?,
             None => 0,
         };
+        if stream != (index == HONOKA_IMAGE_SLOTS)
+            || (stream
+                && existing.is_some_and(|s| {
+                    s.timeline.is_some() || s.current != 0 || s.damage_page.is_some()
+                }))
+        {
+            return Err(INVALID);
+        }
         let extent = existing.map_or(extent, |s| s.extent);
         let (handle, rights) = session.import_from(image, owner)?;
         let result = (|| {
@@ -125,10 +148,27 @@ impl Surfaces {
                 slots: Default::default(),
                 timeline,
                 damage_page: None,
+                stream: false,
                 acquired: 0,
                 current: 0,
                 sequence: 0,
             });
+            if stream {
+                let (local, remote) =
+                    match nanami_runtime::request_shared_memory(owner, HONOKA_IMAGE_DAMAGE_BYTES) {
+                        Ok(page) => page,
+                        Err(error) => {
+                            let mut mapping = mapping;
+                            let _ = session.unmap(&mut mapping);
+                            return Err(error);
+                        }
+                    };
+                unsafe { &*(local as *const mailbox::Exchange) }.init();
+                surface.damage_page = Some(local);
+                surface.stream = true;
+                surface.slots[index] = Some(Slot { mapping, layout });
+                return Ok((remote, HONOKA_IMAGE_DAMAGE_BYTES));
+            }
             surface.slots[index] = Some(Slot { mapping, layout });
             Ok((index + 1, 0))
         })();
@@ -139,6 +179,77 @@ impl Surfaces {
 }
 
 impl Compositor {
+    #[cfg(honoka_vulkan)]
+    pub(super) fn acquire_deferred_streams(&mut self) {
+        for i in 0..self.windows.len() {
+            if self.windows[i].used && matches!(self.windows[i].surface, Surface::Registered(_)) {
+                self.acquire_stream(i);
+            }
+        }
+    }
+
+    /// Consume the newest completed image, possibly skipping intermediate
+    /// publications. Window mappings are retained for the lifetime of the
+    /// stream. The old front becomes writable exactly at the exchange.
+    pub(super) fn acquire_stream(&mut self, index: usize) {
+        let window = self.windows[index];
+        let Some(s) = self.images.windows.get_mut(&window.id) else {
+            return;
+        };
+        if !s.stream {
+            return;
+        }
+        #[cfg(honoka_vulkan)]
+        if self.frame.defer_stream() {
+            return;
+        }
+        let Some(page) = s.damage_page else { return };
+        let channel = unsafe { &*(page as *const mailbox::Exchange) };
+        let old = if s.current == 0 {
+            mailbox::READER
+        } else {
+            s.current
+        };
+        let new = match channel.acquire(old) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return,
+            Err(()) => {
+                // Malformed shared state cannot select a mapping. Stop
+                // reading the released front even on a protocol error.
+                self.windows[index].surface = Surface::Registered(None);
+                self.mark_dirty(window.content_rect());
+                return;
+            }
+        };
+        let first = s.current == 0;
+        s.current = new;
+        let slot = s.slots[new - 1].as_ref().unwrap();
+        let layout = slot.layout;
+        self.windows[index].surface = Surface::Registered(Some(slot.view()));
+        if !window.visible {
+            return;
+        }
+        let content = window.content_rect();
+        let list = channel.damage(new, old).unwrap();
+        let count = list.count.load(Ordering::Relaxed);
+        if first || count == 0 || count > HONOKA_IMAGE_DAMAGE_LIMIT {
+            self.mark_dirty(content);
+            return;
+        }
+        for word in &list.rects[..count] {
+            let Some(rect) = gpu::Rect::decode_packed(layout, word.load(Ordering::Relaxed)) else {
+                self.mark_dirty(content);
+                return;
+            };
+            self.mark_dirty(Rect::new(
+                content.x + rect.x as i32,
+                content.y + rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+            ));
+        }
+    }
+
     pub fn image_request(&mut self, owner: Word, code: Word, args: [Word; 4]) -> Reply {
         let [id, a, b, c] = args;
         let index = self.find_owned_window(owner, id)?;
@@ -160,7 +271,7 @@ impl Compositor {
                     HONOKA_IMAGE_SLOTS,
                 ))
             }
-            HONOKA_REQUEST_ATTACH_IMAGE => {
+            HONOKA_REQUEST_ATTACH_IMAGE | HONOKA_REQUEST_ATTACH_IMAGE_STREAM => {
                 let reply = self.images.attach(
                     owner,
                     id,
@@ -170,6 +281,7 @@ impl Compositor {
                         token: b,
                     },
                     c,
+                    code == HONOKA_REQUEST_ATTACH_IMAGE_STREAM,
                 )?;
                 if matches!(window.surface, Surface::Detached { .. }) {
                     self.windows[index].surface = Surface::Registered(None);
@@ -197,7 +309,7 @@ impl Compositor {
             }
             HONOKA_REQUEST_COMMIT_IMAGE | HONOKA_REQUEST_COMMIT_IMAGE_LIST => {
                 let surface = self.images.windows.get_mut(&id).ok_or(INVALID)?;
-                if surface.current == a {
+                if surface.stream || surface.current == a {
                     return Err(INVALID);
                 }
                 let slot = surface
@@ -253,13 +365,7 @@ impl Compositor {
                 surface.acquired = b;
                 surface.sequence = sequence;
                 let window = &mut self.windows[index];
-                window.surface = Surface::Registered(Some(ImageView {
-                    address: slot.mapping.address(),
-                    width: layout.width,
-                    height: layout.height,
-                    stride: layout.stride,
-                    bytes: layout.stride * layout.height,
-                }));
+                window.surface = Surface::Registered(Some(slot.view()));
                 for damage in &rects[..count] {
                     self.mark_dirty(Rect::new(
                         content.x + damage.x as i32,

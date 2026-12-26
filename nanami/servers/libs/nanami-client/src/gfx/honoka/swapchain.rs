@@ -1,6 +1,6 @@
-//! A pair of CPU-mapped presentation images. The caller owns the window
-//! and finishes writing the back image before presenting it. This client
-//! is shared by native WSI and the Linux virtual KMS primary plane.
+//! CPU-mapped presentation images with synchronous or mailbox releases.
+//! Native WSI and Linux KMS own their windows and finish writing the
+//! back image before presenting it.
 use super::*;
 use crate::gpu::{
     resource::{BUFFER_RIGHTS, CPU_MAPPING},
@@ -10,7 +10,8 @@ use crate::gpu::{
 pub struct ImageSwapchain {
     target: ImageTarget,
     session: Session,
-    slots: [Option<Mapping>; HONOKA_IMAGE_SLOTS],
+    slots: [Option<Mapping>; mailbox::SLOTS],
+    writer: Option<Word>,
     front: Option<Word>,
     sequence: Word,
     uncertain: bool,
@@ -24,6 +25,29 @@ impl ImageSwapchain {
         width: Word,
         height: Word,
     ) -> Result<Self, RequestError> {
+        Self::allocate(display, port, window, width, height, false)
+    }
+
+    /// The streaming path consumes only completed images, without a GPU
+    /// acquire timeline. Notifications may coalesce across publications.
+    pub fn open_stream(
+        display: Word,
+        port: Word,
+        window: Word,
+        width: Word,
+        height: Word,
+    ) -> Result<Self, RequestError> {
+        Self::allocate(display, port, window, width, height, true)
+    }
+
+    fn allocate(
+        display: Word,
+        port: Word,
+        window: Word,
+        width: Word,
+        height: Word,
+        stream: bool,
+    ) -> Result<Self, RequestError> {
         let target = ImageTarget::open(port, window)?;
         let desc = target.descriptor();
         if (desc.width as Word, desc.height as Word) != (width, height) {
@@ -34,20 +58,41 @@ impl ImageSwapchain {
             target,
             session: Session::open(display)?,
             slots: Default::default(),
+            writer: stream.then_some(mailbox::WRITER),
             front: None,
             sequence: 0,
             uncertain: false,
         };
         let mut attached = false;
         let setup = (|| {
-            for (index, slot) in pair.slots.iter_mut().enumerate() {
+            let count = if stream {
+                mailbox::SLOTS
+            } else {
+                HONOKA_IMAGE_SLOTS
+            };
+            for (index, slot) in pair.slots[..count].iter_mut().enumerate() {
                 let (buffer, bytes) = pair.session.buffer(size, BUFFER_RIGHTS)?;
                 *slot = Some(pair.session.map(buffer, bytes)?);
                 let image = pair.session.packed_image(buffer, desc)?;
                 let offer = pair
                     .session
                     .export(image, pair.target.session(), CPU_MAPPING)?;
-                if pair.target.attach(offer, None)? != index + 1 {
+                if index == HONOKA_IMAGE_SLOTS {
+                    let (base, bytes) = request(
+                        port,
+                        HONOKA_REQUEST_ATTACH_IMAGE_STREAM,
+                        [window, offer.source, offer.token, 0],
+                        5,
+                    )?;
+                    if base == 0
+                        || base % core::mem::align_of::<mailbox::Exchange>() != 0
+                        || bytes != HONOKA_IMAGE_DAMAGE_BYTES
+                        || base.checked_add(bytes).is_none()
+                    {
+                        return Err(RequestError::Protocol);
+                    }
+                    pair.target.damage_page = Some(base);
+                } else if pair.target.attach(offer, None)? != index + 1 {
                     return Err(RequestError::Protocol);
                 }
                 attached = true;
@@ -77,11 +122,18 @@ impl ImageSwapchain {
         if self.uncertain || self.session.id() == 0 {
             return Err(RequestError::Protocol);
         }
-        Ok(if self.front == Some(1) { 2 } else { 1 })
+        Ok(self
+            .writer
+            .unwrap_or(if self.front == Some(1) { 2 } else { 1 }))
     }
 
-    /// The front may still be read by the compositor. Only the other
-    /// mapping is writable until the next confirmed release.
+    /// Return a zero-based index for per-image damage tracking.
+    pub fn writable_index(&self) -> Result<usize, RequestError> {
+        Ok(self.next()? - 1)
+    }
+
+    /// The last published image may still be read by the compositor.
+    /// Only the first mapping in the returned tuple is writable.
     pub fn buffers(&self) -> Result<(&Mapping, Option<&Mapping>), RequestError> {
         let back = self.slots[self.next()? - 1]
             .as_ref()
@@ -90,7 +142,50 @@ impl ImageSwapchain {
         Ok((back, front))
     }
 
+    /// For each possible former front, publish its delta to this frame.
+    /// Empty means a full repaint. All pixels and lists precede the swap.
+    /// The caller sends a notification only on an idle-to-ready transition.
+    pub fn publish(
+        &mut self,
+        changes: [&[gpu::Rect]; mailbox::SLOTS],
+    ) -> Result<bool, RequestError> {
+        let back = self.next()?;
+        let page = self
+            .target
+            .damage_page
+            .filter(|_| self.writer.is_some())
+            .ok_or(RequestError::InvalidArgument)?;
+        let exchange = unsafe { &*(page as *const mailbox::Exchange) };
+        let next_sequence = self.sequence.checked_add(1).ok_or(RequestError::Protocol)?;
+        for (i, rects) in changes.iter().enumerate() {
+            let Some(dst) = exchange.damage(back, i + 1) else {
+                continue;
+            };
+            if rects.len() > dst.rects.len() {
+                return Err(RequestError::InvalidArgument);
+            }
+            for (word, r) in dst.rects.iter().zip(rects.iter()) {
+                word.store(
+                    r.packed(self.target.layout)
+                        .ok_or(RequestError::InvalidArgument)?,
+                    Ordering::Relaxed,
+                );
+            }
+            dst.count.store(rects.len(), Ordering::Relaxed);
+        }
+        self.uncertain = true;
+        let (next, wake) = exchange.publish(back).ok_or(RequestError::Protocol)?;
+        self.writer = Some(next);
+        self.front = Some(back);
+        self.sequence = next_sequence;
+        self.uncertain = false;
+        Ok(wake)
+    }
+
     pub fn present(&mut self, damage: &[gpu::Rect]) -> Result<(), RequestError> {
+        if self.writer.is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
         let slot = self.next()?;
         if (self.front.is_none() && !damage.is_empty())
             || damage.len() > HONOKA_IMAGE_DAMAGE_LIMIT

@@ -1,75 +1,159 @@
-//! DRM owns a supervisor-local Honoka surface. Dumb-buffer pages are already
-//! shared with the guest: copying them needs neither Alpha RPCs nor fbdev scans.
+//! Each Linux graphics session owns a mailbox of registered Honoka
+//! images. Copy from guest GEM pages directly to the released image. Only
+//! display servers without packed-image support need a shared legacy canvas.
 use super::*;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::collections::BTreeMap;
+use nanami_client::gpu::{self, resource::PACKED_IMAGE};
 
-pub(super) fn ensure(runtime: &mut Runtime, id: Word) -> Result<Word, i32> {
-    let session = graphics_session(runtime, id)?;
-    if session.damage_queue != 0 {
-        return Ok(session.framebuffer);
+#[path = "drm_queue.rs"]
+mod queue;
+#[path = "drm_repair.rs"]
+mod repair;
+
+const SLOT_DISPLAY: Word = 38; // Services and worker ports occupy 20..37, PCB slots start at 40.
+
+#[derive(Default)]
+pub(crate) struct Surfaces {
+    display: Option<Word>,
+    windows: BTreeMap<Word, Surface>,
+}
+
+struct Surface {
+    stream: honoka::ImageSwapchain,
+    stale: [repair::Damage; honoka::mailbox::SLOTS],
+    missed_wake: bool,
+    wakes: Word,
+    repairs: Word,
+}
+
+impl Surfaces {
+    pub(super) fn attached(&self, id: Word) -> bool {
+        self.windows.contains_key(&id)
     }
+
+    pub(super) fn remove(&mut self, id: Word) {
+        if let Some(surface) = self.windows.remove(&id) {
+            if option_env!("NANAMI_KMS_PROFILE") == Some("1") {
+                nanami_runtime::println!(
+                    "[alter.kms] session={} commits={} wakes={} repair-bytes={}",
+                    id, surface.stream.commits(), surface.wakes, surface.repairs
+                );
+            }
+        }
+    }
+
+    fn display(&mut self) -> Result<Word, i32> {
+        if let Some(port) = self.display {
+            return Ok(port);
+        }
+        nanami_client::registry::connect_display_service(SLOT_DISPLAY)
+            .map_err(map_request_error)?;
+        let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY);
+        let features = gpu::session::features(port).map_err(map_request_error)?;
+        let port = if features & PACKED_IMAGE != 0 {
+            port
+        } else {
+            0
+        };
+        self.display = Some(port);
+        Ok(port)
+    }
+}
+
+pub(super) fn ensure(
+    runtime: &mut Runtime,
+    id: Word,
+    overwrite: impl Iterator<Item = [Word; 4]> + Clone,
+) -> Result<Word, i32> {
+    let session = graphics_session(runtime, id)?;
     if session.guest_framebuffer != 0 {
         return Err(EBUSY);
     }
-    let (base, bytes) =
-        honoka::honoka_attach_logical_framebuffer(session.honoka_port, session.window_id)
-            .map_err(map_request_error)?;
-    if base == 0 || bytes != honoka::HONOKA_DAMAGE_QUEUE_BYTES + session.framebuffer_bytes {
-        if base != 0 && bytes != 0 {
-            let _ = nanami_runtime::request_mapping_release(base, bytes);
-        }
-        // Queue-backed surfaces belong to the window until it is destroyed;
-        // Honoka's fbdev-only detach operation does not apply here.
-        return Err(EIO);
+    let images = &mut runtime.drm_images;
+    let display = images.display()?;
+    if display == 0 {
+        return queue::ensure(runtime, id);
     }
-    let session = &mut runtime.graphics[id as usize - 1];
-    session.damage_queue = base;
-    session.framebuffer = base + honoka::HONOKA_DAMAGE_QUEUE_BYTES;
-    Ok(session.framebuffer)
+    let surface = match images.windows.entry(id) {
+        alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        alloc::collections::btree_map::Entry::Vacant(entry) => {
+            let stream = honoka::ImageSwapchain::open_stream(
+                display,
+                session.honoka_port,
+                session.window_id,
+                session.width,
+                session.height,
+            )
+            .map_err(map_request_error)?;
+            entry.insert(Surface {
+                stream,
+                stale: Default::default(),
+                missed_wake: false,
+                wakes: 0,
+                repairs: 0,
+            })
+        }
+    };
+    let index = surface.stream.writable_index().map_err(map_request_error)?;
+    let (back, front) = surface.stream.buffers().map_err(map_request_error)?;
+    if let Some(front) = front {
+        // A failed source read after a partial write must not leak a
+        // half-rendered image into a subsequent sparse update.
+        let bytes = unsafe {
+            surface.stale[index].repair(front.address(), back.address(), session.width, overwrite)
+        };
+        if option_env!("NANAMI_KMS_PROFILE") == Some("1") {
+            surface.repairs = surface.repairs.saturating_add(bytes);
+        }
+    }
+    surface.stale[index].full(session.width, session.height);
+    Ok(back.address())
 }
 
 pub(super) fn damage(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     id: Word,
     areas: impl Iterator<Item = [Word; 4]> + Clone,
 ) -> Result<(), i32> {
-    let session = graphics_session(runtime, id)?;
-    let queue = session.damage_queue as *const AtomicUsize;
-    let capacity = honoka::HONOKA_DAMAGE_QUEUE_CAPACITY;
-    // Only Alter produces entries. Keep a private tail until every
-    // rectangle is ready so the consumer never sees a prefix of a flip.
-    let (head, mut tail) = unsafe {
-        (
-            (*queue.add(2)).load(Ordering::Acquire),
-            (*queue.add(3)).load(Ordering::Relaxed),
-        )
+    let Some(surface) = runtime.drm_images.windows.get_mut(&id) else {
+        return queue::damage(runtime, id, areas);
     };
-    for [x, y, right, bottom] in areas.clone() {
-        let next = (tail + 1) % capacity;
-        if next == head {
-            // No queue entry from this batch was published. Invalidate
-            // the union once. Unchanged pixels in the canvas stay intact.
-            let [x, y, right, bottom] = areas
-                .fold([x, y, right, bottom], |[l, t, r, b], [x1, y1, x2, y2]| {
-                    [l.min(x1), t.min(y1), r.max(x2), b.max(y2)]
-                });
-            return honoka::honoka_invalidate_logical_framebuffer(
-                session.honoka_port,
-                session.window_id,
-                x,
-                y,
-                right - x,
-                bottom - y,
-            )
-            .map_err(map_request_error);
+    let (width, height) = surface.stream.extent();
+    let first = surface.stream.commits() == 0;
+    let index = surface.stream.writable_index().map_err(map_request_error)?;
+    for (i, stale) in surface.stale.iter_mut().enumerate() {
+        if i == index {
+            stale.clear();
+        } else if first {
+            stale.full(width, height);
+        } else {
+            stale.extend(areas.clone(), width, height);
         }
-        let entry =
-            honoka::HONOKA_DAMAGE_QUEUE_HEADER_WORDS + tail * honoka::HONOKA_DAMAGE_ENTRY_WORDS;
-        for (offset, value) in [x, y, right - x, bottom - y].into_iter().enumerate() {
-            unsafe { (*queue.add(entry + offset)).store(value, Ordering::Relaxed) };
-        }
-        tail = next;
     }
-    unsafe { (*queue.add(3)).store(tail, Ordering::Release) };
-    notify_graphics_session(session)
+    let deltas = core::array::from_fn(|i| {
+        let stale = &surface.stale[i];
+        if stale.is_full(width, height) {
+            &[][..]
+        } else {
+            stale.rects()
+        }
+    });
+    let wake = surface.stream.publish(deltas).map_err(map_request_error)?;
+    if wake || surface.missed_wake {
+        surface.missed_wake = true;
+        notify_graphics_session(runtime.graphics[id - 1])?;
+        surface.missed_wake = false;
+        if option_env!("NANAMI_KMS_PROFILE") == Some("1") {
+            surface.wakes = surface.wakes.saturating_add(1);
+        }
+    }
+    if first {
+        nanami_runtime::println!(
+            "[alter/linux] Honoka image stream session={} extent={}x{}",
+            id,
+            width,
+            height
+        );
+    }
+    Ok(())
 }

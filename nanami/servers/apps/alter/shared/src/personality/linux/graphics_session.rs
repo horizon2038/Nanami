@@ -224,6 +224,7 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     if session.window_id != 0 {
         let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
     }
+    runtime.drm_images.remove(session_id);
     if session.damage_queue != 0 {
         let _ = nanami_runtime::request_mapping_release(
             session.damage_queue,

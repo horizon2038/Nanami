@@ -118,6 +118,7 @@ enum LinuxFileKind {
     SignalFd,
     MemoryFile,
     DmaBuf,
+    DrmSync,
     IoUring,
     Epoll,
     VirtualDirectory,

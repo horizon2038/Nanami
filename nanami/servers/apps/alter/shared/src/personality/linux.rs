@@ -69,6 +69,8 @@ use framebuffer::*;
 
 #[path = "linux/drm.rs"]
 mod drm;
+#[path = "linux/drm_sync.rs"]
+mod drm_sync;
 #[path = "linux/dma_buf.rs"]
 mod dma_buf;
 
@@ -847,6 +849,13 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
+        SYS_IOCTL if drm_sync::is_request(context.args[1]) => {
+            match drm_sync::ioctl(runtime, native_pid, context) {
+                Ok(None) => return EmulationAction::Park,
+                Ok(Some(value)) => Ok(value),
+                Err(errno) => Err(errno),
+            }
+        }
         SYS_IOCTL => sys_ioctl(
             runtime,
             native_pid,

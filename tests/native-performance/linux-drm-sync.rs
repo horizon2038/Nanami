@@ -1,0 +1,118 @@
+//! Exercise the production wait queue, descriptor allocator and DRM syncobjs.
+use super::*;
+
+fn open(r: &mut Runtime) -> Word {
+    let drm = poll_objects::Object::Drm(poll_objects::drm::Device::new(1, false));
+    eventfd::allocate(r, 1, LinuxFileKind::Drm, drm, 0).unwrap()
+}
+
+fn ioctl(r: &mut Runtime, fd: Word, nr: Word, data: &mut [u64]) -> Result<Option<Word>, i32> {
+    let code = 0xc0006400 | nr | (data.len() << 19);
+    assert!(drm_sync::is_request(code));
+    let ctx = LinuxSyscallContext {
+        number: 16,
+        args: [fd, code, data.as_mut_ptr() as Word, 0, 0, 0],
+    };
+    drm_sync::ioctl(r, 1, ctx)
+}
+
+fn create(r: &mut Runtime, fd: Word, signaled: bool) -> u32 {
+    let mut arg = [(signaled as u64) << 32];
+    assert_eq!(ioctl(r, fd, 0xbf, &mut arg), Ok(Some(0)));
+    arg[0] as u32
+}
+
+#[test]
+fn opaque_fd_and_timeline_wait_hold_independent_references() {
+    let mut r = runtime();
+    let a = open(&mut r);
+    let b = open(&mut r);
+    let mut handle = create(&mut r, a, false);
+    let mut share = [handle as u64, 0];
+    ioctl(&mut r, a, 0xc1, &mut share).unwrap();
+    let fd = share[1] as Word;
+    assert_eq!(r.files[fd].flags & LINUX_FD_CLOEXEC, LINUX_FD_CLOEXEC);
+    ioctl(&mut r, b, 0xc2, &mut share).unwrap();
+    close_linux_fd(&mut r, 1, fd).unwrap();
+    let imported = share[0] as u32;
+    let mut target = 7u64;
+    let mut wait = [
+        (&raw mut handle) as u64,
+        (&raw mut target) as u64,
+        i64::MAX as u64,
+        1 | (2 << 32),
+        0xffff,
+    ];
+    assert_eq!(ioctl(&mut r, a, 0xca, &mut wait), Ok(None));
+    assert!(r.managed[0].readiness_wait.is_some());
+    ioctl(&mut r, a, 0xc0, &mut [handle as u64]).unwrap();
+    // Neither a mutated caller array nor destroying the handle retargets this wait.
+    handle = 0;
+    target = 1;
+    assert_eq!((handle, target), (0, 1));
+    for point in [6u64, 7] {
+        let mut signal = [(&raw const imported) as u64, (&raw const point) as u64, 1];
+        ioctl(&mut r, b, 0xcd, &mut signal).unwrap();
+        assert_ne!(r.readiness_changes & READY_DRM_SYNC, 0);
+        wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+        assert_eq!(r.managed[0].readiness_wait.is_some(), point == 6);
+    }
+    assert_eq!(wait[4], 0);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, 0));
+    let mut current = 0u64;
+    let mut query = [(&raw const imported) as u64, (&raw mut current) as u64, 1];
+    assert_eq!(ioctl(&mut r, b, 0xcb, &mut query), Ok(Some(0)));
+    assert_eq!(current, 7);
+}
+
+#[test]
+fn binary_wait_any_all_signal_reset_and_validation_are_atomic() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handles = [create(&mut r, fd, false), create(&mut r, fd, true)];
+    let mut arg = [handles.as_ptr() as u64, 0, 2 | (2 << 32), 0];
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Ok(Some(0)));
+    assert_eq!(arg[3], 1);
+    arg[2] |= 1 << 32;
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Err(62));
+    let bad = [handles[0], u32::MAX];
+    assert_eq!(
+        ioctl(&mut r, fd, 0xc5, &mut [bad.as_ptr() as u64, 2]),
+        Err(ENOENT)
+    );
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Err(62));
+    ioctl(&mut r, fd, 0xc5, &mut [handles.as_ptr() as u64, 2]).unwrap();
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Ok(Some(0)));
+    ioctl(&mut r, fd, 0xc4, &mut [handles.as_ptr() as u64, 2]).unwrap();
+    arg[2] = 2;
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Err(EINVAL));
+    assert_eq!(
+        ioctl(&mut r, fd, 0xc1, &mut [handles[0] as u64 | (1 << 32), 0]),
+        Err(EOPNOTSUPP)
+    );
+}
+
+#[test]
+fn timer_expiry_cancellation_and_alarm_failure_retire_all_holds() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handle = create(&mut r, fd, false);
+    let mut wait = [(&raw const handle) as u64, 101_000_001, 1 | (2 << 32), 0, 0];
+    r.alarm_error = true;
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Err(EIO));
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    r.alarm_error = false;
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Ok(None));
+    r.clear_readiness_wait(1);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Ok(None));
+    assert_eq!(r.arms.last(), Some(&Some(102)));
+    r.monotonic_ticks = 101;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    assert!(r.managed[0].readiness_wait.is_some());
+    r.monotonic_ticks = 102;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, -62));
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+}

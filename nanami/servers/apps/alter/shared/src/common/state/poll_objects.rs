@@ -201,6 +201,7 @@ pub enum Object {
     Epoll(Epoll),
     Ring(IoUring),
     Drm(drm::Device),
+    DrmSync(drm::SyncObject),
 }
 
 pub struct Objects {

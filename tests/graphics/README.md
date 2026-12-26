@@ -106,3 +106,23 @@ The two processes communicate through guest UNIX sockets and shared RAM.
 An actual graphics-enabled guest is needed for /dev/udmabuf and KMS.
 The vtest protocol bypasses DRM VirtGPU. Neither the presence of a QEMU
 VirtIO scanout nor the Venus driver ID establishes hardware acceleration.
+
+## DRM synchronization
+
+Compile the Linux syncobj test before creating the root image.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -O2 tests/graphics/syncobj.c -o out/lvp-root/bin/sync-check
+```
+
+Run it with a 640×480 graphics session.
+
+```sh
+python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+  --smp 4 --gpu virtio --expect-virtio-msix --graphics --program sync-check --exit-diagnostics
+```
+
+The parent checks binary signal, reset and expiry of an absolute monotonic
+deadline. A forked child imports an opaque syncobj fd into a new DRM open,
+signals point 19 and destroys its handle. The parent must complete a wait
+for point 18, query 19 and reap the child with a successful status.

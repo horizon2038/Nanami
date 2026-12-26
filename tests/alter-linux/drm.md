@@ -110,3 +110,18 @@ and closes the donor before importing it twice. It maps both the DMA-BUF and
 receiver GEM handle, installs a framebuffer and closes the fd and handle.
 The mapped pixels must agree, the flip must deliver its completion event and
 an external observer must see the test triangle.
+
+## DRM synchronization objects
+
+The [Linux syncobj interface](https://docs.kernel.org/gpu/drm-uapi.html)
+uses per-description handles. The CPU backend implements binary creation,
+reset and signal, timeline signal and query, waits with absolute monotonic
+deadlines, and opaque handle to fd conversion in both directions. The limits
+are 256 handles per open and 256 points per array. All targets are resolved
+before a signal. A blocked thread retains its own point snapshot and object
+references until completion, interruption or exit. The existing Alter
+readiness loop wakes it on a synchronization event or timer expiry.
+
+Only completed CPU work can be signaled. No pending GPU fences, exported
+sync_file, deadline hints, TRANSFER or SYNCOBJ_EVENTFD are implemented.
+See the [guest syncobj test](../graphics/README.md).

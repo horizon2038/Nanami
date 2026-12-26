@@ -106,6 +106,10 @@ fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
     selected: Option<Word>, wide: &mut [PollFd],
 ) -> Result<(Word, Option<Word>), i32> {
+    if wait.sources == READY_DRM_SYNC {
+        let result = super::drm_sync::retry(runtime, pid, wait.deadline)?;
+        return Ok((Word::from(result.is_some()), result));
+    }
     if wait.sources == READY_RECORD_LOCK {
         // A close in a CLONE_FILES peer invalidates the saved request even
         // if the same descriptor number has already been allocated again.
@@ -360,7 +364,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         let result = scan_wait(runtime, pid, &mut wait, selected, &mut wide).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
-            if wait.unix_io_resource != 0 || wait.sources == READY_RECORD_LOCK {
+            if wait.unix_io_resource != 0 || matches!(wait.sources, READY_RECORD_LOCK | READY_DRM_SYNC) {
                 // The current FD may now belong to a completely different
                 // provider. Only the held description can complete this call.
                 return Ok(completion);

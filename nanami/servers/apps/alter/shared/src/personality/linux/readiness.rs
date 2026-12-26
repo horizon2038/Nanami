@@ -155,6 +155,7 @@ pub(super) fn fd_readiness(
     Ok(match file.kind {
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::readiness(runtime, file)?,
         LinuxFileKind::SocketUnix => super::unix::readiness(runtime, file.resource)?,
+        LinuxFileKind::DrmSync => 0,
         LinuxFileKind::Drm => {
             if super::drm::ready(runtime, file.resource) { read } else { 0 }
         }

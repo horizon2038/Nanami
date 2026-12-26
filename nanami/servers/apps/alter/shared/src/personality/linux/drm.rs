@@ -213,7 +213,8 @@ pub(super) fn ioctl(
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
                 5 => 3,                // PRIME import and export of coherent RAM
-                2 | 7..=0x15 => 0,     // no cursor plane, async flip, syncobj or modifiers
+                0x13 | 0x14 => 1,      // binary and timeline syncobj
+                2 | 7..=0x12 | 0x15 => 0, // no cursor plane, async flip or modifiers
                 _ => return Err(EINVAL),
             };
             put64(&mut data, 8, value);

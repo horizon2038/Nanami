@@ -125,6 +125,7 @@ pub enum LinuxFileKind {
     Framebuffer,
     Drm,
     DmaBuf,
+    DrmSync,
     EventFd,
     TimerFd,
     SignalFd,

@@ -28,6 +28,8 @@ parser.add_argument("--reorder-download", action="store_true", help="reorder one
 parser.add_argument("--storage", choices=("ahci", "virtio", "usb"), default="ahci",
                     help="root-disk transport for driver/PCI regression tests")
 parser.add_argument("--program", action="append", help="guest basename and optional arguments (repeatable)")
+parser.add_argument("--graphics", action="store_true",
+                    help="enable a 640x480 Honoka graphics session for --program")
 parser.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
 parser.add_argument("--vulkan-kms", action="store_true",
@@ -67,6 +69,8 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
+if args.graphics and not args.program:
+    parser.error("--graphics requires --program")
 if args.vulkan_kms or args.venus_vtest:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("Vulkan checks run their own program and display capture")
@@ -342,7 +346,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
-            if args.vulkan_kms or args.venus_vtest:
+            if args.graphics or args.vulkan_kms or args.venus_vtest:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:

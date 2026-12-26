@@ -21,7 +21,19 @@ pub struct Framebuffer {
     pub pitch: u32,
 }
 
+// Shared only by the Alter supervisor. Imported handles, opaque file
+// descriptions and pending waits each own a reference.
+pub type SyncObject = alloc::rc::Rc<core::cell::Cell<Option<u64>>>;
+
+pub struct SyncWait {
+    pub points: alloc::vec::Vec<(SyncObject, u64)>,
+    pub all: bool,
+    pub first: Word,
+}
+
 pub struct Device {
+    pub syncs: BTreeMap<u32, SyncObject>,
+    pub next_sync: u32,
     pub session: Word,
     pub master: bool,
     pub next_handle: u32,
@@ -37,6 +49,8 @@ impl Device {
     pub fn new(session: Word, master: bool) -> Self {
         Self {
             session,
+            syncs: BTreeMap::new(),
+            next_sync: 1,
             master,
             next_handle: 1,
             next_framebuffer: 1,

@@ -198,6 +198,7 @@ fn lookup_metadata(
             | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
             LinuxFileKind::Empty => return Err(EBADF),
             LinuxFileKind::EventFd
+            | LinuxFileKind::DrmSync
             | LinuxFileKind::Inotify
             | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd

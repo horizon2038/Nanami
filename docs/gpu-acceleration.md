@@ -410,3 +410,19 @@ All four variants passed including the display and cleanup checks. A further
 during diagnostics. The successful Venus rerun recorded control queue IRQs.
 The high variance between the direct and vtest samples needs repeated trials
 and scheduler measurements. These single samples do not establish a speedup.
+
+### DRM syncobj bring-up
+
+Shared state for opaque syncobj fds and binary and timeline waits builds
+with both Alter personalities. The Linux host suites passed 439 tests.
+New checks cover immutable snapshots across a blocked wait, shared object
+lifetime, ready-any and ready-all, invalid signal arrays, deadline rounding,
+alarm failure and cancellation. Guest verification follows separately.
+
+The [syncobj guest test](../tests/graphics/syncobj.c) passed on KVM with
+1 vCPU (standard VGA) and 4 vCPUs (VirtIO MSI-X). A requested 10 ms timeout
+returned ETIME after 10.42 ms and 10.73 ms respectively. The child used an
+independent DRM open to import the inherited fd and signal point 19. The
+parent woke from a wait for 18 and observed 19. Both processes exited cleanly.
+One earlier 4-vCPU instance again stopped before the loader and its monitor
+closed before the register dump. No CPU work was counted as a device fence.

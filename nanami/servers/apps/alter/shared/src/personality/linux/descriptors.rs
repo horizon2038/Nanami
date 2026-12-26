@@ -401,6 +401,7 @@ pub(super) fn linux_file_kind_name(kind: LinuxFileKind) -> &'static str {
         LinuxFileKind::EvdevMouse => "evdev-mouse",
         LinuxFileKind::Framebuffer => "framebuffer",
         LinuxFileKind::DmaBuf => "dma-buf",
+        LinuxFileKind::DrmSync => "drm-syncobj",
         LinuxFileKind::Drm => "drm",
         LinuxFileKind::Inotify => "inotify",
         LinuxFileKind::PidFd => "pidfd",
@@ -442,6 +443,7 @@ pub(super) fn duplicate_linux_file(
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::EvdevKeyboard
         | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::DrmSync
         | LinuxFileKind::DmaBuf
         | LinuxFileKind::Drm
         | LinuxFileKind::Framebuffer
@@ -510,6 +512,7 @@ pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
         LinuxFileKind::SocketUnix => super::unix::collect(runtime),
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::collect(runtime, file),
         LinuxFileKind::MemoryFile => super::memfd::collect(runtime, file.resource),
+        LinuxFileKind::DrmSync => super::eventfd::release(runtime, file),
         LinuxFileKind::DmaBuf => super::dma_buf::release(runtime, file),
         LinuxFileKind::Drm => super::drm::release(runtime, file),
         LinuxFileKind::Inotify => super::inotify::release(runtime, file),

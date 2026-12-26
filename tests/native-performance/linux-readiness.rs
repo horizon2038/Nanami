@@ -394,6 +394,7 @@ enum LinuxFileKind {
     Framebuffer,
     Drm,
     DmaBuf,
+    DrmSync,
     Empty,
     EventFd,
     Inotify,
@@ -848,6 +849,21 @@ mod descriptors;
 mod memfd;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/dma_buf.rs"]
 mod dma_buf;
+const ENOTTY: i32 = 25;
+fn close_linux_fd(r: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
+    let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+    r.files[fd] = LinuxFile::EMPTY;
+    r.managed[0].files[fd] = LinuxFile::EMPTY;
+    eventfd::release(r, file);
+    Ok(())
+}
+fn copyin_bytes(r: &mut Runtime, _: Word, ptr: Word, dst: &mut [u8]) -> Result<(), i32> {
+    if r.copy_error || ptr == 0 { return Err(EFAULT); }
+    unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), dst.len()); }
+    Ok(())
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm_sync.rs"]
+mod drm_sync;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_sync.rs"]
 mod memory_sync;
 #[path = "linux-file-page-ranges.rs"]
@@ -6879,3 +6895,6 @@ fn unix_poll_placement_hint_excludes_timeouts_and_fires_once_per_task() {
 
 #[path = "linux-dma-buf.rs"]
 mod dma_buf_tests;
+
+#[path = "linux-drm-sync.rs"]
+mod drm_sync_tests;

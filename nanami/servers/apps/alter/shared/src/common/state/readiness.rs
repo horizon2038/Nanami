@@ -10,6 +10,7 @@ pub const READY_OBJECT: Word = 32;
 pub const READY_UNIX: Word = 64;
 pub const READY_FLOCK: Word = 128;
 pub const READY_RECORD_LOCK: Word = 16384;
+pub const READY_DRM_SYNC: Word = 32768;
 pub const READY_PTY: Word = 256;
 // READY_UNIX remains the general state-change source (close, shutdown, etc.).
 // Data arrival and capacity release need only wake matching I/O interests.
@@ -59,6 +60,7 @@ pub fn counter_writable(id: Word) -> Word {
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
 pub struct WaiterSlots {
+    pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
     words: [Word; 4],
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
@@ -68,7 +70,7 @@ pub struct WaiterSlots {
 impl WaiterSlots {
     pub const PREFIX: usize = 4 * Word::BITS as usize;
 
-    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new() } }
+    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new() } }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }
@@ -92,6 +94,7 @@ impl WaiterSlots {
 
     pub fn remove(&mut self, slot: usize) {
         drop(self.take_entries(slot));
+        self.drm_sync.remove(&slot);
         if slot < Self::PREFIX {
             self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
         }

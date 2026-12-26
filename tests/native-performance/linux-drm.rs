@@ -208,6 +208,9 @@ mod drm_sync {
 }
 mod eventfd {
     use super::*;
+    pub(super) fn refresh_sync_events(_: &mut Runtime) {
+        panic!("use the linux-readiness suite for syncobj registrations");
+    }
     pub(super) fn allocate(
         runtime: &mut Runtime,
         _: Word,

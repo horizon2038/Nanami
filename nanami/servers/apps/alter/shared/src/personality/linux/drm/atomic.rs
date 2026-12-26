@@ -2,9 +2,9 @@
 //! numbers are opaque IDs. Legacy opens keep the original property view.
 use super::*;
 use crate::state::poll_objects::{
-    drm::{AtomicCommit, PropertyBlob},
+    drm::{AtomicCommit, PropertyBlob, QueuedCommit},
     syncobj::Snapshot,
-    virtgpu::Signal,
+    virtgpu::{Fence, Signal},
 };
 use alloc::rc::Rc;
 
@@ -59,6 +59,9 @@ const NONBLOCK: u32 = 0x200;
 const ALLOW_MODESET: u32 = 0x400;
 
 pub(super) fn set_cap(device: &mut Device, cap: Word, value: Word) -> Result<(), i32> {
+    if device.commit.is_some() && cap == 3 && value == 0 {
+        return Err(EBUSY);
+    }
     if value > 1 {
         return Err(EINVAL);
     }
@@ -336,10 +339,6 @@ pub(in super::super) fn submit_commit(
     {
         return Err(EINVAL);
     }
-    // Publication to the virtual framebuffer completes synchronously.
-    if flags & NONBLOCK != 0 {
-        return Err(EOPNOTSUPP);
-    }
     let mut objects = [0; 12];
     let mut counts = [0; 12];
     let mut keys = [0; MAX_PROPERTIES * 4];
@@ -494,6 +493,13 @@ pub(in super::super) fn submit_commit(
         partial,
         cookie: event.then(|| get64(data, 48)),
     };
+    if d.commit.is_some() {
+        return Err(EBUSY);
+    }
+    if flags & NONBLOCK != 0 {
+        enqueue(r, pid, plan)?;
+        return Ok(None);
+    }
     if plan.input.get().is_none() {
         return Ok(Some(plan));
     }
@@ -501,59 +507,59 @@ pub(in super::super) fn submit_commit(
     Ok(None)
 }
 
-pub(in super::super) fn resume_commit(
-    r: &mut Runtime,
-    pid: Word,
-    plan: AtomicCommit,
-) -> Result<(), i32> {
-    let id = plan.device;
-    let d = device(r, id)?;
-    require_master(r, id)?;
-    if !d.atomic || d.scanout_epoch != plan.epoch {
+fn check_publish(r: &Runtime, plan: &AtomicCommit) -> Result<(), i32> {
+    let d = device(r, plan.device)?;
+    require_master(r, plan.device)?;
+    if !d.atomic || d.commit.is_some() || d.scanout_epoch != plan.epoch {
         return Err(EBUSY);
     }
     if plan.fb != 0 && !d.framebuffers.contains_key(&plan.fb) {
         return Err(ENOENT);
     }
     match plan.input.get() {
-        None => return Err(EBUSY),
-        Some(0) => {}
-        Some(error) => return Err(error),
+        None => Err(EBUSY),
+        Some(0) => Ok(()),
+        Some(error) => Err(error),
     }
+}
 
-    // Reserve and copy out before changing scanout. Do not allocate an
-    // fd while parked. Roll back the descriptor if the transfer fails.
-    let out = if plan.output != 0 {
-        let fence = Rc::new(core::cell::Cell::new(None));
-        let file = Snapshot::Single(fence.clone());
-        let fd = eventfd::allocate(
-            r,
-            pid,
-            LinuxFileKind::DrmFence,
-            Object::DrmFence(file.into()),
-            LINUX_O_CLOEXEC,
-        )?;
-        if let Err(error) = output(r, pid, plan.output, &(fd as i32).to_le_bytes()) {
-            descriptors::close_linux_fd(r, pid, fd)?;
-            return Err(error);
-        }
-        Some((fd, fence))
-    } else {
-        None
-    };
+fn export_output(r: &mut Runtime, pid: Word, address: Word, fence: &Fence) -> Result<Word, i32> {
+    let file = Snapshot::Single(fence.clone());
+    let fd = eventfd::allocate(
+        r,
+        pid,
+        LinuxFileKind::DrmFence,
+        Object::DrmFence(file.into()),
+        LINUX_O_CLOEXEC,
+    )?;
+    if let Err(error) = output(r, pid, address, &(fd as i32).to_le_bytes()) {
+        descriptors::close_linux_fd(r, pid, fd)?;
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+pub(super) fn signal_output(r: &mut Runtime, fence: Fence, status: i32) {
+    let time_ns = drm_sync::signal_time(r);
+    fence.set(Some(Signal { status, time_ns }));
+    // The output may already have been imported into a syncobj, or
+    // polled through an alias without any page flip event requested.
+    if !r.poll_objects.sync_events.is_empty() {
+        eventfd::refresh_sync_events(r);
+    }
+    r.readiness_changes |=
+        crate::state::readiness::READY_DRM_SYNC | crate::state::readiness::READY_OBJECT;
+}
+
+fn publish(r: &mut Runtime, plan: AtomicCommit) -> Result<(), i32> {
+    let id = plan.device;
     if plan.fb != 0 {
         let hint = plan
             .damage
             .as_ref()
             .filter(|_| plan.partial)
             .map(|(_, b)| b.as_ref());
-        if let Err(error) = flip(r, id, plan.fb, plan.cookie, hint) {
-            if let Some((fd, _)) = out {
-                descriptors::close_linux_fd(r, pid, fd)?;
-                output(r, pid, plan.output, &(-1i32).to_le_bytes())?;
-            }
-            return Err(error);
-        }
+        flip(r, id, plan.fb, plan.cookie, hint)?;
     } else {
         let device = device_mut(r, id)?;
         device.current = 0;
@@ -563,12 +569,102 @@ pub(in super::super) fn resume_commit(
         blobs.active = plan.mode;
         blobs.damage = plan.damage;
     }
-    if let Some((_, fence)) = out {
-        let time_ns = drm_sync::signal_time(r);
-        fence.set(Some(Signal { status: 0, time_ns }));
-        r.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
-    }
     Ok(())
+}
+
+pub(in super::super) fn resume_commit(
+    r: &mut Runtime,
+    pid: Word,
+    plan: AtomicCommit,
+) -> Result<(), i32> {
+    check_publish(r, &plan)?;
+    // Blocking calls allocate no descriptor until the input has signalled.
+    let address = plan.output;
+    let out = if address != 0 {
+        let fence = Fence::new(core::cell::Cell::new(None));
+        Some((export_output(r, pid, address, &fence)?, fence))
+    } else {
+        None
+    };
+    let result = publish(r, plan);
+    if let Some((fd, fence)) = out {
+        if result.is_ok() {
+            signal_output(r, fence, 0);
+        } else {
+            descriptors::close_linux_fd(r, pid, fd)?;
+            output(r, pid, address, &(-1i32).to_le_bytes())?;
+        }
+    }
+    result
+}
+
+fn enqueue(r: &mut Runtime, pid: Word, mut plan: AtomicCommit) -> Result<(), i32> {
+    let id = plan.device;
+    if let Some(error) = plan.input.get().filter(|&e| e != 0) {
+        return Err(error);
+    }
+    if plan.cookie.is_some() {
+        sequence::reserve(device_mut(r, id)?)?;
+    }
+    r.poll_objects
+        .drm_commits
+        .try_reserve(1)
+        .map_err(|_| ENOMEM)?;
+    // Register the virtual display as a reader, including commits with
+    // no OUT_FENCE_PTR. Future writers must wait until the copy finishes.
+    // Independent reads only depend on preceding writers.
+    let fence = Fence::new(core::cell::Cell::new(None));
+    let read = if plan.fb != 0 {
+        let d = device(r, id)?;
+        let fb = d.framebuffers.get(&plan.fb).ok_or(ENOENT)?;
+        let view = d.buffers.get(&fb.handle).ok_or(ENOENT)?.view;
+        let update = r
+            .poll_objects
+            .dma_reservations
+            .prepare(view, false, &Snapshot::Single(fence.clone()))
+            .ok_or(ENOMEM)?;
+        Some(update)
+    } else {
+        None
+    };
+    // The supervisor owns the open description through admission. All
+    // fallible reservations precede returning the sync_file to the caller.
+    let address = core::mem::take(&mut plan.output);
+    if address != 0 {
+        export_output(r, pid, address, &fence)?;
+    }
+    if let Some(read) = read {
+        read.publish();
+    }
+    let queued = alloc::boxed::Box::new(QueuedCommit { plan, fence });
+    device_mut(r, id)?.commit = Some(queued);
+    r.poll_objects.drm_commits.push_back(id);
+    r.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
+    Ok(())
+}
+
+// Only descriptions with outstanding work are visited. A later commit
+// may depend on an earlier out-fence. Preserve submission order while
+// skipping unsignalled inputs, so an independent CRTC can make progress.
+pub(in super::super) fn drain_commits(r: &mut Runtime) {
+    for _ in 0..r.poll_objects.drm_commits.len() {
+        let Some(id) = r.poll_objects.drm_commits.pop_front() else {
+            break;
+        };
+        let Some(slot) = r.poll_objects.drm_mut(id).map(|d| &mut d.commit) else {
+            continue;
+        };
+        if slot.as_ref().is_some_and(|c| c.plan.input.get().is_none()) {
+            r.poll_objects.drm_commits.push_back(id);
+            continue;
+        }
+        let queued = slot.take();
+        if let Some(queued) = queued {
+            let QueuedCommit { plan, fence } = *queued;
+            let result = check_publish(r, &plan).and_then(|()| publish(r, plan));
+            signal_output(r, fence, result.err().unwrap_or(0));
+        }
+    }
 }
 
 pub(super) fn ioctl(

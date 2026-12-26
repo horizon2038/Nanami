@@ -49,6 +49,13 @@ pub struct AtomicCommit {
     pub cookie: Option<Word>,
 }
 
+// One pending update per fixed virtual CRTC. No borrowed user pointer
+// or caller identity survives the return of a nonblocking ioctl.
+pub struct QueuedCommit {
+    pub plan: AtomicCommit,
+    pub fence: super::virtgpu::Fence,
+}
+
 pub enum SyncWait {
     Commit(alloc::boxed::Box<AtomicCommit>),
     Points {
@@ -95,6 +102,7 @@ pub struct Device {
     // A failed transfer or loss of master invalidates accumulated damage.
     pub full_update: bool,
     pub scanout_epoch: u64,
+    pub commit: Option<alloc::boxed::Box<QueuedCommit>>,
     // Reverse deadline order. An expired event moves into the readable
     // FIFO without allocation. Only Objects changes timer membership.
     pub(super) pending: alloc::vec::Vec<(Word, [u8; EVENT_BYTES])>,
@@ -136,6 +144,7 @@ impl Device {
             current: 0,
             full_update: true,
             scanout_epoch: 0,
+            commit: None,
             pending: alloc::vec::Vec::new(),
             events: VecDeque::new(),
         }

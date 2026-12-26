@@ -1,6 +1,6 @@
 //! Open-file-description state shared by dup and fork, allocated only on use.
 use super::{LinuxFile, Word};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -222,6 +222,7 @@ pub struct Objects {
     entries: Vec<(Word, Object)>,
     next_id: Word,
     pub sync_events: Vec<syncobj::Event>,
+    pub drm_commits: VecDeque<Word>,
     pub dma_reservations: dma_resv::Reservations,
     // Slot hints never establish identity. IDs are monotonic and collisions
     // fall back to the authoritative entries without changing their order.
@@ -242,6 +243,7 @@ impl Objects {
             entries: Vec::new(),
             next_id: 1,
             sync_events: Vec::new(),
+            drm_commits: VecDeque::new(),
             dma_reservations: dma_resv::Reservations::new(),
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
@@ -502,6 +504,9 @@ impl Objects {
             }
             if matches!(self.entries[index].1, Object::Memory(_)) {
                 self.dma_reservations.forget(id);
+            }
+            if !self.drm_commits.is_empty() && matches!(self.entries[index].1, Object::Drm(_)) {
+                self.drm_commits.retain(|device| *device != id);
             }
             self.entries.swap_remove(index);
             if let Some(mut slots) = self.ring_slots.get() {

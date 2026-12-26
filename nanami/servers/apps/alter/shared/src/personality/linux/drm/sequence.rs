@@ -7,7 +7,8 @@ const RELATIVE: u32 = 1;
 const NEXT_ON_MISS: u32 = 2;
 
 pub(super) fn reserve(device: &mut Device) -> Result<(), i32> {
-    let pending = device.pending_events();
+    let reserved = device.commit.as_ref().is_some_and(|c| c.plan.cookie.is_some());
+    let pending = device.pending_events() + usize::from(reserved);
     if device.events.len() + pending >= EVENT_LIMIT {
         return Err(EBUSY);
     }

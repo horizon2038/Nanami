@@ -601,7 +601,8 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         completion.finish(status.err().unwrap_or(0));
     }
     if completion.pending.is_some()
-        || (completion.fence.is_some() && !r.readiness_waiters.drm_sync.is_empty())
+        || (completion.fence.is_some()
+            && (!r.readiness_waiters.drm_sync.is_empty() || !r.poll_objects.drm_commits.is_empty()))
     {
         r.readiness_changes |= READY_DRM_SYNC;
     }

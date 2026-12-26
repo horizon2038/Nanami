@@ -156,13 +156,16 @@ excludes client fill, erase and verification. The copies run on the
 worker CPU.
 
 The [KMS transfer check](kms-transfer.h) imports a render-node linear
-resource into card0 through PRIME. For each of eight implicit and
-eight explicit updates it queues eight readbacks and issues an atomic
-commit without a client wait. The guest checks every pixel, requires
-the input sync_file to have signaled by return and compares its final
-timestamp to the CRTC output fence. The in-flight counters report
-how often input completion fell after the pre-ioctl clock sample.
-Zero counts would leave the pending path unverified on that run.
+resource into card0 through PRIME. It interleaves eight updates per
+combination of blocking or nonblocking and explicit or implicit sync.
+Each update queues eight readbacks and issues an atomic commit without
+a client wait. The guest checks the flip event and cookie, all buffer
+bytes and the order of input and CRTC output timestamps. For nonblocking
+updates it also verifies a syncobj eventfd and the display read fence
+exported to the next DMA-BUF writer. Pending counts inputs signaled
+after the pre-ioctl timestamp. Deferred counts outputs signaled after
+the return sample. A zero count does not establish that particular
+overlap. The ioctl time excludes the subsequent poll and verification.
 
 The worker test also creates a host-visible Venus blob, exports two
 PRIME aliases and exercises DMA_BUF_IOCTL_IMPORT_SYNC_FILE and

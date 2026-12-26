@@ -80,11 +80,20 @@ the virtual transfer completion timestamp. It does not wait for Honoka
 composition. The current Legacy SETCRTC, PAGE_FLIP and DIRTYFB paths
 still require the producer to complete rendering before presentation.
 
-A test commit checks the
-entire request before any display update. An actual commit with a flip
-event uses the same completion queue as legacy page flips. The current
-implementation supports synchronous XRGB8888 at the session
-size. It rejects nonblocking commits, scaling, cropping, hardware cursors,
+A nonblocking commit returns a close-on-exec output descriptor if
+requested. The supervisor stores the input snapshot, mode, framebuffer,
+damage data and completion cell. It retains no caller pointer. One
+pending update per virtual CRTC reserves the event slot and pins the
+framebuffer until publication. Conflicting updates and loss of master
+return EBUSY. Later implicit writers wait for this reader through the
+DMA-BUF reservation, even without a requested output. Closing the last
+card description fails the queued output with EIO. An input or copy
+failure signals an error without producing a successful flip event.
+
+A test commit checks the entire request before any display update.
+An actual commit with a flip event uses the same completion queue
+as legacy page flips. The virtual card supports XRGB8888 at the
+session size. It rejects scaling, cropping, hardware cursors,
 GEM global names and dynamic mode changes. See the
 [libdrm atomic test](../graphics/README.md#atomic-virtual-kms).
 

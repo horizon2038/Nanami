@@ -543,3 +543,211 @@ fn implicit_commits_wait_only_for_writers_and_stale_requests_cannot_overwrite_sc
     assert_eq!(out, -1);
     assert!(device(&r, f).events.is_empty());
 }
+
+fn nonblock_fixture(r: &mut Runtime) -> (LinuxFile, u32, u32) {
+    let f = open(r);
+    let plane = enable(r, f);
+    let (handle, pitch, _) = buffer(r, f);
+    let image = fb(r, f, handle, pitch);
+    modeset(r, f, image);
+    r.damage.borrow_mut().clear();
+    (f, plane, image)
+}
+
+fn output_sync(r: &Runtime, fd: i32) -> Snapshot {
+    let file = r.linux_file(1, fd as Word).unwrap();
+    assert_eq!(file.flags, LINUX_O_CLOEXEC);
+    let Some(Object::DrmFence(sync)) = r.poll_objects.get(file.resource) else {
+        panic!()
+    };
+    sync.snapshot.clone()
+}
+
+fn pending_input(r: &mut Runtime) -> (i32, Rc<Cell<Option<Signal>>>) {
+    let input = Rc::new(Cell::new(None));
+    let fd = eventfd::allocate(
+        r,
+        1,
+        LinuxFileKind::DrmFence,
+        Object::DrmFence(Snapshot::Single(input.clone()).into()),
+        0,
+    )
+    .unwrap();
+    (fd as i32, input)
+}
+
+#[test]
+fn nonblock_owns_snapshot_reserves_event_and_publishes_only_after_input() {
+    let mut r = runtime();
+    let (f, plane, image) = nonblock_fixture(&mut r);
+    let (input, producer) = pending_input(&mut r);
+    let mut out = -1;
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, input, &mut out, 0x300),
+        Err(EINVAL)
+    ));
+    assert!(fenced(&mut r, f, plane, image, input, &mut out, 0x201)
+        .unwrap()
+        .is_none());
+    let sync = output_sync(&r, out);
+    assert_eq!(sync.get(), None);
+    let card = device(&r, f);
+    let view = card.buffers[&card.framebuffers[&image].handle].view;
+    let writer = r.poll_objects.dma_reservations.snapshot(view, true);
+    assert_eq!(writer.get(), None);
+    assert_eq!(
+        r.poll_objects.dma_reservations.snapshot(view, false).get(),
+        Some(0)
+    );
+    assert_eq!(device(&r, f).commit.as_ref().unwrap().plan.output, 0);
+    assert_eq!(r.poll_objects.drm_commits, [f.resource]);
+    assert_ne!(r.readiness_changes & state::readiness::READY_DRM_SYNC, 0);
+    descriptors::close_linux_fd(&mut r, 1, input as Word).unwrap();
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, -1, &mut out, 0x200),
+        Err(EBUSY)
+    ));
+    assert_eq!(out, -1);
+    assert_eq!(ioctl(&mut r, f, 0xaf, &mut image.to_le_bytes()), Err(EBUSY));
+    assert_eq!(ioctl(&mut r, f, 0x1f, &mut []), Err(EBUSY));
+    let mut cap = [0; 16];
+    put64(&mut cap, 0, 3);
+    assert_eq!(ioctl(&mut r, f, 0x0d, &mut cap), Err(EBUSY));
+    drm::drain_commits(&mut r);
+    assert!(r.damage.borrow().is_empty());
+    assert!(device(&r, f).events.is_empty());
+    assert_eq!(sync.get(), None);
+    producer.set(Some(Signal::default()));
+    drm::drain_commits(&mut r);
+    drm::drain_commits(&mut r);
+    assert!(r.poll_objects.drm_commits.is_empty());
+    assert_eq!(sync.get(), Some(0));
+    assert_ne!(sync.signal().unwrap().time_ns, 0);
+    assert_eq!(
+        writer.signal().unwrap().time_ns,
+        sync.signal().unwrap().time_ns
+    );
+    assert_eq!(out, -1);
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
+    let events = &device(&r, f).events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(get(events.front().unwrap(), 8), 0x1ff1);
+    assert_eq!(ioctl(&mut r, f, 0xaf, &mut image.to_le_bytes()), Ok(0));
+}
+
+#[test]
+fn final_card_close_cancels_pending_output_without_touching_a_reopened_card() {
+    let mut r = runtime();
+    let (f, plane, image) = nonblock_fixture(&mut r);
+    let (input, producer) = pending_input(&mut r);
+    let mut out = -1;
+    fenced(&mut r, f, plane, image, input, &mut out, 0x201).unwrap();
+    let sync = output_sync(&r, out);
+    drm::release(&mut r, f); // one descriptor remains
+    assert_eq!(sync.get(), None);
+    r.files[0] = LinuxFile::EMPTY;
+    drm::release(&mut r, f);
+    assert_eq!(sync.get(), Some(EIO));
+    assert!(r.poll_objects.drm_commits.is_empty());
+    let replacement = open(&mut r);
+    producer.set(Some(Signal::default()));
+    drm::drain_commits(&mut r);
+    assert_eq!(sync.get(), Some(EIO));
+    assert!(r.damage.borrow().is_empty());
+    assert!(device(&r, replacement).events.is_empty());
+}
+
+#[test]
+fn failed_producer_or_copy_reports_error_and_releases_commit_slot() {
+    let mut r = runtime();
+    let (f, plane, image) = nonblock_fixture(&mut r);
+    for fail_input in [true, false] {
+        let (input, producer) = pending_input(&mut r);
+        let mut out = -1;
+        fenced(&mut r, f, plane, image, input, &mut out, 0x201).unwrap();
+        r.damage_error = !fail_input;
+        producer.set(Some(Signal {
+            status: if fail_input { EIO } else { 0 },
+            time_ns: 17,
+        }));
+        drm::drain_commits(&mut r);
+        assert_eq!(output_sync(&r, out).get(), Some(EIO));
+        assert!(device(&r, f).events.is_empty());
+        assert!(r.poll_objects.drm_commits.is_empty());
+    }
+    let mut out = -1;
+    r.damage_error = false;
+    fenced(&mut r, f, plane, image, -1, &mut out, 0x200).unwrap();
+    assert_eq!(output_sync(&r, out).get(), None);
+    drm::drain_commits(&mut r);
+    assert_eq!(output_sync(&r, out).get(), Some(0));
+    assert!(device(&r, f).events.is_empty());
+}
+
+#[test]
+fn queued_flip_and_crtc_sequence_share_the_last_event_slot() {
+    let mut r = runtime();
+    let (f, plane, image) = nonblock_fixture(&mut r);
+    let (input, producer) = pending_input(&mut r);
+    let mut out = -1;
+    fenced(&mut r, f, plane, image, input, &mut out, 0x201).unwrap();
+    for index in 0..poll_objects::drm::EVENT_LIMIT {
+        let mut seq = [0; 24];
+        put(&mut seq, 0, 1);
+        put(&mut seq, 4, 1);
+        put64(&mut seq, 8, 90);
+        put64(&mut seq, 16, index);
+        let result = ioctl(&mut r, f, 0x3c, &mut seq);
+        if index + 1 == poll_objects::drm::EVENT_LIMIT {
+            assert_eq!(result, Err(EBUSY));
+        } else {
+            assert_eq!(result, Ok(0));
+        }
+    }
+    producer.set(Some(Signal::default()));
+    drm::drain_commits(&mut r);
+    assert_eq!(output_sync(&r, out).get(), Some(0));
+    let card = device(&r, f);
+    assert_eq!(
+        card.pending_events() + card.events.len(),
+        poll_objects::drm::EVENT_LIMIT
+    );
+    assert_eq!(card.events.len(), 1);
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, -1, &mut out, 0x201),
+        Err(EBUSY)
+    ));
+    assert_eq!(out, -1);
+    assert!(r.poll_objects.drm_commits.is_empty());
+}
+
+#[test]
+fn nonblock_without_output_fd_still_holds_off_implicit_writers() {
+    let mut r = runtime();
+    let (f, plane, image) = nonblock_fixture(&mut r);
+    let card = device(&r, f);
+    let view = card.buffers[&card.framebuffers[&image].handle].view;
+    let id = props(&mut r, f, plane)
+        .into_iter()
+        .find(|(n, _, _)| n == "FB_ID")
+        .unwrap()
+        .1;
+    let files = r.files.len();
+    assert_eq!(
+        commit(&mut r, f, 0x200, &[plane], &[1], &[id], &[image as u64]),
+        Ok(0)
+    );
+    assert_eq!(r.files.len(), files);
+    let next_writer = r.poll_objects.dma_reservations.snapshot(view, true);
+    assert_eq!(next_writer.get(), None);
+    assert_eq!(
+        r.poll_objects.dma_reservations.snapshot(view, false).get(),
+        Some(0)
+    );
+    r.readiness_changes = 0;
+    drm::drain_commits(&mut r);
+    assert_eq!(next_writer.get(), Some(0));
+    assert!(device(&r, f).events.is_empty());
+    assert_eq!(r.files.len(), files);
+    assert_ne!(r.readiness_changes & state::readiness::READY_OBJECT, 0);
+}

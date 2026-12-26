@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 #[path = "drm/atomic.rs"]
 mod atomic;
-pub(super) use atomic::{resume_commit, submit_commit};
+pub(super) use atomic::{drain_commits, resume_commit, submit_commit};
 pub(super) const MODE_ATOMIC: Word = 0xc038_64bc;
 #[path = "drm/prime.rs"]
 mod prime;
@@ -184,6 +184,11 @@ pub(super) fn ioctl(
     let mut data = [0; CONTROL_BYTES];
     if direction & 1 != 0 {
         super::copyin_bytes(runtime, pid, argument, &mut data[..bytes])?;
+    }
+    // A queued update pins the current and incoming framebuffer and
+    // exclusive modeset state until the worker publishes or fails it.
+    if matches!(number, 0x1f | 0xa2 | 0xb0 | 0xb1) && device(runtime, id)?.commit.is_some() {
+        return Err(EBUSY);
     }
     match number {
         0x00 => {
@@ -402,6 +407,11 @@ pub(super) fn ioctl(
         0xaf => {
             let framebuffer = get32(&data, 0);
             let device = device_mut(runtime, id)?;
+            if device.commit.as_ref().is_some_and(|pending| {
+                device.current == framebuffer || pending.plan.fb == framebuffer
+            }) {
+                return Err(EBUSY);
+            }
             let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?.handle;
             if device.current == framebuffer {
                 device.current = 0;
@@ -846,8 +856,13 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
         Err(_) => return,
     };
     let worker = device(runtime, file.resource).is_ok_and(|d| d.broker.is_some());
+    let pending = device(runtime, file.resource).ok()
+        .and_then(|d| d.commit.as_ref().map(|c| c.fence.clone()));
     super::eventfd::release(runtime, file);
     if runtime.poll_objects.get(file.resource).is_none() {
+        if let Some(fence) = pending {
+            atomic::signal_output(runtime, fence, EIO);
+        }
         if worker {
             runtime.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
         }

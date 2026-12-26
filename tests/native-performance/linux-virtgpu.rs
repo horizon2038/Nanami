@@ -164,6 +164,25 @@ fn only_v2_retires_unfenced_submissions_on_next_receive() {
 }
 
 #[test]
+fn renderer_fence_wakes_queued_display_without_parked_ioctl_callers() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let mut submit = [2, 0, 0, 0, 0, 0, 0, 0];
+    call(&mut r, client, EXEC, &mut submit).unwrap();
+    let mut request = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    let card = r.poll_objects.insert(poll_objects::Object::Drm(
+        poll_objects::drm::Device::new(1, true)
+    )).unwrap();
+    r.poll_objects.drm_commits.push_back(card);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    r.readiness_changes = 0;
+    call(&mut r, worker, COMPLETE, &mut [request[0], 0]).unwrap();
+    assert_ne!(r.readiness_changes & READY_DRM_SYNC, 0);
+    assert_ne!(r.readiness_changes & READY_OBJECT, 0);
+}
+
+#[test]
 fn v2_fence_callback_can_arrive_after_another_request() {
     let mut r = runtime();
     let (worker, client) = setup_abi(&mut r, 2);

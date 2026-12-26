@@ -101,10 +101,13 @@ static void transfer_flip(int render) {
         .bo_handle = create.bo_handle, .box = upload.box,
     };
     struct drm_virtgpu_3d_wait wait = {.handle = create.bo_handle};
-    unsigned pending[2] = {0};
+    unsigned pending[4] = {0}, deferred[4] = {0};
+    uint64_t elapsed[4] = {0};
     enum { SAMPLES = 8 };
-    for (unsigned i = 0; i < 2 * SAMPLES; ++i) {
-        const unsigned explicit = i & 1;
+    for (unsigned i = 0; i < 4 * SAMPLES; ++i) {
+        const unsigned path = i % 4, explicit = path & 1, nonblock = path >> 1;
+        commit.flags = DRM_MODE_PAGE_FLIP_EVENT | (nonblock ? DRM_MODE_ATOMIC_NONBLOCK : 0);
+        commit.user_data = 1 + i;
         const unsigned color = 0x20 + i;
         memset(ram, color, bytes);
         CHECK(!ioctl(render, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &upload));
@@ -118,17 +121,55 @@ static void transfer_flip(int render) {
         output = -1;
         uint64_t before = now();
         CHECK(!ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &commit));
-        CHECK(output >= 0);
+        uint64_t returned = now();
+        CHECK(output >= 0 && (fcntl(output, F_GETFD) & FD_CLOEXEC));
+        struct drm_syncobj_create sync = {0};
+        int counter = -1;
+        struct dma_buf_export_sync_file writable = {.flags = DMA_BUF_SYNC_WRITE, .fd = -1};
+        if (nonblock) {
+            CHECK(!ioctl(prime.fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &writable));
+            CHECK(!ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync));
+            struct drm_syncobj_handle imported_sync = {
+                .handle = sync.handle, .fd = output,
+                .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+            };
+            CHECK(!ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &imported_sync));
+            counter = arm_event(fd, sync.handle, 0, 0);
+        }
+        struct pollfd completed = {.fd = output, .events = POLLIN};
+        int result = poll(&completed, 1, 5000);
+        if (result != 1 || completed.revents != POLLIN) {
+            fprintf(stderr, "KMS flip %u poll=%d revents=%#x errno=%d\n",
+                    i, result, completed.revents, result < 0 ? errno : 0);
+            exit(EXIT_FAILURE);
+        }
+        if (nonblock) {
+            consume_event(counter);
+            destroy(fd, sync.handle);
+        }
         uint64_t ready = kms_signal_time(acquired.fd);
-        CHECK(kms_signal_time(output) >= ready);
-        pending[explicit] += ready > before;
+        uint64_t published = kms_signal_time(output);
+        CHECK(published >= ready);
+        if (nonblock) {
+            CHECK(kms_signal_time(writable.fd) == published);
+            CHECK(!close(writable.fd));
+        }
+        pending[path] += ready > before;
+        deferred[path] += published > returned;
+        elapsed[path] += returned - before;
+        struct drm_event_vblank flip;
+        CHECK(read(fd, &flip, sizeof(flip)) == sizeof(flip));
+        CHECK(flip.base.type == DRM_EVENT_FLIP_COMPLETE && flip.base.length == sizeof(flip));
+        CHECK(flip.user_data == commit.user_data && flip.crtc_id == crtc);
         CHECK(!close(output) && !close(acquired.fd));
         for (uint32_t y = 0; y < mode.vdisplay; ++y)
             for (uint32_t x = 0; x < mode.hdisplay * 4u; ++x)
                 CHECK(ram[y * stride + x] == color);
     }
-    printf("PASS KMS PRIME per-path=%u in-flight implicit=%u explicit=%u\n",
-           SAMPLES, pending[0], pending[1]);
+    for (unsigned path = 0; path < 4; ++path)
+        printf("KMS %s %s n=%u pending=%u deferred=%u ioctl-ns=%llu\n",
+               path & 2 ? "async" : "sync", path & 1 ? "explicit" : "implicit",
+               SAMPLES, pending[path], deferred[path], (unsigned long long)(elapsed[path] / SAMPLES));
     CHECK(!ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id));
     CHECK(!close(fd) && !close(prime.fd));
     CHECK(!munmap(ram, bytes));

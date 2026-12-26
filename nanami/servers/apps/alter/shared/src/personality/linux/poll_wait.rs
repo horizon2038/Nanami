@@ -515,6 +515,10 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
             super::unix::collect(runtime);
             sources |= ::core::mem::take(&mut runtime.readiness_changes);
         }
+        if sources & READY_DRM_SYNC != 0 && !runtime.poll_objects.drm_commits.is_empty() {
+            super::drm::drain_commits(runtime);
+            sources |= ::core::mem::take(&mut runtime.readiness_changes);
+        }
         if sources == 0 {
             break;
         }

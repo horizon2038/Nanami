@@ -2579,3 +2579,50 @@ The x86-64 release image with NANAMI_INTEL_RCS_PROBE=msi built.
 Linux X11 Vulkan on four vCPUs and the packaged XCB cube on one vCPU
 passed with stock Venus over Lavapipe and VirtIO MSI-X display. There
 was no Intel device in the VM to run the physical RCS probe.
+
+### Linux nonblocking atomic KMS
+
+The first build passed 516 Linux host tests and 42 scope-enabled
+DRM and damage tests. Both KVM guests failed at the new sync_file
+poll after the linear transfer checks. The generic CHECK macro's
+perror message can report stale errno for a timeout. Record poll
+counts, events and errno on actual syscall errors separately.
+The host tests explicitly drained the device queue. In a live
+worker completion path the READY_DRM_SYNC filter only considered
+parked callers. Include pending nonblocking updates as well and
+propagate fence signals to poll and imported syncobj eventfds.
+Use a deque to traverse the active descriptions once per wake.
+
+After the wakeup fix the full Linux suite passed 518 cases. KVM
+guests on 1 and 4 vCPUs both passed all checks, including an eventfd
+on the imported nonblocking output, matching flip cookies and full
+buffer contents. Each of the four paths issued eight updates, all
+with input completion after the pre-ioctl sample. The nonblocking
+output timestamp was later than the return sample on all 32 such
+updates across both guests. Blocking outputs always preceded return.
+Mean ioctl times (implicit / explicit) were 1240 / 1159 µs blocking
+and 37 / 40 µs nonblocking on one vCPU, 3521 / 3590 µs and 134 / 105
+µs on four. This measures caller occupancy, not a faster transfer.
+Next include a read reservation covering the copy itself so subsequent
+implicit writers cannot overtake the queued transfer.
+
+The final image passed both sync runs with an independently exported
+DMA_BUF_SYNC_WRITE fence. Its timestamp matched the queued display
+completion on every nonblocking update. The last-card-close, read
+reservation without an output fd, capacity sharing, event ordering,
+failure and worker notification cases are part of 519 passing host
+tests. Four-vCPU atomic Vulkan and single-vCPU stock Venus X11 also
+passed the independent Honoka capture. No hardware scanout was used.
+
+| vCPUs | Sync selection | Blocking ioctl µs | Nonblocking ioctl µs | Deferred / submitted |
+|---:|---|---:|---:|---:|
+| 1 | implicit | 1503 | 41 | 8 / 8 |
+| 1 | explicit | 1382 | 42 | 8 / 8 |
+| 4 | implicit | 2697 | 84 | 8 / 8 |
+| 4 | explicit | 2685 | 71 | 8 / 8 |
+
+These runs do not show throughput scaling from additional vCPUs.
+Transfers of one shared window run in order. The benefit here is
+earlier return to the submitting application. Each virtual CRTC
+accepts one outstanding nonblocking commit. The supervisor processes
+only the active descriptions on sync changes and skips blocked inputs.

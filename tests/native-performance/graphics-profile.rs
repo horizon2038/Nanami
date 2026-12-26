@@ -207,3 +207,21 @@ fn runtime_profile_rejects_failed_or_backwards_clocks_and_still_stops() {
         Err(RequestError::InvalidArgument)
     );
 }
+
+#[test]
+fn transactions_are_reported_only_for_intervals_that_presented() {
+    if !enabled() {
+        return;
+    }
+    let mut profile = profile::Profile::new(42);
+    profile.transaction_kind = Some("virtual");
+    clock(2_100_000_000, 1_000_000_000);
+    profile.record(Some(0), Some(10), 1);
+    clock(4_200_000_000, 1_000_000_000);
+    profile.record(Some(2_100_000_000), Some(2_100_000_010), 1);
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.logs.len(), 3);
+        assert_eq!(fake.logs[0], "[honoka.perf] display transactions presented kind=virtual");
+    });
+}

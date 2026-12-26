@@ -199,16 +199,10 @@ pub fn prepare_framebuffer(display_port: Word) -> Result<Framebuffer, nanami_run
             Ok(Some(mut framebuffer)) => {
                 if capabilities & nanami_client::gfx::DISPLAY_CAP_TRANSACTIONS != 0 {
                     match framebuffer.enable_transactions() {
-                        Ok(kind) => {
-                            use nanami_client::gpu::display;
-                            let name = match kind {
-                                display::FRAMEBUFFER => "framebuffer",
-                                display::VIRTUAL => "virtual",
-                                display::NATIVE => "native",
-                                _ => "unknown",
-                            };
-                            nanami_runtime::println!("[honoka] display transactions ready kind={}", name);
-                        }
+                        Ok(()) => nanami_runtime::println!(
+                            "[honoka] display transactions ready kind={}",
+                            framebuffer.transaction_kind().unwrap_or("unknown")
+                        ),
                         Err(error) => nanami_runtime::println!(
                             "[honoka] display transaction setup failed: {}", error
                         ),

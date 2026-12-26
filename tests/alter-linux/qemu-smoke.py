@@ -39,6 +39,8 @@ venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan"
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
 parser.add_argument("--venus-cpu-wsi", action="store_true",
                     help="use the separately staged CPU WSI Venus build with --venus-drm")
+parser.add_argument("--venus-inline-present", action="store_true",
+                    help="compare inline presentation with asynchronous CPU WSI")
 parser.add_argument("--venus-profile", action="store_true",
                     help="report worker and Zink timings for --venus-drm")
 parser.add_argument("--lp-threads", type=int,
@@ -86,6 +88,8 @@ parser.add_argument("--internet", action="store_true", help="allow outbound NAT 
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
 venus_test = args.venus_drm or args.venus_vtest
+if args.venus_inline_present and not (args.venus_cpu_wsi and args.vulkan_output == "swap"):
+    parser.error("--venus-inline-present needs --venus-cpu-wsi --vulkan-swapchain")
 if args.venus_cpu_wsi and not args.venus_drm:
     parser.error("--venus-cpu-wsi requires --venus-drm")
 if args.venus_profile and not args.venus_drm:
@@ -107,7 +111,7 @@ if output or venus_test:
             threads = "" if args.lp_threads is None else f"{args.lp_threads} "
             test = f"profile {threads}{test}"
         if args.venus_cpu_wsi:
-            test = f"cpu-wsi {test}"
+            test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
     else:
         args.program = [f"vk-check lvp {output}"]
@@ -306,12 +310,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
             text = serial.read_text(errors="replace")
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
             if f"display transactions ready kind={kind}" not in text or "initial render done" not in text:
-                raise RuntimeError("Honoka did not initialize display transactions and render")
+                # Require positive evidence from a completed frame if either
+                # boot record was split by concurrent serial writers.
+                wait_for(lambda log: f"display transactions presented kind={kind}" in log)
             # Early boot logs may interleave byte by byte on SMP. A nonzero
             # IRQ count is independent positive evidence of queue interrupts.
             def msix_enabled(text):
                 return "controlq MSI-X enabled" in text or re.search(
-                    r"virtio-gpu\.perf\][^\n]* irqs=[1-9][0-9]*", text)
+                    r"virtio-gpu\.perf\][^\n]* (?:irqs=[1-9][0-9]*|msix=true)", text)
             if args.expect_virtio_msix:
                 wait_for(msix_enabled)
             if args.virtio_gpu_no_msix and msix_enabled(text):

@@ -60,7 +60,14 @@ struct Profile {
 }
 
 impl Profile {
-    fn record(&mut self, command: &wire::Command, sleeps: u32, delayed: bool, interrupted: bool) {
+    fn record(
+        &mut self,
+        command: &wire::Command,
+        sleeps: u32,
+        delayed: bool,
+        interrupted: bool,
+        msix: bool,
+    ) {
         if option_env!("NANAMI_FB_PROFILE") != Some("1") {
             return;
         }
@@ -79,13 +86,14 @@ impl Profile {
         self.interrupts += interrupted as u32;
         if self.transfers + self.flushes == 64 {
             nanami_runtime::println!(
-                "[virtio-gpu.perf] transfer-waits={}/{} flush-waits={}/{} sleeps={} irqs={}",
+                "[virtio-gpu.perf] transfer-waits={}/{} flush-waits={}/{} sleeps={} irqs={} msix={}",
                 self.transfer_waits,
                 self.transfers,
                 self.flush_waits,
                 self.flushes,
                 self.sleeps,
-                self.interrupts
+                self.interrupts,
+                msix
             );
             *self = Self::default();
         }
@@ -363,6 +371,7 @@ impl<T: Transport> Queue<T> {
                     if self.interrupt_enabled { 0 } else { attempt },
                     delayed,
                     interrupted,
+                    self.interrupt_enabled,
                 );
                 return Ok(());
             }

@@ -104,3 +104,11 @@ associated submission metadata. External synchronization extensions stay
 disabled when unsupported. The headless platform selects software images
 for software WSI. This build targets Linux x86-64 and is not a native
 Nanami Vulkan library. It is separate from the renderer ICD.
+
+The signal-only submit and its dependent work use the same ordered
+Venus ring. Check successful ring publication before sending the wait.
+`VN_PERF=no_async_queue_submit` retains the synchronous submission path
+for diagnostics. Pass `--venus-inline-present` alongside
+`--venus-cpu-wsi --vulkan-swapchain` to separately measure the effect
+of `VN_PERF=no_async_present`. Acquire latency includes previous present
+work when the driver uses the asynchronous presentation thread.

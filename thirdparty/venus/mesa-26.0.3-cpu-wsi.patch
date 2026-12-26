@@ -48,7 +48,7 @@
     struct vn_layered_api_properties layered_properties;
 --- a/src/virtio/vulkan/vn_queue.c
 +++ b/src/virtio/vulkan/vn_queue.c
-@@ -404,7 +404,26 @@
+@@ -404,7 +404,39 @@
        if (!vn_semaphore_wait_external(dev, sem))
           return VK_ERROR_DEVICE_LOST;
 
@@ -67,10 +67,23 @@
 +            .signalSemaphoreCount = 1,
 +            .pSignalSemaphores = &sem_handle,
 +         };
-+         VkResult result = vn_call_vkQueueSubmit(
-+            dev->primary_ring, submit->queue_handle, 1, &signal, VK_NULL_HANDLE);
-+         if (result != VK_SUCCESS)
-+            return result;
++         if (VN_PERF(NO_ASYNC_QUEUE_SUBMIT)) {
++            VkResult result = vn_call_vkQueueSubmit(
++               dev->primary_ring, submit->queue_handle, 1, &signal,
++               VK_NULL_HANDLE);
++            if (result != VK_SUCCESS)
++               return result;
++         } else {
++            /* The waiting submit uses this same ordered ring. Its
++             * completion already depends on the signal, so no separate
++             * round trip to the renderer is needed here.
++             */
++            struct vn_ring_submit_command signal_cmd;
++            vn_submit_vkQueueSubmit(dev->primary_ring, 0, submit->queue_handle,
++                                    1, &signal, VK_NULL_HANDLE, &signal_cmd);
++            if (!signal_cmd.ring_seqno_valid)
++               return VK_ERROR_DEVICE_LOST;
++         }
 +         continue;
 +      }
 
@@ -87,13 +100,15 @@
        !physical_dev->base.vk.supported_extensions
            .EXT_external_memory_dma_buf ||
        (physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
-@@ -890,7 +892,8 @@
+@@ -890,7 +892,10 @@
        return vn_error(dev->instance, result);
 
     int sync_fd = -1;
 -   if (!dev->renderer->info.has_implicit_fencing) {
-+   if (!dev->physical_device->wsi_device.sw &&
-+       !dev->renderer->info.has_implicit_fencing) {
++   const bool cpu_acquire =
++      dev->physical_device->renderer_cpu &&
++      !dev->physical_device->renderer_sync_fd.semaphore_importable;
++   if (!cpu_acquire && !dev->renderer->info.has_implicit_fencing) {
        VkDeviceMemory mem_handle =
           wsi_common_get_memory(pAcquireInfo->swapchain, *pImageIndex);
        struct vn_device_memory *mem = vn_device_memory_from_handle(mem_handle);

@@ -172,8 +172,17 @@ impl Framebuffer {
         }))
     }
 
+    pub fn transaction_kind(&self) -> Option<&'static str> {
+        self.image.as_ref().map(|image| match image.kind {
+            gpu::display::FRAMEBUFFER => "framebuffer",
+            gpu::display::VIRTUAL => "virtual",
+            gpu::display::NATIVE => "native",
+            _ => "unknown",
+        })
+    }
+
     /// Only import the screen canvas. Scratch canvases never own scanout.
-    pub fn enable_transactions(&mut self) -> Result<u8, nanami_runtime::RequestError> {
+    pub fn enable_transactions(&mut self) -> Result<(), nanami_runtime::RequestError> {
         use nanami_runtime::RequestError;
         let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
         let image = gpu::display::Image::import(surface)?;
@@ -187,9 +196,8 @@ impl Framebuffer {
             image.release()?;
             return Err(error);
         }
-        let kind = image.kind;
         self.image = Some(image);
-        Ok(kind)
+        Ok(())
     }
 
     pub fn new_gpu_canvas(&self) -> Option<Self> {

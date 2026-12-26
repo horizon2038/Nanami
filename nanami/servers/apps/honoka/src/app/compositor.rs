@@ -286,6 +286,8 @@ impl Compositor {
         for rects in self.dirty_rects[..present_count].chunks(self.framebuffer.present_batch_size()) {
             if let Err(error) = self.framebuffer.present(rects) {
                 nanami_runtime::println!("[honoka] display present failed: {}", error);
+            } else if option_env!("NANAMI_FB_PROFILE") == Some("1") {
+                self.profile.transaction_kind = self.framebuffer.transaction_kind();
             }
         }
         self.profile.record(before, composited, count);

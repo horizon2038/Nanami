@@ -5,7 +5,10 @@ export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISAB
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
 client=$icds/virtio_icd.json
-if [ "${1:-}" = cpu-wsi ]; then
+if [ "${1:-}" = cpu-wsi ] || [ "${1:-}" = cpu-inline ]; then
+    if [ "$1" = cpu-inline ]; then
+        export VN_PERF=no_async_present
+    fi
     shift
     client=/usr/lib/nanami/venus/icd.json
     test -r "$client"

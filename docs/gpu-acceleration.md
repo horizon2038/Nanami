@@ -658,3 +658,40 @@ large acquire and submit costs motivate controlled tests of ordered
 asynchronous submission and the additional software presentation thread.
 This is headless Linux WSI. No real display handoff, native Nanami WSI or
 hardware GPU has been demonstrated by this workload.
+
+Keeping that signal-only submit synchronous and selecting Mesa's existing
+`VN_PERF=no_async_present` moved most of the cost to present. Acquire,
+submit, fence wait and present averaged 60.31/184.59/1006.03/598.64 µs
+on one vCPU and 113.67/508.68/1118.22/4455.26 µs on four. Compare the
+sum across all four phases, since an asynchronous present can still
+hold the next image. These samples measure CPU rendering.
+
+SMP boot messages can interleave at byte boundaries. The guest profile
+now repeats the transaction capability after presentation and explicitly
+reports MSI-X enablement separately from the count of serviced interrupts.
+The smoke test can use those markers when startup messages are split.
+
+### Ordered acquire signal
+
+Rebuilt the patched client from the checked Mesa archive using
+`thirdparty/venus/build-mesa.sh`. Publish the acquire signal to the same
+Venus ring as the waiting submission. Check ring acceptance and preserve
+the synchronous diagnostic mode. With the same 64-frame verified workload,
+all four combinations passed. An earlier 1-vCPU run stalled before boot
+with 43 serial bytes and QEMU exited with signal 11 when queried. Exclude
+that launch and measure a fresh boot.
+
+| vCPUs | Present | Acquire µs | Submit µs | Fence µs | Present µs | Sum µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | threaded | 799.93 | 64.78 | 1208.49 | 108.62 | 2181.82 |
+| 4 | threaded | 5510.04 | 287.05 | 2586.83 | 307.00 | 8690.92 |
+| 1 | inline | 58.52 | 29.95 | 1238.20 | 579.06 | 1905.73 |
+| 4 | inline | 158.35 | 181.60 | 3055.93 | 5636.36 | 9032.25 |
+
+Removing the blocking signal round trip reduced submission time, with
+some cost moving into the fence wait. The sum of four measured phases
+fell around 8% in both threaded runs compared with synchronous acquisition.
+This excludes verification, setup and teardown. Single samples do not
+establish throughput or a consistent advantage of inline presentation.
+Keep Mesa's presentation thread default. The four-vCPU CPU rendering path
+still scales poorly. Host profile, GPU and VirtIO suites passed 48 tests.

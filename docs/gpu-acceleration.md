@@ -2350,3 +2350,64 @@ secures image ownership without establishing a throughput improvement.
 
 Linux regressions also passed for Venus atomic KMS at one vCPU and
 stock X11 WSI through Xorg at four, including independent pixel checks.
+
+### Linux atomic damage and queue publication
+
+The virtual primary plane now accepts
+[FB_DAMAGE_CLIPS](https://docs.kernel.org/gpu/drm-kms.html#damage-tracking-properties)
+and clears the hint on the [next update](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_atomic_state_helper.c.html#360).
+Snapshots contain 1 to 256 drm_mode_rect entries. Retain the active
+blob after userspace drops its reference. Validate all rectangles
+before any copy and process a full frame on the first update, mode
+change, reacquisition of master or after a failed transfer. Different
+framebuffer IDs can update the same persistent Honoka canvas.
+
+Both DIRTYFB and atomic damage now publish a batch of rectangles with
+one release store and one notification. If the batch cannot fit in
+the available queue space, invalidate the union by RPC. Only pixels
+in the specified rectangles are copied. On failure there is no new
+flip event. Publication is grouped, but an unrelated repaint can still
+read the legacy canvas while a copy is in progress. This is a CPU
+transfer, without a hardware page flip or a guarantee against tearing.
+
+510 Linux host tests passed. The separate scoped run passed 32 KMS
+and four production damage queue tests. These cover exact pixels,
+bad second rectangles, negative coordinates, two-page copy failure,
+retention, master handoff, wrap and overflow. KVM with VirtIO MSI-X
+passed Linux Venus atomic KMS at one and four vCPUs and Xorg at four.
+The last triangle was visible only after a partial update of the
+initially black framebuffer. The guest checked the active blob after
+destroying the user ID.
+
+Initial 640×480 comparison using --venus-drm --vulkan-atomic. Alternate
+order each pair for 32 pairs. Only libdrm atomic commit calls timed.
+
+| vCPUs | 32 full commits ms | 32 two-rectangle commits ms |
+|---:|---:|---:|
+| 1 | 31.069 | 31.293 |
+| 4 | 5.947 | 1.816 |
+
+Two 32×32 squares copy 8192 bytes instead of 1228800. Elapsed time
+fell 69.5% at four vCPUs. The single-vCPU sample showed no latency
+improvement. Interleaved commits share a desktop, so this comparison
+does not isolate the cost of deferred composition.
+
+Bound the summed work of overlapping damage hints to one full copy.
+A regression test repeats nearly a whole surface 256 times and requires
+three page lookups for the 12 KiB fixture. All 33 scoped KMS and four
+queue tests passed. Rebuilt and repeated with the same affinity. For
+the block test, run 16 commits per policy in forward then reverse
+order with 50 ms pauses outside each block. TEST_ONLY uses the same
+two properties as the clipped commit. Times are totals in ms for 32
+calls per column. The first two columns repeat the original comparison.
+
+| vCPUs | Paired full | Paired clips | Block full | Block clips | Block TEST_ONLY |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 24.520 | 7.851 | 26.068 | 11.324 | 1.272 |
+| 4 | 4.514 | 1.778 | 6.126 | 2.095 | 1.382 |
+
+Partial updates reduced block totals by 56.6% and 65.8% respectively.
+Validation alone was comparable across the two guests. The one-vCPU
+paired result varied substantially across boots. The overlap bound
+does not affect the disjoint fixture. These timings include scheduling
+and notification, and cannot isolate a specific cause of that variation.

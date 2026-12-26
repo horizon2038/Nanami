@@ -24,6 +24,7 @@ const CONTROL_BYTES: usize = 104;
 const PITCH_ALIGNMENT: u32 = 64;
 const MAX_BUFFER_BYTES: Word = 64 * 1024 * 1024;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const CLIP_LIMIT: usize = 256;
 const PAGE_FLIP_EVENT: u32 = 1;
 
 fn device(runtime: &Runtime, id: Word) -> Result<&Device, i32> {
@@ -261,7 +262,9 @@ pub(super) fn ioctl(
             if !device(runtime, id)?.master {
                 return Err(EACCES);
             }
-            device_mut(runtime, id)?.master = false;
+            let device = device_mut(runtime, id)?;
+            device.master = false;
+            device.full_update = true;
         }
         0x3b | 0x3c => return sequence::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]),
         0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes], cloexec),
@@ -323,7 +326,7 @@ pub(super) fn ioctl(
                 if u32::from_le_bytes(connector) != CONNECTOR {
                     return Err(EINVAL);
                 }
-                present(runtime, pid, id, get32(&data, 16))?;
+                present(runtime, id, get32(&data, 16))?;
             }
             atomic::reset_mode(device_mut(runtime, id)?);
         }
@@ -414,7 +417,10 @@ pub(super) fn ioctl(
                 return Err(EINVAL);
             }
             let cookie = (flags & PAGE_FLIP_EVENT != 0).then(|| get64(&data, 16));
-            flip(runtime, pid, id, get32(&data, 4), cookie)?;
+            flip(runtime, id, get32(&data, 4), cookie, None)?;
+            if let Some(blobs) = device_mut(runtime, id)?.blobs.as_mut() {
+                blobs.damage = None;
+            }
         }
         0xb1 => {
             require_master(runtime, id)?;
@@ -424,7 +430,6 @@ pub(super) fn ioctl(
             }
             let session = graphics_session(runtime, device(runtime, id)?.session)?;
             let count = get32(&data, 12) as usize;
-            const CLIP_LIMIT: usize = 256;
             if count > CLIP_LIMIT {
                 return Err(EINVAL);
             }
@@ -456,15 +461,14 @@ pub(super) fn ioctl(
             }
             if device(runtime, id)?.current == framebuffer {
                 if count == 0 {
-                    present_region(runtime, id, framebuffer, [0, 0, session.width, session.height])?;
+                    present(runtime, id, framebuffer)?;
                 } else {
                     // Distant cursor/widget damage must not copy the entire
                     // bounding rectangle between them. Validate all clips first.
-                    for clip in clips.chunks_exact(8) {
-                        let area = rectangle(clip);
-                        if area[0] < area[2] && area[1] < area[3] {
-                            present_region(runtime, id, framebuffer, area)?;
-                        }
+                    let areas = clips.chunks_exact(8).map(rectangle)
+                        .filter(|[x1, y1, x2, y2]| x1 < x2 && y1 < y2);
+                    if areas.clone().next().is_some() {
+                        present_regions(runtime, id, framebuffer, areas)?;
                     }
                 }
             } else if !device(runtime, id)?.framebuffers.contains_key(&framebuffer) {
@@ -625,12 +629,22 @@ fn add_framebuffer(
 
 // Legacy and atomic flips share the same synchronous publication and
 // software completion queue. Reserve the event before making a visible change.
-fn flip(runtime: &mut Runtime, pid: Word, id: Word, framebuffer: u32, cookie: Option<Word>) -> Result<(), i32> {
+fn flip(
+    runtime: &mut Runtime,
+    id: Word,
+    framebuffer: u32,
+    cookie: Option<Word>,
+    clips: Option<&[u8]>,
+) -> Result<(), i32> {
     if cookie.is_some() {
         sequence::reserve(device_mut(runtime, id)?)?;
         refresh_clock(runtime)?;
     }
-    present(runtime, pid, id, framebuffer)?;
+    if let Some(bytes) = clips {
+        present_regions(runtime, id, framebuffer, atomic::rectangles(bytes))?;
+    } else {
+        present(runtime, id, framebuffer)?;
+    }
     if let Some(cookie) = cookie {
         let now = (runtime.monotonic_ticks as u128 * 1_000_000
             / runtime.monotonic_tick_hz.max(1) as u128) as u64;
@@ -650,12 +664,22 @@ fn flip(runtime: &mut Runtime, pid: Word, id: Word, framebuffer: u32, cookie: Op
     Ok(())
 }
 
-fn present(runtime: &mut Runtime, _pid: Word, id: Word, framebuffer: u32) -> Result<(), i32> {
+fn present(runtime: &mut Runtime, id: Word, framebuffer: u32) -> Result<(), i32> {
     let session = graphics_session(runtime, device(runtime, id)?.session)?;
-    present_region(runtime, id, framebuffer, [0, 0, session.width, session.height])
+    let frame = [0, 0, session.width, session.height];
+    present_regions(runtime, id, framebuffer, core::iter::once(frame))?;
+    device_mut(runtime, id)?.full_update = false;
+    Ok(())
 }
 
-fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word; 4]) -> Result<(), i32> {
+// The iterator is over an immutable, fully validated snapshot. Publish
+// only after all source pages have been copied successfully.
+fn present_regions(
+    runtime: &mut Runtime,
+    id: Word,
+    framebuffer: u32,
+    areas: impl Iterator<Item = [Word; 4]> + Clone,
+) -> Result<(), i32> {
     let device = device(runtime, id)?;
     let fb = *device.framebuffers.get(&framebuffer).ok_or(ENOENT)?;
     let view = device.buffers.get(&fb.handle).ok_or(ENOENT)?.view;
@@ -664,43 +688,46 @@ fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word
     if fb.width as Word != session.width || fb.height as Word != session.height {
         return Err(EINVAL);
     }
-    #[cfg(feature = "syscall-scope")]
-    runtime.syscall_scope.graphics_region(area[2] - area[0], area[3] - area[1],
-        area == [0, 0, session.width, session.height]);
+    let full_update = device.full_update;
+    device_mut(runtime, id)?.full_update = true;
     let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id))?;
     let stride = session.width * 4;
-    let [left, top, right, bottom] = area;
     let mut cached_page = None;
     #[cfg(feature = "syscall-scope")]
     let (mut copied_bytes, mut page_queries) = (0u64, 0u64);
     let copied: Result<(), i32> = io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmCopy, {
-        for row in top..bottom {
-            let mut copied = left * 4;
-            while copied < right * 4 {
-                let offset = view.offset + fb.offset + row * fb.pitch as Word + copied;
-                let index = offset / LINUX_PAGE_SIZE;
-                let page = match cached_page {
-                    Some((previous, address)) if previous == index => address,
-                    _ => {
-                        #[cfg(feature = "syscall-scope")]
-                        { page_queries += 1; }
-                        let address = super::memfd::page(runtime, view.memory, index)?;
-                        cached_page = Some((index, address));
-                        address
+        for [left, top, right, bottom] in areas.clone() {
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.graphics_region(right - left, bottom - top,
+                [left, top, right, bottom] == [0, 0, session.width, session.height]);
+            for row in top..bottom {
+                let mut copied = left * 4;
+                while copied < right * 4 {
+                    let offset = view.offset + fb.offset + row * fb.pitch as Word + copied;
+                    let index = offset / LINUX_PAGE_SIZE;
+                    let page = match cached_page {
+                        Some((previous, address)) if previous == index => address,
+                        _ => {
+                            #[cfg(feature = "syscall-scope")]
+                            { page_queries += 1; }
+                            let address = super::memfd::page(runtime, view.memory, index)?;
+                            cached_page = Some((index, address));
+                            address
+                        }
+                    };
+                    let within = offset % LINUX_PAGE_SIZE;
+                    let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (page + within) as *const u8,
+                            (destination + row * stride + copied) as *mut u8,
+                            bytes,
+                        );
                     }
-                };
-                let within = offset % LINUX_PAGE_SIZE;
-                let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (page + within) as *const u8,
-                        (destination + row * stride + copied) as *mut u8,
-                        bytes,
-                    );
+                    #[cfg(feature = "syscall-scope")]
+                    { copied_bytes += bytes as u64; }
+                    copied += bytes;
                 }
-                #[cfg(feature = "syscall-scope")]
-                { copied_bytes += bytes as u64; }
-                copied += bytes;
             }
         }
         Ok(())
@@ -709,11 +736,13 @@ fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word
     runtime.syscall_scope.graphics_copy(copied_bytes, page_queries);
     copied?;
     let published = io_stage!(runtime, DrmPublish,
-        super::drm_surface::damage(runtime, session_id, left, top, right - left, bottom - top));
+        super::drm_surface::damage(runtime, session_id, areas));
     #[cfg(feature = "syscall-scope")]
     runtime.syscall_scope.graphics_publish(published.is_ok());
     published?;
-    device_mut(runtime, id)?.current = framebuffer;
+    let device = device_mut(runtime, id)?;
+    device.current = framebuffer;
+    device.full_update = full_update;
     Ok(())
 }
 

@@ -45,19 +45,25 @@ pub enum SyncWait {
     Buffer(super::syncobj::Snapshot),
 }
 
-/// A virtual session has one immutable mode. Distinct blob IDs refer
-/// to that mode. The active ID is retained independently of its creator.
+/// Each open has one fixed mode. Damage arrays are immutable snapshots
+/// retained by the active plane even after userspace drops the blob ID.
+pub enum PropertyBlob {
+    Mode,
+    Damage(alloc::rc::Rc<[u8]>),
+}
+
 #[derive(Default)]
-pub struct ModeBlobs {
-    pub owned: alloc::collections::BTreeSet<u32>,
+pub struct PropertyBlobs {
+    pub owned: BTreeMap<u32, PropertyBlob>,
     pub next: u32,
     pub active: u32,
+    pub damage: Option<(u32, alloc::rc::Rc<[u8]>)>,
 }
 
 pub struct Device {
     pub universal_planes: bool,
     pub atomic: bool,
-    pub modes: Option<alloc::boxed::Box<ModeBlobs>>,
+    pub blobs: Option<alloc::boxed::Box<PropertyBlobs>>,
     pub broker: Option<alloc::rc::Rc<super::virtgpu::Broker>>,
     pub render: Option<alloc::boxed::Box<super::virtgpu::Render>>,
     pub syncs: BTreeMap<u32, SyncObject>,
@@ -69,6 +75,8 @@ pub struct Device {
     pub buffers: BTreeMap<u32, Buffer>,
     pub framebuffers: BTreeMap<u32, Framebuffer>,
     pub current: u32,
+    // A failed transfer or loss of master invalidates accumulated damage.
+    pub full_update: bool,
     // Reverse deadline order. An expired event moves into the readable
     // FIFO without allocation. Only Objects changes timer membership.
     pub(super) pending: alloc::vec::Vec<(Word, [u8; EVENT_BYTES])>,
@@ -97,7 +105,7 @@ impl Device {
             session,
             universal_planes: false,
             atomic: false,
-            modes: None,
+            blobs: None,
             broker: None,
             render: None,
             syncs: BTreeMap::new(),
@@ -108,6 +116,7 @@ impl Device {
             buffers: BTreeMap::new(),
             framebuffers: BTreeMap::new(),
             current: 0,
+            full_update: true,
             pending: alloc::vec::Vec::new(),
             events: VecDeque::new(),
         }

@@ -354,6 +354,18 @@ event queue empty. The real commit must yield the requested framebuffer
 and one flip event. The active mode remains queryable after dropping
 the caller's blob reference. The harness separately verifies the pixels.
 
+On Linux, the initial modeset is black. The client uses the primary
+plane's FB_DAMAGE_CLIPS for two disjoint 32×32 squares, alternating
+with full updates for 32 pairs. Each pair reverses the preceding
+order. The two nanosecond totals cover libdrm commit calls, excluding
+pixel writes, request and blob construction, and physical display time.
+The separate block test times
+two blocks of 16 calls per policy, in forward then reverse order,
+with a 50 ms pause before each block. TEST_ONLY uses the two-property
+request without changing pixels. The last update supplies the triangle rectangle. The guest destroys
+its reference and reads back the active damage blob. The QEMU pixel
+check requires this final update to reach Honoka.
+
 Legacy, GBM and atomic KMS checks first call drmWaitVBlank for a query,
 a blocking two-frame wait and a next-on-miss event. They require a full
 64-bit cookie and the correct CRTC ID. They call drmCrtcGetSequence and schedule

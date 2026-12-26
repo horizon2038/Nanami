@@ -1,6 +1,10 @@
 //! One fixed virtual connector, CRTC and primary plane. Linux property
 //! numbers are opaque IDs. Legacy opens keep the original property view.
 use super::*;
+use crate::state::poll_objects::drm::PropertyBlob;
+use alloc::rc::Rc;
+
+const RECT_BYTES: usize = 16; // drm_mode_rect has four signed i32 coordinates.
 
 pub(super) const PLANE: u32 = CONNECTOR + 1;
 pub(super) const PROPERTY_BASE: u32 = 1 << 30;
@@ -24,10 +28,22 @@ const CRTC_X: u32 = TYPE + 9;
 const CRTC_Y: u32 = TYPE + 10;
 const CRTC_W: u32 = TYPE + 11;
 const CRTC_H: u32 = TYPE + 12;
+const FB_DAMAGE_CLIPS: u32 = TYPE + 13;
 const CRTC_PROPS: &[u32] = &[ACTIVE, MODE_ID];
 const CONNECTOR_PROPS: &[u32] = &[CRTC_ID];
 const PLANE_PROPS: &[u32] = &[
-    TYPE, CRTC_ID, FB_ID, SRC_X, SRC_Y, SRC_W, SRC_H, CRTC_X, CRTC_Y, CRTC_W, CRTC_H,
+    TYPE,
+    CRTC_ID,
+    FB_ID,
+    SRC_X,
+    SRC_Y,
+    SRC_W,
+    SRC_H,
+    CRTC_X,
+    CRTC_Y,
+    CRTC_W,
+    CRTC_H,
+    FB_DAMAGE_CLIPS,
 ];
 const MAX_PROPERTIES: usize = CRTC_PROPS.len() + CONNECTOR_PROPS.len() + PLANE_PROPS.len();
 
@@ -52,8 +68,9 @@ pub(super) fn set_cap(device: &mut Device, cap: Word, value: Word) -> Result<(),
 }
 
 pub(super) fn reset_mode(device: &mut Device) {
-    if let Some(modes) = device.modes.as_mut() {
-        modes.active = 0;
+    if let Some(blobs) = device.blobs.as_mut() {
+        blobs.active = 0;
+        blobs.damage = None;
     }
 }
 
@@ -62,7 +79,7 @@ fn active_mode(device: &Device) -> u32 {
         return 0;
     }
     device
-        .modes
+        .blobs
         .as_ref()
         .map_or(0, |m| m.active)
         .max(FIXED_MODE)
@@ -72,9 +89,27 @@ fn has_mode(device: &Device, blob: u32) -> bool {
     blob != 0
         && (blob == active_mode(device)
             || device
-                .modes
+                .blobs
                 .as_ref()
-                .is_some_and(|m| m.owned.contains(&blob)))
+                .is_some_and(|m| matches!(m.owned.get(&blob), Some(PropertyBlob::Mode))))
+}
+
+fn damage(d: &Device, id: u32) -> Result<&Rc<[u8]>, i32> {
+    let blobs = d.blobs.as_ref().ok_or(ENOENT)?;
+    if let Some((_, bytes)) = blobs.damage.as_ref().filter(|(current, _)| *current == id) {
+        return Ok(bytes);
+    }
+    match blobs.owned.get(&id) {
+        Some(PropertyBlob::Damage(bytes)) => Ok(bytes),
+        Some(PropertyBlob::Mode) => Err(EINVAL),
+        None => Err(ENOENT),
+    }
+}
+
+pub(super) fn rectangles(bytes: &[u8]) -> impl ExactSizeIterator<Item = [Word; 4]> + Clone + '_ {
+    bytes
+        .chunks_exact(RECT_BYTES)
+        .map(|rect| core::array::from_fn(|i| get32(rect, i * 4) as Word))
 }
 
 fn create_blob(
@@ -84,26 +119,34 @@ fn create_blob(
     address: Word,
     data: &mut [u8],
 ) -> Result<Word, i32> {
-    if get32(data, 8) as usize != MODE_BYTES {
+    let len = get32(data, 8) as usize;
+    let input = get64(data, 0);
+    let value = if len == MODE_BYTES {
+        let mut bytes = [0; MODE_BYTES];
+        super::super::copyin_bytes(r, pid, input, &mut bytes)?;
+        if bytes != mode(r, id)? {
+            return Err(EINVAL);
+        }
+        PropertyBlob::Mode
+    } else if len != 0 && len <= CLIP_LIMIT * RECT_BYTES && len % RECT_BYTES == 0 {
+        let mut bytes: Rc<[u8]> = core::iter::repeat_n(0, len).collect();
+        super::super::copyin_bytes(r, pid, input, Rc::get_mut(&mut bytes).ok_or(ENOMEM)?)?;
+        PropertyBlob::Damage(bytes)
+    } else {
         return Err(EINVAL);
-    }
-    let mut bytes = [0; MODE_BYTES];
-    super::super::copyin_bytes(r, pid, get64(data, 0), &mut bytes)?;
-    if bytes != mode(r, id)? {
-        return Err(EINVAL);
-    }
-    let modes = device_mut(r, id)?
-        .modes
+    };
+    let blobs = device_mut(r, id)?
+        .blobs
         .get_or_insert_with(Default::default);
-    if modes.owned.len() >= BUFFER_LIMIT {
+    if blobs.owned.len() >= BUFFER_LIMIT {
         return Err(ENOMEM);
     }
-    let blob = modes.next.max(FIXED_MODE).checked_add(1).ok_or(ENOMEM)?;
+    let blob = blobs.next.max(FIXED_MODE).checked_add(1).ok_or(ENOMEM)?;
     put32(data, 12, blob);
     output(r, pid, address, data)?;
-    let modes = device_mut(r, id)?.modes.as_mut().ok_or(EBADF)?;
-    modes.next = blob;
-    modes.owned.insert(blob);
+    let blobs = device_mut(r, id)?.blobs.as_mut().ok_or(EBADF)?;
+    blobs.next = blob;
+    blobs.owned.insert(blob, value);
     Ok(0)
 }
 
@@ -122,6 +165,7 @@ fn property(r: &Runtime, pid: Word, data: &mut [u8]) -> Result<(), i32> {
         MODE_ID => ("MODE_ID", BLOB, &[]),
         CRTC_ID => ("CRTC_ID", OBJECT, &[OBJ_CRTC as Word]),
         FB_ID => ("FB_ID", OBJECT, &[OBJ_FB as Word]),
+        FB_DAMAGE_CLIPS => ("FB_DAMAGE_CLIPS", BLOB, &[]),
         SRC_X => ("SRC_X", RANGE, UNITS),
         SRC_Y => ("SRC_Y", RANGE, UNITS),
         SRC_W => ("SRC_W", RANGE, UNITS),
@@ -171,6 +215,7 @@ fn visible(d: &Device, object: u32, kind: u32) -> Result<&'static [u32], i32> {
 struct Scanout {
     fb: u32,
     mode: u32,
+    damage: u32,
     width: Word,
     height: Word,
 }
@@ -181,6 +226,11 @@ impl Scanout {
         Ok(Self {
             fb: d.current,
             mode: active_mode(d),
+            damage: d
+                .blobs
+                .as_ref()
+                .and_then(|b| b.damage.as_ref())
+                .map_or(0, |(id, _)| *id),
             width: session.width,
             height: session.height,
         })
@@ -192,6 +242,7 @@ impl Scanout {
             _ if self.fb == 0 => 0,
             ACTIVE => 1,
             MODE_ID => self.mode as Word,
+            FB_DAMAGE_CLIPS => self.damage as Word,
             CRTC_ID => CRTC as Word,
             FB_ID => self.fb as Word,
             SRC_W => self.width << 16,
@@ -287,7 +338,11 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
     super::super::copyin_bytes(r, pid, get64(data, 32), &mut values[..total * 8])?;
 
     let current = Scanout::current(r, d)?;
-    let mut next = current;
+    // Damage describes only this update. Never replay a previous hint.
+    let mut next = Scanout {
+        damage: 0,
+        ..current
+    };
     let mut updates = [None; MAX_PROPERTIES];
     let mut index = 0;
     for i in 0..count {
@@ -307,6 +362,7 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
             }
             match key {
                 FB_ID => next.fb = u32::try_from(value).map_err(|_| EINVAL)?,
+                FB_DAMAGE_CLIPS => next.damage = u32::try_from(value).map_err(|_| EINVAL)?,
                 MODE_ID => next.mode = u32::try_from(value).map_err(|_| EINVAL)?,
                 _ => {}
             }
@@ -329,6 +385,9 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
         .chain(PLANE_PROPS)
         .enumerate()
     {
+        if key == FB_DAMAGE_CLIPS {
+            continue;
+        }
         if next.fb == 0 && key >= SRC_X && updates[i].is_none() {
             continue;
         }
@@ -342,16 +401,41 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
             return Err(EINVAL);
         }
     }
+    let mut copied_pixels = 0u64;
+    let clips = if next.damage != 0 {
+        if next.fb == 0 || has_mode(d, next.damage) {
+            return Err(EINVAL);
+        }
+        let bytes = damage(d, next.damage)?;
+        // Negative signed coordinates also exceed the positive mode extent.
+        for [x1, y1, x2, y2] in rectangles(bytes) {
+            if x1 >= x2 || y1 >= y2 || x2 > next.width || y2 > next.height {
+                return Err(EINVAL);
+            }
+            copied_pixels += (x2 - x1) as u64 * (y2 - y1) as u64;
+        }
+        Some(bytes.clone())
+    } else {
+        None
+    };
     if test {
         return Ok(());
     }
     if next.fb != 0 {
-        flip(r, pid, id, next.fb, event.then(|| get64(data, 48)))?;
+        // Damage is a hint. Overlapping rectangles must never multiply
+        // the copy cost beyond one framebuffer.
+        let partial = current.fb != 0
+            && next.mode == current.mode
+            && !d.full_update
+            && copied_pixels < next.width as u64 * next.height as u64;
+        let hint = clips.as_deref().filter(|_| partial);
+        flip(r, id, next.fb, event.then(|| get64(data, 48)), hint)?;
     } else {
         device_mut(r, id)?.current = 0;
     }
-    if let Some(blobs) = device_mut(r, id)?.modes.as_mut() {
+    if let Some(blobs) = device_mut(r, id)?.blobs.as_mut() {
         blobs.active = next.mode;
+        blobs.damage = clips.map(|bytes| (next.damage, bytes));
     }
     Ok(())
 }
@@ -368,13 +452,18 @@ pub(super) fn ioctl(
     match number {
         0xaa => property(r, pid, data)?,
         0xac => {
-            if !has_mode(d, get32(data, 0)) {
-                return Err(ENOENT);
+            let blob = get32(data, 0);
+            let fixed;
+            let bytes = if has_mode(d, blob) {
+                fixed = mode(r, id)?;
+                &fixed[..]
+            } else {
+                &damage(d, blob)?[..]
+            };
+            if get32(data, 4) as usize == bytes.len() {
+                output(r, pid, get64(data, 8), bytes)?;
             }
-            if get32(data, 4) as usize == MODE_BYTES {
-                output(r, pid, get64(data, 8), &mode(r, id)?)?;
-            }
-            put32(data, 4, MODE_BYTES as u32);
+            put32(data, 4, bytes.len() as u32);
         }
         0xb5 => {
             let present = d.universal_planes || d.atomic;
@@ -403,9 +492,9 @@ pub(super) fn ioctl(
         0xbe => {
             let blob = get32(data, 0);
             if !device_mut(r, id)?
-                .modes
+                .blobs
                 .as_mut()
-                .is_some_and(|m| m.owned.remove(&blob))
+                .is_some_and(|m| m.owned.remove(&blob).is_some())
             {
                 return Err(ENOENT);
             }

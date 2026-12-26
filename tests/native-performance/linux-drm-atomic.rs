@@ -108,7 +108,7 @@ fn mode_test_only_then_flip_and_disable_retain_only_live_blobs() {
         let start = keys.len();
         for (name, key, _) in props(&mut r, f, obj) {
             values.push(match name.as_str() {
-                "type" => continue,
+                "type" | "FB_DAMAGE_CLIPS" => continue,
                 "MODE_ID" => id as u64,
                 "ACTIVE" | "CRTC_ID" => 1,
                 "FB_ID" => image as u64,
@@ -206,4 +206,181 @@ fn capability_and_master_are_per_open_and_bad_updates_leave_scanout_unchanged() 
         Ok(0)
     );
     assert_eq!(device(&r, f).events.len(), 1);
+}
+
+fn clip_blob(r: &mut Runtime, f: LinuxFile, rects: &[[i32; 4]]) -> u32 {
+    let mut body = [0; 16];
+    put64(&mut body, 0, rects.as_ptr() as Word);
+    put(&mut body, 8, core::mem::size_of_val(rects) as u32);
+    assert_eq!(ioctl(r, f, 0xbd, &mut body), Ok(0));
+    get(&body, 12)
+}
+
+#[test]
+fn atomic_damage_is_a_snapshot_retained_until_the_next_plane_update() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let plane = enable(&mut r, f);
+    let (handle, pitch, bytes) = buffer(&mut r, f);
+    let image = fb(&mut r, f, handle, pitch);
+    let source = drm::map(
+        &mut r,
+        1,
+        0,
+        bytes,
+        3,
+        1,
+        f,
+        handle as usize * LINUX_PAGE_SIZE,
+    )
+    .unwrap();
+    modeset(&mut r, f, image);
+    r.damage.borrow_mut().clear();
+    let props_before = props(&mut r, f, plane);
+    let key = |name: &str| props_before.iter().find(|p| p.0 == name).unwrap().1;
+    let clips = key("FB_DAMAGE_CLIPS");
+    let mut rects = [[1, 0, 4, 1], [63, 47, 64, 48]];
+    let blob = clip_blob(&mut r, f, &rects);
+    rects.fill([-1; 4]);
+    unsafe {
+        std::ptr::write_bytes(source as *mut u8, 0xa1, bytes);
+    }
+    assert_eq!(
+        commit(&mut r, f, 0x100, &[plane], &[1], &[clips], &[blob as u64]),
+        Ok(0)
+    );
+    assert!(r.damage.borrow().is_empty());
+    assert!(r.framebuffer.iter().all(|b| *b == 0));
+    assert_eq!(
+        commit(&mut r, f, 1, &[plane], &[1], &[clips], &[blob as u64]),
+        Ok(0)
+    );
+    assert_eq!(device(&r, f).events.len(), 1);
+    assert_eq!(&*r.damage.borrow(), &[[1, 0, 3, 1], [63, 47, 1, 1]]);
+    for (i, byte) in r.framebuffer.iter().enumerate() {
+        assert_eq!(
+            *byte,
+            if (4..16).contains(&i) || i >= bytes - 4 {
+                0xa1
+            } else {
+                0
+            }
+        );
+    }
+    assert_eq!(ioctl(&mut r, f, 0xbe, &mut blob.to_le_bytes()), Ok(0));
+    assert!(props(&mut r, f, plane)
+        .iter()
+        .any(|p| p.1 == clips && p.2 == blob as u64));
+    let mut snapshot = [[0i32; 4]; 2];
+    let mut query = [0; 16];
+    put(&mut query, 0, blob);
+    put(&mut query, 4, 32);
+    put64(&mut query, 8, snapshot.as_mut_ptr() as Word);
+    assert_eq!(ioctl(&mut r, f, 0xac, &mut query), Ok(0));
+    assert_eq!(snapshot, [[1, 0, 4, 1], [63, 47, 64, 48]]);
+    assert_eq!(
+        commit(
+            &mut r,
+            f,
+            0,
+            &[plane],
+            &[1],
+            &[key("FB_ID")],
+            &[image as u64]
+        ),
+        Ok(0)
+    );
+    assert!(r.framebuffer.iter().all(|b| *b == 0xa1));
+    assert_eq!(ioctl(&mut r, f, 0xac, &mut query), Err(ENOENT));
+    assert!(props(&mut r, f, plane)
+        .iter()
+        .any(|p| p.1 == clips && p.2 == 0));
+}
+
+#[test]
+fn atomic_damage_validates_every_clip_before_flipping_and_repairs_after_failure_or_master_change() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let plane = enable(&mut r, f);
+    let mut make_fb = || {
+        let (handle, pitch, _) = buffer(&mut r, f);
+        fb(&mut r, f, handle, pitch)
+    };
+    let first = make_fb();
+    let second = make_fb();
+    modeset(&mut r, f, first);
+    r.damage.borrow_mut().clear();
+    let properties = props(&mut r, f, plane);
+    let key = |name: &str| properties.iter().find(|p| p.0 == name).unwrap().1;
+    let flip = |r: &mut Runtime, blob: u32| {
+        commit(
+            r,
+            f,
+            1,
+            &[plane],
+            &[2],
+            &[key("FB_ID"), key("FB_DAMAGE_CLIPS")],
+            &[second as u64, blob as u64],
+        )
+    };
+    for invalid in [
+        [-1, 1, 2, 3],
+        [1, 1, 1, 3],
+        [1, 1, 65, 3],
+        [1, 1, 2, 49],
+        [1, 2, 2, 1],
+    ] {
+        let id = clip_blob(&mut r, f, &[[0, 0, 1, 1], invalid]);
+        assert_eq!(flip(&mut r, id), Err(EINVAL));
+    }
+    assert_eq!(flip(&mut r, 1 << 31), Err(EINVAL));
+    assert_eq!(flip(&mut r, 123), Err(ENOENT));
+    let id = clip_blob(&mut r, f, &[[0, 0, 1, 1], [0, 47, 1, 48]]);
+    let mut malformed = [0; 16];
+    for size in [0, 15, 4097, 4112] {
+        put(&mut malformed, 8, size);
+        assert_eq!(ioctl(&mut r, f, 0xbd, &mut malformed), Err(EINVAL));
+    }
+    assert!(r.damage.borrow().is_empty());
+    r.page_calls = 0;
+    r.page_fail_at = Some(2);
+    assert_eq!(flip(&mut r, id), Err(EIO));
+    assert_eq!(device(&r, f).current, first);
+    assert!(r.damage.borrow().is_empty());
+    assert!(device(&r, f).events.is_empty());
+    r.page_fail_at = None;
+    assert_eq!(flip(&mut r, id), Ok(0));
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
+    r.damage.borrow_mut().clear();
+    assert_eq!(flip(&mut r, id), Ok(0));
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 1, 1], [0, 47, 1, 1]]);
+    r.damage.borrow_mut().clear();
+    assert_eq!(ioctl(&mut r, f, 0x1f, &mut []), Ok(0));
+    assert_eq!(ioctl(&mut r, f, 0x1e, &mut []), Ok(0));
+    assert_eq!(flip(&mut r, id), Ok(0));
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
+}
+
+#[test]
+fn overlapping_damage_cannot_multiply_one_frame_of_copy_work() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let plane = enable(&mut r, f);
+    let (handle, pitch, _) = buffer(&mut r, f);
+    let image = fb(&mut r, f, handle, pitch);
+    modeset(&mut r, f, image);
+    let key = props(&mut r, f, plane)
+        .into_iter()
+        .find(|p| p.0 == "FB_DAMAGE_CLIPS")
+        .unwrap()
+        .1;
+    let blob = clip_blob(&mut r, f, &[[0, 0, 64, 47]; 256]);
+    r.page_calls = 0;
+    r.damage.borrow_mut().clear();
+    assert_eq!(
+        commit(&mut r, f, 0, &[plane], &[1], &[key], &[blob as u64]),
+        Ok(0)
+    );
+    assert_eq!(r.page_calls, 3);
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
 }

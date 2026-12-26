@@ -79,6 +79,96 @@ void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
     puts("PASS libdrm atomic modeset and mode lifetime");
 }
 
+#ifdef __linux__
+static drmModeAtomicReq *damage_request(int fd, uint32_t fb, uint32_t blob) {
+    drmModePlaneRes *res = drmModeGetPlaneResources(fd);
+    CHECK(res && res->count_planes == 1);
+    uint32_t plane = res->planes[0];
+    drmModeFreePlaneResources(res);
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    CHECK(req);
+    add(fd, req, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", fb);
+    if (blob) add(fd, req, plane, DRM_MODE_OBJECT_PLANE, "FB_DAMAGE_CLIPS", blob);
+    return req;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+}
+
+static void paint_clips(uint8_t *pixels, uint32_t pitch,
+                        const struct drm_mode_rect clips[2], int on) {
+    for (unsigned k = 0; k < 2; ++k) {
+        const struct drm_mode_rect *rect = &clips[k];
+        for (int32_t y = rect->y1; y < rect->y2; ++y)
+            memset(pixels + (size_t)y * pitch + rect->x1 * 4, on ? 0x55 : 0, 32 * 4);
+    }
+}
+
+void bench_damage(int fd, uint32_t fb, uint8_t *pixels, uint32_t pitch,
+                  const struct drm_mode_modeinfo *mode) {
+    int32_t w = mode->hdisplay, h = mode->vdisplay;
+    CHECK(w >= 64 && h >= 64);
+    struct drm_mode_rect clips[] = {{0, 0, 32, 32}, {w-32, h-32, w, h}};
+    uint32_t blob;
+    CHECK(!drmModeCreatePropertyBlob(fd, clips, sizeof(clips), &blob));
+    drmModeAtomicReq *req[] = {damage_request(fd, fb, 0), damage_request(fd, fb, blob)};
+    CHECK(!drmModeAtomicCommit(fd, req[1], DRM_MODE_ATOMIC_TEST_ONLY, NULL));
+    enum { PAIRS = 32 };
+    uint64_t total[2] = {0};
+    for (unsigned i = 0; i < PAIRS; ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned policy = (i ^ j) & 1;
+            paint_clips(pixels, pitch, clips, j == 0);
+            uint64_t before = now_ns();
+            CHECK(!drmModeAtomicCommit(fd, req[policy], 0, NULL));
+            total[policy] += now_ns() - before;
+        }
+    }
+    // Drain work from the other policy outside the measured blocks.
+    // TEST_ONLY uses the same two-property request as the clipped path.
+    uint64_t block[3] = {0};
+    for (unsigned run = 0; run < 6; ++run) {
+        unsigned policy = run < 3 ? run : 5 - run;
+        unsigned flags = policy == 2 ? DRM_MODE_ATOMIC_TEST_ONLY : 0;
+        drmModeAtomicReq *request = req[policy != 0];
+        struct timespec delay = {.tv_nsec = 50000000};
+        CHECK(!nanosleep(&delay, NULL));
+        for (unsigned i = 0; i < PAIRS / 2; ++i) {
+            if (!flags) {
+                paint_clips(pixels, pitch, clips, !(i & 1));
+            }
+            uint64_t before = now_ns();
+            CHECK(!drmModeAtomicCommit(fd, request, flags, NULL));
+            block[policy] += now_ns() - before;
+        }
+    }
+    printf("KMS blocks full=%" PRIu64 " clips=%" PRIu64 " test=%" PRIu64 " ns\n",
+           block[0], block[1], block[2]);
+    drmModeAtomicFree(req[0]);
+    drmModeAtomicFree(req[1]);
+    CHECK(!drmModeDestroyPropertyBlob(fd, blob));
+    printf("KMS %dx%d pairs=%d full-ns=%" PRIu64 " clips-ns=%" PRIu64 "\n",
+           w, h, PAIRS, total[0], total[1]);
+}
+
+void present_damage(int fd, uint32_t fb, uint32_t side) {
+    struct drm_mode_rect rect = {0, 0, side, side};
+    uint32_t blob;
+    CHECK(!drmModeCreatePropertyBlob(fd, &rect, sizeof(rect), &blob));
+    drmModeAtomicReq *req = damage_request(fd, fb, blob);
+    CHECK(!drmModeAtomicCommit(fd, req, 0, NULL));
+    drmModeAtomicFree(req);
+    CHECK(!drmModeDestroyPropertyBlob(fd, blob));
+    drmModePropertyBlobRes *retained = drmModeGetPropertyBlob(fd, blob);
+    CHECK(retained && retained->length == sizeof(rect) && !memcmp(retained->data, &rect, sizeof(rect)));
+    drmModeFreePropertyBlob(retained);
+    puts("PASS atomic plane damage and blob retention");
+}
+#endif
+
 static void check_wait_vblank(int fd, uint32_t crtc) {
     drmVBlank query = {.request.type = DRM_VBLANK_RELATIVE};
     CHECK(!drmWaitVBlank(fd, &query));

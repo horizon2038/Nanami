@@ -147,8 +147,8 @@ mod drm_surface {
     pub(super) fn ensure(runtime: &mut Runtime, id: Word) -> Result<Word, i32> {
         ensure_framebuffer_mapping(runtime, 1, id, 3)
     }
-    pub(super) fn damage(runtime: &Runtime, _: Word, x: Word, y: Word, width: Word, height: Word) -> Result<(), i32> {
-        runtime.damage.borrow_mut().push([x, y, width, height]);
+    pub(super) fn damage(runtime: &Runtime, _: Word, areas: impl Iterator<Item = [Word; 4]>) -> Result<(), i32> {
+        runtime.damage.borrow_mut().extend(areas.map(|[x, y, r, b]| [x, y, r - x, b - y]));
         if runtime.damage_error { Err(EIO) } else { Ok(()) }
     }
 }
@@ -548,7 +548,7 @@ fn drm_profile_keeps_separate_small_clips_and_rejects_bad_damage_before_counting
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
     let expected = *runtime.syscall_scope.graphics_totals();
     assert_eq!((expected.regions, expected.full_regions, expected.pixels), (2, 0, 2));
-    assert_eq!((expected.copied_bytes, expected.page_queries, expected.publishes), (8, 2, 2));
+    assert_eq!((expected.copied_bytes, expected.page_queries, expected.publishes), (8, 2, 1));
     clips[1][2] = 65;
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
     assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);

@@ -22,6 +22,9 @@ static void control(int fd, unsigned long request, void *data) {
 }
 
 void check_sequences(int fd, uint32_t crtc);
+void bench_damage(int fd, uint32_t fb, uint8_t *pixels, uint32_t pitch,
+                  const struct drm_mode_modeinfo *mode);
+void present_damage(int fd, uint32_t fb, uint32_t side);
 void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
                     const struct drm_mode_modeinfo *mode);
 
@@ -158,7 +161,12 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
         .set_connectors_ptr = (uintptr_t)&monitor, .count_connectors = 1, .crtc_id = controller,
         .fb_id = fb.fb_id, .mode_valid = 1, .mode = mode,
     };
-    if (!atomic) control(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+    if (atomic) {
+        // The final triangle must become visible through a damage-only
+        // update. Start with a black modeset and compare both copy policies.
+        present_atomic(fd, monitor, controller, fb.fb_id, &mode);
+        bench_damage(fd, fb.fb_id, base, buf.pitch, &mode);
+    } else control(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
 
     // Undo the compute pass and convert RGBA8 to DRM XRGB8888. Only these
     // pixels change between the initial black modeset and the flip.
@@ -178,8 +186,7 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
         .crtc_id = controller, .fb_id = fb.fb_id, .flags = DRM_MODE_PAGE_FLIP_EVENT,
         .user_data = fb.fb_id,
     };
-    if (atomic) present_atomic(fd, monitor, controller, fb.fb_id, &mode);
-    else control(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+    if (!atomic) control(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
     struct pollfd wait = {.fd = fd, .events = POLLIN};
     struct drm_event_vblank event;
     if (poll(&wait, 1, 2000) != 1 || !(wait.revents & POLLIN) ||
@@ -188,6 +195,7 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
         fprintf(stderr, "Missing or incorrect virtual flip completion\n");
         exit(EXIT_FAILURE);
     }
+    if (atomic) present_damage(fd, fb.fb_id, side);
     check_sequences(fd, controller);
     // Let the external display check capture this frame before teardown.
     sleep(5);

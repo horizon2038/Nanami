@@ -35,8 +35,10 @@ Distant clips do not copy unchanged pixels between them, and consecutive
 scanlines reuse a source-page lookup while they stay on the same page.
 The source pages are already shared with Alter, so presentation uses local
 copies rather than Alpha process-memory-copy RPCs. Damage is published through
-Honoka's shared queue; this path does not enable periodic fbdev capture.
-Sparse pages are materialized only as needed.
+Honoka's shared queue. Each batch updates the tail once after all copies
+and sends one notification. When the free slots cannot hold a complete
+batch, a single synchronous invalidation covers the union. Only the
+requested pixels are copied. Sparse pages are materialized on demand.
 
 The virtual CRTC follows the session's 60 Hz monotonic clock. Query
 DRM_IOCTL_CRTC_GET_SEQUENCE for the last boundary. Queue an absolute or
@@ -59,11 +61,17 @@ are unsupported.
 Enabling DRM_CLIENT_CAP_UNIVERSAL_PLANES exposes the primary plane.
 DRM_CLIENT_CAP_ATOMIC also exposes the fixed-mode plane, CRTC and
 connector properties. MODE_ID accepts a blob matching the advertised
-mode. Each open may own 64 mode IDs. The active binding retains its mode
-after userspace destroys the blob reference. A test commit checks the
+mode. Each open may own 64 blobs across both mode and damage types.
+FB_DAMAGE_CLIPS accepts an immutable snapshot of 1 to 256 drm_mode_rect
+entries in integer framebuffer coordinates. Every rectangle must have
+positive area inside the mode. The active binding retains both blobs
+after userspace drops its references. Only damage supplied by the
+current commit limits the copy. Omitting damage, changing mode,
+regaining master or recovering from a transfer error forces a full
+frame. The virtual display uses one canvas across framebuffer IDs. A test commit checks the
 entire request before any display update. An actual commit with a flip
 event uses the same completion queue as legacy page flips. The current
-implementation supports synchronous full-frame XRGB8888 at the session
+implementation supports synchronous XRGB8888 at the session
 size. It rejects nonblocking commits, scaling, cropping, hardware cursors,
 GEM global names and dynamic mode changes. See the
 [libdrm atomic test](../graphics/README.md#atomic-virtual-kms).

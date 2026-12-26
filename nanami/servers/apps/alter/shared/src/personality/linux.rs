@@ -859,11 +859,11 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
-        SYS_IOCTL if context.args[1] == drm::MODE_ATOMIC => {
+        SYS_IOCTL if drm::is_display_request(context.args[1]) => {
             let fd = context.args[0];
             let address = context.args[2];
             let result = runtime.linux_file(native_pid, fd).ok_or(EBADF)
-                .and_then(|file| drm::submit_commit(runtime, native_pid, file, address));
+                .and_then(|file| drm::submit_display(runtime, native_pid, file, context.args[1], address));
             match result {
                 Ok(None) => Ok(0),
                 Ok(Some(plan)) => match drm_sync::wait_commit(runtime, native_pid, context, plan) {

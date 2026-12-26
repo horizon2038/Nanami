@@ -11,7 +11,10 @@ use alloc::vec::Vec;
 #[path = "drm/atomic.rs"]
 mod atomic;
 pub(super) use atomic::{drain_commits, resume_commit, submit_commit};
-pub(super) const MODE_ATOMIC: Word = 0xc038_64bc;
+const MODE_ATOMIC: Word = 0xc038_64bc;
+#[path = "drm/display.rs"]
+mod display;
+pub(super) use display::{is_display_request, resume_display, submit_display};
 #[path = "drm/prime.rs"]
 mod prime;
 #[path = "drm/sequence.rs"]
@@ -187,7 +190,7 @@ pub(super) fn ioctl(
     }
     // A queued update pins the current and incoming framebuffer and
     // exclusive modeset state until the worker publishes or fails it.
-    if matches!(number, 0x1f | 0xa2 | 0xb0 | 0xb1) && device(runtime, id)?.commit.is_some() {
+    if number == 0x1f && device(runtime, id)?.commit.is_some() {
         return Err(EBUSY);
     }
     match number {
@@ -317,26 +320,6 @@ pub(super) fn ioctl(
             put32(&mut data, 32, u32::from(current != 0));
             data[36..104].copy_from_slice(&mode(runtime, id)?);
         }
-        0xa2 => {
-            require_master(runtime, id)?;
-            if get32(&data, 12) != CRTC || get32(&data, 20) != 0 || get32(&data, 24) != 0 {
-                return Err(EINVAL);
-            }
-            if get32(&data, 32) == 0 {
-                device_mut(runtime, id)?.current = 0;
-            } else {
-                if get32(&data, 8) != 1 || data[36..60] != mode(runtime, id)?[..24] {
-                    return Err(EINVAL);
-                }
-                let mut connector = [0; 4];
-                super::copyin_bytes(runtime, pid, get64(&data, 0), &mut connector)?;
-                if u32::from_le_bytes(connector) != CONNECTOR {
-                    return Err(EINVAL);
-                }
-                present(runtime, id, get32(&data, 16))?;
-            }
-            atomic::reset_mode(device_mut(runtime, id)?);
-        }
         0xa6 => {
             if get32(&data, 0) != ENCODER {
                 return Err(ENOENT);
@@ -418,74 +401,6 @@ pub(super) fn ioctl(
                 atomic::reset_mode(device);
             }
             collect_buffer(runtime, id, handle);
-        }
-        0xb0 => {
-            require_master(runtime, id)?;
-            let flags = get32(&data, 8);
-            if get32(&data, 0) != CRTC || flags & !PAGE_FLIP_EVENT != 0 || get32(&data, 12) != 0 {
-                return Err(EINVAL);
-            }
-            if device(runtime, id)?.current == 0 {
-                return Err(EINVAL);
-            }
-            let cookie = (flags & PAGE_FLIP_EVENT != 0).then(|| get64(&data, 16));
-            flip(runtime, id, get32(&data, 4), cookie, None)?;
-            if let Some(blobs) = device_mut(runtime, id)?.blobs.as_mut() {
-                blobs.damage = None;
-            }
-        }
-        0xb1 => {
-            require_master(runtime, id)?;
-            let framebuffer = get32(&data, 0);
-            if get32(&data, 4) != 0 {
-                return Err(EINVAL);
-            }
-            let session = graphics_session(runtime, device(runtime, id)?.session)?;
-            let count = get32(&data, 12) as usize;
-            if count > CLIP_LIMIT {
-                return Err(EINVAL);
-            }
-            // Validate the complete snapshot before presenting any damage.
-            // The common small batch needs no heap allocation.
-            let mut inline = [0u8; 8 * 8];
-            let mut large;
-            let bytes = count * 8;
-            let clips = if bytes <= inline.len() {
-                &mut inline[..bytes]
-            } else {
-                large = alloc::vec![0u8; bytes];
-                large.as_mut_slice()
-            };
-            let rectangle = |clip: &[u8]| -> [Word; 4] {
-                core::array::from_fn(|index| u16::from_le_bytes([clip[index * 2], clip[index * 2 + 1]]) as Word)
-            };
-            if count != 0 {
-                io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmClips, {
-                    super::copyin_bytes(runtime, pid, get64(&data, 16), clips)?;
-                    for clip in clips.chunks_exact(8) {
-                        let [x1, y1, x2, y2] = rectangle(clip);
-                        if x1 > x2 || y1 > y2 || x2 > session.width || y2 > session.height {
-                            return Err(EINVAL);
-                        }
-                    }
-                    Ok::<(), i32>(())
-                })?;
-            }
-            if device(runtime, id)?.current == framebuffer {
-                if count == 0 {
-                    present(runtime, id, framebuffer)?;
-                } else {
-                    // Distant cursor/widget damage must not copy the entire
-                    // bounding rectangle between them. Validate all clips first.
-                    let areas = clips.chunks_exact(8).map(rectangle)
-                        .filter(|[x1, y1, x2, y2]| x1 < x2 && y1 < y2);
-                    if areas.clone().next().is_some() {
-                        present_regions(runtime, id, framebuffer, areas)?;
-                    }
-                }
-            } else if !device(runtime, id)?.framebuffers.contains_key(&framebuffer) {
-                return Err(ENOENT);
-            }
         }
         0xb2 => create_buffer(runtime, id, &mut data)?,
         0xb3 => {

@@ -77,8 +77,12 @@ commit snapshots its dependencies and request before parking. Concurrent
 display changes invalidate a sleeping request with EBUSY. OUT_FENCE_PTR
 accepts the address of an int and returns a close-on-exec sync_file with
 the virtual transfer completion timestamp. It does not wait for Honoka
-composition. The current Legacy SETCRTC, PAGE_FLIP and DIRTYFB paths
-still require the producer to complete rendering before presentation.
+composition. Legacy SETCRTC, PAGE_FLIP and DIRTYFB also snapshot
+outstanding writers to the selected framebuffer on PRIME. Only a
+caller that needs to wait retains the validated packet and damage
+clips. A later mode change or queued atomic update prevents stale
+display work from completing. Disabling an output or dirtying an
+inactive framebuffer does not read from it or wait for a writer.
 
 A nonblocking commit returns a close-on-exec output descriptor if
 requested. The supervisor stores the input snapshot, mode, framebuffer,

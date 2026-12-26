@@ -768,7 +768,7 @@ mod drm {
     pub(super) fn drain_commits(_: &mut super::Runtime) {
         panic!("use the linux-drm suite for the actual display transfer");
     }
-    pub(super) fn resume_commit(_: &mut super::Runtime, _: usize, _: super::poll_objects::drm::AtomicCommit) -> Result<(), i32> {
+    pub(super) fn resume_display(_: &mut super::Runtime, _: usize, _: super::poll_objects::drm::DisplayCommit) -> Result<(), i32> {
         panic!("use the linux-drm suite for the actual display transfer");
     }
     pub(super) fn ready(runtime: &super::Runtime, id: usize) -> bool {

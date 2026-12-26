@@ -330,21 +330,22 @@ fn ioctl(
     number: Word,
     data: &mut [u8],
 ) -> Result<Word, i32> {
-    if number == 0xbc && data.len() == 56 {
-        return drm::submit_commit(runtime, 1, file, data.as_ptr() as Word)
-            .and_then(|pending| if pending.is_none() { Ok(0) } else { Err(EBUSY) });
-    }
     let direction = match number {
         0x09 | 0x0d => 1,
         0x02 => 2,
         0x1e | 0x1f => 0,
         _ => 3,
     };
+    let request = (direction << 30) | (data.len() << 16) | (0x64 << 8) | number;
+    if drm::is_display_request(request) {
+        return drm::submit_display(runtime, 1, file, request, data.as_ptr() as Word)
+            .and_then(|pending| if pending.is_none() { Ok(0) } else { Err(EBUSY) });
+    }
     drm::ioctl(
         runtime,
         1,
         file,
-        (direction << 30) | (data.len() << 16) | (0x64 << 8) | number,
+        request,
         data.as_mut_ptr() as Word,
         LINUX_O_CLOEXEC,
     )
@@ -800,6 +801,8 @@ fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
     assert_eq!(ioctl(&mut r, file, 0xb8, &mut data), Ok(0));
 }
 
+#[path = "linux-drm-legacy.rs"]
+mod legacy;
 #[path = "linux-drm-atomic.rs"]
 mod atomic;
 

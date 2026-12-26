@@ -3,7 +3,7 @@
 //! Both submission and completion waits park on readiness notifications.
 use super::*;
 use crate::state::poll_objects::{
-    drm::{AtomicCommit, Device, SyncObject, SyncState, SyncWait, WaitPoint},
+    drm::{DisplayCommit, Device, SyncObject, SyncState, SyncWait, WaitPoint},
     syncobj::{Event, EventSource, Snapshot},
     virtgpu::Signal,
     Object,
@@ -616,7 +616,7 @@ pub(super) fn wait_commit(
     r: &mut Runtime,
     pid: Word,
     context: LinuxSyscallContext,
-    plan: AtomicCommit,
+    plan: DisplayCommit,
 ) -> Result<Option<Word>, i32> {
     park(
         r,
@@ -698,11 +698,11 @@ pub(super) fn retry(
     }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
     if let SyncWait::Commit(plan) = pending {
-        if plan.input.get().is_none() {
+        if plan.input().get().is_none() {
             return Ok(None);
         }
         let plan = (**plan).clone();
-        return super::drm::resume_commit(r, pid, plan).map(|()| Some(0));
+        return super::drm::resume_display(r, pid, plan).map(|()| Some(0));
     }
     if let Some(first) = completion(pending) {
         return finish(r, pid, first);

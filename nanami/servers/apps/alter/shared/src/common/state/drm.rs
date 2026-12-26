@@ -56,8 +56,44 @@ pub struct QueuedCommit {
     pub fence: super::virtgpu::Fence,
 }
 
+#[derive(Clone, Copy)]
+pub enum LegacyUpdate {
+    SetCrtc,
+    Flip(Option<Word>),
+    Dirty,
+}
+
+// The packet is returned unchanged for DRM_IOWR. Only a sleeping
+// caller needs owned copies of its control and optional clip bytes.
+#[derive(Clone)]
+pub struct LegacyCommit {
+    pub device: Word,
+    pub epoch: u64,
+    pub input: super::syncobj::Snapshot,
+    pub update: LegacyUpdate,
+    pub fb: u32,
+    pub address: Word,
+    pub packet: alloc::rc::Rc<[u8]>,
+    pub clips: Option<alloc::rc::Rc<[u8]>>,
+}
+
+#[derive(Clone)]
+pub enum DisplayCommit {
+    Atomic(AtomicCommit),
+    Legacy(LegacyCommit),
+}
+
+impl DisplayCommit {
+    pub fn input(&self) -> &super::syncobj::Snapshot {
+        match self {
+            Self::Atomic(plan) => &plan.input,
+            Self::Legacy(plan) => &plan.input,
+        }
+    }
+}
+
 pub enum SyncWait {
-    Commit(alloc::boxed::Box<AtomicCommit>),
+    Commit(alloc::boxed::Box<DisplayCommit>),
     Points {
         points: alloc::vec::Vec<WaitPoint>,
         all: bool,

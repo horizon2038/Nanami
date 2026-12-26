@@ -166,6 +166,9 @@ exported to the next DMA-BUF writer. Pending counts inputs signaled
 after the pre-ioctl timestamp. Deferred counts outputs signaled after
 the return sample. A zero count does not establish that particular
 overlap. The ioctl time excludes the subsequent poll and verification.
+The test then disables atomic mode and repeats the transfer with
+SETCRTC, PAGE_FLIP and DIRTYFB. Each legacy ioctl must return after
+the input fence has signaled. Page flips also check the event cookie.
 
 The worker test also creates a host-visible Venus blob, exports two
 PRIME aliases and exercises DMA_BUF_IOCTL_IMPORT_SYNC_FILE and

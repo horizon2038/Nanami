@@ -2626,3 +2626,37 @@ Transfers of one shared window run in order. The benefit here is
 earlier return to the submitting application. Each virtual CRTC
 accepts one outstanding nonblocking commit. The supervisor processes
 only the active descriptions on sync changes and skips blocked inputs.
+
+### Legacy KMS implicit synchronization
+
+SETCRTC, PAGE_FLIP and active DIRTYFB now join the existing readiness
+wait for a snapshot of the selected PRIME window's writers. Copy the
+validated connector and clip state before parking. Keep inline clip
+storage for immediate updates. Resume rechecks the open description,
+master, scanout epoch, framebuffer and any intervening queued work.
+The 522-test Linux run and the 47-test DRM and damage run with
+syscall-scope passed. The latter includes mutation of the original
+packet and clips while parked, failure without spurious event and
+rejection of stale state following mode change or framebuffer removal.
+
+KVM used eight queued readbacks per update, alternating legacy calls
+after disabling atomic mode. All 48 legacy calls across the two guests
+had a final writer timestamp between the guest's pre- and post-ioctl
+samples. All bytes and PAGE_FLIP event cookies matched. Mean guest
+call times in microseconds follow.
+
+| vCPUs | SETCRTC | PAGE_FLIP | DIRTYFB |
+|---:|---:|---:|---:|
+| 1 | 1450 | 1399 | 1256 |
+| 4 | 4278 | 4407 | 4306 |
+
+The separate 64-pair 256 KiB transfer test also slowed on four vCPUs,
+from 28.6 / 19.6 ms to 121.0 / 94.3 ms (two waits / one wait per
+pair). Profile the copy and worker control path independently.
+
+Further KVM passes verified stock Venus KMS with one vCPU and X11
+with four. Three four-vCPU GBM attempts with AHCI stopped after 43
+UEFI bytes. The monitor closed on diagnostic query. Rebooting the
+same image with virtio-blk and no affinity override passed GBM,
+including the independent Honoka screen check. This changes two
+variables and does not isolate the firmware issue.

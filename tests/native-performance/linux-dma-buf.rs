@@ -147,7 +147,7 @@ fn dma_buf_aliases_filter_readers_and_writers_and_export_immutable_snapshots() {
             r,
             1,
             LinuxFileKind::DrmFence,
-            Object::DrmFence(Snapshot::Single(cell.clone())),
+            Object::DrmFence(Snapshot::Single(cell.clone()).into()),
             0,
         )
         .unwrap();
@@ -175,14 +175,20 @@ fn dma_buf_aliases_filter_readers_and_writers_and_export_immutable_snapshots() {
     assert_eq!(events(&mut r, idle), LINUX_POLLIN);
     assert_eq!(events(&mut r, read), 0);
     assert_eq!(events(&mut r, previous), 0);
-    reader.set(Some(0));
+    reader.set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     assert_eq!(events(&mut r, previous), LINUX_POLLIN);
     assert_eq!(events(&mut r, all), 0);
     for fd in [mem, a, b, alias] {
         close_linux_fd(&mut r, 1, fd).unwrap();
     }
     assert!(r.poll_objects.get(file.resource).is_none());
-    writer.set(Some(EIO));
+    writer.set(Some(poll_objects::virtgpu::Signal {
+        status: EIO,
+        time_ns: 9,
+    }));
     assert_eq!(events(&mut r, read), LINUX_POLLERR);
     assert_eq!(events(&mut r, all), LINUX_POLLERR);
 }
@@ -211,7 +217,10 @@ fn dma_buf_range_quota_collects_completed_windows_without_evicting_active_update
     assert!(table.prepare(window(MAX_JOBS), true, &pending).is_none());
     update.publish();
     assert_eq!(table.snapshot(window(0), false).get(), None);
-    cell.set(Some(0));
+    cell.set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     let next = Fence::new(core::cell::Cell::new(None));
     table
         .prepare(window(MAX_JOBS), true, &Snapshot::Single(next))

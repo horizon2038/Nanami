@@ -402,7 +402,7 @@ fn enqueue(
                 r,
                 pid,
                 LinuxFileKind::DrmFence,
-                Object::DrmFence(Snapshot::Single(fence.clone())),
+                Object::DrmFence(Snapshot::Single(fence.clone()).into()),
                 LINUX_O_CLOEXEC,
             )?;
             if let Err(error) = copyout_owned(r, pid, address, &(fd as u32).to_le_bytes()) {
@@ -571,7 +571,11 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         }
         r.readiness_changes |= READY_OBJECT;
     }
-    completion.finish(status.err().unwrap_or(0));
+    if completion.fence.is_some() {
+        completion.finish_at(status.err().unwrap_or(0), drm_sync::signal_time(r));
+    } else {
+        completion.finish(status.err().unwrap_or(0));
+    }
     if completion.pending.is_some()
         || (completion.fence.is_some() && !r.readiness_waiters.drm_sync.is_empty())
     {

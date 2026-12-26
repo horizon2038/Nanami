@@ -32,7 +32,7 @@ impl Submission {
         if word(args, 0) & FENCE_IN != 0 {
             let fd = r.linux_file(pid, word(args, 28) as Word).ok_or(EINVAL)?;
             let fence = match r.poll_objects.get(fd.resource) {
-                Some(Object::DrmFence(fence)) if fd.kind == LinuxFileKind::DrmFence => fence,
+                Some(Object::DrmFence(fence)) if fd.kind == LinuxFileKind::DrmFence => &fence.snapshot,
                 _ => return Err(EINVAL),
             };
             if fence.get().is_none() {

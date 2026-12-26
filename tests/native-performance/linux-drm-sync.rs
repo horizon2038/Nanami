@@ -164,7 +164,9 @@ fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacem
         &mut r,
         1,
         LinuxFileKind::DrmFence,
-        poll_objects::Object::DrmFence(poll_objects::syncobj::Snapshot::Single(producer.clone())),
+        poll_objects::Object::DrmFence(
+            poll_objects::syncobj::Snapshot::Single(producer.clone()).into(),
+        ),
         0,
     )
     .unwrap();
@@ -187,7 +189,10 @@ fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacem
     ioctl(&mut r, fd, 0xc5, &mut [(&raw const handle) as u64, 1]).unwrap();
     wake_readiness_waiters(&mut r, READY_DRM_SYNC);
     assert!(r.managed[0].readiness_wait.is_some());
-    producer.set(Some(0));
+    producer.set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     wake_readiness_waiters(&mut r, READY_DRM_SYNC);
     assert!(r.managed[0].readiness_wait.is_none());
     RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, 0));
@@ -208,7 +213,7 @@ fn transfer_and_sync_file_hold_a_timeline_prefix_through_reset_and_handle_close(
             &mut r,
             1,
             LinuxFileKind::DrmFence,
-            Object::DrmFence(Snapshot::Single(cell.clone())),
+            Object::DrmFence(Snapshot::Single(cell.clone()).into()),
             0,
         )
         .unwrap();
@@ -235,14 +240,20 @@ fn transfer_and_sync_file_hold_a_timeline_prefix_through_reset_and_handle_close(
     assert_eq!(ioctl(&mut r, fd, 0xca, &mut wait), Ok(None));
     ioctl(&mut r, fd, 0xc4, &mut [(&raw const dest) as u64, 1]).unwrap();
     ioctl(&mut r, fd, 0xc0, &mut [src as u64]).unwrap();
-    second.set(Some(0));
+    second.set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     wake_readiness_waiters(&mut r, READY_DRM_SYNC);
     assert!(r.managed[0].readiness_wait.is_some());
     let poll = |r: &mut Runtime| {
         readiness::fd_readiness(r, 1, snapshot, file, LINUX_POLLIN, &mut false).unwrap()
     };
     assert_eq!(poll(&mut r), 0);
-    first.set(Some(0));
+    first.set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     wake_readiness_waiters(&mut r, READY_DRM_SYNC);
     assert!(r.managed[0].readiness_wait.is_none());
     assert_ne!(poll(&mut r) & LINUX_POLLIN, 0);
@@ -262,7 +273,7 @@ fn merge_keeps_both_independent_producers_and_deduplicates_repeated_fds() {
             &mut r,
             1,
             LinuxFileKind::DrmFence,
-            Object::DrmFence(Snapshot::Single(cell.clone())),
+            Object::DrmFence(Snapshot::Single(cell.clone()).into()),
             0,
         )
         .unwrap()
@@ -305,13 +316,19 @@ fn merge_keeps_both_independent_producers_and_deduplicates_repeated_fds() {
     let Some(Object::DrmFence(fence)) = r.poll_objects.get(file.resource) else {
         panic!()
     };
-    assert_eq!(fence.width(), 2);
-    cells[1].set(Some(0));
+    assert_eq!(fence.snapshot.width(), 2);
+    cells[1].set(Some(poll_objects::virtgpu::Signal {
+        status: 0,
+        time_ns: 9,
+    }));
     let poll = |r: &mut Runtime| {
         readiness::fd_readiness(r, 1, output, file, LINUX_POLLIN, &mut false).unwrap()
     };
     assert_eq!(poll(&mut r), 0);
-    cells[0].set(Some(EIO));
+    cells[0].set(Some(poll_objects::virtgpu::Signal {
+        status: EIO,
+        time_ns: 9,
+    }));
     assert_ne!(poll(&mut r) & LINUX_POLLERR, 0);
     close_linux_fd(&mut r, 1, output).unwrap();
     assert!(cells
@@ -380,4 +397,97 @@ fn abandoned_eventfd_requests_release_their_quota() {
     assert_eq!(r.poll_objects.sync_events.len(), 1);
     close_linux_fd(&mut r, 1, event).unwrap();
     assert!(r.poll_objects.sync_events.is_empty());
+}
+
+fn file_info(r: &mut Runtime, fd: Word, data: &mut [u64; 7]) -> Result<Option<Word>, i32> {
+    let code = 0xc0383e04;
+    assert!(drm_sync::is_request(code));
+    drm_sync::ioctl(
+        r,
+        1,
+        LinuxSyscallContext {
+            number: 16,
+            args: [fd, code, data.as_mut_ptr() as Word, 0, 0, 0],
+        },
+    )
+}
+
+#[test]
+fn sync_file_info_sizes_from_the_snapshot_and_preserves_individual_signals() {
+    use poll_objects::{
+        syncobj::Snapshot,
+        virtgpu::{Fence, Signal},
+        Object,
+    };
+    let mut r = runtime();
+    let card = open(&mut r);
+    assert_eq!(file_info(&mut r, card, &mut [0; 7]), Err(ENOTTY));
+    let a = Fence::new(core::cell::Cell::new(None));
+    let b = Fence::new(core::cell::Cell::new(None));
+    let snapshot = Snapshot::Single(a.clone())
+        .merge(&Snapshot::Single(b.clone()))
+        .unwrap();
+    let fd = eventfd::allocate(
+        &mut r,
+        1,
+        LinuxFileKind::DrmFence,
+        Object::DrmFence(snapshot.into()),
+        0,
+    )
+    .unwrap();
+    let mut info = [0; 7];
+    for index in [4, 5] {
+        info[index] = 1 << 32;
+        assert_eq!(file_info(&mut r, fd, &mut info), Err(EINVAL));
+        info[index] = 0;
+    }
+    info[6] = u64::MAX; // No array access allowed on the query pass.
+    assert_eq!(file_info(&mut r, fd, &mut info), Ok(Some(0)));
+    assert_eq!((info[4], info[5]), (0, 2));
+    info[5] = 1;
+    assert_eq!(file_info(&mut r, fd, &mut info), Err(EINVAL));
+    info[5] = 2;
+    info[6] = 0;
+    assert_eq!(file_info(&mut r, fd, &mut info), Err(EFAULT));
+    let mut detail = [[u64::MAX; 10]; 3];
+    info[5] = u32::MAX as u64;
+    info[6] = detail.as_mut_ptr() as u64;
+    a.set(Some(Signal {
+        status: 0,
+        time_ns: 1357,
+    }));
+    file_info(&mut r, fd, &mut info).unwrap();
+    assert_eq!((info[4], info[5]), (0, 2));
+    let mut rows = [(detail[0][8], detail[0][9]), (detail[1][8], detail[1][9])];
+    rows.sort_unstable();
+    assert_eq!(rows, [(0, 0), (1, 1357)]);
+    assert_eq!(detail[2], [u64::MAX; 10]);
+    b.set(Some(Signal {
+        status: EIO,
+        time_ns: 2100,
+    }));
+    file_info(&mut r, fd, &mut info).unwrap();
+    assert_eq!(info[4] as i32, -EIO);
+    assert!(detail
+        .iter()
+        .any(|row| row[8] as i32 == -EIO && row[9] == 2100));
+}
+
+#[test]
+fn sync_file_info_retains_monotonic_signal_time_after_reset() {
+    let mut r = runtime();
+    let card = open(&mut r);
+    let handle = create(&mut r, card, false);
+    let mut command = [(&raw const handle) as u64, 1];
+    r.monotonic_tick_hz = 1000;
+    r.monotonic_ticks = 312;
+    ioctl(&mut r, card, 0xc5, &mut command).unwrap();
+    let mut export = [handle as u64 | (1 << 32), 0];
+    ioctl(&mut r, card, 0xc1, &mut export).unwrap();
+    ioctl(&mut r, card, 0xc4, &mut command).unwrap();
+    r.monotonic_ticks += 100;
+    let mut detail = [0u64; 10];
+    let mut info = [0, 0, 0, 0, 0, 1, detail.as_mut_ptr() as u64];
+    file_info(&mut r, export[1] as Word, &mut info).unwrap();
+    assert_eq!((info[4], detail[8], detail[9]), (1, 1, 312_000_000));
 }

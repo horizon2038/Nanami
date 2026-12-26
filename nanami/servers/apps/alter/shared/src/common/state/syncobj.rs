@@ -1,28 +1,43 @@
 //! DRM syncobj timelines. Only the supervisor mutates these descriptions.
 //! A snapshot retains the individual completion cells, never a live reference
 //! to another syncobj. Transfer in either direction cannot form a cycle.
-use super::virtgpu::{Fence, MAX_JOBS};
+use super::virtgpu::{Fence, Signal, MAX_JOBS};
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+
+pub struct SyncFile {
+    pub name: [u8; 32],
+    pub snapshot: Snapshot,
+}
+
+impl From<Snapshot> for SyncFile {
+    fn from(snapshot: Snapshot) -> Self {
+        let mut name = [0; 32];
+        let default = b"nanami-drm";
+        name[..default.len()].copy_from_slice(default);
+        Self { name, snapshot }
+    }
+}
 
 #[derive(Clone)]
 pub enum Snapshot {
-    Ready(i32),
+    Ready(Signal),
     Single(Fence),
-    Group(Rc<[Fence]>, i32),
+    Group(Rc<[Fence]>, Signal),
 }
 
 impl Snapshot {
     pub fn get(&self) -> Option<i32> {
+        self.signal().map(|signal| signal.status)
+    }
+
+    pub fn signal(&self) -> Option<Signal> {
         match self {
             Self::Ready(status) => Some(*status),
             Self::Single(fence) => fence.get(),
             Self::Group(fences, prior) => {
                 let mut status = *prior;
                 for fence in &**fences {
-                    let next = fence.get()?;
-                    if status == 0 {
-                        status = next;
-                    }
+                    status.include(fence.get()?);
                 }
                 Some(status)
             }
@@ -35,21 +50,18 @@ impl Snapshot {
     pub fn merge(&self, other: &Self) -> Option<Self> {
         let mut cells = Vec::new();
         cells.try_reserve_exact(self.width() + other.width()).ok()?;
-        let mut status = 0;
+        let mut status = Signal::default();
         for snapshot in [self, other] {
             let (sources, prior) = match snapshot {
                 Self::Ready(error) => (&[][..], *error),
-                Self::Single(cell) => (core::slice::from_ref(cell), 0),
+                Self::Single(cell) => (core::slice::from_ref(cell), Signal::default()),
                 Self::Group(group, error) => (&**group, *error),
             };
-            if status == 0 {
-                status = prior;
-            }
+            status.include(prior);
             for cell in sources {
                 match cell.get() {
                     None => cells.push(cell.clone()),
-                    Some(error) if status == 0 => status = error,
-                    Some(_) => {}
+                    Some(signal) => status.include(signal),
                 }
             }
         }
@@ -57,7 +69,7 @@ impl Snapshot {
         cells.dedup_by(|a, b| Rc::ptr_eq(a, b));
         match cells.len() {
             0 => Some(Self::Ready(status)),
-            1 if status == 0 => Some(Self::Single(cells.pop()?)),
+            1 if status.status == 0 => Some(Self::Single(cells.pop()?)),
             n if n <= MAX_JOBS => Some(Self::Group(cells.into(), status)),
             _ => None,
         }
@@ -113,14 +125,14 @@ impl EventSource {
 
 #[derive(Default)]
 pub struct SyncState {
-    completed: Option<(u64, i32)>,
+    completed: Option<(u64, Signal)>,
     pending: VecDeque<(u64, Snapshot)>,
 }
 
 impl SyncState {
-    pub fn new(signaled: bool) -> Self {
+    pub fn new(signaled: Option<Signal>) -> Self {
         Self {
-            completed: signaled.then_some((0, 0)),
+            completed: signaled.map(|signal| (0, signal)),
             pending: VecDeque::new(),
         }
     }
@@ -139,11 +151,12 @@ impl SyncState {
 
     pub fn current(&mut self) -> u64 {
         while let Some((point, fence)) = self.pending.front() {
-            let Some(status) = fence.get() else {
+            let Some(status) = fence.signal() else {
                 break;
             };
-            let prior = self.completed.map_or(0, |(_, s)| s);
-            self.completed = Some((*point, if prior != 0 { prior } else { status }));
+            let mut combined = self.completed.map(|(_, s)| s).unwrap_or_default();
+            combined.include(status);
+            self.completed = Some((*point, combined));
             self.pending.pop_front();
         }
         self.completed.map_or(0, |(point, _)| point)
@@ -179,7 +192,7 @@ impl SyncState {
         }
         let target = if target == 0 { last } else { target };
         self.current();
-        let mut status = 0;
+        let mut status = Signal::default();
         if let Some((completed, prior)) = self.completed {
             if completed >= target {
                 return Some(Snapshot::Ready(prior));
@@ -187,22 +200,16 @@ impl SyncState {
             status = prior;
         }
         let (point, first) = self.pending.front()?;
-        if *point >= target && status == 0 {
+        if *point >= target && status.status == 0 {
             return Some(first.clone());
         }
         let mut cells = Vec::new();
         for (point, fence) in &self.pending {
             match fence {
-                Snapshot::Ready(s) => {
-                    if status == 0 {
-                        status = *s
-                    }
-                }
+                Snapshot::Ready(s) => status.include(*s),
                 Snapshot::Single(cell) => cells.push(cell.clone()),
                 Snapshot::Group(group, s) => {
-                    if status == 0 {
-                        status = *s;
-                    }
+                    status.include(*s);
                     cells.extend_from_slice(group);
                 }
             }

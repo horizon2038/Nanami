@@ -91,7 +91,23 @@ impl Pending {
     }
 }
 
-pub type Fence = Rc<Cell<Option<i32>>>;
+/// Timestamp the supervisor-observed signal, never the later query.
+#[derive(Clone, Copy, Default)]
+pub struct Signal {
+    pub status: i32,
+    pub time_ns: u64,
+}
+
+impl Signal {
+    pub fn include(&mut self, other: Self) {
+        if self.status == 0 {
+            self.status = other.status;
+        }
+        self.time_ns = self.time_ns.max(other.time_ns);
+    }
+}
+
+pub type Fence = Rc<Cell<Option<Signal>>>;
 
 pub struct Completion {
     pub pending: Option<Weak<Pending>>,
@@ -101,11 +117,15 @@ pub struct Completion {
 
 impl Completion {
     pub fn finish(&self, status: i32) {
+        self.finish_at(status, 0);
+    }
+
+    pub fn finish_at(&self, status: i32, time_ns: u64) {
         if let Some(waiter) = self.pending.as_ref().and_then(Weak::upgrade) {
             waiter.status.set(Some(status));
         }
         if let Some(fence) = &self.fence {
-            fence.set(Some(status));
+            fence.set(Some(Signal { status, time_ns }));
         }
         if status != 0 {
             self.lost.set(true);

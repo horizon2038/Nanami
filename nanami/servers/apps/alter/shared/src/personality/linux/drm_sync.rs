@@ -5,6 +5,7 @@ use super::*;
 use crate::state::poll_objects::{
     drm::{Device, SyncObject, SyncState, SyncWait, WaitPoint},
     syncobj::{Event, EventSource, Snapshot},
+    virtgpu::Signal,
     Object,
 };
 use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC};
@@ -14,6 +15,7 @@ use core::cell::RefCell;
 const DMA_BUF_EXPORT_SYNC_FILE: u32 = 0xc008_6202;
 const DMA_BUF_IMPORT_SYNC_FILE: u32 = 0x4008_6203;
 const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
+const SYNC_IOC_FILE_INFO: u32 = 0xc038_3e04;
 const LIMIT: usize = 256;
 const ETIME: i32 = 62;
 const ALL: u32 = 1;
@@ -23,7 +25,7 @@ const AVAILABLE: u32 = 4;
 pub(super) fn is_request(request: Word) -> bool {
     matches!(
         request as u32,
-        SYNC_IOC_MERGE | DMA_BUF_EXPORT_SYNC_FILE | DMA_BUF_IMPORT_SYNC_FILE
+        SYNC_IOC_MERGE | SYNC_IOC_FILE_INFO | DMA_BUF_EXPORT_SYNC_FILE | DMA_BUF_IMPORT_SYNC_FILE
     ) || matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd | 0x64cf)
 }
 
@@ -68,9 +70,85 @@ fn publish(
 
 fn sync_file(r: &Runtime, file: LinuxFile) -> Result<&Snapshot, i32> {
     match r.poll_objects.get(file.resource) {
-        Some(Object::DrmFence(fence)) if file.kind == LinuxFileKind::DrmFence => Ok(fence),
+        Some(Object::DrmFence(fence)) if file.kind == LinuxFileKind::DrmFence => {
+            Ok(&fence.snapshot)
+        }
         _ => Err(ENOENT),
     }
+}
+
+// The supervisor clock is monotonic. A failed sample must not prevent
+// signaling, and a missing timestamp must never be replaced by query time.
+pub(super) fn signal_time(r: &mut Runtime) -> u64 {
+    if refresh_clock(r).is_err() || r.monotonic_tick_hz == 0 {
+        return 0;
+    }
+    if r.monotonic_tick_hz == 1_000_000_000 {
+        return r.monotonic_ticks as u64;
+    }
+    (r.monotonic_ticks as u128 * 1_000_000_000 / r.monotonic_tick_hz as u128).min(u64::MAX as u128)
+        as u64
+}
+
+fn file_status(signal: Option<Signal>) -> i32 {
+    match signal {
+        None => 0,
+        Some(Signal { status: 0, .. }) => 1,
+        Some(error) => -error.status,
+    }
+}
+
+fn file_info(
+    r: &mut Runtime,
+    pid: Word,
+    file: LinuxFile,
+    address: Word,
+) -> Result<Option<Word>, i32> {
+    if file.kind != LinuxFileKind::DrmFence {
+        return Err(ENOTTY);
+    }
+    let mut info = [0; 56];
+    copyin_bytes(r, pid, address, &mut info)?;
+    let capacity = u32_at(&info, 40) as usize;
+    if u32_at(&info, 36) != 0 || u32_at(&info, 44) != 0 {
+        return Err(EINVAL);
+    }
+    let Some(Object::DrmFence(sync)) = r.poll_objects.get(file.resource) else {
+        return Err(EBADF);
+    };
+    let snapshot = &sync.snapshot;
+    let width = snapshot.width();
+    if capacity != 0 && capacity < width {
+        return Err(EINVAL);
+    }
+    info[..32].copy_from_slice(&sync.name);
+    info[32..36].copy_from_slice(&file_status(snapshot.signal()).to_le_bytes());
+    info[40..44].copy_from_slice(&(width as u32).to_le_bytes());
+    if capacity == 0 {
+        // Mesa validates imported descriptors with this metadata-only query.
+        copyout_owned(r, pid, address, &info)?;
+        return Ok(Some(0));
+    }
+    // Size the array from the bounded snapshot, never from user capacity.
+    let pointer = u64_at(&info, 48) as Word;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(width * 80).map_err(|_| ENOMEM)?;
+    entries.resize(width * 80, 0u8);
+    for (index, entry) in entries.chunks_exact_mut(80).enumerate() {
+        let signal = match snapshot {
+            Snapshot::Ready(value) => Some(*value),
+            Snapshot::Single(fence) => fence.get(),
+            Snapshot::Group(fences, _) => fences[index].get(),
+        };
+        entry[..10].copy_from_slice(b"nanami-drm");
+        entry[32..38].copy_from_slice(b"nanami");
+        entry[64..68].copy_from_slice(&file_status(signal).to_le_bytes());
+        if let Some(value) = signal {
+            entry[72..80].copy_from_slice(&value.time_ns.to_le_bytes());
+        }
+    }
+    guest_memory::copyout_owned_many(r, pid, &[(pointer, &entries), (address, &info)])?;
+    Ok(Some(0))
 }
 
 fn dma_sync_file(
@@ -99,7 +177,7 @@ fn dma_sync_file(
             r,
             pid,
             LinuxFileKind::DrmFence,
-            Object::DrmFence(snapshot),
+            Object::DrmFence(snapshot.into()),
             LINUX_O_CLOEXEC,
         )?;
         data[4..].copy_from_slice(&(fd as u32).to_le_bytes());
@@ -137,6 +215,12 @@ fn merge_files(
     let merged = sync_file(r, file)?
         .merge(sync_file(r, other)?)
         .ok_or(ENOMEM)?;
+    let mut merged = crate::state::poll_objects::syncobj::SyncFile::from(merged);
+    let end = data[..31].iter().position(|&b| b == 0).unwrap_or(31);
+    if end != 0 {
+        merged.name.fill(0);
+        merged.name[..end].copy_from_slice(&data[..end]);
+    }
     let fd = eventfd::allocate(
         r,
         pid,
@@ -194,6 +278,7 @@ pub(super) fn ioctl(
 ) -> Result<Option<Word>, i32> {
     let file = r.linux_file(pid, ctx.args[0]).ok_or(EBADF)?;
     match ctx.args[1] as u32 {
+        SYNC_IOC_FILE_INFO => return file_info(r, pid, file, ctx.args[2]),
         SYNC_IOC_MERGE => return merge_files(r, pid, file, ctx.args[2]),
         command @ (DMA_BUF_EXPORT_SYNC_FILE | DMA_BUF_IMPORT_SYNC_FILE) => {
             return dma_sync_file(
@@ -240,12 +325,16 @@ pub(super) fn ioctl(
             if flags & !1 != 0 {
                 return Err(EINVAL);
             }
+            let initial = (flags == 1).then(|| Signal {
+                status: 0,
+                time_ns: signal_time(r),
+            });
             publish(
                 r,
                 pid,
                 id,
                 address,
-                SyncObject::new(RefCell::new(SyncState::new(flags == 1))),
+                SyncObject::new(RefCell::new(SyncState::new(initial))),
             )?;
         }
         0xc0 => {
@@ -277,7 +366,7 @@ pub(super) fn ioctl(
                 let target = address.checked_add(8).ok_or(EFAULT)?;
                 let (kind, object) = if flags & 1 != 0 {
                     let fence = sync.borrow_mut().snapshot(point).ok_or(EINVAL)?;
-                    (LinuxFileKind::DrmFence, Object::DrmFence(fence))
+                    (LinuxFileKind::DrmFence, Object::DrmFence(fence.into()))
                 } else {
                     (LinuxFileKind::DrmSync, Object::DrmSync(sync))
                 };
@@ -424,12 +513,13 @@ fn array(
                 prepare(&point.sync, point.target, 1)?;
             }
         }
+        let time_ns = if number == 0xc4 { 0 } else { signal_time(r) };
         for point in points {
             let mut state = point.sync.borrow_mut();
             if number == 0xc4 {
                 state.reset();
             } else {
-                state.publish(point.target, Snapshot::Ready(0));
+                state.publish(point.target, Snapshot::Ready(Signal { status: 0, time_ns }));
             }
         }
         eventfd::refresh_sync_events(r);

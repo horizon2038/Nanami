@@ -1911,3 +1911,45 @@ one vCPU. Two boots stopped in firmware before the loader, with
 stock Venus XCB swapchain required a DRI3-capable X server, while the
 headless swapchain now reached acquire but returned
 VK_ERROR_INVALID_EXTERNAL_HANDLE. Investigate sync_file validation.
+
+The 1-vCPU stock headless trace showed two successful client
+DMA_BUF_IOCTL_EXPORT_SYNC_FILE requests followed by
+SYNC_IOC_FILE_INFO on fd 9 returning ENOTTY. Mesa rejected the
+descriptor at vkAcquireNextImageKHR. The renderer itself had
+already exported a sync_file successfully during llvmpipe setup.
+
+### Linux sync_file metadata and distribution WSI
+
+Implement the two passes of
+[Linux SYNC_IOC_FILE_INFO](https://codebrowser.dev/linux/linux/drivers/dma-buf/sync_file.c.html#292).
+Capacity zero returns the bounded snapshot width, file name and aggregate
+status without touching the optional array. With sufficient capacity
+return each retained point's status and monotonic signal time. Keep
+the name of a merged file. Preserve signal time on reset and descriptor
+transfer. The timestamp marks the supervisor's observation of completion.
+It is zero when no clock sample exists, including a ready snapshot with
+no producer and teardown on renderer loss. A failed clock read never
+prevents completion. Unfenced submissions have no added clock read.
+
+All 475 Linux host tests passed. The guest worker test queried a merged
+sync_file across SCM_RIGHTS on one and four vCPUs, checking the name,
+completion, nonzero timestamps and fence count. Unmodified Mesa 26.0.8
+Venus now supports the headless swapchain with guest Lavapipe. Four
+images, 64 measured frames and one warmup. KVM with VirtIO MSI-X.
+One initial 1-vCPU boot timed out in firmware before the loader.
+
+| vCPUs | Acquire µs | Present µs | Fence wait µs |
+|---:|---:|---:|---:|
+| 1 | 1070.69 | 95.38 | 986.81 |
+| 4 | 1940.30 | 568.48 | 3509.03 |
+
+With the DRI3 module the stock X11 client now created the swapchain
+on one and four vCPUs but timed out on reacquire. A one-vCPU trace
+confirmed successful sync_file validation and three mapped pixmaps.
+Xorg never mapped the matching four-byte shared fences. The server
+exports miSyncShmScreenInit but the non-glamor DDX did not register
+it. Check this independently of the Linux sync_file protocol.
+
+The revised DRI3 shader's default path also passed a host Lavapipe
+draw and compute readback. Offline compilation still passed for seven
+Intel device identities. No physical execution was tested.

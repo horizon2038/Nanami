@@ -61,6 +61,17 @@ static void send_merged_fence(int fence) {
         CHECK(fcntl(received, F_GETFD) == FD_CLOEXEC);
         struct pollfd poller = {.fd = received, .events = POLLIN};
         CHECK(poll(&poller, 1, 3000) == 1 && poller.revents == POLLIN);
+        struct sync_file_info info = {0};
+        CHECK(ioctl(received, SYNC_IOC_FILE_INFO, &info) == 0);
+        CHECK(!strcmp(info.name, "two controls") && info.status == 1);
+        CHECK(info.num_fences > 0 && info.num_fences <= 2);
+        struct sync_fence_info detail[2] = {0};
+        info.sync_fence_info = (uintptr_t)detail;
+        CHECK(ioctl(received, SYNC_IOC_FILE_INFO, &info) == 0);
+        for (uint32_t i = 0; i < info.num_fences; i++) {
+            CHECK(detail[i].status == 1 && detail[i].timestamp_ns > 0);
+            CHECK(detail[i].obj_name[0] && detail[i].driver_name[0]);
+        }
         CHECK(close(received) == 0 && close(pair[1]) == 0);
         _exit(0);
     }

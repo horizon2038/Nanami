@@ -136,7 +136,9 @@ ring-zero output fence, import and a second submission chained via
 both its input FD and input syncobj. Check input RESET and completion
 of the output FD and syncobj, re-export and poll after destruction.
 The parent merges both control fences and sends the resulting sync_file
-over SCM_RIGHTS to a child for a separate poll check.
+over SCM_RIGHTS to a child. The child polls, queries SYNC_IOC_FILE_INFO
+for the name, status and fence count, then requests detailed status and
+the monotonic signal timestamp of each retained fence.
 The same run chains two additional control fences at 64-bit points,
 queries the last submitted value, transfers a prefix to another object
 and exchanges a point-specific sync_file across handle destruction.

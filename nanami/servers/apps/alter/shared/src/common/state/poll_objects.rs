@@ -208,7 +208,7 @@ pub enum Object {
     Ring(IoUring),
     Drm(drm::Device),
     DrmSync(drm::SyncObject),
-    DrmFence(syncobj::Snapshot),
+    DrmFence(syncobj::SyncFile),
 }
 
 pub struct Objects {

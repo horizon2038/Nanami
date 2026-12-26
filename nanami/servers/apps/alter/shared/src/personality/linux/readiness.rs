@@ -164,7 +164,7 @@ pub(super) fn fd_readiness(
             (if readable { read } else { 0 }) | (if writable { write } else { 0 })
         }
         LinuxFileKind::DrmFence => match runtime.poll_objects.get(file.resource) {
-            Some(crate::state::poll_objects::Object::DrmFence(fence)) => match fence.get() {
+            Some(crate::state::poll_objects::Object::DrmFence(fence)) => match fence.snapshot.get() {
                 None => 0,
                 Some(0) => read,
                 Some(_) => LINUX_POLLERR,

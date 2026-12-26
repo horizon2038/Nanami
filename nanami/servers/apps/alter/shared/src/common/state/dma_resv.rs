@@ -14,8 +14,8 @@ struct Reservation {
 impl Reservation {
     fn empty() -> Self {
         Self {
-            writers: Snapshot::Ready(0),
-            all: Snapshot::Ready(0),
+            writers: Snapshot::Ready(Default::default()),
+            all: Snapshot::Ready(Default::default()),
         }
     }
 
@@ -77,7 +77,7 @@ impl Reservations {
             .get(&view.memory)
             .and_then(|windows| windows.get(&(view.offset, view.bytes)))
             .map(|slot| slot.borrow().snapshot(write).clone())
-            .unwrap_or(Snapshot::Ready(0))
+            .unwrap_or(Snapshot::Ready(Default::default()))
     }
 
     pub fn prepare(&mut self, view: DmaBuf, write: bool, fence: &Snapshot) -> Option<Update> {

@@ -12,13 +12,6 @@ use nanami_runtime::{self as rt, ipc, RequestError, Word};
 const HONOKA: Word = 33;
 const SEND: Word = 34;
 
-#[repr(C)]
-struct Plane {
-    address: Word,
-    bytes: Word,
-    pitch: Word,
-}
-
 type Callback = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 extern "C" {
     fn nn_venus_run(
@@ -30,13 +23,11 @@ extern "C" {
     ) -> i32;
     fn nn_venus_device_info(device: *mut c_void) -> *const nanami_venus::device::DeviceInfo;
     fn nn_venus_with_compositor(device: *mut c_void, paint: Callback, data: *mut c_void) -> i32;
-    fn nn_venus_blend_layers(
+    fn nn_venus_compositor_page(compositor: *mut c_void, index: Word, offset: Word) -> *mut u8;
+    fn nn_venus_blend_mapped(
         compositor: *mut c_void,
-        destination: Plane,
-        sources: *const Plane,
         layers: u32,
-        width: u32,
-        height: u32,
+        pixels: u32,
         alpha: u32,
         stamps: *mut u64,
     ) -> i32;
@@ -100,15 +91,51 @@ fn attach(compositor: *mut c_void, timer: Word) -> Result<(), RequestError> {
     if status != rt::OS_RESPONSE_OK
         || address == 0
         || address % 64 != 0
-        || size != wire::BYTES
+        || size != wire::PAGE
         || address.checked_add(size).is_none()
     {
         return Err(RequestError::Protocol);
     }
-    let result = unsafe { process(compositor, timer, owner, address) };
+    let result = unsafe {
+        register(compositor, owner, address)
+            .and_then(|()| process(compositor, timer, owner, address))
+    };
     let release = rt::request_mapping_release(address, size);
     result?;
     release
+}
+
+// Only the native launcher knows the Alpha aliases of the coherent
+// staging allocation. Publish addresses returned by Alpha, never data
+// from a guest mapping. A short registration lets Honoka release each
+// successful mapping before this process tears down its own aliases.
+unsafe fn register(compositor: *mut c_void, owner: Word, base: Word) -> Result<(), RequestError> {
+    let mailbox = &*(base as *const wire::Mailbox);
+    let mut count = 0;
+    for (index, slot) in mailbox.aliases.iter().enumerate() {
+        let local = nn_venus_compositor_page(compositor, index, wire::PIXEL_OFFSET) as Word;
+        match rt::request_mapping_share(owner, local, wire::PAGE) {
+            Ok(alias) => slot.store(alias as u64, Ordering::Release),
+            Err(error) => {
+                rt::println!("[honoka.venus] staging page={} failed {}", index, error);
+                break;
+            }
+        }
+        count += 1;
+    }
+    let (status, pages, _) = rt::call_service_port(
+        ipc::process_slot_descriptor(HONOKA),
+        HONOKA_REQUEST_ATTACH_COMPOSITOR,
+        wire::VERSION,
+        wire::REGISTER,
+        count,
+        0,
+        4,
+    )?;
+    if status != rt::OS_RESPONSE_OK || count != wire::PAGES || pages != count {
+        return Err(RequestError::Protocol);
+    }
+    Ok(())
 }
 
 fn alarm(
@@ -174,30 +201,11 @@ unsafe fn process(
         }
         alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
         submitting = true;
-        let plane = |offset| Plane {
-            address: base + wire::HEADER_BYTES + offset,
-            pitch: count as Word * 4,
-            bytes: count as Word * 4,
-        };
         let mut stamps = [0; 4];
-        let sources: [Plane; wire::MAX_LAYERS] = core::array::from_fn(|i| {
-            if i < layers as usize {
-                plane((i + 1) * count as Word * 4)
-            } else {
-                Plane {
-                    address: 0,
-                    pitch: 0,
-                    bytes: 0,
-                }
-            }
-        });
-        let status = nn_venus_blend_layers(
+        let status = nn_venus_blend_mapped(
             compositor,
-            plane(0),
-            sources.as_ptr(),
             layers as u32,
             count as u32,
-            1,
             alpha as u32,
             if profile {
                 stamps.as_mut_ptr()
@@ -212,7 +220,7 @@ unsafe fn process(
             samples += 1;
             if samples == 64 {
                 rt::println!(
-                    "[honoka.venus] seq={} mean-ns upload={} submit-wait={} readback={}",
+                    "[honoka.venus] seq={} mean-ns header={} submit-wait={} finish={}",
                     request,
                     totals[0] / 64,
                     totals[1] / 64,

@@ -378,10 +378,30 @@ Inside a device callback, call `nn_venus_with_compositor` for a sequence
 of damage rectangles. It records the indirect compute dispatch once.
 Each `nn_venus_blend` takes two bounded, strided planes starting at the
 clipped top left. The caller owns both spans and must reserve exclusive
-access to the session's coherent staging buffer. Allow 20 header bytes
+access to the session's coherent staging buffer. Allow 24 header bytes
 and 8 bytes per pixel in that buffer. Split larger areas before calling.
 A single queue submission orders the host writes, indirect arguments,
 compute shader writes and subsequent host read. Wait for its fence
 before copying the result into the destination. The smoke test checks
 32 dispatches against a separate integer reference, with 8 opacities,
-odd widths, row padding, page crossings and invalid spans.
+odd widths, row padding, page crossings and invalid spans. Three more
+dispatches exercise 2, 3 and 4 layers in order. The multi-layer payload
+contains the destination followed by one equally sized plane per layer.
+
+The private Honoka compositor uses version 3 of the composition mailbox.
+The native launcher first obtains a control page from Honoka. It shares
+the 128 coherent pages returned by nn_venus_compositor_page through
+Alpha and publishes only the resulting peer aliases in that control
+page. A second request from the same launched PID commits the list.
+Honoka takes a private snapshot, rejects invalid or duplicate mappings
+and returns incomplete grants. The native child is trusted to relay
+Alpha's returned addresses. The Linux renderer cannot access that
+directory, the window mappings or the display canvas.
+
+Honoka packs the clipped spans directly into the shared allocation,
+starting after the 24-byte dispatch header. nn_venus_blend_mapped
+updates that header and submits the same pre-recorded commands. Each
+tile has exactly one producer at a time. The completion notification
+follows the fence. Only then can Honoka read the output or reuse the
+buffer. A late result is drained without overwriting the CPU redraw.
+There is still a copy between the display canvas and these planes.

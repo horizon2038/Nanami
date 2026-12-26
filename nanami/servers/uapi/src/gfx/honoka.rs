@@ -75,8 +75,14 @@ pub mod composition {
     use super::Word;
     use core::sync::atomic::AtomicU64;
 
-    pub const VERSION: Word = 2;
+    pub const VERSION: Word = 3;
+    pub const REGISTER: Word = 1;
+    pub const PAGE: Word = 4096;
     pub const BYTES: Word = 512 * 1024;
+    pub const PAGES: Word = BYTES / PAGE;
+    // The Vulkan storage buffer starts with the six u32 dispatch fields
+    // from compose.comp. Synchronization uses a separate control page.
+    pub const PIXEL_OFFSET: Word = 6 * 4;
     pub const HEADER_BYTES: Word = 64;
     // Destination followed by equally sized sources, packed without gaps.
     // One byte of opacity per layer, bottom layer first.
@@ -103,6 +109,16 @@ pub mod composition {
         pub stop: AtomicU64,
     }
 
+    // Only the authenticated native worker and Honoka map this directory.
+    // Never give its addresses or notification capabilities to the ICD.
+    #[repr(C)]
+    pub struct Mailbox {
+        pub header: Header,
+        pub aliases: [AtomicU64; PAGES],
+    }
+
+    const _: () = assert!(PIXEL_OFFSET <= HEADER_BYTES);
+    const _: () = assert!(core::mem::size_of::<Mailbox>() <= PAGE);
     const _: () = assert!(core::mem::size_of::<Header>() == HEADER_BYTES);
 }
 pub const HONOKA_IMAGE_SLOTS: usize = 2;

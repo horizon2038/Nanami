@@ -40,12 +40,27 @@ impl Worker {
 #[repr(C, align(64))]
 #[derive(Clone)]
 struct Line([u8; 64]);
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct Page([u32; wire::PAGE / 4]);
+
+// Reverse the address order to force row splitting on every crossed page.
+fn pixel(pages: &mut [Page], index: usize) -> &mut u32 {
+    let word = wire::PIXEL_OFFSET / 4 + index;
+    let size = wire::PAGE / 4;
+    &mut pages[wire::PAGES - 1 - word / size].0[word % size]
+}
+
 #[derive(Default)]
 struct State {
+    pages: Vec<Page>,
+    unmapped: Vec<Word>,
     storage: Vec<Line>,
     requests: usize,
     batches: Vec<(usize, u64)>,
     released: bool,
+    exited: bool,
+    reaped: bool,
     now: Word,
     alarms: Vec<Option<Word>>,
     timeout: bool,
@@ -55,6 +70,15 @@ thread_local! { static STATE: RefCell<State> = RefCell::default(); }
 
 pub mod exec {
     use super::*;
+    pub fn exec_process_status(port: Word, pid: Word) -> Result<(bool, Word), RequestError> {
+        assert_eq!((port, pid), (1, 42));
+        Ok((STATE.with_borrow(|s| s.exited), 1))
+    }
+    pub fn exec_process_reap(port: Word, pid: Word) -> Result<(), RequestError> {
+        assert_eq!((port, pid), (1, 42));
+        STATE.with_borrow_mut(|s| s.reaped = true);
+        Ok(())
+    }
     pub fn exec_spawn_path_arguments(
         _: Word,
         _: Word,
@@ -80,14 +104,20 @@ pub fn request_notification_port_copy(
 }
 pub fn request_shared_memory(owner: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     assert_eq!(owner, 42);
-    assert_eq!(bytes, wire::BYTES);
+    assert_eq!(bytes, wire::PAGE);
     STATE.with_borrow_mut(|s| {
         s.storage = vec![Line([0; 64]); bytes / 64];
+        s.pages = vec![Page([0; wire::PAGE / 4]); wire::PAGES];
         Ok((s.storage.as_mut_ptr() as Word, 4096))
     })
 }
-pub fn request_mapping_release(_: Word, _: Word) -> Result<(), RequestError> {
-    STATE.with_borrow_mut(|s| s.released = true);
+pub fn request_mapping_release(addr: Word, size: Word) -> Result<(), RequestError> {
+    assert_eq!(size, wire::PAGE);
+    STATE.with_borrow_mut(|s| {
+        assert!(!s.unmapped.contains(&addr));
+        s.unmapped.push(addr);
+        s.released = true;
+    });
     Ok(())
 }
 pub mod timer {
@@ -137,15 +167,14 @@ pub mod ipc {
             if request == 2 && s.timeout {
                 return Ok(());
             }
-            let output = addr.add(wire::HEADER_BYTES).cast::<u32>();
             for i in 0..count {
-                let mut pixel = *output.add(i);
+                let mut value = *pixel(&mut s.pages, i);
                 for j in 0..layers {
                     let alpha = ((opacity >> (8 * j)) & 255) as u32;
-                    let source = *output.add((j + 1) * count + i);
-                    pixel = (source * alpha + pixel * (255 - alpha) + 127) / 255;
+                    let source = *pixel(&mut s.pages, (j + 1) * count + i);
+                    value = (source * alpha + value * (255 - alpha) + 127) / 255;
                 }
-                *output.add(i) = pixel;
+                *pixel(&mut s.pages, i) = value;
             }
             if request == 2 && s.fault {
                 header.failed.store(1, Ordering::Relaxed);
@@ -154,6 +183,31 @@ pub mod ipc {
             Ok(())
         })
     }
+}
+
+fn publish() {
+    STATE.with_borrow_mut(|s| unsafe {
+        let mailbox = &*s.storage.as_ptr().cast::<wire::Mailbox>();
+        for (slot, page) in mailbox.aliases.iter().zip(s.pages.iter_mut().rev()) {
+            slot.store(page.0.as_mut_ptr() as u64, Ordering::Release);
+        }
+    });
+}
+
+fn connect(worker: &mut Worker) {
+    worker.attach(42, wire::VERSION).unwrap();
+    assert!(!worker.ready());
+    publish();
+    assert_eq!(
+        worker.register(42, wire::VERSION, wire::PAGES),
+        Ok((wire::PAGES, 0))
+    );
+    // Peer updates after handoff cannot redirect any CPU access.
+    STATE.with_borrow(|s| unsafe {
+        let mailbox = &*s.storage.as_ptr().cast::<wire::Mailbox>();
+        mailbox.aliases[0].store(0, Ordering::Release);
+    });
+    assert!(worker.ready());
 }
 
 fn start() -> Worker {
@@ -175,14 +229,77 @@ fn only_spawned_child_gets_one_mailbox() {
     for (pid, version) in [(0, wire::VERSION), (41, wire::VERSION), (42, 0)] {
         assert!(worker.attach(pid, version).is_err());
     }
-    assert_eq!(worker.attach(42, wire::VERSION), Ok((4096, wire::BYTES)));
+    assert_eq!(worker.attach(42, wire::VERSION), Ok((4096, wire::PAGE)));
     assert!(worker.attach(42, wire::VERSION).is_err());
     assert!(worker.attach(0, wire::VERSION).is_err());
+    publish();
+    assert!(worker.register(41, wire::VERSION, wire::PAGES).is_err());
+    assert!(worker.register(42, 0, wire::PAGES).is_err());
+    assert!(worker.register(42, wire::VERSION, wire::PAGES + 1).is_err());
+    assert!(!worker.ready());
+    worker.register(42, wire::VERSION, wire::PAGES).unwrap();
+    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+}
+
+#[test]
+fn interrupted_registration_releases_all_transferred_pages_once() {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    publish();
+    assert!(worker.register(42, wire::VERSION, 7).is_err());
+    assert!(!worker.ready());
+    assert!(worker.attach(42, wire::VERSION).is_err());
+    STATE.with_borrow(|s| assert_eq!(s.unmapped.len(), 8));
+}
+
+#[test]
+fn repeated_page_cannot_become_a_second_plane() {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    publish();
+    STATE.with_borrow(|s| unsafe {
+        let mailbox = &*s.storage.as_ptr().cast::<wire::Mailbox>();
+        mailbox.aliases[2].store(
+            mailbox.aliases[0].load(Ordering::Acquire),
+            Ordering::Release,
+        );
+    });
+    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+    assert!(!worker.ready());
+    STATE.with_borrow(|s| assert_eq!(s.unmapped.len(), wire::PAGES));
+}
+
+#[test]
+fn registration_timeout_waits_for_publisher_exit_before_release() {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    publish();
+    STATE.with_borrow_mut(|s| unsafe {
+        let mailbox = &*s.storage.as_ptr().cast::<wire::Mailbox>();
+        for page in &mailbox.aliases[4..] {
+            page.store(0, Ordering::Release);
+        }
+        s.now = 5000;
+    });
+    worker.drain();
+    STATE.with_borrow_mut(|s| {
+        assert_eq!(s.alarms, [Some(5000), Some(10000)]);
+        assert!(s.unmapped.is_empty());
+        s.now = 10000;
+        s.exited = true;
+    });
+    worker.drain();
+    assert!(!worker.ready());
+    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+    STATE.with_borrow(|s| {
+        assert!(s.reaped);
+        assert_eq!(s.unmapped.len(), 5);
+    });
 }
 
 fn run(timeout: bool, fault: bool) {
     let mut worker = start();
-    worker.attach(42, wire::VERSION).unwrap();
+    connect(&mut worker);
     STATE.with_borrow_mut(|s| {
         s.timeout = timeout;
         s.fault = fault;
@@ -248,6 +365,10 @@ fn run(timeout: bool, fault: bool) {
     STATE.with_borrow(|s| {
         assert_eq!(s.requests, if fault || timeout { 2 } else { 3 });
         assert_eq!(s.released, timeout || fault);
+        assert_eq!(
+            s.unmapped.len(),
+            if s.released { wire::PAGES + 1 } else { 0 }
+        );
         assert_eq!(s.now, if timeout { 5250 } else { 0 });
     });
 }
@@ -378,7 +499,7 @@ impl Compositor {
 }
 fn fixture(width: usize, height: usize, values: &[u32]) -> (Compositor, Vec<u32>, Vec<Vec<u32>>) {
     let mut worker = start();
-    worker.attach(42, wire::VERSION).unwrap();
+    connect(&mut worker);
     let area = Rect {
         y: 0,
         width: width as i32,
@@ -445,7 +566,7 @@ fn queued_damage_survives_presentation_and_source_detach() {
 #[test]
 fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
     let mut worker = start();
-    worker.attach(42, wire::VERSION).unwrap();
+    connect(&mut worker);
     let mut source = [7u32];
     let mut target = [1u32; 2];
     let src = Plane {
@@ -466,12 +587,12 @@ fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
     dst.address += 4;
     assert!(unsafe { worker.submit(dst, src, 1, 1, 127) });
     STATE.with_borrow_mut(|s| {
-        assert_eq!(s.alarms, [Some(250)]);
+        assert_eq!(s.alarms, [Some(5000), Some(250)]);
         s.now = 250;
     });
     assert_eq!(worker.poll(), Completion::Pending);
     STATE.with_borrow_mut(|s| {
-        assert_eq!(s.alarms, [Some(250), Some(350)]);
+        assert_eq!(s.alarms, [Some(5000), Some(250), Some(350)]);
         s.now = 350;
     });
     assert_eq!(worker.poll(), Completion::Redraw);
@@ -485,7 +606,7 @@ fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
     STATE.with_borrow_mut(|s| unsafe {
         assert_eq!(s.alarms.last(), Some(&Some(5350)));
         let address = s.storage.as_mut_ptr().cast::<u8>();
-        *address.add(wire::HEADER_BYTES).cast::<u32>() = 99;
+        *pixel(&mut s.pages, 0) = 99;
         (*address.cast::<wire::Header>())
             .complete
             .store(2, Ordering::Release);

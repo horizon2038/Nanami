@@ -291,10 +291,18 @@ impl Compositor {
         &mut self,
         owner: Word,
         version: Word,
+        op: Word,
+        count: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let worker = self.framebuffer.vulkan.as_mut()
             .ok_or(nanami_runtime::RequestError::Unsupported)?;
-        let result = worker.attach(owner, version)?;
+        if op == 0 && count == 0 {
+            return worker.attach(owner, version);
+        }
+        if op != nanami_client::gfx::honoka::composition::REGISTER {
+            return Err(nanami_runtime::RequestError::InvalidArgument);
+        }
+        let result = worker.register(owner, version, count)?;
         let screen = self.framebuffer.screen();
         self.mark_dirty(Rect::new(0, 0, screen.width as i32, screen.height as i32));
         Ok(result)
@@ -302,7 +310,7 @@ impl Compositor {
 
     pub fn render_if_needed(&mut self) -> bool {
         #[cfg(honoka_vulkan)]
-        if let Some(worker) = &self.framebuffer.vulkan {
+        if let Some(worker) = &mut self.framebuffer.vulkan {
             worker.drain();
             if self.frame.active() {
                 return self.resume_frame();

@@ -3706,3 +3706,57 @@ The upper bound of 64 peers completed on KVM at four vCPUs, with
 prints a single mean to stay within the shell output buffer and
 reports each sample on serial. The default single-peer interface
 also passed on fresh one- and four-vCPU KVM boots.
+
+### Direct coherent pages for Honoka composition
+
+In mailbox version 3 the 4 KiB control page is separate from the
+512 KiB Vulkan staging allocation. The trusted launcher shares 128
+Alpha mappings with Honoka once. The Linux driver never gets the
+control directory, a display address or a client window. Snapshot
+the directory only at registration and split strided transfers at
+nonadjacent page boundaries. For N pixels and L source layers this
+removes (L + 2) × 4 × N bytes of per-tile copying from the worker.
+The 24-byte dispatch header is still updated by the worker. This
+is not direct scanout. Honoka still packs and restores clipped spans.
+
+All 854 active host cases passed including reverse page order and a
+late result after a CPU redraw. Both the 1 and 4 vCPU boots checked
+43,008 pixels, with a four-layer update and CPU Vulkan driver ID 13.
+The 104-frame shell samples took 1.186 / 3.469 ms mean composition
+and 0.342 / 0.559 ms mean transfer. Registered Linux KMS presentation
+passed the stock X11 Vulkan triangle and cursor at four vCPUs and
+Vulkan DRI3 at one. The latter's renderer child received signal 9
+during shutdown. The launcher's exit code was zero. Added a separate
+exit check during page registration and verified reclamation with
+the seventeenth Honoka Vulkan host test.
+
+With NANAMI_HONOKA_VULKAN_PROFILE=1 both layer tests still passed.
+The additional sampling raised the 1 / 4 vCPU composition means
+to 1.896 / 3.730 ms. In group 128 the new header step measured
+55 / 36 us and the final pair of clock reads enclosing no readback
+measured 56 / 36 us. Compare complete submissions in one session
+without inner timestamps. Inspection of virglrenderer 1.2.0 found
+the explicit SIGKILL in proxy_server_destroy before waitid and
+render_worker_destroy for a live process worker. The DRI3 and X11
+child signal records at shutdown match that upstream behavior.
+
+Four fresh boots of the same release without inner timestamps ran
+16 copied and 16 mapped four-layer submissions in ABBA order per
+boot. All 419,392 output pixels per boot and all input planes matched.
+The elapsed times below include submission and completion and exclude
+fixture setup and comparison. They measure the worker, not the desktop.
+
+| KVM vCPUs in boot order | copied, ms | mapped, ms |
+| ---: | ---: | ---: |
+| 4 | 43.314 | 42.165 |
+| 1 | 19.668 | 18.994 |
+| 1 | 18.277 | 17.807 |
+| 4 | 46.837 | 45.911 |
+
+The savings were small compared with the difference between CPU
+counts. All four boots also passed 64 native frames and 104 desktop
+samples with CPU Lavapipe. The final host run passed 855 tests in
+21 suites with nine opt-in cases skipped. The harness now checks
+the page count against the byte count and catches service startup
+failure while waiting for the first tile. Rechecked 128 pages and
+524,288 bytes against all four serial logs.

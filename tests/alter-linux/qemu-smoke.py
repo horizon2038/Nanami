@@ -562,7 +562,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if args.expect_honoka_vulkan or args.native_vulkan:
                     failure = re.search(
                         r"\[ *native\.venus\] (?:codec stage=|FAIL )[^\r\n]*"
-                        r"|\[ *honoka\] Vulkan disabled[^\r\n]*", text)
+                        r"|\[ *honoka\] Vulkan (?:disabled|startup failed)[^\r\n]*"
+                        r"|\[ *honoka\.venus\] (?:service|staging page=\d+) failed[^\r\n]*", text)
                     if failure:
                         raise RuntimeError(f"Vulkan failure {failure[0]}")
                 if args.honoka_layers and re.search(r"\[ *honoka\.layers\] failed", text):
@@ -696,9 +697,6 @@ with (logs / "qemu.log").open("w") as diagnostics:
             start = len(serial.read_text(errors="replace"))
             type_command("nanami-info display --profile vulkan")
             def check_compositor(text):
-                if any(mark in text for mark in ("Vulkan disabled", "Vulkan startup failed",
-                                                  "[        honoka.venus] service failed")):
-                    raise RuntimeError("Honoka could not continue Vulkan composition")
                 return re.search(r"\[\s*honoka\.profile\] Vulkan tiles=(\d+) pixels=(\d+)\n",
                                  text[start:])
             match = wait_for(check_compositor)
@@ -708,6 +706,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
         if args.expect_honoka_vulkan:
             driver = wait_for(lambda text: venus_identity(text, "honoka", args.expect_honoka_driver))
             print(driver[0].strip(), flush=True)
+            staging = wait_for(lambda text: re.search(
+                r"\[\s*honoka\] Vulkan staging pages=([1-9]\d*) bytes=([1-9]\d*)\n", text))
+            if int(staging[1]) * 4096 != int(staging[2]):
+                raise RuntimeError(f"Inconsistent Vulkan staging size {staging[0]}")
             wait_for(lambda text: re.search(
                 r"\[\s*honoka\] Vulkan tiles=1 pixels=[1-9]\d* alpha=224", text))
             before_composition = composition_counts()
@@ -860,6 +862,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 blends = re.search(
                     r"\[ *native\.venus\] blends=35 pixels=116935 blend-ns=[1-9]\d*\n",
                     serial.read_text(errors="replace")[start:])
+                planes = re.search(
+                    r"\[ *native\.venus\] plane-pixels=419392 copy-ns=[1-9]\d* mapped-ns=[1-9]\d*\n",
+                    serial.read_text(errors="replace")[start:])
+                if not planes:
+                    raise RuntimeError("Missing mapped versus copied Vulkan composition")
                 if not blends:
                     raise RuntimeError("Native Vulkan alpha composition did not match the reference")
                 swap = re.search(
@@ -868,7 +875,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if not swap:
                     raise RuntimeError("Native swapchain did not present both images twice")
                 print(device[0].strip(), metrics[0].strip(), transfer[0].strip(),
-                      blends[0].strip(), frames[0].strip(), swap[0].strip(), flush=True)
+                      blends[0].strip(), planes[0].strip(), frames[0].strip(), swap[0].strip(), flush=True)
             exited = wait_for(guest_exit)
             report_host(f"program-{index}", host_start)
             if exited[1] != "0":

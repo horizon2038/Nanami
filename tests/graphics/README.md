@@ -541,6 +541,18 @@ The initial transfer writes a different word pattern to each of 16
 pages and requires all 65536 bytes to match. A signaled CPU timeline
 alone cannot satisfy this test.
 
+The native composition check alternates four-layer draws on one
+pipeline, one queue and one coherent allocation. Each group runs the
+copying API, the mapped API twice, then the copying API again with
+identical input. Across eight groups each path reports the total for
+16 submissions of 13,106 pixels. The 24-byte header and five planes
+fill 256 KiB exactly. Check all 419,392 output pixels against an
+independent reference and verify that the four input planes are
+unchanged all the way through the final word. Both intervals include
+the queue wait. Preparing input and checking results are excluded.
+The mapped test models a producer writing directly to staging. Time
+for Honoka to pack or restore a real window is measured separately.
+
 The 256×256 native graphics and compute run reuses the reference GLSL.
 It reports the sum of 64 reset/submit/wait intervals and 4,177,920
 checked pixels. The offscreen image is BGRA. Each submission copies
@@ -913,7 +925,8 @@ sharing one GPU session. The host finds the window contents in two
 QEMU screendumps and independently computes all 192 × 112 pixels of
 each image, including the unchanged area surrounding a 128 × 64
 update under four translucent windows. Add `--expect-honoka-vulkan`
-to require a real four-layer dispatch and reject worker failures.
+to require registered coherent staging pages and a real four-layer
+dispatch. The harness also rejects worker failures.
 The checked Lavapipe configuration is CPU rendering.
 
 ```sh

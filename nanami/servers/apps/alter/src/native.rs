@@ -28,6 +28,8 @@ struct Report {
     pixels: u32,
     blend_ns: u64,
     info: nanami_venus::device::DeviceInfo,
+    plane_ns: [u64; 2],
+    plane_pixels: u64,
 }
 
 extern "C" {
@@ -65,6 +67,8 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         pixels: 0,
         blend_ns: 0,
         info: Default::default(),
+        plane_ns: [0; 2],
+        plane_pixels: 0,
     };
     let control = nanami_venus::Launcher {
         port: launcher.port,
@@ -111,6 +115,12 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.blends,
         report.pixels,
         report.blend_ns
+    );
+    rt::println!(
+        "[native.venus] plane-pixels={} copy-ns={} mapped-ns={}",
+        report.plane_pixels,
+        report.plane_ns[0],
+        report.plane_ns[1]
     );
     rt::println!(
         "[native.venus] frames={} checked={} render-ns={}",

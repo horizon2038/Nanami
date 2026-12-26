@@ -39,21 +39,31 @@ VkResult nn_venus_blend_timed(struct nn_venus_compositor *compositor,
     return nn_venus_blend_layers(compositor, destination, &source, 1, width, height, opacity, stamps);
 }
 
-VkResult nn_venus_blend_layers(struct nn_venus_compositor *compositor,
+enum { DISPATCH_WORDS = 6 };
+
+void *nn_venus_compositor_page(struct nn_venus_compositor *compositor, size_t index,
+                               size_t pixel_offset) {
+    if (!compositor || pixel_offset != DISPATCH_WORDS * sizeof(uint32_t)) return NULL;
+    struct platform *p = compositor->platform;
+    if (p->lost || index >= p->capacity / 4096) return NULL;
+    return (void *)nn_venus_page(p->stream->connection, index);
+}
+
+static VkResult blend_planes(struct nn_venus_compositor *compositor,
                                struct nn_venus_plane destination, const struct nn_venus_plane *sources,
                                uint32_t layers, uint32_t width, uint32_t height, uint32_t opacity,
                                uint64_t *stamps) {
-    if (!compositor || !width || !height || !sources || !layers || layers > NN_VENUS_MAX_LAYERS)
+    if (!compositor || !width || !height || !layers || layers > NN_VENUS_MAX_LAYERS)
         return VK_ERROR_INITIALIZATION_FAILED;
     struct platform *p = compositor->platform;
     if (p->lost) return VK_ERROR_DEVICE_LOST;
     uint64_t count = (uint64_t)width * height;
-    uint32_t header[6];
+    uint32_t header[DISPATCH_WORDS];
     if (p->capacity < sizeof(header) || count > (p->capacity - sizeof(header)) / (4 * (layers + 1)) ||
         count > 65535 * 64) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     size_t row = width * 4;
-    if (!plane_fits(destination, row, height)) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t i = 0; i < layers; ++i)
+    if (sources && !plane_fits(destination, row, height)) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; sources && i < layers; ++i)
         if (!plane_fits(sources[i], row, height)) return VK_ERROR_INITIALIZATION_FAILED;
 
     if (stamps) stamps[0] = nn_venus_clock_ns(p->stream->connection);
@@ -63,9 +73,9 @@ VkResult nn_venus_blend_layers(struct nn_venus_compositor *compositor,
     header[4] = opacity;
     header[5] = layers;
     if (staging_copy(p, 0, header, sizeof(header), true) ||
-        !copy_rows(p, sizeof(header), destination, row, height, true))
+        (sources && !copy_rows(p, sizeof(header), destination, row, height, true)))
         return VK_ERROR_MEMORY_MAP_FAILED;
-    for (uint32_t i = 0; i < layers; ++i)
+    for (uint32_t i = 0; sources && i < layers; ++i)
         if (!copy_rows(p, sizeof(header) + (i + 1) * count * 4, sources[i], row, height, true))
             return VK_ERROR_MEMORY_MAP_FAILED;
     VkSubmitInfo submit = {
@@ -78,10 +88,24 @@ VkResult nn_venus_blend_layers(struct nn_venus_compositor *compositor,
         return VK_ERROR_DEVICE_LOST;
     }
     if (stamps) stamps[2] = nn_venus_clock_ns(p->stream->connection);
-    if (!copy_rows(p, sizeof(header), destination, row, height, false))
+    if (sources && !copy_rows(p, sizeof(header), destination, row, height, false))
         return VK_ERROR_MEMORY_MAP_FAILED;
     if (stamps) stamps[3] = nn_venus_clock_ns(p->stream->connection);
     return VK_SUCCESS;
+}
+
+VkResult nn_venus_blend_layers(struct nn_venus_compositor *compositor,
+                               struct nn_venus_plane destination, const struct nn_venus_plane *sources,
+                               uint32_t layers, uint32_t width, uint32_t height, uint32_t opacity,
+                               uint64_t *stamps) {
+    if (!sources) return VK_ERROR_INITIALIZATION_FAILED;
+    return blend_planes(compositor, destination, sources, layers, width, height, opacity, stamps);
+}
+
+VkResult nn_venus_blend_mapped(struct nn_venus_compositor *compositor, uint32_t layers,
+                               uint32_t pixels, uint32_t opacity, uint64_t *stamps) {
+    return blend_planes(compositor, (struct nn_venus_plane){0}, NULL, layers, pixels, 1,
+                        opacity, stamps);
 }
 
 int nn_venus_with_compositor(const struct nn_venus_device *session, nn_venus_paint paint,

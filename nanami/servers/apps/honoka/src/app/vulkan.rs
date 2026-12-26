@@ -11,8 +11,10 @@ const SUFFIX: &[u8] = b"\0--native\0";
 
 pub struct Worker {
     pid: Word,
+    exec: Word,
     timer: Word,
     address: Cell<Word>,
+    staging: [Word; wire::PAGES],
     sequence: Cell<u64>,
     pixels: Cell<Word>,
     tiles: Cell<Word>,
@@ -115,8 +117,10 @@ impl Worker {
         let pid = exec::exec_spawn_path_arguments(exec, 0, PROGRAM.len(), offset, launch)?;
         Ok(Self {
             pid,
+            exec,
             timer,
             address: Cell::new(0),
+            staging: [0; wire::PAGES],
             sequence: Cell::new(0),
             pixels: Cell::new(0),
             tiles: Cell::new(0),
@@ -131,20 +135,122 @@ impl Worker {
     }
 
     pub fn attach(&mut self, owner: Word, version: Word) -> Result<(Word, Word), RequestError> {
-        if owner == 0 || self.pid != owner || version != wire::VERSION {
+        if self.address.get() != 0 || owner == 0 || self.pid != owner || version != wire::VERSION {
             return Err(RequestError::InvalidArgument);
         }
         rt::request_notification_port_copy(owner, wire::REQUEST_SLOT, SEND, wire::EVENT)?;
-        let (base, remote) = rt::request_shared_memory(owner, wire::BYTES)?;
-        unsafe { core::ptr::write_bytes(base as *mut u8, 0, wire::HEADER_BYTES) };
+        self.check_registration_later()?;
+        let (base, remote) = rt::request_shared_memory(owner, wire::PAGE)?;
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, wire::PAGE) };
         self.address.set(base);
+        Ok((remote, wire::PAGE))
+    }
+
+    fn check_registration_later(&self) -> Result<(), RequestError> {
+        let (now, hz) = self.clock.borrow_mut().sample(self.timer)?;
+        let end = now
+            .checked_add(hz.saturating_mul(5))
+            .ok_or(RequestError::Protocol)?;
+        self.arm(now, end)
+    }
+
+    // Only our own native child can publish these addresses. It obtains
+    // them directly from Alpha, outside the Linux renderer's address space.
+    // Snapshot once before making the worker visible to composition.
+    pub fn register(
+        &mut self,
+        owner: Word,
+        version: Word,
+        count: Word,
+    ) -> Result<(Word, Word), RequestError> {
+        let base = self.address.get();
+        if base == 0
+            || owner == 0
+            || self.pid != owner
+            || version != wire::VERSION
+            || count > wire::PAGES
+        {
+            return Err(RequestError::InvalidArgument);
+        }
         self.pid = 0;
-        Ok((remote, wire::BYTES))
+        let pages = self.snapshot(count);
+        if pages != wire::PAGES {
+            self.disable(RequestError::Protocol);
+            return Err(RequestError::Protocol);
+        }
+        rt::println!(
+            "[honoka] Vulkan staging pages={} bytes={}",
+            count,
+            wire::BYTES
+        );
+        Ok((count, 0))
+    }
+
+    // Keep every distinct valid grant even on malformed or partial
+    // registration, so that rejection can release the whole prefix once.
+    fn snapshot(&mut self, count: Word) -> usize {
+        let base = self.address.get();
+        let mailbox = unsafe { &*(base as *const wire::Mailbox) };
+        let mut valid = 0;
+        for source in &mailbox.aliases[..count] {
+            let page = source.load(Ordering::Acquire) as Word;
+            if page == 0
+                || page == base
+                || page % wire::PAGE != 0
+                || page.checked_add(wire::PAGE).is_none()
+                || self.staging[..valid].contains(&page)
+            {
+                continue;
+            }
+            self.staging[valid] = page;
+            valid += 1;
+        }
+        valid
     }
 
     pub fn ready(&self) -> bool {
-        self.address.get() != 0 && self.draining.get().is_none()
+        self.pid == 0 && self.address.get() != 0 && self.draining.get().is_none()
     }
+
+    // Pages need not be adjacent in Honoka. Merge consecutive aliases
+    // when possible without copying padding or crossing a plane boundary.
+    unsafe fn transfer(&self, plane: Plane, offset: Word, row: Word, height: Word, upload: bool) {
+        let (row, height) = if plane.pitch == row {
+            (row * height, 1)
+        } else {
+            (row, height)
+        };
+        let mut cursor = wire::PIXEL_OFFSET + offset;
+        for y in 0..height {
+            let mut local = plane.address + y * plane.pitch;
+            let mut remaining = row;
+            while remaining != 0 {
+                let index = cursor / wire::PAGE;
+                let start = cursor % wire::PAGE;
+                let shared = self.staging[index] + start;
+                let mut bytes = wire::PAGE - start;
+                let mut next = index + 1;
+                while bytes < remaining
+                    && next < wire::PAGES
+                    && self.staging[next] == shared + bytes
+                {
+                    bytes += wire::PAGE;
+                    next += 1;
+                }
+                let len = remaining.min(bytes);
+                let (src, dst) = if upload {
+                    (local, shared)
+                } else {
+                    (shared, local)
+                };
+                core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+                cursor += len;
+                local += len;
+                remaining -= len;
+            }
+        }
+    }
+
     pub fn pending(&self) -> bool {
         self.pending.get().is_some()
     }
@@ -157,7 +263,10 @@ impl Worker {
         header.stop.store(1, Ordering::Release);
         let _ = ipc::notification_notify(ipc::process_slot_descriptor(SEND));
         let _ = timer::timer_service_set_alarm_ticks(self.timer, wire::COMPLETE_SLOT, None);
-        let _ = rt::request_mapping_release(base, wire::BYTES);
+        for &page in self.staging.iter().take_while(|&&p| p != 0) {
+            let _ = rt::request_mapping_release(page, wire::PAGE);
+        }
+        let _ = rt::request_mapping_release(base, wire::PAGE);
         rt::println!(
             "[honoka] Vulkan disabled after {} tiles error={}",
             self.sequence.get(),
@@ -186,23 +295,11 @@ impl Worker {
         let start = self.stamp();
         let row = width * 4;
         let size = row * height;
-        let output = (base + wire::HEADER_BYTES) as *mut u8;
-        let copy = |plane: Plane, offset: usize| {
-            let dst = output.add(offset);
-            if plane.pitch == row {
-                core::ptr::copy_nonoverlapping(plane.address as *const u8, dst, size);
-            } else {
-                for y in 0..height {
-                    let src = (plane.address + y * plane.pitch) as *const u8;
-                    core::ptr::copy_nonoverlapping(src, dst.add(y * row), row);
-                }
-            }
-        };
-        copy(dst, 0);
+        self.transfer(dst, 0, row, height, true);
         let mut opacity = 0u64;
         for (i, layer) in layers.iter().enumerate() {
             opacity |= (layer.opacity as u64) << (8 * i);
-            copy(layer.source, (i + 1) * size);
+            self.transfer(layer.source, (i + 1) * size, row, height, true);
         }
         let header = &*(base as *const wire::Header);
         header
@@ -263,13 +360,37 @@ impl Worker {
     }
 
     pub fn counters(&self) -> Option<(Word, Word)> {
-        (self.address.get() != 0).then(|| (self.tiles.get(), self.pixels.get()))
+        (self.pid == 0 && self.address.get() != 0).then(|| (self.tiles.get(), self.pixels.get()))
     }
 
     // The expired tile has already been redrawn on the CPU. Only the
     // matching completion gives us ownership of both shared spans again.
     // Never read its pixels or keep a pointer to the old destination.
-    pub fn drain(&self) {
+    pub fn drain(&mut self) {
+        if self.pid != 0 && self.address.get() != 0 {
+            if self.armed.get().is_some_and(|end| {
+                self.clock
+                    .borrow_mut()
+                    .sample(self.timer)
+                    .is_ok_and(|(now, _)| now < end)
+            }) {
+                return;
+            }
+            // Never race a still-running publisher when taking back the
+            // page vector. A dead one can no longer append a later alias.
+            if matches!(
+                exec::exec_process_status(self.exec, self.pid),
+                Ok((true, _))
+            ) {
+                let _ = exec::exec_process_reap(self.exec, self.pid);
+                self.pid = 0;
+                self.snapshot(wire::PAGES);
+                self.disable(RequestError::Transport);
+            } else {
+                let _ = self.check_registration_later();
+            }
+            return;
+        }
         let Some(end) = self.draining.get() else {
             return;
         };
@@ -361,11 +482,7 @@ impl Worker {
             self.disable(RequestError::Protocol);
             return Completion::Redraw;
         }
-        let output = (base + wire::HEADER_BYTES) as *const u8;
-        for i in 0..tile.height {
-            let target = (tile.destination.address + i * tile.destination.pitch) as *mut u8;
-            unsafe { core::ptr::copy_nonoverlapping(output.add(i * tile.row), target, tile.row) };
-        }
+        unsafe { self.transfer(tile.destination, 0, tile.row, tile.height, false) };
         self.pixels
             .set(self.pixels.get().saturating_add(tile.row / 4 * tile.height));
         self.pending.set(None);

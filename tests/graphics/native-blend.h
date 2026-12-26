@@ -15,6 +15,68 @@ struct blend_test {
     struct nn_report *report;
 };
 
+// Compare worker time for identical packed input, including one queue
+// submission and fence in each case. Producer packing and consumer
+// verification are outside both intervals. Fill the final page exactly.
+static int test_mapped_blend(struct nn_venus_compositor *ctx, struct blend_test *test) {
+    enum {
+        HEADER = 6, LAYERS = 4, PAGE = 4096, WORDS = PAGE / 4,
+        PAGES = FRAME_BYTES / PAGE, COUNT = (FRAME_BYTES / 4 - HEADER) / (LAYERS + 1),
+    };
+    _Static_assert((COUNT * (LAYERS + 1) + HEADER) * 4 == FRAME_BYTES, "last word");
+    uint32_t *page[PAGES];
+    for (size_t i = 0; i < PAGES; ++i) {
+        page[i] = nn_venus_compositor_page(ctx, i, HEADER * 4);
+        if (!page[i]) return 91;
+    }
+    if (nn_venus_compositor_page(ctx, PAGES, HEADER * 4) ||
+        nn_venus_compositor_page(ctx, 0, 0) ||
+        nn_venus_blend_mapped(ctx, LAYERS, COUNT + 1, 0, NULL) == VK_SUCCESS ||
+        nn_venus_blend_mapped(ctx, 0, COUNT, 0, NULL) == VK_SUCCESS) return 92;
+    static uint32_t planes[LAYERS + 1][COUNT], expected[COUNT];
+    struct nn_venus_plane span[LAYERS + 1];
+    for (unsigned i = 0; i <= LAYERS; ++i)
+        span[i] = (struct nn_venus_plane){planes[i], sizeof(planes[i]), sizeof(planes[i])};
+
+    const uint32_t opacity = 0xc0117f40;
+    for (unsigned pass = 0; pass < 32; ++pass) {
+        bool mapped = pass % 4 == 1 || pass % 4 == 2;
+        for (unsigned x = 0; x < COUNT; ++x) {
+            uint32_t value = 0;
+            for (unsigned i = 0; i <= LAYERS; ++i) {
+                uint32_t color = (x + pass / 4 * COUNT + i * 0x13579u) * 0xa971b8dfu;
+                planes[i][x] = color;
+                if (mapped) {
+                    size_t word = HEADER + i * COUNT + x;
+                    page[word / WORDS][word % WORDS] = color;
+                }
+                value = i ? reference_blend(value, color, (opacity >> ((i - 1) * 8)) & 255) : color;
+            }
+            expected[x] = value;
+        }
+        uint64_t start = nn_venus_now(test->session);
+        VkResult result = mapped
+            ? nn_venus_blend_mapped(ctx, LAYERS, COUNT, opacity, NULL)
+            : nn_venus_blend_layers(ctx, span[0], &span[1], LAYERS, COUNT, 1, opacity, NULL);
+        uint64_t end = nn_venus_now(test->session);
+        if (result != VK_SUCCESS || !start || end <= start) return 93;
+        for (unsigned x = 0; x < COUNT; ++x) {
+            size_t word = HEADER + x;
+            uint32_t pixel = mapped ? page[word / WORDS][word % WORDS] : planes[0][x];
+            if (pixel != expected[x]) return 94;
+        }
+        // Neither dispatch may disturb source data, even the final word.
+        for (unsigned i = 1; i <= LAYERS; ++i)
+            for (unsigned x = 0; x < COUNT; ++x) {
+                size_t word = HEADER + i * COUNT + x;
+                if (page[word / WORDS][word % WORDS] != planes[i][x]) return 95;
+            }
+        test->report->plane_ns[mapped] += end - start;
+        test->report->plane_pixels += COUNT;
+    }
+    return 0;
+}
+
 static int test_blend(struct nn_venus_compositor *ctx, void *data) {
     struct blend_test *test = data;
     struct nn_report *report = test->report;
@@ -94,5 +156,5 @@ static int test_blend(struct nn_venus_compositor *ctx, void *data) {
                 if (dst[y][x] != expected[y][x]) return 86;
         ++report->blends;
     }
-    return 0;
+    return test_mapped_blend(ctx, test);
 }

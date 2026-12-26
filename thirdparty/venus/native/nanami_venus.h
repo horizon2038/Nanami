@@ -46,10 +46,16 @@ int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
 struct nn_venus_compositor;
 typedef int (*nn_venus_paint)(struct nn_venus_compositor *, void *);
 int nn_venus_with_compositor(const struct nn_venus_device *, nn_venus_paint, void *);
-// Packed VkPhysicalDeviceType and vendor ID for backend diagnostics.
 // Access a read-only snapshot taken during enumeration. Valid only in
 // the application callback, including when called from another language.
 const struct nn_venus_info *nn_venus_device_info(const struct nn_venus_device *);
+// Trusted compositor only. Share each full coherent page once. The
+// caller may edit the packed planes after the six u32 dispatch fields
+// only between calls. Never expose an application window here.
+void *nn_venus_compositor_page(struct nn_venus_compositor *, size_t index, size_t pixel_offset);
+VkResult nn_venus_blend_mapped(struct nn_venus_compositor *, uint32_t layers,
+                               uint32_t pixels, uint32_t opacity, uint64_t *stamps);
+// Packed VkPhysicalDeviceType and vendor ID for backend diagnostics.
 uint64_t nn_venus_compositor_device(const struct nn_venus_device *);
 struct nn_venus_plane {
     void *address;

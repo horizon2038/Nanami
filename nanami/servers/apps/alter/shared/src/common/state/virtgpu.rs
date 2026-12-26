@@ -97,6 +97,7 @@ pub struct Job {
 /// context can be imported through a Linux render node.
 #[derive(Default)]
 pub struct Native {
+    pub webgpu: bool,
     pub fd: Word,
     pub memory: Word,
     pub session: Word,

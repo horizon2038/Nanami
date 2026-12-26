@@ -1,4 +1,4 @@
-//! Bind the caller of SPAWN_LINUX to its own opted-in Venus worker.
+//! Bind the caller of SPAWN_LINUX to its own opted-in graphics worker.
 //! Only short context commands (ring setup, waits and teardown) transit
 //! the supervisor. Vulkan calls go directly through the shared vkr ring.
 use super::*;
@@ -31,7 +31,13 @@ fn memory(r: &Runtime, pid: Word, fd: Word) -> Result<Word, i32> {
     Ok(file.resource)
 }
 
-pub(super) fn register(r: &Runtime, id: Word, pid: Word, fd: Word) -> Result<Native, i32> {
+pub(super) fn register(
+    r: &Runtime,
+    id: Word,
+    pid: Word,
+    fd: Word,
+    webgpu: bool,
+) -> Result<Native, i32> {
     let session = card(r, id)?.session;
     let owner = r.managed_process(pid).ok_or(ESRCH)?.owner_pid;
     if owner == 0 || graphics_session(r, session)?.root_pid != pid {
@@ -42,6 +48,7 @@ pub(super) fn register(r: &Runtime, id: Word, pid: Word, fd: Word) -> Result<Nat
         wake(session)?;
     }
     Ok(Native {
+        webgpu,
         session,
         owner,
         memory,
@@ -50,7 +57,13 @@ pub(super) fn register(r: &Runtime, id: Word, pid: Word, fd: Word) -> Result<Nat
     })
 }
 
-fn attach(r: &mut Runtime, owner: Word, pid: Word, session: Word) -> Result<(Word, Word), i32> {
+fn attach(
+    r: &mut Runtime,
+    owner: Word,
+    pid: Word,
+    session: Word,
+    webgpu: bool,
+) -> Result<(Word, Word), i32> {
     let destination = slot(session)?;
     if !r.graphics[session - 1].native_waiter {
         nanami_runtime::request_notification_port_copy(
@@ -69,7 +82,7 @@ fn attach(r: &mut Runtime, owner: Word, pid: Word, session: Word) -> Result<(Wor
     };
     let mut queue = broker.queue.borrow_mut();
     let native = queue.native.as_mut().ok_or(ENODEV)?;
-    if native.owner != owner || native.attached || native.closed {
+    if native.webgpu != webgpu || native.owner != owner || native.attached || native.closed {
         return Err(EACCES);
     }
     if memory(r, pid, native.fd)? != native.memory {
@@ -114,8 +127,8 @@ pub(crate) fn control(
     if graphics_session(r, session)?.root_pid != pid {
         return Err(EACCES);
     }
-    if operation == wire::ATTACH && bytes == 0 && sequence == 0 {
-        return attach(r, owner, pid, session);
+    if matches!(operation, wire::ATTACH | webgpu::ATTACH) && bytes == 0 && sequence == 0 {
+        return attach(r, owner, pid, session, operation == webgpu::ATTACH);
     }
     let broker = registered(r, session).ok_or(ENODEV)?;
     let mut q = broker.queue.borrow_mut();
@@ -143,7 +156,19 @@ pub(crate) fn control(
         let available = size - wire::CONTROL_OFFSET;
         let payload = address + wire::CONTROL_OFFSET;
         let command = match operation {
-            wire::SUBMIT if bytes <= wire::MAX_CONTROL && bytes & 3 == 0 && bytes <= available => {
+            webgpu::DISPATCH if native.webgpu && bytes <= wire::PAGE => {
+                // The isolated consumer snapshots the shared request page.
+                // No writable client storage is decoded in the supervisor.
+                header.op = webgpu::WORKER_DISPATCH;
+                header.bytes = bytes as u64;
+                Vec::new()
+            }
+            wire::SUBMIT
+                if !native.webgpu
+                    && bytes <= wire::MAX_CONTROL
+                    && bytes & 3 == 0
+                    && bytes <= available =>
+            {
                 // Snapshot exactly once. Never retain a client-writable slice.
                 let mut command = alloc::vec![0u8; bytes];
                 for (i, dst) in command.iter_mut().enumerate() {
@@ -160,7 +185,10 @@ pub(crate) fn control(
                     && bytes / wire::PAGE <= available / 8 =>
             {
                 let id = unsafe { &*(payload as *const AtomicU64) }.load(Ordering::Acquire);
-                if id == 0 {
+                if id == 0
+                    || (native.webgpu
+                        && (id != webgpu::OUTPUT || queue.next_resource != wire::RESOURCE))
+                {
                     return Err(EINVAL);
                 }
                 if queue.next_resource as usize >= MAX_RESOURCES {

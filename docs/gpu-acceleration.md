@@ -1138,3 +1138,36 @@ boot was a retry after QEMU exited with signal 11 during firmware startup
 (43 serial bytes, no Nanami loader output). The retry passed without
 changes to the image. Both clients and the Venus worker exited with
 status zero. In these single samples the extra vCPUs increased latency.
+
+### Native WebGPU client design
+
+Nanami applications build without std. Keep the existing Vulkan client
+and run the wgpu Vulkan backend in a dedicated userland worker. The
+application supplies WGSL, dimensions, draw ranges, color and compute
+workgroups. There is no shader in the worker. Reuse Alter's authenticated
+launcher, sequence checks, sealed pages, deadline and exit notification.
+Worker ABI 4 declares no Venus capset and cannot open a render node.
+Require a distinct attach operation and deliver only the token and length
+through the supervisor. An isolated worker snapshots the request page.
+A single output allocation uses bounded page aliases like native Venus.
+Nine focused native tests including registration, bounds, wrong caller,
+mixed protocols and replay passed. Native API and boot verification follow.
+
+The native WebGPU probe passed on 1 and 4 vCPUs. Both runs verified
+the wgpu CPU driver and vendor, 64 frames with 4,177,920 non-edge pixels,
+a final unmodified draw, Honoka screen capture and worker exit. The
+64 native calls including waiting and the worker copy into shareable
+memory took 135.173 and 244.106 ms respectively. This is a bounded
+native WGSL client backed by wgpu's Vulkan backend in a Linux ABI
+process. It does not exercise Vulkan through the freestanding C driver.
+See the [worker contract](../thirdparty/webgpu/README.md).
+
+The two host worker tests passed, including a real Lavapipe render-only
+pipeline with a different shader, 65×19 target, 512-byte stride and
+three output pages. The seven Linux host suites passed 451 tests.
+
+A further 11 host suites including display/GPU and hot paths passed
+233 tests (includes the 14 Linux DRM cases above). The same image
+passed native Vulkan, Linux WebGPU on direct Lavapipe and Linux WebGPU
+through Venus on 1 and 4 vCPUs. The Vulkan app showed both images
+twice on each run. Use these six runs as regression checks only.

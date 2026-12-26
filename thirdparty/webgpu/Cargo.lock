@@ -318,6 +318,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanami-uapi"
+version = "0.1.0"
+
+[[package]]
+name = "nanami-wgpu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nanami-uapi",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -617,14 +631,6 @@ checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webgpu-check"
-version = "0.1.0"
-dependencies = [
- "pollster",
- "wgpu",
 ]
 
 [[package]]

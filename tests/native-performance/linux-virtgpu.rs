@@ -248,6 +248,10 @@ fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() 
 }
 
 fn native_worker() -> (Runtime, Word, Word) {
+    graphics_worker(false)
+}
+
+fn graphics_worker(webgpu: bool) -> (Runtime, Word, Word) {
     use nanami_uapi::alter::venus as wire;
     use virtgpu::native::control;
     let mut r = runtime();
@@ -266,7 +270,11 @@ fn native_worker() -> (Runtime, Word, Word) {
     let fd = memfd::create(&mut r, 1, c"ring".as_ptr() as usize, 2).unwrap();
     let file = r.linux_file(1, fd).unwrap();
     memfd::truncate(&mut r, file, 4096).unwrap();
-    let mut registration = [3, 8 | ((MAX_COMMAND as u64) << 32), 0x4455, fd as u64];
+    let mut registration = if webgpu {
+        [4 | (1u64 << 32), (wire::PAGE as u64) << 32, fd as u64, 0]
+    } else {
+        [3, 8 | ((MAX_COMMAND as u64) << 32), 0x4455, fd as u64]
+    };
     assert_eq!(
         call(&mut r, worker, REGISTER, &mut registration),
         Err(EINVAL)
@@ -294,4 +302,41 @@ fn native_venus_failed_second_grant_revokes_the_first_and_closes_the_session() {
     REJECT_GPU_PAGE.set(0);
     assert_eq!(REVOKED_GPU_PAGE.get(), first);
     assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EACCES));
+}
+
+#[test]
+fn native_webgpu_accepts_one_page_only_from_the_matching_launcher() {
+    use nanami_uapi::alter::{venus, webgpu};
+    use virtgpu::native::control;
+    let (mut r, worker, _) = graphics_worker(true);
+    assert_eq!(control(&mut r, 42, 1, venus::ATTACH, 0, 0), Err(EACCES));
+    assert_eq!(control(&mut r, 43, 1, webgpu::ATTACH, 0, 0), Err(EACCES));
+    control(&mut r, 42, 1, webgpu::ATTACH, 0, 0).unwrap();
+    assert_eq!(control(&mut r, 42, 1, venus::SUBMIT, 8, 1), Err(EINVAL));
+    for n in [0, venus::PAGE + 1] {
+        assert_eq!(control(&mut r, 42, 1, webgpu::DISPATCH, n, 1), Err(EINVAL));
+    }
+    assert_eq!(control(&mut r, 43, 1, webgpu::DISPATCH, 4, 1), Err(EACCES));
+    control(&mut r, 42, 1, webgpu::DISPATCH, venus::PAGE, 1).unwrap();
+    assert_eq!(control(&mut r, 42, 1, webgpu::DISPATCH, 4, 2), Err(EACCES));
+    let mut request = [u64::MAX; 7];
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    assert_eq!(
+        (request[0], request[2], request[3] as u32, request[6]),
+        (1, venus::PAGE as u64, webgpu::WORKER_DISPATCH, u64::MAX)
+    );
+    call(&mut r, worker, COMPLETE, &mut [1, 0]).unwrap();
+    assert_eq!(control(&mut r, 42, 1, webgpu::DISPATCH, 4, 1), Err(EINVAL));
+    control(&mut r, 42, 1, venus::CLOSE, 0, 0).unwrap();
+}
+
+#[test]
+fn native_webgpu_output_checks_row_padding_and_size() {
+    use nanami_uapi::alter::webgpu::layout;
+    assert_eq!(layout(65, 2), Some((512, 1024)));
+    assert_eq!(layout(1, 1), Some((256, 256)));
+    assert_eq!(layout(512, 512), Some((2048, 1048576)));
+    for (w, h) in [(0, 1), (1, 0), (513, 512), (u32::MAX, u32::MAX)] {
+        assert_eq!(layout(w, h), None);
+    }
 }

@@ -77,7 +77,9 @@ parser.add_argument("--nvim-pty", action="store_true",
 parser.add_argument("--exit-diagnostics", action="store_true",
                     help="log guest exits without per-syscall tracing for measured --program runs (-d)")
 parser.add_argument("--diagnostics", action="store_true", help="send explicit Alter traces to serial (-t -d)")
-parser.add_argument("--native-vulkan", action="store_true",
+venus.add_argument("--native-webgpu", action="store_true",
+                   help="run a native WGSL draw and dispatch on the private wgpu worker")
+venus.add_argument("--native-vulkan", action="store_true",
                     help="run a native Venus client against the Lavapipe renderer worker")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
@@ -123,10 +125,12 @@ if args.webgpu_lvp:
     args.program = ["busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
-if args.native_vulkan:
+native_client = args.native_vulkan or args.native_webgpu
+if native_client:
     if output or venus_test or args.program or args.ctrl_c_after is not None or args.nvim_editor or args.nvim_pty:
-        parser.error("--native-vulkan launches its own dedicated worker")
-    args.program = ["busybox sh /bin/alter-virtgpu.sh native"]
+        parser.error("a native graphics probe launches its own dedicated worker")
+    worker_mode = "native-webgpu" if args.native_webgpu else "native"
+    args.program = [f"busybox sh /bin/alter-virtgpu.sh {worker_mode}"]
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
 if output or venus_test:
@@ -416,8 +420,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
-            if args.native_vulkan:
-                flags += " -g --native-vulkan"
+            if native_client:
+                flags += " -g --native-webgpu" if args.native_webgpu else " -g --native-vulkan"
             elif args.graphics or output or venus_test:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
@@ -454,26 +458,38 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return has_triangle(screenshot)
                 wait_for(verify_frame)
                 print("PASS Vulkan triangle on Honoka display", flush=True)
-            if args.native_vulkan:
+            if native_client:
+                api = "WebGPU" if args.native_webgpu else "Vulkan"
+                tag = "webgpu" if args.native_webgpu else "venus"
                 def native_device(text):
                     run = text[start:]
                     if re.search(r"\[ *native\.venus\] FAIL", run):
-                        raise RuntimeError("native Vulkan client failed")
+                        raise RuntimeError(f"native {api} client failed")
+                    if args.native_webgpu:
+                        return re.search(
+                            r"\[ *native\.webgpu\] PASS renderer=(\d+) frames=64 checked=4177920 render-ns=[1-9]\d*\n",
+                            run)
                     return re.search(
                         r"\[ *native\.venus\] PASS renderer=(\d+) version=0x[0-9a-f]+ api=0x[0-9a-f]+ "
                         r"vendor=0x10005 device=0x[0-9a-f]+ type=4 name=llvmpipe[^\n]*\n", run)
                 screenshot = logs / "triangle.ppm"
                 def native_frame(text):
                     if native_device(text):
-                        raise RuntimeError("Native Vulkan window closed before triangle capture")
-                    if not re.search(r"\[ *native\.venus\] window ready", text[start:]):
+                        raise RuntimeError(f"Native {api} window closed before triangle capture")
+                    if not re.search(rf"\[ *native\.{tag}\] window ready", text[start:]):
                         return False
                     screenshot.unlink(missing_ok=True)
                     send(f"screendump {screenshot}")
                     return has_triangle(screenshot)
                 wait_for(native_frame)
-                print("PASS native Vulkan triangle on Honoka display", flush=True)
+                print(f"PASS native {api} triangle on Honoka display", flush=True)
                 device = wait_for(native_device)
+                if args.native_webgpu:
+                    run = serial.read_text(errors="replace")[start:]
+                    if not re.search(r"\[ *native\.webgpu\] driver=llvmpipe type=CPU vendor=0x10005 ", run):
+                        raise RuntimeError("Missing WebGPU software adapter identity")
+                    print(device[0].strip(), flush=True)
+            if args.native_vulkan:
                 metrics = re.search(
                     r"\[ *native\.venus\] properties=64 single-ns=([1-9]\d*) batch4-ns=([1-9]\d*)\n",
                     serial.read_text(errors="replace")[start:])
@@ -499,12 +515,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
-            if args.native_vulkan:
+            if native_client:
+                worker = "webgpu-worker" if args.native_webgpu else "venus-server"
                 if not re.search(
                     r'exit pid=' + device[1] + r' syscall=\d+ status=0 [^\n]*tgid='
-                    + device[1] + r' image="venus-server"', exited[0]
+                    + device[1] + rf' image="{worker}"', exited[0]
                 ):
-                    raise RuntimeError("Native Venus worker identity or exit mismatch")
+                    raise RuntimeError("Native graphics worker identity or exit mismatch")
             if venus_test or output == "x11" or args.webgpu_lvp:
                 client = {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check",

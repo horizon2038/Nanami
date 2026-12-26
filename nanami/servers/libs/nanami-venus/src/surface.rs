@@ -1,4 +1,4 @@
-//! CPU presentation of a completed, tightly packed BGRA transfer.
+//! CPU presentation of a completed BGRA transfer.
 //! No renderer-controlled addresses or Vulkan handles cross into Honoka.
 use super::{ipc, rt, wire, RequestError, Word};
 use core::sync::atomic::{fence, Ordering};
@@ -13,17 +13,10 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub(super) fn open(width: Word, height: Word) -> Result<Self, RequestError> {
+    pub(super) fn open(width: Word, height: Word, title: &[u8]) -> Result<Self, RequestError> {
         registry::connect_honoka_service_with_pid(SLOT_HONOKA)?;
         let port = ipc::process_slot_descriptor(SLOT_HONOKA);
-        let window = honoka::honoka_create_window_with_title(
-            port,
-            120,
-            120,
-            width,
-            height,
-            b"Nanami Vulkan",
-        )?;
+        let window = honoka::honoka_create_window_with_title(port, 120, 120, width, height, title)?;
         let mut surface = Self {
             port,
             window,
@@ -39,13 +32,28 @@ impl Surface {
         width: Word,
         height: Word,
     ) -> Result<(), RequestError> {
+        let stride = width.checked_mul(4).ok_or(RequestError::InvalidArgument)?;
+        self.present_strided(pages, width, height, stride)
+    }
+
+    pub(super) fn present_strided(
+        &self,
+        pages: &[Word],
+        width: Word,
+        height: Word,
+        stride: Word,
+    ) -> Result<(), RequestError> {
         let mapping = self.mapping.as_ref().ok_or(RequestError::Protocol)?;
         let bytes = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
             .ok_or(RequestError::InvalidArgument)?;
-        let count = bytes.div_ceil(wire::PAGE);
+        let count = stride
+            .checked_mul(height)
+            .ok_or(RequestError::InvalidArgument)?
+            .div_ceil(wire::PAGE);
         if bytes == 0
+            || stride < width * 4
             || width != mapping.width
             || height != mapping.height
             || mapping.bytes < honoka::HONOKA_DAMAGE_QUEUE_BYTES
@@ -57,17 +65,27 @@ impl Surface {
         {
             return Err(RequestError::InvalidArgument);
         }
-        // This software display path performs a single copy from the
-        // coherent Vulkan allocation. The renderer has signaled its fence.
-        for (i, &page) in pages[..count].iter().enumerate() {
-            let offset = i * wire::PAGE;
+        // The renderer has signaled its fence. Flat images can copy a
+        // page at a time. Padded source rows can cross a page boundary.
+        let row_bytes = width * 4;
+        let mut offset = 0;
+        while offset < bytes {
+            let (source, remaining) = if stride == row_bytes {
+                (offset, bytes - offset)
+            } else {
+                let x = offset % row_bytes;
+                (offset / row_bytes * stride + x, row_bytes - x)
+            };
+            let within = source % wire::PAGE;
+            let n = remaining.min(wire::PAGE - within);
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    page as *const u8,
+                    (pages[source / wire::PAGE] + within) as *const u8,
                     (mapping.pixels() + offset) as *mut u8,
-                    (bytes - offset).min(wire::PAGE),
+                    n,
                 );
             }
+            offset += n;
         }
         fence(Ordering::Release);
         honoka::honoka_invalidate_logical_framebuffer(self.port, self.window, 0, 0, width, height)

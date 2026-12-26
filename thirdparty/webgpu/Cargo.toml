@@ -1,10 +1,20 @@
 [package]
-name = "webgpu-check"
+name = "nanami-wgpu"
 version = "0.1.0"
 edition = "2021"
 publish = false
 
+[[bin]]
+name = "webgpu-check"
+path = "../../tests/graphics/webgpu/src/main.rs"
+
+[[bin]]
+name = "webgpu-worker"
+path = "src/worker.rs"
+
 [dependencies]
+nanami-uapi = { path = "../../nanami/servers/uapi" }
+libc = "0.2"
 pollster = "0.4"
 wgpu = { version = "26", default-features = false, features = ["std", "vulkan", "wgsl"] }
 

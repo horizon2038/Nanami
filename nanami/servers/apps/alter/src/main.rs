@@ -60,8 +60,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             return Ok(());
         }
     };
-    if launch.native_vulkan && !cfg!(native_venus) {
-        terminal.write_line(b"alter: native Venus codec unavailable");
+    if (launch.native_vulkan || launch.native_webgpu) && !cfg!(native_venus) {
+        terminal.write_line(b"alter: native graphics probes unavailable");
         return Ok(());
     }
     if launch.diagnostics {
@@ -118,8 +118,12 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     }
 
     #[cfg(native_venus)]
-    if launch.native_vulkan {
-        let result = native::probe(&alter, pid);
+    if launch.native_vulkan || launch.native_webgpu {
+        let result = if launch.native_webgpu {
+            native::webgpu_probe(&alter, pid)
+        } else {
+            native::probe(&alter, pid)
+        };
         let cleanup = nanami_runtime::call_service_port(
             alter.port, ALTER_REQUEST_KILL, pid, 0, 0, 0, 3,
         );

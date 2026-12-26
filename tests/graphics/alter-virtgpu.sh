@@ -26,6 +26,9 @@ fi
 case "${1:-}" in
     native) exec /bin/venus-server "$icds/lvp_icd.json" --native ;;
     info) set -- vulkaninfo --summary ;;
+    native-webgpu)
+        export VK_DRIVER_FILES="$icds/lvp_icd.json"
+        exec /bin/webgpu-worker ;;
     webgpu) set -- webgpu-check venus-lvp ;;
     webgpu-lvp)
         export VK_DRIVER_FILES="$icds/lvp_icd.json"

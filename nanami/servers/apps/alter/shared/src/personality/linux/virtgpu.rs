@@ -9,6 +9,7 @@ use crate::state::poll_objects::{
 use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC, READY_OBJECT};
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::cell::Cell;
+use nanami_uapi::alter::webgpu;
 
 #[path = "virtgpu/native.rs"]
 pub(crate) mod native;
@@ -92,17 +93,31 @@ pub(super) fn ioctl(
             copyin_bytes(r, pid, address, &mut info)?;
             let size = word(&info, 8) as Word;
             let abi = word(&info, 0);
-            if !matches!(abi, 1 | 2 | 3)
-                || size == 0
-                || size > MAX_CAPS
-                || word(&info, 12) as Word != MAX_COMMAND
-            {
-                return Err(EINVAL);
-            }
-            let mut caps = alloc::vec![0; size];
-            copyin_bytes(r, pid, address.checked_add(16).ok_or(EFAULT)?, &mut caps)?;
+            let webgpu_worker = abi == webgpu::WORKER_ABI;
+            let caps = if webgpu_worker {
+                // A WebGPU worker is private to its launcher. It exports
+                // no VirtGPU capabilities and accepts no Venus commands.
+                if word(&info, 4) != webgpu::VERSION
+                    || size != 0
+                    || word(&info, 12) as Word != nanami_uapi::alter::venus::PAGE
+                {
+                    return Err(EINVAL);
+                }
+                Vec::new()
+            } else {
+                if !matches!(abi, 1 | 2 | 3)
+                    || size == 0
+                    || size > MAX_CAPS
+                    || word(&info, 12) as Word != MAX_COMMAND
+                {
+                    return Err(EINVAL);
+                }
+                let mut caps = alloc::vec![0; size];
+                copyin_bytes(r, pid, address.checked_add(16).ok_or(EFAULT)?, &mut caps)?;
+                caps
+            };
             let mut queue = Queue::default();
-            if abi == 3 {
+            if abi == 3 || webgpu_worker {
                 let fd_at = address.checked_add(16 + size).ok_or(EFAULT)?;
                 let mut fd = [0; 4];
                 copyin_bytes(r, pid, fd_at, &mut fd)?;
@@ -112,6 +127,7 @@ pub(super) fn ioctl(
                     id,
                     pid,
                     u32::from_le_bytes(fd) as Word,
+                    webgpu_worker,
                 )?);
             }
             let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
@@ -419,7 +435,14 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     copyin_bytes(r, pid, address, &mut data)?;
     let token = wide(&data, 0);
     if broker.queue.borrow().native.is_some() {
-        return native::complete(r, pid, broker, token, word(&data, 8) == 0, word(&data, 12) as Word);
+        return native::complete(
+            r,
+            pid,
+            broker,
+            token,
+            word(&data, 8) == 0,
+            word(&data, 12) as Word,
+        );
     }
     let (header, completion) = {
         let mut queue = broker.queue.borrow_mut();

@@ -3,6 +3,7 @@
 #![no_std]
 
 mod surface;
+pub mod webgpu;
 
 pub use self::surface::Surface;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -23,14 +24,16 @@ pub struct Launcher {
     pub shm_size: Word,
 }
 
-type Invoke<'a> = &'a mut dyn FnMut(*mut core::ffi::c_void, u32) -> i32;
+struct Venus<'a, 'b> {
+    connection: &'a mut Connection<'b>,
+    sender: Sender<'a>,
+}
 
 struct Connection<'a> {
     launcher: &'a Launcher,
     pid: Word,
     token: Word,
     timer: Word,
-    sender: Sender<'a>,
     reply: &'a [AtomicU32],
     pages: [Word; wire::MAX_EXPORT_PAGES],
     surface: &'a mut Option<Surface>,
@@ -119,11 +122,37 @@ impl Connection<'_> {
     }
 }
 
+impl Connection<'_> {
+    fn export(&mut self, id: u64, bytes: Word) -> Result<(), RequestError> {
+        let count = bytes / wire::PAGE;
+        if id == 0
+            || count == 0
+            || count > self.pages.len()
+            || bytes % wire::PAGE != 0
+            || self.pages[0] != 0
+            || wire::CONTROL_OFFSET + count * 8 > self.launcher.shm_size
+        {
+            return Err(RequestError::Protocol);
+        }
+        let base = (self.launcher.shm + wire::CONTROL_OFFSET) as *const AtomicU64;
+        unsafe { &*base }.store(id, Ordering::Release);
+        self.submit(wire::EXPORT, bytes)?;
+        for (i, slot) in self.pages[..count].iter_mut().enumerate() {
+            let address = unsafe { &*base.add(i) }.load(Ordering::Relaxed) as Word;
+            if address == 0 || address % wire::PAGE != 0 {
+                return Err(RequestError::Protocol);
+            }
+            *slot = address;
+        }
+        Ok(())
+    }
+}
+
 #[no_mangle]
-extern "C" fn nn_venus_window(c: &mut Connection<'_>, width: Word, height: Word) -> i32 {
-    if c.surface.is_none() {
-        match Surface::open(width, height) {
-            Ok(window) => *c.surface = Some(window),
+extern "C" fn nn_venus_window(c: &mut Venus<'_, '_>, width: Word, height: Word) -> i32 {
+    if c.connection.surface.is_none() {
+        match Surface::open(width, height, b"Nanami Vulkan") {
+            Ok(window) => *c.connection.surface = Some(window),
             Err(_) => return -1,
         }
     }
@@ -131,11 +160,11 @@ extern "C" fn nn_venus_window(c: &mut Connection<'_>, width: Word, height: Word)
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_present(c: &Connection<'_>, width: Word, height: Word) -> i32 {
-    let Some(window) = c.surface.as_ref() else {
+extern "C" fn nn_venus_present(c: &Venus<'_, '_>, width: Word, height: Word) -> i32 {
+    let Some(window) = c.connection.surface.as_ref() else {
         return -1;
     };
-    match window.present(&c.pages, width, height) {
+    match window.present(&c.connection.pages, width, height) {
         Ok(()) => 0,
         Err(e) => {
             rt::println!("[native.venus] present failed={}", e);
@@ -147,40 +176,21 @@ extern "C" fn nn_venus_present(c: &Connection<'_>, width: Word, height: Word) ->
 // Host-coherent Vulkan memory can be scattered. Retain only the page
 // aliases issued by the supervisor for this allocation.
 #[no_mangle]
-extern "C" fn nn_venus_map(c: &mut Connection<'_>, id: u64, bytes: Word) -> i32 {
-    let count = bytes / wire::PAGE;
-    if id == 0
-        || count == 0
-        || count > c.pages.len()
-        || bytes % wire::PAGE != 0
-        || c.pages[0] != 0
-        || wire::CONTROL_OFFSET + count * 8 > c.launcher.shm_size
-    {
-        return -1;
+extern "C" fn nn_venus_map(c: &mut Venus<'_, '_>, id: u64, bytes: Word) -> i32 {
+    match c.connection.export(id, bytes) {
+        Ok(()) => 0,
+        Err(_) => -1,
     }
-    let base = (c.launcher.shm + wire::CONTROL_OFFSET) as *const AtomicU64;
-    unsafe { &*base }.store(id, Ordering::Release);
-    if c.submit(wire::EXPORT, bytes).is_err() {
-        return -1;
-    }
-    for (i, slot) in c.pages[..count].iter_mut().enumerate() {
-        let address = unsafe { &*base.add(i) }.load(Ordering::Relaxed) as Word;
-        if address == 0 || address % wire::PAGE != 0 {
-            return -1;
-        }
-        *slot = address;
-    }
-    0
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_page(c: &Connection<'_>, index: Word) -> *mut u32 {
-    c.pages.get(index).copied().unwrap_or(0) as *mut u32
+extern "C" fn nn_venus_page(c: &Venus<'_, '_>, index: Word) -> *mut u32 {
+    c.connection.pages.get(index).copied().unwrap_or(0) as *mut u32
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_clock_ns(c: &Connection<'_>) -> u64 {
-    match timer::timer_service_monotonic_ticks(c.timer) {
+extern "C" fn nn_venus_clock_ns(c: &Venus<'_, '_>) -> u64 {
+    match timer::timer_service_monotonic_ticks(c.connection.timer) {
         Ok((ticks, hz)) if hz != 0 => ((ticks as u128 * 1_000_000_000) / hz as u128) as u64,
         _ => 0,
     }
@@ -189,18 +199,21 @@ extern "C" fn nn_venus_clock_ns(c: &Connection<'_>) -> u64 {
 // These C entry points are called synchronously by the trusted linked codec.
 // Buffers are its aligned local command and reply arrays.
 #[no_mangle]
-unsafe extern "C" fn nn_venus_control(
-    c: &mut Connection<'_>,
-    data: *const u32,
-    bytes: Word,
-) -> i32 {
+unsafe extern "C" fn nn_venus_control(c: &mut Venus<'_, '_>, data: *const u32, bytes: Word) -> i32 {
     if bytes > wire::MAX_CONTROL || bytes & 3 != 0 {
         return -1;
     }
-    match c.control(core::slice::from_raw_parts(data, bytes / 4)) {
+    match c
+        .connection
+        .control(core::slice::from_raw_parts(data, bytes / 4))
+    {
         Ok(()) => 0,
         Err(e) => {
-            rt::println!("[native.venus] context token={} failed={}", c.token, e);
+            rt::println!(
+                "[native.venus] context token={} failed={}",
+                c.connection.token,
+                e
+            );
             -1
         }
     }
@@ -208,7 +221,7 @@ unsafe extern "C" fn nn_venus_control(
 
 #[no_mangle]
 unsafe extern "C" fn nn_venus_publish(
-    c: &mut Connection<'_>,
+    c: &mut Venus<'_, '_>,
     data: *const u32,
     bytes: Word,
     seq: &mut u32,
@@ -230,7 +243,7 @@ unsafe extern "C" fn nn_venus_publish(
 
 #[no_mangle]
 unsafe extern "C" fn nn_venus_read(
-    c: &mut Connection<'_>,
+    c: &mut Venus<'_, '_>,
     seq: u32,
     dst: *mut u32,
     bytes: Word,
@@ -242,7 +255,7 @@ unsafe extern "C" fn nn_venus_read(
     {
         return -1;
     }
-    for (i, word) in c.reply[..bytes / 4].iter().enumerate() {
+    for (i, word) in c.connection.reply[..bytes / 4].iter().enumerate() {
         dst.add(i).write(word.load(Ordering::Relaxed));
     }
     0
@@ -255,7 +268,7 @@ fn run(
     reply: Word,
     timer: Word,
     surface: &mut Option<Surface>,
-    invoke: Invoke<'_>,
+    invoke: impl FnOnce(&mut Connection<'_>, Word) -> Result<(), RequestError>,
 ) -> Result<(), RequestError> {
     if ring == 0 || reply == 0 || ring == reply || (ring | reply | launcher.shm) & 4095 != 0 {
         return Err(RequestError::Protocol);
@@ -269,12 +282,11 @@ fn run(
         launcher,
         pid,
         token: 0,
-        sender: Sender::attach(words(ring, channel::DATA + wire::RING_BYTES))?,
         reply: words(reply, wire::PAGE),
         pages: [0; wire::MAX_EXPORT_PAGES],
         surface,
     };
-    let stage = invoke((&raw mut connection).cast(), wire::RESOURCE);
+    let result = invoke(&mut connection, ring);
     let mut release_error = None;
     for &address in connection.pages.iter().take_while(|&&a| a != 0) {
         if let Err(error) = rt::request_mapping_release(address, wire::PAGE) {
@@ -284,16 +296,7 @@ fn run(
     if let Some(error) = release_error {
         return Err(error);
     }
-    if stage != 0 {
-        rt::println!(
-            "[native.venus] codec stage={} token={} tail={}",
-            stage,
-            connection.token,
-            connection.sender.sequence()
-        );
-        return Err(RequestError::Protocol);
-    }
-    Ok(())
+    result
 }
 
 struct Deadline(Word);
@@ -319,6 +322,44 @@ pub unsafe fn with_worker(
     timeout_ms: Word,
     mut invoke: impl FnMut(*mut core::ffi::c_void, u32) -> i32,
 ) -> Result<Option<Surface>, RequestError> {
+    with_graphics_worker(
+        launcher,
+        pid,
+        timer,
+        timeout_ms,
+        wire::ATTACH,
+        |connection, ring| {
+            let words = core::slice::from_raw_parts(
+                ring as *const AtomicU32,
+                (channel::DATA + wire::RING_BYTES) / 4,
+            );
+            let mut venus = Venus {
+                connection,
+                sender: Sender::attach(words)?,
+            };
+            let stage = invoke((&raw mut venus).cast(), wire::RESOURCE);
+            if stage != 0 {
+                rt::println!(
+                    "[native.venus] codec stage={} token={} tail={}",
+                    stage,
+                    venus.connection.token,
+                    venus.sender.sequence()
+                );
+                return Err(RequestError::Protocol);
+            }
+            Ok(())
+        },
+    )
+}
+
+unsafe fn with_graphics_worker(
+    launcher: &Launcher,
+    pid: Word,
+    timer: Word,
+    timeout_ms: Word,
+    attach: Word,
+    invoke: impl FnOnce(&mut Connection<'_>, Word) -> Result<(), RequestError>,
+) -> Result<Option<Surface>, RequestError> {
     if launcher.shm == 0
         || launcher.shm & 7 != 0
         || launcher.shm_size < wire::CONTROL_OFFSET
@@ -337,14 +378,14 @@ pub unsafe fn with_worker(
     timer::timer_service_set_alarm_ticks(timer, slot, Some(end))?;
     let _deadline = Deadline(timer);
     let (ring, reply) = loop {
-        let pages = request(launcher, pid, wire::ATTACH, 0, 0)?;
+        let pages = request(launcher, pid, attach, 0, 0)?;
         if pages != (0, 0) {
             break pages;
         }
         wake()?;
     };
     let mut surface = None;
-    let result = run(launcher, pid, ring, reply, timer, &mut surface, &mut invoke);
+    let result = run(launcher, pid, ring, reply, timer, &mut surface, invoke);
     let release_command = rt::request_mapping_release(ring, wire::PAGE);
     let release_reply = rt::request_mapping_release(reply, wire::PAGE);
     let close = request(launcher, pid, wire::CLOSE, 0, 0);

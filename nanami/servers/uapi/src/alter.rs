@@ -251,3 +251,5 @@ pub mod venus {
     pub const RESOURCE: u32 = 1;
     pub const CONTEXT: u32 = 1;
 }
+
+pub mod webgpu;

@@ -245,3 +245,16 @@ imports and their re-export are supported. Other pixmaps stay with fb.
 No glamor, hardware flips, implicit device fencing or arbitrary DMA-BUF
 layout support is implied. The regular Xorg fixture keeps the distribution
 driver and remains available without the DRI3 module.
+
+## Atomic virtual KMS
+
+Install libdrm development headers and pkg-config before building vk-check.
+With the rebuilt guest, use `--vulkan-atomic` instead of `--vulkan-kms`
+for direct rendering or add `--venus-drm` for the render-node path. This
+uses libdrm to discover the primary plane, enumerate properties by name,
+create the fixed mode blob and submit the connector, CRTC and plane in
+one request. It requires a TEST_ONLY modeset without ALLOW_MODESET to
+fail, then validates a successful test leaves the plane disabled and the
+event queue empty. The real commit must yield the requested framebuffer
+and one flip event. The active mode remains queryable after dropping
+the caller's blob reference. The harness separately verifies the pixels.

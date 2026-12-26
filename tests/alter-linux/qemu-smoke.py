@@ -54,6 +54,8 @@ presentation.add_argument("--vulkan-swapchain", dest="vulkan_output", action="st
                          help="draw and present through a headless Vulkan swapchain")
 presentation.add_argument("--vulkan-gbm", dest="vulkan_output", action="store_const", const="gbm",
                          help="verify a GBM scanout buffer exported via PRIME and displayed by Honoka")
+presentation.add_argument("--vulkan-atomic", dest="vulkan_output", action="store_const", const="atomic",
+                         help="test a libdrm atomic modeset and check the resulting pixels")
 presentation.add_argument("--vulkan-kms", dest="vulkan_output", action="store_const", const="kms",
                     help="run vk-check lvp kms and verify the triangle on the composited display")
 parser.add_argument("--ctrl-c-after", type=float,
@@ -420,7 +422,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # The final name and thread group may arrive in a later
                 # serial read than the exit status. Await the whole record.
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
-            if output in ("kms", "gbm", "x11", "dri3"):
+            if output in ("kms", "gbm", "x11", "dri3", "atomic"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):

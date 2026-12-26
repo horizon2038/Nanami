@@ -680,7 +680,7 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
         assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Err(EINVAL));
     }
     let mut cap = [0; 16];
-    put64(&mut cap, 0, 3);
+    put64(&mut cap, 0, 4);
     put64(&mut cap, 8, 1);
     assert_eq!(ioctl(&mut runtime, file, 0x0d, &mut cap), Err(EOPNOTSUPP));
     assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0), Err(ENOTTY));
@@ -775,3 +775,6 @@ fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
     put(&mut data, 52, pitch);
     assert_eq!(ioctl(&mut r, file, 0xb8, &mut data), Ok(0));
 }
+
+#[path = "linux-drm-atomic.rs"]
+mod atomic;

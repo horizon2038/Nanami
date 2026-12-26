@@ -13,7 +13,7 @@ It provides one virtual connector, encoder and CRTC at the session's current
 dimensions, plus:
 
 - Version, capability, resource, connector, encoder and CRTC queries, including
-  empty optional-property lists for the virtual KMS objects.
+  empty optional-property lists on legacy opens.
 - Exclusive DRM master per session; descriptions shared across dup/fork.
 - XRGB8888 dumb-buffer creation, GEM handle close, mmap and destruction.
 - Legacy ADDFB and linear, single-plane ADDFB2; framebuffer removal.
@@ -38,8 +38,18 @@ copies rather than Alpha process-memory-copy RPCs. Damage is published through
 Honoka's shared queue; this path does not enable periodic fbdev capture.
 Sparse pages are materialized only as needed.
 
-The card implements software legacy KMS. Atomic KMS, universal planes,
-hardware cursors, GEM global names and dynamic mode changes remain unsupported.
+Enabling DRM_CLIENT_CAP_UNIVERSAL_PLANES exposes the primary plane.
+DRM_CLIENT_CAP_ATOMIC also exposes the fixed-mode plane, CRTC and
+connector properties. MODE_ID accepts a blob matching the advertised
+mode. Each open may own 64 mode IDs. The active binding retains its mode
+after userspace destroys the blob reference. A test commit checks the
+entire request before any display update. An actual commit with a flip
+event uses the same completion queue as legacy page flips. The current
+implementation supports synchronous full-frame XRGB8888 at the session
+size. It rejects nonblocking commits, scaling, cropping, hardware cursors,
+GEM global names and dynamic mode changes. See the
+[libdrm atomic test](../graphics/README.md#atomic-virtual-kms).
+
 An optional [Venus worker](../../thirdparty/venus/README.md) adds a separate
 renderD128 node for its graphics session. The worker supplies the capset and
 processes the VirtGPU command stream. It does not implement modesetting.

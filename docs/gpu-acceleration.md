@@ -766,3 +766,38 @@ both master and non-master display card transfer.
 
 The distribution DDX and private CPU-WSI Venus client still passed the
 four-vCPU XCB regression with the optional DRI3 files installed.
+
+### Virtual KMS atomic requests
+
+Negotiate per DRM open. A single primary XRGB8888 plane covers the
+fixed session extent. Atomic users discover the connector, CRTC and
+plane properties and create blobs for the advertised mode. Validate a
+bounded snapshot of the object/property arrays. Check master ownership,
+distinct objects and fields, mode changes, fixed geometry, framebuffer
+range and cookie before publication. TEST_ONLY has no framebuffer,
+damage, event or active-mode side effects. Removing the blob's owned
+reference keeps its mode queryable until replaced or disabled. Legacy
+modesets and atomic flips share the synchronous completion queue.
+
+This is a constrained virtual device. No scaling, arbitrary mode blobs,
+nonblocking commits, physical vblank, hardware page flips, overlays or
+cursor planes. Disabling the logical CRTC detaches the framebuffer, with
+the existing Honoka window keeping the last published pixels. No change
+to physical display ownership.
+
+The real libdrm test enumerated names and IDs, checked ALLOW_MODESET,
+TEST_ONLY, the new plane binding, active blob lifetime and the requested
+flip event. Venus over Lavapipe passed the 64-frame draw and compute
+check and the independent Honoka scanout comparison at one and four
+vCPUs. One initial OVMF timeout before the loader (43 serial bytes)
+was excluded. Host regression run passed 223 tests in 11 suites, including
+14 DRM tests covering invalid configurations and per-open ownership.
+
+The four-vCPU legacy Vulkan KMS check passed. Standard VGA passed both
+native session/channel workloads. The four-vCPU DRI3 repeat showed the
+triangle, then failed the exit check. VirtIO profile output was interleaved
+byte-by-byte into vk-check's exit record. Keep the strict check and repeat
+on a build without framebuffer profiling.
+
+With framebuffer profiling off, the same four-vCPU DRI3 run passed
+the pixel check and every required process exit check.

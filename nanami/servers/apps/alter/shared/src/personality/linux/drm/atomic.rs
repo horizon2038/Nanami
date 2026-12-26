@@ -1,0 +1,418 @@
+//! One fixed virtual connector, CRTC and primary plane. Linux property
+//! numbers are opaque IDs. Legacy opens keep the original property view.
+use super::*;
+
+pub(super) const PLANE: u32 = CONNECTOR + 1;
+pub(super) const PROPERTY_BASE: u32 = 1 << 30;
+const FIXED_MODE: u32 = 1 << 31;
+const OBJ_CRTC: u32 = 0xcccccccc;
+const OBJ_CONNECTOR: u32 = 0xc0c0c0c0;
+const OBJ_ENCODER: u32 = 0xe0e0e0e0;
+const OBJ_PLANE: u32 = 0xeeeeeeee;
+const OBJ_FB: u32 = 0xfbfbfbfb;
+
+const TYPE: u32 = PROPERTY_BASE;
+const ACTIVE: u32 = TYPE + 1;
+const MODE_ID: u32 = TYPE + 2;
+const CRTC_ID: u32 = TYPE + 3;
+const FB_ID: u32 = TYPE + 4;
+const SRC_X: u32 = TYPE + 5;
+const SRC_Y: u32 = TYPE + 6;
+const SRC_W: u32 = TYPE + 7;
+const SRC_H: u32 = TYPE + 8;
+const CRTC_X: u32 = TYPE + 9;
+const CRTC_Y: u32 = TYPE + 10;
+const CRTC_W: u32 = TYPE + 11;
+const CRTC_H: u32 = TYPE + 12;
+const CRTC_PROPS: &[u32] = &[ACTIVE, MODE_ID];
+const CONNECTOR_PROPS: &[u32] = &[CRTC_ID];
+const PLANE_PROPS: &[u32] = &[
+    TYPE, CRTC_ID, FB_ID, SRC_X, SRC_Y, SRC_W, SRC_H, CRTC_X, CRTC_Y, CRTC_W, CRTC_H,
+];
+const MAX_PROPERTIES: usize = CRTC_PROPS.len() + CONNECTOR_PROPS.len() + PLANE_PROPS.len();
+
+const TEST_ONLY: u32 = 0x100;
+const NONBLOCK: u32 = 0x200;
+const ALLOW_MODESET: u32 = 0x400;
+
+pub(super) fn set_cap(device: &mut Device, cap: Word, value: Word) -> Result<(), i32> {
+    if value > 1 {
+        return Err(EINVAL);
+    }
+    match cap {
+        2 => device.universal_planes = value != 0,
+        3 => {
+            device.atomic = value != 0;
+            device.universal_planes = device.atomic;
+        }
+        1 | 4..=6 if value == 0 => {}
+        _ => return Err(EOPNOTSUPP),
+    }
+    Ok(())
+}
+
+pub(super) fn reset_mode(device: &mut Device) {
+    if let Some(modes) = device.modes.as_mut() {
+        modes.active = 0;
+    }
+}
+
+fn active_mode(device: &Device) -> u32 {
+    if device.current == 0 {
+        return 0;
+    }
+    device
+        .modes
+        .as_ref()
+        .map_or(0, |m| m.active)
+        .max(FIXED_MODE)
+}
+
+fn has_mode(device: &Device, blob: u32) -> bool {
+    blob != 0
+        && (blob == active_mode(device)
+            || device
+                .modes
+                .as_ref()
+                .is_some_and(|m| m.owned.contains(&blob)))
+}
+
+fn create_blob(
+    r: &mut Runtime,
+    pid: Word,
+    id: Word,
+    address: Word,
+    data: &mut [u8],
+) -> Result<Word, i32> {
+    if get32(data, 8) as usize != MODE_BYTES {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0; MODE_BYTES];
+    super::super::copyin_bytes(r, pid, get64(data, 0), &mut bytes)?;
+    if bytes != mode(r, id)? {
+        return Err(EINVAL);
+    }
+    let modes = device_mut(r, id)?
+        .modes
+        .get_or_insert_with(Default::default);
+    if modes.owned.len() >= BUFFER_LIMIT {
+        return Err(ENOMEM);
+    }
+    let blob = modes.next.max(FIXED_MODE).checked_add(1).ok_or(ENOMEM)?;
+    put32(data, 12, blob);
+    output(r, pid, address, data)?;
+    let modes = device_mut(r, id)?.modes.as_mut().ok_or(EBADF)?;
+    modes.next = blob;
+    modes.owned.insert(blob);
+    Ok(0)
+}
+
+fn property(r: &Runtime, pid: Word, data: &mut [u8]) -> Result<(), i32> {
+    const ATOMIC: u32 = 1 << 31;
+    const RANGE: u32 = ATOMIC | 2;
+    const OBJECT: u32 = ATOMIC | 64;
+    const SIGNED: u32 = ATOMIC | 128;
+    const BLOB: u32 = ATOMIC | 16;
+    const IMMUTABLE_ENUM: u32 = 4 | 8;
+    const UNITS: &[Word] = &[0, u32::MAX as Word];
+    const COORDS: &[Word] = &[i32::MIN as Word, i32::MAX as Word];
+    let (name, flags, values): (&str, u32, &[Word]) = match get32(data, 16) {
+        TYPE => ("type", IMMUTABLE_ENUM, &[1]),
+        ACTIVE => ("ACTIVE", RANGE, &[0, 1]),
+        MODE_ID => ("MODE_ID", BLOB, &[]),
+        CRTC_ID => ("CRTC_ID", OBJECT, &[OBJ_CRTC as Word]),
+        FB_ID => ("FB_ID", OBJECT, &[OBJ_FB as Word]),
+        SRC_X => ("SRC_X", RANGE, UNITS),
+        SRC_Y => ("SRC_Y", RANGE, UNITS),
+        SRC_W => ("SRC_W", RANGE, UNITS),
+        SRC_H => ("SRC_H", RANGE, UNITS),
+        CRTC_X => ("CRTC_X", SIGNED, COORDS),
+        CRTC_Y => ("CRTC_Y", SIGNED, COORDS),
+        CRTC_W => ("CRTC_W", RANGE, UNITS),
+        CRTC_H => ("CRTC_H", RANGE, UNITS),
+        _ => return Err(ENOENT),
+    };
+    if !values.is_empty() && get32(data, 56) as usize >= values.len() {
+        let mut bytes = [0; 16];
+        for (index, value) in values.iter().enumerate() {
+            put64(&mut bytes, index * 8, *value);
+        }
+        output(r, pid, get64(data, 0), &bytes[..values.len() * 8])?;
+    }
+    if flags == IMMUTABLE_ENUM && get32(data, 60) != 0 {
+        let mut entry = [0; 40];
+        put64(&mut entry, 0, 1);
+        entry[8..15].copy_from_slice(b"Primary");
+        output(r, pid, get64(data, 8), &entry)?;
+    }
+    put32(data, 20, flags);
+    data[24..56].fill(0);
+    data[24..24 + name.len()].copy_from_slice(name.as_bytes());
+    put32(data, 56, values.len() as u32);
+    put32(data, 60, u32::from(flags == IMMUTABLE_ENUM));
+    Ok(())
+}
+
+fn visible(d: &Device, object: u32, kind: u32) -> Result<&'static [u32], i32> {
+    match (object, kind) {
+        (CRTC, OBJ_CRTC | 0) => Ok(if d.atomic { CRTC_PROPS } else { &[] }),
+        (CONNECTOR, OBJ_CONNECTOR | 0) => Ok(if d.atomic { CONNECTOR_PROPS } else { &[] }),
+        (ENCODER, OBJ_ENCODER | 0) => Ok(&[]),
+        (PLANE, OBJ_PLANE | 0) if d.universal_planes || d.atomic => Ok(if d.atomic {
+            PLANE_PROPS
+        } else {
+            &PLANE_PROPS[..1]
+        }),
+        _ => Err(ENOENT),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scanout {
+    fb: u32,
+    mode: u32,
+    width: Word,
+    height: Word,
+}
+
+impl Scanout {
+    fn current(r: &Runtime, d: &Device) -> Result<Self, i32> {
+        let session = graphics_session(r, d.session)?;
+        Ok(Self {
+            fb: d.current,
+            mode: active_mode(d),
+            width: session.width,
+            height: session.height,
+        })
+    }
+
+    fn value(self, key: u32) -> Word {
+        match key {
+            TYPE => 1, // Primary
+            _ if self.fb == 0 => 0,
+            ACTIVE => 1,
+            MODE_ID => self.mode as Word,
+            CRTC_ID => CRTC as Word,
+            FB_ID => self.fb as Word,
+            SRC_W => self.width << 16,
+            SRC_H => self.height << 16,
+            CRTC_W => self.width,
+            CRTC_H => self.height,
+            _ => 0,
+        }
+    }
+}
+
+fn write_props(
+    r: &Runtime,
+    pid: Word,
+    d: &Device,
+    keys: &[u32],
+    data: &mut [u8],
+    pointers: usize,
+    count: usize,
+) -> Result<(), i32> {
+    if !keys.is_empty() && get32(data, count) as usize >= keys.len() {
+        let mut names = [0; PLANE_PROPS.len() * 4];
+        let mut values = [0; PLANE_PROPS.len() * 8];
+        let scanout = Scanout::current(r, d)?;
+        for (i, key) in keys.iter().copied().enumerate() {
+            put32(&mut names, i * 4, key);
+            put64(&mut values, i * 8, scanout.value(key));
+        }
+        output(r, pid, get64(data, pointers), &names[..keys.len() * 4])?;
+        output(r, pid, get64(data, pointers + 8), &values[..keys.len() * 8])?;
+    }
+    put32(data, count, keys.len() as u32);
+    Ok(())
+}
+
+pub(super) fn connector(r: &Runtime, pid: Word, id: Word, data: &mut [u8]) -> Result<(), i32> {
+    let d = device(r, id)?;
+    write_props(
+        r,
+        pid,
+        d,
+        visible(d, CONNECTOR, OBJ_CONNECTOR)?,
+        data,
+        16,
+        36,
+    )
+}
+
+// Keep the connector and plane's CRTC_ID slots distinct. Each object and
+// writable property may occur once. Copy the four arrays once, then validate
+// using only the snapshot, including for TEST_ONLY.
+fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> {
+    require_master(r, id)?;
+    let d = device(r, id)?;
+    let flags = get32(data, 0);
+    let count = get32(data, 4) as usize;
+    let test = flags & TEST_ONLY != 0;
+    let event = flags & PAGE_FLIP_EVENT != 0;
+    if !d.atomic
+        || count == 0
+        || count > 3
+        || get64(data, 40) != 0
+        || flags & !(TEST_ONLY | NONBLOCK | ALLOW_MODESET | PAGE_FLIP_EVENT) != 0
+        || (test && (event || flags & NONBLOCK != 0))
+    {
+        return Err(EINVAL);
+    }
+    // Publication to the virtual framebuffer completes synchronously.
+    if flags & NONBLOCK != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let mut objects = [0; 12];
+    let mut counts = [0; 12];
+    let mut keys = [0; MAX_PROPERTIES * 4];
+    let mut values = [0; MAX_PROPERTIES * 8];
+    for (ptr, bytes) in [(8, &mut objects), (16, &mut counts)] {
+        super::super::copyin_bytes(r, pid, get64(data, ptr), &mut bytes[..count * 4])?;
+    }
+    let mut total = 0;
+    for i in 0..count {
+        let obj = get32(&objects, i * 4);
+        let len = get32(&counts, i * 4) as usize;
+        if !(obj == CRTC || obj == CONNECTOR || obj == PLANE)
+            || (0..i).any(|j| get32(&objects, j * 4) == obj)
+            || len == 0
+            || len > visible(d, obj, 0)?.len()
+        {
+            return Err(EINVAL);
+        }
+        total += len;
+    }
+    super::super::copyin_bytes(r, pid, get64(data, 24), &mut keys[..total * 4])?;
+    super::super::copyin_bytes(r, pid, get64(data, 32), &mut values[..total * 8])?;
+
+    let current = Scanout::current(r, d)?;
+    let mut next = current;
+    let mut updates = [None; MAX_PROPERTIES];
+    let mut index = 0;
+    for i in 0..count {
+        let obj = get32(&objects, i * 4);
+        let group = visible(d, obj, 0)?;
+        let start = match obj {
+            CRTC => 0,
+            CONNECTOR => CRTC_PROPS.len(),
+            _ => CRTC_PROPS.len() + CONNECTOR_PROPS.len(),
+        };
+        for _ in 0..get32(&counts, i * 4) {
+            let key = get32(&keys, index * 4);
+            let value = get64(&values, index * 8);
+            let slot = start + group.iter().position(|k| *k == key).ok_or(EINVAL)?;
+            if key == TYPE || updates[slot].replace(value).is_some() {
+                return Err(EINVAL);
+            }
+            match key {
+                FB_ID => next.fb = u32::try_from(value).map_err(|_| EINVAL)?,
+                MODE_ID => next.mode = u32::try_from(value).map_err(|_| EINVAL)?,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    if (next.mode != 0 && !has_mode(d, next.mode))
+        || (next.fb != 0) != (next.mode != 0)
+        || (next.mode != current.mode && flags & ALLOW_MODESET == 0)
+        || (event && next.fb == 0)
+    {
+        return Err(EINVAL);
+    }
+    // Reject scaling, cropping, disconnected planes and mismatched modes
+    // before touching the framebuffer or queuing a completion.
+    for (i, &key) in CRTC_PROPS
+        .iter()
+        .chain(CONNECTOR_PROPS)
+        .chain(PLANE_PROPS)
+        .enumerate()
+    {
+        if next.fb == 0 && key >= SRC_X && updates[i].is_none() {
+            continue;
+        }
+        if updates[i].unwrap_or_else(|| current.value(key)) != next.value(key) {
+            return Err(EINVAL);
+        }
+    }
+    if next.fb != 0 {
+        let fb = d.framebuffers.get(&next.fb).ok_or(ENOENT)?;
+        if fb.width as Word != next.width || fb.height as Word != next.height {
+            return Err(EINVAL);
+        }
+    }
+    if test {
+        return Ok(());
+    }
+    if next.fb != 0 {
+        flip(r, pid, id, next.fb, event.then(|| get64(data, 48)))?;
+    } else {
+        device_mut(r, id)?.current = 0;
+    }
+    if let Some(blobs) = device_mut(r, id)?.modes.as_mut() {
+        blobs.active = next.mode;
+    }
+    Ok(())
+}
+
+pub(super) fn ioctl(
+    r: &mut Runtime,
+    pid: Word,
+    id: Word,
+    number: Word,
+    address: Word,
+    data: &mut [u8],
+) -> Result<Word, i32> {
+    let d = device(r, id)?;
+    match number {
+        0xaa => property(r, pid, data)?,
+        0xac => {
+            if !has_mode(d, get32(data, 0)) {
+                return Err(ENOENT);
+            }
+            if get32(data, 4) as usize == MODE_BYTES {
+                output(r, pid, get64(data, 8), &mode(r, id)?)?;
+            }
+            put32(data, 4, MODE_BYTES as u32);
+        }
+        0xb5 => {
+            let present = d.universal_planes || d.atomic;
+            if present && get32(data, 8) != 0 {
+                output(r, pid, get64(data, 0), &PLANE.to_le_bytes())?;
+            }
+            put32(data, 8, u32::from(present));
+        }
+        0xb6 => {
+            visible(d, get32(data, 0), OBJ_PLANE)?;
+            put32(data, 4, if d.current != 0 { CRTC } else { 0 });
+            put32(data, 8, d.current);
+            put32(data, 12, 1);
+            put32(data, 16, 0);
+            if get32(data, 20) != 0 {
+                output(r, pid, get64(data, 24), &XRGB8888.to_le_bytes())?;
+            }
+            put32(data, 20, 1);
+        }
+        0xb9 => {
+            let keys = visible(d, get32(data, 20), get32(data, 24))?;
+            write_props(r, pid, d, keys, data, 0, 16)?;
+        }
+        0xbc => return commit(r, pid, id, data).map(|_| 0),
+        0xbd => return create_blob(r, pid, id, address, data),
+        0xbe => {
+            let blob = get32(data, 0);
+            if !device_mut(r, id)?
+                .modes
+                .as_mut()
+                .is_some_and(|m| m.owned.remove(&blob))
+            {
+                return Err(ENOENT);
+            }
+            return Ok(0);
+        }
+        _ => return Err(ENOTTY),
+    }
+    output(r, pid, address, data)?;
+    Ok(0)
+}

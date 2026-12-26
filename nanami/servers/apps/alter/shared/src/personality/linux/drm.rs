@@ -8,6 +8,8 @@ use crate::state::poll_objects::{
 };
 use alloc::vec::Vec;
 
+#[path = "drm/atomic.rs"]
+mod atomic;
 #[path = "drm/prime.rs"]
 mod prime;
 
@@ -136,6 +138,11 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0xa1 | 0xa2 => (104, 3),
         0xa6 => (20, 3),
         0xa7 => (80, 3),
+        0xaa => (64, 3),
+        0xac | 0xbd => (16, 3),
+        0xbe => (4, 3),
+        0xbc => (56, 3),
+        0xb6 => (32, 3),
         0xad | 0xae => (28, 3),
         0xaf => (4, 3),
         0xb0 | 0xb1 => (24, 3),
@@ -231,12 +238,7 @@ pub(super) fn ioctl(
             };
             put64(&mut data, 8, value);
         }
-        0x0d => {
-            // Legacy KMS only. Do not advertise atomic/universal-plane support.
-            if get64(&data, 8) != 0 || !(1..=6).contains(&get64(&data, 0)) {
-                return Err(EOPNOTSUPP);
-            }
-        }
+        0x0d => atomic::set_cap(device_mut(runtime, id)?, get64(&data, 0), get64(&data, 8))?,
         0x1e => {
             let session = device(runtime, id)?.session;
             if has_other_master(runtime, id, session) {
@@ -311,6 +313,7 @@ pub(super) fn ioctl(
                 }
                 present(runtime, pid, id, get32(&data, 16))?;
             }
+            atomic::reset_mode(device_mut(runtime, id)?);
         }
         0xa6 => {
             if get32(&data, 0) != ENCODER {
@@ -330,7 +333,6 @@ pub(super) fn ioctl(
             }
             for (offset, value) in [
                 (32, 1),
-                (36, 0),
                 (40, 1),
                 (44, ENCODER),
                 (52, 15),
@@ -342,15 +344,10 @@ pub(super) fn ioctl(
             ] {
                 put32(&mut data, offset, value);
             }
+            atomic::connector(runtime, pid, id, &mut data)?;
         }
-        0xb9 => {
-            // Legacy virtual objects have no optional KMS properties. An empty
-            // list is distinct from an unsupported object or ioctl.
-            match (get32(&data, 20), get32(&data, 24)) {
-                (CRTC, 0xcccccccc) | (ENCODER, 0xe0e0e0e0) | (CONNECTOR, 0xc0c0c0c0) => {}
-                _ => return Err(ENOENT),
-            }
-            put32(&mut data, 16, 0);
+        0xaa | 0xac | 0xb5 | 0xb6 | 0xb9 | 0xbc | 0xbd | 0xbe => {
+            return atomic::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]);
         }
         0xad => {
             let fb = *device(runtime, id)?
@@ -391,6 +388,7 @@ pub(super) fn ioctl(
             let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?.handle;
             if device.current == framebuffer {
                 device.current = 0;
+                atomic::reset_mode(device);
             }
             collect_buffer(runtime, id, handle);
         }
@@ -403,27 +401,8 @@ pub(super) fn ioctl(
             if device(runtime, id)?.current == 0 {
                 return Err(EINVAL);
             }
-            if flags & PAGE_FLIP_EVENT != 0 && device(runtime, id)?.events.len() == EVENT_LIMIT {
-                return Err(EBUSY);
-            }
-            present(runtime, pid, id, get32(&data, 4))?;
-            if flags & PAGE_FLIP_EVENT != 0 {
-                refresh_clock(runtime)?;
-                let now = (runtime.monotonic_ticks as u128 * 1_000_000
-                    / runtime.monotonic_tick_hz.max(1) as u128) as u64;
-                let device = device_mut(runtime, id)?;
-                device.sequence = device.sequence.wrapping_add(1);
-                let mut event = [0; EVENT_BYTES];
-                put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE
-                put32(&mut event, 4, EVENT_BYTES as u32);
-                put64(&mut event, 8, get64(&data, 16));
-                put32(&mut event, 16, (now / 1_000_000) as u32);
-                put32(&mut event, 20, (now % 1_000_000) as u32);
-                put32(&mut event, 24, device.sequence);
-                put32(&mut event, 28, CRTC);
-                device.events.push_back(event);
-                runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
-            }
+            let cookie = (flags & PAGE_FLIP_EVENT != 0).then(|| get64(&data, 16));
+            flip(runtime, pid, id, get32(&data, 4), cookie)?;
         }
         0xb1 => {
             require_master(runtime, id)?;
@@ -493,7 +472,6 @@ pub(super) fn ioctl(
             }
             put64(&mut data, 8, handle as Word * LINUX_PAGE_SIZE);
         }
-        0xb5 => put32(&mut data, 8, 0), // no universal planes
         _ => return Err(ENOTTY),
     }
     if direction & 2 != 0 {
@@ -624,11 +602,43 @@ fn add_framebuffer(
     }
     let framebuffer = device
         .next_framebuffer
-        .checked_add(CONNECTOR)
+        .checked_add(atomic::PLANE)
+        .filter(|&id| id < atomic::PROPERTY_BASE)
         .ok_or(ENOMEM)?;
     device.next_framebuffer = device.next_framebuffer.checked_add(1).ok_or(ENOMEM)?;
     device.framebuffers.insert(framebuffer, Framebuffer { handle, width, height, pitch, offset });
     put32(data, 0, framebuffer);
+    Ok(())
+}
+
+// Legacy and atomic flips share the same synchronous publication and
+// software completion queue. Reserve the event before making a visible change.
+fn flip(runtime: &mut Runtime, pid: Word, id: Word, framebuffer: u32, cookie: Option<Word>) -> Result<(), i32> {
+    if cookie.is_some() {
+        let events = &mut device_mut(runtime, id)?.events;
+        if events.len() >= EVENT_LIMIT {
+            return Err(EBUSY);
+        }
+        events.try_reserve(1).map_err(|_| ENOMEM)?;
+        refresh_clock(runtime)?;
+    }
+    present(runtime, pid, id, framebuffer)?;
+    if let Some(cookie) = cookie {
+        let now = (runtime.monotonic_ticks as u128 * 1_000_000
+            / runtime.monotonic_tick_hz.max(1) as u128) as u64;
+        let device = device_mut(runtime, id)?;
+        device.sequence = device.sequence.wrapping_add(1);
+        let mut event = [0; EVENT_BYTES];
+        put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE
+        put32(&mut event, 4, EVENT_BYTES as u32);
+        put64(&mut event, 8, cookie);
+        put32(&mut event, 16, (now / 1_000_000) as u32);
+        put32(&mut event, 20, (now % 1_000_000) as u32);
+        put32(&mut event, 24, device.sequence);
+        put32(&mut event, 28, CRTC);
+        device.events.push_back(event);
+        runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+    }
     Ok(())
 }
 

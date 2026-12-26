@@ -21,7 +21,10 @@ static void control(int fd, unsigned long request, void *data) {
     }
 }
 
-void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm) {
+void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
+                    const struct drm_mode_modeinfo *mode);
+
+void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic) {
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("card0");
@@ -154,7 +157,7 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm) {
         .set_connectors_ptr = (uintptr_t)&monitor, .count_connectors = 1, .crtc_id = controller,
         .fb_id = fb.fb_id, .mode_valid = 1, .mode = mode,
     };
-    control(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+    if (!atomic) control(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
 
     // Undo the compute pass and convert RGBA8 to DRM XRGB8888. Only these
     // pixels change between the initial black modeset and the flip.
@@ -174,7 +177,8 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm) {
         .crtc_id = controller, .fb_id = fb.fb_id, .flags = DRM_MODE_PAGE_FLIP_EVENT,
         .user_data = fb.fb_id,
     };
-    control(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+    if (atomic) present_atomic(fd, monitor, controller, fb.fb_id, &mode);
+    else control(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
     struct pollfd wait = {.fd = fd, .events = POLLIN};
     struct drm_event_vblank event;
     if (poll(&wait, 1, 2000) != 1 || !(wait.revents & POLLIN) ||

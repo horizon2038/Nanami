@@ -15,7 +15,7 @@
 
 enum { SIDE = 256, BYTES = SIDE * SIDE * 4, FRAMES = 64 };
 void present_dri3(const uint32_t *pixels, uint32_t side);
-void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm);
+void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic);
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory;
 
@@ -196,9 +196,10 @@ int main(int argc, char **argv) {
     int x11 = argc == 3 && !strcmp(argv[2], "x11");
     int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
+    int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
-    if (argc != 2 && !swap && !kms && !gbm && !dri3) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3]\n", argv[0]);
+    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -440,8 +441,8 @@ int main(int argc, char **argv) {
     }
     if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
     if (dri3) present_dri3(mapping, SIDE);
-    if (kms || gbm) {
-        present_kms(mapping, SIDE, gbm);
+    if (kms || gbm || atomic) {
+        present_kms(mapping, SIDE, gbm, atomic);
     }
     printf("PASS triangle+compute backend=%s frames=%d init-ns=%" PRIu64
            " submit-mean-ns=%" PRIu64 " fence-mean-ns=%" PRIu64 "\n",

@@ -31,7 +31,19 @@ pub struct SyncWait {
     pub first: Word,
 }
 
+/// A virtual session has one immutable mode. Distinct blob IDs refer
+/// to that mode. The active ID is retained independently of its creator.
+#[derive(Default)]
+pub struct ModeBlobs {
+    pub owned: alloc::collections::BTreeSet<u32>,
+    pub next: u32,
+    pub active: u32,
+}
+
 pub struct Device {
+    pub universal_planes: bool,
+    pub atomic: bool,
+    pub modes: Option<alloc::boxed::Box<ModeBlobs>>,
     pub broker: Option<alloc::rc::Rc<super::virtgpu::Broker>>,
     pub render: Option<alloc::boxed::Box<super::virtgpu::Render>>,
     pub syncs: BTreeMap<u32, SyncObject>,
@@ -51,6 +63,9 @@ impl Device {
     pub fn new(session: Word, master: bool) -> Self {
         Self {
             session,
+            universal_planes: false,
+            atomic: false,
+            modes: None,
             broker: None,
             render: None,
             syncs: BTreeMap::new(),

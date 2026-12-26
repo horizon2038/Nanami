@@ -60,3 +60,8 @@ with the common graphics implementation. Anonymous private mappings
 accept FreeBSD MAP_ANON and explicit power-of-two alignment. See the
 [FreeBSD graphics test](../../../../../tests/graphics/README.md#freebsd-virtual-kms)
 for the verified subset. The test uses virtual KMS and CPU pixels.
+
+The FreeBSD 14 amd64 fixture also exercises modern fstat and fstatat,
+virtual getdirentries (outside devpts and the root overlay) and the
+current task's cpuset_getaffinity. The scheduler mask describes Alter's
+virtual CPU namespace. This does not enumerate a physical PCI bus.

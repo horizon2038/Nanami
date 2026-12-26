@@ -1,6 +1,10 @@
 /* FreeBSD amd64 libc and libdrm headers. Generate CPU pixels to isolate
  * the virtual KMS, cross-file PRIME and event path from Vulkan rendering. */
 #include <sys/types.h>
+#include <sys/param.h>
+#include <sys/cpuset.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <drm/drm.h>
@@ -22,8 +26,26 @@ void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
                     const struct drm_mode_modeinfo *mode);
 
 int main(void) {
+    cpuset_t affinity;
+    CHECK(!cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(affinity), &affinity));
+    CHECK(!CPU_EMPTY(&affinity));
+    DIR *directory = opendir("/dev/dri");
+    CHECK(directory);
+    struct dirent *entry;
+    int found = 0;
+    while ((entry = readdir(directory))) {
+        if (strcmp(entry->d_name, "card0")) continue;
+        CHECK(entry->d_namlen == 5 && entry->d_type == DT_CHR && entry->d_fileno);
+        ++found;
+    }
+    CHECK(found == 1);
+    CHECK(!closedir(directory));
+    struct stat node, opened;
+    CHECK(!stat("/dev/dri/card0", &node) && S_ISCHR(node.st_mode));
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
+    CHECK(!fstat(fd, &opened) && S_ISCHR(opened.st_mode));
+    CHECK(node.st_rdev && node.st_rdev == opened.st_rdev && node.st_ino == opened.st_ino);
     drmVersion *version = drmGetVersion(fd);
     CHECK(version && version->name && !strcmp(version->name, "nanami"));
     drmFreeVersion(version);

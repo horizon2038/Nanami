@@ -110,6 +110,12 @@ mod guest_memory;
 mod guest_views;
 use guest_memory::*;
 
+pub(crate) fn write_guest_bytes(
+    runtime: &Runtime, pid: Word, address: Word, bytes: &[u8],
+) -> Result<(), i32> {
+    copyout_owned(runtime, pid, address, bytes)
+}
+
 #[path = "linux/network_packet.rs"]
 mod network_packet;
 use network_packet::*;
@@ -168,7 +174,7 @@ use directory::sys_getdents64;
 mod console;
 
 #[path = "linux/virtual_files.rs"]
-mod virtual_files;
+pub(crate) mod virtual_files;
 use virtual_files::*;
 #[path = "linux/proc_meminfo.rs"]
 mod proc_meminfo;
@@ -231,7 +237,7 @@ mod exec_error;
 use exec_error::ExecError;
 
 #[path = "linux/metadata.rs"]
-mod metadata;
+pub(crate) mod metadata;
 #[path = "linux/stat.rs"]
 mod stat;
 use metadata::*;

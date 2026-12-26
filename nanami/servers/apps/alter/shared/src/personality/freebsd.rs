@@ -2,6 +2,8 @@ use nanami_runtime::Word;
 
 #[path = "freebsd/drm.rs"]
 mod drm;
+#[path = "freebsd/files.rs"]
+mod files;
 
 use crate::linux::{self, EmulationAction};
 use crate::process::{write_register_value, LinuxSyscallContext, REG_FS_BASE};
@@ -64,6 +66,7 @@ const FREEBSD_SYS_THR_EXIT: Word = 431;
 const FREEBSD_SYS_THR_SELF: Word = 432;
 const FREEBSD_SYS_MMAP: Word = 477;
 const FREEBSD_SYS_LSEEK: Word = 478;
+const FREEBSD_SYS_CPUSET_GETAFFINITY: Word = 487;
 const FREEBSD_SYS_FACCESSAT: Word = 489;
 const FREEBSD_SYS_FSTATAT: Word = 493;
 const FREEBSD_SYS_MKDIRAT: Word = 496;
@@ -145,6 +148,41 @@ pub fn dispatch_syscall(
         return EmulationAction::Return(0);
     }
 
+    if matches!(
+        context.number,
+        files::FSTAT | files::FSTATAT | files::GETDIRENTRIES
+    ) {
+        let result = if context.number == files::GETDIRENTRIES {
+            files::entries(runtime, native_pid, context)
+        } else {
+            files::stat(runtime, native_pid, context)
+        };
+        return EmulationAction::Return(match result {
+            Ok(n) => n as isize,
+            Err(errno) => translate_error(-(errno as isize)),
+        });
+    }
+    if context.number == FREEBSD_SYS_CPUSET_GETAFFINITY {
+        let [level, which, id, size, mask, _] = context.args;
+        // Return the virtual scheduler's mask for this process or thread.
+        // Both personalities use the same CPU namespace.
+        if !matches!(level, 1..=3)
+            || !matches!(which, 1 | 2 | 9)
+            || (id != Word::MAX && id != native_pid)
+            || !(8..=128).contains(&size)
+        {
+            return EmulationAction::Return(-FREEBSD_EINVAL);
+        }
+        let translated = LinuxSyscallContext {
+            number: linux::SYS_SCHED_GETAFFINITY,
+            args: [0, size, mask, 0, 0, 0],
+            ..context
+        };
+        return match linux::dispatch_syscall(runtime, native_pid, translated) {
+            EmulationAction::Return(n) => EmulationAction::Return(translate_error(n.min(0))),
+            action => action,
+        };
+    }
     let Some(mut translated) = translate_syscall_context(context) else {
         nanami_runtime::println!(
             "[alter/freebsd] unsupported syscall {}, returning -ENOSYS",
@@ -169,21 +207,28 @@ pub fn dispatch_syscall(
         }
     }
     let action = linux::dispatch_syscall(runtime, native_pid, translated);
-    if matches!(context.number, FREEBSD_SYS_IOCTL | FREEBSD_SYS_READ | FREEBSD_SYS_POLL | FREEBSD_SYS_MMAP) {
+    if matches!(
+        context.number,
+        FREEBSD_SYS_IOCTL | FREEBSD_SYS_READ | FREEBSD_SYS_POLL | FREEBSD_SYS_MMAP
+    ) {
         if let EmulationAction::Return(result) = action {
-            return EmulationAction::Return(match result {
-                -11 => -35, // EAGAIN
-                -38 => -FREEBSD_ENOSYS,
-                -71 => -92, // EPROTO
-                -75 => -84, // EOVERFLOW
-                -95 => -45, // EOPNOTSUPP
-                -110 => -60, // ETIMEDOUT
-                -125 => -85, // ECANCELED
-                value => value,
-            });
+            return EmulationAction::Return(translate_error(result));
         }
     }
     action
+}
+
+fn translate_error(result: isize) -> isize {
+    match result {
+        -11 => -35, // EAGAIN
+        -38 => -FREEBSD_ENOSYS,
+        -71 => -92,  // EPROTO
+        -75 => -84,  // EOVERFLOW
+        -95 => -45,  // EOPNOTSUPP
+        -110 => -60, // ETIMEDOUT
+        -125 => -85, // ECANCELED
+        value => value,
+    }
 }
 
 fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscallContext> {

@@ -152,6 +152,35 @@ pub(super) fn sys_faccessat(
     Ok(0)
 }
 
+/// Personality-independent metadata for callers with another stat layout.
+pub(crate) struct FileMetadata {
+    pub inode: Word,
+    pub size: Word,
+    pub mode: Word,
+    pub links: Word,
+    pub major: Word,
+    pub minor: Word,
+    pub attributes: Option<StatAttributes>,
+}
+
+pub(crate) fn describe(
+    runtime: &mut Runtime, pid: Word, fd: Word, path: Option<Word>,
+    allow_empty: bool, follow: bool,
+) -> Result<FileMetadata, i32> {
+    let len = match path {
+        Some(address) => read_c_string(runtime, pid, address)?,
+        None => 0,
+    };
+    if len == 0 && (!allow_empty || (path.is_none() && is_at_fdcwd(fd))) {
+        return Err(if path.is_none() { EBADF } else { ENOENT });
+    }
+    let flags = if len == 0 { LINUX_AT_EMPTY_PATH } else if follow { 0 } else { 0x100 };
+    let ((number, size, kind, major, minor), attributes) =
+        lookup_metadata(runtime, pid, fd, len, flags)?;
+    let (inode, mode, links) = super::stat::unpack_inode_metadata(number, linux_mode_for_kind(kind));
+    Ok(FileMetadata { inode, size, mode, links, major, minor, attributes })
+}
+
 fn lookup_metadata(
     runtime: &mut Runtime, pid: Word, dirfd: Word, raw_len: Word, flags: Word,
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {

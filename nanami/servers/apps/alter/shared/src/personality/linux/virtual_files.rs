@@ -14,12 +14,23 @@ pub(super) fn sys_virtual_getdents(
     user_buffer: Word,
     count: Word,
 ) -> Result<Word, i32> {
+    virtual_entries(runtime, pid, fd, user_buffer, count,
+        LINUX_DIRENT64_NAME_OFFSET, super::directory::write_entry)
+}
+
+/// Common virtual node enumeration. Each caller supplies its own record
+/// layout, so an entry is never consumed before it fits the destination.
+pub(crate) fn virtual_entries(
+    runtime: &mut Runtime, pid: Word, fd: Word, user_buffer: Word, count: Word,
+    name_offset: usize, write_entry: impl Fn(Word, Word, Word, Word, &[u8]),
+) -> Result<Word, i32> {
     let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let directory = super::procfs::node(file.resource).ok_or(ENOTDIR)?;
     if !directory.is_directory() {
         return Err(ENOTDIR);
     }
     if directory == VirtualNode::DevPts {
+        if name_offset != LINUX_DIRENT64_NAME_OFFSET { return Err(super::EOPNOTSUPP); }
         return super::pty::getdents(runtime, pid, fd, user_buffer, count);
     }
     let graphics = graphics_enabled(runtime, pid);
@@ -48,7 +59,7 @@ pub(super) fn sys_virtual_getdents(
         };
         let node = super::procfs::node(entry.resource).ok_or(EINVAL)?;
         let reclen = align_up_word(
-            (LINUX_DIRENT64_NAME_OFFSET + entry.name.len() + 1) as Word,
+            (name_offset + entry.name.len() + 1) as Word,
             8,
         ) as usize;
         if out + reclen > count as usize || out + reclen > runtime.posix_shm_size as usize {
@@ -68,7 +79,7 @@ pub(super) fn sys_virtual_getdents(
         };
         // The common writer initializes NUL/padding only; its header/name
         // writes cover every other byte of the already capacity-checked record.
-        super::directory::write_entry(
+        write_entry(
             runtime.posix_shm + out as Word, entry.resource, entry.next, dtype, entry.name,
         );
         out += reclen;

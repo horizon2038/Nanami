@@ -1209,3 +1209,15 @@ image and exited zero. The external screen check makes a malformed
 status report insufficient. Modern FreeBSD fstat (551) and affinity
 queries still reported ENOSYS. Bus discovery, modern file metadata,
 descriptor passing and running Mesa on this personality need more work.
+
+Added current amd64 fstat, fstatat and getdirentries layouts. Directory
+packing selects the ABI record size before advancing the shared virtual
+node cursor. The fixture now traverses /dev/dri with FreeBSD opendir and
+readdir and requires consistent stat and fstat device and inode numbers.
+cpuset_getaffinity uses the existing virtual scheduler mask, independent
+of the physical placement of the supervisor. Both 1 and 4 vCPU tests
+passed, including the real libc affinity probe, without unsupported
+syscalls in the traces. Modern directory enumeration currently covers
+virtual directories, excluding devpts and the guest-root overlay.
+Linux Zink on four vCPUs and vulkaninfo on one also passed with the
+shared virtual directory iterator.

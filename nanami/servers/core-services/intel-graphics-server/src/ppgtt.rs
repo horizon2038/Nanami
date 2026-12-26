@@ -4,15 +4,82 @@ extern crate alloc;
 use alloc::vec::Vec;
 use nanami_runtime::{RequestError, Word};
 const PAGE: Word = 4096;
+const ENTRY: Word = core::mem::size_of::<u64>();
+const ENTRIES: Word = PAGE / ENTRY;
+const LEAF_SIZE: Word = PAGE * ENTRIES;
+const VA_SIZE: Word = 1 << 48;
+// request_dma has no release operation. Bound the per-VM high-water
+// mark at each level, and reuse empty tables for repeated binds.
 const MAX_TABLES: usize = 256;
-struct Leaf {
+struct Table {
     region: Word,
     local: Word,
 }
+
+#[derive(Default)]
+struct Level(Vec<Table>);
+
+impl Level {
+    fn lookup(&self, region: Word) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&region, |table| table.region)
+    }
+
+    fn prepare(&mut self, first: Word, last: Word) -> Result<(), RequestError> {
+        let start = self.0.partition_point(|table| table.region < first);
+        let end = self.0.partition_point(|table| table.region <= last);
+        let missing = last - first + 1 - (end - start);
+        if missing > MAX_TABLES - self.0.len() {
+            return Err(RequestError::Unsupported);
+        }
+        self.0
+            .try_reserve(missing)
+            .map_err(|_| RequestError::Unsupported)
+    }
+
+    fn ensure(&mut self, parent: Word, region: Word) -> Result<Word, RequestError> {
+        match self.lookup(region) {
+            Ok(index) => Ok(self.0[index].local),
+            Err(index) => {
+                let (physical, local) = dma(PAGE)?;
+                crate::cache::flush(local, PAGE);
+                let slot = region % ENTRIES;
+                put(parent, slot, physical as u64 | 3);
+                crate::cache::flush(parent + slot * ENTRY, ENTRY);
+                self.0.insert(index, Table { region, local });
+                Ok(local)
+            }
+        }
+    }
+
+    fn within(&self, start: Word, end: Word) -> &[Table] {
+        let first = self.0.partition_point(|t| t.region < start / LEAF_SIZE);
+        let last = self
+            .0
+            .partition_point(|t| t.region <= (end - 1) / LEAF_SIZE);
+        &self.0[first..last]
+    }
+}
+
+impl Table {
+    // The caller restricts this walk to intersecting leaf tables.
+    fn span(&self, start: Word, end: Word) -> (Word, Word, Word) {
+        let base = self.region * LEAF_SIZE;
+        let address = start.max(base);
+        let count = (end.min(base + LEAF_SIZE) - address) / PAGE;
+        (
+            self.local + (address - base) / PAGE * ENTRY,
+            count,
+            address - start,
+        )
+    }
+}
+
 pub struct PageTables {
     root: Word,
-    directories: Word,
-    leaves: Vec<Leaf>,
+    local: Word,
+    pdpts: Level,
+    directories: Level,
+    leaves: Level,
     pat: u64,
 }
 fn put(base: Word, index: Word, value: u64) {
@@ -38,93 +105,89 @@ pub fn dma(bytes: Word) -> Result<(Word, Word), RequestError> {
 }
 impl PageTables {
     pub fn new(pat: u64) -> Result<Self, RequestError> {
-        let (physical, local) = dma(6 * PAGE)?;
-        put(local, 0, (physical + PAGE) as u64 | 3);
-        for index in 0..4 {
-            put(
-                local + PAGE,
-                index,
-                (physical + (2 + index) * PAGE) as u64 | 3,
-            );
-        }
-        crate::cache::flush(local, 6 * PAGE);
+        let (root, local) = dma(PAGE)?;
+        crate::cache::flush(local, PAGE);
         Ok(Self {
-            root: physical,
-            directories: local + 2 * PAGE,
-            leaves: Vec::new(),
+            root,
+            local,
+            pdpts: Level::default(),
+            directories: Level::default(),
+            leaves: Level::default(),
             pat,
         })
     }
     pub fn root(&self) -> Word {
         self.root
     }
+
+    // GPU virtual addresses here are unsigned offsets in the four-level
+    // page tables. Packet encoders handle their own address-width rules.
+    fn end(gpu: Word, bytes: Word) -> Option<Word> {
+        if bytes == 0 || (gpu | bytes) & (PAGE - 1) != 0 {
+            return None;
+        }
+        gpu.checked_add(bytes).filter(|end| *end <= VA_SIZE)
+    }
+
     pub fn map(&mut self, gpu: Word, physical: Word, bytes: Word) -> Result<(), RequestError> {
-        if gpu & 4095 != 0
-            || physical & 4095 != 0
-            || bytes == 0
-            || bytes & 4095 != 0
-            || gpu
-                .checked_add(bytes)
-                .is_none_or(|end| end > (1usize << 32))
+        let end = Self::end(gpu, bytes).ok_or(RequestError::InvalidArgument)?;
+        if physical & (PAGE - 1) != 0
             || physical
                 .checked_add(bytes)
                 .is_none_or(|end| end > (1usize << 39))
         {
             return Err(RequestError::InvalidArgument);
         }
-        // Allocate every required table before publishing any leaf mapping.
-        for region in (gpu >> 21)..=((gpu + bytes - 1) >> 21) {
-            if self.leaves.iter().any(|leaf| leaf.region == region) {
-                continue;
-            }
-            if self.leaves.len() == MAX_TABLES {
-                return Err(RequestError::Unsupported);
-            }
-            self.leaves
-                .try_reserve(1)
-                .map_err(|_| RequestError::Unsupported)?;
-            let (physical, local) = dma(PAGE)?;
-            crate::cache::flush(local, PAGE);
-            let directory = self.directories + (region / 512) * PAGE;
-            put(directory, region % 512, physical as u64 | 3);
-            crate::cache::flush(directory + (region % 512) * 8, 8);
-            self.leaves.push(Leaf { region, local });
-        }
-        for offset in (0..bytes).step_by(PAGE) {
-            let address = gpu + offset;
-            let leaf = self
-                .leaves
-                .iter()
-                .find(|leaf| leaf.region == address >> 21)
-                .unwrap();
-            let index = (address >> 12) & 511;
-            let previous =
-                unsafe { core::ptr::read_volatile((leaf.local as *const u64).add(index)) };
-            if previous != 0 {
-                return Err(RequestError::Protocol);
+        // Validate the whole range before consuming DMA memory. A failure
+        // during allocation can leave reusable empty branches, never a
+        // partially bound object.
+        for leaf in self.leaves.within(gpu, end) {
+            let (base, count, _) = leaf.span(gpu, end);
+            for index in 0..count {
+                if unsafe { core::ptr::read_volatile((base as *const u64).add(index)) } != 0 {
+                    return Err(RequestError::Protocol);
+                }
             }
         }
-        for offset in (0..bytes).step_by(PAGE) {
-            let address = gpu + offset;
-            let leaf = self
-                .leaves
-                .iter()
-                .find(|leaf| leaf.region == address >> 21)
-                .unwrap();
-            let index = (address >> 12) & 511;
-            put(leaf.local, index, (physical + offset) as u64 | self.pat | 3);
-            crate::cache::flush(leaf.local + index * 8, 8);
+        let first = gpu / LEAF_SIZE;
+        let last = (end - 1) / LEAF_SIZE;
+        self.leaves.prepare(first, last)?;
+        self.directories.prepare(gpu >> 30, (end - 1) >> 30)?;
+        self.pdpts.prepare(gpu >> 39, (end - 1) >> 39)?;
+        for region in first..=last {
+            if self.leaves.lookup(region).is_err() {
+                let pdpt = self.pdpts.ensure(self.local, region >> 18)?;
+                let directory = self.directories.ensure(pdpt, region >> 9)?;
+                self.leaves.ensure(directory, region)?;
+            }
+        }
+
+        // A single writeback per consecutive span, including unaligned
+        // first/last cache lines, before the engine can consume the VM.
+        for leaf in self.leaves.within(gpu, end) {
+            let (base, count, offset) = leaf.span(gpu, end);
+            for index in 0..count {
+                put(
+                    base,
+                    index,
+                    (physical + offset + index * PAGE) as u64 | self.pat | 3,
+                );
+            }
+            crate::cache::flush(base, count * ENTRY);
         }
         Ok(())
     }
+
     pub fn unmap(&mut self, gpu: Word, bytes: Word) {
-        for offset in (0..bytes).step_by(PAGE) {
-            let address = gpu + offset;
-            if let Some(leaf) = self.leaves.iter().find(|leaf| leaf.region == address >> 21) {
-                let index = (address >> 12) & 511;
-                put(leaf.local, index, 0);
-                crate::cache::flush(leaf.local + index * 8, 8);
+        let Some(end) = Self::end(gpu, bytes) else {
+            return;
+        };
+        for leaf in self.leaves.within(gpu, end) {
+            let (base, count, _) = leaf.span(gpu, end);
+            for index in 0..count {
+                put(base, index, 0);
             }
+            crate::cache::flush(base, count * ENTRY);
         }
     }
 }

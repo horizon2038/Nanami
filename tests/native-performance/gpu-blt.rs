@@ -367,8 +367,18 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
         Ok((physical, local))
     })
 }
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/x86_64/cache.rs"]
+mod host_cache;
+
 pub mod cache {
+    #[cfg(target_arch = "x86_64")]
+    std::thread_local! { pub static HOST_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub fn flush(address: usize, bytes: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::flush(address, bytes);
+        }
         crate::MODEL.with(|model| model.borrow_mut().flushes.push((address, bytes)));
     }
     pub fn flush_rect(_: usize, _: usize, _: nanami_uapi::gpu::Rect) {}
@@ -885,3 +895,101 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
 
 #[path = "gpu/rcs.rs"]
 mod render_tests;
+
+/// Measure CPU table maintenance only. The allocator supplies host pages,
+/// while cache writeback uses the driver's actual CLFLUSH and MFENCE path.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "run optimized on an otherwise idle x86-64 host"]
+fn ppgtt_bind_benchmark() {
+    use std::time::Instant;
+    reset();
+    cache::HOST_FLUSH.set(true);
+    let mut table = ppgtt::PageTables::new(0).unwrap();
+    let base = 0x2000_0000;
+    for mib in [1, 8, 64] {
+        let bytes = mib * (1 << 20);
+        let mut samples = Vec::new();
+        for n in 0..12 {
+            let start = Instant::now();
+            table.map(base, 0x4000_0000, bytes).unwrap();
+            table.unmap(base, bytes);
+            if n != 0 {
+                samples.push(start.elapsed().as_nanos());
+            }
+        }
+        samples.sort_unstable();
+        std::println!(
+            "ppgtt {mib} MiB bind+unbind median={} us",
+            samples[5] as f64 / 1000.0
+        );
+    }
+    cache::HOST_FLUSH.set(false);
+}
+
+#[test]
+fn sparse_ppgtt_crosses_all_directory_boundaries_and_reuses_empty_tables() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(3 * PAGE).unwrap();
+    for shift in [39, 21, 30, 32, 47] {
+        let start = (1usize << shift) - PAGE;
+        tables.map(start, physical, 3 * PAGE).unwrap();
+        for offset in [0, PAGE, 3 * PAGE - 1] {
+            assert_eq!(
+                hardware.0.borrow().ppgtt(tables.root(), start + offset),
+                local + offset
+            );
+        }
+        let allocated = hardware.0.borrow().memory.len();
+        hardware.0.borrow_mut().flushes.clear();
+        tables.unmap(start, 3 * PAGE);
+        tables.map(start, physical, 3 * PAGE).unwrap();
+        assert_eq!(hardware.0.borrow().memory.len(), allocated);
+        let model = hardware.0.borrow();
+        let lengths: Vec<_> = model.flushes.iter().map(|(_, len)| *len).collect();
+        assert_eq!(lengths, [8, 16, 8, 16]);
+    }
+}
+
+#[test]
+fn sparse_ppgtt_preflights_overlap_quota_and_invalid_ranges() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(2 * PAGE).unwrap();
+    let address = 1usize << 39;
+    tables.map(address, physical, PAGE).unwrap();
+    let allocated = hardware.0.borrow().memory.len();
+    assert_eq!(
+        tables.map(address - PAGE, physical, 2 * PAGE),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        tables.map(0, physical, 257 << 21),
+        Err(RequestError::Unsupported)
+    );
+    let limit = 1usize << 48;
+    for (start, size) in [
+        (limit - PAGE, 2 * PAGE),
+        (usize::MAX - PAGE + 1, 2 * PAGE),
+        (address, PAGE + 1),
+        (address + 1, PAGE),
+        (address, 0),
+    ] {
+        assert_eq!(
+            tables.map(start, physical, size),
+            Err(RequestError::InvalidArgument)
+        );
+        tables.unmap(start, size);
+    }
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), address), local);
+    tables.map(address - PAGE, physical + PAGE, PAGE).unwrap();
+    tables.map(limit - PAGE, physical, PAGE).unwrap();
+    assert_eq!(
+        hardware.0.borrow().ppgtt(tables.root(), limit - 1),
+        local + PAGE - 1
+    );
+    tables.unmap(0, limit);
+    tables.map(address, physical, PAGE).unwrap();
+}

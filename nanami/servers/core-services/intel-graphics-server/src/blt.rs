@@ -269,6 +269,11 @@ impl Engine {
         if self.failed {
             return Err(RequestError::Transport);
         }
+        // BLT packets encode 32-bit surface addresses. The render VM
+        // accepts wider offsets, but those would be truncated here.
+        if gpu.checked_add(bytes).is_none_or(|end| end > (1usize << 32)) {
+            return Err(RequestError::InvalidArgument);
+        }
         self.queue.tables.map(gpu, physical, bytes)
     }
     pub fn unmap(&mut self, gpu: Word, bytes: Word) -> Result<(), RequestError> {

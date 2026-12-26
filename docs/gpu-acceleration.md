@@ -1241,3 +1241,25 @@ the full ordered message within a bounded serial burst when contiguous
 evidence is missing. Replayed both traces and checked rejection of
 failure messages. Linux DRI3 passed on the next run with the independent
 pixel check and zero exits from vk-check, Xorg, xinit and venus-server.
+
+### Private page table CPU measurements
+
+Mesa 26.0.3 src/intel/vulkan/anv_va.c places surface and instruction
+state above 4 GiB, outside the previous fixed directory. The release
+ppgtt_bind_benchmark uses host memory and the driver's x86 CLFLUSH
+and MFENCE routines. Median of 11 bind/unbind pairs after one warmup
+on the same VM, in microseconds. For 1, 8 and 64 MiB the original
+per-page flush took 107.148, 868.159 and 7427.189. With one flush
+per touched table span the first run took 1.473, 10.550 and 58.468.
+These timings exclude IPC, actual DMA allocation and Intel execution.
+
+A second optimized run measured 1.523, 10.809 and 59.309 µs. Reproduce
+with cargo test --release --manifest-path tests/native-performance/Cargo.toml
+--test gpu-blt -- ppgtt_bind_benchmark --ignored --nocapture --test-threads=1
+on an idle x86-64 host. The sparse four-level tree uses 48-bit unsigned
+offsets with a separate 32-bit BLT guard. Empty branches remain owned
+and reusable, bounded to 256 tables per level per VM. Failure to reserve
+or bind a complete range publishes no partial object. Driver suites
+passed 25 command-stream and 46 Intel cases, including independent page
+walks across all levels, overlap, quota, rebind and overflow. The
+x86-64 image built successfully. Real Intel execution remains unverified.

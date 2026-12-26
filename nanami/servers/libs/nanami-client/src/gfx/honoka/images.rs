@@ -2,13 +2,18 @@
 //! Rendering completion precedes commit. Presentation can follow later.
 use super::*;
 use crate::gpu::{self, session::Transfer};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
+
+#[path = "swapchain.rs"]
+mod swapchain;
+pub use swapchain::ImageSwapchain;
 
 pub struct ImageTarget {
     port: Word,
     window: Word,
     session: Word,
     layout: gpu::Layout,
+    damage_page: Option<Word>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,7 @@ impl ImageTarget {
             window,
             session,
             layout,
+            damage_page: None,
         })
     }
 
@@ -101,13 +107,66 @@ impl ImageTarget {
                 .ok_or(RequestError::InvalidArgument)?,
             None => 0,
         };
+        self.publish(HONOKA_REQUEST_COMMIT_IMAGE, slot, acquire, packed)
+    }
+
+    /// Empty damage means a complete replacement. Only sparse, multi-rect
+    /// commits need the shared list, allocated at most once per target.
+    pub fn commit_regions(
+        &mut self,
+        slot: Word,
+        acquire: Word,
+        damage: &[gpu::Rect],
+    ) -> Result<Option<ImageCommit>, RequestError> {
+        if damage.len() < 2 {
+            return self.commit(slot, acquire, damage.first().copied());
+        }
+        if damage.len() > HONOKA_IMAGE_DAMAGE_LIMIT {
+            return Err(RequestError::InvalidArgument);
+        }
+        let base = if let Some(page) = self.damage_page {
+            page
+        } else {
+            let (page, bytes) = request(
+                self.port,
+                HONOKA_REQUEST_IMAGE_DAMAGE_PAGE,
+                [self.window, 0, 0, 0],
+                2,
+            )?;
+            if page == 0
+                || page % core::mem::align_of::<AtomicUsize>() != 0
+                || bytes != HONOKA_IMAGE_DAMAGE_BYTES
+                || page.checked_add(bytes).is_none()
+            {
+                return Err(RequestError::Protocol);
+            }
+            self.damage_page = Some(page);
+            page
+        };
+        for (i, rect) in damage.iter().enumerate() {
+            let packed = rect
+                .packed(self.layout)
+                .ok_or(RequestError::InvalidArgument)?;
+            unsafe { (*(base as *const AtomicUsize).add(i)).store(packed, Ordering::Release) };
+        }
+        self.publish(
+            HONOKA_REQUEST_COMMIT_IMAGE_LIST,
+            slot,
+            acquire,
+            damage.len(),
+        )
+    }
+
+    fn publish(
+        &self,
+        code: Word,
+        slot: Word,
+        acquire: Word,
+        damage: Word,
+    ) -> Result<Option<ImageCommit>, RequestError> {
         fence(Ordering::Release);
-        let (sequence, previous) = request(
-            self.port,
-            HONOKA_REQUEST_COMMIT_IMAGE,
-            [self.window, slot, acquire, packed],
-            5,
-        )?;
+        let (sequence, previous) =
+            request(self.port, code, [self.window, slot, acquire, damage], 5)?;
         fence(Ordering::Acquire);
         if sequence == 0 && previous == 0 && acquire != 0 {
             return Ok(None);
@@ -119,5 +178,13 @@ impl ImageTarget {
             sequence,
             released: (previous != 0).then_some(previous),
         }))
+    }
+}
+
+impl Drop for ImageTarget {
+    fn drop(&mut self) {
+        if let Some(page) = self.damage_page.take() {
+            let _ = nanami_runtime::request_mapping_release(page, HONOKA_IMAGE_DAMAGE_BYTES);
+        }
     }
 }

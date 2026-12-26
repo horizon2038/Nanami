@@ -49,6 +49,16 @@ pub const HONOKA_REQUEST_ATTACH_IMAGE: Word = 0x7014;
 /// sequence means pending. Acceptance releases the previous slot only.
 pub const HONOKA_REQUEST_COMMIT_IMAGE: Word = 0x7015;
 
+/// Map a write-once-per-commit list of packed damage rectangles. The
+/// compositor validates a local snapshot before changing image ownership.
+pub const HONOKA_REQUEST_IMAGE_DAMAGE_PAGE: Word = 0x7017;
+/// Same as COMMIT_IMAGE, with an entry count in place of the inline rect.
+pub const HONOKA_REQUEST_COMMIT_IMAGE_LIST: Word = 0x7018;
+/// Cancel uncommitted attachments when allocating a pair fails.
+pub const HONOKA_REQUEST_ABORT_IMAGES: Word = 0x7019;
+pub const HONOKA_IMAGE_DAMAGE_BYTES: Word = 4096;
+pub const HONOKA_IMAGE_DAMAGE_LIMIT: Word = 64;
+
 /// Accepted once from the compositor child spawned by this Honoka instance.
 pub const HONOKA_REQUEST_ATTACH_COMPOSITOR: Word = 0x7016;
 

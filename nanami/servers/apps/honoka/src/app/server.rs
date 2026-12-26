@@ -14,6 +14,9 @@ pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (
         }
         nanami_client::gfx::honoka::HONOKA_REQUEST_IMAGE_SESSION
         | nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_IMAGE
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_IMAGE_DAMAGE_PAGE
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_ABORT_IMAGES
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_COMMIT_IMAGE_LIST
         | nanami_client::gfx::honoka::HONOKA_REQUEST_COMMIT_IMAGE => {
             match compositor.image_request(request.identifier, request.code, [
                 request.arg0, request.arg1, request.arg2, request.arg3,

@@ -2,10 +2,12 @@
 //! by its generation-bearing id, independently of stacking order.
 use super::{Compositor, ImageView, Rect, Surface};
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use nanami_client::{
     gfx::honoka::{
-        HONOKA_IMAGE_SLOTS, HONOKA_REQUEST_ATTACH_IMAGE, HONOKA_REQUEST_COMMIT_IMAGE,
+        HONOKA_IMAGE_DAMAGE_BYTES, HONOKA_IMAGE_DAMAGE_LIMIT, HONOKA_IMAGE_SLOTS,
+        HONOKA_REQUEST_ABORT_IMAGES, HONOKA_REQUEST_ATTACH_IMAGE, HONOKA_REQUEST_COMMIT_IMAGE,
+        HONOKA_REQUEST_COMMIT_IMAGE_LIST, HONOKA_REQUEST_IMAGE_DAMAGE_PAGE,
         HONOKA_REQUEST_IMAGE_SESSION,
     },
     gpu::{
@@ -34,6 +36,7 @@ struct Swapchain {
     extent: (Word, Word),
     slots: [Option<Slot>; HONOKA_IMAGE_SLOTS],
     timeline: Option<Word>,
+    damage_page: Option<Word>,
     acquired: Word,
     current: Word,
     sequence: Word,
@@ -44,6 +47,9 @@ impl Surfaces {
         let Some(surface) = self.windows.remove(&id) else {
             return;
         };
+        if let Some(base) = surface.damage_page {
+            let _ = nanami_runtime::request_mapping_release(base, HONOKA_IMAGE_DAMAGE_BYTES);
+        }
         let Some(session) = &self.session else { return };
         for mut slot in surface.slots.into_iter().flatten() {
             if let Err(error) = session.unmap(&mut slot.mapping) {
@@ -118,6 +124,7 @@ impl Surfaces {
                 extent,
                 slots: Default::default(),
                 timeline,
+                damage_page: None,
                 acquired: 0,
                 current: 0,
                 sequence: 0,
@@ -169,7 +176,26 @@ impl Compositor {
                 }
                 Ok(reply)
             }
-            HONOKA_REQUEST_COMMIT_IMAGE => {
+            HONOKA_REQUEST_ABORT_IMAGES if [a, b, c] == [0; 3] => {
+                let surface = self.images.windows.get(&id).ok_or(INVALID)?;
+                if surface.current != 0 {
+                    return Err(INVALID);
+                }
+                self.images.remove(id);
+                self.windows[index].surface = Surface::EMPTY;
+                Ok((0, 0))
+            }
+            HONOKA_REQUEST_IMAGE_DAMAGE_PAGE if [a, b, c] == [0; 3] => {
+                let surface = self.images.windows.get_mut(&id).ok_or(INVALID)?;
+                if surface.damage_page.is_some() {
+                    return Err(INVALID);
+                }
+                let (local, remote) =
+                    nanami_runtime::request_shared_memory(owner, HONOKA_IMAGE_DAMAGE_BYTES)?;
+                surface.damage_page = Some(local);
+                Ok((remote, HONOKA_IMAGE_DAMAGE_BYTES))
+            }
+            HONOKA_REQUEST_COMMIT_IMAGE | HONOKA_REQUEST_COMMIT_IMAGE_LIST => {
                 let surface = self.images.windows.get_mut(&id).ok_or(INVALID)?;
                 if surface.current == a {
                     return Err(INVALID);
@@ -180,18 +206,34 @@ impl Compositor {
                     .and_then(Option::as_ref)
                     .ok_or(INVALID)?;
                 let layout = slot.layout;
-                let damage = if c == 0 {
-                    gpu::Rect {
-                        x: 0,
-                        y: 0,
-                        width: layout.width,
-                        height: layout.height,
-                    }
-                } else {
-                    if surface.current == 0 {
+                let mut rects = [gpu::Rect::default(); HONOKA_IMAGE_DAMAGE_LIMIT];
+                let count = if code == HONOKA_REQUEST_COMMIT_IMAGE_LIST {
+                    if surface.current == 0 || !(1..=rects.len()).contains(&c) {
                         return Err(INVALID);
                     }
-                    gpu::Rect::decode_packed(layout, c).ok_or(INVALID)?
+                    let base = surface.damage_page.ok_or(INVALID)? as *const AtomicUsize;
+                    // Ignore later producer edits. A malformed suffix must
+                    // not publish a prefix, advance the timeline or flip.
+                    for (i, rect) in rects[..c].iter_mut().enumerate() {
+                        let word = unsafe { (*base.add(i)).load(Ordering::Acquire) };
+                        *rect = gpu::Rect::decode_packed(layout, word).ok_or(INVALID)?;
+                    }
+                    c
+                } else {
+                    rects[0] = if c == 0 {
+                        gpu::Rect {
+                            x: 0,
+                            y: 0,
+                            width: layout.width,
+                            height: layout.height,
+                        }
+                    } else {
+                        if surface.current == 0 {
+                            return Err(INVALID);
+                        }
+                        gpu::Rect::decode_packed(layout, c).ok_or(INVALID)?
+                    };
+                    1
                 };
                 let sequence = surface.sequence.checked_add(1).ok_or(INVALID)?;
                 if let Some(sync) = surface.timeline {
@@ -218,12 +260,14 @@ impl Compositor {
                     stride: layout.stride,
                     bytes: layout.stride * layout.height,
                 }));
-                self.mark_dirty(Rect::new(
-                    content.x + damage.x as i32,
-                    content.y + damage.y as i32,
-                    damage.width as i32,
-                    damage.height as i32,
-                ));
+                for damage in &rects[..count] {
+                    self.mark_dirty(Rect::new(
+                        content.x + damage.x as i32,
+                        content.y + damage.y as i32,
+                        damage.width as i32,
+                        damage.height as i32,
+                    ));
+                }
                 // Painting and request dispatch share the compositor event
                 // loop. No subsequent repaint can read the previous slot.
                 fence(Ordering::Release);

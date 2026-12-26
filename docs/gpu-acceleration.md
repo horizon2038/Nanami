@@ -3256,3 +3256,55 @@ visibility or opacity forces a fresh rendering of that band. Timeout
 and shader errors repaint from the underlay. Tests also exercise
 reordering, detached sources, partial coverage and final-row bounds.
 Opaque copies and window chrome still run on the CPU.
+
+The ordered release also passed native Vulkan and Linux X11 on
+4 vCPUs, including the Xorg pointer hotspot and triangle captures.
+With the post-client shell profile (same physical CPU mask, VirtIO
+display and storage), mean composition / transfer+vblank in ms was
+1.218 / 0.345 on 1 vCPU (104 frames), 4.054 / 0.614 on 4 (104)
+and 3.052 / 0.533 after X11 on 4 (106). QEMU CPU time during
+the shell phase was 0.29, 1.14 and 0.99 s over 6.23, 6.23 and
+7.27 s respectively. The 35 blend dispatches took 63.79 and
+182.08 ms on 1 and 4. This serialized CPU renderer workload showed
+no positive SMP scaling. Shell input and guest scheduling contribute
+to these measurements.
+
+### Linux KMS and native WSI unified image ownership
+
+Next trial uses the same packed image pair and confirmed old-slot
+release for KMS and native presentation. A previous front can be
+one update behind. Repair the stale rectangles that the next operation
+will not overwrite, then copy validated guest spans to the back.
+Cursor restore needs the old front's pixels too. Keep the queue adapter
+for displays without the packed-image feature. One shared damage page
+per window is allocated only on the first multi-rectangle commit.
+
+Synchronous pair tests covered 837 checks plus one more end-to-end
+in-process client/Honoka test for missing replies. The latter refuses
+to expose either slot after losing the receipt. Sparse commit tests
+include producer mutation after acknowledgment, an invalid suffix,
+cleanup of an uncommitted pair and rejection after the first flip.
+The KVM test with packed images on Linux confirmed the KMS triangle,
+cursor alpha and movement and the successful commit log at 640×480.
+
+| 32 atomic calls in blocks, ms | full | 2 clips | test only | 128 cursor moves |
+|---|---:|---:|---:|---:|
+| 1 vCPU queue | 19.076 | 11.622 | 0.954 | 30.850 |
+| 1 vCPU synchronous images | 24.478 | 34.063 | 1.269 | 39.163 |
+| 4 vCPU queue | 5.954 | 1.756 | 1.199 | 1.294 |
+| 4 vCPU synchronous images | 28.979 | 18.510 | 1.086 | 56.094 |
+
+Same Vulkan-enabled release settings, software Lavapipe, KVM with
+the same CPU affinity. One single-vCPU run ended after the pixel check
+with status 143, so its timings were discarded and the boot repeated.
+The serialized image handoff regressed the streaming workloads,
+especially cursor movement at four vCPUs. Retain the synchronous API
+for applications needing receipts. Measure a separate latest-frame
+mailbox for the Linux primary with three registered images, atomic
+release and damage tracked against each possible former front.
+
+The shared ImageSwapchain implementation passed native Vulkan on
+4 vCPUs (two slots, four frames, 18.65 ms presentation total). Linux
+X11 verified the registered pair, Xorg cursor and triangle on four.
+Only the common client, Honoka protocol and tests for synchronous
+clients are retained in this checkpoint. Linux streaming follows.

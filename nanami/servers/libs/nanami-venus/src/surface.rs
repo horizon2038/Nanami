@@ -2,11 +2,7 @@
 //! No renderer-controlled addresses or Vulkan handles cross into Honoka.
 use super::{ipc, wire, RequestError, Word};
 use nanami_client::{
-    gfx::honoka::{self, ImageTarget, HONOKA_IMAGE_SLOTS},
-    gpu::{
-        resource::{BUFFER_RIGHTS, CPU_MAPPING},
-        session::{Mapping, Session},
-    },
+    gfx::honoka::{self, ImageSwapchain},
     registry,
 };
 
@@ -16,12 +12,7 @@ const SLOT_HONOKA: Word = 27;
 pub struct Surface {
     port: Word,
     window: Word,
-    target: ImageTarget,
-    session: Session,
-    slots: [Option<Mapping>; HONOKA_IMAGE_SLOTS],
-    front: Option<Word>,
-    sequence: Word,
-    uncertain: bool,
+    images: ImageSwapchain,
 }
 
 impl Surface {
@@ -30,48 +21,18 @@ impl Surface {
         registry::connect_display_service(SLOT_DISPLAY)?;
         let port = ipc::process_slot_descriptor(SLOT_HONOKA);
         let window = honoka::honoka_create_window_with_title(port, 120, 120, width, height, title)?;
-        let setup = (|| {
-            let target = ImageTarget::open(port, window)?;
-            let desc = target.descriptor();
-            if (desc.width as Word, desc.height as Word) != (width, height) {
-                return Err(RequestError::Unsupported);
-            }
-            let session = Session::open(ipc::process_slot_descriptor(SLOT_DISPLAY))?;
-            Ok((target, session))
-        })();
-        let (target, session) = match setup {
-            Ok(pair) => pair,
-            Err(e) => {
+        let display = ipc::process_slot_descriptor(SLOT_DISPLAY);
+        match ImageSwapchain::open(display, port, window, width, height) {
+            Ok(images) => Ok(Self {
+                port,
+                window,
+                images,
+            }),
+            Err(error) => {
                 let _ = honoka::honoka_destroy_window(port, window);
-                return Err(e);
+                Err(error)
             }
-        };
-        let mut surface = Self {
-            port,
-            window,
-            target,
-            session,
-            slots: Default::default(),
-            front: None,
-            sequence: 0,
-            uncertain: false,
-        };
-        let desc = surface.target.descriptor();
-        let size = desc.packed_bytes().ok_or(RequestError::Protocol)?;
-        for (index, slot) in surface.slots.iter_mut().enumerate() {
-            let (buffer, bytes) = surface.session.buffer(size, BUFFER_RIGHTS)?;
-            *slot = Some(surface.session.map(buffer, bytes)?);
-            let image = surface.session.packed_image(buffer, desc)?;
-            let offer = surface
-                .session
-                .export(image, surface.target.session(), CPU_MAPPING)?;
-            if surface.target.attach(offer, None)? != index + 1 {
-                return Err(RequestError::Protocol);
-            }
-            surface.session.release(image)?;
-            surface.session.release(buffer)?;
         }
-        Ok(surface)
     }
 
     pub(super) fn present(
@@ -91,14 +52,10 @@ impl Surface {
         height: Word,
         stride: Word,
     ) -> Result<(), RequestError> {
-        if self.uncertain || self.window == 0 {
+        if self.window == 0 {
             return Err(RequestError::Protocol);
         }
-        let slot = if self.front == Some(1) { 2 } else { 1 };
-        let mapping = self.slots[slot - 1]
-            .as_ref()
-            .ok_or(RequestError::Protocol)?;
-        let desc = self.target.descriptor();
+        let (mapping, _) = self.images.buffers()?;
         let bytes = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
@@ -109,8 +66,7 @@ impl Surface {
             .div_ceil(wire::PAGE);
         if bytes == 0
             || stride < width * 4
-            || width != desc.width as Word
-            || height != desc.height as Word
+            || self.images.extent() != (width, height)
             || mapping.bytes() < bytes
             || count > pages.len()
             || pages[..count]
@@ -142,24 +98,11 @@ impl Surface {
             offset += n;
         }
         // The Vulkan fence or WebGPU map callback already completed.
-        // If the reply is lost, neither slot can be assumed writable.
-        self.uncertain = true;
-        let receipt = self
-            .target
-            .commit(slot, 0, None)?
-            .ok_or(RequestError::Protocol)?;
-        if self.sequence.checked_add(1) != Some(receipt.sequence) || self.front != receipt.released
-        {
-            return Err(RequestError::Protocol);
-        }
-        self.front = Some(slot);
-        self.sequence = receipt.sequence;
-        self.uncertain = false;
-        Ok(())
+        self.images.present(&[])
     }
 
     pub fn commits(&self) -> Word {
-        self.sequence
+        self.images.commits()
     }
 
     pub fn close(&mut self) -> Result<(), RequestError> {
@@ -167,16 +110,7 @@ impl Surface {
             honoka::honoka_destroy_window(self.port, self.window)?;
             self.window = 0;
         }
-        for slot in &mut self.slots {
-            if let Some(mapping) = slot.as_mut() {
-                self.session.unmap(mapping)?;
-                *slot = None;
-            }
-        }
-        if self.session.id() != 0 {
-            self.session.close()?;
-        }
-        Ok(())
+        self.images.close()
     }
 }
 

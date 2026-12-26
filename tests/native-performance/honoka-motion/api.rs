@@ -23,9 +23,25 @@ pub fn call_port(
         }
         return Ok(result);
     }
-    panic!("unexpected IPC")
+    IMAGE_SERVER.with_borrow_mut(|server| {
+        let (owner,desktop,compositor) = server.as_mut().expect("unexpected IPC");
+        gpu_mock::caller(*desktop);
+        let reply = if code == honoka_api::HONOKA_REQUEST_GET_WINDOW_CONTENT_SIZE {
+            compositor.window_content_size(*owner,a).map(|(w,h)| (w|(h<<32),0))
+        } else {
+            compositor.image_request(*owner,code,[a,b,c,d])
+        };
+        gpu_mock::caller(*owner);
+        let (x,y) = reply?;
+        if LOSE_REPLY.with(|flag| flag.replace(false)) {
+            return Err(RequestError::Transport);
+        }
+        Ok((OS_RESPONSE_OK,x,y))
+    })
 }
 thread_local! {
+    pub static IMAGE_SERVER: RefCell<Option<(Word,Word,compositor::Compositor)>> = const {RefCell::new(None)};
+    pub static LOSE_REPLY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static MAPPINGS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
     pub static RELEASED: RefCell<Vec<(Word, Word)>> = const { RefCell::new(Vec::new()) };
     pub static FAIL_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

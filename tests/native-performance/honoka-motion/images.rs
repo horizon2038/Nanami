@@ -151,8 +151,13 @@ fn slots_with_different_pitches_sample_visible_pixels_and_omit_padding() {
     let mut producer = Session::open(20).unwrap();
     let source = producer.id();
     let packed = prepare(&producer, destination, DESC, 0x214365);
-    let padded = ImageDescriptor { stride: 576, ..DESC };
-    let (buffer, bytes) = producer.buffer(padded.mapped_bytes().unwrap(), BUFFER_RIGHTS).unwrap();
+    let padded = ImageDescriptor {
+        stride: 576,
+        ..DESC
+    };
+    let (buffer, bytes) = producer
+        .buffer(padded.mapped_bytes().unwrap(), BUFFER_RIGHTS)
+        .unwrap();
     let mut map = producer.map(buffer, bytes).unwrap();
     let values = unsafe { std::slice::from_raw_parts_mut(map.address() as *mut u32, bytes / 4) };
     values.fill(0xff00ff);
@@ -162,11 +167,16 @@ fn slots_with_different_pitches_sample_visible_pixels_and_omit_padding() {
         }
     }
     let image = producer.mapped_image(buffer, padded).unwrap();
-    let token = producer.export(image, destination, CPU_MAPPING).unwrap().token;
+    let token = producer
+        .export(image, destination, CPU_MAPPING)
+        .unwrap()
+        .token;
     producer.unmap(&mut map).unwrap();
     gpu_mock::caller(DESKTOP);
-    c.image_request(OWNER, ATTACH, [id, source, packed, 0]).unwrap();
-    c.image_request(OWNER, ATTACH, [id, source, token, 0]).unwrap();
+    c.image_request(OWNER, ATTACH, [id, source, packed, 0])
+        .unwrap();
+    c.image_request(OWNER, ATTACH, [id, source, token, 0])
+        .unwrap();
     gpu_mock::caller(OWNER);
     producer.close().unwrap();
     gpu_mock::caller(DESKTOP);
@@ -175,11 +185,135 @@ fn slots_with_different_pitches_sample_visible_pixels_and_omit_padding() {
         while c.render_if_needed() {}
         for y in 0..96 {
             for x in 0..128 {
-                let expected = if slot == 1 { 0x214365 } else { 0x800000 | (y * 256 + x) as u32 };
-                assert_eq!(pixels[(170+y)*800 + 124+x] & 0xffffff, expected, "slot {slot} x={x} y={y}");
+                let expected = if slot == 1 {
+                    0x214365
+                } else {
+                    0x800000 | (y * 256 + x) as u32
+                };
+                assert_eq!(
+                    pixels[(170 + y) * 800 + 124 + x] & 0xffffff,
+                    expected,
+                    "slot {slot} x={x} y={y}"
+                );
             }
         }
     }
     c.destroy_window(OWNER, id).unwrap();
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
+fn multi_rect_commit_is_atomic_and_only_uncommitted_pairs_can_be_aborted() {
+    use crate::honoka_api::{
+        HONOKA_IMAGE_DAMAGE_BYTES, HONOKA_IMAGE_DAMAGE_LIMIT, HONOKA_REQUEST_ABORT_IMAGES as ABORT,
+        HONOKA_REQUEST_COMMIT_IMAGE_LIST as LIST, HONOKA_REQUEST_IMAGE_DAMAGE_PAGE as PAGE,
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 120, 140, 128, 96).unwrap();
+    let (dest, _) = c.image_request(OWNER, OPEN, [id, 0, 0, 0]).unwrap();
+    gpu_mock::caller(OWNER);
+    let mut producer = Session::open(20).unwrap();
+    let from = producer.id();
+    let first = prepare(&producer, dest, DESC, 1);
+    let a = prepare(&producer, dest, DESC, 0x123456);
+    let b = prepare(&producer, dest, DESC, 0x789abc);
+    gpu_mock::caller(DESKTOP);
+    c.image_request(OWNER, ATTACH, [id, from, first, 0])
+        .unwrap();
+    assert!(c.image_request(18, ABORT, [id, 0, 0, 0]).is_err());
+    c.image_request(OWNER, ABORT, [id, 0, 0, 0]).unwrap();
+    assert_eq!(
+        c.image_request(OWNER, ATTACH, [id, from, a, 0]).unwrap().0,
+        1
+    );
+    c.image_request(OWNER, ATTACH, [id, from, b, 0]).unwrap();
+    assert!(c.image_request(18, PAGE, [id, 0, 0, 0]).is_err());
+    let (base, bytes) = c.image_request(OWNER, PAGE, [id, 0, 0, 0]).unwrap();
+    assert_eq!(bytes, HONOKA_IMAGE_DAMAGE_BYTES);
+    assert!(c.image_request(OWNER, PAGE, [id, 0, 0, 0]).is_err());
+    let words = unsafe { core::slice::from_raw_parts(base as *const AtomicUsize, 2) };
+    let rect = |x: usize| x | (12 << 16) | (2 << 32) | (2 << 48);
+    words[0].store(rect(10), Ordering::Release);
+    words[1].store(rect(70), Ordering::Release);
+    assert!(c.image_request(OWNER, LIST, [id, 1, 0, 2]).is_err());
+    c.image_request(OWNER, COMMIT, [id, 1, 0, 0]).unwrap();
+    assert!(c.image_request(OWNER, ABORT, [id, 0, 0, 0]).is_err());
+    while c.render_if_needed() {}
+    words[1].store(rect(127), Ordering::Release);
+    for count in [0, 2, HONOKA_IMAGE_DAMAGE_LIMIT + 1, usize::MAX] {
+        assert!(c.image_request(OWNER, LIST, [id, 2, 0, count]).is_err());
+        assert!(c.pending_damage_for_test().is_empty());
+    }
+    words[1].store(rect(70), Ordering::Release);
+    assert_eq!(c.image_request(OWNER, LIST, [id, 2, 0, 2]).unwrap(), (2, 1));
+    words[0].store(rect(30), Ordering::Release);
+    assert_eq!(c.pending_damage_for_test().len(), 2);
+    while c.render_if_needed() {}
+    let row = (140 + 30 + 12) * 800 + 120 + 4;
+    for x in 0..120 {
+        let changed = (10..12).contains(&x) || (70..72).contains(&x);
+        assert_eq!(
+            pixels[row + x] & 0xffffff,
+            if changed { 0x789abc } else { 0x123456 }
+        );
+    }
+    c.destroy_window(OWNER, id).unwrap();
+    assert!(RELEASED.with_borrow(|list| list.contains(&(base, bytes))));
+    gpu_mock::caller(OWNER);
+    producer.close().unwrap();
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
+fn producer_reuses_only_confirmed_releases_and_stops_on_lost_reply() {
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 120, 140, 128, 96).unwrap();
+    IMAGE_SERVER.with_borrow_mut(|server| *server = Some((OWNER, DESKTOP, c)));
+    gpu_mock::caller(OWNER);
+    let mut pair = honoka_api::ImageSwapchain::open(20, 21, id, 128, 96).unwrap();
+    let a = pair.buffers().unwrap().0.address();
+    assert!(pair.buffers().unwrap().1.is_none());
+    let rect = |x| gpu::Rect {
+        x,
+        y: 10,
+        width: 3,
+        height: 6,
+    };
+    assert!(pair.present(&[rect(5)]).is_err());
+    unsafe {
+        std::slice::from_raw_parts_mut(a as *mut u32, 128 * 96).fill(0x112233);
+    }
+    pair.present(&[]).unwrap();
+    let (back, front) = pair.buffers().unwrap();
+    assert_eq!(front.unwrap().address(), a);
+    let b = back.address();
+    assert_ne!(a, b);
+    unsafe {
+        let image = std::slice::from_raw_parts_mut(b as *mut u32, 128 * 96);
+        image.fill(0x112233);
+        image[128 * 10 + 7] = 0x445566;
+        image[128 * 10 + 83] = 0x778899;
+    }
+    pair.present(&[rect(5), rect(82)]).unwrap();
+    assert_eq!(pair.buffers().unwrap().0.address(), a);
+    assert_eq!(pair.commits(), 2);
+    IMAGE_SERVER.with_borrow_mut(|server| {
+        let c = &mut server.as_mut().unwrap().2;
+        while c.render_if_needed() {}
+        let row = (140 + 30 + 10) * 800 + 120 + 4;
+        assert_eq!(pixels[row + 7] & 0xffffff, 0x445566);
+        assert_eq!(pixels[row + 83] & 0xffffff, 0x778899);
+    });
+    LOSE_REPLY.with(|flag| flag.set(true));
+    assert!(pair.present(&[]).is_err());
+    assert!(pair.buffers().is_err());
+    assert!(pair.present(&[]).is_err());
+    pair.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    IMAGE_SERVER
+        .with_borrow_mut(|server| server.take().unwrap().2.destroy_window(OWNER, id).unwrap());
     assert_eq!(gpu_mock::live(), 0);
 }

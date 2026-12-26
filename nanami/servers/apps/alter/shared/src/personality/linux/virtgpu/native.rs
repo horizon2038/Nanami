@@ -214,6 +214,9 @@ pub(crate) fn control(
         });
     }
     r.readiness_changes |= READY_OBJECT;
+    if !r.readiness_waiters.drm_sync.is_empty() {
+        r.readiness_changes |= READY_DRM_SYNC;
+    }
     Ok((0, 0))
 }
 

@@ -157,7 +157,7 @@ fn scan_wait(
 // A strictly earlier alarm already covers this wait. Its handler will
 // reconsider every deadline, even if the later waiter is still parked.
 // Do not rely on an expired alarm, or one whose installation failed.
-fn can_change_alarm(runtime: &Runtime, deadline: Option<Word>) -> bool {
+pub(super) fn can_change_alarm(runtime: &Runtime, deadline: Option<Word>) -> bool {
     deadline.is_some_and(|end| {
         !runtime.clock_deadline.is_some_and(|armed| {
             runtime.monotonic_ticks < armed && armed < end
@@ -469,12 +469,18 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             Ok(Some(value)) => value as isize,
             Err(errno) => -(errno as isize),
         };
+        // A successful native receive only removes its idle timeout.
+        // Keeping an early wake is safe: the clock handler rechecks all
+        // deadlines, and the next receive can use the outstanding alarm.
+        let retain_alarm = value == 0 && wait.sources == READY_DRM_SYNC
+            && super::drm_sync::native_receiver(runtime, index);
         runtime.clear_readiness_wait_at(index);
         restore_signal_mask(runtime, pid);
         // Ordinary indefinite poll/epoll completion removes no deadline.
         // I/O retries retain their conservative path because completion can
         // change provider state beyond the wait snapshot itself.
-        deadline_changed |= !ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline);
+        deadline_changed |= !retain_alarm
+            && (!ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline));
         record_syscall_result(runtime, pid, wait.context.number, value);
         if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
             .is_ok()

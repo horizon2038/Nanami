@@ -99,6 +99,12 @@ impl AsRef<super::syncobj::Snapshot> for DisplayCommit {
 }
 
 pub enum SyncWait {
+    // The dispatcher may be waiting before the launcher attaches.
+    // Never let a reused file descriptor redirect the pending receive.
+    NativeReceive {
+        broker: alloc::rc::Weak<super::virtgpu::Broker>,
+        output: Word,
+    },
     Commit(alloc::boxed::Box<super::syncobj::Waiting<DisplayCommit>>),
     Points {
         points: alloc::vec::Vec<WaitPoint>,

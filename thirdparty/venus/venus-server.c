@@ -36,6 +36,7 @@ _Static_assert(sizeof(struct request) == 48 && sizeof(struct reply) == 16, "work
 #define COMPLETE _IOW('N', 0x72, struct reply)
 #define TRANSFER_NEXT _IOWR('N', 0x73, struct request)
 #define NATIVE_ALIVE _IO('N', 0x74)
+#define NATIVE_RECEIVE _IOR('N', 0x75, struct request)
 
 static int control(int fd, unsigned long request, void *arg) {
     int rc;
@@ -272,15 +273,11 @@ static int serve_native(int fd) {
     memcpy((uint8_t *)registration.caps + bytes, &blob, sizeof(blob));
     if (control(fd, REGISTER, &registration)) goto finish;
     for (;;) {
-        struct pollfd wait = {fd, POLLIN, 0};
-        int n;
-        /* Bound orphan lifetime if the native launcher disappears. */
-        do { n = poll(&wait, 1, 30000); } while (n < 0 && errno == EINTR);
-        if (!n) {
-            if (!control(fd, NATIVE_ALIVE, NULL)) continue;
+        if (control(fd, NATIVE_RECEIVE, &message) < 0) {
+            /* Bound orphan lifetime if the native launcher disappears. */
+            if (errno == ETIMEDOUT && !control(fd, NATIVE_ALIVE, NULL)) continue;
             break;
         }
-        if (n != 1 || !(wait.revents & POLLIN) || control(fd, RECEIVE, &message)) break;
         if (message.req.context != stream.context) { errno = EPROTO; break; }
         if (message.req.op == CLOSE) { rc = 0; break; }
         if (message.req.op == BLOB) {

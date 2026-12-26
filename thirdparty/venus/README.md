@@ -217,8 +217,13 @@ submission per context. The CPU-timeline completion wakes the private
 notification port. The client checks the token, ring head and fatal bit
 before decoding a private reply snapshot. The same notification covers
 worker registration and exit. A 30-second deadline bounds the probe.
-For persistent sessions the Venus worker checks NATIVE_ALIVE on an
-idle poll timeout. Alter checks the attached launcher PID recorded at
+The native worker uses NATIVE_RECEIVE for a blocking dequeue. It
+accepts one queued command immediately or sleeps until the supervisor
+supplies the header and payload. The parked call retains the identity
+of the broker even if a thread closes and replaces the file descriptor.
+The original RECEIVE and poll path remains available to earlier workers.
+For persistent sessions the Venus worker checks NATIVE_ALIVE on a
+30 second receive timeout. Alter checks the attached launcher PID recorded at
 registration. The caller cannot supply a different PID. An unattached,
 closed or orphaned session still terminates. No periodic traffic is
 required on an active command stream.

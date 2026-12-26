@@ -556,7 +556,7 @@ fn reached(point: &mut WaitPoint, available: bool) -> bool {
 // even if the corresponding handle is destroyed or reset before WAIT_ALL.
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
     match pending {
-        SyncWait::Commit(_) => None, // retry must publish the validated commit
+        SyncWait::NativeReceive { .. } | SyncWait::Commit(_) => None, // handled directly by retry
         SyncWait::Buffer(snapshot) => snapshot.target().get().map(|_| None),
         SyncWait::Points {
             points,
@@ -647,6 +647,31 @@ pub(super) fn wait_buffer(
     park(r, pid, context, SyncWait::Buffer(Waiting::new(snapshot)), Some(deadline))
 }
 
+// Native Venus has exactly one control queue and no exit pipe. Deliver
+// the command in the waiting ioctl, including when it was already queued.
+// An idle timeout returns to the renderer for its launcher liveness check.
+pub(super) fn receive_native(
+    r: &mut Runtime,
+    pid: Word,
+    context: LinuxSyscallContext,
+    broker: &alloc::rc::Rc<crate::state::poll_objects::virtgpu::Broker>,
+) -> Result<Option<Word>, i32> {
+    let output = context.args[2];
+    match virtgpu::receive(r, pid, output, broker) {
+        Err(EAGAIN) if !broker.queue.borrow().native.as_ref().is_some_and(|n| n.closed) => {}
+        Err(EAGAIN) => return Err(EIO),
+        result => return result.map(|()| Some(0)),
+    }
+    refresh_clock(r)?;
+    let deadline = poll_deadline(r.monotonic_ticks, r.monotonic_tick_hz, 30_000_000_000);
+    let pending = SyncWait::NativeReceive { broker: alloc::rc::Rc::downgrade(broker), output };
+    park(r, pid, context, pending, Some(deadline))
+}
+
+pub(super) fn native_receiver(r: &Runtime, slot: usize) -> bool {
+    matches!(r.readiness_waiters.drm_sync.get(&slot), Some(SyncWait::NativeReceive { .. }))
+}
+
 fn park(
     r: &mut Runtime,
     pid: Word,
@@ -669,8 +694,13 @@ fn park(
     if !r.park_readiness_wait(pid, wait) {
         return Err(ENOMEM);
     }
+    let arm = if matches!(pending, SyncWait::NativeReceive { .. }) {
+        super::poll_wait::can_change_alarm(r, deadline)
+    } else {
+        deadline.is_some()
+    };
     r.readiness_waiters.drm_sync.insert(slot, pending);
-    if deadline.is_some() {
+    if arm {
         if let Err(error) = arm_clock_timer(r) {
             r.clear_readiness_wait(pid);
             return Err(error);
@@ -697,6 +727,15 @@ pub(super) fn retry(
         };
     }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
+    if let SyncWait::NativeReceive { broker, output } = pending {
+        let broker = broker.upgrade().ok_or(EIO)?;
+        let output = *output;
+        return match virtgpu::receive(r, pid, output, &broker) {
+            Err(EAGAIN) if deadline.is_some_and(|end| end <= r.monotonic_ticks) => Err(ETIMEDOUT),
+            Err(EAGAIN) => Ok(None),
+            result => result.map(|()| Some(0)),
+        };
+    }
     if let SyncWait::Commit(plan) = pending {
         if plan.target().input().get().is_none() {
             return Ok(None);
@@ -710,6 +749,7 @@ pub(super) fn retry(
     if deadline.is_some_and(|ticks| ticks <= r.monotonic_ticks) {
         return Err(match pending {
             SyncWait::Buffer(_) | SyncWait::Commit(_) => EBUSY,
+            SyncWait::NativeReceive { .. } => ETIMEDOUT,
             SyncWait::Points { .. } => ETIME,
         });
     }

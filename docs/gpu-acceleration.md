@@ -2959,3 +2959,31 @@ stale fence and bad readback. The MSI probe build booted on KVM VirtIO
 with 1 and 4 vCPUs. The Linux DRI3 Vulkan stream and stock X11 client
 both passed with independent Honoka triangle detection on each. This
 regression run had no Intel hardware and cannot validate MSI delivery.
+
+### Blocking native renderer receive
+
+A Linux native Venus control worker has one consumer and no exit
+pipe. Add NATIVE_RECEIVE to combine the previous POLLIN check and
+RECEIVE. Park a weak reference to the original broker on the graphics
+wait list when empty. A ready command takes priority at the deadline.
+The old nonblocking ioctl and Linux application workers are unchanged.
+
+Before reusing watchdog alarms, 665 host tests passed. The 1 / 4 vCPU
+profiled Honoka configuration measured 24.73 / 57.44 ms for 64 single
+property requests, 6.37 / 14.16 ms in groups of four, 54.13 / 144.14 ms
+for 32 blends, and 121.33 / 230.65 ms for 64 frames. One sample per
+configuration. The test readiness backend recorded 256 calls to
+arm_clock_timer for 128 parked receives. Each successful receive can
+leave an earlier alarm installed. The timer handler revisits the live
+deadlines when it fires. With that change the same test counts one
+arming call and correctly rearms after expiry.
+The one-vCPU rerun after 31 seconds idle also passed. Honoka advanced
+228 tiles. Single/batched queries took 24.08 / 6.34 ms, 32 blends
+53.57 ms and 64 frames 122.87 ms.
+
+After retaining earlier alarms the 1 / 4 vCPU measurements were
+24.62 / 58.75 ms for 64 queries, 6.85 / 14.57 ms batched, 54.17 /
+138.81 ms for 32 blends and 121.28 / 228.46 ms for 64 frames. The
+second 64-tile sample averaged 889 / 2638 µs Vulkan submit and wait.
+The alarm call count improved with little change in these end-to-end
+timings. 666 host tests passed.

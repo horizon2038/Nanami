@@ -4,6 +4,7 @@ use poll_objects::{drm::Device, virtgpu::MAX_COMMAND, Object};
 
 const REGISTER: Word = 0x40104e70;
 const RECEIVE: Word = 0x80304e71;
+const NATIVE_RECEIVE: Word = 0x80304e75;
 const COMPLETE: Word = 0x40104e72;
 const TRANSFER_NEXT: Word = 0xc0304e73;
 const CONTEXT: Word = 0xc010644b;
@@ -272,6 +273,95 @@ fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() 
     }
     control(&mut r, 42, 1, wire::CLOSE, 0, 0).unwrap();
     assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
+}
+
+#[test]
+fn native_receive_delivers_one_queued_or_parked_command_before_timeout() {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
+    let (mut r, worker, _) = native_worker();
+    let mut msg = [0u64; 7];
+    // The worker can start waiting before its launcher finishes ATTACH.
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(None));
+    control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
+    let deadline = r.clock_deadline.unwrap();
+    r.monotonic_ticks = deadline - 1;
+    wake_readiness_waiters(&mut r, READY_TIMER | READY_DRM_SYNC);
+    assert_eq!(r.readiness_waiters.drm_sync.len(), 1);
+    r.scratch[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+    control(&mut r, 42, 1, wire::SUBMIT, 8, 1).unwrap();
+    assert_ne!(r.readiness_changes & READY_DRM_SYNC, 0);
+    r.scratch[8] = 0;
+    r.monotonic_ticks = deadline;
+    wake_readiness_waiters(&mut r, READY_TIMER | READY_DRM_SYNC);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, 0));
+    assert_eq!((msg[0], msg[6]), (1, 0x1234));
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut msg), Err(EAGAIN));
+    call(&mut r, worker, COMPLETE, &mut [1, 0]).unwrap();
+    control(&mut r, 42, 1, wire::SUBMIT, 8, 2).unwrap();
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(Some(0)));
+    assert_eq!((msg[0], msg[6]), (2, 0x1200));
+    call(&mut r, worker, COMPLETE, &mut [2, 0]).unwrap();
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(None));
+    r.monotonic_ticks = r.clock_deadline.unwrap();
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(ETIMEDOUT as isize)));
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    control(&mut r, 42, 1, wire::CLOSE, 0, 0).unwrap();
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(Some(0)));
+    assert_eq!(msg[3] as u32, poll_objects::virtgpu::CLOSE);
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Err(EIO));
+}
+
+#[test]
+fn native_receive_reuses_earlier_live_alarm_across_a_burst() {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
+    let (mut r, worker, _) = native_worker();
+    control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
+    let mut msg = [0u64; 7];
+    r.arms.clear();
+    for sequence in 1..=128 {
+        r.monotonic_ticks += 1;
+        assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(None));
+        control(&mut r, 42, 1, wire::SUBMIT, 8, sequence).unwrap();
+        wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+        assert_eq!(msg[0], sequence as u64);
+        assert_eq!(call(&mut r, worker, COMPLETE, &mut [msg[0], 0]), Ok(Some(0)));
+    }
+    assert_eq!(r.arms.len(), 1);
+    let first = r.clock_deadline.unwrap();
+    r.monotonic_ticks = first;
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(None));
+    assert_eq!(r.arms.len(), 2);
+    assert!(r.clock_deadline.unwrap() > first);
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    assert_eq!(r.readiness_waiters.drm_sync.len(), 1);
+    r.monotonic_ticks = r.clock_deadline.unwrap();
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(ETIMEDOUT as isize)));
+}
+
+#[test]
+fn native_receive_is_private_and_cannot_follow_a_reused_fd() {
+    let mut msg = [0u64; 7];
+    let mut r = runtime();
+    let (worker, client) = register(&mut r, 2);
+    for fd in [worker, client] {
+        assert_eq!(call(&mut r, fd, NATIVE_RECEIVE, &mut msg), Err(EACCES));
+    }
+    let (mut r, worker, _) = graphics_worker(true);
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Err(EACCES));
+    let (mut r, worker, _) = native_worker();
+    assert_eq!(call(&mut r, worker, NATIVE_RECEIVE, &mut msg), Ok(None));
+    close_linux_fd(&mut r, 1, worker).unwrap();
+    let (other, _) = register(&mut r, 2);
+    assert_eq!(other, worker);
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(EIO as isize)));
+    assert_eq!(msg, [0; 7]);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
 }
 
 fn native_worker() -> (Runtime, Word, Word) {

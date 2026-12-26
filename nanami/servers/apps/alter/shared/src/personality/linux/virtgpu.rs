@@ -20,6 +20,7 @@ const RECEIVE: u32 = 0x8030_4e71;
 const COMPLETE: u32 = 0x4010_4e72;
 const TRANSFER_NEXT: u32 = 0xc030_4e73;
 const NATIVE_ALIVE: u32 = 0x4e74;
+const NATIVE_RECEIVE: u32 = 0x8030_4e75;
 #[path = "virtgpu/linear.rs"]
 mod linear;
 #[path = "virtgpu/submission.rs"]
@@ -46,7 +47,7 @@ pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> b
                 && card(r, file.resource).is_ok_and(|device| device.render.is_some())
         });
     }
-    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE)
+    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
 
@@ -101,7 +102,7 @@ pub(super) fn ioctl(
     let command = ctx.args[1] as u32;
     let address = ctx.args[2];
     let device = card(r, id)?;
-    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE) {
+    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE) {
         if device.render.is_some() {
             return Err(EACCES);
         }
@@ -163,6 +164,15 @@ pub(super) fn ioctl(
             device.master = false;
         } else {
             let broker = device.broker.clone().ok_or(EACCES)?;
+            if command == NATIVE_RECEIVE {
+                let queue = broker.queue.borrow();
+                let native = queue.native.as_ref().ok_or(EACCES)?;
+                if native.webgpu || graphics_session(r, native.session)?.root_pid != pid {
+                    return Err(EACCES);
+                }
+                drop(queue);
+                return drm_sync::receive_native(r, pid, ctx, &broker);
+            }
             if command == NATIVE_ALIVE {
                 let queue = broker.queue.borrow();
                 let native = queue.native.as_ref().ok_or(EACCES)?;
@@ -515,7 +525,7 @@ fn enqueue(
     Ok(result)
 }
 
-fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result<(), i32> {
+pub(super) fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result<(), i32> {
     let mut queue = broker.queue.borrow_mut();
     // Only the serial dispatch loop calls RECEIVE. A successful unfenced
     // SUBMIT has no client waiter. Fences remain active until their callback.

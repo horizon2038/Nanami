@@ -36,7 +36,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|multi|recovery|timeline|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
+        ''|webgpu|multi|recovery|timeline|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|dri3|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -61,7 +61,7 @@ case "${1:-}" in
             set -- gl-check venus-lvp
         fi ;;
     xfce) set -- /bin/busybox sh /bin/alter-xfce.sh ;;
-    x11|dri3|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
+    x11|xcb|xlib|dri3|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
     kms|atomic|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;
     *) exit 2 ;;
 esac

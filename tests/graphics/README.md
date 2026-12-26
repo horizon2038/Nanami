@@ -259,6 +259,20 @@ window, checks the OpenGL renderer and every frame's readback, swaps
 the buffers and holds the window for the independent screen check.
 This path requires the CPU WSI ICD when using Venus.
 
+## Packaged Vulkan-Tools client
+
+After staging Xorg, install the unmodified distribution program and
+its shared libraries with `bash tests/graphics/stage-vkcube.sh out/lvp-root /usr/bin/vkcube`.
+The package must support `--wsi xcb` and `--wsi xlib`. Rebuild the
+image and replace `--vulkan-x11` in the commands above with either
+`--vkcube xcb` or `--vkcube xlib`. Both the direct Lavapipe path and the
+separately staged Venus CPU WSI path run 180 frames. The harness looks
+for a textured 320 by 320 window with a gray clear color at any screen
+position, requires two visibly different captures at the same position
+and checks successful exits of vkcube, Xorg, xinit and any renderer
+worker. The captures are cube-first.ppm and cube.ppm in the run directory.
+This check depends on the Vulkan-Tools demo's frame contents.
+
 ## DRI3 and Present
 
 The Vulkan fixture also links libxcb-dri3 and libxcb-present. Build the

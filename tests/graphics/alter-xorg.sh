@@ -13,7 +13,9 @@ config=/etc/X11/xorg-nanami.conf
 if [ "${2:-}" = dri3 ]; then
     config=/etc/X11/xorg-nanami-dri3.conf
 fi
-if [ "${2:-}" = glx11 ]; then
+if [ "${2:-}" = xcb ] || [ "${2:-}" = xlib ]; then
+    set -- /usr/bin/vkcube --wsi "$2" --width 320 --height 320 --c 180
+elif [ "${2:-}" = glx11 ]; then
     set -- /bin/busybox env MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
         LIBGL_ALWAYS_SOFTWARE=1 /bin/gl-check "$1" x11
 else

@@ -1575,3 +1575,28 @@ reduced time in all configurations, while four vCPUs were slower
 than one for the same workload. These are Vulkan operations between
 separate allocations on CPU Lavapipe. They measure the combined queue,
 scheduler and memory costs. They cannot establish PCIe or VRAM bandwidth.
+
+### Distribution Vulkan-Tools on Xorg
+
+Use Ubuntu's unmodified vulkan-tools 1.4.341.0+dfsg1-1 x86-64 vkcube
+with an explicit XCB or Xlib WSI, 320 by 320, 180 frames. Keep the
+normal modesetting Xorg and run either direct Lavapipe or Venus with
+the CPU WSI Mesa build. The application reported a CPU device in the
+initial direct XCB and Venus Xlib console checks. Both exited cleanly
+before a fixed-delay capture could show a frame. Poll for the window
+on Honoka instead, checking constant borders and a varied interior,
+then compare two captures at the same origin. Require change in over
+5 percent of RGB components and zero exit status from each process
+leader including Xorg. Switching the clear-color search from a full
+image regexp to coarse candidate sampling with full border validation
+reduced a rejected desktop scan from 330 to 14 ms in a host replay.
+The same replay located the running client at (84, 110) in 12 ms.
+
+All eight combinations passed the motion and exit checks in KVM with
+VirtIO MSI-X, using both WSIs and both software backends on 1 and 4
+vCPUs. The first Venus XCB (1) and Xlib (4) runs used the original
+full-resolution search. The six other runs captured 26.3 to 29.0
+percent changed components with the faster search. One Venus Xlib (1)
+boot stopped in firmware and was repeated. The result covers application
+compatibility and motion. It does not measure a refresh rate or exercise
+a hardware renderer.

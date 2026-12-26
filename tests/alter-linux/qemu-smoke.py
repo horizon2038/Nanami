@@ -67,6 +67,8 @@ parser.add_argument("--venus-profile", action="store_true",
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
 presentation = parser.add_mutually_exclusive_group()
+presentation.add_argument("--vkcube", dest="vulkan_output", choices=("xcb", "xlib"),
+                          help="exercise the packaged Vulkan-Tools cube under Xorg")
 presentation.add_argument("--vulkan-xfce", dest="vulkan_output", action="store_const", const="xfce",
                          help="launch Xfce and verify a managed Vulkan XCB window")
 presentation.add_argument("--vulkan-dri3", dest="vulkan_output", action="store_const", const="dri3",
@@ -136,6 +138,9 @@ if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
+cube = output in ("xcb", "xlib")
+if cube and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
+    parser.error("--vkcube supports direct or --venus-drm --venus-cpu-wsi")
 if output == "xfce" and not (args.venus_drm and args.venus_cpu_wsi):
     parser.error("--vulkan-xfce requires --venus-drm --venus-cpu-wsi")
 if output == "dri3" and not args.venus_drm:
@@ -174,13 +179,15 @@ if output or venus_test:
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
+    elif cube:
+        args.program = [f"busybox sh /bin/alter-xorg.sh lvp {output}"]
     elif output == "glx11":
         args.program = ["busybox sh /bin/alter-xorg.sh lvp glx11"]
     elif output == "x11":
         args.program = ["busybox sh /bin/alter-xorg.sh"]
     else:
         args.program = [f"vk-check lvp {output}"]
-if (venus_test or output in ("x11", "glx11")) and not args.diagnostics:
+if (venus_test or cube or output in ("x11", "glx11")) and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
     parser.error("choose --exit-diagnostics or --diagnostics")
@@ -244,6 +251,38 @@ def read_ppm(path):
     if magic != b"P6" or maximum != b"255":
         raise RuntimeError(f"Unexpected QEMU PPM format: {path}")
     return width, height, pixels
+
+
+def cube_surface(path):
+    # Xorg has a black root. Locate the application's square by its
+    # solid clear color along the edges. Do not assume a desktop origin.
+    width, height, pixels = read_ppm(path)
+    side = 320
+    stride = width * 3
+    span = side * 3
+    # Sample the red channel at eight-pixel intervals for candidate
+    # gray values. Confirm all three channels at full resolution.
+    candidates = set(re.findall(rb"([^\x00\xff])\1{39}", pixels[::24]))
+    for shade in candidates:
+        color = shade * 3
+        border = color * side
+        offset = 0
+        while (start := pixels.find(border, offset)) >= 0:
+            offset = start + span
+            x, y = start // 3 % width, start // stride
+            if start % 3 or x + side > width or y + side > height:
+                continue
+            end = start + (side - 1) * stride
+            if pixels[end:end + span] != border or pixels[start - 3:start] == color:
+                continue
+            rows = [pixels[i:i + span] for i in range(start, end + 1, stride)]
+            if any(row[:3] != color or row[-3:] != color for row in rows):
+                continue
+            frame = b"".join(rows)
+            clear = frame.count(color)
+            if side * side // 5 < clear < side * side * 9 // 10 and len(set(frame)) > 16:
+                return (x, y), frame
+    return None
 
 
 def has_triangle(path):
@@ -475,6 +514,26 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # The final name and thread group may arrive in a later
                 # serial read than the exit status. Await the whole record.
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
+            if cube:
+                screenshot = logs / "cube.ppm"
+                previous = []
+                def verify_cube(text):
+                    if guest_exit(text):
+                        raise RuntimeError("vkcube exited before two distinct frames reached scanout")
+                    screenshot.unlink(missing_ok=True)
+                    send(f"screendump {screenshot}")
+                    capture = cube_surface(screenshot)
+                    if capture is None:
+                        return False
+                    origin, frame = capture
+                    if not previous or previous[0] != origin:
+                        previous[:] = [origin, frame]
+                        screenshot.replace(logs / "cube-first.ppm")
+                        return False
+                    # Changes must cover more than a cursor or blinking text.
+                    return sum(a != b for a, b in zip(previous[1], frame)) > len(frame) // 20
+                wait_for(verify_cube)
+                print(f"PASS vkcube {output} motion on Honoka", flush=True)
             if args.freebsd_kms or output in ("kms", "gbm", "x11", "glx11", "dri3", "atomic", "xfce"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
@@ -552,8 +611,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     + device[1] + rf' image="{worker}"', exited[0]
                 ):
                     raise RuntimeError("Native graphics worker identity or exit mismatch")
-            if venus_test or output in ("x11", "glx11") or args.webgpu_lvp:
-                client = "gl-check" if output == "glx11" else {
+            if venus_test or cube or output in ("x11", "glx11") or args.webgpu_lvp:
+                client = "vkcube" if cube else "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
                     "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
                     "timeline": "vk-check",
@@ -570,7 +629,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         if len(victims) != 1 or victims[0] in leaders:
                             raise RuntimeError("Expected a distinct client to exit immediately after submit")
                 # xinit can return success even if the server aborted on teardown.
-                required = (client, "Xorg", "xinit") if output in ("x11", "glx11", "dri3", "xfce") else (client,)
+                required = (client, "Xorg", "xinit") if cube or output in ("x11", "glx11", "dri3", "xfce") else (client,)
                 if output == "xfce":
                     required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout", "xfce4-session")
                 for image in required:

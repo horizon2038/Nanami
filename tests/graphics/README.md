@@ -487,3 +487,14 @@ test-only validation and commit, page flip, poll and event consumption.
 The harness checks pixels on Honoka and the status of the actual process.
 The fixture returns the C source line on assertion failure. Add
 --diagnostics to inspect the translated requests in serial.log.
+
+## Timeline semaphore and transfer measurements
+
+Run `vk-check lvp timeline` on Linux. In a staged graphics guest
+use `--graphics --program 'vk-check lvp timeline' --exit-diagnostics`
+or `--venus-drm timeline`. The fixture requires timeline semaphore
+support. Each pass reports elapsed nanoseconds for 16 MiB in each
+direction and checks all transferred bytes. Compare depths 1 and 4
+on the same backend. A slot is 256 KiB. There is one queue submit per
+slot and one completion wait per group. Lavapipe device-local memory
+resides in host RAM.

@@ -1547,3 +1547,31 @@ worker callbacks and client ioctls. The plain sync-check regressions
 passed on legacy framebuffer (1 vCPU) and VirtIO (4 vCPUs) after the
 first regression command terminated before entering the fixture.
 These are control fences, distinct from Vulkan timeline semaphores.
+
+### Vulkan timeline semaphore transfers
+
+Measure 64 copies of 256 KiB per direction per pass. Change the source
+and clear the destination before every group, verify every returned
+byte, test a zero-timeout wait on a future value, signal on the host
+and verify exact GPU queue counter values above 2^40. Groups have one
+or four slots, in the order 1, 4, 4, 1. One submit per copy, one host
+wait per group. Each submit waits for the preceding group. Disjoint
+slots in a group have no data dependency on each other. Exclude one
+warmup group per pass, CPU pattern generation and comparisons.
+
+Elapsed ms per 16 MiB including queue submission and completion wait.
+Each cell lists both repetitions. All four KVM boots used VirtIO MSI-X.
+
+| Software path | vCPUs | Upload 1 | Download 1 | Upload 4 | Download 4 |
+| --- | --- | --- | --- | --- | --- |
+| Host Linux direct | host | 8.24 / 8.82 | 8.19 / 8.63 | 3.90 / 3.93 | 4.25 / 4.11 |
+| Alter/Linux direct | 1 | 16.56 / 16.34 | 16.31 / 17.22 | 7.38 / 7.47 | 7.34 / 7.66 |
+| Alter/Linux Venus | 1 | 28.07 / 27.89 | 27.45 / 28.14 | 10.12 / 10.15 | 10.80 / 10.29 |
+| Alter/Linux direct | 4 | 62.67 / 60.06 | 56.31 / 57.25 | 35.25 / 38.34 | 33.89 / 32.32 |
+| Alter/Linux Venus | 4 | 46.42 / 47.42 | 46.35 / 44.60 | 35.59 / 37.30 | 19.95 / 17.18 |
+
+The last counter was 1099511628308 in all five runs. Four slots
+reduced time in all configurations, while four vCPUs were slower
+than one for the same workload. These are Vulkan operations between
+separate allocations on CPU Lavapipe. They measure the combined queue,
+scheduler and memory costs. They cannot establish PCIe or VRAM bandwidth.

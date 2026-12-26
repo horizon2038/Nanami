@@ -192,6 +192,7 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 #include "multi.h"
+#include "timeline.h"
 
 int main(int argc, char **argv) {
     if (argc == 3 && (!strcmp(argv[2], "multi") || !strcmp(argv[2], "recovery")))
@@ -200,6 +201,7 @@ int main(int argc, char **argv) {
 }
 
 static int render(int argc, char **argv, unsigned client, int gate, int abrupt) {
+    int timeline = argc == 3 && !strcmp(argv[2], "timeline");
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
@@ -207,8 +209,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
-    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery]\n", argv[0]);
+    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -226,7 +228,21 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VkPhysicalDevice gpu = select_device(instance, argv[1]);
     vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
     uint32_t family = select_queue(gpu);
+    VkPhysicalDeviceTimelineSemaphoreFeatures features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+    };
+    if (timeline) {
+        VkPhysicalDeviceFeatures2 query = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &features,
+        };
+        vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (!features.timelineSemaphore) {
+            fprintf(stderr, "Timeline semaphores unavailable\n");
+            return EXIT_FAILURE;
+        }
+    }
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
+        .pNext = timeline ? &features : NULL,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
         .enabledExtensionCount = swap ? 1 : 0, .ppEnabledExtensionNames = &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
@@ -236,6 +252,12 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     }, NULL, &device));
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
+    if (timeline) {
+        timeline_transfers(queue, family);
+        vkDestroyDevice(device, NULL);
+        vkDestroyInstance(instance, NULL);
+        return EXIT_SUCCESS;
+    }
     uint64_t ready = now_ns();
     VkBuffer out;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){

@@ -36,7 +36,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|multi|recovery|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
+        ''|webgpu|multi|recovery|timeline|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -45,7 +45,7 @@ case "${1:-}" in
     native) exec /bin/venus-server "$icds/lvp_icd.json" --native ;;
     info) set -- vulkaninfo --summary ;;
     sync) set -- sync-check venus ;;
-    multi|recovery) set -- vk-check venus-lvp "$1" ;;
+    multi|recovery|timeline) set -- vk-check venus-lvp "$1" ;;
     native-webgpu)
         export VK_DRIVER_FILES="$icds/lvp_icd.json"
         exec /bin/webgpu-worker ;;

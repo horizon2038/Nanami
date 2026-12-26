@@ -48,7 +48,7 @@ parser.add_argument("--program", action="append", help="guest basename and optio
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
 venus = parser.add_mutually_exclusive_group()
-venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery"),
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline"),
                    help="launch the session worker and use Mesa Venus through renderD128")
 venus.add_argument("--freebsd-kms", action="store_true",
                    help="check the FreeBSD amd64 KMS ABI using CPU-generated test pixels")
@@ -556,6 +556,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 client = "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
                     "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
+                    "timeline": "vk-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
                 if venus_test in ("multi", "recovery"):

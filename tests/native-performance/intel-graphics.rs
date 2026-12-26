@@ -60,6 +60,8 @@ mod pci_layout;
 pub mod pci_uapi;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/profile.rs"]
 mod profile;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/topology.rs"]
+mod topology;
 use gen9::{Rect, Registers};
 
 fn call_port(
@@ -992,3 +994,31 @@ fn damage_rectangles_validate_and_clip_without_overflow() {
 #[path = "gpu/runtime.rs"]
 mod resource_runtime;
 pub use resource_runtime::{ipc, request_memory_create, request_notification_port_copy};
+
+#[test]
+fn gen9_fuses_preserve_sparse_slice_and_eu_masks() {
+    let mut hw = registers();
+    hw.write(0x9120, (5 << 25) | (10 << 20));
+    hw.write(0x9134, 0xff11_ff01);
+    hw.write(0x9138, u32::MAX);
+    hw.write(0x913c, 0x0002_0000);
+    let found = topology::Topology::read(&hw).unwrap();
+    assert_eq!((found.slices, found.subslices), (5, 5));
+    assert_eq!(found.eu_masks, [[254, 0, 238, 0], [0; 4], [255, 0, 253, 0]]);
+    assert_eq!(found.eu_count(), 28);
+}
+
+#[test]
+fn gen9_rejects_unreadable_or_empty_fuses_and_contradictory_eu_masks() {
+    let mut hw = registers();
+    for fuse in [0, u32::MAX, (1 << 25) | (15 << 20)] {
+        hw.write(0x9120, fuse);
+        assert_eq!(
+            topology::Topology::read(&hw),
+            Err(RequestError::Unsupported)
+        );
+    }
+    hw.write(0x9120, 1 << 25);
+    hw.write(0x9134, 0x00ff_0000);
+    assert_eq!(topology::Topology::read(&hw), Err(RequestError::Protocol));
+}

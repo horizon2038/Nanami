@@ -835,3 +835,18 @@ desktop packages installed.
 
 Both CPU counts passed again after stripping the build RUNPATH and
 including C.UTF-8 locale data, with all required leader exits enforced.
+
+### Gen9 topology
+
+After GT and render forcewake are acknowledged, read slice enables,
+the common subslice-disable mask and per-slice EU disable fields. Keep
+the exact per-subslice masks, including holes, and reject missing or
+contradictory fuses. A failed read leaves the existing BCS path usable.
+Two new topology cases and the remaining Intel host checks passed (63
+total). These test register decoding in memory. Physical fuses and
+actual forcewake behavior remain unverified.
+
+Register references are the [i915 GT definitions](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_gt_regs.h.html#601)
+and [Gen9 SSEU discovery](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_sseu.c.html#377).
+This decoder covers the GT layout on the current PCI list, excluding
+Gen9 LP and Broadwell.

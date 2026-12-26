@@ -15,6 +15,7 @@ mod handoff;
 mod hardware;
 mod pci_layout;
 mod profile;
+mod topology;
 mod vbt;
 use hardware::Scanout;
 use nanami_client::{device, gfx, pci};

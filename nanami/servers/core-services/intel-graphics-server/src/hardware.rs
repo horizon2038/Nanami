@@ -488,6 +488,20 @@ impl Scanout {
             } else {
                 crate::blt::Engine::new(&mut self.hardware, entries, self.timer)?
             };
+            // A live BCS owns both GT and render forcewake. Query fuses
+            // only in that interval. A missing topology cannot disable BCS.
+            match crate::topology::Topology::read(&self.hardware) {
+                Ok(topology) => {
+                    nanami_runtime::println!(
+                    "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
+                    topology.slices, topology.subslices, topology.eu_count(), topology.eu_masks
+                )
+                }
+                Err(error) => nanami_runtime::println!(
+                    "[intel-graphics] Gen9 topology unavailable: {}",
+                    error
+                ),
+            }
             Ok(engine)
         })();
         match result {

@@ -19,6 +19,11 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+static int compare_ns(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
 static void check(int success, const char *op) {
     if (!success) {
         fprintf(stderr, "%s failed (EGL %#x)\n", op, eglGetError());
@@ -93,15 +98,21 @@ int main(int argc, char **argv) {
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
     glViewport(0, 0, SIDE, SIDE);
-    uint64_t elapsed = 0;
+    const int profiling = getenv("NANAMI_VENUS_PROFILE") != NULL;
+    uint64_t elapsed = 0, draw = 0, latency[FRAMES];
     for (unsigned frame = 0; frame <= FRAMES; ++frame) {
         memset(pixels, 0, sizeof(pixels));
         start = now_ns();
         glClearColor(1, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        uint64_t mid = profiling ? now_ns() : start;
         glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        if (frame) elapsed += now_ns() - start;
+        if (frame) {
+            latency[frame - 1] = now_ns() - start;
+            elapsed += latency[frame - 1];
+            draw += mid - start;
+        }
         check(glGetError() == GL_NO_ERROR, "OpenGL draw and readback");
         for (unsigned i = 0; i < SIDE * SIDE; ++i) {
             unsigned sum = i % SIDE + i / SIDE + 1;
@@ -111,6 +122,14 @@ int main(int argc, char **argv) {
                 return EXIT_FAILURE;
             }
         }
+    }
+    if (profiling) {
+        qsort(latency, FRAMES, sizeof(*latency), compare_ns);
+        printf("draw-ns=%llu read-ns=%llu frame-ns p50=%llu p95=%llu max=%llu\n",
+               (unsigned long long)(draw / FRAMES), (unsigned long long)((elapsed - draw) / FRAMES),
+               (unsigned long long)latency[(FRAMES - 1) / 2],
+               (unsigned long long)latency[(FRAMES * 95 + 99) / 100 - 1],
+               (unsigned long long)latency[FRAMES - 1]);
     }
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(program);

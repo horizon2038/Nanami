@@ -481,3 +481,24 @@ motivates matched runs with per-stage profiling. No hardware rendering,
 native transport, swapchain presentation or desktop integration is inferred.
 Host regression totals reached 442, including the loss of an active worker,
 wrong completion token, rejected blobs and ownership of the copied command.
+
+### Matched scanout reruns
+
+With VirtIO VGA and MSI-X for both CPU configurations, the rebuilt worker
+and exclusive CONTEXT_INIT reservation passed the 64-frame Vulkan and KMS
+checks again. CPU rendering, wall times with exit diagnostics only.
+
+| vCPUs | Init ms | Mean submit µs | Mean wait µs | Sum µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1198.84 | 36.24 | 985.80 | 1022.04 |
+| 4 | 2666.29 | 48.14 | 963.93 | 1012.07 |
+
+Two Zink runs per configuration (same display, shader cache disabled, 64
+measured frames with a blocking readback) reproduced the slowdown.
+
+| vCPUs | Init ms | Mean draw + read µs |
+| ---: | ---: | ---: |
+| 1 | 1436.21 | 1407.05 |
+| 4 | 3049.74 | 4607.57 |
+| 1 | 1680.20 | 1390.16 |
+| 4 | 2709.93 | 4378.59 |

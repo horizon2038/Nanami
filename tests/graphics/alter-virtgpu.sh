@@ -4,6 +4,15 @@ set -eu
 export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=true
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
+if [ "${1:-}" = profile ]; then
+    shift
+    export NANAMI_VENUS_PROFILE=1
+    case "${1:-}" in
+        ''|zink|kms|info) ;;
+        *[!0-9]*) exit 2 ;;
+        *) export LP_NUM_THREADS="$1"; shift ;;
+    esac
+fi
 case "${1:-}" in
     info) set -- vulkaninfo --summary ;;
     zink)

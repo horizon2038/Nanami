@@ -131,3 +131,12 @@ For the normal libdrm path, add the [session worker](../../thirdparty/venus/READ
 and use `--venus-drm` in place of `--venus-vtest`. The two modes are
 mutually exclusive. The worker and client select distinct ICDs. An optional
 `--key-interval 0.12` shortens command input in KVM.
+
+Append `--venus-profile` to `--venus-drm zink` to print the mean time
+issuing the draw, mean blocking readback time, frame median, p95 and worst
+frame. The worker also counts submissions, requested fences, blob creations
+and control bytes across the **whole** application lifetime. Receive and
+dispatch timings include scheduling delays. The application and worker run
+concurrently, so do not add their timings. The optional `--lp-threads N`
+sets LP_NUM_THREADS only for a profiling run. Compare with an unprofiled
+run on the same device at the same CPU count.

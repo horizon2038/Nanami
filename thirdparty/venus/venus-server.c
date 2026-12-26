@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <inttypes.h>
+#include <time.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -107,6 +109,12 @@ static void dispatch(int fd, struct request *req, void *command) {
     if (blob >= 0) close(blob);
 }
 
+static uint64_t now_ns(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
+    return (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
 static int serve(int fd, int client, int start) {
     static struct { struct capabilities info; uint64_t caps[MAX_CAPS / 8]; } registration;
     static struct { struct request req; uint64_t data[MAX_COMMAND / 8]; } message;
@@ -118,15 +126,38 @@ static int serve(int fd, int client, int start) {
     if (control(fd, REGISTER, &registration) < 0) return -1;
     if (write(start, "1", 1) != 1) return -1;
     close(start);
+    const int profile = getenv("NANAMI_VENUS_PROFILE") != NULL;
+    uint64_t submits = 0, fences = 0, blobs = 0, bytes_in = 0, max_size = 0;
+    uint64_t receive_ns = 0, submit_ns = 0;
     struct pollfd fds[] = {{fd, POLLIN, 0}, {client, POLLIN, 0}};
     for (;;) {
         int rc = poll(fds, 2, -1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) return -1;
-        if (fds[1].revents) return 0;
+        if (fds[1].revents) {
+            if (profile && submits) {
+                printf("venus submits=%" PRIu64 " fences=%" PRIu64 " blob-count=%" PRIu64
+                       " command-bytes=%" PRIu64 " max=%" PRIu64 "\n"
+                       "receive-mean-ns=%" PRIu64 " dispatch-mean-ns=%" PRIu64 "\n",
+                       submits, fences, blobs, bytes_in, max_size, receive_ns / submits,
+                       submit_ns / submits);
+            }
+            return 0;
+        }
         if (!(fds[0].revents & POLLIN)) { errno = EIO; return -1; }
+        uint64_t before = profile ? now_ns() : 0;
         if (control(fd, RECEIVE, &message) < 0) return -1;
+        uint64_t after = profile ? now_ns() : 0;
         dispatch(fd, &message.req, message.data);
+        if (profile && message.req.op == SUBMIT) {
+            submit_ns += now_ns() - after;
+            receive_ns += after - before;
+            ++submits;
+            fences += !!(message.req.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT);
+            bytes_in += message.req.length;
+            if (max_size < message.req.length) max_size = message.req.length;
+        }
+        if (profile && message.req.op == BLOB) ++blobs;
     }
 }
 

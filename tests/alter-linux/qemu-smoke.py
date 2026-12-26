@@ -37,6 +37,10 @@ venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", 
                    help="launch the session worker and use Mesa Venus through renderD128")
 venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
+parser.add_argument("--venus-profile", action="store_true",
+                    help="report worker and Zink timings for --venus-drm")
+parser.add_argument("--lp-threads", type=int,
+                    help="override Lavapipe thread count for a --venus-profile run")
 parser.add_argument("--vulkan-kms", action="store_true",
                     help="run vk-check lvp kms and verify the triangle on the composited display")
 parser.add_argument("--ctrl-c-after", type=float,
@@ -75,6 +79,10 @@ parser.add_argument("--internet", action="store_true", help="allow outbound NAT 
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
 venus_test = args.venus_drm or args.venus_vtest
+if args.venus_profile and not args.venus_drm:
+    parser.error("--venus-profile requires --venus-drm")
+if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 0):
+    parser.error("--lp-threads requires --venus-profile and a non-negative count")
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 if args.vulkan_kms or venus_test:
@@ -85,6 +93,9 @@ if args.vulkan_kms or venus_test:
             parser.error("--vulkan-kms requires the Vulkan draw fixture")
         test = "kms" if args.vulkan_kms else ("" if venus_test == "vulkan" else venus_test)
         script = "alter-virtgpu" if args.venus_drm else "alter-venus"
+        if args.venus_profile:
+            threads = "" if args.lp_threads is None else f"{args.lp_threads} "
+            test = f"profile {threads}{test}"
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
     else:
         args.program = ["vk-check lvp kms"]

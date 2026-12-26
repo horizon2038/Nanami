@@ -286,6 +286,8 @@ static void transfer_check(int fd) {
            PAIRS, SIZE, (long long)elapsed[0], (long long)elapsed[1]);
 }
 
+#include "kms-transfer.h"
+
 static void render_fence(void) {
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -298,6 +300,7 @@ static void render_fence(void) {
     };
     CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &context) == 0);
     transfer_check(fd);
+    transfer_flip(fd);
     struct drm_syncobj_create sync = {0};
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync) == 0);
     struct drm_virtgpu_execbuffer submit = {

@@ -1,7 +1,11 @@
 //! One fixed virtual connector, CRTC and primary plane. Linux property
 //! numbers are opaque IDs. Legacy opens keep the original property view.
 use super::*;
-use crate::state::poll_objects::drm::PropertyBlob;
+use crate::state::poll_objects::{
+    drm::{AtomicCommit, PropertyBlob},
+    syncobj::Snapshot,
+    virtgpu::Signal,
+};
 use alloc::rc::Rc;
 
 const RECT_BYTES: usize = 16; // drm_mode_rect has four signed i32 coordinates.
@@ -29,7 +33,9 @@ const CRTC_Y: u32 = TYPE + 10;
 const CRTC_W: u32 = TYPE + 11;
 const CRTC_H: u32 = TYPE + 12;
 const FB_DAMAGE_CLIPS: u32 = TYPE + 13;
-const CRTC_PROPS: &[u32] = &[ACTIVE, MODE_ID];
+const IN_FENCE_FD: u32 = TYPE + 14;
+const OUT_FENCE_PTR: u32 = TYPE + 15;
+const CRTC_PROPS: &[u32] = &[ACTIVE, MODE_ID, OUT_FENCE_PTR];
 const CONNECTOR_PROPS: &[u32] = &[CRTC_ID];
 const PLANE_PROPS: &[u32] = &[
     TYPE,
@@ -44,6 +50,7 @@ const PLANE_PROPS: &[u32] = &[
     CRTC_W,
     CRTC_H,
     FB_DAMAGE_CLIPS,
+    IN_FENCE_FD,
 ];
 const MAX_PROPERTIES: usize = CRTC_PROPS.len() + CONNECTOR_PROPS.len() + PLANE_PROPS.len();
 
@@ -68,6 +75,7 @@ pub(super) fn set_cap(device: &mut Device, cap: Word, value: Word) -> Result<(),
 }
 
 pub(super) fn reset_mode(device: &mut Device) {
+    device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
     if let Some(blobs) = device.blobs.as_mut() {
         blobs.active = 0;
         blobs.damage = None;
@@ -166,6 +174,8 @@ fn property(r: &Runtime, pid: Word, data: &mut [u8]) -> Result<(), i32> {
         CRTC_ID => ("CRTC_ID", OBJECT, &[OBJ_CRTC as Word]),
         FB_ID => ("FB_ID", OBJECT, &[OBJ_FB as Word]),
         FB_DAMAGE_CLIPS => ("FB_DAMAGE_CLIPS", BLOB, &[]),
+        IN_FENCE_FD => ("IN_FENCE_FD", SIGNED, &[Word::MAX, i32::MAX as Word]),
+        OUT_FENCE_PTR => ("OUT_FENCE_PTR", RANGE, &[0, Word::MAX]),
         SRC_X => ("SRC_X", RANGE, UNITS),
         SRC_Y => ("SRC_Y", RANGE, UNITS),
         SRC_W => ("SRC_W", RANGE, UNITS),
@@ -239,6 +249,7 @@ impl Scanout {
     fn value(self, key: u32) -> Word {
         match key {
             TYPE => 1, // Primary
+            IN_FENCE_FD => Word::MAX,
             _ if self.fb == 0 => 0,
             ACTIVE => 1,
             MODE_ID => self.mode as Word,
@@ -294,7 +305,22 @@ pub(super) fn connector(r: &Runtime, pid: Word, id: Word, data: &mut [u8]) -> Re
 // Keep the connector and plane's CRTC_ID slots distinct. Each object and
 // writable property may occur once. Copy the four arrays once, then validate
 // using only the snapshot, including for TEST_ONLY.
-fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> {
+pub(in super::super) fn submit_commit(
+    r: &mut Runtime,
+    pid: Word,
+    file: LinuxFile,
+    address: Word,
+) -> Result<Option<AtomicCommit>, i32> {
+    if file.kind != LinuxFileKind::Drm {
+        return Err(ENOTTY);
+    }
+    let id = file.resource;
+    if device(r, id)?.render.is_some() {
+        return Err(EACCES);
+    }
+    let mut packet = [0; 56];
+    super::super::copyin_bytes(r, pid, address, &mut packet)?;
+    let data = &packet[..];
     require_master(r, id)?;
     let d = device(r, id)?;
     let flags = get32(data, 0);
@@ -344,6 +370,8 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
         ..current
     };
     let mut updates = [None; MAX_PROPERTIES];
+    let mut acquire = Word::MAX;
+    let mut release = 0;
     let mut index = 0;
     for i in 0..count {
         let obj = get32(&objects, i * 4);
@@ -361,6 +389,14 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
                 return Err(EINVAL);
             }
             match key {
+                IN_FENCE_FD => acquire = value,
+                OUT_FENCE_PTR => {
+                    release = value;
+                    if release != 0 {
+                        // A test or subsequent failure leaves no descriptor.
+                        output(r, pid, release, &(-1i32).to_le_bytes())?;
+                    }
+                }
                 FB_ID => next.fb = u32::try_from(value).map_err(|_| EINVAL)?,
                 FB_DAMAGE_CLIPS => next.damage = u32::try_from(value).map_err(|_| EINVAL)?,
                 MODE_ID => next.mode = u32::try_from(value).map_err(|_| EINVAL)?,
@@ -385,7 +421,7 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
         .chain(PLANE_PROPS)
         .enumerate()
     {
-        if key == FB_DAMAGE_CLIPS {
+        if matches!(key, FB_DAMAGE_CLIPS | IN_FENCE_FD | OUT_FENCE_PTR) {
             continue;
         }
         if next.fb == 0 && key >= SRC_X && updates[i].is_none() {
@@ -418,24 +454,119 @@ fn commit(r: &mut Runtime, pid: Word, id: Word, data: &[u8]) -> Result<(), i32> 
     } else {
         None
     };
-    if test {
-        return Ok(());
-    }
-    if next.fb != 0 {
-        // Damage is a hint. Overlapping rectangles must never multiply
-        // the copy cost beyond one framebuffer.
-        let partial = current.fb != 0
-            && next.mode == current.mode
-            && !d.full_update
-            && copied_pixels < next.width as u64 * next.height as u64;
-        let hint = clips.as_deref().filter(|_| partial);
-        flip(r, id, next.fb, event.then(|| get64(data, 48)), hint)?;
+    // Explicit sync takes precedence. Otherwise wait on the current
+    // writers to the selected PRIME view, never on concurrent readers.
+    let input = if acquire != Word::MAX {
+        if acquire > i32::MAX as Word || next.fb == 0 {
+            return Err(EINVAL);
+        }
+        let file = r.linux_file(pid, acquire).ok_or(EINVAL)?;
+        match r.poll_objects.get(file.resource) {
+            Some(Object::DrmFence(sync)) if file.kind == LinuxFileKind::DrmFence => {
+                sync.snapshot.clone()
+            }
+            _ => return Err(EINVAL),
+        }
+    } else if next.fb != 0 {
+        let fb = d.framebuffers.get(&next.fb).ok_or(ENOENT)?;
+        let view = d.buffers.get(&fb.handle).ok_or(ENOENT)?.view;
+        r.poll_objects.dma_reservations.snapshot(view, false)
     } else {
-        device_mut(r, id)?.current = 0;
+        Snapshot::Ready(Signal::default())
+    };
+    if test {
+        return Ok(None);
+    }
+    // Damage is a hint. Overlapping rectangles must never multiply
+    // the copy cost beyond one framebuffer.
+    let partial = current.fb != 0
+        && next.mode == current.mode
+        && !d.full_update
+        && copied_pixels < next.width as u64 * next.height as u64;
+    let plan = AtomicCommit {
+        device: id,
+        epoch: d.scanout_epoch,
+        input,
+        output: release,
+        fb: next.fb,
+        mode: next.mode,
+        damage: clips.map(|bytes| (next.damage, bytes)),
+        partial,
+        cookie: event.then(|| get64(data, 48)),
+    };
+    if plan.input.get().is_none() {
+        return Ok(Some(plan));
+    }
+    resume_commit(r, pid, plan)?;
+    Ok(None)
+}
+
+pub(in super::super) fn resume_commit(
+    r: &mut Runtime,
+    pid: Word,
+    plan: AtomicCommit,
+) -> Result<(), i32> {
+    let id = plan.device;
+    let d = device(r, id)?;
+    require_master(r, id)?;
+    if !d.atomic || d.scanout_epoch != plan.epoch {
+        return Err(EBUSY);
+    }
+    if plan.fb != 0 && !d.framebuffers.contains_key(&plan.fb) {
+        return Err(ENOENT);
+    }
+    match plan.input.get() {
+        None => return Err(EBUSY),
+        Some(0) => {}
+        Some(error) => return Err(error),
+    }
+
+    // Reserve and copy out before changing scanout. Do not allocate an
+    // fd while parked. Roll back the descriptor if the transfer fails.
+    let out = if plan.output != 0 {
+        let fence = Rc::new(core::cell::Cell::new(None));
+        let file = Snapshot::Single(fence.clone());
+        let fd = eventfd::allocate(
+            r,
+            pid,
+            LinuxFileKind::DrmFence,
+            Object::DrmFence(file.into()),
+            LINUX_O_CLOEXEC,
+        )?;
+        if let Err(error) = output(r, pid, plan.output, &(fd as i32).to_le_bytes()) {
+            descriptors::close_linux_fd(r, pid, fd)?;
+            return Err(error);
+        }
+        Some((fd, fence))
+    } else {
+        None
+    };
+    if plan.fb != 0 {
+        let hint = plan
+            .damage
+            .as_ref()
+            .filter(|_| plan.partial)
+            .map(|(_, b)| b.as_ref());
+        if let Err(error) = flip(r, id, plan.fb, plan.cookie, hint) {
+            if let Some((fd, _)) = out {
+                descriptors::close_linux_fd(r, pid, fd)?;
+                output(r, pid, plan.output, &(-1i32).to_le_bytes())?;
+            }
+            return Err(error);
+        }
+    } else {
+        let device = device_mut(r, id)?;
+        device.current = 0;
+        reset_mode(device);
     }
     if let Some(blobs) = device_mut(r, id)?.blobs.as_mut() {
-        blobs.active = next.mode;
-        blobs.damage = clips.map(|bytes| (next.damage, bytes));
+        blobs.active = plan.mode;
+        blobs.damage = plan.damage;
+    }
+    if let Some((_, fence)) = out {
+        let time_ns = drm_sync::signal_time(r);
+        fence.set(Some(Signal { status: 0, time_ns }));
+        r.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
     }
     Ok(())
 }
@@ -487,7 +618,6 @@ pub(super) fn ioctl(
             let keys = visible(d, get32(data, 20), get32(data, 24))?;
             write_props(r, pid, d, keys, data, 0, 16)?;
         }
-        0xbc => return commit(r, pid, id, data).map(|_| 0),
         0xbd => return create_blob(r, pid, id, address, data),
         0xbe => {
             let blob = get32(data, 0);

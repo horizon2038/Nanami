@@ -46,6 +46,7 @@ enum LinuxFileKind {
     MemoryFile,
     Drm,
     DmaBuf,
+    DrmFence,
 }
 #[derive(Clone, Copy)]
 struct LinuxFile {
@@ -200,6 +201,11 @@ fn request_process_memory_write_checked(
 ) -> Result<Word, ()> {
     request_process_memory_copy_within(0, from, to, bytes)
 }
+mod drm_sync {
+    pub(super) fn signal_time(r: &mut super::Runtime) -> u64 {
+        (r.monotonic_ticks * 1_000_000_000 / r.monotonic_tick_hz) as u64
+    }
+}
 mod eventfd {
     use super::*;
     pub(super) fn allocate(
@@ -321,6 +327,10 @@ fn ioctl(
     number: Word,
     data: &mut [u8],
 ) -> Result<Word, i32> {
+    if number == 0xbc && data.len() == 56 {
+        return drm::submit_commit(runtime, 1, file, data.as_ptr() as Word)
+            .and_then(|pending| if pending.is_none() { Ok(0) } else { Err(EBUSY) });
+    }
     let direction = match number {
         0x09 | 0x0d => 1,
         0x02 => 2,

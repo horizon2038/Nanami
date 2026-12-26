@@ -108,7 +108,7 @@ fn mode_test_only_then_flip_and_disable_retain_only_live_blobs() {
         let start = keys.len();
         for (name, key, _) in props(&mut r, f, obj) {
             values.push(match name.as_str() {
-                "type" | "FB_DAMAGE_CLIPS" => continue,
+                "type" | "FB_DAMAGE_CLIPS" | "IN_FENCE_FD" | "OUT_FENCE_PTR" => continue,
                 "MODE_ID" => id as u64,
                 "ACTIVE" | "CRTC_ID" => 1,
                 "FB_ID" => image as u64,
@@ -383,4 +383,163 @@ fn overlapping_damage_cannot_multiply_one_frame_of_copy_work() {
     );
     assert_eq!(r.page_calls, 3);
     assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
+}
+
+use poll_objects::{drm::AtomicCommit, syncobj::Snapshot, virtgpu::Signal, Object};
+use std::{cell::Cell, rc::Rc};
+
+fn fenced(
+    r: &mut Runtime,
+    file: LinuxFile,
+    plane: u32,
+    fb: u32,
+    input: i32,
+    output: &mut i32,
+    flags: u32,
+) -> Result<Option<AtomicCommit>, i32> {
+    let cursor = props(r, file, plane);
+    let property = |name: &str| cursor.iter().find(|p| p.0 == name).unwrap();
+    assert_eq!(property("IN_FENCE_FD").2, u64::MAX);
+    let crtc = props(r, file, 1);
+    let out = crtc.iter().find(|p| p.0 == "OUT_FENCE_PTR").unwrap();
+    assert_eq!(out.2, 0);
+    let objects = [1u32, plane];
+    let counts = [1u32, 2];
+    let keys = [out.1, property("FB_ID").1, property("IN_FENCE_FD").1];
+    let values = [output as *mut i32 as Word, fb as Word, input as Word];
+    let mut data = [0; 56];
+    put(&mut data, 0, flags);
+    put(&mut data, 4, 2);
+    put64(&mut data, 8, objects.as_ptr() as Word);
+    put64(&mut data, 16, counts.as_ptr() as Word);
+    put64(&mut data, 24, keys.as_ptr() as Word);
+    put64(&mut data, 32, values.as_ptr() as Word);
+    put64(&mut data, 48, 0x1ff1);
+    drm::submit_commit(r, 1, file, data.as_ptr() as Word)
+}
+
+#[test]
+fn fenced_flip_keeps_snapshot_after_close_and_signals_only_after_publication() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let plane = enable(&mut r, f);
+    let (handle, pitch, _) = buffer(&mut r, f);
+    let image = fb(&mut r, f, handle, pitch);
+    modeset(&mut r, f, image);
+    r.damage.borrow_mut().clear();
+    let cell = Rc::new(Cell::new(None));
+    let fence = Snapshot::Single(cell.clone());
+    let fd = eventfd::allocate(
+        &mut r,
+        1,
+        LinuxFileKind::DrmFence,
+        Object::DrmFence(fence.into()),
+        0,
+    )
+    .unwrap();
+    let mut result = 123;
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, 0, &mut result, 0),
+        Err(EINVAL)
+    ));
+    assert_eq!(result, -1);
+    let before = r.files.len();
+    assert!(
+        fenced(&mut r, f, plane, image, fd as i32, &mut result, 0x100)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(result, -1);
+    let plan = fenced(&mut r, f, plane, image, fd as i32, &mut result, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.files.len(), before);
+    assert_eq!(result, -1);
+    descriptors::close_linux_fd(&mut r, 1, fd).unwrap();
+    assert_eq!(drm::resume_commit(&mut r, 1, plan.clone()), Err(EBUSY));
+    assert!(device(&r, f).events.is_empty());
+    assert!(r.damage.borrow().is_empty());
+    cell.set(Some(Signal::default()));
+    drm::resume_commit(&mut r, 1, plan).unwrap();
+    assert_eq!(&*r.damage.borrow(), &[[0, 0, 64, 48]]);
+    let event = device(&r, f).events.front().unwrap();
+    assert_eq!(get(event, 8), 0x1ff1);
+    let file = r.linux_file(1, result as usize).unwrap();
+    assert_eq!(file.flags, LINUX_O_CLOEXEC);
+    let Some(Object::DrmFence(sync)) = r.poll_objects.get(file.resource) else {
+        panic!()
+    };
+    let signal = sync.snapshot.signal().unwrap();
+    assert_eq!(signal.status, 0);
+    assert_ne!(signal.time_ns, 0);
+    assert_ne!(r.readiness_changes & state::readiness::READY_DRM_SYNC, 0);
+    let original = result;
+    r.damage_error = true;
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, original, &mut result, 1),
+        Err(EIO)
+    ));
+    assert_eq!(result, -1);
+    assert_eq!(r.files.last().unwrap().kind, LinuxFileKind::Empty);
+    assert_eq!(device(&r, f).events.len(), 1);
+}
+
+#[test]
+fn implicit_commits_wait_only_for_writers_and_stale_requests_cannot_overwrite_scanout() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let plane = enable(&mut r, f);
+    let (handle, pitch, _) = buffer(&mut r, f);
+    let image = fb(&mut r, f, handle, pitch);
+    modeset(&mut r, f, image);
+    let view = device(&r, f).buffers[&handle].view;
+    let reader = Snapshot::Single(Rc::new(Cell::new(None)));
+    r.poll_objects
+        .dma_reservations
+        .prepare(view, false, &reader)
+        .unwrap()
+        .publish();
+    let mut out = 42;
+    assert!(fenced(&mut r, f, plane, image, -1, &mut out, 0)
+        .unwrap()
+        .is_none());
+    let ready_fd = out;
+    assert!(ready_fd >= 0);
+    let cell = Rc::new(Cell::new(None));
+    let writer = Snapshot::Single(cell.clone());
+    r.poll_objects
+        .dma_reservations
+        .prepare(view, true, &writer)
+        .unwrap()
+        .publish();
+    let plan = fenced(&mut r, f, plane, image, -1, &mut out, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, -1);
+    // The explicit fence selects its own dependency. This newer commit
+    // advances the epoch before the pending implicit request can resume.
+    let mut other_fd = -1;
+    assert!(fenced(&mut r, f, plane, image, ready_fd, &mut other_fd, 0)
+        .unwrap()
+        .is_none());
+    assert!(other_fd >= 0);
+    cell.set(Some(Signal::default()));
+    assert_eq!(drm::resume_commit(&mut r, 1, plan), Err(EBUSY));
+    assert_eq!(out, -1);
+    assert!(device(&r, f).events.is_empty());
+    let failed = Snapshot::Ready(Signal {
+        status: EIO,
+        time_ns: 1,
+    });
+    r.poll_objects
+        .dma_reservations
+        .prepare(view, true, &failed)
+        .unwrap()
+        .publish();
+    assert!(matches!(
+        fenced(&mut r, f, plane, image, -1, &mut out, 1),
+        Err(EIO)
+    ));
+    assert_eq!(out, -1);
+    assert!(device(&r, f).events.is_empty());
 }

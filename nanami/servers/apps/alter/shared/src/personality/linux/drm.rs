@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 
 #[path = "drm/atomic.rs"]
 mod atomic;
+pub(super) use atomic::{resume_commit, submit_commit};
+pub(super) const MODE_ATOMIC: Word = 0xc038_64bc;
 #[path = "drm/prime.rs"]
 mod prime;
 #[path = "drm/sequence.rs"]
@@ -146,7 +148,6 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0xaa => (64, 3),
         0xac | 0xbd => (16, 3),
         0xbe => (4, 3),
-        0xbc => (56, 3),
         0xb6 => (32, 3),
         0xad | 0xae => (28, 3),
         0xaf => (4, 3),
@@ -264,6 +265,7 @@ pub(super) fn ioctl(
             }
             let device = device_mut(runtime, id)?;
             device.master = false;
+            device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
             device.full_update = true;
         }
         0x3b | 0x3c => return sequence::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]),
@@ -361,7 +363,7 @@ pub(super) fn ioctl(
             }
             atomic::connector(runtime, pid, id, &mut data)?;
         }
-        0xaa | 0xac | 0xb5 | 0xb6 | 0xb9 | 0xbc | 0xbd | 0xbe => {
+        0xaa | 0xac | 0xb5 | 0xb6 | 0xb9 | 0xbd | 0xbe => {
             return atomic::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]);
         }
         0xad => {
@@ -689,7 +691,9 @@ fn present_regions(
         return Err(EINVAL);
     }
     let full_update = device.full_update;
-    device_mut(runtime, id)?.full_update = true;
+    let device = device_mut(runtime, id)?;
+    device.full_update = true;
+    device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
     let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id))?;
     let stride = session.width * 4;
     let mut cached_page = None;

@@ -1,6 +1,11 @@
 /* Exercise actual libdrm discovery and request marshaling. */
 #define _GNU_SOURCE
 #include <errno.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/sync_file.h>
+#include <sys/ioctl.h>
+#endif
 #include <poll.h>
 #include <inttypes.h>
 #include <time.h>
@@ -107,7 +112,9 @@ static void paint_clips(uint8_t *pixels, uint32_t pitch,
     }
 }
 
-void bench_damage(int fd, uint32_t fb, uint8_t *pixels, uint32_t pitch,
+static void check_fenced_flip(int fd, uint32_t crtc, uint32_t fb);
+
+void bench_damage(int fd, uint32_t crtc, uint32_t fb, uint8_t *pixels, uint32_t pitch,
                   const struct drm_mode_modeinfo *mode) {
     int32_t w = mode->hdisplay, h = mode->vdisplay;
     CHECK(w >= 64 && h >= 64);
@@ -147,11 +154,48 @@ void bench_damage(int fd, uint32_t fb, uint8_t *pixels, uint32_t pitch,
     }
     printf("KMS blocks full=%" PRIu64 " clips=%" PRIu64 " test=%" PRIu64 " ns\n",
            block[0], block[1], block[2]);
+    check_fenced_flip(fd, crtc, fb);
     drmModeAtomicFree(req[0]);
     drmModeAtomicFree(req[1]);
     CHECK(!drmModeDestroyPropertyBlob(fd, blob));
     printf("KMS %dx%d pairs=%d full-ns=%" PRIu64 " clips-ns=%" PRIu64 "\n",
            w, h, PAIRS, total[0], total[1]);
+}
+
+static void check_fenced_flip(int fd, uint32_t crtc, uint32_t fb) {
+    drmModePlaneRes *res = drmModeGetPlaneResources(fd);
+    CHECK(res && res->count_planes == 1);
+    uint32_t plane = res->planes[0];
+    drmModeFreePlaneResources(res);
+    int in = -1;
+    for (int i = 0; i < 3; ++i) {
+        int out = -2;
+        drmModeAtomicReq *req = drmModeAtomicAlloc();
+        CHECK(req);
+        add(fd, req, crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR", (uintptr_t)&out);
+        add(fd, req, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", fb);
+        add(fd, req, plane, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD", i == 0 ? fd : in);
+        if (i == 0) {
+            CHECK(drmModeAtomicCommit(fd, req, 0, NULL) < 0 && errno == EINVAL);
+            CHECK(out == -1);
+        } else {
+            CHECK(!drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL));
+            CHECK(out == -1);
+            CHECK(!drmModeAtomicCommit(fd, req, 0, NULL));
+            CHECK(out >= 0 && fcntl(out, F_GETFD) == FD_CLOEXEC);
+            struct pollfd ready = {.fd = out, .events = POLLIN};
+            CHECK(poll(&ready, 1, 0) == 1 && ready.revents == POLLIN);
+            struct sync_fence_info fence = {0};
+            struct sync_file_info info = {.num_fences = 1, .sync_fence_info = (uintptr_t)&fence};
+            CHECK(!ioctl(out, SYNC_IOC_FILE_INFO, &info));
+            CHECK(info.status == 1 && info.num_fences == 1 && fence.status == 1 && fence.timestamp_ns);
+            if (in >= 0) CHECK(!close(in));
+            in = out;
+        }
+        drmModeAtomicFree(req);
+    }
+    CHECK(!close(in));
+    puts("PASS atomic input, test-only and output sync_file");
 }
 
 void present_damage(int fd, uint32_t fb, uint32_t side) {

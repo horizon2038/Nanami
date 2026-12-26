@@ -765,6 +765,9 @@ pub mod arch {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/readiness.rs"]
 mod readiness;
 mod drm {
+    pub(super) fn resume_commit(_: &mut super::Runtime, _: usize, _: super::poll_objects::drm::AtomicCommit) -> Result<(), i32> {
+        panic!("use the linux-drm suite for the actual display transfer");
+    }
     pub(super) fn ready(runtime: &super::Runtime, id: usize) -> bool {
         matches!(runtime.poll_objects.get(id), Some(super::poll_objects::Object::Drm(device)) if !device.events.is_empty())
     }

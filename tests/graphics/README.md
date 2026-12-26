@@ -155,6 +155,15 @@ and 64 with only a final wait. Both use disjoint guest ranges. Timing
 excludes client fill, erase and verification. The copies run on the
 worker CPU.
 
+The [KMS transfer check](kms-transfer.h) imports a render-node linear
+resource into card0 through PRIME. For each of eight implicit and
+eight explicit updates it queues eight readbacks and issues an atomic
+commit without a client wait. The guest checks every pixel, requires
+the input sync_file to have signaled by return and compares its final
+timestamp to the CRTC output fence. The in-flight counters report
+how often input completion fell after the pre-ioctl clock sample.
+Zero counts would leave the pending path unverified on that run.
+
 The worker test also creates a host-visible Venus blob, exports two
 PRIME aliases and exercises DMA_BUF_IOCTL_IMPORT_SYNC_FILE and
 DMA_BUF_IOCTL_EXPORT_SYNC_FILE. It uses the exported fd as an input
@@ -363,7 +372,10 @@ The separate block test times
 two blocks of 16 calls per policy, in forward then reverse order,
 with a 50 ms pause before each block. TEST_ONLY uses the two-property
 request without changing pixels. The last update supplies the triangle rectangle. The guest destroys
-its reference and reads back the active damage blob. The QEMU pixel
+its reference and reads back the active damage blob. It also rejects
+the card fd as an input fence, checks TEST_ONLY returns -1 and chains
+a pair of updates through OUT_FENCE_PTR and IN_FENCE_FD. It checks
+FD_CLOEXEC, POLLIN and the sync_file timestamp. The QEMU pixel
 check requires this final update to reach Honoka.
 
 Legacy, GBM and atomic KMS checks first call drmWaitVBlank for a query,

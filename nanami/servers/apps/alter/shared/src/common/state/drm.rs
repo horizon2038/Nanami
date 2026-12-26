@@ -33,7 +33,24 @@ pub struct WaitPoint {
     pub pinned: Option<super::syncobj::Snapshot>,
 }
 
+/// All property arrays and the input fence are snapshotted before parking.
+/// The open-description id and epoch prevent a stale commit being applied
+/// to a replacement fd or a later modeset.
+#[derive(Clone)]
+pub struct AtomicCommit {
+    pub device: Word,
+    pub epoch: u64,
+    pub input: super::syncobj::Snapshot,
+    pub output: Word,
+    pub fb: u32,
+    pub mode: u32,
+    pub damage: Option<(u32, alloc::rc::Rc<[u8]>)>,
+    pub partial: bool,
+    pub cookie: Option<Word>,
+}
+
 pub enum SyncWait {
+    Commit(alloc::boxed::Box<AtomicCommit>),
     Points {
         points: alloc::vec::Vec<WaitPoint>,
         all: bool,
@@ -77,6 +94,7 @@ pub struct Device {
     pub current: u32,
     // A failed transfer or loss of master invalidates accumulated damage.
     pub full_update: bool,
+    pub scanout_epoch: u64,
     // Reverse deadline order. An expired event moves into the readable
     // FIFO without allocation. Only Objects changes timer membership.
     pub(super) pending: alloc::vec::Vec<(Word, [u8; EVENT_BYTES])>,
@@ -117,6 +135,7 @@ impl Device {
             framebuffers: BTreeMap::new(),
             current: 0,
             full_update: true,
+            scanout_epoch: 0,
             pending: alloc::vec::Vec::new(),
             events: VecDeque::new(),
         }

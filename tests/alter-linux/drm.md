@@ -68,7 +68,19 @@ positive area inside the mode. The active binding retains both blobs
 after userspace drops its references. Only damage supplied by the
 current commit limits the copy. Omitting damage, changing mode,
 regaining master or recovering from a transfer error forces a full
-frame. The virtual display uses one canvas across framebuffer IDs. A test commit checks the
+frame. The virtual display uses one canvas across framebuffer IDs.
+
+IN_FENCE_FD accepts a sync_file including merged fences. With -1 or
+no explicit input, wait on existing DMA-BUF writers. TEST_ONLY validates
+the input, writes -1 to a requested output and never waits. An actual
+commit snapshots its dependencies and request before parking. Concurrent
+display changes invalidate a sleeping request with EBUSY. OUT_FENCE_PTR
+accepts the address of an int and returns a close-on-exec sync_file with
+the virtual transfer completion timestamp. It does not wait for Honoka
+composition. The current Legacy SETCRTC, PAGE_FLIP and DIRTYFB paths
+still require the producer to complete rendering before presentation.
+
+A test commit checks the
 entire request before any display update. An actual commit with a flip
 event uses the same completion queue as legacy page flips. The current
 implementation supports synchronous XRGB8888 at the session

@@ -2411,3 +2411,44 @@ Validation alone was comparable across the two guests. The one-vCPU
 paired result varied substantially across boots. The overlap bound
 does not affect the disjoint fixture. These timings include scheduling
 and notification, and cannot isolate a specific cause of that variation.
+
+### Linux atomic synchronization
+
+Follow the [DRM explicit fence properties](https://docs.kernel.org/gpu/drm-kms.html#explicit-fencing-properties)
+and the [atomic property handling](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_atomic_uapi.c.html).
+The plane accepts IN_FENCE_FD, including -1 for no explicit fence. Use
+the selected PRIME window's writer snapshot in that case. TEST_ONLY
+validates without waiting or allocating an fd. A pending real commit
+retains the fence, the resolved property values, damage, completion
+cookie, output pointer and open description ID. Only that task parks
+on READY_DRM_SYNC. Check ownership, framebuffer lifetime and display
+epoch on wake. Intervening updates invalidate a pending commit.
+
+The CRTC OUT_FENCE_PTR returns a close-on-exec sync_file. After a
+successful virtual display update it carries the transfer completion
+timestamp. Until then test requests and failed updates leave -1 at a
+valid processed output pointer. This confirms transfer into the virtual
+canvas only. It cannot report physical scanout. Nonblocking atomic
+commits remain unsupported.
+
+The first test build passed 35 KMS and four damage queue host checks.
+A KVM 1-vCPU run passed libdrm input validation, TEST_ONLY, two chained
+flips with output sync_file metadata and poll, and captured pixels.
+The four-vCPU atomic boot stalled after 43 firmware bytes. The separate
+four-vCPU VirtGPU sync regression passed.
+
+The expanded host run passed 513 Linux tests. The KVM VirtGPU v6
+transfer check imported a 640×480 linear resource as the primary
+framebuffer. For each update it queued eight readbacks and issued
+MODE_ATOMIC without a client wait. Each case checked the resulting
+pixels and required the latest input timestamp to precede or equal
+the returned output timestamp. For both one and four vCPUs the input
+timestamp was later than the pre-ioctl sample on all eight implicit
+and all eight explicit updates. This measures overlap with the client
+call, not the number of supervisor sleeps. No physical DMA was used.
+
+The second four-vCPU atomic launch again stopped after 43 firmware
+bytes. The monitor closed during diagnostic collection. Retrying
+on CPUs 1,3,5,7,9,11 passed both libdrm atomic output chaining and the
+stock Venus X11 window test, with independent captures. Changing CPU
+affinity does not establish the cause of the intermittent stalls.

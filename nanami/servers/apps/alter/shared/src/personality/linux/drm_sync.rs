@@ -3,7 +3,7 @@
 //! Both submission and completion waits park on readiness notifications.
 use super::*;
 use crate::state::poll_objects::{
-    drm::{Device, SyncObject, SyncState, SyncWait, WaitPoint},
+    drm::{AtomicCommit, Device, SyncObject, SyncState, SyncWait, WaitPoint},
     syncobj::{Event, EventSource, Snapshot},
     virtgpu::Signal,
     Object,
@@ -556,6 +556,7 @@ fn reached(point: &mut WaitPoint, available: bool) -> bool {
 // even if the corresponding handle is destroyed or reset before WAIT_ALL.
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
     match pending {
+        SyncWait::Commit(_) => None, // retry must publish the validated commit
         SyncWait::Buffer(snapshot) => snapshot.get().map(|_| None),
         SyncWait::Points {
             points,
@@ -609,6 +610,21 @@ fn start_wait(
         Some(ticks)
     };
     park(r, pid, context, pending, deadline)
+}
+
+pub(super) fn wait_commit(
+    r: &mut Runtime,
+    pid: Word,
+    context: LinuxSyscallContext,
+    plan: AtomicCommit,
+) -> Result<Option<Word>, i32> {
+    park(
+        r,
+        pid,
+        context,
+        SyncWait::Commit(alloc::boxed::Box::new(plan)),
+        None,
+    )
 }
 
 pub(super) fn wait_buffer(
@@ -681,12 +697,19 @@ pub(super) fn retry(
         };
     }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
+    if let SyncWait::Commit(plan) = pending {
+        if plan.input.get().is_none() {
+            return Ok(None);
+        }
+        let plan = (**plan).clone();
+        return super::drm::resume_commit(r, pid, plan).map(|()| Some(0));
+    }
     if let Some(first) = completion(pending) {
         return finish(r, pid, first);
     }
     if deadline.is_some_and(|ticks| ticks <= r.monotonic_ticks) {
         return Err(match pending {
-            SyncWait::Buffer(_) => EBUSY,
+            SyncWait::Buffer(_) | SyncWait::Commit(_) => EBUSY,
             SyncWait::Points { .. } => ETIME,
         });
     }

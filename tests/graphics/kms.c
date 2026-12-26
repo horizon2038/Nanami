@@ -22,7 +22,7 @@ static void control(int fd, unsigned long request, void *data) {
 }
 
 void check_sequences(int fd, uint32_t crtc);
-void bench_damage(int fd, uint32_t fb, uint8_t *pixels, uint32_t pitch,
+void bench_damage(int fd, uint32_t crtc, uint32_t fb, uint8_t *pixels, uint32_t pitch,
                   const struct drm_mode_modeinfo *mode);
 void present_damage(int fd, uint32_t fb, uint32_t side);
 void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
@@ -165,7 +165,7 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
         // The final triangle must become visible through a damage-only
         // update. Start with a black modeset and compare both copy policies.
         present_atomic(fd, monitor, controller, fb.fb_id, &mode);
-        bench_damage(fd, fb.fb_id, base, buf.pitch, &mode);
+        bench_damage(fd, controller, fb.fb_id, base, buf.pitch, &mode);
     } else control(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
 
     // Undo the compute pass and convert RGBA8 to DRM XRGB8888. Only these

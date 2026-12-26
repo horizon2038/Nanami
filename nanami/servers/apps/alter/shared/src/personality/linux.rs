@@ -859,6 +859,21 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
+        SYS_IOCTL if context.args[1] == drm::MODE_ATOMIC => {
+            let fd = context.args[0];
+            let address = context.args[2];
+            let result = runtime.linux_file(native_pid, fd).ok_or(EBADF)
+                .and_then(|file| drm::submit_commit(runtime, native_pid, file, address));
+            match result {
+                Ok(None) => Ok(0),
+                Ok(Some(plan)) => match drm_sync::wait_commit(runtime, native_pid, context, plan) {
+                    Ok(None) => return EmulationAction::Park,
+                    Ok(Some(value)) => Ok(value),
+                    Err(errno) => Err(errno),
+                },
+                Err(errno) => Err(errno),
+            }
+        }
         SYS_IOCTL if context.args[1] as u32 == drm_refresh::WAIT_VBLANK => {
             match drm::wait_vblank(runtime, native_pid, context.args[0], context.args[2]) {
                 Ok(None) => Ok(0),

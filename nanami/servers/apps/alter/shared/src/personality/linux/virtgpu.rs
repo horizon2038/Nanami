@@ -17,6 +17,11 @@ const VENUS: u32 = 4;
 const REGISTER: u32 = 0x4010_4e70;
 const RECEIVE: u32 = 0x8030_4e71;
 const COMPLETE: u32 = 0x4010_4e72;
+#[path = "virtgpu/submission.rs"]
+mod submission;
+use submission::Submission;
+
+const FENCE_IN: u32 = 1;
 const FENCE_OUT: u32 = 2;
 const RING_IDX: u32 = 4;
 const HOST3D: u32 = 2;
@@ -220,7 +225,7 @@ pub(super) fn ioctl(
                 flags: rings,
                 ..Header::default()
             };
-            return enqueue(r, pid, ctx, id, &broker, header, Vec::new());
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
         }
         _ if render.rings == 0 => return Err(EINVAL),
         0x41 => {
@@ -270,20 +275,19 @@ pub(super) fn ioctl(
                 blob: wide(&data, 40),
                 ..Header::default()
             };
-            return enqueue(r, pid, ctx, id, &broker, header, Vec::new());
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
         }
         0x42 => {
             let flags = word(&data, 0);
             let length = word(&data, 4) as usize;
             let count = word(&data, 24) as usize;
             let ring = word(&data, 32);
-            if flags & !(FENCE_OUT | RING_IDX) != 0
+            if flags & !(FENCE_IN | FENCE_OUT | RING_IDX) != 0
                 || count > MAX_RESOURCES
                 || length > MAX_COMMAND
                 || length % 4 != 0
                 || ring >= render.rings
                 || (flags & RING_IDX == 0 && ring != 0)
-                || wide(&data, 40) != 0
             {
                 return Err(EINVAL);
             }
@@ -308,7 +312,8 @@ pub(super) fn ioctl(
                 length: length as u32,
                 ..Header::default()
             };
-            return enqueue(r, pid, ctx, id, &broker, header, command);
+            let submission = Submission::read(r, pid, id, &data)?;
+            return enqueue(r, pid, ctx, id, &broker, header, command, submission);
         }
         _ => return Err(ENOTTY),
     }
@@ -323,6 +328,7 @@ fn enqueue(
     broker: &Rc<Broker>,
     mut header: Header,
     command: Vec<u8>,
+    submission: Submission,
 ) -> Result<Option<Word>, i32> {
     let lost = card(r, id)?.render.as_ref().ok_or(ENODEV)?.lost.clone();
     {
@@ -339,6 +345,7 @@ fn enqueue(
         lost,
     };
     let result = if header.op == SUBMIT {
+        header.flags &= !FENCE_IN;
         if header.flags & FENCE_OUT != 0 {
             let address = ctx.args[2].checked_add(28).ok_or(EFAULT)?;
             let fence = Fence::new(Cell::new(None));
@@ -355,6 +362,7 @@ fn enqueue(
             }
             completion.fence = Some(fence);
         }
+        submission.publish(r, &mut header, &mut completion);
         Some(0)
     } else {
         let slot = r.managed_slot(pid).ok_or(ESRCH)?;
@@ -393,14 +401,16 @@ fn enqueue(
         None
     };
     let mut queue = broker.queue.borrow_mut();
-    if queue.jobs.is_empty() {
-        r.readiness_changes |= READY_OBJECT;
-    }
+    let idle = queue.ready_index().is_none();
     queue.jobs.push_back(Job {
         header,
         command,
+        waits: submission.waits,
         completion: Some(completion),
     });
+    if idle && queue.ready_index().is_some() {
+        r.readiness_changes |= READY_OBJECT;
+    }
     Ok(result)
 }
 
@@ -409,7 +419,8 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
     // Only the serial dispatch loop calls RECEIVE. A successful unfenced
     // SUBMIT has no client waiter. Fences remain active until their callback.
     queue.unfenced = None;
-    let job = queue.jobs.front().ok_or(EAGAIN)?;
+    let index = queue.ready_index().ok_or(EAGAIN)?;
+    let job = &queue.jobs[index];
     let header = job.header.encode();
     if job.command.is_empty() {
         copyout_owned(r, pid, address, &header)?;
@@ -417,7 +428,7 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
         let body = address.checked_add(header.len()).ok_or(EFAULT)?;
         guest_memory::copyout_owned_many(r, pid, &[(address, &header), (body, &job.command)])?;
     }
-    let job = queue.jobs.pop_front().ok_or(EAGAIN)?;
+    let job = queue.jobs.remove(index).ok_or(EAGAIN)?;
     if let Some(completion) = job.completion {
         if broker.implicit_ack && job.header.op == SUBMIT && completion.fence.is_none() {
             queue.unfenced = Some((job.header, completion));

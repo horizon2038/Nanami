@@ -207,6 +207,7 @@ pub(crate) fn control(
         native.submitted = Some(header);
         queue.next_token = sequence as u64;
         queue.jobs.push_back(Job {
+            waits: Vec::new(),
             header,
             command,
             completion: None,

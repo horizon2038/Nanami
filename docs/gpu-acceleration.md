@@ -1308,3 +1308,40 @@ Import, re-export, wait, close, reset, destroy and poll on the remaining
 snapshot succeeded. The control submission carries no shader commands.
 A four-vCPU launch stalled before boot with 43 serial bytes. A clean
 repeat passed. No hardware rendering claim follows from these checks.
+
+Separate guest checks on the device card passed the snapshot and forked
+timeline workloads with standard VGA on one and VirtIO on four vCPUs.
+The failed pre-boot launch above closed the QEMU monitor with return
+code -11. It is excluded from all guest timing results.
+
+The host Zink/Lavapipe control compared immediate readback (3.148 and
+3.074 ms/frame) with four pixel pack buffers (2.151 and 2.143 ms/frame).
+Each pass includes checked frame-specific colors and drains pending
+reads. Next run the same comparison in Linux guests through Venus.
+
+In the first Linux guest pair through Venus, immediate vs. four PBO
+readback measured 2.140/1.765 vs. 6.146/4.621 ms at one vCPU and
+4.695/4.281 vs. 5.578/4.444 ms at four. Keep immediate mode as the
+default. Next compare persistently mapped storage and a single wait per
+four frames. The six-pass Linux host control measured 3.107/3.097,
+2.111/2.130 and 2.098/2.139 ms respectively.
+
+The first 11 host VirtGPU tests, including explicit dependencies and
+failed submission rollback, passed. Next exercise two chained fences
+with the real Linux worker, binary syncobj reset and multiple outputs.
+
+### Linux explicit submission dependencies
+
+Follow the [VirtGPU submission UAPI](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/virtio/virtgpu_submit.c).
+Accept FENCE_FD_IN, snapshot binary syncobj inputs and collect RESET
+and output objects before publishing work. Resolve dependencies in
+the supervisor. A pending input makes a queued job ineligible. Keep
+context order including destruction and allow a different context
+to dispatch. Poll and RECEIVE share one eligibility check. The worker
+never receives a guest FD number. One completion can satisfy multiple
+binary syncobjs and a sync_file. Output timeline chains are unsupported.
+
+Host regression passed 457 tests. The KVM worker test passed on one and
+four vCPUs with chained control fences, input reset, exported output
+FD and syncobj. The one-vCPU trace confirmed EINVAL when exporting the
+reset input and successful polls for both output descriptors.

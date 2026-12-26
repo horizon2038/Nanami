@@ -52,8 +52,14 @@ large Mesa command and reply rings are shared through mapped HOST3D blobs.
 The low-frequency context and blob requests park until completion. Commands
 are queued independently of fence signaling. A callback retires each
 requested fence by a unique 64-bit token. The returned fd supports poll
-and duplication. There is no sync_file merge ioctl, input fence import or
-GPU-backed implicit synchronization.
+and duplication. EXECBUFFER can snapshot a sync_file input FD and
+binary syncobj arrays. Each request can publish both an output FD and
+multiple binary syncobjs sharing one completion. A RESET input is
+consumed only after validation and successful copyout. The worker sees
+the usual output-fence bit. Alter resolves dependencies before delivery,
+retaining context order and permitting other contexts to progress.
+No caller polls or spins on a pending dependency. Timeline fence chains,
+sync_file merging and GPU-backed implicit synchronization remain open.
 
 Limitations include 256 queued or active operations per worker, 256 blobs
 per context, a 64 MiB maximum blob, the Venus capset only and a single

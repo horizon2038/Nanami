@@ -773,7 +773,7 @@ pub(super) fn read(
 
 pub(super) fn ready(runtime: &Runtime, id: Word) -> bool {
     device(runtime, id).is_ok_and(|device| !device.events.is_empty()
-        || device.broker.as_ref().is_some_and(|b| !b.queue.borrow().jobs.is_empty()))
+        || device.broker.as_ref().is_some_and(|b| b.queue.borrow().ready_index().is_some()))
 }
 
 fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {

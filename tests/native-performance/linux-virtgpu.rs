@@ -340,3 +340,98 @@ fn native_webgpu_output_checks_row_padding_and_size() {
         assert_eq!(layout(w, h), None);
     }
 }
+
+#[test]
+fn a_blocked_context_keeps_submission_order_without_stalling_another_vm() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let mut args = [6u64, 0, 0, 0, 0, 0, 0, 0];
+    call(&mut r, client, EXEC, &mut args).unwrap();
+    let input = (args[3] >> 32) as usize;
+    let mut producer = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut producer).unwrap();
+
+    let mut chained = [7u64, 0, 0, args[3], 1, 0, 0, 0];
+    r.readiness_changes = 0;
+    call(&mut r, client, EXEC, &mut chained).unwrap();
+    assert_ne!(chained[3], args[3]);
+    close_linux_fd(&mut r, 1, input).unwrap();
+    call(&mut r, client, EXEC, &mut [4, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+    let mut job = [0; 6];
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
+
+    let other = virtgpu::open(&mut r, 1, 0).unwrap();
+    let params = [1u64, 4];
+    r.readiness_changes = 0;
+    assert_eq!(
+        call(&mut r, other, CONTEXT, &mut [1, params.as_ptr() as u64]),
+        Ok(None)
+    );
+    assert_ne!(r.readiness_changes & READY_OBJECT, 0);
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 1);
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
+    r.readiness_changes = 0;
+    call(&mut r, worker, COMPLETE, &mut [producer[0], 0]).unwrap();
+    assert_ne!(r.readiness_changes & READY_OBJECT, 0);
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!((job[5] as u32, job[4] >> 32), (1, 6));
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[5] as u32, 2);
+}
+
+#[test]
+fn syncobj_reset_and_output_are_committed_only_on_successful_submission() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let ctx = |code, data: &mut [u64]| LinuxSyscallContext {
+        number: 16,
+        args: [client, code, data.as_mut_ptr() as Word, 0, 0, 0],
+    };
+    let mut object = [1u64 << 32];
+    drm_sync::ioctl(&mut r, 1, ctx(0xc00864bf, &mut object)).unwrap();
+    let mut target = [0];
+    drm_sync::ioctl(&mut r, 1, ctx(0xc00864bf, &mut target)).unwrap();
+    let mut wait = [object.as_ptr() as u64, 0, 1, 0];
+    let output = [target[0], 0, u32::MAX as u64, 0];
+    let input = [object[0], 0];
+    let mut submit = [
+        4,
+        0,
+        0,
+        0,
+        16 << 32,
+        1 | 2 << 32,
+        input.as_ptr() as u64,
+        output.as_ptr() as u64,
+    ];
+    assert_eq!(call(&mut r, client, EXEC, &mut submit), Err(ENOENT));
+    assert_eq!(
+        drm_sync::ioctl(&mut r, 1, ctx(0xc02064c3, &mut wait)),
+        Ok(Some(0))
+    );
+    submit[5] = 1 | 1 << 32;
+    call(&mut r, client, EXEC, &mut submit).unwrap();
+    assert_eq!(
+        drm_sync::ioctl(&mut r, 1, ctx(0xc02064c3, &mut wait)),
+        Err(EINVAL)
+    );
+    wait[0] = target.as_ptr() as u64;
+    wait[1] = i64::MAX as u64;
+    assert_eq!(
+        drm_sync::ioctl(&mut r, 1, ctx(0xc02064c3, &mut wait)),
+        Ok(None)
+    );
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[4] >> 32, 6);
+    r.readiness_changes = 0;
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    assert_ne!(r.readiness_changes & READY_DRM_SYNC, 0);
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.managed[0].readiness_wait.is_none());
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, 0));
+}

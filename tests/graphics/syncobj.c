@@ -51,14 +51,37 @@ static void render_fence(void) {
         .fd = submit.fence_fd,
     };
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &exchange) == 0);
-    CHECK(close(submit.fence_fd) == 0);
+    // Chain a second control fence through both input mechanisms.
+    // Require an output syncobj and a new fd for the same completion.
+    struct drm_syncobj_create next = {0};
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &next) == 0);
+    struct drm_virtgpu_execbuffer_syncobj input = {
+        .handle = sync.handle, .flags = VIRTGPU_EXECBUF_SYNCOBJ_RESET,
+    };
+    struct drm_virtgpu_execbuffer_syncobj output = {.handle = next.handle};
+    int first = submit.fence_fd;
+    submit.flags |= VIRTGPU_EXECBUF_FENCE_FD_IN;
+    submit.syncobj_stride = sizeof(input);
+    submit.num_in_syncobjs = submit.num_out_syncobjs = 1;
+    submit.in_syncobjs = (uintptr_t)&input;
+    submit.out_syncobjs = (uintptr_t)&output;
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
+    CHECK(submit.fence_fd >= 0 && submit.fence_fd != first);
+    CHECK(close(first) == 0);
     exchange.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exchange) == -1 && errno == EINVAL);
+    destroy(fd, sync.handle);
+    sync = next;
+    exchange.handle = sync.handle;
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exchange) == 0);
     CHECK(fcntl(exchange.fd, F_GETFD) == FD_CLOEXEC);
     struct drm_syncobj_wait wait = {
         .handles = (uintptr_t)&sync.handle, .count_handles = 1, .timeout_nsec = now() + 3000000000,
     };
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == 0);
+    struct pollfd completed = {.fd = submit.fence_fd, .events = POLLIN};
+    CHECK(poll(&completed, 1, 0) == 1 && completed.revents == POLLIN);
+    CHECK(close(submit.fence_fd) == 0);
     struct drm_syncobj_array array = {.handles = wait.handles, .count_handles = 1};
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &array) == 0);
     destroy(fd, sync.handle);

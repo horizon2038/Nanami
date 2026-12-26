@@ -130,8 +130,9 @@ It also verifies that a sync_file snapshot stays readable after reset.
 
 With the worker installed, use `--venus-drm sync` instead of
 `--graphics --program sync-check`. This checks an actual VirtGPU
-ring-zero output fence, binary sync_file import and re-export,
-completion, reset and polling after destroying the handle. Build
+ring-zero output fence, import and a second submission chained via
+both its input FD and input syncobj. Check input RESET and completion
+of the output FD and syncobj, re-export and poll after destruction. Build
 sync-check with the Linux drm.h and virtgpu_drm.h UAPI headers.
 
 For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)

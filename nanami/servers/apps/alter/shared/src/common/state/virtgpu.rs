@@ -89,6 +89,7 @@ impl Completion {
 
 pub struct Job {
     pub header: Header,
+    pub waits: Vec<Fence>,
     pub command: Vec<u8>,
     pub completion: Option<Completion>,
 }
@@ -120,6 +121,27 @@ pub struct Queue {
 }
 
 impl Queue {
+    // Poll and RECEIVE must select the same work. Preserve ordering
+    // within a context (including UNREF and CLOSE), while independent
+    // contexts can dispatch past one awaiting an external fence.
+    pub fn ready_index(&self) -> Option<usize> {
+        for (index, job) in self.jobs.iter().enumerate() {
+            if job.waits.iter().any(|fence| fence.get().is_none()) {
+                continue;
+            }
+            if index == 0
+                || !self
+                    .jobs
+                    .iter()
+                    .take(index)
+                    .any(|prior| prior.header.context == job.header.context)
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     pub fn has_capacity(&self) -> bool {
         self.jobs.len() + self.active.len() + usize::from(self.unfenced.is_some()) < MAX_JOBS
     }
@@ -135,6 +157,7 @@ impl Queue {
                 ..Header::default()
             },
             command: Vec::new(),
+            waits: Vec::new(),
             completion: None,
         });
     }

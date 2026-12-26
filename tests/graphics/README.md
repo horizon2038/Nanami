@@ -358,3 +358,27 @@ two primary buffers in interleaved order using the public Vulkan
 commands. One clears to blue and the other copies the rendered image.
 The test reads the first and last pixels after each present. This catches
 stale transfers and accidental reuse of another buffer's recording.
+
+### WebGPU on Alter/Linux
+
+Use the isolated Rust manifest to build the wgpu Vulkan backend. Stage
+the executable in the Linux root alongside vk-check and alter-virtgpu.sh.
+Keep the same ICDs, Vulkan loader and renderer worker as the DRM test.
+
+```sh
+cargo build --manifest-path tests/graphics/webgpu/Cargo.toml --release --locked
+install -m755 tests/graphics/webgpu/target/release/webgpu-check "$root/bin/"
+python3 tests/alter-linux/qemu-smoke.py --accel kvm --image "$image" --smp 1 --webgpu-lvp
+python3 tests/alter-linux/qemu-smoke.py --accel kvm --image "$image" --smp 1 --venus-drm webgpu
+```
+
+Repeat with four vCPUs. The client verifies both the driver string and
+device type. The two software cases require llvmpipe and venus on a CPU
+respectively. The WGSL graphics pipeline draws a green triangle on an
+alternating red and blue BGRA attachment. The compute pipeline modifies
+each word in a storage buffer by its index. The test maps each frame
+and checks 65,280 interior and exterior pixels plus the 256 edge pixels.
+The reported count excludes the edge, which permits either fill rule.
+The nanoseconds include recording, submission, waiting for completion
+and mapping. They exclude adapter setup, pipeline creation, CPU pixel
+checks and unmapping.

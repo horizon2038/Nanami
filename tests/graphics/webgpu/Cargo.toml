@@ -1,0 +1,15 @@
+[package]
+name = "webgpu-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pollster = "0.4"
+wgpu = { version = "26", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[profile.release]
+opt-level = 2
+strip = true
+
+[workspace]

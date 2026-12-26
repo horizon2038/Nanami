@@ -33,8 +33,10 @@ parser.add_argument("--program", action="append", help="guest basename and optio
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
 venus = parser.add_mutually_exclusive_group()
-venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "info", "webgpu"),
                    help="launch the session worker and use Mesa Venus through renderD128")
+venus.add_argument("--webgpu-lvp", action="store_true",
+                   help="run the WebGPU draw and compute fixture on direct Lavapipe")
 venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
 parser.add_argument("--venus-cpu-wsi", action="store_true",
@@ -115,6 +117,12 @@ if output == "dri3" and not args.venus_drm:
     parser.error("--vulkan-dri3 requires --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
+if args.webgpu_lvp:
+    if output or args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
+        parser.error("--webgpu-lvp launches its own WebGPU program")
+    args.program = ["busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
+    args.graphics = True
+    args.exit_diagnostics = not args.diagnostics
 if args.native_vulkan:
     if output or venus_test or args.program or args.ctrl_c_after is not None or args.nvim_editor or args.nvim_pty:
         parser.error("--native-vulkan launches its own dedicated worker")
@@ -497,8 +505,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     + device[1] + r' image="venus-server"', exited[0]
                 ):
                     raise RuntimeError("Native Venus worker identity or exit mismatch")
-            if venus_test or output == "x11":
-                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test or "vulkan"]
+            if venus_test or output == "x11" or args.webgpu_lvp:
+                client = {
+                    "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check",
+                    "webgpu": "webgpu-check",
+                }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
                 # xinit can return success even if the server aborted on teardown.
                 required = (client, "Xorg", "xinit") if output in ("x11", "dri3", "xfce") else (client,)

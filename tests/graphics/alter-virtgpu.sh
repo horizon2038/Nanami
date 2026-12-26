@@ -18,7 +18,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|zink|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
+        ''|webgpu|zink|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -26,6 +26,10 @@ fi
 case "${1:-}" in
     native) exec /bin/venus-server "$icds/lvp_icd.json" --native ;;
     info) set -- vulkaninfo --summary ;;
+    webgpu) set -- webgpu-check venus-lvp ;;
+    webgpu-lvp)
+        export VK_DRIVER_FILES="$icds/lvp_icd.json"
+        exec /bin/webgpu-check lvp ;;
     zink)
         export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1
         set -- gl-check venus-lvp ;;

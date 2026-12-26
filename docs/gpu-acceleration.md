@@ -1119,3 +1119,22 @@ and clean worker exit. The 64 offscreen intervals summed to 139.080
 and 298.802 ms, and the four present intervals to 8.472 and 20.977 ms,
 respectively. These are individual runs on llvmpipe. Pipeline and
 resource setup for the offscreen workload still uses private encoders.
+
+### WebGPU over Vulkan on Alter/Linux
+
+Start with the Linux ABI to check wgpu 26.0.1, Naga WGSL compilation,
+texture and buffer barriers, compute dispatch and asynchronous mapping.
+Test both direct Lavapipe and the stock Mesa Venus ICD through renderD128.
+Require the selected Vulkan backend and driver and a successful exit of
+the actual webgpu-check process. Use different clears on alternate frames
+to catch stale readbacks. Host Linux llvmpipe passed 64 frames in 213.527
+ms. The first one-vCPU KVM runs with the VirtIO display took 134.873 ms
+direct and 193.169 ms via Venus. All used LLVM 21.1.8 and matched
+4,177,920 non-edge words. These are software runs. A Linux ABI client
+alone does not establish support for native Nanami applications.
+
+Four vCPUs took 252.451 ms direct and 463.234 ms via Venus. The latter
+boot was a retry after QEMU exited with signal 11 during firmware startup
+(43 serial bytes, no Nanami loader output). The retry passed without
+changes to the image. Both clients and the Venus worker exited with
+status zero. In these single samples the extra vCPUs increased latency.

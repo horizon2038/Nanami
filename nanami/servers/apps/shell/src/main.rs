@@ -40,7 +40,6 @@ const COLS: usize = terminal::MAX_COLUMNS;
 const ROWS: usize = CONTENT_HEIGHT / FONT_H;
 const FONT_W: usize = 8;
 const FONT_H: usize = 12;
-const MAX_LINE: usize = 96;
 const MAX_ROWS: usize = 128;
 const HISTORY_MAX: usize = 16;
 const MODIFIER_LEFT_SHIFT: u8 = 1 << 0;
@@ -151,7 +150,7 @@ struct Shell {
     text: TextRenderer,
     scrollback: scrollback::Scrollback,
     scroll_offset: usize,
-    editor: editor::LineEditor<MAX_LINE, HISTORY_MAX>,
+    editor: editor::CommandEditor<HISTORY_MAX>,
     cursor_visible: bool,
     cursor_ticks: usize,
     modifier_state: u8,

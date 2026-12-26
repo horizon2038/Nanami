@@ -1410,3 +1410,27 @@ times in ms were 137.683/138.925 serial and 142.386/138.545 parallel.
 Four vCPUs measured 142.053/141.400 and 136.008/132.200 respectively.
 Serial time varied substantially from the previous image. These results
 alone cannot attribute a speed improvement to the affinity change.
+
+With profiling, the four-vCPU repeat measured serial 167.137/157.962
+and parallel 160.583/159.652 ms, 113 worker submits. One vCPU repeated
+after a firmware timeout measured 128.579/129.660 and 131.396/134.126 ms,
+64 worker submits. Both verified the pixels and child exits.
+
+### Linux Venus idle wake experiment
+
+Compare identical Mesa 26.0.3 and virglrenderer 1.2.0 builds with and
+without a shared futex on the existing status word. Keep command layout,
+release/acquire publication and the stock notification path. Suppress
+vkNotifyRingMESA only on an actual wake. Both endpoints must tolerate a
+stock peer. Verify mixed versions and teardown before enabling any path.
+
+The first two four-vCPU boots truncated the shell commands at byte 96.
+The shared-wake run received a partial argument and exited 2. Protocol
+mode ran the default offscreen client, rejected by the required count
+of three successful vk-check processes. Neither run is a timing sample.
+Use the terminal's supported row width for the horizontally scrolling
+editor and history. Require the entire command after history recall.
+
+All 17 host shell checks passed. KVM with four vCPUs accepted the
+full protocol and futex commands. Both ran two independent Vulkan
+clients and validated 512 measured frames in addition to warmup.

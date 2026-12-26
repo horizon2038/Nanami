@@ -344,3 +344,19 @@ fn terminal_scrollback_is_bounded_resize_safe_and_separate_from_alternate_screen
     feed(&mut t, b"\x1b[3J");
     assert_eq!(t.history_len(), 0);
 }
+
+#[test]
+fn scrolled_graphics_command_and_history_keep_the_last_argument() {
+    let mut editor = editor::CommandEditor::<2>::new();
+    let command = b"alter -t -d -g --fb-size 640x480 /alter/linux/bin/busybox sh /bin/alter-virtgpu.sh notify-protocol profile multi";
+    for byte in command {
+        editor.insert(*byte);
+    }
+    assert!(editor.visible_start(80) > 0);
+    assert_eq!(&editor.bytes[..editor.len], command);
+    editor.remember();
+    editor.clear();
+    editor.previous();
+    assert_eq!(&editor.bytes[..editor.len], command);
+    assert_eq!(editor.cursor, command.len());
+}

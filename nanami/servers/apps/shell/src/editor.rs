@@ -1,4 +1,8 @@
 //! The shell command line; independent of terminal escape sequences.
+// Retain a full terminal row even when the current window is narrower.
+// The prompt scrolls horizontally without truncating the launch arguments.
+pub type CommandEditor<const H: usize> = LineEditor<{ crate::terminal::MAX_COLUMNS }, H>;
+
 pub struct LineEditor<const N: usize, const H: usize> {
     pub bytes: [u8; N],
     pub len: usize,

@@ -60,6 +60,8 @@ parser.add_argument("--venus-cpu-wsi", action="store_true",
                     help="use the separately staged CPU WSI Venus build with --venus-drm")
 parser.add_argument("--venus-inline-present", action="store_true",
                     help="compare inline presentation with asynchronous CPU WSI")
+parser.add_argument("--venus-notify", choices=("protocol", "futex", "client", "server"),
+                    help="compare Venus ring wakeups or check one unmodified endpoint")
 parser.add_argument("--venus-profile", action="store_true",
                     help="report worker and Zink timings for --venus-drm")
 parser.add_argument("--lp-threads", type=int,
@@ -125,6 +127,8 @@ if args.venus_inline_present and not (args.venus_cpu_wsi and args.vulkan_output 
     parser.error("--venus-inline-present needs --venus-cpu-wsi with --vulkan-swapchain or --vulkan-x11")
 if args.venus_cpu_wsi and not args.venus_drm:
     parser.error("--venus-cpu-wsi requires --venus-drm")
+if args.venus_notify and (not args.venus_drm or args.venus_cpu_wsi):
+    parser.error("--venus-notify selects its own client and requires --venus-drm")
 if args.venus_profile and not args.venus_drm:
     parser.error("--venus-profile requires --venus-drm")
 if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 0):
@@ -165,6 +169,8 @@ if output or venus_test:
         if args.venus_profile:
             threads = "" if args.lp_threads is None else f"{args.lp_threads} "
             test = f"profile {threads}{test}"
+        if args.venus_notify:
+            test = f"notify-{args.venus_notify} {test}"
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]

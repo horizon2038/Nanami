@@ -10,6 +10,7 @@ mkdir -p "$out"
 mkdir "$out/source"
 tar -xJf "$source_tar" --strip-components=1 -C "$out/source"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$patch_file"
+patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-futex.patch"
 meson setup "$out/build" "$out/source" --wrap-mode=nodownload --buildtype=release \
     -Dplatforms=x11 -Dgallium-drivers= -Dvulkan-drivers=virtio -Dglx=disabled \
     -Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dshared-glapi=disabled \

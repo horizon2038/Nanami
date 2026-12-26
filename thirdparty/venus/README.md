@@ -216,3 +216,31 @@ accept up to eight image barriers and translate the presentation layout
 to GENERAL for the offscreen renderer. Use the presentation layout only
 with swapchain images. This subset includes clear, image copy and
 pipeline barrier commands. It cannot load arbitrary Vulkan programs.
+
+## Optional Linux ring notification comparison
+
+Build the patched Mesa client as above. To reproduce the private render
+server also install the build dependencies for virglrenderer 1.2.0,
+including libepoxy, Linux futex and Vulkan headers, Meson and Ninja.
+Use the matching upstream tarball from Ubuntu's source package.
+
+```sh
+bash thirdparty/venus/build-render-server.sh virglrenderer_1.2.0.orig.tar.bz2 out/renderer
+bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build out/renderer/build
+```
+
+After rebuilding the image compare `--venus-drm multi --venus-profile`
+with `--venus-notify protocol` and `--venus-notify futex` in separate
+boots. Both select the staged private client and server. Use
+`--venus-notify client` or `--venus-notify server` to test mixed versions
+with one unmodified distribution endpoint. Without these flags the
+ordinary system client and server stay selected.
+
+With NANAMI_VENUS_FUTEX=1 the renderer sleeps on its shared status word
+after publishing IDLE and rechecking the tail. Notification through
+the ordinary transport or shutdown clears IDLE before a futex wake,
+covering the race with entering the wait. After publishing commands the
+client issues a shared wake on that word. Only an actual wake of one
+thread can suppress the normal notification. The renderer rechecks
+the tail on return. No additional ring fields or GPU ioctls are required.
+The counters describe idle notifications, separate from Vulkan fences.

@@ -20,3 +20,8 @@ manifest["ICD"]["library_path"] = "/usr/lib/nanami/venus/libvulkan_virtio.so"
 Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 bash "$(dirname "$0")/stage-dependencies.sh" "$root" "$so"
+if [ -n "${3:-}" ]; then
+    server=$3/server/virgl_render_server
+    cp -L "$server" "$dest/"
+    bash "$(dirname "$0")/stage-dependencies.sh" "$root" "$server"
+fi

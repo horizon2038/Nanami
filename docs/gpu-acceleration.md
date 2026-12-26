@@ -1434,3 +1434,33 @@ editor and history. Require the entire command after history recall.
 All 17 host shell checks passed. KVM with four vCPUs accepted the
 full protocol and futex commands. Both ran two independent Vulkan
 clients and validated 512 measured frames in addition to warmup.
+
+Profiled KVM, VirtIO MSI-X, Venus on guest Lavapipe. Times in ms per
+128 checked frames, two independently initialized clients. The worker
+counts control submits over the whole process tree including startup.
+A direct wake count measures successful futex wake syscalls. It does
+not measure the number of avoided messages in a different run.
+
+| vCPUs | Notification | Serial passes | Parallel passes | Submits | Direct wakes |
+| --- | --- | --- | --- | ---: | ---: |
+| 1 | protocol | 131.659 / 129.491 | 140.124 / 132.511 | 84 | 0 |
+| 1 | futex | 135.762 / 132.961 | 137.354 / 134.002 | 10 | 29 |
+| 1 | private client only | 151.228 / 155.773 | 159.843 / 148.674 | 75 | 0 |
+| 1 | private server only | 147.652 / 147.839 | 157.431 / 150.429 | 83 | 0 |
+| 4 | protocol | 469.066 / 492.509 | 135.024 / 128.327 | 323 | 0 |
+| 4 | futex | 147.693 / 141.808 | 132.499 / 128.587 | 10 | 75 |
+| 4 | futex repeat | 154.172 / 151.476 | 141.425 / 141.288 | 12 | 71 |
+
+Both mixed combinations completed. With a stock renderer the client
+took the protocol path for all 65 notifications on one vCPU. In the
+four-vCPU repeat two racing notifications also used the protocol.
+The worker received fewer control submissions. One-vCPU frame time
+changed little. The slow four-vCPU serial pair was an outlier compared
+to earlier unmodified Mesa runs. Keep the shared wake opt-in.
+
+On teardown keep the original condition signal as well. The ring
+thread can also sleep in vkr_ring_wait_virtqueue_seqno, which continues
+to use the condition variable. Rebuilt the private server from the
+pinned upstream source. The KVM protocol repeat exited in QEMU with
+signal 11 during firmware startup, before the loader or guest. Exclude
+this boot and the earlier firmware-only timeouts from rendering data.

@@ -5,6 +5,24 @@ export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISAB
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
 client=$icds/virtio_icd.json
+case "${1:-}" in
+    notify-protocol|notify-futex|notify-server|notify-client)
+        private=/usr/lib/nanami/venus
+        if [ "$1" != notify-server ]; then
+            client=$private/icd.json
+            test -r "$client"
+        fi
+        if [ "$1" != notify-client ]; then
+            export RENDER_SERVER_EXEC_PATH=$private/virgl_render_server
+            test -x "$RENDER_SERVER_EXEC_PATH"
+        fi
+        if [ "$1" != notify-protocol ]; then
+            export NANAMI_VENUS_FUTEX=1
+        else
+            unset NANAMI_VENUS_FUTEX
+        fi
+        shift ;;
+esac
 if [ "${1:-}" = cpu-wsi ] || [ "${1:-}" = cpu-inline ]; then
     if [ "$1" = cpu-inline ]; then
         export VN_PERF=no_async_present

@@ -15,8 +15,14 @@ pub struct Worker {
     address: Cell<Word>,
     sequence: Cell<u64>,
     pixels: Cell<Word>,
+    tiles: Cell<Word>,
+    draining: Cell<Option<Word>>,
+    clock: core::cell::RefCell<timer::MonotonicReader>,
+    totals: Cell<[u64; 3]>,
+    samples: Cell<Word>,
     pub enabled: Cell<bool>,
     pending: Cell<Option<Tile>>,
+    armed: Cell<Option<Word>>,
 }
 
 // The canvas lives for the display session. Never retain a source window
@@ -28,6 +34,8 @@ struct Tile {
     height: Word,
     alpha: u8,
     deadline: Word,
+    start: u64,
+    sent: u64,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -77,8 +85,14 @@ impl Worker {
             address: Cell::new(0),
             sequence: Cell::new(0),
             pixels: Cell::new(0),
+            tiles: Cell::new(0),
+            draining: Cell::new(None),
+            clock: core::cell::RefCell::new(timer::MonotonicReader::new()),
+            totals: Cell::new([0; 3]),
+            samples: Cell::new(0),
             enabled: Cell::new(false),
             pending: Cell::new(None),
+            armed: Cell::new(None),
         })
     }
 
@@ -95,7 +109,7 @@ impl Worker {
     }
 
     pub fn ready(&self) -> bool {
-        self.address.get() != 0
+        self.address.get() != 0 && self.draining.get().is_none()
     }
     pub fn pending(&self) -> bool {
         self.pending.get().is_some()
@@ -103,6 +117,7 @@ impl Worker {
 
     fn disable(&self, error: RequestError) {
         self.pending.set(None);
+        self.draining.set(None);
         let base = self.address.replace(0);
         let header = unsafe { &*(base as *const wire::Header) };
         header.stop.store(1, Ordering::Release);
@@ -128,7 +143,7 @@ impl Worker {
     ) -> bool {
         let base = self.address.get();
         if !self.enabled.get()
-            || base == 0
+            || !self.ready()
             || self.pending()
             || width == 0
             || height == 0
@@ -136,6 +151,7 @@ impl Worker {
         {
             return false;
         }
+        let start = self.stamp();
         let row = width * 4;
         let output = (base + wire::HEADER_BYTES) as *mut u8;
         let input = output.add(wire::PIXELS * 4);
@@ -152,6 +168,8 @@ impl Worker {
                     height,
                     alpha,
                     deadline,
+                    start,
+                    sent: self.stamp(),
                 }));
                 true
             }
@@ -168,11 +186,11 @@ impl Worker {
             .get()
             .checked_add(1)
             .ok_or(RequestError::Protocol)?;
-        let (now, hz) = timer::timer_service_monotonic_ticks(self.timer)?;
+        let (now, hz) = self.clock.borrow_mut().sample(self.timer)?;
         let deadline = now
             .checked_add(hz.div_ceil(4))
             .ok_or(RequestError::Protocol)?;
-        timer::timer_service_set_alarm_ticks(self.timer, wire::COMPLETE_SLOT, Some(deadline))?;
+        self.arm(now, deadline)?;
         header.count.store(count as u64, Ordering::Relaxed);
         header.opacity.store(alpha as u64, Ordering::Relaxed);
         header.request.store(next, Ordering::Release);
@@ -181,13 +199,85 @@ impl Worker {
         Ok(deadline)
     }
 
+    // An earlier outstanding alarm bounds this submission too. A late
+    // notification only prompts a recheck of the current tile's deadline.
+    fn arm(&self, now: Word, deadline: Word) -> Result<(), RequestError> {
+        if !self
+            .armed
+            .get()
+            .is_some_and(|when| now < when && when <= deadline)
+        {
+            timer::timer_service_set_alarm_ticks(self.timer, wire::COMPLETE_SLOT, Some(deadline))?;
+            self.armed.set(Some(deadline));
+        }
+        Ok(())
+    }
+
     pub fn counters(&self) -> Option<(Word, Word)> {
-        self.ready().then(|| {
-            (
-                self.sequence.get() as Word - self.pending() as Word,
-                self.pixels.get(),
-            )
-        })
+        (self.address.get() != 0).then(|| (self.tiles.get(), self.pixels.get()))
+    }
+
+    // The expired tile has already been redrawn on the CPU. Only the
+    // matching completion gives us ownership of both shared spans again.
+    // Never read its pixels or keep a pointer to the old destination.
+    pub fn drain(&self) {
+        let Some(end) = self.draining.get() else {
+            return;
+        };
+        let header = unsafe { &*(self.address.get() as *const wire::Header) };
+        if header.complete.load(Ordering::Acquire) == self.sequence.get() {
+            if header.failed.load(Ordering::Relaxed) != 0 {
+                self.disable(RequestError::Protocol);
+            } else {
+                self.draining.set(None);
+                rt::println!(
+                    "[honoka] Vulkan discarded late tile {}",
+                    self.sequence.get()
+                );
+            }
+        } else if !self
+            .clock
+            .borrow_mut()
+            .sample(self.timer)
+            .is_ok_and(|(now, _)| now < end)
+        {
+            self.disable(RequestError::Transport);
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        if option_env!("NANAMI_HONOKA_VULKAN_PROFILE") == Some("1") {
+            if let Ok((now, hz)) = self.clock.borrow_mut().sample(self.timer) {
+                if hz != 0 {
+                    return (now as u128 * 1_000_000_000 / hz as u128) as u64;
+                }
+            }
+        }
+        0
+    }
+
+    fn record(&self, tile: Tile, received: u64) {
+        let stamps = [tile.start, tile.sent, received, self.stamp()];
+        if stamps[0] == 0 || !stamps.is_sorted() {
+            return;
+        }
+        let mut totals = self.totals.get();
+        for (total, pair) in totals.iter_mut().zip(stamps.windows(2)) {
+            *total += pair[1] - pair[0];
+        }
+        self.samples.set(self.samples.get() + 1);
+        if self.samples.get() == 64 {
+            self.samples.set(0);
+            rt::println!(
+                "[honoka] seq={} mean-ns prepare={} response={} finish={}",
+                self.sequence.get(),
+                totals[0] / 64,
+                totals[1] / 64,
+                totals[2] / 64
+            );
+            totals.fill(0);
+        }
+        self.totals.set(totals);
     }
 
     pub fn poll(&self) -> Completion {
@@ -197,19 +287,31 @@ impl Worker {
         let base = self.address.get();
         let header = unsafe { &*(base as *const wire::Header) };
         if header.complete.load(Ordering::Acquire) != self.sequence.get() {
-            if timer::timer_service_monotonic_ticks(self.timer)
-                .is_ok_and(|(now, _)| now < tile.deadline)
-            {
-                return Completion::Pending;
+            if let Ok((now, hz)) = self.clock.borrow_mut().sample(self.timer) {
+                if now < tile.deadline {
+                    if self.arm(now, tile.deadline).is_ok() {
+                        return Completion::Pending;
+                    }
+                } else {
+                    // A slow peer can still finish within its execution
+                    // watchdog. Continue serving frames on the CPU meanwhile.
+                    let end = tile.deadline.saturating_add(hz.saturating_mul(5));
+                    if now < end && self.arm(now, end).is_ok() {
+                        self.pending.set(None);
+                        self.draining.set(Some(end));
+                        rt::println!("[honoka] Vulkan tile {} expired", self.sequence.get());
+                        return Completion::Redraw;
+                    }
+                }
             }
             self.disable(RequestError::Transport);
             return Completion::Redraw;
         }
+        let received = self.stamp();
         if header.failed.load(Ordering::Relaxed) != 0 {
             self.disable(RequestError::Protocol);
             return Completion::Redraw;
         }
-        let _ = timer::timer_service_set_alarm_ticks(self.timer, wire::COMPLETE_SLOT, None);
         let output = (base + wire::HEADER_BYTES) as *const u8;
         for i in 0..tile.height {
             let target = (tile.destination.address + i * tile.destination.pitch) as *mut u8;
@@ -218,6 +320,8 @@ impl Worker {
         self.pixels
             .set(self.pixels.get().saturating_add(tile.row / 4 * tile.height));
         self.pending.set(None);
+        self.tiles.set(self.tiles.get().saturating_add(1));
+        self.record(tile, received);
         if matches!(self.sequence.get(), 1 | 64) {
             rt::println!(
                 "[honoka] Vulkan tiles={} pixels={} alpha={}",

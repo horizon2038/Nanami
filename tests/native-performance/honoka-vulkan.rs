@@ -33,6 +33,7 @@ struct State {
     requests: usize,
     released: bool,
     now: Word,
+    alarms: Vec<Option<Word>>,
     timeout: bool,
     fault: bool,
 }
@@ -77,6 +78,15 @@ pub fn request_mapping_release(_: Word, _: Word) -> Result<(), RequestError> {
 }
 pub mod timer {
     use super::*;
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn sample(&mut self, port: Word) -> Result<(Word, Word), RequestError> {
+            timer_service_monotonic_ticks(port)
+        }
+    }
     pub const TIMER_NOTIFICATION_IDENTIFIER_BIT: Word = 1 << 40;
     pub fn timer_service_monotonic_ticks(_: Word) -> Result<(Word, Word), RequestError> {
         Ok((STATE.with_borrow(|s| s.now), 1000))
@@ -84,8 +94,9 @@ pub mod timer {
     pub fn timer_service_set_alarm_ticks(
         _: Word,
         _: Word,
-        _: Option<Word>,
+        deadline: Option<Word>,
     ) -> Result<(), RequestError> {
+        STATE.with_borrow_mut(|s| s.alarms.push(deadline));
         Ok(())
     }
 }
@@ -194,6 +205,13 @@ fn run(timeout: bool, fault: bool) {
         }
     }
     assert_eq!(done, if timeout || fault { band } else { rows });
+    if timeout {
+        assert!(!worker.ready());
+        assert_eq!(worker.counters(), Some((1, band * width)));
+        assert!(!unsafe { worker.submit(target, source, width, band, 127) });
+        STATE.with_borrow_mut(|s| s.now = 5250);
+        worker.drain();
+    }
     if timeout || fault {
         assert_eq!(worker.counters(), None);
     } else {
@@ -211,7 +229,7 @@ fn run(timeout: bool, fault: bool) {
     STATE.with_borrow(|s| {
         assert_eq!(s.requests, if fault || timeout { 2 } else { 3 });
         assert_eq!(s.released, timeout || fault);
-        assert_eq!(s.now, if timeout { 250 } else { 0 });
+        assert_eq!(s.now, if timeout { 5250 } else { 0 });
     });
 }
 #[test]
@@ -363,4 +381,63 @@ fn queued_damage_survives_presentation_and_source_detach() {
     assert_eq!(c.dirty_rects[0], later);
     assert_eq!(c.overlays.get(), 3);
     assert!(pixels.iter().all(|&p| p == 4));
+}
+
+#[test]
+fn earlier_alarm_covers_another_tile_and_rearms_on_early_wake() {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    worker.enabled.set(true);
+    let mut source = [7u32];
+    let mut target = [1u32; 2];
+    let src = Plane {
+        address: source.as_mut_ptr() as Word,
+        pitch: 4,
+    };
+    let mut dst = Plane {
+        address: target.as_mut_ptr() as Word,
+        pitch: 4,
+    };
+    assert!(unsafe { worker.submit(dst, src, 1, 1, 127) });
+    assert_eq!(worker.poll(), Completion::Ready);
+    assert_eq!(target, [4, 1]);
+    STATE.with_borrow_mut(|s| {
+        s.now = 100;
+        s.timeout = true;
+    });
+    dst.address += 4;
+    assert!(unsafe { worker.submit(dst, src, 1, 1, 127) });
+    STATE.with_borrow_mut(|s| {
+        assert_eq!(s.alarms, [Some(250)]);
+        s.now = 250;
+    });
+    assert_eq!(worker.poll(), Completion::Pending);
+    STATE.with_borrow_mut(|s| {
+        assert_eq!(s.alarms, [Some(250), Some(350)]);
+        s.now = 350;
+    });
+    assert_eq!(worker.poll(), Completion::Redraw);
+    assert_eq!(target, [4, 1]);
+    assert!(!worker.ready());
+    assert!(!worker.pending());
+    assert_eq!(worker.counters(), Some((1, 1)));
+    assert!(!unsafe { worker.submit(dst, src, 1, 1, 127) });
+    worker.drain();
+    assert!(!worker.ready());
+    STATE.with_borrow_mut(|s| unsafe {
+        assert_eq!(s.alarms.last(), Some(&Some(5350)));
+        let address = s.storage.as_mut_ptr().cast::<u8>();
+        *address.add(wire::HEADER_BYTES).cast::<u32>() = 99;
+        (*address.cast::<wire::Header>())
+            .complete
+            .store(2, Ordering::Release);
+    });
+    worker.drain();
+    assert!(worker.ready());
+    assert_eq!(target, [4, 1]);
+    assert_eq!(worker.counters(), Some((1, 1)));
+    assert!(unsafe { worker.submit(dst, src, 1, 1, 127) });
+    assert_eq!(worker.poll(), Completion::Ready);
+    assert_eq!(worker.counters(), Some((2, 2)));
+    assert_eq!(target, [4, 4]);
 }

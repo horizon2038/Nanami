@@ -30,13 +30,14 @@ extern "C" {
     ) -> i32;
     fn nn_venus_compositor_device(device: *mut c_void) -> u64;
     fn nn_venus_with_compositor(device: *mut c_void, paint: Callback, data: *mut c_void) -> i32;
-    fn nn_venus_blend(
+    fn nn_venus_blend_timed(
         compositor: *mut c_void,
         destination: Plane,
         source: Plane,
         width: u32,
         height: u32,
         alpha: u8,
+        stamps: *mut u64,
     ) -> i32;
 }
 
@@ -111,8 +112,13 @@ fn attach(compositor: *mut c_void, timer: Word) -> Result<(), RequestError> {
     release
 }
 
-fn alarm(timer: Word, slot: Word, seconds: Word) -> Result<(), RequestError> {
-    let (now, hz) = timer::timer_service_monotonic_ticks(timer)?;
+fn alarm(
+    clock: &mut timer::MonotonicReader,
+    timer: Word,
+    slot: Word,
+    seconds: Word,
+) -> Result<(), RequestError> {
+    let (now, hz) = clock.sample(timer)?;
     let deadline = now
         .checked_add(hz.saturating_mul(seconds))
         .ok_or(RequestError::Protocol)?;
@@ -129,19 +135,30 @@ unsafe fn process(
 ) -> Result<(), RequestError> {
     let header = &*(base as *const wire::Header);
     let mut last = 0u64;
+    let mut samples = 0;
+    let mut totals = [0u64; 3];
+    let profile = option_env!("NANAMI_HONOKA_VULKAN_PROFILE") == Some("1");
+    let mut clock = timer::MonotonicReader::new();
+    // The owner check is independent of queue work. Keep it armed across
+    // requests. Cancel a submission deadline only on the transition to idle.
+    alarm(&mut clock, timer, wire::REQUEST_SLOT, 30)?;
+    let mut submitting = true;
     let result = loop {
-        timer::timer_service_set_alarm_ticks(timer, venus::NOTIFICATION_SLOT, None)?;
         if header.stop.load(Ordering::Acquire) != 0 {
             break Ok(());
         }
         let request = header.request.load(Ordering::Acquire);
         if request == last {
-            alarm(timer, wire::REQUEST_SLOT, 30)?;
+            if submitting {
+                timer::timer_service_set_alarm_ticks(timer, venus::NOTIFICATION_SLOT, None)?;
+                submitting = false;
+            }
             let badge = ipc::notification_wait(ipc::process_slot_descriptor(wire::REQUEST_SLOT))?;
-            if badge & timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0
-                && !rt::request_process_alive(owner)?
-            {
-                break Ok(());
+            if badge & timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
+                if !rt::request_process_alive(owner)? {
+                    break Ok(());
+                }
+                alarm(&mut clock, timer, wire::REQUEST_SLOT, 30)?;
             }
             continue;
         }
@@ -154,20 +171,44 @@ unsafe fn process(
         {
             break Err(RequestError::Protocol);
         }
-        alarm(timer, venus::NOTIFICATION_SLOT, 5)?;
+        alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
+        submitting = true;
         let plane = |offset| Plane {
             address: base + wire::HEADER_BYTES + offset,
             pitch: count as Word * 4,
             bytes: count as Word * 4,
         };
-        let status = nn_venus_blend(
+        let mut stamps = [0; 4];
+        let status = nn_venus_blend_timed(
             compositor,
             plane(0),
             plane(wire::PIXELS * 4),
             count as u32,
             1,
             alpha as u8,
+            if profile {
+                stamps.as_mut_ptr()
+            } else {
+                core::ptr::null_mut()
+            },
         );
+        if status == 0 && profile && stamps[0] != 0 && stamps.is_sorted() {
+            for (total, pair) in totals.iter_mut().zip(stamps.windows(2)) {
+                *total += pair[1] - pair[0];
+            }
+            samples += 1;
+            if samples == 64 {
+                rt::println!(
+                    "[honoka.venus] seq={} mean-ns upload={} submit-wait={} readback={}",
+                    request,
+                    totals[0] / 64,
+                    totals[1] / 64,
+                    totals[2] / 64
+                );
+                samples = 0;
+                totals.fill(0);
+            }
+        }
         header.failed.store((status != 0) as u64, Ordering::Relaxed);
         header.complete.store(request, Ordering::Release);
         ipc::notification_notify(ipc::process_slot_descriptor(SEND))?;
@@ -177,6 +218,6 @@ unsafe fn process(
         last = request;
     };
     let _ = timer::timer_service_set_alarm_ticks(timer, wire::REQUEST_SLOT, None);
-    alarm(timer, venus::NOTIFICATION_SLOT, 5)?;
+    alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
     result
 }

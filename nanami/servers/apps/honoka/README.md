@@ -104,8 +104,11 @@ pixels after the fence signals. Honoka then draws the cursor and drag
 outline, and presents the original damage once all affected rows are
 ready. New damage is queued independently. Pending jobs retain only
 the permanent canvas destination, so a client can detach or resize
-its source during execution. On failure or a missed 250 ms deadline
-the in-flight band is redrawn on the CPU and the worker is disabled.
+its source during execution. On a missed 250 ms deadline the CPU redraws
+the in-flight band and handles new damage while the worker still owns
+the mailbox. Only a matching successful completion permits reuse. Its
+stale pixels are discarded and excluded from both counters. An error
+or another five seconds without completion disables the worker.
 Startup, lower layers, opaque copies, decorations and unsupported
 formats use the existing CPU paths. This is a staged implementation
 with extra copies and a single in-flight tile per display.
@@ -116,3 +119,8 @@ test with `--native-vulkan` or `--native-webgpu`. Add
 The test verifies the independent display capture, worker identity and
 progress of composition counters before and after the client. Use
 `--profile-composition` for a repeatable translucent shell workload.
+Build with `NANAMI_HONOKA_VULKAN_PROFILE=1` to report mean nanoseconds
+per 64 tiles. Honoka measures preparation, response and copy back.
+Within that response time the worker measures upload, Vulkan submit
+through fence completion, and readback. Do not add the two sets of
+measurements. The services share no profiling counters.

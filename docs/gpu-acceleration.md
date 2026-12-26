@@ -2807,3 +2807,67 @@ the transfer runs. On the first Vulkan desktop image both runs reported
 were 0.313 / 0.535 ms. Composition includes time awaiting the worker and
 any service requests handled in that interval. Repeated 662 host tests
 after preserving explicitly requested native framebuffer sizes.
+
+The WebGPU probe on four vCPUs and stock X11 Venus on one vCPU
+both passed independent triangle capture while Vulkan composition
+was enabled. Their Honoka counters advanced by 174 tiles / 2746120
+pixels and 167 / 2794704 respectively. Using the same shell workload
+with the default CPU compositor, 107 frames per run gave composition
+mean / max of 0.087 / 0.675 ms and 0.086 / 0.688 ms on one and four
+vCPUs. Transfer plus vblank means were 0.396 and 0.607 ms. Repeating
+the Vulkan profile (104 frames) yielded 1.278 / 7.877 ms and 3.729 /
+19.378 ms, presentation means 0.375 and 0.544 ms. Lavapipe through
+the separate worker is much slower for small UI damage. Keep CPU
+composition by default and sample the actual worker stages.
+
+With per-stage timing enabled, the original 1 ms idle interval for
+the native Venus ring gave mean composition times of 1.496 and
+3.921 ms over 104 shell frames. The first 64 one-vCPU tiles averaged
+52 µs staging upload, 1583 µs submit/wait and 45 µs readback. The
+next 64 measured 47 / 867 / 43 µs. The four-vCPU serial records
+interleaved, with the second batch showing about 2.65 ms submit/wait.
+Move the two reports to opposite sides of the notification to avoid
+simultaneous writes. The active virglrenderer ring yields and then
+sleeps until idle. Every native publication sends WaitRingSeqnoMESA,
+which also wakes an idle ring. Measure immediate parking.
+
+With immediate ring parking, mean composition was 1.617 / 4.035 ms
+for 104 frames each. No reliable wall-time gain. The Vulkan submit
+and wait in the second 64-tile batch averaged 810 / 2605 µs, staging
+upload 52 / 51 µs and readback 51 / 44 µs. Honoka preparation averaged
+120 / 906 µs and response 1157 / 2963 µs. Keep immediate parking for
+the idle renderer and test eliminating repeated clock queries, redundant
+deadline cancellation and reprogramming of the idle owner check.
+
+Keeping outstanding alarms across tiles and reading the local counter
+gave 1.737 / 3.902 ms composition (103 / 104 samples), maxima 10.069 /
+20.737 ms, presentation means 0.393 / 0.581 ms. In the second batch
+Honoka averaged 134 / 297 µs preparation, 1275 / 3488 µs response
+and 58 / 49 µs finish. Worker upload took 61 / 58 µs, submit and
+wait 885 / 3063 µs, readback 57 / 48 µs. The smaller preparation
+and finish costs on SMP do not establish an overall throughput gain.
+
+The separate Vulkan probe passed on both vCPU counts with immediate
+parking but its four-vCPU 64 property requests took 115.0 ms and
+the 64 frames took 291.7 ms. Restore the original 1 ms idle interval
+for comparison. In the one-vCPU guest Honoka reported a transport
+failure on tile 147 during process launch. The old error combined
+clock, notification and expiry failures. Separate expiry diagnostics,
+redraw on CPU and drain a matching late completion before permitting
+reuse. Never retain the destination during drain. Check for a failed
+response and bound the drain by the worker execution watchdog interval.
+
+With draining and the original ring idle policy, the 1 / 4 vCPU
+native Vulkan tests both verified 4,177,920 pixels in 64 frames and
+106,912 in 32 blends. Honoka progressed by 166 / 167 tiles. Single
+property queries took 23.64 / 72.74 ms per 64, batched by four
+6.20 / 17.00 ms. Total frame times were 115.85 / 257.02 ms, blends
+52.33 / 154.13 ms. Keep the original policy given the SMP result and
+similar one-vCPU throughput. These are guest CPU Lavapipe samples.
+The late-success, drain timeout, source detach and error cases ran
+in host tests (663 checks including the Linux regression suites).
+The launch interruption was intermittent and did not recur here.
+One vCPU also passed native WebGPU (64 frames in 121.91 ms,
+4,177,920 verified pixels) with a 31 second idle period. The Honoka
+composition counter advanced from 48 to 283. The independent display
+test detected the WebGPU triangle.

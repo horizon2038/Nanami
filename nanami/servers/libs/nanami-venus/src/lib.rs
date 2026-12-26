@@ -34,6 +34,7 @@ struct Connection<'a> {
     pid: Word,
     token: Word,
     timer: Word,
+    clock: timer::MonotonicReader,
     reply: &'a [AtomicU32],
     pages: [Word; wire::MAX_EXPORT_PAGES],
     surface: &'a mut Option<Surface>,
@@ -189,8 +190,8 @@ extern "C" fn nn_venus_page(c: &Venus<'_, '_>, index: Word) -> *mut u32 {
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_clock_ns(c: &Venus<'_, '_>) -> u64 {
-    match timer::timer_service_monotonic_ticks(c.connection.timer) {
+extern "C" fn nn_venus_clock_ns(c: &mut Venus<'_, '_>) -> u64 {
+    match c.connection.clock.sample(c.connection.timer) {
         Ok((ticks, hz)) if hz != 0 => ((ticks as u128 * 1_000_000_000) / hz as u128) as u64,
         _ => 0,
     }
@@ -282,6 +283,7 @@ fn run(
         launcher,
         pid,
         token: 0,
+        clock: timer::MonotonicReader::new(),
         reply: words(reply, wire::PAGE),
         pages: [0; wire::MAX_EXPORT_PAGES],
         surface,

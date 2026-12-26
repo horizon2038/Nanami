@@ -44,6 +44,11 @@ struct nn_venus_plane {
 VkResult nn_venus_blend(struct nn_venus_compositor *, struct nn_venus_plane destination,
                         struct nn_venus_plane source, uint32_t width, uint32_t height,
                         uint8_t opacity);
+// As above, optionally record four absolute monotonic timestamps in ns
+// before upload, before queue work, after completion, and after readback.
+VkResult nn_venus_blend_timed(struct nn_venus_compositor *, struct nn_venus_plane destination,
+                              struct nn_venus_plane source, uint32_t width, uint32_t height,
+                              uint8_t opacity, uint64_t *stamps);
 
 typedef int (*nn_venus_application)(const struct nn_venus_device *, void *userdata);
 

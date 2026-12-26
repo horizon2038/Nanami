@@ -287,8 +287,11 @@ impl Compositor {
 
     pub fn render_if_needed(&mut self) -> bool {
         #[cfg(honoka_vulkan)]
-        if self.frame.active() {
-            return self.resume_frame();
+        if let Some(worker) = &self.framebuffer.vulkan {
+            worker.drain();
+            if self.frame.active() {
+                return self.resume_frame();
+            }
         }
         self.flush_motion_damage();
         if self.dirty_count == 0 {

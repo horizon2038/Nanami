@@ -30,6 +30,12 @@ static bool copy_rows(struct platform *p, size_t offset, struct nn_venus_plane p
 VkResult nn_venus_blend(struct nn_venus_compositor *compositor,
                         struct nn_venus_plane destination, struct nn_venus_plane source,
                         uint32_t width, uint32_t height, uint8_t opacity) {
+    return nn_venus_blend_timed(compositor, destination, source, width, height, opacity, NULL);
+}
+
+VkResult nn_venus_blend_timed(struct nn_venus_compositor *compositor,
+                              struct nn_venus_plane destination, struct nn_venus_plane source,
+                              uint32_t width, uint32_t height, uint8_t opacity, uint64_t *stamps) {
     if (!compositor || !width || !height) return VK_ERROR_INITIALIZATION_FAILED;
     struct platform *p = compositor->platform;
     if (p->lost) return VK_ERROR_DEVICE_LOST;
@@ -41,6 +47,7 @@ VkResult nn_venus_blend(struct nn_venus_compositor *compositor,
     if (!plane_fits(destination, row, height) || !plane_fits(source, row, height))
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    if (stamps) stamps[0] = nn_venus_clock_ns(p->stream->connection);
     header[0] = (count + 63) / 64;
     header[1] = header[2] = 1;
     header[3] = count;
@@ -53,12 +60,15 @@ VkResult nn_venus_blend(struct nn_venus_compositor *compositor,
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
         .pCommandBuffers = &compositor->command,
     };
+    if (stamps) stamps[1] = nn_venus_clock_ns(p->stream->connection);
     if (!submit_frame(p->stream, p->device, p->queue, &submit, p->copy_done)) {
         p->lost = true;
         return VK_ERROR_DEVICE_LOST;
     }
+    if (stamps) stamps[2] = nn_venus_clock_ns(p->stream->connection);
     if (!copy_rows(p, sizeof(header), destination, row, height, false))
         return VK_ERROR_MEMORY_MAP_FAILED;
+    if (stamps) stamps[3] = nn_venus_clock_ns(p->stream->connection);
     return VK_SUCCESS;
 }
 
